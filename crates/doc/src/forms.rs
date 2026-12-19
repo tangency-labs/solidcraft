@@ -27,7 +27,7 @@ pub use association::{MatchRequest, Matching, NamedEdge, SupportRef, match_openi
 pub(crate) use capping::cap;
 pub use collapse::{PreparedBoundaryCollapse, author_boundary_collapse, prepare_boundary_collapse};
 pub use edge_curve::{EdgeCurve, edge_curves};
-pub use pipe::{Generator, Pipe, PipeSource, Revolve, RevolveAxis};
+pub use pipe::{Generator, Pipe, PipeSource, Revolve, SourceModel};
 pub use placement::Placement;
 pub(crate) use planar_wall::build as build_planar_wall;
 pub use planar_wall::can_build_planar_wall;
@@ -445,6 +445,16 @@ fn filter_evaluator_patches(
     Ok(())
 }
 impl crate::walk::Walk for Definition {
+    fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(crate::walk::ExprItem<'a>)) {
+        if let Some(pipe) = &self.pipe {
+            crate::walk::Walk::walk_exprs(pipe.as_ref(), f);
+        }
+    }
+    fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(crate::walk::ExprItemMut<'a>)) {
+        if let Some(pipe) = &mut self.pipe {
+            crate::walk::Walk::walk_exprs_mut(pipe.as_mut(), f);
+        }
+    }
     fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(crate::walk::RefItem<'a>)) {
         if let Some(pipe) = &self.pipe {
             crate::walk::Walk::walk_refs(pipe.as_ref(), f);
@@ -787,10 +797,11 @@ mod tests {
             follow_path: true,
             generator: None,
         };
-        let original = pipe.rebuild(&state).unwrap();
+        let doc = crate::Document::default();
+        let original = pipe.rebuild(&SourceModel::new(&doc, 0, &state)).unwrap();
         let keys: Vec<_> = original.segments.iter().map(|s| s.key.clone()).collect();
         state.bodies[0] = crate::ModelBody::new("Support".into(), crate::kernel::box_solid(Vec3::ZERO, Vec3::new(30.0, 20.0, 20.0)).unwrap(), 1);
-        let updated = pipe.rebuild(&state).unwrap();
+        let updated = pipe.rebuild(&SourceModel::new(&doc, 0, &state)).unwrap();
         assert_eq!(updated.segments.iter().map(|s| s.key.clone()).collect::<Vec<_>>(), keys);
         assert!(updated.cage.points.iter().any(|p| p.x > 29.9));
         assert!(!original.cage.points.iter().any(|p| p.x > 21.0));
@@ -798,8 +809,9 @@ mod tests {
         assert_eq!(restored, pipe);
         let mut frozen = pipe.clone();
         frozen.follow_path = false;
-        assert_eq!(frozen.recompute(&original.cage, &crate::ModelState::default()).unwrap(), original.cage);
-        assert!(pipe.rebuild(&crate::ModelState::default()).is_err());
+        let empty = crate::ModelState::default();
+        assert_eq!(frozen.recompute(&original.cage, &SourceModel::new(&doc, 0, &empty)).unwrap(), original.cage);
+        assert!(pipe.rebuild(&SourceModel::new(&doc, 0, &empty)).is_err());
         let mut sketch = solidcraft_sketch::Sketch::new();
         for (id, end) in [("a", Vec2::new(20.0, 0.0)), ("b", Vec2::new(-20.0, 0.0)), ("c", Vec2::new(0.0, 20.0))] {
             sketch.add_line(Vec2::ZERO, end, None, None, Some(id)).unwrap();
@@ -822,12 +834,12 @@ mod tests {
             generator: None,
         };
         state.sketches.push(std::sync::Arc::new(solved));
-        let first = pipe.rebuild(&state).unwrap();
+        let first = pipe.rebuild(&SourceModel::new(&doc, 0, &state)).unwrap();
         assert_eq!(first.segments.len(), 3);
         let solved = std::sync::Arc::make_mut(&mut state.sketches[0]);
         let solidcraft_sketch::CurveKind::Line { b, .. } = solved.sketch.curves[0].kind else { panic!("line") };
         solved.sketch.points[b].pos.x = 35.0;
-        let second = pipe.recompute(&first.cage, &state).unwrap();
+        let second = pipe.recompute(&first.cage, &SourceModel::new(&doc, 0, &state)).unwrap();
         assert!(second.points.iter().any(|p| p.x > 34.9));
     }
     #[test]
@@ -857,7 +869,8 @@ mod tests {
         };
         let mut state = crate::ModelState::default();
         state.sketches.push(std::sync::Arc::new(solved));
-        let built = pipe.rebuild(&state).unwrap();
+        let doc = crate::Document::default();
+        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state)).unwrap();
         // Three rings of 16 and two caps of 4 by 4 quads with 3 by 3 controls inside; a
         // generator has no pipe segments.
         assert_eq!((built.cage.points.len(), built.cage.faces.len()), (3 * 16 + 2 * 9, 2 * 16 + 2 * 16));
@@ -874,12 +887,12 @@ mod tests {
         let solved = std::sync::Arc::make_mut(&mut state.sketches[0]);
         let solidcraft_sketch::CurveKind::Circle { r, .. } = &mut solved.sketch.curves[0].kind else { panic!("circle") };
         *r = 20.0;
-        let wider = pipe.recompute(&built.cage, &state).unwrap();
+        let wider = pipe.recompute(&built.cage, &SourceModel::new(&doc, 0, &state)).unwrap();
         let [low, high] = reach(&wider, |p| p.x);
         assert!((low + 15.52).abs() < 0.01 && (high - 25.52).abs() < 0.01, "{low} {high}");
         let mut frozen = pipe.clone();
         frozen.follow_path = false;
-        assert_eq!(frozen.recompute(&built.cage, &state).unwrap(), built.cage);
+        assert_eq!(frozen.recompute(&built.cage, &SourceModel::new(&doc, 0, &state)).unwrap(), built.cage);
         // A triangle drawn clockwise about the sketch plane's normal still goes along that normal.
         let mut sketch = solidcraft_sketch::Sketch::new();
         for (id, [from, to]) in [("a", [[0.0, 0.0], [0.0, 40.0]]), ("b", [[0.0, 40.0], [30.0, 0.0]]), ("c", [[30.0, 0.0], [0.0, 0.0]])] {
@@ -902,7 +915,7 @@ mod tests {
             ..pipe.clone()
         };
         state.sketches.push(std::sync::Arc::new(solved));
-        assert_eq!(reach(&triangle.rebuild(&state).unwrap().cage, |p| p.z), [0.0, 5.0]);
+        assert_eq!(reach(&triangle.rebuild(&SourceModel::new(&doc, 0, &state)).unwrap().cage, |p| p.z), [0.0, 5.0]);
         // The generator is saved beside the source, without the pipe settings it does not read.
         let saved = serde_json::to_value(&pipe).unwrap();
         let expected = json!({
@@ -940,6 +953,7 @@ mod tests {
     #[test]
     fn a_revolve_generator_follows_its_profile_and_the_sketch_of_its_axis() {
         use crate::walk::{Geo, Ref, Walk};
+        use crate::{AxisRef, Dir};
         use serde_json::json;
         use solidcraft_feature_forms::{pipe_network::PipeSettings, profile_revolution::RevolveSettings};
         use solidcraft_kernel::api::{Plane, Vec2, Vec3};
@@ -968,19 +982,21 @@ mod tests {
         let profile = solved(7, "Profile", &sides);
         let axis = solved(8, "Axis", &[("axis", [[0.0, 0.0], [0.0, 30.0]])]);
         let settings = RevolveSettings { segments: 12, ..Default::default() };
-        let pipe = Pipe {
-            source: PipeSource::from_sketch(&profile, &[]).unwrap(),
+        let source = PipeSource::from_sketch(&profile, &[]).unwrap();
+        let turned = |axis: AxisRef, settings: &RevolveSettings| Pipe {
+            source: source.clone(),
             settings: PipeSettings::default(),
             follow_path: true,
-            generator: Some(Generator::Revolve(Revolve {
-                axis: RevolveAxis::Curve(PipeSource::from_sketch(&axis, &["axis".to_string()]).unwrap()),
-                settings: settings.clone(),
-            })),
+            generator: Some(Generator::Revolve(Revolve { axis, settings: settings.clone() })),
         };
+        let about = |axis: AxisRef| turned(axis, &settings);
+        // The axis is a solid Revolve's: here the line of the second sketch.
+        let pipe = about(AxisRef::SketchLine { curve: "axis".into(), sketch: Some(8) });
+        let doc = crate::Document::default();
         let mut state = crate::ModelState::default();
         state.sketches.push(std::sync::Arc::new(profile));
         state.sketches.push(std::sync::Arc::new(axis));
-        let built = pipe.rebuild(&state).unwrap();
+        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state)).unwrap();
         // Sixteen rings of twelve controls and as many quads; a generator has no pipe segments.
         assert_eq!((built.cage.points.len(), built.cage.faces.len()), (16 * 12, 16 * 12));
         assert!(built.segments.is_empty());
@@ -1000,18 +1016,20 @@ mod tests {
         let solidcraft_sketch::CurveKind::Line { a, b } = moved.sketch.curves[0].kind else { panic!("line") };
         moved.sketch.points[a].pos.x = 5.0;
         moved.sketch.points[b].pos.x = 5.0;
-        let beside = pipe.recompute(&built.cage, &state).unwrap();
+        let model = SourceModel::new(&doc, 0, &state);
+        let beside = pipe.recompute(&built.cage, &model).unwrap();
         let [low, high] = reach(&beside, |p| p.x);
         assert!((low + 10.3905).abs() < 1e-3 && (high - 20.3905).abs() < 1e-3, "{low} {high}");
         let mut frozen = pipe.clone();
         frozen.follow_path = false;
-        assert_eq!(frozen.recompute(&built.cage, &state).unwrap(), built.cage);
-        // Without the sketch of its axis there is no turn, and the refusal names the axis.
+        assert_eq!(frozen.recompute(&built.cage, &model).unwrap(), built.cage);
+        // Without the sketch of its axis there is no turn, and the refusal names that sketch.
         let mut alone = state.clone();
         alone.sketches.truncate(1);
-        let error = pipe.rebuild(&alone).err().unwrap().to_string();
-        assert!(error.contains("the revolve axis: "), "{error}");
-        // The Form names the sketch of its profile and the sketch of its axis, so both come before it.
+        let error = pipe.rebuild(&SourceModel::new(&doc, 0, &alone)).err().unwrap().to_string();
+        assert!(error.contains("unknown sketch 8 (it must come earlier in the timeline)"), "{error}");
+        // The Form names the sketch of its profile. Its axis names what a solid Revolve's names:
+        // a construction axis by its feature, and no sketch for a line of one.
         let definition = Definition {
             imported: None,
             pipe: Some(Box::new(pipe.clone())),
@@ -1024,85 +1042,129 @@ mod tests {
             hierarchy: None,
             frozen: Default::default(),
         };
-        let mut named = Vec::new();
-        definition.walk_refs(&mut |item| {
-            if let Ref::Sketch(sketch) = item {
-                named.push(sketch.0);
-            }
-        });
-        assert_eq!(named, [7, 8]);
-        assert_eq!(pipe.sources().count(), 2);
-        // The generator is saved beside the source, without the pipe settings it does not read.
+        let names = |definition: &Definition| {
+            let mut named = Vec::new();
+            definition.walk_refs(&mut |item| match item {
+                Ref::Sketch(sketch) => named.push(("sketch", sketch.0)),
+                Ref::Feature(feature) => named.push(("feature", feature.0)),
+                _ => {}
+            });
+            named
+        };
+        assert_eq!(names(&definition), [("sketch", 7)]);
+        let built_on = about(AxisRef::Construction { feature: 9.into() });
+        assert_eq!(names(&Definition { pipe: Some(Box::new(built_on)), ..definition.clone() }), [("sketch", 7), ("feature", 9)]);
+        // The generator is saved beside the source, without the pipe settings it does not read,
+        // and its axis as a solid Revolve saves its own.
         let saved = serde_json::to_value(&pipe).unwrap();
         let expected = json!({
             "source": {"kind": "sketch", "sketch": 7, "curves": ["a", "b", "c", "d"]},
             "follow_path": true,
             "generator": {"revolve": {
-                "axis": {"curve": {"kind": "sketch", "sketch": 8, "curves": ["axis"]}},
+                "axis": {"type": "sketch_line", "curve": "axis", "sketch": 8},
                 "settings": {"angle": 360.0, "symmetric": false, "segments": 12, "around": 16, "corner_angle": 30.0, "caps": true}
             }}
         });
         assert_eq!(saved, expected);
         assert_eq!(serde_json::from_value::<Pipe>(saved).unwrap(), pipe);
+        let near = |a: &Cage, b: &Cage| a.points.len() == b.points.len() && a.points.iter().zip(&b.points).all(|(a, b)| a.dist(*b) < 1e-9);
         // A stated axis is saved as a line. About the line through (5, 0, 0) along Y the turn is
         // the one about the moved sketch line.
-        let line = RevolveAxis::Line { origin: Vec3::new(5.0, 0.0, 0.0), direction: Vec3::new(0.0, 2.0, 0.0) };
-        let stated = Pipe { generator: Some(Generator::Revolve(Revolve { axis: line.clone(), settings: settings.clone() })), ..pipe.clone() };
-        let turned = stated.rebuild(&state).unwrap().cage;
-        assert!(turned.points.iter().zip(&beside.points).all(|(a, b)| a.dist(*b) < 1e-9));
+        let line = AxisRef::Line { origin: crate::point_expr(Vec3::new(5.0, 0.0, 0.0)), dir: Dir(Vec3::new(0.0, 2.0, 0.0)) };
+        let stated = about(line.clone());
+        assert!(near(&stated.rebuild(&model).unwrap().cage, &beside));
         let saved = serde_json::to_value(&stated).unwrap();
-        assert_eq!(saved["generator"]["revolve"]["axis"], json!({"line": {"origin": [5.0, 0.0, 0.0], "direction": [0.0, 2.0, 0.0]}}));
+        assert_eq!(saved["generator"]["revolve"]["axis"], json!({"type": "line", "origin": [5.0, 0.0, 0.0], "dir": [0.0, 2.0, 0.0]}));
         assert_eq!(serde_json::from_value::<Pipe>(saved).unwrap(), stated);
-        assert_eq!(stated.sources().count(), 1);
-        // Its point and its direction are the record's coordinates beside the picks of edges. A
-        // placement that turns X to Y and moves 10 mm along Z carries both.
+        // Its origin follows a parameter, read with the values of the evaluation. The design
+        // itself has no such parameter.
+        let follows = about(AxisRef::Line { origin: ["w".into(), "0".into(), "0".into()], dir: Dir(Vec3::Y) });
+        let mut names_w = Vec::new();
+        follows.walk_exprs(&mut |(_, expression, ..)| names_w.push(expression.to_string()));
+        assert_eq!(names_w, ["w", "0", "0"]);
+        let values = std::collections::BTreeMap::from([("w".to_string(), crate::expr::Value::length(5.0))]);
+        assert!(near(&follows.rebuild(&SourceModel { values: Some(&values), ..model }).unwrap().cage, &beside));
+        let error = follows.rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("unknown parameter `w`"), "{error}");
+        // The origin and the direction are the record's geometry beside the picks of edges, in
+        // the frame of the Form's component. A placement that turns X to Y and moves 10 mm along
+        // Z carries both, and the pick of an edge the profile turns about.
         let mut walked = Vec::new();
         stated.walk_geometry(&mut |item| match item {
-            Geo::Pos(point) => walked.push(("point", *point)),
-            Geo::Dir(direction) => walked.push(("direction", *direction)),
+            Geo::Placement(point) => walked.push(format!("origin {point:?}")),
+            Geo::Dir(direction) => walked.push(format!("direction {direction:?}")),
             _ => {}
         });
-        assert_eq!(walked, [("point", Vec3::new(5.0, 0.0, 0.0)), ("direction", Vec3::new(0.0, 2.0, 0.0))]);
+        assert_eq!(walked.len(), 2, "{walked:?}");
         let quarter = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 10.0, 1.0]];
+        let mut moved = line.clone();
+        moved.transform_geometry(&quarter);
+        assert_eq!(moved, AxisRef::Line { origin: crate::point_expr(Vec3::new(0.0, 5.0, 10.0)), dir: Dir(Vec3::new(-2.0, 0.0, 0.0)) });
+        // The picks of an edit session are the world's: an edge's goes there and back, and an
+        // axis that is no pick stays in the Form's component.
+        let edge = |at: Vec3| AxisRef::Model { geo: crate::construct::GeoRef::Edge { at, name: None } };
+        let mut picked = about(edge(Vec3::new(5.0, 0.0, 0.0)));
+        picked.transform_picks(&quarter);
+        assert_eq!(picked.axis(), Some(&edge(Vec3::new(0.0, 5.0, 10.0))));
         let mut placed = stated.clone();
         placed.transform_picks(&quarter);
-        let Some(Generator::Revolve(Revolve { axis, .. })) = &placed.generator else { panic!("revolve") };
-        assert_eq!(axis, &RevolveAxis::Line { origin: Vec3::new(0.0, 5.0, 10.0), direction: Vec3::new(-2.0, 0.0, 0.0) });
-        assert_eq!(axis.line(&state).unwrap(), (Vec3::new(0.0, 5.0, 10.0), Vec3::new(-1.0, 0.0, 0.0)));
-        assert!(!axis.same(&line) && line.same(&line.clone()));
-        // An axis is one line with a direction, within reach.
-        let two = RevolveAxis::Curve(PipeSource::Sketch { sketch: crate::SketchId(8), curves: vec!["axis".into(), "other".into()] });
-        assert!(two.validate().unwrap_err().to_string().contains("a revolve axis is one sketch line or one straight edge"));
-        for (origin, direction) in [
-            (Vec3::ZERO, Vec3::ZERO),
-            (Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 1.0)),
-            (Vec3::new(100_001.0, 0.0, 0.0), Vec3::Y),
-            (Vec3::ZERO, Vec3::Y * 2e9),
-        ] {
-            let error = RevolveAxis::Line { origin, direction }.validate().unwrap_err().to_string();
-            assert!(error.contains("a revolve axis needs a finite point and a direction"), "{error}");
+        assert_eq!(placed, stated);
+        // The sketch's own Y axis and the component's are the same line here, and each turns as
+        // the sketch line along it does. The component's Z axis is not in the sketch plane, and
+        // neither is a line 5 mm above it.
+        let whole = about(AxisRef::SketchLine { curve: "axis".into(), sketch: Some(8) });
+        let straight = std::sync::Arc::make_mut(&mut state.sketches[1]);
+        let solidcraft_sketch::CurveKind::Line { a, b } = straight.sketch.curves[0].kind else { panic!("line") };
+        straight.sketch.points[a].pos.x = 0.0;
+        straight.sketch.points[b].pos.x = 0.0;
+        let model = SourceModel::new(&doc, 0, &state);
+        let about_line = whole.rebuild(&model).unwrap().cage;
+        assert_eq!(about_line, built.cage);
+        for axis in [AxisRef::SketchAxis { axis: "y".into() }, AxisRef::World { axis: "Y".into() }] {
+            assert!(near(&about(axis.clone()).rebuild(&model).unwrap().cage, &about_line), "{axis:?}");
+        }
+        let error = about(AxisRef::World { axis: "Z".into() }).rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("the Z axis does not lie in the sketch plane"), "{error}");
+        let above = AxisRef::Line { origin: crate::point_expr(Vec3::new(0.0, 0.0, 5.0)), dir: Dir(Vec3::Y) };
+        let error = about(above).rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("the revolve axis does not lie in the sketch plane"), "{error}");
+        // A positive angle turns the profile to the side the sketch plane's normal points to,
+        // as a solid Revolve does, whichever way the axis points: a quarter turn of the rectangle
+        // beside the Y axis of the XY plane goes from z = 0 up to the plane through the axis where
+        // its far side stands at z = 20, and a negative one down to z = -20.
+        let quarter_turn = |angle: f64, y: f64| {
+            let axis = AxisRef::Line { origin: crate::point_expr(Vec3::ZERO), dir: Dir(Vec3::new(0.0, y, 0.0)) };
+            let cage = turned(axis, &RevolveSettings { angle, ..settings.clone() }).rebuild(&model).unwrap().cage;
+            reach(&cage, |p| p.z)
+        };
+        for y in [1.0, -1.0] {
+            let [low, high] = quarter_turn(90.0, y);
+            assert!(low.abs() < 1e-9 && (high - 20.0).abs() < 0.7, "{y}: {low} {high}");
+            let [low, high] = quarter_turn(-90.0, y);
+            assert!(high.abs() < 1e-9 && (low + 20.0).abs() < 0.7, "{y}: {low} {high}");
         }
         // A side of the rectangle may be its axis and is then no part of the profile: the other
         // three sides turn into a cylinder. Of their 13 stations two at each end make a pole's
         // grid of nine controls, which leaves nine rings of sixteen.
-        let about = |axis: RevolveAxis| Pipe { generator: Some(Generator::Revolve(Revolve { axis, settings: settings.clone() })), ..pipe.clone() };
-        let own = about(RevolveAxis::Curve(PipeSource::Sketch { sketch: crate::SketchId(7), curves: vec!["c".into()] }));
-        let cylinder = own.rebuild(&state).unwrap().cage;
+        let own = about(AxisRef::SketchLine { curve: "c".into(), sketch: None });
+        let cylinder = own.rebuild(&model).unwrap().cage;
         assert_eq!((cylinder.points.len(), cylinder.faces.len()), (9 * 16 + 2 * 9, 8 * 16 + 2 * 16));
-        assert_eq!(own.sources().count(), 2);
-        // A line through the rectangle is no axis for it.
-        let through = about(RevolveAxis::Line { origin: Vec3::new(15.0, 0.0, 0.0), direction: Vec3::Y });
-        let error = through.rebuild(&state).err().unwrap().to_string();
+        // A line through the rectangle is no axis for it, and a curve that is no line none at all.
+        let through = about(AxisRef::Line { origin: crate::point_expr(Vec3::new(15.0, 0.0, 0.0)), dir: Dir(Vec3::Y) });
+        let error = through.rebuild(&model).err().unwrap().to_string();
         assert!(error.contains("one half-plane beside the axis"), "{error}");
+        let error = about(AxisRef::SketchLine { curve: "gone".into(), sketch: None }).rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("unknown sketch line `gone`"), "{error}");
+        let error = about(AxisRef::Line { origin: crate::point_expr(Vec3::ZERO), dir: Dir(Vec3::ZERO) }).rebuild(&model).err().unwrap().to_string();
+        assert!(error.contains("revolve axis has no direction"), "{error}");
         // Settings out of range are refused before anything is built; a revolve without its axis
         // or its settings, with a key of its own it does not know, and an unknown generator are not read.
-        let wrong =
-            Pipe { generator: Some(Generator::Revolve(Revolve { axis: line, settings: RevolveSettings { around: 2, ..settings } })), ..pipe.clone() };
+        let wrong = turned(line, &RevolveSettings { around: 2, ..settings.clone() });
         assert!(wrong.validate().unwrap_err().to_string().contains("1 to 256 around the axis (at least 3 for a full turn)"));
         let source = json!({"kind": "sketch", "sketch": 7, "curves": ["a"]});
         let record =
             |generator: serde_json::Value| serde_json::from_value::<Pipe>(json!({"source": source, "follow_path": true, "generator": generator}));
-        let axis = json!({"line": {"origin": [0, 0, 0], "direction": [0, 1, 0]}});
+        let axis = json!({"type": "line", "origin": [0, 0, 0], "dir": [0, 1, 0]});
         assert!(record(json!({"revolve": {"axis": axis, "settings": {}}})).is_ok());
         assert!(record(json!({"revolve": {}})).unwrap_err().to_string().contains("missing field `axis`"));
         assert!(record(json!({"revolve": {"axis": axis}})).unwrap_err().to_string().contains("missing field `settings`"));

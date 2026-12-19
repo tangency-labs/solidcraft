@@ -1,7 +1,8 @@
 //! Pipe and profile source selection and bounded expression fields for the shared modal preview.
 use super::*;
+use solidcraft_engine::doc::AxisRef;
 use solidcraft_engine::doc::ModelState;
-use solidcraft_engine::doc::forms::{Generator, PipeSource, RevolveAxis};
+use solidcraft_engine::doc::forms::{Generator, PipeSource};
 use solidcraft_feature_forms::pipe_network::PipeSettings;
 use solidcraft_feature_forms::profile_extrusion::ExtrudeSettings;
 use solidcraft_feature_forms::profile_revolution::RevolveSettings;
@@ -30,6 +31,9 @@ struct Revolve {
     axes: Vec<Axis>,
     /// The one chosen: [`UNRESOLVED`] while the Form keeps an axis that the row does not offer.
     axis: usize,
+    /// The one the open Form turns about, where the row offers it. While it stays chosen the
+    /// command is not given an axis and keeps the Form's, in the words it was given with.
+    kept: usize,
     angle: String,
     /// The Form's own angle in degrees, as `opened_corner` is its corner angle: each kept to its
     /// last digit while its field still reads it.
@@ -131,6 +135,7 @@ impl Inputs {
                 Some(Generated::Revolve(Revolve {
                     axes: Vec::new(),
                     axis: UNRESOLVED,
+                    kept: UNRESOLVED,
                     angle: settings.angle.to_string(),
                     opened_angle: settings.angle,
                     symmetric: settings.symmetric,
@@ -198,12 +203,13 @@ impl Inputs {
     }
     /// Form Revolve: lists the axes for the chosen source from `state` and chooses one. A sketch
     /// offers its straight lines, those drawn as centerlines first, then its other construction
-    /// lines, then the rest; every source offers the world axes. The axis chosen is `kept`, the
-    /// one the open Form turns about, when the list has it. A Form that keeps another axis (a
-    /// CAD edge, a line of another sketch, a stated line that is no world axis) has none chosen,
-    /// and the command then keeps the Form's. Without a Form's axis the first of the list is
-    /// taken, which is the Z axis where the sketch has no line.
-    fn list_axes(&mut self, state: &ModelState, kept: Option<&RevolveAxis>) {
+    /// lines, then the rest; every source offers the X, Y and Z axes of the Form's component.
+    /// The axis chosen is `kept`, the one the open Form turns about, when the list has it. A
+    /// Form that keeps another axis (a CAD edge, a line of another sketch, a sketch axis, a
+    /// construction axis, a stated line) has none chosen, and the command then keeps the
+    /// Form's. Without a Form's axis the first of the list is taken, which is the Z axis where
+    /// the sketch has no line.
+    fn list_axes(&mut self, state: &ModelState, kept: Option<&AxisRef>) {
         let sketch = if self.source_kind == 0 { self.sketches.get(self.sketch).and_then(|(id, _)| state.sketch(*id)) } else { None };
         let Some(Generated::Revolve(r)) = &mut self.generated else { return };
         let mut lines: Vec<_> = sketch
@@ -224,16 +230,14 @@ impl Inputs {
                     0
                 }
             }
-            Some(RevolveAxis::Curve(PipeSource::Sketch { sketch: of, curves })) if sketch.is_some_and(|solved| solved.feature == of.0) => {
-                curves.first().and_then(|id| r.axes.iter().position(|axis| *axis == Axis::Line(id.clone()))).unwrap_or(UNRESOLVED)
+            // A line of the profile's sketch, whether the axis names that sketch or leaves it out.
+            Some(AxisRef::SketchLine { curve, sketch: of }) if sketch.is_some_and(|solved| of.is_none_or(|of| of == solved.feature)) => {
+                r.axes.iter().position(|axis| *axis == Axis::Line(curve.clone())).unwrap_or(UNRESOLVED)
             }
-            // Only the line that choosing a world axis sends: a sculpted Form is asked for the
-            // axis it has, to the last digit.
-            Some(RevolveAxis::Line { origin, direction }) if *origin == Vec3::ZERO => {
-                [Vec3::X, Vec3::Y, Vec3::Z].iter().position(|unit| direction == unit).map_or(UNRESOLVED, |index| world + index)
-            }
+            Some(AxisRef::World { axis }) => ["X", "Y", "Z"].iter().position(|name| name == axis).map_or(UNRESOLVED, |index| world + index),
             Some(_) => UNRESOLVED,
         };
+        r.kept = if kept.is_some() { r.axis } else { UNRESOLVED };
     }
     /// Form Extrude: reads the closed loops of the chosen sketch from `state`. The profile is the
     /// loop its curves go around; with no curves chosen yet, the only loop of a sketch is taken,
@@ -408,14 +412,11 @@ pub(super) fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value,
         let mut given = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
         given["regenerate"] = json!(p.regenerate);
         source(app, state, p, &mut given)?;
-        // With no axis chosen the command keeps the one the Form has.
-        match r.axes.get(r.axis) {
-            Some(Axis::Line(id)) => {
-                let (sketch, _) = p.sketches.get(p.sketch).ok_or_else(|| tr!(app, "forms.prototype.pipe_source_required").to_owned())?;
-                given["axis_sketch"] = json!(sketch);
-                given["axis_curve"] = json!(id);
-            }
-            Some(Axis::World(index)) => given["axis_direction"] = json!([0, 1, 2].map(|axis| u8::from(axis == *index))),
+        // With no axis chosen, or the Form's own still chosen, the command keeps the one the
+        // Form has. A line is named as one of the profile's sketch, which it then follows.
+        match r.axes.get(r.axis).filter(|_| r.axis != r.kept) {
+            Some(Axis::Line(id)) => given["axis"] = json!({"curve":id}),
+            Some(Axis::World(index)) => given["axis"] = json!(["X", "Y", "Z"][*index]),
             None => {}
         }
         return Ok(json!({"revolve":given}));

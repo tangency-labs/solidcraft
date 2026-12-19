@@ -1,11 +1,13 @@
 //! The controls of a cage of quads whose surface passes through a given point at every vertex.
 //!
 //! A vertex's point on the surface, its limit point, is a weighted mean of the controls around
-//! it. The weights here are those of the Catmull-Clark surface Forms evaluate, with edges that
-//! are fully sharp: `solidcore-forms` has the same two formulas (`crease_limit`,
-//! `smooth_limit` in `form_subdivision`) and the same rule for which applies (`step_points`).
-//! That crate builds on this one, so they are written out here.
+//! it. The weights are those of the Catmull-Clark surface Forms evaluate
+//! ([`crate::cage_limit`], which `solidcore-forms` weighs with too). Which of them a vertex
+//! takes is decided here for the cages built here, whose sharp edges are fully sharp; the Forms
+//! evaluator decides it for any cage (`step_points` in its `form_subdivision`), and
+//! `feature-forms` tests that both give the cages built here one surface.
 use super::Refused;
+use crate::cage_limit::{crease_limit, smooth_limit};
 use crate::vec_geom::Vec3Geom;
 use cad_values::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
@@ -90,17 +92,19 @@ pub(super) fn stencils(
 
 /// The limit point of every vertex of `points`.
 pub(super) fn limits(points: &[Vec3], stencils: &[Stencil]) -> Vec<Vec3> {
-    let at = |index: &usize| points.get(*index).copied().unwrap_or(Vec3::ZERO);
-    let sum = |indices: &[usize]| indices.iter().map(at).fold(Vec3::ZERO, |sum, p| sum + p);
+    let at = |index: &usize| -> [f64; 3] {
+        let point = points.get(*index).copied();
+        point.unwrap_or(Vec3::ZERO).into()
+    };
     let limit = |(point, stencil): (&Vec3, &Stencil)| match stencil {
         Stencil::Fixed => *point,
-        Stencil::Crease(ends) => (*point * 4.0 + sum(ends)) / 6.0,
+        Stencil::Crease([a, b]) => crease_limit((*point).into(), [at(a), at(b)]).into(),
         Stencil::Smooth {
             neighbours,
             opposite,
         } => {
-            let n = neighbours.len() as f64;
-            (*point * (n * n) + sum(neighbours) * 4.0 + sum(opposite)) / (n * (n + 5.0))
+            let around = (neighbours.iter().map(at), opposite.iter().map(at));
+            smooth_limit((*point).into(), around.0, around.1, neighbours.len()).into()
         }
     };
     points.iter().zip(stencils).map(limit).collect()

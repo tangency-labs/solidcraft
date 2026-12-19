@@ -1,69 +1,15 @@
 //! Form Revolve: a profile of sketch curves or CAD edges turned about an axis becomes an editable
 //! cage. The Form keeps its source the way a Form Pipe does, with the turn and its axis as its
 //! generator.
-use super::pipe::{Authoring, Wording, authoring, install, pick_source, sculpted};
+use super::pipe::{Wording, authoring, install, pick_source, sculpted};
 use super::*;
-use crate::doc::forms::{Generator, Pipe, PipeSource, Revolve, RevolveAxis};
+use crate::doc::forms::{Generator, Pipe, PipeSource, Revolve};
 use solidcraft_feature_forms::pipe_network::PipeSettings;
-use solidcraft_kernel::api::Vec3;
 
 const WORDING: Wording = Wording { tool: "Form Revolve", made: "a revolved Form", noun: "profile", source: "profile", purpose: "revolve" };
 
 fn error(message: &str) -> EngineError {
     EngineError::Other(message.into())
-}
-
-/// The axis a request names, in the author's frame as the source is, or `old`, the open Form's,
-/// when it names none. A sketch line is one of the profile's sketch unless the request names
-/// another sketch, and an edge one of the profile's body unless it names another body. A stated
-/// line is given in world coordinates, which `to_author` carries into the author's frame.
-fn pick_axis(
-    authoring: &Authoring,
-    args: &params::Revolve,
-    source: &PipeSource,
-    old: Option<RevolveAxis>,
-    to_author: &crate::doc::Mat,
-) -> Result<RevolveAxis> {
-    let sketched = args.axis_curve.is_some() || args.axis_sketch.is_some();
-    let edged = args.axis_edge.is_some() || args.axis_body.is_some();
-    let stated = args.axis_direction.is_some() || args.axis_origin.is_some();
-    let state = &authoring.state;
-    match (sketched, edged, stated) {
-        (false, false, false) => old.ok_or_else(|| error("select the axis to turn the profile about")),
-        (true, false, false) => {
-            let curve = args.axis_curve.clone().ok_or_else(|| error("name the line of the axis sketch: axis_curve"))?;
-            let of_profile = match source {
-                PipeSource::Sketch { sketch, .. } => Some(sketch.0),
-                PipeSource::Edges { .. } => None,
-            };
-            let sketch = args.axis_sketch.or(of_profile).ok_or_else(|| error("name the sketch of the axis line: axis_sketch"))?;
-            let solved = state
-                .sketches
-                .iter()
-                .find(|solved| solved.feature == sketch)
-                .ok_or_else(|| error("the revolve axis sketch is missing or follows the edited Form"))?;
-            Ok(RevolveAxis::Curve(PipeSource::from_sketch(solved, &[curve])?))
-        }
-        (false, true, false) => {
-            let edge = args.axis_edge.ok_or_else(|| error("name the edge of the axis body: axis_edge"))?;
-            let of_profile = match source {
-                PipeSource::Edges { body, .. } => Some(body.0.clone()),
-                PipeSource::Sketch { .. } => None,
-            };
-            let name = args.axis_body.clone().or(of_profile).ok_or_else(|| error("name the body of the axis edge: axis_body"))?;
-            let body = state.body(&name).ok_or_else(|| error("the revolve axis body is missing or follows the edited Form"))?;
-            Ok(RevolveAxis::Curve(PipeSource::from_edges(body, &[edge])?))
-        }
-        (false, false, true) => {
-            let [x, y, z] = args.axis_direction.ok_or_else(|| error("a stated axis needs a direction"))?;
-            let [a, b, c] = args.axis_origin.unwrap_or_default();
-            let mut axis = RevolveAxis::Line { origin: Vec3::new(a, b, c), direction: Vec3::new(x, y, z) };
-            axis.validate()?;
-            axis.transform_picks(to_author);
-            Ok(axis)
-        }
-        _ => Err(error("name one axis: a sketch line, a CAD edge or a line through a point")),
-    }
 }
 
 pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
@@ -72,19 +18,33 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let to_author = crate::kernel::affine::inverse(&authoring.frame).map_err(|_| error("the pipe author frame is not invertible"))?;
     let current = s.forms_prototype.as_ref();
     let existing = current.and_then(|f| f.pipe.as_deref());
-    let source = pick_source(&authoring, &WORDING, args.sketch, args.curves.clone(), args.body.clone(), args.edges.clone())?;
-    let old = existing.and_then(|pipe| match &pipe.generator {
-        Some(Generator::Revolve(revolve)) => Some(revolve),
-        _ => None,
+    let source = pick_source(&authoring, &WORDING, args.sketch, args.curves, args.body, args.edges)?;
+    // The open Form's turn as it is saved, in the author's frame as `authoring` has its source.
+    let old = existing.and_then(|pipe| {
+        let mut saved = pipe.clone();
+        saved.transform_picks(&to_author);
+        match saved.generator {
+            Some(Generator::Revolve(revolve)) => Some(revolve),
+            _ => None,
+        }
     });
-    // The open Form's axis in the author's frame, as `authoring` has its source.
-    let old_axis = old.map(|revolve| {
-        let mut axis = revolve.axis.clone();
-        axis.transform_picks(&to_author);
-        axis
-    });
-    let axis = pick_axis(&authoring, &args, &source, old_axis.clone(), &to_author)?;
-    let mut settings = old.map(|revolve| revolve.settings.clone()).unwrap_or_default();
+    let axis = match args.axis {
+        // Read as a Revolve reads its own, with a bare name a line of the profile's sketch, and
+        // carried from the world into the author's frame as a new feature's geometry is.
+        Some(_) => {
+            let of_profile = match &source {
+                PipeSource::Sketch { sketch, .. } => sketch.0,
+                PipeSource::Edges { .. } => 0,
+            };
+            let mut axis = crate::cmd::features::axis_param(s, of_profile, p, "form.revolve")?;
+            if !crate::doc::is_identity(&to_author) {
+                axis.transform_geometry(&to_author);
+            }
+            axis
+        }
+        None => old.as_ref().map(|revolve| revolve.axis.clone()).ok_or_else(|| error("select the axis to turn the profile about"))?,
+    };
+    let mut settings = old.as_ref().map(|revolve| revolve.settings.clone()).unwrap_or_default();
     settings.angle = args.angle.unwrap_or(settings.angle);
     settings.symmetric = args.symmetric.unwrap_or(settings.symmetric);
     settings.segments = args.segments.unwrap_or(settings.segments);
@@ -96,26 +56,25 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
         && !existing.follow_path
         && !args.regenerate
     {
-        let unchanged = old.is_some_and(|old| old.settings == settings)
-            && authoring.old_source.as_ref() == Some(&source)
-            && old_axis.as_ref().is_some_and(|old| old.same(&axis));
+        let unchanged =
+            old.as_ref().is_some_and(|old| old.settings == settings && old.axis == axis) && authoring.old_source.as_ref() == Some(&source);
         if unchanged {
             return Ok(current.map_or_else(|| json!({"active":false}), |f| f.inspect()));
         }
         return Err(sculpted(existing));
     }
-    let (origin, direction) = axis.line(&authoring.state)?;
     let pipe = Pipe { source, settings: PipeSettings::default(), follow_path: true, generator: Some(Generator::Revolve(Revolve { axis, settings })) };
-    let built = pipe.rebuild(&authoring.state)?;
+    let (built, about) = pipe.rebuild_about(&authoring.model(s))?;
     // The nominal size of the Form: how far its controls reach from the axis.
-    let size = cad_geom::cage_profile::reach_from_axis(&built.cage.points, origin, direction).max(0.1);
-    install(s, &authoring.frame, pipe, built, size)
+    let reach = about.map_or(0.0, |(origin, direction)| cad_geom::cage_profile::reach_from_axis(&built.cage.points, origin, direction));
+    install(s, &authoring.frame, pipe, built, reach.max(0.1))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::doc::forms::Definition;
+    use solidcraft_kernel::api::Vec3;
     use std::f64::consts::PI;
 
     fn measured(s: &mut Session) -> Value {
@@ -188,12 +147,13 @@ mod tests {
     fn form_revolve_of_a_sketch_half_disc_about_its_diameter_finishes_to_a_sphere_follows_the_sketch_and_reopens() {
         let mut s = Session::default();
         let sketch = half_disc(&mut s);
-        let reply = s.execute("form.revolve", &json!({"sketch":sketch,"axis_curve":"axis"})).unwrap();
+        let reply = s.execute("form.revolve", &json!({"sketch":sketch,"axis":"axis"})).unwrap();
         assert_eq!(
             reply["pipe"]["generator"]["revolve"]["settings"],
             json!({"angle":360.0,"symmetric":false,"segments":16,"around":16,"corner_angle":30.0,"caps":true})
         );
-        assert_eq!(reply["pipe"]["generator"]["revolve"]["axis"], json!({"curve":{"kind":"sketch","sketch":sketch,"curves":["axis"]}}));
+        // The axis is saved as a Revolve's: a line of the profile's sketch.
+        assert_eq!(reply["pipe"]["generator"]["revolve"]["axis"], json!({"type":"sketch_line","curve":"axis"}));
         assert!(reply["pipe"].get("settings").is_none(), "{reply}");
         assert!(follows(&s));
         // The diameter lies on the axis and is left out; the arc meets the axis at both ends.
@@ -234,7 +194,7 @@ mod tests {
         let record = saved["features"].as_array().unwrap().iter().find(|f| f["id"] == feature).unwrap();
         let pipe = &record["definition"]["pipe"];
         assert_eq!(pipe["generator"]["revolve"]["settings"]["angle"], 360.0, "{record}");
-        assert_eq!(pipe["generator"]["revolve"]["axis"]["curve"]["curves"], json!(["axis"]), "{record}");
+        assert_eq!(pipe["generator"]["revolve"]["axis"], json!({"type":"sketch_line","curve":"axis"}), "{record}");
         assert!(pipe.get("settings").is_none(), "{pipe}");
         let restored: crate::doc::Document = serde_json::from_value(saved).unwrap();
         assert_eq!(restored.feature(feature).unwrap(), s.doc.feature(feature).unwrap());
@@ -253,15 +213,13 @@ mod tests {
         assert!(follows(&s));
         s.execute("form.prototype.redo", &json!({})).unwrap();
         let sculpted = open_form(&s);
-        for (command, request) in
-            [("form.revolve", json!({"around":24})), ("form.revolve", json!({"axis_direction":[0,0,1]})), ("form.pipe", json!({}))]
-        {
+        for (command, request) in [("form.revolve", json!({"around":24})), ("form.revolve", json!({"axis":"Z"})), ("form.pipe", json!({}))] {
             let error = s.execute(command, &request).unwrap_err().to_string();
             assert!(error.contains("changing a sculpted revolve requires explicit regeneration from its profile"), "{command}: {error}");
             assert_eq!(open_form(&s), sculpted);
         }
         // The unchanged request is accepted and changes nothing, with the axis named or kept.
-        s.execute("form.revolve", &json!({"sketch":sketch,"axis_curve":"axis"})).unwrap();
+        s.execute("form.revolve", &json!({"sketch":sketch,"axis":"axis"})).unwrap();
         s.execute("form.revolve", &json!({})).unwrap();
         assert_eq!(open_form(&s), sculpted);
         // Regenerated with 24 around the axis: 24 rings of 11 controls between two grids of 3 by
@@ -282,7 +240,7 @@ mod tests {
         s.execute("form.prototype.create", &json!({})).unwrap();
         let primitive = open_form(&s);
         // The panel's preview stages the turn and Cancel restores the primitive.
-        let request = json!({"sketch":sketch,"axis_curve":"axis","segments":12});
+        let request = json!({"sketch":sketch,"axis":"axis","segments":12});
         s.execute("form.prototype.tool.begin", &json!({})).unwrap();
         s.execute("form.prototype.tool.preview", &json!({"revolve":request})).unwrap();
         assert!(matches!(s.forms_prototype.as_ref().unwrap().pipe.as_ref().unwrap().generator, Some(Generator::Revolve(_))));
@@ -316,7 +274,7 @@ mod tests {
         // run out straight at the ends: 6000 x 0.782376 = 4694.256.
         let mut s = Session::default();
         let sketch = ring_section(&mut s);
-        s.execute("form.revolve", &json!({"sketch":sketch,"axis_curve":"axis","angle":90,"symmetric":true,"segments":12,"around":4})).unwrap();
+        s.execute("form.revolve", &json!({"sketch":sketch,"axis":"axis","angle":90,"symmetric":true,"segments":12,"around":4})).unwrap();
         // Five rings of twelve and at each end a grid of 2 by 4 quads with three controls inside.
         let cage = open_form(&s).cage;
         assert_eq!((cage.points.len(), cage.faces.len()), (5 * 12 + 2 * 3, 4 * 12 + 2 * 8));
@@ -334,7 +292,7 @@ mod tests {
         // steps: 600 x 1.568624 + 600 x 0.782376 = 1410.600.
         let mut s = Session::default();
         let sketch = ring_section(&mut s);
-        s.execute("form.revolve", &json!({"sketch":sketch,"axis_curve":"axis","angle":90,"segments":12,"around":4,"caps":false})).unwrap();
+        s.execute("form.revolve", &json!({"sketch":sketch,"axis":"axis","angle":90,"segments":12,"around":4,"caps":false})).unwrap();
         s.execute("form.prototype.commit", &json!({"tolerance":0.01})).unwrap();
         let m = measured(&mut s);
         assert_eq!(m["bodies"][0]["closed"], false, "{m}");
@@ -348,11 +306,27 @@ mod tests {
         // through the origin: a torus of 2 pi^2 15 x 25 = 7402.203 mm3 and 4 pi^2 15 x 5 mm2.
         let mut s = Session::default();
         let sketch = sketched(&mut s, "XY", "Tube", &[("sketch.circle.center", json!({"center":[15,0],"radius":5,"id":"rim"}))]);
-        let reply = s.execute("form.revolve", &json!({"sketch":sketch,"axis_direction":[0,2,0]})).unwrap();
-        assert_eq!(reply["pipe"]["generator"]["revolve"]["axis"], json!({"line":{"origin":[0.0,0.0,0.0],"direction":[0.0,2.0,0.0]}}));
+        let other = sketched(&mut s, "XY", "Centre", &[("sketch.line", json!({"points":[[0,-5],[0,5]],"ids":["middle"],"construction":true}))]);
+        let reply = s.execute("form.revolve", &json!({"sketch":sketch,"axis":{"dir":[0,2,0]}})).unwrap();
+        let stated = json!({"type":"line","origin":[0.0,0.0,0.0],"dir":[0.0,2.0,0.0]});
+        assert_eq!(reply["pipe"]["generator"]["revolve"]["axis"], stated);
+        let about_line = open_form(&s).cage;
+        // The world's Y axis, the sketch's own and a line of another sketch along it are the
+        // same line and make the same cage, each saved as a Revolve saves it.
+        for (axis, saved) in [
+            (json!("Y"), json!({"type":"world","axis":"Y"})),
+            (json!("y"), json!({"type":"sketch_axis","axis":"y"})),
+            (json!({"sketch":other,"curve":"middle"}), json!({"type":"sketch_line","curve":"middle","sketch":other})),
+        ] {
+            let reply = s.execute("form.revolve", &json!({"axis":axis})).unwrap();
+            assert_eq!(reply["pipe"]["generator"]["revolve"]["axis"], saved);
+            let cage = open_form(&s).cage;
+            assert!(cage.points.iter().zip(&about_line.points).all(|(a, b)| a.dist(*b) < 1e-9), "{axis}");
+        }
         // Without an axis the open Form keeps the one it has, and its other settings.
+        s.execute("form.revolve", &json!({"axis":{"dir":[0,2,0]}})).unwrap();
         let reply = s.execute("form.revolve", &json!({"around":32})).unwrap();
-        assert_eq!(reply["pipe"]["generator"]["revolve"]["axis"]["line"]["direction"], json!([0.0, 2.0, 0.0]));
+        assert_eq!(reply["pipe"]["generator"]["revolve"]["axis"], stated);
         assert_eq!(open_form(&s).cage.points.len(), 32 * 16);
         s.execute("form.prototype.commit", &json!({"name":"Torus","tolerance":0.01})).unwrap();
         let m = measured(&mut s);
@@ -378,19 +352,27 @@ mod tests {
             let on = |p: &Vec3| (p.x - x).abs() < 1e-8 && (p.y - y).abs() < 1e-8;
             mesh.edges.iter().position(|edge| edge.first().is_some_and(on) && edge.last().is_some_and(on)).unwrap()
         };
-        let (axis, profile, across) = (upright(0.0, 0.0), upright(20.0, 0.0), upright(20.0, 20.0));
-        s.execute("form.revolve", &json!({"body":"Support","edges":[profile],"axis_edge":axis,"segments":2})).unwrap();
+        let profile = upright(20.0, 0.0);
+        // The axis is the edge a point picks, as a Revolve's: here the upright one at x = y = 0.
+        let reply = s.execute("form.revolve", &json!({"body":"Support","edges":[profile],"axis":{"edge":[0,0,10]},"segments":2})).unwrap();
+        let axis = &reply["pipe"]["generator"]["revolve"]["axis"];
+        assert_eq!((&axis["type"], &axis["geo"]["type"], &axis["geo"]["at"]), (&json!("model"), &json!("edge"), &json!([0.0, 0.0, 10.0])), "{axis}");
         // Sixteen rings of three controls, 20 x 1.026034 = 20.52 mm from the edge at x = y = 0.
         let cage = open_form(&s).cage;
         assert_eq!((cage.points.len(), cage.faces.len()), (16 * 3, 16 * 2));
         let form = s.forms_prototype.as_ref().unwrap();
         assert!(form.control_positions().iter().all(|p| ((p.x * p.x + p.y * p.y).sqrt() - 20.52).abs() < 0.01));
-        // The axis may be an edge of another body, named with it; here of the same one.
-        s.execute("form.revolve", &json!({"axis_body":"Support","axis_edge":across})).unwrap();
+        // Any other edge may be the axis; here the one across the cube.
+        s.execute("form.revolve", &json!({"axis":{"edge":[20,20,10]}})).unwrap();
         let form = s.forms_prototype.as_ref().unwrap();
         let from_edge = |p: &Vec3| ((p.x - 20.0) * (p.x - 20.0) + (p.y - 20.0) * (p.y - 20.0)).sqrt();
         assert!(form.control_positions().iter().all(|p| (from_edge(p) - 20.52).abs() < 0.01));
-        s.execute("form.revolve", &json!({"axis_edge":axis})).unwrap();
+        // A profile of edges has no sketch whose line or axis could be meant.
+        for own in [json!("y"), json!("middle")] {
+            let error = s.execute("form.revolve", &json!({"axis":own})).unwrap_err().to_string();
+            assert!(error.contains("the profile is not drawn in one"), "{own}: {error}");
+        }
+        s.execute("form.revolve", &json!({"axis":{"edge":[0,0,10]}})).unwrap();
         s.execute("form.prototype.commit", &json!({"name":"Sleeve","tolerance":0.01})).unwrap();
         let m = measured(&mut s);
         let sleeve = m["bodies"].as_array().unwrap().iter().find(|b| b["name"] != "Support").unwrap();
@@ -409,7 +391,7 @@ mod tests {
         let cone = |s: &mut Session, around: usize| {
             let draw = [("sketch.line", json!({"points":[[0,0],[10,0],[0,20]],"closed":true,"ids":["base","slant","axis"]}))];
             let sketch = sketched(s, "XZ", "Triangle", &draw);
-            s.execute("form.revolve", &json!({"sketch":sketch,"axis_curve":"axis","around":around})).unwrap();
+            s.execute("form.revolve", &json!({"sketch":sketch,"axis":"axis","around":around})).unwrap();
             let form = open_form(s);
             s.execute("form.prototype.commit", &json!({"name":"Cone","tolerance":0.01})).unwrap();
             let m = measured(s);
@@ -437,6 +419,184 @@ mod tests {
         assert!((volume - 2000.0 / 3.0 * TURN_32).abs() < 0.05, "{volume}");
     }
 
+    /// The corners of the box around the body that is, or is not, named `name`.
+    fn boxed(s: &mut Session, name: &str, is: bool) -> [[f64; 3]; 2] {
+        let m = measured(s);
+        let body = m["bodies"].as_array().unwrap().iter().find(|b| (b["name"] == name) == is).unwrap_or_else(|| panic!("{name}: {m}")).clone();
+        ["min", "max"].map(|corner| [0, 1, 2].map(|axis| body["bbox"][corner][axis].as_f64().unwrap()))
+    }
+    /// Within 0.1 mm: a Form is finished to 0.01 mm, and the turns told apart lie 20 mm apart.
+    fn near(got: [[f64; 3]; 2], want: [[f64; 3]; 2]) -> bool {
+        got.iter().flatten().zip(want.iter().flatten()).all(|(a, b)| (a - b).abs() < 0.1)
+    }
+    /// A 20 mm cube "Support" with a corner at the origin, and the index of its upright edge
+    /// at x = 20, y = 0.
+    fn cube(s: &mut Session) -> usize {
+        s.execute("solid.box", &json!({"length":20,"width":20,"height":20,"body_name":"Support","operation":"new"})).unwrap();
+        let mesh = s.model.state().body("Support").unwrap().mesh();
+        let on = |p: &Vec3| (p.x - 20.0).abs() < 1e-8 && p.y.abs() < 1e-8;
+        mesh.edges.iter().position(|edge| edge.first().is_some_and(on) && edge.last().is_some_and(on)).unwrap()
+    }
+
+    #[test]
+    fn form_revolve_turns_a_sketch_profile_the_way_a_solid_revolve_does_and_edges_right_handed() {
+        // The rectangle from 10 to 20 mm beside the Y axis of the XY plane and 20 mm along it,
+        // turned by a quarter about that axis. The sketch's normal is +Z: a positive angle takes
+        // the rectangle up from z = 0 to where it stands in the YZ plane between z = 10 and 20,
+        // so the part reaches from 0 to 20 along X, Y and Z, whichever way the axis is drawn or
+        // stated. A negative angle takes it down. A solid Revolve of the same sketch says so too.
+        for (drawn, axis) in [
+            ([[0, 0], [0, 30]], json!("axis")),
+            ([[0, 30], [0, 0]], json!("axis")),
+            ([[0, 0], [0, 30]], json!("y")),
+            ([[0, 0], [0, 30]], json!("Y")),
+            ([[0, 0], [0, 30]], json!({"dir":[0,1,0]})),
+            ([[0, 0], [0, 30]], json!({"dir":[0,-1,0]})),
+        ] {
+            for (angle, z) in [(90.0, [0.0, 20.0]), (-90.0, [-20.0, 0.0])] {
+                let mut s = Session::default();
+                let draw = [
+                    ("sketch.rectangle.two_point", json!({"p0":[10,0],"p1":[20,20]})),
+                    ("sketch.line", json!({"points":drawn,"ids":["axis"],"construction":true})),
+                ];
+                let sketch = sketched(&mut s, "XY", "Section", &draw);
+                let want = [[0.0, 0.0, z[0]], [20.0, 20.0, z[1]]];
+                s.execute("solid.revolve", &json!({"sketch":sketch,"axis":axis,"angle":format!("{angle} deg"),"body_name":"Solid"})).unwrap();
+                let solid = boxed(&mut s, "Solid", true);
+                assert!(near(solid, want), "solid {axis} {angle}: {solid:?}");
+                s.execute("form.revolve", &json!({"sketch":sketch,"axis":axis,"angle":angle,"segments":12})).unwrap();
+                s.execute("form.prototype.commit", &json!({"name":"Turned","tolerance":0.01})).unwrap();
+                let form = boxed(&mut s, "Solid", false);
+                assert!(near(form, want), "form {axis} {angle}: {form:?}");
+            }
+        }
+        // A profile of edges has no sketch plane and turns right-handed about its axis, which an
+        // edge gives along its largest positive component: the upright edge at x = 20, y = 0 of
+        // a cube about the upright edge at x = y = 0, which points up, goes from +X towards +Y
+        // and ends 20 mm along Y. A negative angle takes it towards -Y.
+        for (angle, y) in [(90.0, 20.0), (-90.0, -20.0)] {
+            let mut s = Session::default();
+            let profile = cube(&mut s);
+            let request = json!({"body":"Support","edges":[profile],"axis":{"edge":[0,0,10]},"angle":angle,"segments":2,"around":4});
+            s.execute("form.revolve", &request).unwrap();
+            // Five rings of three controls.
+            let controls = s.forms_prototype.as_ref().unwrap().control_positions();
+            assert_eq!(controls.len(), 5 * 3);
+            assert!(controls.iter().all(|p| p.x > -1e-6 && p.y * y > -1e-6), "{angle}: {controls:?}");
+            assert!(controls.iter().any(|p| p.x.abs() < 1e-6 && (p.y - y).abs() < 1e-6), "{angle}: {controls:?}");
+        }
+    }
+
+    #[test]
+    fn form_revolve_follows_the_parameter_its_stated_axis_is_given_with() {
+        // The tube of radius 5 at 15 mm from the origin, about a line along Y through (w, 0, 0).
+        // The ring's volume goes with the way of the tube's centre round the axis: with w = -5
+        // that is 20 mm from it, and the ring 20 / 15 of what it is with w = 0.
+        let mut s = Session::default();
+        s.execute("parameters.change", &json!({"name":"w","expression":"0 mm"})).unwrap();
+        let sketch = sketched(&mut s, "XY", "Tube", &[("sketch.circle.center", json!({"center":[15,0],"radius":5,"id":"rim"}))]);
+        let reply = s.execute("form.revolve", &json!({"sketch":sketch,"axis":{"origin":["w",0,0],"dir":[0,1,0]}})).unwrap();
+        assert_eq!(reply["pipe"]["generator"]["revolve"]["axis"], json!({"type":"line","origin":["w",0.0,0.0],"dir":[0.0,1.0,0.0]}));
+        let feature = s.execute("form.prototype.commit", &json!({"name":"Ring","tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
+        let volume = |s: &mut Session| measured(s)["total"]["volume_mm3"].as_f64().unwrap();
+        let at_15 = volume(&mut s);
+        assert!((at_15 - 750.0 * PI * PI).abs() < 2.0, "{at_15}");
+        s.execute("parameters.change", &json!({"name":"w","expression":"-5 mm"})).unwrap();
+        assert!(s.model.result(feature).unwrap().error.is_none());
+        let at_20 = volume(&mut s);
+        assert!((at_20 / at_15 - 20.0 / 15.0).abs() < 1e-4, "{at_15} {at_20}");
+    }
+
+    #[test]
+    fn form_revolve_in_a_placed_component_takes_its_axis_in_the_world_and_keeps_it_in_the_component() {
+        // A 20 mm cube at the origin, a parameter `w` of 0 mm, and the Form's component, which
+        // stands 100 mm along X, a quarter turned about Z. The index of the cube's upright edge
+        // at x = 20, y = 0.
+        let placed = |s: &mut Session| {
+            let profile = cube(s);
+            s.execute("parameters.change", &json!({"name":"w","expression":"0 mm"})).unwrap();
+            let author = s.execute("component.create", &json!({"name":"Author","grounded":false})).unwrap();
+            let stand = json!({"occurrence":author["occurrence"],"translate":[100,0,0],"angle":"90 deg","axis":[0,0,1],"capture":true});
+            s.execute("occurrence.move", &stand).unwrap();
+            profile
+        };
+        let saved = |s: &Session, feature: u64| {
+            serde_json::to_value(s.doc.feature(feature).unwrap()).unwrap()["definition"]["pipe"]["generator"]["revolve"]["axis"].clone()
+        };
+        let point = |at: &Value| [0, 1, 2].map(|i| at[i].as_f64().unwrap_or_else(|| panic!("{at}")));
+        let close = |at: [f64; 3], to: [f64; 3]| at.iter().zip(to).all(|(a, b)| (a - b).abs() < 1e-9);
+        // The sleeve about the world's Z axis: 20 mm to every side and 20 mm up.
+        let want = [[-20.0, -20.0, 0.0], [20.0, 20.0, 20.0]];
+        // That edge about the world's Z axis: picked as the cube's edge on it, stated, and
+        // stated through a point that follows `w`.
+        for given in [json!({"edge":[0,0,10]}), json!({"origin":[0,0,0],"dir":[0,0,1]}), json!({"origin":["w",0,0],"dir":[0,0,1]})] {
+            let mut s = Session::default();
+            let profile = placed(&mut s);
+            // Sixteen rings of controls 20.52 mm from the world's Z axis.
+            s.execute("form.revolve", &json!({"body":"Support","edges":[profile],"axis":given,"segments":2})).unwrap();
+            let controls = s.forms_prototype.as_ref().unwrap().control_positions();
+            assert_eq!(controls.len(), 16 * 3);
+            assert!(controls.iter().all(|p| ((p.x * p.x + p.y * p.y).sqrt() - 20.52).abs() < 0.01), "{given}: {controls:?}");
+            let feature = s.execute("form.prototype.commit", &json!({"name":"Sleeve","tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
+            // The design keeps the axis in the component, as it keeps a Revolve's: taken there
+            // from the world once, as a new feature's geometry is.
+            let axis = saved(&s, feature);
+            let mut once = crate::cmd::features::axis_param(&s, 0, &json!({"axis":given}), "form.revolve").unwrap();
+            once.transform_geometry(&crate::doc::mat_inverse(&s.active_component_frame()).unwrap());
+            let once = serde_json::to_value(&once).unwrap();
+            // The world's origin lies 100 mm along the component's Y, and Z is its own: there
+            // the stated line goes through, and there the edge was picked, 10 mm up.
+            if given.get("edge").is_some() {
+                assert_eq!((&axis["type"], &axis["geo"]["name"]), (&once["type"], &once["geo"]["name"]), "{axis}");
+                assert!(close(point(&axis["geo"]["at"]), [0.0, 100.0, 10.0]), "{axis}");
+            } else {
+                assert_eq!(axis, once, "{given}");
+                assert_eq!(axis["dir"], json!([0.0, 0.0, 1.0]), "{axis}");
+                if given["origin"][0].is_number() {
+                    assert!(close(point(&axis["origin"]), [0.0, 100.0, 0.0]), "{axis}");
+                }
+            }
+            let sleeve = boxed(&mut s, "Support", false);
+            assert!(near(sleeve, want), "{given}: {sleeve:?}");
+            // An edit session has the axis where the design has it, and finishing leaves it
+            // there: a stated line to the letter, the pick of an edge where it was.
+            s.execute("form.edit", &json!({"feature":feature})).unwrap();
+            s.execute("form.revolve", &json!({"around":24})).unwrap();
+            let controls = s.forms_prototype.as_ref().unwrap().control_positions();
+            assert_eq!(controls.len(), 24 * 3);
+            // With 24 around, 20 x 6 / (4 + 2 cos 15 deg) = 20 x 1.011488 = 20.23 mm.
+            assert!(controls.iter().all(|p| ((p.x * p.x + p.y * p.y).sqrt() - 20.23).abs() < 0.01), "{given}: {controls:?}");
+            s.execute("form.prototype.commit", &json!({"tolerance":0.01})).unwrap();
+            let again = saved(&s, feature);
+            if given.get("edge").is_some() {
+                assert!(close(point(&again["geo"]["at"]), [0.0, 100.0, 10.0]), "{again}");
+            } else {
+                assert_eq!(again, axis, "{given}");
+            }
+            let sleeve = boxed(&mut s, "Support", false);
+            assert!(near(sleeve, want), "{given}: {sleeve:?}");
+            // With `w` at 5 mm the axis stands at x = 5 in the world, 15 mm from the edge.
+            if given["origin"][0].is_string() {
+                s.execute("parameters.change", &json!({"name":"w","expression":"5 mm"})).unwrap();
+                assert!(s.model.result(feature).unwrap().error.is_none());
+                let sleeve = boxed(&mut s, "Support", false);
+                assert!(near(sleeve, [[-10.0, -15.0, 0.0], [20.0, 15.0, 20.0]]), "{sleeve:?}");
+            }
+        }
+        // A Form finished into a new component becomes a feature of that one, and its stated
+        // axis goes there with it by way of the world, where the sleeve stays.
+        let mut s = Session::default();
+        let profile = placed(&mut s);
+        s.execute("form.revolve", &json!({"body":"Support","edges":[profile],"axis":{"origin":[0,0,0],"dir":[0,0,1]},"segments":2})).unwrap();
+        let author = s.forms_prototype.as_ref().unwrap().authoring_component;
+        let finish = json!({"name":"Sleeve","tolerance":0.01,"operation":"new_component"});
+        let feature = s.execute("form.prototype.commit", &finish).unwrap()["feature"].as_u64().unwrap();
+        assert_ne!(s.doc.feature(feature).unwrap().component, author);
+        assert_eq!(saved(&s, feature)["type"], "line");
+        let sleeve = boxed(&mut s, "Support", false);
+        assert!(near(sleeve, want), "{sleeve:?}");
+    }
+
     #[test]
     fn form_revolve_refuses_what_is_no_axis_and_no_profile_beside_it() {
         let mut s = Session::default();
@@ -458,52 +618,47 @@ mod tests {
             request.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
             request
         };
-        // The axis: none, more than one, a point without a direction, no line, no straight line.
+        // The axis: none, nothing a Revolve takes, a point without a direction and a direction
+        // of no length, a sketch and an edge that are not there, a line that is not, a curve
+        // that is no line, and an axis and a line that do not lie in the sketch plane.
         assert!(refused(&mut s, arc.clone()).contains("select the axis to turn the profile about"));
-        for mixed in [
-            json!({"axis_curve":"axis","axis_direction":[0,0,1]}),
-            json!({"axis_curve":"axis","axis_edge":0}),
-            json!({"axis_body":"Support","axis_origin":[0,0,0]}),
+        for (axis, why) in [
+            (json!(5), "`axis` must be a sketch line id, x, y (sketch axes), X, Y, Z, a construction axis, {origin, dir} or {edge|face: [x,y,z]}"),
+            (json!({"origin":[0,0,5]}), "axis needs `dir`"),
+            (json!({"dir":[0,0,0]}), "revolve axis has no direction"),
+            (json!({"sketch":999,"curve":"axis"}), "no sketch `999`"),
+            (json!({"edge":[50,50,50]}), "`axis`: no edge at [50, 50, 50]"),
+            (json!("gone"), "unknown sketch line `gone`"),
+            (json!("arc"), "`arc` is not a line"),
+            (json!("Y"), "the Y axis does not lie in the sketch plane"),
+            (json!({"origin":[0,5,0],"dir":[0,0,1]}), "the revolve axis does not lie in the sketch plane"),
         ] {
-            assert!(refused(&mut s, with(mixed)).contains("name one axis: a sketch line, a CAD edge or a line through a point"));
+            let error = refused(&mut s, with(json!({"axis":axis})));
+            assert!(error.contains(why), "{axis}: {error}");
         }
-        assert!(refused(&mut s, with(json!({"axis_origin":[0,0,5]}))).contains("a stated axis needs a direction"));
-        assert!(refused(&mut s, with(json!({"axis_direction":[0,0,0]}))).contains("a revolve axis needs a finite point and a direction"));
-        assert!(refused(&mut s, with(json!({"axis_sketch":sketch}))).contains("name the line of the axis sketch: axis_curve"));
-        assert!(refused(&mut s, with(json!({"axis_edge":0}))).contains("name the body of the axis edge: axis_body"));
-        assert!(
-            refused(&mut s, with(json!({"axis_curve":"axis","axis_sketch":999})))
-                .contains("the revolve axis sketch is missing or follows the edited Form")
-        );
-        assert!(
-            refused(&mut s, with(json!({"axis_body":"Nothing","axis_edge":0})))
-                .contains("the revolve axis body is missing or follows the edited Form")
-        );
-        assert!(refused(&mut s, with(json!({"axis_curve":"gone"}))).contains("the revolve axis: pipe source curve `gone` is missing"));
-        assert!(refused(&mut s, with(json!({"axis_curve":"arc"}))).contains("the revolve axis must be a straight line or edge"));
         // The profile: none, across the axis, two runs beside it, on the axis.
-        assert!(refused(&mut s, json!({"axis_curve":"axis"})).contains("select a sketch or CAD edge profile for the revolve"));
-        assert!(refused(&mut s, json!({"sketch":sketch,"curves":["across"],"axis_curve":"axis"})).contains("one half-plane beside the axis"));
-        let two = refused(&mut s, json!({"sketch":sketch,"curves":["arc","far"],"axis_curve":"axis"}));
+        assert!(refused(&mut s, json!({"axis":"axis"})).contains("select a sketch or CAD edge profile for the revolve"));
+        assert!(refused(&mut s, json!({"sketch":sketch,"curves":["across"],"axis":"axis"})).contains("one half-plane beside the axis"));
+        let two = refused(&mut s, json!({"sketch":sketch,"curves":["arc","far"],"axis":"axis"}));
         assert!(two.contains("a Form Revolve profile is one chain of curves") && two.contains("2 separate runs"), "{two}");
-        assert!(refused(&mut s, json!({"sketch":sketch,"curves":["axis"],"axis_curve":"axis"})).contains("the profile lies on the axis"));
+        assert!(refused(&mut s, json!({"sketch":sketch,"curves":["axis"],"axis":"axis"})).contains("the profile lies on the axis"));
         // The settings.
         for wrong in
             [json!({"angle":0}), json!({"angle":400}), json!({"segments":0}), json!({"around":2}), json!({"around":257}), json!({"corner_angle":0})]
         {
-            let mut request = with(json!({"axis_curve":"axis"}));
+            let mut request = with(json!({"axis":"axis"}));
             request.as_object_mut().unwrap().extend(wrong.as_object().unwrap().clone());
             assert!(refused(&mut s, request).contains("0.001 to 360 degrees either way"));
         }
         // Two segments between two ends on the axis; closed ends on a part of a turn of the half disc.
-        assert!(refused(&mut s, with(json!({"axis_curve":"axis","segments":2}))).contains("needs at least 3 segments"));
-        let half_disc = json!({"sketch":sketch,"curves":["arc","axis"],"axis_curve":"axis","angle":180});
+        assert!(refused(&mut s, with(json!({"axis":"axis","segments":2}))).contains("needs at least 3 segments"));
+        let half_disc = json!({"sketch":sketch,"curves":["arc","axis"],"axis":"axis","angle":180});
         assert!(refused(&mut s, half_disc).contains("closed ends need a profile that stays off the axis"));
         // The arc with the line on the axis is the half disc, and the arc alone makes the same Form.
-        s.execute("form.revolve", &json!({"sketch":sketch,"curves":["arc","axis"],"axis_curve":"axis"})).unwrap();
+        s.execute("form.revolve", &json!({"sketch":sketch,"curves":["arc","axis"],"axis":"axis"})).unwrap();
         let whole = open_form(&s).cage;
         s.execute("form.prototype.close", &json!({})).unwrap();
-        s.execute("form.revolve", &with(json!({"axis_curve":"axis"}))).unwrap();
+        s.execute("form.revolve", &with(json!({"axis":"axis"}))).unwrap();
         assert_eq!(open_form(&s).cage, whole);
     }
 }

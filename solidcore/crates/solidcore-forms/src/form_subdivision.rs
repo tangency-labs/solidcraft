@@ -383,23 +383,25 @@ pub fn vertex_normals(
     Ok(normals)
 }
 
-/// Limit point of a corner along a boundary or a pair of sharp edges.
-pub fn crease_limit(point: Vec3, [a, b]: [Vec3; 2]) -> Vec3 {
-    (point * 4.0 + a + b) / 6.0
+/// Limit point of a corner along a boundary or a pair of sharp edges
+/// ([`cad_geom::cage_limit::crease_limit`]).
+pub fn crease_limit(point: Vec3, ends: [Vec3; 2]) -> Vec3 {
+    let limit = cad_geom::cage_limit::crease_limit(point.to_array(), ends.map(Vec3::to_array));
+    Vec3::from_array(limit)
 }
 
-/// Limit point of a smooth quad fan. Supply radial and opposite vertices
-/// in source order so the stencil keeps the evaluator's rounding order.
+/// Limit point of a smooth quad fan ([`cad_geom::cage_limit::smooth_limit`]). Supply radial
+/// and opposite vertices in source order so the stencil keeps the evaluator's rounding order.
 pub fn smooth_limit(
     point: Vec3,
     neighbors: impl IntoIterator<Item = Vec3>,
     diagonals: impl IntoIterator<Item = Vec3>,
     valence: usize,
 ) -> Vec3 {
-    let neighbors = neighbors.into_iter().fold(Vec3::ZERO, |sum, p| sum + p);
-    let diagonals = diagonals.into_iter().fold(Vec3::ZERO, |sum, p| sum + p);
-    let n = valence as f64;
-    (point * (n * n) + neighbors * 4.0 + diagonals) / (n * (n + 5.0))
+    let neighbors = neighbors.into_iter().map(Vec3::to_array);
+    let diagonals = diagonals.into_iter().map(Vec3::to_array);
+    let limit = cad_geom::cage_limit::smooth_limit(point.to_array(), neighbors, diagonals, valence);
+    Vec3::from_array(limit)
 }
 
 /// The tangents of the curves along the edges of a smooth extraordinary vertex, brought into one

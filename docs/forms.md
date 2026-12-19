@@ -449,10 +449,17 @@ Form Revolve starts a Form from one profile of sketch curves or CAD edges and
 turns it about an axis. The profile is one chain of curves, open or closed, in
 a plane through the axis and on one side of it. The **Axis** is a straight
 line of the profile's sketch, a centerline or another construction line first,
-or the world X, Y or Z axis; the command also takes a line of another sketch,
-a straight CAD edge, or a point with a direction. A positive **Angle** turns
-right-handed about the axis, a sketch line from its start to its end, and 360
-degrees closes the turn on itself. **Symmetric** splits the angle to both
+or the X, Y or Z axis; the command takes every axis a Revolve takes, and saves
+it the same way: also a line of another sketch, the sketch's own x or y axis,
+a construction axis, a straight CAD edge or the axis of a round face, and a
+point with a direction, whose point may follow parameters. The axis of a
+profile drawn in a sketch lies in the plane of that sketch, as a Revolve's
+does. A positive **Angle** turns such a profile towards the side the sketch
+normal points to, whichever way the axis points, exactly as a Revolve turns
+it. A profile of CAD edges or of curves of a 3D sketch has no such plane and
+turns right-handed about its axis: a stated direction as given, an edge as a
+Revolve reads it. 360 degrees closes the turn on itself. **Symmetric** splits
+the angle to both
 sides of the profile. **Along profile** sets the segments along the profile
 and **Around axis** those around the axis; the points are set on the profile
 as for Form Extrude and turned about the axis, and the cage is solved so that
@@ -484,15 +491,20 @@ straight at its two ends, as every open edge of a Form does, and lies inside
 the circle beside them: by 0.05 % of the radius with 16 segments in 90
 degrees and by 0.19 % with 16 in 180 degrees; more segments around the axis
 bring it closer. Like a pipe, the cage follows its profile and
-the sketch line or edge of its axis until it is sculpted, and regenerating
-replaces the sculpted cage.
+its axis, with the sketch, edge, construction axis or parameters that give it,
+until it is sculpted, and regenerating replaces the sculpted cage.
 
 Form Revolve refuses an axis that is not straight, a profile that branches or
 makes more than one run beside the axis, one that crosses the axis, lies out
 of a plane through it, or touches it anywhere but at its ends or along one
-whole side, and one that crosses or touches itself. An end or a closed profile
+whole side, and one that crosses or touches itself, open or closed, as Form
+Extrude refuses it. The two ends of an open profile that come as close as that
+to each other touch as well: close the profile. An end or a closed profile
 that lies just off the axis, nearer than a thousandth of the profile's widest
-radius, is refused as well: put it on the axis or move it clearly away. A profile
+radius, is refused as well: put it on the axis or move it clearly away. So is
+a turn whose rings of controls would lie closer together than two points of a
+Form may, as with many segments around a small angle close to the axis: take
+fewer segments around the axis or a larger angle. A profile
 that meets the axis at both ends takes at least 3 segments, a closed one at
 least 3, and a full turn at least 3 around the axis. Closed ends are refused
 for a profile that meets the axis; make a full turn, or clear **Close ends**.

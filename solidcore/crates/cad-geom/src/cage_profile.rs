@@ -36,10 +36,7 @@ mod stack;
 #[cfg(test)]
 mod tests;
 
-pub use revolve::{
-    MAX_AROUND, MIN_ANGLE, Revolved, Turn, on_axis, reach_from_axis, revolved, stated_axis,
-    straight_axis,
-};
+pub use revolve::{MAX_AROUND, MIN_ANGLE, Revolved, Turn, on_axis, reach_from_axis, revolved};
 
 /// The most segments around a profile.
 pub const MAX_SEGMENTS: usize = 256;
@@ -416,6 +413,8 @@ pub enum Refused {
     PoleCaps,
     /// The controls near the axis did not settle.
     Settle,
+    /// The turn takes more quads than it may have: how many it takes.
+    Faces(usize),
 }
 
 /// The cage of the closed chain `paths` extruded along the normal of its plane. One path ends
@@ -443,13 +442,18 @@ pub fn extruded(
         Refused::Gap => Refused::Open,
         other => other,
     };
-    let (chain, turns, closed) = joined(paths).map_err(gap_is_open)?;
+    let Chain {
+        points: chain,
+        turns,
+        closed,
+        ..
+    } = joined(paths).map_err(gap_is_open)?;
     if !closed {
         return Err(Refused::Open);
     }
     let (source, turns, normal) = flat(chain, turns, toward)?;
     let tolerance = paths.iter().map(|path| path.tolerance).fold(0.0, f64::max);
-    if meets_itself(&source, normal, tolerance)? {
+    if meets_itself(&source, true, normal, tolerance)? {
         return Err(Refused::MeetsItself);
     }
     let segments = segments + usize::from(caps && segments % 2 == 1);
@@ -488,10 +492,22 @@ pub fn extruded(
     Ok(cage)
 }
 
-/// The paths joined into one chain of distinct points, how far the profile turns at each of
-/// them, in radians, and whether the chain is closed: its last point is then the first and is
-/// not repeated. The turn is 0 inside a smooth piece and at both ends of an open chain.
-fn joined(paths: &[Path]) -> Result<(Vec<Vec3>, Vec<f64>, bool), Refused> {
+/// Source curves joined into one chain.
+struct Chain {
+    /// Its distinct points. The last point of a closed chain is its first and is not repeated.
+    points: Vec<Vec3>,
+    /// How far the profile turns at each point, in radians: 0 inside a smooth piece and at both
+    /// ends of an open chain.
+    turns: Vec<f64>,
+    /// The directions in which the profile arrives at each point and leaves it, of any length:
+    /// those of the smooth pieces that end and start there. Zero inside a piece, and where an
+    /// open chain has nothing before its first point or after its last.
+    ways: Vec<[Vec3; 2]>,
+    closed: bool,
+}
+
+/// The paths joined into one chain.
+fn joined(paths: &[Path]) -> Result<Chain, Refused> {
     let count = paths.iter().map(|path| path.points.len());
     let total = count.clone().fold(0usize, usize::saturating_add);
     if paths.is_empty() || count.clone().any(|count| count < 2) || total > MAX_SOURCE_POINTS {
@@ -499,6 +515,7 @@ fn joined(paths: &[Path]) -> Result<(Vec<Vec3>, Vec<f64>, bool), Refused> {
     }
     let mut out = Vec::<Vec3>::new();
     let mut turns = Vec::<f64>::new();
+    let mut ways = Vec::<[Vec3; 2]>::new();
     // The directions in which the chain left its first point and arrived at its last.
     let mut ends: Option<[Vec3; 2]> = None;
     for path in paths {
@@ -528,6 +545,7 @@ fn joined(paths: &[Path]) -> Result<(Vec<Vec3>, Vec<f64>, bool), Refused> {
                     _ => {
                         out.push(point);
                         turns.push(0.0);
+                        ways.push([Vec3::ZERO; 2]);
                     }
                 }
             }
@@ -535,6 +553,12 @@ fn joined(paths: &[Path]) -> Result<(Vec<Vec3>, Vec<f64>, bool), Refused> {
             if out.len() > before {
                 if let (Some([_, arrived]), Some(at)) = (ends, turns.get_mut(before - 1)) {
                     *at = turn(arrived, leaves);
+                }
+                if let Some([_, leaving]) = ways.get_mut(before - 1) {
+                    *leaving = leaves;
+                }
+                if let Some([arriving, _]) = ways.last_mut() {
+                    *arriving = arrives;
                 }
                 ends = Some([ends.map_or(leaves, |[left, _]| left), arrives]);
             }
@@ -544,20 +568,28 @@ fn joined(paths: &[Path]) -> Result<(Vec<Vec3>, Vec<f64>, bool), Refused> {
         (Some(first), Some(last)) => first.dist(*last) <= JOIN_TOLERANCE,
         _ => false,
     };
-    if !closed {
-        return Ok((out, turns, false));
+    if closed {
+        out.pop();
+        turns.pop();
+        ways.pop();
+        // One straight line closes no loop, and neither does one that goes out and back.
+        if out.len() < 3 {
+            return Err(Refused::Open);
+        }
+        // The chain's last piece ends on its first point.
+        if let (Some([left, arrived]), Some(at)) = (ends, turns.first_mut()) {
+            *at = turn(arrived, left);
+        }
+        if let (Some([_, arrived]), Some([arriving, _])) = (ends, ways.first_mut()) {
+            *arriving = arrived;
+        }
     }
-    out.pop();
-    turns.pop();
-    // One straight line closes no loop, and neither does one that goes out and back.
-    if out.len() < 3 {
-        return Err(Refused::Open);
-    }
-    // The chain's last piece ends on its first point.
-    if let (Some([left, arrived]), Some(at)) = (ends, turns.first_mut()) {
-        *at = turn(arrived, left);
-    }
-    Ok((out, turns, true))
+    Ok(Chain {
+        points: out,
+        turns,
+        ways,
+        closed,
+    })
 }
 
 /// The vector area of the closed chain `points`; `None` when it is far below the square of the
@@ -598,7 +630,8 @@ fn flat(
     Ok((chain, turns, normal))
 }
 
-/// Whether two parts of the closed chain `source`, flat about the unit `normal`, cross or touch.
+/// Whether two parts of the chain `source`, flat about the unit `normal`, cross or touch: a
+/// `closed` chain has a side from its last point to its first, an open one ends there.
 /// Two of its sides that are not neighbours cross or touch when they come within
 /// [`JOIN_TOLERANCE`] of each other. Where the sides are chords that lie up to `tolerance` from
 /// their curves, two curves that touch have chords up to twice that apart, wherever the samples
@@ -606,7 +639,12 @@ fn flat(
 /// chords are up to three times as far apart. The sides
 /// are swept in the order in which they start along one direction of the plane, and only two
 /// whose boxes meet are measured, at most [`MEETING_BUDGET`] pairs.
-fn meets_itself(source: &[Vec3], normal: Vec3, tolerance: f64) -> Result<bool, Refused> {
+fn meets_itself(
+    source: &[Vec3],
+    closed: bool,
+    normal: Vec3,
+    tolerance: f64,
+) -> Result<bool, Refused> {
     let Some(&origin) = source.first() else {
         return Ok(false);
     };
@@ -623,7 +661,8 @@ fn meets_itself(source: &[Vec3], normal: Vec3, tolerance: f64) -> Result<bool, R
             corners.push(corner);
         }
     }
-    while corners.len() > 1
+    while closed
+        && corners.len() > 1
         && corners
             .first()
             .zip(corners.last())
@@ -633,7 +672,11 @@ fn meets_itself(source: &[Vec3], normal: Vec3, tolerance: f64) -> Result<bool, R
     }
     let count = corners.len();
     let ring = Ring::new(corners);
-    let around: Vec<(Vec2, Vec2)> = ring.edges().map(|(a, b)| (*a, *b)).collect();
+    let mut around: Vec<(Vec2, Vec2)> = ring.edges().map(|(a, b)| (*a, *b)).collect();
+    if !closed {
+        // The side from the last corner back to the first is none of an open chain's.
+        around.pop();
+    }
     let mut sides: Vec<(usize, Vec2, Vec2)> = (0..count)
         .zip(&around)
         .map(|(index, &(a, b))| (index, a, b))
@@ -665,10 +708,10 @@ fn meets_itself(source: &[Vec3], normal: Vec3, tolerance: f64) -> Result<bool, R
             if distance > reach {
                 continue;
             }
-            // Either way round the chain from one to the other.
+            // Either way round a closed chain from one to the other.
             let (first, second) = (index.min(other), index.max(other));
             let tip = thin(&around, first, second, 3.0 * reach, &mut measured)
-                || thin(&around, second, first + count, 3.0 * reach, &mut measured);
+                || (closed && thin(&around, second, first + count, 3.0 * reach, &mut measured));
             if measured > MEETING_BUDGET {
                 return Err(Refused::Tangled);
             }
@@ -680,8 +723,8 @@ fn meets_itself(source: &[Vec3], normal: Vec3, tolerance: f64) -> Result<bool, R
     Ok(false)
 }
 
-/// Whether the closed chain of the sides `around` stays within `link` of itself all the way
-/// from its side `from` on to its side `to`, the sides numbered on round the chain: the two are
+/// Whether the chain of the sides `around` stays within `link` of itself all the way from its
+/// side `from` on to its side `to`, the sides numbered on round a closed chain: the two are
 /// then the sides of one thin tip, such as a trailing edge, or of a thin stretch of the profile,
 /// and not two parts of it that touch. One of the two gives way to the side next to it, nearer
 /// to the other, when the corner between those lies within `link` of the other, until the two
@@ -881,19 +924,44 @@ fn controls_through(points: &[Vec3], fixed: &[bool], closed: bool) -> Vec<Vec3> 
     out
 }
 
-/// The point at the arc length `length` along the polyline `points`, from its first point: an
-/// end beyond either of them. `None` without points.
-fn along(points: &[Vec3], length: f64) -> Option<Vec3> {
-    let mut walked = 0.0;
-    for pair in points.windows(2) {
-        let long = chord(pair).len();
-        if walked + long >= length && long > 0.0 {
-            let share = ((length - walked) / long).max(0.0);
-            return pair.first().map(|&from| from + chord(pair) * share);
+/// A polyline with the arc length of each of its points from the first, measured once to find
+/// any number of points along it.
+struct Measured<'a> {
+    points: &'a [Vec3],
+    /// How far along the polyline each point lies.
+    marks: Vec<f64>,
+}
+
+impl<'a> Measured<'a> {
+    fn new(points: &'a [Vec3]) -> Self {
+        let mut walked = 0.0;
+        let further = points.windows(2).map(|pair| {
+            walked += chord(pair).len();
+            walked
+        });
+        let first = points.first().map(|_| 0.0);
+        Self {
+            marks: first.into_iter().chain(further).collect(),
+            points,
         }
-        walked += long;
     }
-    points.last().copied()
+
+    /// The point at the arc length `length` from the first point: an end beyond either of
+    /// them. `None` without points.
+    fn along(&self, length: f64) -> Option<Vec3> {
+        // The first chord that ends no sooner, and from there the first that has length.
+        let ends = self.marks.get(1..).unwrap_or_default();
+        let reached = ends.partition_point(|end| *end < length);
+        let chords = self.points.windows(2).zip(&self.marks).skip(reached);
+        for (pair, start) in chords {
+            let long = chord(pair).len();
+            if long > 0.0 {
+                let share = ((length - start) / long).max(0.0);
+                return pair.first().map(|&from| from + chord(pair) * share);
+            }
+        }
+        self.points.last().copied()
+    }
 }
 
 /// The length of a polyline.

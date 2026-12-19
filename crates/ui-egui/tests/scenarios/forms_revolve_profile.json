@@ -11,7 +11,7 @@
   {"expect": {"shown": "Along profile"}},
   {"expect": {"shown": "Around axis"}},
   {"until": {"not_shown": "Updating preview…", "query": {"command": "form.prototype.inspect", "path": ["pipe", "generator", "revolve", "settings", "around"], "value": 16}}},
-  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["pipe", "generator", "revolve", "axis", "curve", "curves", 0], "value": "axis"}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["pipe", "generator", "revolve", "axis", "curve"], "value": "axis"}}},
   {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 208, 0], "value": 0}}},
   {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 217, 0], "value": 0}}},
   {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 217, 1], "value": 0}}},

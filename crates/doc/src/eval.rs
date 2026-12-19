@@ -9376,7 +9376,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             reads.components.insert(owner);
         }
     }
-    if let FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } = &f.kind {
+    if let Some(axis) = turned_about(&f.kind) {
         match axis {
             AxisRef::SketchLine { sketch: Some(sketch), .. } => {
                 if doc.feature(*sketch).is_some_and(|s| s.component != f.component) {
@@ -9786,9 +9786,8 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             {
                 reads.placed_body(st, support.body().as_ref());
             }
-            // A following Form reads its source and what its generator follows beside it.
-            for source in definition.pipe.iter().filter(|pipe| pipe.follow_path).flat_map(|pipe| pipe.sources()) {
-                match source {
+            if let Some(pipe) = definition.pipe.as_ref().filter(|pipe| pipe.follow_path) {
+                match &pipe.source {
                     crate::forms::PipeSource::Edges { body, .. } => reads.placed_body(st, body.as_ref()),
                     crate::forms::PipeSource::Sketch { sketch, .. } => reads.sketch(doc, sketch.0),
                 }
@@ -9840,7 +9839,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                     }
                     continue;
                 }
-                if let FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } = &src.kind {
+                if let Some(axis) = turned_about(&src.kind) {
                     match axis {
                         AxisRef::SketchLine { sketch: Some(sketch), .. } => {
                             if doc.feature(*sketch).is_some_and(|s| s.component != src.component) {
@@ -13220,6 +13219,7 @@ impl CaptureStepper {
             | FeatureKind::SheetSurfaceConvert { .. }
             | FeatureKind::SheetRecognize { .. }
             | FeatureKind::SheetFold { .. } => true,
+            FeatureKind::Form { .. } if matches!(turned_about(&f.kind), Some(AxisRef::Model { .. })) => true,
             FeatureKind::ReplaceFace { target, .. } => crate::face_anchor::plane_face_anchor(target).is_some() || plane_reads_geometry(target),
             FeatureKind::Mirror { placements, .. } => !placements.is_empty(),
             _ => f.profile_frame.is_some(),
@@ -18465,37 +18465,95 @@ pub(crate) fn revolve_axis(
                 _ => Err(DocError::Invalid(format!("`{curve}` is not a line"))),
             }
         }
-        AxisRef::SketchLine { curve, sketch: Some(owner) } => {
-            let (o, d) = sketch_line(*owner, curve)?;
-            line_in_sketch_plane(ss, o, d)
-        }
         AxisRef::SketchAxis { axis } => match axis.to_ascii_lowercase().as_str() {
             "x" => Ok((Vec2::ZERO, Vec2::X)),
             "y" => Ok((Vec2::ZERO, Vec2::Y)),
             other => Err(DocError::Unknown(format!("sketch axis `{other}`"))),
         },
         AxisRef::World { axis } => {
-            let (world, d) = match axis.to_ascii_uppercase().as_str() {
-                "X" => ("X", Vec3::X),
-                "Y" => ("Y", Vec3::Y),
-                "Z" => ("Z", Vec3::Z),
-                other => return Err(DocError::Unknown(format!("axis `{other}`"))),
-            };
+            let (world, d) = world_axis(axis)?;
             let pl = &ss.plane;
             if d.dot(pl.normal()).abs() > 1e-9 || pl.height(Vec3::ZERO).abs() > 1e-9 {
                 return Err(DocError::WorldRevolveAxisOutsideSketchPlane { axis: world });
             }
             Ok((pl.to_local(Vec3::ZERO), Vec2::new(d.dot(pl.x), d.dot(pl.y))))
         }
-        AxisRef::Line { origin, dir } => line_in_sketch_plane(ss, point(vals, origin)?, dir.0),
-        AxisRef::Model { geo } => {
-            let (o, d) = crate::construct::model_axis_in(doc, st, geo, component)?;
+        AxisRef::SketchLine { sketch: Some(_), .. } | AxisRef::Line { .. } | AxisRef::Model { .. } | AxisRef::Construction { .. } => {
+            let (o, d) = axis_in_space(doc, component, vals, axis, st, construct, sketch_line)?;
             line_in_sketch_plane(ss, o, d)
         }
-        AxisRef::Construction { feature } => {
-            let (o, d) = construct(*feature)?;
-            line_in_sketch_plane(ss, o, d)
+    }
+}
+
+/// The axis a feature turns a profile about and finds again on each evaluation: a Revolve's, a
+/// surface Revolve's, and that of a Form Revolve which follows its source.
+fn turned_about(kind: &FeatureKind) -> Option<&AxisRef> {
+    match kind {
+        FeatureKind::Revolve { axis, .. } | FeatureKind::SurfaceRevolve { axis, .. } => Some(axis),
+        FeatureKind::Form { definition, .. } => definition.pipe.as_deref().filter(|pipe| pipe.follow_path).and_then(crate::forms::Pipe::axis),
+        _ => None,
+    }
+}
+
+/// The world axis `axis` names: its letter, and its direction through the origin.
+fn world_axis(axis: &str) -> Result<(&'static str, Vec3)> {
+    match axis.to_ascii_uppercase().as_str() {
+        "X" => Ok(("X", Vec3::X)),
+        "Y" => Ok(("Y", Vec3::Y)),
+        "Z" => Ok(("Z", Vec3::Z)),
+        other => Err(DocError::Unknown(format!("axis `{other}`"))),
+    }
+}
+
+/// A revolve axis that is given in space, not in the profile's own sketch: a point of it and its
+/// direction, with the arguments of [`revolve_axis`]. A profile with a sketch plane takes it where
+/// it lies in that plane; one without, of CAD edges or 3D sketch curves, as it is. A line or an
+/// axis of the profile's own sketch is refused here, as there is no such sketch.
+fn axis_in_space(
+    doc: Option<&Document>,
+    component: u64,
+    vals: &BTreeMap<String, Value>,
+    axis: &AxisRef,
+    st: &ModelState,
+    construct: &dyn Fn(crate::FeatureId) -> Result<(Vec3, Vec3)>,
+    sketch_line: &dyn Fn(u64, &str) -> Result<(Vec3, Vec3)>,
+) -> Result<(Vec3, Vec3)> {
+    match axis {
+        AxisRef::SketchLine { curve, sketch: Some(owner) } => sketch_line(*owner, curve),
+        AxisRef::World { axis } => world_axis(axis).map(|(_, d)| (Vec3::ZERO, d)),
+        AxisRef::Line { origin, dir } => Ok((point(vals, origin)?, dir.0)),
+        AxisRef::Model { geo } => crate::construct::model_axis_in(doc, st, geo, component),
+        AxisRef::Construction { feature } => construct(*feature),
+        AxisRef::SketchLine { sketch: None, .. } | AxisRef::SketchAxis { .. } => Err(DocError::Invalid(
+            "this axis is a line or an axis of the profile's sketch, and the profile is not drawn in one: \
+             name the sketch of the line ({sketch, curve}), or give an edge, a construction axis, X, Y, Z or {origin, dir}"
+                .into(),
+        )),
+    }
+}
+
+/// The axis a Form Revolve turns its profile about: a point of it and its direction in the frame
+/// of the Form's source model. `drawn` is the sketch whose plane the profile is drawn in: the
+/// axis is then found as a solid Revolve finds its own ([`revolve_axis`]), in that plane. A
+/// profile of CAD edges or 3D sketch curves has no such sketch and takes an axis given in space
+/// ([`axis_in_space`]).
+pub(crate) fn form_revolve_axis(model: &crate::forms::SourceModel<'_>, drawn: Option<&SolvedSketch>, axis: &AxisRef) -> Result<(Vec3, Vec3)> {
+    let crate::forms::SourceModel { doc, component, state, values } = *model;
+    // Only the origin of a stated line is read with the values.
+    let own = match (values, axis) {
+        (None, AxisRef::Line { .. }) => doc.evaluation_values(),
+        _ => BTreeMap::new(),
+    };
+    let vals = values.unwrap_or(&own);
+    let construct = |id| construction_axis_unreversed_in(doc, state, id, component);
+    // The source model is in the Form's frame, its sketches with it.
+    let sketch_line = |owner: u64, curve: &str| sketch_line_world(require_sketch(doc, state, owner, "sketch")?, curve);
+    match drawn {
+        Some(ss) => {
+            let (o, d) = revolve_axis(Some(doc), component, vals, ss, axis, state, &construct, &sketch_line)?;
+            Ok((ss.plane.to_world(o), ss.plane.dir_to_world(d)))
         }
+        None => axis_in_space(Some(doc), component, vals, axis, state, &construct, &sketch_line),
     }
 }
 
@@ -21520,7 +21578,8 @@ fn form_tool(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &M
     };
     let mut resolved = std::borrow::Cow::Borrowed(definition.as_ref());
     if let Some(pipe) = &definition.pipe {
-        let cage = pipe.recompute(&definition.cage, &source)?;
+        let model = crate::forms::SourceModel { doc, component: f.component, state: &source, values: Some(vals) };
+        let cage = pipe.recompute(&definition.cage, &model)?;
         resolved.to_mut().cage = cage;
     }
     if let Some(matching) = &definition.matching {

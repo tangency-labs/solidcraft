@@ -26,12 +26,13 @@
 //! rings whose spacing grows by [`TIP_GROWTH`] from one to the next lead on to the stations the
 //! profile has anyway.
 use super::{
-    JOIN_TOLERANCE, MAX_SEGMENTS, Path, ProfileCage, REACH, Refused, Section, along, enclosed,
-    joined, length, limit, meets_itself, stack,
+    Chain, JOIN_TOLERANCE, MAX_SEGMENTS, Measured, Path, ProfileCage, REACH, Refused, Section,
+    enclosed, joined, length, limit, meets_itself, stack,
 };
 use crate::det;
 use crate::path::rotate_about;
 use crate::prelude::*;
+use crate::vec_geom::line_point_distance;
 use cad_values::Vec3;
 use std::collections::BTreeMap;
 use std::f64::consts::{PI, TAU};
@@ -70,8 +71,8 @@ const COARSE_TIP_DEPTH: usize = 4;
 /// nine cones of 3 to 63 degrees half angle, a double cone and an ogive, each two ways round
 /// and with 8, 16 and 32 segments along, finished at 0.01 mm: with cells of [`TIP_CELL`] none
 /// of 330 was refused with 8 to 40 segments around the axis, 17 of 64 with 48 and 15 of 42
-/// with 64; with 0.01, 11 of 56 with 48; with 0.005, 2 of 44 with 48; with 0.0025 beyond 32
-/// around, none of 470 with 8 to 96.
+/// with 64; with 0.01, 11 of 56 with 48; with 0.005, 2 of 44 with 48; with 0.0025, none of
+/// 138 with 48 to 72, which with those 330 are 468.
 const FINE_TIP_CELL: f64 = 0.0025;
 /// By how much the spacing of the rings beside a pointed tip grows from one to the next, from
 /// the grid's cells out to the first station the profile has anyway. Doubling keeps the quads
@@ -88,7 +89,8 @@ const TIP_RINGS: usize = 64;
 pub struct Turn {
     /// A point of the axis, at most [`REACH`] from the origin.
     pub origin: Vec3,
-    /// The direction of the axis, of any length. A positive angle turns right-handed about it.
+    /// The direction of the axis, of any length. A positive angle turns right-handed about it,
+    /// unless [`revolved`] is given the side to turn toward.
     pub direction: Vec3,
     /// The angle in degrees, 0.001 to 360 either way. 360 is a full turn, which closes on itself.
     pub angle: f64,
@@ -108,6 +110,9 @@ pub struct Turn {
     pub corner_angle: f64,
     /// Fill both ends of a partial turn of a closed profile.
     pub caps: bool,
+    /// The most quads the cage may have. A turn that takes more is refused before its controls
+    /// are solved.
+    pub faces: usize,
 }
 
 impl Turn {
@@ -163,59 +168,30 @@ pub struct Revolved {
     pub poles: usize,
 }
 
-/// A point of the straight polyline `points` and its unit direction: its first point and the
-/// direction to its last, when every point lies within a millionth of a unit of the line
-/// through those two. `None` for a polyline that bends, has no length or is not finite.
-#[must_use]
-pub fn straight_axis(points: &[Vec3]) -> Option<(Vec3, Vec3)> {
-    let (first, last) = (*points.first()?, *points.last()?);
-    if points.iter().any(|point| !point.is_finite()) {
-        return None;
-    }
-    let direction = (last - first).normalized()?;
-    let axis = Axis {
-        origin: first,
-        direction,
-    };
-    let straight = |point: &Vec3| axis.split(*point).1.len() <= 1e-6;
-    points.iter().all(straight).then_some((first, direction))
-}
-
-/// Whether every one of `points` lies on the axis through `origin` along `direction`: within
-/// [`JOIN_TOLERANCE`], or a millionth of how far they reach from the first of them. A curve
-/// that does is the axis drawn beside the profile, and no part of the profile.
+/// Whether every one of `points` lies on the axis through `origin` along `direction`, of any
+/// length: within [`JOIN_TOLERANCE`], or a millionth of how far they reach from the first of
+/// them. A curve that does is the axis drawn beside the profile, and no part of the profile.
+/// Never without points or without a direction.
 #[must_use]
 pub fn on_axis(points: &[Vec3], origin: Vec3, direction: Vec3) -> bool {
-    let (Some(direction), Some(&first)) = (direction.normalized(), points.first()) else {
+    let (Some(_), Some(&first)) = (direction.normalized(), points.first()) else {
         return false;
     };
-    let axis = Axis { origin, direction };
     let reach = points.iter().map(|point| point.dist(first));
     let capture = JOIN_TOLERANCE.max(AXIS_CAPTURE * reach.fold(0.0, f64::max));
-    points
-        .iter()
-        .all(|point| axis.split(*point).1.len() <= capture)
+    let off = |point: &Vec3| line_point_distance(origin, direction, *point);
+    points.iter().all(|point| off(point) <= capture)
 }
 
-/// The stated axis through `origin` along `direction`, of any length: that point and the unit
-/// direction. `None` for a point that is not finite and a direction that has no length or is
-/// not finite.
-#[must_use]
-pub fn stated_axis(origin: Vec3, direction: Vec3) -> Option<(Vec3, Vec3)> {
-    let unit = direction.normalized()?;
-    (origin.is_finite() && unit.is_finite()).then_some((origin, unit))
-}
-
-/// How far `points` reach from the axis through `origin` along `direction` at the most. Zero
-/// for no points and for a direction without length.
+/// How far `points` reach from the axis through `origin` along `direction`, of any length, at
+/// the most. Zero for no points and for no direction.
 #[must_use]
 pub fn reach_from_axis(points: &[Vec3], origin: Vec3, direction: Vec3) -> f64 {
-    let Some(direction) = direction.normalized() else {
+    if direction.normalized().is_none() {
         return 0.0;
-    };
-    let axis = Axis { origin, direction };
-    let from_axis = points.iter().map(|point| axis.split(*point).1.len());
-    from_axis.fold(0.0, f64::max)
+    }
+    let off = |point: &Vec3| line_point_distance(origin, direction, *point);
+    points.iter().map(off).fold(0.0, f64::max)
 }
 
 /// An axis: a point of it and its unit direction.
@@ -257,6 +233,10 @@ struct Profile {
     opened: bool,
     /// The unit direction from the axis to the profile's side of it.
     side: Vec3,
+    /// The directions in which an open profile leaves its first point and arrives at its last,
+    /// of any length: zero where no smooth piece starts or ends, and its chord there is the
+    /// direction.
+    ends: [Vec3; 2],
 }
 
 /// The chain cut where it runs along the axis, with its ends there moved onto the axis.
@@ -265,12 +245,13 @@ struct Profile {
 /// which are left out but for the two that the rest of the chain then starts and ends on. An
 /// open chain may start and end with points on the axis, of which the last one before it
 /// leaves the axis and the first one on which it returns are kept.
-fn trimmed(
-    chain: Vec<Vec3>,
-    mut turns: Vec<f64>,
-    closed: bool,
-    axis: Axis,
-) -> Result<Profile, Refused> {
+fn trimmed(chain: Chain, axis: Axis) -> Result<Profile, Refused> {
+    let Chain {
+        points: chain,
+        mut turns,
+        ways,
+        closed,
+    } = chain;
     let count = chain.len();
     let radial: Vec<Vec3> = chain.iter().map(|&point| axis.split(point).1).collect();
     let wider = |best: Vec3, radial: &Vec3| {
@@ -299,20 +280,22 @@ fn trimmed(
         .map(|radial| radial.len() <= capture)
         .collect();
     let touching = on.iter().filter(|on| **on).count();
-    let profile = |chain, turns, closed, poles, opened| Profile {
+    let profile = |chain, turns, closed, poles, opened, ends| Profile {
         chain,
         turns,
         closed,
         poles,
         opened,
         side,
+        ends,
     };
     let (kept, poles, opened) = if closed {
         if touching == 0 {
             if radial.iter().any(|radial| radial.len() < clearance) {
                 return Err(Refused::NearAxis);
             }
-            return Ok(profile(chain, turns, true, [false; 2], false));
+            let whole = profile(chain, turns, true, [false; 2], false, [Vec3::ZERO; 2]);
+            return Ok(whole);
         }
         // A run of points on the axis starts where the point before it lies off the axis.
         let before = on.iter().cycle().skip(count.saturating_sub(1));
@@ -356,6 +339,10 @@ fn trimmed(
     let (first, length) = kept;
     let mut chain: Vec<Vec3> = chain.into_iter().cycle().skip(first).take(length).collect();
     turns = turns.into_iter().cycle().skip(first).take(length).collect();
+    let way = |index: usize| ways.get(index.checked_rem(count)?).copied();
+    let leaves = way(first).map_or(Vec3::ZERO, |[_, leaves]| leaves);
+    let last = first + length.saturating_sub(1);
+    let arrives = way(last).map_or(Vec3::ZERO, |[arrives, _]| arrives);
     // An end on the axis is moved onto it, and is no corner of the profile.
     let [starts, ends] = poles;
     if let (Some(point), Some(turn), true) = (chain.first_mut(), turns.first_mut(), starts) {
@@ -366,7 +353,14 @@ fn trimmed(
         *point = axis.foot(*point);
         *turn = 0.0;
     }
-    Ok(profile(chain, turns, false, poles, opened))
+    Ok(profile(
+        chain,
+        turns,
+        false,
+        poles,
+        opened,
+        [leaves, arrives],
+    ))
 }
 
 /// Turns the profile round so that its faces come to point outward: a closed chain runs
@@ -399,6 +393,8 @@ fn oriented(profile: &mut Profile, axis: Axis) -> Result<(), Refused> {
         profile.chain.reverse();
         profile.turns.reverse();
         profile.poles.reverse();
+        let [leaves, arrives] = profile.ends;
+        profile.ends = [-arrives, -leaves];
     }
     Ok(())
 }
@@ -418,7 +414,7 @@ fn pointed(tangent: Vec3, axis: Axis, corner_angle: f64) -> bool {
 /// may be, and then rings whose spacing is [`TIP_GROWTH`] times the one before, the last of
 /// which ends on the station next to the pole. None when that station is no further from the
 /// pole than a cell may be long. `last` is the pole at the profile's end.
-fn tip_stations(section: &Section, chain: &[Vec3], last: bool, depth: usize) -> Vec<(Vec3, f64)> {
+fn tip_stations(section: &Section, chain: &Measured, last: bool, depth: usize) -> Vec<(Vec3, f64)> {
     let lengths = &section.lengths;
     let mut ends = lengths.iter().copied();
     let (pole, next) = if last {
@@ -465,7 +461,7 @@ fn tip_stations(section: &Section, chain: &[Vec3], last: bool, depth: usize) -> 
         }
     });
     lengths
-        .filter_map(|length| Some((along(chain, length)?, length)))
+        .filter_map(|length| Some((chain.along(length)?, length)))
         .collect()
 }
 
@@ -561,14 +557,14 @@ struct Pole {
 fn add_pole(
     cage: &mut ProfileCage,
     targets: &mut Vec<Vec3>,
-    chain: &[Vec3],
+    chain: &Measured,
     steps: &Steps,
     pole: &Pole,
 ) -> Option<usize> {
     let (wedges, depth, rings) = (steps.wedges, steps.depth, steps.rings());
     let [at_pole, at_rim] = pole.lengths;
     let centre = cage.points.len();
-    let tip = along(chain, at_pole)?;
+    let tip = chain.along(at_pole)?;
     cage.points.push(tip);
     targets.push(tip);
     let mut inner = BTreeMap::<[usize; 3], usize>::new();
@@ -593,7 +589,7 @@ fn add_pole(
         }
         let [out, turn] = wedge_map(a as f64 / depth as f64, b as f64 / depth as f64);
         let angle = steps.start + steps.angle * (wedge as f64 + turn) / wedges as f64;
-        let source = along(chain, at_pole + (at_rim - at_pole) * out)?;
+        let source = chain.along(at_pole + (at_rim - at_pole) * out)?;
         let point = steps.axis.turned(source, angle);
         let id = cage.points.len();
         cage.points.push(point);
@@ -622,8 +618,11 @@ fn add_pole(
 
 /// The cage of the single chain `paths` turned about the axis of `turn`. One path ends where
 /// the next starts. The chain is open, or closed when the last path ends where the first
-/// starts; it lies in one half-plane beside the axis, and does not cross or touch itself when
-/// it is closed.
+/// starts; it lies in one half-plane beside the axis, and does not cross or touch itself.
+///
+/// A positive angle turns the profile right-handed about the axis as `turn` gives it. With
+/// `toward`, the normal of the plane the profile is drawn in, it turns the profile to the side
+/// of its plane that `toward` points to, whichever way the axis points.
 ///
 /// An end of the chain on the axis is a pole; a closed chain with one whole side on the axis
 /// loses that side and has two. Once round, a closed chain makes a ring, an open one with
@@ -631,17 +630,21 @@ fn add_pole(
 /// chain that stays off the axis is closed at both ends with `turn.caps`, each end with the
 /// grid an extrusion's end takes; any other partial turn is a sheet whose corners stay where
 /// they are. Faces point out of a closed surface and away from the axis.
-pub fn revolved(paths: &[Path], turn: &Turn) -> Result<Revolved, Refused> {
-    settled(paths, turn).map(|(revolved, _)| revolved)
+pub fn revolved(paths: &[Path], toward: Option<Vec3>, turn: &Turn) -> Result<Revolved, Refused> {
+    settled(paths, toward, turn).map(|(revolved, _)| revolved)
 }
 
 /// [`revolved`], and how many rounds the controls near the axis took to settle: none without a
 /// pole.
-pub(super) fn settled(paths: &[Path], turn: &Turn) -> Result<(Revolved, usize), Refused> {
+pub(super) fn settled(
+    paths: &[Path],
+    toward: Option<Vec3>,
+    turn: &Turn,
+) -> Result<(Revolved, usize), Refused> {
     if !turn.in_range() {
         return Err(Refused::Settings);
     }
-    let axis = match turn.direction.normalized() {
+    let mut axis = match turn.direction.normalized() {
         Some(direction) if turn.origin.is_finite() && turn.origin.len() <= REACH => Axis {
             origin: turn.origin,
             direction,
@@ -659,14 +662,22 @@ pub(super) fn settled(paths: &[Path], turn: &Turn) -> Result<(Revolved, usize), 
         Refused::Open => Refused::NotFlat,
         other => other,
     };
-    let (chain, turns, closed) = joined(paths).map_err(no_area)?;
-    let drawn = closed.then(|| chain.clone());
-    let mut profile = trimmed(chain, turns, closed, axis)?;
-    if let Some(drawn) = drawn {
-        let tolerance = paths.iter().map(|path| path.tolerance).fold(0.0, f64::max);
-        if meets_itself(&drawn, profile.side.cross(axis.direction), tolerance)? {
-            return Err(Refused::MeetsItself);
-        }
+    let chain = joined(paths).map_err(no_area)?;
+    let drawn = chain.closed.then(|| chain.points.clone());
+    let mut profile = trimmed(chain, axis)?;
+    // Turned right-handed about the axis, the profile sets out along the axis crossed with its
+    // side of the axis.
+    let sets_out = axis.direction.cross(profile.side);
+    if toward.is_some_and(|toward| sets_out.dot(toward) < 0.0) {
+        axis.direction = -axis.direction;
+    }
+    // A closed chain as it is drawn, with a side it has on the axis; an open one from where it
+    // leaves the axis to where it returns.
+    let outline = drawn.as_deref().unwrap_or(&profile.chain);
+    let normal = profile.side.cross(axis.direction);
+    let tolerance = paths.iter().map(|path| path.tolerance).fold(0.0, f64::max);
+    if meets_itself(outline, drawn.is_some(), normal, tolerance)? {
+        return Err(Refused::MeetsItself);
     }
     oriented(&mut profile, axis)?;
     let Profile {
@@ -676,6 +687,7 @@ pub(super) fn settled(paths: &[Path], turn: &Turn) -> Result<(Revolved, usize), 
         poles,
         opened,
         side,
+        ends,
     } = profile;
     if opened && !full && turn.caps {
         return Err(Refused::PoleCaps);
@@ -697,18 +709,22 @@ pub(super) fn settled(paths: &[Path], turn: &Turn) -> Result<(Revolved, usize), 
         (0, turn.around, 0)
     };
     // A pole stays where it is at a pointed tip, and on the edge of a sheet, which would
-    // otherwise round it off.
+    // otherwise round it off. The profile leaves a pole the way its curve does there: along
+    // its first chord only where no smooth piece ends on the pole.
+    let [leaves, arrives] = ends;
     let tips = [
-        (chain.first(), chain.get(1)),
-        (chain.last(), chain.iter().rev().nth(1)),
+        (leaves, chain.first(), chain.get(1)),
+        (arrives, chain.last(), chain.iter().rev().nth(1)),
     ];
-    let tips = tips.map(|(end, inner)| match (end, inner) {
-        (Some(&end), Some(&inner)) => pointed(inner - end, axis, turn.corner_angle),
-        _ => false,
+    let tips = tips.map(|(way, end, inner)| {
+        let chord = end.zip(inner).map(|(&end, &inner)| inner - end);
+        let tangent = if way.len() > 0.0 { Some(way) } else { chord };
+        tangent.is_some_and(|tangent| pointed(tangent, axis, turn.corner_angle))
     });
+    let measured = Measured::new(&chain);
     for (last, (pole, tip)) in [false, true].into_iter().zip(poles.into_iter().zip(tips)) {
         if pole && tip {
-            let new = tip_stations(&section, &chain, last, depth);
+            let new = tip_stations(&section, &measured, last, depth);
             let at = if last {
                 section.stations.len().saturating_sub(1)
             } else {
@@ -738,6 +754,14 @@ pub(super) fn settled(paths: &[Path], turn: &Turn) -> Result<(Revolved, usize), 
         depth,
         columns: controls.len(),
     };
+    // Two neighbouring rings lie a chord of one step apart at each station, the least at the
+    // station nearest the axis.
+    let radius = |station: &Vec3| axis.split(*station).1.len();
+    let nearest = stations.iter().map(radius).fold(f64::INFINITY, f64::min);
+    let gap = 2.0 * nearest * det::sin(0.5 * angle.abs() / around as f64);
+    if gap.is_nan() || gap <= JOIN_TOLERANCE {
+        return Err(Refused::Crowded);
+    }
     let carried = |points: &[Vec3], ring: usize| -> Vec<Vec3> {
         let angle = steps.angle_at(ring);
         let turned = points.iter().map(|&point| axis.turned(point, angle));
@@ -780,9 +804,10 @@ pub(super) fn settled(paths: &[Path], turn: &Turn) -> Result<(Revolved, usize), 
             |ring, point| axis.turned(point, steps.angle_at(ring)),
         )?;
     }
-    let mut rounds = 0;
+    // The point on the surface of every control of a profile on the axis.
+    let mut targets = Vec::<Vec3>::new();
     if pole_count > 0 {
-        let mut targets: Vec<Vec3> = (0..steps.rings())
+        targets = (0..steps.rings())
             .flat_map(|ring| carried(&stations, ring))
             .collect();
         let total = section.lengths.last().copied().unwrap_or(0.0);
@@ -808,14 +833,22 @@ pub(super) fn settled(paths: &[Path], turn: &Turn) -> Result<(Revolved, usize), 
                 lengths,
                 keep,
             };
-            let centre = add_pole(&mut cage, &mut targets, &chain, &steps, &pole);
+            let centre = add_pole(&mut cage, &mut targets, &measured, &steps, &pole);
             let centre = centre.ok_or(Refused::Settle)?;
             if tip || !full {
                 cage.corners.push(centre);
             }
         }
-        let reach = targets.iter().map(|target| target.dist(axis.origin));
-        let reach = reach.fold(0.0, f64::max);
+    }
+    // The cage has all its quads; what follows only moves controls.
+    if cage.faces.len() > turn.faces {
+        return Err(Refused::Faces(cage.faces.len()));
+    }
+    let mut rounds = 0;
+    if pole_count > 0 {
+        // The size of the cage that the solve is exact to: how far it reaches from the axis,
+        // wherever along the axis its origin is.
+        let reach = reach_from_axis(&targets, axis.origin, axis.direction);
         let ProfileCage {
             points,
             faces,

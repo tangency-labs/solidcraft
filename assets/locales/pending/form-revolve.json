@@ -16,6 +16,9 @@
     "forms.revolve.summary": "Profile: {source}",
     "help.form.revolve": "Create an editable Form by turning a sketch profile or a chain of CAD edges about an axis. Use it to start a freeform shape that is round about a center line, such as a nose cone, a spinner or a canopy."
   },
+  "en-GB": {
+    "help.form.revolve": "Create an editable Form by turning a sketch profile or a chain of CAD edges about an axis. Use it to start a freeform shape that is round about a centre line, such as a nose cone, a spinner or a canopy."
+  },
   "de": {
     "cmd.form.revolve": "Formrotation",
     "forms.revolve.around": "Um die Achse",

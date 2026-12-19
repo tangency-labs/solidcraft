@@ -535,9 +535,11 @@ has a *pole*. The Form's cage follows the profile and the axis until it is sculp
 Pipe follows its path. Compare Revolve, which makes an exact solid from a profile; a Form Revolve
 makes a cage to sculpt.
 
-- **In SolidCraft:** `form.revolve` with an axis (`axis_curve`, `axis_edge` or `axis_direction`),
-  `angle`, `symmetric`, `segments`, `around`, `corner_angle` and `caps`; a Form's saved `pipe`
-  record carries `generator: {revolve: …}` beside its source.
+- **In SolidCraft:** `form.revolve` with the `axis` a Revolve takes (a sketch line, `x`, `y`, `X`,
+  `Y`, `Z`, a construction axis, `{origin, dir}` or `{edge|face: [x,y,z]}`), `angle` (positive
+  towards the sketch normal's side, as a Revolve turns), `symmetric`, `segments`, `around`,
+  `corner_angle` and `caps`; a Form's saved `pipe` record carries `generator: {revolve: …}`
+  beside its source, with the axis saved as a Revolve saves its own.
 - **Don't use:** Form lathe, Form spin, cage revolve (for this command).
 - **Elsewhere:** revolve in a freeform or subdivision workspace.
 - **For translators:** not Revolve and not Surface Revolve.

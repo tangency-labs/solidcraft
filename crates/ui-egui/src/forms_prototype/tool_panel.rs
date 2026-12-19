@@ -1975,7 +1975,7 @@ mod tests {
         // The whole sketch is the profile, with the defaults of the fields: an angle field's 360 is degrees.
         let given = params(&app, &state).unwrap();
         let expected = json!({"sketch":sketch,"angle":360.0,"symmetric":false,"segments":16,"around":16,"corner_angle":30.0,"caps":true,
-            "regenerate":false,"axis_sketch":sketch,"axis_curve":"axis"});
+            "regenerate":false,"axis":{"curve":"axis"}});
         assert_eq!(given, json!({"revolve":expected}));
         app.forms_prototype.tool_panel = Some(state);
         // Sixteen segments along the two lines are 17 controls, turned to sixteen rings.
@@ -1991,8 +1991,7 @@ mod tests {
         let given = params(&app, &state).unwrap();
         assert_eq!(given["revolve"]["angle"], 90.0);
         assert_eq!(given["revolve"]["around"], 4);
-        assert_eq!(given["revolve"]["axis_direction"], json!([0, 0, 1]));
-        assert!(given["revolve"].get("axis_curve").is_none() && given["revolve"].get("axis_sketch").is_none());
+        assert_eq!(given["revolve"]["axis"], "Z");
         app.forms_prototype.tool_panel = Some(state);
         // A quarter of a turn in four segments is five rows of the 17 controls.
         let form = preview(&mut app, given);
@@ -2014,18 +2013,19 @@ mod tests {
     }
     #[test]
     fn revolve_settings_reopened_choose_the_axis_of_the_form_or_keep_one_the_panel_does_not_offer() {
-        use solidcraft_engine::doc::forms::{Generator, RevolveAxis};
+        use solidcraft_engine::doc::AxisRef;
+        use solidcraft_engine::doc::forms::Generator;
         let axis_of = |app: &SolveApp| {
             let pipe = app.session.forms_prototype.as_ref().unwrap().pipe.as_ref().unwrap();
             let Some(Generator::Revolve(revolve)) = &pipe.generator else { panic!("a revolve") };
             revolve.axis.clone()
         };
-        // What the reopened panel chooses for the axis that the command `named`, and what it sends.
-        let reopened = |named: serde_json::Value| {
+        // What the reopened panel chooses for the axis that the command `named`, given the
+        // profile's sketch, and what it sends.
+        let reopened = |named: &dyn Fn(u64) -> serde_json::Value| {
             let mut app = SolveApp::new(Default::default(), Default::default());
             let sketch = revolve_sketch(&mut app);
-            let mut request = json!({"sketch":sketch,"angle":123.456789123456});
-            request.as_object_mut().unwrap().extend(named.as_object().unwrap().clone());
+            let request = json!({"sketch":sketch,"angle":123.456789123456,"axis":named(sketch)});
             app.session.execute("form.revolve", &request).unwrap();
             start(&mut app, Mode::Revolve);
             let state = app.forms_prototype.tool_panel.take().unwrap();
@@ -2033,24 +2033,45 @@ mod tests {
             let given = params(&app, &state).unwrap();
             (app, state, chosen, given)
         };
-        // A line of the sketch and a world axis are chosen in the list. A script gives the angle
-        // more digits than the nine a typed angle is rounded to, and the field left alone keeps them.
-        let (_, _, chosen, given) = reopened(json!({"axis_curve":"axis"}));
-        assert_eq!(chosen, 0);
-        assert_eq!(given["revolve"]["axis_curve"], "axis");
-        assert_eq!(given["revolve"]["angle"], 123.456789123456);
-        let (_, _, chosen, given) = reopened(json!({"axis_direction":[0,0,1]}));
-        assert_eq!(chosen, 5);
-        assert_eq!(given["revolve"]["axis_direction"], json!([0, 0, 1]));
+        // A line of the sketch, named with its sketch or without, and a world axis are chosen in
+        // the list. While the Form's axis stays chosen none is sent and the command keeps the
+        // Form's, as it was named. A script gives the angle more digits than the nine a typed
+        // angle is rounded to, and the field left alone keeps them.
+        let own_line = |_: u64| json!("axis");
+        let line_of_sketch = |sketch: u64| json!({"sketch":sketch,"curve":"axis"});
+        let world = |_: u64| json!("Z");
+        let cases: [(&str, &dyn Fn(u64) -> serde_json::Value, usize); 3] =
+            [("own line", &own_line, 0), ("line of sketch", &line_of_sketch, 0), ("Z", &world, 5)];
+        for (named, axis, at) in cases {
+            let (mut app, mut state, chosen, given) = reopened(axis);
+            assert_eq!(chosen, at, "{named}");
+            assert!(given["revolve"].get("axis").is_none(), "{named}: {given}");
+            assert_eq!(given["revolve"]["angle"], 123.456789123456);
+            let kept = axis_of(&app);
+            let saved = serde_json::to_value(&kept).unwrap();
+            match named {
+                "own line" => assert_eq!(saved, json!({"type":"sketch_line","curve":"axis"})),
+                "line of sketch" => assert_eq!(saved, json!({"type":"sketch_line","curve":"axis","sketch":given["revolve"]["sketch"]})),
+                _ => assert_eq!(saved, json!({"type":"world","axis":"Z"})),
+            }
+            // Another axis of the list is sent, and so is the Form's own once it is chosen again.
+            pipe_panel::choose_revolve_axis_for_test(&mut state, 1);
+            assert_eq!(params(&app, &state).unwrap()["revolve"]["axis"], json!({"curve":"a"}), "{named}");
+            pipe_panel::choose_revolve_axis_for_test(&mut state, at);
+            let given = params(&app, &state).unwrap();
+            assert!(given["revolve"].get("axis").is_none(), "{named}: {given}");
+            app.forms_prototype.tool_panel = Some(state);
+            preview(&mut app, given);
+            assert_eq!(axis_of(&app), kept, "{named}");
+            cancel(&mut app);
+        }
         // A line beside the origin is none of the list: nothing is chosen, no axis is sent and
         // the command keeps the Form's.
-        let (mut app, state, chosen, given) = reopened(json!({"axis_origin":[0,0,5],"axis_direction":[0,0,1]}));
-        let kept = RevolveAxis::Line { origin: Vec3::new(0.0, 0.0, 5.0), direction: Vec3::Z };
+        let (mut app, state, chosen, given) = reopened(&|_| json!({"origin":[0,0,5],"dir":[0,0,1]}));
+        let kept = AxisRef::Line { origin: solidcraft_engine::doc::point_expr(Vec3::new(0.0, 0.0, 5.0)), dir: solidcraft_engine::doc::Dir(Vec3::Z) };
         assert_eq!(axis_of(&app), kept);
         assert_eq!(chosen, usize::MAX);
-        for key in ["axis_curve", "axis_sketch", "axis_direction", "axis_origin"] {
-            assert!(given["revolve"].get(key).is_none(), "{key}");
-        }
+        assert!(given["revolve"].get("axis").is_none(), "{given}");
         app.forms_prototype.tool_panel = Some(state);
         preview(&mut app, given);
         assert_eq!(axis_of(&app), kept);

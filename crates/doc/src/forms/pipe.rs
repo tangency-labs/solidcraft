@@ -1,15 +1,15 @@
 //! Persistent curve references for a generated Form: a parametric pipe along them, or their
 //! profile extruded or revolved. The sculpted cage remains editable.
 use super::{NamedEdge, SupportRef, pipe_network::Network};
-use crate::{BodyName, DocError, ModelBody, ModelState, Result, SketchId, SolvedSketch, kernel};
-use cad_geom::cage_profile::{MAX_SOURCE_POINTS, Piece, REACH, Sampled, ends_meeting, out_of_reach, stated_axis, straight_axis};
+use crate::{AxisRef, BodyName, DocError, Document, ModelBody, ModelState, Result, SketchId, SolvedSketch, kernel};
+use cad_geom::cage_profile::{MAX_SOURCE_POINTS, Piece, Sampled, ends_meeting, out_of_reach};
 use kernel::api::Vec3;
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_forms::{
     Cage,
     pipe_network::{BuiltPipe, PathEdge, PipeSettings},
     profile_extrusion::ExtrudeSettings,
-    profile_revolution::RevolveSettings,
+    profile_revolution::{RevolveSettings, TurnAxis},
 };
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet};
@@ -45,18 +45,32 @@ pub enum Generator {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Revolve {
-    pub axis: RevolveAxis,
+    /// The axis as a solid Revolve has its own, in the frame of the Form author's component and
+    /// found again on each evaluation. A profile drawn in a sketch plane takes an axis in that
+    /// plane, and a positive angle turns it to the side the plane's normal points to, whichever
+    /// way the axis points. A profile of CAD edges or 3D sketch curves has no such plane: it
+    /// takes any axis but a line or an axis of its own sketch, and turns right-handed about it.
+    pub axis: AxisRef,
     pub settings: RevolveSettings,
 }
-/// The axis of a Form Revolve.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case", deny_unknown_fields)]
-pub enum RevolveAxis {
-    /// One straight sketch line or CAD edge, from its start toward its end. The turn follows it
-    /// as it follows the profile.
-    Curve(PipeSource),
-    /// A stated line, saved in world coordinates as the picks of edges are.
-    Line { origin: Vec3, direction: Vec3 },
+/// The model a generated Form reads its source in.
+#[derive(Clone, Copy)]
+pub struct SourceModel<'a> {
+    /// The design, which a revolve's axis is found in.
+    pub doc: &'a Document,
+    /// The component the Form is authored in.
+    pub component: u64,
+    /// The model before the Form, in that component's frame.
+    pub state: &'a ModelState,
+    /// The values the features are evaluated with, which the origin of a stated axis is read
+    /// with: the design's own when none are given.
+    pub values: Option<&'a BTreeMap<String, crate::expr::Value>>,
+}
+impl<'a> SourceModel<'a> {
+    /// `state`, in the frame of `component`, read with the values of `doc`.
+    pub fn new(doc: &'a Document, component: u64, state: &'a ModelState) -> Self {
+        Self { doc, component, state, values: None }
+    }
 }
 /// The words a tool has for the profile it reads.
 struct ProfileWords {
@@ -127,124 +141,66 @@ impl Pipe {
         self.source.validate()?;
         match &self.generator {
             Some(Generator::Extrude(settings)) => settings.validate().map_err(|e| invalid(e.to_string())),
-            Some(Generator::Revolve(revolve)) => {
-                revolve.axis.validate()?;
-                revolve.settings.validate().map_err(|e| invalid(e.to_string()))
-            }
+            Some(Generator::Revolve(revolve)) => revolve.settings.validate().map_err(|e| invalid(e.to_string())),
             None => self.settings.validate().map_err(|e| invalid(e.to_string())),
         }
     }
-    pub fn rebuild(&self, state: &ModelState) -> Result<BuiltPipe> {
+    pub fn rebuild(&self, model: &SourceModel<'_>) -> Result<BuiltPipe> {
+        Ok(self.rebuild_about(model)?.0)
+    }
+    /// [`Self::rebuild`], and the line a revolve turned its profile about: a point of it and its
+    /// direction in the frame of `model`.
+    pub fn rebuild_about(&self, model: &SourceModel<'_>) -> Result<(BuiltPipe, Option<(Vec3, Vec3)>)> {
         self.validate()?;
+        let state = model.state;
         match &self.generator {
             Some(Generator::Extrude(settings)) => {
                 let (network, pieces, tolerance) = self.source.profile(state)?;
                 let toward = self.source.plane_normal(state);
                 let cage = settings.build(network.edges(), network.chains(), &pieces, tolerance, toward).map_err(|e| invalid(e.to_string()))?;
-                Ok(BuiltPipe { cage, segments: Vec::new() })
+                Ok((BuiltPipe { cage, segments: Vec::new() }, None))
             }
             Some(Generator::Revolve(Revolve { axis, settings })) => {
-                let (origin, direction) = axis.line(state)?;
                 let (network, pieces, tolerance) = self.source.profile_as(state, &REVOLVED)?;
-                let cage =
-                    settings.build(network.edges(), network.chains(), &pieces, tolerance, origin, direction).map_err(|e| invalid(e.to_string()))?;
-                Ok(BuiltPipe { cage, segments: Vec::new() })
+                let drawn = self.source.drawn_in(state);
+                let (origin, direction) = crate::eval::form_revolve_axis(model, drawn, axis)?;
+                let about = TurnAxis { origin, direction, toward: drawn.map(|sketch| sketch.plane.normal()) };
+                let cage = settings.build(network.edges(), network.chains(), &pieces, tolerance, &about).map_err(|e| invalid(e.to_string()))?;
+                Ok((BuiltPipe { cage, segments: Vec::new() }, Some((origin, direction))))
             }
-            None => self.source.network(state)?.build(&self.settings).map_err(|e| invalid(e.to_string())),
+            None => Ok((self.source.network(state)?.build(&self.settings).map_err(|e| invalid(e.to_string()))?, None)),
         }
     }
-    /// The Form's source and every further source its generator follows: a revolve's axis, when
-    /// that is a sketch line or an edge.
-    pub fn sources(&self) -> impl Iterator<Item = &PipeSource> {
-        let axis = match &self.generator {
-            Some(Generator::Revolve(Revolve { axis: RevolveAxis::Curve(axis), .. })) => Some(axis),
+    /// The axis a revolve turns the profile about.
+    pub fn axis(&self) -> Option<&AxisRef> {
+        match &self.generator {
+            Some(Generator::Revolve(revolve)) => Some(&revolve.axis),
             _ => None,
-        };
-        std::iter::once(&self.source).chain(axis)
+        }
     }
-    /// [`Self::sources`], to change.
-    pub fn sources_mut(&mut self) -> impl Iterator<Item = &mut PipeSource> {
-        let axis = match &mut self.generator {
-            Some(Generator::Revolve(Revolve { axis: RevolveAxis::Curve(axis), .. })) => Some(axis),
+    /// [`Self::axis`], to change.
+    pub fn axis_mut(&mut self) -> Option<&mut AxisRef> {
+        match &mut self.generator {
+            Some(Generator::Revolve(revolve)) => Some(&mut revolve.axis),
             _ => None,
-        };
-        std::iter::once(&mut self.source).chain(axis)
+        }
     }
-    /// Carries what the record has in coordinates through `matrix`: the picks of every source's
-    /// edges and a stated axis.
+    /// Carries the picks the record has through `matrix`: those of its source's edges, and of an
+    /// edge or face a revolve turns about. Any other axis is given in the Form author's
+    /// component, where it stays.
     pub fn transform_picks(&mut self, matrix: &crate::Mat) {
         self.source.transform_picks(matrix);
-        if let Some(Generator::Revolve(revolve)) = &mut self.generator {
-            revolve.axis.transform_picks(matrix);
+        if let Some(axis @ AxisRef::Model { .. }) = self.axis_mut() {
+            axis.transform_geometry(matrix);
         }
     }
-    pub(crate) fn remap_names(&mut self, features: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) {
-        for source in self.sources_mut() {
-            source.remap_names(features, bodies);
-        }
-    }
-    pub fn recompute(&self, cage: &Cage, state: &ModelState) -> Result<Cage> {
+    pub fn recompute(&self, cage: &Cage, model: &SourceModel<'_>) -> Result<Cage> {
         self.validate()?;
         if self.follow_path {
-            Ok(self.rebuild(state)?.cage)
+            Ok(self.rebuild(model)?.cage)
         } else {
             cage.validate().map_err(|e| invalid(e.to_string()))?;
             Ok(cage.clone())
-        }
-    }
-}
-impl RevolveAxis {
-    pub fn validate(&self) -> Result<()> {
-        match self {
-            Self::Curve(source) => {
-                source.validate()?;
-                let one = match source {
-                    PipeSource::Sketch { curves, .. } => curves.len() == 1,
-                    PipeSource::Edges { edges, .. } => edges.len() == 1,
-                };
-                if one { Ok(()) } else { Err(invalid("a revolve axis is one sketch line or one straight edge")) }
-            }
-            Self::Line { origin, direction } => {
-                let long = direction.len();
-                let stated = origin.is_finite() && origin.len() <= REACH && direction.is_finite() && (1e-9..=1e9).contains(&long);
-                if stated { Ok(()) } else { Err(invalid("a revolve axis needs a finite point and a direction")) }
-            }
-        }
-    }
-    /// A point of the axis and its unit direction in `state`, which is in the Form author's
-    /// component frame.
-    pub fn line(&self, state: &ModelState) -> Result<(Vec3, Vec3)> {
-        self.validate()?;
-        match self {
-            Self::Curve(source) => {
-                let network = source.network(state).map_err(|error| match error {
-                    DocError::Invalid(message) => invalid(format!("the revolve axis: {message}")),
-                    other => other,
-                })?;
-                let [edge] = network.edges() else {
-                    return Err(invalid("a revolve axis is one sketch line or one straight edge"));
-                };
-                straight_axis(&edge.points).ok_or_else(|| invalid("the revolve axis must be a straight line or edge"))
-            }
-            Self::Line { origin, direction } => {
-                stated_axis(*origin, *direction).ok_or_else(|| invalid("a revolve axis needs a finite point and a direction"))
-            }
-        }
-    }
-    /// Whether both name the same axis, wherever the pick of its edge is.
-    pub fn same(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Curve(a), Self::Curve(b)) => a.same(b),
-            _ => self == other,
-        }
-    }
-    pub fn transform_picks(&mut self, matrix: &crate::Mat) {
-        match self {
-            Self::Curve(source) => source.transform_picks(matrix),
-            Self::Line { origin, direction } => {
-                *origin = crate::apply_point(matrix, *origin);
-                *direction = crate::apply_vector(matrix, *direction);
-            }
         }
     }
 }
@@ -321,6 +277,13 @@ impl PipeSource {
             Self::Sketch { sketch, .. } => state.sketches.iter().find(|s| s.feature == sketch.0).map(|solved| solved.plane.normal()),
             Self::Edges { .. } => None,
         }
+    }
+    /// The sketch in `state` whose plane every curve of the source is drawn in. CAD edges and
+    /// the 3D curves of a sketch have no such plane.
+    fn drawn_in<'a>(&self, state: &'a ModelState) -> Option<&'a SolvedSketch> {
+        let Self::Sketch { sketch, curves } = self else { return None };
+        let solved = state.sketch(sketch.0)?;
+        curves.iter().all(|id| solved.sketch.curve_index(id).is_some()).then_some(solved)
     }
     /// `state` is already in the Form author's component frame. WireSpace and
     /// sketch plane placement are resolved by the standard state-frame adapter.
@@ -519,37 +482,41 @@ impl crate::walk::Walk for PipeSource {
         }
     }
 }
-/// A pipe record names what every one of its sources names, and has their coordinates and those
-/// of a stated axis.
+/// A pipe record has what its source has, and what the axis of a revolve has as a solid
+/// Revolve's axis has it: the expressions of a stated origin, what it names and its geometry.
 impl crate::walk::Walk for Pipe {
+    fn walk_exprs<'a>(&'a self, f: &mut dyn FnMut(crate::walk::ExprItem<'a>)) {
+        if let Some(axis) = self.axis() {
+            axis.walk_exprs(f);
+        }
+    }
+    fn walk_exprs_mut<'a>(&'a mut self, f: &mut dyn FnMut(crate::walk::ExprItemMut<'a>)) {
+        if let Some(axis) = self.axis_mut() {
+            axis.walk_exprs_mut(f);
+        }
+    }
     fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(crate::walk::RefItem<'a>)) {
-        for source in self.sources() {
-            source.walk_refs(f);
+        self.source.walk_refs(f);
+        if let Some(axis) = self.axis() {
+            axis.walk_refs(f);
         }
     }
     fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(crate::walk::RefItemMut<'a>)) {
-        for source in self.sources_mut() {
-            source.walk_refs_mut(f);
+        self.source.walk_refs_mut(f);
+        if let Some(Generator::Revolve(revolve)) = &mut self.generator {
+            revolve.axis.walk_refs_mut(f);
         }
     }
     fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(crate::walk::GeoItem<'a>)) {
-        for source in self.sources() {
-            source.walk_geometry(f);
-        }
-        if let Some(Generator::Revolve(Revolve { axis: RevolveAxis::Line { origin, direction }, .. })) = &self.generator {
-            f(crate::walk::Geo::Pos(origin));
-            f(crate::walk::Geo::Dir(direction));
+        self.source.walk_geometry(f);
+        if let Some(axis) = self.axis() {
+            axis.walk_geometry(f);
         }
     }
     fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(crate::walk::GeoItemMut<'a>)) {
         self.source.walk_geometry_mut(f);
-        match &mut self.generator {
-            Some(Generator::Revolve(Revolve { axis: RevolveAxis::Curve(axis), .. })) => axis.walk_geometry_mut(f),
-            Some(Generator::Revolve(Revolve { axis: RevolveAxis::Line { origin, direction }, .. })) => {
-                f(crate::walk::Geo::Pos(origin));
-                f(crate::walk::Geo::Dir(direction));
-            }
-            Some(Generator::Extrude(_)) | None => {}
+        if let Some(Generator::Revolve(revolve)) = &mut self.generator {
+            revolve.axis.walk_geometry_mut(f);
         }
     }
 }

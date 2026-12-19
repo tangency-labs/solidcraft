@@ -176,7 +176,7 @@ impl Context {
         let state = pipe_source_state(&self.document, &self.before, self.component, frame)?;
         let mut local = pipe.as_ref().clone();
         local.transform_picks(&inverse);
-        definition.cage = local.recompute(&definition.cage, &state)?;
+        definition.cage = local.recompute(&definition.cage, &doc::forms::SourceModel::new(&self.document, self.component, &state))?;
         Ok(())
     }
     fn tolerance(&self, requested: Option<f64>) -> Result<f64> {

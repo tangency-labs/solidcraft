@@ -36,7 +36,7 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let size = settings.distance.abs().max(0.1);
     let pipe = Pipe { source, settings: PipeSettings::default(), follow_path: true, generator: Some(Generator::Extrude(settings)) };
-    let built = pipe.rebuild(&authoring.state)?;
+    let built = pipe.rebuild(&authoring.model(s))?;
     install(s, &authoring.frame, pipe, built, size)
 }
 

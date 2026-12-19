@@ -42,7 +42,7 @@ fn sides(corners: &[Vec3]) -> Vec<Vec<Vec3>> {
         .collect()
 }
 
-/// A turn about the Z axis with corners above 30 degrees and closed ends.
+/// A turn about the Z axis with corners above 30 degrees, closed ends and any number of quads.
 fn about_z(angle: f64, segments: usize, around: usize) -> Turn {
     Turn {
         origin: Vec3::ZERO,
@@ -53,11 +53,13 @@ fn about_z(angle: f64, segments: usize, around: usize) -> Turn {
         around,
         corner_angle: 30.0,
         caps: true,
+        faces: usize::MAX,
     }
 }
 
+/// `paths` turned right-handed about the axis as `turn` gives it.
 fn turn(paths: &[Vec<Vec3>], turn: &Turn) -> Result<Revolved, Refused> {
-    revolved(&polylines(paths, true), turn)
+    revolved(&polylines(paths, true), None, turn)
 }
 
 /// The point on the surface of every vertex of `cage`.
@@ -169,7 +171,7 @@ fn a_closed_profile_turned_once_round_is_a_ring_whose_circles_pass_through_its_s
     // Drawn the other way round, and turned the other way, it is the same ring facing outward.
     let mut backward = paths.clone();
     backward.reverse();
-    let other = revolved(&polylines(&backward, false), &about_z(360.0, 12, 16)).unwrap();
+    let other = revolved(&polylines(&backward, false), None, &about_z(360.0, 12, 16)).unwrap();
     assert!((volume(&other.cage) - prism).abs() < 1e-8);
     let left = turn(&paths, &about_z(-360.0, 12, 16)).unwrap();
     assert!((volume(&left.cage) - prism).abs() < 1e-8);
@@ -181,7 +183,8 @@ fn a_half_circle_on_the_axis_closes_at_two_poles_with_a_square_grid_at_each() {
     // 512 chords of 0.35 degrees each: no corner, and sixteen segments end on every 32nd
     // point, 11.25 degrees apart. Both ends lie on the axis.
     let paths = [half_circle(512)];
-    let (built, rounds) = settled(&polylines(&paths, true), &about_z(360.0, 16, 16)).unwrap();
+    let request = about_z(360.0, 16, 16);
+    let (built, rounds) = settled(&polylines(&paths, true), None, &request).unwrap();
     assert_eq!((built.around, built.poles), (16, 2));
     let cage = &built.cage;
     // Four wedges of 2 by 2 quads at each pole reach two stations along the profile, so the
@@ -240,7 +243,7 @@ fn a_half_circle_on_the_axis_closes_at_two_poles_with_a_square_grid_at_each() {
     // Faces point outward, whichever way the half circle is drawn and turned.
     let ball = volume(cage);
     assert!(ball > 4000.0, "{ball}");
-    let down = revolved(&polylines(&paths, false), &about_z(360.0, 16, 16)).unwrap();
+    let down = revolved(&polylines(&paths, false), None, &request).unwrap();
     assert!((volume(&down.cage) - ball).abs() < 1e-6);
     let left = turn(&paths, &about_z(-360.0, 16, 16)).unwrap();
     assert!((volume(&left.cage) - ball).abs() < 1e-6);
@@ -397,7 +400,7 @@ fn a_partial_turn_of_an_open_profile_is_a_sheet_with_fixed_corners() {
         })
     };
     assert!(faces_out(cage));
-    let down = revolved(&polylines(&paths, false), &about_z(180.0, 2, 4)).unwrap();
+    let down = revolved(&polylines(&paths, false), None, &about_z(180.0, 2, 4)).unwrap();
     assert!(faces_out(&down.cage));
     assert!(faces_out(
         &turn(&paths, &about_z(-180.0, 2, 4)).unwrap().cage
@@ -538,7 +541,7 @@ fn a_profile_on_the_axis_takes_wedges_of_a_quarter_turn_and_an_even_number_of_se
     for (angle, wedges) in [(90.0, 1), (180.0, 2), (270.0, 3), (-180.0, 2)] {
         let around = 2 * wedges * 2;
         let request = about_z(angle, 16, around - 1);
-        let (built, rounds) = settled(&polylines(&paths, true), &request).unwrap();
+        let (built, rounds) = settled(&polylines(&paths, true), None, &request).unwrap();
         assert_eq!((built.around, built.poles), (around, 2), "{angle}");
         let cage = &built.cage;
         let (first, grid) = ((around + 1) * 13, 1 + (wedges + 1) + wedges);
@@ -591,7 +594,7 @@ fn a_profile_square_to_the_axis_from_a_pole_is_a_disc_of_one_grid() {
         (at[2] - at[0]).cross(at[3] - at[1]).z
     };
     assert!(faces(cage) < 0.0);
-    let inward = revolved(&polylines(&paths, false), &about_z(360.0, 2, 16)).unwrap();
+    let inward = revolved(&polylines(&paths, false), None, &about_z(360.0, 2, 16)).unwrap();
     assert!(faces(&inward.cage) > 0.0);
     assert_eq!(open_edges(&inward.cage), 16);
 }
@@ -599,7 +602,7 @@ fn a_profile_square_to_the_axis_from_a_pole_is_a_disc_of_one_grid() {
 #[test]
 fn a_turn_is_refused_for_what_is_wrong_with_the_settings_the_axis_or_the_profile() {
     let refused = |paths: &[Vec<Vec3>], turn: &Turn| {
-        revolved(&polylines(paths, true), turn).map(|built| built.poles)
+        revolved(&polylines(paths, true), None, turn).map(|built| built.poles)
     };
     let line = [vec![m(10.0, 0.0), m(10.0, 20.0)]];
     let with = |change: &dyn Fn(&mut Turn)| {
@@ -847,26 +850,10 @@ fn the_point_on_the_surface_is_weighed_as_the_form_weighs_it() {
 }
 
 #[test]
-fn an_axis_is_a_straight_curve_and_a_curve_on_it_is_no_profile() {
-    // The first point and the unit direction to the last, with every point between on the line.
-    let line = [m(0.0, 2.0), m(0.0, 5.0), m(0.0, 30.0)];
-    assert_eq!(straight_axis(&line), Some((m(0.0, 2.0), Vec3::Z)));
-    let slanted = [Vec3::new(1.0, 2.0, 3.0), Vec3::new(4.0, 6.0, 3.0)];
-    assert_eq!(
-        straight_axis(&slanted),
-        Some((Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.6, 0.8, 0.0)))
-    );
-    // A point 0.00001 off the line bends it; within a millionth it does not.
-    let bent = [m(0.0, 2.0), m(1e-5, 5.0), m(0.0, 30.0)];
-    assert_eq!(straight_axis(&bent), None);
-    let nearly = [m(0.0, 2.0), m(5e-7, 5.0), m(0.0, 30.0)];
-    assert!(straight_axis(&nearly).is_some());
-    assert_eq!(straight_axis(&[m(0.0, 2.0), m(0.0, 2.0)]), None);
-    assert_eq!(straight_axis(&[m(0.0, 2.0)]), None);
-    assert_eq!(straight_axis(&[]), None);
-    assert_eq!(straight_axis(&[m(0.0, 2.0), m(f64::NAN, 5.0)]), None);
+fn a_curve_on_the_axis_is_no_profile_and_points_reach_from_the_axis_by_their_radius() {
     // A curve is on the axis when every point of it is: within 0.0000001, or a millionth of
     // its own length of 28, 0.000028.
+    let line = [m(0.0, 2.0), m(0.0, 5.0), m(0.0, 30.0)];
     assert!(on_axis(&line, Vec3::ZERO, Vec3::Z * 2.0));
     assert!(on_axis(&[m(2e-5, 2.0), m(0.0, 30.0)], Vec3::ZERO, Vec3::Z));
     assert!(!on_axis(&[m(4e-5, 2.0), m(0.0, 30.0)], Vec3::ZERO, Vec3::Z));
@@ -874,17 +861,6 @@ fn an_axis_is_a_straight_curve_and_a_curve_on_it_is_no_profile() {
     assert!(!on_axis(&line, Vec3::X, Vec3::Z));
     assert!(!on_axis(&line, Vec3::ZERO, Vec3::ZERO));
     assert!(!on_axis(&[], Vec3::ZERO, Vec3::Z));
-    // A stated axis is its point and the unit direction: (0, 6, 8) is 10 long.
-    let stated = stated_axis(Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 6.0, 8.0));
-    let (origin, unit) = stated.unwrap();
-    assert_eq!(origin, Vec3::new(1.0, 2.0, 3.0));
-    assert!(near(unit, Vec3::new(0.0, 0.6, 0.8)));
-    assert_eq!(stated_axis(Vec3::ZERO, Vec3::ZERO), None);
-    assert_eq!(stated_axis(Vec3::new(f64::NAN, 0.0, 0.0), Vec3::Z), None);
-    assert_eq!(
-        stated_axis(Vec3::ZERO, Vec3::new(0.0, f64::INFINITY, 0.0)),
-        None
-    );
     // How far points reach from an axis: (3, 4, 7) lies 5 from the Z axis and (1, 0, -2) lies
     // 1 from it; from the line along Z through (3, 4, 0) the second lies sqrt(4 + 16) = 4.472136.
     let points = [Vec3::new(3.0, 4.0, 7.0), Vec3::new(1.0, 0.0, -2.0)];
@@ -893,4 +869,292 @@ fn an_axis_is_a_straight_curve_and_a_curve_on_it_is_no_profile() {
     assert!((beside - 4.472_136).abs() < 1e-6);
     assert!(reach_from_axis(&[], Vec3::ZERO, Vec3::Z).abs() < 1e-300);
     assert!(reach_from_axis(&points, Vec3::ZERO, Vec3::ZERO).abs() < 1e-300);
+}
+
+#[test]
+fn an_open_profile_that_crosses_or_touches_itself_is_refused() {
+    let refused = |points: &[Vec3], tolerance: f64| {
+        let path = Path {
+            points,
+            pieces: &[],
+            tolerance,
+            forward: true,
+        };
+        revolved(&[path], None, &about_z(360.0, 8, 8)).map(|built| built.poles)
+    };
+    // Out, back and out again across the way out: the first and the third side cross at
+    // (15, 5).
+    let crossed = [m(10.0, 0.0), m(20.0, 10.0), m(10.0, 10.0), m(20.0, 0.0)];
+    assert_eq!(refused(&crossed, 0.0), Err(Refused::MeetsItself));
+    // A hook whose end lies on its own first side, at (15, 0); it is no profile either as two
+    // curves, the second drawn against the chain.
+    let touching = [m(10.0, 0.0), m(20.0, 0.0), m(20.0, 10.0), m(15.0, 0.0)];
+    assert_eq!(refused(&touching, 0.0), Err(Refused::MeetsItself));
+    let halves = [
+        touching[..2].to_vec(),
+        vec![touching[3], touching[2], touching[1]],
+    ];
+    let mut paths = polylines(&halves, true);
+    paths[1].forward = false;
+    assert_eq!(
+        revolved(&paths, None, &about_z(360.0, 8, 8)).map(|built| built.poles),
+        Err(Refused::MeetsItself)
+    );
+    // The hook ending 1 short of that side meets nothing.
+    let hook = [m(10.0, 0.0), m(20.0, 0.0), m(20.0, 10.0), m(15.0, 1.0)];
+    assert_eq!(refused(&hook, 0.0), Ok(0));
+    // An open profile has no side from its last point back to its first: on this N that side
+    // would cross the diagonal at (15, 5).
+    let letter = [m(10.0, 0.0), m(10.0, 10.0), m(20.0, 0.0), m(20.0, 10.0)];
+    assert_eq!(refused(&letter, 0.0), Ok(0));
+    // Chords that lie up to 0.5 from their curves touch within 1 of one another, unless the
+    // chain between them is a thin tip. This one runs up from (10, 0), 20 across and back down
+    // to end 0.6 above the side it started with; from its last side back to its first there is
+    // no chain, and so no tip.
+    let curl = [
+        m(10.0, 0.0),
+        m(12.0, 0.0),
+        m(12.0, 20.0),
+        m(8.0, 20.0),
+        m(8.0, 0.6),
+        m(10.5, 0.6),
+    ];
+    assert_eq!(refused(&curl, 0.5), Err(Refused::MeetsItself));
+    assert_eq!(refused(&curl, 0.0), Ok(0));
+    // A thin tip of an open profile is none that touches: 20 out, round a tip 0.6 wide and
+    // back beside the way out.
+    let tip = [
+        m(10.0, 0.0),
+        m(30.0, 0.0),
+        m(30.2, 0.3),
+        m(30.0, 0.6),
+        m(10.0, 0.6),
+    ];
+    assert_eq!(refused(&tip, 0.5), Ok(0));
+}
+
+/// The curve of the smooth `pieces` through `points`, its chords up to 0.35 from it.
+fn smooth<'a>(points: &'a [Vec3], pieces: &'a [Piece], forward: bool) -> Path<'a> {
+    Path {
+        points,
+        pieces,
+        tolerance: 0.35,
+        forward,
+    }
+}
+
+#[test]
+fn a_pole_is_pointed_by_the_direction_of_its_curve_and_not_of_its_first_chord() {
+    // The half circle as six chords of 30 degrees. Its first chord leaves the axis at 75
+    // degrees, which with its mirror image is a corner of 30 degrees; the circle itself leaves
+    // square to the axis, and that is no corner at all.
+    let arc = half_circle(6);
+    let whole = [Piece {
+        last: 6,
+        tangents: [Vec3::X, -Vec3::X],
+    }];
+    let mut request = about_z(360.0, 6, 8);
+    request.corner_angle = 20.0;
+    // Eight rings of the stations 1 to 5, and a pole with one quad to each quarter at each end.
+    let ball = revolved(&[smooth(&arc, &whole, true)], None, &request).unwrap();
+    assert_eq!(ball.poles, 2);
+    assert!(ball.cage.corners.is_empty());
+    assert_eq!(
+        (ball.cage.points.len(), ball.cage.faces.len()),
+        (8 * 5 + 2, 8 * 4 + 2 * 4)
+    );
+    // The same chords as a polyline are a profile with those corners: both poles stay.
+    let chords = turn(std::slice::from_ref(&arc), &request).unwrap();
+    assert_eq!(chords.cage.corners.len(), 2);
+    // The half disc, which loses its side on the axis, leaves the axis as its arc does, whether
+    // the arc or the side is drawn first.
+    let side = [vec![m(0.0, 20.0), m(0.0, 0.0)]];
+    let line = polylines(&side, true);
+    for paths in [
+        [smooth(&arc, &whole, true), line[0]],
+        [line[0], smooth(&arc, &whole, true)],
+    ] {
+        let disc = revolved(&paths, None, &request).unwrap();
+        assert_eq!(disc.poles, 2);
+        assert!(disc.cage.corners.is_empty());
+    }
+    // A quarter of the circle up to (10, 10) and a line from there to the axis at (0, 25): the
+    // line arrives at 33.7 degrees to the axis, a corner of 112.6 degrees that stays, and the
+    // arc leaves square to it. Only the pole at (0, 25) is fixed, whichever way it is drawn.
+    let quarter = [
+        on_half_circle(0.0),
+        on_half_circle(30.0),
+        on_half_circle(60.0),
+        on_half_circle(90.0),
+    ];
+    let piece = [Piece {
+        last: 3,
+        tangents: [Vec3::X, Vec3::Z],
+    }];
+    let roof = [m(10.0, 10.0), m(0.0, 25.0)];
+    let straight = |forward| Path {
+        points: &roof,
+        pieces: &[],
+        tolerance: 0.0,
+        forward,
+    };
+    for paths in [
+        [smooth(&quarter, &piece, true), straight(true)],
+        [straight(false), smooth(&quarter, &piece, false)],
+    ] {
+        let drop = revolved(&paths, None, &request).unwrap();
+        assert_eq!(drop.poles, 2);
+        let fixed: Vec<Vec3> = drop
+            .cage
+            .corners
+            .iter()
+            .map(|&c| drop.cage.points[c])
+            .collect();
+        assert_eq!(fixed.len(), 1);
+        assert!(near(fixed[0], m(0.0, 25.0)), "{fixed:?}");
+    }
+}
+
+#[test]
+fn a_positive_angle_turns_toward_the_side_given_whichever_way_the_axis_points() {
+    // A line of 20 at radius 10 on +X, a quarter turn in four steps: the last of five rings of
+    // three starts on the corner (10, 0, 0) turned by 90 degrees.
+    let paths = [vec![m(10.0, 0.0), m(10.0, 20.0)]];
+    let last_ring = |direction: Vec3, toward: Option<Vec3>, angle: f64| {
+        let mut request = about_z(angle, 2, 4);
+        request.direction = direction;
+        let cage = revolved(&polylines(&paths, true), toward, &request)
+            .unwrap()
+            .cage;
+        // Faces point away from the axis however it is turned.
+        for face in &cage.faces {
+            let at: Vec<Vec3> = face.iter().map(|&index| cage.points[index]).collect();
+            let centre = (at[0] + at[1] + at[2] + at[3]) * 0.25;
+            let away = Vec3::new(centre.x, centre.y, 0.0);
+            assert!((at[2] - at[0]).cross(at[3] - at[1]).dot(away) > 0.0);
+        }
+        // An end of the line, whichever: where it lies seen along the axis.
+        Vec3::new(cage.points[12].x, cage.points[12].y, 0.0)
+    };
+    let (left, right) = (Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, -10.0, 0.0));
+    // Without a side it turns right-handed about the axis as given: from +X to +Y about +Z,
+    // and to -Y about -Z.
+    assert!(near(last_ring(Vec3::Z, None, 90.0), left));
+    assert!(near(last_ring(-Vec3::Z, None, 90.0), right));
+    // Toward +Y it ends on +Y about either, and toward -Y on -Y; a negative angle turns away
+    // from that side.
+    for direction in [Vec3::Z, -Vec3::Z] {
+        assert!(near(last_ring(direction, Some(Vec3::Y), 90.0), left));
+        assert!(near(
+            last_ring(direction, Some(-Vec3::Y * 3.0), 90.0),
+            right
+        ));
+        assert!(near(last_ring(direction, Some(Vec3::Y), -90.0), right));
+    }
+    // A closed profile turned toward either side is the same solid, faces outward: a quarter
+    // of the ring of the first test with closed ends.
+    let ring = |toward: Option<Vec3>| {
+        let request = about_z(90.0, 12, 4);
+        volume(
+            &revolved(&polylines(&rectangle(), true), toward, &request)
+                .unwrap()
+                .cage,
+        )
+    };
+    let plain = ring(None);
+    assert!(plain > 4000.0, "{plain}");
+    assert!((ring(Some(Vec3::Y)) - plain).abs() < 1e-8);
+    assert!((ring(Some(-Vec3::Y)) - plain).abs() < 1e-8);
+}
+
+#[test]
+fn rings_closer_together_than_two_points_may_be_are_refused() {
+    // A line at radius 1 turned by 0.001 degrees, 0.0000174533 of arc: in 128 steps the rings
+    // lie 0.000000136 apart, and in 256 steps 0.000000068, less than the 0.0000001 between two
+    // points.
+    let paths = [vec![m(1.0, 0.0), m(1.0, 20.0)]];
+    let poles = |around: usize| turn(&paths, &about_z(0.001, 4, around)).map(|built| built.poles);
+    assert_eq!(poles(128), Ok(0));
+    assert_eq!(poles(256), Err(Refused::Crowded));
+    // It is the station nearest the axis that counts: this line slants in from radius 3 to 1.
+    let slanted = [vec![m(3.0, 0.0), m(1.0, 20.0)]];
+    let poles = turn(&slanted, &about_z(0.001, 4, 256)).map(|built| built.poles);
+    assert_eq!(poles, Err(Refused::Crowded));
+    // Twice as far out, 256 rings are as far apart as 128 at radius 1.
+    let wide = [vec![m(2.0, 0.0), m(2.0, 20.0)]];
+    let poles = turn(&wide, &about_z(0.001, 4, 256)).map(|built| built.poles);
+    assert_eq!(poles, Ok(0));
+}
+
+#[test]
+fn the_controls_settle_as_closely_wherever_on_the_axis_its_point_lies() {
+    // The ball of the half circle about the same axis, given by a point of it 90000 below the
+    // ball: its surface passes through the stations within the same 0.000000001. Measured
+    // by how far the ball lies from that point, it would be left 0.00000009 off them.
+    let paths = [half_circle(512)];
+    let mut request = about_z(360.0, 16, 16);
+    request.origin = m(0.0, -90_000.0);
+    let cage = turn(&paths, &request).unwrap().cage;
+    let surface = limit_points(&cage);
+    for ring in 0..16 {
+        for column in 0..13 {
+            let station = on_half_circle(11.25 * (column + 2) as f64);
+            let expected = turned(station, 22.5 * ring as f64);
+            assert!(
+                near(surface[ring * 13 + column], expected),
+                "{ring} {column}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_turn_takes_no_more_quads_than_it_may_have() {
+    // The ring of the first test has 16 x 12 quads.
+    let poles = |paths: &[Vec<Vec3>], request: &Turn, faces: usize| {
+        let request = Turn { faces, ..*request };
+        turn(paths, &request).map(|built| built.poles)
+    };
+    let ring = about_z(360.0, 12, 16);
+    assert_eq!(poles(&rectangle(), &ring, 192), Ok(0));
+    assert_eq!(poles(&rectangle(), &ring, 191), Err(Refused::Faces(192)));
+    // With closed ends a quarter of it has 4 x 12 and 8 at each end, and the half circle has
+    // 16 x 12 and the 16 of the grid at each pole.
+    let quarter = about_z(90.0, 12, 4);
+    assert_eq!(poles(&rectangle(), &quarter, 64), Ok(0));
+    assert_eq!(poles(&rectangle(), &quarter, 63), Err(Refused::Faces(64)));
+    let ball = about_z(360.0, 16, 16);
+    assert_eq!(poles(&[half_circle(512)], &ball, 224), Ok(2));
+    assert_eq!(
+        poles(&[half_circle(512)], &ball, 223),
+        Err(Refused::Faces(224))
+    );
+}
+
+#[test]
+fn a_point_along_a_measured_polyline_is_found_by_its_arc_length() {
+    // 3 along X, a chord without length, and 4 along Y.
+    let points = [
+        Vec3::ZERO,
+        Vec3::new(3.0, 0.0, 0.0),
+        Vec3::new(3.0, 0.0, 0.0),
+        Vec3::new(3.0, 4.0, 0.0),
+    ];
+    let measured = Measured::new(&points);
+    let at = |length: f64| measured.along(length).unwrap();
+    assert_eq!(at(0.0), Vec3::ZERO);
+    assert_eq!(at(1.5), Vec3::new(1.5, 0.0, 0.0));
+    assert_eq!(at(3.0), Vec3::new(3.0, 0.0, 0.0));
+    assert_eq!(at(5.0), Vec3::new(3.0, 2.0, 0.0));
+    assert_eq!(at(7.0), Vec3::new(3.0, 4.0, 0.0));
+    // Beyond either end it is that end.
+    assert_eq!(at(-1.0), Vec3::ZERO);
+    assert_eq!(at(9.0), Vec3::new(3.0, 4.0, 0.0));
+    assert_eq!(Measured::new(&points[..1]).along(1.0), Some(Vec3::ZERO));
+    assert_eq!(Measured::new(&[]).along(0.0), None);
+    // A chord without length at the start is passed over.
+    let stalled = [Vec3::ZERO, Vec3::ZERO, Vec3::new(2.0, 0.0, 0.0)];
+    let measured = Measured::new(&stalled);
+    assert_eq!(measured.along(0.0), Some(Vec3::ZERO));
+    assert_eq!(measured.along(1.0), Some(Vec3::new(1.0, 0.0, 0.0)));
 }

@@ -13,8 +13,10 @@ use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct RevolveSettings {
-    /// The angle in degrees, 0.001 to 360 either way. A positive angle turns right-handed about
-    /// the axis; 360 closes on itself.
+    /// The angle in degrees, 0.001 to 360 either way. A positive angle turns the profile to the
+    /// side of its sketch plane that the plane's normal points to, whichever way the axis
+    /// points, as a solid Revolve does; a profile of CAD edges turns right-handed about the
+    /// axis ([`TurnAxis`]). 360 closes on itself.
     pub angle: f64,
     /// Half of the angle to each side of the profile.
     pub symmetric: bool,
@@ -38,6 +40,19 @@ impl Default for RevolveSettings {
     }
 }
 
+/// The axis a profile turns about, where the profile lies.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TurnAxis {
+    /// A point of the axis.
+    pub origin: Vec3,
+    /// Its direction, of any length.
+    pub direction: Vec3,
+    /// The normal of the sketch plane the profile is drawn in, which a positive angle turns the
+    /// profile toward. `None` for a profile of CAD edges, which a positive angle turns
+    /// right-handed about `direction`.
+    pub toward: Option<Vec3>,
+}
+
 impl RevolveSettings {
     fn turn(&self, origin: Vec3, direction: Vec3) -> Turn {
         Turn {
@@ -49,6 +64,7 @@ impl RevolveSettings {
             around: self.around,
             corner_angle: self.corner_angle,
             caps: self.caps,
+            faces: MAX_CAGE_FACES,
         }
     }
 
@@ -66,21 +82,20 @@ impl RevolveSettings {
     }
 
     /// The cage of the profile that `chains` join from `edges`, a prepared source's edges and
-    /// its chains, turned about the axis through `origin` along `direction`. A chain that lies
-    /// on the axis is the axis drawn beside the profile and is left out; one chain is left.
-    /// `pieces` has the smooth pieces of an edge under its key; an edge without any is a
-    /// polyline. The points of the edges lie on the profile's curves, and the chords between
-    /// them at most `tolerance` from those.
+    /// its chains, turned about `axis`. A chain that lies on the axis is the axis drawn beside
+    /// the profile and is left out; one chain is left. `pieces` has the smooth pieces of an
+    /// edge under its key; an edge without any is a polyline. The points of the edges lie on
+    /// the profile's curves, and the chords between them at most `tolerance` from those.
     pub fn build(
         &self,
         edges: &[PathEdge],
         chains: &[Chain],
         pieces: &BTreeMap<String, Vec<Piece>>,
         tolerance: f64,
-        origin: Vec3,
-        direction: Vec3,
+        axis: &TurnAxis,
     ) -> Result<Cage> {
         self.validate()?;
+        let TurnAxis { origin, direction, toward } = *axis;
         let on_axis = |chain: &&Chain| {
             let lies = |&(edge, _): &(usize, bool)| edges.get(edge).is_some_and(|edge| cage_profile::on_axis(&edge.points, origin, direction));
             !chain.edges.is_empty() && chain.edges.iter().all(lies)
@@ -93,10 +108,7 @@ impl RevolveSettings {
             });
         };
         let paths = profile_cage::paths(edges, chain, pieces, tolerance)?;
-        let built = cage_profile::revolved(&paths, &self.turn(origin, direction)).map_err(refusal)?;
-        if built.cage.faces.len() > MAX_CAGE_FACES {
-            return Err(too_many("this turn has", built.cage.faces.len()));
-        }
+        let built = cage_profile::revolved(&paths, toward, &self.turn(origin, direction)).map_err(refusal)?;
         profile_cage::cage(built.cage)
     }
 }
@@ -128,6 +140,7 @@ fn refusal(refused: Refused) -> super::SubdivisionError {
         Refused::TwoPoles => bad("a profile that meets the axis at both ends needs at least 3 segments"),
         Refused::PoleCaps => bad("closed ends need a profile that stays off the axis: turn Close ends off, or make a full turn"),
         Refused::Settle => bad("the controls near the axis did not settle: change the segment counts"),
+        Refused::Faces(faces) => too_many("this turn has", faces),
         other => profile_cage::refusal(other),
     }
 }
@@ -160,8 +173,13 @@ mod tests {
         edge("arc", &(0..=512).map(point).collect::<Vec<_>>())
     }
 
+    /// The Z axis through `origin` along `direction`, for a profile of edges.
+    fn axis(origin: Vec3, direction: Vec3) -> TurnAxis {
+        TurnAxis { origin, direction, toward: None }
+    }
+
     fn about_z(settings: &RevolveSettings, edges: &[PathEdge], chains: &[Chain]) -> Result<Cage> {
-        settings.build(edges, chains, &polylines(), 0.0, Vec3::ZERO, Vec3::Z)
+        settings.build(edges, chains, &polylines(), 0.0, &axis(Vec3::ZERO, Vec3::Z))
     }
 
     fn message(result: Result<Cage>) -> String {
@@ -192,7 +210,7 @@ mod tests {
         assert!(cage.points[208].dist(Vec3::ZERO) < 0.3 && cage.points[217].dist(Vec3::new(0.0, 0.0, 20.0)) < 0.3);
         assert_eq!(about_z(&settings, &edges, &[line.clone(), arc.clone()]).unwrap(), cage);
         // The axis may run either way and start anywhere on its line.
-        let other = settings.build(&edges, &[arc.clone(), line.clone()], &polylines(), 0.0, Vec3::new(0.0, 0.0, 7.0), Vec3::Z * 2.0).unwrap();
+        let other = settings.build(&edges, &[arc.clone(), line.clone()], &polylines(), 0.0, &axis(Vec3::new(0.0, 0.0, 7.0), Vec3::Z * 2.0)).unwrap();
         assert_eq!(other.faces, cage.faces);
         assert!(other.points.iter().zip(&cage.points).all(|(a, b)| a.dist(*b) < 1e-8));
         // The axis alone is no profile, and neither is nothing.
@@ -261,6 +279,135 @@ mod tests {
     }
 
     #[test]
+    fn a_sketch_profile_turns_toward_the_normal_of_its_plane_whichever_way_the_axis_points() {
+        // The line at radius 10 on +X, a quarter of the way round in four steps: where the last
+        // of the five rings of three lies, seen along the axis. Its sketch plane is that of X
+        // and Z, with +Y or -Y for its normal.
+        let line = [edge("line", &[[10.0, 0.0], [10.0, 20.0]])];
+        let whole = chain(&[(0, true)], false);
+        let quarter = |angle: f64| RevolveSettings { angle, segments: 2, around: 4, ..Default::default() };
+        let ends_at = |direction: Vec3, toward: Option<Vec3>, angle: f64| {
+            let axis = TurnAxis { origin: Vec3::ZERO, direction, toward };
+            let cage = quarter(angle).build(&line, std::slice::from_ref(&whole), &polylines(), 0.0, &axis).unwrap();
+            Vec3::new(cage.points[12].x, cage.points[12].y, 0.0)
+        };
+        let (left, right) = (Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, -10.0, 0.0));
+        for direction in [Vec3::Z, -Vec3::Z] {
+            assert!(ends_at(direction, Some(Vec3::Y), 90.0).dist(left) < 1e-9);
+            assert!(ends_at(direction, Some(-Vec3::Y), 90.0).dist(right) < 1e-9);
+            assert!(ends_at(direction, Some(Vec3::Y), -90.0).dist(right) < 1e-9);
+        }
+        // Edges have no such normal: they turn right-handed about the axis as it points.
+        assert!(ends_at(Vec3::Z, None, 90.0).dist(left) < 1e-9);
+        assert!(ends_at(-Vec3::Z, None, 90.0).dist(right) < 1e-9);
+    }
+
+    /// The point at radius `r` and height `z`, `degrees` round the Z axis from +X toward +Y.
+    fn at(r: f64, z: f64, degrees: f64) -> Vec3 {
+        let (sin, cos) = cad_geom::det::sin_cos(degrees.to_radians());
+        Vec3::new(r * cos, r * sin, z)
+    }
+
+    /// Asserts that the Form's surface has its point of vertex `index` at `expected`.
+    fn passes(limit: &[Vec3], index: usize, expected: Vec3, within: f64) {
+        assert!(limit[index].dist(expected) < within, "vertex {index}: {:?}, expected {expected:?}", limit[index]);
+    }
+
+    #[test]
+    fn the_surface_a_form_evaluates_passes_through_the_stations_of_a_revolved_profile() {
+        // The cage is solved in cad-geom with its own rule for how each vertex is weighed. The
+        // points here are the Form's (`Cage::limit_vertices`): they lie on the stations, which
+        // are worked out by hand below.
+        let whole = chain(&[(0, true)], false);
+        // How far out of a pole's grid of 2 by 2 its inner node lies: sqrt(1/4 + 1/4 - 1/16).
+        let inner = 0.4375_f64.sqrt();
+
+        // The ball: sixteen rings of the stations 2 to 14 of the half circle, 11.25 degrees
+        // apart, then at each pole the pole, and every 45 degrees a node on a spoke, half way
+        // to the rim, or one inside a quarter.
+        let ball = about_z(&RevolveSettings::default(), &[half_circle()], std::slice::from_ref(&whole)).unwrap();
+        let limit = ball.limit_vertices().unwrap();
+        assert_eq!(limit.len(), 16 * 13 + 2 * 9);
+        let on_arc = |degrees: f64, turned: f64| {
+            let (sin, cos) = cad_geom::det::sin_cos(degrees.to_radians());
+            at(10.0 * sin, 10.0 - 10.0 * cos, turned)
+        };
+        for ring in 0..16 {
+            for column in 0..13 {
+                passes(&limit, ring * 13 + column, on_arc(11.25 * (column + 2) as f64, 22.5 * ring as f64), 1e-9);
+            }
+        }
+        for (pole, from_pole) in [(208, 1.0), (217, -1.0)] {
+            let up = |degrees: f64| if from_pole > 0.0 { degrees } else { 180.0 - degrees };
+            passes(&limit, pole, on_arc(up(0.0), 0.0), 1e-9);
+            for step in 0..8 {
+                // A spoke's node is a point of the 512 chords; one inside lies on a chord, up
+                // to 10 (1 - cos(180 / 1024 degrees)) = 0.00005 inside the circle.
+                let (out, within) = if step % 2 == 0 { (11.25, 1e-9) } else { (22.5 * inner, 1e-4) };
+                passes(&limit, pole + 1 + step, on_arc(up(out), 45.0 * step as f64), within);
+            }
+        }
+
+        // The cone of the test above: 5 segments of 2 along its base and 11 up its slant of
+        // sqrt 500, each g = 2.032789 long. Beside the tip come the stations at 1, 2, 4, 8, 16
+        // and 32 times c = g / 64 = 0.031762 from it. The rings run from the base at radius 4
+        // to the station 2 c from the tip: the base at 4, 6, 8 and its corner at 10, ten
+        // stations up the slant, and those at 32 c down to 2 c.
+        let cone = [edge("cone", &[[0.0, 0.0], [10.0, 0.0], [0.0, 20.0]])];
+        let limit = about_z(&RevolveSettings::default(), &cone, std::slice::from_ref(&whole)).unwrap().limit_vertices().unwrap();
+        assert_eq!(limit.len(), 16 * 19 + 2 * 9);
+        let slant = 500.0_f64.sqrt();
+        let (g, root) = (slant / 11.0, 5.0_f64.sqrt());
+        let c = g / 64.0;
+        // The point of the slant `d` from the tip: (1, -2) / sqrt 5 leads down it.
+        let from_tip = |d: f64, turned: f64| at(d / root, 20.0 - 2.0 * d / root, turned);
+        let station = |column: usize, turned: f64| match column {
+            0..=3 => at(4.0 + 2.0 * column as f64, 0.0, turned),
+            4..=13 => from_tip(slant - g * (column - 3) as f64, turned),
+            _ => from_tip(c * f64::from(1 << (19 - column)), turned),
+        };
+        for ring in 0..16 {
+            for column in 0..19 {
+                passes(&limit, ring * 19 + column, station(column, 22.5 * ring as f64), 1e-9);
+            }
+        }
+        // The foot on the axis and the nodes round it at radius 2 and 4 sqrt(7/16); the tip
+        // and the nodes round it c and 2 c sqrt(7/16) down the slant.
+        passes(&limit, 304, Vec3::ZERO, 1e-9);
+        passes(&limit, 313, Vec3::new(0.0, 0.0, 20.0), 1e-9);
+        for step in 0..8 {
+            let out = if step % 2 == 0 { 0.5 } else { inner };
+            passes(&limit, 305 + step, at(4.0 * out, 0.0, 45.0 * step as f64), 1e-9);
+            passes(&limit, 314 + step, from_tip(2.0 * c * out, 45.0 * step as f64), 1e-9);
+        }
+
+        // A quarter turn of the slant alone, from (10, 0) up to the tip, in 4 segments of
+        // g = sqrt 500 / 4 and 4 steps: a sheet whose pole stays. Beside the tip come the
+        // stations at 1, 2, 4 ... 64 times c = g / 128; five rings of the four stations of
+        // the slant and those at 64 c down to 2 c, then the tip, a node c down each end of the
+        // sheet and one inside.
+        let side = [edge("side", &[[10.0, 0.0], [0.0, 20.0]])];
+        let quarter = RevolveSettings { angle: 90.0, segments: 4, around: 4, ..Default::default() };
+        let limit = about_z(&quarter, &side, &[whole]).unwrap().limit_vertices().unwrap();
+        assert_eq!(limit.len(), 5 * 10 + 4);
+        let g = slant / 4.0;
+        let c = g / 128.0;
+        let station = |column: usize, turned: f64| match column {
+            0..=3 => from_tip(slant - g * column as f64, turned),
+            _ => from_tip(c * f64::from(1 << (10 - column)), turned),
+        };
+        for ring in 0..5 {
+            for column in 0..10 {
+                passes(&limit, ring * 10 + column, station(column, 22.5 * ring as f64), 1e-9);
+            }
+        }
+        passes(&limit, 50, Vec3::new(0.0, 0.0, 20.0), 1e-9);
+        passes(&limit, 51, from_tip(c, 0.0), 1e-9);
+        passes(&limit, 52, from_tip(2.0 * c * inner, 45.0), 1e-9);
+        passes(&limit, 53, from_tip(c, 90.0), 1e-9);
+    }
+
+    #[test]
     fn refusals_name_what_the_profile_the_axis_or_the_settings_lack() {
         let line = [edge("line", &[[10.0, 0.0], [10.0, 20.0]])];
         let whole = chain(&[(0, true)], false);
@@ -283,7 +430,7 @@ mod tests {
         assert!(RevolveSettings { angle: -360.0, ..Default::default() }.validate().is_ok());
         assert!(RevolveSettings { angle: 180.0, around: 1, segments: 1, ..Default::default() }.validate().is_ok());
         // The axis: no direction.
-        let no_axis = message(settings.build(&line, std::slice::from_ref(&whole), &polylines(), 0.0, Vec3::ZERO, Vec3::ZERO));
+        let no_axis = message(settings.build(&line, std::slice::from_ref(&whole), &polylines(), 0.0, &axis(Vec3::ZERO, Vec3::ZERO)));
         assert!(no_axis.contains("the axis needs a finite point and a direction"), "{no_axis}");
         // The profile: across the axis, just off it, touching it between its ends.
         let across = [edge("across", &[[-5.0, 0.0], [10.0, 20.0]])];
@@ -300,6 +447,13 @@ mod tests {
         let one = RevolveSettings { segments: 1, ..Default::default() };
         let said = refused(&one, &bent);
         assert!(said.contains("divide it into 2 parts") && said.contains("at least 2 segments"), "{said}");
+        // An open profile that crosses itself, at (15, 5), and rings that fall together: a
+        // thousandth of a degree in 256 steps at radius 1 is 0.00000007 from ring to ring.
+        let crossed = [edge("crossed", &[[10.0, 0.0], [20.0, 10.0], [10.0, 10.0], [20.0, 0.0]])];
+        assert!(refused(&settings, &crossed).contains("crosses or touches itself"));
+        let sliver = RevolveSettings { angle: 0.001, around: 256, segments: 4, ..Default::default() };
+        let near = [edge("near", &[[1.0, 0.0], [1.0, 5.0]])];
+        assert!(refused(&sliver, &near).contains("of the revolved profile fall together"));
         // A closed profile: out and back along one line, crossing itself, with a side on the axis
         // and closed ends on a partial turn, with a sharp corner that turns inward.
         let closed = chain(&[(0, true)], true);

@@ -154,9 +154,7 @@ pub struct Extrude {
 /// One profile of sketch curves or CAD edges, open or closed, turned about an axis in its plane.
 /// At most 128 curves or edges in one half-plane beside the axis. The profile may meet the axis
 /// at its ends, or along one whole side when it is closed; a curve that lies on the axis is the
-/// axis drawn beside the profile and is left out. The axis is one of: a straight sketch line
-/// (`axis_curve`), a straight CAD edge (`axis_edge`), or a line through a point
-/// (`axis_direction`). Without any, the open Form keeps the axis it has.
+/// axis drawn beside the profile and is left out.
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Revolve {
@@ -164,21 +162,16 @@ pub struct Revolve {
     pub curves: Option<Vec<String>>,
     pub body: Option<String>,
     pub edges: Option<Vec<usize>>,
-    /// The sketch of the axis line. Without it, `axis_curve` is a curve of the profile's sketch.
-    pub axis_sketch: Option<u64>,
-    /// One straight sketch line, a construction line included: the axis runs from its start to
-    /// its end.
-    pub axis_curve: Option<String>,
-    /// The body of the axis edge. Without it, `axis_edge` is an edge of the profile's body.
-    pub axis_body: Option<String>,
-    /// One straight edge, by its index.
-    pub axis_edge: Option<usize>,
-    /// A point of a stated axis in world mm (the origin).
-    pub axis_origin: Option<[f64; 3]>,
-    /// The direction of a stated axis in world coordinates, of any length.
-    pub axis_direction: Option<[f64; 3]>,
-    /// Degrees, 0.001..360 either way (360). A positive angle turns right-handed about the axis;
-    /// 360 closes on itself.
+    /// The axis to turn about, as `solid.revolve` takes its own, a construction line of the
+    /// sketch included. A profile drawn in a sketch takes an axis in the sketch's plane. A
+    /// profile of CAD edges or 3D sketch curves has no such plane: it takes an edge or face, a
+    /// construction axis, X, Y, Z, `{sketch, curve}` or `{origin, dir}`. Without an axis, the
+    /// open Form keeps the one it has.
+    pub axis: Option<super::types::RevolveAxis>,
+    /// Degrees, 0.001..360 either way (360). A positive angle turns a profile drawn in a sketch
+    /// out of the sketch plane towards the side the sketch's normal points, whichever way the
+    /// axis points, as `solid.revolve` does; a profile of CAD edges or 3D sketch curves turns
+    /// right-handed about the axis. 360 closes on itself.
     pub angle: Option<f64>,
     /// Half of the angle to each side of the profile (false).
     pub symmetric: Option<bool>,
