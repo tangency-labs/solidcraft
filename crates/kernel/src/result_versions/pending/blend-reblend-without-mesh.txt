@@ -1,0 +1,1 @@
+blend: a later round at a corner where earlier rounds meet no longer meshes the body before them, so a body whose mesh failed is blended rather than refused, and an earlier round's edge with no curve, where SMLib's edges are not numbered as the body's, is refused by name rather than picked at a mesh polyline's middle (#34807)

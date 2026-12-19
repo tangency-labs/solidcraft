@@ -280,8 +280,8 @@ mod imp {
     /// stands off the edge by up to the mesh's chord, and can lie nearer another edge than its
     /// own: on a 1000 mm plate hollowed to a 0.24 mm wall (#24999), the 2 mm chord's middle of the
     /// top rim at the plate's tip lay nearer the rim of the cavity 0.24 mm in and down, and SMLib
-    /// chamfered that. `None` for an edge with no curve to evaluate: the caller keeps the
-    /// polyline's middle.
+    /// chamfered that. `None` for an edge with no curve to evaluate: [`resolve`] keeps the
+    /// polyline's middle, [`reblend`] refuses the edge.
     fn exact_middle(body: &Body, i: usize) -> Option<Vec3> {
         let (eval, [t0, t1]) = edge_curve(body, i)?;
         eval.point(t0 + (t1 - t0) * 0.5)
@@ -454,28 +454,44 @@ mod imp {
     /// corners on and the new edges in one, with its history over `body`, the body the later
     /// round was given ([`crate::blend_corner::rebase`]), and whether each new edge (in
     /// `later`'s order) was removed whole by a larger, overflowing round. Each Turn corner keeps
-    /// the turn choice of the feature that formed or completed it.
+    /// the turn choice of the feature that formed or completed it. The edges are `base`'s by
+    /// index; where SMLib's edges are not numbered as `base`'s, each is picked by the point
+    /// halfway along its curve ([`exact_middle`]), and an edge with no curve to evaluate is
+    /// refused.
     fn reblend(body: &Body, what: &str, later: &crate::blend_corner::Later, turn: Turn) -> Result<(Body, Vec<bool>)> {
         let base = &later.base;
-        let mesh = base.mesh(&crate::MeshTolerance::chord((base.size() * 2e-3).max(1e-3)))?;
+        let count = base.edge_count();
         let mut indices = Vec::with_capacity(later.edges.len());
         let mut points = Vec::with_capacity(later.edges.len());
         let mut radii = Vec::with_capacity(later.edges.len());
         let mut edge_turns = Vec::with_capacity(later.edges.len());
         for (e, r, edge_turn, group) in &later.edges {
-            let line = mesh.edges.get(*e).ok_or_else(|| failed(what, "corner", "an earlier round's edge is not in the body it was made on"))?;
-            let mid = exact_middle(base, *e).unwrap_or_else(|| crate::body::polyline_mid(line).0);
+            if *e >= count {
+                return Err(failed(what, "corner", "an earlier round's edge is not in the body it was made on"));
+            }
             indices.push(*e);
-            points.push([mid.x, mid.y, mid.z]);
+            points.push(exact_middle(base, *e).map(|mid| [mid.x, mid.y, mid.z]));
             radii.push(*r);
             edge_turns.push(solidcraft_smlib::EdgeTurn { turn: smlib_turn(*edge_turn), group: *group });
         }
         sizes_ok(what, &radii)?;
         let tol = pick_tolerance(base);
+        let mut no_curve = false;
         let (out, dropped, _) = run_with(base, what, &indices, BlendInput::Edges, |b, edge_ids| match edge_ids {
             Some(edge_ids) => b.blend_dropping_turns_edges(Blend::Round, turn, &edge_turns, edge_ids, &radii),
-            None => b.blend_dropping_turns(Blend::Round, turn, &edge_turns, &points, &radii, tol),
-        })?;
+            // An edge with no curve to evaluate has no point to pick it by.
+            None => match points.iter().position(Option::is_none) {
+                Some(point) => {
+                    no_curve = true;
+                    Err(SmError::NoMatch { point })
+                }
+                None => {
+                    let points: Vec<[f64; 3]> = points.iter().flatten().copied().collect();
+                    b.blend_dropping_turns(Blend::Round, turn, &edge_turns, &points, &radii, tol)
+                }
+            },
+        })
+        .map_err(|e| if no_curve { failed(what, "corner", "an earlier round's edge has no curve to pick it by") } else { e })?;
         // The new edges are the last of `later.edges`.
         let dropped_new = dropped.get(dropped.len().saturating_sub(later.new_count())..).map(<[bool]>::to_vec).unwrap_or_default();
         let history = out.history().and_then(|h| crate::blend_corner::rebase(h, later, body));
