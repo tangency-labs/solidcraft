@@ -9,7 +9,7 @@ const MAX_INSTANCES: usize = 100_000;
 const MAX_REFERENCES: usize = 4 * MAX_ENTITIES;
 
 /// Surface entities with no reader of their own: a root of one of these is reported, not read.
-const UNREAD_SURFACES: [i64; 11] = [108, 114, 118, 120, 122, 140, 190, 192, 194, 196, 198];
+const UNREAD_SURFACES: [i64; 10] = [108, 114, 120, 122, 140, 190, 192, 194, 196, 198];
 
 /// The parameter index of the surface pointer of an entity that has one: SURF of a face (510),
 /// PTS of a trimmed surface (144), SPTR of a bounded surface (143) and of a curve on a surface
@@ -190,12 +190,12 @@ impl Assembly {
                 let Some(d) = f.des.get(&s) else { continue };
                 match d.typ {
                     143 | 144 => surfaces.push(s),
-                    128 if !self.surface_references.contains(&s) => surfaces.push(s),
+                    128 | 118 if !self.surface_references.contains(&s) => surfaces.push(s),
                     // Used as another entity's surface: it is imported through that entity.
-                    128 => {}
+                    128 | 118 => {}
                     typ if UNREAD_SURFACES.contains(&typ) && !self.surface_references.contains(&s) => {
                         t.warn(format!(
-                            "{}: not imported: only trimmed, bounded and B-spline surfaces are read as surfaces of their own",
+                            "{}: not imported: only trimmed, bounded, B-spline and ruled surfaces are read as surfaces of their own",
                             t.describe(s)
                         ));
                     }
