@@ -919,7 +919,10 @@ fn drive_with_contact_within(
                     if stands != b {
                         set(s, b);
                     }
-                    bracket = Some((lo, b, hits, rest_at == Some(lo)));
+                    // At rest only where the pairs the bracket closes on are: narrowing can find others
+                    // there than the ones first found at rest, still some way off.
+                    let rest = rest_at == Some(lo) && cache.at_rest(&at, &hits)?;
+                    bracket = Some((lo, b, hits, rest));
                     break;
                 }
                 // Past what is left of a frame's checks, the drive stops at the last clear position once it

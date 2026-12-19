@@ -1646,3 +1646,36 @@ fn a_block_resting_flush_on_a_plate_runs_along_it_to_a_wall() {
     assert!(counts::take_narrowed() > 0);
     assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
 }
+
+/// A block 10 x 10 x 10, two of its top edges chamfered, lies flush on a grounded plate and slides 2.6 mm
+/// along x (the even spacing half that) toward a grounded wall 1 mm ahead; 2 mm ahead the plate steps up
+/// half a millimetre. The first stretch ends past the step, where the block is in the plate it rested on at
+/// the start and in the wall; the even spacing's first position finds it in the wall alone, which it was
+/// clear of at the start: the drive closes in on the wall, not stopping where it started.
+#[test]
+fn a_block_resting_on_a_plate_closes_in_on_a_wall_it_meets_within_the_first_even_spacing() {
+    let mut s = Session::default();
+    let plate = ("solid.box", json!({"length": 120, "width": 120, "height": 10, "corner": [-60, -60, 0]}));
+    let step = ("solid.box", json!({"length": 48, "width": 120, "height": 0.5, "corner": [12, -60, 10], "operation": "join"}));
+    part(&mut s, "Plate", &[plate, step]);
+    part(&mut s, "Wall", &[("solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [11, -10, 10.5]}))]);
+    let block = ("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, -5, 10]}));
+    let chamfer = ("solid.chamfer", json!({"edges": [[0, 0, 20], [5, -5, 20]], "distance": 2}));
+    part(&mut s, "Block", &[block, chamfer]);
+    for (name, grounded) in [("Plate", true), ("Wall", true), ("Block", false)] {
+        let id = occurrence(&s, name);
+        run(&mut s, "occurrence.ground", json!({"occurrence": id, "grounded": grounded}));
+    }
+    jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Plate", "Block");
+    run(&mut s, "contact.create", json!({"occurrences": ["Wall", "Block"]}));
+    assert_eq!(flat_pairs(&s), 0);
+    assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
+    let (_, even, r) = checks_of(&mut s, "Joint", 2.6);
+    assert_eq!(even, 2);
+    assert!(stopped_by(&r["stopped_by_contact"], "Wall", "Block"), "{r}");
+    let value = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
+    // Short of it by up to the tolerance of the contact meshes, a thousandth of the block's size (0.017),
+    // not by the even spacing (1.3).
+    assert!(value <= 1.0 + 1e-9 && value >= 1.0 - 0.02, "stopped at {value}, the wall is 1 ahead");
+    assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
+}
