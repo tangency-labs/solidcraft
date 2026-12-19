@@ -7,10 +7,10 @@
 //! - The picked edge moves `distance` outward across the surface: to its geodesic offset
 //!   ([`geodesic_offset`]), each point the end of the geodesic of length `distance` that leaves
 //!   the edge square to it, away from the face (the side the face's outer loop does not wind
-//!   round, its winding the kernel's [`compute_loop_orientation_3d`]). An edge smooth but for
-//!   knots where it is only once differentiable (a rational circle's quarters) is offset piece
-//!   by piece between them; one whose pieces' offsets do not meet (a corner within the edge) is
-//!   refused.
+//!   round, its winding the kernel's [`compute_loop_orientation_3d`]). An edge is offset piece
+//!   by piece between its knots (a rational circle's quarters, a cubic's simple knots: the
+//!   offset's interpolant converges slowly across any of them); one whose pieces' offsets do
+//!   not meet (a corner within the edge) is refused.
 //! - Each neighbouring edge is carried on along the geodesic leaving its end along its end
 //!   tangent ([`geodesic_from`]: on a plane a straight line, as [`super::extend_trim`] carries
 //!   it; on a cylinder a ruling, a circle or a helix) to where it meets the moved edge carried
@@ -677,11 +677,16 @@ fn corner(
 /// geodesics shot there, [`geodesic_offset_between`]: not proved), and each piece whose distance
 /// from `s` is enclosed ([`moved_edge_gap`]) proved within `tol` of it over its whole length: the
 /// face is built again from it, so a piece proved off the surface between the points measured
-/// is refused (one not enclosed is taken on the measured gaps, and counted): piece by piece between the curve's knots where it is at most once
-/// differentiable (as many as its degree less one: a rational circle's quarters, a cubic fit's
-/// Hermite joints), each piece interpolated on its own (an interpolating cubic does not converge
-/// across a jump in the curve's second derivative), joined end to end on the curve's own
-/// parameters. A knot within the tolerance of an end of `ivl` (along the curve) makes no piece.
+/// is refused (one not enclosed is taken on the measured gaps, and counted): piece by piece between
+/// the curve's interior knots, each piece interpolated on its own, joined end to end on the
+/// curve's own parameters. At every knot, not only where the curve is at most once
+/// differentiable (a rational circle's quarters, a cubic fit's Hermite joints): an interpolating
+/// cubic does not converge across a jump in the curve's second derivative, and across a jump in
+/// its third (a cubic's simple knot, the surface's knot line the edge lies on) it converges too
+/// slowly to reach a tenth of the tolerance (#32916: a fit-point loft's edge, its six simple knots
+/// in one piece, still 1.1e-5 off at 1025 stations against a stop of 1e-6; split at them, each
+/// piece within 1.4e-7 at 257). A knot within the tolerance of an end of `ivl` (along the curve)
+/// makes no piece.
 /// Where two pieces' offsets do not meet within the tolerance the curve turns at the knot (a
 /// corner, the offsets `2 d sin(a / 2)` apart for a turn `a`): refused.
 #[allow(clippy::too_many_arguments)]
@@ -698,12 +703,11 @@ fn offset_by_pieces(
     let mut breaks = vec![ivl.min()];
     // the knots of the curve's own form (a conic's are its rational quarters'); one that cannot
     // be read is a failure, not a curve without joints
-    let (knots, mults) = curve.knots(k, Some(ivl))?;
-    let degree = curve.degree()?;
-    for (kn, m) in knots.into_iter().zip(mults) {
-        // where the curve is at most once differentiable: an interpolating cubic converges to
-        // it only on either side
-        if !(kn > ivl.min() && kn < ivl.max() && m + 1 >= degree) {
+    let (knots, _) = curve.knots(k, Some(ivl))?;
+    for kn in knots {
+        // every interior knot: an interpolating cubic converges to the offset only on either
+        // side of a jump in any of its first three derivatives
+        if !(kn > ivl.min() && kn < ivl.max()) {
             continue;
         }
         // farther than the tolerance from either end along the curve (its speed there times
