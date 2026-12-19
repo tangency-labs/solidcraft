@@ -1092,7 +1092,7 @@ fn a_refused_hole_names_the_value_at_fault() {
     let blank = json!({"position": [0, 0, 10], "diameter": 3, "type": "countersink", "cs_diameter": 6, "cs_angle": " "});
     s.execute("solid.hole", &blank).unwrap_or_else(|e| panic!("a blank cs_angle was refused: {e}"));
     let e = refused(json!({"diameter": 6, "type": "countersink", "cs_diameter": 3}));
-    assert!(e.contains("the countersink must be wider than the hole") && !e.contains("angle"), "{e}");
+    assert!(e.contains("the countersink must be at least as wide as the hole") && !e.contains("angle"), "{e}");
     for d in [json!(1e9), json!(-2e12)] {
         let e = refused(json!({"diameter": d}));
         assert!(e.contains("`diameter` must be a number between -1e9 and 1e9") && !e.contains("needs"), "{d}: {e}");

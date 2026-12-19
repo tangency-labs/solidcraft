@@ -745,6 +745,66 @@ fn through_all_counterbore_and_countersink_head_clearance_past_exit_are_refused(
     assert!(err.contains("shallower than the hole"), "clearing depth on BlindCS: {err}");
 }
 
+/// A 60 x 40 x 25 block at `scale`, and the parameters of a hole of diameter 10 right through it
+/// from the middle of its top (#32267).
+fn scaled_block(scale: f64, hole: Value) -> (Session, Value) {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 60.0 * scale, "width": 40.0 * scale, "height": 25.0 * scale, "corner": [0, 0, 0]}));
+    let mut p = json!({"position": [30.0 * scale, 20.0 * scale, 25.0 * scale], "direction": [0, 0, -1], "diameter": 10.0 * scale});
+    p.as_object_mut().unwrap().extend(hole.as_object().unwrap().clone());
+    (s, p)
+}
+
+/// A counterbore exactly as deep as a through hole is refused at every size of part: which side of
+/// the depth the exit is found on by rounding doesn't decide it (#32267). One a little shallower
+/// than the material still builds.
+#[test]
+fn a_counterbore_as_deep_as_a_through_hole_is_refused_at_every_size() {
+    for scale in [0.01, 1.0, 1000.0] {
+        let (mut s, p) = scaled_block(scale, json!({"type": "counterbore", "cb_diameter": 16.0 * scale, "cb_depth": 25.0 * scale}));
+        let err = s.execute("solid.hole", &p).unwrap_err().to_string();
+        assert!(err.contains("shallower than it"), "scale {scale}: {err}");
+        let (mut s, p) = scaled_block(scale, json!({"type": "countersink", "cs_diameter": 16.0 * scale, "head_clearance": 25.0 * scale}));
+        let err = s.execute("solid.hole", &p).unwrap_err().to_string();
+        assert!(err.contains("shallower than the hole"), "scale {scale}: {err}");
+    }
+    for scale in [0.01, 1.0] {
+        let (mut s, p) = scaled_block(scale, json!({"type": "counterbore", "cb_diameter": 16.0 * scale, "cb_depth": (25.0 - 0.00002) * scale}));
+        s.execute("solid.hole", &p).unwrap_or_else(|e| panic!("scale {scale}: {e}"));
+    }
+}
+
+/// A countersink exactly as wide as its hole cuts nothing beside it, so the part is the plain
+/// hole's, 60 * 40 * 25 - 25 * 25 pi, at every size, at the entry and on the far side (#32267).
+/// A narrower one is refused.
+#[test]
+fn a_countersink_as_wide_as_its_hole_builds_the_plain_hole() {
+    for scale in [0.01, 1.0, 1000.0] {
+        let want = (60_000.0 - 625.0 * std::f64::consts::PI) * scale * scale * scale;
+        let same = 10.0 * scale;
+        for hole in [
+            json!({"type": "countersink", "cs_diameter": same}),
+            json!({"type": "countersink", "cs_diameter": same, "head_clearance": 5.0 * scale}),
+            json!({"far": {"type": "countersink", "cs_diameter": same}}),
+            json!({"type": "countersink", "cs_diameter": same, "far": "same"}),
+        ] {
+            let (mut s, p) = scaled_block(scale, hole);
+            s.execute("solid.hole", &p).unwrap_or_else(|e| panic!("scale {scale} {p}: {e}"));
+            let m = run(&mut s, "inspect.measure", json!({}));
+            let volume = m["total"]["volume_mm3"].as_f64().unwrap();
+            assert!((volume - want).abs() <= 1e-9 * want, "scale {scale} {p}: {volume}, not {want}");
+            assert_eq!(m["bodies"][0]["face_types"], json!({"plane": 6, "cylinder": 1}), "scale {scale} {p}: {m}");
+        }
+        for hole in
+            [json!({"type": "countersink", "cs_diameter": 0.999 * same}), json!({"far": {"type": "countersink", "cs_diameter": 0.999 * same}})]
+        {
+            let (mut s, p) = scaled_block(scale, hole);
+            let err = s.execute("solid.hole", &p).unwrap_err().to_string();
+            assert!(err.contains("at least as wide as the hole"), "scale {scale} {p}: {err}");
+        }
+    }
+}
+
 /// #9088: saved 0.55 documents holding out-of-range tip angles or full-depth through-all recesses
 /// still evaluate cleanly without error via `Model::evaluate`.
 #[test]
