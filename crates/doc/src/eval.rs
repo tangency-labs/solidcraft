@@ -6816,9 +6816,13 @@ impl PlacementReads {
     ) {
         use solidcraft_sketch::LinkSource as L;
         match source {
-            L::Edge { body, .. } | L::Face { body, .. } | L::Body { body } | L::Vertex { body, .. } | L::Iso { body, .. } | L::Spun { body, .. } => {
-                self.body(doc, st, body)
-            }
+            L::Edge { body, .. }
+            | L::Face { body, .. }
+            | L::Body { body }
+            | L::Vertex { body, .. }
+            | L::Iso { body, .. }
+            | L::Helix { body, .. }
+            | L::Spun { body, .. } => self.body(doc, st, body),
             L::SketchCurve { sketch, .. } | L::SketchPoint { sketch, .. } => {
                 if pinned_sketches.contains(sketch) {
                     if doc.sketch(*sketch).is_ok_and(|sk| sk.wires.iter().any(|w| w.space == solidcraft_sketch::WireSpace::World)) {
@@ -7419,6 +7423,7 @@ fn link_reads(st: &ModelState, source: &solidcraft_sketch::LinkSource, read: &mu
         | L::Body { body: b }
         | L::Vertex { body: b, .. }
         | L::Iso { body: b, .. }
+        | L::Helix { body: b, .. }
         | L::Spun { body: b, .. } => body(b, read),
         L::SketchCurve { sketch, .. } | L::SketchPoint { sketch, .. } => {
             read.sketches.push(*sketch);
@@ -17585,7 +17590,7 @@ fn blend_suppressed_makers_digest(doc: &Document, f: &Feature) -> Option<u64> {
 /// The body (index) an edge name finds an edge on, when one does: the unique body holding that
 /// named edge, or when several copies share the same face names, the unique copy whose matching
 /// edge still runs through `p`. Never guesses between ambiguous copies by nearest distance.
-fn named_body(st: &ModelState, name: &str, p: Vec3) -> Option<usize> {
+fn named_body(st: &ModelState, name: &str, p: Vec3, names: &[&str]) -> Option<usize> {
     // Names start with the feature that made the face: only bodies with such a face can hold it.
     let bare = crate::naming::legacy_name(name).unwrap_or(name);
     let token = bare.find(':').map(|k| &bare[..=k]);
@@ -17594,7 +17599,9 @@ fn named_body(st: &ModelState, name: &str, p: Vec3) -> Option<usize> {
         if b.body.is_mesh() || token.is_some_and(|t| !crate::naming::face_names(b).iter().any(|n| n.contains(t))) {
             continue;
         }
-        if let Ok(hit) = crate::name_lookup::locate_projected_edge(b, name, p) {
+        if let Ok(hit) = crate::name_lookup::locate_projected_edge(b, name, p)
+            .or_else(|miss| crate::name_lookup::recover_complete_round_rim(b, name, p, names).ok_or(miss))
+        {
             hits.push((i, hit.on_point));
         } else if let Some(pieces) = crate::name_lookup::recover_split_edge(b, name, p) {
             let on_point = pieces.iter().any(|hit| {
@@ -17757,12 +17764,13 @@ fn blend_bodies(
     let mut out = Vec::with_capacity(pts.len());
     let mut notes = Vec::new();
     let mut lost = 0usize;
+    let names: Vec<&str> = pts.iter().enumerate().filter_map(|(j, q)| trusted_edge_name(f, j, *q)).collect();
     for (i, &p) in pts.iter().enumerate() {
         if let Some(stored) = f.edge_names.get(i).filter(|n| !n.is_empty()) {
             let Some(name) = trusted_edge_name(f, i, p) else {
                 return Err(DocError::reselect(stored.as_str()));
             };
-            if let Some(ti) = named_body(st, name, p) {
+            if let Some(ti) = named_body(st, name, p, &names) {
                 out.push(BlendPickTarget::Body(ti));
             } else {
                 let makers = suppressed_edge_makers(doc, f, name);
@@ -17882,7 +17890,7 @@ pub(crate) fn blend_edges_on(
             crate::name_lookup::retied_edge(mb, &m, name, found, p)
                 .or_else(|| crate::name_lookup::renumbered_positional_edge(mb, &m, name, found, p, dir))
         };
-        let Some(hit) = named.and_then(|n| crate::name_lookup::locate_projected_edge(mb, n, p).ok()) else {
+        let Some(hit) = named.and_then(|n| locate_blend_edge(mb, f, edges, n, p).ok()) else {
             // #21997, #25535: a saved whole edge can now exist as an open or closed chain of
             // pieces. Every piece is blended, as a pick made today stores one name per piece.
             let Some(pieces) = named.and_then(|n| crate::name_lookup::recover_split_edge(mb, n, p)) else {
@@ -17981,13 +17989,28 @@ pub fn lost_blend_picks(doc: &Document, st: &ModelState, f: &Feature) -> Result<
     Ok(lost)
 }
 
+fn trusted_blend_names<'a>(f: &'a Feature, edges: &[crate::Position]) -> Vec<&'a str> {
+    edges.iter().enumerate().filter_map(|(i, p)| trusted_edge_name(f, i, p.0)).collect()
+}
+
+fn locate_blend_edge(
+    mb: &ModelBody,
+    f: &Feature,
+    edges: &[crate::Position],
+    name: &str,
+    p: Vec3,
+) -> std::result::Result<crate::naming::EdgeHit, String> {
+    crate::name_lookup::locate_projected_edge(mb, name, p)
+        .or_else(|miss| crate::name_lookup::recover_complete_round_rim(mb, name, p, &trusted_blend_names(f, edges)).ok_or(miss))
+}
+
 /// The edge each of blend `f`'s edges `idx` (picked at `edges`) finds on body `mb` by its stored
 /// name, in the order of `idx`; `None` where the edge has no trusted name or its name finds nothing.
 fn named_blend_edges(mb: &ModelBody, f: &Feature, edges: &[crate::Position], idx: &[usize]) -> Vec<Option<usize>> {
     idx.iter()
         .map(|&j| {
             let q = edges.get(j)?.0;
-            crate::name_lookup::locate_projected_edge(mb, trusted_edge_name(f, j, q)?, q).ok().map(|h| h.edge)
+            locate_blend_edge(mb, f, edges, trusted_edge_name(f, j, q)?, q).ok().map(|h| h.edge)
         })
         .collect()
 }
@@ -18024,7 +18047,7 @@ fn replaced_blend_edge(
 pub fn blend_edge_by_name(mb: &ModelBody, f: &Feature, edges: &[crate::Position], i: usize) -> Option<crate::naming::EdgeHit> {
     let p = edges.get(i)?.0;
     let name = trusted_edge_name(f, i, p)?;
-    if let Ok(hit) = crate::name_lookup::locate_projected_edge(mb, name, p) {
+    if let Ok(hit) = locate_blend_edge(mb, f, edges, name, p) {
         return Some(hit);
     }
     // Lost names before this one take their replacements first, as evaluating the blend does.
@@ -40132,9 +40155,9 @@ mod blend_reference_hardening_tests {
         st.bodies.push(b2);
 
         // Pick lies on neither copy (even though Body2 is much closer than Body1): must be None.
-        assert_eq!(named_body(&st, &edge_name, Vec3::new(10.0, 5.0, 10.0)), None);
+        assert_eq!(named_body(&st, &edge_name, Vec3::new(10.0, 5.0, 10.0), &[]), None);
         // Pick lies directly on Body2's matching edge: resolves uniquely to Body2.
-        assert_eq!(named_body(&st, &edge_name, on_b2), Some(1));
+        assert_eq!(named_body(&st, &edge_name, on_b2, &[]), Some(1));
     }
 
     /// #4341: `resolve_edges` must refuse a disappeared edge instead of jumping to an unrelated
