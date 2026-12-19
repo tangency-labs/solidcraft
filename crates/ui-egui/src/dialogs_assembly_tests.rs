@@ -4103,6 +4103,16 @@ fn drive_says_which_parts_a_contact_set_stopped() {
     assert!(why.starts_with("Stopped at -1") && why.contains("A:1") && why.contains("B:1") && why.contains("would pass through"), "{why}");
 }
 
+/// A drive of a joint in error moves nothing and says what is wrong with it, as `joint.drive`
+/// words it (#32602); a drive that moved something, or has no reason, says nothing.
+#[test]
+fn drive_says_why_a_joint_in_error_moved_nothing() {
+    let why = "the face of Base no longer exists";
+    assert_eq!(drive_stop(&json!({"moved": false, "reason": why})).as_deref(), Some(why));
+    assert_eq!(drive_stop(&json!({"moved": true, "reason": why})), None);
+    assert_eq!(drive_stop(&json!({"moved": false})), None);
+}
+
 /// A drive whose joint is joined to nothing grounded moves nothing: the preview row and the
 /// status line name the part that floats.
 #[test]
