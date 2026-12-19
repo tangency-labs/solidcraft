@@ -1053,6 +1053,19 @@ mod tests {
             assert!(d.has_object(id));
         }
         assert_eq!(placed.map(|(_, kind)| kind), SheetKind::ALL, "one of each kind");
+        // Each sits on the front view, or on the sheet itself.
+        let on_front = [
+            SheetKind::Dimension,
+            SheetKind::Balloon,
+            SheetKind::CentreMark,
+            SheetKind::CentreLine,
+            SheetKind::CentreCircle,
+            SheetKind::FeatureFrame,
+            SheetKind::DatumFeature,
+        ];
+        for (id, kind) in placed {
+            assert_eq!(d.view_of(kind, id), on_front.contains(&kind).then_some(front), "{kind:?}");
+        }
         let sheet = d.sheets[0].id;
         assert_eq!((d.kind_of(sheet), d.has_object(sheet)), (None, false), "a sheet is no object on itself");
     }

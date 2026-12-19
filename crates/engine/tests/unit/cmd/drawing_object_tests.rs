@@ -108,3 +108,40 @@ fn a_view_takes_what_sits_on_it_once() {
     assert!(s.execute("drawing.object.move", &json!({"objects": [], "by_mm": [f64::MAX, 1]})).is_err());
     assert_eq!(s.undo.len(), undo, "a refused move makes no step");
 }
+
+/// What sits on a view and is asked for beside it goes with the view, once: a note anchored on the
+/// view, a balloon and a placed symbol anchored on it keep their places from its centre, so each
+/// lands by the view's way, in one undo step.
+#[test]
+fn a_note_balloon_and_symbol_on_a_view_go_with_it_once() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"}));
+    let occurrence = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "operation": "new", "body_name": "Cube"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "drawing.create", json!({}));
+    let front = id(&run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})), "view");
+    let view = json!(ids::encode(front));
+    let note = id(&run(&mut s, "drawing.note.add", json!({"anchor": {"view": view}, "at": [0, -20], "content": "DEBURR"})), "note");
+    let balloon = run(&mut s, "drawing.balloon.add", json!({"view": view, "edge": {"point": [205, 0, 0], "path": [occurrence]}, "at": [60, 40]}));
+    let balloon = id(&balloon["record"], "id");
+    let mark = json!({"name": "Mark", "pieces": [{"stroke": {"path": [{"type": "line", "a": [0, 0], "b": [8, 0]}], "line": "visible"}}]});
+    let mark = run(&mut s, "drawing.symbol.define", mark)["symbol"].clone();
+    let placed = id(&run(&mut s, "drawing.symbol.place", json!({"symbol": mark, "anchor": {"view": view}, "at": [-30, 10]})), "placement");
+
+    let before = s.drawing("test").unwrap().clone();
+    let undo = s.undo.len();
+    let all = [front, note, balloon, placed].map(ids::encode);
+    let reply = run(&mut s, "drawing.object.move", json!({"objects": all, "by_mm": [10, -4]}));
+    assert_eq!(reply["moved"].as_array().map(Vec::len), Some(4), "{reply}");
+    assert!(reply.get("not_moved").is_none(), "{reply}");
+    assert_eq!(s.undo.len(), undo + 1, "one undo step for them all");
+
+    let after = s.drawing("test").unwrap().clone();
+    let went = after.view_centre(front).unwrap() - before.view_centre(front).unwrap();
+    assert!((went - Vec2::new(10.0, -4.0)).len() < 1e-9, "the view went {went:?}");
+    // Each keeps its place from the view's centre: it went by the view's way, and not again.
+    assert!(close(after.notes.by_id(note).unwrap().at, before.notes.by_id(note).unwrap().at), "the note");
+    assert!(close(after.balloons.by_id(balloon).unwrap().at, before.balloons.by_id(balloon).unwrap().at), "the balloon");
+    assert!(close(after.placed_symbols.by_id(placed).unwrap().at, before.placed_symbols.by_id(placed).unwrap().at), "the symbol");
+}
