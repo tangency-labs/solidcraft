@@ -732,7 +732,25 @@ pub fn volume_sign(k: &Kernel, b: &mut Brep) -> Result<VolumeSign> {
     // each decision a call of this scope (feature `profile`; nothing without it)
     crate::profile::profile_scope!(k, "mass::enclosure::volume_sign");
     k.work_counters.add_volume_sign_decision();
-    sign_of(k, b, usize::MAX, None)
+    sign_of(k, b, None, usize::MAX, None)
+}
+
+/// The sign of the volume the closed set of faces `faces` of `b` bounds (a closed shell),
+/// each face counted from its material side as [`volume_sign`] counts it: the part of the
+/// body's volume the faces add. A closed shell bounding its material region from outside adds
+/// the volume it encloses; one bounding a void inside the region takes the void's off, so its
+/// sign is negative unless its faces' sides are swapped. Decided as [`volume_sign`] decides a
+/// body's (the bounding box, and so the moments' centre, is the whole body's).
+///
+/// # Errors
+///
+/// Those of [`volume_sign`], for the faces given: [`SolidError::InvalidInput`] where they are
+/// not closed (an edge whose face sides do not pair in opposite senses) or a face's sides are
+/// not one material region and one void.
+pub fn faces_volume_sign(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<VolumeSign> {
+    crate::profile::profile_scope!(k, "mass::enclosure::faces_volume_sign");
+    k.work_counters.add_volume_sign_decision();
+    sign_of(k, b, Some(faces), usize::MAX, None)
 }
 
 /// [`volume_sign`] evaluating at most `cells` cells, its starting cells and its refinement
@@ -748,19 +766,25 @@ pub fn volume_sign(k: &Kernel, b: &mut Brep) -> Result<VolumeSign> {
 pub fn volume_sign_within_cells(k: &Kernel, b: &mut Brep, cells: usize) -> Result<VolumeSign> {
     crate::profile::profile_scope!(k, "mass::enclosure::volume_sign");
     k.work_counters.add_volume_sign_decision();
-    sign_of(k, b, cells, None)
+    sign_of(k, b, None, cells, None)
 }
 
 /// [`volume_sign`] within `budget` refinement cells.
 #[cfg(test)]
 fn volume_sign_within(k: &Kernel, b: &mut Brep, budget: usize) -> Result<VolumeSign> {
-    sign_of(k, b, usize::MAX, Some(budget))
+    sign_of(k, b, None, usize::MAX, Some(budget))
 }
 
-/// [`volume_sign`] within `cap` cells and, where given, `budget` refinement cells: on the
-/// nets, then, where they leave it undecided and a face is a round of one radius between
-/// NURBS faces, by the rounds' definitions.
-fn sign_of(k: &Kernel, b: &mut Brep, cap: usize, budget: Option<usize>) -> Result<VolumeSign> {
+/// [`volume_sign`] of `b`'s faces (or `only`) within `cap` cells and, where given, `budget`
+/// refinement cells: on the nets, then, where they leave it undecided and a face is a round
+/// of one radius between NURBS faces, by the rounds' definitions.
+fn sign_of(
+    k: &Kernel,
+    b: &mut Brep,
+    only: Option<&[FaceId]>,
+    cap: usize,
+    budget: Option<usize>,
+) -> Result<VolumeSign> {
     let sign = |w: &mut Work<'_>| {
         if let Some(budget) = budget {
             w.budget = budget;
@@ -768,13 +792,13 @@ fn sign_of(k: &Kernel, b: &mut Brep, cap: usize, budget: Option<usize>) -> Resul
         volume_sign_work(w)
     };
     let (on_nets, enclosable) = {
-        let mut w = Work::over_within(k, &mut *b, VOLUME, None, cap, Nets::Every, None)?;
+        let mut w = Work::over_within(k, &mut *b, VOLUME, only, cap, Nets::Every, None)?;
         (sign(&mut w)?, w.enclosable)
     };
     if !matches!(on_nets, VolumeSign::Undecided(_)) || !enclosable {
         return Ok(on_nets);
     }
-    match by_definitions(k, b, VOLUME, None, cap, sign) {
+    match by_definitions(k, b, VOLUME, only, cap, sign) {
         Ok(by_definitions) => Ok(by_definitions),
         Err(e) if e.is_defect() || e.is_cancelled() => Err(e),
         Err(_) => Ok(on_nets),
