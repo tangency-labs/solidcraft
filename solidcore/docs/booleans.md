@@ -500,7 +500,15 @@ an edge's crossing and the seam's definition of the one proto vertex imprint two
 on that edge, and only when the whole of the edge (a bounding box of its curve) lies within the
 largest of the three vertices' tolerances of the shared vertex: it is then a piece of the one point,
 as a proto edge between two combined proto vertices is a self-loop dropped within its ends' reach.
-Any other shared edge keeps the two images apart and `Relate` refuses. A face of the other operand
+Any other shared edge keeps the two images apart and `Relate` refuses. An edge of the other
+operand that ends at the vertex is imprinted from each image to its far end, so combining the images
+leaves two edges of the thin operand between one pair of vertices, apart by the images' distance at
+the combined end, and only one of them can be related to the edge both stand for. The two are glued
+into one (`merge_imprints_of_one_edge`) when both were defined against the same edge of the other
+operand and `coincidence_bound` proves them within the combined vertex's reach over their whole
+lengths; the edge kept takes the tolerance `d + max(t1, t2)` of the proved distance `d` and their
+two tolerances, whose band about its curve holds both edges' bands as they were (validity §8). Two
+edges that fail either test stay apart and `Relate` refuses them. A face of the other operand
 lying in that stretch can then be coincident,
 within the tolerance, with a face of the thin operand that was already classified at another edge,
 or that the coincidence repair (`FixFoundFaceCoincidence`) will not pair with it. When the two

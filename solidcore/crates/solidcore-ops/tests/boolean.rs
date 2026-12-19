@@ -15319,4 +15319,17 @@ fn a_slab_pressed_onto_an_imported_rib_side_joins_the_part() {
         v >= vp.max(vs) * (1.0 - 1e-7) && v <= (vp + vs) * (1.0 + 1e-7),
         "{v} vs {vp} + {vs}"
     );
+    // Independently, by inclusion and exclusion: the union holds what the two hold less what
+    // they share, which the kernel's intersection measures (none: 0). Every face of the result
+    // lies within its tolerance of the operand face it comes from, and only the slab's faces
+    // and the part's faces under it are cut, so the two volumes differ at most by a band of
+    // the largest tolerance at stake here (the combined vertices', about 1e-3; 2e-3 taken)
+    // over the slab's surface.
+    let vi = solidcore_ops::boolean::intersect_copies(&part, &slab)
+        .unwrap()
+        .map_or(0.0, |common| volume(&common));
+    let band = slab.area(1e-8).unwrap() * 2e-3;
+    let expected = vp + vs - vi;
+    println!("#33918: union {v}, part {vp}, slab {vs}, common {vi}, band {band}");
+    assert!((v - expected).abs() <= band, "{v} vs {expected} within {band}");
 }

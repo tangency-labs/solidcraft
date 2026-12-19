@@ -1,1 +1,0 @@
-boolean: an edge of one operand along two edges of the other between the same two vertices is kept off the second at the tolerance it shares with its mate, not refused (#33918)
