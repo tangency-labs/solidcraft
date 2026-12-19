@@ -902,6 +902,12 @@ fn mcp_section(app: &mut SolveApp, ui: &mut egui::Ui) {
             solidcraft_ui_registry::publish_handle("prefs:mcp_compact", response.rect.center());
             ui_kit::help_icon(ui, tr!("ui.mcp_compact_note"));
         });
+        ui.horizontal(|ui| {
+            let response = ui_kit::checkbox(ui, tr!("ui.mcp_design_feedback"), &mut app.preferences.mcp_design_feedback)
+                .backing_on_hover_text(tr!("ui.mcp_design_feedback_note"));
+            solidcraft_ui_registry::publish_handle("prefs:mcp_design_feedback", response.rect.center());
+            ui_kit::help_icon(ui, tr!("ui.mcp_design_feedback_note"));
+        });
     });
 }
 
