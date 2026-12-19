@@ -740,7 +740,7 @@ fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
         smooth_panel::show(app, ui, state);
     }
     if state.mode == Mode::Pull {
-        pull_panel::show(app, ui, &mut state);
+        pull_panel::show(app, ui, state);
     }
     if matches!(state.mode, Mode::Match | Mode::Surface) {
         let bodies: Vec<_> = state.supports.iter().map(|(name, _)| name.as_str()).collect();
