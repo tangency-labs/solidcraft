@@ -330,6 +330,10 @@ crate::dialog_descriptor::dialog_descriptors! {
         ; custom {
             /// Pick a plane or planar face; the sketch starts on it at once.
             Sketch,
+            /// Parting Draft (#12626): the parting plane, the angle and the method
+            /// (enlarge at the parting line, or shrink at the far ends); the body is the only one
+            /// unless one is picked.
+            PartingDraft { angle: String, enlarge: bool, split: bool, pos_name: String, neg_name: String },
             ScaleInk { strokes: Vec<Value>, factor: String },
             EditInk(crate::brush_3d::EditStroke),
             Extrude {
@@ -1044,6 +1048,10 @@ pub struct Dialog {
     shell_chain: std::cell::RefCell<Option<ShellChain>>,
     /// The edges an Along Path's Tangent chain runs along, lit with its pick and never sent.
     path_chain: std::cell::RefCell<Option<PathChain>>,
+    /// Parting Draft's Split check ([`parting_draft_flat_back`]) for the picks it was worked out
+    /// for: the row reads it on every repaint, and editing a placed feature it maps the plane
+    /// through the placed world before the feature, too slow for each frame.
+    pub(crate) parting_flat_back: std::cell::RefCell<Option<(String, bool)>>,
     pick_listing: std::cell::RefCell<Option<std::sync::Arc<pick_list::Listing>>>,
     /// An extrude Press Pull opened with nothing selected: its first pick may be a curved face or
     /// an edge, which reopens Press Pull on it (an offset or a fillet).
@@ -1175,7 +1183,7 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     // `component.capture_position`: coalesce into one Undo step so one Undo restores the pre-move state.
     if matches!(d.kind, Kind::Move { .. }) {
         prepared.coalesce_undo("Move/Copy");
-    } else if d.editing.is_none() && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace)) {
+    } else if d.editing.is_none() && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         prepared.coalesce_undo("Split Face");
     }
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
@@ -1477,6 +1485,7 @@ impl Dialog {
             marked: None,
             shell_chain: Default::default(),
             path_chain: Default::default(),
+            parting_flat_back: Default::default(),
             pick_listing: Default::default(),
             press_pull: false,
             op_auto: Default::default(),
@@ -1560,6 +1569,22 @@ impl Dialog {
                 return Some(Dialog::new(Kind::ScaleInk { strokes, factor: "2".into() }, vec![]));
             }
             "sketch.create" => Dialog::new(Kind::Sketch, vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)]),
+            "solid.parting_draft" => {
+                let mut d = Dialog::new(
+                    Kind::PartingDraft { angle: "3 deg".into(), enlarge: true, split: false, pos_name: String::new(), neg_name: String::new() },
+                    vec![
+                        SelInput::new("Parting plane", PLANES | PLANAR_FACES, false).tip("ui.parting_draft.plane_tip"),
+                        SelInput::new("Body", BODIES, false).tip("ui.parting_draft.body_tip"),
+                        SelInput::new("Keep undrafted", FACES, true).tip("ui.parting_draft.keep_tip"),
+                    ],
+                );
+                // The draft takes the only body when none is named: show it.
+                let st = s.model.state();
+                if let ([only], Some(inp)) = (st.bodies.as_slice(), d.inputs.get_mut(1)) {
+                    inp.items = vec![Sel::Body { name: only.name.clone() }];
+                }
+                d
+            }
             "sketch.intersect" => {
                 let bodies = s.selection.iter().any(|sel| matches!(sel, Sel::Body { .. }));
                 let construction = s.project_construction || crate::sketch_palette::mode(app) == 1;
@@ -2032,6 +2057,16 @@ impl Dialog {
         {
             input.multi = true;
         }
+        // Split Face's tool takes the 3D curves selected, all of them (#22414). Curves selected in
+        // the sketch the command finished hold no sketch id yet: they are all taken, and named and
+        // kept to one if planar once the dialog knows that sketch (`name_finished_sketch`).
+        if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }))
+            && (crate::dialogs_surface::split_tool_takes_several(s, &preselection)
+                || preselection.iter().filter(|x| matches!(x, Sel::SketchCurve { sketch: None, .. })).count() > 1)
+            && let Some(input) = d.inputs.get_mut(crate::dialogs_surface::SPLIT_TOOL)
+        {
+            input.multi = true;
+        }
         crate::pattern_components::start_with_components(&mut d, s, &preselection);
         // Select All's bodies are distinct already: each is taken without scanning those before it
         // (56,000 bodies would otherwise be over a billion comparisons as the dialog opens).
@@ -2100,6 +2135,20 @@ impl Dialog {
             {
                 if !inp.items.contains(sel) {
                     inp.items.push(sel.clone());
+                }
+                continue;
+            }
+            // Parting Draft: a selected planar face is the parting plane (and its body the body),
+            // whether or not the design has other bodies.
+            if let (Kind::PartingDraft { .. }, Sel::Face { body, index, .. }) = (&d.kind, sel)
+                && planar_face(s, body, *index).is_some()
+                && d.inputs.first().is_some_and(|plane| plane.items.is_empty() && fits(plane.accept, sel))
+            {
+                if let Some(plane) = d.inputs.get_mut(0) {
+                    plane.items.push(sel.clone());
+                }
+                if let Some(target) = d.inputs.get_mut(1).filter(|target| target.items.is_empty()) {
+                    target.items.push(Sel::Body { name: body.to_string() });
                 }
                 continue;
             }
@@ -2383,6 +2432,22 @@ impl Dialog {
         self
     }
 
+    /// Split Face's tool: a curve selected in the sketch the command finished as it started is
+    /// held without that sketch's id. It is named by it, as a pick in the view names it, so the
+    /// curves of one sketch stay together (#22414).
+    pub(crate) fn name_finished_sketch(&mut self, s: &Session, sketch: u64) {
+        if matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }))
+            && let Some(tool) = self.inputs.get_mut(crate::dialogs_surface::SPLIT_TOOL)
+        {
+            crate::dialogs_surface::name_open_sketch(Some(sketch), &mut tool.items);
+            // Planar curves are one pick, as before 3D curves.
+            if !crate::dialogs_surface::split_tool_takes_several(s, &tool.items) {
+                tool.items.truncate(1);
+            }
+            tool.multi = crate::dialogs_surface::split_tool_takes_several(s, &tool.items);
+        }
+    }
+
     /// Extrude and Revolve take the sketch they start from (#14128).
     pub(crate) fn take_sketch_profile(&mut self, s: &Session, sketch: u64) {
         if !matches!(self.kind, Kind::Extrude { .. } | Kind::Revolve { .. }) {
@@ -2496,6 +2561,7 @@ impl Dialog {
             | Kind::Gusset(_)
             | Kind::TabSlot(_) => return true,
             Kind::Part(_) | Kind::PartSize(_) | Kind::InsertDrawing(_) | Kind::InsertAirfoil(_) => return true,
+            Kind::PartingDraft { .. } => return !cfg!(target_arch = "wasm32"),
             Kind::Pulley(_) => return true,
             // Web previews run synchronously; a modelled thread can take seconds.
             Kind::Thread { .. } => return !cfg!(target_arch = "wasm32") && self.extra.get("modeled").and_then(Value::as_bool).unwrap_or(false),
@@ -2589,6 +2655,7 @@ impl Dialog {
             Kind::Dome { height, .. } => ("Height", ValueKind::Length, height),
             Kind::VertexChamfer { distance, .. } => ("Distance", ValueKind::Length, distance),
             Kind::Draft { angle } => ("Angle", ValueKind::Angle, angle),
+            Kind::PartingDraft { angle, .. } => ("Angle", ValueKind::Angle, angle),
             Kind::Dogbone(c) => ("Diameter", ValueKind::Length, &mut c.diameter),
             Kind::Hole { diameter, opts, .. } => {
                 // A thread or a bolt size sets the diameter: nothing to type on the canvas.
@@ -2818,9 +2885,10 @@ impl Dialog {
 
     /// The chat's picker takes a step or a body clicked in the History or the Browser into the
     /// list that takes it, whichever list is active (#11318): make that list the active one.
-    /// Other dialogs keep their active input.
+    /// So does Parting Draft, whose plane and body fields take different things. Other dialogs
+    /// keep their active input.
     pub(crate) fn activate_input_taking(&mut self, accept: Accept) {
-        if !matches!(self.kind, Kind::ChatContext) || self.active_input().is_some_and(|i| i.accept & accept != 0) {
+        if !matches!(self.kind, Kind::ChatContext | Kind::PartingDraft { .. }) || self.active_input().is_some_and(|i| i.accept & accept != 0) {
             return;
         }
         if let Some(i) = self.inputs.iter().position(|i| i.accept & accept != 0) {
@@ -3561,7 +3629,25 @@ impl Dialog {
                 }
             }
         }
-        inp.toggle(picked);
+        // Split Face's tool: a plane, a face or a planar sketch's curve is the one pick, as
+        // before 3D curves (clicking it again keeps it, and the dialog moves on); 3D curves add up,
+        // and the input takes several picks while they are its picks.
+        if matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) && self.active == crate::dialogs_surface::SPLIT_TOOL {
+            // Curves of the open sketch named by its id, as the view names them.
+            let mut picked = picked;
+            crate::dialogs_surface::name_open_sketch(s.active_sketch, &mut picked);
+            crate::dialogs_surface::name_open_sketch(s.active_sketch, &mut inp.items);
+            if crate::dialogs_surface::split_tool_pick_is_whole(s, &picked) {
+                inp.items = picked.into_iter().take(1).collect();
+            } else {
+                inp.multi = true;
+                inp.toggle(picked);
+                crate::dialogs_surface::tidy_split_tool(&mut inp.items);
+            }
+            inp.multi = crate::dialogs_surface::split_tool_takes_several(s, &inp.items);
+        } else {
+            inp.toggle(picked);
+        }
         self.focus = true;
         // A measurement is between two items: a third pick starts over from the last one. With
         // the panel's spacing option on, picks add up instead, as far as one measurement takes.
@@ -5007,6 +5093,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::Text(_) => "EDIT TEXT",
         Kind::TextMove(_) => "MOVE/COPY TEXT",
         Kind::ScaleInk { .. } => "cmd.sketch.scale_ink",
+        Kind::PartingDraft { .. } => "cmd.solid.parting_draft",
         Kind::EditInk(_) => "cmd.sketch.edit_ink",
         Kind::SketchModify(k) => k.title(),
         _ => k.simple_metadata().map_or("", |(_, title)| title),
@@ -5660,7 +5747,7 @@ fn pick_replaces_stored_reference(d: &Dialog, index: usize) -> bool {
 
 /// Saved planes/vectors/axes are real inputs even when they have no selection chip.
 fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> {
-    if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace)) {
+    if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         return match index {
             0 => Some(crate::dialogs_surface::SPLIT_MISSING_TARGET),
             1 => Some("plane"),
@@ -5712,12 +5799,15 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     if matches!(d.kind, Kind::Mirror) && index == 1 {
         return Some("plane");
     }
+    if matches!(d.kind, Kind::PartingDraft { .. }) && index == 0 {
+        return Some("plane");
+    }
     // A fixed plane Edit Feature kept, until another pick takes its place.
     if index == 1 {
         match &d.kind {
             Kind::Draft { .. } => return Some("neutral"),
             Kind::ReplaceFace => return Some("target"),
-            Kind::Surface(crate::dialogs_surface::Surf::SplitFace | crate::dialogs_surface::Surf::Trim { .. }) => return Some("plane"),
+            Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. } | crate::dialogs_surface::Surf::Trim { .. }) => return Some("plane"),
             Kind::Surface(crate::dialogs_surface::Surf::Extend { .. }) if d.extra.get("up_to").is_some_and(|v| v.get("origin").is_some()) => {
                 return Some("up_to");
             }
@@ -5845,7 +5935,7 @@ fn pick_text(
         } else if stored_reference.is_some() && matches!(d.kind, Kind::Section { .. }) {
             tr!("ui.viewport_status_section_plane").into()
         } else if stored_reference.is_some()
-            && (matches!(d.kind, Kind::OffsetPlane { .. })
+            && (matches!(d.kind, Kind::OffsetPlane { .. } | Kind::PartingDraft { .. })
                 || (matches!(d.kind, Kind::AnglePlane { .. }) && i == 0)
                 || stored_reference.is_some_and(|v| v.get("origin").is_some() && v.get("x_dir").is_some())
                     && matches!(d.kind, Kind::Draft { .. } | Kind::ReplaceFace | Kind::Surface(_)))
@@ -6001,7 +6091,11 @@ fn apply_pick_events(d: &mut Dialog, s: &Session, events: PickEvents) -> bool {
     // The row under the pointer lights its item in the view; rows of inputs drawn elsewhere
     // keep theirs.
     let ours = |h: &Option<(usize, Sel)>| {
-        h.as_ref().is_some_and(|(i, _)| drawn.contains(i) && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, *i))
+        h.as_ref().is_some_and(|(i, _)| {
+            drawn.contains(i)
+                && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, *i)
+                && !crate::dialogs_surface::split_tool_cards(s, &d.kind, &d.inputs, *i)
+        })
     };
     let mut repaint = false;
     if hovered.is_some() || ours(&d.list_hover) {
@@ -6099,7 +6193,8 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         let show_list = inp.multi
             && d.listed == Some(i)
             && (!inp.items.is_empty() || !missing.is_empty())
-            && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i);
+            && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i)
+            && !crate::dialogs_surface::split_tool_cards(s, &d.kind, &d.inputs, i);
         let faces = if i == 0 && show_list { shell.as_deref() } else { None };
         let listing = (show_list && faces.is_none()).then(|| pick_list::Listing::get(d, s, i, inp));
         let gone = if show_list { missing.len() } else { 0 };
@@ -7871,6 +7966,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         let actions_width = actions_width.min((vp.width() - t.space_24).max(0.0));
         panel.width((card_width(&d) + label_grow).max(actions_width).min(max_width)).grow_label(grow_key)
     };
+    let x = panel.bounded_anchor(ctx).x;
+    let width = panel.width.min(drag_bounds.width().max(0.0));
+    let column = match side {
+        crate::frame::Side::Right => egui::Rangef::new(x - width, x),
+        crate::frame::Side::Left => egui::Rangef::new(x, x + width),
+    };
+    // Weld fills the tool height. Docked beside the bar the card keeps the bar's level, which is the
+    // room it was given, so History does not shorten it.
+    let held_by_bar = by_bar.is_some() && moved == egui::Vec2::ZERO;
+    let panel = panel.height_bottom((!weld && !held_by_bar).then(|| crate::shell::bottom_readout_under(app, drag_bounds, column).bottom()));
     let reset_scroll = d.reset_scroll;
     let panel = panel.reset_scroll(
         reset_scroll && matches!(d.kind, Kind::Appearance(_) | Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. }) | Kind::ShaftSpline(_)),
@@ -11125,6 +11230,47 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             };
             ("solid.draft", json!({"body": body, "faces": face_points(0), "neutral": neutral}))
         }
+        Kind::PartingDraft { angle, enlarge, split, pos_name, neg_name } => {
+            // An explicit plane kept from the feature being edited, until another is picked.
+            let plane = match d.extra.get("plane") {
+                Some(saved) => saved.clone(),
+                None => {
+                    need(0, "the parting plane")?;
+                    parting_draft_picked_plane(app, &d.inputs, d.editing.map(|(id, _)| id))
+                        .ok_or("the parting plane must be a plane or a planar face")?
+                }
+            };
+            let mut p = json!({"plane": plane, "angle": angle, "method": if *enlarge { "enlarge" } else { "shrink" }});
+            let target = sels(d, 1).body_names().first().cloned();
+            if let Some(body) = &target {
+                p["body"] = json!(body);
+            }
+            // Keep undrafted holds faces of the body being drafted only: a face of another body
+            // there (one touching it) would be taken as the drafted body's face at that point.
+            let drafted = target.or_else(|| match s.model.state().bodies.as_slice() {
+                [only] => Some(only.name.clone()),
+                _ => None,
+            });
+            if let Some(drafted) = drafted
+                && sels(d, 2).iter().any(|x| matches!(x, Sel::Face { body, .. } if *body != drafted))
+            {
+                return Err("Keep undrafted: pick faces of the body being drafted".into());
+            }
+            // Keep undrafted: the faces left exactly as drawn.
+            let kept = face_points(2);
+            if !kept.is_empty() {
+                p["exclude"] = json!(kept);
+            }
+            if *split {
+                p["split"] = json!(true);
+                // A name left empty takes the default, `<body> (pos)` or `<body> (neg)`.
+                let (pos, neg) = (pos_name.trim(), neg_name.trim());
+                if !pos.is_empty() || !neg.is_empty() {
+                    p["body_names"] = json!([pos, neg]);
+                }
+            }
+            ("solid.parting_draft", p)
+        }
         Kind::Mirror => {
             need(0, "objects")?;
             let plane = match d.extra.get("plane") {
@@ -13723,6 +13869,65 @@ fn geo_sel(s: &Session, g: &solidcraft_engine::doc::construct::GeoRef) -> Option
     }
 }
 
+/// Parting Draft's picked plane (`inputs`' first pick) as its command takes it; `None` with
+/// none picked. An origin plane picked is the one shown, as Mirror takes it: the design's XY in a
+/// moved component is not that component's own XY. `editing`, the feature being edited.
+fn parting_draft_picked_plane(app: &SolveApp, inputs: &[SelInput], editing: Option<u64>) -> Option<Value> {
+    let s = &app.session;
+    let target = editing.and_then(|id| s.doc.feature(id)).map(|f| f.component).unwrap_or(s.active_component);
+    match selection::items(inputs, 0).first() {
+        Some(Sel::Plane { name, feature }) => Some(shown_origin_plane_for(app, name, target).unwrap_or_else(|| json!(Sel::pick_key(name, *feature)))),
+        sel => plane_value(s, sel),
+    }
+}
+
+/// [`parting_draft_flat_back`], worked out again only when the plane or body picked, the saved
+/// plane, the feature edited, the active component, the design or a placement changes (kept in
+/// `cache`; the design by its document, which every edit and undo replaces, and the session's
+/// revision, which every placement move counts).
+pub(crate) fn parting_draft_flat_back_kept(
+    app: &SolveApp,
+    cache: &std::cell::RefCell<Option<(String, bool)>>,
+    inputs: &[SelInput],
+    saved: Option<&Value>,
+    editing: Option<u64>,
+) -> bool {
+    let picks = |i: usize| inputs.get(i).map(|input| input.items.as_slice()).unwrap_or_default();
+    let s = &app.session;
+    let design = std::sync::Arc::as_ptr(&s.doc) as usize;
+    let key = json!([picks(0), picks(1), saved, editing, s.active_component, design, s.revision]).to_string();
+    if let Some((kept, answer)) = cache.borrow().as_ref()
+        && *kept == key
+    {
+        return *answer;
+    }
+    let answer = parting_draft_flat_back(app, inputs, saved, editing);
+    *cache.borrow_mut() = Some((key, answer));
+    answer
+}
+
+/// Whether Parting Draft's plane only touches its body (a flat-back pattern): then there is one
+/// side, and Split body has nothing to split. The plane and the body as the command takes them:
+/// `saved`, the plane kept from the feature until another is picked (an origin plane by its
+/// own name; an explicit one where the view shows it, mapped as a picked one); a picked one built
+/// as the command builds it, then mapped into the body's frame as the command maps it; and,
+/// `editing` the feature, the body as it was before it.
+pub(crate) fn parting_draft_flat_back(app: &SolveApp, inputs: &[SelInput], saved: Option<&Value>, editing: Option<u64>) -> bool {
+    let s = &app.session;
+    let body = inputs.get(1).and_then(|i| i.items.first()).and_then(|x| match x {
+        Sel::Body { name } => Some(name.as_str()),
+        _ => None,
+    });
+    // a saved origin plane's name is the component's own, read as the command reads it; a saved
+    // explicit plane is kept where the view shows it, so it is mapped as a picked one is
+    match saved {
+        Some(name @ Value::String(_)) => return s.parting_draft_flat_back(name, body, editing),
+        Some(plane) => return s.parting_draft_flat_back_shown(plane, body, editing),
+        None => {}
+    }
+    parting_draft_picked_plane(app, inputs, editing).is_some_and(|plane| s.parting_draft_flat_back_shown(&plane, body, editing))
+}
+
 pub(crate) fn plane_sel(s: &Session, pl: &PlaneRef) -> Option<Sel> {
     match pl {
         PlaneRef::Origin { name } => Some(Sel::Plane { name: name.clone(), feature: None }),
@@ -14377,6 +14582,34 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     .and_then(|name| named_refill(s, f.kind.face_body(), name, face.0, false))
                     .or_else(|| face_sel(s, face.0))
                     .into_iter()
+                    .collect();
+            }
+            d
+        }
+        FeatureKind::PartingDraft { plane, angle, method, split, body, exclude, .. } => {
+            let mut d = start("solid.parting_draft")?;
+            d.kind = Kind::PartingDraft {
+                angle: shown_expr(angle, ValueKind::Angle),
+                enlarge: method.is_enlarge(),
+                split: *split,
+                pos_name: f.body_names.first().cloned().unwrap_or_default(),
+                neg_name: f.body_names.get(1).cloned().unwrap_or_default(),
+            };
+            // An explicit plane (one given by its origin and axes) is kept as it was until another
+            // plane is picked; it need not lie on a face.
+            refill_plane_input(s, &mut d, f.component, plane, 0, "plane");
+            if let (Some(inp), Some(name)) = (d.inputs.get_mut(1), body) {
+                inp.items = vec![Sel::Body { name: name.0.clone() }];
+            }
+            // Keep undrafted: each face found again by its name, so a face an upstream edit moved
+            // stays kept; by its point only when the name is gone.
+            if let Some(inp) = d.inputs.get_mut(2) {
+                inp.items = exclude
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, p)| {
+                        f.face_names.get(i).and_then(|name| named_refill(s, f.kind.face_body(), name, p.0, false)).or_else(|| face_sel(s, p.0))
+                    })
                     .collect();
             }
             d
