@@ -1345,6 +1345,20 @@ pub(super) fn history_row(integration: &AppPanelRuntime) -> (bool, bool) {
     })
 }
 
+/// Whether the History is open as a column at a side (at the left, or under the Browser), where
+/// it can list sketches under their features. The bottom row never does.
+pub(crate) fn history_at_side(app: &crate::SolveApp) -> bool {
+    crate::timeline::panel_open(app)
+        && app.panel_runtime.as_ref().is_some_and(|integration| {
+            integration
+                .runtime()
+                .layout()
+                .layout()
+                .containing(&InstanceId(Product::History.id().into()))
+                .is_ok_and(|section| section.location.zone() != Zone::Bottom)
+        })
+}
+
 /// Whether the History is a bottom row tall enough to be the 2D Timeline.
 #[cfg(test)]
 pub(crate) fn timeline_tall(app: &crate::SolveApp) -> bool {
