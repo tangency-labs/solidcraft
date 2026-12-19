@@ -582,6 +582,10 @@ crate::dialog_descriptor::dialog_descriptors! {
             Measure {
                 /// Show an additional metric or inch readout without changing design units.
                 dual_units: bool,
+                /// The stored `measure_dual_units` this panel last saw: when the preference changes
+                /// from it underneath an open Measure (Preferences > Tools > Defaults, Cancel, a
+                /// script), the box takes the new value (#23600).
+                dual_seen: bool,
                 /// Picks add up past two, to measure the spacing of round edges and holes along
                 /// a row or round a bolt circle (#10170). Off, a third pick starts over.
                 spacing: bool,
@@ -1796,7 +1800,16 @@ impl Dialog {
                 vec![SelInput::new("Plane", PLANES | PLANAR_FACES, false)],
             ),
             "inspect.measure" => Dialog::new(
-                Kind::Measure { dual_units: false, spacing: false, result: None, of: Vec::new(), at: None, show: None, labels: Default::default() },
+                Kind::Measure {
+                    dual_units: app.preferences.measure_dual_units,
+                    dual_seen: app.preferences.measure_dual_units,
+                    spacing: false,
+                    result: None,
+                    of: Vec::new(),
+                    at: None,
+                    show: None,
+                    labels: Default::default(),
+                },
                 vec![SelInput::new(
                     "Items",
                     FACES
