@@ -1049,3 +1049,34 @@ fn separate_named_surfaces_keep_their_names() {
     let imp = iges_import(&iges_file(&ents)).unwrap();
     assert_eq!(imp.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), ["Panel"]);
 }
+
+/// A box drawn in file units, written as IGES with its length unit swapped for `flag` and `label`.
+fn box_in_unit(size: Vec3, flag: u32, label: &str) -> String {
+    let b = box_solid(Vec3::ZERO, size).unwrap();
+    let body = ExportBody { name: "B".into(), body: &b, color: None };
+    let text = iges_export_bodies(&[body], &StepHeader { file_name: "t.igs".into(), ..Default::default() }).unwrap();
+    assert!(text.contains("1.0,2,2HMM,"), "the exporter's unit field moved");
+    text.replace("1.0,2,2HMM,", &format!("1.0,{flag},2H{label},"))
+}
+
+#[test]
+fn a_part_in_miles_or_kilometres_too_large_to_measure_is_said_so_at_import() {
+    for (flag, label, mm_per_unit) in [(5, "MI", 1_609_344.0), (7, "KM", 1e6)] {
+        let imp = iges_import(&box_in_unit(Vec3::new(20.0, 10.0, 5.0), flag, label)).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{label}");
+        let max = imp.bodies[0].body.exact_bounds().unwrap().max;
+        assert!(rel(max.x, 20.0 * mm_per_unit) < 1e-9, "{label}: {max:?}");
+        // The kernel refuses to measure it (an error, never a NaN), and the import says why.
+        assert!(measure(&imp.bodies[0].body).is_err(), "{label}");
+        let said = imp.warnings.iter().find(|w| w.contains("too large to measure")).unwrap_or_else(|| panic!("{label}: {:?}", imp.warnings));
+        assert!(said.contains("solid 'B'") && said.contains("length unit") && said.contains("mm"), "{said}");
+    }
+}
+
+#[test]
+fn a_part_in_metres_that_can_be_measured_gets_no_size_warning() {
+    let imp = iges_import(&box_in_unit(Vec3::new(20.0, 10.0, 5.0), 6, "M ")).unwrap();
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(m.volume.is_finite() && rel(m.volume, 1e12) < 1e-6, "{}", m.volume);
+    assert!(!imp.warnings.iter().any(|w| w.contains("too large")), "{:?}", imp.warnings);
+}
