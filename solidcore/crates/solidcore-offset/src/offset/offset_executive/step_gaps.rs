@@ -1284,17 +1284,27 @@ impl OffsetExecutive {
                     } else {
                         joined.min()
                     })?;
-                    let far_meets = match far_vertex {
-                        Some(w) => self.far_joint_stays_seen(kernel, b, f, e, w, far_end, value)?,
-                        None => true,
-                    };
-                    // the edited curve stays inside the face: it crosses none of its other
-                    // edges, a hole's included (#34749 review)
-                    let clear = ends_there
-                        && on_others
-                        && allowed
-                        && far_meets
-                        && !Self::bridge_crosses_face(kernel, b, f, e, &curve, tol)?;
+                    // on every face of the edge (the edit moves the curve each of them
+                    // holds, #34749 review): the far joint stays seen, and the edited curve
+                    // stays inside the face, crossing none of its other edges, a hole's included
+                    let mut on_every_face = ends_there && on_others && allowed;
+                    if on_every_face {
+                        for g in edge::faces(b, e, None)? {
+                            let far_meets = match far_vertex {
+                                Some(w) => {
+                                    self.far_joint_stays_seen(kernel, b, g, e, w, far_end, value)?
+                                }
+                                None => true,
+                            };
+                            if !far_meets
+                                || Self::bridge_crosses_face(kernel, b, g, e, &curve, tol)?
+                            {
+                                on_every_face = false;
+                                break;
+                            }
+                        }
+                    }
+                    let clear = on_every_face;
                     if clear {
                         set_edge_curve(kernel, b, e, curve, notifications)?;
                         edge::set_interval(b, e, &joined)?;

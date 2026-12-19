@@ -9967,7 +9967,11 @@ impl OffsetGeometryCreation {
         .map_err(|e| match e {
             SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. } => e,
             e if e.is_defect() => e,
-            _ => defect(OP_MATE, HALF_MATED, SM_ERR),
+            // (the replacement's own error kept as the cause, #34749 review)
+            e => Failure::new(OP_MATE, OffsetFailure::Defect { why: HALF_MATED })
+                .with_status(SM_ERR)
+                .caused_by(e)
+                .into_error(),
         })?;
         if inverted {
             for off in [offset_edgeuse, other_offset_edgeuse] {
