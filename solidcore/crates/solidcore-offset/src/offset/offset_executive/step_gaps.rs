@@ -1246,10 +1246,7 @@ impl OffsetExecutive {
                         joined.min()
                     })?;
                     let far_meets = match far_vertex {
-                        Some(w) => {
-                            let far_gap = b.vertex(w)?.point.distance(far_end);
-                            far_gap <= max2(tol, b.edge(e)?.tolerance) || far_gap > value
-                        }
+                        Some(w) => self.far_joint_stays_seen(kernel, b, f, e, w, far_end, value)?,
                         None => true,
                     };
                     // the edited curve stays inside the face: it crosses none of its other
@@ -1462,6 +1459,55 @@ impl OffsetExecutive {
     /// # Errors
     ///
     /// A cancellation; those of the topology queries and the curves' evaluations.
+    /// Whether a near trim of edge `e` to tolerance `value` leaves its far joint (at vertex
+    /// `w`, where the edited curve ends at `far_end`) as the gap scan sees it: the scan skips a
+    /// joint within ten times the larger tolerance of its two edges (and the approximation's),
+    /// so a raised tolerance would hide a gap between the old threshold and the new one. Such a
+    /// trim is refused, and the far gap is closed on its own (#34749 review).
+    #[allow(clippy::too_many_arguments)]
+    fn far_joint_stays_seen(
+        &self,
+        kernel: &Kernel,
+        b: &Brep,
+        f: FaceId,
+        e: EdgeId,
+        w: VertexId,
+        far_end: Point3,
+        value: f64,
+    ) -> Result<bool> {
+        let approx_tol = self.approximation_tol_3d();
+        let fu = face2::upward_faceuse(b, f)?.ok_or_else(|| null("face without face use"))?;
+        let mut worst_gap = 0.0f64;
+        let mut nb_tol = 0.0f64;
+        for lu in b.faceuse(fu)?.loopuses.clone() {
+            for other in eu::loopuse_edgeuses(b, lu)? {
+                let Some(o) = eu::edge(b, other)? else {
+                    continue;
+                };
+                if o == e {
+                    continue;
+                }
+                let at = if edge::start_vertex(b, o)? == Some(w) {
+                    true
+                } else if edge::end_vertex(b, o)? == Some(w) {
+                    false
+                } else {
+                    continue;
+                };
+                let Some(curve) = b.edge(o)?.curve.as_ref() else {
+                    continue;
+                };
+                let ivl = b.edge(o)?.interval;
+                let p = curve.evaluate_point(kernel, if at { ivl.min() } else { ivl.max() })?;
+                worst_gap = max2(worst_gap, p.distance(far_end));
+                nb_tol = max2(nb_tol, b.edge(o)?.tolerance);
+            }
+        }
+        let before = 10.0 * max2(max2(b.edge(e)?.tolerance, nb_tol), approx_tol);
+        let after = 10.0 * max2(max2(value, nb_tol), approx_tol);
+        Ok(worst_gap <= before || worst_gap > after)
+    }
+
     fn bridge_crosses_face(
         kernel: &Kernel,
         b: &Brep,
@@ -1492,11 +1538,23 @@ impl OffsetExecutive {
                     continue;
                 };
                 let ivl = b.edge(o)?.interval;
+                // a contact is exempt only at a joint this edge meets the bridge at (its own end
+                // there): a hit near a joint on an edge that does not end there is a crossing
+                let reach = 10.0 * max2(tol, b.edge(o)?.tolerance);
+                let o_ends = [
+                    curve.evaluate_point(kernel, ivl.min())?,
+                    curve.evaluate_point(kernel, ivl.max())?,
+                ];
+                let joints: Vec<Point3> = bridge_ends
+                    .iter()
+                    .copied()
+                    .filter(|j| o_ends.iter().any(|p| p.distance(*j) <= reach))
+                    .collect();
                 if super::crossing_loops::curves_cross(
                     kernel,
                     (&bridge, &bridge_ivl, tol),
                     (curve, &ivl, b.edge(o)?.tolerance),
-                    &bridge_ends,
+                    &joints,
                     tol,
                     sine,
                     true,
