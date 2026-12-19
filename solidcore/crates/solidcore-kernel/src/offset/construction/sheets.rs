@@ -3663,8 +3663,8 @@ pub enum Regularity {
     Folds {
         /// The largest offset distance (magnitude) whose offset does not fold.
         largest: f64,
-        /// The point of the surface where the fold is proved, `None` where its enclosure
-        /// fails.
+        /// The point of the surface where the radius `largest` was found (the offset folds
+        /// there too, the radius being under the distance), `None` where its enclosure fails.
         at: Option<[f64; 3]>,
     },
     /// Not certified regular and no fold proved: the budget ran out (`Q` will not separate
@@ -3727,7 +3727,7 @@ pub fn certify_regular_knowing(
     s: &Nurb,
     d: f64,
     uv_box: Option<[f64; 4]>,
-    least: Option<f64>,
+    least: Option<LeastWall>,
 ) -> Result<Regularity> {
     certify_regular_on(k, s, d, uv_box, &WholeBox, least)
 }
@@ -3852,7 +3852,7 @@ pub fn certify_regular_on(
     d: f64,
     uv_box: Option<[f64; 4]>,
     face: &dyn FaceRegion,
-    least: Option<f64>,
+    least: Option<LeastWall>,
 ) -> Result<Regularity> {
     certify_regular_counted(k, s, d, uv_box, face, least, &mut 0)
 }
@@ -3865,7 +3865,7 @@ fn certify_regular_counted(
     d: f64,
     uv_box: Option<[f64; 4]>,
     face: &dyn FaceRegion,
-    least: Option<f64>,
+    least: Option<LeastWall>,
     examined: &mut usize,
 ) -> Result<Regularity> {
     let b = Binomials::new();
@@ -4105,7 +4105,7 @@ fn certify_regular_counted(
         });
     };
     let found = match least {
-        Some(largest) => largest,
+        Some(least) => least,
         None => largest_wall_on(&region, d.signum(), face, fold)?,
     };
     // The least radius found by sampling may lie far from the fold and be no less than the
@@ -4113,14 +4113,21 @@ fn certify_regular_counted(
     // the samples (where two control points meet the surface comes to a crease, and the
     // sample on it has no normal) is not seen. The fold's own point has a radius below the
     // distance on that side, so the search from there names one that is.
-    let largest = if found < d.abs() {
+    // The point named is the one whose radius is named (#33871): the fold's own point can curve
+    // far less tightly than the wall it names, and a user looking there cannot find the bend.
+    let named = if found.radius < d.abs() {
         found
     } else {
-        found.min(wall_from(&region, d.signum(), face, fold))
+        let from_fold = wall_from(&region, d.signum(), face, fold);
+        if from_fold.radius < found.radius {
+            from_fold
+        } else {
+            found
+        }
     };
-    let at = net
-        .as_ref()
-        .and_then(|n| surface_point(n, fold[0], fold[1]));
+    let largest = named.radius;
+    let [u, v] = named.at;
+    let at = net.as_ref().and_then(|n| surface_point(n, u, v));
     Ok(if largest.is_finite() {
         Regularity::Folds { largest, at }
     } else {
@@ -4269,6 +4276,31 @@ pub fn check_reach(d: f64, resolution: f64) -> Result<()> {
 /// [`SolidError::InvalidInput`] for a distance that is not finite; those of the Bezier
 /// decomposition.
 pub fn least_wall(k: &Kernel, s: &Nurb, d: f64, uv_box: Option<[f64; 4]>) -> Result<Option<f64>> {
+    Ok(least_wall_at(k, s, d, uv_box)?.map(|least| least.radius))
+}
+
+/// A least radius of curvature on one side of a surface and the parameter point where the
+/// search found it ([`least_wall_at`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeastWall {
+    /// The radius on that side; infinite where no point bends that way.
+    pub radius: f64,
+    /// The surface's parameters `[u, v]` where it was found.
+    pub at: [f64; 2],
+}
+
+/// [`least_wall`] with the parameter point where the radius was found, the point a fold
+/// refusal naming that radius names ([`certify_regular_knowing`]).
+///
+/// # Errors
+///
+/// Those of [`least_wall`].
+pub fn least_wall_at(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+) -> Result<Option<LeastWall>> {
     if !d.is_finite() {
         return Err(invalid("a distance or resolution that is not finite"));
     }
@@ -4397,7 +4429,7 @@ impl Derivatives {
 /// The smallest radius of curvature on the side `side` over `region`: a 9 x 9 sample
 /// grid per patch, then a pattern search about the smallest sample. A point where the
 /// normal vanishes says nothing of the curvature; infinite where no sample bends that way.
-fn largest_wall(k: &Kernel, region: &[Patch], side: f64) -> Result<f64> {
+fn largest_wall(k: &Kernel, region: &[Patch], side: f64) -> Result<LeastWall> {
     // each patch's least sampled radius and where, a run of patches per item (on threads
     // beside each other: a big net has hundreds of thousands of patches, 81 samples each)
     let runs = runs_of(region)?;
@@ -4452,7 +4484,7 @@ fn largest_wall_on(
     side: f64,
     face: &dyn FaceRegion,
     fold: [f64; 2],
-) -> Result<f64> {
+) -> Result<LeastWall> {
     let patches: Vec<(&Patch, bool)> = region.iter().map(|(p, inside)| (p, *inside)).collect();
     largest_wall_among(&patches, side, face, Some(fold))
 }
@@ -4462,7 +4494,7 @@ fn largest_wall_among(
     side: f64,
     face: &dyn FaceRegion,
     seed: Option<[f64; 2]>,
-) -> Result<f64> {
+) -> Result<LeastWall> {
     // whether the point (s, t) of a patch is on the face
     let on = |patch: &Patch, inside: bool, s: f64, t: f64| {
         let [u0, u1, v0, v1] = patch.range;
@@ -4500,7 +4532,7 @@ fn largest_wall_among(
 /// The pattern search of [`largest_wall_among`] in `patch` (whose derivative nets are
 /// `nets`, `inside` whether it lies on the face whole) from `(r, s, t)`, the radius `r` on
 /// the side `side` at the patch's local point `(s, t)`, over the points on `face`: the least
-/// radius it reaches.
+/// radius it reaches, and the parameter point where it reaches it.
 fn descend(
     nets: &Derivatives,
     patch: &Patch,
@@ -4508,7 +4540,7 @@ fn descend(
     face: &dyn FaceRegion,
     side: f64,
     (mut r, mut s, mut t): (f64, f64, f64),
-) -> f64 {
+) -> LeastWall {
     let on = |s: f64, t: f64| {
         let [u0, u1, v0, v1] = patch.range;
         inside || face.contains(u0 + s * (u1 - u0), v0 + t * (v1 - v0))
@@ -4527,20 +4559,33 @@ fn descend(
             step *= 0.5;
         }
     }
-    r
+    let [u0, u1, v0, v1] = patch.range;
+    LeastWall {
+        radius: r,
+        at: [u0 + s * (u1 - u0), v0 + t * (v1 - v0)],
+    }
 }
 
 /// The least radius on the side `side` that the pattern search of [`largest_wall_among`]
 /// reaches from the parameter point `fold` of `region` (a point of the face where the
-/// offset is proved to fold), over the points on `face`; infinite where no patch holds it.
-fn wall_from(region: &[(Patch, bool)], side: f64, face: &dyn FaceRegion, fold: [f64; 2]) -> f64 {
+/// offset is proved to fold), over the points on `face`, and where it reaches it; infinite at
+/// `fold` where no patch holds it.
+fn wall_from(
+    region: &[(Patch, bool)],
+    side: f64,
+    face: &dyn FaceRegion,
+    fold: [f64; 2],
+) -> LeastWall {
     let [u, v] = fold;
     let holder = region.iter().find(|(p, _)| {
         let [u0, u1, v0, v1] = p.range;
         u0 < u1 && v0 < v1 && (u0..=u1).contains(&u) && (v0..=v1).contains(&v)
     });
     let Some((patch, inside)) = holder else {
-        return f64::INFINITY;
+        return LeastWall {
+            radius: f64::INFINITY,
+            at: fold,
+        };
     };
     let [u0, u1, v0, v1] = patch.range;
     let (s, t) = ((u - u0) / (u1 - u0), (v - v0) / (v1 - v0));
@@ -5596,7 +5641,11 @@ mod tests {
         let res = 1e-6;
         // the distances `a_septic_rational_patch_is_certified_as_its_cylinder` certifies
         for d in [-10.5, -9.0, 2.0] {
-            let least = least_wall(&Kernel::default(), &s, d, None).unwrap();
+            let least = least_wall_at(&Kernel::default(), &s, d, None).unwrap();
+            assert_eq!(
+                least.map(|w| w.radius),
+                least_wall(&Kernel::default(), &s, d, None).unwrap()
+            );
             let searched = certify_regular(&k, &s, d, None).unwrap();
             assert_eq!(
                 certify_regular_knowing(&k, &s, d, None, least).unwrap(),
@@ -5604,7 +5653,11 @@ mod tests {
                 "{d}"
             );
             if let Regularity::Folds { largest, .. } = searched {
-                assert_eq!(least.map(f64::to_bits), Some(largest.to_bits()), "{d}");
+                assert_eq!(
+                    least.map(|w| w.radius.to_bits()),
+                    Some(largest.to_bits()),
+                    "{d}"
+                );
             }
         }
         // the collapse test at, short of and past the radius, and outwards

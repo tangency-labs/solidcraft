@@ -749,3 +749,137 @@ fn a_full_round_is_installed_past_a_record_export_that_writes_nothing() {
     let v = plate.volume(1e-8).unwrap();
     assert!((v - 8400.0).abs() < 1e-6, "{v}");
 }
+
+/// Other calls' sessions on `b` ([`TURNS_EDIT`]) that leave it as it was: a kept one that wrote
+/// nothing, then a move refused under [`with_body`] and one refused under the ray guard
+/// ([`crate::session::with_body_rays`]), each put back as another B-rep value.
+fn left_as_it_was(b: &Body) {
+    use solidcore::topology::brep::mirror::transform_matrix;
+    let kept: Result<()> = with_body("kept, wrote nothing", b, |_, _| Ok(()));
+    let refused: Result<()> = with_body("moved, then refused", b, |k, br| {
+        transform_matrix(k, br, &SHIFT, true)?;
+        Err(SolidError::invalid_input("test", "refused"))
+    });
+    let ray: Result<()> = crate::session::with_body_rays("refused", b, |k, mut br, _| {
+        transform_matrix(k, br.edit()?, &SHIFT, true)?;
+        Err(SolidError::invalid_input("test", "refused"))
+    });
+    assert!(kept.is_ok() && refused.is_err() && ray.is_err());
+}
+
+/// [`left_as_it_was`], then another call's kept move ([`moved`]).
+fn left_then_moved(b: &Body) {
+    left_as_it_was(b);
+    moved(b);
+}
+
+/// #23551's full round of a 40 x 30 x 6 plate (`full_round_in_turns`) is built and installed
+/// past other calls' sessions that leave the plate as it was ([`left_as_it_was`]), made after
+/// its edges were read (before the turns' copy) or once its turns are built (before their
+/// install): 18 faces, 4896 + 558 pi, where the plate was. Control: the same sessions and then
+/// a kept move keep the round out ([`Error::ChangedMeanwhile`]), the plate as the move left it.
+#[test]
+fn a_full_round_stands_past_sessions_put_back_or_kept_untouched() {
+    crate::session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let all: Vec<usize> = (0..12).collect();
+    let round = |at: TurnsEditAt, edit: fn(&Body)| {
+        let plate = crate::make_box([0.0; 3], [40.0, 30.0, 6.0]).unwrap();
+        TURNS_EDIT.with(|e| e.set(Some((at, edit))));
+        let got = blend(&plate, Blend::Round, &all, &[3.0], &[], Corners::Filled).map(|_| ());
+        let unmade = TURNS_EDIT.with(std::cell::Cell::take);
+        assert!(
+            unmade.is_none(),
+            "{at:?}: no turns reached the edit: {got:?}"
+        );
+        (plate, got)
+    };
+    let want = 4896.0 + 558.0 * std::f64::consts::PI;
+    for at in [TurnsEditAt::BeforeCopy, TurnsEditAt::AfterTurns] {
+        let (plate, got) = round(at, left_as_it_was);
+        assert_eq!(got, Ok(()), "{at:?}");
+        assert_eq!(plate.counts().unwrap(), [18, 32, 16], "{at:?}");
+        let v = plate.volume(1e-8).unwrap();
+        assert!((v - want).abs() < 1e-9 * want, "{at:?}: {v} vs {want}");
+        let inside = plate.classify_point([20.0, 15.0, 3.0]).unwrap();
+        assert_eq!(inside, crate::PointClass::Inside, "{at:?}");
+
+        let (plate, got) = round(at, left_then_moved);
+        assert_eq!(got, Err(Error::ChangedMeanwhile), "{at:?}: the move");
+        assert_eq!(plate.counts().unwrap(), [6, 12, 8], "{at:?}");
+        let moved_to = plate.classify_point([120.0, 15.0, 3.0]).unwrap();
+        assert_eq!(moved_to, crate::PointClass::Inside, "{at:?}");
+    }
+}
+
+/// #24691's turned chamfers by sides of #24060's slot (`chamfer_sides_facing`'s
+/// [`sides_turned_over_in_turns`], whose first faces are read through [`read_selection`]) are
+/// built in full past other calls' sessions that leave the slot as it was ([`left_as_it_was`]),
+/// made before the turns' copy or before their install: the case's 11 faces and its volume,
+/// where the slot was.
+#[test]
+fn turned_chamfers_by_sides_stand_past_sessions_put_back_or_kept_untouched() {
+    const V: f64 = 16_230.653_924_441;
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    for at in [TurnsEditAt::BeforeCopy, TurnsEditAt::AfterTurns] {
+        let slot = slot_and_post();
+        let edges = slot_edges(&slot, 0.0);
+        TURNS_EDIT.with(|e| e.set(Some((at, left_as_it_was))));
+        let second = ChamferSecond::Distance(1.0);
+        let got = chamfer_sides_facing(&slot, &edges, 1.0, second, [0.0, 0.0, 1.0]);
+        let unmade = TURNS_EDIT.with(std::cell::Cell::take);
+        assert!(
+            unmade.is_none(),
+            "{at:?}: no turns reached the edit: {got:?}"
+        );
+        assert_eq!(got, Ok(()), "{at:?}");
+        assert_eq!(slot.counts().unwrap(), [11, 25, 16], "{at:?}");
+        let v = slot.volume(1e-8).unwrap();
+        assert!((v - V).abs() < 1e-9 * V, "{at:?}: {v}");
+        let inside = slot.classify_point([-30.0, 0.0, 5.0]).unwrap();
+        assert_eq!(inside, crate::PointClass::Inside, "{at:?}");
+    }
+}
+
+/// A read of the selection ([`read_selection`]) is made past sessions that leave the body as
+/// it was ([`left_as_it_was`]) and moves the selection on with a write of its own (as a
+/// chamfer's chain or first-face measures may build trims); after another call's kept move it
+/// is not made ([`Error::ChangedMeanwhile`]), the selection where it was.
+#[test]
+fn a_selection_read_follows_its_own_write_and_refuses_another_call_s() {
+    let plate = crate::make_box([0.0; 3], [40.0, 30.0, 6.0]).unwrap();
+    let mut at = plate.content();
+    left_as_it_was(&plate);
+    let read = read_selection("a read", &plate, &mut at, |_, b| Ok(b.edge_list().len()));
+    assert_eq!(read, Ok(12));
+    assert!(
+        at == plate.content(),
+        "a read that wrote nothing moved the selection"
+    );
+    let was = at.clone();
+    let wrote = read_selection("a read that writes", &plate, &mut at, |_, b| {
+        let tolerance = b.tolerance();
+        b.set_tolerance(tolerance);
+        Ok(())
+    });
+    assert_eq!(wrote, Ok(()));
+    assert!(at != was, "the read's write left the selection behind");
+    assert!(
+        at == plate.content(),
+        "the selection is not the body the read left"
+    );
+    moved(&plate);
+    let before = at.clone();
+    let mut ran = false;
+    let stale = read_selection("a stale read", &plate, &mut at, |_, _| {
+        ran = true;
+        Ok(())
+    });
+    assert_eq!(stale, Err(Error::ChangedMeanwhile));
+    assert!(!ran, "the read was made of the moved plate");
+    assert!(
+        at == before,
+        "the selection moved with the other call's write"
+    );
+}

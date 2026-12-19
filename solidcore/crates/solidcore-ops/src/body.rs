@@ -76,9 +76,23 @@ pub(crate) struct Held {
     /// on a copy reads it with the copy and installs the result only while it is the same
     /// ([`Body::copy_counted`], [`Body::take_from_unchanged`]).
     edits: u64,
+    /// Where an edit of the B-rep was rolled back ([`BodyGuard::put_back_as`]): the write stamps
+    /// of the B-rep put back, and the content the B-rep had when that edit took it, which it is
+    /// again while those stamps stand ([`Held::content`]).
+    put_back: Option<Box<(solidcore::topology::WriteStamps, BodyStamp)>>,
 }
 
 impl Held {
+    /// What the B-rep is now ([`Body::content`]): its write stamps, or the content they stand
+    /// for where a rolled-back edit left them ([`Held::put_back`]).
+    fn content(&self) -> BodyStamp {
+        let now = self.brep.write_stamps();
+        match self.put_back.as_deref() {
+            Some((stamps, was)) if *stamps == now => was.clone(),
+            _ => BodyStamp(now),
+        }
+    }
+
     /// `access` to the B-rep and the slot of its kept ray structure, counted as a change
     /// ([`Held::edits`]) only where it left the B-rep written to ([`Brep::write_stamps`] moved:
     /// a field mutably accessed, the B-rep's value swapped, replaced or taken out, or a snapshot
@@ -466,11 +480,28 @@ impl BodyGuard<'_> {
     }
 
     /// Not upstream: after an edit that was rolled back, the B-rep exactly as it was
-    /// when the lock was taken with the count `edits`: the count as it was, so a copy or an
-    /// expectation read before the edit still finds the body unchanged. The proof and the kept
-    /// ray structure the edit dropped stay dropped.
-    pub(crate) fn reset_edits(&mut self, edits: u64) {
+    /// when the lock was taken with the count `edits` and the content `was`
+    /// ([`BodyGuard::content`]): the count as it was, so a copy or an expectation read before
+    /// the edit still finds the body unchanged, and the content as it was, the B-rep put back
+    /// (another value, with stamps of its own) standing for the one the edit took
+    /// ([`BodyGuard::put_back_as`]). The proof and the kept ray structure the edit dropped stay
+    /// dropped.
+    pub(crate) fn reset_edits(&mut self, edits: u64, was: BodyStamp) {
         self.0.edits = edits;
+        self.put_back_as(was);
+    }
+
+    /// Not upstream: after an edit that was rolled back under this lock, the B-rep put back
+    /// (another value, with stamps of its own) standing for `was`, the content the edit took
+    /// ([`BodyGuard::content`]), until it is written to or replaced. The count is left as it
+    /// is: a ray fire's write put back stays counted ([`BodyGuard::for_rays`]).
+    pub(crate) fn put_back_as(&mut self, was: BodyStamp) {
+        self.0.put_back = Some(Box::new((self.0.brep.write_stamps(), was)));
+    }
+
+    /// What the B-rep is now ([`Body::content`]), under this lock.
+    pub(crate) fn content(&self) -> BodyStamp {
+        self.0.content()
     }
 
     /// A copy of the proof and template the body holds beside its B-rep, for an operation that
@@ -561,6 +592,20 @@ impl Body {
     pub fn stamp(&self) -> BodyStamp {
         BodyStamp::of(&self.lock())
     }
+
+    /// What this body's B-rep is now, as a token: its stamp ([`Body::stamp`]), but for a B-rep
+    /// an edit that was rolled back put back ([`BodyGuard::reset_edits`]), which is the content
+    /// that edit took, whatever its stamp. Two are equal only when the B-rep is unchanged
+    /// between them: nothing kept was written to it and it was not replaced. An edit refused,
+    /// failed or panicking and put back, and a kept edit that wrote nothing, leave it as it
+    /// was; once changed it never comes back to an earlier one. For an operation that reads a
+    /// selection off the body, builds on a copy and installs the result only on the body the
+    /// selection was read off ([`Body::take_from_same`]): the count of
+    /// [`Body::take_from_unchanged`] moves with every kept edit, written or not, and the stamp
+    /// with every snapshot put back.
+    pub(crate) fn content(&self) -> BodyStamp {
+        self.lock().content()
+    }
 }
 
 impl BodyStamp {
@@ -613,6 +658,7 @@ impl Body {
             trusted_record: false,
             rays: None,
             edits: 0,
+            put_back: None,
         }))
     }
 
@@ -628,6 +674,7 @@ impl Body {
             trusted_record: false,
             rays: None,
             edits: 0,
+            put_back: None,
         }))
     }
 
@@ -680,8 +727,26 @@ impl Body {
     /// untouched, where something did: the newer body stays and the result built on the older
     /// one is not installed.
     pub(crate) fn take_from_unchanged(&self, other: &Body, seen: u64) -> bool {
+        self.take_from_where(other, |held| held.edits == seen)
+    }
+
+    /// [`Body::take_from_unchanged`] for a result built on a copy of this body as `was` names
+    /// it ([`Body::content`]): installed only while this body is still that content, so past an
+    /// edit that was rolled back and past a kept edit that wrote nothing, which leave the body
+    /// the copy was made of, and never past a write that was kept or a B-rep put in its place.
+    /// Checked and installed under one lock. False, both bodies untouched, where the content
+    /// moved, or a panic left the body unfinished since (what it left is not known).
+    pub(crate) fn take_from_same(&self, other: &Body, was: &BodyStamp) -> bool {
+        self.take_from_where(other, |held| !self.is_poisoned() && held.content() == *was)
+    }
+
+    /// `other`'s B-rep, proof and template put in this body's place where `unchanged` says so
+    /// of what this body holds and no retry expects it otherwise ([`expecting_unchanged`]),
+    /// all under one lock: the install of [`Body::take_from_unchanged`] and
+    /// [`Body::take_from_same`].
+    fn take_from_where(&self, other: &Body, unchanged: impl FnOnce(&Held) -> bool) -> bool {
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.edits != seen || changed_since_expected(self, held.edits) {
+        if !unchanged(&held) || changed_since_expected(self, held.edits) {
             return false;
         }
         expected_change_kept(self);
@@ -690,6 +755,7 @@ impl Body {
         held.outward = proof.outward;
         held.primitive = proof.primitive;
         held.rays = None;
+        held.put_back = None;
         held.edits = held.edits.wrapping_add(1);
         true
     }
@@ -777,6 +843,7 @@ impl Body {
             trusted_record,
             rays: None,
             edits: 0,
+            put_back: None,
         }));
         Ok((copy, edits))
     }
@@ -2913,6 +2980,160 @@ mod tests {
                 "{name}: {hits} hits of {} rays",
                 rays.len()
             );
+        }
+    }
+
+    /// A body's content ([`Body::content`]) stands past a kept edit that wrote nothing and
+    /// past every session's rollback of a move: [`with_body`] refused and panicking, the proof
+    /// guard refused, the ray guard refused ([`crate::session::with_body_rays`], which put its
+    /// write back as another value) and a read's edit refused
+    /// ([`crate::session::read_else_edit`]). The vertices stay where they were and the body is
+    /// not left unfinished; the content's install ([`Body::take_from_same`]) takes the result,
+    /// while the count's ([`Body::take_from_unchanged`]) still refuses it.
+    #[test]
+    fn content_stands_past_a_no_op_and_each_rollback() {
+        const SHIFT: [[f64; 4]; 4] = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [5.0, 0.0, 0.0, 1.0],
+        ];
+        fn refused(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<()> {
+            transform_matrix(k, b, &SHIFT, true)?;
+            Err(SolidError::invalid_input("test", "refused"))
+        }
+        fn points(b: &Body) -> Vec<Vec3> {
+            b.lock().vertices().iter().map(|(_, v)| v.point).collect()
+        }
+        type Session = fn(&Body) -> Result<()>;
+        let sessions: [(&str, Session); 6] = [
+            ("kept, wrote nothing", |b| {
+                with_body("kept", b, |_, _| Ok(()))
+            }),
+            ("refused", |b| with_body("refused", b, refused)),
+            ("panicked", |b| {
+                with_body("panicked", b, |k, br| {
+                    transform_matrix(k, br, &SHIFT, true)?;
+                    panic!("on purpose: after a move")
+                })
+            }),
+            ("refused, proof guard", |b| {
+                with_body_proof("refused", b, |k, br, _, _| refused(k, br))
+            }),
+            ("refused, ray guard", |b| {
+                crate::session::with_body_rays("refused", b, |k, mut br, _| refused(k, br.edit()?))
+            }),
+            ("refused, a read's edit", |b| {
+                crate::session::read_else_edit("refused", b, |_, _| Ok(None), refused)
+            }),
+        ];
+        let body = make_box([0.0; 3], [10.0; 3]).unwrap();
+        let (at, content) = (points(&body), body.content());
+        let (_, seen) = body.copy_counted().unwrap();
+        for (name, session) in sessions {
+            let r = session(&body);
+            assert_eq!(r.is_ok(), name.starts_with("kept"), "{name}: {r:?}");
+            assert_eq!(points(&body), at, "{name}: the move was kept");
+            assert!(!body.is_poisoned(), "{name}: left unfinished");
+            assert!(body.content() == content, "{name}: not the content it was");
+        }
+        let built = make_box([0.0; 3], [1.0; 3]).unwrap();
+        assert!(
+            !body.take_from_unchanged(&built, seen),
+            "the count's install"
+        );
+        assert_eq!(built.counts().unwrap(), [6, 12, 8]);
+        assert!(
+            body.take_from_same(&built, &content),
+            "the content's install"
+        );
+        assert!((body.volume(1e-8).unwrap() - 1.0).abs() < 1e-6);
+        assert!(body.content() != content, "replaced: the content it was");
+    }
+
+    /// Controls of [`content_stands_past_a_no_op_and_each_rollback`]: a kept write (a move, a
+    /// write the edit put back itself, the B-rep swapped for its copy or taken out, a move
+    /// through the ray guard), the B-rep replaced, or a panic that left the body unfinished,
+    /// each followed by a kept edit that wrote nothing and a rollback, refuses the content's
+    /// install ([`Body::take_from_same`]), both bodies as they were.
+    #[test]
+    fn content_moves_for_good_past_a_write_a_replacement_or_a_panic() {
+        const SHIFT: [[f64; 4]; 4] = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [5.0, 0.0, 0.0, 1.0],
+        ];
+        fn moved(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<()> {
+            transform_matrix(k, b, &SHIFT, true)
+        }
+        fn refused(k: &mut Kernel, b: &mut Brep) -> solidcore::Result<()> {
+            moved(k, b)?;
+            Err(SolidError::invalid_input("test", "refused"))
+        }
+        fn points(b: &Body) -> Vec<Vec3> {
+            b.lock().vertices().iter().map(|(_, v)| v.point).collect()
+        }
+        type Change = fn(&Body);
+        let changes: [(&str, Change); 7] = [
+            ("moved", |b| with_body("moved", b, moved).unwrap()),
+            ("a write put back by the edit", |b| {
+                with_body("put back", b, |_, br| {
+                    let saved = br.snapshot()?;
+                    br.set_tolerance(1e-3);
+                    br.restore(saved);
+                    Ok(())
+                })
+                .unwrap();
+            }),
+            ("swapped for its copy", |b| {
+                with_body("swapped", b, |_, br| {
+                    let mut copy = br.clone_standing_for_self()?;
+                    std::mem::swap(br, &mut copy);
+                    Ok(())
+                })
+                .unwrap();
+            }),
+            ("taken out", |b| {
+                with_body("taken out", b, |_, br| {
+                    drop(std::mem::take(br));
+                    Ok(())
+                })
+                .unwrap();
+            }),
+            ("moved through the ray guard", |b| {
+                crate::session::with_body_rays("moved", b, |k, mut br, _| moved(k, br.edit()?))
+                    .unwrap();
+            }),
+            ("replaced", |b| {
+                let (copy, seen) = b.copy_counted().unwrap();
+                assert!(b.take_from_unchanged(&copy, seen));
+            }),
+            ("left unfinished by a panic", |b| {
+                let exited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _held = b.lock();
+                    panic!("on purpose: while holding the body");
+                }));
+                assert!(exited.is_err());
+            }),
+        ];
+        for (name, change) in changes {
+            let body = make_box([0.0; 3], [10.0; 3]).unwrap();
+            let content = body.content();
+            change(&body);
+            // then a kept edit that wrote nothing and a rollback (refused up front, unfinished)
+            let kept: Result<()> = with_body("kept", &body, |_, _| Ok(()));
+            assert_eq!(kept.is_ok(), !body.is_poisoned(), "{name}: {kept:?}");
+            let again: Result<()> = with_body("refused", &body, refused);
+            assert!(again.is_err(), "{name}");
+            let other = make_box([0.0; 3], [1.0; 3]).unwrap();
+            let (ours, theirs) = (points(&body), points(&other));
+            assert!(
+                !body.take_from_same(&other, &content),
+                "{name}: installed over it"
+            );
+            assert_eq!(points(&body), ours, "{name}");
+            assert_eq!(points(&other), theirs, "{name}");
         }
     }
 }
