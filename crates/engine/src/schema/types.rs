@@ -1743,7 +1743,7 @@ impl JsonSchema for ToolFace {
     fn json_schema(generator: &mut SchemaGenerator) -> Schema {
         let point = generator.subschema_for::<Point3>();
         json_schema!({
-            "description": "A face of a body, its surface extended: the body's name and a point in mm on the face.",
+            "description": "A face of a body, its surface extended (a plane, a cylinder or a cone runs on by itself; a bounded surface, such as a spline's, is continued straight past the edges where its cut would end inside what it cuts): the body's name and a point in mm on the face.",
             "type": "object",
             "properties": {"body": {"type": "string"}, "point": point},
             "required": ["body", "point"]
