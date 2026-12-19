@@ -854,6 +854,9 @@ fn a_full_round_the_parting_plane_cuts_doesn_t_follow() {
     let e = s.execute("solid.parting_draft", &json!({"plane": plane_at(40.0), "angle": "3 deg"})).expect_err("refused").to_string();
     assert!(e.contains("from Cylinder1"), "{e}");
     assert!((measure(&mut s).0 - before).abs() < 1e-9 * before);
+    let e = s.execute("solid.parting_draft", &json!({"plane": plane_at(40.0), "angle": "3 deg"})).expect_err("refused");
+    let group = group_of(&e, solidcraft_doc::RefusedWhy::Undercut);
+    assert!(group.faces.iter().any(|f| f.feature.as_deref() == Some("Cylinder1")), "{group:?}");
 }
 
 /// A rib on a plate with a hole down through its round top: the plate 60 × 40 × 10 (z −10 to

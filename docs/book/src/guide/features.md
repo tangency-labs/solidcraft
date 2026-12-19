@@ -495,8 +495,9 @@ since each half is open at the parting line; a long or small one is often cored 
 A full round between two walls, such as the round end of a slot or a barrel joined on top of a
 block between its sides, follows the walls when both are drafted: it becomes a new round
 tangent to both drafted walls, with its top where it was. A full round the parting plane cuts
-through doesn't follow, and neither does one with a hole through its top that is wider than the
-new round would be; both are refused by name.
+through doesn't follow: the side whose walls would lean over it is refused as an undercut.
+Neither does one with a hole through its top that is wider than the new round would be; it is
+refused by name, with that reason.
 Certain shapes are refused, including a face that leans back
 toward the parting plane (an undercut), a hole or inside round not square to the parting plane,
 and a round that can't follow the drafted walls. The refusal, shown in the dialog, names the faces

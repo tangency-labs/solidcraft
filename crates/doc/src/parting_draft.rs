@@ -270,7 +270,8 @@ fn sort_side(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>, rounds: &R
             Lie::Along => Done::Drafted,
             Lie::CutThroughAxis => Done::NaturalDraft,
             Lie::Across => Done::LeftAlone,
-            Lie::RoundAcross if rounds.following.contains(&i) => Done::Follows,
+            // the kernel's draft gives it a new round, however this side read it
+            Lie::RoundAcross | Lie::Other if rounds.following.contains(&i) => Done::Follows,
             // past the refusals: it already has the angle's draft (a tapered plane, a dome, a
             // round riding drafted planes)
             Lie::RoundAcross | Lie::Other => Done::KeptTaper,
@@ -1379,6 +1380,10 @@ mod tests {
         );
         assert_eq!(sort_side(&faces, angle, &none, &rounds(&[], &[0, 1])).refused, vec![(0, Why::TipHole), (1, Why::TipHole)]);
         assert_eq!(sort_side(&faces, angle, &none, &Rounds::default()).refused, vec![(0, Why::TooLittle), (1, Why::TooLittle)]);
+        // a round this side reads as neither across nor along still follows where the kernel's
+        // draft makes it (not reported as kept with its taper)
+        let other = vec![FaceFacts { full_round: true, ..facts(Lie::Other, Shape::Cylinder, [0.0, FRAC_PI_2], vec![side(1)], None) }, wall(1)];
+        assert_eq!(sort_side(&other, angle, &none, &rounds(&[0], &[])), Sorted { refused: Vec::new(), done: vec![Done::Follows, Done::Drafted] });
         // beside walls that already lean away by the angle, the round rides them; held, it's
         // still refused
         let tapered = FRAC_PI_2 - 4f64.to_radians();
