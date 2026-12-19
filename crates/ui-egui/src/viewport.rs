@@ -10,7 +10,7 @@ use solidcraft_engine::doc::Mat;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::sketch::CurveKind;
 use solidcraft_engine::view::{
-    GridFade, GridPlane, colors, grid_ext, grid_lines, grid_plane, grid_step, sketch_lines_in_own_color, sketch_lines_with_sampler,
+    GridFade, GridPlane, colors, grid_ext, grid_lines_with, grid_plane, sketch_grid_step_with, sketch_lines_in_own_color, sketch_lines_with_sampler,
 };
 use solidcraft_engine::{SectionPlane, Sel};
 use solidcraft_viewport::{Camera, Mat4, Rgb};
@@ -1530,9 +1530,12 @@ fn base_scene_key_with_names(
 /// The resolved ground-grid parameters that fully determine the drawn grid lines when no sketch
 /// plane is active: hashing these instead of the whole view-projection matrix lets orbits reuse
 /// the sketch scene whenever the snapped grid and its fade stay identical.
-fn ground_grid_key(app: &SolveApp, proj: &Proj) -> (u8, [u64; 3], u64, u64, u64) {
+fn ground_grid_key(app: &SolveApp, proj: &Proj) -> (u8, [u64; 3], u64, u64, u64, u64) {
     let half_height = app.cam.half_height();
-    let major = grid_step(half_height).1;
+    // The same pixel height the lines are drawn with. A resize or a scale change rebuilds the scene.
+    let viewport_px = f64::from(proj.rect.height().max(1.0)) * f64::from(app.viewport.pixels_per_point());
+    let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, viewport_px);
+    let major = grid_ctx.grid_step(half_height).1;
     let tf = app.cam.to_frame(app.cam.target);
     let back = app.cam.to_frame(app.cam.back());
     let plane = if app.preferences.grid_follows_view {
@@ -1568,6 +1571,7 @@ fn ground_grid_key(app: &SolveApp, proj: &Proj) -> (u8, [u64; 3], u64, u64, u64)
         fade.start.to_bits(),
         fade.end.to_bits(),
         half_height.to_bits(),
+        viewport_px.to_bits(),
     )
 }
 
@@ -1638,6 +1642,12 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     app.ui.show_grid.hash(&mut h);
     hide_grid.hash(&mut h);
     app.preferences.grid_follows_view.hash(&mut h);
+    app.preferences.grid_match_design_unit.hash(&mut h);
+    app.preferences.grid_units.hash(&mut h);
+    if app.preferences.grid_match_design_unit {
+        app.session.doc.units.hash(&mut h);
+    }
+    app.preferences.grid_subdivisions.hash(&mut h);
     app.preferences.sketch_halo.hash(&mut h);
     app.preferences.dimension_rim.hash(&mut h);
     // Sketches of other components fade while one is active, when the preference says so.
@@ -4857,7 +4867,9 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
     // An open sketch has its grid whatever the Grid switch says, unless the sketch's own Sketch
     // Grid option (Sketch panel) is off (#9147); outside a sketch that option is never off.
     if (sketch_plane.is_some() || app.ui.show_grid) && !active_view(app).hide_grid {
-        let major = grid_step(app.cam.half_height()).1;
+        let viewport_px = f64::from(proj.rect.height().max(1.0)) * f64::from(app.viewport.pixels_per_point());
+        let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, viewport_px);
+        let major = grid_ctx.grid_step(app.cam.half_height()).1;
         // An open sketch has its grid on its own plane, and so does the plane Create Sketch
         // would take; otherwise the ground plane: XY with Z up, XZ with Y up (laid out in the
         // camera's Z-up frame), or the upright origin plane facing the view when the ground is
@@ -4928,7 +4940,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             }
         };
         for (along, across, at) in [(v, u, at_u), (u, v, at_v)] {
-            let lines = grid_lines(app.cam.half_height(), at, fade.end, 300);
+            let lines = grid_lines_with(app.cam.half_height(), at, fade.end, 300, grid_ctx);
             sc.under.reserve(lines.len() * 25 * crate::gpu::LINE_SIZE);
             for line in lines {
                 let t = line.offset;
@@ -5061,7 +5073,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // When enabled, a finished sketch's own curves sit on a wider halo (#4862) to read on a
         // shaded face. Projected (reference) curves get none: they trace the face's own edges.
         // All the halos go first, so one curve's halo never cuts into another where they meet.
-        let unit = grid_step(app.cam.half_height()).0;
+        let unit = crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0;
         let mut strokes = Vec::new();
         // A curve that blends into the coloured body it is drawn on gets the halo, whatever the
         // sketch's state; the copies on other occurrences keep their plain look.
@@ -5117,7 +5129,7 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
         // A selected spline's tangent guides follow the selection, which this cached scene does
         // not: `overlays` draws them every frame (#6502).
     }
-    let guide_unit = grid_step(app.cam.half_height()).0;
+    let guide_unit = crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0;
     let warning = sc.color(c4(tk.warning));
     for points in crate::sketch_attachment_ui::display_guide_lines(app, proj) {
         for (a, b) in dashes(&points, &[guide_unit * 0.25, guide_unit * 0.15], 0.0) {
@@ -8699,7 +8711,12 @@ pub(crate) fn sel_hit(app: &SolveApp, sel: &Sel) -> Option<Hit> {
             let at = crate::selection::line_midpoint(sk, sk.curve_index(id)?)?;
             Hit::SketchMidpoint { sketch, id: id.clone(), at }
         }
-        Sel::Body { .. } | Sel::Feature { .. } | Sel::Occurrence { .. } | Sel::SketchConstraint { .. } | Sel::Drawing { .. } => return None,
+        Sel::Body { .. }
+        | Sel::Feature { .. }
+        | Sel::Occurrence { .. }
+        | Sel::SketchConstraint { .. }
+        | Sel::Drawing { .. }
+        | Sel::JointOrigin { .. } => return None,
     })
 }
 
@@ -9784,6 +9801,10 @@ fn hash_sel(sel: &Sel, h: &mut impl Hasher) {
             index.hash(h);
             hash_vec3(*point, h);
         }
+        Sel::JointOrigin { name } => {
+            19u8.hash(h);
+            name.hash(h);
+        }
     }
 }
 
@@ -10518,6 +10539,26 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
         }
     }
+    // Parting Draft's Keep undrafted faces (#12626) are drawn in their own colour, apart from the
+    // selection's blue and the preview's blue and red: taken out of the selection here.
+    let kept_faces: Vec<(String, usize)> = app
+        .dialog
+        .as_ref()
+        .filter(|d| matches!(d.kind, crate::dialogs::Kind::PartingDraft { .. }))
+        .and_then(|d| d.inputs.get(2))
+        .map(|inp| {
+            inp.items
+                .iter()
+                .filter_map(|x| match x {
+                    Sel::Face { body, index, .. } => Some((body.clone(), *index)),
+                    _ => None,
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if !kept_faces.is_empty() {
+        sel.retain(|x| !matches!(x, Sel::Face { body, index, .. } if kept_faces.iter().any(|(b, i)| b == body && i == index)));
+    }
     // Align's From and To faces and edges, each in its own colour (drawn after the rest).
     let mut align_picks = crate::dialogs_align::coloured_picks(app);
     if let Some((_, item)) = app.dialog.as_ref().and_then(|d| d.list_hover.as_ref()) {
@@ -10937,7 +10978,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     }
     multi_sel_faces.retain(|_, faces| faces.len() > 1);
     let mut emitted_sel_face_bodies: std::collections::HashSet<&str> = std::collections::HashSet::with_capacity(multi_sel_faces.len());
-    let (unit, proj) = (grid_step(app.cam.half_height()).0, display_proj(app));
+    let (unit, proj) = (crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0, display_proj(app));
     // Keep a picked profile visible through a body, including when Select Other closes.
     let has_picked_profile = sel.iter().any(|item| matches!(item, Sel::Profile { .. })) || matches!(list_hover, Some(Sel::Profile { .. }));
     let profiles_can_be_covered = has_picked_profile && app.ui.visual_style != 2 && st.bodies.iter().any(|b| app.body_drawn(&b.name));
@@ -11104,7 +11145,12 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                 {
                     for pts in &crate::sketch_display::curve_sample(app, *sketch, ci, &ss.plane, &display_proj(app)).parts {
                         let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, *sketch, &ss.sketch, ci, &ss.plane, pts);
-                        for (a, b) in sketch_segments(pts, mode, grid_step(app.cam.half_height()).0, phase) {
+                        for (a, b) in sketch_segments(
+                            pts,
+                            mode,
+                            crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0,
+                            phase,
+                        ) {
                             feedback.line(a.to_f32(), b.to_f32(), sel_edge, 3.5, true);
                         }
                     }
@@ -11123,11 +11169,21 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     if let Some((a, b)) = solidcraft_engine::view::spline_handle_display_line(&ss.sketch, ci) {
                         let pts = [ss.plane.to_world(a), ss.plane.to_world(b)];
                         let (mode, phase) = crate::sketch_display::stroke_pattern(&ss.sketch, ci, &ss.plane, &pts);
-                        selected_curve_segments.extend(sketch_segments(&pts, mode, grid_step(app.cam.half_height()).0, phase));
+                        selected_curve_segments.extend(sketch_segments(
+                            &pts,
+                            mode,
+                            crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0,
+                            phase,
+                        ));
                     } else {
                         for pts in &crate::sketch_display::curve_sample(app, ss.feature, ci, &ss.plane, &display_proj(app)).parts {
                             let (mode, phase) = crate::sketch_display::stroke_pattern_drawn(app, ss.feature, &ss.sketch, ci, &ss.plane, pts);
-                            selected_curve_segments.extend(sketch_segments(pts, mode, grid_step(app.cam.half_height()).0, phase));
+                            selected_curve_segments.extend(sketch_segments(
+                                pts,
+                                mode,
+                                crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height()).0,
+                                phase,
+                            ));
                         }
                     }
                 }
@@ -11139,6 +11195,15 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     for (colour, width) in selected_edge.strokes(3.5) {
         for (a, b) in &selected_curve_segments {
             feedback.line(a.to_f32(), b.to_f32(), colour, width, true);
+        }
+    }
+    // A kept face stays exactly where it is, so it is drawn over a live preview too (unlike a
+    // selection on the body the preview stands in for, whose faces would fight with it), and after
+    // the selection, so a whole selected body's fill doesn't cover it.
+    for (body, index) in &kept_faces {
+        if let Some(b) = by_name.get(body).filter(|_| crate::viewport::body_shown(app, body)) {
+            face_tris(&mut feedback, &shown(b), *index, c4(t.sel_face_kept), true);
+            hidden_face_outline(&mut feedback, &drawn(b), *index, t.sel_face_kept);
         }
     }
     let align_lit = if crate::dialogs_align::picked_both(app) { &[][..] } else { &align_picks[..] };
@@ -11714,23 +11779,30 @@ pub fn sketch_point_at(app: &SolveApp, proj: &Proj, pos: Pos2) -> Option<(Vec2, 
     if crate::drag_snap::suppressed() {
         return Some((lp, None));
     }
-    let (minor, fine) = solidcraft_engine::view::sketch_grid_step(app.cam.half_height());
-    if let Some(p) = crate::sketch_tools::refine_snap(app, proj, &ss.sketch, &ss.plane, lp) {
-        return Some(p);
-    }
-    // With Snap off (Sketch Palette) the point is where the cursor is.
-    if ss.sketch.view.no_snap {
-        return Some((lp, None));
-    }
-    // On a crossing of the grid the user can see when the pointer is near one, on the finer
-    // lattice between the crossings otherwise (#7114).
-    // The crossing of the drawn grid's lines takes the pointer when the pointer means one; with
-    // the preference off the point lands on the finer lattice only, as before (#7114).
-    if app.preferences.sketch_snap_to_visible_grid {
-        Some((solidcraft_engine::view::sketch_grid_point(lp, minor, fine), None))
+    let viewport_px = f64::from(proj.rect.height().max(1.0)) * f64::from(app.viewport.pixels_per_point());
+    let grid_ctx = crate::prefs::grid_draw_context(&app.preferences, &app.session.doc.units, viewport_px);
+    let (minor, fine) = sketch_grid_step_with(app.cam.half_height(), grid_ctx);
+    let snapped = if let Some(p) = crate::sketch_tools::refine_snap(app, proj, &ss.sketch, &ss.plane, lp) {
+        p
+    } else if ss.sketch.view.no_snap {
+        // With Snap off (Sketch Palette) the point is where the cursor is.
+        (lp, None)
+    } else if app.preferences.sketch_snap_to_visible_grid {
+        // On the lines the grid draws. The lattice is that same step, so a point between crossings
+        // lands on the nearest line. With the preference off the point still uses that step (#7114).
+        (solidcraft_engine::view::sketch_grid_point(lp, minor, fine), None)
     } else {
-        Some((solidcraft_engine::view::sketch_grid_lattice(lp, fine), None))
-    }
+        (solidcraft_engine::view::sketch_grid_lattice(lp, fine), None)
+    };
+    // The drawn grid's crossing takes the whole cell. A click the point pick did not take
+    // (outside the usual reach, and not a woken centre) must not land on that point, or
+    // `connect` joins it (#16346). The cursor's own place stays.
+    if snapped.1.is_none() && on_existing_sketch_point(&ss.sketch, snapped.0) { Some((lp, None)) } else { Some(snapped) }
+}
+
+/// Whether `at` is an existing sketch point close enough for `connect` to join a new point to it.
+fn on_existing_sketch_point(sk: &solidcraft_engine::sketch::Sketch, at: Vec2) -> bool {
+    sk.points.iter().any(|p| p.pos.dist(at) <= 1e-6)
 }
 
 pub fn delete_selection(app: &mut SolveApp) {
@@ -28042,7 +28114,7 @@ mod grid_plane_tests {
     #[test]
     fn grazing_ground_grid_keeps_the_point_under_the_target_visible() {
         let half_height = 124.55908448439891 * 0.4;
-        let major = grid_step(half_height).1;
+        let major = solidcraft_engine::view::grid_step(half_height).1;
         for normal in [Vec3::Y, Vec3::Z] {
             for height in [-12.966269622652957, 12.966269622652957] {
                 let target = Vec3::X * 2.1333385556362745 + normal * height;
@@ -28057,6 +28129,29 @@ mod grid_plane_tests {
                 }
             }
         }
+    }
+
+    /// The ground-grid scene is rebuilt when the picture's pixel height changes, including a
+    /// scale change that keeps the point height and doubles the pixels.
+    #[test]
+    fn the_ground_grid_cache_follows_the_picture_height() {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.ui.show_grid = true;
+        app.ui.perspective = false;
+        app.cam.pitch = std::f64::consts::FRAC_PI_2;
+        let hash = |app: &SolveApp, h: f32| {
+            let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, h));
+            let mut hasher = DefaultHasher::new();
+            ground_grid_key(app, &projection(app, rect)).hash(&mut hasher);
+            hasher.finish()
+        };
+        assert_ne!(hash(&app, 200.0), hash(&app, 800.0), "a taller picture is a different grid");
+        app.viewport.set_pixels_per_point(2.0);
+        let scaled = hash(&app, 400.0);
+        app.viewport.set_pixels_per_point(1.0);
+        assert_eq!(scaled, hash(&app, 800.0), "the key uses the pixel height, not the point height");
     }
 
     /// #3087: zoomed in on a target below the ground (an orbit left it there), seen at a slant,
@@ -28139,24 +28234,28 @@ mod grid_plane_tests {
         let mean = |v: &[(f64, u8)]| v.iter().map(|(_, a)| f64::from(*a)).sum::<f64>() / v.len().max(1) as f64;
         assert!(mean(near) > mean(far) + 10.0, "the grid fades: {} near the middle, {} far from it", mean(near), mean(far));
         // The grid is gone before the distance where it used to stop, so its edge never shows.
-        let (_, major) = grid_step(app.cam.half_height());
+        let (_, major) = crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height());
         let cut = (app.cam.half_height() * 3.0 / major).ceil() * major;
         let farthest = pieces.last().map(|(d, _)| *d).unwrap_or(0.0);
         assert!(farthest < cut, "the grid fades out at {farthest}, short of the cut at {cut}");
     }
 
-    /// #9570: zooming through a switch of the grid's spacing swapped the whole grid at once. At
-    /// a nested switch the window now draws both levels at half strength, each on its own
-    /// places; at the switch from 2 to 5, which do not nest, neither level's own lines; and a
-    /// line two levels share with different kinds takes a colour between the two.
+    /// A nested switch draws the 1 mm lines and the 10 mm lines together. The half height is
+    /// one where both levels are present in the cross-fade, not a fixed guess. The 10 mm major
+    /// lines stay at full alpha, the 1 mm lines are drawn fainter (strictly between off and
+    /// full), and neither level is missing. Clear of the fade, the 1 mm lines are fully on.
+    /// A line two levels share mixes the minor and major colours.
     #[test]
-    fn the_grid_draws_both_levels_at_a_switch_of_its_spacing() {
-        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
+    fn the_1_mm_and_10_mm_levels_cross_fade() {
+        let view_h = 600.0_f64;
+        let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, view_h as f32));
         // The strongest alpha a line across X at `x` is drawn with, at a half height of `hh`.
         let alpha_at = |hh: f64, x: f32| {
             let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
             app.ui.show_grid = true;
             app.ui.perspective = false;
+            app.viewport.set_pixels_per_point(1.0);
+            app.cam.fov = 0.0;
             app.cam.pitch = std::f64::consts::FRAC_PI_2;
             app.cam.yaw = 0.0;
             app.cam.target = Vec3::ZERO;
@@ -28176,17 +28275,31 @@ mod grid_plane_tests {
                 .max()
                 .unwrap_or(0)
         };
-        let full = u16::from(c4(Tokens::get().grid)[3]);
-        // A half height where the spacing switches from 5 to 10 mm (nested): the 5 mm lines
-        // cross-fade at about half strength.
-        let a = u16::from(alpha_at(100.0, 5.0));
-        assert!(a > full / 4 && a < full * 3 / 4, "the line at 5 mm is drawn at {a} of {full}: both levels cross-fade");
-        // From 2 to 5 mm (not nested) the finer level's own lines are gone before the coarser
-        // level's own lines appear: right at the switch neither is drawn, the shared 10 mm are.
-        for x in [2.0, 5.0] {
-            assert_eq!(alpha_at(50.0, x), 0, "the line at {x} mm is drawn while 2 and 5 swap");
-        }
-        assert!(alpha_at(50.0, 10.0) > 0);
+        let in_fade = (1..400)
+            .map(|h| h as f64)
+            .find(|hh| {
+                let levels = solidcraft_engine::view::grid_levels(*hh);
+                let partial = |minor: f64| levels.iter().any(|g| (g.minor - minor).abs() < 1e-6 && g.weight > 0.2 && g.weight < 0.8);
+                partial(1.0) && partial(10.0)
+            })
+            .expect("the 1 mm and 10 mm levels cross-fade");
+        let (drawn, _) = sketch_grid_step_with(in_fade, solidcraft_engine::view::GridDrawContext::default());
+        assert!((drawn - 1.0).abs() < 1e-6, "during the cross-fade the lines on screen are the 1 mm level, got {drawn}");
+        let full = c4(Tokens::get().grid)[3];
+        let minor_a = alpha_at(in_fade, 1.0);
+        let major_a = alpha_at(in_fade, 10.0);
+        assert_eq!(major_a, full, "the 10 mm lines stay at full alpha during the cross-fade");
+        assert!(minor_a > 0 && minor_a < full, "the 1 mm lines are drawn, fainter than full (alpha {minor_a})");
+        let outside = (1..400)
+            .map(|h| h as f64)
+            .find(|hh| {
+                let levels = solidcraft_engine::view::grid_levels(*hh);
+                // Spacing of a 1 mm line, in pixels, on this view. Fully on from 4 px.
+                let px = 1.0 / (2.0 * hh / view_h);
+                levels.len() == 1 && (levels[0].minor - 1.0).abs() < 1e-6 && px >= 4.0
+            })
+            .expect("a view on the 1 mm level, clear of the cross-fade");
+        assert_eq!(alpha_at(outside, 1.0), full, "away from the fade the 1 mm lines are fully on");
         assert_eq!(grid_blend([0, 0, 0, 0], [200, 100, 50, 255], 0.5), [100, 50, 25, 128]);
         assert_eq!(grid_blend([1, 2, 3, 4], [9, 9, 9, 9], 0.0), [1, 2, 3, 4]);
         assert_eq!(grid_blend([1, 2, 3, 4], [9, 9, 9, 9], f32::NAN), [1, 2, 3, 4]);
@@ -28209,7 +28322,7 @@ mod grid_plane_tests {
         app.cam.distance = 100.0;
         // The grid's centre, as both draw it: the sketch plane's, round the view's target.
         let plane = solidcraft_engine::view::open_sketch_plane(&app.session).unwrap().unwrap();
-        let (_, major) = grid_step(app.cam.half_height());
+        let (_, major) = crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units).grid_step(app.cam.half_height());
         let (centre, _, _) = solidcraft_engine::view::sketch_grid_frame(&plane, app.cam.target, major);
         // How far the picture's grid reaches from that centre.
         let scene = solidcraft_engine::view::scene(&app.session, &app.cam).unwrap();

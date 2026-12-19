@@ -202,6 +202,10 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("shell", json!({"type": "shell", "faces": [o], "thickness": "shell.thickness"})),
         ("dome", json!({"type": "dome", "face": o, "height": "dome.height"})),
         ("draft", json!({"type": "draft", "faces": [o], "angle": "draft.angle", "neutral": plane("draft_neutral"), "pull": [0, 0, 1]})),
+        (
+            "parting_draft",
+            json!({"type": "parting_draft", "plane": plane("parting_plane"), "angle": "parting_draft.angle", "normal": [0, 0, 1], "exclude": [o]}),
+        ),
         ("construction_plane", json!({"type": "construction_plane", "plane": plane("cplane")})),
         (
             "construction_plane_square_to_line",
@@ -467,7 +471,7 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
             json!({"targets": ["B"], "target_features": [7]})
         }
         "thicken" => json!({"body_features": [7], "targets": ["B"], "target_features": [8]}),
-        "living_hinge" => json!({"targets": ["B"]}),
+        "living_hinge" => json!({"targets": ["B"], "target_features": [7]}),
         "fillet_constant" | "fillet_chord" | "fillet_curvature" | "fillet_variable" | "fillet_spline" | "chamfer" | "vertex_chamfer" | "shell"
         | "dome" | "draft" | "offset_face" | "delete_face" | "replace_face" | "sheet_flange" | "sheet_hem" | "sheet_perforate" | "sheet_path"
         | "sheet_tab" | "sheet_unfold" | "boss" | "lip" | "snap_fit" | "rest" | "surface_offset" | "surface_midsurface" => {
@@ -486,7 +490,8 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
             json!({"sections": [{"sketch": 4, "profiles": {"type": "all"}}, {"sketch": 5, "profiles": {"type": "all"}}], "targets": ["B"], "target_features": [7],
             "rails": [{"sketch": 6, "curves": ["l1"]}], "centerline": {"sketch": 7, "curves": ["l2"]}})
         }
-        "split" | "surface_trim" => json!({"tool": tool}),
+        "split" => json!({"tool": tool, "tool_body_features": [7]}),
+        "surface_trim" => json!({"tool": tool}),
         "split_line" => json!({"sketch": 6, "line": "l1"}),
         "surface_loft" => json!({"sections": [{"sketch": 4}, {"sketch": 5}], "rails": [{"sketch": 6, "curves": ["l1"]}]}),
         "split_face" => json!({"body": "B", "tool": tool, "sketch": 6}),
