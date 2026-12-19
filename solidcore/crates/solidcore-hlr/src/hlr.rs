@@ -4032,7 +4032,7 @@ fn crossings_past_of(
         // In u64, so the mix is the same where usize is 32 bits wide (wasm).
         let mix = (a as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
             ^ (b as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
-        (mix % PAIR_GROUPS as u64) as usize
+        mix.checked_rem(PAIR_GROUPS as u64).unwrap_or(0) as usize
     };
     let parted = ctx.map(&rows_found, 1, |row| {
         let mut parts: Vec<Vec<Crossing>> = vec![Vec::new(); PAIR_GROUPS];
@@ -4060,7 +4060,7 @@ fn crossings_past_of(
             .flat_map(|parts| parts.get(g).into_iter().flatten().copied())
             .collect();
         all.sort_by_key(pair);
-        let mut kept = Vec::with_capacity(all.len());
+        let mut kept = Vec::new();
         let mut from = 0usize;
         while let Some(first) = all.get(from) {
             let key = pair(first);
