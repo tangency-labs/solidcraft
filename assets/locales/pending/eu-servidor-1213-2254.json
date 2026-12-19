@@ -1,0 +1,31 @@
+{
+  "eu": {
+    "Center Line": "Erdiko lerroa",
+    "cmd.drawing.center_circle.add": "Gehitu zentro-zirkulua",
+    "cmd.drawing.center_circle.edit": "Editatu zentro-zirkulua",
+    "cmd.drawing.center_circle.inspect": "Aztertu zentro-zirkulua",
+    "cmd.drawing.center_circle.remove": "Kendu zentro-zirkulua",
+    "cmd.drawing.center_marks.from_holes": "Gehitu zentro-markak zuloetatik",
+    "cmd.file_export_face_dxf": "Esportatu aurpegia DXF gisa",
+    "report.kernel_case": "Sartu huts egiten duen eragiketaren geometria (nukleoaren kasua)",
+    "report.kernel_case_building": "Nukleoaren kasua prestatzen…",
+    "report.kernel_case_cancel": "Utzi",
+    "report.kernel_case_elsewhere": "Itzuli {name} diseinura bere nukleo-kasua sartzeko.",
+    "report.kernel_case_none": "Hutsegite hau ez da geometria-nukleoarena (edo eragiketa orain eraikitzen da), beraz ez dago sartzeko nukleo-kasurik.",
+    "report.kernel_case_note": "Huts egiten duen eragiketak hartu dituen formak soilik, ez zure diseinu osoa, hutsegitea geometria-nukleoan bakarrik errepikatu ahal izateko. SolidCraft taldeari bidaltzen zaio pribatuki zure txostenarekin.",
+    "ui.drawing_centre_line_tool.circle": "{count} zulo: haietatik igarotzen den zirkulu primitibo bat.",
+    "ui.drawing_centre_line_tool.holes": "{count} zulo",
+    "ui.drawing_centre_line_tool.line": "2 zulo: zentro-marka bat bakoitzean eta erdiko lerro bat haien artean.",
+    "ui.drawing_centre_line_tool.none": "Oraindik ez da zulorik hautatu.",
+    "ui.drawing_centre_line_tool.not_round": "Aukeratu zirkulu edo arku bat.",
+    "ui.drawing_centre_line_tool.one": "1 zulo: hautatu beste bat erdiko lerrorako.",
+    "ui.drawing_centre_line_tool.one_view": "Hautatu zuloak ikuspegi bakar batean: zulo hau beste ikuspegi batean dago.",
+    "ui.drawing_centre_line_tool.overshoot": "Luzapena",
+    "ui.drawing_centre_line_tool.pick": "Egin klik marrazkiaren ikuspegi bateko zuloetan. 2 zulok zentro-marka bana eta haien arteko erdiko lerro bat sortzen dute; 3 edo gehiagok, zirkulu primitibo bat.",
+    "ui.drawing_panel.center_line": "Erdiko lerroa",
+    "ui.exportFaceDxf": "Esportatu aurpegia DXF gisa…",
+    "ui.insert_keep_z": "Mantendu Z (3D bozetoa)",
+    "ui.insert_keep_z_tip": "DXFa 3Dn irakurtzen du: lerroek, puntuek eta polilerroek Z mantentzen dute eta 3D lerro gisa sartzen dira 3D bozeto batean, bozeto bat geruza bakoitzeko. Arkuak, zirkuluak, spline-ak eta testua baztertzen dira. Desaktibatuta, marrazkia bozetoaren planora lautzen da.",
+    "ui.weld.notice.stops_at_gap": "Kordoia junturako hutsune batean gelditzen da (zulo, mozketa edo koska bat): {stretches} zatitan eraikia, guztira {length} mm."
+  }
+}

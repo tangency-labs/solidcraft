@@ -147,7 +147,9 @@ itself be a blend, at most `BLEND_MAX_DEPTH` (3) deep.
 S is evaluated by solving one station per point (Newton from the seeds; the stop is
 `station::STATION_STEP` = 1e-12 relative in each foot parameter) and the section in closed form
 along it; derivatives come order by order from the implicit function theorem
-(`ProceduralBlend::evaluate_definition`). B is built span by span: along s, the cubic Hermite
+(`ProceduralBlend::evaluate_definition`). For a ball of one radius with no law between two supports
+that are not blends and share one height profile over a plane, the station closes on the profiles' parameters instead of the heights, which keeps it regular where the
+rails meet ([generic-blend.md](generic-blend.md) §2.3). B is built span by span: along s, the cubic Hermite
 interpolant of the section's rows at two stations; across, the section's exact rational form.
 Stations stand at the rails' and leader's knots and wherever a foot crosses a support's knot line
 (`blend/fillet_section/section.rs`). Knots are inserted until each span's bound is at most a tenth
@@ -609,7 +611,8 @@ A reviewer checks each of these on a change that touches a definition, a net or 
 2. **S answers final questions.** Intersection points, projections, the model check and continuity
    grading read S, or B only inside a `NetScope` that asks for at least ε.
    The volume enclosure reads a round of one radius between NURBS faces on its S, by the rows
-   of its arc, where its map takes the net onto the leader's knots, its feet stay on its
+   of its arc, or for a Gⁿ section of a fixed thumbweight by its feet's jets, which one
+   rational form in t takes to the section (`definition_box::section_enclosable`), where its map takes the net onto the leader's knots, its feet stay on its
    supports' domains and its trims lie on the net's domain along s, and on its net B where S
    is not enclosed at a point or along a trim. The sign of a body's volume (the solid test and
    the local operation's gate) reads every face on its net B first, so it decides on the body

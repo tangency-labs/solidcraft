@@ -38,11 +38,12 @@
 //! each point counted by its winding number: for a closed body whose faces meet, the body's
 //! volume. A face is integrated on its surface as stored: a definition's net, which a
 //! certified face holds within its bound of the definition (that bound is not added here),
-//! except a round of one radius between NURBS faces ([`definition_enclosable`]) whose map
+//! except a round of constant radius between NURBS faces, its section the ball's circle or a G^n
+//! section of a fixed thumbweight ([`section_enclosable`]), whose map
 //! takes its net onto its leader's knots ([`on_the_leader`]), whose feet stay on its supports'
 //! domains ([`feet_on_supports`]) and whose trims lie on its net's domain along s
 //! ([`FaceGeo::trims_on_domain`]), which is integrated on its
-//! definition, read by the rows of its arc ([`rows_partials`]), so its
+//! definition, read by the rows of its arc or the jets of its form ([`rows_partials`]), so its
 //! enclosure holds the defined body whatever its net's control points (its knots at the
 //! round's stations, the station invariant the rows' held pieces take). Such a round whose
 //! definition is not enclosed where a point or a trim must be proved is read on its net, as
@@ -97,7 +98,7 @@ use crate::blend::fillet_section::certificate::{
 use crate::blend::fillet_section::definition_box::rows::{
     feet_on_supports, leader_cuts, on_the_leader, rows_partials, RowFace,
 };
-use crate::blend::fillet_section::definition_box::{definition_enclosable, gn_def_face_of};
+use crate::blend::fillet_section::definition_box::{gn_section_face_of, section_enclosable};
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::{v_hull, MAX_S, V3, VZ};
 use crate::blend::fillet_section::station::{
@@ -720,7 +721,7 @@ fn set2(m: &mut [[Ivl; 3]; 3], i: usize, j: usize, x: Ivl) {
 /// The sign is read on the faces' nets first, as stored: a body whose nets decide it costs
 /// what it did before rounds were read by their definitions. Only where the nets leave it
 /// undecided and a face is a round of one radius between NURBS faces
-/// ([`definition_enclosable`]) is it read again with the rounds on their definitions
+/// ([`section_enclosable`]) is it read again with the rounds on their definitions
 /// ([`by_definitions`]), which may decide it; where that reading is refused, the nets'
 /// answer stands.
 ///
@@ -731,7 +732,25 @@ pub fn volume_sign(k: &Kernel, b: &mut Brep) -> Result<VolumeSign> {
     // each decision a call of this scope (feature `profile`; nothing without it)
     crate::profile::profile_scope!(k, "mass::enclosure::volume_sign");
     k.work_counters.add_volume_sign_decision();
-    sign_of(k, b, usize::MAX, None)
+    sign_of(k, b, None, usize::MAX, None)
+}
+
+/// The sign of the volume the closed set of faces `faces` of `b` bounds (a closed shell),
+/// each face counted from its material side as [`volume_sign`] counts it: the part of the
+/// body's volume the faces add. A closed shell bounding its material region from outside adds
+/// the volume it encloses; one bounding a void inside the region takes the void's off, so its
+/// sign is negative unless its faces' sides are swapped. Decided as [`volume_sign`] decides a
+/// body's (the bounding box, and so the moments' centre, is the whole body's).
+///
+/// # Errors
+///
+/// Those of [`volume_sign`], for the faces given: [`SolidError::InvalidInput`] where they are
+/// not closed (an edge whose face sides do not pair in opposite senses) or a face's sides are
+/// not one material region and one void.
+pub fn faces_volume_sign(k: &Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<VolumeSign> {
+    crate::profile::profile_scope!(k, "mass::enclosure::faces_volume_sign");
+    k.work_counters.add_volume_sign_decision();
+    sign_of(k, b, Some(faces), usize::MAX, None)
 }
 
 /// [`volume_sign`] evaluating at most `cells` cells, its starting cells and its refinement
@@ -747,19 +766,25 @@ pub fn volume_sign(k: &Kernel, b: &mut Brep) -> Result<VolumeSign> {
 pub fn volume_sign_within_cells(k: &Kernel, b: &mut Brep, cells: usize) -> Result<VolumeSign> {
     crate::profile::profile_scope!(k, "mass::enclosure::volume_sign");
     k.work_counters.add_volume_sign_decision();
-    sign_of(k, b, cells, None)
+    sign_of(k, b, None, cells, None)
 }
 
 /// [`volume_sign`] within `budget` refinement cells.
 #[cfg(test)]
 fn volume_sign_within(k: &Kernel, b: &mut Brep, budget: usize) -> Result<VolumeSign> {
-    sign_of(k, b, usize::MAX, Some(budget))
+    sign_of(k, b, None, usize::MAX, Some(budget))
 }
 
-/// [`volume_sign`] within `cap` cells and, where given, `budget` refinement cells: on the
-/// nets, then, where they leave it undecided and a face is a round of one radius between
-/// NURBS faces, by the rounds' definitions.
-fn sign_of(k: &Kernel, b: &mut Brep, cap: usize, budget: Option<usize>) -> Result<VolumeSign> {
+/// [`volume_sign`] of `b`'s faces (or `only`) within `cap` cells and, where given, `budget`
+/// refinement cells: on the nets, then, where they leave it undecided and a face is a round
+/// of one radius between NURBS faces, by the rounds' definitions.
+fn sign_of(
+    k: &Kernel,
+    b: &mut Brep,
+    only: Option<&[FaceId]>,
+    cap: usize,
+    budget: Option<usize>,
+) -> Result<VolumeSign> {
     let sign = |w: &mut Work<'_>| {
         if let Some(budget) = budget {
             w.budget = budget;
@@ -767,13 +792,13 @@ fn sign_of(k: &Kernel, b: &mut Brep, cap: usize, budget: Option<usize>) -> Resul
         volume_sign_work(w)
     };
     let (on_nets, enclosable) = {
-        let mut w = Work::over_within(k, &mut *b, VOLUME, None, cap, Nets::Every, None)?;
+        let mut w = Work::over_within(k, &mut *b, VOLUME, only, cap, Nets::Every, None)?;
         (sign(&mut w)?, w.enclosable)
     };
     if !matches!(on_nets, VolumeSign::Undecided(_)) || !enclosable {
         return Ok(on_nets);
     }
-    match by_definitions(k, b, VOLUME, None, cap, sign) {
+    match by_definitions(k, b, VOLUME, only, cap, sign) {
         Ok(by_definitions) => Ok(by_definitions),
         Err(e) if e.is_defect() || e.is_cancelled() => Err(e),
         Err(_) => Ok(on_nets),
@@ -3509,12 +3534,12 @@ pub struct Work<'a> {
     /// The faces' surfaces and trim levels.
     pub faces: Vec<FaceGeo>,
     /// By face, the definition it is read by where its net stands for one the enclosure
-    /// encloses (a round of one radius between NURBS faces, [`definition_enclosable`], whose
+    /// encloses (a round of constant radius between NURBS faces, [`section_enclosable`], whose
     /// map takes its net onto its leader's knots, [`on_the_leader`]): the
     /// cells, strips and gaps then take their partials from it, not from the net.
     defs: Vec<Option<core::cell::RefCell<RowFace<'a>>>>,
     /// Whether a face is a round of one radius between NURBS faces
-    /// ([`definition_enclosable`]), which a reading by definitions may read on its definition.
+    /// ([`section_enclosable`]), which a reading by definitions may read on its definition.
     enclosable: bool,
     /// Where a face read by its definition is refused (not enclosed over a point's or a
     /// trim's box), the face, for [`by_definitions`] to read it on its net.
@@ -3916,8 +3941,8 @@ impl<'a> Work<'a> {
             .faces
             .iter()
             .map(|fg| match face2::surface(b, fg.id)? {
-                Some(s) if nets.by_definition(fg.id) && definition_enclosable(s) => {
-                    let d = gn_def_face_of(k, s)?;
+                Some(s) if nets.by_definition(fg.id) && section_enclosable(s) => {
+                    let d = gn_section_face_of(k, s)?;
                     let [on_u, on_v] = fg.trims_on_domain;
                     let along_s = if d.swapped { on_v } else { on_u };
                     let read = along_s && on_the_leader(&d, &fg.cn) && feet_on_supports(&d);
@@ -4025,10 +4050,10 @@ impl<'a> Work<'a> {
             }
         };
         // (only on a round read by its rows, [`on_the_leader`])
-        let enclosable = definition_enclosable(surface);
+        let enclosable = section_enclosable(surface);
         self.enclosable |= enclosable;
         let def = if by_definition && enclosable {
-            Some(gn_def_face_of(k, surface)?)
+            Some(gn_section_face_of(k, surface)?)
         } else {
             None
         };
