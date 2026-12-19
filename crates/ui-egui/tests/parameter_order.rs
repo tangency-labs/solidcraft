@@ -238,7 +238,7 @@ fn nested_parameter_moves_follow_the_same_favorite_at_both_widths() {
         for rect in [header, cell, add] {
             assert!(body.expand(1.0).contains_rect(rect), "{width} {rect:?} clipped by {body:?}");
         }
-        assert!(header.bottom() <= cell.top() && cell.bottom() <= add.top());
+        assert!(header.expand(1.0).contains_rect(add) && header.bottom() <= cell.top());
 
         h.app.run("parameters.favorite", json!({"name":key,"favorite":true})).unwrap();
         h.frames(4);

@@ -332,7 +332,7 @@ pub(in crate::params_dialog) fn row_kind(r: &Row) -> RowKind {
 
 pub(in crate::params_dialog) fn kind_column() -> ui_kit::GridColumn {
     let t = Tokens::get();
-    ui_kit::GridColumn::new("kind", "", 0.0, ui_kit::CellKind::Custom).icon_only().min_content_width(t.control_height + t.space_4)
+    ui_kit::GridColumn::new("kind", "", 0.0, ui_kit::CellKind::Custom).icon_only().min_content_width(t.control_height)
 }
 
 pub(in crate::params_dialog) fn kind_text(r: &Row) -> &'static str {
@@ -360,24 +360,27 @@ pub(in crate::params_dialog) fn kind_label(r: &Row) -> &'static str {
 pub(in crate::params_dialog) fn draw_kind(ui: &mut egui::Ui, r: &Row) -> egui::Response {
     let t = Tokens::get();
     let kind = row_kind(r);
-    let color = match kind {
-        RowKind::Error => t.form_error,
-        RowKind::Formula | RowKind::TextFormula => t.form_primary,
-        _ => t.form_dim,
-    };
     let badge = kind_text(r);
     let size = egui::vec2(ui.available_width().max(t.control_height), ui.available_height().max(t.space_16 + t.space_4));
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     if ui.is_rect_visible(rect) {
-        let is_pill = matches!(kind, RowKind::Formula | RowKind::TextFormula | RowKind::Error);
-        if is_pill {
-            let pill =
-                egui::Rect::from_center_size(rect.center(), egui::vec2((rect.width() - t.space_4).clamp(20.0, 30.0), t.font_small + t.space_4));
-            let fill = if kind == RowKind::Error { t.form_error_fill } else { t.selected_bg };
+        let is_formula = matches!(kind, RowKind::Formula | RowKind::TextFormula);
+        let is_error = kind == RowKind::Error;
+        if is_formula || is_error {
+            let pill_w = (rect.width() - t.space_2).clamp(22.0, 30.0);
+            let pill_h = t.font_small + t.space_6;
+            let pill = egui::Rect::from_center_size(rect.center(), egui::vec2(pill_w, pill_h));
+            let (fill, stroke_col, ink) = if is_error {
+                (t.form_error_fill, t.form_error.gamma_multiply(0.5), t.form_error)
+            } else {
+                (t.form_primary.gamma_multiply(0.24), t.form_primary.gamma_multiply(0.55), t.form_primary)
+            };
             ui.painter().rect_filled(pill, t.radius_sm, fill);
+            ui.painter().rect_stroke(pill, t.radius_sm, egui::Stroke::new(1.0, stroke_col), egui::StrokeKind::Inside);
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, badge, egui::FontId::monospace(t.font_small), ink);
+        } else {
+            ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, badge, egui::FontId::monospace(t.font_small), t.form_dim);
         }
-        let font = egui::FontId::monospace(t.font_small);
-        ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, badge, font, color);
     }
     crate::scenario::publish_target(&format!("params:inspect:{}", r.name), rect);
     response.backing_on_hover_text(kind_label(r))

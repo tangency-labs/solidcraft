@@ -59,6 +59,10 @@ pub(super) struct State {
     pub bulk_tag_input: String,
     /// Transient confirmation after clicking Copy Qualified Path: `(param_name, session_frame)`.
     pub copied_path: Option<(String, u64)>,
+    /// Whether the collapsible `Properties` drawer at the bottom of the inspector is expanded.
+    pub properties_open: bool,
+    /// Explicit opt-in to display the inline Comment column even below `1,150 pt`.
+    pub show_comments_col: bool,
     /// Set by `Ctrl+F` to focus the search box on the current frame.
     pub focus_search: bool,
     /// Cached pre-lowered row index, counts, and tag catalog keyed by document revision & filters.
@@ -81,7 +85,7 @@ impl Default for State {
             scroll_to_param: None,
             unfiltered: None,
             dock: layout::InspectorDock::Hidden,
-            wide: true,
+            wide: false,
             slider: None,
             pending_import: None,
             tag_input: String::new(),
@@ -89,6 +93,8 @@ impl Default for State {
             manage_tags_rename: None,
             bulk_tag_input: String::new(),
             copied_path: None,
+            properties_open: false,
+            show_comments_col: false,
             focus_search: false,
             index: model::DisplayIndex::default(),
         }

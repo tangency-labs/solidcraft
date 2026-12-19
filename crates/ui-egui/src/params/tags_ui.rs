@@ -97,9 +97,23 @@ pub(in crate::params_dialog) fn inspector_section(app: &mut SolveApp, ui: &mut e
         return;
     }
     let t = Tokens::get();
-    ui_kit::text(ui, tr!("parameters.inspector.tags"), ui_kit::Text::Hint("inspector_tags_label"));
     let mut remove_tag: Option<String> = None;
-    if !row.tags.is_empty() {
+    let id = ui.make_persistent_id(("inspector_tag_add", &row.name));
+    let mut commit_tag: Option<String> = None;
+    let was_empty = d.workbench.tag_input.is_empty();
+    let response = if row.tags.is_empty() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = t.space_8;
+            ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.tags")).color(t.form_dim)));
+            let w = ui.available_width().max(80.0);
+            ui.allocate_ui(egui::vec2(w, t.control_height), |ui| {
+                ui_kit::cell_editor(ui, id, &mut d.workbench.tag_input, tr!("parameters.tags.add_placeholder"), false)
+            })
+            .inner
+        })
+        .inner
+    } else {
+        ui.add(egui::Label::new(egui::RichText::new(tr!("parameters.inspector.tags")).color(t.form_dim)));
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = t.space_4;
             ui.spacing_mut().item_spacing.y = t.space_2;
@@ -112,18 +126,14 @@ pub(in crate::params_dialog) fn inspector_section(app: &mut SolveApp, ui: &mut e
                 }
             }
         });
-    }
-    if let Some(removed) = remove_tag {
-        let next: Vec<String> =
-            row.tags.iter().filter(|t| !t.eq_ignore_ascii_case(&removed) && t.to_lowercase() != removed.to_lowercase()).cloned().collect();
-        d.error = app.run("parameters.tags.set", json!({"name": row.name, "tags": next})).err();
-        return;
-    }
-
-    let id = ui.make_persistent_id(("inspector_tag_add", &row.name));
-    let mut commit_tag: Option<String> = None;
-    let was_empty = d.workbench.tag_input.is_empty();
-    let response = ui_kit::cell_editor(ui, id, &mut d.workbench.tag_input, tr!("parameters.tags.add_placeholder"), false);
+        if let Some(removed) = remove_tag {
+            let next: Vec<String> =
+                row.tags.iter().filter(|t| !t.eq_ignore_ascii_case(&removed) && t.to_lowercase() != removed.to_lowercase()).cloned().collect();
+            d.error = app.run("parameters.tags.set", json!({"name": row.name, "tags": next})).err();
+            return;
+        }
+        ui_kit::cell_editor(ui, id, &mut d.workbench.tag_input, tr!("parameters.tags.add_placeholder"), false)
+    };
     crate::scenario::publish_target("params:wb:tag_input", response.rect);
 
     if response.has_focus() {

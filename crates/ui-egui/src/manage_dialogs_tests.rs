@@ -47,7 +47,7 @@ fn parameter_columns_fit_controls_and_headers_share_cell_left_edges() {
         h.app.start("parameters.change");
         h.frames(4);
         let output = painted_frame(&mut h);
-        for label in ["Name", "Unit", "Expression", "Value", "Comment"] {
+        for label in ["Name", "Unit", "Expression", "Value"] {
             let header = scenario::rect_of(&format!("dialog:column:parameters:{label}")).unwrap();
             let cell = scenario::rect_of(&format!("dialog:table:parameters:user:width:cell:{label}")).unwrap();
             assert_eq!(header.left(), cell.left(), "{label}: {layout:?}");
@@ -361,7 +361,7 @@ fn parameters_are_dense_and_keep_inline_edits_order_and_undo() {
     h.app.start("parameters.change");
     h.frames(4);
     chrome(&h);
-    for label in ["Name", "Unit", "Expression", "Value", "Comment", "Actions"] {
+    for label in ["Name", "Unit", "Expression", "Value", "Actions"] {
         assert!(scenario::rect_of(&format!("dialog:column:parameters:{label}")).is_some());
     }
     h.step(&json!({"click":{"handle":"param:height"}})).unwrap();

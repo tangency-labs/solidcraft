@@ -16,18 +16,17 @@ use solidcraft_theme::Tokens;
 pub(crate) const DEFAULT_WIDTH: f32 = 880.0;
 /// Inner width threshold at which the contextual inspector docks on the right instead of bottom.
 pub(crate) const RIGHT_INSPECTOR_MIN_WIDTH: f32 = 820.0;
-/// Minimum table viewport width needed to keep the inline Comment column alongside Unit/Used by.
-pub(crate) const TABLE_COMMENT_MIN_WIDTH: f32 = 720.0;
-/// Width below which Unit and Comment move out of the table into the row menu / bottom inspector.
-/// At `sc_params_width = 520 pt`, table viewport width is ~472 pt (`< 520`); at `880 pt` with
-/// the Right inspector open, table viewport width is ~556 pt (`>= 520`, keeping Unit & Used by).
+/// Minimum table viewport width needed to keep the inline Comment column alongside Unit/Used by
+/// without ugly 3-letter truncation (`Comment` always lives in the Contextual Inspector below this).
+pub(crate) const TABLE_COMMENT_MIN_WIDTH: f32 = 1150.0;
+/// Width below which Unit and Kind move out of the table into the row menu / bottom inspector.
 pub(crate) const NARROW_TABLE_WIDTH: f32 = 520.0;
-/// Fixed width for the `Type ▾` dropdown button so counts never jitter adjacent controls.
+/// Fixed width for the `Type: All ▾` dropdown button so counts never jitter adjacent controls.
 pub(crate) const TYPE_FILTER_WIDTH: f32 = 96.0;
-/// Right-docked inspector width at default opening size (`856 - 244 - 8 = 604 pt` table).
-pub(crate) const RIGHT_INSPECTOR_BASE_WIDTH: f32 = 244.0;
+/// Right-docked inspector width at default opening size (`856 - 232 - 8 = 616 pt` table).
+pub(crate) const RIGHT_INSPECTOR_BASE_WIDTH: f32 = 232.0;
 /// Maximum right-docked inspector width on wide drag-resized windows (`>= 1,100 pt`).
-pub(crate) const RIGHT_INSPECTOR_MAX_WIDTH: f32 = 300.0;
+pub(crate) const RIGHT_INSPECTOR_MAX_WIDTH: f32 = 304.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub(crate) enum InspectorDock {

@@ -160,29 +160,38 @@ pub(super) fn column_order(d: &ParamsDialog) -> &'static [usize] {
         &[STAR, NAME, MEASURES, EXPRESSION, VALUE, ACTIONS]
     } else if d.redesign.narrow {
         &[STAR, NAME, EXPRESSION, VALUE, ACTIONS]
-    } else if d.workbench.wide {
+    } else if d.workbench.wide || d.workbench.show_comments_col {
         &[STAR, params::KIND, NAME, EXPRESSION, VALUE, UNIT, COMMENT, USED, ACTIONS]
     } else {
         &[STAR, params::KIND, NAME, EXPRESSION, VALUE, UNIT, USED, ACTIONS]
     }
 }
 
-pub(super) fn columns(name_floor: f32, unit_width: f32, order: &[usize]) -> Vec<ui_kit::GridColumn> {
+pub(super) fn columns(name_floor: f32, unit_width: f32, order: &[usize], tree_depth: usize) -> Vec<ui_kit::GridColumn> {
+    let t = solidcraft_theme::Tokens::get();
     let mut all = parameter_columns(name_floor, unit_width);
     if order.contains(&MEASURES)
         && let Some(actions) = all.get_mut(ACTIONS)
     {
-        *actions = ui_kit::GridColumn::new("actions", "Actions", 0.0, ui_kit::CellKind::Custom)
-            .icon_only()
-            .min_content_width(solidcraft_theme::Tokens::get().form_label_width * 1.5);
+        *actions =
+            ui_kit::GridColumn::new("actions", "Actions", 0.0, ui_kit::CellKind::Custom).icon_only().min_content_width(t.form_label_width * 1.5);
     }
     all.push(ui_kit::GridColumn::new("used_by", tr!("parameters.redesign.used_by"), 0.5, ui_kit::CellKind::Custom));
     all.push(ui_kit::GridColumn::new("measures", tr!("parameters.redesign.measures"), 1.5, ui_kit::CellKind::ReadOnly).flex());
     if !order.contains(&MEASURES) {
         let narrow = !order.contains(&UNIT);
-        all[EXPRESSION] = all[EXPRESSION].clone().min_content_width(if narrow { 82.0 } else { 112.0 });
-        all[VALUE] = all[VALUE].clone().min_content_width(if narrow { 60.0 } else { 78.0 });
-        all[USED] = all[USED].clone().min_content_width(50.0);
+        if !narrow {
+            // Reserve space inside STAR for the leftmost `⋮⋮` drag grip + `│ / ├─ / └─` tree lines + `★`.
+            let star_gutter = (t.control_height + 10.0 + tree_depth.min(4) as f32 * t.space_14).min(80.0);
+            all[STAR] = all[STAR].clone().min_content_width(star_gutter);
+        }
+        all[NAME] = ui_kit::GridColumn::new("name", "Name", 2.0, ui_kit::CellKind::Text).flex().min_content_width(name_floor);
+        all[EXPRESSION] = ui_kit::GridColumn::new("expression", "Expression", 1.85, ui_kit::CellKind::Expression)
+            .flex()
+            .edit_on_click()
+            .min_content_width(if narrow { 82.0 } else { 108.0 });
+        all[VALUE] = all[VALUE].clone().min_content_width(if narrow { 56.0 } else { 64.0 });
+        all[USED] = all[USED].clone().min_content_width(42.0);
     }
     all.push(params::model::kind_column());
     order.iter().filter_map(|index| all.get(*index).cloned()).collect()
