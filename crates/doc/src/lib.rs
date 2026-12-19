@@ -162,7 +162,6 @@ mod sheet_surface_tab;
 pub mod sketch_equation;
 pub use sheet_plain_threads::plain_threaded_holes;
 pub use sheet_surface_bead::MAX_BEADS;
-pub use sheet_surface_bead::SurfaceBead;
 pub use sheet_surface_convert::ConvertRule;
 pub use sheet_surface_convert::RollEdge;
 pub use sheet_surface_convert::RollInfo;

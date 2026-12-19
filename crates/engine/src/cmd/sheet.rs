@@ -2174,10 +2174,9 @@ pub(crate) fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, 
     // Formed beads: not in the outline (the blank is flat), pressed after cutting. Up out of the
     // sheet's surface, the side the flat is drawn from.
     let beads: Vec<Value> = sk
-        .beads
-        .iter()
-        .filter_map(|b| {
-            let o = sk.bead_outline(b).ok()?;
+        .beads()
+        .filter_map(|(panel, b)| {
+            let o = sk.bead_outline(panel, b).ok()?;
             Some(json!({"feature": b.feature, "curve": b.curve, "direction": if b.far { "down" } else { "up" }, "start": pt(&o.start), "end": pt(&o.end),
                 "footprint": o.footprint.iter().map(pt).collect::<Vec<_>>(), "depth": b.depth, "width": b.width, "angle_deg": b.angle.to_degrees(),
                 "crown_width": o.crown_width, "crown_length": o.crown_length, "base_radius": b.base_radius, "crown_radius": b.crown_radius,
@@ -2459,11 +2458,11 @@ fn surface_dxf_at(
     let sk = &sk.shown();
     let rule = s.doc.sheet_rule(Some(&sk.rule));
     let display = sheet::AngleDisplay::parse(&rule.angle_display).unwrap_or_default();
-    let mut beads = Vec::with_capacity(sk.beads.len());
-    for b in &sk.beads {
-        let line = sk.bead_outline(b)?;
+    let mut beads = Vec::new();
+    for (panel, b) in sk.beads() {
+        let line = sk.bead_outline(panel, b)?;
         // Where its note stands, when bend notes are asked for.
-        let note = o.bend_notes.map(|height| sk.bead_note(b, height)).transpose()?;
+        let note = o.bend_notes.map(|height| sk.bead_note(panel, b, height)).transpose()?;
         // Up out of the sheet's surface, the side the flat is drawn from.
         beads.push(FlatBead { a: line.start, b: line.end, footprint: line.footprint, up: !b.far, depth: b.depth, width: b.width, note });
     }

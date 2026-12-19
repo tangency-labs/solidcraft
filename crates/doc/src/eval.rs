@@ -4580,6 +4580,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // beside (#31196) rebuild once, so a design that comes out differently says so.
         "sheet-return-gap-31196".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SheetBead { .. }) {
+        // Saved beads, predating the beads kept on the panels they are pressed into (#34191),
+        // rebuild once, and so does every feature after them: their cached sheets keep the beads
+        // in a list beside the panels, which this build does not read.
+        "sheet-beads-on-panels-34191".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
         // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands
         // in a closed cavity facing the cavity (#32517) rebuild once: a plate standing on such a

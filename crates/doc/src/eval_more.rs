@@ -2751,17 +2751,16 @@ pub(super) fn sheet_eval(
             };
             let (rb, rc) = (or(base_radius, rv.bend_radius)?, or(crown_radius, rv.bend_radius)?);
             let (el, m) = (or(end_length, 3.0 * d)?, or(margin, 3.0 * t)?);
-            if sk.beads.len().saturating_add(lines.len()) > crate::sheet_surface_bead::MAX_BEADS {
+            if sk.beads().count().saturating_add(lines.len()) > crate::sheet_surface_bead::MAX_BEADS {
                 return Err(DocError::Invalid(format!("a sheet takes at most {} beads", crate::sheet_surface_bead::MAX_BEADS)));
             }
             let mut sk = sk.clone();
             let mut notes = Vec::new();
             for (curve, pa, pb) in lines {
                 let (panel, qa, qb, far) = on(&sk, pa, pb)?;
-                let bead = crate::SurfaceBead {
+                let bead = solidcraft_feature_sheet_metal::PanelBead {
                     feature: f.id,
                     curve: curve.clone(),
-                    panel,
                     a: qa,
                     b: qb,
                     // Out of the face it is sketched on; with `flip`, out of the other one.
@@ -2773,8 +2772,10 @@ pub(super) fn sheet_eval(
                     crown_radius: rc,
                     end_length: el,
                 };
-                sk.check_new_bead(&bead, m, &mut notes)?;
-                sk.beads.push(bead);
+                sk.check_new_bead(panel, &bead, m, &mut notes)?;
+                if let Some(p) = sk.sheet.panels.get_mut(panel) {
+                    p.beads.push(bead);
+                }
             }
             notes.dedup();
             if !notes.is_empty() {

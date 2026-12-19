@@ -1214,7 +1214,7 @@ impl SurfaceSheet {
         let n = self.sheet.panels.len();
         let rect = [Vec2::new(0.0, 0.0), Vec2::new(0.0, -depth), Vec2::new(len, -depth), Vec2::new(len, 0.0)];
         let region = Region2 { outer: Loop2::polygon(&rect).ccw(), holes: Vec::new() };
-        self.sheet.panels.push(Panel { name: format!("{kind} {n}"), surface: Surface::Plane, region });
+        self.sheet.panels.push(Panel { name: format!("{kind} {n}"), surface: Surface::Plane, region, beads: Vec::new() });
         self.places.push(None);
         self.sheet.joints.push(Joint {
             a: Anchor { panel: edge.panel, origin, dir: d },
@@ -2966,7 +2966,9 @@ impl SurfaceSheet {
         )?;
         let loose = beyond(self.loose.iter().map(|l| starts(l.panel == i, &l.region.outer)).collect(), Some("a loose piece of the sheet"))?;
         let t = self.sheet.thickness;
-        let beads = beyond(self.beads.iter().map(|b| b.footprint_loop(t).and_then(|l| starts(b.panel == i, &l))).collect(), Some("a bead"))?;
+        let on_i = self.sheet.panels.get(i).map_or(&[][..], |p| &p.beads);
+        let beads =
+            beyond(on_i.iter().map(|b| crate::sheet_surface_bead::footprint_loop(b, i, t).and_then(|l| starts(true, &l))).collect(), Some("a bead"))?;
         Ok(Ok(FoldPlan { n, u, s0, ba, stays, stays_origin, moves, cuts, anchors, rips, moved_cuts, recesses, countersinks, loose, beads }))
     }
 
@@ -2994,9 +2996,15 @@ impl SurfaceSheet {
                 c.panel = p;
             }
         }
-        for (k, p) in beads {
-            if let Some(b) = self.beads.get_mut(k) {
-                b.panel = p;
+        // The beads on a piece that folds go onto its panel, made below.
+        let mut moving = Vec::new();
+        if let Some(panel) = self.sheet.panels.get_mut(i) {
+            let goes: std::collections::BTreeMap<usize, usize> = beads.into_iter().collect();
+            for (k, b) in std::mem::take(&mut panel.beads).into_iter().enumerate() {
+                match goes.get(&k) {
+                    Some(&p) => moving.push((p, b)),
+                    None => panel.beads.push(b),
+                }
             }
         }
         for (k, p) in recesses {
@@ -3023,7 +3031,7 @@ impl SurfaceSheet {
         let j = self.sheet.joints.len();
         for (k, m) in moves.into_iter().enumerate() {
             // Named by its place along the fold's line (see `plan_fold`); the feature names it.
-            self.sheet.panels.push(Panel { name: format!("fold.{k}"), surface: Surface::Plane, region: m.region });
+            self.sheet.panels.push(Panel { name: format!("fold.{k}"), surface: Surface::Plane, region: m.region, beads: Vec::new() });
             self.remember_panel_origins(first + k, m.origins);
             self.places.push(None);
             rip_origins.push(None);
@@ -3032,6 +3040,11 @@ impl SurfaceSheet {
                 b: Anchor { panel: m.panel, origin: n * (s0 + ba) + u * m.start, dir: u },
                 kind: JointKind::Bend(m.bend),
             });
+        }
+        for (p, b) in moving {
+            if let Some(panel) = self.sheet.panels.get_mut(p) {
+                panel.beads.push(b);
+            }
         }
         let moved_all: Vec<usize> = (first..self.sheet.panels.len()).collect();
         let made: Vec<usize> = (j..self.sheet.joints.len()).collect();
@@ -3201,7 +3214,7 @@ impl SurfaceSheet {
         for l in &mut self.loose {
             l.region = r(&l.region);
         }
-        for b in &mut self.beads {
+        for b in self.sheet.panels.iter_mut().flat_map(|p| p.beads.iter_mut()) {
             (b.a, b.b) = (f(b.a), f(b.b));
         }
         // The flat lies in the sheet's flat frame, which `copied` turns with `place`: it turns

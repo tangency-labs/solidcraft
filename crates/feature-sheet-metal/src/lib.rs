@@ -44,6 +44,7 @@ pub use crate::data::JointKind;
 pub use crate::data::Lap;
 pub use crate::data::Mismatch;
 pub use crate::data::Panel;
+pub use crate::data::PanelBead;
 pub use crate::data::Relief;
 pub use crate::data::Rigid2;
 pub use crate::data::Rigid3;

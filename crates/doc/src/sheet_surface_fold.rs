@@ -372,7 +372,7 @@ fn solid_of(
     for form in forms {
         for (face, made) in &form.faces {
             faces.push(face.clone());
-            names.push(name(Piece::Panel(form.panel), FaceRole::Bead { bead: form.bead, face: *made }));
+            names.push(name(Piece::Panel(form.panel), FaceRole::Bead { panel: form.panel, bead: form.bead, face: *made }));
         }
     }
     // Until the kernel sews faces that touch along an edge face to face (#1597): two walls on one

@@ -72,6 +72,9 @@ pub struct Panel {
     pub name: String,
     pub surface: Surface,
     pub region: Region2,
+    /// The beads pressed into it (a planar panel's), in its chart.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub beads: Vec<PanelBead>,
 }
 
 /// The surface a panel lies on, and so what its parameters are. A curved panel is a roll: its
@@ -362,6 +365,59 @@ pub struct Bead {
     pub far: bool,
     /// Its section.
     pub section: BeadSection,
+}
+
+/// A bead pressed into a planar panel (see [`Panel::beads`]), in the panel's chart, with what made
+/// it: the `sheet.bead` feature and the sketch curve its centreline is drawn on, after which its
+/// faces are named.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PanelBead {
+    /// The `sheet.bead` feature that pressed it.
+    pub feature: u64,
+    /// The sketch curve its centreline is drawn on, by its id: its faces are named after it.
+    #[serde(default)]
+    pub curve: String,
+    /// The centreline's start in the panel's chart: where the first end ramp's virtual sharp
+    /// meets the face.
+    pub a: Vec2,
+    /// The centreline's end in the panel's chart.
+    pub b: Vec2,
+    /// It stands out of the panel's far face (the one a thickness into the material), else out
+    /// of its near face (the sheet's surface).
+    pub far: bool,
+    /// From the face it stands out of to its crown on that side.
+    pub depth: f64,
+    /// Across, between the flanks' virtual sharps on that face.
+    pub width: f64,
+    /// The flanks' angle to the face (radians).
+    pub angle: f64,
+    /// The inner radius of the bends at the base.
+    pub base_radius: f64,
+    /// The inner radius of the bends at the crown.
+    pub crown_radius: f64,
+    /// Along the centreline, from an end's virtual sharp on the face to the virtual sharp where
+    /// the ramp reaches the crown.
+    pub end_length: f64,
+}
+
+impl PanelBead {
+    /// The bead as the kernel takes it, pressed into panel `panel`.
+    pub fn on(&self, panel: usize) -> Bead {
+        Bead {
+            panel,
+            a: self.a,
+            b: self.b,
+            far: self.far,
+            section: BeadSection {
+                depth: self.depth,
+                width: self.width,
+                angle: self.angle,
+                base_radius: self.base_radius,
+                crown_radius: self.crown_radius,
+                end_length: self.end_length,
+            },
+        }
+    }
 }
 
 /// What a face of a bead is: its crown, or the `piece`th piece of its profile from the base (0:

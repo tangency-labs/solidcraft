@@ -2541,7 +2541,7 @@ fn read_surfaces(
             uses.push(twin);
         }
         uses_of.insert(f, uses);
-        panels.push(Panel { name: format!("face {f}"), surface: shape.surface(), region });
+        panels.push(Panel { name: format!("face {f}"), surface: shape.surface(), region, beads: Vec::new() });
         panel_origins.push(origins);
     }
 
@@ -3984,7 +3984,7 @@ impl SurfaceConversion {
         let places: Vec<Option<Rigid3>> = self.places.iter().copied().map(Some).collect();
         let folded = fold_onto(&self.sheet, &self.development, &places)?;
         let pieces = self.pieces()?;
-        let namer = crate::sheet::FaceNamer::new(&sk.sheet, &self.development, &pieces.geometry, &[], &sk.recipes, &[]);
+        let namer = crate::sheet::FaceNamer::new(&sk.sheet, &self.development, &pieces.geometry, &[], &sk.recipes);
         let made = std::cell::RefCell::new(Vec::new());
         let keep = |p: crate::sheet_surface::Piece, r: crate::sheet::FaceRole| {
             let mut made = made.borrow_mut();
@@ -4322,9 +4322,6 @@ pub struct SurfaceSheet {
     /// The holes cuts made in its panels (see [`HoleRecord`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub holes: Vec<HoleRecord>,
-    /// The beads pressed into its planar panels (see `sheet_surface_bead`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub beads: Vec<crate::SurfaceBead>,
 }
 
 /// What a face of a sheet's body was made for, by its builder: the sheet's own structure, never a
@@ -4812,7 +4809,6 @@ impl SurfaceSheet {
             parts: Vec::new(),
             recipes,
             holes: Vec::new(),
-            beads: Vec::new(),
         };
         for (i, source) in c.origins.iter().enumerate() {
             sheet.remember_panel_origins(i, source.clone());
@@ -4862,7 +4858,7 @@ impl SurfaceSheet {
         };
         let region = Region2 { outer: mirror(&region.outer).ccw(), holes: region.holes.iter().map(|h| mirror(h).ccw().reversed()).collect() };
         let made = PanelMade::Sketch { feature };
-        let panel = Panel { name: format!("F{feature}"), surface: Surface::Plane, region };
+        let panel = Panel { name: format!("F{feature}"), surface: Surface::Plane, region, beads: Vec::new() };
         // The panel's own sketch lines.
         let curves = curves.iter().map(|(id, a, b)| (panel.name.clone(), id.clone(), f(*a), f(*b))).collect();
         let recipes = vec![(panel.name.clone(), made)];
@@ -4988,7 +4984,7 @@ impl SurfaceSheet {
         for (piece, (curve, key)) in pieces.into_iter().zip(curves) {
             let name = format!("F{feature}/{key}");
             recipes.push((name.clone(), PanelMade::Contour { feature, curve: curve.clone() }));
-            panels.push(Panel { name, surface: piece.surface, region: piece.region });
+            panels.push(Panel { name, surface: piece.surface, region: piece.region, beads: Vec::new() });
             places.push(Some(piece.place));
         }
         Self::made(body, rule_name, rule, panels, places, joints, Vec::new(), recipes)
@@ -5049,7 +5045,6 @@ impl SurfaceSheet {
             parts: Vec::new(),
             recipes,
             holes: Vec::new(),
-            beads: Vec::new(),
         };
         let solid = sheet.build()?;
         Ok((sheet, solid))
@@ -5408,7 +5403,7 @@ impl SurfaceSheet {
             let pieces = self.solid_pieces_for_countersinks(&dev, &pieces, &piece_origins, &mut work)?;
             (pieces.geometry, pieces.origins)
         };
-        let namer = crate::sheet::FaceNamer::new(&self.sheet, &dev, &solid_pieces, &self.sketch_curves, &self.recipes, &self.beads);
+        let namer = crate::sheet::FaceNamer::new(&self.sheet, &dev, &solid_pieces, &self.sketch_curves, &self.recipes);
         // What the builder made each face for, in the order it makes them: each face's name from
         // the builder is its place in that order, read back below.
         let made = std::cell::RefCell::new(Vec::new());
@@ -5421,7 +5416,7 @@ impl SurfaceSheet {
         // same laid flat as folded, so a sheet laid flat with beads is folded for where they are.
         let modelled = |fold: Option<&Fold>| {
             let footprints = match fold {
-                _ if self.beads.is_empty() || !self.perforations.iter().any(|p| p.model) => Vec::new(),
+                _ if self.beads().next().is_none() || !self.perforations.iter().any(|p| p.model) => Vec::new(),
                 Some(fold) => crate::sheet_surface_bead::footprints(self, fold)?,
                 None => crate::sheet_surface_bead::footprints(self, &fold_onto(&self.sheet, &dev, &self.places)?)?,
             };

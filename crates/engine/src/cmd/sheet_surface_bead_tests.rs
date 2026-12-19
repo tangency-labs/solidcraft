@@ -432,3 +432,28 @@ fn a_perforation_cut_into_the_solid_keeps_clear_of_a_bead_laid_flat_too() {
         assert!(e.contains("meets a bead"), "unfolded {unfolded}: {e}");
     }
 }
+
+/// `sheet-beads-0.67.1.sc`, saved by 0.67.1: a plate 100 x 400 x 1 with `Ribs`, two beads along
+/// c1 (x = 30, y 40 to 160) and c2 (x = 70, y 240 to 360), then `Fold` across y = 200, which takes
+/// c2's bead with the part that folds, and `Wall` on the edge at x = 0. 0.67.1 kept the beads in a
+/// list beside the panels. Opened, as saved and with its results at this build's numbers (where
+/// only the salt rebuilds it), each bead is on its own panel, the body stays 43987.941 mm³, and
+/// nothing is said.
+#[test]
+fn beads_saved_by_0_67_1_are_kept_on_their_panels() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-beads-0.67.1.sc");
+    let dir = tempfile::tempdir().unwrap();
+    for file in [path.clone(), crate::tests::retagged(&path, dir.path())] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently") && !said.contains("attach"), "{file:?}: {said:?}");
+        let beads: Vec<(usize, String)> =
+            s.model.state().surface_sheets.iter().flat_map(|sk| sk.beads().map(|(p, b)| (p, b.curve.clone()))).collect();
+        let curves: Vec<&str> = beads.iter().map(|(_, c)| c.as_str()).collect();
+        assert_eq!(curves, ["c1", "c2"], "{file:?}: {beads:?}");
+        assert_ne!(beads[0].0, beads[1].0, "{file:?}: the fold takes c2's bead onto its own panel: {beads:?}");
+        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+        assert!((volume - 43987.941).abs() < 0.01, "{file:?}: {volume}");
+    }
+}
