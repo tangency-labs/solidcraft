@@ -1217,13 +1217,18 @@ fn a_cylinder_tangent_to_a_box_top_splits_it_into_closed_solids() {
         }
     };
 
-    for seam_deg in [0.0_f64, 90.0, 180.0, 270.0] {
+    for (seam_deg, u_axis, v_axis) in [
+        (0, Y, Z),
+        (90, Z, [0.0, -1.0, 0.0]),
+        (180, [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]),
+        (270, [0.0, 0.0, -1.0], Y),
+    ] {
         let tool = cylinder(
             [0.0, 0.0, -243.0],
-            Y,
-            Z,
+            u_axis,
+            v_axis,
             r,
-            [seam_deg, seam_deg + 360.0],
+            [0.0, 360.0],
             [-10.0, 710.0],
         );
         let (back, front) = split_body(&body, &tool)
