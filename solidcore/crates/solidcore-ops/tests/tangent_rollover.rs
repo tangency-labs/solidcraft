@@ -6101,27 +6101,116 @@ fn window_blend_refusal(m: f64, cut_at: f64, kind: Blend, size: f64) -> (f64, Fi
     }
 }
 
+/// The half-width of [`wall_with_window`]'s window `x` in from the outer face, the planes of its
+/// sides and of its corner cuts carried on: `15 + m x` up to `cut_at`, then less 1.05 per unit
+/// of x past it.
+fn window_half_width(m: f64, cut_at: f64, x: f64) -> f64 {
+    let side = 15.0 + m * x.min(cut_at);
+    if x <= cut_at {
+        side
+    } else {
+        side - 1.05 * (x - cut_at)
+    }
+}
+
+/// What a blend of the window's outer top edge (x = 0, z = 45) takes from [`wall_with_window`]
+/// when it is cut off by the window's walls carried on up through the ceiling: the integral
+/// over x of its section's height above the ceiling, `height(x)` (zero past `reach`), times
+/// the window's width there, [`window_half_width`] twice. Simpson's rule over x = t^2, on each
+/// side of `cut_at` (where the width bends): the height of a round has a square-root end at the
+/// edge (x = 0), smooth in t, and the width is linear in x on each piece. 2000 panels a piece
+/// leave an error far below the tests'.
+fn window_blend_cut_off_removed(
+    m: f64,
+    cut_at: f64,
+    reach: f64,
+    height: impl Fn(f64) -> f64,
+) -> f64 {
+    let f = |t: f64| {
+        let x = t * t;
+        2.0 * t * height(x) * 2.0 * window_half_width(m, cut_at, x)
+    };
+    let simpson = |lo: f64, hi: f64| {
+        let n = 2000;
+        let h = (hi - lo) / f64::from(n);
+        let mut sum = f(lo) + f(hi);
+        for i in 1..n {
+            let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
+            sum += weight * f(lo + f64::from(i) * h);
+        }
+        sum * h / 3.0
+    };
+    if reach <= cut_at {
+        simpson(0.0, reach.sqrt())
+    } else {
+        simpson(0.0, cut_at.sqrt()) + simpson(cut_at.sqrt(), reach.sqrt())
+    }
+}
+
+/// What an equal chamfer `d` of the window's outer top edge takes when cut off by the window's
+/// walls carried on: section height `d - x`. In closed form: the wedge over the window's
+/// sides, [`window_chamfer_removed`], less what lies past the planes of the corner cuts where
+/// `d` passes `cut_at`, the width there short by `2 (m + 1.05) (x - cut_at)`:
+/// `(m + 1.05) (d - cut_at)^3 / 3`. (Checked against [`window_blend_cut_off_removed`].)
+fn window_chamfer_cut_off_removed(m: f64, cut_at: f64, d: f64) -> f64 {
+    let past = (d - cut_at).max(0.0);
+    window_chamfer_removed(m, d) - (m + 1.05) * det::powi(past, 3) / 3.0
+}
+
+/// The blend `size` of kind `kind` of the window's outer top edge builds, valid and closed (as
+/// many shells as before, one solid), taking `expected` to within `tolerance`.
+fn assert_window_blend_cut_off(
+    m: f64,
+    cut_at: f64,
+    kind: Blend,
+    size: f64,
+    expected: f64,
+    tolerance: f64,
+) {
+    let what = format!("m {m} cut_at {cut_at} {kind:?} {size}");
+    let b = wall_with_window(m, cut_at);
+    let before = b.volume(1e-10).unwrap();
+    let shells = common::kernel_copy(&b).1.shells().len();
+    let e = edge_at(&b, [0.0, 0.0, CEILING]);
+    blend(&b, kind, &[e], &[size], &[], Corners::Filled)
+        .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{what}: {report}");
+    assert_eq!(b.solid_count().unwrap(), 1, "{what}: solids");
+    assert_eq!(
+        common::kernel_copy(&b).1.shells().len(),
+        shells,
+        "{what}: shells"
+    );
+    let removed = before - b.volume(1e-10).unwrap();
+    assert!(
+        (removed - expected).abs() < tolerance,
+        "{what}: removed {removed}, expected {expected}"
+    );
+}
+
 /// #27668: a hair past the depth of the corner cuts (within about a thousandth of a millimetre)
 /// the shelf the chamfer would leave on each filled corner is smaller than the tolerance its
 /// pieces are sewn to. It was refused as a leaking trim (2.6001, 2.6005) and as "Corner
-/// Geometry Computation Failure" (2.601). Where the shelf still sews the chamfer builds (from
-/// 2.6005 on the window that widens, from 2.601 on the square one); below that it is refused
-/// naming the size at which its rail reaches the corner cut, less the fit margin (a thousand
-/// of the edge's tolerances, 1e-5), which builds.
+/// Geometry Computation Failure" (2.601). Where the shelf still sews the chamfer builds as if
+/// the ceiling went on (from 2.6005 on the window that widens, from 2.601 on the square one).
+/// Below that it was refused, naming the size at which its rail reaches the corner cut less
+/// the fit margin. It now builds cut off by the window's walls carried on up through the
+/// ceiling, as a blend running into an open run of walls standing on its face does
+/// (tangency-labs/solidcore#3466): valid and closed, taking
+/// [`window_chamfer_cut_off_removed`]. Past the corner cuts by at most 0.0005, that differs from
+/// the wedge as if the ceiling went on by under 1e-10, so both readings agree with it here.
 #[test]
-fn a_window_chamfer_a_hair_past_its_filled_corners_names_the_size_that_fits() {
+fn a_window_chamfer_a_hair_past_its_filled_corners_builds() {
     fixes();
     for (m, d) in [(0.2, 2.6001), (0.0, 2.6001), (0.0, 2.6005)] {
-        let (fit, kind, why) = window_blend_refusal(m, CORNER_CUT_AT, Blend::Chamfer, d);
-        assert_eq!(
-            (kind, why),
-            (FitKind::Distance, RoomReason::RunsIntoMaterial)
-        );
+        let expected = window_chamfer_cut_off_removed(m, CORNER_CUT_AT, d);
+        let integrated = window_blend_cut_off_removed(m, CORNER_CUT_AT, d, |x| d - x);
         assert!(
-            (fit - (CORNER_CUT_AT - 0.01)).abs() < 1e-6,
-            "m {m} d {d}: fit {fit}"
+            (integrated - expected).abs() < 1e-9,
+            "m {m} d {d}: closed form {expected}, integrated {integrated}"
         );
-        assert_window_chamfer_builds(m, CORNER_CUT_AT, fit, 13);
+        assert_window_blend_cut_off(m, CORNER_CUT_AT, Blend::Chamfer, d, expected, 1e-6);
     }
     for (m, d) in [(0.2, 2.6005), (0.2, 2.601), (0.0, 2.601)] {
         assert_window_chamfer_builds(m, CORNER_CUT_AT, d, 15);
@@ -6141,27 +6230,30 @@ fn a_window_chamfer_past_filled_corners_between_the_edge_s_ends_builds() {
     }
 }
 
-/// #27668: a round of the same edge past the depth of the corner cuts is not built: its face
-/// would meet the ceiling's continuation, the shelf, tangentially, leaving a crevice of no
-/// angle along the shelf. It was refused with "Fillet Solver Error: Unable to Process
+/// #27668: a round of the same edge past the depth of the corner cuts is not built as if the
+/// ceiling went on: its face would meet the ceiling's continuation, the shelf, tangentially,
+/// leaving a crevice of no angle along the shelf. It was refused with "Fillet Solver Error: Unable to Process
 /// Rollover" where its rail leaves the ceiling past the edge's end (m = 0.2), naming no size.
-/// It is refused as running into the material, naming a radius under the one at which its
-/// rail reaches the corner cut, which builds (as the round whose rail leaves the ceiling
-/// between the edge's ends already was, m = 0): the size next under that bound that a search
-/// for the largest takes (its steps are 0.001 for these rounds), inside the fit margin (0.01)
-/// the kernel's estimate keeps (#27832).
+/// It was then refused as running into the material, naming a radius under the one at which
+/// its rail reaches the corner cut. It now builds cut off by the window's walls carried on up
+/// through the ceiling (the planes of its sides and of its corner cuts), as a blend running
+/// into an open run of walls standing on its face does (tangency-labs/solidcore#3466), so no
+/// crevice is left: valid and closed. What it takes, [`window_blend_cut_off_removed`]: the
+/// round's section `x` in from the outer face rises `r - sqrt(r^2 - (r - x)^2)` above the
+/// ceiling (the square of side r at the edge less the quarter disc of the ball, centred r in
+/// from the face and r above the ceiling), out to the rail at x = r, over the window's width
+/// there. Past the corner cuts the planes of the cuts take it in, by `2 (m + 1.05) (x - 2.6)`,
+/// so this is not the wedge as if the ceiling went on: at r 2.95 the two differ by about 5e-4,
+/// well over the tolerance of 1e-6.
 #[test]
-fn a_window_round_past_its_filled_corners_names_the_radius_that_fits() {
+fn a_window_round_past_its_filled_corners_builds_cut_off_by_the_window_s_walls() {
     fixes();
     for m in [0.2, 0.0] {
         for r in [2.61, 2.8, 2.95] {
-            let (fit, kind, why) = window_blend_refusal(m, CORNER_CUT_AT, Blend::Round, r);
-            assert_eq!((kind, why), (FitKind::Radius, RoomReason::RunsIntoMaterial));
-            let step = solidcore_ops::fit_step(r);
-            assert!(
-                (fit - (CORNER_CUT_AT - step)).abs() < 1e-6,
-                "m {m} r {r}: fit {fit}"
-            );
+            let expected = window_blend_cut_off_removed(m, CORNER_CUT_AT, r, |x: f64| {
+                r - (r * r - (r - x) * (r - x)).max(0.0).sqrt()
+            });
+            assert_window_blend_cut_off(m, CORNER_CUT_AT, Blend::Round, r, expected, 1e-6);
         }
     }
 }

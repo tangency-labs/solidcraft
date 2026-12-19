@@ -630,6 +630,27 @@ fn runs(b: &Brep, feet: &[Foot]) -> Result<Vec<Vec<Foot>>> {
     Ok(groups.into_iter().map(|(_, es)| es).collect())
 }
 
+/// Whether every edge of `picked` on face `f` is straight: its middle on the chord between its
+/// ends, to 1e-9 of the chord.
+fn picked_edges_straight(k: &Kernel, b: &Brep, f: FaceId, picked: &[EdgeId]) -> Result<bool> {
+    for &q in picked {
+        if !edge::faces(b, q, None)?.contains(&f) {
+            continue;
+        }
+        let a = edge_point(k, b, q, 0.0)?;
+        let z = edge_point(k, b, q, 1.0)?;
+        let mid = edge_point(k, b, q, 0.5)?;
+        let chord = (z - a).length();
+        let Ok(d) = (z - a).unitize() else {
+            return Ok(false);
+        };
+        if ((mid - a) - d * (mid - a).dot(d)).length() > 1e-9 * chord.max(1.0) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Not the fork's (T-7242): the column of an open run of planar walls standing on face `f`
 /// (outward normal `up`) at any slope, each carried on through `f` along its own slope: a
 /// [`WallColumn`] with [`WallColumn::half_spaces`]. The box cut above the face goes round the
@@ -839,9 +860,12 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
                 loops(b, &feet)?
             };
             // feet that close no loop: those on planes are carried on as half-spaces (open
-            // runs), the rest are not planned. Only a run with a wall leaning over the face is
-            // planned: a run of walls all square to it keeps the executive's answer
+            // runs), the rest are not planned. A run of walls all square to the face is planned
+            // only for straight picked edges on it: a curved edge's blend there ends square to
+            // the edge, short of the walls (tangency-labs/solidcore#3763), so it keeps the
+            // executive's answer
             let leaning = slanted.clone();
+            let square_runs = picked_edges_straight(k, b, f, picked)?;
             let mut open = slanted;
             if found.is_none() {
                 open.extend(planar);
@@ -856,7 +880,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
                 .fold(0.0_f64, f64::max)
                 + size;
             for run in runs(b, &open)? {
-                if !run.iter().any(|foot| leaning.contains(foot)) {
+                if !square_runs && !run.iter().any(|foot| leaning.contains(foot)) {
                     continue;
                 }
                 if let Some(column) = half_space_column(k, b, f, up, &run, picked, size, below)? {
