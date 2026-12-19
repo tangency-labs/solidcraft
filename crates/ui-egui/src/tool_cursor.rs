@@ -42,9 +42,13 @@ pub(crate) fn command(app: &SolveApp) -> Option<&'static str> {
     }
 }
 
-/// The icon the badge shows: None when it is turned off, nothing runs, or the command has no icon.
+/// The icon the badge shows: None when it is turned off, nothing runs, a constraint pick tool
+/// already renders its own cursor badge, or the command has no icon.
 pub(crate) fn icon(app: &SolveApp) -> Option<&'static str> {
     if !app.ui.tool_cursor {
+        return None;
+    }
+    if app.tool.as_ref().is_some_and(crate::tools::is_constraint_pick_tool) {
         return None;
     }
     command(app).and_then(solidcraft_engine::find_command).map(|spec| spec.icon).filter(|icon| !icon.is_empty())
@@ -124,7 +128,7 @@ mod tests {
     }
 
     fn icon_of(id: &str) -> &'static str {
-        solidcraft_engine::find_command(id).unwrap().icon
+        solidcraft_engine_app::find_command(id).unwrap().icon
     }
 
     #[test]
@@ -354,10 +358,10 @@ mod tests {
     /// Every interactive tool's command has an icon to show.
     #[test]
     fn every_interactive_tool_has_a_badge_icon() {
-        let missing: Vec<&str> = solidcraft_engine::command_specs()
+        let missing: Vec<&str> = solidcraft_engine_app::command_specs()
             .iter()
             .filter_map(|spec| crate::tools::Tool::for_command(spec.id).map(|tool| tool.cmd))
-            .filter(|cmd| solidcraft_engine::find_command(cmd).is_none_or(|spec| spec.icon.is_empty()))
+            .filter(|cmd| solidcraft_engine_app::find_command(cmd).is_none_or(|spec| spec.icon.is_empty()))
             .collect();
         assert!(missing.is_empty(), "tools without a badge icon: {missing:?}");
     }

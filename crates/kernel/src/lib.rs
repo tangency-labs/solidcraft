@@ -1,472 +1,510 @@
-//! The B-rep kernel boundary.
+//! The kernel router: SolidCraft's one door to a B-rep kernel (docs/design/kernel-layer.md §1).
 //!
-//! Everything SolidCraft does with solids goes through this crate: building bodies from planar
-//! regions (extrude, revolve) and primitives, booleans, fillets and chamfers, tessellation,
-//! measurement and STEP export and import. The implementation uses the vendored `solidcore`
-//! kernel (Apache-2.0, `solidcore`) plus our own local operations (edge fillets and
-//! chamfers in `blend.rs`), but no solidcore type appears in the public API, so the kernel can
-//! be replaced without touching the rest of the workspace.
+//! Every app crate calls the kernel through this crate's paths (`solidcraft_kernel::fillet`,
+//! `solidcraft_kernel::Body`, ...). It names no kernel itself: solidcore's adapter, the kernel we
+//! ship, is `crates/kernel-solidcore`, and the other kernels compiled in reach the app through the
+//! kernel interface (`crates/kernel-api`) and the router's registration (`held_kernel`).
 //!
-//! Every call into the vendored kernel runs under [`guard`]: a panic inside it becomes a
-//! [`KernelError::Internal`] instead of taking the application down.
-#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
+//! The router's own parts live here: [`held_kernel`], the registration of the kernels compiled in;
+//! [`which`], the kernel that runs each operation; and the families whose dispatch moved up
+//! ([`affine`], [`assemble`], [`curves`], [`developables`], [`dxf`], exchange ([`step_string`],
+//! [`step_brep_with_forms`]), [`form_maths`], [`forms_view`], [`hatch`], [`mesh_edit`], [`midsurface`],
+//! [`morph`], [`nets`], [`planar`], [`points`], [`probe`], [`profiles`], [`projection`], [`query`],
+//! [`runtime`], [`sections`], [`tessellate`], [`threads`]; the primitives, [`box_solid`] and its kind; the
+//! extrusions and revolutions, [`extrude`], [`revolve`] and their kinds; the [`boolean`]; the
+//! fillets and chamfers, [`fillet`], [`chamfer`] and their kinds; [`shell`], [`thicken`],
+//! [`offset_faces`], [`transform_face`], [`draft`]; the splits and [`trim_keep`]; the sweeps,
+//! [`sweep`] and its kinds, and the lofts, [`loft`] and its kinds; the sheets made from curves,
+//! [`extrude_sheet`] and its kin; the model cache's [`decode_native_body`]; what a report says of
+//! the route, [`kernel_route`] and its kin; the blends solidcore's adapter used to route part-way
+//! through, [`fillet_g2`] and its kin), each calling a kernel's adapter through the kernel
+//! interface. Every other item is still the adapter's, re-exported under the path it always had
+//! (§12, step 10: the split moved the code and changed no caller); an item defined here shadows the
+//! adapter's of the same name. The rest of the dispatch moves up family by family.
+//!
+//! Some calls kernel-api has no method for yet are plain forwards to solidcore's adapter, whose
+//! version stays the one implementation: the closest point on a body, [`point_closest`]; the cap
+//! check after a split, [`splitface::has_cap_at`]; the rigid transform, [`transform`]; the offset
+//! of faces picked by index, [`surfaces::offset_faces`]. Joining pieces apart from each other
+//! ([`ops::join_pieces`], [`join_apart`], [`union_apart`]) asks a registered kernel first.
+//!
+//! solidcore comes with the `solidcore` feature, on by default. Without it (the stub build that
+//! `cargo xtask kernel-stub` reads, §3 "The acceptance test") the router has no kernel: no
+//! solidcore crate is in the build, [`which`] answers [`Which::Stub`], and only the registration
+//! ([`held_kernel`]) is here, until the stub kernel answers the families too (§12 step 10d).
 #![forbid(unsafe_code)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-mod assemble;
-mod blend;
-mod blend_corner;
-mod blend_smlib;
-mod blend_variable;
-#[cfg(test)]
-mod blend_wrong_way_tests;
-mod body;
-mod boolean_record;
-mod boundary;
-mod boundary_network;
-mod bridge;
-mod build;
-#[cfg(test)]
-mod chamfer_sides_curved_tests;
-mod continuity;
-mod continuity_order;
-#[cfg(test)]
-mod coplanar_tests;
-mod corner_g2;
-mod curvature_comb;
-mod delete_face;
-mod distance;
-mod draft_corners;
-mod emboss;
-#[cfg(test)]
-mod face_source_tests;
+/// The application's error, kernel-api's, in every build: the stub build's refusals and caught
+/// panics are it too (solidcore's adapter, re-exported below, names the same type).
+#[cfg(not(feature = "solidcore"))]
+pub use solidcraft_kernel_api::error::{KernelError, Result};
+/// Where converted imports are kept: kernel-api's trait, as the solidcore build names it.
+#[cfg(not(feature = "solidcore"))]
+pub use solidcraft_kernel_api::import::ImportStore;
+/// The stub build's direction and frame measures and their refusal, under the solidcore build's names.
+#[cfg(not(feature = "solidcore"))]
+pub use solidcraft_kernel_api::measure::ParallelTurnError;
+/// The stub build's STEP and IGES export, under the solidcore build's names: kernel-api's values,
+/// every write refused.
+#[cfg(not(feature = "solidcore"))]
+pub use solidcraft_kernel_api::step_export::{
+    PmiDatum, PmiDatumRef, PmiDimension, PmiEdge, PmiFace, PmiFit, PmiItem, PmiMaterial, PmiMeasured, PmiQualifier, PmiSize, PmiTolerance,
+    PmiToleranceKind, PmiVertex, PmiZone, RoundFeature, StepExport, StepHeader, StepPmi,
+};
+#[cfg(feature = "solidcore")]
+pub use solidcraft_kernel_solidcore::*;
+// The geometry-making operations the line above would re-export unmarked: each marks its family.
+#[cfg(feature = "solidcore")]
+mod unrouted;
+/// The stub build's paths of the STEP files the tests share, as the solidcore build names them:
+/// the same files (this crate sits beside crates/kernel-solidcore). Their texts, which the
+/// solidcore build stages as package inputs, are left to it: the stub reads no STEP.
+#[cfg(not(feature = "solidcore"))]
+pub const STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/block_edge_off_its_face.step");
+#[cfg(not(feature = "solidcore"))]
+#[doc = "As [`STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH`]: `tests/step-conformance/cylinder_seam.step`."]
+pub const STEP_CYLINDER_SEAM_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/cylinder_seam.step");
+#[cfg(not(feature = "solidcore"))]
+#[doc = "As [`STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH`]: `tests/step-conformance/plate_100_holes.step`."]
+pub const STEP_PLATE_100_HOLES_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/plate_100_holes.step");
+#[cfg(not(feature = "solidcore"))]
+#[doc = "As [`STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH`]: `tests/step-conformance/washer.step`."]
+pub const STEP_WASHER_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-conformance/washer.step");
+/// The stub build's bodies built face by face, as `solidcraft_kernel::assemble`.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::assemble;
+/// The stub build's weld beads, as `solidcraft_kernel::bead` as in the solidcore build.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::bead;
+/// The stub build's bodies and the operations on them, under the names the solidcore build
+/// re-exports from its adapter, each refused.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::body::*;
+#[cfg(not(feature = "solidcore"))]
+pub use stub::edge_turn::{angle_between_deg, coaxial_overlap, cone_radius, distance_to_line, frame_z_deviation, rigid_pose_delta, turn_to_parallel};
+/// The stub build's exact face and edge reads, under the names the solidcore build re-exports from
+/// its adapter, each refused.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::eval_geometry::{CurveGeometry, FaceGeometry, edge_geometry, face_geometry};
+#[cfg(not(feature = "solidcore"))]
+pub use stub::export::{
+    ExportBody, ExportProduct, iges_export_bodies, iges_to_step_bytes, like_features, step_export, step_export_bodies, step_export_bodies_with_pmi,
+    step_export_products, step_export_with_face_ids,
+};
+/// The stub build's hidden lines, as `solidcraft_kernel::hlr` as in the solidcore build.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::hlr;
+/// The stub build's check of an import's parts and its heals, under the solidcore build's names.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::import::{
+    HealedBody, ImportChecks, ImportHeals, NativeRecordBody, NoTrims, StepReading, finish_kept_imports, forget_recent_step_imports,
+    iges_native_system, iges_native_system_bytes, import_trims, records_digest, records_from_bodies, records_import, records_import_shared,
+    records_import_shared_with_workers, records_noted, records_text, set_iges_max_bytes, set_import_store, set_step_max_bytes, step_check_memory,
+    step_import, step_import_selection_shared, step_import_shared, step_import_shared_with_workers, step_import_unchecked, step_read_pmi,
+    step_with_memory_to_spare, wait_for_kept_imports, with_import_store,
+};
+/// The stub build's analytic surfaces of a record's faces, as `solidcraft_kernel::offset`.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::offset;
+/// The stub build's modelling operations and reads the solidcore build names at the root, each
+/// refused or unanswered.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::ops::*;
+/// The stub build's sweep path searches, under the names the solidcore build re-exports from its
+/// adapter, each unanswered.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::path::{path_nearest, path_plane_normal};
+/// The stub build's process-level kernel calls, under the solidcore build's names.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::process::{
+    RecordReadSite, RecordReads, available_memory_bytes, crash_test, crash_test_worker_panic, crash_test_worker_panic_raw, fuzz, guarded,
+    is_result_only_check_refusal, map_with_local_pools, native_call_in_flight, on_pool_thread, profile, record_reads, start, within_polls,
+};
+/// The stub build's exact record queries, as `solidcraft_kernel::query` as in the solidcore build.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::query;
+/// The stub build's checks of a feature's results, under the solidcore build's names.
+#[cfg(not(feature = "solidcore"))]
+pub use stub::validation::{KeptCheck, check_kept, detach_kept, failing_check, kept_check_intact, not_recordable, validating, validating_recorded};
+#[cfg(feature = "solidcore")]
+pub use unrouted::{
+    behind_planes, boundary_join, boundary_patch, boundary_surface, draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended,
+    face_split_if_on_face, faceted_boolean, fair_faces, half_space, half_space_body_sized, intersect_prism, loft_along_centerline, loft_blend,
+    loft_regions_shaped, loft_sheet_planar_g1, loft_sheet_shaped, loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides,
+    loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face, offset_tool, patch_region,
+    planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with, sew_touching_traced,
+    split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_helix_mesh, thicken_opposite_sides, trim_sheet_keep, untrim,
+};
+
+pub mod affine;
+#[cfg(feature = "solidcore")]
+pub mod assemble;
+pub mod axes;
+#[cfg(feature = "solidcore")]
+mod blends;
+#[cfg(feature = "solidcore")]
+pub use blends::{
+    chamfer_vertices, fillet_chord, fillet_g2, fillet_g2_corners, fillet_g2_with_g2_corners, fillet_radii, fillet_tapered, fillet_two_distances,
+    fillet_variable, fillet_variable_points, fillet_variable_spline, fillet_variable_spline_chain,
+};
+#[cfg(feature = "solidcore")]
+mod closest;
+#[cfg(feature = "solidcore")]
+pub use closest::point_closest;
+pub mod continuity;
+pub mod curves;
+pub mod datum;
+pub mod developables;
+pub mod evaluate;
+mod exchange;
 pub mod failure;
-mod fair;
-mod fill;
-#[cfg(test)]
-mod fillet_setback_tests;
-mod form_cell;
-mod freeform;
-pub mod fuzz;
-mod heal;
-mod helix;
+pub use exchange::decode_native_body;
+pub use exchange::{step_brep_with_forms, step_string};
+/// An import's limits, which every reader of an assembly applies alike, in every build: the
+/// deepest nesting followed, the most bodies, and the most occurrences visited.
+pub use solidcraft_kernel_api::import_records::{
+    MAX_ASSEMBLY_DEPTH as IMPORT_MAX_DEPTH, MAX_BODIES as IMPORT_MAX_BODIES, MAX_VISITS as IMPORT_MAX_VISITS,
+};
+pub mod dxf;
+/// Open CASCADE beside solidcore, for measurement: which kernel runs what it takes.
+#[cfg(feature = "backend-occt")]
+pub mod foreign;
+pub mod form_maths;
+pub mod form_services;
+pub mod forms_view;
+pub mod hatch;
+pub mod held_kernel;
 pub mod history;
-mod iges_in;
-mod iges_out;
-mod intersection;
-#[cfg(test)]
-mod intersection_curve_tests;
-mod iso;
-#[cfg(test)]
-mod issue_1038_tests;
-#[cfg(test)]
-mod issue_1080_tests;
-#[cfg(test)]
-mod issue_12126_tests;
-#[cfg(test)]
-mod issue_13455_tests;
-#[cfg(test)]
-mod issue_1510_tests;
-#[cfg(test)]
-mod issue_2005_tests;
-#[cfg(test)]
-mod issue_616_tests;
-#[cfg(test)]
-mod issue_674_tests;
-#[cfg(test)]
-mod issue_679_tests;
-#[cfg(test)]
-mod issue_788_tests;
-#[cfg(test)]
-mod issue_851_tests;
-#[cfg(test)]
-mod issue_871_tests;
-#[cfg(test)]
-mod join_between_caps_tests;
-mod lip;
-pub mod loft_blend;
-mod loft_rails;
-#[cfg(test)]
-mod loft_rails_tests;
-#[cfg(test)]
-mod loft_region_tests;
-mod matchsurf;
-mod measure;
-mod mesh_convert;
-mod meshbody;
-#[cfg(test)]
-mod modify_history_tests;
-mod native;
-mod numbered;
-mod offset;
-mod offset_backend;
-mod ops;
-#[cfg(test)]
-mod outline_tests;
-mod par;
-#[cfg(test)]
-mod split_cone_tests;
-pub use par::{KERNEL_STACK, for_each_on_threads, kernel_thread, map_on_threads, map_with_local_pools};
-#[cfg(test)]
-mod display_plan_tests;
-#[cfg(test)]
-mod pinch_tests;
-#[cfg(test)]
-mod planar_faces_tests;
-mod plane_fit;
-mod point_path;
-mod polybool;
-mod polyhedron;
-mod prism;
-mod prism_curve;
-mod prism_measure;
-pub mod profile;
-pub mod provenance;
-mod record;
-mod repair;
-#[cfg(test)]
-mod seam_faces_tests;
-mod sew;
-mod smlib_boolean;
-mod smlib_sweeps;
-#[cfg(test)]
-mod smlib_sweeps_tests;
-mod smooth_edges;
-#[cfg(test)]
-mod sphere_lens_tests;
-mod splitface;
-mod step;
-mod step_in;
-mod step_out;
-mod surface_extend;
-mod surface_kind;
-mod surface_offset;
-mod surface_ruled;
-#[cfg(test)]
-mod surface_second_derivative_tests;
-mod surface_trim;
-mod surface_untrim;
-mod surfaces;
-mod sweep_path;
-#[cfg(test)]
-mod sweep_rails_tests;
-mod tangent_edge;
-#[cfg(test)]
-mod thin_face_tests;
-#[cfg(test)]
-mod thread_display_tests;
-#[cfg(test)]
-mod thread_tests;
-mod tolerance_heal;
-mod topo;
-mod tspline;
-#[cfg(test)]
-mod untouched_faces_tests;
-mod validation;
-mod validity;
-pub mod watch;
+pub mod measure;
+pub mod mesh_edit;
+#[cfg(feature = "solidcore")]
+mod modelling;
+#[cfg(feature = "solidcore")]
+pub use modelling::{
+    boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cylinder, delete_faces,
+    delete_faces_grown, draft, draft_faces, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet,
+    fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails,
+    loft_with_rails, mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole,
+    revolve_whole_sides, shell, sphere, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed,
+    split_faces_with_map, sweep, sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus,
+    transform_face, trim_keep, union_all, wedge,
+};
 
-pub use blend::{
-    ChamferSide, FilletTurn, FitSearch, SETBACK_AT_LEAST, blend_edge_middles, blend_edges, chamfer, chamfer_carrying_face, chamfer_max,
-    chamfer_max_why, chamfer_sides, chamfer_sides_carrying_face, chamfer_sides_max_why, fillet, fillet_each, fillet_g2, fillet_g2_corners,
-    fillet_g2_with_g2_corners, fillet_least_setback, fillet_max, fillet_max_each, fillet_max_why, fillet_removing, fillet_setback, largest_fit_note,
-    named_fit, names_largest_fit, scale_fit_note, smooth_picks, tangent_chain, tangent_chain_beyond_points, tangent_chain_edges, with_fit_note,
-    without_fit_note,
-};
-pub use blend_corner::fillet_radii;
-pub use blend_variable::{RadiusSpline, Taper, fillet_chord, fillet_tapered, fillet_variable, fillet_variable_points, fillet_variable_spline, taper};
-pub use body::{
-    Body, COLOUR_NAME_MAX, CapSignature, DISPLAY_ANGLE, DisplayShare, EdgeInfo, FaceInfo, FacePaint, FaceSource, KernelForms, MESH_MIN_ANGLE,
-    MeshSpec, MeshTolerance, OUTLINE_TRIM_SAMPLES, Paint, PlanStats, PointClass, RayPick, Refusal, SurfaceKind, colour_name, placed_mesh,
-};
-pub use boundary::{Boundary, boundary_patch};
-pub use boundary_network::{BoundaryCurve, CurveSource, MAX_CHAIN_CURVES, MAX_EDGE_PICKS, boundary_join, boundary_surface};
-pub use bridge::{Frame, blend_between, bridge, chain, chain_closes, frames, frames_across, sample_grid};
-pub use build::{
-    PathSeg, box_solid, canonical_revolve_axis, cylinder, extrude, extrude_tapered, extrude_tapered_between, extrude_whole_sides, loft, loft_regions,
-    loft_with_rails, offset_loop, path_polyline, planar_face_record, revolve, revolve_whole, sphere, sweep, sweep_with, symmetric_offset_intervals,
-    symmetric_offset_probe_points, torus,
-};
-pub use continuity::{
+/// The cosine between two directions and whether two agree within a cosine (cad-geom's), in every
+/// build.
+pub use cad_geom::affine::direction_cosine;
+pub use cad_geom::vector::directions_aligned;
+/// SolidCraft's kernel interface: the trait each kernel's adapter implements, its operations,
+/// inputs and errors. The router's own, so the stub build has it too.
+pub use solidcraft_kernel_api as api;
+/// The display mesh's facet angle (`cad-mesh`'s), in every build.
+pub use solidcraft_kernel_api::DISPLAY_ANGLE;
+/// A sweep path's segment, kernel-api's `PathSpan` under the name the applications use, in every
+/// build: the type the solidcore adapter re-exports as `PathSeg` too.
+pub use solidcraft_kernel_api::PathSpan as PathSeg;
+/// A sweep's options (orientation, twist, end scale, guide rails), kernel-api's, in every build.
+pub use solidcraft_kernel_api::SweepOptions;
+/// A body's seam extremes and edge polylines, as values, in every build.
+pub use solidcraft_kernel_api::body_values::{EdgeLines, SeamExtreme, SeamExtremes};
+pub use solidcraft_kernel_api::brep_values::{record_curve_heap_bytes, sketch_record_curve};
+/// What a measurement of a body's seams is asked and answers, as values, in every build.
+pub use solidcraft_kernel_api::continuity::{
     ContinuityReport, ContinuityTolerances, DEFAULT_SAMPLES, EdgePick, MAX_SAMPLES, MIN_SAMPLES, SeamReport, SeamStation, SeamVerdict, SeamWorst,
-    pick_edges, seam_diagnostics,
 };
-pub use continuity_order::{Construction, Continuity};
-pub use corner_g2::{CURVATURE_SHARE, DEFAULT_SETBACK_FACTOR};
-pub use curvature_comb::{CombTooth, MAX_COMB_TEETH, MIN_COMB_TEETH, comb_edge_near, edge_comb, edge_distance, edge_middle, iso_comb};
-pub use delete_face::delete_faces;
-pub use distance::{BodyDistance, DistanceShape, Members, body_distance, edges_closest, faces_closest, point_closest};
-pub use draft_corners::{CornerFill, CornerOption, CornerRefusal, CornerReport, DraftCorner, draft_corners};
-pub use emboss::{
-    cylinder_emboss_anchor, emboss_anchor, emboss_cylinder, emboss_cylinder_at, emboss_project_face, has_cylinder_emboss_wall, infer_cylinder_emboss,
+pub use solidcraft_kernel_api::face_sources::{CapSignature, FaceSource};
+/// The largest-size-that-fits words a refusal carries, read and written the same in every build.
+pub use solidcraft_kernel_api::fit::{
+    BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
 };
-pub use failure::ErrorCode;
-pub use fair::{
-    FairCurve, FairNet, FairOptions, FairReport, MAX_FAIR_ITERATIONS, MAX_FAIR_POINTS, fair_bspline_curve, fair_bspline_surface, fair_curve,
-    fair_faces, fair_net, fair_nurbs_curve, fair_nurbs_surface, fair_surface,
+/// Whether imports and Repair heal a part's tolerance-scale defects: the app's preference, kept the
+/// same in every build.
+pub use solidcraft_kernel_api::heal_preference::{
+    HealPreferenceForTests, heal_preference_for_tests, heals_tolerance_defects, set_heals_tolerance_defects,
 };
-pub use fill::{PATCH_ANGLE_TOL_DEG, PatchReport, PatchSpec, patch_edges_crowned, patch_edges_report, patch_edges_with};
-pub use helix::{loft_to_point, sweep_helix, sweep_helix_mesh, sweep_helix_radial};
-pub use iges_in::{MAX_IGES_BYTES, iges_import, iges_to_step};
-pub use iges_out::iges_export_bodies;
-pub use intersection::{MeetingEdge, meeting_edges};
-pub use iso::{IsoLine, MAX_ISO_COUNT, iso_curves, iso_grid};
-pub use lip::{LipRefusal, raise_band, rim_band};
-pub use loft_blend::loft_blend;
-pub use matchsurf::{match_surface, seam_continuity};
-pub use measure::{BodyMeasure, MassMeasure, measure, measure_mass};
-pub use mesh_convert::convert_prismatic_mesh;
-pub use meshbody::{MAX_TRIANGLES, mesh_body, mesh_body_with_normals};
-pub use native::{body_from_smlib, smlib_body};
-pub use native::{brep_record, decode_native_body, encode_native_body, native_preview_mesh};
-pub use offset::with_same_surface;
-pub use ops::{BoolOp, apart, boolean, half_space, join_apart, place_matrix, split_by_plane, transform, transform_matrix, union_all, union_apart};
-pub use point_path::{
-    PathPiece, PointPath, SpaceBezier, along_path, curve_path, edge_path, face_section_along, project_onto_face, sketch_record_curve,
-    sweep_point_path_with,
+pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
+/// The values of operations kernel-api's families do not hold yet, in every build.
+pub use solidcraft_kernel_api::op_values::{
+    Boundary, BridgedWalls, ChannelFill, Contact, ContactKind, Contour, CornerFill, CornerOption, CornerRefusal, CornerReport, CurveCuspHeal,
+    EdgeSpec, ExtendMode, ExtendNote, FaceOffset, FaceSpec, FairOptions, FairReport, FillFailure, FillNote, FillOptions, FillRefusal, FillSide,
+    Frame, GapRepair, Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, MAX_CHAIN_DEGREE,
+    MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge, MorphMapMode, MorphOptions,
+    MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PatchReport, PatchSpec, PrismSection, RadiusSpline, RebuiltFace, RefusedFace,
+    RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftSection, Straight, StraightBy,
+    SurfSpec, SurfaceKind, Taper, ToleranceHeal, UntrimHoles,
 };
-pub use polybool::faceted_boolean;
-pub use polyhedron::{HalfSpace, convex_polyhedron, draft, offset_faces, shell};
-pub use prism::{PLANAR_FIT_TOL, extrude_planar_regions, planar_regions_boolean};
-pub use prism_curve::{PlanarPiece, PlanarSpline};
-pub use prism_measure::{PrismSection, certified_prism_equivalent, certified_prism_section};
-pub use repair::{Hole, RebuiltFace, RefusedFace, RepairOptions, RepairRefusal, RepairReport, SewnGap, repair};
-pub use sew::{EdgeSpec, FaceSpec, MAX_CHAIN_POINTS, SurfSpec, sew, sew_touching, sew_touching_traced};
-pub use solidcore_ops::member_turn::{ParallelTurnError, parallel_turn};
-pub use solidcraft_smlib::hold_a_kernel;
-pub use solidcraft_smlib::start;
-pub use solidcraft_smlib::stop::Stop;
-pub use solidcraft_smlib::trace as smlib_trace;
-pub use splitface::{SplitTool, face_split_if_on_face, has_cap_at, split_body, split_body_by_faces, split_faces, split_faces_with_map};
-pub use step::{step_export, step_export_with_face_ids};
-/// The largest STEP text the importer parses; `solidcraft_io::limits` keeps it at the limit in force (#13329).
-pub use step_in::p21::{max_bytes as step_max_bytes, set_max_bytes as set_step_max_bytes};
-pub use step_in::records::{ImportRecords, RecordBody, RecordMesh, import_trims, records_import, records_import_shared, records_noted, records_text};
-pub use step_in::{
-    HealedBody, ImportChecks, ImportHeals, ImportIssue, ImportReport, ImportedBody, IssueKind, LeftOut, StepImport, StepNode, StepReading,
-    step_cache_alive, step_import, step_import_shared, step_orientation_errors, step_validate,
+/// The record's planar region boundaries and their history, as solidcore's adapter names them.
+pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
+pub use solidcraft_kernel_api::validation::{Recorded, Validation};
+pub use solidcraft_kernel_api::watch;
+/// kernel-api's value types the application names at the root, in every build: the same items the
+/// solidcore adapter re-exports, so the stub build has them too.
+pub use solidcraft_kernel_api::{
+    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, OffsetCause, RailFit, SweepOrientation,
+    TrimKeep,
 };
-/// An import's limits, which every reader of an assembly applies alike: the deepest nesting
-/// followed, the most bodies, and the most occurrences visited.
-pub use step_in::{MAX_ASSEMBLY_DEPTH as IMPORT_MAX_DEPTH, MAX_BODIES as IMPORT_MAX_BODIES, MAX_VISITS as IMPORT_MAX_VISITS};
-pub use step_out::{ExportBody, ExportProduct, StepExport, StepHeader, step_export_bodies, step_export_bodies_with_face_ids, step_export_products};
-pub use surface_extend::{ExtendLimit, ExtendMode, ExtendOptions, extend_surface};
-pub use surface_kind::{AxialPiece, EdgeCircle, FaceSurface, axial_face_section, edge_circle, face_edge_indices, face_surface};
-pub use surface_offset::offset_surface;
-pub use surface_ruled::{Ruled, RuledCorners, RuledMode, ruled_far_handles, ruled_surface, ruled_surface_with};
-pub use surface_trim::{TrimKeep, mutual_trim, trim, trim_keep};
-pub use surface_untrim::{UntrimHoles, untrim};
-pub use surfaces::{
-    copy_faces, extend, extrude_sheet, loft_sheet, loft_sheet_with_rails, patch_edges, patch_region, remove_faces, reverse_faces, revolve_sheet,
-    stitch, sweep_sheet, sweep_sheet_point_path_with, sweep_sheet_points, sweep_sheet_points_with, sweep_sheet_with, thicken, unstitch,
+/// What a body's check found, kernel-api's, in every build.
+pub use solidcraft_kernel_api::{Checked, NotChecked};
+pub use solidcraft_kernel_api::{DomeRefusal, DomeShape};
+/// What a file import brought in and its warnings, as values (kernel-api's), in every build.
+pub use solidcraft_kernel_api::{
+    FileMaterial, ImportCheckProgress, ImportCheckStage, ImportCheckWait, ImportIssue, IssueKind, LeftOut, StepMetadata, StepNode,
 };
-pub use sweep_path::{RailFit, SweepControl, SweepOrientation, sweep_path, sweep_path_with};
-pub use tolerance_heal::{
-    HealFailure, HealPreferenceForTests, ToleranceHeal, heal_preference_for_tests, heal_tolerance_defects, heals_tolerance_defects,
-    set_heals_tolerance_defects,
-};
-pub use topo::{CylinderFace, cylinder_between_rims, cylinder_end_at, cylinder_face, cylinder_face_at, material_in_ring};
-pub use topo::{TopoCounts, merged_topology, seam_flags, whole_edge};
-pub use tspline::tspline_sheet;
-pub use validation::{CheckFailure, FailedTest, KeptCheck, Validation, check_kept, detach_kept, failing_check, validating};
-pub use validity::{SmlibCheck, Validity, smlib_dump_dir, validity};
+/// An import kept as records, its bodies and the cache of its digest, as values, in every build.
+pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
+/// A sweep path through 3D sketch curves and its pieces, kernel-api's, in every build.
+pub use solidcraft_kernel_api::{PointPath, PointPiece};
+/// What an import made of the file's parts, over this build's check of them.
+pub type ImportReport = solidcraft_kernel_api::import::ImportReport<ImportChecks>;
+/// What a STEP import read, over this build's body and check of the parts.
+pub type StepImport = solidcraft_kernel_api::import::StepImport<Body, ImportChecks>;
+/// A body read from a STEP file, over this build's body.
+pub type ImportedBody = solidcraft_kernel_api::import::ImportedBody<Body>;
 
-#[derive(Debug, Clone, PartialEq, thiserror::Error)]
-pub enum KernelError {
-    #[error("invalid input: {0}")]
-    Invalid(String),
-    #[error("the operation failed: {0}")]
-    Failed(String),
-    /// A blend or other size too large for the geometry around it (a smaller size may work);
-    /// shown like any feature that isn't supported yet.
-    #[error("the operation failed: not supported yet: {0}")]
-    TooLarge(String),
-    /// The vendored kernel panicked; the model is unchanged.
-    #[error("kernel internal error: {0}")]
-    Internal(String),
-    /// A lip's band that leaves no sound face beside it.
-    #[error("the operation failed: raising a band: {0}")]
-    Lip(#[from] LipRefusal),
-    /// A repair that has nothing it can do: the part needs none, or SMLib's check fails it for
-    /// what the repair does not fix.
-    #[error("the operation failed: {0}")]
-    Repair(#[from] RepairRefusal),
-    /// A heal of a part's tolerance-scale defects that gave no answer: stopped, or it could not
-    /// run ([`heal_tolerance_defects`]).
-    #[error("the operation failed: {0}")]
-    Heal(#[from] HealFailure),
-}
-
-pub type Result<T> = std::result::Result<T, KernelError>;
-
-/// The mesher's error as the kernel's: the same words.
-impl From<solidcore_tess::TessError> for KernelError {
-    fn from(e: solidcore_tess::TessError) -> KernelError {
-        match e {
-            solidcore_tess::TessError::Invalid(m) => KernelError::Invalid(m),
-            solidcore_tess::TessError::Failed(m) => KernelError::Failed(m),
-            solidcore_tess::TessError::Internal(m) => KernelError::Internal(m),
-            e @ solidcore_tess::TessError::TooManyVertices { .. } => KernelError::TooLarge(e.to_string()),
-        }
-    }
-}
-
-/// Why a kernel step failed: a message, or an error of the solidcore wrapper, which may be a
-/// panic the wrapper caught ([`solidcraft_smlib::Error::Internal`]).
-pub(crate) trait Cause: std::fmt::Display {
-    /// The panic's message, when the cause is one.
-    fn panic(&self) -> Option<&str> {
-        None
-    }
-}
-
-impl Cause for solidcraft_smlib::Error {
-    fn panic(&self) -> Option<&str> {
-        match self {
-            solidcraft_smlib::Error::Internal(m) => Some(m),
-            _ => None,
-        }
-    }
-}
-
-impl Cause for str {}
-impl Cause for String {}
-impl Cause for solidcraft_smlib::CheckReport {}
-impl Cause for solidcraft_smlib::export::ExportError {}
-impl Cause for solidcore_record::brep::history::Failed {}
-impl Cause for solidcore_ops::pcurve::Error {}
-impl<T: Cause + ?Sized> Cause for &T {
-    fn panic(&self) -> Option<&str> {
-        (**self).panic()
-    }
-}
-
-impl KernelError {
-    /// A kernel step's failure, `context` before its cause: a panic the solidcore wrapper caught
-    /// (its kernel replaced by a fresh one) stays an internal error ([`KernelError::Internal`]),
-    /// so the engine reports it as one; any other cause is the operation's failure.
-    pub(crate) fn smlib(context: impl std::fmt::Display, e: impl Cause) -> KernelError {
-        match e.panic() {
-            Some(m) => KernelError::Internal(format!("{context}: {m}")),
-            None => KernelError::Failed(format!("{context}: {e}")),
-        }
-    }
-}
-
-/// The native kernel call running right now (SMLib), for crash reports.
-pub fn native_call_in_flight() -> Option<String> {
-    solidcraft_smlib::current_call()
-}
-
-thread_local! {
-    static GUARDED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-}
-
-/// Is this thread inside [`guard`]? (A panic now will be caught and turned into an error; the
-/// engine's crash reports mark it recovered.)
-pub fn guarded() -> bool {
-    GUARDED.with(std::cell::Cell::get) > 0 || solidcraft_smlib::in_call()
-}
-
-/// A panic inside a solidcore call, caught there and reported as the kernel's internal error
-/// ([`KernelError::Internal`]): the crash-report check (`diagnostics.crash_test`'s kernel mode).
-pub fn crash_test() -> Result<()> {
-    solidcraft_smlib::crash_test().map_err(|e| KernelError::smlib("crash test", e))
-}
-
-/// Is this thread a Rayon pool thread?
+/// The kernel case of the failure `run` gives ([`solidcraft_kernel_api::KernelCase`]): the
+/// operation (the command `command`, run again with nothing taken from a cache) traced by the
+/// kernel that runs it, its failing call and the calls that made its operands written as one
+/// entry of that kernel's rig. `commit` names the build.
 ///
-/// Pool workers do not inherit the calling thread's [`guarded`] flag. Crash reports use this so
-/// a panic there during a command is held with that command, instead of being written at once.
-/// The browser build has no pool.
-pub fn on_pool_thread() -> bool {
-    #[cfg(not(target_arch = "wasm32"))]
+/// # Errors
+/// Why there is no case: the operation builds now, its failure is no kernel call's, or this build
+/// has no kernel that traces.
+pub fn kernel_case<T, E: std::fmt::Display>(
+    command: &str,
+    commit: &str,
+    run: impl FnOnce() -> std::result::Result<T, E>,
+) -> std::result::Result<solidcraft_kernel_api::KernelCase, String> {
+    #[cfg(feature = "solidcore")]
     {
-        rayon::current_thread_index().is_some()
+        solidcraft_kernel_solidcore::traced_case(command, commit, run)
     }
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(not(feature = "solidcore"))]
     {
-        false
+        let _ = (command, commit, run);
+        Err("this build has no kernel that traces its operations".into())
     }
 }
 
-/// Panic on a Rayon worker and catch it here, as parallel meshing does: the worker runs the
-/// panic hook, then the panic resumes on this thread inside [`guard`] and becomes
-/// [`KernelError::Internal`].
-///
-/// `diagnostics.crash_test` mode `worker` uses this. Not a modelling operation.
-#[doc(hidden)]
-pub fn crash_test_worker_panic(message: &str) -> Result<()> {
-    let caught = catch_worker_panic(message)?;
-    guard("crash test", || match caught {
-        Ok(()) => Ok(()),
-        Err(payload) => std::panic::resume_unwind(payload),
-    })
-}
+/// What [`chamfers_as_before_scope`] holds: this thread's chamfers are made as before until it
+/// is dropped.
+#[cfg(feature = "solidcore")]
+pub type ChamfersAsBeforeScope = solidcraft_kernel_solidcore::ChamfersAsBeforeScope;
+/// What [`chamfers_as_before_scope`] holds (the stub build makes no chamfer).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct ChamfersAsBeforeScope;
 
-/// Panic on a Rayon worker and resume that panic on this thread, outside [`guard`].
-///
-/// `diagnostics.crash_test` mode `worker_raw` uses this. Not a modelling operation.
-#[doc(hidden)]
-pub fn crash_test_worker_panic_raw(message: &str) -> Result<()> {
-    let caught = catch_worker_panic(message)?;
-    match caught {
-        Ok(()) => Ok(()),
-        Err(payload) => std::panic::resume_unwind(payload),
-    }
-}
-
-/// Run `message` as a panic on a private one-thread pool and return what the worker caught.
-/// The panic hook runs on that worker before this returns.
-#[allow(clippy::panic)]
-fn catch_worker_panic(message: &str) -> Result<std::thread::Result<()>> {
-    #[cfg(target_arch = "wasm32")]
+/// Every chamfer this thread makes until the returned scope is dropped is made as chamfers saved
+/// before their sizes were measured exactly were built, where `as_before`: a knife edge (two
+/// faces tangent along it, folded back on each other) by the ball, the chord between the
+/// contacts of the ball of radius the distance. With none held, or `false`, the sizes asked: a
+/// knife edge's distances measured along its faces from the edge, as on any other edge.
+#[must_use = "the setting holds only while the scope is kept"]
+pub fn chamfers_as_before_scope(as_before: bool) -> ChamfersAsBeforeScope {
+    #[cfg(feature = "solidcore")]
     {
-        let _ = message;
-        Err(KernelError::Failed("no worker pool in this build".into()))
+        solidcraft_kernel_solidcore::chamfers_as_before_scope(as_before)
     }
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(not(feature = "solidcore"))]
     {
-        let message = message.to_string();
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(1)
-            .thread_name(|i| format!("solidcraft-kernel-{i}"))
-            .build()
-            .map_err(|e| KernelError::Failed(format!("cannot start worker: {e}")))?;
-        let (tx, rx) = std::sync::mpsc::channel();
-        pool.spawn(move || {
-            let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                std::panic::panic_any(message);
-            }));
-            let _ = tx.send(caught);
-        });
-        rx.recv().map_err(|_| KernelError::Failed("worker ended without a result".into()))
+        let _ = as_before;
+        ChamfersAsBeforeScope
     }
 }
 
-/// Run vendored kernel code, converting a panic into an error.
-pub fn guard<T>(what: &str, f: impl FnOnce() -> Result<T>) -> Result<T> {
-    struct Depth;
-    impl Drop for Depth {
-        fn drop(&mut self) {
-            GUARDED.with(|g| g.set(g.get().saturating_sub(1)));
+/// What [`fillet_overflow_scope`] holds: this thread's fillets take its overflow until it is
+/// dropped.
+#[cfg(feature = "solidcore")]
+pub type FilletOverflowScope = solidcraft_kernel_solidcore::OverflowScopeHandle;
+/// What [`fillet_overflow_scope`] holds (the stub build makes no fillet).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct FilletOverflowScope;
+
+#[cfg(not(feature = "solidcore"))]
+impl FilletOverflowScope {
+    /// Whether a fillet made meanwhile kept edges: always, as far as this build tells.
+    #[must_use]
+    pub fn kept_edges(&self) -> bool {
+        true
+    }
+}
+
+/// Every fillet this thread makes takes `overflow` until the returned scope is dropped: what a
+/// lone constant round bigger than a face beside its edge does at that face's far edge (#30466).
+/// With none held a fillet rolls past it ([`FilletOverflow::RollPast`]), as before the choice.
+#[must_use = "the overflow holds only while the scope is kept"]
+pub fn fillet_overflow_scope(overflow: FilletOverflow) -> FilletOverflowScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::fillet_overflow_scope(overflow)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = overflow;
+        FilletOverflowScope
+    }
+}
+pub use solidcraft_kernel_api::{EdgeExact, FaceExact};
+/// What splits faces or bodies (a plane, a face, a body, curves swept), over this build's body.
+pub type SplitTool<'a> = solidcraft_kernel_api::SplitTool<'a, Body>;
+/// Where lines meet: two lines' closest points, a line's plane crossing, by the kernel that runs
+/// the call.
+pub mod lines;
+/// Meshes fitted as solids and repaired, by the kernel that runs the call.
+pub mod mesh_fit;
+/// The midsurface feature's geometry, answered by the kernel that runs the call.
+pub mod midsurface;
+/// A morph's checks, answered by the kernel that runs the call.
+pub mod morph;
+pub mod nets;
+#[cfg(feature = "solidcore")]
+pub mod ops;
+#[cfg(feature = "solidcore")]
+pub use ops::{join_apart, transform, union_apart};
+pub mod picks;
+pub mod planar;
+pub mod points;
+pub mod probe;
+pub mod profiles;
+pub mod projection;
+#[cfg(feature = "solidcore")]
+pub mod query;
+pub mod record_eval;
+pub use record_eval::{RecordCurve, RecordEvaluator, RecordSurface, record_curve, record_eval, record_surface};
+mod report;
+pub mod result_versions;
+pub mod rigor;
+pub mod runtime;
+pub use report::{
+    KernelRoute, active_backend, kernel_route, persistent_cache_backend, persistent_cache_kernel, route_spelling, route_spelling_words,
+};
+pub mod sections;
+#[cfg(feature = "solidcore")]
+mod sheets;
+#[cfg(feature = "solidcore")]
+pub use sheets::{
+    extrude_sheet, extrude_sheet_whole_curves, loft_sheet, loft_sheet_with_rails, revolve_sheet, revolve_sheet_legacy_sides,
+    revolve_sheet_whole_curves, sweep_sheet, sweep_sheet_point_path_whole_curves, sweep_sheet_point_path_with, sweep_sheet_points,
+    sweep_sheet_points_with, sweep_sheet_whole_curves, sweep_sheet_with,
+};
+#[cfg(feature = "solidcore")]
+pub mod splitface;
+/// The stub kernel: the router's answers in a build without solidcore (§3, "The acceptance test").
+#[cfg(not(feature = "solidcore"))]
+pub mod stub;
+#[cfg(feature = "solidcore")]
+mod surface_ops;
+#[cfg(feature = "solidcore")]
+pub use surface_ops::{
+    blend_between, copy_faces, extend, extend_surface, extend_surface_noted, morph_surface, patch_edges, patch_edges_on_face, remove_faces,
+    reverse_faces, stitch, unstitch,
+};
+#[cfg(feature = "solidcore")]
+pub mod surfaces;
+pub mod tessellate;
+pub mod threads;
+pub mod topology;
+pub mod validity;
+
+pub use axes::{
+    AxialPiece, AxisSpread, CommonAxis, axial_face_section, common_axis, extended_levels, face_neighbours, faces_about_axis, meeting_levels,
+    meeting_levels_on_axis, points_round_axis, revolution_axis, revolved_face_section, same_exact_surface, same_surface, turns_about, walls_draft_to,
+    weld_section_ends,
+};
+pub use continuity::{Builds, built_by, continuity_levels};
+pub use measure::{
+    BodyMeasure, MassMeasure, TopoCounts, box_levels, faces_on_pull_plane, levels_along, levels_along_direction, measure, measure_inertia,
+    measure_many, measure_mass, measure_mass_many, pull_side_facts, reach_past, reaches_past_plane,
+};
+pub use picks::{
+    CylinderFace, CylinderStart, EdgeCircle, FieldKind, PieceSides, comb_edge_near, cone_face, cylinder_between_rims, cylinder_end_at, cylinder_face,
+    cylinder_face_at, edge_circle, edge_closest_point, edge_distance, edge_middle, edge_middle_offset, exact_cylinder_face, face_edge_indices,
+    material_in_ring, split_piece_sides,
+};
+pub use projection::{PlanarPiece, PlanarSpline};
+pub use rigor::with_rigor;
+pub use runtime::{Stop, for_each_on_threads, kernel_thread, map_on_threads, stop_token};
+/// The facts about a body's faces against a pull ([`pull_side_facts`]): kernel-api's types.
+pub use solidcraft_kernel_api::pull_side;
+pub use validity::{SmlibCheck, Validity, largest_gap, validity};
+
+use solidcraft_kernel_api::OpKind;
+
+/// A kernel compiled into this build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    /// solidcore, through its adapter (`solidcraft_kernel_solidcore::backend::Solidcore`): the
+    /// kernel SolidCraft maintains, and the default.
+    #[cfg(feature = "solidcore")]
+    Solidcore,
+    /// No kernel: the stub build (`--no-default-features`, `cargo xtask kernel-stub`), which has
+    /// solidcore removed and runs no modelling operation.
+    #[cfg(not(feature = "solidcore"))]
+    Stub,
+}
+
+/// The kernel providing the sampled-path and cage queries for a pipe sweep.
+pub fn pipe_geometry() -> Result<&'static dyn solidcraft_kernel_api::pipe::PipeGeometry> {
+    match which(solidcraft_kernel_api::OpKind::Sweep) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Ok(&solidcraft_kernel_solidcore::backend::Solidcore),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(KernelError::Failed(stub::NO_KERNEL.into())),
+    }
+}
+
+/// The kernel that runs `op`. Only solidcore is compiled in, so it runs every operation; the stub
+/// build has none. Marks `op`'s family used on this thread ([`result_versions::take_used`]).
+#[must_use]
+pub fn which(op: OpKind) -> Which {
+    result_versions::mark(op);
+    #[cfg(feature = "solidcore")]
+    return Which::Solidcore;
+    #[cfg(not(feature = "solidcore"))]
+    return Which::Stub;
+}
+
+#[cfg(all(test, feature = "solidcore"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn this_build_runs_every_operation_on_solidcore() {
+        for &op in OpKind::ALL {
+            assert_eq!(which(op), Which::Solidcore, "{}", op.name());
         }
     }
-    GUARDED.with(|g| g.set(g.get() + 1));
-    let depth = Depth;
-    let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
-    drop(depth);
-    match r {
-        Ok(r) => r,
-        Err(p) => {
-            let msg = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned()).unwrap_or_default();
-            log::warn!("kernel panic in {what}: {msg}");
-            Err(KernelError::Internal(format!("{what}: {msg}")))
-        }
-    }
 }
 
+/// `bead` gives what the weld features call, under the same names and signatures, in both builds.
 #[cfg(test)]
-mod tests;
+mod bead_names {
+    use crate::bead::{
+        self, AngleRange, BeadFace, BeadStop, BeadStretch, End, HoleUnder, JointRead, Meet, MeetRead, Placed, PlacedStop, Run, Size, StopCause,
+    };
+    use crate::{Body, Result};
 
-#[cfg(test)]
-mod trimmed_face_mesh_tests;
+    #[test]
+    fn bead_gives_what_welds_call_in_both_builds() {
+        let _: fn(&Body, &[Run], BeadFace, &[[f64; 2]], &[Option<Vec<[f64; 2]>>], [End; 2]) -> Result<Body> = bead::weld;
+        let _: fn(&[&Body], &[Placed], BeadFace, &[[f64; 2]], [End; 2], &[Option<f64>]) -> Result<(Body, Vec<PlacedStop>)> = bead::weld_among;
+        let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]]| -> Result<Vec<HoleUnder>> { bead::holes_under(p, j, BeadFace::Arc(0.0), s) };
+        let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]]| -> Result<Vec<HoleUnder>> { bead::holes_under(p, j, 0.0, s) };
+        let _: fn(&Body, &[[f64; 3]]) -> Result<Vec<usize>> = bead::edges_at;
+        let _: fn(&Body, usize) -> Result<Vec<[usize; 2]>> = bead::corners;
+        let _: fn(&Body, usize, Option<[usize; 2]>) -> Result<f64> = bead::angle;
+        let _: fn(&Body, usize, Option<[usize; 2]>) -> Result<AngleRange> = bead::angle_range;
+        let _: fn(&Body, &Run, BeadFace, f64) -> Result<Vec<BeadStretch>> = bead::run_stretches;
+        // The weld features build a stop of their own where a joint is left out.
+        let _ = BeadStop { angle: 1.0, cause: StopCause::Angle };
+        let _: fn(&[&Body], &Meet) -> Result<Option<MeetRead>> = bead::meet_read;
+        let _: fn(&[&Body], &Meet) -> Result<Option<f64>> = bead::meet_angle;
+        let _: Option<([f64; 2], f64)> = bead::legs_and_throat(Size::Legs([1.0, 1.0]), 1.5, 0.0);
+        let _: Option<([f64; 2], f64)> = bead::legs_and_throat(Size::Legs([1.0, 1.0]), 1.5, BeadFace::Halves([0.1, -0.1]));
+        // Two joints 2 apart are two stretches; a third that closes the gap makes them one.
+        let joint = |a: f64, b: f64| JointRead { ends: [[a, 0.0, 0.0], [b, 0.0, 0.0]], length: b - a };
+        assert_eq!(bead::stretches(&[joint(0.0, 1.0), joint(3.0, 4.0)], 0.1), (2, 2.0));
+        assert_eq!(bead::stretches(&[joint(0.0, 1.0), joint(3.0, 4.0), joint(1.0, 3.0)], 0.1), (1, 4.0));
+    }
+}

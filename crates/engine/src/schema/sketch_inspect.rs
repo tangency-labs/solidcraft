@@ -8,7 +8,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
-use solidcore_record::Vec3;
+use solidcraft_kernel::api::record::Vec3;
 
 use super::check::whole;
 use super::types::{Point3, SketchRef, StringList, present};
@@ -209,7 +209,8 @@ pub struct CurvatureCombParams {
 }
 
 /// The smallest radius of curvature of each sketch curve, edge or face, and where it is. With
-/// none of `curves`, `edges` and `faces`: every face of every body.
+/// none of `curves`, `edges` and `faces`: every face of every shown body. A pick finds only a
+/// shown body's edge or face.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MinimumRadiusParams {
@@ -394,7 +395,3 @@ pub struct SkippedBody {
     pub body: String,
     pub reason: String,
 }
-
-#[cfg(test)]
-#[path = "sketch_inspect_tests.rs"]
-mod tests;

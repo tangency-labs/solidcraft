@@ -33,8 +33,7 @@
 //! partly filled outputs with an error.
 //!
 //! **Ordering.** `GetMappedBrepObjects` and `GetSubset` list objects in pointer-hash
-//! order upstream; both sides sort those lists by handle (plan hazard `ptr-hash`, see
-//! `plan/findings.md`).
+//! order upstream; both sides sort those lists by handle (plan hazard `ptr-hash`).
 //!
 //! **Deferred.** Everything that reaches `SmBrep::GetEdges` / `GetVertices`
 //! (`topology.brep_p1`: the common edge/vertex lists, the shell-vertex and wire/lamina
@@ -61,7 +60,9 @@ use solidcore::geom::extent2d::Extent2d;
 use solidcore::geom::extent3d::Extent3d;
 use solidcore::geom::object::{ObjectRef, ShapeMember};
 use solidcore::geom::solution_array::{ObjectKind, Solution, SolutionArray, SolutionObject};
-use solidcore::geom::tol::{update_object_tolerance, zone_tol3d, TopologyToUpdate, UNINIT_TOL};
+use solidcore::geom::tol::{
+    update_object_tolerance_within, zone_tol3d, TopologyToUpdate, UNINIT_TOL,
+};
 use solidcore::intersect::curve_class::p1::{CurveClassification, CurveInterval};
 use solidcore::intersect::curve_class::p5::ClassGeometryMut;
 use solidcore::intersect::curve_class::p6::{MergeContext, MergeIntervalBrep};
@@ -1785,6 +1786,7 @@ impl IntersectorBrep<H> for Two {
         this_gap: f64,
         this_tol: f64,
         check_gaps: bool,
+        neighbour_tol: f64,
     ) -> solidcore::Result<()> {
         let target = match topo.kind {
             K_VERTEX => TopologyToUpdate::Vertex(vid(topo)),
@@ -1793,7 +1795,15 @@ impl IntersectorBrep<H> for Two {
             _ => return Err(invalid("UpdateObjectTolerance of a non-topology object")),
         };
         let b = self.brep_m(topo)?;
-        update_object_tolerance(k, b, Some(target), this_gap, this_tol, check_gaps)
+        update_object_tolerance_within(
+            k,
+            b,
+            Some(target),
+            this_gap,
+            this_tol,
+            check_gaps,
+            neighbour_tol,
+        )
     }
     fn vertex_is_shell_vertex(&self, vertex: H) -> solidcore::Result<bool> {
         vx::is_shell_vertex(self.brep_r(vertex)?, vid(vertex))
@@ -2277,7 +2287,7 @@ impl TopologyObjects<H> for Two {
         let bi = brep.b;
         let mut cache = BrepCache::new(BREP_TYPE)?;
         cache.build_trees(
-            &Kernel::default(),
+            &crate::runner_kernel(),
             CacheSource::Brep(b),
             |o| match o {
                 CacheObject::Vertex(v) => hd(bi, K_VERTEX, v.index()),
@@ -3065,7 +3075,7 @@ trait NormalOrZero {
 
 impl NormalOrZero for Surface {
     fn evaluate_normal_or_zero(&self, uv: Point2) -> Vec3 {
-        let k = &Kernel::default();
+        let k = &crate::runner_kernel();
         // a small finite-difference normal: enough to offset a test point off the surface
         let h = 1e-3;
         let (Ok(p), Ok(pu), Ok(pv)) = (
@@ -3106,7 +3116,7 @@ fn put_cut(o: &mut Vec<f64>, cut: Option<&(usize, String)>) {
 /// `target->MergeBrep(other, NULL, NULL, FALSE)`: `topology::brep::p3::merge_brep`.
 fn merge_primary(target: &mut Brep, other: &mut Brep) -> Result<(), HarnessError> {
     use solidcore::topology::brep::p3 as bp3;
-    let mut k = Kernel::default();
+    let mut k = crate::runner_kernel();
     let serial = bp3::notify_serial(&mut k.context, other)
         .map_err(|e| harness(format!("merge: {e}")))?;
     let source_key = move |e| bp3::topology_ref(serial, e);
@@ -3132,7 +3142,7 @@ pub(super) fn own_breps(
     b: Option<&BrepIn>,
 ) -> Result<Result<BrepPair, Output>, HarnessError> {
     use crate::own_builder::{build_any, build_status, Built, Conventions};
-    let mut k = Kernel::default();
+    let mut k = crate::runner_kernel();
     let mut one = |src: &BrepIn, which: &str| -> Result<Result<Brep, Output>, HarnessError> {
         let src: super::topology_edgeuse_p1::BrepIn = serde_json::to_value(src)
             .and_then(serde_json::from_value)
@@ -3304,7 +3314,7 @@ pub(super) fn run_rust_script_counted(
     p: Prepared,
 ) -> Result<(Vec<f64>, Vec<usize>, u64), Fail> {
     let Prepared { mut two, ops, cut } = p;
-    let mut k = Kernel::default();
+    let mut k = crate::runner_kernel();
     let hb = two.breps[1].as_ref().map(|_| brep_h(1));
     let mut ti: TopologyIntersector<H> = if i.ctor == 0 {
         TopologyIntersector::new(Some(brep_h(0)), hb, i.approx, i.ang)
@@ -4234,7 +4244,7 @@ pub(super) fn run_rust(k: &Kernel, i: &Inputs) -> Result<Output, HarnessError> {
 /// case. For coverage censuses.
 #[cfg(test)]
 pub(super) fn rust_op_statuses(i: &Inputs) -> Option<Vec<(f64, f64, f64)>> {
-    let k = &Kernel::default();
+    let k = &crate::runner_kernel();
     let p = prepare(k, i).ok()?;
     let (o, marks) = run_rust_script(i, p).ok()?;
     Some(
@@ -4728,7 +4738,7 @@ impl UnitDiff for Runner {
     }
 
     fn run_rust(&self, case: &Case) -> Result<Output, HarnessError> {
-        let k = &Kernel::default();
+        let k = &crate::runner_kernel();
         let i: Inputs = case.parse()?;
         run_rust(k, &i)
     }
@@ -5484,7 +5494,7 @@ mod glue_tests {
     use solidcore::topology::proto_topology::p3::BrepGlue;
 
     fn two_boxes() -> (Kernel, Two) {
-        let mut k = Kernel::default();
+        let mut k = crate::runner_kernel();
         let a = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
         let b = create_box(&mut k, Point3::new(5.0, 0.0, 0.0), 1.0, 1.0, 1.0).unwrap();
         (k, Two::new(a, Some(b)))

@@ -68,6 +68,10 @@ pub struct AcpBackend {
     init: Value,
     /// The system note the next session gets ([`acp::system_note`]).
     note: String,
+    /// The system note sent to the currently open ACP session (`None` before `session/new`).
+    session_note: Option<String>,
+    /// Normalized custom instructions edited after `session_note`, delivered on the next prompt.
+    pending_instructions_update: Option<String>,
     next_id: u64,
     pending: HashMap<u64, Pending>,
     session: Option<String>,
@@ -82,6 +86,11 @@ pub struct AcpBackend {
     exited: bool,
     config_pending: Option<(u64, String)>,
     modern_config: bool,
+    /// The agent is Claude Code's adapter, as its command says ([`acp::is_claude_adapter`]),
+    /// decided once when it starts: only then are its read tools on.
+    claude: bool,
+    /// Its own tool calls in the running turn ([`acp::ClaudeCalls`]).
+    calls: acp::ClaudeCalls,
 }
 
 impl AcpBackend {
@@ -106,6 +115,8 @@ impl AcpBackend {
             bridge,
             init: Value::Null,
             note: acp::SYSTEM_NOTE.to_string(),
+            session_note: None,
+            pending_instructions_update: None,
             next_id: 0,
             pending: HashMap::new(),
             session: None,
@@ -119,6 +130,8 @@ impl AcpBackend {
             exited: false,
             config_pending: None,
             modern_config: false,
+            claude: acp::is_claude_adapter(argv),
+            calls: acp::ClaudeCalls::default(),
         };
         b.request(Pending::Initialize, "initialize", acp::initialize_params(env!("CARGO_PKG_VERSION")));
         Ok(b)
@@ -142,7 +155,9 @@ impl AcpBackend {
     fn new_session(&mut self) {
         self.config_pending = None;
         self.pending.retain(|_, request| *request != Pending::SetConfig);
-        let params = acp::session_new_params(&self.cwd, self.bridge.as_ref(), &self.init, &self.note);
+        let params = acp::session_new_params(&self.cwd, self.bridge.as_ref(), &self.init, &self.note, self.claude);
+        self.session_note = Some(self.note.clone());
+        self.pending_instructions_update = None;
         self.request(Pending::SessionNew, "session/new", params);
     }
 
@@ -243,12 +258,26 @@ impl AcpBackend {
                 }
             }
             Incoming::Text { thought, text } => out.push(Event::Text { thought, text }),
-            Incoming::Tool { id, title, kind, status, input, output } => out.push(Event::Tool { id, title, kind, status, input, output }),
-            Incoming::Plan(p) => out.push(Event::Plan(p)),
-            Incoming::Permission { rpc, title, kind, options } => {
+            Incoming::Tool { id, title, kind, status, input, output, claude_tool } => {
+                let unasked = self.calls.update(&id, claude_tool.as_deref(), status);
+                out.push(Event::Tool { id, title, kind, status, input, output });
+                if let Some(tool) = unasked {
+                    out.push(Event::Unasked { tool });
+                }
+            }
+            // Accept updates only during the matching session's prompt. A prompt reply earlier in
+            // this poll can start a queued turn when the chat reads the events.
+            Incoming::Plan { session, entries }
+                if self.session.as_deref() == Some(session.as_str()) && self.pending.values().any(|p| *p == Pending::Prompt) =>
+            {
+                out.push(Event::Plan(entries));
+            }
+            Incoming::Plan { .. } => {}
+            Incoming::Permission { rpc, title, kind, options, reads, writes, plan, call, claude_tool } => {
+                let claude_tool = self.calls.question(call.as_deref(), claude_tool.as_deref());
                 self.next_key += 1;
                 self.permissions.insert(self.next_key, rpc);
-                out.push(Event::Permission { key: self.next_key, title, kind, options });
+                out.push(Event::Permission { key: self.next_key, title, kind, options, reads, writes, plan, claude_tool });
             }
             Incoming::AuthStatus(s) => out.push(Event::AuthStatus(s)),
             Incoming::ModeChanged(m) if !self.modern_config => out.push(Event::Modes { current: m, available: Vec::new() }),
@@ -256,7 +285,10 @@ impl AcpBackend {
             Incoming::ConfigOptions { session, options } if self.session.as_deref() == Some(session.as_str()) => {
                 out.push(Event::ConfigOptions(options))
             }
-            Incoming::ModeChanged(_) | Incoming::ModelChanged(_) | Incoming::ConfigOptions { .. } => {}
+            Incoming::Usage { session, usage } if session.is_empty() || self.session.as_deref() == Some(session.as_str()) => {
+                out.push(Event::Usage(usage));
+            }
+            Incoming::ModeChanged(_) | Incoming::ModelChanged(_) | Incoming::ConfigOptions { .. } | Incoming::Usage { .. } => {}
             Incoming::Unsupported { rpc, method } => {
                 self.send(&acp::reply_error(rpc, acp::METHOD_NOT_FOUND, &format!("SolidCraft does not serve `{method}`")));
             }
@@ -294,7 +326,7 @@ impl AcpBackend {
                     self.restart = None;
                     let error = match result {
                         Ok(Err(error)) => error,
-                        _ => solidcraft_ui_text::tr("ui.agent_chat_exited").to_string(),
+                        _ => tr!("ui.agent_chat_exited").to_string(),
                     };
                     out.push(self.finish_exit(vec![error]));
                     return out;
@@ -319,7 +351,7 @@ impl AcpBackend {
         // Drain replies first: an acknowledgement already waiting must keep the connection.
         if self.cancelling.is_some_and(|(_, started)| now.saturating_duration_since(started) >= CANCEL_GRACE) {
             self.shutdown(false);
-            out.push(self.finish_exit(vec![solidcraft_ui_text::tr("ui.agent_chat_cancel_timeout").to_string()]));
+            out.push(self.finish_exit(vec![tr!("ui.agent_chat_cancel_timeout").to_string()]));
         }
         out
     }
@@ -331,8 +363,14 @@ impl ChatBackend for AcpBackend {
     }
 
     fn prompt(&mut self, parts: &[PromptPart]) {
+        self.calls.clear();
         if let Some(s) = self.session.clone() {
-            self.request(Pending::Prompt, "session/prompt", acp::prompt_params(&s, parts));
+            let updated = self.pending_instructions_update.take().map(|instructions| {
+                self.session_note = Some(self.note.clone());
+                acp::prepend_instructions_update(parts, &instructions)
+            });
+            let to_send = updated.as_deref().unwrap_or(parts);
+            self.request(Pending::Prompt, "session/prompt", acp::prompt_params(&s, to_send));
         }
     }
 
@@ -361,6 +399,8 @@ impl ChatBackend for AcpBackend {
         self.cancel();
         let Some(mut proc) = self.proc.take() else { return };
         self.session = None;
+        self.session_note = None;
+        self.pending_instructions_update = None;
         self.init = Value::Null;
         self.auth.clear();
         self.pending.clear();
@@ -392,6 +432,19 @@ impl ChatBackend for AcpBackend {
 
     fn set_instructions(&mut self, text: &str) {
         self.note = acp::system_note(text);
+        if let Some(session_note) = &self.session_note {
+            if *session_note != self.note {
+                self.pending_instructions_update = Some(acp::normalized_instructions(text));
+            } else {
+                self.pending_instructions_update = None;
+            }
+        }
+    }
+
+    fn set_allow_paths(&mut self, paths: &[std::path::PathBuf]) {
+        if let Some(bridge) = self.bridge.as_mut() {
+            bridge.allow_paths = paths.to_vec();
+        }
     }
 
     fn answer_permission(&mut self, key: u64, option: Option<&str>) {
@@ -430,6 +483,10 @@ impl ChatBackend for AcpBackend {
         self.proc.as_ref().and_then(AgentProcess::pid)
     }
 
+    fn claude_code(&self) -> bool {
+        self.claude
+    }
+
     fn shutdown(&mut self, wait: bool) {
         if let Some(restart) = self.restart.take() {
             restart.stop(wait);
@@ -437,6 +494,26 @@ impl ChatBackend for AcpBackend {
         if let Some(proc) = self.proc.as_mut() {
             proc.shutdown(wait);
         }
+    }
+
+    fn shutdown_async(&mut self) -> Option<std::thread::JoinHandle<()>> {
+        let restart = self.restart.take();
+        let mut proc = self.proc.take();
+        if let Some(p) = &mut proc {
+            p.close_stdin();
+        }
+        if restart.is_none() && proc.is_none() {
+            return None;
+        }
+        // No thread to stop it on (#26214): it is stopped here, and there is nothing to wait for.
+        crate::worker::spawn_or_run("agent shutdown", move || {
+            if let Some(restart) = restart {
+                restart.stop(true);
+            }
+            if let Some(mut p) = proc {
+                p.shutdown(true);
+            }
+        })
     }
 }
 
@@ -469,9 +546,9 @@ pub fn test_agent(argv: &[String], cwd: &std::path::Path) -> Result<String, Test
                     }
                 }
                 Ok(FromAgent::Exited(tail)) => {
-                    return Err(TestError::Other(tail.last().cloned().unwrap_or_else(|| solidcraft_ui_text::tr("ui.agent_chat_exited").to_string())));
+                    return Err(TestError::Other(tail.last().cloned().unwrap_or_else(|| tr!("ui.agent_chat_exited").to_string())));
                 }
-                Err(_) => return Err(TestError::Other(solidcraft_ui_text::tr("ui.ai_no_answer").to_string())),
+                Err(_) => return Err(TestError::Other(tr!("ui.ai_no_answer").to_string())),
             }
         }
     };
@@ -479,10 +556,10 @@ pub fn test_agent(argv: &[String], cwd: &std::path::Path) -> Result<String, Test
     let init = wait_for(&p, 1);
     let session_cwd = if acp::runs_in_wsl(argv) { acp::wsl_path(cwd) } else { cwd.to_path_buf() };
     let result = init.and_then(|v| {
-        p.send(&acp::request(2, "session/new", acp::session_new_params(&session_cwd, None, &v, acp::SYSTEM_NOTE)));
+        p.send(&acp::request(2, "session/new", acp::session_new_params(&session_cwd, None, &v, acp::SYSTEM_NOTE, acp::is_claude_adapter(argv))));
         wait_for(&p, 2).map(|_| {
             let who = acp::agent_info(&v);
-            solidcraft_ui_text::format("ui.ai_test_acp_ok", &[("agent", if who.is_empty() { "?" } else { &who })])
+            tr!("ui.ai_test_acp_ok", agent = if who.is_empty() { "?" } else { &who })
         })
     });
     p.shutdown(true);
@@ -558,6 +635,45 @@ done
         backend.handle(Incoming::Reply { id: 1, result: Ok(json!({"agentInfo":{"name":"fake"}})) }, &mut events);
         backend.handle(Incoming::Reply { id: 2, result: Ok(json!({"sessionId":"s1"})) }, &mut events);
         Ok(backend)
+    }
+
+    #[test]
+    fn plan_updates_belong_to_the_active_session_and_pending_prompt() {
+        let mut backend = ready_backend().unwrap();
+        let mut events = Vec::new();
+        let plan = |session: &str, content: &str, status: &str| {
+            let message = json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": session, "update": {"sessionUpdate": "plan", "entries": [{"content": content, "status": status}]}
+                }
+            });
+            acp::parse(&message.to_string()).unwrap()
+        };
+
+        backend.handle(plan("s1", "Before prompt", "in_progress"), &mut events);
+        backend.prompt(&[PromptPart::Text("make a plate".into())]);
+        let prompt = backend.next_id;
+        backend.handle(plan("old-session", "Wrong session", "in_progress"), &mut events);
+        assert!(events.is_empty());
+
+        backend.handle(plan("s1", "Make plate", "in_progress"), &mut events);
+        backend.handle(plan("s1", "Make plate", "completed"), &mut events);
+        backend.handle(Incoming::Reply { id: prompt, result: Ok(json!({"stopReason":"end_turn"})) }, &mut events);
+        backend.handle(plan("s1", "Late update from the previous prompt", "in_progress"), &mut events);
+        assert!(
+            matches!(events.as_slice(), [Event::Plan(active), Event::Plan(completed), Event::TurnEnded { .. }]
+                if active.as_slice() == [("Make plate".to_owned(), "in_progress".to_owned())]
+                    && completed.as_slice() == [("Make plate".to_owned(), "completed".to_owned())]),
+            "{events:?}"
+        );
+
+        events.clear();
+        backend.prompt(&[PromptPart::Text("add a hole".into())]);
+        backend.handle(plan("s1", "Drill hole", "in_progress"), &mut events);
+        assert!(matches!(events.as_slice(), [Event::Plan(active)] if active.as_slice() == [("Drill hole".to_owned(), "in_progress".to_owned())]));
+        backend.shutdown(true);
     }
 
     /// Wait for native cleanup, then supply the replacement's initialize reply.
@@ -755,5 +871,51 @@ done
         backend.handle(Incoming::Reply { id: backend.next_id, result: Err((acp::AUTH_REQUIRED, "sign in".into())) }, &mut events);
         assert!(matches!(events.as_slice(), [Event::AuthRequired { .. }]), "{events:?}");
         backend.shutdown(true);
+    }
+
+    #[test]
+    fn live_instruction_edits_prepend_update_once_and_support_clear_and_revert() {
+        let dir = std::env::temp_dir().join(format!("sc-acp-live-instr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("wire.jsonl");
+        let cmd = format!("cat > \"{}\"", log.display());
+        let ctx = StartContext { cwd: dir.clone(), bridge: None, tools: None, wake: Box::new(|| {}) };
+        let mut backend = AcpBackend::start(&["sh".into(), "-c".into(), cmd], ctx).unwrap();
+        backend.set_instructions("Use M3 screws.");
+        let mut events = Vec::new();
+        backend.handle(Incoming::Reply { id: 1, result: Ok(json!({"agentInfo":{"name":"fake"}})) }, &mut events);
+        backend.handle(Incoming::Reply { id: 2, result: Ok(json!({"sessionId":"s1"})) }, &mut events);
+
+        // First prompt: no update preamble because session/new already received "Use M3 screws.".
+        backend.prompt(&[PromptPart::Text("first".into())]);
+        // Edit and revert before prompting: no preamble.
+        backend.set_instructions("Temporary draft");
+        backend.set_instructions("Use M3 screws.");
+        backend.prompt(&[PromptPart::Text("second".into())]);
+        // Edit to new instructions: next prompt gets the update preamble once.
+        backend.set_instructions("Use M4 bolts.");
+        backend.prompt(&[PromptPart::Text("third".into())]);
+        // Next prompt without further edits: no duplicate preamble.
+        backend.prompt(&[PromptPart::Text("fourth".into())]);
+        // Clearing custom instructions delivers the cleared notice once.
+        backend.set_instructions("");
+        backend.prompt(&[PromptPart::Text("fifth".into())]);
+        backend.shutdown(true);
+
+        let prompts: Vec<String> = std::fs::read_to_string(&log)
+            .unwrap()
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|v| v["method"] == "session/prompt")
+            .filter_map(|v| v.pointer("/params/prompt/0/text").and_then(Value::as_str).map(str::to_owned))
+            .collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(prompts.len(), 5, "{prompts:?}");
+        assert_eq!(prompts[0], "first");
+        assert_eq!(prompts[1], "second");
+        assert_eq!(prompts[2], format!("{}\n\nthird", acp::instructions_update_note("Use M4 bolts.")));
+        assert_eq!(prompts[3], "fourth");
+        assert_eq!(prompts[4], format!("{}\n\nfifth", acp::instructions_update_note("")));
     }
 }

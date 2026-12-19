@@ -7,7 +7,7 @@ use crate::{
     texture_input::{MapRole, png_metadata::PngMetadata},
     texture_sampling::{TextureView, mips},
 };
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_viewport::surface::{MIN_ROUGHNESS, srgb8_to_linear};
 use std::{

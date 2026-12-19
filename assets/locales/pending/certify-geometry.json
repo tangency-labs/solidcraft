@@ -1,0 +1,50 @@
+{
+  "en": {
+    "browser.certify_geometry_off": "Certify Geometry: Off",
+    "browser.certify_geometry_on": "Certify Geometry: On",
+    "browser.certify_geometry_tip": "On: fillets, chamfers, corner patches and offsets are built with their accuracy proved. Off: they are built by sampling, several times faster, and exported as built. Click to switch.",
+    "cmd.document.certify_geometry": "Certify Geometry"
+  },
+  "de": {
+    "browser.certify_geometry_off": "Geometrie zertifizieren: Aus",
+    "browser.certify_geometry_on": "Geometrie zertifizieren: Ein",
+    "browser.certify_geometry_tip": "Ein: Rundungen, Fasen, Eckflächen und Versätze werden mit bewiesener Genauigkeit erzeugt. Aus: Sie werden durch Abtasten erzeugt, um ein Mehrfaches schneller, und so exportiert, wie sie erzeugt wurden. Zum Umschalten klicken.",
+    "cmd.document.certify_geometry": "Geometrie zertifizieren"
+  },
+  "ja": {
+    "browser.certify_geometry_off": "ジオメトリの証明: オフ",
+    "browser.certify_geometry_on": "ジオメトリの証明: オン",
+    "browser.certify_geometry_tip": "オン: フィレット、面取り、コーナーパッチ、オフセットを精度を証明して作成します。オフ: サンプリングで作成し、数倍速くなります。エクスポートは作成したとおりに書き出します。クリックで切り替えます。",
+    "cmd.document.certify_geometry": "ジオメトリの証明"
+  },
+  "zh": {
+    "browser.certify_geometry_off": "几何认证：关",
+    "browser.certify_geometry_on": "几何认证：开",
+    "browser.certify_geometry_tip": "开：圆角、倒角、角面片和偏移在证明精度后生成。关：通过采样生成，速度快数倍，导出时按生成结果写出。点击切换。",
+    "cmd.document.certify_geometry": "几何认证"
+  },
+  "ko": {
+    "browser.certify_geometry_off": "형상 인증: 끔",
+    "browser.certify_geometry_on": "형상 인증: 켬",
+    "browser.certify_geometry_tip": "켬: 필렛, 모따기, 코너 패치, 오프셋을 정확도를 증명하여 만듭니다. 끔: 샘플링으로 만들어 몇 배 빠르며, 만든 그대로 내보냅니다. 클릭하여 전환합니다.",
+    "cmd.document.certify_geometry": "형상 인증"
+  },
+  "vi": {
+    "browser.certify_geometry_off": "Chứng nhận hình học: Tắt",
+    "browser.certify_geometry_on": "Chứng nhận hình học: Bật",
+    "browser.certify_geometry_tip": "Bật: bo tròn, vát cạnh, mảnh góc và độ lệch được dựng với độ chính xác đã chứng minh. Tắt: chúng được dựng bằng lấy mẫu, nhanh hơn nhiều lần, và được xuất đúng như đã dựng. Nhấp để chuyển.",
+    "cmd.document.certify_geometry": "Chứng nhận hình học"
+  },
+  "ar": {
+    "browser.certify_geometry_off": "اعتماد الهندسة: إيقاف",
+    "browser.certify_geometry_on": "اعتماد الهندسة: تشغيل",
+    "browser.certify_geometry_tip": "تشغيل: تُبنى التقويسات والشطفات ورقع الزوايا والإزاحات مع إثبات دقتها. إيقاف: تُبنى بأخذ العينات، أسرع بعدة مرات، وتُصدَّر كما بُنيت. انقر للتبديل.",
+    "cmd.document.certify_geometry": "اعتماد الهندسة"
+  },
+  "he": {
+    "browser.certify_geometry_off": "אישור גאומטריה: כבוי",
+    "browser.certify_geometry_on": "אישור גאומטריה: פועל",
+    "browser.certify_geometry_tip": "פועל: עיגולים, שיפועים, טלאי פינה והיסטים נבנים עם דיוק מוכח. כבוי: הם נבנים בדגימה, מהר פי כמה, ומיוצאים כפי שנבנו. לחצו כדי להחליף.",
+    "cmd.document.certify_geometry": "אישור גאומטריה"
+  }
+}

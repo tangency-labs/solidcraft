@@ -1,0 +1,112 @@
+//! Command contracts for manually added centre marks.
+
+use super::drawing_dimension::{CandidateResult, EdgeParam};
+use super::drawing_view::ViewIdParam;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
+use solidcraft_doc::drawing::centre_mark::ARMS;
+use std::borrow::Cow;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MarkId(pub u64);
+
+impl<'de> Deserialize<'de> for MarkId {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::String(s) => solidcraft_doc::ids::decode(&s).map(MarkId).ok_or_else(|| D::Error::custom("must be a centre mark id")),
+            _ => Err(D::Error::custom("must be a centre mark id")),
+        }
+    }
+}
+
+impl JsonSchema for MarkId {
+    fn schema_name() -> Cow<'static, str> {
+        "DrawingCentreMarkId".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "Centre mark id, in lowercase Crockford base32", "type": "string", "pattern": "^[0-9a-hjkmnp-tv-z]{13}$"})
+    }
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct AddParams {
+    pub view: ViewIdParam,
+    pub edge: EdgeParam,
+    pub overshoot_mm: f64,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct MarkParams {
+    pub mark: MarkId,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct EditParams {
+    pub mark: MarkId,
+    pub overshoot_mm: f64,
+    /// The one arm to set, as a drag on its end does; with none, every arm.
+    #[serde(default)]
+    pub end: Option<MarkArm>,
+}
+
+/// One arm of a centre mark, by its name in [`ARMS`] (`+x`, `+y`, `-x`, `-y`, along the sheet's axes):
+/// its index there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MarkArm(pub usize);
+
+impl<'de> Deserialize<'de> for MarkArm {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let must = || D::Error::custom(format!("must be one of {}", ARMS.join(", ")));
+        match Value::deserialize(d)? {
+            Value::String(s) => ARMS.iter().position(|arm| *arm == s).map(MarkArm).ok_or_else(must),
+            _ => Err(must()),
+        }
+    }
+}
+
+impl JsonSchema for MarkArm {
+    fn schema_name() -> Cow<'static, str> {
+        "DrawingCentreMarkArm".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "A centre mark's arm, out from its centre along the sheet's axes", "type": "string", "enum": ARMS})
+    }
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct MarkResult {
+    pub mark: String,
+    pub view: String,
+    pub record: Value,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub centre: Option<[f64; 3]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius_mm: Option<f64>,
+    pub exact: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub candidates: Vec<CandidateResult>,
+    /// Why its view no longer draws a referenced part, when changed after the annotation was added.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ChangeResult {
+    pub mark: String,
+    pub changed: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}

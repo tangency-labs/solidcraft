@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build and package SolidCraft for Linux (<arch> is x86_64 or aarch64):
+# Build and package SolidCraft for Linux (<arch> is x86_64, aarch64 or riscv64):
 #
 #   $DIST/solidcraft-<version>-linux-<arch>.AppImage        any distro with glibc >= the build host's
 #   $DIST/solidcraft-<version>-linux-<arch>.AppImage.zsync  delta updates (needs zsyncmake)
@@ -8,6 +8,12 @@
 #   $DIST/solidcraft-<version>-linux-<arch>.tar.gz          plain FHS-style tree (bin/, share/)
 #
 # Usage: packaging/linux/package.sh [--skip-build] [--formats "appimage deb rpm tar"]
+#
+# For a local cross-build, set CROSS_TARGET (Rust target) and CROSS_ARCH (package arch).
+# Example with a configured linker and sysroot, using QEMU_LD_PREFIX for the target loader:
+#   CROSS_TARGET=riscv64gc-unknown-linux-gnu CROSS_ARCH=riscv64 CROSS_STRIP=riscv64-linux-gnu-strip \
+#     CROSS_RUNNER=qemu-riscv64 packaging/linux/package.sh --formats "deb rpm tar"
+# Omit CROSS_RUNNER if the host can run the packaged CLI directly.
 #
 # Needs: cargo; nfpm for deb/rpm (https://nfpm.goreleaser.com); appimagetool for the AppImage
 # (downloaded into $CARGO_TARGET_DIR if missing). Build on an old distro (CI: Ubuntu 22.04,
@@ -25,7 +31,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --skip-build) SKIP_BUILD=1; shift ;;
     --formats) FORMATS="$2"; shift 2 ;;
-    -h | --help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,22p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -37,11 +43,16 @@ case "$ARCH" in
   aarch64 | arm64) ARCH=aarch64; DEB_ARCH=arm64 ;;
   *) echo "unsupported architecture $ARCH" >&2; exit 2 ;;
 esac
-export SOLIDCRAFT_MAINTAINER="${SOLIDCRAFT_MAINTAINER:-SolidCraft contributors <https://github.com/bherbruck/solidcraft>}"
+export SOLIDCRAFT_MAINTAINER="${SOLIDCRAFT_MAINTAINER:-Tangency Labs <contact@tangencylabs.io>}"
 BASENAME="solidcraft-$VERSION-linux-$ARCH"
 
 echo "==> SolidCraft $VERSION for Linux $ARCH ($FORMATS)"
 
+# The package ships stripped, so the line tables the release profile keeps (for Windows' .pdb)
+# would be thrown away here: leave them out. Measured on a clean 16-vCPU build of the app and the
+# CLI: 14m20s with them, 12m41s without, and 2.3 GB instead of 0.6 GB for the unstripped app the
+# linker writes. The crash symbol index reads the symbol table, which stays (docs/crash-reports.md).
+export CARGO_PROFILE_RELEASE_DEBUG="${CARGO_PROFILE_RELEASE_DEBUG:-false}"
 if [ "$SKIP_BUILD" = 0 ]; then
   if [ -n "${CROSS_TARGET:-}" ]; then
     (cd "$ROOT" && cargo build --release --locked -p solidcraft -p solidcraft-cli --target "$CROSS_TARGET")
@@ -61,23 +72,51 @@ WORK="$CARGO_TARGET_DIR/linux-package"
 STAGE="$WORK/root"
 rm -rf "$WORK"
 
+# The crash symbol index: the app ships stripped, so its frame names live here
+# (docs/crash-reports.md). Written from the unstripped binary; strip does not move addresses.
+(cd "$ROOT" && cargo xtask symbols "$BIN/solidcraft" --out "$WORK/index/SolidCraft.sym.gz")
+
 # ---- stage an FHS tree (shared by every format) -------------------------------------------------
+# One engine binary per package: solidcraft-cli is the launcher that starts solidcraft as the CLI
+# (apps/solidcraft-cli/src/bundle_stub.rs). The real CLI ships on its own for headless use, in
+# solidcraft-cli-<version>-linux-<arch>.tar.gz below.
 install -Dm755 "$BIN/solidcraft" "$STAGE/usr/bin/solidcraft"
-install -Dm755 "$BIN/solidcraft-cli" "$STAGE/usr/bin/solidcraft-cli"
-strip "$STAGE/usr/bin/solidcraft" "$STAGE/usr/bin/solidcraft-cli" 2>/dev/null || true
+install -Dm755 "$BIN/solidcraft-cli-bundle" "$STAGE/usr/bin/solidcraft-cli"
+# The host strip may not understand the target binaries. Report that error on a cross-build.
+strip_binaries() {
+  if [ -n "${CROSS_TARGET:-}" ]; then
+    "${CROSS_STRIP:-strip}" "$@"
+  else
+    strip "$@" 2>/dev/null || true
+  fi
+}
+strip_binaries "$STAGE/usr/bin/solidcraft" "$STAGE/usr/bin/solidcraft-cli"
+install -Dm644 "$WORK/index/SolidCraft.sym.gz" "$STAGE/usr/lib/solidcraft/SolidCraft.sym.gz"
 install -Dm644 "$ROOT/assets/platforms/linux/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.desktop"
+# solidcraft:// links: a hidden entry of their own, so the visible one opens files as it always has.
+install -Dm644 "$ROOT/assets/platforms/linux/$APP_ID.workshop-links.desktop" "$STAGE/usr/share/applications/$APP_ID.workshop-links.desktop"
 install -Dm644 "$ROOT/assets/platforms/linux/$APP_ID.mime.xml" "$STAGE/usr/share/mime/packages/$APP_ID.xml"
 mkdir -p "$STAGE/usr/share/metainfo"
 sed -e "s/@VERSION@/$VERSION/g" -e "s/@DATE@/$SOLIDCRAFT_BUILD_DATE/g" \
   "$ROOT/assets/platforms/linux/$APP_ID.metainfo.xml.in" >"$STAGE/usr/share/metainfo/$APP_ID.metainfo.xml"
-make_icons "$STAGE/usr/bin/solidcraft-cli" "$WORK/icons"
+make_icons "$BIN/solidcraft-cli" "$WORK/icons"
 mkdir -p "$STAGE/usr/share/icons"
 cp -R "$WORK/icons/hicolor" "$STAGE/usr/share/icons/"
 mkdir -p "$STAGE/usr/share/doc/solidcraft"
 copy_docs "$STAGE/usr/share/doc/solidcraft"
 
+# The real CLI alone, for headless use and the Python client (packaging/python/wheels.sh): the
+# package above carries the launcher, so the CLI is published beside it, with the licence files.
+CLI_DIR="$WORK/cli/solidcraft-cli-$VERSION-linux-$ARCH"
+mkdir -p "$CLI_DIR"
+install -m 755 "$BIN/solidcraft-cli" "$CLI_DIR/solidcraft-cli"
+strip_binaries "$CLI_DIR/solidcraft-cli"
+copy_docs "$CLI_DIR"
+tar -C "$WORK/cli" -czf "$DIST/solidcraft-cli-$VERSION-linux-$ARCH.tar.gz" "solidcraft-cli-$VERSION-linux-$ARCH"
+echo "wrote $DIST/solidcraft-cli-$VERSION-linux-$ARCH.tar.gz"
+
 if command -v desktop-file-validate >/dev/null; then
-  desktop-file-validate "$STAGE/usr/share/applications/$APP_ID.desktop"
+  desktop-file-validate "$STAGE/usr/share/applications/$APP_ID.desktop" "$STAGE/usr/share/applications/$APP_ID.workshop-links.desktop"
 fi
 if command -v appstreamcli >/dev/null; then
   appstreamcli validate --no-net --explain "$STAGE/usr/share/metainfo/$APP_ID.metainfo.xml"
@@ -146,6 +185,11 @@ if has appimage; then
   fi
 fi
 
-"$STAGE/usr/bin/solidcraft-cli" --version
+if [ -n "${CROSS_TARGET:-}" ] && [ -n "${CROSS_RUNNER:-}" ]; then
+  # The launcher would exec the app outside the runner. Pass its arguments to the app directly.
+  "$CROSS_RUNNER" "$STAGE/usr/bin/solidcraft" --cli --version
+else
+  "$STAGE/usr/bin/solidcraft-cli" --version
+fi
 echo "==> done"
 ls -lh "$DIST"

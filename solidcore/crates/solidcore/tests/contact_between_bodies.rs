@@ -8,9 +8,10 @@
 
 use solidcore::boolean::api_brep::boolean_difference;
 use solidcore::geom::certified::Verdict;
-use solidcore::kernel::Kernel;
+use solidcore::kernel::{CancelToken, Kernel};
+use solidcore::math::det;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_sphere};
-use solidcore::query::contact::{boundary_distance, meets};
+use solidcore::query::contact::{boundary_distance, meets, penetration};
 use solidcore::topology::brep::mirror::transform_matrix;
 use solidcore::{Brep, Point3};
 
@@ -27,7 +28,7 @@ fn cube(k: &mut Kernel, at: [f64; 3], size: f64) -> Brep {
 
 /// `b` turned by `angle` about the x axis, then moved by `by`.
 fn turned_about_x(k: &mut Kernel, b: &mut Brep, angle: f64, by: [f64; 3]) {
-    let (c, s) = (angle.cos(), angle.sin());
+    let (c, s) = (det::cos(angle), det::sin(angle));
     // row vectors (`p' = p A + t`): A's rows are the images of x, y and z, t the fourth row
     let m = [
         [1.0, 0.0, 0.0, 0.0],
@@ -197,4 +198,104 @@ fn a_peg_through_a_hole_it_clears_does_not_meet_the_plate() {
     let mut peg = create_cylinder(&mut k, Point3::new(2.0, 2.0, -2.0), 0.75, 5.0).unwrap();
     verdict_is(&k, &mut plate, &mut peg, 0.1, Verdict::No);
     holds(&k, &mut plate, &mut peg, 0.25);
+}
+
+#[test]
+fn cube_penetration_stays_in_its_bracket_after_turning() {
+    const TOL: f64 = 0.001;
+    for (angle, shift) in [
+        (0.0, [10.0, 20.0, 30.0]),
+        (std::f64::consts::FRAC_PI_4, [10.0, 20.0, 30.0]),
+        (0.0, [1e12, 0.0, 0.0]),
+        (0.0, [0.0, 1e12, 0.0]),
+    ] {
+        let mut k = k();
+        for (y, exact) in [(12.0, 0.0), (10.0, 0.0), (8.0, 2.0), (0.0, 0.0)] {
+            let mut a = cube(&mut k, [0.0; 3], 10.0);
+            let mut b = cube(&mut k, [0.0, y, 0.0], 10.0);
+            for body in [&mut a, &mut b] {
+                turned_about_x(&mut k, body, angle, shift);
+                assert_eq!(body.face_list().len(), 6);
+                assert_eq!(body.edge_list().len(), 12);
+                assert_eq!(body.vertex_list().len(), 8);
+                assert_eq!(body.shells().len(), 2);
+            }
+            let (lower, upper) = penetration(&mut k, &a, &b, TOL).unwrap();
+            assert!(
+                lower <= exact && exact <= upper,
+                "{angle} rad, {y} mm at {shift:?}: [{lower}, {upper}]"
+            );
+            if exact == 0.0 {
+                assert!(
+                    upper <= TOL,
+                    "{angle} rad, {y} mm at {shift:?}: [{lower}, {upper}]"
+                );
+            } else {
+                assert!(
+                    upper <= lower + TOL / 8.0,
+                    "{angle} rad, {y} mm at {shift:?}: [{lower}, {upper}]"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn boundary_depth_honours_the_kernel_work_poll() {
+    let mut k = k();
+    let a = cube(&mut k, [0.0; 3], 10.0);
+    let b = cube(&mut k, [0.0, 8.0, 0.0], 10.0);
+    k.set_cancel_token(CancelToken::after_polls(32));
+    let error = penetration(&mut k, &a, &b, 0.001).unwrap_err();
+    assert!(error.is_cancelled(), "{error}");
+}
+
+#[test]
+fn a_contained_cube_reaches_four_mm_inside_the_outer_boundary() {
+    let mut k = k();
+    let outer = cube(&mut k, [0.0; 3], 10.0);
+    let inner = cube(&mut k, [4.0; 3], 2.0);
+    let (lower, upper) = penetration(&mut k, &outer, &inner, 0.001).unwrap();
+    assert!(lower <= 4.0 && 4.0 <= upper, "[{lower}, {upper}]");
+    assert!(upper <= lower + 0.000125, "[{lower}, {upper}]");
+}
+
+#[test]
+fn spherical_contact_encloses_the_depth_at_the_threshold() {
+    let mut k = k();
+    let a = create_sphere(&mut k, Point3::ZERO, 1.0).unwrap();
+    let b = create_sphere(&mut k, Point3::new(1.875, 0.0, 0.0), 1.0).unwrap();
+    for body in [&a, &b] {
+        assert_eq!(body.face_list().len(), 1);
+        assert!(body.face_list().iter().all(|face| {
+            let face = body.face(*face).unwrap();
+            matches!(
+                face.surface.as_ref().unwrap().kind(),
+                solidcore::surface::surface::SurfaceKind::Sphere(_)
+            )
+        }));
+    }
+    // Along their line of centres the two unit balls overlap by exactly 1/8.
+    let exact = 0.125;
+    let (lower, upper) = penetration(&mut k, &a, &b, exact).unwrap();
+    assert!(lower <= exact && exact <= upper, "[{lower}, {upper}]");
+    assert!(upper - lower <= exact / 8.0, "[{lower}, {upper}]");
+}
+
+#[test]
+fn coaxial_contact_encloses_the_clearance_of_the_inner_wall() {
+    let mut k = k();
+    let inner = create_cylinder(&mut k, Point3::ZERO, 3.0, 20.0).unwrap();
+    let outer = create_cylinder(&mut k, Point3::ZERO, 5.0, 20.0).unwrap();
+    for body in [&inner, &outer] {
+        assert_eq!(body.face_list().len(), 3);
+        assert_eq!(body.edge_list().len(), 3);
+        assert_eq!(body.vertex_list().len(), 2);
+        assert_eq!(body.shells().len(), 2);
+    }
+    // The inner wall is 2 mm inside the outer one in the middle of the cylinders,
+    // where neither cap is closer. No point of either boundary penetrates deeper.
+    let (lower, upper) = penetration(&mut k, &inner, &outer, 0.001).unwrap();
+    assert!(lower <= 2.0 && 2.0 <= upper, "[{lower}, {upper}]");
+    assert!(upper <= lower + 0.000125, "[{lower}, {upper}]");
 }

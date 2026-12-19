@@ -1,4 +1,5 @@
 use super::*;
+use solidcraft_derive::json;
 
 fn run(s: &mut Session, cmd: &str, params: Value) -> Value {
     s.execute(cmd, &params).unwrap()
@@ -229,7 +230,8 @@ fn text_style_parameters_are_checked() {
         (json!({"link":link,"vertical_align":"above"}), "`vertical_align` must be baseline, top, middle or bottom"),
         (json!({"link":link,"vertical_align":1}), "`vertical_align` must be baseline, top, middle or bottom"),
         (json!({"link":link,"line_spacing":0}), "`line_spacing` must be a positive factor"),
-        (json!({"link":link,"letter_spacing":"wide"}), "`letter_spacing` must be a length"),
+        (json!({"link":link,"letter_spacing":"wide"}), "`letter_spacing`: "),
+        (json!({"link":link,"letter_spacing":true}), "`letter_spacing` must be a length"),
         (json!({"link":link,"path":"no-such-curve"}), "not a curve of this sketch"),
     ] {
         let before = s.doc.to_json();
@@ -278,6 +280,7 @@ fn not_understood() -> Vec<(Value, &'static str)> {
         (json!({"height":1e10}), HEIGHT),
         (json!({"height":0}), "`height` must be positive"),
         (json!({"height":-3}), "`height` must be positive"),
+        (json!({"height":2e5}), "`height` must be less than 100000 mm"),
         (json!({"angle":"A"}), "unknown parameter `A`"),
         (json!({"angle":[15]}), ANGLE),
         (json!({"angle":1e10}), ANGLE),

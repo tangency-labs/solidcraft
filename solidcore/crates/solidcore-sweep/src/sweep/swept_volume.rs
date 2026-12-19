@@ -1,0 +1,2846 @@
+//! The swept volume of a solid under a rigid motion: everything the solid passes through.
+//!
+//! For a motion with a constant twist (a slide along a straight line, a turn about a fixed
+//! axis), the velocity field is the same in the moving body at every instant, so each point of
+//! the solid's boundary is either leaving the solid (`n · v > 0`, a *front* point), entering it
+//! (`n · v < 0`, a *back* point) or moving along its own surface (`n · v = 0`). The front and
+//! back regions meet along the *characteristic* curves, where `n · v = 0`.
+//!
+//! A point `p` is swept iff its backward orbit `M(-τ) p`, `τ ∈ [0, 1]`, meets the solid; the
+//! first time it does, it crosses the boundary at a front point. So the swept volume is the
+//! solid together with the prism `{ M(τ) y : y ∈ R, τ ∈ [0, 1] }` of each connected front region
+//! `R`. The boundary of that union, where the pieces do not overlap, is the *envelope shell*:
+//! the solid's faces that are not front, the front faces carried to the motion's end, and one
+//! *wall* on each edge between a front face and one that is not, the edge's path under the
+//! motion.
+//!
+//! When the pieces do not overlap, that shell bounds the swept volume exactly. This module
+//! certifies when they cannot: a convex solid slid ([`bulges_out`], [`edge_turn_constant`],
+//! [`edge_convex`]), or a convex solid of revolution turned about a parallel axis that misses it
+//! by less than a whole revolution ([`turn_meets_once`]). Otherwise the swept volume is the solid
+//! united with the prism of each front face, each prism a solid of its own where every path of the
+//! motion meets the face at most twice ([`prism_embeds`]).
+//!
+//! This module holds the geometry of that construction, as plain data
+//! ([`crate::eval::geometry`]): the motion and its velocity, the surfaces that cut a face along
+//! its characteristic curves, a vertex's path, an edge's wall and the plane of a flat one, and
+//! the certificates above. Every one is exact: the characteristic of a plane, cylinder, cone,
+//! sphere or torus under the motions it covers is a set of lines and circles, the plane or
+//! cylinder sections given here; a wall is the edge's NURBS carried by the motion (a ruled
+//! surface for a slide, a rational surface of revolution for a turn), and a path a line or a
+//! rational arc. A face or motion with no exact characteristic here is refused by name
+//! ([`Refusal`]); nothing is approximated.
+//!
+//! The assembly of the shell from a body's faces is `solidcore-ops`' `swept_volume`.
+//!
+//! Upstream: none (not in SMLib).
+//!
+//! Deviations: no upstream counterpart.
+
+use crate::eval::geometry::{Curve, Frame, Surface};
+use crate::math::det;
+
+/// A rigid motion with a constant twist, from the solid's place (`t = 0`) to its end
+/// (`t = 1`).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Motion {
+    /// A slide along the straight line by `by`, without turning.
+    Slide {
+        /// The move from start to end.
+        by: [f64; 3],
+    },
+    /// A screw: a turn by `angle` radians, right-handed about the line through `point` along
+    /// `axis`, and with it a rise of `rise` along the axis, both at a steady rate (`angle` may
+    /// make several turns).
+    Screw {
+        /// A point on the axis.
+        point: [f64; 3],
+        /// The axis (any length but none).
+        axis: [f64; 3],
+        /// The turn, radians, positive.
+        angle: f64,
+        /// The rise along the axis over the whole motion.
+        rise: f64,
+    },
+    /// A turn by `angle` radians, right-handed about the line through `point` along `axis`.
+    Turn {
+        /// A point on the axis.
+        point: [f64; 3],
+        /// The axis (any length but none).
+        axis: [f64; 3],
+        /// The turn, radians, in `(0, 2π)`.
+        angle: f64,
+    },
+}
+
+/// Why the swept volume of a face or under a motion is not built exactly: the face's kind, or
+/// the motion, its characteristic has no exact form here for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// A motion that moves nothing, or a number that is not finite.
+    Motion,
+    /// A turn of a whole revolution or more.
+    WholeTurn,
+    /// A face whose surface kind has no exact characteristic here (a B-spline, a blend, a
+    /// revolution of a free curve).
+    SurfaceKind,
+    /// A torus slid neither along nor square to its axis: its silhouette is a curve of degree
+    /// eight.
+    TorusSlidAslant,
+    /// A cylinder, cone or torus turned about an axis that neither meets nor parallels its own.
+    SkewAxes,
+    /// A point the turn does not move (on its axis): its path is a point, and its wall closes.
+    OnAxis,
+    /// An edge curve with no NURBS form here (a traced intersection).
+    CurveKind,
+    /// A cone or torus screwed about an axis parallel to its own but off it, a surface of
+    /// revolution screwed about an axis not parallel to its own: its characteristic is no line
+    /// or circle.
+    ScrewOffAxis,
+}
+
+impl Refusal {
+    /// The refusal in words.
+    #[must_use]
+    pub fn reason(self) -> &'static str {
+        match self {
+            Refusal::Motion => "swept volume: the motion moves nothing or is not finite",
+            Refusal::WholeTurn => "swept volume: a turn of a whole revolution or more is not built yet",
+            Refusal::SurfaceKind => {
+                "swept volume: a face whose surface is not a plane, cylinder, cone, sphere or torus has no exact characteristic yet"
+            }
+            Refusal::TorusSlidAslant => {
+                "swept volume: a torus slid neither along nor square to its axis has no exact silhouette"
+            }
+            Refusal::SkewAxes => {
+                "swept volume: a cylinder, cone or torus turned about an axis skew to its own has no exact characteristic yet"
+            }
+            Refusal::OnAxis => "swept volume: a vertex on the turn's axis is not swept yet",
+            Refusal::CurveKind => "swept volume: an edge without a NURBS form",
+            Refusal::ScrewOffAxis => {
+                "swept volume: a cylinder, cone or torus screwed about an axis other than its own has no exact characteristic yet"
+            }
+        }
+    }
+}
+
+type V = [f64; 3];
+
+fn add(a: V, b: V) -> V {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+fn sub(a: V, b: V) -> V {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+fn mul(a: V, s: f64) -> V {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+fn dot(a: V, b: V) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+fn cross(a: V, b: V) -> V {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+fn norm(a: V) -> f64 {
+    det::sqrt(dot(a, a))
+}
+fn unit(a: V) -> Option<V> {
+    let n = norm(a);
+    (n > 0.0 && n.is_finite()).then(|| mul(a, 1.0 / n))
+}
+fn finite(a: V) -> bool {
+    a.iter().all(|x| x.is_finite())
+}
+
+/// How much smaller than the scale a length is taken as none.
+const SMALL: f64 = 1e-12;
+
+/// The most turns a screw makes.
+pub const MAX_SCREW_TURNS: f64 = 100.0;
+
+impl Motion {
+    /// The motion with its axis made unit, or why it is refused: not finite, moving nothing,
+    /// or a turn of a whole revolution or more.
+    ///
+    /// # Errors
+    /// [`Refusal::Motion`], [`Refusal::WholeTurn`].
+    pub fn checked(&self) -> Result<Motion, Refusal> {
+        match *self {
+            Motion::Slide { by } => {
+                if !finite(by) || norm(by) == 0.0 {
+                    return Err(Refusal::Motion);
+                }
+                Ok(Motion::Slide { by })
+            }
+            Motion::Turn { point, axis, angle } => {
+                if !finite(point) || !angle.is_finite() || angle <= 0.0 {
+                    return Err(Refusal::Motion);
+                }
+                if angle >= 2.0 * core::f64::consts::PI {
+                    return Err(Refusal::WholeTurn);
+                }
+                let axis = unit(axis).ok_or(Refusal::Motion)?;
+                Ok(Motion::Turn { point, axis, angle })
+            }
+            Motion::Screw {
+                point,
+                axis,
+                angle,
+                rise,
+            } => {
+                if !finite(point) || !angle.is_finite() || angle <= 0.0 || !rise.is_finite() {
+                    return Err(Refusal::Motion);
+                }
+                if angle > MAX_SCREW_TURNS * 2.0 * core::f64::consts::PI {
+                    return Err(Refusal::Motion);
+                }
+                if rise == 0.0 {
+                    return Motion::Turn { point, axis, angle }.checked();
+                }
+                let axis = unit(axis).ok_or(Refusal::Motion)?;
+                Ok(Motion::Screw {
+                    point,
+                    axis,
+                    angle,
+                    rise,
+                })
+            }
+        }
+    }
+
+    /// The velocity at `p` (the derivative of its path at `t = 0`, the same at every `t` in the
+    /// moving solid's frame).
+    #[must_use]
+    pub fn velocity(&self, p: V) -> V {
+        match *self {
+            Motion::Slide { by } => by,
+            Motion::Turn { point, axis, angle } => mul(cross(axis, sub(p, point)), angle),
+            Motion::Screw {
+                point,
+                axis,
+                angle,
+                rise,
+            } => add(mul(cross(axis, sub(p, point)), angle), mul(axis, rise)),
+        }
+    }
+
+    /// `n · v` at `p` for the outward normal `n`: positive where the boundary leaves the solid
+    /// (a front point), negative where it enters, zero on a characteristic.
+    #[must_use]
+    pub fn facing(&self, p: V, n: V) -> f64 {
+        dot(n, self.velocity(p))
+    }
+
+    /// The scale of `facing` at `p` for a unit normal: the speed there.
+    #[must_use]
+    pub fn speed(&self, p: V) -> f64 {
+        norm(self.velocity(p))
+    }
+
+    /// Which way the boundary at `p` with the outward unit normal `n` moves: out of the solid,
+    /// into it, or along itself (`n · v` within a billionth of the speed of nothing).
+    #[must_use]
+    pub fn side(&self, p: V, n: V) -> Side {
+        let f = self.facing(p, n);
+        let tol = 1e-9 * self.speed(p);
+        if f > tol {
+            Side::Front
+        } else if f < -tol {
+            Side::Back
+        } else {
+            Side::Along
+        }
+    }
+
+    /// The motion's end as an affine matrix in the row form a body's transform takes: rows 0-2
+    /// the images of x, y and z, row 3 the move of the origin (`p' = p·A + t`).
+    #[must_use]
+    pub fn end_matrix(&self) -> [[f64; 4]; 4] {
+        let o = self.at([0.0; 3], 1.0);
+        let row = |e: V| {
+            let q = sub(self.at(e, 1.0), o);
+            [q[0], q[1], q[2], 0.0]
+        };
+        [
+            row([1.0, 0.0, 0.0]),
+            row([0.0, 1.0, 0.0]),
+            row([0.0, 0.0, 1.0]),
+            [o[0], o[1], o[2], 1.0],
+        ]
+    }
+
+    /// How far the motion's end moves `p`: `at(p, 1) - p`.
+    #[must_use]
+    pub fn shift(&self, p: V) -> V {
+        sub(self.at(p, 1.0), p)
+    }
+
+    /// `p` moved by the fraction `t` of the motion.
+    #[must_use]
+    pub fn at(&self, p: V, t: f64) -> V {
+        match *self {
+            Motion::Slide { by } => add(p, mul(by, t)),
+            Motion::Turn { point, axis, angle } => turn(point, axis, angle * t, p),
+            Motion::Screw {
+                point,
+                axis,
+                angle,
+                rise,
+            } => add(turn(point, axis, angle * t, p), mul(axis, rise * t)),
+        }
+    }
+}
+
+/// Which way a face moves under a motion ([`Motion::side`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    /// Out of the solid: the face sweeps a prism.
+    Front,
+    /// Into the solid.
+    Back,
+    /// Along itself.
+    Along,
+}
+
+/// `p` turned by `angle` about the line through `point` along the unit `axis`.
+fn turn(point: V, axis: V, angle: f64, p: V) -> V {
+    let r = sub(p, point);
+    let (s, c) = det::sin_cos(angle);
+    let along = mul(axis, dot(axis, r) * (1.0 - c));
+    add(point, add(add(mul(r, c), mul(cross(axis, r), s)), along))
+}
+
+/// Where a face's characteristic lies, as surfaces that cut it there.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Characteristic {
+    /// `n · v` keeps its sign over the whole surface (or vanishes at isolated points): the face
+    /// is cut nowhere.
+    None,
+    /// `n · v` vanishes over the whole surface: the motion carries it along itself.
+    Along,
+    /// The characteristic is where these tools (each a surface over its parameter box) meet the
+    /// face. A tool may cut the face where `n · v` does not change sign as well; it never misses
+    /// a curve where it does.
+    Cut(Vec<(Surface, [[f64; 2]; 2])>),
+}
+
+/// The points a tool must reach (a body's vertices) and how far its faces bulge past them (the
+/// largest radius of its surfaces).
+#[derive(Clone, Copy, Debug)]
+pub struct Reach<'a> {
+    /// The body's vertices.
+    pub points: &'a [V],
+    /// How far past them a face may bulge.
+    pub bulge: f64,
+}
+
+impl Reach<'_> {
+    /// Twice the distance from `origin` to the farthest point, with the bulge, and one more.
+    fn about(&self, origin: V) -> f64 {
+        let far = self
+            .points
+            .iter()
+            .map(|p| norm(sub(*p, origin)))
+            .fold(0.0, f64::max);
+        2.0 * (far + self.bulge) + 1.0
+    }
+}
+
+/// The plane through `origin` square to the unit `normal`, over a box past every point of
+/// `reach`.
+fn plane_tool(origin: V, normal: V, reach: Reach<'_>) -> (Surface, [[f64; 2]; 2]) {
+    let reach = reach.about(origin);
+    let seed = if normal[0].abs() < 0.6 {
+        [1.0, 0.0, 0.0]
+    } else {
+        [0.0, 1.0, 0.0]
+    };
+    let u = unit(cross(normal, seed)).unwrap_or([0.0, 0.0, 1.0]);
+    let v = cross(normal, u);
+    (
+        Surface::Plane {
+            origin,
+            u_axis: u,
+            v_axis: v,
+        },
+        [[-reach, reach], [-reach, reach]],
+    )
+}
+
+/// The frame's z axis.
+fn z_of(f: &Frame) -> V {
+    cross(f.x_axis, f.y_axis)
+}
+
+/// The characteristic of `surface` under `motion` (checked, [`Motion::checked`]), as tools
+/// that cross the whole face: each reaches past every point of `reach`.
+///
+/// # Errors
+/// [`Refusal`] for a surface kind or a placement with no exact characteristic here.
+pub fn characteristic(
+    surface: &Surface,
+    motion: &Motion,
+    reach: Reach<'_>,
+) -> Result<Characteristic, Refusal> {
+    match motion {
+        Motion::Slide { by } => slide_characteristic(surface, *by, reach),
+        Motion::Turn { point, axis, .. } => turn_characteristic(surface, *point, *axis, reach),
+        Motion::Screw {
+            point,
+            axis,
+            angle,
+            rise,
+        } => screw_characteristic(surface, *point, *axis, rise / angle, reach),
+    }
+}
+
+fn slide_characteristic(s: &Surface, d: V, reach: Reach<'_>) -> Result<Characteristic, Refusal> {
+    let len = norm(d);
+    let dn = mul(d, 1.0 / len);
+    Ok(match s {
+        Surface::Plane { u_axis, v_axis, .. } => plane_slid(cross(*u_axis, *v_axis), dn)?,
+        Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => plane_slid(cross(sub(*u_point, *origin), sub(*v_point, *origin)), dn)?,
+        Surface::Cylinder { frame, .. } => {
+            let z = z_of(frame);
+            let perp = sub(dn, mul(z, dot(dn, z)));
+            if norm(perp) <= SMALL {
+                return Ok(Characteristic::Along);
+            }
+            // the silhouette lines lie in the plane through the axis square to d's cross part
+            let normal = unit(perp).ok_or(Refusal::Motion)?;
+            Characteristic::Cut(vec![plane_tool(frame.origin, normal, reach)])
+        }
+        Surface::Cone {
+            frame,
+            radius_at_origin,
+            half_angle,
+        } => {
+            let z = z_of(frame);
+            let t = det::tan(*half_angle);
+            let dz = dot(dn, z);
+            let perp = sub(dn, mul(z, dz));
+            let p = norm(perp);
+            // n ∝ ρ̂ - t z, so n·d = p cos(u - φ) - t dz
+            let c = t * dz;
+            if p <= SMALL || c.abs() >= p {
+                return Ok(Characteristic::None);
+            }
+            let x = frame.x_axis;
+            let y = frame.y_axis;
+            let phi = det::atan2(dot(perp, y), dot(perp, x));
+            let half = det::acos(c / p);
+            let apex = sub(frame.origin, mul(z, radius_at_origin / t));
+            let line = |u: f64| {
+                let (su, cu) = det::sin_cos(u);
+                add(z, mul(add(mul(x, cu), mul(y, su)), t))
+            };
+            let normal = unit(cross(line(phi + half), line(phi - half))).ok_or(Refusal::Motion)?;
+            Characteristic::Cut(vec![plane_tool(apex, normal, reach)])
+        }
+        Surface::Sphere { frame, .. } => {
+            Characteristic::Cut(vec![plane_tool(frame.origin, dn, reach)])
+        }
+        Surface::Torus {
+            frame,
+            major_radius,
+            ..
+        } => {
+            let z = z_of(frame);
+            let dz = dot(dn, z);
+            let perp = sub(dn, mul(z, dz));
+            if norm(perp) <= SMALL {
+                // the outer and inner equators
+                Characteristic::Cut(vec![plane_tool(frame.origin, z, reach)])
+            } else if dz.abs() <= SMALL {
+                // the two meridians square to d, and the top and bottom circles
+                let cylinder = Surface::Cylinder {
+                    frame: frame.clone(),
+                    radius: *major_radius,
+                };
+                Characteristic::Cut(vec![
+                    plane_tool(frame.origin, dn, reach),
+                    (
+                        cylinder,
+                        [[0.0, 2.0 * core::f64::consts::PI], {
+                            let r = reach.about(frame.origin);
+                            [-r, r]
+                        }],
+                    ),
+                ])
+            } else {
+                Characteristic::Cut(vec![torus_slid_aslant(s, dn)?])
+            }
+        }
+        _ => return Err(Refusal::SurfaceKind),
+    })
+}
+
+/// The tool that cuts a torus slid aslant along its characteristic, exactly.
+///
+/// With the torus `x = Q(θ) + r n`, `Q = o + R ρ̂(θ)` its core circle and `n = cos w ρ̂ + sin w z`
+/// in the meridian plane at `θ`, `n · d = 0` holds where `n` is square to `d` in that plane:
+/// `n = ±m / |m|`, `m(θ) = (ρ̂ · d) z − (z · d) ρ̂`. So each meridian plane holds two points of the
+/// characteristic, on the line through `Q(θ)` along `m(θ)`, at `±r / |m|`. Those lines make the
+/// ruled surface `S(θ, λ) = Q(θ) + λ m(θ)`, which meets the torus exactly there and nowhere else
+/// (each line lies in its own meridian half-plane and meets the tube's circle there twice). It is
+/// rational: with the core circle's rational quadratic arcs `ρ̂ = P / W`,
+/// `S = (W o + R P + λ ((P · d) z − (z · d) P)) / W`, linear in the arcs' homogeneous points, so its
+/// net is theirs, quadratic in `θ` and linear in `λ`. The characteristic is the curve of degree
+/// eight; the tool that cuts it is exact, and the kernel's intersection traces the cut as it
+/// does every other.
+///
+/// `λ` runs over `±L`, `L = (r + R) / (2 |z · d|)`: past the characteristic (`|m| ≥ |z · d|`, so
+/// `r / |m| ≤ r / |z · d| < L`), and short of the torus's axis (the line's distance from it is
+/// `R − λ (z · d)`, above 0 while `|λ (z · d)| < R`), which `r < R` allows.
+///
+/// # Errors
+/// [`Refusal::TorusSlidAslant`] for a torus with `r ≥ R` (its tube reaches its axis) or `d`
+/// along or square to its axis (those have their own tools).
+fn torus_slid_aslant(s: &Surface, d: V) -> Result<(Surface, [[f64; 2]; 2]), Refusal> {
+    let Surface::Torus {
+        frame,
+        major_radius: big,
+        minor_radius: small,
+        ..
+    } = s
+    else {
+        return Err(Refusal::SurfaceKind);
+    };
+    let (big, small) = (*big, *small);
+    let z = z_of(frame);
+    let dz = dot(d, z);
+    if !(small > 0.0 && small < big) || dz.abs() <= SMALL || norm(sub(d, mul(z, dz))) <= SMALL {
+        return Err(Refusal::TorusSlidAslant);
+    }
+    let reach = 0.5 * (small + big) / dz.abs();
+    // the core circle's unit radius, four quarter arcs: Euclidean points and weights
+    let w = core::f64::consts::FRAC_1_SQRT_2;
+    let (x, y) = (frame.x_axis, frame.y_axis);
+    let circle: [(f64, f64, f64); 9] = [
+        (1.0, 0.0, 1.0),
+        (1.0, 1.0, w),
+        (0.0, 1.0, 1.0),
+        (-1.0, 1.0, w),
+        (-1.0, 0.0, 1.0),
+        (-1.0, -1.0, w),
+        (0.0, -1.0, 1.0),
+        (1.0, -1.0, w),
+        (1.0, 0.0, 1.0),
+    ];
+    let o = frame.origin;
+    let homogeneous = circle
+        .iter()
+        .map(|&(cx, cy, weight)| {
+            // P_i: the homogeneous point of the unit radius, weight × its Euclidean point
+            let p = mul(add(mul(x, cx), mul(y, cy)), weight);
+            let base = add(mul(o, weight), mul(p, big));
+            let along = sub(mul(z, dot(p, d)), mul(p, dz));
+            [-reach, reach]
+                .iter()
+                .map(|&l| {
+                    let q = add(base, mul(along, l));
+                    [q[0], q[1], q[2], weight]
+                })
+                .collect()
+        })
+        .collect();
+    let u_knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+    Ok((
+        Surface::RationalSpline {
+            u_knots,
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous,
+        },
+        [[0.0, 4.0], [0.0, 1.0]],
+    ))
+}
+
+/// The characteristic under a screw about the line through `c` along the unit `a`, rising
+/// `lead` per radian: `n · v = n · (a × (x - c)) + lead n · a` (scaled by the angle).
+fn screw_characteristic(
+    s: &Surface,
+    c: V,
+    a: V,
+    lead: f64,
+    reach: Reach<'_>,
+) -> Result<Characteristic, Refusal> {
+    // a plane of unit normal n: (n × a) · (x - c) = -lead (n · a), a plane square to n × a
+    let plane = |n: V| -> Result<Characteristic, Refusal> {
+        let n = unit(n).ok_or(Refusal::SurfaceKind)?;
+        let m = cross(n, a);
+        let len = norm(m);
+        if len <= SMALL {
+            return Ok(Characteristic::None);
+        }
+        let m = mul(m, 1.0 / len);
+        let offset = -lead * dot(n, a) / len;
+        Ok(Characteristic::Cut(vec![plane_tool(
+            add(c, mul(m, offset)),
+            m,
+            reach,
+        )]))
+    };
+    match s {
+        Surface::Plane { u_axis, v_axis, .. } => plane(cross(*u_axis, *v_axis)),
+        Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => plane(cross(sub(*u_point, *origin), sub(*v_point, *origin))),
+        Surface::Sphere { frame, .. } => {
+            // (x - o) · (a × (o - c) + lead a) = 0: the plane through the centre
+            let o = frame.origin;
+            let normal = add(cross(a, sub(o, c)), mul(a, lead));
+            let normal = unit(normal).ok_or(Refusal::Motion)?;
+            Ok(Characteristic::Cut(vec![plane_tool(o, normal, reach)]))
+        }
+        Surface::Cylinder { frame, .. }
+        | Surface::Cone { frame, .. }
+        | Surface::Torus { frame, .. } => {
+            let o = frame.origin;
+            let e = z_of(frame);
+            if norm(cross(a, e)) > SMALL {
+                return Err(Refusal::ScrewOffAxis);
+            }
+            let oc = sub(o, c);
+            let w = sub(oc, mul(e, dot(oc, e)));
+            let coaxial = norm(w) <= SMALL * norm(oc).max(1.0);
+            match (s, coaxial) {
+                // the screw slides it along itself
+                (Surface::Cylinder { .. }, true) => Ok(Characteristic::Along),
+                // n · a is the same all round, and n · (a × r) is nought
+                (Surface::Cone { .. }, true) => Ok(Characteristic::None),
+                // n · v = lead sin w: the equators
+                (Surface::Torus { .. }, true) => {
+                    Ok(Characteristic::Cut(vec![plane_tool(o, e, reach)]))
+                }
+                // n · a = 0: as turned, the meridians in the plane of both axes
+                (Surface::Cylinder { .. }, false) => {
+                    let normal = unit(cross(e, w)).ok_or(Refusal::Motion)?;
+                    Ok(Characteristic::Cut(vec![plane_tool(o, normal, reach)]))
+                }
+                _ => Err(Refusal::ScrewOffAxis),
+            }
+        }
+        _ => Err(Refusal::SurfaceKind),
+    }
+}
+
+/// A plane of normal `n` slid along the unit `d`: along itself when `d` lies in it.
+fn plane_slid(n: V, d: V) -> Result<Characteristic, Refusal> {
+    let n = unit(n).ok_or(Refusal::SurfaceKind)?;
+    Ok(if dot(n, d).abs() <= SMALL {
+        Characteristic::Along
+    } else {
+        Characteristic::None
+    })
+}
+
+fn turn_characteristic(
+    s: &Surface,
+    c: V,
+    a: V,
+    reach: Reach<'_>,
+) -> Result<Characteristic, Refusal> {
+    match s {
+        Surface::Plane { u_axis, v_axis, .. } => {
+            let n = unit(cross(*u_axis, *v_axis)).ok_or(Refusal::SurfaceKind)?;
+            plane_turned(n, c, a, reach)
+        }
+        Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => {
+            let n = unit(cross(sub(*u_point, *origin), sub(*v_point, *origin)))
+                .ok_or(Refusal::SurfaceKind)?;
+            plane_turned(n, c, a, reach)
+        }
+        Surface::Sphere { frame, radius } => {
+            let m = cross(a, sub(frame.origin, c));
+            if norm(m) <= SMALL * radius.max(1.0) {
+                return Ok(Characteristic::Along);
+            }
+            let m = unit(m).ok_or(Refusal::Motion)?;
+            Ok(Characteristic::Cut(vec![plane_tool(
+                frame.origin,
+                m,
+                reach,
+            )]))
+        }
+        Surface::Cylinder { frame, .. } => revolution_turned(frame, Profile::Cylinder, c, a, reach),
+        Surface::Cone {
+            frame,
+            radius_at_origin,
+            half_angle,
+        } => revolution_turned(
+            frame,
+            Profile::Cone {
+                r0: *radius_at_origin,
+                t: det::tan(*half_angle),
+            },
+            c,
+            a,
+            reach,
+        ),
+        Surface::Torus {
+            frame,
+            major_radius,
+            minor_radius,
+            ..
+        } => revolution_turned(
+            frame,
+            Profile::Torus {
+                major: *major_radius,
+                minor: *minor_radius,
+            },
+            c,
+            a,
+            reach,
+        ),
+        _ => Err(Refusal::SurfaceKind),
+    }
+}
+
+/// A plane of unit normal `n` turned about the line through `c` along `a`: `n · (a × (x - c))
+/// = (n × a) · (x - c)` vanishes on the plane through `c` square to `n × a`.
+fn plane_turned(n: V, c: V, a: V, reach: Reach<'_>) -> Result<Characteristic, Refusal> {
+    let m = cross(n, a);
+    if norm(m) <= SMALL {
+        return Ok(Characteristic::Along);
+    }
+    let m = unit(m).ok_or(Refusal::Motion)?;
+    Ok(Characteristic::Cut(vec![plane_tool(c, m, reach)]))
+}
+
+/// A surface of revolution's meridian, as its characteristic needs it.
+#[derive(Clone, Copy)]
+enum Profile {
+    Cylinder,
+    /// `r(h) = r0 + h t`.
+    Cone {
+        r0: f64,
+        t: f64,
+    },
+    Torus {
+        major: f64,
+        minor: f64,
+    },
+}
+
+/// A surface of revolution about the frame's z axis turned about the line through `c` along
+/// `a`. With `x = o + h e + ρ(h) ρ̂`, `n ∝ ρ̂ - ρ'(h) e`, and the axes meeting at `q = o + h0 e`,
+/// `n · (a × (x - q)) ∝ (h - h0 + ρ ρ') · a · (e × ρ̂)`: the characteristic is the meridians in
+/// the plane of both axes, and the parallels where the normal line passes through `q`
+/// (`h - h0 + ρ ρ' = 0`). With the axes parallel, only the meridians in their plane.
+fn revolution_turned(
+    frame: &Frame,
+    profile: Profile,
+    c: V,
+    a: V,
+    reach: Reach<'_>,
+) -> Result<Characteristic, Refusal> {
+    let o = frame.origin;
+    let e = z_of(frame);
+    let ae = cross(a, e);
+    let oc = sub(o, c);
+    let scale = norm(oc).max(1.0);
+    if norm(ae) <= SMALL {
+        let w = sub(oc, mul(e, dot(oc, e)));
+        if norm(w) <= SMALL * scale {
+            return Ok(Characteristic::Along);
+        }
+        let normal = unit(cross(e, w)).ok_or(Refusal::Motion)?;
+        let mut tools = vec![plane_tool(o, normal, reach)];
+        if let Profile::Torus { major, .. } = profile {
+            // not the characteristic: the tube's inner and outer halves apart, so a circle
+            // about the turn's axis meets each piece at most twice ([`prism_embeds`])
+            let r = reach.about(o);
+            tools.push((
+                Surface::Cylinder {
+                    frame: frame.clone(),
+                    radius: major,
+                },
+                [[0.0, 2.0 * core::f64::consts::PI], [-r, r]],
+            ));
+        }
+        return Ok(Characteristic::Cut(tools));
+    }
+    // the axes meet iff (o - c) · (a × e) = 0
+    let plane_normal = unit(ae).ok_or(Refusal::Motion)?;
+    if dot(oc, plane_normal).abs() > SMALL * scale * 1e3 {
+        return Err(Refusal::SkewAxes);
+    }
+    // q = o + h0 e on both lines: (o + h0 e - c) × a = 0, so h0 = -((o - c) × a) · (e × a) / |e × a|²
+    let h0 = -dot(cross(oc, a), cross(e, a)) / dot(ae, ae);
+    let mut tools = vec![plane_tool(o, plane_normal, reach)];
+    let level = |h: f64| plane_tool(add(o, mul(e, h)), e, reach);
+    match profile {
+        Profile::Cylinder => tools.push(level(h0)),
+        Profile::Cone { r0, t } => {
+            let h = (h0 - r0 * t) / (1.0 + t * t);
+            if r0 + h * t > 0.0 {
+                tools.push(level(h));
+            }
+        }
+        Profile::Torus { major, minor } => {
+            // (ρ - R)(h - h0) = ρ h with ρ = R + r cos w, h = r sin w: tan w = -h0 / R
+            let w = det::atan2(-h0, major);
+            let h = minor * det::sin(w);
+            tools.push(level(h));
+            if h != 0.0 {
+                tools.push(level(-h));
+            }
+        }
+    }
+    Ok(Characteristic::Cut(tools))
+}
+
+/// A curve's NURBS over `interval` as homogeneous control points and knots: a line's or
+/// polyline's of degree one, a spline's as it is.
+fn nurbs_of(curve: &Curve, interval: [f64; 2]) -> Result<(Vec<f64>, Vec<[f64; 4]>), Refusal> {
+    let h = |p: V| [p[0], p[1], p[2], 1.0];
+    Ok(match curve {
+        Curve::Line { start, end } => {
+            let at = |t: f64| add(*start, mul(sub(*end, *start), t));
+            let [t0, t1] = interval;
+            (vec![t0, t0, t1, t1], vec![h(at(t0)), h(at(t1))])
+        }
+        Curve::Polyline { points } => {
+            let n = points.len();
+            let mut knots = vec![0.0];
+            knots.extend((0..n).map(|i| i as f64));
+            knots.push((n.saturating_sub(1)) as f64);
+            (knots, points.iter().map(|p| h(*p)).collect())
+        }
+        Curve::Spline { knots, points } => (knots.clone(), points.iter().map(|p| h(*p)).collect()),
+        Curve::RationalSpline { knots, homogeneous } => (knots.clone(), homogeneous.clone()),
+        _ => return Err(Refusal::CurveKind),
+    })
+}
+
+/// The rational arc a turn carries `p` along, as homogeneous control points, with the knots
+/// over `[0, 1]`: quadratic pieces of at most a quarter turn each.
+fn arc(point: V, axis: V, angle: f64, p: V) -> (Vec<f64>, Vec<[f64; 4]>) {
+    helix(point, axis, angle, 0.0, quarter_turns(angle), p)
+}
+
+/// The pieces of at most a quarter turn each that `angle` takes.
+fn quarter_turns(angle: f64) -> usize {
+    (angle / (core::f64::consts::FRAC_PI_2) - 1e-9)
+        .ceil()
+        .max(1.0) as usize
+}
+
+/// The most pieces a screw's paths are cut into.
+pub const MAX_SCREW_PIECES: usize = 40_000;
+
+/// How many equal pieces a screw's paths take so that each piece's rational quadratic lift (the
+/// screw sweep's, [`super::screw`]) strays at most `fit` (the body's tolerance) along the axis
+/// from the true helix (the stray is odd about each piece's middle, so a volume it bounds
+/// barely moves):
+/// at least one per quarter turn.
+///
+/// # Errors
+/// [`Refusal::Motion`] past [`MAX_SCREW_PIECES`].
+fn screw_pieces(angle: f64, rise: f64, fit: f64) -> Result<usize, Refusal> {
+    let lead = (rise / angle).abs();
+    let mut pieces = quarter_turns(angle);
+    while lead * super::screw::lift_error(0.5 * angle / pieces as f64) > fit {
+        pieces = (pieces as f64 * 1.25).ceil() as usize;
+        if pieces > MAX_SCREW_PIECES {
+            return Err(Refusal::Motion);
+        }
+    }
+    Ok(pieces)
+}
+
+/// The rational path a screw (a turn by `angle` with a rise of `rise`) carries `p` along, in
+/// `pieces` equal pieces, as homogeneous control points, with the knots over `[0, 1]`: each
+/// piece the exact rational quadratic arc of the turn, its three points lifted by the rise at
+/// their angles, so the path keeps the exact distance from the axis and angle and strays only
+/// in its rise ([`super::screw::lift_error`]).
+fn helix(
+    point: V,
+    axis: V,
+    angle: f64,
+    rise: f64,
+    pieces: usize,
+    p: V,
+) -> (Vec<f64>, Vec<[f64; 4]>) {
+    let step = angle / pieces as f64;
+    let w = det::cos(step / 2.0);
+    let lift = |a: f64| mul(axis, rise * a / angle);
+    let foot = add(point, mul(axis, dot(axis, sub(p, point))));
+    let mut knots = vec![0.0, 0.0, 0.0];
+    let mut net = Vec::new();
+    for k in 0..pieces {
+        let a0 = step * k as f64;
+        let am = step * (k as f64 + 0.5);
+        let start = add(turn(point, axis, a0, p), lift(a0));
+        let mid_on = turn(point, axis, am, p);
+        let mid = add(add(foot, mul(sub(mid_on, foot), 1.0 / w)), lift(am));
+        net.push([start[0], start[1], start[2], 1.0]);
+        net.push([mid[0] * w, mid[1] * w, mid[2] * w, w]);
+        if k + 1 < pieces {
+            let t = (k + 1) as f64 / pieces as f64;
+            knots.push(t);
+            knots.push(t);
+        }
+    }
+    let end = add(turn(point, axis, angle, p), lift(angle));
+    net.push([end[0], end[1], end[2], 1.0]);
+    knots.extend([1.0, 1.0, 1.0]);
+    (knots, net)
+}
+
+/// The path of `p` under `motion` (checked), on `[0, 1]`: a line for a slide, a rational arc
+/// for a turn, a rational path within `fit` (the body's tolerance) of the helix for a
+/// screw.
+///
+/// # Errors
+/// [`Refusal::OnAxis`] for a point a turn does not move; [`Refusal::Motion`] for a screw past
+/// [`MAX_SCREW_PIECES`].
+pub fn path(motion: &Motion, p: V, tolerance: f64, fit: f64) -> Result<Curve, Refusal> {
+    match *motion {
+        Motion::Slide { by } => Ok(Curve::Line {
+            start: p,
+            end: add(p, by),
+        }),
+        Motion::Turn { point, axis, angle } => {
+            let r = sub(p, point);
+            if norm(sub(r, mul(axis, dot(axis, r)))) <= tolerance {
+                return Err(Refusal::OnAxis);
+            }
+            let (knots, homogeneous) = arc(point, axis, angle, p);
+            Ok(Curve::RationalSpline { knots, homogeneous })
+        }
+        Motion::Screw {
+            point,
+            axis,
+            angle,
+            rise,
+        } => {
+            let pieces = screw_pieces(angle, rise, fit)?;
+            let (knots, homogeneous) = helix(point, axis, angle, rise, pieces, p);
+            Ok(Curve::RationalSpline { knots, homogeneous })
+        }
+    }
+}
+
+/// The wall `curve` (over `interval`, in its own parameter) sweeps under `motion` (checked):
+/// `u` the curve's parameter, `v` the motion's in `[0, 1]`, so that `v = 0` is the curve, `v =
+/// 1` its image at the motion's end, and each `u = const` the path ([`path`]) of that point.
+/// A screw's wall is within `fit` (the body's tolerance) of the true helical sweep, exactly as far from the axis and at
+/// the angle; the others are exact.
+///
+/// # Errors
+/// [`Refusal::CurveKind`] for a curve with no NURBS here; those of [`path`].
+pub fn wall(
+    motion: &Motion,
+    curve: &Curve,
+    interval: [f64; 2],
+    fit: f64,
+) -> Result<Surface, Refusal> {
+    let (u_knots, net) = nurbs_of(curve, interval)?;
+    let rational = matches!(curve, Curve::RationalSpline { .. });
+    match *motion {
+        Motion::Slide { by } => {
+            let v_knots = vec![0.0, 0.0, 1.0, 1.0];
+            if rational {
+                let homogeneous = net
+                    .iter()
+                    .map(|h| {
+                        let w = h[3];
+                        vec![
+                            *h,
+                            [h[0] + by[0] * w, h[1] + by[1] * w, h[2] + by[2] * w, w],
+                        ]
+                    })
+                    .collect();
+                Ok(Surface::RationalSpline {
+                    u_knots,
+                    v_knots,
+                    homogeneous,
+                })
+            } else {
+                let points = net
+                    .iter()
+                    .map(|h| {
+                        let p = [h[0], h[1], h[2]];
+                        vec![p, add(p, by)]
+                    })
+                    .collect();
+                Ok(Surface::Spline {
+                    u_knots,
+                    v_knots,
+                    points,
+                })
+            }
+        }
+        Motion::Turn { .. } | Motion::Screw { .. } => {
+            let (point, axis, angle, rise) = match *motion {
+                Motion::Screw {
+                    point,
+                    axis,
+                    angle,
+                    rise,
+                } => (point, axis, angle, rise),
+                Motion::Turn { point, axis, angle } => (point, axis, angle, 0.0),
+                Motion::Slide { .. } => return Err(Refusal::Motion),
+            };
+            let pieces = if rise == 0.0 {
+                quarter_turns(angle)
+            } else {
+                screw_pieces(angle, rise, fit)?
+            };
+            let mut v_knots = Vec::new();
+            let mut homogeneous = Vec::new();
+            for h in &net {
+                let w = h[3];
+                let p = [h[0] / w, h[1] / w, h[2] / w];
+                let (knots, ring) = helix(point, axis, angle, rise, pieces, p);
+                v_knots = knots;
+                homogeneous.push(
+                    ring.iter()
+                        .map(|q| [q[0] * w, q[1] * w, q[2] * w, q[3] * w])
+                        .collect(),
+                );
+            }
+            Ok(Surface::RationalSpline {
+                u_knots,
+                v_knots,
+                homogeneous,
+            })
+        }
+    }
+}
+
+/// The angle, in degrees, under which a wall's corner counts as running along the motion
+/// ([`runs_along_at_an_end`]): twice the kernel check's own flat-corner angle (0.5°), so a wall
+/// whose corner is near it is never built on that corner.
+const ALONG_DEGREES: f64 = 1.0;
+
+/// Whether `curve` (over `interval`) runs within [`ALONG_DEGREES`] of the motion's direction at
+/// either end: there the wall [`wall`] builds has its partial derivatives in `u` (along the
+/// curve) and in `v` (along the motion) almost parallel at its corners. The wall itself is
+/// regular there (a screwed circle's ramp turns upright and meets the neighbouring wall
+/// tangentially, at the angle `atan(lead / ρ)` to the curve); only its parameters are close to
+/// folding at the corner. Such a wall is built on its curve continued past both ends
+/// ([`continued`]), its face trimmed to the edge as before.
+#[must_use]
+pub fn runs_along_at_an_end(motion: &Motion, curve: &Curve, interval: [f64; 2]) -> bool {
+    let Ok(eval) = crate::eval::curve::CurveEval::new(curve) else {
+        return false;
+    };
+    let sine = det::sin(ALONG_DEGREES * core::f64::consts::PI / 180.0);
+    interval.iter().any(|&t| {
+        let Some((p, d)) = eval.derivs(t) else {
+            return false;
+        };
+        let (p, d) = ([p.x, p.y, p.z], [d.x, d.y, d.z]);
+        let v = motion.velocity(p);
+        let (nd, nv) = (norm(d), norm(v));
+        nd > 0.0 && nv > 0.0 && norm(cross(d, v)) <= sine * nd * nv
+    })
+}
+
+/// How far past each end [`continued`] carries a curve: this share of its end piece's span.
+const CONTINUED_BY: f64 = 0.05;
+
+/// `f` on the matching coordinates of two homogeneous points.
+fn mix4(a: [f64; 4], b: [f64; 4], f: impl Fn(f64, f64) -> f64) -> [f64; 4] {
+    let ([a0, a1, a2, a3], [b0, b1, b2, b3]) = (a, b);
+    [f(a0, b0), f(a1, b1), f(a2, b2), f(a3, b3)]
+}
+
+/// Bézier pieces with their knot spans: each span and its homogeneous control points.
+type Pieces = Vec<([f64; 2], Vec<[f64; 4]>)>;
+
+/// De Casteljau's split of the homogeneous Bézier `net` at `s` (any real `s`): the nets over
+/// `[0, s]` and `[s, 1]`, so `s` past `[0, 1]` continues the curve's own polynomial.
+fn bezier_split(net: &[[f64; 4]], s: f64) -> (Vec<[f64; 4]>, Vec<[f64; 4]>) {
+    let mut level = net.to_vec();
+    let mut left: Vec<[f64; 4]> = level.first().copied().into_iter().collect();
+    let mut right: Vec<[f64; 4]> = level.last().copied().into_iter().collect();
+    while level.len() > 1 {
+        level = level
+            .windows(2)
+            .filter_map(|w| match w {
+                [a, b] => Some(mix4(*a, *b, |p, q| p + (q - p) * s)),
+                _ => None,
+            })
+            .collect();
+        left.extend(level.first().copied());
+        right.extend(level.last().copied());
+    }
+    right.reverse();
+    (left, right)
+}
+
+/// The Bézier pieces of a clamped NURBS of degree `p` (homogeneous points) with their knot
+/// spans, by knot insertion [The NURBS Book, A5.6]. `None` for a knot vector that is not
+/// clamped or does not match the points.
+fn bezier_pieces(p: usize, knots: &[f64], pts: &[[f64; 4]]) -> Option<Pieces> {
+    let kn = |i: usize| knots.get(i).copied();
+    let m = knots.len().checked_sub(1)?;
+    if p == 0 || knots.len() != pts.len() + p + 1 || pts.len() <= p {
+        return None;
+    }
+    let (first, last) = (kn(0)?, kn(m)?);
+    if (0..=p).any(|i| kn(i) != Some(first) || kn(m - i) != Some(last)) || first >= last {
+        return None;
+    }
+    let mix = |alpha: f64, x: [f64; 4], y: [f64; 4]| -> [f64; 4] {
+        mix4(x, y, |p, q| alpha * p + (1.0 - alpha) * q)
+    };
+    let mut pieces = Vec::new();
+    let mut q: Vec<[f64; 4]> = pts.get(..=p)?.to_vec();
+    let (mut a, mut b) = (p, p + 1);
+    while b < m {
+        let i = b;
+        while b < m && kn(b + 1) == kn(b) {
+            b += 1;
+        }
+        let mult = b - i + 1;
+        let mut next = vec![[0.0; 4]; p + 1];
+        if mult < p {
+            let numer = kn(b)? - kn(a)?;
+            let mut alphas = vec![0.0; p + 1];
+            for j in (mult + 1..=p).rev() {
+                *alphas.get_mut(j - mult - 1)? = numer / (kn(a + j)? - kn(a)?);
+            }
+            let r = p - mult;
+            for j in 1..=r {
+                let (save, s) = (r - j, mult + j);
+                for k in (s..=p).rev() {
+                    let alpha = *alphas.get(k - s)?;
+                    *q.get_mut(k)? = mix(alpha, *q.get(k)?, *q.get(k - 1)?);
+                }
+                *next.get_mut(save)? = *q.get(p)?;
+            }
+        }
+        pieces.push(([kn(a)?, kn(b)?], std::mem::take(&mut q)));
+        if b < m {
+            for k in p - mult.min(p)..=p {
+                *next.get_mut(k)? = *pts.get(b - p + k)?;
+            }
+            q = next;
+            a = b;
+            b += 1;
+        }
+    }
+    Some(pieces)
+}
+
+/// `curve` over `interval` continued past both ends by [`CONTINUED_BY`] of its end pieces'
+/// spans, in the same parameter: its NURBS ([`nurbs_of`]) cut into Bézier pieces, the first and
+/// last carried on by their own polynomials (a circle's arc stays on the circle, a line on the
+/// line), every weight kept positive. The curve over `interval` is unchanged; only its carrier
+/// reaches further.
+///
+/// # Errors
+/// [`Refusal::CurveKind`] for a curve with no NURBS here, or one whose continuation would take a
+/// weight to zero.
+pub fn continued(curve: &Curve, interval: [f64; 2]) -> Result<Curve, Refusal> {
+    let (knots, net) = nurbs_of(curve, interval)?;
+    let p = knots
+        .len()
+        .checked_sub(net.len() + 1)
+        .ok_or(Refusal::CurveKind)?;
+    let mut pieces = bezier_pieces(p, &knots, &net).ok_or(Refusal::CurveKind)?;
+    let count = pieces.len();
+    if let Some(([a, b], first)) = pieces.first_mut() {
+        let s = -CONTINUED_BY;
+        let (_, ahead) = bezier_split(first, s);
+        *first = ahead;
+        *a -= CONTINUED_BY * (*b - *a);
+    }
+    if let Some(([a, b], last)) = pieces.last_mut() {
+        // a single piece was moved back already: its span now starts earlier, so its own end
+        // is at the share of its original span past 1
+        let span = if count == 1 {
+            (*b - *a) / (1.0 + CONTINUED_BY)
+        } else {
+            *b - *a
+        };
+        let s = 1.0 + CONTINUED_BY * span / (*b - *a);
+        let (behind, _) = bezier_split(last, s);
+        *last = behind;
+        *b += CONTINUED_BY * span;
+    }
+    let mut out_knots = Vec::new();
+    let mut out_net: Vec<[f64; 4]> = Vec::new();
+    for (i, ([a, b], piece)) in pieces.iter().enumerate() {
+        if i == 0 {
+            out_knots.extend(std::iter::repeat_n(*a, p + 1));
+            out_net.extend(piece.iter().copied());
+        } else {
+            out_net.extend(piece.iter().skip(1).copied());
+        }
+        let times = if i + 1 == count { p + 1 } else { p };
+        out_knots.extend(std::iter::repeat_n(*b, times));
+    }
+    if out_net.iter().any(|h| h[3].is_nan() || h[3] <= 0.0) {
+        return Err(Refusal::CurveKind);
+    }
+    let rational = out_net.iter().any(|h| h[3] != 1.0);
+    Ok(if rational {
+        Curve::RationalSpline {
+            knots: out_knots,
+            homogeneous: out_net,
+        }
+    } else {
+        Curve::Spline {
+            knots: out_knots,
+            points: out_net.iter().map(|h| [h[0], h[1], h[2]]).collect(),
+        }
+    })
+}
+
+/// The curve a wall on `curve` (over `interval`) is built on: the curve [`continued`] past its
+/// ends where it runs along the motion at one ([`runs_along_at_an_end`]), so that the wall's
+/// parameter corner is not there; otherwise, or where it cannot be continued (a spline not
+/// clamped, a weight that would not stay positive), the curve itself, as before. Never a
+/// refusal of its own.
+#[must_use]
+pub fn wall_carrier(motion: &Motion, curve: &Curve, interval: [f64; 2]) -> Curve {
+    if runs_along_at_an_end(motion, curve, interval) {
+        if let Ok(longer) = continued(curve, interval) {
+            return longer;
+        }
+    }
+    curve.clone()
+}
+
+/// The procedural sweep definition data for a screw wall produced by [`wall`].
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScrewWallSpec {
+    /// The profile curve in its NURBS form (non-rational or rational 3D spline).
+    pub profile: Curve,
+    /// A point on the screw axis.
+    pub origin: [f64; 3],
+    /// The unit screw axis.
+    pub axis: [f64; 3],
+    /// Signed rise per full turn (right-handed about `axis`).
+    pub pitch: f64,
+    /// Turn stations across the spans, in radians, strictly ascending.
+    pub stations: Vec<f64>,
+    /// Each span's half angle, in radians.
+    pub half_angles: Vec<f64>,
+    /// Total turn angle, in radians (`v` in `[0, 1]` maps to `t = angle * v`).
+    pub angle: f64,
+}
+
+/// The procedural definition matching the screw wall [`wall`] builds for `curve` over `interval`
+/// under a `Motion::Screw`; `None` for any other or invalid motion, coarse span, or curve failure.
+#[must_use]
+pub fn screw_wall_spec(
+    motion: &Motion,
+    curve: &Curve,
+    interval: [f64; 2],
+    fit: f64,
+) -> Option<ScrewWallSpec> {
+    if !(fit > 0.0 && fit.is_finite()) {
+        return None;
+    }
+    let Motion::Screw {
+        point,
+        axis,
+        angle,
+        rise,
+    } = motion.checked().ok()?
+    else {
+        return None;
+    };
+    let (u_knots, net) = nurbs_of(curve, interval).ok()?;
+    let pieces = screw_pieces(angle, rise, fit).ok()?;
+    let half = 0.5 * angle / pieces as f64;
+    if pieces == 0
+        || pieces > MAX_SCREW_PIECES
+        || !(half > 0.0 && half <= core::f64::consts::TAU / 16.0)
+    {
+        return None;
+    }
+    let profile = if matches!(curve, Curve::RationalSpline { .. }) {
+        Curve::RationalSpline {
+            knots: u_knots,
+            homogeneous: net,
+        }
+    } else {
+        Curve::Spline {
+            knots: u_knots,
+            points: net.into_iter().map(|h| [h[0], h[1], h[2]]).collect(),
+        }
+    };
+    let pitch = rise * core::f64::consts::TAU / angle;
+    if !(pitch.is_finite() && pitch != 0.0) {
+        return None;
+    }
+    Some(ScrewWallSpec {
+        profile,
+        origin: point,
+        axis,
+        pitch,
+        // the last station is the whole turn, as the net's last knot, never a rounding short of it
+        stations: (0..=pieces)
+            .map(|k| {
+                if k == pieces {
+                    angle
+                } else {
+                    angle * k as f64 / pieces as f64
+                }
+            })
+            .collect(),
+        half_angles: vec![half; pieces],
+        angle,
+    })
+}
+
+/// Whether every path of the motion meets one face of `surface`, as [`characteristic`] cuts it,
+/// at most twice, once leaving and once entering: then the face's prism (everything the face
+/// passes through) is embedded, a solid of its own. A line meets a plane, cylinder, cone or
+/// sphere at most twice, and a slid torus piece (cut at its characteristic, along or square to
+/// its axis) once; a circle about a turn's axis meets a plane or sphere at most twice, and a
+/// cylinder, cone or torus piece about a parallel axis, or a cylinder or cone half about an
+/// axis that meets its own (each slice square to the turn's axis a conic, symmetric about the
+/// plane of both axes), at most twice.
+///
+/// Under a screw (rising `pitch` a turn), a helix crosses a plane square to the axis once; a
+/// plane along the axis, or a cylinder about a parallel axis, twice a turn, its two leaving
+/// crossings a whole turn and so `pitch` apart along the axis: at most once on a face shorter
+/// than that along the axis (`edges`, the face's boundary, bound it), or in less than a turn; a
+/// leaning plane once wherever the rise outruns the turn (`lead |n · a| > ρ |n × a|` out to the
+/// face's farthest point); a coaxial cone or torus half once.
+#[must_use]
+pub fn prism_embeds(surface: &Surface, motion: &Motion, edges: &[Curve]) -> bool {
+    if let Motion::Screw {
+        point,
+        axis,
+        angle,
+        rise,
+    } = *motion
+    {
+        return screw_prism_embeds(surface, point, axis, angle, rise, edges);
+    }
+    match (surface, motion) {
+        (
+            Surface::Plane { .. }
+            | Surface::PlaneThrough { .. }
+            | Surface::Sphere { .. }
+            | Surface::Cylinder { .. }
+            | Surface::Cone { .. },
+            _,
+        ) => true,
+        (Surface::Torus { frame, .. }, Motion::Slide { by }) => {
+            let z = z_of(frame);
+            let Some(d) = unit(*by) else { return false };
+            let dz = dot(d, z);
+            norm(sub(d, mul(z, dz))) <= SMALL || dz.abs() <= SMALL
+        }
+        (Surface::Torus { frame, .. }, Motion::Turn { axis, .. }) => {
+            norm(cross(*axis, z_of(frame))) <= SMALL
+        }
+        _ => false,
+    }
+}
+
+/// The control points of `curves` (each a bound of its curve: the curve lies in their hull).
+fn hull_points(curves: &[Curve]) -> Vec<V> {
+    let mut out = Vec::new();
+    for c in curves {
+        match c {
+            Curve::Line { start, end } => out.extend([*start, *end]),
+            Curve::Polyline { points } | Curve::Spline { points, .. } => out.extend(points),
+            Curve::RationalSpline { homogeneous, .. } => out.extend(
+                homogeneous
+                    .iter()
+                    .filter(|h| h[3] > 0.0)
+                    .map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]]),
+            ),
+            Curve::Circle { frame, radius } => {
+                let r = *radius;
+                for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                    out.push(add(
+                        frame.origin,
+                        add(mul(frame.x_axis, sx * r), mul(frame.y_axis, sy * r)),
+                    ));
+                }
+            }
+            Curve::Ellipse { frame, radii } => {
+                for (sx, sy) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+                    out.push(add(
+                        frame.origin,
+                        add(
+                            mul(frame.x_axis, sx * radii[0]),
+                            mul(frame.y_axis, sy * radii[1]),
+                        ),
+                    ));
+                }
+            }
+            Curve::SurfaceIntersection { .. } => {}
+        }
+    }
+    out
+}
+
+/// [`prism_embeds`] under a screw.
+fn screw_prism_embeds(s: &Surface, c: V, a: V, angle: f64, rise: f64, edges: &[Curve]) -> bool {
+    let points = hull_points(edges);
+    if points.is_empty() {
+        return false;
+    }
+    let along = |p: &V| dot(sub(*p, c), a);
+    let lo = points.iter().map(along).fold(f64::INFINITY, f64::min);
+    let hi = points.iter().map(along).fold(f64::NEG_INFINITY, f64::max);
+    let reach = points
+        .iter()
+        .map(|p| norm(cross(sub(*p, c), a)))
+        .fold(0.0, f64::max);
+    let lead = (rise / angle).abs();
+    let pitch = lead * 2.0 * core::f64::consts::PI;
+    let short = angle < 2.0 * core::f64::consts::PI || hi - lo < pitch;
+    let plane = |n: V| {
+        let Some(n) = unit(n) else { return false };
+        let na = dot(n, a).abs();
+        let np = norm(cross(n, a));
+        if np <= SMALL {
+            true
+        } else if na <= SMALL {
+            short
+        } else {
+            lead * na > np * reach
+        }
+    };
+    match s {
+        Surface::Plane { u_axis, v_axis, .. } => plane(cross(*u_axis, *v_axis)),
+        Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => plane(cross(sub(*u_point, *origin), sub(*v_point, *origin))),
+        Surface::Cylinder { frame, .. }
+        | Surface::Cone { frame, .. }
+        | Surface::Torus { frame, .. } => {
+            let e = z_of(frame);
+            if norm(cross(a, e)) > SMALL {
+                return false;
+            }
+            let oc = sub(frame.origin, c);
+            let coaxial = norm(sub(oc, mul(a, dot(oc, a)))) <= SMALL * norm(oc).max(1.0);
+            match s {
+                Surface::Cylinder { .. } => coaxial || short,
+                _ => coaxial,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// `surface`, with a cone of no half angle at all (zero, as an offset makes a box's rounded
+/// edges; a cone of any slope stays a cone) read as
+/// the cylinder it is, the same points on the same parameters; every other surface as it is.
+/// A cone's characteristic and apex divide by the tangent of its half angle, so a cylinder held
+/// as a cone would be refused, wrongly, as a motion that moves nothing.
+#[must_use]
+pub fn as_cylinder(surface: Surface) -> Surface {
+    match surface {
+        Surface::Cone {
+            frame,
+            radius_at_origin,
+            half_angle,
+        } if half_angle.abs() < f64::MIN_POSITIVE && radius_at_origin > 0.0 => Surface::Cylinder {
+            frame,
+            radius: radius_at_origin,
+        },
+        s => s,
+    }
+}
+
+/// The line a solid of revolution with faces on `surfaces` turns about, as a point on it and its
+/// unit direction: the axis of its first cylinder, cone or torus, every face then checked to turn
+/// about that one line ([`slides_round_as_turned`]). `None` for a solid that is not one, or whose
+/// faces are only planes and spheres (no axis of its own: a ball is carried as a ball).
+#[must_use]
+pub fn revolution_axis(surfaces: &[Surface]) -> Option<(V, V)> {
+    let axis = surfaces.iter().find_map(|s| match s {
+        Surface::Cylinder { frame, .. }
+        | Surface::Cone { frame, .. }
+        | Surface::Torus { frame, .. } => Some(z_of(frame)),
+        _ => None,
+    })?;
+    let a = unit(axis)?;
+    slides_round_as_turned(surfaces, a).map(|p| (p, a))
+}
+
+/// Whether a path lies in one plane square to `axis`: every one of `points` (its lines' ends, its
+/// arcs' centres, its splines' control points, which hold a spline with positive weights in their
+/// plane) at one height along it, and every arc about a line along it.
+#[must_use]
+pub fn square_to_axis(axis: V, points: &[V], arc_axes: &[V]) -> bool {
+    let Some(a) = unit(axis) else {
+        return false;
+    };
+    let Some(first) = points.first() else {
+        return false;
+    };
+    // heights from the path's own first point, within 1e-9 of the path's extent: the same
+    // answer wherever the path is placed
+    let extent = points
+        .iter()
+        .map(|p| norm(sub(*p, *first)))
+        .fold(0.0, f64::max);
+    points
+        .iter()
+        .all(|p| dot(sub(*p, *first), a).abs() <= 1e-9 * (1.0 + extent))
+        && arc_axes
+            .iter()
+            .all(|n| unit(*n).is_some_and(|n| norm(cross(n, a)) <= 1e-9))
+}
+
+/// The point of the line through `point` along the unit `axis` nearest `p`.
+#[must_use]
+pub fn axis_foot(point: V, axis: V, p: V) -> V {
+    add(point, mul(axis, dot(sub(p, point), axis)))
+}
+
+/// The plane through `at` square to `tangent`, over a box past every point of `reach`: through a
+/// solid of revolution's axis at `at`, square to the path it is carried along there, it cuts the
+/// solid into the half behind and the half ahead, each closed by the solid's section. `None` for
+/// a tangent of no length.
+#[must_use]
+pub fn axial_section(at: V, tangent: V, reach: Reach<'_>) -> Option<(Surface, [[f64; 2]; 2])> {
+    unit(tangent).map(|n| plane_tool(at, n, reach))
+}
+
+/// Whether `surface` is a plane along `axis` (its normal square to it): on a solid of revolution
+/// about `axis` cut through its axis, the section; its other planes are square to the axis.
+#[must_use]
+pub fn along_axis(surface: &Surface, axis: V) -> bool {
+    let normal = match surface {
+        Surface::Plane { u_axis, v_axis, .. } => cross(*u_axis, *v_axis),
+        Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => cross(sub(*u_point, *origin), sub(*v_point, *origin)),
+        _ => return false,
+    };
+    match (unit(normal), unit(axis)) {
+        (Some(n), Some(a)) => dot(n, a).abs() <= 1e-9,
+        _ => false,
+    }
+}
+
+/// The arc of the circle about `origin` in the plane of the unit, square `x` and `y` that runs
+/// from `ends[0]` through `middle` to `ends[1]`, as the sweep's arc takes it: the axis it turns
+/// right-handed about (`x × y`, or its reverse when the arc runs the other way), and its start
+/// and end angles from `x` about that axis, the end past the start by less than a whole turn.
+/// Ends that are one point give the whole circle. `None` for numbers not finite.
+#[must_use]
+pub fn section_arc(origin: V, x: V, y: V, ends: [V; 2], middle: V) -> Option<(V, f64, f64)> {
+    let tau = core::f64::consts::TAU;
+    let n = cross(x, y);
+    let angle = |p: V, yy: V| {
+        let d = sub(p, origin);
+        det::atan2(dot(d, yy), dot(d, x))
+    };
+    // `a` moved by whole turns into [from, from + 2π)
+    let past = |a: f64, from: f64| {
+        let mut a = a;
+        while a < from {
+            a += tau;
+        }
+        while a >= from + tau {
+            a -= tau;
+        }
+        a
+    };
+    let run = |yy: V| {
+        let s = angle(ends[0], yy);
+        (s, past(angle(middle, yy), s), past(angle(ends[1], yy), s))
+    };
+    let (s, m, e) = run(y);
+    if ends[0] == ends[1] {
+        // a closed edge: the whole circle
+        return s.is_finite().then_some((n, s, s + tau));
+    }
+    let (axis, s, e) = if m <= e {
+        (n, s, e)
+    } else {
+        let (s, _, e) = run(mul(y, -1.0));
+        (mul(n, -1.0), s, e)
+    };
+    [s, e].iter().all(|a| a.is_finite()).then_some((axis, s, e))
+}
+
+/// A screw's own coordinates, in which it is a slide: a point is `(ρ, θ, ζ)`, its distance from
+/// the axis, its angle about it from `x` (right-handed about `axis`) and `ζ = z − lead θ`, its
+/// height along the axis less the rise its angle has made. The screw only adds to θ, so a tool
+/// screwed by Ω is its own `(ρ, θ, ζ)` slid along θ by Ω, and everything it passes through over
+/// a point `(ρ, ζ)` of its **helical shadow** (the tool projected along the helices into one
+/// half-plane) is one interval of θ.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ScrewFrame {
+    /// A point on the axis.
+    pub origin: V,
+    /// The unit axis.
+    pub axis: V,
+    /// Angle 0, a unit square to the axis.
+    pub x: V,
+    /// Angle π/2: `axis × x`.
+    pub y: V,
+    /// The rise per radian of turn.
+    pub lead: f64,
+}
+
+impl ScrewFrame {
+    /// The frame of a screw motion; `None` for a slide or a turn, or a motion that does not pass
+    /// [`Motion::checked`].
+    #[must_use]
+    pub fn of(motion: &Motion) -> Option<ScrewFrame> {
+        let Ok(Motion::Screw {
+            point,
+            axis,
+            angle,
+            rise,
+        }) = motion.checked()
+        else {
+            return None;
+        };
+        let k = unit(axis)?;
+        let seed = if k[0].abs() < 0.6 {
+            [1.0, 0.0, 0.0]
+        } else {
+            [0.0, 1.0, 0.0]
+        };
+        let x = unit(sub(seed, mul(k, dot(seed, k))))?;
+        Some(ScrewFrame {
+            origin: point,
+            axis: k,
+            x,
+            y: cross(k, x),
+            lead: rise / angle,
+        })
+    }
+
+    /// `p`'s `(ρ, θ, ζ)`, θ the one of its angles (whole turns apart) nearest `near`. `None` for
+    /// a point on the axis (no angle).
+    #[must_use]
+    pub fn coordinates(&self, p: V, near: f64) -> Option<(f64, f64, f64)> {
+        let d = sub(p, self.origin);
+        let z = dot(d, self.axis);
+        let (a, b) = (dot(d, self.x), dot(d, self.y));
+        let rho = det::sqrt(a * a + b * b);
+        if rho.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            return None;
+        }
+        let tau = core::f64::consts::TAU;
+        let mut theta = det::atan2(b, a);
+        // whole turns towards `near`
+        let turns = ((near - theta) / tau).round();
+        theta += turns * tau;
+        Some((rho, theta, z - self.lead * theta))
+    }
+
+    /// The point with screw coordinates `(ρ, θ, ζ)`.
+    #[must_use]
+    pub fn point(&self, rho: f64, theta: f64, zeta: f64) -> V {
+        let (s, c) = det::sin_cos(theta);
+        add(
+            add(self.origin, mul(add(mul(self.x, c), mul(self.y, s)), rho)),
+            mul(self.axis, zeta + self.lead * theta),
+        )
+    }
+
+    /// The point's height along the axis.
+    #[must_use]
+    pub fn height(&self, p: V) -> f64 {
+        dot(sub(p, self.origin), self.axis)
+    }
+
+    /// The part of the segment from `p0` to `p1` within `reach` of the axis, as the fractions
+    /// `[s0, s1]` along it: the distance from the axis is convex along a line, so it is one
+    /// interval. `None` where no part of it is.
+    #[must_use]
+    pub fn within_reach(&self, p0: V, p1: V, reach: f64) -> Option<[f64; 2]> {
+        let across = |v: V| sub(v, mul(self.axis, dot(v, self.axis)));
+        let a0 = across(sub(p0, self.origin));
+        let d = across(sub(p1, p0));
+        // |a0 + s d|² ≤ reach², a s² + b s + c ≤ 0
+        let a = dot(d, d);
+        let b = 2.0 * dot(a0, d);
+        let c = dot(a0, a0) - reach * reach;
+        let (lo, hi) = if a <= 0.0 {
+            if c <= 0.0 {
+                (0.0, 1.0)
+            } else {
+                return None;
+            }
+        } else {
+            let disc = b * b - 4.0 * a * c;
+            if disc < 0.0 {
+                return None;
+            }
+            let root = det::sqrt(disc);
+            ((-b - root) / (2.0 * a), (-b + root) / (2.0 * a))
+        };
+        let (s0, s1) = (lo.max(0.0), hi.min(1.0));
+        (s0 < s1).then_some([s0, s1])
+    }
+
+    /// How far from the axis a body with faces on `surfaces`, edges on `curves` and corners
+    /// `points` reaches, where that is known exactly: a plane's farthest points lie on its edges,
+    /// a line's at its ends, and a cylinder's, circle's or (with the line of its rim) cone's
+    /// about the axis at its radius. `None` for any other face or edge (the caller bounds the
+    /// body some other way).
+    #[must_use]
+    pub fn exact_reach(&self, surfaces: &[Surface], curves: &[Curve], points: &[V]) -> Option<f64> {
+        let about_axis = |frame: &Frame| {
+            norm(cross(z_of(frame), self.axis)) <= 1e-12 && {
+                let d = sub(frame.origin, self.origin);
+                norm(sub(d, mul(self.axis, dot(d, self.axis)))) <= 1e-12 * (1.0 + norm(d))
+            }
+        };
+        let mut out: f64 = 0.0;
+        for s in surfaces {
+            match s {
+                Surface::Plane { .. } | Surface::PlaneThrough { .. } => {}
+                Surface::Cylinder { frame, radius } if about_axis(frame) => out = out.max(*radius),
+                _ => return None,
+            }
+        }
+        for c in curves {
+            match c {
+                Curve::Line { .. } => {}
+                Curve::Circle { frame, radius } if about_axis(frame) => out = out.max(*radius),
+                _ => return None,
+            }
+        }
+        for p in points {
+            let d = sub(*p, self.origin);
+            out = out.max(norm(sub(d, mul(self.axis, dot(d, self.axis)))));
+        }
+        Some(out)
+    }
+
+    /// How far from the axis a body inside the box from `lo` to `hi` can reach: the farthest of
+    /// its eight corners.
+    #[must_use]
+    pub fn box_reach(&self, lo: V, hi: V) -> f64 {
+        let mut out: f64 = 0.0;
+        for i in 0..8u8 {
+            let corner = [
+                if i & 1 == 0 { lo[0] } else { hi[0] },
+                if i & 2 == 0 { lo[1] } else { hi[1] },
+                if i & 4 == 0 { lo[2] } else { hi[2] },
+            ];
+            let d = sub(corner, self.origin);
+            out = out.max(norm(sub(d, mul(self.axis, dot(d, self.axis)))));
+        }
+        out
+    }
+
+    /// The rise per whole turn.
+    #[must_use]
+    pub fn pitch(&self) -> f64 {
+        self.lead * core::f64::consts::TAU
+    }
+
+    /// The turns the shadow of a tool spanning the angles `theta` (lowest, highest) is swept
+    /// through by a screw of `angle`: from its first angle where it starts to its last where it
+    /// ends. `None` where the tool spans a whole turn or more.
+    #[must_use]
+    pub fn shadow_turns(&self, theta: [f64; 2], angle: f64) -> Option<f64> {
+        let tau = core::f64::consts::TAU;
+        let span = theta[1] - theta[0];
+        (span >= 0.0 && span < tau).then_some((angle + span) / tau)
+    }
+
+    /// The distance an outline curve's fit may stray from its exact shadow: 1e-8 of the farthest
+    /// of `points` from the frame's origin, and at least 1e-8.
+    #[must_use]
+    pub fn shadow_tolerance(&self, points: &[V]) -> f64 {
+        1e-8 * points
+            .iter()
+            .map(|p| norm(sub(*p, self.origin)))
+            .fold(1.0, f64::max)
+    }
+
+    /// The lowest and highest heights along the axis of the box from `lo` to `hi`: of its
+    /// eight corners, so every point of a body inside the box lies between them.
+    #[must_use]
+    pub fn box_heights(&self, lo: V, hi: V) -> [f64; 2] {
+        let mut out = [f64::INFINITY, f64::NEG_INFINITY];
+        for i in 0..8u8 {
+            let corner = [
+                if i & 1 == 0 { lo[0] } else { hi[0] },
+                if i & 2 == 0 { lo[1] } else { hi[1] },
+                if i & 4 == 0 { lo[2] } else { hi[2] },
+            ];
+            let h = self.height(corner);
+            out = [out[0].min(h), out[1].max(h)];
+        }
+        out
+    }
+
+    /// Whether the stock, its heights along the axis within `stock` (lowest, highest), lies
+    /// between the tool where the screw starts and where it ends: the tool, its heights within
+    /// `tool` where it starts, wholly before the stock along the screw's rise, and wholly past
+    /// it after the screw's `angle`, which lifts every point by `lead · angle`. Then the screw
+    /// sweep of the tool's shadow from its first angle to its last angle at the end meets the
+    /// stock only where the tool passes: what it adds lies behind the tool where it starts
+    /// and beyond it where it ends.
+    #[must_use]
+    pub fn stock_between(&self, stock: [f64; 2], tool: [f64; 2], angle: f64) -> bool {
+        let lift = self.lead * angle;
+        if lift >= 0.0 {
+            stock[0] >= tool[1] && stock[1] <= tool[0] + lift
+        } else {
+            stock[1] <= tool[0] && stock[0] >= tool[1] + lift
+        }
+    }
+}
+
+/// Whether an outline edge's shadow, through its points `(ρ, ζ)`, is the straight segment
+/// between its ends within `tolerance`: an edge along the axis at one angle (a characteristic
+/// line on a face the axis lies in the plane of) shadows a segment along ζ at its radius, which
+/// the screw sweep makes an exact cylinder.
+#[must_use]
+pub fn shadow_straight(points: &[[f64; 2]], tolerance: f64) -> bool {
+    let (Some(a), Some(b)) = (points.first(), points.last()) else {
+        return false;
+    };
+    let d = [b[0] - a[0], b[1] - a[1]];
+    let len = det::sqrt(d[0] * d[0] + d[1] * d[1]);
+    if len.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+        return false;
+    }
+    points
+        .iter()
+        .all(|p| ((p[0] - a[0]) * d[1] - (p[1] - a[1]) * d[0]).abs() <= tolerance * len)
+}
+
+/// The tolerance a closest-point solve checking a fit against `tolerance` is run to: a tenth
+/// of it.
+#[must_use]
+pub fn solve_tolerance(tolerance: f64) -> f64 {
+    tolerance * 0.1
+}
+
+/// The radius a cut is clipped to about a screw's axis: a little past the stock's reach
+/// `reach`, so the clip's cylinder never lies on the stock's own faces.
+#[must_use]
+pub fn clip_reach(reach: f64) -> f64 {
+    reach * (1.0 + 1e-3) + 1e-3
+}
+
+/// Whether a part `range` of an outline edge comes into the reach at its start and leaves it at
+/// its end, as `[enters, leaves]`: an end short of the edge's own.
+#[must_use]
+pub fn clipped_ends(range: [f64; 2]) -> [bool; 2] {
+    [range[0] > 0.0, range[1] < 1.0]
+}
+
+/// `n + 1` fractions evenly over `range` of an edge (along the loop), and the `n` halfway between
+/// them; each `1 − f` when the edge runs backwards.
+#[must_use]
+pub fn shadow_stations(n: usize, reversed: bool, range: [f64; 2]) -> (Vec<f64>, Vec<f64>) {
+    #[allow(clippy::cast_precision_loss)] // n is at most a few thousand
+    let of = |i: usize, half: f64| {
+        let along = range[0] + (range[1] - range[0]) * (i as f64 + half) / n as f64;
+        if reversed {
+            1.0 - along
+        } else {
+            along
+        }
+    };
+    (
+        (0..=n).map(|i| of(i, 0.0)).collect(),
+        (0..n).map(|i| of(i, 0.5)).collect(),
+    )
+}
+
+/// Whether a face of a solid of revolution about the line through `point` along the unit `axis`
+/// faces nowhere toward the axis: its outward normal has no part pointing at the axis anywhere on
+/// it. `normal` is its outward normal at `at`, a point inside it, and `domain` its parameter box.
+/// Every slice of the solid square to its axis is a whole disc exactly when all its faces do:
+/// a slice's inner circle, a bore's, is the only boundary whose outward normal points at the
+/// axis.
+///
+/// - A plane (square to the axis on such a solid) has no part along the radius.
+/// - A cylinder, cone or sphere about the axis keeps one sign along the radius over the whole
+///   face, so its sign at `at` is its sign everywhere.
+/// - A torus about the axis turns its normal round its tube: along the radius it is the cosine
+///   of the tube angle, with the face's sense, checked over the face's range of that angle.
+///
+/// Any other surface is not judged (false).
+#[must_use]
+pub fn faces_off_axis(
+    surface: &Surface,
+    domain: [[f64; 2]; 2],
+    at: V,
+    normal: V,
+    point: V,
+    axis: V,
+) -> bool {
+    let radial = |p: V| {
+        let d = sub(p, point);
+        unit(sub(d, mul(axis, dot(d, axis))))
+    };
+    match surface {
+        Surface::Plane { u_axis, v_axis, .. } => {
+            unit(cross(*u_axis, *v_axis)).is_some_and(|n| norm(cross(n, axis)) <= 1e-9)
+        }
+        Surface::PlaneThrough {
+            origin,
+            u_point,
+            v_point,
+        } => unit(cross(sub(*u_point, *origin), sub(*v_point, *origin)))
+            .is_some_and(|n| norm(cross(n, axis)) <= 1e-9),
+        Surface::Cylinder { .. } | Surface::Cone { .. } | Surface::Sphere { .. } => {
+            radial(at).is_some_and(|r| dot(normal, r) >= 0.0)
+        }
+        Surface::Torus {
+            frame,
+            major_radius,
+            tube_start,
+            ..
+        } => {
+            let Some(r) = radial(at) else {
+                return false;
+            };
+            // the face's sense: its outward normal against the tube's own at `at`
+            let tube_centre = add(frame.origin, mul(r, *major_radius));
+            let Some(own) = unit(sub(at, tube_centre)) else {
+                return false;
+            };
+            let sense = dot(normal, own);
+            let [_, [v0, v1]] = domain;
+            let (a, b) = (v0.min(v1) + tube_start, v0.max(v1) + tube_start);
+            let tau = core::f64::consts::TAU;
+            // whether the range holds an angle `c` plus whole turns
+            let holds = |c: f64| {
+                let k = ((a - c) / tau).ceil();
+                c + k * tau <= b
+            };
+            if sense > 0.0 {
+                // the cosine stays at least 0: no angle of the range at π
+                !holds(core::f64::consts::PI) && det::cos(a) >= -1e-12 && det::cos(b) >= -1e-12
+            } else if sense < 0.0 {
+                !holds(0.0) && det::cos(a) <= 1e-12 && det::cos(b) <= 1e-12
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
+/// How far a solid of revolution about the line through `point` along the unit `axis` reaches
+/// from it: the farthest of its corners `points`, of its edges `curves` (a circle by its centre's
+/// distance and its radius, a spline by its control points, which hold it with positive weights,
+/// a line by its ends) and of [`bulge`] over its faces `surfaces`. A cone held by its apex has no
+/// radius of its own there, so its rim's edge and corners carry its reach.
+#[must_use]
+pub fn revolution_reach(
+    point: V,
+    axis: V,
+    surfaces: &[Surface],
+    curves: &[Curve],
+    points: &[V],
+) -> f64 {
+    let off = |p: V| {
+        let d = sub(p, point);
+        norm(sub(d, mul(axis, dot(d, axis))))
+    };
+    let mut out = bulge(surfaces);
+    for p in points {
+        out = out.max(off(*p));
+    }
+    for c in curves {
+        out = out.max(curve_reach(&off, c));
+    }
+    out
+}
+
+/// How far `curve` reaches, `off` the distance of a point from the axis: a circle by its
+/// centre's distance and its radius, a spline by its control points (which hold it with
+/// positive weights), a line or polyline by its points, a traced intersection by its leader and
+/// its tolerance.
+fn curve_reach(off: &impl Fn(V) -> f64, curve: &Curve) -> f64 {
+    match curve {
+        Curve::Line { start, end } => off(*start).max(off(*end)),
+        Curve::Circle { frame, radius } => off(frame.origin) + radius,
+        Curve::Ellipse { frame, radii } => off(frame.origin) + radii[0].max(radii[1]),
+        Curve::Polyline { points } | Curve::Spline { points, .. } => {
+            points.iter().map(|p| off(*p)).fold(0.0, f64::max)
+        }
+        Curve::RationalSpline { homogeneous, .. } => homogeneous
+            .iter()
+            .filter(|h| h[3] > 0.0)
+            .map(|h| off([h[0] / h[3], h[1] / h[3], h[2] / h[3]]))
+            .fold(0.0, f64::max),
+        Curve::SurfaceIntersection {
+            leader, tolerance, ..
+        } => curve_reach(off, leader) + tolerance,
+    }
+}
+
+/// How far a wall's corner may lean before its curve is carried on past it: the sine of 3°,
+/// well clear of the check's own 0.5° for a corner whose two directions are parallel.
+const WALL_CORNER_LEAN: f64 = 0.052_335_956_242_943_83;
+
+/// The lean of the unit directions of `a` and `b`: the sine of the angle between them (0 for
+/// either of no length).
+fn lean(a: V, b: V) -> f64 {
+    let (la, lb) = (norm(a), norm(b));
+    if la > 0.0 && lb > 0.0 {
+        norm(cross(a, b)) / (la * lb)
+    } else {
+        0.0
+    }
+}
+
+/// The curve of a slide's wall (the curve slid by `by`), carried on past an end of `interval`
+/// where the curve runs (nearly) along the slide: there the wall's corner has its two
+/// directions (nearly) parallel, which the check refuses as a flat corner (a mill's rim slid
+/// almost along its own plane). The curve is continued by its own end span
+/// ([`Continuity::Cmax`](crate::nurbs::crv_adv::p1::Continuity), the same conic or polynomial,
+/// its parameters on `interval` unchanged), so the wall is the same surface over the edge and
+/// only reaches past it; the face is trimmed as before. `None` where no end needs it, or the
+/// curve is not a spline that ends at that end of `interval`, or carrying it on gives a weight
+/// that is not positive or does not clear the corner.
+#[must_use]
+pub fn slide_wall_curve(by: V, curve: &Curve, interval: [f64; 2]) -> Option<Curve> {
+    use crate::nurbs::crv_adv::p1::{Continuity, CurveEnd};
+    use crate::nurbs::math::CPoint;
+    let (knots, net) = match curve {
+        Curve::Spline { knots, points } => (
+            knots.clone(),
+            points
+                .iter()
+                .map(|p| [p[0], p[1], p[2], 1.0])
+                .collect::<Vec<_>>(),
+        ),
+        Curve::RationalSpline { knots, homogeneous } => (knots.clone(), homogeneous.clone()),
+        _ => return None,
+    };
+    let euclid = |h: &[f64; 4]| [h[0] / h[3], h[1] / h[3], h[2] / h[3]];
+    let ends = |net: &[[f64; 4]]| -> Option<(V, V)> {
+        let n = net.len();
+        let (a, b) = (net.first()?, net.get(1)?);
+        let (y, z) = (net.get(n.checked_sub(2)?)?, net.last()?);
+        Some((sub(euclid(b), euclid(a)), sub(euclid(z), euclid(y))))
+    };
+    let degree = knots.len().checked_sub(net.len() + 1)?;
+    let (lo, hi) = (*knots.get(degree)?, *knots.get(net.len())?);
+    let (t0, t1) = ends(&net)?;
+    let start = interval[0] <= lo && lean(t0, by) < WALL_CORNER_LEAN;
+    let end = interval[1] >= hi && lean(t1, by) < WALL_CORNER_LEAN;
+    if !start && !end {
+        return None;
+    }
+    let pw: Vec<CPoint> = net
+        .iter()
+        .map(|h| CPoint {
+            x: h[0],
+            y: h[1],
+            z: h[2],
+            w: h[3],
+        })
+        .collect();
+    let mut c = crate::nurbs::crv_basic::Curve::new(pw, degree, knots).ok()?;
+    let length = hi - lo;
+    for (wanted, side, at) in [
+        (start, CurveEnd::Start, lo - 0.25 * length),
+        (end, CurveEnd::End, hi + 0.25 * length),
+    ] {
+        if wanted {
+            c = c.extend_by_param_dist(at, side, Continuity::Cmax).ok()?;
+        }
+    }
+    let net: Vec<[f64; 4]> = c.cpts().iter().map(|p| [p.x, p.y, p.z, p.w]).collect();
+    // a rational end span carried on can turn a weight round (a heavy conic): no such curve
+    if net
+        .iter()
+        .any(|h| h[3].partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater))
+    {
+        return None;
+    }
+    let (s0, s1) = ends(&net)?;
+    let clear =
+        (!start || lean(s0, by) >= WALL_CORNER_LEAN) && (!end || lean(s1, by) >= WALL_CORNER_LEAN);
+    clear.then(|| Curve::RationalSpline {
+        knots: c.knots().to_vec(),
+        homogeneous: net,
+    })
+}
+
+/// The slide that carries the point `from` onto `to`: a ball carried along a path drawn from
+/// elsewhere ([`Motion`]'s points all move alike under a slide) has its canal built on the path
+/// and then moved by this onto the ball's centre.
+#[must_use]
+pub fn slide_onto(from: V, to: V) -> V {
+    sub(to, from)
+}
+
+/// Whether a solid with faces on `surfaces` is a solid of revolution about one line parallel to
+/// `axis`: planes square to it, and cylinders, cones, spheres and tori about a common line along
+/// it. Such a solid slid without turning round an arc about a line along `axis` (its own line
+/// carried round the arc) fills, at every instant, the same set as the solid turned about the
+/// arc's centre: the turn differs from the slide only by a turn about its own line, which leaves
+/// it as it is. So its swept volume along the arc is its swept volume under that turn.
+///
+/// Returns a point on that line, or `None` when the solid is not such a solid of revolution.
+#[must_use]
+pub fn slides_round_as_turned(surfaces: &[Surface], axis: V) -> Option<V> {
+    let a = unit(axis)?;
+    let mut line: Option<(V, V)> = None;
+    for s in surfaces {
+        let ok = match s {
+            Surface::Plane { u_axis, v_axis, .. } => {
+                unit(cross(*u_axis, *v_axis)).is_some_and(|n| norm(cross(n, a)) <= 1e-9)
+            }
+            Surface::Cylinder { frame, .. }
+            | Surface::Cone { frame, .. }
+            | Surface::Torus { frame, .. }
+            | Surface::Sphere { frame, .. } => {
+                let own = z_of(frame);
+                if !matches!(s, Surface::Sphere { .. }) && norm(cross(own, a)) > 1e-9 {
+                    false
+                } else {
+                    match line {
+                        None => {
+                            line = Some((frame.origin, a));
+                            true
+                        }
+                        Some((o, d)) => {
+                            let r = sub(frame.origin, o);
+                            norm(cross(r, d)) <= 1e-9 * (1.0 + norm(r))
+                        }
+                    }
+                }
+            }
+            _ => false,
+        };
+        if !ok {
+            return None;
+        }
+    }
+    line.map(|(o, _)| o)
+}
+
+/// Whether every circle a turn moves points on meets a convex solid in one arc, and the turn
+/// is short enough that no point leaving the solid comes round to it again: the solid's faces
+/// all turn about one line `A` parallel to the turn's axis (planes square to it; cylinders,
+/// cones, spheres and tori about it), so each slice square to the axis is a disc about `A`,
+/// which a circle about the turn's axis meets in at most two points; `A` lies farther from the
+/// turn's axis than the solid's widest radius `r` about it (from `points`, the body's vertices,
+/// and the surfaces' own radii); and the turn with the widest arc `2 asin(r / D)` falls short of
+/// a whole revolution. Then the solid's envelope shell under the turn is embedded.
+#[must_use]
+pub fn turn_meets_once(surfaces: &[Surface], points: &[V], motion: &Motion) -> bool {
+    let Motion::Turn { point, axis, angle } = *motion else {
+        return false;
+    };
+    // the common axis: the first surface of revolution's
+    let Some(frame) = surfaces.iter().find_map(|s| match s {
+        Surface::Cylinder { frame, .. }
+        | Surface::Cone { frame, .. }
+        | Surface::Sphere { frame, .. }
+        | Surface::Torus { frame, .. } => Some(frame),
+        _ => None,
+    }) else {
+        return false;
+    };
+    let o = frame.origin;
+    let a = axis;
+    let on_line = |p: V| {
+        let r = sub(p, o);
+        norm(cross(r, a)) <= 1e-9 * (1.0 + norm(r))
+    };
+    let mut widest: f64 = 0.0;
+    for s in surfaces {
+        let ok = match s {
+            Surface::Plane { u_axis, v_axis, .. } => {
+                unit(cross(*u_axis, *v_axis)).is_some_and(|n| norm(cross(n, a)) <= 1e-9)
+            }
+            Surface::Sphere { frame: f, radius } => {
+                widest = widest.max(*radius);
+                on_line(f.origin)
+            }
+            Surface::Cylinder { frame: f, radius } => {
+                widest = widest.max(*radius);
+                on_line(f.origin) && norm(cross(z_of(f), a)) <= 1e-9
+            }
+            Surface::Torus {
+                frame: f,
+                major_radius,
+                minor_radius,
+                ..
+            } => {
+                widest = widest.max(major_radius + minor_radius);
+                on_line(f.origin) && norm(cross(z_of(f), a)) <= 1e-9
+            }
+            Surface::Cone { frame: f, .. } => on_line(f.origin) && norm(cross(z_of(f), a)) <= 1e-9,
+            _ => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    for p in points {
+        let r = sub(*p, o);
+        widest = widest.max(norm(cross(r, a)));
+    }
+    let r = sub(o, point);
+    let d = norm(cross(r, a));
+    if d.is_nan() || d <= widest * (1.0 + 1e-9) {
+        return false;
+    }
+    angle + 2.0 * det::asin(widest / d) < 2.0 * core::f64::consts::PI * (1.0 - 1e-9)
+}
+
+/// Whether a face of `surface` bulges out of the solid where its outward normal at `p` is `n`:
+/// a plane, or a cylinder, cone or sphere with the solid inside it. Any other kind is not
+/// certified.
+#[must_use]
+pub fn bulges_out(surface: &Surface, p: V, n: V) -> bool {
+    match surface {
+        Surface::Plane { .. } | Surface::PlaneThrough { .. } => true,
+        Surface::Sphere { frame, .. } => dot(n, sub(p, frame.origin)) > 0.0,
+        Surface::Cylinder { frame, .. } | Surface::Cone { frame, .. } => {
+            let z = z_of(frame);
+            let r = sub(p, frame.origin);
+            let radial = sub(r, mul(z, dot(r, z)));
+            match surface {
+                Surface::Cone { half_angle, .. } => {
+                    // n ∝ ρ̂ - tan(α) z points away from the axis when the solid is inside
+                    let t = det::tan(*half_angle);
+                    let away = sub(radial, mul(z, t * norm(radial)));
+                    dot(n, away) > 0.0
+                }
+                _ => dot(n, radial) > 0.0,
+            }
+        }
+        _ => false,
+    }
+}
+
+/// The rounding allowed on a meridian angle read off a point ([`face_bulges_out`]).
+const ANGLE_SLACK: f64 = 1e-9;
+
+/// [`bulges_out`] for a whole face over the parameter box `domain`: a torus's face bulges out
+/// where it lies on the tube's outer half (`cos w ≥ 0` over the face's meridian angles `w`, where
+/// both curvatures, `1/r` round the tube and `cos w / (R + r cos w)` round the axis, bend the
+/// same way) with the solid inside the tube; any other surface as [`bulges_out`].
+///
+/// `carrier` is the NURBS the face is parameterised on when it has one (the record's
+/// `nurbs`; then `domain` is in its parameters, not the torus's angles). The meridian angle runs
+/// monotonically with `v` across one period, so the angles at the box's two `v` ends and its
+/// middle, read off the points there, bound the face's: all three on the outer half, the middle
+/// between the ends, means the whole span is.
+#[must_use]
+pub fn face_bulges_out(
+    surface: &Surface,
+    carrier: Option<&Surface>,
+    domain: [[f64; 2]; 2],
+    p: V,
+    n: V,
+) -> bool {
+    let Surface::Torus {
+        frame,
+        major_radius,
+        minor_radius,
+        tube_start,
+    } = surface
+    else {
+        return bulges_out(surface, p, n);
+    };
+    let (big, small) = (*major_radius, *minor_radius);
+    if !(small > 0.0 && small < big) {
+        return false;
+    }
+    let z = z_of(frame);
+    // the meridian angle of a point of the torus: atan2(height, distance from the axis - R)
+    let angle_of = |q: V| -> Option<f64> {
+        let r = sub(q, frame.origin);
+        let h = dot(r, z);
+        let rho = norm(sub(r, mul(z, h)));
+        (rho > 0.0).then(|| det::atan2(h, rho - big))
+    };
+    let [[u0, u1], [v0, v1]] = domain;
+    let (um, vm) = (0.5 * (u0 + u1), 0.5 * (v0 + v1));
+    // the angles along each parameter through the box's middle, ends and middle: the meridian
+    // angle runs with one parameter only (round the axis it stays), monotonically over a period
+    let triples: Option<[[f64; 3]; 2]> = if let Some(nurbs) = carrier {
+        let Ok(eval) = crate::eval::SurfaceEval::new(nurbs) else {
+            return false;
+        };
+        let at = |u: f64, v: f64| {
+            eval.derivs(u, v)
+                .and_then(|(q, _, _)| angle_of([q.x, q.y, q.z]))
+        };
+        let along_u = [at(u0, vm), at(um, vm), at(u1, vm)];
+        let along_v = [at(um, v0), at(um, vm), at(um, v1)];
+        if let ([Some(a), Some(b), Some(c)], [Some(d), Some(e), Some(f)]) = (along_u, along_v) {
+            Some([[a, b, c], [d, e, f]])
+        } else {
+            None
+        }
+    } else {
+        // the torus's own parameters: w = v + tube start, brought into (-π, π]
+        if (v1 - v0).is_nan() || v1 - v0 > core::f64::consts::PI {
+            return false;
+        }
+        let wrap = |w: f64| det::atan2(det::sin(w), det::cos(w));
+        let w = [v0, vm, v1].map(|v| wrap(v + tube_start));
+        Some([w, w])
+    };
+    let Some(triples) = triples else {
+        return false;
+    };
+    // angles read off points carry their rounding: a face that ends on the flat end's circle
+    // (w = -π/2, where the bend round the axis is nought) reads a hair past it
+    let half = core::f64::consts::FRAC_PI_2 + ANGLE_SLACK;
+    for [a, b, c] in triples {
+        let (lo, hi) = (a.min(c), a.max(c));
+        if lo < -half || hi > half || b < lo - ANGLE_SLACK || b > hi + ANGLE_SLACK {
+            return false;
+        }
+    }
+    // the solid inside the tube: the normal points away from the tube's centre near p
+    let r = sub(p, frame.origin);
+    let Some(radial) = unit(sub(r, mul(z, dot(r, z)))) else {
+        return false;
+    };
+    let centre = add(frame.origin, mul(radial, big));
+    dot(n, sub(p, centre)) > 0.0
+}
+
+/// A polynomial spline whose control points all lie on the line through its first and last
+/// (within 1e-12 of their distance, rounding) as a [`Curve::Line`] between those two: the spline
+/// lies in the hull of its control points, so on that line, between its ends where the points run
+/// one way along it. `None` for any other curve.
+fn straight_spline(curve: &Curve) -> Option<Curve> {
+    let Curve::Spline { points, .. } = curve else {
+        return None;
+    };
+    let (&start, &end) = (points.first()?, points.last()?);
+    let span = sub(end, start);
+    let length = norm(span);
+    let d = unit(span)?;
+    let mut along = 0.0_f64;
+    for &p in points {
+        let r = sub(p, start);
+        let t = dot(r, d);
+        // on the line, and never back along it
+        if norm(cross(r, d)) > 1e-12 * length || t < along - 1e-12 * length {
+            return None;
+        }
+        along = along.max(t);
+    }
+    Some(Curve::Line { start, end })
+}
+
+/// Whether the angle between two faces along an edge on `curve` stays the same all along it:
+/// a line on planes, on cylinders it runs along and cones whose apex it passes through; a circle
+/// on planes square to its axis, and on cylinders, cones, spheres and tori about that axis.
+#[must_use]
+pub fn edge_turn_constant(curve: &Curve, faces: [&Surface; 2]) -> bool {
+    // a polynomial spline whose control points lie on one line is that line's segment (not
+    // upstream: a loft's edges are degree-1 splines, and a creased bar lofted at degree 1 was
+    // refused its envelope, found by SCX's truth catalogue)
+    if let Some(line) = straight_spline(curve) {
+        return edge_turn_constant(&line, faces);
+    }
+    match curve {
+        Curve::Line { start, end } => {
+            let Some(d) = unit(sub(*end, *start)) else {
+                return false;
+            };
+            faces.iter().all(|s| match s {
+                Surface::Plane { .. } | Surface::PlaneThrough { .. } => true,
+                Surface::Cylinder { frame, .. } => norm(cross(d, z_of(frame))) <= 1e-9,
+                Surface::Cone {
+                    frame,
+                    radius_at_origin,
+                    half_angle,
+                } => {
+                    let apex = sub(
+                        frame.origin,
+                        mul(z_of(frame), radius_at_origin / det::tan(*half_angle)),
+                    );
+                    let off = sub(apex, *start);
+                    norm(cross(off, d)) <= 1e-9 * (1.0 + norm(off))
+                }
+                _ => false,
+            })
+        }
+        Curve::Circle { frame, .. } => {
+            let c = frame.origin;
+            let a = z_of(frame);
+            let on_axis = |p: V| {
+                let r = sub(p, c);
+                norm(cross(r, a)) <= 1e-9 * (1.0 + norm(r))
+            };
+            faces.iter().all(|s| match s {
+                Surface::Plane { u_axis, v_axis, .. } => {
+                    unit(cross(*u_axis, *v_axis)).is_some_and(|n| norm(cross(n, a)) <= 1e-9)
+                }
+                Surface::Sphere { frame: f, .. } => on_axis(f.origin),
+                Surface::Cylinder { frame: f, .. }
+                | Surface::Cone { frame: f, .. }
+                | Surface::Torus { frame: f, .. } => {
+                    on_axis(f.origin) && norm(cross(z_of(f), a)) <= 1e-9
+                }
+                _ => false,
+            })
+        }
+        _ => false,
+    }
+}
+
+/// A point on `curve` inside `interval` and the curve's derivative there.
+#[must_use]
+pub fn edge_point(curve: &Curve, interval: [f64; 2]) -> Option<(V, V)> {
+    let eval = crate::eval::CurveEval::new(curve).ok()?;
+    let t = 0.5 * (interval[0] + interval[1]);
+    let (p, d) = eval.derivs(t)?;
+    Some(([p.x, p.y, p.z], [d.x, d.y, d.z]))
+}
+
+/// Whether an edge whose two faces have outward unit normals `n1` and `n2` at a point where
+/// the curve's derivative is `t` is convex there: the solid within the wedge of the two faces,
+/// or the faces tangent. `along`: the first face's boundary, seen from outside, runs round it
+/// the way `t` points.
+#[must_use]
+pub fn edge_convex(n1: V, n2: V, t: V, along: bool) -> bool {
+    let Some(t) = unit(t) else { return false };
+    let turn = dot(cross(n1, n2), t);
+    if along {
+        turn >= -1e-9
+    } else {
+        turn <= 1e-9
+    }
+}
+
+/// How far a face on one of `surfaces` may bulge past its vertices: the largest radius among
+/// them.
+#[must_use]
+pub fn bulge(surfaces: &[Surface]) -> f64 {
+    surfaces
+        .iter()
+        .map(|s| match s {
+            Surface::Cylinder { radius, .. } | Surface::Sphere { radius, .. } => *radius,
+            Surface::Cone {
+                radius_at_origin, ..
+            } => radius_at_origin.abs(),
+            Surface::Torus {
+                major_radius,
+                minor_radius,
+                ..
+            } => major_radius + minor_radius,
+            _ => 0.0,
+        })
+        .fold(0.0, f64::max)
+}
+
+/// The points of an 8 by 8 grid inside the parameter box `domain`, row by row: where a face is
+/// sampled for a point off its characteristic.
+#[must_use]
+pub fn grid(domain: [[f64; 2]; 2]) -> Vec<[f64; 2]> {
+    const STEPS: usize = 9;
+    let [[u0, u1], [v0, v1]] = domain;
+    let mut out = Vec::new();
+    for a in 1..STEPS {
+        for c in 1..STEPS {
+            let s = a as f64 / STEPS as f64;
+            let t = c as f64 / STEPS as f64;
+            out.push([u0 + (u1 - u0) * s, v0 + (v1 - v0) * t]);
+        }
+    }
+    out
+}
+
+/// Which way the point at `uv` of `surface` moves under `motion`, its outward normal the
+/// natural one when `outward` (otherwise reversed); `None` where the surface has no normal or no
+/// point.
+#[must_use]
+pub fn side_at(motion: &Motion, surface: &Surface, uv: [f64; 2], outward: bool) -> Option<Side> {
+    let eval = crate::eval::SurfaceEval::new(surface).ok()?;
+    let (p, su, sv) = eval.derivs(uv[0], uv[1])?;
+    let n = unit(cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]))?;
+    let n = if outward { n } else { mul(n, -1.0) };
+    Some(motion.side([p.x, p.y, p.z], n))
+}
+
+/// The plane a wall ([`wall`]) lies in when it is flat, with its axes turned so that its normal is
+/// the wall's natural normal (`Su × Sv`), and a box of its parameters around the whole wall
+/// (around its control net, which bounds it): a line slid, a curve slid in its own plane, a
+/// curve turned in a plane square to the axis. `None` for a wall that is not flat.
+#[must_use]
+pub fn flat_wall(wall: &Surface, domain: [[f64; 2]; 2]) -> Option<(Surface, [[f64; 2]; 2])> {
+    let points: Vec<V> = match wall {
+        Surface::Spline { points, .. } => points.iter().flatten().copied().collect(),
+        Surface::RationalSpline { homogeneous, .. } => homogeneous
+            .iter()
+            .flatten()
+            .filter(|h| h[3] > 0.0)
+            .map(|h| [h[0] / h[3], h[1] / h[3], h[2] / h[3]])
+            .collect(),
+        _ => return None,
+    };
+    let first = *points.first()?;
+    let far = points
+        .iter()
+        .copied()
+        .max_by(|a, b| norm(sub(*a, first)).total_cmp(&norm(sub(*b, first))))?;
+    let u = unit(sub(far, first))?;
+    let size = norm(sub(far, first));
+    let off = points
+        .iter()
+        .copied()
+        .max_by(|a, b| norm(cross(sub(*a, first), u)).total_cmp(&norm(cross(sub(*b, first), u))))?;
+    let mut n = unit(cross(u, sub(off, first)))?;
+    if points
+        .iter()
+        .any(|p| dot(sub(*p, first), n).abs() > 1e-12 * size.max(1.0))
+    {
+        return None;
+    }
+    // the wall's own normal, in the middle
+    let eval = crate::eval::SurfaceEval::new(wall).ok()?;
+    let (_, su, sv) = eval.derivs(
+        0.5 * (domain[0][0] + domain[0][1]),
+        0.5 * (domain[1][0] + domain[1][1]),
+    )?;
+    let natural = cross([su.x, su.y, su.z], [sv.x, sv.y, sv.z]);
+    if dot(natural, n) < 0.0 {
+        n = mul(n, -1.0);
+    }
+    let v = cross(n, u);
+    let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+    for p in &points {
+        let q = [dot(sub(*p, first), u), dot(sub(*p, first), v)];
+        for ((l, h), x) in lo.iter_mut().zip(hi.iter_mut()).zip(q) {
+            *l = l.min(x);
+            *h = h.max(x);
+        }
+    }
+    let pad = 1e-6 * size.max(1.0);
+    Some((
+        Surface::Plane {
+            origin: first,
+            u_axis: u,
+            v_axis: v,
+        },
+        [[lo[0] - pad, hi[0] + pad], [lo[1] - pad, hi[1] + pad]],
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+
+    /// A heavy rational end span (weights 1, 1, 0.01: a hyperbolic arc) whose end runs along the
+    /// slide: carried on past its end, its weights turn round, so no such curve is given; any
+    /// curve that is given has every weight positive.
+    #[test]
+    fn a_heavy_rational_wall_curve_is_not_carried_on_through_a_weight() {
+        let curve = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [0.0, 0.0, 0.0, 1.0],
+                [1.0, 0.0, 0.0, 1.0],
+                [0.02, 0.0002, 0.0, 0.01],
+            ],
+        };
+        let carried = slide_wall_curve([1.0, 0.0, 0.0], &curve, [0.0, 1.0]);
+        match carried {
+            None => {}
+            Some(Curve::RationalSpline { homogeneous, .. }) => {
+                assert!(homogeneous.iter().all(|h| h[3] > 0.0), "{homogeneous:?}");
+            }
+            Some(other) => panic!("not a rational spline: {other:?}"),
+        }
+    }
+
+    use super::*;
+
+    /// A degree-1 spline from (0, 0, 0) to (0, 0, 4) between two planes turns between them as the
+    /// line does (a lofted bar's edges are such splines); a spline whose middle point stands off
+    /// that line, or one that runs back along it, is no line.
+    #[test]
+    fn a_straight_spline_turns_its_faces_as_its_line_does() {
+        let plane = |u: V, v: V| Surface::Plane {
+            origin: [0.0; 3],
+            u_axis: u,
+            v_axis: v,
+        };
+        let (a, b) = (
+            plane([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            plane([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        );
+        let spline = |points: Vec<V>| Curve::Spline {
+            knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            points,
+        };
+        let straight = spline(vec![[0.0; 3], [0.0, 0.0, 2.0], [0.0, 0.0, 4.0]]);
+        assert!(edge_turn_constant(&straight, [&a, &b]));
+        let bent = spline(vec![[0.0; 3], [0.1, 0.0, 2.0], [0.0, 0.0, 4.0]]);
+        assert!(!edge_turn_constant(&bent, [&a, &b]));
+        let back = spline(vec![[0.0; 3], [0.0, 0.0, 5.0], [0.0, 0.0, 4.0]]);
+        assert!(!edge_turn_constant(&back, [&a, &b]));
+    }
+
+    fn close(a: V, b: V) -> bool {
+        norm(sub(a, b)) <= 1e-12 * (1.0 + norm(a))
+    }
+
+    #[test]
+    fn a_turn_moves_a_point_round_its_axis() {
+        let m = Motion::Turn {
+            point: [1.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 2.0],
+            angle: core::f64::consts::FRAC_PI_2,
+        }
+        .checked()
+        .unwrap();
+        assert!(close(m.at([2.0, 0.0, 3.0], 1.0), [1.0, 1.0, 3.0]));
+    }
+
+    #[test]
+    fn whole_turns_and_still_motions_are_refused() {
+        let turn = |angle| Motion::Turn {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle,
+        };
+        assert_eq!(turn(7.0).checked(), Err(Refusal::WholeTurn));
+        assert_eq!(turn(0.0).checked(), Err(Refusal::Motion));
+        assert_eq!(
+            Motion::Slide { by: [0.0; 3] }.checked(),
+            Err(Refusal::Motion)
+        );
+    }
+
+    #[test]
+    fn a_cylinder_slid_along_its_axis_moves_along_itself() {
+        let frame = Frame {
+            origin: [0.0; 3],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let s = Surface::Cylinder { frame, radius: 2.0 };
+        let m = Motion::Slide {
+            by: [0.0, 0.0, 5.0],
+        };
+        let reach = Reach {
+            points: &[[0.0; 3]],
+            bulge: 2.0,
+        };
+        assert_eq!(characteristic(&s, &m, reach), Ok(Characteristic::Along));
+    }
+
+    #[test]
+    fn a_skew_turn_of_a_cylinder_is_refused() {
+        let frame = Frame {
+            origin: [0.0, 3.0, 0.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let s = Surface::Cylinder { frame, radius: 1.0 };
+        let m = Motion::Turn {
+            point: [0.0; 3],
+            axis: [1.0, 0.0, 0.0],
+            angle: 1.0,
+        };
+        let reach = Reach {
+            points: &[[0.0; 3]],
+            bulge: 2.0,
+        };
+        assert_eq!(characteristic(&s, &m, reach), Err(Refusal::SkewAxes));
+    }
+
+    /// The arc's net lies on the path: its middle evaluates onto the circle.
+    #[test]
+    fn a_path_runs_round_the_circle() {
+        let m = Motion::Turn {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 3.0,
+        };
+        let Ok(Curve::RationalSpline { knots, homogeneous }) =
+            path(&m, [2.0, 0.0, 1.0], 1e-9, 1e-9)
+        else {
+            panic!("no arc")
+        };
+        assert_eq!(knots.first(), Some(&0.0));
+        assert_eq!(knots.last(), Some(&1.0));
+        let last = homogeneous.last().unwrap();
+        assert!(close(
+            [last[0], last[1], last[2]],
+            turn([0.0; 3], [0.0, 0.0, 1.0], 3.0, [2.0, 0.0, 1.0])
+        ));
+    }
+
+    /// A screw's path ends where the motion puts the point, and its middle keeps the point's
+    /// distance from the axis.
+    #[test]
+    fn a_screw_path_ends_where_the_motion_does() {
+        let m = Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 9.0,
+            rise: 5.0,
+        }
+        .checked()
+        .unwrap();
+        let p = [3.0, 1.0, 2.0];
+        let Ok(Curve::RationalSpline { homogeneous, .. }) = path(&m, p, 1e-9, 1e-7) else {
+            panic!("no path")
+        };
+        let last = homogeneous.last().unwrap();
+        assert!(close([last[0], last[1], last[2]], m.at(p, 1.0)));
+        assert!(homogeneous.len() > 13, "{} points", homogeneous.len());
+    }
+
+    /// A quarter circle continued past its ends stays on the circle and keeps its own
+    /// parameter inside; a screwed circle's edge at the seam runs along the turn and a radial
+    /// line does not.
+    #[test]
+    fn a_continued_arc_stays_on_its_circle() {
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let arc = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [2.0, 0.0, 0.0, 1.0],
+                [2.0 * w, 2.0 * w, 0.0, w],
+                [0.0, 2.0, 0.0, 1.0],
+            ],
+        };
+        let long = continued(&arc, [0.0, 1.0]).unwrap();
+        let (short, longer) = (
+            crate::eval::CurveEval::new(&arc).unwrap(),
+            crate::eval::CurveEval::new(&long).unwrap(),
+        );
+        for t in [-0.05, -0.02, 0.0, 0.3, 0.5, 1.0, 1.03, 1.05] {
+            let p = longer.point(t).unwrap();
+            assert!(
+                ((p.x * p.x + p.y * p.y).sqrt() - 2.0).abs() < 1e-12,
+                "{t}: {p:?}"
+            );
+            if (0.0..=1.0).contains(&t) {
+                let q = short.point(t).unwrap();
+                assert!((p - q).length() < 1e-12, "{t}");
+            }
+        }
+        let screw = Motion::Screw {
+            point: [2.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            angle: 1.0,
+            rise: 0.01,
+        };
+        // about (2, 0, 0) the arc's ends move square to the radius from there, not along the
+        // arc; about the arc's own centre they move along it
+        assert!(!runs_along_at_an_end(&screw, &arc, [0.0, 1.0]));
+        let about_centre = Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 1.0,
+            rise: 0.01,
+        };
+        assert!(runs_along_at_an_end(&about_centre, &arc, [0.0, 1.0]));
+    }
+
+    /// A curve that runs along the motion but cannot be continued (its continuation would take
+    /// a weight below zero) keeps its own curve for the wall: the continuation never adds a
+    /// refusal.
+    #[test]
+    fn a_curve_that_cannot_be_continued_is_kept_as_it_is() {
+        // a rational quadratic from (0, 2, 0) along +x with a heavy middle weight: its weight
+        // function 1 - 2u(1 - u)(w - 1) goes below zero just before u = 0
+        let heavy = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [0.0, 2.0, 0.0, 1.0],
+                [20.0, 40.0, 0.0, 20.0],
+                [2.0, 3.0, 0.0, 1.0],
+            ],
+        };
+        assert_eq!(continued(&heavy, [0.0, 1.0]), Err(Refusal::CurveKind));
+        // a turn about z moves (0, 2, 0) along -x: the curve runs along the motion there
+        let turn = Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 1.0,
+            rise: 0.01,
+        };
+        assert!(runs_along_at_an_end(&turn, &heavy, [0.0, 1.0]));
+        assert_eq!(wall_carrier(&turn, &heavy, [0.0, 1.0]), heavy);
+        // a clamped arc about the turn's own centre is continued
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let arc = Curve::RationalSpline {
+            knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            homogeneous: vec![
+                [2.0, 0.0, 0.0, 1.0],
+                [2.0 * w, 2.0 * w, 0.0, w],
+                [0.0, 2.0, 0.0, 1.0],
+            ],
+        };
+        assert_eq!(
+            wall_carrier(&turn, &arc, [0.0, 1.0]),
+            continued(&arc, [0.0, 1.0]).unwrap()
+        );
+    }
+
+    /// A plane along the axis screwed: its characteristic plane is the turn's, moved off the
+    /// axis by the lead; a cone off the screw's axis is refused.
+    #[test]
+    fn a_screw_cuts_a_plane_and_refuses_an_offset_cone() {
+        let m = Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 1.0,
+            rise: 2.0,
+        };
+        let reach = Reach {
+            points: &[[0.0; 3]],
+            bulge: 1.0,
+        };
+        // the plane x + z = 0: n · v = (n × a) · x + 2 n · a = 0, n × a = (0, -1, 0)/√2
+        let plane = Surface::Plane {
+            origin: [0.0; 3],
+            u_axis: [0.0, 1.0, 0.0],
+            v_axis: [1.0, 0.0, -1.0],
+        };
+        let Ok(Characteristic::Cut(tools)) = characteristic(&plane, &m, reach) else {
+            panic!("no cut")
+        };
+        let Some((Surface::Plane { origin, .. }, _)) = tools.first() else {
+            panic!("no plane")
+        };
+        // -y · √2/2 ... : y = 2 (n · a) / |n × a| · ... the tool passes through y = ±2
+        assert!((origin[1].abs() - 2.0).abs() < 1e-12, "{origin:?}");
+        let cone = Surface::Cone {
+            frame: Frame {
+                origin: [5.0, 0.0, 0.0],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+            },
+            radius_at_origin: 1.0,
+            half_angle: 0.3,
+        };
+        assert_eq!(characteristic(&cone, &m, reach), Err(Refusal::ScrewOffAxis));
+    }
+}

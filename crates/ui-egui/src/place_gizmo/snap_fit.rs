@@ -2,7 +2,7 @@
 //! sketch says); the ring's grip points the catch, in the four directions the Catch Direction
 //! combo offers for the face, so the ring and the combo always agree.
 
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 
 use super::{PlaceSource, Spec, Turn, angle_of, len, rect};
 use crate::SolveApp;
@@ -19,13 +19,14 @@ pub(super) static SPEC: Spec = Spec {
     click: None,
     footprint,
     freedom: super::anywhere,
-    turn: Some(Turn { tip: "Drag to point the catch in another direction.", reach, angle, set }),
+    turn: Some(Turn { tip: "Drag to point the catch in another direction.", reach, angle, set, readout: None }),
 };
 
-/// The catch's direction across the face, as the combo shows it.
+/// The catch's direction across the face, as the combo shows it; on Edit Feature, a catch the
+/// combo does not list (none chosen) is the feature's own, which OK keeps.
 fn catch(d: &Dialog, n: Vec3) -> Option<Vec3> {
     let Kind::Plastic(Pl::SnapFit { hook, .. }) = &d.kind else { return None };
-    hook_dirs(n).get(*hook).map(|h| h.1)
+    hook_dirs(n).get(*hook).map(|h| h.1).or_else(|| d.extra.get("hook").and_then(crate::dialogs::vec3_of))
 }
 
 /// The arm's foot: its thickness behind the place, towards the catch's opposite side, and its

@@ -5,6 +5,7 @@
 //! answer is the kernel's ([`solidcore::eval::query`]); nothing here computes.
 
 use solidcore::eval::query as k;
+pub use solidcore::eval::query::AxialExtent;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::brep::{Brep, Loop, Shell};
 use solidcore_record::Vec3;
@@ -29,64 +30,70 @@ pub struct Query<'a> {
     inner: k::Query,
 }
 
+/// A record as the kernel reads it: its edges and faces copied through `solidcore-convert`
+/// once, each face told whether its shell reads it along its natural normal. A curve or
+/// surface the conversion refuses (geometry too deep) is one the kernel cannot evaluate, as a
+/// malformed one.
+pub fn kernel_record(record: &Brep) -> k::Record {
+    let mut forward = vec![None; record.faces.len()];
+    for shell in &record.shells {
+        if let Shell::Faces { faces, .. } = shell {
+            for of in faces {
+                if let Some(slot) = forward.get_mut(of.face as usize) {
+                    *slot = Some(of.forward);
+                }
+            }
+        }
+    }
+    let edges = record
+        .edges
+        .iter()
+        .map(|e| k::Edge {
+            curve: solidcore_convert::curve(e.parameters()).ok(),
+            interval: e.interval,
+            faces: e.uses.iter().map(|u| u.face as usize).collect(),
+        })
+        .collect();
+    let faces = record
+        .faces
+        .iter()
+        .zip(forward)
+        .map(|(f, forward)| k::Face {
+            parameters: solidcore_convert::surface(f.parameters()).ok(),
+            surface: solidcore_convert::surface(&f.surface).ok(),
+            domain: f.domain,
+            forward,
+            loops: f
+                .loops
+                .iter()
+                .map(|l| match l {
+                    Loop::Edges { edges } => k::Loop::Edges(
+                        edges
+                            .iter()
+                            .map(|u| k::Use {
+                                edge: u.edge as usize,
+                                forward: u.forward,
+                                pcurve: solidcore_convert::curve2(&u.pcurve),
+                            })
+                            .collect(),
+                    ),
+                    Loop::Vertex { vertex } => {
+                        k::Loop::Vertex(record.vertices.get(*vertex as usize).map(|v| v.point))
+                    }
+                })
+                .collect(),
+        })
+        .collect();
+    k::Record { edges, faces }
+}
+
 impl<'a> Query<'a> {
     /// The record made ready. A curve or surface the conversion refuses (geometry too deep) is
     /// one the queries cannot evaluate, as a malformed one.
     #[must_use]
     pub fn new(record: &'a Brep) -> Query<'a> {
-        let mut forward = vec![None; record.faces.len()];
-        for shell in &record.shells {
-            if let Shell::Faces { faces, .. } = shell {
-                for of in faces {
-                    if let Some(slot) = forward.get_mut(of.face as usize) {
-                        *slot = Some(of.forward);
-                    }
-                }
-            }
-        }
-        let edges = record
-            .edges
-            .iter()
-            .map(|e| k::Edge {
-                curve: solidcore_convert::curve(e.parameters()).ok(),
-                interval: e.interval,
-                faces: e.uses.iter().map(|u| u.face as usize).collect(),
-            })
-            .collect();
-        let faces = record
-            .faces
-            .iter()
-            .zip(forward)
-            .map(|(f, forward)| k::Face {
-                parameters: solidcore_convert::surface(f.parameters()).ok(),
-                surface: solidcore_convert::surface(&f.surface).ok(),
-                domain: f.domain,
-                forward,
-                loops: f
-                    .loops
-                    .iter()
-                    .map(|l| match l {
-                        Loop::Edges { edges } => k::Loop::Edges(
-                            edges
-                                .iter()
-                                .map(|u| k::Use {
-                                    edge: u.edge as usize,
-                                    forward: u.forward,
-                                    pcurve: solidcore_convert::curve2(&u.pcurve),
-                                })
-                                .collect(),
-                        ),
-                        Loop::Vertex { vertex } => {
-                            k::Loop::Vertex(record.vertices.get(*vertex as usize).map(|v| v.point))
-                        }
-                    })
-                    .collect(),
-            })
-            .collect();
-        Query {
-            record,
-            inner: k::Query::new(k::Record { edges, faces }),
-        }
+        let inner = k::Query::new(kernel_record(record));
+        Query { record, inner }
     }
 
     /// The record it reads.
@@ -169,6 +176,12 @@ impl<'a> Query<'a> {
         self.inner.face_normal(f, uv).map(record_vec3)
     }
 
+    /// Exact point on face `f`'s parameter surface at `uv`.
+    #[must_use]
+    pub fn face_point(&self, f: usize, uv: [f64; 2]) -> Option<Vec3> {
+        self.inner.face_point(f, uv).map(record_vec3)
+    }
+
     /// Whether `p` lies on face `f`: within `accept` mm of its surface, and inside its loops or
     /// within `accept` mm of one of them.
     #[must_use]
@@ -182,17 +195,122 @@ impl<'a> Query<'a> {
         self.inner.faces_at(vec3(p), accept)
     }
 
-    /// Where the ray from `o` along `d` meets the faces ahead of `o`: each meeting's distance,
-    /// face and point, nearest first.
+    /// The faces that face against the curves `samples` lie on, ascending: each sample a point on
+    /// a curve and its direction there, a face through it meant to face along that direction
+    /// crossed with `normal` ([`k::Query::faces_against`]).
+    #[must_use]
+    pub fn faces_against(&self, normal: Vec3, samples: &[(Vec3, Vec3)], accept: f64) -> Vec<usize> {
+        let samples: Vec<_> = samples.iter().map(|(p, d)| (vec3(*p), vec3(*d))).collect();
+        self.inner.faces_against(vec3(normal), &samples, accept)
+    }
+
+    /// Where the ray from `o` along `d` meets the faces ahead of `o`, no further than `reach`
+    /// (`f64::INFINITY` for the whole ray): each meeting's distance, face and point, nearest first.
+    /// A face the ray cannot meet exactly (a torus, a spline, a revolution or a blend) is left out
+    /// when the ray passes clear of a box the whole surface lies in; a `reach` no further than
+    /// `accept` gives no meetings.
     ///
     /// # Errors
-    /// The first face the ray cannot meet exactly (a torus, a spline, a revolution or a blend).
-    pub fn ray(&self, o: Vec3, d: Vec3, accept: f64) -> Result<Vec<(f64, usize, Vec3)>, usize> {
-        self.inner.ray(vec3(o), vec3(d), accept).map(|v| {
+    /// The first face the ray cannot meet exactly and cannot rule out: its box (a spline's control
+    /// points, a torus's sphere, grown by `accept`) meets the ray within `reach`, or it has none (a
+    /// revolution, a blend); or a face whose surface (a plane, a cylinder, any analytic one) the
+    /// ray meets within `reach` where the face cannot say whether the point is on it: its
+    /// parameters or its loops not readable, or (readable geometry is no guarantee) its
+    /// parameter net's search finding no point there while the net's box does not rule one out.
+    pub fn ray(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> Result<Vec<(f64, usize, Vec3)>, usize> {
+        self.inner.ray(vec3(o), vec3(d), accept, reach).map(|v| {
             v.into_iter()
                 .map(|(s, f, q)| (s, f, record_vec3(q)))
                 .collect()
         })
+    }
+
+    /// As [`Query::ray`], but answering what it can: the meetings with every face the ray meets
+    /// exactly or rules out by its box, nearest first, and the first face it can do neither for,
+    /// if any ([`k::Query::ray_known`]). A meeting given is certain; the untested face is an
+    /// unknown that could come before it.
+    #[must_use]
+    pub fn ray_known(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        let (hits, untested) = self.inner.ray_known(vec3(o), vec3(d), accept, reach);
+        (
+            hits.into_iter()
+                .map(|(s, f, q)| (s, f, record_vec3(q)))
+                .collect(),
+            untested,
+        )
+    }
+
+    /// Nearest point on the body's analytic faces strictly inside the ball about `center` of
+    /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it
+    /// ([`k::Query::closest_in_ball_known`]).
+    #[must_use]
+    pub fn closest_in_ball_known(
+        &self,
+        center: Vec3,
+        radius: f64,
+        accept: f64,
+    ) -> (Option<(f64, usize, Vec3)>, Vec<usize>) {
+        let (best, untested) = self
+            .inner
+            .closest_in_ball_known(vec3(center), radius, accept);
+        (best.map(|(d, f, q)| (d, f, record_vec3(q))), untested)
+    }
+
+    /// Parameter spans `[t_lo, t_hi]` along manifold edges whose adjacent faces meet convexly by
+    /// more than `min_angle_rad` radians ([`k::Query::sharp_convex_edges`]).
+    #[must_use]
+    pub fn sharp_convex_edges(&self, min_angle_rad: f64, accept: f64) -> Vec<(usize, [f64; 2])> {
+        self.inner.sharp_convex_edges(min_angle_rad, accept)
+    }
+
+    /// Whether `p` lies within `margin` mm of any edge span in `edges`
+    /// ([`k::Query::point_near_edges`]).
+    #[must_use]
+    pub fn point_near_edges(&self, edges: &[(usize, [f64; 2])], p: Vec3, margin: f64) -> bool {
+        self.inner.point_near_edges(edges, vec3(p), margin)
+    }
+
+    /// Cylinder frame, radius, boundary extent, and side from exact geometry.
+    #[must_use]
+    pub fn cylinder_face(
+        &self,
+        f: usize,
+        tolerance: f64,
+    ) -> Option<(Vec3, Vec3, f64, [f64; 2], bool)> {
+        let (origin, axis, radius, range, internal) = self.inner.cylinder_face(f, tolerance)?;
+        Some((
+            record_vec3(origin),
+            record_vec3(axis),
+            radius,
+            range,
+            internal,
+        ))
+    }
+
+    /// Whether cylinder face `f`'s parameterisation puts the angle round its axis in `v` and the
+    /// height in `u` ([`k::Query::cylinder_angle_in_v`]).
+    #[must_use]
+    pub fn cylinder_angle_in_v(&self, f: usize) -> Option<bool> {
+        self.inner.cylinder_angle_in_v(f)
+    }
+
+    /// The axial extent of cylinder face `f`'s boundary edges along its axis from its frame's
+    /// origin, computed to within `tolerance` mm ([`k::Query::cylinder_axial_extent`]).
+    #[must_use]
+    pub fn cylinder_axial_extent(&self, f: usize, tolerance: f64) -> Option<AxialExtent> {
+        self.inner.cylinder_axial_extent(f, tolerance)
     }
 }
 
