@@ -182,7 +182,7 @@ fn body_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// Edit one B-spline face of a body in place: the control points `moves` names moved, kept as an
 /// offset field over the face and added again whenever the design is evaluated, so the edit
-/// follows the face through upstream changes. Analytic faces are refused, never converted. One
+/// follows the face through upstream changes. Analytic faces are refused (not supported yet). One
 /// undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
