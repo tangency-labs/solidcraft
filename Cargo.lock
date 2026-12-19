@@ -7342,6 +7342,7 @@ dependencies = [
  "libloading",
  "log",
  "serde",
+ "sha2 0.10.9",
  "solidcraft-kernel-abi",
  "solidcraft-kernel-abi-export",
  "solidcraft-kernel-api",

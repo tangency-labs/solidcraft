@@ -41,6 +41,8 @@ const RESERVED: &[&str] = &["solidcore", "loopback", "occt", "probe"];
 /// A loaded library's table and what its header said; `'static` because it is never unloaded.
 struct Lib {
     table: &'static SckKernelV1,
+    /// The first 16 hex digits of the SHA-256 of the library file, worked out when first asked.
+    digest: std::sync::OnceLock<String>,
     /// The kernel's continuity levels, by construction, once asked.
     levels: std::sync::Mutex<Vec<(solidcraft_kernel_api::Construction, solidcraft_kernel_api::ContinuityLevels)>>,
     name: &'static str,
@@ -242,6 +244,7 @@ pub unsafe fn from_entry(entry: EntryFn, path: &Path) -> Result<DylibKernel, Loa
     let lib = Lib {
         table,
         levels: std::sync::Mutex::new(Vec::new()),
+        digest: std::sync::OnceLock::new(),
         name,
         version: version.unwrap_or("unknown").to_owned(),
         build: build.unwrap_or("").to_owned(),
@@ -249,6 +252,18 @@ pub unsafe fn from_entry(entry: EntryFn, path: &Path) -> Result<DylibKernel, Loa
     };
     log::info!("kernel library {at}: `{}` {} ({}), ABI {}.{}, caps {:#x}", lib.name, lib.version, lib.build, h.abi_major, h.abi_minor, h.caps);
     Ok(DylibKernel { lib: Arc::new(lib) })
+}
+
+/// The first 16 hex digits of the SHA-256 of the file at `path`; `unread` when it cannot be read
+/// (an entry linked into the program, as the tests link one).
+fn file_digest(path: &Path) -> String {
+    use sha2::Digest as _;
+    let Ok(mut file) = std::fs::File::open(path) else { return "unread".to_owned() };
+    let mut hash = sha2::Sha256::new();
+    if std::io::copy(&mut file, &mut hash).is_err() {
+        return "unread".to_owned();
+    }
+    hash.finalize().iter().take(8).map(|b| format!("{b:02x}")).collect()
 }
 
 /// Every kernel library in `dir` (`*.so`, `*.dll`, `*.dylib`), loaded; a library that does not
@@ -420,8 +435,12 @@ impl HeldKernel for DylibKernel {
         BackendId(self.lib.name)
     }
 
+    /// The library's version and build, and a digest of the library file itself: what a design
+    /// built on it records (`docs/design/kernel-layer.md` §5), so a design built on another build
+    /// of the same version replays, and no install path (a user's folders) is written into it.
     fn version(&self) -> Option<String> {
-        Some(format!("{} ({}; {})", self.lib.version, self.lib.build, self.lib.path.display()))
+        let digest = self.lib.digest.get_or_init(|| file_digest(&self.lib.path));
+        Some(format!("{} ({}; sha256 {digest})", self.lib.version, self.lib.build))
     }
 
     fn primitive(&self, p: &Primitive) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {

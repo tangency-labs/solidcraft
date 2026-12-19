@@ -23,3 +23,5 @@ log = { workspace = true }
 # The questions' arguments and answers (the ABI's `query` documents).
 serde = { workspace = true }
 ciborium = { workspace = true }
+# The digest of a library file, as a design built on it records its version.
+sha2 = { workspace = true }
