@@ -515,7 +515,10 @@ impl Session {
             before.hidden_bodies.retain(|n| !gone.contains(n));
             before.shown_bodies.retain(|n| !gone.contains(n));
         }
-        for set in [&mut self.visibility.opacity, &mut self.opacity_base] {
+        // Only the live percentages: a copy's start (`opacity_base`) keeps them, so that taking the
+        // copy in sees the removal (`accept_computed`).
+        {
+            let set = &mut self.visibility.opacity;
             let mut opacity = (**set).clone();
             opacity.rename_bodies(&Default::default(), &gone);
             if opacity != **set {
