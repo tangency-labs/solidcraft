@@ -135,6 +135,38 @@ fn variants_rebuild_together_start_from_the_original_and_report_regressions() {
     assert_eq!(s.is_dirty(), dirty);
 }
 
+/// `inspect.slowest_features`: the features of the last rebuild with a timing, slowest first,
+/// at most `top` of them.
+#[test]
+fn slowest_features_lists_the_last_rebuild_timings_slowest_first() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 5, "corner": [0, 0, 0]}));
+    run(&mut s, "solid.cylinder", json!({"base": [100, 0, 0], "axis": [0, 0, 1], "radius": 3, "height": 12, "operation": "new"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0]}));
+    let total = s.doc.features.len();
+    assert!(total >= 3, "{total}");
+    let r = run(&mut s, "inspect.slowest_features", json!({}));
+    let features = r["features"].as_array().expect("features");
+    assert_eq!(r["total_features"].as_u64(), Some(total as u64), "{r}");
+    // The default top covers every feature of this small design, each with a timing.
+    assert_eq!(features.len(), total, "{r}");
+    for f in features {
+        assert!(f["ms"].as_f64().is_some_and(|ms| ms >= 0.0), "{f}");
+        assert!(f["name"].is_string() && f["type"].is_string(), "{f}");
+    }
+    let ms: Vec<f64> = features.iter().filter_map(|f| f["ms"].as_f64()).collect();
+    for pair in ms.windows(2) {
+        assert!(pair[0] >= pair[1], "not slowest first: {ms:?}");
+    }
+    // `top` keeps the head of the list, slowest first.
+    let r = run(&mut s, "inspect.slowest_features", json!({"top": total - 1}));
+    let short = r["features"].as_array().expect("features");
+    assert_eq!(short.len(), total - 1, "{r}");
+    assert_eq!(short, &features[..total - 1], "{r}");
+    // `top` must be a whole number of at least 1.
+    assert!(s.execute("inspect.slowest_features", &json!({"top": 0})).is_err());
+}
+
 #[test]
 fn variants_refuse_unknown_names_and_unbounded_or_ambiguous_input() {
     let mut s = crate::session();

@@ -1187,7 +1187,8 @@ fn storage_error(call: &str, error: crate::EngineError) -> HostError {
 
 /// The commands an importer may run on its own design to check it: they read the model, and
 /// `timeline.roll_to` moves only that private session's marker.
-pub const EVALUATE_COMMANDS: &[&str] = &["document.inspect", "inspect.measure", "model.edges", "model.faces", "timeline.roll_to"];
+pub const EVALUATE_COMMANDS: &[&str] =
+    &["document.inspect", "inspect.measure", "inspect.slowest_features", "model.edges", "model.faces", "timeline.roll_to"];
 impl PluginHost for SolidCraftHost {
     fn importer_stage(&mut self, plugin: &str, preparing: bool) {
         solidcraft_doc::progress::importer_stage(Some((plugin, preparing)));
