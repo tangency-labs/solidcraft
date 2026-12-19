@@ -592,8 +592,9 @@ fn issue_32347_shell_chamfered_cylinder_far_from_origin() {
 }
 
 /// A wall just below the chamfer's collapse leaves a narrow conical band: its radial
-/// width is (6000 - 5999.99) / 2 = 0.005 mm. Translation must preserve that face,
-/// validity, and the volume of the outer cylinder/frustum less its inset cavity.
+/// width is (6000 - 5999.99) / 2 = 0.005 mm. Moving the part far from the origin must keep
+/// that face (seven faces, as at the origin), a valid body, and the volume of the outer
+/// cylinder and frustum less its inset cavity.
 #[test]
 fn issue_34135_shell_thin_chamfer_far_from_origin() {
     use solidcore_ops::{chamfer_sides_facing, pick, shell, ChamferSecond, CheckLevel};
@@ -659,15 +660,9 @@ fn issue_34135_shell_thin_chamfer_far_from_origin() {
                     let report = body.check(CheckLevel::All).unwrap();
                     if report.is_valid() {
                         let [got_faces, _, _] = body.counts().unwrap();
-                        let d1_in = 0.5 * (6.0 * s - t);
-                        let face_ok = if t >= 6.0 * s {
-                            got_faces == 6
-                        } else if d1_in > 2e-5 * s.max(1.0) {
-                            got_faces == 7
-                        } else {
-                            got_faces == 6 || got_faces == 7
-                        };
-                        if !face_ok {
+                        // The 0.005 mm conical band is #34135's case: it must stay, so the
+                        // shell keeps all seven faces at the origin and far from it.
+                        if got_faces != 7 {
                             failures.push(format!("{label} t={t}: unexpected faces={got_faces}"));
                         }
                         let got = body.volume(1e-7).unwrap();
