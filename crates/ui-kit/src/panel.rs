@@ -496,6 +496,39 @@ impl<'a> Panel<'a> {
             .show(ui, add)
     }
 
+    /// A contextual environment's card (Sketch, Assemble, Form): its body rows above, and
+    /// Cancel and Finish as one wide pair pinned at the foot, or at the top where the person
+    /// keeps dialog buttons there. `body` draws the rows; returns the Cancel and Finish buttons
+    /// and the height the card's content takes.
+    pub fn environment_card(
+        ui: &mut Ui,
+        key: &'static str,
+        cancel: &str,
+        finish: &str,
+        body: impl FnOnce(&mut Ui),
+    ) -> (egui::Response, egui::Response, f32) {
+        let at_top = DialogButtons::current(ui.ctx()) == DialogButtons::Top;
+        let pair = |ui: &mut Ui| super::wide_secondary_and_primary(ui, cancel, finish);
+        let ((cancel_button, finish_button), footer) = if at_top {
+            (pair(ui), 0.0)
+        } else {
+            let footer = Self::pinned_footer(ui, key, 1, pair);
+            (footer.inner, footer.response.rect.height())
+        };
+        let options = egui::ScrollArea::vertical()
+            .id_salt((key, "options"))
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| egui::Frame::NONE.inner_margin(Self::environment_inset()).show(ui, body));
+        (cancel_button, finish_button, options.content_size.y + footer)
+    }
+
+    /// The inner margin of an environment card's body, between the card's edge and its rows.
+    pub fn environment_inset() -> egui::Margin {
+        let t = Tokens::get();
+        egui::Margin::symmetric((t.space_12 - t.space_4) as i8, t.space_6 as i8)
+    }
+
     /// One-row editor footer, pinned inside the shared workspace card.
     pub fn editor_footer<R>(ui: &mut Ui, key: &'static str, add: impl FnOnce(&mut Ui) -> R) -> egui::InnerResponse<R> {
         let t = Tokens::get();

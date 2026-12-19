@@ -1896,7 +1896,6 @@ mod tests {
     fn make_symmetric_shows_the_design_of_an_isolated_form_only_while_its_mirror_face_is_picked() {
         use crate::scenario::Harness;
         let mut h = Harness::new();
-        h.app.preferences.forms_compact_editor = true;
         h.app.home.open = false;
         h.app.run("solid.box", json!({"corner":[30,0,0],"length":10,"width":10,"height":10,"body_name":"Support","operation":"new"})).unwrap();
         h.app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
