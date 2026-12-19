@@ -759,7 +759,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             edge_radii: _,
             overflow: _,
         }
-        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _ } => {
+        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _, measure: _ } => {
             no_face_attachments(f)
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
@@ -768,6 +768,15 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         }
         FeatureKind::Shell { faces: _, thickness: _, body, direction: _, tangent_chain: _ } => {
             no_edge_attachments(f)
+                && face_names_owned_by(doc, components, before, f, f.component)
+                && match body {
+                    Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
+                    None => modified_or_created_bodies_owned_by(doc, components, before, after, f.component, true),
+                }
+        }
+        FeatureKind::PartingDraft { plane, angle: _, method: _, split: _, normal: _, body, exclude: _ } => {
+            no_edge_attachments(f)
+                && local_plane(plane, 0)
                 && face_names_owned_by(doc, components, before, f, f.component)
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
@@ -832,6 +841,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             modeled: _,
             continuous_flanks: _,
             cone_tip: _,
+            start_on_face: _,
             from: _,
             up_to,
             series: _,
@@ -935,6 +945,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             tool_sheet: _,
             tool_faces: _,
             tool_bodies,
+            tool_body_features,
             sketch,
             line: _,
             curves: _,
@@ -954,6 +965,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             no_edge_attachments(f)
                 && face_names_owned_by(doc, components, before, f, f.component)
                 && body_owned_by(doc, components, before, &body.0, f.component)
+                && tool_body_features.is_empty()
                 && tool_ok
         }
         FeatureKind::Combine {

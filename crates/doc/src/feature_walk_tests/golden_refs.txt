@@ -108,11 +108,13 @@ dome
 draft
   remap_refs: neutral.base.base.feature
   remap_bodies: body
+parting_draft
+  remap_refs: plane.base.base.feature
 construction_plane
   remap_refs: plane.base.base.feature
 construction_plane_square_to_line
 split
-  remap_refs: plane.base.base.feature
+  remap_refs: plane.base.base.feature, tool_body_features[0]
   remap_bodies: body, tool.body
 split_line
   sketches: [6]
@@ -181,7 +183,7 @@ cell_grid
   remap_bodies: targets[0]
 living_hinge
   sketches: [1]
-  remap_refs: sketch
+  remap_refs: sketch, target_features[0]
   remap_bodies: targets[0]
 tab_slot
   remap_bodies: slot_plates[0].body, tab_plates[0].body
