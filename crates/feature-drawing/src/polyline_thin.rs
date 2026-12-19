@@ -37,7 +37,7 @@ pub fn kept(pts: &[[f64; 2]], tol: f64, eps: f64) -> Vec<usize> {
     let mut stack: Vec<(usize, usize)> = Vec::new();
     let closed_loop = pts.first().zip(pts.get(last)).is_some_and(|(a, b)| dist(*a, *b) <= eps);
     match pts.first() {
-        Some(&start) if closed_loop && pts.len() >= 4 => {
+        Some(&start) if closed_loop => {
             let mut best_i = 1usize;
             let mut best_d = -1.0f64;
             for (i, &p) in pts.iter().enumerate().take(last).skip(1) {
