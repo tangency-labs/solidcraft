@@ -59,8 +59,10 @@ impl JsonSchema for OffsetFrom {
 /// the face, measured along the face (each point is that far along the straightest path on the
 /// face that leaves the source square to it), as a linked 3D curve that follows the face and the
 /// source. On a plane it is the ordinary offset; on a cylinder, cone or extrusion it is the offset
-/// in the face unrolled flat, exactly. Where the offset would leave the face it stops at the
-/// face's edge. One undo step.
+/// in the face unrolled flat, exactly. Across an edge where the face meets another face of its
+/// body smoothly the offset runs on along that face, and from an edge the source runs on along
+/// the edges continuing it tangentially round those faces (#34046); it stops at a crease, a
+/// corner or the faces' outline. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = required)]
 pub struct OffsetCurveParams {
@@ -118,9 +120,13 @@ pub struct OffsetCurveResult {
     /// The largest distance (mm) found between the curve (a cubic B-spline through the exact
     /// offset points) and the true offset, measured between the points it was made through.
     pub deviation: f64,
-    /// True when the face's boundary cut the offset short (it would have left the face), false
-    /// when the offset runs the source's whole length.
+    /// True when the face's boundary (with the faces joined to it smoothly, their outline) cut
+    /// the offset short, false when the offset runs the source's whole length.
     pub clipped: bool,
+    /// Where the offset stopped short, [x, y, z] in mm: the ends of an edge's tangent chain where
+    /// it met a crease or a corner, and the points where the faces' outline cut the offset.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stopped_at: Vec<[f64; 3]>,
     /// What the command added to the sketch, as every sketch command reports it (the engine adds
     /// it): `{points, curves, constraints, dimensions}`, and `wires` when there are any.
     #[serde(default, skip_serializing_if = "Option::is_none")]

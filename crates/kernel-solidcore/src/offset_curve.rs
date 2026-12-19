@@ -19,6 +19,15 @@
 //! are cut off at that boundary. An offset that leaves the face everywhere, a source not on the
 //! face, and the kernel's refusals (a geodesic leaving the surface, a singular point, an offset
 //! that folds over itself, a fit past the tolerance) are refused.
+//!
+//! Where the face is joined to others across smooth edges (#34046: its faces meet within the
+//! shaded view's half a degree all along the edge), the offset runs on across them: the
+//! geodesics go on along the next face (`solidcore_ops::tangent::across::offset_across_faces`),
+//! an edge source runs on along the tangent chain of edges bounding those faces
+//! (`solidcore_ops::tangent::across::boundary_chain`), each piece into its own face, and the
+//! boundary that cuts the offset is the joined faces' outline. Where the chain or the offset
+//! stops (a crease, a corner, the outline) is reported. A face with no smooth neighbour is
+//! offset exactly as before.
 
 use solidcore_ops::curve::OffsetSide;
 use solidcore_ops::eval_curve::ExactCurve;
@@ -40,11 +49,50 @@ pub use solidcraft_kernel_api::op_values::OffsetFrom;
 
 pub use solidcraft_kernel_api::op_values::FaceOffset;
 
-/// One source curve on its range, and the side to offset to.
+/// One source curve on its range, the face it lies on (into which an edge's offset goes), and
+/// the side to offset to.
+#[derive(Clone)]
 struct Source {
     curve: brep::Curve,
     range: [f64; 2],
+    face: usize,
     side: OffsetSide,
+}
+
+/// The faces an offset runs over: the picked face alone, or it and the faces joined to it across
+/// smooth edges with the SMLib form the offset across them reads.
+struct Region {
+    faces: Vec<usize>,
+    /// The picked face as a one-face sheet, where it is alone.
+    sheet: Option<Body>,
+    ops: Option<crate::body::OpsForm>,
+}
+
+impl Region {
+    /// `s` over `range` offset `distance` within `tolerance`: on its face's own sheet where the
+    /// face is alone (as before #34046), else on across the joined faces.
+    fn offset(&self, s: &Source, range: [f64; 2], distance: f64, tolerance: f64) -> std::result::Result<(brep::Curve, f64), solidcore_ops::Error> {
+        match (&self.ops, &self.sheet) {
+            (None, Some(sheet)) => solidcore_ops::curve::offset_on_surface_over(&s.curve, range, sheet.record(), distance, s.side, tolerance)
+                .map(|o| (o.curve, o.deviation)),
+            (None, None) => Err(solidcore_ops::Error::Argument),
+            (Some(form), _) => {
+                let (ops, order) = &**form;
+                solidcore_ops::tangent::across::offset_across_faces(
+                    ops,
+                    order,
+                    s.face,
+                    &s.curve,
+                    range,
+                    distance,
+                    s.side,
+                    tolerance,
+                    crate::smooth_edges::ANGLE,
+                )
+                .map(|o| (o.curve, o.deviation))
+            }
+        }
+    }
 }
 
 /// The offset of `from` on face `face` of `body` by `distance` (mm, > 0) measured along the face,
@@ -78,17 +126,55 @@ pub fn offset_on_face_to(
     if !(tolerance.is_finite() && tolerance > 0.0) {
         return Err(KernelError::Invalid("offset curve: the tolerance must be a positive number".into()));
     }
-    let trims = FaceTrims::new(body, face)?;
-    let sheet = crate::surfaces::face_sheet(body, face)?;
     let size = body.size().max(1e-9);
-    let on = OnFace { trims: &trims, accept: size * 1e-6 + 1e-6, eps: trims.widths(size * 1e-6 + 1e-7) };
+    let accept = size * 1e-6 + 1e-6;
+    // the faces joined to this one across smooth edges, this one first
+    let faces = crate::bridge::tangent_face_chain_of_faces(body, &[face], crate::smooth_edges::ANGLE).unwrap_or_else(|_| vec![face]);
+    let form = body.ops_body();
+    let ops = if faces.len() > 1 { form.clone() } else { None };
+    let faces = if ops.is_some() { faces } else { vec![face] };
+    let region = Region { sheet: if ops.is_none() { Some(crate::surfaces::face_sheet(body, face)?) } else { None }, ops, faces };
+    let mut trims = Vec::with_capacity(region.faces.len());
+    for &f in &region.faces {
+        trims.push(FaceTrims::new(body, f)?);
+    }
+    let ons: Vec<OnFace<'_>> = trims.iter().map(|t| OnFace { trims: t, accept, eps: t.widths(size * 1e-6 + 1e-7) }).collect();
+    let on_face = |f: usize| region.faces.iter().position(|&g| g == f).and_then(|i| ons.get(i));
+    let on = on_face(face).ok_or_else(|| KernelError::Failed("offset curve: the face's trims".into()))?;
+    let sheet = crate::surfaces::face_sheet(body, face)?;
     let mut edge_at = None;
+    let mut stopped_at = Vec::new();
     let sources = match from {
         OffsetFrom::Edge(at) => {
-            let (mut s, on_edge) = edge_source(body, face, at, size)?;
-            s.side = on.edge_side(&s, sheet.record(), (size * 1e-3).min(0.5 * distance))?;
+            let (first, on_edge, index) = edge_source(body, face, at, size)?;
             edge_at = Some(on_edge);
-            vec![s]
+            // the tangent chain of edges bounding the joined faces, each piece into its own face
+            let pieces = match &form {
+                Some(form) => {
+                    let (ops, order) = &**form;
+                    match solidcore_ops::tangent::across::boundary_chain(ops, order, face, index, crate::smooth_edges::ANGLE) {
+                        Ok(chain) => {
+                            stopped_at.extend(chain.stops.iter().map(|&p| Vec3::from(p)));
+                            chain.pieces.iter().map(|p| (p.edge, p.face)).collect()
+                        }
+                        Err(_) => vec![(index, face)],
+                    }
+                }
+                None => vec![(index, face)],
+            };
+            let mut out = Vec::with_capacity(pieces.len());
+            for (e, f) in pieces {
+                let (mut s, piece_on) = if e == index && f == face {
+                    (first.clone(), on)
+                } else {
+                    let Some(piece_on) = on_face(f) else { continue };
+                    (edge_piece(body, f, e)?, piece_on)
+                };
+                let piece_sheet = crate::surfaces::face_sheet(body, f)?;
+                s.side = piece_on.edge_side(&s, piece_sheet.record(), (size * 1e-3).min(0.5 * distance))?;
+                out.push(s);
+            }
+            out
         }
         OffsetFrom::Curves(curves) => {
             if curves.is_empty() {
@@ -103,34 +189,43 @@ pub fn offset_on_face_to(
                     (true, OffsetSide::Left) => OffsetSide::Right,
                     (true, OffsetSide::Right) => OffsetSide::Left,
                 };
-                out.push(Source { curve: curve.clone(), range: *range, side });
+                out.push(Source { curve: curve.clone(), range: *range, face, side });
             }
             out
         }
     };
-    let mut out = FaceOffset { curves: Vec::new(), deviation: 0.0, clipped: false, edge_at };
+    let inside = |p: Vec3| ons.iter().any(|o| o.inside(p));
+    let mut out = FaceOffset { curves: Vec::new(), deviation: 0.0, clipped: false, edge_at, stopped_at: Vec::new() };
     for s in sources {
-        let offset = |range: [f64; 2]| solidcore_ops::curve::offset_on_surface_over(&s.curve, range, sheet.record(), distance, s.side, tolerance);
-        let offsets = match offset(s.range) {
+        let offsets = match region.offset(&s, s.range, distance, tolerance) {
             Ok(o) => vec![o],
-            // Some geodesics leave the face's surface: the runs of the source whose geodesics stay.
+            // Some geodesics leave the faces: the runs of the source whose geodesics stay.
             Err(e) if leaves_surface(&e) => {
                 out.clipped = true;
-                staying_runs(&s, sheet.record(), distance)?.into_iter().map(|r| offset(r).map_err(refused)).collect::<Result<Vec<_>>>()?
+                staying_runs(&s, &region, distance)?.into_iter().map(|r| region.offset(&s, r, distance, tolerance).map_err(refused)).collect::<Result<Vec<_>>>()?
             }
             Err(e) => return Err(refused(e)),
         };
-        for o in offsets {
-            out.deviation = out.deviation.max(o.deviation);
-            let range = curve_range(&o.curve).ok_or_else(|| KernelError::Failed("offset curve: the kernel's offset has no range".into()))?;
-            let (pieces, clipped) = on.cut(&o.curve, range)?;
+        for (curve, deviation) in offsets {
+            out.deviation = out.deviation.max(deviation);
+            let range = curve_range(&curve).ok_or_else(|| KernelError::Failed("offset curve: the kernel's offset has no range".into()))?;
+            let (pieces, clipped) = cut(&inside, &curve, range)?;
             out.clipped |= clipped;
-            out.curves.extend(pieces.into_iter().map(|r| (o.curve.clone(), r)));
+            if clipped {
+                // where the outline cut it: the ends of the pieces kept that are not the offset's own
+                if let Ok(c) = ExactCurve::read(&curve) {
+                    for t in pieces.iter().flat_map(|&[lo, hi]| [lo, hi]).filter(|&t| t != range[0] && t != range[1]) {
+                        stopped_at.extend(c.point(t));
+                    }
+                }
+            }
+            out.curves.extend(pieces.into_iter().map(|r| (curve.clone(), r)));
         }
     }
     if out.curves.is_empty() {
         return Err(KernelError::Invalid(format!("offset curve: at {distance} mm the offset runs off the face everywhere; use a smaller distance")));
     }
+    out.stopped_at = stopped_at;
     Ok(out)
 }
 
@@ -146,12 +241,12 @@ const PROBES: usize = 32;
 /// [`PROBES`] + 1 points (the kernel's offset of a sliver of it there), each change between
 /// staying and leaving found by bisection, each run pulled in by a millionth of the source's range
 /// at an end found so. Empty when every probe leaves.
-fn staying_runs(s: &Source, sheet: &brep::Brep, distance: f64) -> Result<Vec<[f64; 2]>> {
+fn staying_runs(s: &Source, region: &Region, distance: f64) -> Result<Vec<[f64; 2]>> {
     let [a, b] = s.range;
     let sliver = (b - a) * 1e-6;
     let stays = |t: f64| -> Result<bool> {
         let r = if t + sliver <= b { [t, t + sliver] } else { [t - sliver, t] };
-        match solidcore_ops::curve::offset_on_surface_over(&s.curve, r, sheet, distance, s.side, distance) {
+        match region.offset(s, r, distance, distance) {
             Ok(_) => Ok(true),
             Err(e) if leaves_surface(&e) => Ok(false),
             Err(e) => Err(refused(e)),
@@ -209,27 +304,51 @@ fn refused(e: solidcore_ops::Error) -> KernelError {
 /// The face's edge nearest `at` (each edge's closest point to it over its whole interval, the
 /// kernel's), on its interval, with the side the face lies on: the face is to the left of its
 /// loop's direction about the surface's own normal, so to the left of the edge's curve where the
-/// loop runs along it, else to the right. Also that closest point, where the link keeps the edge.
-fn edge_source(body: &Body, face: usize, at: Vec3, size: f64) -> Result<(Source, Vec3)> {
+/// loop runs along it, else to the right. Also that closest point, where the link keeps the edge,
+/// and the edge's index.
+fn edge_source(body: &Body, face: usize, at: Vec3, size: f64) -> Result<(Source, Vec3, usize)> {
     let r = body.record();
     let f = r.faces.get(face).ok_or_else(|| KernelError::Invalid(format!("the body has no face {face}")))?;
-    let mut best: Option<(f64, [f64; 3], &brep::Edge, bool)> = None;
+    let mut best: Option<(f64, [f64; 3], usize, bool)> = None;
     for wire in &f.loops {
         let brep::Loop::Edges { edges } = wire else { continue };
         for use_ in edges {
             let edge = r.edges.get(use_.edge as usize).ok_or_else(|| KernelError::Invalid("offset curve: a loop names a missing edge".into()))?;
             let Ok(Some(c)) = solidcore_ops::curve::closest_point_over(edge.parameters(), edge.interval, at.into(), size * 1e-9) else { continue };
             if best.is_none_or(|(bd, ..)| c.distance < bd) {
-                best = Some((c.distance, c.point, edge, use_.forward));
+                best = Some((c.distance, c.point, use_.edge as usize, use_.forward));
             }
         }
     }
-    let (d, p, edge, forward) = best.ok_or_else(|| KernelError::Invalid("offset curve: the face has no edges".into()))?;
+    let (d, p, index, forward) = best.ok_or_else(|| KernelError::Invalid("offset curve: the face has no edges".into()))?;
     if d > size * 0.05 {
         return Err(KernelError::Invalid("offset curve: the edge point is not on an edge of the face".into()));
     }
+    let edge = r.edges.get(index).ok_or_else(|| KernelError::Invalid("offset curve: a loop names a missing edge".into()))?;
     let side = if forward { OffsetSide::Left } else { OffsetSide::Right };
-    Ok((Source { curve: edge.parameters().clone(), range: edge.interval, side }, Vec3::from(p)))
+    Ok((Source { curve: edge.parameters().clone(), range: edge.interval, face, side }, Vec3::from(p), index))
+}
+
+/// Edge `edge` of face `face` as a source into the face, the side the loop's direction gives
+/// (as [`edge_source`]; the vote then decides).
+fn edge_piece(body: &Body, face: usize, edge: usize) -> Result<Source> {
+    let r = body.record();
+    let missing = || KernelError::Invalid("offset curve: the chain names a missing edge".into());
+    let f = r.faces.get(face).ok_or_else(missing)?;
+    let forward = f
+        .loops
+        .iter()
+        .filter_map(|l| match l {
+            brep::Loop::Edges { edges } => Some(edges),
+            _ => None,
+        })
+        .flatten()
+        .find(|u| u.edge as usize == edge)
+        .map(|u| u.forward)
+        .ok_or_else(missing)?;
+    let e = r.edges.get(edge).ok_or_else(missing)?;
+    let side = if forward { OffsetSide::Left } else { OffsetSide::Right };
+    Ok(Source { curve: e.parameters().clone(), range: e.interval, face, side })
 }
 
 /// The side of a curve on the face `toward` lies on: an offset by a small step to the left, and
@@ -324,40 +443,41 @@ impl OnFace<'_> {
         }
         Ok(())
     }
+}
 
-    /// The parts of `curve` over `[a, b]` inside the face, each cut where it crosses the face's
-    /// boundary (found by bisection between samples), and whether anything was cut off.
-    fn cut(&self, curve: &brep::Curve, [a, b]: [f64; 2]) -> Result<(Vec<[f64; 2]>, bool)> {
-        let c = ExactCurve::read(curve).map_err(|e| KernelError::Failed(format!("offset curve: {e}")))?;
-        let at = |k: usize| a + (b - a) * k as f64 / SAMPLES as f64;
-        let inside = |t: f64| c.point(t).is_some_and(|p| self.inside(p));
-        let valid: Vec<bool> = (0..=SAMPLES).map(|k| inside(at(k))).collect();
-        let edge = |out: f64, inn: f64| {
-            let (mut out, mut inn) = (out, inn);
-            for _ in 0..EDGE_STEPS {
-                let mid = 0.5 * (out + inn);
-                if inside(mid) { inn = mid } else { out = mid }
-            }
-            inn
-        };
-        let mut pieces = Vec::new();
-        let mut k = 0;
-        while k <= SAMPLES {
-            if !valid.get(k).copied().unwrap_or(false) {
-                k += 1;
-                continue;
-            }
-            let start = k;
-            while valid.get(k + 1).copied().unwrap_or(false) {
-                k += 1;
-            }
-            let lo = if start == 0 { a } else { edge(at(start - 1), at(start)) };
-            let hi = if k == SAMPLES { b } else { edge(at(k + 1), at(k)) };
-            if hi > lo {
-                pieces.push([lo, hi]);
-            }
+
+/// The parts of `curve` over `[a, b]` inside the faces (`inside`), each cut where it crosses their
+/// boundary (found by bisection between samples), and whether anything was cut off.
+fn cut(inside: &impl Fn(Vec3) -> bool, curve: &brep::Curve, [a, b]: [f64; 2]) -> Result<(Vec<[f64; 2]>, bool)> {
+    let c = ExactCurve::read(curve).map_err(|e| KernelError::Failed(format!("offset curve: {e}")))?;
+    let at = |k: usize| a + (b - a) * k as f64 / SAMPLES as f64;
+    let inside = |t: f64| c.point(t).is_some_and(inside);
+    let valid: Vec<bool> = (0..=SAMPLES).map(|k| inside(at(k))).collect();
+    let edge = |out: f64, inn: f64| {
+        let (mut out, mut inn) = (out, inn);
+        for _ in 0..EDGE_STEPS {
+            let mid = 0.5 * (out + inn);
+            if inside(mid) { inn = mid } else { out = mid }
+        }
+        inn
+    };
+    let mut pieces = Vec::new();
+    let mut k = 0;
+    while k <= SAMPLES {
+        if !valid.get(k).copied().unwrap_or(false) {
+            k += 1;
+            continue;
+        }
+        let start = k;
+        while valid.get(k + 1).copied().unwrap_or(false) {
             k += 1;
         }
-        Ok((pieces, valid.iter().any(|v| !v)))
+        let lo = if start == 0 { a } else { edge(at(start - 1), at(start)) };
+        let hi = if k == SAMPLES { b } else { edge(at(k + 1), at(k)) };
+        if hi > lo {
+            pieces.push([lo, hi]);
+        }
+        k += 1;
     }
+    Ok((pieces, valid.iter().any(|v| !v)))
 }

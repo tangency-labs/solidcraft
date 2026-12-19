@@ -1,0 +1,171 @@
+//! Offsets on across smooth edges (#34046): closed-form lengths and points on extruded sheets.
+
+use std::f64::consts::{FRAC_PI_2, PI};
+
+use solidcore_record::brep::Brep;
+use solidcore_record::Vec3;
+
+use super::{boundary_chain, offset_across_faces, AcrossOffset};
+use crate::curve::{arc_length, OffsetSide};
+use crate::query::Query;
+use crate::sweep::{extrude, Curve, DraftCorner};
+use crate::{Body, Error, Order};
+
+/// SolidCraft's smooth-edge angle: half a degree.
+const ANGLE: f64 = 0.008_726_646_259_971_648;
+const TOL: f64 = 1e-4;
+
+fn line(a: [f64; 2], b: [f64; 2]) -> Curve {
+    Curve::Line {
+        start: [a[0], a[1], 0.0],
+        end: [b[0], b[1], 0.0],
+    }
+}
+
+/// The quarter arc R10 about (20, 10) from (20, 0) to (30, 10), tangent to the x axis at its start.
+fn quarter() -> Curve {
+    Curve::Arc {
+        center: [20.0, 10.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 10.0,
+        start: -FRAC_PI_2,
+        end: 0.0,
+    }
+}
+
+/// The profile extruded 10 along +z as a sheet, with its record.
+fn sheet(profile: &[Curve]) -> (Body, Brep, Order) {
+    let body = extrude(profile, [0.0, 0.0, 1.0], 10.0, 0.0, DraftCorner::default(), false).unwrap();
+    let (record, order) = body.to_record().unwrap();
+    (body, record, order)
+}
+
+/// The record face through `p` and its edge nearest `e`.
+fn pick(record: &Brep, p: [f64; 3], e: [f64; 3]) -> (usize, usize) {
+    let q = Query::new(record);
+    let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    let face = q.faces_at(v(p), 1e-6).first().unwrap().1;
+    let edge = (0..record.edges.len())
+        .filter(|&i| record.edges[i].uses.iter().any(|u| u.face as usize == face))
+        .min_by(|&a, &b| {
+            let d = |i| q.edge_distance(i, v(e), 1e-6).unwrap_or(f64::INFINITY);
+            d(a).total_cmp(&d(b))
+        })
+        .unwrap();
+    (face, edge)
+}
+
+/// Edge `edge` offset `d` into face `face`: the side whose geodesics stay on the sheet.
+fn offset(body: &Body, record: &Brep, order: &Order, face: usize, edge: usize, d: f64) -> crate::Result<AcrossOffset> {
+    let e = &record.edges[edge];
+    let try_side = |side| offset_across_faces(body, order, face, e.parameters(), e.interval, d, side, TOL, ANGLE);
+    try_side(OffsetSide::Left).or_else(|_| try_side(OffsetSide::Right))
+}
+
+fn length(o: &AcrossOffset) -> f64 {
+    arc_length(&o.curve, None).unwrap()
+}
+
+fn ends(o: &AcrossOffset) -> [[f64; 3]; 2] {
+    let (_, s) = crate::curve::samples_at_fractions(&o.curve, None, &[0.0, 1.0]).unwrap();
+    [s[0].point, s[1].point]
+}
+
+/// The issue's sheet: a plane (0..20 along x) and a quarter cylinder R10 tangent to it at x = 20.
+/// From the plane's bottom edge the chain runs on along the cylinder's bottom arc (tangent at
+/// (20, 0, 0)) and stops at the sheet's two corners. Offset 5 up each face: on the plane the
+/// line at z = 5, 20 long; on the cylinder the quarter circle R10 at z = 5 (a cylinder's
+/// geodesics square to its base circle are its rulings), 10 pi / 2 long: 20 + 5 pi = 35.708 mm.
+#[test]
+fn the_issues_offset_runs_over_the_plane_and_the_cylinder() {
+    let (body, record, order) = sheet(&[line([0.0, 0.0], [20.0, 0.0]), quarter()]);
+    let (face, edge) = pick(&record, [10.0, 0.0, 2.0], [10.0, 0.0, 0.0]);
+    let chain = boundary_chain(&body, &order, face, edge, ANGLE).unwrap();
+    assert_eq!(chain.pieces.len(), 2, "{chain:?}");
+    let mut stops = chain.stops.clone();
+    stops.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    assert_eq!(stops.len(), 2, "{chain:?}");
+    for (s, want) in stops.iter().zip([[0.0, 0.0, 0.0], [30.0, 10.0, 0.0]]) {
+        assert!((0..3).all(|i| (s[i] - want[i]).abs() < 1e-6), "{chain:?}");
+    }
+    let mut total = 0.0;
+    for p in &chain.pieces {
+        let o = offset(&body, &record, &order, p.face, p.edge, 5.0).unwrap();
+        assert!(!o.crossed, "{o:?}");
+        for end in ends(&o) {
+            assert!((end[2] - 5.0).abs() < 1e-3, "{end:?}");
+        }
+        total += length(&o);
+    }
+    assert!((total - (20.0 + 5.0 * PI)).abs() < 2e-3, "{total}");
+}
+
+/// The plane's left edge (x = 0) offset 25 into the plane: each geodesic runs 20 along the plane
+/// to the smooth edge at x = 20 and 5 on along the cylinder, a ruling's worth of arc 5 / 10 rad
+/// round the axis: the vertical line through (20 + 10 sin 0.5, 10 - 10 cos 0.5), 10 long.
+#[test]
+fn a_geodesic_runs_on_across_the_smooth_edge() {
+    let (body, record, order) = sheet(&[line([0.0, 0.0], [20.0, 0.0]), quarter()]);
+    let (face, edge) = pick(&record, [10.0, 0.0, 2.0], [0.0, 0.0, 5.0]);
+    let o = offset(&body, &record, &order, face, edge, 25.0).unwrap();
+    assert!(o.crossed, "{o:?}");
+    let (x, y) = (20.0 + 10.0 * 0.5_f64.sin(), 10.0 - 10.0 * 0.5_f64.cos());
+    for end in ends(&o) {
+        assert!((end[0] - x).abs() < 1e-3 && (end[1] - y).abs() < 1e-3, "{end:?} against ({x}, {y})");
+    }
+    assert!((length(&o) - 10.0).abs() < 1e-3, "{}", length(&o));
+}
+
+/// A crease: two planes at a right angle (x = 0..20 along y = 0, then y = 0..20 along x = 20).
+/// The chain from the first plane's bottom edge stops at both its ends, (0, 0, 0) and the
+/// crease's foot (20, 0, 0); the left edge offset 25 would cross the crease at every station:
+/// refused as leaving the surface, as a single face refuses it, so a caller keeps nothing past it.
+#[test]
+fn a_crease_stops_the_chain_and_the_offset() {
+    let (body, record, order) = sheet(&[line([0.0, 0.0], [20.0, 0.0]), line([20.0, 0.0], [20.0, 20.0])]);
+    let (face, edge) = pick(&record, [10.0, 0.0, 2.0], [10.0, 0.0, 0.0]);
+    let chain = boundary_chain(&body, &order, face, edge, ANGLE).unwrap();
+    assert_eq!(chain.pieces.len(), 1, "{chain:?}");
+    let mut stops = chain.stops.clone();
+    stops.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    assert_eq!(stops.len(), 2, "{chain:?}");
+    assert!((stops[1][0] - 20.0).abs() < 1e-6 && stops[1][1].abs() < 1e-6, "{chain:?}");
+    let (face, edge) = pick(&record, [10.0, 0.0, 2.0], [0.0, 0.0, 5.0]);
+    let e = &record.edges[edge];
+    for side in [OffsetSide::Left, OffsetSide::Right] {
+        let r = offset_across_faces(&body, &order, face, e.parameters(), e.interval, 25.0, side, TOL, ANGLE);
+        assert!(r.as_ref().err().is_some_and(|e| e.to_string().contains("leaves the surface")), "{r:?}");
+    }
+}
+
+/// Three faces: plane, quarter cylinder, plane (x = 30, y = 10..30). The chain from the first
+/// plane's bottom edge runs over all three, and the offset 5 up is 20 + 5 pi + 20 = 55.708 mm.
+#[test]
+fn a_chain_of_three_faces() {
+    let (body, record, order) = sheet(&[line([0.0, 0.0], [20.0, 0.0]), quarter(), line([30.0, 10.0], [30.0, 30.0])]);
+    let (face, edge) = pick(&record, [10.0, 0.0, 2.0], [10.0, 0.0, 0.0]);
+    let chain = boundary_chain(&body, &order, face, edge, ANGLE).unwrap();
+    assert_eq!(chain.pieces.len(), 3, "{chain:?}");
+    assert_eq!(chain.stops.len(), 2, "{chain:?}");
+    let total: f64 =
+        chain.pieces.iter().map(|p| length(&offset(&body, &record, &order, p.face, p.edge, 5.0).unwrap())).sum();
+    assert!((total - (40.0 + 5.0 * PI)).abs() < 3e-3, "{total}");
+}
+
+/// Hostile input is refused, not a panic: a distance, a tolerance, an angle out of range, and a
+/// face past the order.
+#[test]
+fn bad_input_is_refused() {
+    let (body, record, order) = sheet(&[line([0.0, 0.0], [20.0, 0.0]), quarter()]);
+    let (face, edge) = pick(&record, [10.0, 0.0, 2.0], [10.0, 0.0, 0.0]);
+    let e = &record.edges[edge];
+    let go = |face: usize, d: f64, tol: f64, angle: f64| {
+        offset_across_faces(&body, &order, face, e.parameters(), e.interval, d, OffsetSide::Left, tol, angle)
+    };
+    for r in [go(face, -1.0, TOL, ANGLE), go(face, f64::NAN, TOL, ANGLE), go(face, 5.0, 0.0, ANGLE), go(face, 5.0, TOL, 2.0), go(99, 5.0, TOL, ANGLE)] {
+        assert!(matches!(r, Err(Error::Argument)), "{r:?}");
+    }
+    assert!(matches!(boundary_chain(&body, &order, face, 999, ANGLE), Err(Error::Argument)));
+    assert!(matches!(boundary_chain(&body, &order, face, edge, 0.0), Err(Error::Argument)));
+}

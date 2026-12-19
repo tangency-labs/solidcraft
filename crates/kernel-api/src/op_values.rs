@@ -58,8 +58,12 @@ pub struct FaceOffset {
     /// The largest distance (mm) found between the curves and the ends of geodesics shot between
     /// the ones they were made through: measured, not proved.
     pub deviation: f64,
-    /// The offset was cut where it left the face's boundary.
+    /// The offset was cut where it left the face's boundary (with the faces joined to it across
+    /// smooth edges, their outline).
     pub clipped: bool,
+    /// Where the offset stopped short: the ends of the source's tangent chain where it met a
+    /// crease or a corner, and the points where the faces' outline cut the offset (#34046).
+    pub stopped_at: Vec<Vec3>,
     /// From an edge: the edge's point nearest the point asked, where the link finds the edge
     /// again next time (so it follows the edge as the model changes).
     pub edge_at: Option<Vec3>,

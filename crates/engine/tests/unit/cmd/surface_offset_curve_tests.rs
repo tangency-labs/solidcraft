@@ -507,3 +507,68 @@ fn offset_curve_link_edit_reads_a_captured_control_spline_where_it_was_captured(
     assert!(at(26.0, p), "{p:?}");
     assert!((length(p) - 30.0).abs() < 1e-6);
 }
+
+/// A sheet extruded 10 up z from a line (0, 0)-(20, 0) and the curves after it (#34046).
+fn tangent_sheet(s: &mut Session, more: &[Value]) {
+    run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    for c in more {
+        let id = c["command"].as_str().unwrap();
+        run(s, id, c["params"].clone());
+    }
+    run(s, "sketch.finish", json!({}));
+    let mut curves = vec![json!("l1")];
+    curves.extend(more.iter().map(|c| json!(if c["command"] == "sketch.line" { "l2" } else { "a1" })));
+    run(s, "surface.extrude", json!({"sketch": "S", "curves": curves, "distance": 10, "body_name": "W"}));
+    run(s, "sketch.create3d", json!({"name": "C"}));
+}
+
+fn arc() -> Value {
+    json!({"command": "sketch.arc.center_point", "params": {"center": [20, 10], "start": [20, 0], "end": [30, 10]}})
+}
+
+/// The issue's case: the plane's bottom edge offset 5 runs on along the quarter cylinder R10
+/// tangent to it at x = 20: the line z = 5 (20 long) and the quarter circle R10 at z = 5
+/// (10 π / 2 long, the cylinder's rulings being its geodesics up from the base), one curve over
+/// both faces 20 + 5 π = 35.708 mm long. The chain stops at the sheet's bottom corners
+/// (0, 0, 0) and (30, 10, 0), which the reply gives.
+#[test]
+fn offset_curve_runs_on_across_a_smooth_edge() {
+    let mut s = crate::session();
+    tangent_sheet(&mut s, &[arc()]);
+    let r = run(&mut s, "surface.offset_curve", json!({"face": [10, 0, 2], "body": "W", "from": {"edge": [10, 0, 0]}, "distance": 5, "tolerance": 1e-4}));
+    assert_eq!(r["clipped"], false, "{r}");
+    let total: f64 = wire_points(&s, &r, 400).iter().map(|p| length(p)).sum();
+    assert!((total - (20.0 + 5.0 * std::f64::consts::PI)).abs() < 2e-3, "{total} {r}");
+    for p in wire_points(&s, &r, 16).iter().flatten() {
+        assert!((p.z - 5.0).abs() < 1e-4, "{p:?}");
+    }
+    let stops = r["stopped_at"].as_array().unwrap();
+    assert_eq!(stops.len(), 2, "{r}");
+}
+
+/// A crease: the second line (20, 0)-(20, 20) turns a right angle, so the bottom edge's offset
+/// stays on the first plane, the line z = 5 from x = 0 to 20, and the chain stops at (20, 0, 0).
+#[test]
+fn offset_curve_stops_at_a_crease_and_says_where() {
+    let mut s = crate::session();
+    tangent_sheet(&mut s, &[json!({"command": "sketch.line", "params": {"points": [[20, 0], [20, 20]]}})]);
+    let r = run(&mut s, "surface.offset_curve", json!({"face": [10, 0, 2], "body": "W", "from": {"edge": [10, 0, 0]}, "distance": 5}));
+    let total: f64 = wire_points(&s, &r, 8).iter().map(|p| length(p)).sum();
+    assert!((total - 20.0).abs() < 1e-6, "{total} {r}");
+    // the chain stops at both ends of the edge, the crease's foot among them
+    let stops = r["stopped_at"].as_array().unwrap();
+    assert_eq!(stops.len(), 2, "{r}");
+    assert!(stops.iter().any(|p| (p[0].as_f64().unwrap() - 20.0).abs() < 1e-6 && p[1].as_f64().unwrap().abs() < 1e-6), "{r}");
+}
+
+/// Three faces: plane, quarter cylinder R10, plane (x = 30 from y = 10 to 30): the offset 5 up
+/// runs over all three, 20 + 5 π + 20 = 55.708 mm.
+#[test]
+fn offset_curve_runs_over_a_chain_of_three_faces() {
+    let mut s = crate::session();
+    tangent_sheet(&mut s, &[arc(), json!({"command": "sketch.line", "params": {"points": [[30, 10], [30, 30]]}})]);
+    let r = run(&mut s, "surface.offset_curve", json!({"face": [10, 0, 2], "body": "W", "from": {"edge": [10, 0, 0]}, "distance": 5, "tolerance": 1e-4}));
+    let total: f64 = wire_points(&s, &r, 400).iter().map(|p| length(p)).sum();
+    assert!((total - (40.0 + 5.0 * std::f64::consts::PI)).abs() < 3e-3, "{total} {r}");
+}
