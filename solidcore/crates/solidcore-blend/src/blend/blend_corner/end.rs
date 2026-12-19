@@ -1051,6 +1051,63 @@ pub(crate) fn ball_touching_on(
         }
         Ok(gap - rho)
     };
+    // Not upstream (T-7073): a chamfer held at every station is judged by the setback its ball
+    // holds where it touches F at `p` and G, against the setback asked (or the cap, scaled from
+    // the solver's offsets to the setback), not by its radius against the offset its solver
+    // was last set to; the size returned is that setback
+    if let Some([d, d2]) = fs.station_setbacks() {
+        if d == d2 && offset_f.offset_distance() != 0.0 {
+            let limit = cap.map_or(d, |c| d * c / offset_f.offset_distance().abs());
+            let on_g_tol =
+                zone_tol3d(k, target.face(other_face)?.tolerance).max(target.tolerance());
+            let on_g = distance(0.0)? <= on_g_tol;
+            if on_g {
+                return Ok((true, false, 0.0));
+            }
+            // the ball touching G: grown until it meets it, up to twenty setbacks
+            let reach = 20.0 * d;
+            if distance(reach)? > 0.0 {
+                return Ok((false, false, f64::INFINITY));
+            }
+            let (mut lo, mut hi) = (0.0, reach);
+            let mut it = 0;
+            while it < 100 && hi - lo > EFF_ZERO * (1.0 + reach) {
+                let mid = 0.5 * (lo + hi);
+                if distance(mid)? > 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+                it += 1;
+            }
+            let rho = 0.5 * (lo + hi);
+            // its foot on G: from its centre down G's distance gradient
+            let centre = p + normal * (sign * rho);
+            let h = 1e-6 * (1.0 + rho);
+            let mut grad = Vec3::ZERO;
+            for (axis, e) in [Vec3::X, Vec3::Y, Vec3::Z].into_iter().enumerate() {
+                let plus = distance_to_surface(k, target, other_face, centre + e * h)?;
+                let minus = distance_to_surface(k, target, other_face, centre - e * h)?;
+                let slope = (plus - minus) / (2.0 * h);
+                match axis {
+                    0 => grad.x = slope,
+                    1 => grad.y = slope,
+                    _ => grad.z = slope,
+                }
+            }
+            let Ok(grad) = grad.unitize() else {
+                return Ok((false, false, f64::INFINITY));
+            };
+            let foot = centre - grad * rho;
+            let c = p.distance(foot) / (2.0 * rho);
+            let s2 = 1.0 - c * c;
+            if !(rho > 0.0 && c > 0.0 && s2 > 0.0) {
+                return Ok((false, false, f64::INFINITY));
+            }
+            let held = rho * c / s2.sqrt();
+            return Ok((false, held < limit, held));
+        }
+    }
     let mut lo = 0.0;
     let mut hi = radius;
     let at_lo = distance(lo)?;
@@ -3946,6 +4003,18 @@ pub fn calc_end_edge_geom(
         }
         _ => None,
     };
+    // Not the fork's (T-6526): a round's End of mixed convexity whose rail on F missed a side
+    // edge along which F runs on tangentially into the end face (a rim round running into its
+    // end face: the edge its circle of contact). The rail meets such an edge only where the
+    // ball touching F on it also touches the other face G; past the largest such ball no
+    // round of the size reaches the edge, and the End is refused, naming that ball's radius.
+    if mixed_rib.is_none() && !cliff_overflow {
+        if let Some(refusal) =
+            refuse_mixed_end_past_smooth_side_edge(k, target, pseudo, corner, solvers, end)?
+        {
+            return Ok(EndEdges::Refused(refusal));
+        }
+    }
     let end_rib = if corner.edges.len() == 1 {
         corner.edges.first().copied()
     } else {
@@ -4338,6 +4407,82 @@ pub fn calc_end_edge_geom(
         return refusal.map(EndEdges::Refused);
     }
     Ok(EndEdges::Built)
+}
+
+/// Not the fork's (T-6526): the refusal of [`calc_end_edge_geom`]'s End of mixed convexity (an
+/// end rib that is a side face's, then the cap's two edges) outside a cliff overflow, where a
+/// rail end of the rib missed its side edge and that side edge is smooth at the corner's vertex
+/// (the rail's face F runs on tangentially into the end face across it). The ball touching F
+/// at a point of that edge and touching the fillet's other face G is the round there; the
+/// largest along the edge ([`max_ball_over_side_edge`], less the open margin) is the largest
+/// radius whose rail still reaches the edge. `None` where the End is not of that kind, no rail
+/// end missed, the side edge is not smooth there, or no ball along the edge is smaller than
+/// the round (the rail does not miss it for its size).
+///
+/// # Errors
+/// Those of the lookups, the tangency test and [`max_ball_over_side_edge`].
+fn refuse_mixed_end_past_smooth_side_edge(
+    k: &Kernel,
+    target: &mut Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    solvers: &dyn SweptSolvers,
+    end: super::BlendEnd,
+) -> Result<Option<EndRefusal>> {
+    let (Some(&rib), Some(vertex)) = (corner.edges.first(), corner.vertex) else {
+        return Ok(None);
+    };
+    if end != super::BlendEnd::OnEndFace
+        || corner.edges.len() != 3
+        || pseudo.fillet_edge(rib)?.fillet_edge_type() != FilletEdgeType::FilletXSideFace
+    {
+        return Ok(None);
+    }
+    let Some(fil_eu) = corner.solver_eus.as_deref().and_then(<[_]>::first).copied() else {
+        return Ok(None);
+    };
+    let (start, finish) = edge_ends(pseudo, rib)?;
+    for fv in [start, finish] {
+        let record = pseudo.fillet_vertex(fv)?;
+        if record.status() != FilStatus::NoIntRailEu
+            || record.point_class() != PointClassType::Edgeuse
+        {
+            continue;
+        }
+        let Some(EntityRef::Edgeuse(looked_on)) = record.point_class_object() else {
+            continue;
+        };
+        let side_eu = side_edgeuse_at_vertex(target, corner, looked_on)?;
+        let tol_deg = rad_to_deg(corner.tangency_tol_radians);
+        if !check_tangential_edgeuse_at_vertex(k, target, side_eu, vertex, tol_deg)? {
+            continue;
+        }
+        let side_faces = [face_of(target, side_eu)?, radial_face(target, side_eu)?];
+        let mut other_face = face_of(target, fil_eu)?;
+        if side_faces.contains(&other_face) {
+            other_face = radial_face(target, fil_eu)?;
+        }
+        let Some(fit) = max_ball_over_side_edge(k, target, solvers, fil_eu, side_eu, other_face)?
+        else {
+            continue;
+        };
+        return Ok(Some(EndRefusal {
+            comment: describe_end_past_smooth_side_edge(fit),
+            fit,
+            edge: eu1::edge(target, fil_eu)?,
+            reason: None,
+        }));
+    }
+    Ok(None)
+}
+
+/// The words of [`refuse_mixed_end_past_smooth_side_edge`]'s refusal.
+#[must_use]
+pub fn describe_end_past_smooth_side_edge(fit: f64) -> String {
+    format!(
+        "Fillet Error: the round's contact line misses the edge where its face runs on tangentially into the end face: a radius below {} fits",
+        c_general(fit, 0, 6)
+    )
 }
 
 /// The other rail's end for `calc_end_edge_geom`'s roll-over test: of the End's rail ends
