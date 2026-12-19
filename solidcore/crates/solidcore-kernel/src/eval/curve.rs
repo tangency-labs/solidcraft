@@ -11,6 +11,7 @@ use super::vec::{v3, VecExt};
 use super::{Axes, EvalError, SurfaceEval};
 use crate::math::det;
 use crate::math::Vec3;
+use std::f64::consts::{PI, TAU};
 
 /// Newton steps of one intersection point.
 const MAX_NEWTON: usize = 64;
@@ -222,6 +223,181 @@ impl CurveEval {
         jet.is_finite().then_some(jet)
     }
 
+    /// The nearest point of the curve over `[t0, t1]` to `q` and its 3D distance: exact closed
+    /// form for lines, circles, and polylines; multi-local-minimum sampling with golden-section
+    /// refinement for ellipses, splines, and traced intersections. `None` for non-finite inputs or
+    /// when no point on the interval evaluates.
+    pub fn closest_point(&self, [t0, t1]: [f64; 2], q: Vec3) -> Option<(f64, Vec3)> {
+        if !(t0.is_finite() && t1.is_finite() && q.is_finite()) {
+            return None;
+        }
+        let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+        if lo == hi {
+            let p = self.point(lo)?;
+            let d = p.dist(q);
+            return (d.is_finite() && p.is_finite()).then_some((d, p));
+        }
+        match self {
+            CurveEval::Line { start, end } => {
+                let a = *start + (*end - *start) * lo;
+                let b = *start + (*end - *start) * hi;
+                segment_closest(a, b, q)
+            }
+            CurveEval::Conic { axes, radii }
+                if (radii[0] - radii[1]).abs() <= 1e-12 * radii[0].abs().max(1.0)
+                    && (axes.x.len2() - 1.0).abs() <= 1e-12
+                    && (axes.y.len2() - 1.0).abs() <= 1e-12
+                    && axes.x.dot(axes.y).abs() <= 1e-12 =>
+            {
+                let mut best: Option<(f64, Vec3)> = None;
+                let mut consider = |t: f64| {
+                    if let Some(p) = self.point(t) {
+                        let d = p.dist(q);
+                        if d.is_finite() && p.is_finite() && best.is_none_or(|(bd, _)| d < bd) {
+                            best = Some((d, p));
+                        }
+                    }
+                };
+                consider(lo);
+                consider(hi);
+                let delta = q - axes.o;
+                let (px, py) = (delta.dot(axes.x), delta.dot(axes.y));
+                if px != 0.0 || py != 0.0 {
+                    let mut theta = det::atan2(py, px);
+                    if radii[0] < 0.0 {
+                        theta += PI;
+                    }
+                    let candidate = lo + (theta - lo).rem_euclid(TAU);
+                    if candidate <= hi {
+                        consider(candidate);
+                    }
+                }
+                best
+            }
+            CurveEval::Polyline(pts) => {
+                let Some(n_seg) = pts.len().checked_sub(1).filter(|&n| n > 0) else {
+                    let p = self.point(lo)?;
+                    let d = p.dist(q);
+                    return (d.is_finite() && p.is_finite()).then_some((d, p));
+                };
+                let mut best: Option<(f64, Vec3)> = None;
+                let mut consider = |cand: Option<(f64, Vec3)>| {
+                    if let Some((d, p)) = cand {
+                        if best.is_none_or(|(bd, _)| d < bd) {
+                            best = Some((d, p));
+                        }
+                    }
+                };
+                for t in [lo, hi] {
+                    if let Some(p) = self.point(t) {
+                        let d = p.dist(q);
+                        if d.is_finite() && p.is_finite() {
+                            consider(Some((d, p)));
+                        }
+                    }
+                }
+                for i in 0..n_seg {
+                    let seg_lo = i as f64;
+                    let seg_hi = (i + 1) as f64;
+                    if seg_hi < lo || seg_lo > hi {
+                        continue;
+                    }
+                    let (Some(&p0), Some(&p1)) = (pts.get(i), pts.get(i + 1)) else {
+                        continue;
+                    };
+                    let u0 = (lo.max(seg_lo) - seg_lo).clamp(0.0, 1.0);
+                    let u1 = (hi.min(seg_hi) - seg_lo).clamp(0.0, 1.0);
+                    let a = p0 + (p1 - p0) * u0;
+                    let b = p0 + (p1 - p0) * u1;
+                    consider(segment_closest(a, b, q));
+                }
+                best
+            }
+            _ => self.closest_by_refinement(lo, hi, q),
+        }
+    }
+
+    fn closest_by_refinement(&self, lo: f64, hi: f64, q: Vec3) -> Option<(f64, Vec3)> {
+        const SAMPLES: usize = 64;
+        const STEPS: usize = 50;
+        let step = (hi - lo) / SAMPLES as f64;
+        let at = |t: f64| {
+            let p = self.point(t)?;
+            let d = p.dist(q);
+            (d.is_finite() && p.is_finite()).then_some((d, p))
+        };
+        let mut samples = [None; SAMPLES + 1];
+        let mut best: Option<(f64, Vec3)> = None;
+        for (k, slot) in samples.iter_mut().enumerate() {
+            let t = if k == SAMPLES {
+                hi
+            } else {
+                lo + step * k as f64
+            };
+            if let Some((d, p)) = at(t) {
+                *slot = Some(d);
+                if best.is_none_or(|(bd, _)| d < bd) {
+                    best = Some((d, p));
+                }
+            }
+        }
+        let ratio = 0.5 * (5.0_f64.sqrt() - 1.0);
+        for (k, slot) in samples.iter().enumerate() {
+            let Some(dk) = *slot else {
+                continue;
+            };
+            let le_prev = k
+                .checked_sub(1)
+                .and_then(|j| samples.get(j).copied().flatten())
+                .is_none_or(|d| dk <= d);
+            let le_next = samples
+                .get(k + 1)
+                .copied()
+                .flatten()
+                .is_none_or(|d| dk <= d);
+            if !(le_prev && le_next) {
+                continue;
+            }
+            let mut a = if k == 0 {
+                lo
+            } else {
+                lo + step * k.saturating_sub(1) as f64
+            };
+            let mut b = if k == SAMPLES {
+                hi
+            } else {
+                lo + step * (k + 1) as f64
+            };
+            let mut x = b - ratio * (b - a);
+            let mut y = a + ratio * (b - a);
+            let mut fx = at(x).map_or(f64::INFINITY, |(d, _)| d);
+            let mut fy = at(y).map_or(f64::INFINITY, |(d, _)| d);
+            for _ in 0..STEPS {
+                if fx <= fy {
+                    b = y;
+                    y = x;
+                    fy = fx;
+                    x = b - ratio * (b - a);
+                    fx = at(x).map_or(f64::INFINITY, |(d, _)| d);
+                } else {
+                    a = x;
+                    x = y;
+                    fx = fy;
+                    y = a + ratio * (b - a);
+                    fy = at(y).map_or(f64::INFINITY, |(d, _)| d);
+                }
+            }
+            for t in [0.5 * (a + b), a, b] {
+                if let Some((d, p)) = at(t) {
+                    if best.is_none_or(|(bd, _)| d < bd) {
+                        best = Some((d, p));
+                    }
+                }
+            }
+        }
+        best
+    }
+
     fn leader(&self, t: f64) -> Option<(Vec3, Vec3)> {
         match self {
             CurveEval::Polyline(p) => {
@@ -241,6 +417,19 @@ impl CurveEval {
             _ => None,
         }
     }
+}
+
+fn segment_closest(a: Vec3, b: Vec3, q: Vec3) -> Option<(f64, Vec3)> {
+    let ab = b - a;
+    let ab2 = ab.len2();
+    let u = if ab2 > 0.0 {
+        ((q - a).dot(ab) / ab2).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let foot = a + ab * u;
+    let d = foot.dist(q);
+    (d.is_finite() && foot.is_finite()).then_some((d, foot))
 }
 
 fn spline(knots: &[f64], ctrl: Vec<[f64; 4]>) -> Result<CurveEval, EvalError> {

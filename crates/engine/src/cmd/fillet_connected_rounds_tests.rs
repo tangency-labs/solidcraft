@@ -905,7 +905,7 @@ fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
         // app can record for it) within the pick's reach of both its ends (T-4536).
         let in_one_chain = || st.bodies.get(row.body).is_some_and(|b| one_tangent_chain(b, hit.q, &wholes.concat()));
         if chains > 1 && !(chained && in_one_chain()) {
-            return Err(bad(cmd, format!("[{}, {}, {}] {}", shown.x, shown.y, shown.z, tied_edges(chains, nearest))));
+            return Err(bad(cmd, format!("[{}, {}, {}] {}", shown.x, shown.y, shown.z, tied_edges(chains, nearest, nearest <= 1e-3))));
         }
         found.push((row.body, row.name.clone(), hit.q, shown, hit.d));
         out.push(hit.q);
@@ -1441,6 +1441,96 @@ fn fillet_preview_retries_certified_after_unretried_fast_refusal() {
         let ok_vol = valid_volume(&mut s, "Body1");
         assert!((ok_vol - preview_measure.volume).abs() < 1e-4, "OK {ok_vol} vs preview {}", preview_measure.volume);
     });
+}
+
+/// #32929 (T-6860): two parallel edges 0.25 µm apart do not meet. A point at the middle of either
+/// edge lies directly on that edge and 0.25 µm off the other, so it must resolve to that edge (and
+/// reach the kernel), never be refused as "where 2 edges meet". A point halfway between them is
+/// genuinely tied, and must say they are equally near rather than that they meet.
+#[test]
+fn issue_32929_pick_on_edge_near_sub_micrometre_parallel_edge() {
+    let setup = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "operation": "new"}));
+        run(&mut s, "solid.box", json!({"length": 2, "width": 10, "height": 5.99975, "corner": [0, 5, 4], "operation": "cut"}));
+        s
+    };
+
+    let s = setup();
+    let top_mid = [0.0, 10.0, 10.0];
+    let slot_mid = [0.0, 10.0, 9.99975];
+    let above_slot_corner = [0.0, 5.0, 10.0];
+    let float_noisy = [0.0, 10.0, 9.99975 + 2.8e-9];
+    let halfway = [0.0, 10.0, 9.999875];
+
+    // Points lying on either edge (including directly above the slot corner or with nanometre
+    // midpoint noise as in T-6860) resolve unambiguously for fillet, chamfer and dogbone, with or
+    // without tangent propagation.
+    for (cmd, size) in [("solid.fillet", "radius"), ("solid.chamfer", "distance"), ("solid.dogbone", "radius")] {
+        for pt in [top_mid, slot_mid, above_slot_corner, float_noisy] {
+            for tangent_chain in [true, false] {
+                let picks = super::edge_points(&s, &json!({"body": "Body1", "edges": [pt], size: 1, "tangent_chain": tangent_chain}), cmd)
+                    .unwrap_or_else(|e| panic!("{cmd} {pt:?} chain={tangent_chain}: {e}"));
+                assert_eq!(picks.points.len(), 1, "{cmd} {pt:?}");
+                assert_eq!(picks.points[0], Vec3::new(pt[0], pt[1], pt[2]), "{cmd} {pt:?}");
+            }
+        }
+        // A point halfway between the two parallel edges is genuinely tied, and says how far they
+        // are (0.125 µm) rather than falsely claiming the two edges meet.
+        let Err(e) = super::edge_points(&s, &json!({"body": "Body1", "edges": [halfway], size: 1}), cmd) else {
+            panic!("{cmd} halfway point must be refused as ambiguous");
+        };
+        let msg = e.to_string();
+        assert!(!msg.contains("edges meet"), "{cmd} halfway must not say edges meet: {msg}");
+        assert!(msg.contains("equally near 2 edges, 0.125 µm from each"), "{cmd} halfway message: {msg}");
+
+        // Real corners (box corner, slot corner, and a pick 0.2 µm off a box corner) still refuse
+        // as "where 3 edges meet".
+        for corner in [[0.0, 0.0, 10.0], [0.0, 5.0, 9.99975], [0.0, 0.0002, 10.0]] {
+            let Err(e) = super::edge_points(&s, &json!({"body": "Body1", "edges": [corner], size: 1}), cmd) else {
+                panic!("{cmd} corner {corner:?} must be refused");
+            };
+            let msg = e.to_string();
+            assert!(msg.contains("is where 3 edges meet"), "{cmd} corner {corner:?}: {msg}");
+        }
+    }
+
+    // End-to-end: the exact command from #32929 reaches the kernel (no "edges meet" refusal).
+    for pt in [top_mid, slot_mid] {
+        let mut s = setup();
+        let res = s.execute("solid.fillet", &json!({"body": "Body1", "edges": [pt], "radius": 1}));
+        if let Err(ref e) = res {
+            let msg = e.to_string();
+            assert!(!msg.contains("edges meet"), "end-to-end fillet at {pt:?} must not fail with edges meet: {msg}");
+            assert!(!msg.contains("invalid parameters"), "end-to-end fillet at {pt:?} must reach the kernel: {msg}");
+        }
+    }
+
+    // Concentric curved rims 0.25 µm apart at radius 20 mm, picked at the half-step angle π/512
+    // where 512 straight chords have ~0.38 µm sag: both edge_points and downstream blend_edges
+    // resolve to the exact picked rim rather than jumping to the neighbouring rim.
+    let mut stepped = Session::default();
+    run(&mut stepped, "solid.cylinder", json!({"radius": 20.00025, "height": 10, "operation": "new"}));
+    run(&mut stepped, "solid.cylinder", json!({"radius": 20.0, "height": 15, "operation": "join"}));
+    let theta = std::f64::consts::PI / 512.0;
+    let (sn, cs) = theta.det_sin_cos();
+    let inner_rim = [20.0 * cs, 20.0 * sn, 10.0];
+    let outer_rim = [20.00025 * cs, 20.00025 * sn, 10.0];
+    let state = stepped.model.state();
+    let body = &state.body("Body1").unwrap().body;
+    let picks_in = super::edge_points(&stepped, &json!({"body": "Body1", "edges": [inner_rim], "radius": 1}), "solid.fillet")
+        .expect("inner rim pick must be accepted");
+    let picks_out = super::edge_points(&stepped, &json!({"body": "Body1", "edges": [outer_rim], "radius": 1}), "solid.fillet")
+        .expect("outer rim pick must be accepted");
+    assert_eq!(picks_in.points, vec![Vec3::new(inner_rim[0], inner_rim[1], inner_rim[2])]);
+    assert_eq!(picks_out.points, vec![Vec3::new(outer_rim[0], outer_rim[1], outer_rim[2])]);
+    let e_in = solidcraft_kernel::blend_edges(body, &picks_in.points).unwrap()[0];
+    let e_out = solidcraft_kernel::blend_edges(body, &picks_out.points).unwrap()[0];
+    assert_ne!(e_in, e_out, "inner and outer concentric rims must resolve to distinct blend edges");
+    let d_in = solidcraft_kernel::picks::edge_distance(body, e_in, Vec3::from(inner_rim)).unwrap().unwrap();
+    let d_out = solidcraft_kernel::picks::edge_distance(body, e_out, Vec3::from(outer_rim)).unwrap().unwrap();
+    assert!(d_in < 1e-9, "inner rim blend_edges picked wrong edge (dist {d_in:e})");
+    assert!(d_out < 1e-9, "outer rim blend_edges picked wrong edge (dist {d_out:e})");
 }
 
 /// The cursor is 1.3 mm from B, outside A's 2 * 0.5 + 0.001 mm window.

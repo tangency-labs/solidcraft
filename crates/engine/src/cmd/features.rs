@@ -3728,18 +3728,56 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         // far from opposite). The pieces a seam splits one edge into are one edge, decided from
         // the exact record ([`solidcraft_doc::ModelBody::whole_edge`]): on a large body a short
         // piece is a single chord, which can lean far from the curve's tangent (#24659).
-        let nearest = hit.near.iter().map(|(d, ..)| *d).fold(f64::INFINITY, f64::min);
+        //
+        // A point lying squarely on one edge's interior while another non-meeting edge passes
+        // within a fraction of a micrometre of it resolves to the edge it lies on (#32929): a
+        // second edge ties only when it is equidistant within `eq_margin`, or when it shares an
+        // exact endpoint with a nearest edge within 1 µm of the pick (a corner or a sliver edge's
+        // adjacent rims, T-4536).
+        let nearest = hit.near.iter().filter(|(_, seam, ..)| !seam).map(|(d, ..)| *d).fold(f64::INFINITY, f64::min);
+        let eq_margin = (nearest * 0.1).clamp(1e-6, 1e-3);
+        const VTX_TOL: f64 = 1e-5;
+        let ends_of = |i: usize| -> Option<[Vec3; 2]> {
+            st.bodies.get(row.body).and_then(|b| exact_edge_ends(&b.body, i)).or_else(|| {
+                let (_, listed, _, mesh) = shapes.get(&row.body)?;
+                let pts = mesh.as_ref().map_or(listed, |m| &m.edges).get(i)?;
+                Some([*pts.first()?, *pts.last()?])
+            })
+        };
+        let end_near_pick = |p: &Vec3| solidcraft_kernel::points::points_meet((*p).into(), hit.q.into(), 1e-3).unwrap_or(false);
+        let ends_share_vertex = |a: Vec3, b: Vec3| solidcraft_kernel::points::points_meet(a.into(), b.into(), VTX_TOL).unwrap_or(false);
+        let nearest_ends: Vec<Vec3> = hit
+            .near
+            .iter()
+            .filter(|(d, seam, ..)| !seam && *d <= nearest + eq_margin)
+            .filter_map(|(_, _, _, i)| ends_of(*i))
+            .flatten()
+            .filter(end_near_pick)
+            .collect();
         let mut meeting: Vec<Option<Vec3>> = Vec::new();
         let mut wholes: Vec<Vec<usize>> = Vec::new();
-        for (_, _, dir, i) in hit.near.iter().filter(|(d, seam, ..)| !seam && *d <= nearest + 1e-3) {
-            if wholes.iter().any(|w| w.contains(i)) {
+        let mut whole_near_ends: Vec<Vec<Vec3>> = Vec::new();
+        for (d, _, dir, i) in hit.near.iter().filter(|(d, seam, ..)| !seam && *d <= nearest + 1e-3) {
+            let near_ends: Vec<Vec3> = ends_of(*i).into_iter().flatten().filter(end_near_pick).collect();
+            let meets_nearest = near_ends.iter().any(|p| nearest_ends.iter().any(|np| ends_share_vertex(*p, *np)));
+            if *d > nearest + eq_margin && !meets_nearest {
+                continue;
+            }
+            if let Some(pos) = wholes.iter().position(|w| w.contains(i)) {
+                if let Some(slot) = whole_near_ends.get_mut(pos) {
+                    slot.extend(near_ends);
+                }
                 continue;
             }
             wholes.push(
                 st.bodies.get(row.body).map_or_else(|| vec![*i], |b| running_on.entry(row.body).or_insert_with(|| b.running_on()).whole_edge(*i)),
             );
             meeting.push(*dir);
+            whole_near_ends.push(near_ends);
         }
+        let edges_meet = whole_near_ends.iter().enumerate().any(|(a, ends_a)| {
+            whole_near_ends.iter().skip(a + 1).any(|ends_b| ends_a.iter().any(|pa| ends_b.iter().any(|pb| ends_share_vertex(*pa, *pb))))
+        });
         let mut chains = 0usize;
         while let Some(dir) = meeting.pop() {
             chains += 1;
@@ -3754,7 +3792,7 @@ pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks
         // app can record for it) within the pick's reach of both its ends (T-4536).
         let in_one_chain = || st.bodies.get(row.body).is_some_and(|b| one_tangent_chain(b, hit.q, &wholes.concat()));
         if chains > 1 && !(chained && in_one_chain()) {
-            return Err(bad(cmd, format!("[{}, {}, {}] {}", shown.x, shown.y, shown.z, tied_edges(chains, nearest))));
+            return Err(bad(cmd, format!("[{}, {}, {}] {}", shown.x, shown.y, shown.z, tied_edges(chains, nearest, edges_meet))));
         }
         // Store the accepted edge point, not the nearby cursor position. In particular a
         // cursor outside the body's box must not make its freshly captured name untrusted.
@@ -3897,15 +3935,29 @@ pub(crate) fn edge_foot(body: &solidcraft_kernel::Body, index: usize, q: Vec3) -
     d.is_finite().then_some((d, foot))
 }
 
+/// Exact endpoints of edge `index` on its curve; `None` when the curve cannot be read.
+fn exact_edge_ends(body: &solidcraft_kernel::Body, index: usize) -> Option<[Vec3; 2]> {
+    let c = body.edge_curve(index)?;
+    let [t0, t1] = c.interval();
+    if !(t0.is_finite() && t1.is_finite()) {
+        return None;
+    }
+    let a = c.point(t0)?;
+    let b = c.point(t1)?;
+    (a.x.is_finite() && a.y.is_finite() && a.z.is_finite() && b.x.is_finite() && b.y.is_finite() && b.z.is_finite()).then_some([a, b])
+}
+
 /// What a pick is refused with when `chains` edges are as near to it as each other, `nearest` mm
-/// away. Edges meet at a point they share. A pick off them all is only as near to each, and they
-/// need not meet anywhere: the two edges of a thin wall, picked from between them (#12906). The
-/// refusal then says how far they are.
-fn tied_edges(chains: usize, nearest: f64) -> String {
-    if nearest > 1e-3 {
+/// away. Edges meet at a shared vertex (`edges_meet`). A pick equally near edges that do not meet
+/// there (the two edges of a thin wall picked from between them, #12906, or two sub-micrometre
+/// parallel edges picked from between them, #32929) says how far they are.
+fn tied_edges(chains: usize, nearest: f64, edges_meet: bool) -> String {
+    if edges_meet {
+        format!("is where {chains} edges meet: give a point along one edge, such as its midpoint")
+    } else if nearest >= 1e-3 {
         format!("is equally near {chains} edges, {nearest:.3} mm from each: give a point on one of them, such as its midpoint")
     } else {
-        format!("is where {chains} edges meet: give a point along one edge, such as its midpoint")
+        format!("is equally near {chains} edges, {:.3} µm from each: give a point on one of them, such as its midpoint", nearest * 1000.0)
     }
 }
 
