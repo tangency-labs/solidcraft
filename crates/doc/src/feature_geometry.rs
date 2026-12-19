@@ -106,6 +106,7 @@ impl FeatureKind {
             FeatureKind::SurfaceTrim { .. } => &["tool"],
             FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } => &["a", "b"],
             FeatureKind::Hole { .. } => &["position", "to"],
+            FeatureKind::HoleSeries { .. } => &["source.faces"],
             FeatureKind::Boss { .. } | FeatureKind::SnapFit { .. } | FeatureKind::Rest { .. } => &["position"],
             FeatureKind::Thread { .. } => &["face", "up_to"],
             FeatureKind::ShaftSpline { .. } => &["shaft", "shaft_start", "bore", "bore_start"],
@@ -181,8 +182,9 @@ impl FeatureKind {
     }
 
     /// The body a face point slot picks a face of, when each slot names its own body: a Thread's
-    /// target faces, Split Face across bodies, and the `a` and `b` faces of Surface Fillet and Surface Chamfer. The point is
-    /// named, and found again, on that body only.
+    /// target faces, Split Face across bodies, the `a` and `b` faces of Surface Fillet and Surface
+    /// Chamfer, and the round holes a Hole Series follows (one that names no body finds its face on
+    /// any). The point is named, and found again, on that body only.
     pub fn face_slot_body(&self, slot: usize) -> Option<&str> {
         match self {
             FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => match slot {
@@ -190,6 +192,9 @@ impl FeatureKind {
                 1 => Some(b.body.0.as_str()),
                 _ => None,
             },
+            FeatureKind::HoleSeries { source: crate::HoleSeriesSource::CylinderFaces { faces, .. }, .. } => {
+                faces.get(slot).and_then(|f| f.body.as_deref())
+            }
             FeatureKind::SplitFace { face_bodies, tool, .. } if !face_bodies.is_empty() => {
                 if slot == face_bodies.len() {
                     tool.as_ref().map(|tool| tool.body.as_ref())

@@ -816,6 +816,8 @@ mod drafting_profile_tests;
 #[cfg(test)]
 mod feature_walk_tests;
 #[cfg(test)]
+mod hole_series_tests;
+#[cfg(test)]
 mod living_hinge_tests;
 #[cfg(test)]
 mod named_projection_tests;

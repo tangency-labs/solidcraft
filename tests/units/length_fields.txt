@@ -1374,6 +1374,17 @@ solid.hole .to.plane<Plane>.origin<PointExpr3>.x LengthExpr
 solid.hole .to.plane<Plane>.origin<PointExpr3>.y LengthExpr
 solid.hole .to.plane<Plane>.origin<PointExpr3>.z LengthExpr
 solid.hole .to.plane<Plane>.origin<PointExpr3>[] LengthExpr
+solid.hole_series .faces[]<FaceParam> Point3
+solid.hole_series .faces[]<FaceParam>.point Point3
+solid.hole_series .stages[]<HoleSeriesStageParam>.bridge LengthExpr
+solid.hole_series .stages[]<HoleSeriesStageParam>.cb_depth LengthExpr
+solid.hole_series .stages[]<HoleSeriesStageParam>.cb_diameter LengthExpr
+solid.hole_series .stages[]<HoleSeriesStageParam>.cs_diameter LengthExpr
+solid.hole_series .stages[]<HoleSeriesStageParam>.depth LengthExpr
+solid.hole_series .stages[]<HoleSeriesStageParam>.diameter LengthExpr
+solid.hole_series .stages[]<HoleSeriesStageParam>.ease_out<ThreadRunout> LengthExpr
+solid.hole_series .stages[]<HoleSeriesStageParam>.head_gap LengthExpr
+solid.hole_series .stages[]<HoleSeriesStageParam>.thread_depth LengthExpr
 solid.living_hinge .anchor PointExpr3
 solid.living_hinge .anchor<PointExpr3>.x LengthExpr
 solid.living_hinge .anchor<PointExpr3>.y LengthExpr

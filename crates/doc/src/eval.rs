@@ -4468,6 +4468,11 @@ fn param_names(f: &Feature) -> Vec<String> {
         FeatureKind::Thread { designation: Some(e), .. } | FeatureKind::Hole { thread: Some(e), .. } => {
             names.extend(crate::params::thread_size_references(e));
         }
+        FeatureKind::HoleSeries { stages, .. } => {
+            for e in stages.iter().filter_map(|stage| stage.thread.as_ref()) {
+                names.extend(crate::params::thread_size_references(e));
+            }
+        }
         _ => {}
     }
     names.sort();
@@ -9954,6 +9959,15 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             frame = doc.feature(sp.sketch.0).map(|s| doc.component_transform(s.component));
             reads.drawn_targets(st, f);
         }
+        // A hole series drills the bodies of its stages where they are shown, in its sketch's
+        // frame, or in its own for the round holes it follows (#23888).
+        FeatureKind::HoleSeries { .. } => {
+            frame = hole_series::frame_component(doc, f).map(|c| doc.component_transform(c));
+            match st {
+                Some(st) => reads.targets(st, f, &hole_series::involved(&f.kind)),
+                None => reads.all = true,
+            }
+        }
         // And a rib, which is built against the bodies where its sketch is drawn (#17655).
         FeatureKind::Rib { sketch, .. } => {
             frame = doc.feature(sketch.0).map(|s| doc.component_transform(s.component));
@@ -14438,7 +14452,11 @@ fn note_press_in_hardware(doc: &Document, before: &ModelState, after: &mut Model
 /// of bodies copies them.
 fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
     match &f.kind {
-        FeatureKind::Hole { .. } | FeatureKind::Chamfer { .. } | FeatureKind::VertexChamfer { .. } | FeatureKind::Fillet { .. } => true,
+        FeatureKind::Hole { .. }
+        | FeatureKind::HoleSeries { .. }
+        | FeatureKind::Chamfer { .. }
+        | FeatureKind::VertexChamfer { .. }
+        | FeatureKind::Fillet { .. } => true,
         FeatureKind::Extrude { operation, .. }
         | FeatureKind::Revolve { operation, .. }
         | FeatureKind::Box { operation, .. }
@@ -19735,11 +19753,13 @@ fn hole_position(vals: &BTreeMap<String, Value>, position: &crate::FacePick, at:
 //
 // A hole drilled across a pocket or a slot leaves its wall in pieces along the axis (#13505):
 // every piece the hole reaches (`reach`, its depth from `entry`) is returned, nearest the entry
-// first, each as (its start and end from the entry along `inward`, a point on it).
-fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, reach: f64) -> Vec<(f64, f64, Vec3)> {
+// first, each as (its start and end from the entry along `inward`, a point on it). With `only`,
+// the walls of that body alone count: a hole series drills coaxial bodies, and a neighbour's bore
+// of the same size is not the wall its stage threads (#23888).
+fn parallel_tapped_wall(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, reach: f64, only: Option<&str>) -> Vec<(f64, f64, Vec3)> {
     let tol = (radius * 1e-6).max(1e-6);
     let mut walls: Vec<(f64, f64, Vec3)> = Vec::new();
-    for body in &st.bodies {
+    for body in st.bodies.iter().filter(|b| only.is_none_or(|name| b.name == name)) {
         // A wall found lies on the line through `entry` along `inward`, give or take its radius
         // (and the slant its axis may have off `inward` over the body's distance), and its
         // faces lie in the body's exact box: a body whose box that line misses by more holds
@@ -31363,6 +31383,8 @@ pub mod cell_grid;
 mod form_offset;
 #[path = "eval_frame.rs"]
 pub(crate) mod frame_member;
+#[path = "eval_hole_series.rs"]
+mod hole_series;
 #[path = "eval_living_hinge.rs"]
 pub mod living_hinge;
 #[path = "eval_loft_shape.rs"]
@@ -31383,7 +31405,8 @@ pub(crate) mod tab_slot;
 /// Cuts or lists a tapped hole's thread at `spots`, drilled along `dir` as deep as `reaches`
 /// (measured before the hole was cut). `id` names the thread's faces. A `copy` whose spot
 /// has no bore wall missed the material and is skipped; one whose wall cannot take the thread
-/// is left unthreaded and counted in the result. A thread whose depth runs past the wall it
+/// is left unthreaded and counted in the result. With `only`, the thread goes on the wall of that
+/// body alone ([`parallel_tapped_wall`]). A thread whose depth runs past the wall it
 /// reaches threads that whole wall and sets `short` to that depth and the wall's length, for a warning.
 #[allow(clippy::too_many_arguments)]
 fn hole_threads(
@@ -31397,7 +31420,8 @@ fn hole_threads(
     reaches: &[f64],
     copy: bool,
     collect: Option<&mut TapBatch>,
-    short: &std::cell::Cell<Option<(f64, f64)>>,
+    only: Option<&str>,
+    short: Option<&std::cell::Cell<Option<(f64, f64)>>>,
 ) -> Result<usize> {
     let FeatureKind::Hole { thread: Some(d), thread_depth, diameter, hand, thread_class, modeled, ease_out, half_turn_flanks, .. } = &src.kind else {
         return Ok(0);
@@ -31430,7 +31454,7 @@ fn hole_threads(
         // (#3130: an M5 hole in a part narrower than its drill).
         let guessed = walls.is_empty();
         let on_wall = |st: &ModelState, wall: Vec3, ask: &thread::ThreadAsk| {
-            thread_on(st, id, wall, ask).map_err(|e| match e {
+            thread_on_body(st, id, only, wall, ask).map_err(|e| match e {
                 DocError::Invalid(why) if guessed && why == thread::NO_CYLINDER => DocError::Invalid(format!(
                     "the hole leaves no wall to thread: no Ø{} mm cylindrical wall is left around it, as when the part is narrower than the drill there",
                     show_mm(2.0 * drill)
@@ -31467,6 +31491,7 @@ fn hole_threads(
             let reached = stop.and_then(|s| walls.iter().rev().find(|w| s > w.0));
             if let (Some(depth), Some((_, end, _))) = (thread_depth, reached)
                 && depth > end - first + 1e-9
+                && let Some(short) = short
             {
                 short.set(Some((depth, end - first)));
             }
@@ -31495,7 +31520,9 @@ fn hole_threads(
         if let Some(depth) = thread_depth {
             let useful = |t: &ThreadInfo| (t.axis_point + t.axis * t.start - p).dot(dir).max((t.axis_point + t.axis * t.end - p).dot(dir));
             let available = threads.last().map_or(0.0, |t| useful(t) - first);
-            if depth > available + 1e-9 {
+            if depth > available + 1e-9
+                && let Some(short) = short
+            {
                 short.set(Some((depth, available)));
             }
             // Stop `depth` past the first wall's start in the drilling direction,
@@ -31526,7 +31553,7 @@ fn hole_threads(
             None => &mut own,
         };
         for &(p, reach) in &spots {
-            let walls = parallel_tapped_wall(st, p, dir, r, reach);
+            let walls = parallel_tapped_wall(st, p, dir, r, reach, only);
             if copy && walls.is_empty() {
                 continue;
             }
@@ -31548,7 +31575,7 @@ fn hole_threads(
     }
     let mut skipped = 0;
     for (p, reach) in spots {
-        let walls = parallel_tapped_wall(st, p, dir, r, reach);
+        let walls = parallel_tapped_wall(st, p, dir, r, reach, only);
         if copy && walls.is_empty() {
             continue;
         }
@@ -31606,7 +31633,7 @@ fn hole_threads_copies(
         let mut batch = TapBatch::default();
         for (on, reach) in axes.iter().zip(reaches) {
             if let Some((_, d)) = on.first() {
-                hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, Some(&mut batch), short)?;
+                hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, Some(&mut batch), None, Some(short))?;
             }
         }
         if !batch.failed
@@ -31620,7 +31647,7 @@ fn hole_threads_copies(
     let mut unthreaded = 0;
     for (on, reach) in axes.iter().zip(reaches) {
         if let Some((_, d)) = on.first() {
-            unthreaded += hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, None, short)?;
+            unthreaded += hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, None, None, Some(short))?;
         }
     }
     Ok(unthreaded)
@@ -31633,7 +31660,7 @@ enum Tapped {
 
 #[path = "eval_thread.rs"]
 mod thread;
-use thread::thread_on;
+use thread::thread_on_body;
 pub use thread::{
     THREAD_CLEARANCE_COSMETIC, THREAD_CLEARANCE_NEGATIVE, THREAD_CLEARANCE_TAPER, THREAD_OFFSET_NEGATIVE, THREAD_OFFSET_WITH_TIP, ThreadInfo,
     suggested_thread, suggested_thread_in,
@@ -34163,6 +34190,7 @@ fn eval_feature_kind(
             st.tab_slots.insert(f.id, report);
             Ok(())
         }
+        FeatureKind::HoleSeries { .. } => hole_series::eval(doc, vals, f, st, warning),
         FeatureKind::Hole { thread, thread_depth, thread_class, modeled, ease_out, depth, to, position_in_component, .. } => {
             if st.bodies.is_empty() {
                 return Err(empty_boolean_targets(doc, st, f, &[], f.participants.is_empty()));
@@ -34291,7 +34319,8 @@ fn eval_feature_kind(
             // A wall that is there but cannot take the thread leaves the hole unthreaded: say so,
             // as the copies of a tapped hole do.
             let short = std::cell::Cell::new(None);
-            let unthreaded = hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None, &short)?;
+            let unthreaded =
+                hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None, None, Some(&short))?;
             warn_short_thread(warning, short.get());
             if unthreaded > 0 {
                 // The wording follows the spot count: one unthreaded spot of several is not the
@@ -37147,6 +37176,7 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
 fn tools_component(doc: &Document, f: &Feature) -> Option<u64> {
     match &f.kind {
         FeatureKind::Hole { points: Some(sp), .. } => doc.feature(sp.sketch.0).map(|s| s.component),
+        FeatureKind::HoleSeries { .. } => hole_series::frame_component(doc, f),
         FeatureKind::Rib { sketch, .. } => doc.feature(sketch.0).map(|s| s.component),
         // An Emboss with no picked face raises its profiles from its sketch's plane, in that
         // sketch's frame; one on a picked face places them on the face itself.
@@ -37349,7 +37379,7 @@ pub fn face_point_names(doc: &Document, st: &ModelState, kind: &FeatureKind, com
         }
         return Ok(names);
     }
-    if matches!(kind, FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. })
+    if matches!(kind, FeatureKind::SurfaceFillet { .. } | FeatureKind::SurfaceChamfer { .. } | FeatureKind::HoleSeries { .. })
         || matches!(kind, FeatureKind::SplitFace { face_bodies, .. } if !face_bodies.is_empty())
         || thread_target_bodies(doc, st, kind)?.is_some()
     {

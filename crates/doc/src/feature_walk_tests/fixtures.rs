@@ -166,6 +166,20 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
             h["hardware"] = json!({"kind": "stud", "thread": "M3", "length": "hole.hardware_length", "part": "stud.m3"});
             h
         }),
+        (
+            "hole_series_sketch",
+            json!({"type": "hole_series", "source": {"type": "sketch_points", "points": {"sketch": 3, "ids": ["p"]}}, "stages": [
+                {"body": "B", "diameter": "hole_series.diameter", "depth": "hole_series.depth",
+                    "hole": {"type": "counterbore", "cb_diameter": "hole_series.cb_diameter", "cb_depth": "hole_series.cb_depth"},
+                    "thread": "M6", "thread_depth": "hole_series.thread_depth"},
+                {"body": "B", "diameter": "hole_series.diameter2",
+                    "hole": {"type": "countersink", "cs_diameter": "hole_series.cs_diameter", "cs_angle": "hole_series.cs_angle"}}]}),
+        ),
+        (
+            "hole_series_faces",
+            json!({"type": "hole_series", "source": {"type": "cylinder_faces", "faces": [{"face": o, "body": "B"}, {"face": o}], "flip": true},
+                "stages": [{"body": "B", "diameter": "hole_series.diameter", "depth": "hole_series.depth"}]}),
+        ),
         ("thread", json!({"type": "thread", "face": o, "length": "thread.length"})),
         // A clearance (#4087) is walked after the chamfer inputs: names and `dN` parameters go by
         // position, so the inputs a build before it knew keep theirs.

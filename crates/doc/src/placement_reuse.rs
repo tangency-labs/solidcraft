@@ -1272,6 +1272,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::SurfaceChamfer { .. }
         | FeatureKind::MeshConvert { .. }
         | FeatureKind::MeshReduce { .. }
+        | FeatureKind::HoleSeries { .. }
         | FeatureKind::Repair { .. } => false,
     }
 }

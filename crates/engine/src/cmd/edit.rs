@@ -2373,6 +2373,23 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         s.flush_deferred_edits();
         super::tab_slot::check(s, &s.model.state_before(id), &nf.kind)?;
     }
+    // A Hole Series refuses, before evaluation, what its command refuses, unless unbuilt
+    // features sit ahead of the history marker: then scalar/option edits still proceed while
+    // stage-body or axis-source edits are refused because their bodies cannot be resolved.
+    if let FeatureKind::HoleSeries { source, stages } = &nf.kind {
+        if unbuilt_before {
+            if let FeatureKind::HoleSeries { source: old_source, stages: old_stages } = &f.kind {
+                let stages_changed = old_stages.len() != stages.len() || old_stages.iter().zip(stages.iter()).any(|(a, b)| a.body != b.body);
+                if stages_changed || old_source != source {
+                    return Err(picks_past_marker(cmd, &f.name, "stage bodies and axes"));
+                }
+            }
+            super::hole_series::check_with_model(s, &s.model.state_before(id), &nf.kind, false)?;
+        } else {
+            s.flush_deferred_edits();
+            super::hole_series::check(s, &s.model.state_before(id), &nf.kind)?;
+        }
+    }
     // A plate the edit adds gets its key here, as the command gives one: from `next_plate_key`,
     // which never goes back, so no key is handed out twice in the life of the feature.
     if let (FeatureKind::TabSlot { next_plate_key: old, .. }, FeatureKind::TabSlot { tab_plates, slot_plates, next_plate_key, .. }) =
@@ -4475,6 +4492,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .chain(super::cell_grid::COMMANDS)
         .chain(super::living_hinge::COMMANDS)
         .chain(super::tab_slot::COMMANDS)
+        .chain(super::hole_series::COMMANDS)
         .chain(super::shaft_spline::COMMANDS)
         .chain(super::vertex_chamfer::COMMANDS)
         .chain(super::construct::COMMANDS)

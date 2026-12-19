@@ -17003,7 +17003,7 @@ fn a_tapped_wall_reads_only_the_faces_on_its_axis() {
     let (mut before, mut after) = (0, 0);
     for &(c, r) in &holes {
         let (entry, inward) = (c + Vec3::Z * 10.0, -Vec3::Z);
-        let (walls, work) = measure(|| super::parallel_tapped_wall(&st, entry, inward, r, 10.0));
+        let (walls, work) = measure(|| super::parallel_tapped_wall(&st, entry, inward, r, 10.0, None));
         let (old, read) = tapped_wall_before(&st, entry, inward, r, 10.0);
         assert_eq!(wall_bits(&walls), wall_bits(&old), "the hole at {c:?}");
         assert!(!walls.is_empty(), "the hole at {c:?} finds its wall");
@@ -17070,7 +17070,7 @@ fn a_tapped_wall_is_found_as_before() {
     }
     let mut found = 0;
     for (entry, inward, radius, reach) in asks {
-        let walls = super::parallel_tapped_wall(&st, entry, inward, radius, reach);
+        let walls = super::parallel_tapped_wall(&st, entry, inward, radius, reach, None);
         let (old, _) = tapped_wall_before(&st, entry, inward, radius, reach);
         assert_eq!(walls.len(), old.len(), "at {entry:?} along {inward:?}, radius {radius}, reach {reach}");
         for ((lo, hi, p), (old_lo, old_hi, old_p)) in walls.iter().zip(&old) {
@@ -17107,7 +17107,7 @@ fn tapped_wall_extent_ignores_reference_triangles() {
     let mut st = (*model.state()).clone();
     let (centre, radius) = holes[0];
     let entry = centre + Vec3::Z * 10.0;
-    let expected = super::parallel_tapped_wall(&st, entry, -Vec3::Z, radius, 10.0);
+    let expected = super::parallel_tapped_wall(&st, entry, -Vec3::Z, radius, 10.0, None);
     assert_eq!(expected.len(), 1);
     assert_eq!((expected[0].0, expected[0].1), (3.0, 10.0));
     for body in &mut st.bodies {
@@ -17124,7 +17124,7 @@ fn tapped_wall_extent_ignores_reference_triangles() {
         mesh.tri_face = mesh.tri_face.into_iter().zip(&keep).filter_map(|(f, keep)| keep.then_some(f)).collect();
         body.mesh = Arc::new(std::sync::OnceLock::from(Arc::new(mesh)));
     }
-    assert_eq!(wall_bits(&super::parallel_tapped_wall(&st, entry, -Vec3::Z, radius, 10.0)), wall_bits(&expected));
+    assert_eq!(wall_bits(&super::parallel_tapped_wall(&st, entry, -Vec3::Z, radius, 10.0, None)), wall_bits(&expected));
     assert!(tapped_wall_before(&st, entry, -Vec3::Z, radius, 10.0).0.is_empty());
 }
 
