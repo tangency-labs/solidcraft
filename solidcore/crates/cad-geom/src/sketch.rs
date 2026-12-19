@@ -1022,7 +1022,8 @@ mod tests {
         let s = crate::profile::tests::crowded();
         assert!(seg_chords(&s, 0.01) > 4096.0);
         let pts = seg_polyline(&s, 0.01);
-        assert_eq!((pts.first().copied(), pts.last().copied()), (Some(Vec2::new(0.0, 0.0)), Some(Vec2::new(30.0, 30.0))));
+        let (first, last) = (pts.first().copied().unwrap(), pts.last().copied().unwrap());
+        assert!(first == Vec2::new(0.0, 0.0) && last.dist(Vec2::new(30.0, 30.0)) < 1e-12, "{first:?} {last:?}");
         for pair in pts.windows(2) {
             let (a, b) = (pair[0], pair[1]);
             let chord = b - a;

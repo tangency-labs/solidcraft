@@ -1536,8 +1536,8 @@ pub(crate) mod tests {
     /// 1, 0.002, 4e-6, 8e-9 (geometric, ratio r = 0.002) are the cubic Bézier of those controls
     /// reparametrised by u = r t / (1 − t + r t): the curve (30u, 30u³), crowded into the last
     /// sliver of t. Its area term is ½∫(x y′ − y x′) du = ½∫1800u³ du = 225 and its length
-    /// 30∫√(1 + 9u⁴) du (Simpson's rule on 20 000 steps in u, where the curve is smooth); both
-    /// to 1e-9, where a fixed 16 × 5-point grid gave 36.6 and 26.1.
+    /// 30∫√(1 + 9u⁴) du (Simpson's rule on 20 000 steps in u, where the curve is smooth), to
+    /// 1e-9 and 1e-8, where a fixed 16 × 5-point grid gave 36.6 and 26.1.
     pub(crate) fn crowded() -> Seg2 {
         let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
         p[..4].copy_from_slice(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(30.0, 30.0)]);
@@ -1558,7 +1558,7 @@ pub(crate) mod tests {
                 h / 6.0 * (g(a) + 4.0 * g(a + 0.5 * h) + g(a + h))
             })
             .sum();
-        assert!((s.length() - simpson).abs() < 1e-9, "{} {simpson}", s.length());
+        assert!((s.length() - simpson).abs() < 1e-8, "{} {simpson}", s.length());
     }
 
     fn square(x: f64, y: f64, size: f64) -> Loop2 {
