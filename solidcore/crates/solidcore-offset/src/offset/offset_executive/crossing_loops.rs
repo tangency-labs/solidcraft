@@ -968,44 +968,74 @@ fn loop_crosses_itself(
         let curve_a = edge_curve(b, *e_a)?;
         for (e_b, ivl_b, ends_b, tol_b) in edges.iter().skip(i + 1) {
             let curve_b = edge_curve(b, *e_b)?;
-            let solutions = match curve_a.global_curve_intersect(
+            if curves_cross(
                 kernel,
-                ivl_a,
-                curve_b,
-                ivl_b,
+                (curve_a, ivl_a, ends_a, *tol_a),
+                (curve_b, ivl_b, ends_b, *tol_b),
                 tol,
-                &CurveIntersectOptions::<NoObject>::default(),
-            ) {
-                Ok(solutions) => solutions,
-                Err(e) if e.is_cancelled() => return Err(e),
-                Err(_) => continue,
-            };
-            let near = 10.0 * tol.max(*tol_a).max(*tol_b);
-            for solution in solutions.as_slice() {
-                if solution.solution_type != SolutionType::SingleValue {
-                    continue;
-                }
-                let (t_a, t_b) = (solution.start.param(0)?, solution.start.param(1)?);
-                let p = curve_a.evaluate_point(kernel, t_a)?;
-                if ends_a
-                    .iter()
-                    .chain(ends_b.iter())
-                    .any(|end| p.distance(*end) <= near)
-                {
-                    continue;
-                }
-                let tangent = |c: &Curve, t: f64| -> Result<Option<Vec3>> {
-                    Ok(c.evaluate(kernel, t, 1, false, false)?.get(1).copied())
-                };
-                let (Some(d_a), Some(d_b)) = (tangent(curve_a, t_a)?, tangent(curve_b, t_b)?)
-                else {
-                    continue;
-                };
-                let lengths = d_a.length() * d_b.length();
-                if lengths > 0.0 && d_a.cross(d_b).length() > sine * lengths {
-                    return Ok(true);
-                }
+                sine,
+            )? {
+                return Ok(true);
             }
+        }
+    }
+    Ok(false)
+}
+
+/// A curve over an interval, its two end points and its edge's tolerance, as
+/// [`curves_cross`] reads it.
+pub(super) type CurveSpan<'a> = (&'a Curve, &'a Extent1d, &'a [Point3; 2], f64);
+
+/// (not upstream, #25013; #34749) Whether two curves, each over its interval, cross: they
+/// meet at a single point (within `tol`) more than ten times the larger of `tol` and both
+/// tolerances from every end of both, where their tangents make more than the angle whose
+/// sine is `sine`. A search that fails (other than by cancellation) finds no crossing.
+///
+/// # Errors
+///
+/// A cancellation; those of the curves' evaluations.
+pub(super) fn curves_cross(
+    kernel: &Kernel,
+    (curve_a, ivl_a, ends_a, tol_a): CurveSpan<'_>,
+    (curve_b, ivl_b, ends_b, tol_b): CurveSpan<'_>,
+    tol: f64,
+    sine: f64,
+) -> Result<bool> {
+    let solutions = match curve_a.global_curve_intersect(
+        kernel,
+        ivl_a,
+        curve_b,
+        ivl_b,
+        tol,
+        &CurveIntersectOptions::<NoObject>::default(),
+    ) {
+        Ok(solutions) => solutions,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(false),
+    };
+    let near = 10.0 * tol.max(tol_a).max(tol_b);
+    for solution in solutions.as_slice() {
+        if solution.solution_type != SolutionType::SingleValue {
+            continue;
+        }
+        let (t_a, t_b) = (solution.start.param(0)?, solution.start.param(1)?);
+        let p = curve_a.evaluate_point(kernel, t_a)?;
+        if ends_a
+            .iter()
+            .chain(ends_b.iter())
+            .any(|end| p.distance(*end) <= near)
+        {
+            continue;
+        }
+        let tangent = |c: &Curve, t: f64| -> Result<Option<Vec3>> {
+            Ok(c.evaluate(kernel, t, 1, false, false)?.get(1).copied())
+        };
+        let (Some(d_a), Some(d_b)) = (tangent(curve_a, t_a)?, tangent(curve_b, t_b)?) else {
+            continue;
+        };
+        let lengths = d_a.length() * d_b.length();
+        if lengths > 0.0 && d_a.cross(d_b).length() > sine * lengths {
+            return Ok(true);
         }
     }
     Ok(false)

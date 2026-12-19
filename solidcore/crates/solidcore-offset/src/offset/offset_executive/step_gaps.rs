@@ -1346,6 +1346,11 @@ impl OffsetExecutive {
                 },
             }
         };
+        // (#34749 review) A bridge chosen by samples joins the right ends on the face, but it
+        // could still cross another edge of the face between them; one that does is refused.
+        if bridge.is_some() && Self::bridge_crosses_face(kernel, b, f, e, &segment, tol)? {
+            return Err(self.loop_gap_uncertified(original, f));
+        }
         curve.join_with(kernel, !at_curve_start, &mut segment, true, Some(tol))?;
 
         // Where they join: the parameter of the gap end on the joined curve.
@@ -1418,6 +1423,62 @@ impl OffsetExecutive {
         } else {
             (gap_end, vertex_point, reversed(bridge)?)
         }))
+    }
+
+    /// (#34749 review) Whether `segment`, the bridge about to be joined to edge `e` of face `f`,
+    /// crosses any other edge of the face's loops ([`super::crossing_loops::curves_cross`],
+    /// crossings at the ends left out, so the edges it meets at the vertex and the gap end do
+    /// not count).
+    ///
+    /// # Errors
+    ///
+    /// A cancellation; those of the topology queries and the curves' evaluations.
+    fn bridge_crosses_face(
+        kernel: &Kernel,
+        b: &Brep,
+        f: FaceId,
+        e: EdgeId,
+        segment: &BSplineCurve,
+        tol: f64,
+    ) -> Result<bool> {
+        let sine = det::sin(crate::geom::tol::ANG_TOL_DEG.to_radians());
+        let bridge = Curve::from(segment.clone());
+        let bridge_ivl = bridge.natural_interval();
+        let bridge_ends = [
+            bridge.evaluate_point(kernel, bridge_ivl.min())?,
+            bridge.evaluate_point(kernel, bridge_ivl.max())?,
+        ];
+        let fu = face2::upward_faceuse(b, f)?.ok_or_else(|| null("face without face use"))?;
+        let mut seen: Vec<EdgeId> = vec![e];
+        for lu in b.faceuse(fu)?.loopuses.clone() {
+            for other in eu::loopuse_edgeuses(b, lu)? {
+                let Some(o) = eu::edge(b, other)? else {
+                    continue;
+                };
+                if seen.contains(&o) {
+                    continue;
+                }
+                seen.push(o);
+                let Some(curve) = b.edge(o)?.curve.as_ref() else {
+                    continue;
+                };
+                let ivl = b.edge(o)?.interval;
+                let ends = [
+                    curve.evaluate_point(kernel, ivl.min())?,
+                    curve.evaluate_point(kernel, ivl.max())?,
+                ];
+                if super::crossing_loops::curves_cross(
+                    kernel,
+                    (&bridge, &bridge_ivl, &bridge_ends, tol),
+                    (curve, &ivl, &ends, b.edge(o)?.tolerance),
+                    tol,
+                    sine,
+                )? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// (#29124) The original edge uses related to the uses of offset edge `from`, related

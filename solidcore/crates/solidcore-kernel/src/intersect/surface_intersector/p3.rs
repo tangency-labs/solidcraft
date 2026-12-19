@@ -1053,12 +1053,15 @@ impl SurfaceIntersector<'_> {
                             continue;
                         }
                         // the start point's own gap between the two surfaces, measured at the
-                        // UVs it keeps: `use_boundary_point` stores the larger of it and the
-                        // solution's value as its deviation, so the deviation bounds the gap
-                        // whichever parameter was taken (#34749 review)
-                        if let Some(gap) = ignored(self.gap_at(k, [this, other], uvs))? {
-                            tsp.deviation = gap;
-                        }
+                        // UVs it keeps, with its rounding: `use_boundary_point` stores the
+                        // larger of it and the solution's value as its deviation, so the
+                        // deviation bounds the gap whichever parameter was taken; a gap that
+                        // cannot be measured gives no bound, and the point is not taken
+                        // (#34749 review)
+                        let Some(gap) = ignored(self.gap_at(k, [this, other], uvs))? else {
+                            continue;
+                        };
+                        tsp.deviation = gap;
 
                         self.use_boundary_point(
                             k,
@@ -1406,8 +1409,14 @@ impl SurfaceIntersector<'_> {
             < (surface.evaluate_point(k, was)? - there).length())
     }
 
-    /// (#34749) The distance between surface `this`'s point and surface `other`'s point at their
-    /// UVs in `uvs`.
+    /// (#34749) Units of rounding (`EFF_ZERO` at the points' size) a measured gap is allowed
+    /// for: two surface evaluations and a distance, each a few roundings, with room to spare.
+    const GAP_ROUNDINGS: f64 = 16.0;
+
+    /// (#34749) A bound on the distance between surface `this`'s point and surface `other`'s
+    /// point at their UVs in `uvs`: the distance computed, plus the rounding of the two
+    /// evaluations and of the distance at the points' size (`EFF_ZERO` of it, the kernel's
+    /// unit of rounding, as the curve classifier's seam bound counts it).
     ///
     /// # Errors
     ///
@@ -1415,7 +1424,8 @@ impl SurfaceIntersector<'_> {
     fn gap_at(&self, k: &Kernel, [this, other]: [SrfIndex; 2], uvs: [Point2; 2]) -> Result<f64> {
         let p = self.surface(this).evaluate_point(k, *at(&uvs, this))?;
         let q = self.surface(other).evaluate_point(k, *at(&uvs, other))?;
-        Ok((p - q).length())
+        let size = max2(1.0, max2(p.length(), q.length()));
+        Ok((p - q).length() + Self::GAP_ROUNDINGS * EFF_ZERO * size)
     }
 
     fn boundary_parameter(
