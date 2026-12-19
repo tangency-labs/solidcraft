@@ -5385,11 +5385,31 @@ fn a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there() {
     assert_eq!(b.solid_count().unwrap(), 1);
     assert_eq!(b.counts().unwrap(), [12, 28, 18]);
     // the arch's edge stays an edge at its middle, between the arch and the round: neither of
-    // its faces is a plane
-    let (_, brep) = common::kernel_copy(&b);
+    // its faces is a plane. The edge there is the rail the round's piece on the edge's pipe was
+    // traced to, so it lies on the arch's edge within the solver's fit (1e-5) and twice the
+    // edge's own tolerance, the bound a rail rolled onto an edge is accepted on (the roll-over's
+    // `rail_on_edge`), not exactly
+    let (k, brep) = common::kernel_copy(&b);
     let (y_mid, z_mid, _, _) = arch(z0, bump, 0.5);
-    let middle = edge_at(&b, [2.0, y_mid, z_mid]);
-    let faces = solidcore::topology::edge::faces(&brep, brep.edge_list()[middle], None).unwrap();
+    let q = solidcore::Vec3::new(2.0, y_mid, z_mid);
+    let (middle, gap) = brep
+        .edge_list()
+        .iter()
+        .map(|&e| {
+            let d = solidcore::query::api_queries::edge_closest_point(&k, &brep, e, q)
+                .unwrap()
+                .closest
+                .distance;
+            (e, d)
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap();
+    let zone = solidcore::topology::edge::tolerance(&brep, middle).unwrap();
+    assert!(
+        gap < 1e-5 + 2.0 * zone,
+        "the arch's middle is {gap} from the nearest edge (its tolerance {zone})"
+    );
+    let faces = solidcore::topology::edge::faces(&brep, middle, None).unwrap();
     assert_eq!(faces.len(), 2, "the arch's edge is an edge of two faces");
     assert!(
         faces.iter().all(|&f| !matches!(
