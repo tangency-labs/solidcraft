@@ -2839,6 +2839,7 @@ fn occurrence_rows_inner(
         });
         if !offered {
             click_select(app, r.how.as_ref(), Some(Sel::Occurrence { path: path.to_vec() }));
+            release_dialog_value_focus(app, rows.ui().ctx());
         }
     }
     if rename_here {
@@ -3992,6 +3993,19 @@ pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {
     taken
 }
 
+/// Selecting an item in the Browser while a dialog is open gives the keyboard back from any
+/// dialog value field so shortcuts such as Show/Hide (`V`) act on the selection instead of
+/// typing into that field (#35034).
+fn release_dialog_value_focus(app: &mut SolveApp, ctx: &egui::Context) {
+    if let Some(d) = app.dialog.as_mut() {
+        d.focus = false;
+        d.restore_value_focus = false;
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            ctx.memory_mut(|m| m.surrender_focus(id));
+        }
+    }
+}
+
 /// Browser picks go only into compatible active dialog inputs. Outside a dialog, planes and
 /// axes become the selection; body rows use the ordinary Ctrl/Shift-aware selection path.
 fn pick_from_browser(app: &mut SolveApp, x: Sel, how: Option<&How>) {
@@ -4868,6 +4882,7 @@ fn entry_row(
             dialog_pick = true;
         } else {
             click_select(app, r.how.as_ref(), e.sel.clone());
+            release_dialog_value_focus(app, rows.ui().ctx());
         }
         // A double-click on a construction plane, axis or point opens its editor, as its row in
         // the Features folder does (#30163): an open sketch or tool ends first, and inside a
