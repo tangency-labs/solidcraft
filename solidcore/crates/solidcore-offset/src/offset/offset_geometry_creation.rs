@@ -3064,14 +3064,16 @@ fn repeats(k: &Kernel, ssi: &SurfaceIntersection, a: usize, b: usize, tol: f64) 
     }
     let meet = |p: Point3, q: Point3| p.distance(q) <= within;
     let same_way = meet(a0.point, b0.point) && meet(a1.point, b1.point);
-    let ends_meet = same_way || (meet(a0.point, b1.point) && meet(a1.point, b0.point));
+    let other_way = meet(a0.point, b1.point) && meet(a1.point, b0.point);
     let (Some(ca), Some(cb)) = (ssi.curves_3d.get(a), ssi.curves_3d.get(b)) else {
         return Ok(false);
     };
-    if !ends_meet {
-        return Ok(false);
+    // each way round whose ends meet is tried: two traces of one closed curve from one point
+    // meet both ways, and only the way they run proves them one curve (#34749 review)
+    if same_way && same_curve_within(k, ca, cb, false, within)? {
+        return Ok(true);
     }
-    same_curve_within(k, ca, cb, !same_way, within)
+    Ok(other_way && same_curve_within(k, ca, cb, true, within)?)
 }
 
 /// Not upstream (#34749): whether curves `a` and `b` (`b` taken the other way round when

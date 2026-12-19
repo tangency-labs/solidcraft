@@ -334,7 +334,8 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
             let first = seen.borrow().clone();
             let code = crate::failure::code_for(&e);
             match solidcore_ops::session::mating_parted_tangent_edges(true, || run(t)) {
-                Err(stop @ crate::KernelError::Stopped(_)) => Err(stop),
+                // a stop or an internal failure of the second try is the answer
+                Err(e @ (crate::KernelError::Stopped(_) | crate::KernelError::Internal(_))) => Err(e),
                 Err(_) => {
                     *seen.borrow_mut() = first;
                     Err(crate::failure::remember(e, code))
@@ -346,8 +347,8 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     };
     let (r, h) = match attempt(thickness) {
         Ok(done) => done,
-        // a stopped run tries no thinner wall: the stop is the answer
-        Err(stop @ crate::KernelError::Stopped(_)) => return Err(stop),
+        // a stopped or internally failed run tries no thinner wall: that is the answer
+        Err(stop @ (crate::KernelError::Stopped(_) | crate::KernelError::Internal(_))) => return Err(stop),
         Err(first) => {
             let code = crate::failure::code_for(&first);
             let failure = seen.borrow().clone();
@@ -375,7 +376,7 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
                     let mut stopped = None;
                     let hint = thinner_shell_hint(thickness, &f, first, |t| match attempt(t) {
                         Ok(_) => true,
-                        Err(stop @ KernelError::Stopped(_)) => {
+                        Err(stop @ (KernelError::Stopped(_) | KernelError::Internal(_))) => {
                             stopped = Some(stop);
                             true
                         }

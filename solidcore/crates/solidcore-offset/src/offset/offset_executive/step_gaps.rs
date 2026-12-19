@@ -1233,7 +1233,9 @@ impl OffsetExecutive {
                     if ends_there && on_face && allowed {
                         set_edge_curve(kernel, b, e, curve, notifications)?;
                         edge::set_interval(b, e, &joined)?;
-                        edge::set_tolerance(b, e, value, true, false)?;
+                        // (its vertices' tolerances follow, so each still covers the edge's,
+                        // #34749 review)
+                        edge::set_tolerance(b, e, value, true, true)?;
                         return Ok(None);
                     }
                     curve = untrimmed;
