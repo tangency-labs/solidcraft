@@ -1443,7 +1443,10 @@ pub fn joint_lines(
 }
 
 const ROOT_FILLET: &str = "surface::mid_joint::root_fillet";
+const FILLET_END_PLANES: &str = "surface::mid_joint::fillet_end_planes";
 const FILLET_WEDGE: &str = "surface::mid_joint::fillet_wedge_holds";
+const FILLET_WEDGE_INTERIOR: &str = "surface::mid_joint::fillet_wedge_interior";
+const SHARP_EDGE_MEETS_JOINT: &str = "surface::mid_joint::sharp_edge_meets_joint";
 
 /// The concave corner volume bounded by two planar walls (`q_a`/`n_a`, `q_b`/`n_b`), the two
 /// planes perpendicular to them through the fillet cylinder's axis (`v_a`, `v_b`), the concave
@@ -1499,6 +1502,9 @@ pub struct RootFillet {
     pub probe_corner: Point3,
     /// Distance from each tangent edge to the sharp root line (`r · √((1 − c) / (1 + c))`).
     pub setback: f64,
+    /// The three directed span rays along the reconstructed bridge (sharp root edge, strip A
+    /// midline, strip B midline), each paired with its segment length, for ray-clearance checks.
+    pub span_rays: [(Line3, f64); 3],
     /// The closed-form corner volume behind the fillet for rim-point membership tests.
     pub wedge: FilletWedge,
 }
@@ -1727,8 +1733,12 @@ pub fn root_fillet(
         }
     }
     let mid_of = |p: Point3, q: Point3| p + ((q - p) * 0.5);
-    let probe_a = mid_of(mid_of(a_lo, l_lo), mid_of(a_hi, l_hi));
-    let probe_b = mid_of(mid_of(b_lo, l_lo), mid_of(b_hi, l_hi));
+    let a_mid_lo = mid_of(a_lo, l_lo);
+    let a_mid_hi = mid_of(a_hi, l_hi);
+    let b_mid_lo = mid_of(b_lo, l_lo);
+    let b_mid_hi = mid_of(b_hi, l_hi);
+    let probe_a = mid_of(a_mid_lo, a_mid_hi);
+    let probe_b = mid_of(b_mid_lo, b_mid_hi);
     let probe_corner = mid_of(l_lo, l_hi);
     let all = [
         a_lo,
@@ -1737,6 +1747,10 @@ pub fn root_fillet(
         b_hi,
         l_lo,
         l_hi,
+        a_mid_lo,
+        a_mid_hi,
+        b_mid_lo,
+        b_mid_hi,
         probe_a,
         probe_b,
         probe_corner,
@@ -1744,6 +1758,26 @@ pub fn root_fillet(
     if !all.iter().all(|p| finite(*p)) {
         return Ok(None);
     }
+    let span_ray = |from: Point3, to: Point3| -> Option<(Line3, f64)> {
+        let (len, dir) = (to - from).length_and_unit()?;
+        if !len.is_finite() || len <= accept {
+            return None;
+        }
+        Some((
+            Line3 {
+                point: from,
+                direction: dir,
+            },
+            len,
+        ))
+    };
+    let (Some(ray_sharp), Some(ray_a), Some(ray_b)) = (
+        span_ray(l_lo, l_hi),
+        span_ray(a_mid_lo, a_mid_hi),
+        span_ray(b_mid_lo, b_mid_hi),
+    ) else {
+        return Ok(None);
+    };
     let axis_shift = q_l.distance_along(local_axis_point, u_l);
     let wedge_t_min = ta0.min(tb0).min(t_lo) + axis_shift;
     let wedge_t_max = ta1.max(tb1).max(t_hi) + axis_shift;
@@ -1770,27 +1804,149 @@ pub fn root_fillet(
         probe_b,
         probe_corner,
         setback,
+        span_rays: [ray_sharp, ray_a, ray_b],
         wedge,
     }))
 }
 
-/// Whether every point in `points` lies inside or on the boundary of the concave root fillet
-/// corner volume `wedge`, within `slack` (true for no points).
+/// Whether [`fillet_end_planes`] accepts `end_count` end edges with `point_counts` sampled points
+/// each. Callers copying point buffers into kernel types check this before allocating.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for too many points, non-finite inputs, negative `slack`, a
-/// non-positive radius, inverted axial span, or a zero-length axis or normal.
-pub fn fillet_wedge_holds(wedge: &FilletWedge, points: &[Point3], slack: f64) -> Result<bool> {
+/// [`SolidError::InvalidInput`] for more than [`MAX_SHEETS`] end edges or more than [`MAX_POINTS`]
+/// total points across all end edges.
+pub fn fillet_end_planes_counts(
+    end_count: usize,
+    point_counts: impl Iterator<Item = usize>,
+) -> Result<()> {
     let bad = |reason| SolidError::InvalidInput {
-        operation: FILLET_WEDGE,
+        operation: FILLET_END_PLANES,
         reason,
     };
-    if points.len() > MAX_POINTS {
-        return Err(bad("too many points"));
+    if end_count > MAX_SHEETS {
+        return Err(bad("too many end edges"));
     }
-    if !slack.is_finite() || slack < 0.0 {
-        return Err(bad("the slack must be a finite number, zero or more"));
+    let mut total: usize = 0;
+    for count in point_counts {
+        total = total.saturating_add(count);
+        if total > MAX_POINTS {
+            return Err(bad("too many points"));
+        }
     }
+    Ok(())
+}
+
+/// Validates and deduplicates the planar end faces bordering a candidate root fillet's non-tangent
+/// boundary edges. Every sampled point on each end edge must lie within `tol` (or the kernel's
+/// zone tolerance) of its face's plane, and all end edges together must lie on **exactly two**
+/// distinct co-oriented planes (the fillet's low and high end planes).
+///
+/// `Ok(None)` is an answer, not a failure: an end edge has points off its plane, or the edges do
+/// not span exactly two distinct planes.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for more than [`MAX_SHEETS`] end edges, more than [`MAX_POINTS`]
+/// total points, non-finite planes, points or tolerance, a negative tolerance, or a zero-length
+/// plane normal. [`SolidError::Cancelled`] when the kernel's cancel token is set.
+pub fn fillet_end_planes(
+    kernel: &Kernel,
+    ends: &[(OutwardPlane, &[Point3])],
+    tol: f64,
+) -> Result<Option<[OutwardPlane; 2]>> {
+    let bad = |reason| SolidError::InvalidInput {
+        operation: FILLET_END_PLANES,
+        reason,
+    };
+    kernel.check_cancelled(FILLET_END_PLANES)?;
+    fillet_end_planes_counts(ends.len(), ends.iter().map(|(_, pts)| pts.len()))?;
+    if !tol.is_finite() || tol < 0.0 {
+        return Err(bad("the tolerance must be finite and not negative"));
+    }
+    let mut parsed: Vec<(Point3, Vec3, &[Point3])> = Vec::new();
+    for (plane, pts) in ends {
+        kernel.check_cancelled(FILLET_END_PLANES)?;
+        if !(finite(plane.point) && finite(plane.outward) && pts.iter().all(|p| finite(*p))) {
+            return Err(bad("planes and points must be finite"));
+        }
+        let n = direction(
+            plane.outward,
+            FILLET_END_PLANES,
+            "an end plane's normal has zero length",
+        )?;
+        parsed.push((plane.point, n, *pts));
+    }
+    let accept = tol.max(kernel.tolerances.zone_tol_3d);
+    let sine = det::sin(kernel.tolerances.ang_tol_rad());
+    let mut distinct: [Option<(Point3, Vec3)>; 2] = [None, None];
+    let mut count: usize = 0;
+    for (pt, n, pts) in parsed {
+        kernel.check_cancelled(FILLET_END_PLANES)?;
+        if pts.iter().any(|p| p.distance_along(pt, n).abs() > accept) {
+            return Ok(None);
+        }
+        let same = distinct.iter().flatten().any(|(existing_pt, existing_n)| {
+            existing_n.dot(n) > 0.0
+                && existing_n.cross(n).length() <= sine
+                && pt.distance_along(*existing_pt, *existing_n).abs() <= accept
+        });
+        if !same {
+            match distinct.get_mut(count) {
+                Some(slot) => {
+                    *slot = Some((pt, n));
+                    count += 1;
+                }
+                None => return Ok(None),
+            }
+        }
+    }
+    match distinct {
+        [Some((p0, n0)), Some((p1, n1))] => Ok(Some([
+            OutwardPlane {
+                point: p0,
+                outward: n0,
+            },
+            OutwardPlane {
+                point: p1,
+                outward: n1,
+            },
+        ])),
+        _ => Ok(None),
+    }
+}
+
+/// Whether a fillet wedge point-membership query accepts `count` points. Callers copying point
+/// buffers into kernel types check this before allocating.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for more than [`MAX_POINTS`] points.
+pub fn fillet_wedge_points_count(count: usize, operation: &'static str) -> Result<()> {
+    if count > MAX_POINTS {
+        return Err(SolidError::InvalidInput {
+            operation,
+            reason: "too many points",
+        });
+    }
+    Ok(())
+}
+
+struct ParsedFilletWedge {
+    axis_point: Point3,
+    u: Vec3,
+    radius: f64,
+    q_a: Point3,
+    na: Vec3,
+    va: Vec3,
+    q_b: Point3,
+    nb: Vec3,
+    vb: Vec3,
+    t_min: f64,
+    t_max: f64,
+    end_lo: Option<(Point3, Vec3)>,
+    end_hi: Option<(Point3, Vec3)>,
+}
+
+fn parse_fillet_wedge(wedge: &FilletWedge, operation: &'static str) -> Result<ParsedFilletWedge> {
+    let bad = |reason| SolidError::InvalidInput { operation, reason };
     if !(finite(wedge.axis_point)
         && finite(wedge.axis)
         && wedge.radius.is_finite()
@@ -1814,20 +1970,17 @@ pub fn fillet_wedge_holds(wedge: &FilletWedge, points: &[Point3], slack: f64) ->
             "the fillet wedge's radius must be positive and its span ordered",
         ));
     }
-    if !points.iter().all(|p| finite(*p)) {
-        return Err(bad("every point must be finite"));
-    }
-    let u = direction(wedge.axis, FILLET_WEDGE, "the axis has zero length")?;
-    let na = direction(wedge.n_a, FILLET_WEDGE, "a plane's normal has zero length")?;
-    let va = direction(wedge.v_a, FILLET_WEDGE, "a tangent vector has zero length")?;
-    let nb = direction(wedge.n_b, FILLET_WEDGE, "a plane's normal has zero length")?;
-    let vb = direction(wedge.v_b, FILLET_WEDGE, "a tangent vector has zero length")?;
+    let u = direction(wedge.axis, operation, "the axis has zero length")?;
+    let na = direction(wedge.n_a, operation, "a plane's normal has zero length")?;
+    let va = direction(wedge.v_a, operation, "a tangent vector has zero length")?;
+    let nb = direction(wedge.n_b, operation, "a plane's normal has zero length")?;
+    let vb = direction(wedge.v_b, operation, "a tangent vector has zero length")?;
     let end_lo = match wedge.end_lo {
         Some(ep) => Some((
             ep.point,
             direction(
                 ep.outward,
-                FILLET_WEDGE,
+                operation,
                 "an end plane's normal has zero length",
             )?,
         )),
@@ -1838,40 +1991,182 @@ pub fn fillet_wedge_holds(wedge: &FilletWedge, points: &[Point3], slack: f64) ->
             ep.point,
             direction(
                 ep.outward,
-                FILLET_WEDGE,
+                operation,
                 "an end plane's normal has zero length",
             )?,
         )),
         None => None,
     };
-    let threshold = (wedge.radius - slack).max(0.0);
+    Ok(ParsedFilletWedge {
+        axis_point: wedge.axis_point,
+        u,
+        radius: wedge.radius,
+        q_a: wedge.q_a,
+        na,
+        va,
+        q_b: wedge.q_b,
+        nb,
+        vb,
+        t_min: wedge.t_min,
+        t_max: wedge.t_max,
+        end_lo,
+        end_hi,
+    })
+}
+
+/// Whether `rad_vec.length() >= threshold`, scaled by its largest coordinate so large radii and
+/// coordinates never overflow `length_squared`.
+fn radial_at_least(rad_vec: Vec3, threshold: f64) -> bool {
+    if threshold <= 0.0 {
+        return true;
+    }
+    let scale = rad_vec.x.abs().max(rad_vec.y.abs()).max(rad_vec.z.abs());
+    if !scale.is_finite() || scale == 0.0 {
+        return false;
+    }
+    let (rx, ry, rz) = (rad_vec.x / scale, rad_vec.y / scale, rad_vec.z / scale);
+    (rx * rx + ry * ry + rz * rz).sqrt() >= threshold / scale
+}
+
+/// Whether every point in `points` lies inside or on the boundary of the concave root fillet
+/// corner volume `wedge`, within `slack` (true for no points).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for too many points, non-finite inputs, negative `slack`, a
+/// non-positive radius, inverted axial span, or a zero-length axis or normal.
+pub fn fillet_wedge_holds(wedge: &FilletWedge, points: &[Point3], slack: f64) -> Result<bool> {
+    let bad = |reason| SolidError::InvalidInput {
+        operation: FILLET_WEDGE,
+        reason,
+    };
+    fillet_wedge_points_count(points.len(), FILLET_WEDGE)?;
+    if !slack.is_finite() || slack < 0.0 {
+        return Err(bad("the slack must be a finite number, zero or more"));
+    }
+    let w = parse_fillet_wedge(wedge, FILLET_WEDGE)?;
+    if !points.iter().all(|p| finite(*p)) {
+        return Err(bad("every point must be finite"));
+    }
+    let threshold = (w.radius - slack).max(0.0);
     Ok(points.iter().all(|p| {
-        let from = *p - wedge.axis_point;
-        let t = from.dot(u);
-        let rad_vec = from - (u * t);
-        // Scale by the largest component so large coordinates/radii never overflow `length_squared`.
-        let radial_ok = if threshold == 0.0 {
-            true
-        } else {
-            let scale = rad_vec.x.abs().max(rad_vec.y.abs()).max(rad_vec.z.abs());
-            if !scale.is_finite() || scale == 0.0 {
-                false
-            } else {
-                let (rx, ry, rz) = (rad_vec.x / scale, rad_vec.y / scale, rad_vec.z / scale);
-                (rx * rx + ry * ry + rz * rz).sqrt() >= threshold / scale
-            }
-        };
-        let ends_ok = end_lo.is_none_or(|(pt, n)| p.distance_along(pt, n) <= slack)
-            && end_hi.is_none_or(|(pt, n)| p.distance_along(pt, n) <= slack);
-        p.distance_along(wedge.q_a, na) >= -slack
-            && p.distance_along(wedge.q_b, nb) >= -slack
-            && p.distance_along(wedge.q_a, va) >= -slack
-            && p.distance_along(wedge.q_b, vb) >= -slack
+        let from = *p - w.axis_point;
+        let t = from.dot(w.u);
+        let radial_ok = radial_at_least(from - (w.u * t), threshold);
+        let ends_ok = w
+            .end_lo
+            .is_none_or(|(pt, n)| p.distance_along(pt, n) <= slack)
+            && w.end_hi
+                .is_none_or(|(pt, n)| p.distance_along(pt, n) <= slack);
+        p.distance_along(w.q_a, w.na) >= -slack
+            && p.distance_along(w.q_b, w.nb) >= -slack
+            && p.distance_along(w.q_a, w.va) >= -slack
+            && p.distance_along(w.q_b, w.vb) >= -slack
             && radial_ok
-            && t >= wedge.t_min - slack
-            && t <= wedge.t_max + slack
+            && t >= w.t_min - slack
+            && t <= w.t_max + slack
             && ends_ok
     }))
+}
+
+/// Whether **any** point in `points` lies strictly inside the open interior of `wedge`, separated
+/// from its planar wall and end boundaries by more than `margin` (false for no points).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for too many points, non-finite inputs, negative `margin`, a
+/// non-positive radius, inverted axial span, or a zero-length axis or normal.
+/// [`SolidError::Cancelled`] when the kernel's cancel token is set.
+pub fn fillet_wedge_interior(
+    kernel: &Kernel,
+    wedge: &FilletWedge,
+    points: &[Point3],
+    margin: f64,
+) -> Result<bool> {
+    let bad = |reason| SolidError::InvalidInput {
+        operation: FILLET_WEDGE_INTERIOR,
+        reason,
+    };
+    kernel.check_cancelled(FILLET_WEDGE_INTERIOR)?;
+    fillet_wedge_points_count(points.len(), FILLET_WEDGE_INTERIOR)?;
+    if !margin.is_finite() || margin < 0.0 {
+        return Err(bad("the margin must be a finite number, zero or more"));
+    }
+    let w = parse_fillet_wedge(wedge, FILLET_WEDGE_INTERIOR)?;
+    for (i, p) in points.iter().enumerate() {
+        if i.trailing_zeros() >= 10 {
+            kernel.check_cancelled(FILLET_WEDGE_INTERIOR)?;
+        }
+        if !finite(*p) {
+            return Err(bad("every point must be finite"));
+        }
+    }
+    for (i, p) in points.iter().enumerate() {
+        if i.trailing_zeros() >= 10 {
+            kernel.check_cancelled(FILLET_WEDGE_INTERIOR)?;
+        }
+        let from = *p - w.axis_point;
+        let t = from.dot(w.u);
+        if t > w.t_min + margin
+            && t < w.t_max - margin
+            && p.distance_along(w.q_a, w.na) > margin
+            && p.distance_along(w.q_b, w.nb) > margin
+            && p.distance_along(w.q_a, w.va) >= 0.0
+            && p.distance_along(w.q_b, w.vb) >= 0.0
+            && w.end_lo
+                .is_none_or(|(pt, n)| p.distance_along(pt, n) < -margin)
+            && w.end_hi
+                .is_none_or(|(pt, n)| p.distance_along(pt, n) < -margin)
+            && radial_at_least(from - (w.u * t), w.radius)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a reconstructed root fillet's `sharp_edge` runs parallel to `joint_ends` (within the
+/// kernel's angular tolerance) and overlaps its axial span by more than `tol` (or the kernel's
+/// zone tolerance).
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for non-finite endpoints or a negative or non-finite tolerance.
+pub fn sharp_edge_meets_joint(
+    kernel: &Kernel,
+    sharp_edge: [Point3; 2],
+    joint_ends: [Point3; 2],
+    tol: f64,
+) -> Result<bool> {
+    let bad = |reason| SolidError::InvalidInput {
+        operation: SHARP_EDGE_MEETS_JOINT,
+        reason,
+    };
+    let [s0, s1] = sharp_edge;
+    let [j0, j1] = joint_ends;
+    if !(finite(s0) && finite(s1) && finite(j0) && finite(j1) && tol.is_finite()) {
+        return Err(bad("the edge endpoints and tolerance must be finite"));
+    }
+    if tol < 0.0 {
+        return Err(bad("the tolerance must be finite and not negative"));
+    }
+    let accept = tol.max(kernel.tolerances.zone_tol_3d);
+    let sine = det::sin(kernel.tolerances.ang_tol_rad());
+    let Some((len_j, u_j)) = (j1 - j0).length_and_unit() else {
+        return Ok(false);
+    };
+    let Some((len_s, u_s)) = (s1 - s0).length_and_unit() else {
+        return Ok(false);
+    };
+    if !len_j.is_finite()
+        || !len_s.is_finite()
+        || len_j <= accept
+        || len_s <= accept
+        || u_s.cross(u_j).length() > sine
+    {
+        return Ok(false);
+    }
+    let t0 = s0.distance_along(j0, u_j);
+    let t1 = s1.distance_along(j0, u_j);
+    let (lo, hi) = if t0 <= t1 { (t0, t1) } else { (t1, t0) };
+    Ok(hi.min(len_j) - lo.max(0.0) > accept)
 }
 
 #[cfg(test)]
@@ -3875,5 +4170,174 @@ mod tests {
         // Hostile inputs are refused.
         assert!(root_fillet(&k, &cyl, &floor, edge_a, &rib, edge_b, [None, None], -1.0).is_err());
         assert!(fillet_wedge_holds(&rf.wedge, &[v(f64::NAN, 0.0, 0.0)], 0.0).is_err());
+
+        // Span rays match the sharp edge and both strip midlines.
+        let [(ray_sharp, len_s), (ray_a, len_a), (ray_b, len_b)] = rf.span_rays;
+        assert!(
+            (len_s - 100.0).abs() < 1e-12
+                && (len_a - 100.0).abs() < 1e-12
+                && (len_b - 100.0).abs() < 1e-12
+        );
+        assert!(
+            near(ray_sharp.point, v(28.5, 0.0, 4.0)) && near(ray_sharp.direction, v(0.0, 1.0, 0.0))
+        );
+        assert!(near(ray_a.point, v(27.5, 0.0, 4.0)) && near(ray_a.direction, v(0.0, 1.0, 0.0)));
+        assert!(near(ray_b.point, v(28.5, 0.0, 5.0)) && near(ray_b.direction, v(0.0, 1.0, 0.0)));
+    }
+
+    #[test]
+    fn fillet_end_planes_deduplicates_two_planes_and_rejects_bad_or_extra_ends() {
+        let k = kernel();
+        let lo = plane(v(0.0, 0.0, 0.0), v(0.0, -2.0, 0.0));
+        let lo_dup = plane(v(10.0, 0.0, 5.0), v(0.0, -1.0, 0.0));
+        let hi = plane(v(0.0, 100.0, 0.0), v(0.0, 1.0, 0.0));
+        let third = plane(v(0.0, 50.0, 0.0), v(1.0, 0.0, 0.0));
+        let pts_lo = [v(26.5, 0.0, 4.0), v(28.5, 0.0, 6.0)];
+        let pts_hi = [v(26.5, 100.0, 4.0), v(28.5, 100.0, 6.0)];
+        // Two co-oriented copies of the low plane + one high plane deduplicate to exactly two.
+        let got = fillet_end_planes(&k, &[(lo, &pts_lo), (lo_dup, &pts_lo), (hi, &pts_hi)], 1e-4)
+            .unwrap()
+            .expect("two distinct end planes");
+        assert!((got[0].outward - v(0.0, -1.0, 0.0)).length() < 1e-12);
+        assert!((got[1].outward - v(0.0, 1.0, 0.0)).length() < 1e-12);
+        // Only one distinct plane -> None.
+        assert_eq!(fillet_end_planes(&k, &[(lo, &pts_lo)], 1e-4).unwrap(), None);
+        // Three distinct planes -> None.
+        let pts_mid = [v(0.0, 50.0, 0.0)];
+        assert_eq!(
+            fillet_end_planes(&k, &[(lo, &pts_lo), (hi, &pts_hi), (third, &pts_mid)], 1e-4)
+                .unwrap(),
+            None
+        );
+        // Point off its plane -> None.
+        let off = [v(26.5, 1.0, 4.0)];
+        assert_eq!(
+            fillet_end_planes(&k, &[(lo, &off), (hi, &pts_hi)], 1e-4).unwrap(),
+            None
+        );
+        // Opposite-oriented normals at the same offset are two distinct outward planes, not merged.
+        let lo_opp = plane(v(0.0, 0.0, 0.0), v(0.0, 1.0, 0.0));
+        assert!(
+            fillet_end_planes(&k, &[(lo, &pts_lo), (lo_opp, &pts_lo)], 1e-4)
+                .unwrap()
+                .is_some()
+        );
+        // Hostile inputs are refused.
+        assert!(fillet_end_planes(&k, &[(lo, &pts_lo), (hi, &pts_hi)], -1.0).is_err());
+        let zero_n = plane(v(0.0, 0.0, 0.0), v(0.0, 0.0, 0.0));
+        assert!(fillet_end_planes(&k, &[(zero_n, &pts_lo)], 1e-4).is_err());
+        let nan_pts = [v(f64::NAN, 0.0, 0.0)];
+        assert!(fillet_end_planes(&k, &[(lo, &nan_pts)], 1e-4).is_err());
+        // Cancelled token stops immediately.
+        let mut kc = kernel();
+        let token = CancelToken::new();
+        token.cancel();
+        kc.cancel = Some(token);
+        assert!(matches!(
+            fillet_end_planes(&kc, &[(lo, &pts_lo), (hi, &pts_hi)], 1e-4),
+            Err(SolidError::Cancelled { .. })
+        ));
+    }
+
+    #[test]
+    fn fillet_wedge_interior_distinguishes_open_interior_from_boundary_and_outside() {
+        let k = kernel();
+        let floor = plane(v(0.0, 0.0, 4.0), v(0.0, 0.0, 1.0));
+        let rib = plane(v(28.5, 0.0, 10.0), v(-1.0, 0.0, 0.0));
+        let cyl = CylinderFace {
+            axis_point: v(26.5, 0.0, 6.0),
+            axis: v(0.0, 1.0, 0.0),
+            radius: 2.0,
+            material_toward_axis: false,
+        };
+        let rf = root_fillet(
+            &k,
+            &cyl,
+            &floor,
+            [v(26.5, 0.0, 4.0), v(26.5, 100.0, 4.0)],
+            &rib,
+            [v(28.5, 0.0, 6.0), v(28.5, 100.0, 6.0)],
+            [None, None],
+            1e-4,
+        )
+        .unwrap()
+        .unwrap();
+        // Empty -> false.
+        assert!(!fillet_wedge_interior(&k, &rf.wedge, &[], 1e-4).unwrap());
+        // Points on the sharp corner / wall planes / end faces are on the boundary, not interior.
+        assert!(!fillet_wedge_interior(
+            &k,
+            &rf.wedge,
+            &[
+                v(28.5, 50.0, 4.0),
+                v(27.5, 50.0, 4.0),
+                v(28.5, 50.0, 5.0),
+                v(28.2, 0.0, 4.3),
+                v(28.2, 100.0, 4.3),
+            ],
+            1e-4,
+        )
+        .unwrap());
+        // Point in air on the axis side of the cylinder -> false.
+        assert!(!fillet_wedge_interior(&k, &rf.wedge, &[v(27.0, 50.0, 5.5)], 1e-4).unwrap());
+        // Point strictly inside the open fillet wedge (behind the R2 arc at (28.3, 50, 4.2):
+        // radial distance from (26.5, 50, 6) is sqrt(1.8^2 + 1.8^2) = 2.545 > 2.0) -> true.
+        assert!(fillet_wedge_interior(&k, &rf.wedge, &[v(28.3, 50.0, 4.2)], 1e-4).unwrap());
+        // Hostile inputs and cancellation are refused.
+        assert!(fillet_wedge_interior(&k, &rf.wedge, &[v(28.3, 50.0, 4.2)], -1.0).is_err());
+        assert!(fillet_wedge_interior(
+            &k,
+            &rf.wedge,
+            &[v(28.3, 50.0, 4.2), v(f64::NAN, 0.0, 0.0)],
+            1e-4,
+        )
+        .is_err());
+        let mut kc = kernel();
+        let token = CancelToken::new();
+        token.cancel();
+        kc.cancel = Some(token);
+        assert!(matches!(
+            fillet_wedge_interior(&kc, &rf.wedge, &[v(28.3, 50.0, 4.2)], 1e-4),
+            Err(SolidError::Cancelled { .. })
+        ));
+    }
+
+    #[test]
+    fn sharp_edge_meets_joint_checks_parallelism_and_axial_overlap() {
+        let k = kernel();
+        let joint = [v(28.5, 0.0, 2.0), v(28.5, 100.0, 2.0)];
+        // Parallel and overlapping (even offset across the wall thickness in z).
+        assert!(
+            sharp_edge_meets_joint(&k, [v(28.5, 10.0, 4.0), v(28.5, 90.0, 4.0)], joint, 1e-4)
+                .unwrap()
+        );
+        // Reversed direction still overlaps.
+        assert!(
+            sharp_edge_meets_joint(&k, [v(28.5, 90.0, 4.0), v(28.5, 10.0, 4.0)], joint, 1e-4)
+                .unwrap()
+        );
+        // Disjoint along the axis -> false.
+        assert!(!sharp_edge_meets_joint(
+            &k,
+            [v(28.5, 110.0, 4.0), v(28.5, 150.0, 4.0)],
+            joint,
+            1e-4
+        )
+        .unwrap());
+        // Perpendicular -> false.
+        assert!(
+            !sharp_edge_meets_joint(&k, [v(0.0, 50.0, 4.0), v(100.0, 50.0, 4.0)], joint, 1e-4)
+                .unwrap()
+        );
+        // Degenerate zero-length segment -> false.
+        assert!(
+            !sharp_edge_meets_joint(&k, [v(28.5, 50.0, 4.0), v(28.5, 50.0, 4.0)], joint, 1e-4)
+                .unwrap()
+        );
+        // Hostile inputs -> error.
+        assert!(sharp_edge_meets_joint(&k, joint, joint, -1.0).is_err());
+        assert!(
+            sharp_edge_meets_joint(&k, [v(f64::NAN, 0.0, 0.0), joint[1]], joint, 1e-4).is_err()
+        );
     }
 }

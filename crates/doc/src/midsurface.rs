@@ -2163,10 +2163,10 @@ fn bridge_root_fillets(look: &Look, flats: &[Option<Flat>], rounds: &Rounds, pai
             continue;
         };
         // Every non-tangent edge on the fillet's outer loop must lie cleanly on a planar end face
-        // (at most two distinct end planes: the low and high ends). Any curved trim (such as a
+        // (exactly two distinct end planes: the low and high ends). Any curved trim (such as a
         // bore biting into the end) or extra cut plane disqualifies the fillet.
         let mut end_faces: Vec<usize> = Vec::new();
-        let mut end_planes: Vec<OutwardPlane> = Vec::new();
+        let mut raw_ends: Vec<(OutwardPlane, Vec<[f64; 3]>)> = Vec::new();
         let mut ends_ok = true;
         for e in end_edges {
             let other: Vec<usize> = look.q.edge_faces(e).into_iter().filter(|g| *g != f).collect();
@@ -2182,16 +2182,14 @@ fn bridge_root_fillets(look: &Look, flats: &[Option<Flat>], rounds: &Rounds, pai
                 ends_ok = false;
                 break;
             };
+            let mut pts = Vec::with_capacity(9);
             for k in 0..=8 {
                 let t = t0 + (t1 - t0) * (f64::from(k) / 8.0);
                 let Some((p, _)) = look.q.edge_at(e, t) else {
                     ends_ok = false;
                     break;
                 };
-                if (p - flat_end.plane.origin).dot(flat_end.out).abs() > accept {
-                    ends_ok = false;
-                    break;
-                }
+                pts.push(array(p));
             }
             if !ends_ok {
                 break;
@@ -2199,19 +2197,17 @@ fn bridge_root_fillets(look: &Look, flats: &[Option<Flat>], rounds: &Rounds, pai
             if !end_faces.contains(g) {
                 end_faces.push(*g);
             }
-            let ep = outward(flat_end);
-            let same_plane = end_planes.iter().any(|existing| {
-                let n0 = vec3(existing.outward);
-                let n1 = vec3(ep.outward);
-                n0.dot(n1) > 1.0 - 1e-6 && (vec3(ep.point) - vec3(existing.point)).dot(n0).abs() <= accept
-            });
-            if !same_plane {
-                end_planes.push(ep);
-            }
+            raw_ends.push((outward(flat_end), pts));
         }
-        if !ends_ok || end_planes.len() != 2 {
+        if !ends_ok {
             continue;
         }
+        let end_planes = match ms::fillet_end_planes(&raw_ends, accept) {
+            Ok(Some(eps)) => eps,
+            Ok(None) => continue,
+            Err(e) if stops(&e) => return Err(ops_error(format!("root fillet face {f}"), e)),
+            Err(_) => continue,
+        };
         let pairs_a: Vec<usize> = pairs.iter().enumerate().filter(|(_, p)| p.is_flat() && p.faces.contains(&fa)).map(|(i, _)| i).collect();
         let pairs_b: Vec<usize> = pairs.iter().enumerate().filter(|(_, p)| p.is_flat() && p.faces.contains(&fb)).map(|(i, _)| i).collect();
         if pairs_a.is_empty() || pairs_b.is_empty() {
@@ -2246,15 +2242,8 @@ fn bridge_root_fillets(look: &Look, flats: &[Option<Flat>], rounds: &Rounds, pai
         if has_bend_partner {
             continue;
         }
-        let rf = match ms::root_fillet(
-            &round.cylinder,
-            &outward(flat_a),
-            *edge_a,
-            &outward(flat_b),
-            *edge_b,
-            [end_planes.first(), end_planes.get(1)],
-            accept,
-        ) {
+        let [ep0, ep1] = &end_planes;
+        let rf = match ms::root_fillet(&round.cylinder, &outward(flat_a), *edge_a, &outward(flat_b), *edge_b, [Some(ep0), Some(ep1)], accept) {
             Ok(Some(rf)) => rf,
             Ok(None) => continue,
             Err(e) if stops(&e) => return Err(ops_error(format!("root fillet face {f}"), e)),
@@ -2300,17 +2289,9 @@ fn bridge_root_fillets(look: &Look, flats: &[Option<Flat>], rounds: &Rounds, pai
         probes.push(c.rf.probe_corner);
     }
     let airs = classify_probes(look.body, &probes)?;
-    let mid_of = |a: [f64; 3], b: [f64; 3]| [0.5 * (a[0] + b[0]), 0.5 * (a[1] + b[1]), 0.5 * (a[2] + b[2])];
-    let segment_clear = |p0: [f64; 3], p1: [f64; 3]| -> bool {
-        let (a, b) = (vec3(p0), vec3(p1));
-        let d = b - a;
-        let len = d.len();
-        if !len.is_finite() || len <= accept {
-            return false;
-        }
-        let dir = d * (1.0 / len);
+    let ray_clear = |line: ms::Line, len: f64| -> bool {
         let margin = accept.min(0.05 * len);
-        let (hits, untested) = ray_answered(look.q, a, dir, look.tol.min(1e-6), len);
+        let (hits, untested) = ray_answered(look.q, vec3(line.point), vec3(line.direction), look.tol.min(1e-6), len);
         untested.is_none() && !hits.iter().any(|(s, _, _)| *s > margin && *s < len - margin)
     };
     let mut bridged: Vec<BridgedFillet> = Vec::new();
@@ -2322,61 +2303,22 @@ fn bridge_root_fillets(look: &Look, flats: &[Option<Flat>], rounds: &Rounds, pai
         {
             continue;
         }
-        let a_mid0 = mid_of(c.rf.strip_a[0], c.rf.strip_a[3]);
-        let a_mid1 = mid_of(c.rf.strip_a[1], c.rf.strip_a[2]);
-        let b_mid0 = mid_of(c.rf.strip_b[0], c.rf.strip_b[3]);
-        let b_mid1 = mid_of(c.rf.strip_b[1], c.rf.strip_b[2]);
-        if !(segment_clear(c.rf.sharp_edge[0], c.rf.sharp_edge[1]) && segment_clear(a_mid0, a_mid1) && segment_clear(b_mid0, b_mid1)) {
+        if !c.rf.span_rays.iter().all(|(line, len)| ray_clear(*line, *len)) {
             continue;
-        }
-        // Conservative AABB of the concave fillet wedge (every point of the wedge lies inside the
-        // convex hull of the six strip corners).
-        let corners = [c.rf.strip_a[0], c.rf.strip_a[1], c.rf.strip_b[0], c.rf.strip_b[1], c.rf.sharp_edge[0], c.rf.sharp_edge[1]];
-        let mut lo = corners[0];
-        let mut hi = corners[0];
-        for pt in &corners[1..] {
-            for k in 0..3 {
-                lo[k] = lo[k].min(pt[k]);
-                hi[k] = hi[k].max(pt[k]);
-            }
         }
         let mut own_faces = vec![c.face, c.wall_faces[0], c.wall_faces[1]];
         own_faces.extend(&c.end_faces);
-        let mut wedge_clear = true;
-        for (pt, edge_idx) in look.samples {
-            if pt[0] < lo[0] || pt[0] > hi[0] || pt[1] < lo[1] || pt[1] > hi[1] || pt[2] < lo[2] || pt[2] > hi[2] {
-                continue;
-            }
-            if look.q.edge_faces(*edge_idx).into_iter().any(|g| own_faces.contains(&g)) {
-                continue;
-            }
-            match ms::fillet_wedge_holds(&c.rf.wedge, std::slice::from_ref(pt), 0.0) {
-                Ok(true) => {
-                    // Only an edge strictly inside the open fillet wedge interior interrupts it;
-                    // an adjacent feature touching the end face or wall plane boundary does not.
-                    let w = &c.rf.wedge;
-                    let p = vec3(*pt);
-                    let u = vec3(w.axis);
-                    let t = (p - vec3(w.axis_point)).dot(u);
-                    let strictly_inside = (p - vec3(w.q_a)).dot(vec3(w.n_a)) > accept
-                        && (p - vec3(w.q_b)).dot(vec3(w.n_b)) > accept
-                        && t > w.t_min + accept
-                        && t < w.t_max - accept
-                        && w.end_lo.is_none_or(|ep| (p - vec3(ep.point)).dot(vec3(ep.outward)) < -accept)
-                        && w.end_hi.is_none_or(|ep| (p - vec3(ep.point)).dot(vec3(ep.outward)) < -accept);
-                    if strictly_inside {
-                        wedge_clear = false;
-                        break;
-                    }
-                }
-                Ok(false) => {}
-                Err(e) if stops(&e) => return Err(ops_error(format!("root fillet face {}", c.face), e)),
-                Err(_) => {
-                    wedge_clear = false;
-                    break;
-                }
-            }
-        }
+        let other_points: Vec<[f64; 3]> = look
+            .samples
+            .iter()
+            .filter(|(_, edge_idx)| !look.q.edge_faces(*edge_idx).into_iter().any(|g| own_faces.contains(&g)))
+            .map(|(pt, _)| *pt)
+            .collect();
+        let wedge_clear = match ms::fillet_wedge_interior(&c.rf.wedge, &other_points, accept) {
+            Ok(inside) => !inside,
+            Err(e) if stops(&e) => return Err(ops_error(format!("root fillet face {}", c.face), e)),
+            Err(_) => false,
+        };
         if wedge_clear {
             bridged.push(c);
         }
@@ -2416,7 +2358,11 @@ fn bridge_root_fillets(look: &Look, flats: &[Option<Flat>], rounds: &Rounds, pai
             let s0 = strips_by_face.get(&f0).map(Vec::as_slice).unwrap_or(&[]);
             let s1 = strips_by_face.get(&f1).map(Vec::as_slice).unwrap_or(&[]);
             let rebuilt = if p.draft == 0.0 {
-                pair_of_with_strips(look, [f0, f1], flat0, flat1, p.thickness, p.mid, s0, s1)?
+                match pair_of_with_strips(look, [f0, f1], flat0, flat1, p.thickness, p.mid, s0, s1) {
+                    Ok(np) => np,
+                    Err(e) if stopped(&e) => return Err(e),
+                    Err(_) => None,
+                }
             } else {
                 let Some(d) = drafted_planes(&outward(flat0), &outward(flat1)).map_err(|e| ops_err(&format!("faces {f0} and {f1}"))(e))? else {
                     failed_pair = Some(pi);
@@ -4796,30 +4742,25 @@ impl Completeness {
 /// Whether a reconstructed root fillet's `sharp_edge` overlaps a flat joint line's `joint_ends`
 /// along the joint line's direction by more than `tol`. `None` for `sharp_edge` or `joint_ends`
 /// (e.g. a wall absorbed into its partner) counts as meeting.
-fn sharp_edge_meets_joint(sharp_edge: Option<[[f64; 3]; 2]>, joint_ends: Option<[[f64; 3]; 2]>, tol: f64) -> bool {
-    let (Some([s0, s1]), Some([j0, j1])) = (sharp_edge, joint_ends) else { return true };
-    let d = vec3(j1) - vec3(j0);
-    let len = d.len();
-    if !len.is_finite() || len <= tol {
-        return false;
+fn sharp_edge_meets_joint(sharp_edge: Option<[[f64; 3]; 2]>, joint_ends: Option<[[f64; 3]; 2]>, tol: f64) -> Result<bool> {
+    let (Some(sharp), Some(joint)) = (sharp_edge, joint_ends) else { return Ok(true) };
+    match ms::sharp_edge_meets_joint(sharp, joint, tol) {
+        Ok(met) => Ok(met),
+        Err(e) if stops(&e) => Err(ops_error("root fillet joint check", e)),
+        Err(_) => Ok(false),
     }
-    let u = d * (1.0 / len);
-    let t0 = (vec3(s0) - vec3(j0)).dot(u);
-    let t1 = (vec3(s1) - vec3(j0)).dot(u);
-    let (lo, hi) = (t0.min(t1), t0.max(t1));
-    hi.min(len) - lo.max(0.0) > tol
 }
 
-/// Core implementation of [`completeness`], [`completeness_of_sheets`], and
-/// [`completeness_with_joints`]. `joint_made(pairs_a, pairs_b, sharp_edge)` returns:
-/// - `Some(true)` when the selected sheets actually met at a sharp joint along `sharp_edge`,
-/// - `Some(false)` when both walls were selected/built but their sheets did not meet,
-/// - `None` when no build or joint survey was supplied to verify whether the sheets meet.
-fn completeness_with(
+/// Core implementation of [`completeness`], [`completeness_of_sheets`], [`completeness_with_joints`],
+/// and [`completeness_for_body`]. `joint_made(pairs_a, pairs_b, sharp_edge)` returns:
+/// - `Ok(Some(true))` when the selected sheets actually met at a sharp joint along `sharp_edge`,
+/// - `Ok(Some(false))` when both walls were selected/built but their sheets did not meet,
+/// - `Ok(None)` when no build or joint survey was supplied to verify whether the sheets meet.
+fn try_completeness_with<E>(
     analysis: &Analysis,
     built: &[Pair],
-    joint_made: impl Fn(&[usize], &[usize], Option<[[f64; 3]; 2]>) -> Option<bool>,
-) -> Completeness {
+    joint_made: impl Fn(&[usize], &[usize], Option<[[f64; 3]; 2]>) -> std::result::Result<Option<bool>, E>,
+) -> std::result::Result<Completeness, E> {
     let built_index = |i: &usize| analysis.pairs.get(*i).is_some_and(|p| built.iter().any(|b| b.faces == p.faces));
     // A rim is covered when every point of its edges lies in a built wall: a rim two walls share
     // (an L bracket's end) is not covered by one of them alone.
@@ -4847,10 +4788,11 @@ fn completeness_with(
             }
             Some(Reason::Rim { .. }) => c.reported.push((f, "the rim of a wall that was not built".to_string())),
             Some(Reason::RootFillet { .. }) if leftover.is_some_and(rim_covered) => {
-                let status = leftover.and_then(|l| match l.held_by.as_slice() {
-                    [pairs_a, pairs_b] => joint_made(pairs_a, pairs_b, l.sharp_edge),
-                    _ => Some(false),
-                });
+                let status = match leftover.map(|l| (l.held_by.as_slice(), l.sharp_edge)) {
+                    Some(([pairs_a, pairs_b], sharp)) => joint_made(pairs_a, pairs_b, sharp)?,
+                    Some(_) => Some(false),
+                    None => None,
+                };
                 match status {
                     Some(true) => c.bridged.push(f),
                     Some(false) => {
@@ -4892,7 +4834,18 @@ fn completeness_with(
             None => c.reported.push((f, "not analysed".to_string())),
         }
     }
-    c
+    Ok(c)
+}
+
+fn completeness_with(
+    analysis: &Analysis,
+    built: &[Pair],
+    joint_made: impl Fn(&[usize], &[usize], Option<[[f64; 3]; 2]>) -> Option<bool>,
+) -> Completeness {
+    match try_completeness_with::<std::convert::Infallible>(analysis, built, |a, b, s| Ok(joint_made(a, b, s))) {
+        Ok(c) => c,
+        Err(never) => match never {},
+    }
 }
 
 /// Where each face of the analysed body went when `built` (pairs of `analysis`) are built.
@@ -4915,7 +4868,9 @@ pub fn completeness_of_sheets(analysis: &Analysis, sheets: &[Sheet]) -> Complete
                 let Some(pb) = analysis.pairs.get(ib) else { return false };
                 sheets.iter().any(|s| {
                     s.faces == pa.faces
-                        && s.bridged_joints.iter().any(|(other, ends)| *other == pb.faces && sharp_edge_meets_joint(sharp, *ends, tol))
+                        && s.bridged_joints
+                            .iter()
+                            .any(|(other, ends)| *other == pb.faces && sharp_edge_meets_joint(sharp, *ends, tol).unwrap_or(false))
                 })
             })
         });
@@ -4934,7 +4889,7 @@ pub fn completeness_with_joints(analysis: &Analysis, built: &[Pair], joints: &[F
             pairs_b.iter().filter(|ib| built_index(ib)).any(|ib| {
                 joints.iter().any(|j| match j.kind {
                     FlatJointKind::Made { ends, .. } => {
-                        j.pairs.contains(ia) && j.pairs.contains(ib) && sharp_edge_meets_joint(sharp, Some(ends), tol)
+                        j.pairs.contains(ia) && j.pairs.contains(ib) && sharp_edge_meets_joint(sharp, Some(ends), tol).unwrap_or(false)
                     }
                     _ => false,
                 })
@@ -4965,19 +4920,25 @@ pub fn completeness_for_body(body: &Body, analysis: &Analysis, built: &[Pair]) -
         Err(_) => return Ok(completeness_with(analysis, built, |_, _, _| Some(false))),
     };
     let tol = analysis.tolerance.max(1e-6);
-    Ok(completeness_with(analysis, built, |pairs_a, pairs_b, sharp| {
-        let met = pairs_a.iter().any(|&ia| {
-            let Some(pa) = analysis.pairs.get(ia) else { return false };
-            pairs_b.iter().any(|&ib| {
-                let Some(pb) = analysis.pairs.get(ib) else { return false };
-                made_sheets.iter().any(|s| {
-                    s.faces == pa.faces
-                        && s.bridged_joints.iter().any(|(other, ends)| *other == pb.faces && sharp_edge_meets_joint(sharp, *ends, tol))
-                })
-            })
-        });
-        Some(met)
-    }))
+    try_completeness_with(analysis, built, |pairs_a, pairs_b, sharp| {
+        for &ia in pairs_a {
+            let Some(pa) = analysis.pairs.get(ia) else { continue };
+            for &ib in pairs_b {
+                let Some(pb) = analysis.pairs.get(ib) else { continue };
+                for s in &made_sheets {
+                    if s.faces != pa.faces {
+                        continue;
+                    }
+                    for (other, ends) in &s.bridged_joints {
+                        if *other == pb.faces && sharp_edge_meets_joint(sharp, *ends, tol)? {
+                            return Ok(Some(true));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(Some(false))
+    })
 }
 
 /// A wall thickness found among the confident pairs, and how much sheet it gives.

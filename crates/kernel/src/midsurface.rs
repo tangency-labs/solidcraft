@@ -4,7 +4,8 @@
 //! [`material_toward_axis`], [`round_directions`], [`wall_steps`], [`axial_range_in`]), the joints
 //! between the sheets made from them ([`planes_meeting`], [`planes_angle`], [`joint_lines`],
 //! [`move_edge_onto_line`], [`plane_meets_cylinder`], [`ellipse_in_frame`], [`along_axis_to_plane`],
-//! [`onto_cylinder`], [`join_on_circles`], [`root_fillet`], [`fillet_wedge_holds`]) and the
+//! [`onto_cylinder`], [`join_on_circles`], [`root_fillet`], [`fillet_end_planes`],
+//! [`fillet_wedge_holds`], [`fillet_wedge_interior`], [`sharp_edge_meets_joint`]) and the
 //! sheets' own checks and frames ([`wall_holds`], [`eroded`], [`corners_area`], [`onto_plane`],
 //! [`in_frame`], [`from_frame`]).
 //!
@@ -339,6 +340,9 @@ pub struct RootFillet {
     pub probe_corner: [f64; 3],
     /// Distance from each tangent edge to the sharp root line.
     pub setback: f64,
+    /// The three directed span rays along the reconstructed bridge (sharp root edge, strip A
+    /// midline, strip B midline), each paired with its segment length.
+    pub span_rays: [(Line, f64); 3],
     /// The closed-form corner volume behind the fillet for rim-point membership tests.
     pub wedge: FilletWedge,
 }
@@ -384,6 +388,25 @@ fn line_back(l: mj::Line) -> Line {
 #[cfg(feature = "solidcore")]
 fn ellipse_back(e: mj::Ellipse) -> Ellipse {
     Ellipse { centre: e.centre, major: e.major, minor: e.minor }
+}
+
+#[cfg(feature = "solidcore")]
+fn ops_wedge(wedge: &FilletWedge) -> mj::FilletWedge {
+    mj::FilletWedge {
+        axis_point: wedge.axis_point,
+        axis: wedge.axis,
+        radius: wedge.radius,
+        q_a: wedge.q_a,
+        n_a: wedge.n_a,
+        v_a: wedge.v_a,
+        q_b: wedge.q_b,
+        n_b: wedge.n_b,
+        v_b: wedge.v_b,
+        t_min: wedge.t_min,
+        t_max: wedge.t_max,
+        end_lo: wedge.end_lo.as_ref().map(plane),
+        end_hi: wedge.end_hi.as_ref().map(plane),
+    }
 }
 
 /// The two faces as parallel planes facing each other across material; `None` when they are not.
@@ -731,35 +754,58 @@ pub fn root_fillet(
             let from_ops_plane = |p: fp::OutwardPlane| OutwardPlane { point: p.point, outward: p.outward };
             mj::root_fillet(&cylinder(cyl), &plane(plane_a), edge_a, &plane(plane_b), edge_b, [e0.as_ref(), e1.as_ref()], tol)
                 .map(|r| {
-                    r.map(|rf| RootFillet {
-                        sharp_edge: rf.sharp_edge,
-                        strip_a: rf.strip_a,
-                        strip_b: rf.strip_b,
-                        probe_a: rf.probe_a,
-                        probe_b: rf.probe_b,
-                        probe_corner: rf.probe_corner,
-                        setback: rf.setback,
-                        wedge: FilletWedge {
-                            axis_point: rf.wedge.axis_point,
-                            axis: rf.wedge.axis,
-                            radius: rf.wedge.radius,
-                            q_a: rf.wedge.q_a,
-                            n_a: rf.wedge.n_a,
-                            v_a: rf.wedge.v_a,
-                            q_b: rf.wedge.q_b,
-                            n_b: rf.wedge.n_b,
-                            v_b: rf.wedge.v_b,
-                            t_min: rf.wedge.t_min,
-                            t_max: rf.wedge.t_max,
-                            end_lo: rf.wedge.end_lo.map(from_ops_plane),
-                            end_hi: rf.wedge.end_hi.map(from_ops_plane),
-                        },
+                    r.map(|rf| {
+                        let [r0, r1, r2] = rf.span_rays;
+                        RootFillet {
+                            sharp_edge: rf.sharp_edge,
+                            strip_a: rf.strip_a,
+                            strip_b: rf.strip_b,
+                            probe_a: rf.probe_a,
+                            probe_b: rf.probe_b,
+                            probe_corner: rf.probe_corner,
+                            setback: rf.setback,
+                            span_rays: [(line_back(r0.0), r0.1), (line_back(r1.0), r1.1), (line_back(r2.0), r2.1)],
+                            wedge: FilletWedge {
+                                axis_point: rf.wedge.axis_point,
+                                axis: rf.wedge.axis,
+                                radius: rf.wedge.radius,
+                                q_a: rf.wedge.q_a,
+                                n_a: rf.wedge.n_a,
+                                v_a: rf.wedge.v_a,
+                                q_b: rf.wedge.q_b,
+                                n_b: rf.wedge.n_b,
+                                v_b: rf.wedge.v_b,
+                                t_min: rf.wedge.t_min,
+                                t_max: rf.wedge.t_max,
+                                end_lo: rf.wedge.end_lo.map(from_ops_plane),
+                                end_hi: rf.wedge.end_hi.map(from_ops_plane),
+                            },
+                        }
                     })
                 })
                 .map_err(refused)
         }
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => no_kernel("root_fillet"),
+    }
+}
+
+/// Validates and deduplicates the planar end faces bordering a candidate root fillet's non-tangent
+/// boundary edges; returns `Some([p0, p1])` iff all sampled edge points lie on their respective
+/// planes within `tol` and span exactly two distinct co-oriented planes.
+///
+/// # Errors
+/// [`MidRefused`]: too many edges or points, or values the kernel refuses; stopped work when
+/// cancelled or out of fuel; always a refusal in the stub build.
+pub fn fillet_end_planes(ends: &[(OutwardPlane, Vec<[f64; 3]>)], tol: f64) -> Result<Option<[OutwardPlane; 2]>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => {
+            let converted: Vec<(fp::OutwardPlane, Vec<[f64; 3]>)> = ends.iter().map(|(p, pts)| (plane(p), pts.clone())).collect();
+            mj::fillet_end_planes(&converted, tol).map(|eps| eps.map(|[p0, p1]| [plane_back(p0), plane_back(p1)])).map_err(refused)
+        }
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("fillet_end_planes"),
     }
 }
 
@@ -770,26 +816,38 @@ pub fn root_fillet(
 pub fn fillet_wedge_holds(wedge: &FilletWedge, points: &[[f64; 3]], slack: f64) -> Result<bool> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => {
-            let w = mj::FilletWedge {
-                axis_point: wedge.axis_point,
-                axis: wedge.axis,
-                radius: wedge.radius,
-                q_a: wedge.q_a,
-                n_a: wedge.n_a,
-                v_a: wedge.v_a,
-                q_b: wedge.q_b,
-                n_b: wedge.n_b,
-                v_b: wedge.v_b,
-                t_min: wedge.t_min,
-                t_max: wedge.t_max,
-                end_lo: wedge.end_lo.as_ref().map(plane),
-                end_hi: wedge.end_hi.as_ref().map(plane),
-            };
-            mj::fillet_wedge_holds(&w, points, slack).map_err(refused)
-        }
+        Which::Solidcore => mj::fillet_wedge_holds(&ops_wedge(wedge), points, slack).map_err(refused),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => no_kernel("fillet_wedge_holds"),
+    }
+}
+
+/// Whether **any** point in `points` lies strictly inside the open interior of `wedge`, separated
+/// from its planar wall and end boundaries by more than `margin`.
+///
+/// # Errors
+/// [`MidRefused`]: too many points or a wedge the kernel refuses; stopped work when cancelled or
+/// out of fuel; always a refusal in the stub build.
+pub fn fillet_wedge_interior(wedge: &FilletWedge, points: &[[f64; 3]], margin: f64) -> Result<bool> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => mj::fillet_wedge_interior(&ops_wedge(wedge), points, margin).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("fillet_wedge_interior"),
+    }
+}
+
+/// Whether a reconstructed root fillet's `sharp_edge` runs parallel to `joint_ends` and overlaps
+/// its axial span by more than `tol`.
+///
+/// # Errors
+/// [`MidRefused`]: non-finite endpoints or a negative tolerance; always in the stub build.
+pub fn sharp_edge_meets_joint(sharp_edge: [[f64; 3]; 2], joint_ends: [[f64; 3]; 2], tol: f64) -> Result<bool> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => mj::sharp_edge_meets_joint(sharp_edge, joint_ends, tol).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("sharp_edge_meets_joint"),
     }
 }
 
@@ -939,9 +997,17 @@ mod tests {
             root_fillet(&rf_cyl, &rf_a, [[26.5, 0.0, 4.0], [26.5, 100.0, 4.0]], &rf_b, [[28.5, 0.0, 6.0], [28.5, 100.0, 6.0]], [None, None], 1e-4);
         assert!(rf.as_ref().is_ok_and(|r| r.is_some_and(|r| (r.setback - 2.0).abs() < 1e-9)), "{rf:?}");
         if let Ok(Some(rf)) = rf {
+            assert!(rf.span_rays.iter().all(|(_, len)| (*len - 100.0).abs() < 1e-9), "{:?}", rf.span_rays);
             assert_eq!(fillet_wedge_holds(&rf.wedge, &[rf.probe_corner, [28.0, 0.0, 4.5]], 1e-6), Ok(true));
             assert_eq!(fillet_wedge_holds(&rf.wedge, &[[26.5, 0.0, 6.0]], 1e-6), Ok(false));
+            assert_eq!(fillet_wedge_interior(&rf.wedge, &[rf.probe_corner], 1e-4), Ok(false));
+            assert_eq!(fillet_wedge_interior(&rf.wedge, &[[28.3, 50.0, 4.2]], 1e-4), Ok(true));
+            assert_eq!(sharp_edge_meets_joint(rf.sharp_edge, [[28.5, 0.0, 2.0], [28.5, 100.0, 2.0]], 1e-4), Ok(true));
+            assert_eq!(sharp_edge_meets_joint(rf.sharp_edge, [[0.0, 50.0, 2.0], [100.0, 50.0, 2.0]], 1e-4), Ok(false));
         }
+        let end_lo = OutwardPlane { point: [0.0; 3], outward: [0.0, -1.0, 0.0] };
+        let end_hi = OutwardPlane { point: [0.0, 100.0, 0.0], outward: Y };
+        assert!(fillet_end_planes(&[(end_lo, vec![[26.5, 0.0, 4.0]]), (end_hi, vec![[26.5, 100.0, 4.0]])], 1e-4).as_ref().is_ok_and(Option::is_some));
         // A refusal keeps the kernel's words.
         let flat = Wall::Flat { face: OutwardPlane { point: [0.0; 3], outward: [0.0; 3] }, thickness: 1.0 };
         let refused = wall_holds(&flat, &[[0.0; 3]], 0.0);
@@ -992,7 +1058,10 @@ mod tests {
             end_lo: None,
             end_hi: None,
         };
+        assert!(said(fillet_end_planes(&[], 1e-4).map(drop)));
         assert!(said(fillet_wedge_holds(&w, &[], 0.0).map(drop)));
+        assert!(said(fillet_wedge_interior(&w, &[], 0.0).map(drop)));
+        assert!(said(sharp_edge_meets_joint([X, Y], [X, Y], 1e-4).map(drop)));
         assert!(said(wall_holds(&Wall::Flat { face: p, thickness: 1.0 }, &[], 0.0).map(drop)));
         assert!(said(eroded(&[], 1.0, 1e-6).map(drop)));
         assert!(said(corners_area(&[]).map(drop)));

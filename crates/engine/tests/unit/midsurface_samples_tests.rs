@@ -10,7 +10,7 @@ use solidcraft_doc::midsurface::{
 };
 
 fn reasons(a: &Analysis) -> String {
-    let (mut planar, mut range, mut none, mut rim, mut bridged, mut unchecked) = (0, 0, 0, 0, 0, 0);
+    let (mut planar, mut range, mut none, mut rim, mut unchecked) = (0, 0, 0, 0, 0);
     for l in &a.leftovers {
         match l.reason {
             Reason::NotPlanar => planar += 1,
@@ -18,7 +18,7 @@ fn reasons(a: &Analysis) -> String {
             Reason::NoFacingFace => none += 1,
             Reason::Unchecked { .. } => unchecked += 1,
             Reason::Rim { .. } => rim += 1,
-            Reason::RootFillet { .. } => bridged += 1,
+            Reason::RootFillet { .. } => {}
         }
     }
     let clusters: Vec<String> = thickness_clusters(a)
@@ -27,12 +27,11 @@ fn reasons(a: &Analysis) -> String {
         .collect();
     let c = completeness(a, &confident(a));
     format!(
-        "left over: {rim} rims, {bridged} root fillets, {planar} not plane/cylinder, {range} facing but out of range, not overlapping or too steep, {unchecked} unchecked, {none} nothing facing; completeness {} paired + {} rims + {} bridged + {} reported = {}/{}; clusters [{}]",
+        "left over: {rim} rims, {planar} not plane/cylinder, {range} facing but out of range, not overlapping or too steep, {unchecked} unchecked, {none} nothing facing; completeness {} paired + {} rims + {} reported = {}/{}; clusters [{}]",
         c.paired.len(),
         c.rims.len(),
-        c.bridged.len(),
         c.reported.len(),
-        c.paired.len() + c.rims.len() + c.bridged.len() + c.reported.len(),
+        c.paired.len() + c.rims.len() + c.reported.len(),
         c.faces,
         clusters.join("; ")
     )
