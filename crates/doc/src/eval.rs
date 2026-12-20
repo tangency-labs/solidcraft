@@ -11077,6 +11077,14 @@ impl Model {
         self.results.iter().find(|r| r.id == id)
     }
 
+    /// Give the features `ids` the error `why`, as a feature that failed to build has one: for
+    /// the readers of a joint value that never settles (`Document::joint_values_moved_since`).
+    pub fn mark_failed(&mut self, ids: &[u64], why: &str) {
+        for r in self.results.iter_mut().filter(|r| ids.contains(&r.id)) {
+            r.error = Some(why.to_string());
+        }
+    }
+
     /// Where Combine `id`'s placement puts its tool, and how free the tool is left (#23542): solved
     /// again on the bodies as they are just before the Combine. `None` when `id` is not a Combine
     /// with a placement, or its target is not in the model.

@@ -201,6 +201,29 @@ impl Document {
         self.joint_value_cycle().or_else(|| self.joint_value_pattern_problem())
     }
 
+    /// Whether a named joint value moved since `before` (a design the model was evaluated for)
+    /// that some feature reads: only those make the model worth evaluating again.
+    pub fn moved_joint_values_with_readers(&self, before: &Document) -> bool {
+        self.joint_values_moved_since(before).iter().any(|p| !self.features_using_param(&p.name).is_empty())
+    }
+
+    /// A named joint value of `before` that is gone from this design while something still reads
+    /// it: a command that removed its joint (a group delete, a component's removal) leaves its
+    /// readers without the name. The message names the value, its joint and the readers.
+    pub fn joint_value_vanished(&self, before: &Document) -> Option<String> {
+        before.joint_value_params().into_iter().find_map(|p| {
+            if self.has_parameter(&p.name) {
+                return None;
+            }
+            let users = self.param_users(&p.name);
+            if users.is_empty() {
+                return None;
+            }
+            let list: Vec<String> = users.iter().map(ParamUser::describe).collect();
+            Some(format!("`{}` is the value of joint `{}`, which would go while {} still read it", p.name, p.joint_name, list.join(", ")))
+        })
+    }
+
     /// Rule 1: a circular chain through a joint value.
     fn joint_value_cycle(&self) -> Option<String> {
         let all = self.all_param_exprs();

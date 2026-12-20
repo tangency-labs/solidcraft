@@ -897,14 +897,16 @@ fn name_joint_value(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let is_angle = j.kind.is_angle(index);
     s.doc_mut().set_joint_value_param(id, index, name.as_deref())?;
+    // In the unit its Parameters row shows: degrees, or the design's length unit.
+    let unit = if is_angle { "deg".to_string() } else { expr::length_unit_or_mm(&s.doc.units).to_string() };
     let value = solidcraft_doc::joints::joint_values(&s.doc.assembly)
         .get(&id)
         .and_then(|q| q.get(index))
         .copied()
-        .map(|v| if is_angle { v.to_degrees() } else { v })
+        .map(|v| expr::value_in_unit(if is_angle { expr::Value::angle(v) } else { expr::Value::length(v) }, &unit))
         .map(expr::round_reported)
         .unwrap_or_default();
-    reply(cmd, ParamJointValueNamed { joint: id, index, name, unit: if is_angle { "deg" } else { "mm" }.into(), value, param_warnings: Vec::new() })
+    reply(cmd, ParamJointValueNamed { joint: id, index, name, unit, value, param_warnings: Vec::new() })
 }
 
 fn users(s: &mut Session, p: &Value) -> Result<Value> {

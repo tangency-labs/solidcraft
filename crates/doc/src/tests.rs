@@ -10185,3 +10185,19 @@ fn joint_value_param_static_cycles_are_refused() {
     doc.assembly.joints[1].exprs.values = vec![Some("2 * p".into())];
     doc.set_joint_value_param(78, 0, Some("q")).unwrap();
 }
+
+#[test]
+fn joint_value_param_evaluation_hits_the_cache_with_the_joint_table_present() {
+    let mut doc = joint_value_doc(5.0, false);
+    doc.set_joint_value_param(77, 0, Some("slide")).unwrap();
+    doc.add_user_param("twice", "2 * slide", Some("mm"), None).unwrap();
+    crate::expr::WORKED.with(|n| n.set(0));
+    for _ in 0..4 {
+        assert!((doc.param_values().0["twice"].v - 10.0).abs() < 1e-9);
+    }
+    assert_eq!(crate::expr::WORKED.with(std::cell::Cell::get), 1, "worked out once, then read from the cache");
+    // Another value of the joint is a different key.
+    doc.assembly.joints[0].values = vec![6.0];
+    assert!((doc.param_values().0["twice"].v - 12.0).abs() < 1e-9);
+    assert_eq!(crate::expr::WORKED.with(std::cell::Cell::get), 2);
+}

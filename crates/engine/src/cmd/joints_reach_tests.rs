@@ -1272,24 +1272,29 @@ fn joint_value_preview_frames_leave_evaluations_unchanged_and_the_release_evalua
 }
 
 #[test]
-fn joint_value_continuous_frames_on_the_design_do_not_rebuild_readers() {
+fn joint_value_frames_on_the_design_do_not_rebuild_readers_and_the_ui_release_does() {
     let mut s = rail_and_reader();
     // Placed and built once for where the drag starts.
     run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 1}));
     let rail = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").map_or(0, |j| j.id);
     let reader = |s: &Session| s.model.state().body("Reader").and_then(|b| b.volume()).unwrap_or(f64::NAN);
-    let (evaluations, volume) = (s.evaluations, reader(&s));
+    let volume = reader(&s);
     assert!((volume - 16.0 * 2.0).abs() < 1e-6, "{volume}");
-    // The frames of a drag: no other command between them.
-    for v in [2.0, 5.0, 8.0] {
-        run(&mut s, "joint.drive", json!({"joint": "Rail", "value": v, "continuous": true, "quiet": true}));
+    // `continuous` alone is no hold: the reader follows each such frame.
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 3, "continuous": true, "quiet": true}));
+    assert!((reader(&s) - 16.0 * 4.0).abs() < 1e-6, "{}", reader(&s));
+    let volume = reader(&s);
+    // The frames of a drag: `frame`, and no other command between them.
+    for v in [4.0, 5.0, 8.0] {
+        run(&mut s, "joint.drive", json!({"joint": "Rail", "value": v, "continuous": true, "frame": true, "quiet": true}));
         let moved = solidcraft_doc::joints::joint_values(&s.doc.assembly).get(&rail).and_then(|q| q.first().copied()).unwrap_or(f64::NAN);
         assert!((moved - v).abs() < 1e-9, "the joint itself moves: {moved}");
         assert!((reader(&s) - volume).abs() < 1e-9, "the reader stays as it was while the drag runs");
     }
-    let frames = s.evaluations;
-    // The first command that is not a frame builds the readers for where the drag ended.
-    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 8}));
-    assert!(s.evaluations > evaluations && s.evaluations >= frames, "the end of the drag builds them");
+    // The release as the app sends it today: `continuous`, no `frame`. It builds the readers.
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 8, "continuous": true, "quiet": true}));
     assert!((reader(&s) - 16.0 * 9.0).abs() < 1e-6, "{}", reader(&s));
+    // A later drive follows as usual: the hold is over.
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 2}));
+    assert!((reader(&s) - 16.0 * 3.0).abs() < 1e-6, "{}", reader(&s));
 }

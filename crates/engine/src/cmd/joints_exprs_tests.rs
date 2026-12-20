@@ -489,3 +489,43 @@ fn joint_value_loop_origin_on_the_readers_moved_face_is_refused() {
     // And it still rebuilds: the rocker's value reads as before.
     assert!(joint_value_of(&mut s, "Rocker").is_finite());
 }
+
+/// A four-bar whose pivot sits on the face of a pier that reads the rocker's value (the loop
+/// of `joint_value_loop_origin_on_the_readers_moved_face_is_refused`), before the pivot moves.
+fn pier_on_the_rocker() -> Session {
+    let (mut s, _, _) = super::tests::four_bar();
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Rocker", "name": "rk"}));
+    run(&mut s, "component.activate", json!({"component": "Ground"}));
+    run(&mut s, "solid.box", json!({"length": "20 mm + 12 mm * cos(rk)", "width": 10, "height": 5, "corner": [35, -5, -5], "body_name": "Pier"}));
+    s
+}
+
+/// A refused loop leaves the undo and redo steps as they were.
+#[test]
+fn joint_value_refused_loop_keeps_the_undo_and_redo_steps() {
+    let mut s = pier_on_the_rocker();
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [300, 0, 0]}));
+    run(&mut s, "edit.undo", json!({}));
+    let steps = (s.undo.len(), s.redo.len());
+    assert_eq!(steps.1, 1, "something to redo");
+    failure(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    assert_eq!((s.undo.len(), s.redo.len()), steps);
+}
+
+/// A design that is unsettled already (opened so) edits: an unrelated edit succeeds and the
+/// reader shows the reason as its error.
+#[test]
+fn joint_value_unsettled_design_still_edits_and_the_reader_shows_the_reason() {
+    let mut s = pier_on_the_rocker();
+    // As if the design were opened with the pivot on the pier's face.
+    s.joint_unsettled_now = true;
+    run(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    assert!(s.joint_unsettled_now, "the design is unsettled");
+    let circular = |s: &Session| {
+        s.doc.features.iter().filter_map(|f| s.model.result(f.id)).any(|r| r.error.as_deref().is_some_and(|e| e.contains("`rk` is circular")))
+    };
+    assert!(circular(&s), "the reader fails with the reason");
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [300, 0, 0], "body_name": "Extra"}));
+    assert!(s.doc.features.iter().any(|f| f.body_names.iter().any(|n| n == "Extra")), "the unrelated edit went through");
+    assert!(circular(&s), "and the reader still shows the reason");
+}

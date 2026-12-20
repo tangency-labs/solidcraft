@@ -2775,3 +2775,13 @@ fn joint_value_param_in_a_component_pattern_is_refused() {
     assert!(e.contains("`x`") && e.contains("Component Pattern") && e.contains("Slider Joint1"), "{e}");
     assert_eq!(s.doc.features.len(), before, "the design is as it was");
 }
+
+#[test]
+fn joint_value_param_vanishing_with_its_component_is_refused_while_read() {
+    let mut s = joint_value_design(Some("x + 2 mm"));
+    let joints = s.doc.assembly.joints.len();
+    let e = err(&mut s, "component.delete", json!({"component": "Carriage"}));
+    assert!(e.contains("`x`") && e.contains("Slider Joint1"), "{e}");
+    assert_eq!(s.doc.assembly.joints.len(), joints, "the design is as it was");
+    assert!(s.doc.is_joint_value_param("x"));
+}

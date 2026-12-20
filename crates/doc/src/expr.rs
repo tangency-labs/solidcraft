@@ -1729,6 +1729,12 @@ pub fn eval_params_with_driven(
 }
 
 /// [`eval_params`] with read-only `values` known beforehand (a design's joint values): like
+#[cfg(test)]
+thread_local! {
+    /// How many times [`eval_params_with_values`] worked its parameters out on this thread.
+    pub(crate) static WORKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// [`eval_params_with_driven`], but the last few results are kept (per thread) for the same
 /// definitions and values, compared to the bit, so a design with named joint values evaluates
 /// its parameters no more often than one without.
@@ -1758,6 +1764,8 @@ pub fn eval_params_with_values(
     if let Some(out) = hit {
         return out;
     }
+    #[cfg(test)]
+    WORKED.with(|n| n.set(n.get() + 1));
     let out = eval_params_uncached_with(params, values.clone(), BTreeMap::new(), doc_len);
     LAST.with(|last| {
         let mut last = last.borrow_mut();
