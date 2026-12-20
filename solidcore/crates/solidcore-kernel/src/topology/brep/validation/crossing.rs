@@ -147,6 +147,29 @@ fn edge_facts(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<EdgeFacts>> {
     }))
 }
 
+/// A box holding every point of face `f`, or `None` (no bound, every edge is near it) when none
+/// can be made. [`crate::query::face::p1::calculate_bounding_box`]'s loose box holds a face
+/// linear in one direction only by its edges and vertices, so where such a face bulges between
+/// interior knots it takes the surface's own box too
+/// ([`crate::query::face::p1::linear_face_surface_box`]): an edge through the bulge is near.
+///
+/// # Errors
+///
+/// A cancellation.
+fn face_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
+    let loose = match crate::query::face::p1::calculate_bounding_box(k, b, f, false) {
+        Ok(x) if !x.has_negative_volume() => x,
+        Err(e) if e.is_cancelled() => return Err(e),
+        _ => return Ok(None),
+    };
+    match crate::query::face::p1::linear_face_surface_box(k, b, f) {
+        Ok(None) => Ok(Some(loose)),
+        Ok(Some(surface)) => Ok(Some(loose.union(&surface))),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 /// The first edge of `b` that runs through the inside of one of its faces (module docs), or
 /// `None`. Nothing is written on `b`: the solves and classifications, which make faces' missing
 /// UV trims and caches, run on a copy of it.
@@ -164,11 +187,7 @@ pub fn first_crossing(k: &Kernel, b: &Brep) -> Result<Option<Crossing>> {
     let mut edges: Vec<EdgeId> = Vec::new();
     for &f in &faces {
         k.check_cancelled(OP)?;
-        let bbox = match crate::query::face::p1::calculate_bounding_box(k, b, f, false) {
-            Ok(x) if !x.has_negative_volume() => Some(x),
-            Err(e) if e.is_cancelled() => return Err(e),
-            _ => None,
-        };
+        let bbox = face_box(k, b, f)?;
         let mut own = face_edges(b, f)?;
         own.sort_unstable();
         own.dedup();
@@ -410,6 +429,69 @@ mod tests {
     use crate::kernel::Kernel;
     use crate::math::Vec3;
     use crate::primitive::api_primitives::create_box;
+
+    /// A face quadratic in U and linear in V with an interior V knot at 0.5, its 3 x 3 net flat
+    /// at z = 0 but for the middle point at z = 2, reaches z = 1 at (0.5, 0.5) (the quadratic
+    /// Bernstein weights 1/4, 1/2, 1/4 times the middle V column) while its four boundary curves
+    /// stay at z = 0. The loose box, of its edges and vertices, stops below z = 0.5, so an edge
+    /// crossing the bulge at z = 0.75..1 would be ruled out before any solve; the crossing
+    /// test's box holds the bulge.
+    #[test]
+    fn the_face_box_holds_a_linear_face_that_bulges_between_interior_knots() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        use crate::query::face::p1::calculate_bounding_box;
+        use crate::surface::surface::Surface;
+        use crate::topology::brep::p2::ArenaNotifyState;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        use crate::topology::brep_cache::{arena_identity, CacheObject};
+        use crate::topology::topology_traverser::Marks;
+        let point =
+            |i: u32, j: u32, z: f64| CPoint::new(f64::from(i) / 2.0, f64::from(j) / 2.0, z, 1.0);
+        let rows: Vec<Vec<CPoint>> = (0..3u32)
+            .map(|i| {
+                (0..3u32)
+                    .map(|j| point(i, j, if i == 1 && j == 1 { 2.0 } else { 0.0 }))
+                    .collect()
+            })
+            .collect();
+        let net = NlSurface::new(
+            rows,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(net, false));
+        let mut k = Kernel::default();
+        let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let mut state = ArenaNotifyState::new(&b);
+        let mut env = state.env(None);
+        let mut marks = Marks::default();
+        let keys = |f| arena_identity(CacheObject::Face(f));
+        let mut fenv = FaceBuildEnv {
+            env: &mut env,
+            marks: &mut marks,
+            this_face: &keys,
+        };
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let face =
+            create_face_from_surface(&mut k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
+        let loose = calculate_bounding_box(&k, &b, face, false).unwrap();
+        assert!(
+            loose.max_at(2) < 0.5,
+            "the loose box stops at its edges: {loose:?}"
+        );
+        let held = super::face_box(&k, &b, face).unwrap().expect("a box");
+        for (i, c) in [0.5, 0.5, 1.0].into_iter().enumerate() {
+            assert!(held.min_at(i) <= c && c <= held.max_at(i), "{held:?}");
+        }
+    }
 
     /// Two overlapping boxes put into one body side by side with no intersection step (#33722):
     /// each box's edges run through the other's faces, and the test finds one, inside the
