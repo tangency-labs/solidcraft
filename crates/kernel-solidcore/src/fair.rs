@@ -52,8 +52,8 @@ use crate::body::Body;
 use crate::history::Change;
 use crate::{KernelError, Result};
 
-/// Most steps one fairing run takes (see [`FairOptions::iterations`]).
-pub const MAX_FAIR_ITERATIONS: usize = 1000;
+pub use solidcraft_kernel_api::op_values::{FairOptions, FairReport, MAX_FAIR_ITERATIONS};
+
 /// Most control points one fairing run accepts (a 128 × 128 net). `MAX_FAIR_BAND` is what
 /// bounds the solver's memory and its factorisation; this bounds the rest of a step, the energy
 /// sweep over every control point (`(2p_u + 1)(2p_v + 1)` neighbours each, three terms) and the
@@ -90,78 +90,6 @@ const MIN_STEP: f64 = 1e-12;
 /// Steps are clamped this far inside the tolerance, so rounding cannot push a control point
 /// past it.
 const TOLERANCE_SLACK: f64 = 1.0 - 1e-12;
-
-/// How a fairing run is asked to behave.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FairOptions {
-    /// The fraction of each energy step to apply, `0 < strength ≤ 1`: `1` is the full least
-    /// squares solution (the exact minimiser of the energy at the held boundary), a smaller
-    /// value takes that fraction of the way there. The energy falls at every step either way.
-    pub strength: f64,
-    /// How many steps at most, one to [`MAX_FAIR_ITERATIONS`].
-    pub iterations: usize,
-    /// Hold the layer of control points next to the boundary as well as the boundary itself (two
-    /// layers held at each end). For a clamped knot vector the boundary row fixes the position
-    /// along the edge and the row next to it fixes the derivative across the edge, so with this
-    /// set the boundary keeps the position and the tangent the design gave it.
-    pub keep_edges: bool,
-    /// The farthest a control point may move from where the design put it, in mm. The geometry
-    /// then stays within this distance of the input at the same parameters (see the module
-    /// docs), so a fairing run can never make a design jump.
-    pub tolerance: f64,
-}
-
-impl FairOptions {
-    /// Checked options for one fairing run: an error, never a panic, for a strength outside
-    /// `(0, 1]`, zero iterations, more than [`MAX_FAIR_ITERATIONS`] of them, or a tolerance that
-    /// is not a positive finite number.
-    pub fn new(strength: f64, iterations: usize, keep_edges: bool, tolerance: f64) -> Result<FairOptions> {
-        FairOptions { strength, iterations, keep_edges, tolerance }.checked()
-    }
-
-    /// The same checks as [`FairOptions::new`], for options built field by field.
-    pub fn checked(self) -> Result<FairOptions> {
-        if !(self.strength.is_finite() && self.strength > 0.0 && self.strength <= 1.0) {
-            return Err(KernelError::Invalid(format!("the fairing strength {} must be greater than 0 and at most 1", self.strength)));
-        }
-        if self.iterations == 0 || self.iterations > MAX_FAIR_ITERATIONS {
-            return Err(KernelError::Invalid(format!("{} fairing iterations (1 to {MAX_FAIR_ITERATIONS})", self.iterations)));
-        }
-        if !(self.tolerance.is_finite() && self.tolerance > 0.0) {
-            return Err(KernelError::Invalid(format!("the fairing tolerance {} must be a positive number of mm", self.tolerance)));
-        }
-        Ok(self)
-    }
-}
-
-impl Default for FairOptions {
-    /// One full step with the boundary held, at most 1 mm of movement: the defaults a command can
-    /// start from before a user picks their own.
-    fn default() -> Self {
-        FairOptions { strength: 1.0, iterations: 1, keep_edges: false, tolerance: 1.0 }
-    }
-}
-
-/// What a fairing run did: the energy before and after, how many steps were applied, how far the
-/// control points moved and the energy after every applied step. The energy is a sum of squares,
-/// so where rounding leaves it a hair below zero the true value is zero: it is reported as zero.
-#[derive(Clone, Debug, PartialEq)]
-pub struct FairReport {
-    /// The fairness energy of the input, in the parameter units of the net's own knots.
-    pub energy_before: f64,
-    /// The fairness energy of the result: never more than `energy_before`, and equal to it only
-    /// when no step could lower it.
-    pub energy_after: f64,
-    /// How many steps were applied (at most the requested `iterations`).
-    pub steps: usize,
-    /// The farthest any control point moved from where the design put it, in mm. It bounds how
-    /// far the geometry moved from the input (see the module docs) and never exceeds the
-    /// requested tolerance.
-    pub movement: f64,
-    /// The energy after each applied step, the last equal to `energy_after`: it never rises, and
-    /// falls strictly at every step until the run reaches the rounding of its own arithmetic.
-    pub energy_trace: Vec<f64>,
-}
 
 /// A faired B-spline curve: the input's degree and knots, the moved control points and the run's
 /// report.

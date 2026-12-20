@@ -778,6 +778,60 @@ pub fn far_half_from_circle(
     on_far_half(centre, other, at, radius.max(other_radius))
 }
 
+/// Whether two arc partitions describe the same complete circle, uniquely.
+pub fn same_closed_arc_circle(old: &[(Vec2, Vec2, Vec2)], fresh: &[(Vec2, Vec2, Vec2)]) -> bool {
+    let Some((center, radius)) = closed_arc_circle(old) else {
+        return false;
+    };
+    let Some((new_center, new_radius)) = closed_arc_circle(fresh) else {
+        return false;
+    };
+    let tol = 1e-8 * (1.0 + radius);
+    len2d(center - new_center) <= tol && (radius - new_radius).abs() <= tol
+}
+
+/// Certify that counter-clockwise arcs partition one whole circle exactly once.
+/// Endpoints must have unique successors; total sweep rules out disjoint cycles.
+/// Bounds the quadratic endpoint comparison for hostile sketch input.
+pub fn closed_arc_circle(arcs: &[(Vec2, Vec2, Vec2)]) -> Option<(Vec2, f64)> {
+    if arcs.len() < 2 || arcs.len() > 512 {
+        return None;
+    }
+    let &(center, start, _) = arcs.first()?;
+    let radius = len2d(center - start);
+    let tol = 1e-8 * (1.0 + radius);
+    if !center.is_finite() || !radius.is_finite() || radius <= tol {
+        return None;
+    }
+    let mut sweep = 0.0;
+    for &(c, a, b) in arcs {
+        if !c.is_finite()
+            || !a.is_finite()
+            || !b.is_finite()
+            || len2d(c - center) > tol
+            || (len2d(a - center) - radius).abs() > tol
+            || (len2d(b - center) - radius).abs() > tol
+            || len2d(a - b) <= tol
+            || arcs
+                .iter()
+                .filter(|(_, next, _)| len2d(b - *next) <= tol)
+                .count()
+                != 1
+            || arcs
+                .iter()
+                .filter(|(_, _, prev)| len2d(a - *prev) <= tol)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        sweep += (crate::det::atan2(b.y - center.y, b.x - center.x)
+            - crate::det::atan2(a.y - center.y, a.x - center.x))
+        .rem_euclid(std::f64::consts::TAU);
+    }
+    ((sweep - std::f64::consts::TAU).abs() <= 1e-8).then_some((center, radius))
+}
+
 /// How the distance from a point to the edge of a circle changes with how far the point lies
 /// from the centre, and with the radius: to the far edge, across the centre, it grows with both
 /// (`far`); outside, to the near edge, it grows with the first only; and for a point within the

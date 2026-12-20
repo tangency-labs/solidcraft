@@ -72,12 +72,11 @@
 //!   times the largest coordinate along its sides of its surface of revolution's control
 //!   points where one lies outside it, so that the plane's drop of each trim arc stays its
 //!   exact control point projection (tangency-labs/solidcore#3382). Not upstream.
-//! - **A straight edge ending on the axis.** A straight edge with one end within the
-//!   tolerance `eps` of the axis (its vertex sweeps no arc) is revolved from that end moved
-//!   onto the axis (`ends_on_axis`, which the full revolve also uses for splines and arcs), so its
-//!   cone or plane closes to a point on its boundary, not a rounding error past or short of
-//!   it (tangency-labs/solidcraft#24712). An end only within a closed path's corner band is
-//!   not moved: the band's corner keeps [`cover_axis_chords`]. Not upstream.
+//! - **An edge ending on the axis.** Where a vertex sweeps no arc, a straight edge or
+//!   clamped spline revolves from its end moved onto the axis by `ends_on_axis`, so the
+//!   surface closes to a point. The move stays within `eps` and, for a curved spline, the
+//!   edge tolerance too. An end only within a closed path's corner band is not moved:
+//!   the band's corner keeps [`cover_axis_chords`]. Not upstream.
 //! - **Recursion.** None.
 
 use crate::curve::curve::p8::CurveIntersectOptions;
@@ -1217,18 +1216,40 @@ impl RotationalSweepGeometry {
             self.axis_reach(eps),
         )?;
 
-        // Not upstream: a straight edge with one end within `eps` of the axis is revolved
-        // from that end on the axis, so its cone or plane closes to a point there
-        // ([`ends_on_axis`]); `eps`, not a closed path's band, is what the trims' ends are
-        // matched to below, so the line is kept as it was where a moved end would lie
-        // further than `eps` from the vertex its end was at
-        if is_line && on_axis.start_on != on_axis.end_on {
+        // A vertex that sweeps no arc needs a pole on the surface too. A curved
+        // spline can have a pole at each end. With clamped knots and fixed positive
+        // weights its displacement is a convex combination of the control point
+        // displacements. A loose sweep tolerance alone cannot justify moving
+        // the spline farther than the edge tolerance used for the side arcs.
+        let pole_tol = match copied_orig_edge_curve.kind() {
+            _ if is_line && on_axis.start_on != on_axis.end_on => Some(eps),
+            CurveKind::BSpline(spline) if on_axis.start_on || on_axis.end_on => {
+                let net = spline.nurb_ref()?;
+                let clamped = crate::nurbs::nurbs_crv::is_clamped(net.knots(), net.degree());
+                let positive = net
+                    .cpts()
+                    .iter()
+                    .all(|p| p.w == crate::nurbs::math::NOW || (p.w.is_finite() && p.w > 0.0));
+                let tol = eps.min(orig_edge_tol);
+                // A short chord can fail the line test even for a straight
+                // spline. If its whole control hull is within the axis tolerance,
+                // leave it for the degenerate sweep check instead of collapsing
+                // the generator onto the axis (#17033).
+                let reaches_off_axis = positive
+                    && net.cpts().iter().any(|p| {
+                        line_point_distance(self.base_pt, self.axis, p.to_euclid()).0 >= tol
+                    });
+                (clamped && reaches_off_axis).then_some(tol)
+            }
+            _ => None,
+        };
+        if let Some(tol) = pole_tol {
             if let Some(moved) = ends_on_axis(
                 k,
                 &copied_orig_edge_curve,
                 self.base_pt,
                 self.axis,
-                eps,
+                tol,
                 &[],
             )? {
                 let (before, after) = (copied_orig_edge_curve.ends(k)?, moved.ends(k)?);

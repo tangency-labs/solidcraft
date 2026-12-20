@@ -1912,6 +1912,56 @@ fn dimension_tool_dimensions_the_angle_between_two_edges() {
     assert!((number(&read["value"]) - 90.0).abs() < 1e-6, "{read}");
 }
 
+/// A sheet metal plate on A3 (#19754): rule T2 (2 mm, K-factor 0.5, inner radius 1 mm), 100 x 60
+/// with a Ø10 cut-out at (30, 35) and a 20 mm flange bent up along y = 0, its flat pattern view at
+/// 1:1 centred at (200, 150), with the drawing workspace open and the Dimension tool on. On paper the
+/// flat's free edge is at y = 111.43, its bend line at y = 130.00 (the flat's own y + 128.57) and the
+/// cut-out a circle of radius 5 about (180, 163.57).
+fn flat_plate_dimensioning() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+    h.app.run("sheet.manage_rules", rule).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [30, 35], "radius": 5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sheet.flange", json!({"sketch": "Base", "body_name": "Plate"})).unwrap();
+    h.app.run("sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20})).unwrap();
+    h.app.run("drawing.create", json!({"first_sheet_paper": {"size": {"standard": "a3"}, "orientation": "landscape", "dpi": 300}})).unwrap();
+    h.app.run("drawing.view.flat", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 150]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    h
+}
+
+/// On a flat pattern view the tool picks the flat's own lines (#19754): the flange's free edge and
+/// its bend line give the distance between them, square across; the cut-out gives its Ø10.
+#[test]
+fn dimension_tool_dimensions_a_flat_pattern() {
+    let mut h = flat_plate_dimensioning();
+    let ids = |h: &Harness| -> Vec<u64> { h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect() };
+    let before = ids(&h);
+    click_paper(&mut h, 200.0, 111.43);
+    click_paper(&mut h, 220.0, 130.0);
+    use crate::drawing_workspace::{dimension::picked_shapes, edge_pick::Shape};
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Straight(_), Shape::Straight(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 270.0, 120.0);
+    let read = added_dimension(&mut h, &before);
+    let kind = &read["record"]["kind"]["flat_distance"];
+    assert!(kind["a"]["edge"].is_object() && kind["b"]["bend"].is_object(), "{read}");
+    assert!((number(&read["value"]) - 18.570796327).abs() < 1e-6, "{read}");
+    let before = ids(&h);
+    click_paper(&mut h, 185.0, 163.57);
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Round(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 200.0, 180.0);
+    let read = added_dimension(&mut h, &before);
+    assert_eq!(read["text"], "Ø10.00", "{read}");
+}
+
 /// One round edge dimensions its size: the hole's rim, a whole circle, reads Ø12, its text where
 /// the click placed it.
 #[test]
@@ -2230,21 +2280,27 @@ fn block_and_torus() -> (Harness, (f32, f32), (f32, f32), (f32, f32)) {
     (h, top, corner, ring_top)
 }
 
-/// One outline of a torus has no size a drawing dimension reads off it, and no second line pairs
-/// with it: a click on it ends there, with the reason in the status bar, rather than refuse it as no
-/// cylinder (#24658), wait for a second line that can never make a dimension, or place what was
-/// picked before. With an edge picked first, the edge stays picked and the next click places its
-/// length; with a rounded corner's outline first, the reason shows, not the wait for a second line.
+/// One outline of a torus reads the radius of its tube (#32589): a click on it picks it, as a
+/// sphere's, and the next click places R8 for the ring with a tube of radius 8, seen square to its
+/// axis. No second line pairs with it: after an edge, or after a rounded corner's outline, the
+/// click on it is refused with the reason, the first pick stays, nothing is placed, and with an
+/// edge first the next click places the edge's length. Before, the outline was refused alone too,
+/// as having no size (#24658).
 #[test]
-fn dimension_tool_refuses_a_torus_outline_saying_why() {
+fn dimension_tool_reads_a_torus_outline_as_its_tube_radius() {
     use crate::drawing_workspace::dimension::picked_shapes;
-    let no_size = || Some(tr!("ui.drawing_dimension_tool.outline_no_size").to_owned());
+    let refused = || Some(tr!("ui.drawing_dimension_tool.measures_nothing").to_owned());
     let dims = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().dimensions.len();
+    let ids = |h: &Harness| -> Vec<u64> { h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect() };
     // Alone.
     let (mut h, _, _, ring_top) = block_and_torus();
+    let before = ids(&h);
     click_paper(&mut h, ring_top.0, ring_top.1);
-    assert!(picked_shapes(&h.app).is_empty(), "the outline isn't picked");
-    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), no_size());
+    assert_eq!(picked_shapes(&h.app).len(), 1, "the outline is picked");
+    click_paper(&mut h, ring_top.0, ring_top.1 + 12.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["torus"].is_object(), "the next click places the tube's radius: {read}");
+    assert!((read["value"].as_f64().unwrap() - 8.0).abs() < 1e-9, "{read}");
     // After an edge.
     let (mut h, top, _, ring_top) = block_and_torus();
     let before = dims(&h);
@@ -2252,10 +2308,10 @@ fn dimension_tool_refuses_a_torus_outline_saying_why() {
     click_paper(&mut h, ring_top.0, ring_top.1);
     assert_eq!(picked_shapes(&h.app).len(), 1, "the edge stays picked");
     assert_eq!(dims(&h), before, "the torus click places nothing");
-    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), no_size());
-    let ids: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), refused());
+    let before = ids(&h);
     click_paper(&mut h, top.0, top.1 + 12.0);
-    let read = added_dimension(&mut h, &ids);
+    let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["length"].is_object(), "the next click places the edge's length: {read}");
     // After a rounded corner's outline.
     let (mut h, _, corner, ring_top) = block_and_torus();
@@ -2265,7 +2321,6 @@ fn dimension_tool_refuses_a_torus_outline_saying_why() {
     click_paper(&mut h, ring_top.0, ring_top.1);
     assert_eq!(picked_shapes(&h.app).len(), 1);
     assert_eq!(dims(&h), before);
-    assert_eq!(h.app.status.as_ref().map(|s| s.0.clone()), no_size());
 }
 
 /// A cone's or a sphere's outline picked after an edge makes no dimension with it: the second pick
@@ -2449,14 +2504,14 @@ fn centre_line_tool_makes_a_pitch_circle_from_four_picked_holes() {
     }
     assert_eq!(picked(&h.app), 4, "each click picks a hole");
     assert_eq!(result(&h.app).as_deref(), Some("4 holes: a pitch circle through them."));
-    assert_eq!(centre_records(&h), (0, 0, 0), "picking adds nothing yet");
+    assert_eq!(centre_records(&h), (0, 0, 1), "each click places at once: from the third hole, one pitch circle");
     apply(&mut h.app);
     h.frames(2);
     assert_eq!(centre_records(&h), (0, 0, 1), "OK adds one pitch circle");
     assert_eq!(picked(&h.app), 0, "and the tool starts again");
     assert!(crate::drawing_workspace::placing_centre_line(&h.app), "still in hand");
     h.app.run("edit.undo", json!({})).unwrap();
-    assert_eq!(centre_records(&h), (0, 0, 0), "one undo step takes it all back");
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().centre_circles[0].holes.len(), 3, "one undo step takes back the fourth hole");
 }
 
 /// Enter with the sheet taking keys is the Center Line tool's OK (#19942's hands-on check): with one
@@ -2478,8 +2533,8 @@ fn centre_line_tool_enter_on_the_sheet_is_ok() {
     let undo = h.app.session.undo.len();
     h.step(&json!({"key": "Enter"})).unwrap();
     h.frames(2);
-    assert_eq!(centre_records(&h), (0, 0, 1), "Enter adds the pitch circle, as OK does");
-    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert_eq!(centre_records(&h), (0, 0, 1), "Enter keeps the pitch circle, as OK does");
+    assert_eq!(h.app.session.undo.len(), undo, "the clicks placed it: Enter adds no undo step");
     assert_eq!(picked(&h.app), 0, "the tool starts again");
     assert!(crate::drawing_workspace::placing_centre_line(&h.app), "still in hand");
 }
@@ -2530,19 +2585,79 @@ fn centre_line_tool_drops_stale_picks_and_clears_an_old_refusal() {
     h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap();
     h.app.run("edit.undo", json!({})).unwrap();
     apply(&mut h.app);
-    assert_eq!((picked(&h.app), centre_records(&h)), (0, (0, 0, 0)), "picks from before the undo make nothing");
+    assert_eq!((picked(&h.app), centre_records(&h)), (0, (2, 1, 0)), "picks from before the undo make nothing more");
 
     h.frames(30);
     click_paper(&mut h, RIMS[0].0, RIMS[0].1);
     click_paper(&mut h, RIMS[2].0, RIMS[2].1);
     set_overshoot(&mut h.app, "-1 mm");
-    apply(&mut h.app);
+    click_paper(&mut h, RIMS[1].0, RIMS[1].1);
     let refused = result(&h.app).unwrap_or_default();
-    assert_eq!((picked(&h.app), centre_records(&h)), (2, (0, 0, 0)), "a refusal keeps the picks: {refused}");
+    assert_eq!(
+        (picked(&h.app), centre_records(&h)),
+        (2, (4, 2, 0)),
+        "the card's overshoot goes to the next hole; a refusal keeps the set: {refused}"
+    );
     set_overshoot(&mut h.app, "2 mm");
+    h.frames(30);
+    click_paper(&mut h, RIMS[1].0, RIMS[1].1);
+    assert_eq!(centre_records(&h), (2, 1, 1), "the third hole turns the line into a pitch circle");
+    assert_eq!(result(&h.app).as_deref(), Some("3 holes: a pitch circle through them."), "the old refusal is gone");
+}
+
+/// Finish and Apply keep a set at the Overshoot field's length, even one typed after its holes were
+/// picked: the line and its marks are placed again at it. A length the engine refuses keeps the set
+/// and the tool, and says why.
+#[test]
+fn centre_line_tool_keeps_a_set_at_the_overshoot_typed_after_its_holes() {
+    use crate::drawing_workspace::centre_line::{apply, picked, set_overshoot};
+    let lengths = |h: &Harness| {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let lines: Vec<f64> = drawing.centre_lines.iter().map(|line| line.overshoot_mm).collect();
+        let marks: Vec<f64> = drawing.centre_marks.iter().map(|mark| mark.overshoot_mm).collect();
+        (lines, marks)
+    };
+    let (mut h, _) = bolt_circle_plate();
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    set_overshoot(&mut h.app, "-1 mm");
+    assert!(!crate::drawing_workspace::finish_tool(&mut h.app), "Finish with a set keeps the tool");
+    assert_eq!(picked(&h.app), 2, "a refused length keeps the set");
+    assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "and says why: {:?}", h.app.status);
+    assert_eq!(lengths(&h), (vec![2.0], vec![2.0, 2.0]), "nothing changed");
+
+    set_overshoot(&mut h.app, "5 mm");
+    crate::drawing_workspace::finish_tool(&mut h.app);
+    assert_eq!(picked(&h.app), 0, "Finish keeps the set");
+    assert_eq!(lengths(&h), (vec![5.0], vec![5.0, 5.0]), "the line and both marks at the 5 mm typed after the holes");
+
+    h.frames(30);
+    click_paper(&mut h, RIMS[1].0, RIMS[1].1);
+    click_paper(&mut h, RIMS[3].0, RIMS[3].1);
+    set_overshoot(&mut h.app, "3 mm");
     apply(&mut h.app);
-    assert_eq!(centre_records(&h), (2, 1, 0));
-    assert_eq!(result(&h.app).as_deref(), Some("No holes picked yet."), "the old refusal is gone");
+    let (lines, marks) = lengths(&h);
+    assert_eq!(picked(&h.app), 0, "Apply keeps the set");
+    assert_eq!(
+        (lines.iter().filter(|mm| **mm == 3.0).count(), marks.iter().filter(|mm| **mm == 3.0).count()),
+        (1, 2),
+        "Apply places the new set's line and marks at 3 mm: {lines:?} {marks:?}"
+    );
+}
+
+/// An Esc whose removal the engine refuses keeps the set, so it is still tracked and the next Esc
+/// can try again; nothing is left on the sheet with no set to take it off.
+#[test]
+fn centre_line_tool_escape_keeps_a_set_whose_removal_is_refused() {
+    use crate::drawing_workspace::centre_line::{picked, refuse_removal};
+    let (mut h, _) = bolt_circle_plate();
+    click_paper(&mut h, RIMS[0].0, RIMS[0].1);
+    click_paper(&mut h, RIMS[2].0, RIMS[2].1);
+    refuse_removal(&mut h.app);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    assert_eq!((picked(&h.app), centre_records(&h)), (2, (2, 1, 0)), "the set and its records stay together");
+    assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "the refusal is said: {:?}", h.app.status);
+    assert!(crate::drawing_workspace::placing_centre_line(&h.app), "the tool stays on");
 }
 
 /// Esc drops the tool's picks first and keeps the tool, as in a sketch; the next Esc leaves it.
@@ -2685,6 +2800,231 @@ fn the_centre_mark_tool_passes_over_a_curve_with_no_model_centre() {
     assert!(h.app.session.drawing("drawing.inspect").unwrap().centre_marks.is_empty());
     assert_eq!(status(&h), Some(tr!("ui.drawing_centre_mark_tool.not_round")));
     assert_eq!(h.app.session.undo.len(), undo);
+}
+
+/// A plate 100 × 80 × 20 mm lying flat, as plates are usually drawn, with five Ø6 through holes
+/// along Z: one in the middle, at (50, 40), and four 20 mm round it, at (30, 40), (70, 40), (50, 20)
+/// and (50, 60). The 1:2 front view at (140, 180) shows no hole; the view projected above it shows
+/// each as a circle of radius 1.5 on paper: one at its centre, the others 10 mm left of, right of,
+/// below and above it, whichever side the drawing's projection shows there. In the Drawing
+/// workspace with no tool in hand. The harness, the projected view and its centre.
+fn flat_plate_with_through_holes() -> (Harness, u64, Vec2) {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"})).unwrap();
+    for (i, (x, y)) in [(30, 40), (70, 40), (50, 20), (50, 60), (50, 40)].into_iter().enumerate() {
+        let cut = json!({"radius": 3, "height": 40, "base": [x, y, -10], "axis": "Z", "operation": "cut", "targets": ["Plate"], "name": format!("Hole {i}")});
+        h.app.run("solid.cylinder", cut).unwrap();
+    }
+    h.app.run("drawing.create", json!({})).unwrap();
+    let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]})).unwrap()["view"].clone();
+    let top = h.app.run("drawing.view.projected", json!({"parent": front, "side": "above"})).unwrap();
+    let top = solidcraft_engine::doc::ids::decode(top["view"].as_str().unwrap()).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let centre = h.app.session.drawing("drawing.inspect").unwrap().view_centre(top).unwrap();
+    (h, top, centre)
+}
+
+/// The right-hand point of a rim of [`flat_plate_with_through_holes`]'s projected view, on paper:
+/// the hole at its centre (`[0, 0]`), or the one 10 mm right of it (`[1, 0]`), left (`[-1, 0]`),
+/// above (`[0, 1]`) or below (`[0, -1]`).
+fn rim(centre: Vec2, [x, y]: [f64; 2]) -> (f32, f32) {
+    ((centre.x + 10.0 * x + 1.5) as f32, (centre.y + 10.0 * y) as f32)
+}
+
+/// Starts drawing tool `id` with a click on its ribbon button, as Cam did.
+fn from_the_ribbon(h: &mut Harness, id: &str) {
+    h.app.ui.tab = "DRAWING ANNOTATE".into();
+    h.frames(4);
+    h.step(&json!({"click": {"handle": format!("button:{id}")}})).unwrap();
+    h.frames(4);
+}
+
+/// A right-click on empty paper, below the views.
+fn right_click_paper(h: &mut Harness) {
+    h.step(&json!({"click": on_screen(100.0, 120.0), "button": "right"})).unwrap();
+    h.frames(2);
+}
+
+/// Cam's case (v0.64.0): Center Mark from the ribbon, on a plate lying flat whose through holes are
+/// circles only in the view projected from the front view. Each click on a hole's rim marks it at
+/// once, each mark its own undo step as each placed balloon or note is, and the tool stays in hand.
+/// A right-click is Finish: it keeps the marks, puts the tool away and opens no menu.
+#[test]
+fn center_mark_from_the_ribbon_marks_each_hole_clicked_in_a_projected_view_at_once() {
+    let (mut h, top, c) = flat_plate_with_through_holes();
+    from_the_ribbon(&mut h, "drawing.centre_mark");
+    assert!(crate::drawing_workspace::placing_centre_mark(&h.app), "the ribbon's Center Mark is in hand");
+    let undo = h.app.session.undo.len();
+    for (n, side) in [[1.0, 0.0], [-1.0, 0.0], [0.0, 1.0]].into_iter().enumerate() {
+        h.frames(30);
+        let (x, y) = rim(c, side);
+        click_paper(&mut h, x, y);
+        let marks = &h.app.session.drawing("drawing.inspect").unwrap().centre_marks;
+        assert_eq!(marks.len(), n + 1, "click {n} marks its hole at once ({:?})", status(&h));
+        assert!(marks.iter().all(|mark| mark.view == top), "on the projected view");
+        assert_eq!(h.app.session.undo.len(), undo + n + 1, "one undo step for each mark");
+        assert!(crate::drawing_workspace::placing_centre_mark(&h.app), "the tool stays in hand");
+    }
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(centre_records(&h), (2, 0, 0), "an undo takes back the last mark only");
+
+    right_click_paper(&mut h);
+    assert!(!crate::drawing_workspace::placing_centre_mark(&h.app), "a right-click puts the tool away");
+    assert!(menu_labels(&h).is_empty(), "and opens no menu: {:?}", menu_labels(&h));
+    assert_eq!(centre_records(&h), (2, 0, 0), "the marks made stay");
+}
+
+/// Clicks the rim of the flat plate's hole at `side` ([`rim`]), after the double-click time.
+fn click_hole(h: &mut Harness, centre: Vec2, side: [f64; 2]) {
+    h.frames(30);
+    let (x, y) = rim(centre, side);
+    click_paper(h, x, y);
+}
+
+/// Presses the tool card's Finish.
+fn press_finish(h: &mut Harness) {
+    let at = h.widget("Finish").expect("the card's Finish");
+    h.step(&json!({"click": at})).unwrap();
+    h.frames(2);
+}
+
+/// Center Line from the ribbon, in the flat plate's projected view (Cam, 14 Dec): the second hole
+/// makes a centre line at once, in one undo step. Finish, or a right-click, keeps the line and the
+/// tool in hand for the next one; with nothing started it puts the tool away, opening no menu.
+/// Escape drops a line being made, taking it off the sheet; with nothing started it puts the tool
+/// away.
+#[test]
+fn center_line_finish_keeps_each_line_and_the_tool_until_nothing_is_started() {
+    use crate::drawing_workspace::{centre_line::picked, placing_centre_line};
+    let (mut h, _, c) = flat_plate_with_through_holes();
+    from_the_ribbon(&mut h, "drawing.centre_line");
+    assert!(placing_centre_line(&h.app), "the ribbon's Center Line is in hand");
+    let undo = h.app.session.undo.len();
+    click_hole(&mut h, c, [1.0, 0.0]);
+    assert_eq!(centre_records(&h), (0, 0, 0), "one hole makes nothing yet");
+    click_hole(&mut h, c, [-1.0, 0.0]);
+    assert_eq!(centre_records(&h), (2, 1, 0), "the second hole makes a mark on each and a centre line at once ({:?})", status(&h));
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+
+    right_click_paper(&mut h);
+    assert!(placing_centre_line(&h.app), "a right-click keeps the line and the tool");
+    assert!(menu_labels(&h).is_empty(), "and opens no menu: {:?}", menu_labels(&h));
+    assert_eq!((centre_records(&h), picked(&h.app)), ((2, 1, 0), 0), "the next hole starts a new line");
+    right_click_paper(&mut h);
+    assert!(!placing_centre_line(&h.app), "a second right-click, with nothing started, puts the tool away");
+    assert!(menu_labels(&h).is_empty(), "with no menu: {:?}", menu_labels(&h));
+
+    from_the_ribbon(&mut h, "drawing.centre_line");
+    click_hole(&mut h, c, [0.0, 1.0]);
+    click_hole(&mut h, c, [0.0, -1.0]);
+    press_finish(&mut h);
+    assert!(placing_centre_line(&h.app), "Finish keeps the line and the tool");
+    assert_eq!((centre_records(&h), picked(&h.app)), ((4, 2, 0), 0));
+    press_finish(&mut h);
+    assert!(!placing_centre_line(&h.app), "Finish with nothing started puts the tool away");
+    assert_eq!(centre_records(&h), (4, 2, 0));
+
+    from_the_ribbon(&mut h, "drawing.centre_line");
+    click_hole(&mut h, c, [1.0, 0.0]);
+    click_hole(&mut h, c, [0.0, 1.0]);
+    assert_eq!(centre_records(&h), (6, 3, 0));
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(placing_centre_line(&h.app), "Escape drops the line being made and keeps the tool");
+    assert_eq!((centre_records(&h), picked(&h.app)), ((4, 2, 0), 0), "taking it off the sheet");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!placing_centre_line(&h.app), "Escape with nothing started puts the tool away");
+    assert_eq!(centre_records(&h), (4, 2, 0), "and keeps the lines finished before");
+}
+
+/// The model length of the open drawing's first centre line: the distance between the
+/// hole centres it joins.
+fn first_line_length(h: &mut Harness) -> f64 {
+    let line = h.app.session.drawing("drawing.inspect").unwrap().centre_lines[0].id;
+    let read = h.app.run("drawing.center_line.inspect", json!({"line": solidcraft_engine::doc::ids::encode(line)})).unwrap();
+    let [a, b]: [[f64; 3]; 2] = serde_json::from_value(read["points"].clone()).unwrap();
+    a.iter().zip(b).map(|(a, b)| (a - b) * (a - b)).sum::<f64>().sqrt()
+}
+
+/// Cam's rule (14 Dec), with real clicks on the flat plate: a hole in line with a centre line's
+/// holes makes the line longer, through it; a third hole off the line turns the set into a pitch
+/// circle, which a fourth hole on it joins; a hole on neither is refused, saying why, and the set
+/// stays as it was. Each change is one undo step.
+#[test]
+fn center_line_grows_a_line_turns_three_holes_into_a_pitch_circle_and_refuses_a_hole_on_neither() {
+    use crate::drawing_workspace::centre_line::{picked, result};
+    let (mut h, _, c) = flat_plate_with_through_holes();
+    from_the_ribbon(&mut h, "drawing.centre_line");
+    let undo = h.app.session.undo.len();
+    click_hole(&mut h, c, [0.0, 0.0]);
+    click_hole(&mut h, c, [1.0, 0.0]);
+    assert_eq!(centre_records(&h), (2, 1, 0), "two holes: a centre line ({:?})", status(&h));
+    assert!((first_line_length(&mut h) - 20.0).abs() < 1e-6, "between the middle hole and the right one");
+    click_hole(&mut h, c, [-1.0, 0.0]);
+    assert_eq!(centre_records(&h), (3, 1, 0), "a hole in line: one longer line, a mark on each hole");
+    assert!((first_line_length(&mut h) - 40.0).abs() < 1e-6, "between the end holes, through the middle one");
+    assert_eq!(result(&h.app).as_deref(), Some("3 holes in line: a center mark on each and a center line through them."));
+    assert_eq!(h.app.session.undo.len(), undo + 2, "one undo step for each change");
+    click_hole(&mut h, c, [0.0, 1.0]);
+    assert_eq!(status(&h), Some(tr!("ui.drawing_centre_line_tool.on_neither")), "a hole off a line of three is on no circle with them");
+    assert_eq!((centre_records(&h), picked(&h.app), h.app.session.undo.len()), ((3, 1, 0), 3, undo + 2), "the line stays as it was");
+
+    right_click_paper(&mut h);
+    click_hole(&mut h, c, [-1.0, 0.0]);
+    click_hole(&mut h, c, [0.0, 1.0]);
+    assert_eq!(centre_records(&h), (5, 2, 0), "a new set: a centre line");
+    click_hole(&mut h, c, [1.0, 0.0]);
+    assert_eq!(centre_records(&h), (3, 1, 1), "a third hole off the line: a pitch circle instead");
+    assert_eq!(result(&h.app).as_deref(), Some("3 holes: a pitch circle through them."));
+    click_hole(&mut h, c, [0.0, -1.0]);
+    let circles = &h.app.session.drawing("drawing.inspect").unwrap().centre_circles;
+    assert_eq!((circles.len(), circles[0].holes.len()), (1, 4), "a fourth hole on the circle joins it");
+    let undo = h.app.session.undo.len();
+    click_hole(&mut h, c, [0.0, 0.0]);
+    assert_eq!(status(&h), Some(tr!("ui.drawing_centre_line_tool.on_neither")), "the middle hole is on neither");
+    assert_eq!((centre_records(&h), picked(&h.app), h.app.session.undo.len()), ((3, 1, 1), 4, undo), "the circle stays as it was");
+
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().centre_circles[0].holes.len(), 3, "an undo takes back the fourth hole");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(centre_records(&h), (5, 2, 0), "the next takes back the circle, leaving the line");
+}
+
+/// A click with Center Mark or Center Line that picks nothing says why on the status line and
+/// changes nothing: no hole's edge there (empty paper, or a view's lines out of reach), a view
+/// shaded with no edges, and the tool's own card, which takes a click meant for the sheet under it.
+#[test]
+fn centre_tools_say_why_a_click_picked_nothing() {
+    let (mut h, top, c) = flat_plate_with_through_holes();
+    let view = solidcraft_engine::doc::ids::encode(top);
+    h.app.run("drawing.view.edit", json!({"view": view, "set": {"visual_style": "shaded"}})).unwrap();
+    settle(&mut h);
+    for tool in ["drawing.centre_mark", "drawing.centre_line"] {
+        from_the_ribbon(&mut h, tool);
+        let undo = h.app.session.undo.len();
+        let said = |h: &mut Harness, at: (f32, f32)| {
+            h.app.status = None;
+            h.frames(30);
+            click_paper(h, at.0, at.1);
+            status(h).map(str::to_owned)
+        };
+        assert_eq!(said(&mut h, rim(c, [1.0, 0.0])).as_deref(), Some(tr!("ui.drawing_hole_pick.shaded")), "{tool}: on the shaded view");
+        assert_eq!(said(&mut h, (140.0, 180.0)).as_deref(), Some(tr!("ui.drawing_hole_pick.no_hole")), "{tool}: inside the front view");
+        assert_eq!(said(&mut h, (100.0, 120.0)).as_deref(), Some(tr!("ui.drawing_hole_pick.no_hole")), "{tool}: on empty paper");
+        h.app.status = None;
+        h.step(&json!({"click": {"handle": "dialog:title"}})).unwrap();
+        h.frames(2);
+        assert_eq!(status(&h), Some(tr!("ui.drawing_tool_card.covers_sheet")), "{tool}: on the tool's card");
+        assert_eq!((centre_records(&h), h.app.session.undo.len()), ((0, 0, 0), undo), "{tool}: nothing changes");
+        assert_eq!(crate::drawing_workspace::centre_line::picked(&h.app), 0, "{tool}: nothing is picked");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(2);
+    }
 }
 
 /// Insert Image (#19031): the button asks for a picture, whose frame then follows the pointer at its
@@ -3408,6 +3748,343 @@ fn a_selection_drags_together_in_one_undo_step() {
     h.app.run("edit.undo", json!({})).unwrap();
     assert!((centre(&h) - front_from).len() < 1e-9 && (note_at(&h) - note_from).len() < 1e-9, "one undo puts them all back");
     assert!((text_of(&mut h, side).0 - side_from).len() < 1e-6, "and the dimension");
+}
+
+/// Presses at `from` and drags by `by` on screen, one pointer step a frame for `steps` frames, with
+/// the button still down at the end: what [`release`] or an Esc then ends.
+fn drag_in_frames(h: &mut Harness, from: egui::Pos2, by: egui::Vec2, steps: usize) {
+    let press = egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![egui::Event::PointerMoved(from), press]);
+    for k in 1..=steps {
+        h.frame_with(vec![egui::Event::PointerMoved(from + by * (k as f32 / steps as f32))]);
+    }
+}
+
+/// Lets the button go at `at`.
+fn release(h: &mut Harness, at: egui::Pos2) {
+    h.frame_with(vec![egui::Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    h.frames(2);
+}
+
+/// Where the middle of what the sheet draws for `object` is on screen.
+fn screen_of(h: &mut Harness, object: u64) -> egui::Pos2 {
+    settle(h);
+    let sheet = active_sheet(&h.app).unwrap();
+    let bounds = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects.iter().find(|one| one.object == object).unwrap().bounds_mm;
+    OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap()).screen((bounds.min + bounds.max) * 0.5)
+}
+
+/// A drag of a table, a note or a selection of a view and a note goes as a view's does (#30731): the
+/// sheet shows it where it goes, and nothing runs until the pointer lets go. A move every frame
+/// rebuilt the sheet every frame, which with a parts list on the sheet lagged by a tenth of a second
+/// a step. Then one `drawing.object.move` by the whole way, the same drawing as that one command
+/// gives, one undo step, and one undo puts it back.
+#[test]
+fn a_placed_drag_moves_nothing_until_release_then_moves_once() {
+    use solidcraft_engine::Sel;
+    let (mut h, front) = plate_sheet();
+    let decode = |v: &Value, key: &str| solidcraft_engine::doc::ids::decode(v[key].as_str().unwrap()).unwrap();
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let table = decode(&h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap(), "table");
+    let note =
+        decode(&h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap(), "note");
+    let front = solidcraft_engine::doc::ids::decode(&front).unwrap();
+    let encode = solidcraft_engine::doc::ids::encode;
+    for (what, grab, objects) in [("table", table, vec![table]), ("note", note, vec![note]), ("view and note", note, vec![front, note])] {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+        h.app.session.selection = objects.iter().map(|&object| Sel::Drawing { drawing, object }).collect();
+        let from = screen_of(&mut h, grab);
+        let (original, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+        let by = egui::vec2(60.0, -40.0);
+        drag_in_frames(&mut h, from, by, 120);
+        assert!(crate::dim_view::preview().is_some(), "{what}: the drag shows where it goes");
+        assert_eq!(h.app.session.doc.to_json(), original, "{what}: nothing has moved before the pointer lets go");
+        assert_eq!(h.app.session.undo.len(), undo, "{what}: no command has run");
+        release(&mut h, from + by);
+        assert!(crate::dim_view::dragged().is_none(), "{what}: the drag ended");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{what}: one command, one undo step");
+        let moved = h.app.session.doc.to_json();
+        assert_ne!(moved, original, "{what}: it moved on release");
+        // The same as one move by the whole way, from where it was.
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), original, "{what}: one undo puts it back");
+        let at = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap());
+        let way = at.paper(from + by) - at.paper(from);
+        let objects: Vec<String> = objects.iter().map(|&id| encode(id)).collect();
+        h.app.run("drawing.object.move", json!({"objects": objects, "by_mm": [way.x, way.y]})).unwrap();
+        assert_eq!(h.app.session.doc.to_json(), moved, "{what}: the drag gives what one move by its way gives");
+        h.app.run("edit.undo", json!({})).unwrap();
+    }
+}
+
+/// Every kind of table drags the one way (#30731): shown where it goes, its marks tessellated once
+/// and moved, and one move on release. Nothing in the drag asks a table's kind, so a new kind gets
+/// the same drag with no code of its own; `added_as` names each kind, and a kind it doesn't name
+/// stops this test from building until it is added here and dragged too.
+#[test]
+fn every_table_kind_drags_as_a_placed_preview_with_its_marks_tessellated_once() {
+    use solidcraft_engine::doc::drawing::table::Kind;
+    fn added_as(kind: &Kind) -> &'static str {
+        match kind {
+            Kind::PartsList(_) => "parts_list",
+            Kind::Revision => "revision",
+        }
+    }
+    let mut h = assembly_sheet();
+    let decode = |v: &Value| solidcraft_engine::doc::ids::decode(v["table"].as_str().unwrap()).unwrap();
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    for name in ["parts_list", "revision"] {
+        let table = decode(&h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": name})).unwrap());
+        settle(&mut h);
+        let d = h.app.session.drawing("drawing.inspect").unwrap();
+        let record = d.tables.iter().find(|t| t.id == table).unwrap();
+        assert_eq!(added_as(&record.kind), name, "the table added is the kind asked for");
+        h.app.session.selection = vec![Sel::Drawing { drawing: d.id, object: table }];
+        let from = screen_of(&mut h, table);
+        let (original, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+        let by = egui::vec2(40.0, 30.0);
+        drag_in_frames(&mut h, from, by, 30);
+        assert!(crate::dim_view::preview().is_some(), "{name}: the drag shows where it goes");
+        assert_eq!(h.app.session.doc.to_json(), original, "{name}: nothing has moved before the pointer lets go");
+        let marks = h.app.drawing_workspace.page.marks.as_ref().unwrap();
+        let tessellated = marks.dragged.lock().unwrap().as_ref().is_some_and(|ink| !ink.meshes.is_empty());
+        assert!(tessellated, "{name}: its marks were tessellated once and are moved each frame");
+        release(&mut h, from + by);
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{name}: one command, one undo step");
+        assert_ne!(h.app.session.doc.to_json(), original, "{name}: it moved on release");
+    }
+}
+/// Esc during a sheet drag shown as a preview ends it with nothing moved and no undo step, and
+/// letting go after it runs nothing; after a rest that moved it, Esc puts it back.
+#[test]
+fn esc_during_a_placed_drag_moves_nothing() {
+    let (mut h, _) = plate_sheet();
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let table = h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    let from = screen_of(&mut h, table);
+    let (original, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    let by = egui::vec2(50.0, 30.0);
+    drag_in_frames(&mut h, from, by, 30);
+    assert!(crate::dim_view::preview().is_some(), "the drag shows where it goes");
+    let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![esc.clone()]);
+    assert!(crate::dim_view::dragged().is_none(), "Esc ended the drag");
+    release(&mut h, from + by);
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (original.clone(), undo), "nothing moved, no undo step");
+
+    // A pointer that rests mid-drag moves the table there; Esc then puts it back where it was.
+    drag_in_frames(&mut h, from, by, 30);
+    h.frames(3);
+    assert_ne!(h.app.session.doc.to_json(), original, "the rest moved the table");
+    h.frame_with(vec![esc]);
+    release(&mut h, from + by);
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (original, undo), "Esc put it back, no undo step");
+}
+
+/// A drag that goes on after a command ran with the button held moves in a step after that
+/// command's: the command's own step stays, so one undo takes back the drag's later move alone.
+#[test]
+fn a_command_run_during_a_rested_drag_keeps_its_own_undo_step() {
+    let (mut h, _) = plate_sheet();
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let table = h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    let note = h.app.run("drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [50, 50], "content": "Other"})).unwrap()["note"].clone();
+    let from = screen_of(&mut h, table);
+    let undo = h.app.session.undo.len();
+    let (first, second) = (egui::vec2(40.0, 25.0), egui::vec2(-20.0, 30.0));
+    drag_in_frames(&mut h, from, first, 20);
+    h.frames(3);
+    h.app.run("drawing.note.delete", json!({"note": note})).unwrap();
+    let deleted = h.app.session.doc.to_json();
+    for k in 1..=10 {
+        h.frame_with(vec![egui::Event::PointerMoved(from + first + second * (k as f32 / 10.0))]);
+    }
+    h.frames(3);
+    assert_ne!(h.app.session.doc.to_json(), deleted, "the second rest moved the table on");
+    release(&mut h, from + first + second);
+    assert_eq!(h.app.session.undo.len(), undo + 3, "the first rest's step, the delete's and the later move's");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), deleted, "one undo takes back the later move, and the note stays deleted");
+}
+
+/// On a provisional design (its tab still rebuilding), a resting drag moves nothing: commands
+/// asked of it wait for the rebuild, where Esc couldn't take them back. Esc leaves no move
+/// waiting, and a release leaves one move for the whole way.
+#[test]
+fn a_drag_on_a_provisional_design_moves_only_on_release() {
+    let (mut h, _) = plate_sheet();
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let table = h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    let from = screen_of(&mut h, table);
+    let (original, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    let by = egui::vec2(40.0, 25.0);
+    // The moves waiting for the rebuild (picking the table may queue its selection too).
+    let moves = |h: &Harness| h.app.rebuild_queue.iter().filter(|(_, id, _)| id == "drawing.object.move").count();
+    h.app.session.provisional = true;
+    drag_in_frames(&mut h, from, by, 20);
+    h.frames(3);
+    assert_eq!(moves(&h), 0, "a rest queues no move: {:?}", h.app.rebuild_queue);
+    let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![esc]);
+    release(&mut h, from + by);
+    assert_eq!(moves(&h), 0, "Esc left no move waiting for the rebuild");
+    h.app.session.provisional = false;
+    crate::file_load::run_after_rebuild(&mut h.app);
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (original.clone(), undo), "nothing moved");
+
+    // Rested, then let go: one move waits, for the whole way, and runs as one step.
+    h.app.session.provisional = true;
+    drag_in_frames(&mut h, from, by, 20);
+    h.frames(3);
+    release(&mut h, from + by);
+    assert_eq!(moves(&h), 1, "one move waits for the rebuild: {:?}", h.app.rebuild_queue);
+    h.app.session.provisional = false;
+    crate::file_load::run_after_rebuild(&mut h.app);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "it ran as one step");
+    assert_ne!(h.app.session.doc.to_json(), original, "the table moved");
+}
+
+/// A drag that rests, moves on and is let go is still one undo step, and ends where one move by the
+/// whole way puts the table: the rest moved part of the way, the release the rest. One undo puts the
+/// table back exactly where it was.
+#[test]
+fn a_rested_drag_then_moved_on_and_let_go_is_one_undo_step_and_one_way() {
+    let (mut h, _) = plate_sheet();
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let table = h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    let from = screen_of(&mut h, table);
+    let (original, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    let (first, second) = (egui::vec2(30.0, 20.0), egui::vec2(25.0, -35.0));
+    drag_in_frames(&mut h, from, first, 20);
+    h.frames(3);
+    let rested = h.app.session.doc.to_json();
+    assert_ne!(rested, original, "the rest moved the table");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the rest is the drag's one undo step");
+    for k in 1..=20 {
+        h.frame_with(vec![egui::Event::PointerMoved(from + first + second * (k as f32 / 20.0))]);
+    }
+    assert_eq!(h.app.session.doc.to_json(), rested, "moving on runs nothing");
+    release(&mut h, from + first + second);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the rest and the release are one undo step");
+    let moved = h.app.session.doc.to_json();
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), original, "one undo puts it back exactly");
+    let at = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap());
+    let way = at.paper(from + first + second) - at.paper(from);
+    h.app.run("drawing.object.move", json!({"objects": [solidcraft_engine::doc::ids::encode(table)], "by_mm": [way.x, way.y]})).unwrap();
+    assert!(same_places(&moved, &h.app.session.doc.to_json()), "the drag ends where one move by its way puts the table");
+}
+
+/// Whether two JSON texts hold the same numbers to a micrometre: a way moved in two parts adds the
+/// same floating point numbers in another order.
+fn same_places(a: &str, b: &str) -> bool {
+    fn walk(a: &Value, b: &Value) -> bool {
+        match (a, b) {
+            (Value::Number(x), Value::Number(y)) => (x.as_f64().unwrap_or(f64::NAN) - y.as_f64().unwrap_or(f64::NAN)).abs() < 1e-6,
+            (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(x, y)| walk(x, y)),
+            (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| walk(v, w))),
+            _ => a == b,
+        }
+    }
+    match (serde_json::from_str::<Value>(a), serde_json::from_str::<Value>(b)) {
+        (Ok(a), Ok(b)) => walk(&a, &b),
+        _ => false,
+    }
+}
+
+/// A balloon's arrow tip drags as a view does too: nothing until the pointer lets go, then one
+/// `drawing.balloon.edit` puts the tip where it went, one undo step.
+#[test]
+fn a_balloon_tip_drag_edits_once_on_release() {
+    use solidcraft_engine::Sel;
+    let mut h = Harness::new();
+    let occ = h.app.run("component.create", json!({"name": "Bracket"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Box"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let view = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [140, 150]})).unwrap();
+    let added =
+        h.app.run("drawing.balloon.add", json!({"view": view["view"], "edge": {"point": [20, 0, 20], "path": [occ]}, "at": [45, 35]})).unwrap();
+    let balloon = solidcraft_engine::doc::ids::decode(added["balloon"].as_str().unwrap()).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+    h.app.session.selection = vec![Sel::Drawing { drawing, object: balloon }];
+    settle(&mut h);
+    let sheet = active_sheet(&h.app).unwrap();
+    let tip = drawing_scene::extract(&mut h.app.session, sheet).unwrap().balloons.iter().find(|b| b.balloon == balloon).unwrap().tip_mm.unwrap();
+    let at = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap());
+    let from = at.screen(tip);
+    let (original, undo) = (h.app.session.doc.to_json(), h.app.session.undo.len());
+    let by = egui::vec2(-20.0, 25.0);
+    drag_in_frames(&mut h, from, by, 60);
+    assert!(matches!(crate::dim_view::dragged(), Some(crate::dim_view::Dragged::BalloonTip(_))), "the tip is what drags");
+    assert_eq!((h.app.session.doc.to_json(), h.app.session.undo.len()), (original.clone(), undo), "nothing runs before release");
+    release(&mut h, from + by);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one command, one undo step");
+    let record = h.app.session.drawing("drawing.inspect").unwrap();
+    let centre = record.view_centre(record.balloons.by_id(balloon).unwrap().view).unwrap();
+    let placed = Vec2::from(record.balloons.by_id(balloon).unwrap().tip.unwrap()) + centre;
+    let way = at.paper(from + by) - at.paper(from);
+    assert!((placed - (tip + way)).len() < 1e-6, "the tip went where the pointer went: {placed:?}, {:?}", tip + way);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.doc.to_json(), original, "one undo puts it back");
+
+    // Rested part of the way, then moved on: the tip the drag shows is where the release puts it,
+    // its whole way from where it began, though the sheet already holds the rested part. The undo
+    // took the selection back too: the balloon is selected again, as its tip drags only then.
+    h.app.session.selection = vec![Sel::Drawing { drawing, object: balloon }];
+    settle(&mut h);
+    let (first, second) = (egui::vec2(-15.0, 10.0), egui::vec2(-10.0, 20.0));
+    drag_in_frames(&mut h, from, first, 20);
+    assert!(matches!(crate::dim_view::dragged(), Some(crate::dim_view::Dragged::BalloonTip(_))), "the tip drags again");
+    h.frames(3);
+    assert_ne!(h.app.session.doc.to_json(), original, "the rest moved the tip");
+    for k in 1..=20 {
+        h.frame_with(vec![egui::Event::PointerMoved(from + first + second * (k as f32 / 20.0))]);
+    }
+    let (items, way, whole) = crate::dim_view::preview().expect("the drag shows where it goes");
+    let shown = centre + items[0].1 + whole;
+    let all = at.paper(from + first + second) - at.paper(from);
+    assert!((whole - all).len() < 1e-6 && way.len() < whole.len(), "the whole way, of which the rest moved part: {whole:?} {way:?}");
+    release(&mut h, from + first + second);
+    let record = h.app.session.drawing("drawing.inspect").unwrap();
+    let placed = Vec2::from(record.balloons.by_id(balloon).unwrap().tip.unwrap()) + centre;
+    assert!((placed - shown).len() < 1e-6, "the tip shown is where it went: {shown:?}, {placed:?}");
+    assert!((placed - (tip + all)).len() < 1e-6, "and where the pointer went: {placed:?}, {:?}", tip + all);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the rest and the release are one undo step");
+}
+
+/// Esc after a rest undoes only the drag's own step: a command run while the button was still held
+/// (a Delete of another object) stays done.
+#[test]
+fn esc_after_another_command_mid_drag_leaves_that_command_done() {
+    let (mut h, _) = plate_sheet();
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let note = h.app.run("drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [20, 20], "content": "Other"})).unwrap()["note"].clone();
+    let table = h.app.run("drawing.table.add", json!({"sheet": sheet, "kind": "revision"})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    let from = screen_of(&mut h, table);
+    let by = egui::vec2(40.0, 25.0);
+    drag_in_frames(&mut h, from, by, 20);
+    h.frames(3);
+    assert!(crate::dim_view::preview().is_some(), "the drag is still going");
+    let rested = h.app.session.doc.to_json();
+    h.app.run("drawing.note.delete", json!({"note": note})).unwrap();
+    let deleted = h.app.session.doc.to_json();
+    assert_ne!(deleted, rested, "the delete ran");
+    let esc = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    h.frame_with(vec![esc]);
+    release(&mut h, from + by);
+    assert_eq!(h.app.session.doc.to_json(), deleted, "Esc undid nothing: the note stays deleted, the table where it rested");
 }
 
 /// What the pointer is over, and what is selected, is lit in the accent colour as in a sketch,
@@ -4776,6 +5453,994 @@ fn a_sheets_lines_are_tessellated_once_until_it_moves() {
     assert_eq!(kept, stroked, "the kept meshes are what stroking the marks paints");
 }
 
+/// Kept meshes move only by whole pixels, so a sheet moved part of a pixel is tessellated again
+/// where it now is, and shows what stroking its marks there paints; moved whole pixels after that, the
+/// kept meshes move (#30733). Before, the meshes made where the sheet was stayed up to half a pixel
+/// from its place until a zoom.
+#[test]
+fn a_sheet_moved_part_of_a_pixel_is_painted_where_it_now_is() {
+    let ring = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 20.0), Vec2::new(0.0, 20.0)]);
+    let stroke = Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let scene = Scene {
+        size_mm: Vec2::new(100.0, 100.0),
+        groups: vec![Group { object: 1, kind: ObjectKind::View, items: vec![stroke] }],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    // On the test's screen whole, its lines' half widths too, so no clip cuts the meshes the
+    // comparisons below compare and none is made again for a clip: x 100 to 400, y 100 to 300.
+    let at = OnScreen { centre: Pos2::new(100.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    // 0.03 mm at 10 points a millimetre: 0.3 points right, 0.3 pixels at 1 pixel a point.
+    let nudged = OnScreen { target: Vec2::new(-0.03, 0.0), ..at };
+    // Then 5 mm further: 50 whole pixels on from the nudged sheet.
+    let further = OnScreen { target: Vec2::new(-5.03, 0.0), ..at };
+    let run = |paint: &dyn Fn(&egui::Painter)| frame_on(&ctx, egui::RawInput::default(), |ui| paint(ui.painter())).shapes;
+    let kept = |at: &OnScreen| run(&|painter| marks.paint(painter, at, visible, [Color32::BLACK; 5], 1.0, &pictures));
+    let meshes = |shapes: &[egui::epaint::ClippedShape]| -> Vec<std::sync::Arc<egui::Mesh>> {
+        shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None }).collect()
+    };
+    let vertices = |meshes: &[std::sync::Arc<egui::Mesh>]| -> Vec<[f32; 2]> {
+        meshes.iter().flat_map(|mesh| mesh.vertices.iter().map(|v| [v.pos.x, v.pos.y]).collect::<Vec<_>>()).collect()
+    };
+    let stroked = |at: &OnScreen| -> Vec<[f32; 2]> {
+        let shapes = run(&|painter| marks.paint_some(painter, at, visible, [Color32::BLACK; 5], 1.0, &pictures, &[], None, false));
+        let options = ctx.tessellation_options(|o| *o);
+        let primitives = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new()).tessellate_shapes(shapes);
+        let meshes = primitives.iter().filter_map(|p| if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive { Some(mesh) } else { None });
+        meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| [v.pos.x, v.pos.y])).collect()
+    };
+    let near = |a: &[[f32; 2]], b: &[[f32; 2]], dx: f32| {
+        a.len() == b.len() && a.iter().zip(b).all(|(a, b)| (b[0] - a[0] - dx).abs() < 1e-3 && (b[1] - a[1]).abs() < 1e-3)
+    };
+    let first = meshes(&kept(&at));
+    assert!(!first.is_empty(), "the marks are painted as meshes");
+    let shown = meshes(&kept(&nudged));
+    let there = stroked(&nudged);
+    assert!(!there.is_empty());
+    assert!(
+        near(&there, &vertices(&shown), 0.0),
+        "moved 0.3 pixels, the sheet shows what stroking it there paints, not the first meshes {} pixels off",
+        vertices(&first).first().zip(there.first()).map_or(f32::NAN, |(a, b)| b[0] - a[0]),
+    );
+    let kept_meshes = || {
+        marks.ink.lock().unwrap().as_ref().map(|ink| {
+            ink.meshes
+                .iter()
+                .filter_map(|mesh| if let egui::Shape::Mesh(mesh) = mesh { Some(std::sync::Arc::as_ptr(mesh)) } else { None })
+                .collect::<Vec<_>>()
+        })
+    };
+    let made_nudged = kept_meshes();
+    let moved = meshes(&kept(&further));
+    assert_eq!(made_nudged, kept_meshes(), "50 whole pixels further, the kept meshes move, not new ones");
+    assert!(near(&vertices(&shown), &vertices(&moved), 50.0), "moved 50 pixels right");
+    assert!(near(&stroked(&further), &vertices(&moved), 0.0), "where stroking it there paints");
+}
+
+/// What a sheet drag moves is tessellated once, on the drag's first frame: the frames after it
+/// paint the same meshes moved as far as the drag has gone, as one picture of them (#30733), which
+/// shows what stroking its marks there paints, and nothing of what stays put (#30731).
+#[test]
+fn a_dragged_objects_lines_are_tessellated_once_and_moved() {
+    let ring = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 30.0, 0.0), Vec2::new(x + 30.0, 20.0), Vec2::new(x, 20.0)]);
+    let stroke = |x: f64| Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let scene = Scene {
+        size_mm: Vec2::new(100.0, 100.0),
+        groups: vec![
+            Group { object: 1, kind: ObjectKind::View, items: vec![stroke(0.0)] },
+            Group {
+                object: 2,
+                kind: ObjectKind::PartsList,
+                items: vec![stroke(40.0), Item::Fill { region: Region2 { outer: ring(40.0), holes: vec![] } }],
+            },
+        ],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    // On the test's screen whole, as the comparison below needs: a mark off it is clipped there.
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    // The drag has gone 5 mm right: the sheet is shown from 5 mm further left, 50 points on screen.
+    let moved = OnScreen { target: Vec2::new(-5.0, 0.0), ..at };
+    let run = |paint: &dyn Fn(&egui::Painter)| frame_on(&ctx, egui::RawInput::default(), |ui| paint(ui.painter())).shapes;
+    let drag = |at: &OnScreen| run(&|painter| marks.paint_dragged(painter, at, visible, 1.0, &pictures, &[], &[2], &[], Color32::RED));
+    let vertices = |shapes: &[egui::epaint::ClippedShape]| -> Vec<[f32; 2]> {
+        let meshes = shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None });
+        meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| [v.pos.x, v.pos.y]).collect::<Vec<_>>()).collect()
+    };
+    let first = vertices(&drag(&at));
+    assert!(!first.is_empty(), "the dragged marks are painted as meshes");
+    assert!(first.iter().all(|[x, _]| *x > 390.0), "only the parts list's marks, from x 40 mm: {first:?}");
+    let kept = marks.dragged.lock().unwrap().as_ref().map(|ink| {
+        ink.meshes
+            .iter()
+            .filter_map(|mesh| if let egui::Shape::Mesh(mesh) = mesh { Some(std::sync::Arc::as_ptr(mesh)) } else { None })
+            .collect::<Vec<_>>()
+    });
+    let second = vertices(&drag(&moved));
+    let still_kept = marks.dragged.lock().unwrap().as_ref().map(|ink| {
+        ink.meshes
+            .iter()
+            .filter_map(|mesh| if let egui::Shape::Mesh(mesh) = mesh { Some(std::sync::Arc::as_ptr(mesh)) } else { None })
+            .collect::<Vec<_>>()
+    });
+    assert_eq!(kept, still_kept, "the second frame moves the kept meshes, not new ones");
+    assert_eq!(first.len(), second.len());
+    assert!(first.iter().zip(&second).all(|(a, b)| (b[0] - a[0] - 50.0).abs() < 1e-3 && (b[1] - a[1]).abs() < 1e-3), "moved 50 points right");
+    // Stroked where the drag has gone and tessellated: the same vertices as the moved meshes.
+    let options = ctx.tessellation_options(|o| *o);
+    let stroked = run(&|painter| {
+        let only = Only { owners: &[2], labels: &[] };
+        marks.paint_some(painter, &moved, visible, [Color32::RED; 5], 1.0, &pictures, &[], Some(only), true)
+    });
+    let primitives = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new()).tessellate_shapes(stroked);
+    let fresh: Vec<egui::Mesh> =
+        primitives.into_iter().filter_map(|p| if let egui::epaint::Primitive::Mesh(mesh) = p.primitive { Some(mesh) } else { None }).collect();
+    // The drag paints its marks as a picture (#30733): the moved frame shows what stroking them there
+    // paints when the picture, set at its whole-pixel offset, holds the pixels of those meshes. The
+    // picture as the drag draws it is read back from its upload, drawn again from the kept meshes.
+    if let Some(ink) = marks.dragged.lock().unwrap().as_mut() {
+        ink.picture = None;
+    }
+    let mut out =
+        ctx.run_ui(egui::RawInput::default(), |ui| marks.paint_dragged(ui.painter(), &moved, visible, 1.0, &pictures, &[], &[2], &[], Color32::RED));
+    let (origin, size) = marks.dragged.lock().unwrap().as_ref().and_then(|ink| ink.picture.as_ref().map(|p| (p.origin, p.size))).unwrap();
+    let uploaded = out.textures_delta.set.values().flatten().find_map(|delta| {
+        let egui::ImageData::Color(image) = &delta.image;
+        (image.size == size).then(|| image.pixels.clone())
+    });
+    // Read, then let go, as `frame_on` does: an upload left in the output trips egui's debug check when it drops.
+    out.textures_delta.clear();
+    let picture = uploaded.expect("the drag's picture is uploaded");
+    // Moved 5 mm, 50 whole pixels.
+    let there = picture_of(&fresh, [origin[0] + 50, origin[1]], size, 1.0);
+    let differ = there.iter().zip(&picture).filter(|(a, b)| a != b).count();
+    assert_eq!(differ, 0, "what stroking it there paints: {differ} of {} pixels differ", picture.len());
+}
+
+/// A drag paints what it moves as one picture when the GPU takes a texture that size: every frame
+/// sends four corners, moved as far as the drag has gone, and the picture is drawn once (#30733).
+#[test]
+fn a_dragged_object_is_painted_as_one_picture_when_it_fits() {
+    let ring = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 30.0, 0.0), Vec2::new(x + 30.0, 20.0), Vec2::new(x, 20.0)]);
+    let stroke = |x: f64| Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let scene = Scene {
+        size_mm: Vec2::new(100.0, 100.0),
+        groups: vec![
+            Group { object: 1, kind: ObjectKind::View, items: vec![stroke(0.0)] },
+            Group { object: 2, kind: ObjectKind::PartsList, items: vec![stroke(40.0)] },
+        ],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let drag = |at: &OnScreen| {
+        let shapes = frame_on(&ctx, egui::RawInput::default(), |ui| {
+            marks.paint_dragged(ui.painter(), at, visible, 1.0, &pictures, &[], &[2], &[], Color32::RED)
+        })
+        .shapes;
+        textured(&shapes)
+    };
+    let first = drag(&at);
+    let [(picture, area)] = first.as_slice() else { panic!("one picture: {first:?}") };
+    assert_eq!(picture.vertices.len(), 4, "one rectangle");
+    // The parts list's ring, 40 to 70 mm, half a millimetre wide and feathered a pixel.
+    assert!(area.min.x <= 397.0 && area.max.x >= 703.0, "the picture holds the whole ring: {area:?}");
+    assert!(area.min.x >= 380.0, "and not the view's ring: {area:?}");
+    let moved = drag(&OnScreen { target: Vec2::new(-5.0, 0.0), ..at });
+    let [(same, there)] = moved.as_slice() else { panic!("one picture: {moved:?}") };
+    assert_eq!((same.texture_id, same.vertices.len()), (picture.texture_id, 4), "the same picture, not drawn again");
+    assert!((there.min.x - area.min.x - 50.0).abs() < 1e-3, "moved 5 mm, 50 points: {area:?} to {there:?}");
+}
+
+/// A drag whose picture would be larger than the GPU takes paints its meshes, moved as far as the
+/// drag has gone, as before pictures (#30733).
+#[test]
+fn a_drag_too_large_for_the_gpus_textures_paints_its_meshes() {
+    let ring = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 120.0, 0.0), Vec2::new(x + 120.0, 20.0), Vec2::new(x, 20.0)]);
+    let stroke = |x: f64| Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let scene = Scene {
+        size_mm: Vec2::new(200.0, 100.0),
+        groups: vec![Group { object: 2, kind: ObjectKind::PartsList, items: vec![stroke(40.0)] }],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    // A GPU whose textures are at most 1024 pixels a side (egui's own least: its font atlas needs that much): the
+    // ring's picture would be about 1205 wide.
+    let drag = |at: &OnScreen| {
+        let input = egui::RawInput { max_texture_side: Some(1024), ..Default::default() };
+        let shapes = frame_on(&ctx, input, |ui| marks.paint_dragged(ui.painter(), at, visible, 1.0, &pictures, &[], &[2], &[], Color32::RED)).shapes;
+        assert!(textured(&shapes).is_empty(), "no picture");
+        let meshes = shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None });
+        meshes.map(|mesh| (mesh.vertices.len(), mesh.calc_bounds())).collect::<Vec<_>>()
+    };
+    let first = drag(&at);
+    assert!(first.iter().map(|(n, _)| n).sum::<usize>() > 4, "the ring's meshes, not a rectangle: {first:?}");
+    let moved = drag(&OnScreen { target: Vec2::new(-5.0, 0.0), ..at });
+    assert_eq!(moved.len(), first.len());
+    for ((n, a), (m, b)) in first.iter().zip(&moved) {
+        assert_eq!(n, m, "the same meshes");
+        assert!((b.min.x - a.min.x - 50.0).abs() < 1e-3, "moved 5 mm, 50 points: {a:?} to {b:?}");
+    }
+}
+
+/// A drag's picture holds what its meshes paint: a pixel is covered when its centre lies inside a
+/// triangle, a centre on an edge counts for one triangle only (top and left edges), the corners'
+/// colours are interpolated at the centre, and each triangle is blended over the ones before (#30733).
+#[test]
+fn a_drag_picture_holds_the_pixels_its_meshes_paint() {
+    use egui::epaint::Vertex;
+    let mesh = |corners: &[([f32; 2], Color32)], indices: &[u32]| egui::Mesh {
+        vertices: corners.iter().map(|&([x, y], color)| Vertex { pos: Pos2::new(x, y), uv: egui::epaint::WHITE_UV, color }).collect(),
+        indices: indices.to_vec(),
+        ..Default::default()
+    };
+    // A half-transparent square from 0.5 to 2.5 pixels, two triangles on one diagonal through the
+    // centre of pixel (1, 1): pixels 0 and 1 each way, the diagonal's pixels painted once.
+    let half = Color32::from_rgba_premultiplied(100, 0, 0, 128);
+    let square = mesh(&[([0.5, 0.5], half), ([2.5, 0.5], half), ([2.5, 2.5], half), ([0.5, 2.5], half)], &[0, 1, 2, 0, 2, 3]);
+    let pixels = picture_of([&square], [0, 0], [4, 4], 1.0);
+    for y in 0..4 {
+        for x in 0..4 {
+            let want = if x < 2 && y < 2 { half } else { Color32::TRANSPARENT };
+            assert_eq!(pixels[y * 4 + x], want, "pixel ({x}, {y})");
+        }
+    }
+    // A ramp from clear to white across four pixels: the colour at each centre.
+    let ramp = mesh(
+        &[([0.0, 0.0], Color32::TRANSPARENT), ([4.0, 0.0], Color32::WHITE), ([4.0, 1.0], Color32::WHITE), ([0.0, 1.0], Color32::TRANSPARENT)],
+        &[0, 1, 2, 0, 2, 3],
+    );
+    let pixels = picture_of([&ramp], [0, 0], [4, 1], 1.0);
+    assert_eq!(pixels.iter().map(|p| p.a()).collect::<Vec<_>>(), [32, 96, 159, 223], "the ramp at the pixel centres");
+    // Red, then half-transparent blue over it; points at two pixels a point, the picture's corner
+    // at pixel (2, 2).
+    let red = mesh(&[([1.0, 1.0], Color32::RED), ([3.0, 1.0], Color32::RED), ([1.0, 3.0], Color32::RED)], &[0, 1, 2]);
+    let blue = Color32::from_rgba_premultiplied(0, 0, 128, 128);
+    let over = mesh(&[([1.0, 1.0], blue), ([3.0, 1.0], blue), ([1.0, 3.0], blue)], &[0, 1, 2]);
+    let pixels = picture_of([&red, &over], [2, 2], [2, 2], 2.0);
+    assert_eq!(pixels[0], Color32::from_rgba_premultiplied(127, 0, 128, 255), "blue over red");
+}
+
+/// A view of many long diagonal lines costs its drag picture about the lines' length, not their
+/// boxes: 200 lines a pixel wide across a 1,000 x 1,000 picture test at most 5 pixel centres a row
+/// each (their boxes hold 200 million), and paint the same pixels as a test of every centre in
+/// each box (#30733).
+#[test]
+fn a_drag_picture_of_long_diagonal_lines_tests_only_the_pixels_along_them() {
+    use egui::epaint::Vertex;
+    let ink = Color32::from_rgba_premultiplied(0, 0, 90, 90);
+    let mut lines = egui::Mesh::default();
+    for k in 0..200u32 {
+        let x = k as f32 * 5.0;
+        let at = lines.vertices.len() as u32;
+        for [px, py] in [[x, 0.0], [x + 1.0, 0.0], [x + 1001.0, 1000.0], [x + 1000.0, 1000.0]] {
+            lines.vertices.push(Vertex { pos: Pos2::new(px - 500.0, py), uv: egui::epaint::WHITE_UV, color: ink });
+        }
+        lines.indices.extend([at, at + 1, at + 2, at, at + 2, at + 3]);
+    }
+    let size = [1000, 1000];
+    let (pixels, tested) = picture_counted([&lines], [0, 0], size, 1.0);
+    assert!(tested <= 200 * 2 * 1000 * 5, "tested {tested} pixel centres");
+    // Every centre of each triangle's box, as the picture was first made.
+    let mut every = vec![Color32::TRANSPARENT; size[0] * size[1]];
+    let place = |v: &Vertex| [v.pos.x, v.pos.y];
+    let edge = |p0: [f32; 2], p1: [f32; 2], p: [f32; 2]| (p1[0] - p0[0]) * (p[1] - p0[1]) - (p1[1] - p0[1]) * (p[0] - p0[0]);
+    let counts = |w: f32, p0: [f32; 2], p1: [f32; 2]| w > 0.0 || (w == 0.0 && (p1[1] < p0[1] || (p1[1] == p0[1] && p1[0] > p0[0])));
+    for t in lines.indices.chunks(3) {
+        let (a, mut b, mut c) = (place(&lines.vertices[t[0] as usize]), place(&lines.vertices[t[1] as usize]), place(&lines.vertices[t[2] as usize]));
+        if edge(a, b, c) < 0.0 {
+            std::mem::swap(&mut b, &mut c);
+        }
+        let (x0, x1) = (a[0].min(b[0]).min(c[0]).max(0.0) as usize, (a[0].max(b[0]).max(c[0]).ceil() as usize).min(size[0]));
+        let (y0, y1) = (a[1].min(b[1]).min(c[1]).max(0.0) as usize, (a[1].max(b[1]).max(c[1]).ceil() as usize).min(size[1]));
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = [x as f32 + 0.5, y as f32 + 0.5];
+                if counts(edge(b, c, p), b, c) && counts(edge(c, a, p), c, a) && counts(edge(a, b, p), a, b) {
+                    every[y * size[0] + x] = ink;
+                }
+            }
+        }
+    }
+    let covered = every.iter().filter(|p| **p == ink).count();
+    assert!(covered > 100_000, "the lines cover {covered} pixels");
+    assert!(pixels == every, "the same pixels as testing every centre of each box");
+}
+
+/// A drag picture's work follows its ink, not the boxes round its triangles: long diagonal lines,
+/// two thin triangles each, test a few pixels a row, where testing each triangle's box costs its
+/// width times its height (a view's lines in a group drag, #30733). And it paints exactly the
+/// pixels testing the whole box does, near-horizontal and near-vertical edges too.
+#[test]
+fn a_drag_picture_at_every_slope_paints_what_testing_each_whole_box_paints() {
+    use egui::epaint::Vertex;
+    let colour = Color32::from_rgba_premultiplied(40, 60, 90, 160);
+    let line = |a: [f32; 2], b: [f32; 2], width: f32| {
+        let (dx, dy) = (b[0] - a[0], b[1] - a[1]);
+        let n = (dx * dx + dy * dy).sqrt();
+        let (nx, ny) = (-dy / n * width / 2.0, dx / n * width / 2.0);
+        let corners = [[a[0] + nx, a[1] + ny], [b[0] + nx, b[1] + ny], [b[0] - nx, b[1] - ny], [a[0] - nx, a[1] - ny]];
+        egui::Mesh {
+            vertices: corners.iter().map(|&[x, y]| Vertex { pos: Pos2::new(x, y), uv: egui::epaint::WHITE_UV, color: colour }).collect(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            ..Default::default()
+        }
+    };
+    let (size, rows) = ([800usize, 600], 600u64);
+    let lines: Vec<egui::Mesh> = (0..200).map(|k| line([1.0 + k as f32 * 2.0, 0.5], [399.0 + k as f32 * 2.0, 599.5], 1.5)).collect();
+    let (pixels, tests) = picture_counted(&lines, [0, 0], size, 1.0);
+    assert!(pixels.iter().any(|p| *p != Color32::TRANSPARENT), "the lines paint");
+    // Each triangle spans every row, and each row about 2.5 pixels of it: a pixel more each side, and
+    // a pixel for rounding, is under 8. Its box is about 400 by 600 pixels.
+    let triangles = 2 * lines.len() as u64;
+    assert!(tests as u64 <= triangles * rows * 8, "{tests} tests for {triangles} triangles over {rows} rows");
+
+    // The same pixels as testing every pixel in each triangle's box, over lines at all slopes.
+    let mut mixed: Vec<egui::Mesh> = (0..24)
+        .map(|k| {
+            // A half-turn of directions, as the rational points of the unit circle.
+            let t = k as f32 * 0.1 - 1.2;
+            let (cos, sin) = ((1.0 - t * t) / (1.0 + t * t), 2.0 * t / (1.0 + t * t));
+            let c = [40.0 + 7.3 * k as f32 % 30.0, 35.0 + 3.1 * k as f32 % 25.0];
+            line([c[0] - 30.0 * cos, c[1] - 30.0 * sin], [c[0] + 30.0 * cos, c[1] + 30.0 * sin], 0.7 + 0.13 * k as f32)
+        })
+        .collect();
+    mixed.push(line([2.0, 20.25], [78.0, 20.25 + 2e-6], 3.0));
+    mixed.push(line([20.5, 1.0], [20.5 + 2e-6, 70.0], 1.0));
+    mixed.push(line([3.0, 3.0], [77.0, 4.0], 0.9));
+    let boxed = picture_by_boxes(&mixed, [0, 0], [80, 72], 1.0);
+    assert_eq!(picture_of(&mixed, [0, 0], [80, 72], 1.0), boxed, "the same pixels as testing each whole box");
+}
+
+/// [`picture_of`] as it tested every pixel centre in each triangle's box, to compare against.
+fn picture_by_boxes(meshes: &[egui::Mesh], origin: [i32; 2], size: [usize; 2], ppp: f32) -> Vec<Color32> {
+    let [width, height] = size;
+    let mut pixels = vec![Color32::TRANSPARENT; width * height];
+    let place = |v: &egui::epaint::Vertex| [v.pos.x * ppp - origin[0] as f32, v.pos.y * ppp - origin[1] as f32];
+    let rgba = |c: Color32| [c.r(), c.g(), c.b(), c.a()].map(f32::from);
+    let edge = |p0: [f32; 2], p1: [f32; 2], p: [f32; 2]| (p1[0] - p0[0]) * (p[1] - p0[1]) - (p1[1] - p0[1]) * (p[0] - p0[0]);
+    let counts = |w: f32, p0: [f32; 2], p1: [f32; 2]| w > 0.0 || (w == 0.0 && (p1[1] < p0[1] || (p1[1] == p0[1] && p1[0] > p0[0])));
+    for mesh in meshes {
+        for &[i, j, k] in mesh.indices.as_chunks::<3>().0 {
+            let v = |n: u32| &mesh.vertices[n as usize];
+            let (a, mut b, mut c) = ((place(v(i)), rgba(v(i).color)), (place(v(j)), rgba(v(j).color)), (place(v(k)), rgba(v(k).color)));
+            let mut area = edge(a.0, b.0, c.0);
+            if area == 0.0 {
+                continue;
+            }
+            if area < 0.0 {
+                std::mem::swap(&mut b, &mut c);
+                area = -area;
+            }
+            let range = |lo: f32, hi: f32, n: usize| ((lo - 0.5).ceil().max(0.0) as usize, ((hi - 0.5).floor() + 1.0).clamp(0.0, n as f32) as usize);
+            let (x0, x1) = range(a.0[0].min(b.0[0]).min(c.0[0]), a.0[0].max(b.0[0]).max(c.0[0]), width);
+            let (y0, y1) = range(a.0[1].min(b.0[1]).min(c.0[1]), a.0[1].max(b.0[1]).max(c.0[1]), height);
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let p = [x as f32 + 0.5, y as f32 + 0.5];
+                    let (wa, wb, wc) = (edge(b.0, c.0, p), edge(c.0, a.0, p), edge(a.0, b.0, p));
+                    if !(counts(wa, b.0, c.0) && counts(wb, c.0, a.0) && counts(wc, a.0, b.0)) {
+                        continue;
+                    }
+                    let src: [f32; 4] = std::array::from_fn(|i| (wa * a.1[i] + wb * b.1[i] + wc * c.1[i]) / area / 255.0);
+                    let dst = rgba(pixels[y * width + x]);
+                    let out: [u8; 4] = std::array::from_fn(|i| ((src[i] + dst[i] / 255.0 * (1.0 - src[3])) * 255.0).round().clamp(0.0, 255.0) as u8);
+                    pixels[y * width + x] = Color32::from_rgba_premultiplied(out[0], out[1], out[2], out[3]);
+                }
+            }
+        }
+    }
+    pixels
+}
+
+/// A drag that brings ink outside the picture on screen draws the picture again where the drag
+/// is now, so what it moves isn't cut off (#30733).
+#[test]
+fn a_drag_past_its_picture_draws_it_again() {
+    let square = |x: f64| {
+        let ring = Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 5.0, 0.0), Vec2::new(x + 5.0, 5.0), Vec2::new(x, 5.0)]);
+        Item::Stroke { path: ring.segs, closed: true, width_mm: 0.5, pattern: None }
+    };
+    // A parts list 1 m long, a square every 10 mm; the canvas shows 100 mm of it.
+    let scene = Scene {
+        size_mm: Vec2::new(1000.0, 100.0),
+        groups: vec![Group { object: 2, kind: ObjectKind::PartsList, items: (0..100).map(|i| square(f64::from(i) * 10.0)).collect() }],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let clip = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1000.0, 1000.0));
+    let visible = Aabb2 { min: Vec2::new(-1e4, -1e4), max: Vec2::new(1e4, 1e4) };
+    let drag = |at: &OnScreen| {
+        let shapes = frame_on(&ctx, egui::RawInput::default(), |ui| {
+            marks.paint_dragged(&ui.painter().with_clip_rect(clip), at, visible, 1.0, &pictures, &[], &[2], &[], Color32::RED)
+        })
+        .shapes;
+        textured(&shapes)
+    };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let first = drag(&at);
+    let [(picture, area)] = first.as_slice() else { panic!("one picture: {first:?}") };
+    assert!(area.max.x < 5000.0, "the picture holds what the canvas shows and a little more, not the whole list: {area:?}");
+    // Dragged 500 mm left: the list's 500 to 600 mm show on the canvas now.
+    let far = drag(&OnScreen { target: Vec2::new(500.0, 0.0), ..at });
+    let [(again, there)] = far.as_slice() else { panic!("one picture: {far:?}") };
+    assert_ne!(again.texture_id, picture.texture_id, "a new picture");
+    assert!(there.min.x <= 0.0 && there.max.x >= 1000.0, "it covers the canvas: {there:?}");
+}
+
+/// A view at 0 to 30 mm and a parts list at 40 to 70 mm, each a ring half a millimetre wide, for
+/// the drag picture tests below.
+fn view_and_parts_list() -> Marks {
+    let ring = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 30.0, 0.0), Vec2::new(x + 30.0, 20.0), Vec2::new(x, 20.0)]);
+    let stroke = |x: f64| Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None };
+    let scene = Scene {
+        size_mm: Vec2::new(100.0, 100.0),
+        groups: vec![
+            Group { object: 1, kind: ObjectKind::View, items: vec![stroke(0.0)] },
+            Group { object: 2, kind: ObjectKind::PartsList, items: vec![stroke(40.0)] },
+        ],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    marks
+}
+
+/// A drag's picture is drawn once for what it moves at one zoom: a frame held still or moved
+/// uploads nothing, while a zoom, or a drag of another object, draws a new picture and lets the old
+/// one go (#30733).
+#[test]
+fn a_drag_picture_is_drawn_again_for_a_zoom_or_another_object_and_not_otherwise() {
+    let marks = view_and_parts_list();
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    // One frame of a drag of `owners`: its picture, and the textures the frame uploaded and let go.
+    let drag = |at: &OnScreen, owners: &[u64]| {
+        let mut out = ctx
+            .run_ui(egui::RawInput::default(), |ui| marks.paint_dragged(ui.painter(), at, visible, 1.0, &pictures, &[], owners, &[], Color32::RED));
+        let painted = textured(&out.shapes);
+        let [(picture, _)] = painted.as_slice() else { panic!("one picture: {painted:?}") };
+        let uploaded: Vec<egui::TextureId> = out.textures_delta.set.keys().copied().collect();
+        let freed: Vec<egui::TextureId> = out.textures_delta.free.iter().copied().collect();
+        out.textures_delta.clear();
+        (picture.texture_id, uploaded, freed)
+    };
+    // Only the font atlas, which egui may upload on any frame, is not a picture.
+    let pictures_in = |ids: &[egui::TextureId]| ids.iter().filter(|id| **id != egui::TextureId::default()).count();
+    let (first, uploaded, _) = drag(&at, &[2]);
+    assert!(uploaded.contains(&first), "the first frame draws the picture: {uploaded:?}");
+    for target in [Vec2::ZERO, Vec2::new(-5.0, 0.0), Vec2::new(-5.0, 2.0)] {
+        let (same, uploaded, freed) = drag(&OnScreen { target, ..at }, &[2]);
+        assert_eq!(same, first, "held or moved {target:?}: the same picture");
+        assert_eq!((pictures_in(&uploaded), freed.len()), (0, 0), "nothing drawn again: {uploaded:?}, nothing let go: {freed:?}");
+    }
+    // Zoomed in: a new picture at the new scale, and the old one let go.
+    let zoomed = OnScreen { scale: 20.0, ..at };
+    let (again, uploaded, freed) = drag(&zoomed, &[2]);
+    assert_ne!(again, first, "a zoom draws a new picture");
+    assert!(uploaded.contains(&again) && freed.contains(&first), "uploaded {uploaded:?}, let go {freed:?}");
+    let (same, uploaded, _) = drag(&zoomed, &[2]);
+    assert_eq!((same, pictures_in(&uploaded)), (again, 0), "then kept at that zoom");
+    // The view dragged instead: a picture of it, and the parts list's let go.
+    let (other, uploaded, freed) = drag(&zoomed, &[1]);
+    assert!(other != first && other != again, "another object's picture");
+    assert!(uploaded.contains(&other) && freed.contains(&again), "uploaded {uploaded:?}, let go {freed:?}");
+}
+
+/// A hidden line's dashes, widened to the pixel floor, land where stroking the sheet afresh puts
+/// them: at a fit's scale and at true size, and after a pan by part of a pixel (#30733 over #26752).
+#[test]
+fn kept_dashes_at_the_pixel_floor_land_where_a_fresh_paint_puts_them() {
+    let ring = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(30.0, 20.0), Vec2::new(0.0, 20.0)]);
+    let hidden =
+        Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.13, pattern: Some(Dashes { lengths_mm: vec![3.0, 1.5], phase_mm: 0.0 }) };
+    let scene = Scene {
+        size_mm: Vec2::new(100.0, 100.0),
+        groups: vec![Group { object: 1, kind: ObjectKind::View, items: vec![hidden] }],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let run = |paint: &dyn Fn(&egui::Painter)| frame_on(&ctx, egui::RawInput::default(), |ui| paint(ui.painter())).shapes;
+    let vertices = |shapes: &[egui::epaint::ClippedShape]| -> Vec<[f32; 2]> {
+        let meshes = shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None });
+        meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| [v.pos.x, v.pos.y]).collect::<Vec<_>>()).collect()
+    };
+    // 1 and 3.78 points a millimetre: a fit's scale and true size. 0.13 mm is 0.13 and 0.49
+    // pixels, so both paint at the one-pixel floor, which shortens the dashes for their caps.
+    for scale in [1.0, 3.78] {
+        let marks = Marks::of(&scene, 7, 0.01);
+        assert!(marks.error.is_none(), "{:?}", marks.error);
+        assert!(marks.iter().any(|mark| matches!(mark, Mark::Dashed { .. })), "the ring is a patterned mark");
+        let fresh = |at: &OnScreen| -> Vec<[f32; 2]> {
+            let shapes = run(&|painter| marks.paint_some(painter, at, visible, [Color32::BLACK; 5], 1.0, &pictures, &[], None, false));
+            let options = ctx.tessellation_options(|o| *o);
+            let primitives = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new()).tessellate_shapes(shapes);
+            let meshes = primitives.iter().filter_map(|p| if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive { Some(mesh) } else { None });
+            meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| [v.pos.x, v.pos.y])).collect()
+        };
+        let at = OnScreen { centre: Pos2::new(100.0, 300.0), target: Vec2::ZERO, scale };
+        // A pan of 0.3 pixels right and 0.2 down.
+        let panned = OnScreen { target: Vec2::new(-0.3 / scale, -0.2 / scale), ..at };
+        for (name, at) in [("still", at), ("panned part of a pixel", panned)] {
+            let kept = vertices(&run(&|painter| marks.paint(painter, &at, visible, [Color32::BLACK; 5], 1.0, &pictures)));
+            let there = fresh(&at);
+            assert!(!there.is_empty(), "the dashes are painted");
+            assert_eq!(kept.len(), there.len(), "{name} at {scale}: as many dash vertices kept as stroked afresh");
+            let worst = kept.iter().zip(&there).map(|(a, b)| (a[0] - b[0]).abs().max((a[1] - b[1]).abs())).fold(0.0, f32::max);
+            assert!(worst < 1e-3, "{name} at {scale}: the kept dashes are {worst} pixels from a fresh paint's");
+        }
+    }
+}
+
+/// A drag moves by part of a pixel at almost every step: its picture is drawn once for the whole
+/// drag all the same, not again at each step (#30733). 120 steps of 0.37 pixels make it once.
+#[test]
+fn a_drag_by_parts_of_a_pixel_draws_its_picture_once() {
+    let marks = view_and_parts_list();
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    // Uploads other than the font atlas's, which egui may upload on any frame, are pictures made.
+    let mut made = 0;
+    let mut shown = Vec::new();
+    for step in 0..120 {
+        // 0.037 mm a step at 10 points a millimetre: 0.37 pixels right and 0.37 down.
+        let way = 0.037 * f64::from(step);
+        let dragged = OnScreen { target: Vec2::new(-way, way), ..at };
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            marks.paint_dragged(ui.painter(), &dragged, visible, 1.0, &pictures, &[], &[2], &[], Color32::RED)
+        });
+        made += out.textures_delta.set.keys().filter(|id| **id != egui::TextureId::default()).count();
+        shown.extend(textured(&out.shapes).into_iter().map(|(picture, _)| picture.texture_id));
+        out.textures_delta.clear();
+    }
+    assert_eq!(made, 1, "120 steps of 0.37 pixels draw the picture once, not at each step");
+    assert_eq!(shown.len(), 120, "each step shows the picture");
+    assert!(shown.iter().all(|id| *id == shown[0]), "the same picture at every step");
+}
+
+/// A drag's picture changes nothing for what stays put (#30733): in the frames that paint the
+/// still sheet and the drag, the sheet sends the same kept meshes as before the drag, untextured,
+/// and the only picture is the dragged object's.
+#[test]
+fn a_drag_picture_leaves_the_still_sheets_meshes_as_they_were() {
+    let marks = view_and_parts_list();
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let sheet = |painter: &egui::Painter| marks.paint(painter, &at, visible, [Color32::BLACK; 5], 1.0, &pictures);
+    // The meshes painted with the font atlas's texture, as every mark of the sheet is.
+    let still = |shapes: &[egui::epaint::ClippedShape]| -> Vec<*const egui::Mesh> {
+        let meshes = shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh) } else { None });
+        meshes.filter(|mesh| mesh.texture_id == egui::TextureId::default()).map(std::sync::Arc::as_ptr).collect()
+    };
+    let before = frame_on(&ctx, egui::RawInput::default(), |ui| sheet(ui.painter())).shapes;
+    assert!(textured(&before).is_empty() && !still(&before).is_empty(), "the still sheet is painted as meshes");
+    for target in [Vec2::ZERO, Vec2::new(-5.0, 0.0)] {
+        let both = frame_on(&ctx, egui::RawInput::default(), |ui| {
+            sheet(ui.painter());
+            marks.paint_dragged(ui.painter(), &OnScreen { target, ..at }, visible, 1.0, &pictures, &[], &[2], &[], Color32::RED);
+        })
+        .shapes;
+        assert_eq!(still(&both), still(&before), "dragged {target:?}: the still sheet's own kept meshes, and no others");
+        let pictured = textured(&both);
+        let [(_, area)] = pictured.as_slice() else { panic!("one picture, the drag's: {pictured:?}") };
+        assert!(area.min.x >= 380.0, "it holds nothing of the view that stays put: {area:?}");
+    }
+    let after = frame_on(&ctx, egui::RawInput::default(), |ui| sheet(ui.painter())).shapes;
+    assert!(textured(&after).is_empty(), "no picture on the still sheet");
+    assert_eq!(still(&after), still(&before), "the same kept meshes after the drag");
+}
+
+/// A view at 0 to 30 mm and a parts list at 40 to 70 mm, each a ring half a millimetre wide and
+/// filled, for the lit highlight tests below: a fill's mesh is shared, so its address tells the
+/// kept ink from ink stroked again.
+fn filled_view_and_parts_list() -> Marks {
+    let ring = |x: f64| Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 30.0, 0.0), Vec2::new(x + 30.0, 20.0), Vec2::new(x, 20.0)]);
+    let items = |x: f64| {
+        vec![
+            Item::Stroke { path: ring(x).segs.clone(), closed: true, width_mm: 0.5, pattern: None },
+            Item::Fill { region: Region2 { outer: ring(x), holes: vec![] } },
+        ]
+    };
+    let scene = Scene {
+        size_mm: Vec2::new(100.0, 100.0),
+        groups: vec![
+            Group { object: 1, kind: ObjectKind::View, items: items(0.0) },
+            Group { object: 2, kind: ObjectKind::PartsList, items: items(40.0) },
+        ],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    marks
+}
+
+/// The fill meshes of the lit highlight's kept ink, held, so a mesh made later can't take one's
+/// address.
+fn kept_lit(marks: &Marks) -> Vec<std::sync::Arc<egui::Mesh>> {
+    let kept = marks.lit.lock().unwrap();
+    let shapes = kept.as_ref().map_or(&[][..], |ink| ink.meshes.as_slice());
+    shapes.iter().filter_map(|shape| if let egui::Shape::Mesh(mesh) = shape { Some(mesh.clone()) } else { None }).collect()
+}
+
+/// The meshes painted in `shapes`.
+fn painted_meshes(shapes: &[egui::epaint::ClippedShape]) -> Vec<std::sync::Arc<egui::Mesh>> {
+    shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None }).collect()
+}
+
+/// Whether `a` and `b` are the very same meshes, in order (not equal copies).
+fn same_meshes(a: &[std::sync::Arc<egui::Mesh>], b: &[std::sync::Arc<egui::Mesh>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| std::sync::Arc::ptr_eq(a, b))
+}
+
+/// What a selected or hovered object's highlight paints is stroked once and kept (#30733): the
+/// frames after paint the same kept ink, moved as far as the sheet has moved, and it is what
+/// stroking its marks each frame painted. The same object named twice (selected and hovered) is
+/// the same highlight.
+#[test]
+fn a_lit_objects_marks_are_stroked_once_and_shown_again_each_frame() {
+    let marks = filled_view_and_parts_list();
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let run = |paint: &dyn Fn(&egui::Painter)| frame_on(&ctx, egui::RawInput::default(), |ui| paint(ui.painter())).shapes;
+    let lit = |at: &OnScreen, objects: &[u64]| run(&|painter| marks.paint_lit(painter, at, visible, 1.0, &pictures, &[], objects, Color32::RED));
+    // Stroked each frame, as the highlight was painted before it was kept.
+    let stroked = |at: &OnScreen| {
+        run(&|painter| {
+            marks.paint_some(painter, at, visible, [Color32::RED; 5], 1.0, &pictures, &[], Some(Only { owners: &[2], labels: &[] }), false)
+        })
+    };
+    // Each shape tessellated the same way: every vertex's place and colour.
+    let vertices = |shapes: Vec<egui::epaint::ClippedShape>| -> Vec<([f32; 2], Color32)> {
+        let options = ctx.tessellation_options(|o| *o);
+        let primitives = egui::epaint::Tessellator::new(1.0, options, [1, 1], Vec::new()).tessellate_shapes(shapes);
+        let meshes = primitives.iter().filter_map(|p| if let egui::epaint::Primitive::Mesh(mesh) = &p.primitive { Some(mesh) } else { None });
+        meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| ([v.pos.x, v.pos.y], v.color))).collect()
+    };
+    let first = lit(&at, &[2]);
+    let kept = kept_lit(&marks);
+    assert!(!kept.is_empty(), "the parts list's highlight is kept");
+    assert!(same_meshes(&painted_meshes(&first), &kept), "and painted from what is kept");
+    assert!(!paths(&first).is_empty() && paths(&first).iter().flatten().all(|p| p.x > 390.0), "only the parts list's marks, from x 40 mm");
+    for objects in [&[2][..], &[2, 2]] {
+        let again = lit(&at, objects);
+        assert!(same_meshes(&kept_lit(&marks), &kept), "{objects:?}: the same kept ink, not stroked again");
+        assert!(same_meshes(&painted_meshes(&again), &kept), "{objects:?}: painted from it");
+        assert_eq!(paths(&again), paths(&first), "{objects:?}: the same lines");
+    }
+    let painted = vertices(first);
+    assert!(!painted.is_empty());
+    assert_eq!(painted, vertices(stroked(&at)), "what stroking the marks each frame paints");
+    // Panned 5 mm, 50 whole points: the kept ink moved there, as stroking it there paints it.
+    let panned = OnScreen { target: Vec2::new(-5.0, 0.0), ..at };
+    let moved = vertices(lit(&panned, &[2]));
+    assert!(same_meshes(&kept_lit(&marks), &kept), "a pan moves the kept ink, it doesn't stroke it again");
+    let there = vertices(stroked(&panned));
+    assert_eq!(moved.len(), there.len());
+    for ((a, a_colour), (b, b_colour)) in moved.iter().zip(&there) {
+        assert!((a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3 && a_colour == b_colour, "{a:?} {a_colour:?} against {b:?} {b_colour:?}");
+    }
+}
+
+/// A highlight is stroked again only when what it shows changes (#30733): a zoom, other objects
+/// lit, or another accent colour (a theme's), each stroke it anew, and it is kept again after.
+/// The same objects in another order are the same highlight.
+#[test]
+fn a_lit_highlight_is_stroked_again_for_a_zoom_another_selection_or_another_colour() {
+    let marks = filled_view_and_parts_list();
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 600.0), target: Vec2::ZERO, scale: 10.0 };
+    let lit = |at: &OnScreen, objects: &[u64], accent: Color32| {
+        frame_on(&ctx, egui::RawInput::default(), |ui| marks.paint_lit(ui.painter(), at, visible, 1.0, &pictures, &[], objects, accent)).shapes
+    };
+    let shares =
+        |a: &[std::sync::Arc<egui::Mesh>], b: &[std::sync::Arc<egui::Mesh>]| a.iter().any(|a| b.iter().any(|b| std::sync::Arc::ptr_eq(a, b)));
+    lit(&at, &[2], Color32::RED);
+    let first = kept_lit(&marks);
+    assert!(!first.is_empty());
+    // Zoomed in.
+    let zoomed = OnScreen { scale: 20.0, ..at };
+    lit(&zoomed, &[2], Color32::RED);
+    let after_zoom = kept_lit(&marks);
+    assert!(!after_zoom.is_empty() && !shares(&after_zoom, &first), "a zoom strokes it again");
+    lit(&zoomed, &[2], Color32::RED);
+    assert!(same_meshes(&kept_lit(&marks), &after_zoom), "then kept at that zoom");
+    // The view selected too.
+    let both = lit(&zoomed, &[1, 2], Color32::RED);
+    let with_view = kept_lit(&marks);
+    assert!(!shares(&with_view, &after_zoom), "other objects lit stroke it again");
+    assert!(paths(&both).iter().flatten().any(|p| p.x < 700.0), "with the view's marks, 0 to 600 points: {:?}", paths(&both));
+    lit(&zoomed, &[2, 1], Color32::RED);
+    assert!(same_meshes(&kept_lit(&marks), &with_view), "the same objects in another order: the same highlight");
+    // Another accent, as another theme gives.
+    let blue = lit(&zoomed, &[1, 2], Color32::BLUE);
+    assert!(!shares(&kept_lit(&marks), &with_view), "another colour strokes it again");
+    let colours = painted_colours(&blue);
+    assert!(!colours.is_empty() && colours.iter().all(|c| *c == Color32::BLUE), "all in the new accent: {colours:?}");
+}
+
+/// `count` filled rings 20 mm apart, objects 1 to `count`, for the tests of the highlights kept
+/// before: each highlight holds object 1's fill mesh, whose address tells a kept ink from one
+/// stroked again.
+fn filled_rings(count: u64) -> Marks {
+    let groups = (1..=count)
+        .map(|object| {
+            let x = (object - 1) as f64 * 20.0;
+            let ring = Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 15.0, 0.0), Vec2::new(x + 15.0, 10.0), Vec2::new(x, 10.0)]);
+            let items = vec![
+                Item::Stroke { path: ring.segs.clone(), closed: true, width_mm: 0.5, pattern: None },
+                Item::Fill { region: Region2 { outer: ring, holes: vec![] } },
+            ];
+            Group { object, kind: ObjectKind::Note, items }
+        })
+        .collect();
+    let scene = Scene { size_mm: Vec2::new(200.0, 100.0), groups, fonts: Vec::new(), clips: Vec::new() };
+    let marks = Marks::of(&scene, 9, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    marks
+}
+
+/// During a drag the pointer crossing another object lights it beside the selection, and leaving
+/// it lights the selection alone again (#30733). The highlights lit before are kept, so crossing
+/// back shows the kept ink and strokes nothing. A zoom lets them all go: their lines are another
+/// size.
+#[test]
+fn a_highlight_lit_again_after_a_hover_is_the_one_kept_before() {
+    let marks = filled_rings(2);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let lit = |at: &OnScreen, objects: &[u64]| {
+        frame_on(&ctx, egui::RawInput::default(), |ui| marks.paint_lit(ui.painter(), at, visible, 1.0, &pictures, &[], objects, Color32::RED)).shapes
+    };
+    let shares =
+        |a: &[std::sync::Arc<egui::Mesh>], b: &[std::sync::Arc<egui::Mesh>]| a.iter().any(|a| b.iter().any(|b| std::sync::Arc::ptr_eq(a, b)));
+    lit(&at, &[1]);
+    let selection = kept_lit(&marks);
+    assert!(!selection.is_empty());
+    lit(&at, &[1, 2]);
+    let hovered = kept_lit(&marks);
+    assert!(!hovered.is_empty() && !shares(&hovered, &selection), "a hover strokes the two together");
+    let back = lit(&at, &[1]);
+    assert!(same_meshes(&kept_lit(&marks), &selection), "back to the selection alone: the ink kept before, not stroked again");
+    assert!(same_meshes(&painted_meshes(&back), &selection), "and painted from it");
+    lit(&at, &[2, 1]);
+    assert!(same_meshes(&kept_lit(&marks), &hovered), "and the hover again, in any order");
+    // Panned: still the kept inks, moved.
+    let panned = OnScreen { target: Vec2::new(-5.0, 0.0), ..at };
+    lit(&panned, &[1]);
+    assert!(same_meshes(&kept_lit(&marks), &selection), "a pan keeps them");
+    // Zoomed in: stroked again, and nothing of the old zoom is held.
+    let zoomed = OnScreen { scale: 20.0, ..at };
+    lit(&zoomed, &[1]);
+    let at_zoom = kept_lit(&marks);
+    assert!(!at_zoom.is_empty() && !shares(&at_zoom, &selection) && !shares(&at_zoom, &hovered), "a zoom strokes it again");
+    assert!(marks.lit_before.lock().unwrap().is_empty(), "and lets the old zoom's highlights go");
+    lit(&at, &[1, 2]);
+    assert!(!shares(&kept_lit(&marks), &hovered), "back at the first zoom, the hover is stroked again");
+}
+
+/// At most [`LIT_INKS`] highlights are kept, the one shown and the ones before it, and the one
+/// shown longest ago goes first (#30733).
+#[test]
+fn the_highlights_kept_before_are_bounded_and_the_oldest_goes_first() {
+    let marks = filled_rings(6);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let lit = |objects: &[u64]| {
+        frame_on(&ctx, egui::RawInput::default(), |ui| marks.paint_lit(ui.painter(), &at, visible, 1.0, &pictures, &[], objects, Color32::RED));
+        kept_lit(&marks)
+    };
+    let shares =
+        |a: &[std::sync::Arc<egui::Mesh>], b: &[std::sync::Arc<egui::Mesh>]| a.iter().any(|a| b.iter().any(|b| std::sync::Arc::ptr_eq(a, b)));
+    // The selection, then the pointer over four other objects in turn.
+    let sets: [&[u64]; 5] = [&[1], &[1, 2], &[1, 3], &[1, 4], &[1, 5]];
+    let inks: Vec<_> = sets.into_iter().map(&lit).collect();
+    assert!(inks.iter().all(|ink| !ink.is_empty()));
+    assert_eq!(marks.lit_before.lock().unwrap().len(), LIT_INKS - 1, "the one shown and {} before it", LIT_INKS - 1);
+    // [1, 2], [1, 3] and [1, 4] are kept; [1] was shown longest ago and went.
+    assert!(same_meshes(&lit(&[1, 3]), &inks[2]), "a kept one is shown again");
+    assert!(same_meshes(&lit(&[1, 5]), &inks[4]), "and the one shown before it");
+    let selection = lit(&[1]);
+    assert!(!shares(&selection, &inks[0]), "the oldest was let go: stroked again");
+    assert_eq!(marks.lit_before.lock().unwrap().len(), LIT_INKS - 1, "still bounded");
+    // Showing [1, 3] and [1, 5] again left [1, 2] the oldest, so lighting [1] let it go; [1, 4] stays.
+    assert!(same_meshes(&lit(&[1, 4]), &inks[3]), "[1, 4] is still kept");
+    assert!(!shares(&lit(&[1, 2]), &inks[1]), "[1, 2] went");
+}
+/// A sheet frame paints only the runs of marks that show, a run across the canvas's edge with
+/// them, and tessellates a run off the canvas only once a pan brings it on (#30733): a long table
+/// half off the canvas isn't sent every frame.
+#[test]
+fn a_sheet_paints_only_the_runs_of_marks_on_screen() {
+    let square = |x: f64| {
+        let ring = Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 10.0, 0.0), Vec2::new(x + 10.0, 10.0), Vec2::new(x, 10.0)]);
+        Item::Stroke { path: ring.segs, closed: true, width_mm: 0.5, pattern: None }
+    };
+    // One square inside the canvas, one across its right edge at 100 mm, one far off it.
+    let scene = Scene {
+        size_mm: Vec2::new(1000.0, 100.0),
+        groups: vec![Group { object: 1, kind: ObjectKind::View, items: vec![square(0.0), square(95.0), square(600.0)] }],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let run = |paint: &dyn Fn(&egui::Painter)| frame_on(&ctx, egui::RawInput::default(), |ui| paint(ui.painter())).shapes;
+    let xs = |shapes: &[egui::epaint::ClippedShape]| -> Vec<f32> {
+        let meshes = shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None });
+        meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| v.pos.x).collect::<Vec<_>>()).collect()
+    };
+    let kept_xs = || -> Vec<f32> {
+        let kept = marks.ink.lock().unwrap();
+        let meshes = kept.as_ref().map_or(&[][..], |ink| ink.meshes.as_slice());
+        meshes
+            .iter()
+            .filter_map(|m| if let egui::Shape::Mesh(mesh) = m { Some(mesh.clone()) } else { None })
+            .flat_map(|mesh| mesh.vertices.iter().map(|v| v.pos.x).collect::<Vec<_>>())
+            .collect()
+    };
+    // 10 points a millimetre from the paper's origin: the canvas shows 0 to 100 mm.
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let visible = Aabb2 { min: Vec2::new(0.0, -50.0), max: Vec2::new(100.0, 50.0) };
+    let painted = xs(&run(&|painter| marks.paint(painter, &at, visible, [Color32::BLACK; 5], 1.0, &pictures)));
+    assert!(painted.iter().any(|x| (-5.0..=105.0).contains(x)), "the square inside is painted: {painted:?}");
+    assert!(painted.iter().any(|x| (945.0..=1055.0).contains(x)), "the square across the edge is painted: {painted:?}");
+    assert!(painted.iter().all(|x| *x < 2000.0), "the square far off the canvas is not painted: {painted:?}");
+    assert!(kept_xs().iter().all(|x| *x < 2000.0), "nor tessellated");
+    // Panned to the far square: it is tessellated now, and painted where it shows.
+    let panned = OnScreen { target: Vec2::new(600.0, 0.0), ..at };
+    let there = Aabb2 { min: Vec2::new(550.0, -50.0), max: Vec2::new(650.0, 50.0) };
+    let painted = xs(&run(&|painter| marks.paint(painter, &panned, there, [Color32::BLACK; 5], 1.0, &pictures)));
+    assert!(painted.iter().any(|x| (-5.0..=105.0).contains(x)), "the far square shows at the canvas's centre: {painted:?}");
+    assert!(painted.iter().all(|x| *x > -1000.0), "the first square, now far off, is not painted: {painted:?}");
+    assert!(kept_xs().iter().any(|x| *x > 5000.0), "the far square is kept, where it was tessellated");
+}
+
+/// A run is tessellated within the painter's clip, which leaves out what lies wholly outside it: a
+/// pan that brings that part inside the clip tessellates the run again, so its ink isn't cut off
+/// (#30733).
+#[test]
+fn a_run_cut_by_the_clip_is_tessellated_again_when_a_pan_shows_more_of_it() {
+    let square = |x: f64| {
+        let ring = Loop2::polygon(&[Vec2::new(x, 0.0), Vec2::new(x + 5.0, 0.0), Vec2::new(x + 5.0, 5.0), Vec2::new(x, 5.0)]);
+        Item::Stroke { path: ring.segs, closed: true, width_mm: 0.5, pattern: None }
+    };
+    // One run of two squares: one inside the clip, one just past its right edge at 100 mm.
+    let scene = Scene {
+        size_mm: Vec2::new(200.0, 100.0),
+        groups: vec![Group { object: 1, kind: ObjectKind::View, items: vec![square(90.0), square(101.0)] }],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let clip = Rect::from_min_max(Pos2::new(0.0, 0.0), Pos2::new(1000.0, 1000.0));
+    let xs = |at: &OnScreen, visible: Aabb2| -> Vec<f32> {
+        let shapes = frame_on(&ctx, egui::RawInput::default(), |ui| {
+            marks.paint(&ui.painter().with_clip_rect(clip), at, visible, [Color32::BLACK; 5], 1.0, &pictures)
+        })
+        .shapes;
+        let meshes = shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None });
+        meshes.flat_map(|mesh| mesh.vertices.iter().map(|v| v.pos.x).collect::<Vec<_>>()).collect()
+    };
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let painted = xs(&at, Aabb2 { min: Vec2::new(0.0, -50.0), max: Vec2::new(100.0, 50.0) });
+    assert!(painted.iter().any(|x| (895.0..=955.0).contains(x)), "the square inside the clip: {painted:?}");
+    assert!(painted.iter().all(|x| *x < 1000.0), "the square past the clip is left out: {painted:?}");
+    // Panned 10 mm: the second square is inside the clip now, at 910 to 960 points.
+    let panned = OnScreen { target: Vec2::new(10.0, 0.0), ..at };
+    let painted = xs(&panned, Aabb2 { min: Vec2::new(10.0, -50.0), max: Vec2::new(110.0, 50.0) });
+    assert!(painted.iter().any(|x| (795.0..=855.0).contains(x)), "the first square, moved with the pan: {painted:?}");
+    assert!(painted.iter().any(|x| (905.0..=965.0).contains(x)), "the second square shows, not cut off: {painted:?}");
+}
+/// A fill's triangles share their corners in its mesh: the same triangles as its triangulation,
+/// each corner once, not three new corners a triangle (#30733).
+#[test]
+fn a_fills_triangles_share_their_corners() {
+    let outer = Loop2::polygon(&[
+        Vec2::new(0.0, 0.0),
+        Vec2::new(30.0, 0.0),
+        Vec2::new(30.0, 10.0),
+        Vec2::new(10.0, 10.0),
+        Vec2::new(10.0, 25.0),
+        Vec2::new(0.0, 25.0),
+    ]);
+    let region = Region2 { outer, holes: vec![] };
+    let scene = Scene {
+        size_mm: Vec2::new(100.0, 100.0),
+        groups: vec![Group { object: 1, kind: ObjectKind::View, items: vec![Item::Fill { region: region.clone() }] }],
+        fonts: Vec::new(),
+        clips: Vec::new(),
+    };
+    let marks = Marks::of(&scene, 7, 0.01);
+    assert!(marks.error.is_none(), "{:?}", marks.error);
+    let ctx = egui::Context::default();
+    let pictures = PictureTextures::default();
+    let at = OnScreen { centre: Pos2::new(0.0, 300.0), target: Vec2::ZERO, scale: 10.0 };
+    let visible = Aabb2 { min: Vec2::new(-1e3, -1e3), max: Vec2::new(1e3, 1e3) };
+    let shapes = frame_on(&ctx, egui::RawInput::default(), |ui| {
+        marks.paint_some(ui.painter(), &at, visible, [Color32::BLACK; 5], 1.0, &pictures, &[], None, false)
+    })
+    .shapes;
+    let meshes: Vec<std::sync::Arc<egui::Mesh>> =
+        shapes.iter().filter_map(|clipped| if let egui::Shape::Mesh(mesh) = &clipped.shape { Some(mesh.clone()) } else { None }).collect();
+    let [mesh] = meshes.as_slice() else { panic!("the fill is one mesh: {meshes:?}") };
+    let key = |p: Pos2| [p.x.to_bits(), p.y.to_bits()];
+    let mut painted: Vec<[[u32; 2]; 3]> = mesh
+        .indices
+        .chunks(3)
+        .map(|t| {
+            let mut tri = [0, 1, 2].map(|k| key(mesh.vertices[t[k] as usize].pos));
+            tri.sort();
+            tri
+        })
+        .collect();
+    let mut expected: Vec<[[u32; 2]; 3]> = region
+        .triangulate(0.01)
+        .iter()
+        .map(|tri| {
+            let mut tri = tri.map(|p| key(at.screen(p)));
+            tri.sort();
+            tri
+        })
+        .collect();
+    painted.sort();
+    expected.sort();
+    assert_eq!(painted, expected, "the same triangles");
+    let mut corners: Vec<[u32; 2]> = mesh.vertices.iter().map(|v| key(v.pos)).collect();
+    let all = corners.len();
+    corners.sort();
+    corners.dedup();
+    assert_eq!(corners.len(), all, "each corner once");
+    assert!(all < 3 * expected.len(), "{all} corners for {} triangles", expected.len());
+}
 /// A chain line whose dot is one line width long keeps its dots: under round caps the dot is a
 /// dash 0 long, drawn as a disc. 0.5 mm wide, 12, 1.5, 0.5, 1.5 is stroked 11.5, 2, 0, 2 from
 /// 15.25: along 31 mm, dashes from 0.25 and 15.75 and dots at 13.75 and 29.25.
@@ -5487,6 +7152,29 @@ fn parts_list_panel_press_in_hardware_box_changes_the_list_at_once() {
     assert!(hardware(&h, id), "Cancel keeps the tick");
 }
 
+/// The card's Renumber numbers its list again, as the list's own menu does: the gaps close, in one
+/// undo step, and the card stays open (#3874).
+#[test]
+fn parts_list_panel_renumber_closes_the_gaps_in_one_step() {
+    let mut h = assembly_sheet();
+    let id = list_with_panel(&mut h);
+    h.app.session.model_focus = true;
+    h.app.run("assembly.bom.item.set", json!({"levels": "flat", "row": "2", "item": 7})).unwrap();
+    h.app.session.model_focus = false;
+    h.frames(3);
+    let items = |h: &mut Harness| -> Vec<Value> {
+        let bom = h.app.run("assembly.bom", json!({"levels": "flat"})).unwrap();
+        bom["rows"].as_array().unwrap().iter().map(|row| row["item"].clone()).collect()
+    };
+    assert_eq!(items(&mut h), [json!(1), json!(7)], "a gap to close");
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"click": {"handle": "drawing:parts_list:renumber"}})).unwrap();
+    h.frames(3);
+    assert_eq!(items(&mut h), [json!(1), json!(2)], "numbered again with no gap");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "in one undo step");
+    assert!(table_of(&h, id).id == id && crate::scenario::handle_at("drawing:parts_list:row_height").is_some(), "the card stays open");
+}
+
 /// A row height or width that isn't a size the list can have, or no column shown, is refused
 /// before anything is sent: the list and the undo steps stay as they were.
 #[test]
@@ -5914,6 +7602,100 @@ fn menu_labels(h: &Harness) -> Vec<String> {
         .flatten()
         .filter_map(|item| item["label"].as_str().map(str::to_owned))
         .collect()
+}
+
+/// A right-click on a parts list opens the list's menu, with Renumber first (#22861): it numbers
+/// that list's view again, closing a gap in the order shown, in one undo step of the drawing. A
+/// table is not one of the selection's objects, so the row goes by the list under the pointer, and
+/// a second list on the sheet leaves the ribbon's Renumber no single list to take.
+#[test]
+fn right_click_on_a_parts_list_renumbers_it() {
+    let mut h = Harness::new();
+    h.app.preferences.workspace_follows_view = false;
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    for (name, x) in [("Alpha", 0), ("Beta", 20), ("Gamma", 40)] {
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    }
+    crate::workspace::enter(&mut h.app, "drawing").unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    // The list right-clicked sits in the middle of the sheet, clear of the panels over its edges.
+    let table = h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list", "set": {"place": {"at": [200.0, 150.0]}}})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"})).unwrap();
+    h.app.session.model_focus = true;
+    h.app.run("assembly.bom.item.set", json!({"levels": "flat", "row": "2", "item": 7})).unwrap();
+    h.app.session.model_focus = false;
+    let items = |h: &mut Harness| -> Vec<Value> {
+        let bom = h.app.run("assembly.bom", json!({"levels": "flat"})).unwrap();
+        bom["rows"].as_array().unwrap().iter().map(|row| row["item"].clone()).collect()
+    };
+    assert_eq!(items(&mut h), [json!(1), json!(3), json!(7)], "a gap to close");
+    settle(&mut h);
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let objects = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects;
+    let list = objects.iter().find(|one| one.object == table && one.kind == ObjectKind::PartsList).expect("the list is drawn");
+    // An assembly's drawing starts on A2, so the list's centre goes to the screen through the page's
+    // own camera, not `on_screen`'s A3 sheet.
+    let at = (list.bounds_mm.min + list.bounds_mm.max) * 0.5;
+    let point = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap()).screen(at);
+    assert!(!crate::shell::covered(&h.app, point), "the list is in view at {point:?}");
+    h.step(&json!({"click": [point.x, point.y], "button": "right"})).unwrap();
+    h.frames(3);
+    assert_eq!(crate::context_menu::describe(&h.app)["open"], true, "a menu opens on the list");
+    let rows = menu_labels(&h);
+    assert_eq!(rows.first().map(String::as_str), Some("Renumber"), "the list's menu: {rows:?}");
+    assert!(!rows.iter().any(|row| row == "Delete"), "a table is not selected, so nothing to delete: {rows:?}");
+    let steps = h.app.session.undo.len();
+    crate::context_menu::pick(&mut h.app, "Renumber").unwrap();
+    assert_eq!(items(&mut h), [json!(1), json!(2), json!(3)], "closed in the order shown");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "in one undo step");
+}
+
+/// Renumber from a parts list's own menu says in the status line why it was refused: the menu runs
+/// it as it runs any command, and a command that fails puts its reason there (#3874).
+/// Here a file makes the list name a linked design while its menu is open.
+#[test]
+fn right_click_renumber_on_a_refused_list_says_why() {
+    let mut h = Harness::new();
+    h.app.preferences.workspace_follows_view = false;
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    for (name, x) in [("Alpha", 0), ("Beta", 20)] {
+        h.app.run("component.create", json!({"name": name})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    }
+    crate::workspace::enter(&mut h.app, "drawing").unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let table = h.app.run("drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list", "set": {"place": {"at": [200.0, 150.0]}}})).unwrap();
+    let table = solidcraft_engine::doc::ids::decode(table["table"].as_str().unwrap()).unwrap();
+    settle(&mut h);
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let objects = drawing_scene::extract(&mut h.app.session, sheet).unwrap().objects;
+    let list = objects.iter().find(|one| one.object == table && one.kind == ObjectKind::PartsList).expect("the list is drawn");
+    let at = (list.bounds_mm.min + list.bounds_mm.max) * 0.5;
+    let point = OnScreen::of(&h.app.drawing_workspace.page.cam, h.app.viewport.rect.unwrap()).screen(at);
+    assert!(!crate::shell::covered(&h.app, point), "the list is in view at {point:?}");
+    h.step(&json!({"click": [point.x, point.y], "button": "right"})).unwrap();
+    h.frames(3);
+    assert_eq!(menu_labels(&h).first().map(String::as_str), Some("Renumber"), "the list's menu");
+
+    let mut d = (**h.app.session.drawing("drawing.inspect").unwrap()).clone();
+    let linked = d.sources.iter().map(|source| source.id).max().unwrap() + 1;
+    d.sources.push(solidcraft_engine::doc::drawing::Source { id: linked, path: Some("plate.solidcraft".into()) });
+    let index = d.tables.index_of(table).unwrap();
+    if let solidcraft_engine::doc::drawing::table::Kind::PartsList(list) = &mut Arc::make_mut(&mut d.tables[index]).kind {
+        list.of.source = linked;
+    }
+    h.app.session.doc_mut().put_drawing(Arc::new(d));
+    let steps = h.app.session.undo.len();
+    crate::context_menu::pick(&mut h.app, "Renumber").unwrap();
+    let status = h.app.status.as_ref().map(|(text, _, error)| (text.clone(), *error));
+    assert!(status.as_ref().is_some_and(|(text, error)| *error && text.contains("linked design")), "the refusal is shown: {status:?}");
+    assert_eq!(h.app.session.undo.len(), steps, "and nothing changed");
 }
 
 /// A right-click on a model line of a view offers Hide in This View (#22107): it leaves the line's
@@ -6650,6 +8432,200 @@ fn balloon_tip_respects_drawn_flag_and_group_drag() {
         None,
         "Reset Arrow Tip clears manual tip from balloon circle right-click"
     );
+}
+
+/// Cam (#32422): "drag the ends of the centerline marks to extend the lines to where we want". A
+/// selected centre mark has a grip on each arm's end. A real drag of the +x grip 8 mm out lengthens
+/// that arm alone, in one undo step, and a drag back past the centre stops the arm at the rim. A
+/// Shift-drag sets every arm to the dragged length, saving no ends of their own. A centre line's end
+/// drags the same way.
+#[test]
+fn a_centre_mark_arm_drags_longer_in_one_undo_step() {
+    let (mut h, front) = holed_plate_dimensioning();
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(!crate::drawing_workspace::placing_dimension(&h.app), "the Dimension tool is put away");
+    // The 12 mm hole at the plate's middle: on paper (1:2) a circle of radius 3 about (140, 180).
+    let mark = h.app.run("drawing.center_mark.add", json!({"view": front, "edge": [56, 0, 10], "overshoot_mm": 2.0})).unwrap()["mark"].clone();
+    // The plate's bottom edge, on paper from (115, 175) to (165, 175).
+    let line =
+        h.app.run("drawing.center_line.add", json!({"view": front, "a": [0, 0, 0], "b": [100, 0, 0], "overshoot_mm": 2.0})).unwrap()["line"].clone();
+    let decode = |id: &Value| solidcraft_engine::doc::ids::decode(id.as_str().unwrap()).unwrap();
+    let (mark_id, line_id) = (decode(&mark), decode(&line));
+    settle(&mut h);
+    let on_screen = |h: &Harness, p: Vec2| {
+        let (_, at) = h.app.drawing_workspace.page.drawn_at.expect("sheet drawn");
+        let p = at.screen(p);
+        [p.x, p.y]
+    };
+    let mark_ends = |h: &Harness| {
+        let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+        let mark = drawing.centre_mark(mark_id).unwrap();
+        (mark.overshoot_mm, mark.end_overshoot_mm)
+    };
+    let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+    let end_at = |h: &mut Harness, id: u64, key: &str| {
+        let view = drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+        let state = view.centres.iter().find(|state| state.object == id).unwrap_or_else(|| panic!("{id} drawn with its ends: {:?}", view.centres));
+        state.ends.iter().find(|end| end.key == key).unwrap().end_mm
+    };
+    let drawing_id = h.app.session.drawing("drawing.inspect").unwrap().id;
+
+    let plus_x = end_at(&mut h, mark_id, "+x");
+    assert!((plus_x - Vec2::new(145.0, 180.0)).len() < 1e-6, "{plus_x:?}");
+
+    // A real click on the mark selects it, and its grips show.
+    h.step(&json!({"click": on_screen(&h, Vec2::new(140.0, 180.0))})).unwrap();
+    h.frames(2);
+    assert_eq!(view_tools::selected(&h.app, drawing_id), vec![mark_id], "a click selects the mark");
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"drag": [{"handle": "centre_end_+x"}, on_screen(&h, plus_x + Vec2::new(8.0, 0.0))], "steps": 6})).unwrap();
+    h.frames(3);
+    let (shared, own) = mark_ends(&h);
+    let own = own.expect("the +x arm has its own length");
+    assert!(shared == 2.0 && (own[0] - 10.0).abs() < 0.5 && own[1..] == [2.0; 3], "{shared} {own:?}");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(mark_ends(&h), (2.0, None), "undo puts the arm back");
+    settle(&mut h);
+    // An undo clears the selection, as it does everywhere (edit.undo), so a click selects the mark
+    // again before each drag that follows one.
+    let select_mark = |h: &mut Harness| {
+        let at = on_screen(h, Vec2::new(140.0, 180.0));
+        h.step(&json!({"click": at})).unwrap();
+        h.frames(2);
+        assert_eq!(view_tools::selected(&h.app, drawing_id), vec![mark_id], "a click selects the mark again");
+    };
+    select_mark(&mut h);
+
+    // Back past the centre: the arm stops at the rim.
+    h.step(&json!({"drag": [{"handle": "centre_end_+x"}, on_screen(&h, Vec2::new(130.0, 180.0))], "steps": 6})).unwrap();
+    h.frames(3);
+    assert_eq!(mark_ends(&h), (2.0, Some([0.0, 2.0, 2.0, 2.0])), "past the centre the +x arm ends on the rim");
+    h.app.run("edit.undo", json!({})).unwrap();
+    settle(&mut h);
+    select_mark(&mut h);
+
+    // Shift: every arm runs as far as the dragged one, and the record keeps one shared length.
+    let plus_y = end_at(&mut h, mark_id, "+y");
+    let steps = h.app.session.undo.len();
+    h.step(&json!({"drag": [{"handle": "centre_end_+y"}, on_screen(&h, plus_y + Vec2::new(0.0, 4.0))], "shift": true, "steps": 6})).unwrap();
+    h.frames(3);
+    let (shared, own) = mark_ends(&h);
+    assert!(own.is_none() && (shared - 6.0).abs() < 0.5, "{shared} {own:?}");
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    settle(&mut h);
+
+    // A centre line's end: selected by a click on the line, its b end dragged 5 mm on.
+    h.step(&json!({"click": on_screen(&h, Vec2::new(140.0, 175.0))})).unwrap();
+    h.frames(2);
+    assert_eq!(view_tools::selected(&h.app, drawing_id), vec![line_id], "a click selects the line");
+    let b = end_at(&mut h, line_id, "b");
+    assert!((b - Vec2::new(167.0, 175.0)).len() < 1e-6, "{b:?}");
+    h.step(&json!({"drag": [{"handle": "centre_end_b"}, on_screen(&h, b + Vec2::new(5.0, 0.0))], "steps": 6})).unwrap();
+    h.frames(3);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let line = drawing.centre_line(line_id).unwrap();
+    let own = line.end_overshoot_mm.expect("b has its own length");
+    assert!(line.overshoot_mm == 2.0 && own[0] == 2.0 && (own[1] - 7.0).abs() < 0.5, "{line:?}");
+}
+
+/// Ideal width is the paper width at 100 % true size, at least one pixel. Above 100 % it stays
+/// there; below 100 % it thins with the zoom, down to one pixel. Real width follows the zoom.
+/// 1 mm stays twice 0.5 mm once both are above the pixel floor.
+#[test]
+fn ideal_line_width_stays_at_true_size_across_zoom() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_ideal_pen(None);
+        }
+    }
+    let _reset = Reset;
+    let hair = 1.0_f32;
+    let true_mm = true_size(1.0, 1.0);
+    set_ideal_pen(Some(true_mm));
+    for zoom in [1.0_f64, 32.0] {
+        let scale = true_mm * zoom;
+        let thin = stroke_width_points(0.25, scale, hair);
+        let wide = stroke_width_points(0.5, scale, hair);
+        let thicker = stroke_width_points(1.0, scale, hair);
+        assert!((f64::from(thin) - 1.0).abs() < 1e-4, "0.25 mm is one pixel at zoom {zoom}: {thin}");
+        assert!((f64::from(wide) - 0.5 * true_mm).abs() < 1e-3, "0.5 mm at zoom {zoom}: {wide}");
+        assert!((thicker - wide * 2.0).abs() < 1e-3, "1 mm is twice 0.5 mm at zoom {zoom}: {thicker} vs {wide}");
+    }
+    // At 75 % the drawing is smaller, so the ideal pen thins with it instead of staying at 100 %.
+    let at_75 = stroke_width_points(0.5, true_mm * 0.75, hair);
+    assert!((f64::from(at_75) - 0.5 * true_mm * 0.75).abs() < 1e-3, "0.5 mm at 75 %: {at_75}");
+    // At 5 % every line is down to the one-pixel floor.
+    for width_mm in [0.25_f64, 0.5, 1.0] {
+        let thin = stroke_width_points(width_mm, true_mm * 0.05, hair);
+        assert!((f64::from(thin) - 1.0).abs() < 1e-4, "{width_mm} mm at 5 %: {thin}");
+    }
+    set_ideal_pen(Some(true_mm * 2.0));
+    let doubled = stroke_width_points(0.5, true_mm * 32.0, hair);
+    assert!((f64::from(doubled) - true_mm).abs() < 1e-3, "200 % of paper width stays put while zoomed: {doubled}");
+    set_ideal_pen(None);
+    for zoom in [0.05_f64, 1.0, 32.0] {
+        let scale = true_mm * zoom;
+        let wide = stroke_width_points(0.5, scale, hair);
+        let expected = ((0.5 * scale) as f32).max(hair);
+        assert!((wide - expected).abs() < 1e-3, "paper width follows zoom {zoom}: {wide} vs {expected}");
+    }
+}
+/// The ideal pen also reaches patterned strokes: a centre line's width follows the sheet's mode
+/// while its dash lengths stay in paper millimetres.
+#[test]
+fn ideal_width_scales_dashed_centre_lines() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_ideal_pen(None);
+        }
+    }
+    let _reset = Reset;
+    fn caps(shape: &egui::Shape, out: &mut Vec<f32>) {
+        match shape {
+            egui::Shape::Circle(circle) => out.push(circle.radius * 2.0),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| caps(shape, out)),
+            _ => {}
+        }
+    }
+    let true_mm = true_size(1.0, 1.0);
+    let scene = Scene::new(
+        Vec2::new(100.0, 100.0),
+        vec![Group {
+            object: 1,
+            kind: ObjectKind::CentreLine,
+            items: vec![Item::Stroke {
+                path: vec![Seg2::Line { a: Vec2::new(10.0, 50.0), b: Vec2::new(90.0, 50.0) }],
+                closed: false,
+                width_mm: 0.5,
+                pattern: Some(Dashes { lengths_mm: vec![3.0, 0.75], phase_mm: 0.0 }),
+            }],
+        }],
+    );
+    let marks = Marks::of(&scene, 1, 0.0001);
+    let visible = Aabb2 { min: Vec2::ZERO, max: scene.size_mm };
+    let width_at = |scale: f64| {
+        let at = OnScreen { centre: pos2(20.0, 900.0), target: Vec2::ZERO, scale };
+        let mut widths = Vec::new();
+        for shape in marks.ink_shapes(&at, visible, [Color32::BLACK; 5], 1.0, None, false) {
+            caps(&shape, &mut widths);
+        }
+        widths.into_iter().fold(0.0_f32, f32::max)
+    };
+    set_ideal_pen(Some(true_mm));
+    let expected = (0.5 * true_mm) as f32;
+    for scale in [true_mm, true_mm * 32.0] {
+        let width = width_at(scale);
+        assert!((width - expected).abs() < 1e-3, "0.5 mm at scale {scale}: {width}");
+    }
+    let at_75 = width_at(true_mm * 0.75);
+    assert!((at_75 - expected * 0.75).abs() < 1e-3, "0.5 mm at 75 %: {at_75}");
+    set_ideal_pen(None);
+    let real = width_at(true_mm);
+    assert!((real - expected).abs() < 1e-3, "real width at 100 %: {real}");
 }
 
 /// The ordinary [3,0.75] hidden pattern has a 4.5 px period at 1.2 physical px/mm.

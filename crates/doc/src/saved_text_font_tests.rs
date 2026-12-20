@@ -62,3 +62,150 @@ fn a_missing_font_keeps_saved_static_outlines_and_their_curve_ids() {
     assert!((profiles[0].area - 12.0).abs() < 1e-9);
     assert!(warnings[0].contains("NoSuchFamily") && warnings[0].contains("saved outlines"), "{warnings:?}");
 }
+
+fn saved_with_text(text: &str, font: Option<&str>, bold: bool) -> Sketch {
+    let text_json = serde_json::to_string(text).unwrap();
+    let font_json = serde_json::to_string(&font).unwrap();
+    let json = format!(
+        r#"{{"points": [], "curves": [], "constraints": [], "links": [{{"id": "j1", "kind": "text", "source": {{"type": "text", "text": {text_json}, "at": [0, 0], "height": 6, "angle": 0,
+            "font": {font_json}, "style": {{"bold": {bold}}}}}}}]}}"#
+    );
+    serde_json::from_str(&json).unwrap()
+}
+
+#[test]
+fn refresh_links_warns_on_missing_glyphs_and_stays_silent_for_supported_text() {
+    let mut missing = saved_with_text("A \u{2161} B", None, false);
+    let warnings = refresh(&mut missing);
+    assert!(!missing.curves.is_empty(), "the text lost its outlines: {warnings:?}");
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("Liberation Sans") && warnings[0].contains("'Ⅱ'"), "{warnings:?}");
+
+    let mut supported = saved_with_text("ABC", None, false);
+    assert_eq!(refresh(&mut supported), Vec::<String>::new());
+    assert!(!supported.curves.is_empty());
+}
+
+#[test]
+fn bold_regular_fallback_keeps_requested_font_and_missing_font_reports_liberation_sans() {
+    let regular_only = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../look/fonts/ibm-plex-mono/IBMPlexMono-Regular.ttf");
+    let regular_only = regular_only.to_str().unwrap();
+
+    let mut reg_fallback = saved_with_text("A \u{2161} B", Some(regular_only), true);
+    let reg_warnings = refresh(&mut reg_fallback);
+    assert!(!reg_fallback.curves.is_empty(), "the text lost its outlines: {reg_warnings:?}");
+    assert_eq!(reg_warnings.len(), 2, "{reg_warnings:?}");
+    assert!(reg_warnings[0].contains("regular face"), "{reg_warnings:?}");
+    assert!(
+        reg_warnings[1].contains("IBMPlexMono-Regular.ttf") && reg_warnings[1].contains("'Ⅱ'") && !reg_warnings[1].contains("Liberation Sans"),
+        "{reg_warnings:?}"
+    );
+
+    let mut builtin_fallback = saved_with_text("A \u{2161} B", Some("NoSuchFamily"), false);
+    let builtin_warnings = refresh(&mut builtin_fallback);
+    assert!(!builtin_fallback.curves.is_empty(), "the text lost its outlines: {builtin_warnings:?}");
+    assert_eq!(builtin_warnings.len(), 2, "{builtin_warnings:?}");
+    assert!(builtin_warnings[0].contains("NoSuchFamily") && builtin_warnings[0].contains("built-in font"), "{builtin_warnings:?}");
+    assert!(builtin_warnings[1].contains("Liberation Sans") && builtin_warnings[1].contains("'Ⅱ'"), "{builtin_warnings:?}");
+}
+
+#[test]
+fn missing_font_static_with_curves_keeps_saved_outlines_while_expr_and_path_warn_once() {
+    // Static saved text with existing curves and a missing font preserves its saved outlines and
+    // does not emit a spurious Liberation Sans missing-glyph warning.
+    let mut static_saved = saved_with_text("A \u{2161} B", Some("NoSuchFamily"), false);
+    let [a, b, c, d] = [Vec2::ZERO, Vec2::new(2.0, 0.0), Vec2::new(2.0, 6.0), Vec2::new(0.0, 6.0)];
+    static_saved.update_link("j1", &[LinkGeom::Line(a, b), LinkGeom::Line(b, c), LinkGeom::Line(c, d), LinkGeom::Line(d, a)]).unwrap();
+    let static_warnings = refresh(&mut static_saved);
+    assert_eq!(static_warnings.len(), 1, "{static_warnings:?}");
+    assert!(static_warnings[0].contains("kept saved outlines"), "{static_warnings:?}");
+
+    // Dynamic text_expression with a missing font and existing curves rebuilds in the built-in
+    // font and warns about both the font substitution and the missing glyph in Liberation Sans.
+    let expr_json = r#"{"points": [], "curves": [], "constraints": [], "links": [{"id": "j1", "kind": "text", "source": {"type": "text", "text": "A \u2161 B", "at": [0, 0], "height": 6, "angle": 0, "font": "NoSuchFamily", "exprs": {"text": "lbl"}}}]}"#;
+    let mut expr_saved: Sketch = serde_json::from_str(expr_json).unwrap();
+    expr_saved.update_link("j1", &[LinkGeom::Line(a, b), LinkGeom::Line(b, c), LinkGeom::Line(c, d), LinkGeom::Line(d, a)]).unwrap();
+    let expr_warnings = refresh(&mut expr_saved);
+    assert_eq!(expr_warnings.len(), 2, "{expr_warnings:?}");
+    assert!(expr_warnings[0].contains("NoSuchFamily") && expr_warnings[0].contains("built-in font"), "{expr_warnings:?}");
+    assert!(expr_warnings[1].contains("Liberation Sans") && expr_warnings[1].contains("'Ⅱ'"), "{expr_warnings:?}");
+
+    // Path text rebuilt via refresh_links + relay_path_texts reports the missing glyph only once.
+    let mut pathed = Sketch::new();
+    let ci = pathed.add_line(Vec2::ZERO, Vec2::new(80.0, 0.0), None, None, Some("p1")).unwrap();
+    let path_id = pathed.curves[ci].id.clone();
+    let path_src = LinkSource::Text {
+        text: "A \u{2161} B".into(),
+        at: Vec2::ZERO,
+        height: 6.0,
+        angle: 0.0,
+        font: None,
+        style: solidcraft_sketch::TextStyle { path: Some(path_id), ..Default::default() },
+        exprs: Default::default(),
+    };
+    let geom = pathed.text_source_geometry(&path_src).unwrap();
+    pathed.add_link(solidcraft_sketch::LinkKind::Text, path_src, &geom).unwrap();
+    let mut total_warnings = refresh(&mut pathed);
+    total_warnings.extend(crate::project::relay_path_texts(&mut pathed));
+    assert_eq!(total_warnings.len(), 1, "{total_warnings:?}");
+    assert!(total_warnings[0].contains("Liberation Sans") && total_warnings[0].contains("'Ⅱ'"), "{total_warnings:?}");
+}
+
+#[test]
+fn adopting_saved_model_restores_missing_glyph_warning_without_reevaluation_or_duplication() {
+    let mut doc = Document::new("saved missing glyph");
+    let mut sketch = Sketch::default();
+    let source = LinkSource::Text {
+        text: "A \u{2161} B".into(),
+        at: Vec2::ZERO,
+        height: 6.0,
+        angle: 0.0,
+        font: None,
+        style: Default::default(),
+        exprs: Default::default(),
+    };
+    let outline = sketch.text_source_geometry(&source).unwrap();
+    sketch.add_link(solidcraft_sketch::LinkKind::Text, source, &outline).unwrap();
+    let sketch_id = doc.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+    doc.add_feature(
+        crate::FeatureKind::Extrude {
+            sketch: crate::SketchId(sketch_id),
+            profiles: crate::ProfileSel::All,
+            extent: serde_json::from_str(r#"{"distance":"2"}"#).unwrap(),
+            operation: crate::Operation::NewBody,
+            targets: Vec::new(),
+            target_features: Vec::new(),
+            thin: None,
+        },
+        None,
+    )
+    .unwrap();
+
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let eval_warning = model.result(sketch_id).and_then(|r| r.warning.clone()).expect("fresh evaluation warns");
+    assert!(eval_warning.contains("Liberation Sans") && eval_warning.contains("'Ⅱ'"), "{eval_warning}");
+    let eval_curves = model.state().sketch(sketch_id).unwrap().sketch.curves.clone();
+    let eval_bodies: Vec<String> = model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert!(!eval_bodies.is_empty());
+
+    // Simulate a design cache saved before missing-glyph warnings were stored on sketch results.
+    let mut legacy_saved = model.saved(&doc).expect("saved model");
+    legacy_saved.records["features"][0].as_object_mut().unwrap().remove("warning");
+    let mut adopted_legacy = crate::Model::adopt(&doc, &legacy_saved).unwrap();
+    assert_eq!(adopted_legacy.last_recomputed, 0);
+    assert_eq!(adopted_legacy.result(sketch_id).and_then(|r| r.warning.as_deref()), Some(eval_warning.as_str()));
+    assert_eq!(adopted_legacy.state().sketch(sketch_id).unwrap().sketch.curves, eval_curves);
+    assert_eq!(adopted_legacy.state().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>(), eval_bodies);
+
+    // Re-evaluating the adopted model hits the populated cache with zero recomputation and keeps the warning.
+    adopted_legacy.evaluate(&doc);
+    assert_eq!(adopted_legacy.last_recomputed, 0);
+    assert_eq!(adopted_legacy.result(sketch_id).and_then(|r| r.warning.as_deref()), Some(eval_warning.as_str()));
+
+    // Adopting a cache that already stores the missing-glyph warning does not duplicate it.
+    let current_saved = model.saved(&doc).expect("saved model");
+    let adopted_current = crate::Model::adopt(&doc, &current_saved).unwrap();
+    assert_eq!(adopted_current.last_recomputed, 0);
+    assert_eq!(adopted_current.result(sketch_id).and_then(|r| r.warning.as_deref()), Some(eval_warning.as_str()));
+}

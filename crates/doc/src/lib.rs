@@ -79,6 +79,7 @@ pub use format_offsets::sided_curves_selection_from_value;
 pub use format_offsets::text_regions_selection_from_value;
 pub use format_offsets::whole_profile_selection_from_value;
 pub use inline_params::Defined;
+pub mod joint_plate;
 pub mod joints;
 pub mod json_budget;
 pub mod json_layout;
@@ -99,6 +100,7 @@ pub mod naming;
 pub mod occurrence_mirror;
 mod occurrence_tree;
 mod params;
+pub mod parting_draft;
 pub mod persistent_name;
 pub mod physical_material;
 mod piece_names;
@@ -118,12 +120,13 @@ pub use thread_forms::series_sizes;
 pub use thread_forms::tapped_thread;
 pub use thread_forms::thread_series;
 mod walk;
-pub mod weld;
 pub use profile_refs::WHOLE_PROFILE_TOO_MANY_CURVES;
+pub use profile_refs::crossing_loop_notes;
 pub use profile_refs::profile_fallback_notes;
 pub use profile_refs::profile_selection_indices;
 pub use profile_refs::profile_selection_indices_lenient;
 pub use profile_refs::{capture_profile_selection, picked_sides};
+pub use profile_refs::{default_profile_selection, material_profiles};
 pub mod plastic;
 mod plugin_screen;
 pub use plugin_screen::PluginScreen;
@@ -176,8 +179,8 @@ pub use sheet_surface_convert::recognized_gap;
 pub use sheet_surface_cuts::Countersink;
 pub use sheet_surface_cuts::Loose;
 pub use sheet_surface_cuts::Recess;
-pub use sheet_surface_features::OUTSIDE_BEND_OPEN;
 pub use sheet_surface_features::{CornerJoinKind, CornerJoinParams, SheetEdgeName};
+pub use sheet_surface_features::{HEM_STOPS_AT_BEND, OUTSIDE_BEND_OPEN};
 pub use sheet_surface_profile::PROFILE_OFF_PLANE;
 pub use surface_sheets::SurfaceSheets;
 mod surface_sheets;
@@ -185,32 +188,17 @@ mod symmetric_thicken_skin_names;
 pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
+pub mod tspline_surface;
 pub mod weld_beads;
-pub mod weld_build;
-pub mod weld_edge;
-pub mod weld_fillet;
-pub mod weld_fillet_apart;
-pub mod weld_flare;
-pub mod weld_float;
 pub mod weld_follow;
-pub mod weld_fusion;
-pub mod weld_groove;
-pub mod weld_groove_bent;
-pub mod weld_groove_revolved;
+// The weld builders live in solidcraft-feature-weld; doc keeps the paths they always had.
+pub use solidcraft_feature_weld::{
+    weld, weld_build, weld_edge, weld_fillet, weld_fillet_apart, weld_flare, weld_float, weld_fusion, weld_groove, weld_groove_bent,
+    weld_groove_revolved, weld_joints, weld_passes, weld_plug, weld_process, weld_projection, weld_seam, weld_spot, weld_stake, weld_stud,
+    weld_surfacing, weld_symbol_place, weld_tab_slot, weld_tack, weld_tolerance,
+};
 pub mod weld_import;
 pub mod weld_import_place;
-pub mod weld_joints;
-pub mod weld_passes;
-pub mod weld_plug;
-pub mod weld_process;
-pub use solidcraft_feature_weld::{weld_projection, weld_seam, weld_spot};
-pub mod weld_stake;
-pub mod weld_stud;
-pub mod weld_surfacing;
-pub mod weld_symbol_place;
-pub mod weld_tab_slot;
-pub mod weld_tack;
-pub mod weld_tolerance;
 
 pub use assembly::BomType;
 pub use assembly::ExpressedAt;
@@ -248,6 +236,7 @@ pub use assembly::reframe_plane_placements;
 pub use assembly::rigid;
 pub use assembly::{ROTATION_TOLERANCE, check_box_turn, is_turn, nearest_rotation, normalise_box_turn, rotation_deviation};
 pub use document::*;
+pub use eval::EdgeMeasure;
 pub use eval::EdgeRef;
 pub use eval::EvalCache;
 pub use eval::ExtrudeEnds;
@@ -302,6 +291,9 @@ pub use eval::hole_through_recess_check;
 pub use eval::import_body_names;
 pub use eval::join_pieces_added;
 pub use eval::keep_one_sided_direction;
+pub use eval::living_hinge::HingeReport;
+pub use eval::living_hinge::MAX_CUT_SLOTS;
+pub use eval::living_hinge::SLOW_CUT_SLOTS;
 pub use eval::loft_shape::{
     LoftHandleAt, LoftHandleConnector, LoftHandleEnd, LoftHandleLabel, LoftHandlePoint, LoftHandleSection, LoftHandles, loft_handles,
 };
@@ -311,13 +303,12 @@ pub use eval::mesh_content_digest;
 pub use eval::object_height;
 pub use eval::on_a_face_exactly;
 pub use eval::pattern_instance_markers;
-pub use eval::pattern_marker_info;
 pub use eval::pattern_matrices;
-pub use eval::pattern_member_catalogue;
 pub use eval::pattern_row;
 pub use eval::reconcile_component_patterns;
 pub use eval::refined_symmetric_uses_half_walls;
 pub use eval::resolve_sketch_pattern_rows;
+pub use eval::revolve_axis_profiles;
 pub use eval::revolve_extent;
 pub use eval::revolve_extent_for_handle;
 pub use eval::revolve_extent_with_convention;
@@ -354,8 +345,12 @@ pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
 pub use eval::{BlendPick, blend_picks};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
-pub use eval::{feature_operation, keeps_removed_material};
+#[doc(hidden)]
+pub use eval::{edge_flange_cut_salt, mirror_torus_salt};
+pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size};
 pub use eval::{installation_now, solved_shape};
+pub use eval::{pattern_marker_info, pattern_marker_info_within};
+pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
 pub use expr::Expr;
 pub use feature_geometry::restored_thread_pick;
 pub use name_lookup::pick_reach;
@@ -367,6 +362,8 @@ pub use names::copy_name;
 pub use params::DrivenParam;
 pub use params::ParamRow;
 pub use params::ParamUser;
+pub use params::UserParameterGroup;
+pub use params::UserParameterGroups;
 pub use params::cycles;
 pub use params::name_words_match;
 pub use points::Dir;
@@ -820,6 +817,8 @@ mod drafting_profile_tests;
 #[cfg(test)]
 mod feature_walk_tests;
 #[cfg(test)]
+mod living_hinge_tests;
+#[cfg(test)]
 mod named_projection_tests;
 #[cfg(test)]
 mod old_cap_anchor_tests;
@@ -837,9 +836,6 @@ mod tab_slot_tests;
 mod tests;
 #[cfg(test)]
 mod tolerance_tests;
-#[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
-mod weld_motion_tests;
 
 mod anchor_frame;
 pub use anchor_frame::{state_for_face_anchor_bodies, state_for_face_anchor_only, state_in_face_anchor_frame};

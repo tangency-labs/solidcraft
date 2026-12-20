@@ -4,8 +4,8 @@
     "ui.fillet_types_tip": "Constant radius: one radius all along the edge.\nChord length: the width across the round stays the same, whatever angle the faces meet at.\nVariable radius: a radius at each end, and more along the edge if you add them.\nSpline: the radius along the edge follows control radii you set.\nTwo distances gives each adjacent face its own setback."
   },
   "ar": {
-    "ui.fillet_continuity_curvature_note": "متصل الانحناء: مقطع بلا انكسار في الانعكاسات حيث يلتقي بالوجوه المجاورة (G2).",
-    "ui.fillet_types_tip": "نصف قطر ثابت: نصف قطر واحد على طول الحافة.\nطول الوتر: يبقى عرض التقويس نفسه مهما كانت الزاوية بين الوجوه.\nنصف قطر متغيّر: نصف قطر عند كل طرف، ومزيد على طول الحافة إن أضفته.\nمنحنى شريحي: يتبع نصف القطر على طول الحافة أنصاف أقطار تحكّم تحدّدها."
+    "ui.fillet_continuity_curvature_note": "الانحناء (G2) يطابق انحناء الوجهين المجاورين، فتنساب الانعكاسات بسلاسة إلى التقويس.",
+    "ui.fillet_types_tip": "نصف قطر ثابت: نصف قطر واحد على طول الحافة.\nطول الوتر: يبقى عرض التقويس نفسه مهما كانت الزاوية بين الوجوه.\nنصف قطر متغيّر: نصف قطر عند كل طرف، ومزيد على طول الحافة إن أضفته.\nمنحنى شريحي: يتبع نصف القطر على طول الحافة أنصاف أقطار تحكّم تحدّدها.\nمسافتان: تمنح كل وجه مجاور مسافة إرجاع خاصة به."
   },
   "ca": {
     "ui.fillet_continuity_curvature_note": "Curvatura contínua: una secció sense trencament en els reflexos on troba les cares adjacents (G2).",

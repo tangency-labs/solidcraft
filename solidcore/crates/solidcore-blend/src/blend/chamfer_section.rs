@@ -171,19 +171,38 @@ fn supports(wedge: f64, kappa: [f64; 2]) -> [Support; 2] {
     ]
 }
 
-/// The offsets of the point that stands off `a` and `b` at the feet `fa`, `fb` (arc lengths),
-/// at a wedge whose sine and cosine are `sin_cos`.
-fn offsets_at(a: &Support, b: &Support, fa: f64, fb: f64, sin_cos: (f64, f64)) -> Section {
+/// The offsets `r_a`, `r_b` of the point that stands off `a` and `b` at the feet `fa`, `fb`
+/// (arc lengths): `F_a + r_a m_a = F_b + r_b m_b`, `m` each face's normal at its foot.
+fn stand_off(
+    a: &Support,
+    b: &Support,
+    fa: f64,
+    fb: f64,
+) -> std::result::Result<[f64; 2], &'static str> {
     let (ma, mb) = (a.inward(fa), b.inward(fb));
     // r_a m_a - r_b m_b = F_b - F_a
     let rhs = sub(b.point(fb), a.point(fa));
     let det = cross(ma, scale(mb, -1.0));
     if !(det.is_finite() && det.abs() > 1e-12) {
-        return Section::NoChamfer("the chamfer's normals at its feet are parallel");
+        return Err("the chamfer's normals at its feet are parallel");
     }
-    let ra = cross(rhs, scale(mb, -1.0)) / det;
-    let rb = cross(ma, rhs) / det;
-    if !(ra.is_finite() && rb.is_finite() && ra > 0.0 && rb > 0.0) {
+    Ok([cross(rhs, scale(mb, -1.0)) / det, cross(ma, rhs) / det])
+}
+
+/// The offsets of the point that stands off `a` and `b` at the feet `fa`, `fb` (arc lengths),
+/// at a wedge whose sine and cosine are `sin_cos`.
+fn offsets_at(a: &Support, b: &Support, fa: f64, fb: f64, sin_cos: (f64, f64)) -> Section {
+    let [ra, rb] = match stand_off(a, b, fa, fb) {
+        Ok(r) => r,
+        Err(why) => return Section::NoChamfer(why),
+    };
+    // An offset may be negative: the point stands off that face on its far side (a bored
+    // ball's rim chamfered 1 on the ball and 2 down the bore puts it inside the bore), and its
+    // foot there is still the nearest point of the face's circle while the point has not passed
+    // that circle's centre, `1 - kappa r > 0` (always on a straight face, and on one that bends
+    // towards the other face). A positive offset is taken as before.
+    let stands_off = |f: &Support, r: f64| r > 0.0 || (r < 0.0 && 1.0 - f.kappa * r > 0.0);
+    if !(ra.is_finite() && rb.is_finite() && stands_off(a, ra) && stands_off(b, rb)) {
         return Section::NoChamfer(
             "the chamfer's distances fold on the faces' curves: its feet leave the wedge",
         );
@@ -245,8 +264,8 @@ fn chord_at(a: &Support, b: &Support, d: f64) -> Option<f64> {
 /// size along support 1.
 ///
 /// [`Section::NoChamfer`] where the sizes do not fit (an angle's line misses the other face, a
-/// chord longer than the faces allow) or fold (an offset not positive, a setback on the straight
-/// section not positive).
+/// chord longer than the faces allow) or fold (an offset of 0, a negative offset past its face's
+/// centre of curvature, a setback on the straight section not positive).
 ///
 /// # Errors
 ///
@@ -318,6 +337,51 @@ pub(crate) fn offsets(wedge: f64, kappa: [f64; 2], size: ChamferSize) -> Result<
         return Err(invalid("the chamfer's setbacks are positive"));
     }
     Ok(offsets_at(&a, &b, fa, fb, det::sin_cos(wedge)))
+}
+
+/// The offsets of a knife edge's chamfer of distances `[d_1, d_2]` (the first along support 1),
+/// whose faces are tangent along the edge and fold back on each other (no wedge), each bending
+/// towards the other by `kappa` (1/length, per support; they differ, or the faces would not
+/// part). Each distance is the straight line from the edge to its foot on its face, as on any
+/// other edge, so the chamfer is the line between those feet; the offsets are those of the
+/// point that stands off both faces' curves at the feet (as [`offsets`]).
+///
+/// [`Section::NoChamfer`] where a face's circle is not that far across, or where the point does
+/// not stand off both faces on their material side (an offset not positive). There is no
+/// straight section to measure the size on instead: the caller refuses it.
+///
+/// # Errors
+///
+/// `InvalidInput` for a distance that is not finite and positive.
+pub(crate) fn knife(kappa: [f64; 2], distances: [f64; 2]) -> Result<Section> {
+    if !distances.iter().all(|d| d.is_finite() && *d > 0.0) {
+        return Err(invalid("the chamfer's distances are positive"));
+    }
+    // the wedge of 0: both faces leave the edge along `t`, each bending towards the other
+    let [a, b] = supports(0.0, kappa);
+    let (Some(fa), Some(fb)) = (a.arc_at(distances[0]), b.arc_at(distances[1])) else {
+        return Ok(Section::NoChamfer(LONGER_THAN_ACROSS));
+    };
+    Ok(match stand_off(&a, &b, fa, fb) {
+        Ok([ra, rb]) if ra.is_finite() && rb.is_finite() && ra > 0.0 && rb > 0.0 => {
+            Section::Fits([ra, rb])
+        }
+        Ok(_) => Section::NoChamfer(
+            "the knife edge's chamfer would stand off a face on its far side: its feet cross",
+        ),
+        Err(why) => Section::NoChamfer(why),
+    })
+}
+
+/// The arc length along a face that bends by `kappa` to the point the straight distance `d`
+/// from the edge, or `None` where its circle is not `d` across.
+pub(crate) fn arc_at(kappa: f64, d: f64) -> Option<f64> {
+    Support {
+        t: [1.0, 0.0],
+        m: [0.0, 1.0],
+        kappa,
+    }
+    .arc_at(d)
 }
 
 /// The support (0 or 1, the size's first along 0) that is in the way of a chamfer of `size`: a
@@ -506,21 +570,141 @@ mod tests {
         assert!(close(foot(1).unwrap(), 3.0 * det::asin(0.625)));
     }
 
+    /// The half-round groove's knife edge: a wall (straight) and the groove of radius 5 that
+    /// meets it tangentially, bending away from it, chamfered 3 on each. The wall's foot is 3
+    /// down it; the groove's is the chord 3 round it, `2 asin(3 / 10)` about its axis, so
+    /// `(3 sqrt(91) / 10, 9 / 10)` from the edge (down, out from the wall). The chamfer is the
+    /// line between them, `sqrt(18 - 1.8 sqrt(91))` long, and its offsets stand off both
+    /// faces there: `r_b = (3 - 3 sqrt(91) / 10) / (3 sqrt(91) / 50)` along the groove's normal
+    /// (away from its axis), `r_a = 9 / 10 - (41 / 50) r_b` off the wall. Not the ball of
+    /// radius 3 that touches both (its contact on the wall is `sqrt(60) = 7.75` down).
+    #[test]
+    fn a_knife_edge_s_feet_are_the_asked_distances_along_its_faces() {
+        let kappa = [0.0, -0.2];
+        let Section::Fits([ra, rb]) = knife(kappa, [3.0, 3.0]).unwrap() else {
+            panic!("no chamfer");
+        };
+        let root = 91.0_f64.sqrt();
+        let want_b = (3.0 - 0.3 * root) / (0.06 * root);
+        assert!(close(rb, want_b), "{rb} vs {want_b}");
+        assert!(close(ra, 0.9 - 0.82 * want_b), "{ra}");
+        let [a, b] = supports(0.0, kappa);
+        let (fa, fb) = (a.arc_at(3.0).unwrap(), b.arc_at(3.0).unwrap());
+        let (pa, pb) = (a.point(fa), b.point(fb));
+        assert!(close(pa[0], 3.0) && pa[1].abs() < 1e-15, "{pa:?}");
+        // the groove bends away from the wall, so its foot is 0.9 off the wall's line
+        assert!(close(pb[0], 0.3 * root) && close(pb[1], 0.9), "{pb:?}");
+        let chord = sub(pb, pa);
+        assert!(close(dot(chord, chord), 18.0 - 1.8 * root));
+        // the faces in the other order give the offsets in the other order
+        let Section::Fits(swapped) = knife([-0.2, 0.0], [3.0, 3.0]).unwrap() else {
+            panic!("no chamfer");
+        };
+        assert!(
+            close(swapped[0], rb) && close(swapped[1], ra),
+            "{swapped:?}"
+        );
+        // unequal distances near enough: 3 down the wall, 3.1 round the groove
+        let Section::Fits([qa, qb]) = knife(kappa, [3.0, 3.1]).unwrap() else {
+            panic!("no chamfer");
+        };
+        assert!(qa > 0.0 && qb > 0.0, "{qa} {qb}");
+        let foot = b.point(b.arc_at(3.1).unwrap());
+        let p = add(a.point(3.0), scale(a.inward(3.0), qa));
+        let q = add(foot, scale(b.inward(b.arc_at(3.1).unwrap()), qb));
+        assert!(close(p[0], q[0]) && close(p[1], q[1]), "{p:?} {q:?}");
+    }
+
+    /// A knife edge's distance past its face's diameter has no foot, and distances that put
+    /// the point behind a face are no chamfer either: at the edge the faces' normals are one
+    /// line, so the point runs far off as the feet part (2 down the wall and 4 round the
+    /// groove put it 3.15 off the wall and -2.27 off the groove). A distance that is not
+    /// positive is an error.
+    #[test]
+    fn a_knife_edge_s_sizes_with_no_chamfer() {
+        let kappa = [0.0, -0.2];
+        assert!(matches!(
+            knife(kappa, [3.0, 10.5]),
+            Ok(Section::NoChamfer(_))
+        ));
+        // far down the wall and a hair round the groove: the groove's normal there crosses
+        // the wall's line below the wall (its foot is behind the edge's tangent)
+        assert!(matches!(
+            knife(kappa, [9.0, 0.01]),
+            Ok(Section::NoChamfer(_))
+        ));
+        assert!(matches!(
+            knife(kappa, [2.0, 4.0]),
+            Ok(Section::NoChamfer(_))
+        ));
+        assert!(knife(kappa, [0.0, 1.0]).is_err());
+    }
+
+    /// An offset may be negative: distances 1 and 0.1 at a wedge of 0.3 pi on straight faces
+    /// stand off at the planar offsets `((0.1 - cos w) / sin w, (1 - 0.1 cos w) / sin w)`, the
+    /// first -0.603 (0.1 < cos(0.3 pi) = 0.588: the point is past the first face), as
+    /// `ChamferDefinition::offsets` signs them. On the bored ball's rim (as below), 1 round the
+    /// ball and 2 down the bore stand 0.188 inside the bore: the point `F_a + r_a m_a` is the
+    /// point `F_b + r_b m_b` with `r_b` negative, and each foot is still its point's nearest on
+    /// its face's circle.
+    #[test]
+    fn an_offset_past_its_face_is_negative() {
+        let w = 0.3 * crate::math::PI;
+        let (s, c) = det::sin_cos(w);
+        let [r1, r2] = fits(w, [0.0, 0.0], ChamferSize::Distances([1.0, 0.1]));
+        assert!(
+            close(r1, (0.1 - c) / s) && close(r2, (1.0 - 0.1 * c) / s),
+            "{r1} {r2}"
+        );
+        assert!(r1 < 0.0);
+        let [ra, rb] = fits(
+            det::acos(0.4),
+            [0.2, 0.0],
+            ChamferSize::Distances([1.0, 2.0]),
+        );
+        // the feet: the chord 1 round the circle of radius 5 from the rim (2, sqrt 21), and
+        // (2, sqrt 21 - 2) on the bore; the point is on the ball's radius through its foot at
+        // the bore foot's height: ra = 5 (1 - z_P / z_Q), rb = rho_Q (1 - ra / 5) - 2
+        let t = det::atan2(21f64.sqrt(), 2.0) - 2.0 * det::asin(0.1);
+        let (sin_t, cos_t) = det::sin_cos(t);
+        let (rho_q, z_q) = (5.0 * cos_t, 5.0 * sin_t);
+        let want_a = 5.0 * (1.0 - (21f64.sqrt() - 2.0) / z_q);
+        let want_b = rho_q * (1.0 - want_a / 5.0) - 2.0;
+        assert!(
+            close(ra, want_a) && close(rb, want_b),
+            "{ra} {rb} against {want_a} {want_b}"
+        );
+        assert!(rb < 0.0);
+    }
+
     /// Sizes the section has no chamfer for are a [`Section::NoChamfer`], not an error: a
     /// chord of 5 at a wedge of 1 between faces that bend away from each other on circles of
-    /// radius 1, whose points are never more than 2 + 2 cos(1/2) = 3.76 apart, and distances 1
-    /// and 0.1 at a wedge of 0.3 pi on straight faces, which fold (0.1 < cos(0.3 pi) = 0.59). A
+    /// radius 1, whose points are never more than 2 + 2 cos(1/2) = 3.76 apart, and distances 3
+    /// and 1 at a bored ball's rim (the ball, radius 5, bending towards the bore by 1/5, at a
+    /// wedge of acos(2/5) to the straight bore). Their feet, 3 round the ball and 1 down the
+    /// bore, stand off at offsets -1.855 from the ball and 3.845 from the bore, whose setbacks on
+    /// the straight section, `(r_b + r_a cos w) / sin w` and `(r_a + r_b cos w) / sin w`, are
+    /// 3.386 and -0.346: the second is behind the edge. Distances 2 and 0.1 at a wedge of
+    /// 0.05 pi, the first face bending towards the second by 1/2 and the second away from the
+    /// first by 2, stand off -2.61 from the second face, past its circle's centre 1/2 behind it:
+    /// the second foot is the farthest point of that circle from the point, not its nearest. A
     /// wedge outside (0, pi) is an error.
     #[test]
     fn sizes_with_no_chamfer_on_the_section_are_not_an_error() {
         let chord = offsets(1.0, [-1.0, -1.0], ChamferSize::Chord(5.0)).unwrap();
         assert!(matches!(chord, Section::NoChamfer(_)), "{chord:?}");
-        let fold = offsets(
-            0.3 * crate::math::PI,
-            [0.0, 0.0],
-            ChamferSize::Distances([1.0, 0.1]),
+        let behind = offsets(
+            det::acos(0.4),
+            [0.2, 0.0],
+            ChamferSize::Distances([3.0, 1.0]),
         );
-        assert!(matches!(fold, Ok(Section::NoChamfer(_))), "{fold:?}");
+        assert!(matches!(behind, Ok(Section::NoChamfer(_))), "{behind:?}");
+        let past = offsets(
+            0.05 * crate::math::PI,
+            [0.5, -2.0],
+            ChamferSize::Distances([2.0, 0.1]),
+        );
+        assert!(matches!(past, Ok(Section::NoChamfer(_))), "{past:?}");
         assert!(offsets(4.0, [0.0, 0.0], ChamferSize::Distances([1.0, 1.0])).is_err());
     }
 }
