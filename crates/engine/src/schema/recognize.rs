@@ -96,8 +96,10 @@ pub struct Recognize {
 /// rebuild it.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct Candidate {
-    /// Stable for the body's current geometry: `hole:<body>:<n>` or `fillet:<body>:<n>`, `n`
-    /// counting the body's offered features of that kind in coordinate order.
+    /// Stable for the body's current geometry: `hole:<body>:<n>-<digest>` or
+    /// `fillet:<body>:<n>-<digest>`, `n` counting the body's offered features of that kind in
+    /// coordinate order and `<digest>` binding the candidate's exact geometry. Applying an id
+    /// for geometry that has since changed is refused.
     pub id: String,
     /// The feature kind: `hole` or `fillet`.
     pub kind: String,
@@ -186,7 +188,9 @@ pub struct HoleSpec {
 /// Candidates of one identical specification.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RecognizeGroup {
-    /// The specification every member has.
+    /// The representative first member's full specification, position or edge reference
+    /// included; the other members differ only in that position (holes) or edge reference
+    /// (fillets), which each candidate's own `spec` gives.
     pub spec: FeatureSpec,
     /// How many candidates have it.
     pub quantity: usize,
@@ -222,10 +226,10 @@ pub struct ApplyRecognizeParams {
     /// The kinds to apply: `hole` and `fillet` (default: both).
     #[serde(default)]
     pub kinds: Option<StringList>,
-    /// The candidate ids to apply (default: every offered candidate of the chosen kinds). An id
-    /// that is not a current candidate is refused.
+    /// The candidate id or list of ids to apply (default: every offered candidate of the chosen
+    /// kinds). An id that is not a current candidate is refused.
     #[serde(default)]
-    pub candidates: Option<Vec<String>>,
+    pub candidates: Option<StringList>,
     /// Prove the rebuilt bodies match the imported volume, area and box (default true).
     #[serde(default)]
     pub validate: Option<bool>,
@@ -237,7 +241,7 @@ pub struct ApplyRecognize {
     /// The candidates rebuilt, each with its new Hole or Fillet feature.
     pub applied: Vec<AppliedFeature>,
     /// Candidates that could not be applied, with why; empty when all were applied.
-    pub skipped: Vec<Skipped>,
+    pub skipped: Vec<ApplySkipped>,
     /// True when nothing was applied.
     pub unchanged: bool,
     /// How many candidates were applied.
@@ -253,4 +257,15 @@ pub struct AppliedFeature {
     pub body: String,
     /// The new feature's id.
     pub feature: u64,
+}
+
+/// One candidate that was not kept as a feature, with why.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ApplySkipped {
+    /// The candidate's id, as `inspect.recognize` gave it.
+    pub id: String,
+    /// The body the candidate would have changed.
+    pub body: String,
+    /// Why the rebuilt feature was undone.
+    pub reason: String,
 }

@@ -25,15 +25,14 @@ use serde_json::Value;
 use solidcraft_doc::ThreadInfo;
 use solidcraft_feature_holes::hole_stacks::Bore;
 use solidcraft_feature_holes::hole_stacks_route::hole_bores;
-use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
 use solidcraft_kernel::query::Query as KernelQuery;
-use solidcraft_kernel::{Body, FaceSurface, face_edge_indices};
+use solidcraft_kernel::{Body, FaceSurface, affine, face_edge_indices};
 
 use super::CommandSpec;
-use super::holes::body_holes;
+use super::holes::{ExactHole, body_holes};
 use crate::params::{bad, str_, string_list};
-use crate::schema::holes::{DEFAULT_ANGLE_TOLERANCE_DEG, Hole, Unchecked};
+use crate::schema::holes::{DEFAULT_ANGLE_TOLERANCE_DEG, Hole, HoleThread, Unchecked};
 use crate::schema::recognize::{
     Candidate, DEFAULT_LIMIT, FeatureSpec, FilletSpec, HoleSpec, MAX_CANDIDATES, MAX_LIMIT, Recognize, RecognizeGroup, RecognizeParams, Skipped,
 };
@@ -92,14 +91,77 @@ fn off_line(origin: Vec3, dir: Vec3, p: Vec3) -> f64 {
     solidcraft_kernel::distance_to_line(arr(origin), arr(dir), arr(p))
 }
 
+fn trimmed(x: f64, decimals: usize) -> String {
+    let x = if x == 0.0 { 0.0 } else { x };
+    let s = match decimals {
+        9 => format!("{x:.9}"),
+        _ => format!("{x:.6}"),
+    };
+    let s = s.trim_end_matches('0').trim_end_matches('.');
+    if s.is_empty() || s == "-0" { "0".into() } else { s.into() }
+}
+
 /// A length as an explicit millimetre expression.
 fn length(x: f64) -> String {
-    format!("{x} mm")
+    format!("{} mm", trimmed(x, 9))
 }
 
 /// An angle as an explicit degree expression.
 fn angle(x: f64) -> String {
-    format!("{x} deg")
+    format!("{} deg", trimmed(x, 6))
+}
+
+/// A 64-bit FNV-1a digest of `parts`, stable across runs and platforms.
+fn digest(parts: &[u64]) -> String {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for &part in parts {
+        for b in part.to_le_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h ^= 0xff;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{h:016x}")
+}
+
+fn bits(x: f64) -> u64 {
+    x.to_bits()
+}
+
+fn name_bits(s: &str) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325_u64;
+    for b in s.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+fn hole_digest(body: &str, exact: &ExactHole, hole: &Hole, spec: &HoleSpec) -> String {
+    let mut parts = vec![name_bits(body)];
+    for v in [exact.entry, exact.axis] {
+        parts.extend([bits(v.x), bits(v.y), bits(v.z)]);
+    }
+    parts.extend([bits(exact.diameter), bits(exact.depth), u64::from(exact.through), u64::from(exact.exit_recess)]);
+    for seat in [exact.counterbore, exact.countersink] {
+        match seat {
+            Some((a, b)) => parts.extend([bits(a), bits(b), 1]),
+            None => parts.extend([0, 0, 0]),
+        }
+    }
+    if let Some(t) = &hole.thread {
+        parts.extend([name_bits(&t.designation), name_bits(t.class.as_deref().unwrap_or("")), name_bits(&t.hand)]);
+    }
+    let spec = serde_json::to_string(spec).unwrap_or_default();
+    parts.extend([name_bits(&spec), spec.len() as u64]);
+    digest(&parts)
+}
+
+fn fillet_digest(body: &str, radius: f64, edge: [f64; 3]) -> String {
+    let mut parts = vec![name_bits(body), bits(radius)];
+    parts.extend(edge.map(bits));
+    digest(&parts)
 }
 
 fn vec3(v: [f64; 3]) -> Vec3 {
@@ -140,7 +202,7 @@ pub(super) fn check_kinds(cmd: &str, p: &Value) -> Result<Kinds> {
     for raw in &list {
         let kind = raw.trim().to_ascii_lowercase();
         if kind.is_empty() {
-            continue;
+            return Err(bad(cmd, "`kinds` entries must not be blank: use `hole` or `fillet`"));
         }
         asked = true;
         match kind.as_str() {
@@ -205,10 +267,19 @@ fn recognize(s: &mut Session, p: &Value) -> Result<Value> {
         .map_err(|e| EngineError::Other(e.to_string()))
 }
 
+/// Add `c` to `candidates`, refusing before the list would pass [`MAX_CANDIDATES`].
+fn push_candidate(candidates: &mut Vec<Candidate>, c: Candidate, cmd: &str) -> Result<()> {
+    if candidates.len() >= MAX_CANDIDATES {
+        return Err(bad(cmd, format!("more than {MAX_CANDIDATES} candidates: pass `body` or inspect the bodies one at a time")));
+    }
+    candidates.push(c);
+    Ok(())
+}
+
 /// Every feature the final bodies offer, body by body: each body's holes, then its fillets,
 /// each kind in coordinate order.
 pub(super) fn offers(s: &Session, only: Option<&str>, kinds: Kinds, cmd: &str) -> Result<Offer> {
-    let st = s.world_state()?;
+    let st = s.model.state();
     if let Some(name) = only
         && st.body(name).is_none()
     {
@@ -248,8 +319,10 @@ pub(super) fn offers(s: &Session, only: Option<&str>, kinds: Kinds, cmd: &str) -
                 }
             };
             let bores = hole_bores(&b.body).map_err(|e| e.to_string());
-            for (i, f) in found.into_iter().enumerate() {
+            let mut offered = 0usize;
+            for f in found {
                 let hole = f.hole;
+                let exact = f.exact;
                 if hole.thread.as_ref().is_some_and(|t| t.modeled) {
                     skipped.push(Skipped {
                         kind: "hole".into(),
@@ -261,8 +334,21 @@ pub(super) fn offers(s: &Session, only: Option<&str>, kinds: Kinds, cmd: &str) -
                     });
                     continue;
                 }
-                let floor = if hole.through { Floor::Flat } else { floor_kind(&b.body, &hole) };
-                let mut faces = faces_of(bores.as_deref().unwrap_or(&[]), &names, &hole);
+                let mut faces = faces_of(bores.as_deref().unwrap_or(&[]), &names, &exact);
+                if exact.exit_recess {
+                    skipped.push(Skipped {
+                        kind: "hole".into(),
+                        body: b.name.clone(),
+                        center: hole.center,
+                        diameter: hole.diameter,
+                        faces,
+                        reason:
+                            "the hole has a counterbore or countersink at its far end too: one Hole feature with the entry recess does not rebuild it"
+                                .into(),
+                    });
+                    continue;
+                }
+                let floor = if exact.through { Floor::Flat } else { floor_kind(&b.body, &exact) };
                 // A drill point's cone meets the wall smoothly, so `face.delete` will not grow to it
                 // (it would have to guess whether the cone is a round); the hole owns it, so name it.
                 if let Floor::Tip { face, .. } = floor
@@ -280,7 +366,7 @@ pub(super) fn offers(s: &Session, only: Option<&str>, kinds: Kinds, cmd: &str) -
                     skipped.push(Skipped { kind: "hole".into(), body: b.name.clone(), center: hole.center, diameter: hole.diameter, faces, reason });
                     continue;
                 }
-                if hole.depth <= 0.0 && !hole.through {
+                if exact.depth <= 0.0 && !exact.through {
                     skipped.push(Skipped {
                         kind: "hole".into(),
                         body: b.name.clone(),
@@ -291,7 +377,7 @@ pub(super) fn offers(s: &Session, only: Option<&str>, kinds: Kinds, cmd: &str) -
                     });
                     continue;
                 }
-                let spec = match spec_of(&hole, &floor) {
+                let spec = match spec_of(&exact, hole.thread.as_ref(), &floor) {
                     Ok(spec) => spec,
                     Err(reason) => {
                         skipped.push(Skipped {
@@ -312,15 +398,21 @@ pub(super) fn offers(s: &Session, only: Option<&str>, kinds: Kinds, cmd: &str) -
                         hole.normal_deviation_deg.unwrap_or(0.0)
                     ));
                 }
-                candidates.push(Candidate {
-                    id: format!("hole:{}:{}", b.name, i + 1),
-                    kind: "hole".into(),
-                    body: b.name.clone(),
-                    faces,
-                    spec: FeatureSpec::Hole(Box::new(spec)),
-                    hole: Some(hole),
-                    warnings,
-                });
+                let digest = hole_digest(&b.name, &exact, &hole, &spec);
+                offered += 1;
+                push_candidate(
+                    &mut candidates,
+                    Candidate {
+                        id: format!("hole:{}:{}-{}", b.name, offered, digest),
+                        kind: "hole".into(),
+                        body: b.name.clone(),
+                        faces,
+                        spec: FeatureSpec::Hole(Box::new(spec)),
+                        hole: Some(hole),
+                        warnings,
+                    },
+                    cmd,
+                )?;
             }
         }
         if kinds.fillet {
@@ -340,20 +432,22 @@ pub(super) fn offers(s: &Session, only: Option<&str>, kinds: Kinds, cmd: &str) -
             }
             found.sort_by(|a, b| cmp_point(a.0, b.0));
             for (i, (edge, faces, radius)) in found.into_iter().enumerate() {
-                candidates.push(Candidate {
-                    id: format!("fillet:{}:{}", b.name, i + 1),
-                    kind: "fillet".into(),
-                    body: b.name.clone(),
-                    faces,
-                    spec: FeatureSpec::Fillet(FilletSpec { radius: length(radius), edge }),
-                    hole: None,
-                    warnings: Vec::new(),
-                });
+                let digest = fillet_digest(&b.name, radius, edge);
+                push_candidate(
+                    &mut candidates,
+                    Candidate {
+                        id: format!("fillet:{}:{}-{}", b.name, i + 1, digest),
+                        kind: "fillet".into(),
+                        body: b.name.clone(),
+                        faces,
+                        spec: FeatureSpec::Fillet(FilletSpec { radius: length(radius), edge }),
+                        hole: None,
+                        warnings: Vec::new(),
+                    },
+                    cmd,
+                )?;
             }
         }
-    }
-    if candidates.len() > MAX_CANDIDATES {
-        return Err(bad(cmd, format!("more than {MAX_CANDIDATES} candidates: pass `body` or inspect the bodies one at a time")));
     }
     Ok(Offer { candidates, skipped, unchecked })
 }
@@ -361,9 +455,9 @@ pub(super) fn offers(s: &Session, only: Option<&str>, kinds: Kinds, cmd: &str) -
 /// The faces of `body` that make `hole`'s bore: the walls of the bores on its axis that meet its
 /// run, and the cones (countersink, chamfer) the reader gave with them. A flat blind floor is not
 /// listed; `face.delete` grows to it. A drill point's cone is listed by the caller.
-fn faces_of(bores: &[Bore], names: &[String], hole: &Hole) -> Vec<String> {
-    let axis = vec3(hole.axis);
-    let center = vec3(hole.center);
+fn faces_of(bores: &[Bore], names: &[String], hole: &ExactHole) -> Vec<String> {
+    let axis = hole.axis;
+    let center = hole.entry;
     let reach = hole.depth + COAXIAL_MM + 1e-6;
     let mut faces = BTreeSet::new();
     for bore in bores {
@@ -387,14 +481,16 @@ fn faces_of(bores: &[Bore], names: &[String], hole: &Hole) -> Vec<String> {
 
 /// The floor of a blind hole: flat when a plane face of the right normal is there at the wall's
 /// end, else a drill point's cone, else something no one hole feature makes.
-fn floor_kind(body: &Body, hole: &Hole) -> Floor {
-    let axis = vec3(hole.axis);
-    let bottom = vec3(hole.center) + axis * hole.depth;
+fn floor_kind(body: &Body, hole: &ExactHole) -> Floor {
+    let axis = hole.axis;
+    let bottom = affine::point_along(arr(hole.entry), arr(axis), hole.depth);
     let radius = hole.diameter * 0.5;
-    if radius > 0.0 {
+    if radius > 0.0
+        && let Some(perp) = affine::any_perpendicular(arr(axis))
+    {
         // A point on the flat floor, inside the wall's radius: on the face only when the floor
         // really is that plane. A drill point's cone leaves it in air; a rounded floor misses it.
-        let probe = bottom + axis.any_perp() * (radius * 0.5);
+        let probe = vec3(affine::point_along(bottom, perp, radius * 0.5));
         if let Some((_, face)) = body.face_and_dist_at(probe, ON_FACE_MM)
             && let Some(FaceSurface::Plane { normal, .. }) = solidcraft_kernel::face_surface(body, face)
             && cosine(normal.vec(), axis).abs() >= PARALLEL
@@ -402,7 +498,7 @@ fn floor_kind(body: &Body, hole: &Hole) -> Floor {
             return Floor::Flat;
         }
     }
-    match tip_angle(body, bottom, axis, radius) {
+    match tip_angle(body, vec3(bottom), axis, radius) {
         Some((face, angle)) => Floor::Tip { face, angle },
         None => Floor::Unknown,
     }
@@ -424,7 +520,7 @@ fn tip_angle(body: &Body, bottom: Vec3, axis: Vec3, radius: f64) -> Option<(usiz
             continue;
         }
         if (solidcraft_kernel::cone_radius(apex_out, half_angle) - radius).abs() <= 0.02 * radius + 1e-6 {
-            return Some((face, (half_angle.to_degrees() * 2.0 * 1e4).round() / 1e4 + 0.0));
+            return Some((face, (affine::cone_included_angle_deg(half_angle) * 1e4).round() / 1e4 + 0.0));
         }
     }
     None
@@ -432,10 +528,10 @@ fn tip_angle(body: &Body, bottom: Vec3, axis: Vec3, radius: f64) -> Option<(usiz
 
 /// The `solid.hole` parameters that rebuild `hole` with the floor `floor`; the reason when one
 /// hole feature cannot make it.
-fn spec_of(hole: &Hole, floor: &Floor) -> std::result::Result<HoleSpec, String> {
+fn spec_of(hole: &ExactHole, thread: Option<&HoleThread>, floor: &Floor) -> std::result::Result<HoleSpec, String> {
     let mut spec = HoleSpec {
-        position: [length(hole.center[0]), length(hole.center[1]), length(hole.center[2])],
-        direction: hole.axis,
+        position: [length(hole.entry.x), length(hole.entry.y), length(hole.entry.z)],
+        direction: arr(hole.axis),
         diameter: length(hole.diameter),
         depth: (!hole.through).then(|| length(hole.depth)),
         hole_type: None,
@@ -454,28 +550,28 @@ fn spec_of(hole: &Hole, floor: &Floor) -> std::result::Result<HoleSpec, String> 
         Floor::Tip { angle, .. } => Some(*angle),
         Floor::Unknown => return Err("the floor is neither a flat bottom nor a drill point: one Hole feature cannot make it".into()),
     };
-    match (&hole.counterbore, &hole.countersink) {
+    match (hole.counterbore, hole.countersink) {
         // A cylindrical pocket above a cone is exactly a countersink's head clearance.
-        (Some(cb), Some(cs)) if (cb.diameter - cs.diameter).abs() <= 1e-3 && cb.depth > 0.0 => {
+        (Some((cb_diameter, cb_depth)), Some((cs_diameter, cs_angle))) if (cb_diameter - cs_diameter).abs() <= 1e-3 && cb_depth > 0.0 => {
             spec.hole_type = Some("countersink".into());
-            spec.cs_diameter = Some(length(cs.diameter));
-            spec.cs_angle = Some(angle(cs.angle_deg));
-            spec.head_clearance = Some(length(cb.depth));
+            spec.cs_diameter = Some(length(cs_diameter));
+            spec.cs_angle = Some(angle(cs_angle));
+            spec.head_clearance = Some(length(cb_depth));
             spec.tip_angle = tip.map(angle);
         }
         (Some(_), Some(_)) => {
             return Err("a counterbore with a narrower countersink floor needs two hole features, not one".into());
         }
-        (Some(cb), None) => {
+        (Some((cb_diameter, cb_depth)), None) => {
             spec.hole_type = Some("counterbore".into());
-            spec.cb_diameter = Some(length(cb.diameter));
-            spec.cb_depth = Some(length(cb.depth));
+            spec.cb_diameter = Some(length(cb_diameter));
+            spec.cb_depth = Some(length(cb_depth));
             spec.tip_angle = tip.map(angle);
         }
-        (None, Some(cs)) => {
+        (None, Some((cs_diameter, cs_angle))) => {
             spec.hole_type = Some("countersink".into());
-            spec.cs_diameter = Some(length(cs.diameter));
-            spec.cs_angle = Some(angle(cs.angle_deg));
+            spec.cs_diameter = Some(length(cs_diameter));
+            spec.cs_angle = Some(angle(cs_angle));
             spec.tip_angle = tip.map(angle);
         }
         (None, None) => {
@@ -485,7 +581,7 @@ fn spec_of(hole: &Hole, floor: &Floor) -> std::result::Result<HoleSpec, String> 
             }
         }
     }
-    if let Some(thread) = &hole.thread {
+    if let Some(thread) = thread {
         if thread.modeled {
             return Err("modeled thread: one Hole feature cannot rebuild the cut groove".into());
         }
@@ -503,8 +599,7 @@ fn spec_of(hole: &Hole, floor: &Floor) -> std::result::Result<HoleSpec, String> 
 
 /// `v` scaled to the unit length, or `None` when it has none.
 fn unit(v: Vec3) -> Option<Vec3> {
-    let l = along(Vec3::ZERO, v, v).sqrt();
-    (l > 1e-12).then(|| v * (1.0 / l))
+    affine::unit_direction(arr(v)).map(vec3)
 }
 
 /// The point at the middle of edge `e`'s parameter span.
@@ -688,7 +783,7 @@ fn rounds(body: &Body, names: &[String]) -> Vec<Round> {
                             let straight = line.and_then(|(p0, p1, dir)| {
                                 (cosine(dir, c.axis).abs() >= ALONG
                                     && cosine(n, c.axis).abs() <= 1e-6
-                                    && ((along(Vec3::ZERO, n, c.origin) - offset).abs() - c.radius).abs() <= ON_FACE_MM)
+                                    && (affine::distance_along(arr(point), arr(n), arr(c.origin)).abs() - c.radius).abs() <= ON_FACE_MM)
                                     .then_some((p0, p1))
                             });
                             let Some((p0, p1)) = straight else {
@@ -709,7 +804,7 @@ fn rounds(body: &Body, names: &[String]) -> Vec<Round> {
         }
         let (lo, hi) = contacts.values().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), c| (lo.min(c.lo), hi.max(c.hi)));
         let mid = if lo.is_finite() && hi.is_finite() && hi >= lo { 0.5 * (lo + hi) } else { 0.0 };
-        let center = arr(first.origin + axis * mid);
+        let center = affine::point_along(arr(first.origin), arr(axis), mid);
         let diameter = 2.0 * first.radius;
         let mut faces: Vec<String> = member_faces.iter().filter_map(|&f| names.get(f)).filter(|n| !n.is_empty()).cloned().collect();
         faces.sort();
@@ -738,10 +833,14 @@ fn rounds(body: &Body, names: &[String]) -> Vec<Round> {
             } else if overlap.1 - overlap.0 <= COAXIAL_MM {
                 RoundVerdict::Skip("the round has no length where both planes meet".into())
             } else {
-                let q0 = (a.normal * (a.offset - b.offset * dot) + b.normal * (b.offset - a.offset * dot)) * (1.0 / den);
-                let on_axis = first.origin + axis * (0.5 * (overlap.0 + overlap.1));
-                let edge = q0 + axis * along(Vec3::ZERO, axis, on_axis - q0);
-                RoundVerdict::Offer { radius: first.radius, edge: arr(edge) }
+                match affine::planes_intersection_point(arr(a.normal), a.offset, arr(b.normal), b.offset) {
+                    Some(q0) => {
+                        let on_axis = affine::point_along(arr(first.origin), arr(axis), 0.5 * (overlap.0 + overlap.1));
+                        let shift = affine::distance_along(q0, arr(axis), on_axis);
+                        RoundVerdict::Offer { radius: first.radius, edge: affine::point_along(q0, arr(axis), shift) }
+                    }
+                    None => RoundVerdict::Skip("the round joins two parallel faces, which no single edge makes".into()),
+                }
             }
         };
         out.push(Round { faces, center, diameter, verdict });
@@ -764,4 +863,32 @@ fn rounds(body: &Body, names: &[String]) -> Vec<Round> {
         });
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candidate(i: usize) -> Candidate {
+        Candidate {
+            id: format!("hole:Body:{i}"),
+            kind: "hole".into(),
+            body: "Body".into(),
+            faces: Vec::new(),
+            spec: FeatureSpec::Fillet(FilletSpec { radius: "1 mm".into(), edge: [0.0; 3] }),
+            hole: None,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn candidates_are_capped_while_they_are_added() {
+        let mut list = Vec::new();
+        for i in 0..MAX_CANDIDATES {
+            push_candidate(&mut list, candidate(i), "inspect.recognize").unwrap_or_else(|e| panic!("candidate {i}: {e}"));
+        }
+        assert_eq!(list.len(), MAX_CANDIDATES);
+        assert!(push_candidate(&mut list, candidate(MAX_CANDIDATES), "inspect.recognize").is_err(), "one past the cap is refused");
+        assert_eq!(list.len(), MAX_CANDIDATES, "the refused candidate is not added");
+    }
 }

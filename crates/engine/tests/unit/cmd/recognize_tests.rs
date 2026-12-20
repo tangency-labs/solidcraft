@@ -42,6 +42,11 @@ fn ids(r: &Value) -> Vec<String> {
     candidates(r).iter().map(|c| c["id"].as_str().unwrap_or_default().to_string()).collect()
 }
 
+fn matches_id(id: &str, prefix: &str) -> bool {
+    let Some(rest) = id.strip_prefix(prefix) else { return false };
+    rest.len() == 16 && rest.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
 /// The candidate's hole and the re-created one describe the same hole.
 fn same_hole(a: &Value, b: &Value) {
     assert!(same_nums(&a["center"], &b["center"]), "{a} {b}");
@@ -73,7 +78,8 @@ fn a_through_hole_is_recognized_with_its_exact_specification() {
     let cs = candidates(&r);
     assert_eq!(cs.len(), 1, "{r}");
     let c = &cs[0];
-    assert_eq!(c["id"], "hole:Plate:1", "{c}");
+    let id = c["id"].as_str().unwrap_or_default();
+    assert!(matches_id(id, "hole:Plate:1-"), "{c}");
     assert_eq!((&c["kind"], &c["body"]), (&json!("hole"), &json!("Plate")), "{c}");
     assert_eq!(c["spec"]["position"], json!(["15 mm", "20 mm", "10 mm"]), "{c}");
     assert_eq!(nums(&c["spec"]["direction"]), [0.0, 0.0, -1.0], "{c}");
@@ -82,7 +88,7 @@ fn a_through_hole_is_recognized_with_its_exact_specification() {
     assert_eq!(nums(&c["hole"]["center"]), [15.0, 20.0, 10.0], "{c}");
     assert!(close(&c["hole"]["depth"], 10.0) && c["hole"]["through"] == true, "{c}");
     assert_eq!(r["groups"][0]["quantity"], 1, "{r}");
-    assert_eq!(r["groups"][0]["candidates"], json!(["hole:Plate:1"]), "{r}");
+    assert_eq!(r["groups"][0]["candidates"], json!([id]), "{r}");
 
     let state = s.model.state();
     let body = state.body("Plate").unwrap_or_else(|| panic!("no Plate body"));
@@ -156,7 +162,7 @@ fn the_spec_round_trips_through_solid_hole() {
 }
 
 #[test]
-fn paging_slices_the_sorted_candidates_and_ids_stay_stable() {
+fn paging_slices_the_sorted_candidates_and_ids_stay_stable_across_filters() {
     let mut s = crate::session();
     plate(&mut s);
     for x in [10, 20, 30, 40, 50] {
@@ -164,16 +170,27 @@ fn paging_slices_the_sorted_candidates_and_ids_stay_stable() {
     }
     let all = run(&mut s, "inspect.recognize", json!({}));
     assert_eq!(all["total"].as_u64(), Some(5), "{all}");
-    assert_eq!(ids(&all), ["hole:Plate:1", "hole:Plate:2", "hole:Plate:3", "hole:Plate:4", "hole:Plate:5"], "{all}");
+    let all_ids = ids(&all);
+    assert_eq!(all_ids.len(), 5, "{all}");
+    for (i, id) in all_ids.iter().enumerate() {
+        assert!(matches_id(id, &format!("hole:Plate:{}-", i + 1)), "{id}");
+    }
     assert_eq!(all["groups"][0]["quantity"].as_u64(), Some(5), "{all}");
-    assert_eq!(all["groups"][0]["candidates"].as_array().map(Vec::len), Some(5), "{all}");
+    assert_eq!(all["groups"][0]["candidates"], json!(all_ids), "{all}");
 
     let page = run(&mut s, "inspect.recognize", json!({"limit": 2, "offset": 2}));
     assert_eq!((page["total"].as_u64(), page["limit"].as_u64(), page["offset"].as_u64()), (Some(5), Some(2), Some(2)), "{page}");
-    assert_eq!(ids(&page), ["hole:Plate:3", "hole:Plate:4"], "{page}");
+    assert_eq!(ids(&page), all_ids[2..4].to_vec(), "{page}");
 
     let first = run(&mut s, "inspect.recognize", json!({"limit": 2}));
-    assert_eq!(ids(&first), ["hole:Plate:1", "hole:Plate:2"], "{first}");
+    assert_eq!(ids(&first), all_ids[..2].to_vec(), "{first}");
+
+    let holes = run(&mut s, "inspect.recognize", json!({"kinds": ["hole"]}));
+    assert_eq!(ids(&holes), all_ids, "kinds filter keeps the same ids: {holes}");
+    let body = run(&mut s, "inspect.recognize", json!({"body": "Plate"}));
+    assert_eq!(ids(&body), all_ids, "body filter keeps the same ids: {body}");
+    let fillets = run(&mut s, "inspect.recognize", json!({"kinds": ["fillet"]}));
+    assert!(ids(&fillets).is_empty(), "{fillets}");
 }
 
 #[test]
@@ -186,6 +203,8 @@ fn body_kinds_and_limit_are_checked() {
     assert!(s.execute("inspect.recognize", &json!({"body": "Nope"})).is_err(), "an unknown body is an error");
     assert_eq!(run(&mut s, "inspect.recognize", json!({"kinds": ["fillet"]}))["total"].as_u64(), Some(0), "a holed plate has no round");
     assert!(s.execute("inspect.recognize", &json!({"kinds": ["chamfer"]})).is_err(), "an unknown kind is an error");
+    assert!(s.execute("inspect.recognize", &json!({"kinds": [""]})).is_err(), "a blank kind is an error");
+    assert!(s.execute("inspect.recognize", &json!({"kinds": ["  "]})).is_err(), "a blank kind is an error");
     assert!(s.execute("inspect.recognize", &json!({"limit": 0})).is_err(), "limit 0 is an error");
 }
 
@@ -199,13 +218,14 @@ fn a_straight_round_is_recognized_with_its_exact_specification() {
     let cs = candidates(&r);
     assert_eq!(cs.len(), 1, "{r}");
     let c = &cs[0];
-    assert_eq!(c["id"], "fillet:Plate:1", "{c}");
+    let id = c["id"].as_str().unwrap_or_default();
+    assert!(matches_id(id, "fillet:Plate:1-"), "{c}");
     assert_eq!((&c["kind"], &c["body"]), (&json!("fillet"), &json!("Plate")), "{c}");
     assert_eq!(c["spec"]["radius"], "4 mm", "{c}");
     assert!(same_nums(&c["spec"]["edge"], &json!([60.0, 40.0, 5.0])), "{c}");
     assert!(c.get("hole").is_none(), "{c}");
     assert_eq!(r["groups"][0]["quantity"], 1, "{r}");
-    assert_eq!(r["groups"][0]["candidates"], json!(["fillet:Plate:1"]), "{r}");
+    assert_eq!(r["groups"][0]["candidates"], json!([id]), "{r}");
     assert_eq!(r["skipped"].as_array().map(Vec::len), Some(0), "{r}");
 
     let state = s.model.state();
@@ -233,7 +253,11 @@ fn four_rounds_of_one_radius_group_together_and_sort_by_edge() {
     run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 5], [60, 0, 5], [60, 40, 5], [0, 40, 5]], "radius": 4}));
     let r = run(&mut s, "inspect.recognize", json!({}));
     assert_eq!(r["total"].as_u64(), Some(4), "{r}");
-    assert_eq!(ids(&r), ["fillet:Plate:1", "fillet:Plate:2", "fillet:Plate:3", "fillet:Plate:4"], "{r}");
+    let all_ids = ids(&r);
+    assert_eq!(all_ids.len(), 4, "{r}");
+    for (i, id) in all_ids.iter().enumerate() {
+        assert!(matches_id(id, &format!("fillet:Plate:{}-", i + 1)), "{id}");
+    }
     let cs = candidates(&r);
     for (c, want) in cs.iter().zip([[0.0, 0.0, 5.0], [0.0, 40.0, 5.0], [60.0, 0.0, 5.0], [60.0, 40.0, 5.0]]) {
         assert!(same_nums(&c["spec"]["edge"], &json!(want)), "{c}");
@@ -243,7 +267,10 @@ fn four_rounds_of_one_radius_group_together_and_sort_by_edge() {
     assert_eq!(groups.len(), 1, "{r}");
     assert_eq!(groups[0]["quantity"].as_u64(), Some(4), "{r}");
     assert_eq!(groups[0]["spec"]["radius"], "4 mm", "{r}");
-    assert_eq!(groups[0]["candidates"].as_array().map(Vec::len), Some(4), "{r}");
+    assert_eq!(groups[0]["spec"]["edge"], json!([0.0, 0.0, 5.0]), "{r}");
+    assert_eq!(groups[0]["candidates"], json!(all_ids), "{r}");
+    let fillets = run(&mut s, "inspect.recognize", json!({"kinds": ["fillet"]}));
+    assert_eq!(ids(&fillets), all_ids, "kinds filter keeps the same ids: {fillets}");
 }
 
 #[test]
@@ -269,11 +296,14 @@ fn kinds_select_holes_or_fillets() {
     run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "diameter": 6}));
     run(&mut s, "solid.fillet", json!({"edges": [[60, 40, 5]], "radius": 4}));
     let all = run(&mut s, "inspect.recognize", json!({}));
-    assert_eq!(ids(&all), ["hole:Plate:1", "fillet:Plate:1"], "{all}");
+    let all_ids = ids(&all);
+    assert_eq!(all_ids.len(), 2, "{all}");
+    assert!(matches_id(&all_ids[0], "hole:Plate:1-"), "{all}");
+    assert!(matches_id(&all_ids[1], "fillet:Plate:1-"), "{all}");
     let holes = run(&mut s, "inspect.recognize", json!({"kinds": ["hole"]}));
-    assert_eq!(ids(&holes), ["hole:Plate:1"], "{holes}");
+    assert_eq!(ids(&holes), vec![all_ids[0].clone()], "{holes}");
     let fillets = run(&mut s, "inspect.recognize", json!({"kinds": ["fillet"]}));
-    assert_eq!(ids(&fillets), ["fillet:Plate:1"], "{fillets}");
+    assert_eq!(ids(&fillets), vec![all_ids[1].clone()], "{fillets}");
     let groups = all["groups"].as_array().cloned().unwrap_or_default();
     assert_eq!(groups.len(), 2, "{all}");
 }
@@ -340,6 +370,56 @@ fn the_same_call_twice_gives_the_same_reply_and_changes_nothing() {
     let b = run(&mut s, "inspect.recognize", json!({}));
     assert_eq!(a, b);
     assert_eq!(s.doc.features.len(), before);
+}
+
+#[test]
+fn exact_entry_and_diagonal_axis_are_read_from_unrounded_geometry() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [30.1234567, 20, 10], "direction": [1, 0, -1], "diameter": 4, "depth": 5}));
+    let r = run(&mut s, "inspect.recognize", json!({}));
+    assert_eq!(r["total"].as_u64(), Some(1), "{r}");
+    let cs = candidates(&r);
+    assert_eq!(cs.len(), 1, "{r}");
+    let c = &cs[0];
+    assert_eq!(c["spec"]["position"], json!(["28.709243138 mm", "20 mm", "11.414213562 mm"]), "{c}");
+    let dir = nums(&c["spec"]["direction"]);
+    let unit = 1.0 / 2.0_f64.sqrt();
+    assert!(dir.len() == 3 && (dir[0] - unit).abs() < 1e-12 && dir[1].abs() < 1e-12 && (dir[2] + unit).abs() < 1e-12, "{c}");
+    let rounded_unit = 707_107.0 / 1_000_000.0;
+    assert_eq!(nums(&c["hole"]["axis"]), [rounded_unit, 0.0, -rounded_unit], "the embedded reply stays rounded: {c}");
+    assert_eq!(nums(&c["hole"]["center"]), [28.709243, 20.0, 11.414214], "the embedded reply stays rounded: {c}");
+    assert_eq!(c["spec"].get("type"), None, "the floor is flat: {c}");
+    assert_eq!(c["spec"].get("tip_angle"), None, "the floor is flat: {c}");
+    assert_eq!(c["spec"]["diameter"], "4 mm", "{c}");
+    assert_eq!(c["spec"]["depth"], "7 mm", "{c}");
+}
+
+#[test]
+fn an_entry_recess_is_offered_but_a_recess_at_both_ends_is_skipped() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 2, "base": [15, 20, 8], "operation": "cut", "targets": ["Plate"]}));
+    run(&mut s, "solid.cylinder", json!({"diameter": 6, "height": 10, "base": [15, 20, 0], "operation": "cut", "targets": ["Plate"]}));
+    let entry = run(&mut s, "inspect.recognize", json!({}));
+    assert_eq!(entry["total"].as_u64(), Some(1), "{entry}");
+    let cs = candidates(&entry);
+    assert_eq!(cs.len(), 1, "{entry}");
+    assert_eq!(cs[0]["spec"]["type"], "counterbore", "{entry}");
+    assert_eq!(cs[0]["spec"]["cb_diameter"], "10 mm", "{entry}");
+    assert_eq!(cs[0]["spec"]["cb_depth"], "2 mm", "{entry}");
+    assert_eq!(cs[0]["spec"]["diameter"], "6 mm", "{entry}");
+    assert!(cs[0]["spec"].get("depth").is_none(), "the hole is through: {entry}");
+
+    run(&mut s, "solid.cylinder", json!({"diameter": 10, "height": 2, "base": [15, 20, 0], "operation": "cut", "targets": ["Plate"]}));
+    let both = run(&mut s, "inspect.recognize", json!({}));
+    assert_eq!(both["total"].as_u64(), Some(0), "{both}");
+    let skipped = both["skipped"].as_array().cloned().unwrap_or_default();
+    assert_eq!(skipped.len(), 1, "{both}");
+    assert_eq!(skipped[0]["kind"], "hole", "{both}");
+    let reason = skipped[0]["reason"].as_str().unwrap_or_default().to_lowercase();
+    assert!(reason.contains("far end"), "{both}");
+    assert!(!skipped[0]["faces"].as_array().map(Vec::is_empty).unwrap_or(true), "{both}");
 }
 
 #[test]
