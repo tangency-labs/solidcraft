@@ -1126,7 +1126,7 @@ impl<'t> Assembly<'t> {
     /// margin of 1.5 left the zone at 0.75 of the gap), or with [`EDGE_GAP_MARGIN`] where that
     /// margin would pass [`MAX_TOLERANCE`]. Only an edge whose gap its tolerance did not cover is
     /// named in the body's note.
-    fn raise_edges(&mut self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>], pcs: &[Vec<Curve2>]) -> R<()> {
+    fn raise_edges(&mut self, surface: &BSurface, edge_loops: &[Vec<(u32, bool)>], pcs: &[Vec<Curve2>], producers: bool) -> R<()> {
         let on = SurfaceEval::new(surface).map_err(|m| m.to_string())?;
         // The surface the record's face evaluates as (its spline, its NURBS form or its plane),
         // made once for all the face's pcurves, over its natural box or, on a plane, the box the
@@ -1190,9 +1190,18 @@ impl<'t> Assembly<'t> {
                         (gap, margin)
                     }
                 };
-                // The note names edges whose gap is past their tolerance, not ones raised only
-                // so the zone holds a gap the tolerance already covers.
-                let noted = self.raised_edges.contains(&e) || EDGE_GAP_MARGIN * gap > tolerance;
+                // The note names edges that lie off their faces' surfaces: found so by
+                // `measure_edges` (the file's geometry), or a pcurve past its edge's tolerance
+                // that the producer gave, or one this reader made (a closed form, a wound
+                // pcurve, the kernel's trim) more than PROVED_GAP_FACTOR times the tolerance it
+                // was made to off: past that, what the gap says is the edge's own distance from
+                // the surface (a helix of Bezier arcs that sags inside its cylinder by 37 times
+                // the fit). Within it, it is the fit's slack between the points it was checked
+                // at, which the raise covers and which says nothing about the file (#35256:
+                // 39-tee-pipe's intersection edge, its trim on the cylinder's form proved 2.87e-5
+                // mm off when fitted to 2e-5, the pcurve the export wrote within 5.8e-6 of it).
+                let made_slack = !producers && gap <= PROVED_GAP_FACTOR * self.pcurve_tolerance();
+                let noted = self.raised_edges.contains(&e) || (!made_slack && EDGE_GAP_MARGIN * gap > tolerance);
                 self.cover_edge(e, gap, margin)?;
                 if !noted {
                     self.raised_edges.remove(&e);
@@ -2551,7 +2560,7 @@ impl<'t> Assembly<'t> {
         // On a surface that closes on itself a pcurve may run past the seam by its fit's
         // rounding while the uses beside it end on it: put on the range ([`onto_seam`]).
         onto_seam(&surface, &edge_loops, &mut pcs);
-        self.raise_edges(&surface, &edge_loops, &pcs)?;
+        self.raise_edges(&surface, &edge_loops, &pcs, took_given)?;
         // Signed areas of the loops that close in (u, v).
         let periods = natural_periods(&surface);
         // Each use starts near where the one before it ends, along a bounded direction that
