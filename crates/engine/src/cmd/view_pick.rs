@@ -384,6 +384,7 @@ fn component_names(s: &Session) -> BTreeMap<String, String> {
 #[cfg(test)]
 pub(crate) mod tests {
     use serde_json::{Value, json};
+    use solidcraft_doc::ids::ObjectId;
 
     use crate::Session;
 
@@ -477,7 +478,7 @@ pub(crate) mod tests {
         // local (0, 0.2, 20) -> origin+(0,0.2,20) = (100, 0.2, 20) -> world (-0.2, 110, 20).
         let rot_z90 = [[0.0, 1.0, 0.0, 0.0], [-1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 10.0, 0.0, 1.0]];
         let cloud = PointCloud {
-            id: 1,
+            id: ObjectId::numbered(1),
             name: "Scan".into(),
             file: "scan.ply".into(),
             origin: Vec3::new(100.0, 0.0, 0.0),
@@ -571,7 +572,7 @@ pub(crate) mod tests {
         // (depth 7) and still hides a scan point embedded at z = 28 (depth 4).
         {
             let mut embedded = s.doc.point_clouds[0].clone();
-            embedded.id = 2;
+            embedded.id = ObjectId::numbered(2);
             embedded.name = "Embedded".into();
             embedded.origin = Vec3::ZERO;
             embedded.transform = solidcraft_doc::IDENTITY;
@@ -628,7 +629,7 @@ pub(crate) mod tests {
         // Back wall directly on ray axis:
         //   idx 2: (0.0, 0, 10.0)  — on ray axis (depth 40.0), outside front band
         let cloud = PointCloud {
-            id: 2,
+            id: ObjectId::numbered(2),
             name: "Slant".into(),
             file: "slant.ply".into(),
             origin: Vec3::ZERO,

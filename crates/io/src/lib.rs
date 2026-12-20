@@ -154,6 +154,7 @@ pub use point_cloud::MAX_POINT_CLOUD_BYTES;
 pub use point_cloud::is_ply_path;
 pub use point_cloud::is_point_cloud_path;
 pub use point_cloud::read_point_cloud;
+pub mod processes;
 pub mod safe_write;
 pub mod safe_zip;
 pub mod sdf;
@@ -254,6 +255,7 @@ pub use step_pmi::PmiReport;
 pub use svg::CurveWarning;
 pub use svg::SVG_DEFAULT_DPI;
 pub use svg::SvgDrawing;
+pub use svg::SvgLeftOut;
 pub use svg::decode_svg;
 pub use svg::read_svg;
 pub use svg::read_svg_drawing;
@@ -421,6 +423,10 @@ pub enum IoError {
     Empty,
     #[error("{0}")]
     Invalid(String),
+    /// Read as a design, a file that is none at all (not text, or text that is no JSON object):
+    /// what the design reader said of it, which tells a user nothing about the file.
+    #[error("{0}")]
+    NotADesign(String),
     #[error(transparent)]
     Kernel(#[from] solidcraft_kernel::KernelError),
     #[error(transparent)]
@@ -2002,11 +2008,15 @@ pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, m
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
     let mut products = vec![ExportProduct {
+        part_number: meta.part_number().unwrap_or_default().into(),
+        revision: meta.revision().unwrap_or_default().into(),
         name: name.to_string(),
         bodies: Vec::new(),
         children: bodies.iter().enumerate().map(|(i, b)| (i + 1, solidcraft_doc::IDENTITY, b.name.clone())).collect(),
     }];
     products.extend(bodies.into_iter().map(|b| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: b.name.clone(),
         bodies: vec![ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }],
         children: Vec::new(),
@@ -2392,6 +2402,8 @@ pub fn export(state: &ModelState, bodies: &[String], format: Format, name: &str)
 /// and description (#1015).
 fn step_header(file_name: String, meta: &Metadata) -> solidcraft_kernel::StepHeader {
     solidcraft_kernel::StepHeader {
+        part_number: meta.part_number().unwrap_or_default().into(),
+        revision: meta.revision().unwrap_or_default().into(),
         file_name,
         author: header_line(meta.author()),
         organization: header_line(meta.organization()),
@@ -2751,10 +2763,22 @@ pub fn step_assembly_from(
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let mut index: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
     index.insert(0, 0);
-    let mut products = vec![ExportProduct { name: doc.name.clone(), bodies: Vec::new(), children: Vec::new() }];
+    let mut products = vec![ExportProduct {
+        part_number: doc.metadata.part_number().unwrap_or_default().into(),
+        revision: doc.metadata.revision().unwrap_or_default().into(),
+        name: doc.name.clone(),
+        bodies: Vec::new(),
+        children: Vec::new(),
+    }];
     for c in &doc.components {
         index.insert(c.id, products.len());
-        products.push(ExportProduct { name: c.name.clone(), bodies: Vec::new(), children: Vec::new() });
+        products.push(ExportProduct {
+            part_number: c.metadata.part_number().unwrap_or_default().into(),
+            revision: c.metadata.revision().unwrap_or_default().into(),
+            name: c.name.clone(),
+            bodies: Vec::new(),
+            children: Vec::new(),
+        });
     }
     let framed: Vec<Option<solidcraft_kernel::Body>> = local
         .bodies
@@ -2908,15 +2932,15 @@ impl<'d> Posed<'d> {
                 "the design has more posed arrangements than a STEP assembly can hold: make fewer occurrences flexible".into(),
             ));
         }
-        let (name, bodies) = {
+        let (name, bodies, part_number, revision) = {
             let plain = products.get(shared).ok_or_else(lost)?;
             let of =
                 matter.first().and_then(|posed| self.doc.occurrences.iter().find(|o| o.id == *posed)).map(|o| o.name.as_str()).unwrap_or_default();
             let bodies = plain.bodies.iter().map(|b| solidcraft_kernel::ExportBody { name: b.name.clone(), body: b.body, color: b.color }).collect();
-            (format!("{} ({of})", plain.name), bodies)
+            (format!("{} ({of})", plain.name), bodies, plain.part_number.clone(), plain.revision.clone())
         };
         let at = products.len();
-        products.push(solidcraft_kernel::ExportProduct { name, bodies, children: Vec::new() });
+        products.push(solidcraft_kernel::ExportProduct { part_number, revision, name, bodies, children: Vec::new() });
         self.made.insert((component, key), at);
         let inner: Vec<&'d solidcraft_doc::Occurrence> = self.children.get(&component).cloned().unwrap_or_default();
         let mut children = Vec::with_capacity(inner.len());
@@ -2953,12 +2977,19 @@ pub fn read_design(bytes: &[u8]) -> Result<Document> {
             "this is a DWG file, which SolidCraft can't read: export the model as STEP and open that, or the drawing as DXF and use Insert DXF in a sketch".into(),
         ));
     }
-    let s = std::str::from_utf8(bytes).map_err(|_| IoError::Invalid("design file is not UTF-8 JSON".into()))?;
+    let s = std::str::from_utf8(bytes).map_err(|_| IoError::NotADesign("design file is not UTF-8 JSON".into()))?;
     // Only a file that isn't a design pays for asking whether it is a drawing.
     Document::from_json(s).map_err(|e| match file_kind(bytes) {
         Ok(FileKind::Drawing) => IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()),
+        _ if !starts_as_json_object(s) => IoError::NotADesign(e.to_string()),
         _ => e.into(),
     })
+}
+
+/// Whether text begins as a JSON object does: a brace, then a key, the closing brace or the end.
+/// A design cut short or damaged further on still does; a web page or an RTF document does not.
+fn starts_as_json_object(text: &str) -> bool {
+    text.trim_start().strip_prefix('{').is_some_and(|rest| matches!(rest.trim_start().chars().next(), None | Some('"' | '}')))
 }
 
 /// A design an importer plugin wrote from a file the user chose. It is already in memory, so the
@@ -2994,12 +3025,15 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
     // with "solid" too); ASCII when the text has facets.
     let count = bytes.get(80..84).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
     let binary_size = count.is_some_and(|n| bytes.len() == 84 + n.saturating_mul(50));
-    let head = String::from_utf8_lossy(bytes.get(..bytes.len().min(512)).unwrap_or_default()).to_string();
-    let ascii = !binary_size && head.trim_start().starts_with("solid") && String::from_utf8_lossy(bytes).contains("facet");
+    // A text file saved as "UTF-8 with BOM" (Windows Notepad) starts with the byte order mark,
+    // which is not whitespace (#33776). The binary test above reads the file as it is.
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let head = String::from_utf8_lossy(text.get(..text.len().min(512)).unwrap_or_default()).to_string();
+    let ascii = !binary_size && head.trim_start().starts_with("solid") && String::from_utf8_lossy(text).contains("facet");
     let mut tris = Vec::new();
     let ok = |v: &[f32; 3]| v.iter().all(|x| x.is_finite() && x.abs() < 1e9);
     if ascii {
-        let s = String::from_utf8_lossy(bytes);
+        let s = String::from_utf8_lossy(text);
         let mut cur: Vec<[f32; 3]> = Vec::new();
         for l in s.lines() {
             let mut it = l.split_whitespace();
@@ -3351,6 +3385,12 @@ mod tests {
         ascii.extend(b"facet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\n");
         ascii.extend(b"facet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex nan 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid\n");
         assert_eq!(read_stl(&ascii).unwrap().len(), 1);
+        // The same text saved with a UTF-8 byte order mark (#33776), and with one before the
+        // leading whitespace.
+        for bom in [&b"\xEF\xBB\xBF"[..], b"\xEF\xBB\xBF \n"] {
+            let marked = [bom, &ascii[..]].concat();
+            assert_eq!(read_stl(&marked).unwrap().len(), 1);
+        }
         for b in [&b""[..], b"solid", &[0u8; 83], &[0xff; 200], &cube_stl(&[], b"x", Some(u32::MAX), [0.0; 3])[..]] {
             let r = std::panic::catch_unwind(|| read_stl(b).map(|t| t.len()));
             assert!(r.is_ok());
@@ -3840,12 +3880,16 @@ mod tests {
         let post = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
         let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
         let part = |name: &str, label: &str, body| ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: name.into(),
             bodies: vec![ExportBody { name: label.into(), body, color: None }],
             children: Vec::new(),
         };
         let products = vec![
             ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Frame".into(),
                 bodies: Vec::new(),
                 children: vec![(1, at(0.0), "Plate-1".into()), (2, at(20.0), "Post-1".into()), (2, at(30.0), "Post-2".into())],
@@ -3901,7 +3945,7 @@ mod tests {
             assert_eq!(step_import_feature_named(text.as_bytes(), "frame.step", choice).unwrap().name, "Frame");
         }
         // A product the file leaves unnamed says nothing: its bodies keep the solid's name.
-        let unnamed = text.replace("PRODUCT('Plate','Plate',", "PRODUCT('(unnamed)','(unnamed)',");
+        let unnamed = text.replace("PRODUCT('','Plate',", "PRODUCT('(unnamed)','(unnamed)',");
         assert_eq!(names(&unnamed, StepNames::Product), ["Cut-Extrude3", "Post", "Post"]);
         // A part file has no occurrence: the instance choice gives the product's name.
         let (_, m) = model();

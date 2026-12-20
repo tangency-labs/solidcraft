@@ -92,8 +92,9 @@ design. Exporting the whole design adds a level above that component. To keep th
 depth across repeated imports and exports, call `file.export_step` with
 `{"path": "assembly.step", "structure": "component"}`. This writes the component as the root,
 keeping the placements and shared parts inside it. The design must have just one top-level
-occurrence, with no rotation or translation, and no bodies outside it. Omit `bodies`, face names
-and PMI for this export.
+occurrence, with no rotation or translation, and no bodies outside it. Omit `bodies`, face names,
+named selections and PMI for this export. It writes every body of the component, so with
+`visible_only` it is refused while a body is hidden.
 
 To let another CAD program pick each body as a separate part, call `file.export_step` with
 `{"path": "parts.step", "structure": "products"}`. Each placed body becomes a product with
