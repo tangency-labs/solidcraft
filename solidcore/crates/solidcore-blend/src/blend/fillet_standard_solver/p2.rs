@@ -5009,14 +5009,16 @@ mod tests {
             let mut uv_left = line(Vec3::ZERO, Vec3::Y);
             let mut uv_right = line(Vec3::ZERO, Vec3::X);
             let mut ordinary_centre = centre.copy();
+            let mut ordinary_left = left.copy();
+            let mut ordinary_right = right.copy();
             let ordinary = fsg
                 .create_surface(
                     &k,
                     tolerance,
                     FilletSolverType::ConstRadius,
                     &mut ordinary_centre,
-                    &mut left.copy(),
-                    &mut right.copy(),
+                    &mut ordinary_left,
+                    &mut ordinary_right,
                 )
                 .unwrap();
             let (surface, pieces) = FilletSurfaceGenerator::Circular(fsg)
@@ -5038,6 +5040,12 @@ mod tests {
                 panic!("expected the ordinary circular skin");
             };
             assert_eq!(skin.gw_nurb().unwrap(), ordinary.gw_nurb().unwrap());
+            assert_eq!(
+                centre.gw_nurb().unwrap(),
+                ordinary_centre.gw_nurb().unwrap()
+            );
+            assert_eq!(left.gw_nurb().unwrap(), ordinary_left.gw_nurb().unwrap());
+            assert_eq!(right.gw_nurb().unwrap(), ordinary_right.gw_nurb().unwrap());
         }
     }
 
