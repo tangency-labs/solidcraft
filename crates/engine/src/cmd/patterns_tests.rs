@@ -10927,6 +10927,94 @@ fn chamfer_pattern_requires_matching_edges() {
     assert!(warning.contains("Lip copy 2 skipped") && warning.contains("Lip copy 3 skipped"), "{warning}");
 }
 
+/// The issue's plate: 120 x 80 x 4 with 8 x 8 slots at a 16 mm pitch (six by three), and `Lip`, a
+/// 1 mm chamfer round the first slot's top. Returns the session and the volume the chamfer takes off.
+fn slotted_plate_with_a_chamfered_slot() -> (Session, f64) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":120,"width":80,"height":4,"corner":[0,0,0]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
+    run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"features":["Cut"],"dir1":[1,0,0],"count1":6,"spacing1":16,"dir2":[0,1,0],"count2":3,"spacing2":22}),
+    );
+    let plate = volume(&mut s);
+    run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+    let removed = plate - volume(&mut s);
+    assert!(removed > 0.0);
+    (s, removed)
+}
+
+/// A Pattern placed before the chamfer it copies has no run of that chamfer to compare with: its
+/// picks are checked against the plate the copies land on, where they lie on the first slot's
+/// edges. At the issue's 20 mm pitch copies 2 and 3 are skipped and named, not cut on the nearest
+/// edges; at the slots' 16 mm pitch all three slots are chamfered.
+#[test]
+fn a_chamfer_pattern_placed_before_its_chamfer_still_skips_copies_whose_edges_do_not_match() {
+    for (pitch, skipped) in [(20, true), (16, false)] {
+        let (mut s, removed) = slotted_plate_with_a_chamfered_slot();
+        let chamfered = volume(&mut s);
+        let lip = s.doc.features.iter().position(|f| f.name == "Lip").unwrap();
+        run(&mut s, "timeline.rollback", json!({"position": lip}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features":["Lip"],"dir1":[1,0,0],"count1":3,"spacing1":pitch,"name":"Copies"}));
+        run(&mut s, "timeline.rollback", json!({}));
+        let copies = s.doc.find_feature("Copies").unwrap().id;
+        let lip = s.doc.find_feature("Lip").unwrap().id;
+        assert!(
+            s.doc.features.iter().position(|f| f.id == copies) < s.doc.features.iter().position(|f| f.id == lip),
+            "the pattern is ahead of its chamfer"
+        );
+        let result = s.model.result(copies).unwrap();
+        assert!(result.error.is_none(), "{pitch} mm: {:?}", result.error);
+        let warning = result.warning.clone().unwrap_or_default();
+        if skipped {
+            for copy in [2, 3] {
+                assert!(warning.contains(&format!("Lip copy {copy} skipped: copied edges do not match")), "{warning}");
+            }
+            assert!((volume(&mut s) - chamfered).abs() < 1e-8, "only the original chamfer is cut");
+        } else {
+            assert!(warning.is_empty(), "{warning}");
+            assert!((volume(&mut s) - (chamfered - 2.0 * removed)).abs() < 1e-8, "three congruent chamfers");
+        }
+    }
+}
+
+/// A Mirror of a chamfer has no original of its own to keep: when its mirrored picks land on a slot
+/// whose edges are 1 mm out from the mirrored slot's (a 10 x 10 slot where the 8 x 8 one would be),
+/// it is refused naming the chamfer, and the design is unchanged. Onto a slot that matches it
+/// builds: two congruent chamfers.
+#[test]
+fn a_mirrored_chamfer_onto_a_slot_that_does_not_match_is_refused() {
+    for (other, matches) in [([[103, 9], [113, 19]], false), ([[104, 10], [112, 18]], true)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length":120,"width":40,"height":4,"corner":[0,0,0]}));
+        for (name, [p0, p1]) in [("Slot", [[8, 10], [16, 18]]), ("Other", other)] {
+            run(&mut s, "sketch.create", json!({"plane":"XY","name":name}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0":p0,"p1":p1}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"sketch":name,"profiles":[0],"distance":4,"operation":"cut","name":format!("{name} cut")}));
+        }
+        run(&mut s, "construct.plane.offset", json!({"base":"YZ","offset":60,"name":"Mid"}));
+        let plate = volume(&mut s);
+        run(&mut s, "solid.chamfer", json!({"edges":[[12,10,4],[16,14,4],[12,18,4],[8,14,4]],"distance":1,"name":"Lip"}));
+        let chamfered = volume(&mut s);
+        let features = s.doc.features.len();
+        let mirrored = s.execute("solid.mirror", &json!({"features":["Lip"],"plane":"Mid"}));
+        if matches {
+            mirrored.unwrap();
+            assert!((volume(&mut s) - (plate - 2.0 * (plate - chamfered))).abs() < 1e-8, "two congruent chamfers");
+        } else {
+            let why = mirrored.unwrap_err().to_string();
+            assert!(why.contains("Lip has no edge at (108.000, 10.000, 4.000) to chamfer, the mirrored position of its edge"), "{why}");
+            assert_eq!(s.doc.features.len(), features, "nothing is added");
+            assert!((volume(&mut s) - chamfered).abs() < 1e-8, "the plate is unchanged");
+        }
+    }
+}
+
 /// A 15.5 mm blend pitch misses slots placed at 184/11 mm by 1.22727 mm.
 /// The copy must be rejected by the edge preflight, before chamfer fitting.
 #[test]

@@ -30439,7 +30439,7 @@ fn replay_planned(
             // its picked points.
             let found = st.blend_edges.get(&src.id).cloned().unwrap_or_else(|| crate::plain(edges));
             let mut seed_ready = false;
-            let mut has_seed = false;
+            let mut seed_exact = false;
             let mut seed_picks = Vec::new();
             // Preflight every placement against the input topology before any blend can
             // mutate it. Each target index is built only once for this source evaluation.
@@ -30506,30 +30506,50 @@ fn replay_planned(
                 // same for every copy: found once per feature, not once per copy.
                 if !seed_ready {
                     seed_ready = true;
-                    if let Some((_, before, _)) = inputs.history.seed_inputs(vals, src) {
-                        has_seed = true;
-                        for source_pick in &found {
-                            let source_body = blend_target(before, &None, &[*source_pick])?;
-                            let source = &before.bodies.get(source_body).ok_or_else(|| DocError::Invalid("missing blend source body".into()))?.body;
-                            let boxes = match source_boxes.entry(source_body) {
-                                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-                                std::collections::hash_map::Entry::Vacant(e) => e.insert(source.edge_boxes()?),
-                            };
-                            seed_picks.push(match nearest_edge_exact(source, boxes, *source_pick)? {
-                                Some((se, sd)) => Some((source, se, sd, kernel::edge_geometry(source, &[se])?)),
-                                None => None,
-                            });
-                        }
+                    // A source that ran is checked against its own input edges. One that has
+                    // not (a source later in the timeline than this copy, or one skipped, unkept
+                    // or failed) is checked against the model before it in the timeline, else
+                    // against the copies' own inputs: a pick that lies on an edge there (within
+                    // the copied-edge tolerance) is checked as a seed's is, and one that does not
+                    // is left unchecked, as main leaves it.
+                    let (seed_state, exact) = match inputs.history.seed_inputs(vals, src) {
+                        Some((_, before, _)) => (before, true),
+                        None => (inputs.before(sources, src).unwrap_or(&*st), false),
+                    };
+                    seed_exact = exact;
+                    for source_pick in &found {
+                        let source_body = match blend_target(seed_state, &None, &[*source_pick]) {
+                            Ok(body) => body,
+                            Err(e) if exact => return Err(e),
+                            Err(_) => {
+                                seed_picks.push(None);
+                                continue;
+                            }
+                        };
+                        let source = &seed_state.bodies.get(source_body).ok_or_else(|| DocError::Invalid("missing blend source body".into()))?.body;
+                        let boxes = match source_boxes.entry(source_body) {
+                            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                            std::collections::hash_map::Entry::Vacant(e) => e.insert(source.edge_boxes()?),
+                        };
+                        let on_edge = |sd: f64| {
+                            let size = source.size();
+                            sd <= cad_geom::vector::copied_edge_tolerance(source.tolerance(), source.tolerance(), size, (*source_pick).into())
+                        };
+                        seed_picks.push(match nearest_edge_exact(source, boxes, *source_pick)? {
+                            Some((se, sd)) if exact || on_edge(sd) => Some((source, se, sd, kernel::edge_geometry(source, &[se])?)),
+                            _ => None,
+                        });
                     }
                 }
                 let mut missing = false;
-                if has_seed {
+                {
                     for (ti, idx) in &groups {
                         let target = &st.bodies.get(*ti).ok_or_else(|| DocError::Invalid("missing blend copy body".into()))?.body;
                         for i in idx {
                             let copy_pick = *moved_all.get(*i).ok_or_else(|| DocError::Invalid("missing blend copy pick".into()))?;
                             let Some(Some((source, se, sd, sg))) = seed_picks.get(*i) else {
-                                missing = true;
+                                // Unchecked without a seed: blended as before.
+                                missing |= seed_exact;
                                 continue;
                             };
                             let boxes = match target_boxes.entry(*ti) {
@@ -30593,8 +30613,11 @@ fn replay_planned(
             // Refuse a replay that blends nothing. A pattern includes its already
             // blended original even when every translated copy is skipped; a mirror
             // has only its reflected placement and must not silently become a no-op.
+            // A pattern whose source has not run (placed before it in the timeline) or did not
+            // blend keeps its warnings: the source's own row shows whether it blends.
             if approved.is_empty()
                 && !already_blended
+                && (seed_exact || matches!(f.kind, FeatureKind::Mirror { .. }))
                 && let Some(p) = first_missing
             {
                 return Err(copied_edge_missing(
