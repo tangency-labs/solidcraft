@@ -1164,7 +1164,7 @@ fn cone_rim_round_lands_on_bore_rim() {
             }
             let measured = run(&mut s, "inspect.measure", json!({}));
             assert_eq!(measured["body_count"], 1);
-            assert_eq!(s.model.state().body("A").unwrap().body.record().shells.len(), 1);
+            assert_eq!(s.model.state().body("A").unwrap().body.try_record().unwrap().shells.len(), 1);
             let actual = valid_volume(&mut s, "A");
             // The disjoint foot round adds the integral of
             // pi*((23.2-sqrt(16-t²))²-(19.1-0.225*t)²), t=-4..-36/41.
@@ -1210,7 +1210,7 @@ fn issue29970_command_rounds_in_reversed_foot_order() {
             let measured = run(&mut s, "inspect.measure", json!({"bodies":["A"]}));
             assert_eq!(measured["body_count"], 1, "axis={axis}, foot_order={foot_order}");
             assert_eq!(measured["bodies"][0]["closed"], true, "axis={axis}, foot_order={foot_order}");
-            assert_eq!(s.model.state().body("A").unwrap().body.record().shells.len(), 1);
+            assert_eq!(s.model.state().body("A").unwrap().body.try_record().unwrap().shells.len(), 1);
             let actual = valid_volume(&mut s, "A");
             // Before rounding: pi*(40²*8 + 24*(20²+20*14.6+14.6²)/3
             // - 12.2²*32) = 15278.4*pi. The top rolling circle has centre
