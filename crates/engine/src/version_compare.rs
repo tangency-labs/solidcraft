@@ -423,7 +423,7 @@ pub fn compare_versions(a: &[MeshData], b: &[MeshData], tolerance: Option<f64>) 
     Ok(VersionCompare { pieces, bodies: rows, tolerance: tol, limited, warnings: Vec::new() })
 }
 
-/// Compares two design files' bytes (`.solidcraft` containers or plain JSON designs) with
+/// Compares two design files' bytes (containers or plain JSON designs) with
 /// [`compare_versions`], all of it stopped once `time_limit` has passed. Each side uses the
 /// preview its file keeps when this build wrote it, or else the design read and evaluated here,
 /// with the model its file keeps when that is this design's. Nothing is opened for editing, saved
@@ -463,7 +463,7 @@ fn design_meshes(bytes: &[u8], label: &str) -> Result<(Vec<MeshData>, Vec<String
     let failed: Vec<&str> = s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.as_str()).collect();
     let mut warnings = Vec::new();
     if !failed.is_empty() {
-        warnings.push(format!("version {label}: {} doesn't rebuild here, so its bodies are left out", failed.join(", ")));
+        warnings.push(format!("version {label}: features that don't rebuild here, so their bodies are left out: {}", failed.join(", ")));
     }
     let world = s.world_state().map_err(|e| format!("version {label}: {e}"))?;
     let mut meshes = Vec::with_capacity(world.bodies.len());
