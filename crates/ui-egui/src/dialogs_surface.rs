@@ -1677,8 +1677,12 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             let (body, faces) = body_and_faces(items(inputs, 0))?;
             let cmd = if matches!(k, Surf::Unstitch) { "surface.unstitch" } else { "surface.reverse_normal" };
             let mut p = json!({"body": body, "faces": faces});
-            // Edges an Unstitch opens, kept from the feature (Edit Feature).
-            if let (Surf::Unstitch, Some(edges)) = (k, extra.get("edges")) {
+            // Edges an Unstitch opens, kept from the feature (Edit Feature): on the body they were
+            // picked on, while no faces are picked instead.
+            if let (Surf::Unstitch, Some(edges)) = (k, extra.get("edges"))
+                && p["faces"].as_array().is_none_or(Vec::is_empty)
+                && extra.get("edges_body") == Some(&p["body"])
+            {
                 p["edges"] = edges.clone();
             }
             (cmd, p)
@@ -2309,12 +2313,15 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             return Some((Kind::Surface(k), ins, extra));
         }
         FeatureKind::Unstitch { body, faces, .. } | FeatureKind::ReverseNormal { body, faces } => {
-            // Edges an Unstitch opens have no box: they are kept, where they are shown, and sent
-            // back unchanged.
+            // Edges an Unstitch opens have no box: they are kept where they are shown on their
+            // body (kept in its frame, as its faces are) and sent back unchanged while the body
+            // stays the one picked and no faces are picked in their place.
             if let FeatureKind::Unstitch { edges, .. } = kind
                 && !edges.is_empty()
             {
-                kept.insert("edges".into(), Value::Array(edges.iter().map(shown).collect()));
+                let on_body = body_frame(s, body.as_ref(), frame);
+                kept.insert("edges".into(), edges.iter().map(|p| pt(solidcraft_engine::doc::apply_point(&on_body, p.0))).collect());
+                kept.insert("edges_body".into(), json!(body.to_string()));
             }
             let sels: Vec<Sel> = if faces.is_empty() {
                 vec![Sel::Body { name: body.to_string() }]
