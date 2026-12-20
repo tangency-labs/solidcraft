@@ -10852,6 +10852,71 @@ fn combine_cut_offset_round_edges() {
     assert_eq!(saved["offset_edges"], "round", "{saved}");
 }
 
+/// Regression for #34848: when `solid.combine` cuts with a clearance offset whose grown tool body
+/// fails the kernel validity check, the cut must refuse with a message naming the offset and the
+/// tool body rather than leaving the target unchanged with "the cut removes no material; check
+/// that the tool bodies overlap".
+#[test]
+fn combine_cut_offset_round_invalid_tool_is_refused_naming_offset() {
+    let build = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"diameter": 64, "height": 70, "base": [0, 0, 36], "name": "Ring", "body_name": "Band"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"diameter": 55, "height": 110, "base": [0, 0, 34], "operation": "cut", "targets": ["Band"], "name": "Bore"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-40, -7.5, 31], "length": 20, "width": 15, "height": 120, "operation": "intersect", "targets": ["Band"], "name": "Trim"}),
+        );
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "ArmSketch"}));
+        run(
+            &mut s,
+            "sketch.line",
+            json!({"points": [[-28.6264, -36.3648], [1.6885, -30.6], [24, -30.6], [24, -26.6], [1.3115, -26.6], [-29.3736, -32.4352]], "closed": true}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 15, "direction": "symmetric", "operation": "join", "name": "Arm"}));
+        run(&mut s, "solid.box", json!({"corner": [-45, -20, 20], "length": 40, "width": 40, "height": 30, "name": "Target", "body_name": "Target"}));
+        s
+    };
+
+    // Control: without an offset, Band overlaps Target and cuts ~2416 mm^3 cleanly.
+    let mut without_offset = build();
+    run(
+        &mut without_offset,
+        "solid.combine",
+        json!({"target": "Target", "tools": ["Band"], "operation": "cut", "keep_tools": true, "name": "Direct cut"}),
+    );
+    let direct_vol = solidcraft_kernel::measure(&without_offset.model.state().body("Target").unwrap().body).unwrap().volume;
+    assert!(direct_vol < 46_000.0, "Band must overlap Target without offset, got volume {direct_vol}");
+
+    // With a 0.5 mm round offset: either a valid grown tool cuts material from Target, or the
+    // invalid grown tool is refused naming the offset and `Band` (never silently leaving Target
+    // at 48000 mm^3 with "the cut removes no material").
+    let mut s = build();
+    let res = s.execute(
+        "solid.combine",
+        &json!({"target": "Target", "tools": ["Band"], "operation": "cut", "keep_tools": true, "offset": "0.5", "offset_edges": "round", "name": "Clearance cut"}),
+    );
+    match res {
+        Ok(val) => {
+            let vol = solidcraft_kernel::measure(&s.model.state().body("Target").unwrap().body).unwrap().volume;
+            assert!(
+                vol < direct_vol,
+                "if the 0.5 mm round offset cut succeeds it must remove more material than the un-offset cut ({direct_vol:.2}), got {vol:.2} (reply={val})"
+            );
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            assert!(msg.contains("offset") && msg.contains("Band"), "refusal must name the offset and tool body `Band`, got: {msg}");
+            assert!(!msg.contains("removes no material"), "must not blame tool overlap when the grown offset failed: {msg}");
+        }
+    }
+}
+
 /// A 100 × 60 × 10 plate with a 4 mm pilot hole at (`hx`, 20), and a 10 mm pin 30 tall standing far
 /// off at (200, 200). The pin is kept, so a Combine cut with a placement shows where its copy went.
 fn plate_and_far_pin() -> Session {
