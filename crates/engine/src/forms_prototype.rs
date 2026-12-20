@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 pub(crate) mod draft;
+pub mod edit_face_preview;
 mod extrusion_preview;
 mod freeze;
 mod objects;
