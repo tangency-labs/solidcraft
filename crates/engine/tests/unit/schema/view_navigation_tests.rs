@@ -1023,7 +1023,11 @@ fn the_render_stage_takes_one_of_the_four_stages() {
     for level in [ParamCheck::Off, ParamCheck::Warn] {
         let mut checked = crate::schema::tests::session_at(level);
         let e = checked.execute("view.render_stage", &not_a_name).err().unwrap_or_else(|| panic!("{not_a_name} runs with the check {level:?}"));
-        assert_eq!(e.to_string(), "invalid parameters for `view.render_stage`: expected look, light, frame or output (got 3)", "{not_a_name}");
+        assert_eq!(
+            e.to_string(),
+            "invalid parameters for `view.render_stage`: `stage`: expected look, light, frame or output (got 3)",
+            "{not_a_name}"
+        );
     }
     let e = crate::schema::tests::session_at(ParamCheck::Strict).execute("view.render_stage", &not_a_name);
     let e = e.err().unwrap_or_else(|| panic!("{not_a_name} runs in strict"));

@@ -445,12 +445,25 @@ pub(crate) fn reword_raw_serde(contract: Option<&dyn Contract>, p: &Value, msg: 
     if !is_raw_serde(&msg) {
         return msg;
     }
-    let Some(issue) = contract.and_then(|c| c.check(p).into_iter().next()) else {
+    let mut issues = contract.map(|c| c.check(p)).unwrap_or_default();
+    // A required key the handler names is the issue to put in words, not an unknown key that the
+    // contract lists before it: the caller would fix the typo and meet the missing key next.
+    let missing = msg.strip_prefix(HANDLER_PREFIX).unwrap_or(&msg).strip_prefix("missing field `").and_then(|r| r.split('`').next());
+    let at = missing.and_then(|f| issues.iter().position(|i| i.path == f || i.message.contains(&format!("missing field `{f}`")))).unwrap_or(0);
+    let Some(issue) = (at < issues.len()).then(|| issues.swap_remove(at)) else {
         // The contract has no quarrel (it leaves a required key to the handler): at least say which key.
         return raw_in_words("", msg.strip_prefix(HANDLER_PREFIX).unwrap_or(&msg)).unwrap_or(msg);
     };
     let message = if is_raw_serde(&issue.message) { raw_in_words(&issue.path, &issue.message).unwrap_or(issue.message) } else { issue.message };
-    let given = (!issue.path.is_empty() && !issue.path.contains(['.', '[']))
+    // A contract's own sentence ("expected look, light or frame") keeps no path: the parameter is named first.
+    // A path cut at 64 bytes ends in `…` and is not a key of `p`, so no value is read from it.
+    let truncated = issue.path.ends_with('…');
+    let message = if !issue.path.is_empty() && !truncated && !message.contains(issue.path.as_str()) && !message.ends_with("is required") {
+        format!("`{}`: {message}", issue.path)
+    } else {
+        message
+    };
+    let given = (!issue.path.is_empty() && !truncated && !issue.path.contains(['.', '[']))
         .then(|| p.get(&issue.path))
         .flatten()
         .filter(|_| !message.ends_with("is required"));
