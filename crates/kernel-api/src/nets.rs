@@ -196,7 +196,8 @@ pub struct GapOutlier {
     pub along_run: bool,
 }
 
-/// Which index two neighbouring lines of a net differ in.
+/// Which index two neighbouring lines of a net differ in; for a knot ([`KnotTimes`]), which knot
+/// vector it is in (`U`: the u knots).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NetDirection {
     /// Two u indices: the run goes along v.
@@ -301,10 +302,20 @@ pub struct NetCheck {
     pub knots: KnotCheck,
 }
 
+/// A knot value of a face's u or v knot vector, on the face's own parameters (as
+/// [`FaceNet::knots`] reads them), and how many times it is inserted or removed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct KnotTimes {
+    pub along: NetDirection,
+    pub value: f64,
+    /// At least 1.
+    pub times: usize,
+}
+
 /// How one face's control net is edited ([`ControlNets::edit_nets`]). Every edit keeps the body's
 /// topology (its faces, edges, vertices and loops, in their order) and changes the surfaces of the
 /// faces it names; only how a face's new surface is made differs from one edit to the next.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum NetEdit {
     /// The face's surface refitted to `degree` along u and v, with `spans` spans of one length
@@ -316,10 +327,22 @@ pub enum NetEdit {
         /// The spans along u and v, each at least 1.
         spans: [usize; 2],
     },
+    /// The knots inserted in order: the same surface on more control points (it moves by rounding
+    /// only, within [`EditLimits::tolerance`] by the kernel's certified bound). Each knot strictly
+    /// inside its knot vector, and in it at most the degree that way often after; the net at most
+    /// 4096 points each way.
+    InsertKnots { knots: Vec<KnotTimes> },
+    /// Knots removed, the surface kept only within [`EditLimits::tolerance`] by the kernel's
+    /// certified bound. `None`: every knot the kernel removes within the tolerance, as
+    /// [`ControlNets::check_net`] reports them ([`KnotCheck::Removable`]), refused when there is
+    /// none ([`NetEditRefused::NoneRemovable`]); `Some`: those knots, each as often as asked, in
+    /// order, refused past the tolerance with the bound they would need
+    /// ([`NetEditRefused::PastTolerance`]).
+    RemoveKnots { knots: Option<Vec<KnotTimes>> },
 }
 
 /// One face's edit: its index in the body's record and the edit.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct FaceEdit {
     pub face: usize,
     pub edit: NetEdit,
@@ -483,8 +506,17 @@ pub enum NetEditRefused {
     /// points, than the kernel takes, for one face or for the whole edit.
     #[error("the fit or its certificate would take {samples} points, more than the {max} it takes")]
     TooManySamples { samples: usize, max: usize },
+    /// A knot edit of a face on a rational surface: the kernel's certified bound compares a
+    /// rational surface with a polynomial one only, and a knot edit keeps the weights.
+    #[error("face {face} is on a rational surface, whose knot edits have no certified bound yet")]
+    RationalKnots { face: usize },
+    /// A removal of every removable knot ([`NetEdit::RemoveKnots`] with no list) found none within
+    /// the tolerance.
+    #[error("no knot of face {face} can be removed within the tolerance")]
+    NoneRemovable { face: usize },
     /// An argument the kernel refuses: a degree, span count or tolerance out of range, no face, a
-    /// face named twice.
+    /// face named twice, a knot not strictly inside its knot vector, inserted past the degree or
+    /// removed more often than it is there.
     #[error("{0}")]
     Argument(&'static str),
     /// The kernel has no control-net edits.
@@ -512,6 +544,8 @@ impl NetEditRefused {
             NetEditRefused::SideSplit { .. } => "side_split",
             NetEditRefused::ContinuityLost { .. } => "continuity_lost",
             NetEditRefused::TooManySamples { .. } => "too_many_samples",
+            NetEditRefused::RationalKnots { .. } => "rational",
+            NetEditRefused::NoneRemovable { .. } => "none_removable",
             NetEditRefused::Argument(_) => "argument",
             NetEditRefused::Unsupported => "unsupported",
             NetEditRefused::Failed(_) => "failed",
@@ -615,6 +649,8 @@ mod tests {
             NetEditRefused::SideSplit { face: 0, edge: 1 },
             NetEditRefused::ContinuityLost { edge: 1, before: 2, after: Some(0), angle_before_deg: 0.0, angle_after_deg: 3.0 },
             NetEditRefused::TooManySamples { samples: 10, max: 5 },
+            NetEditRefused::RationalKnots { face: 1 },
+            NetEditRefused::NoneRemovable { face: 1 },
             NetEditRefused::Argument("no face"),
             NetEditRefused::Unsupported,
             NetEditRefused::Failed("why".into()),

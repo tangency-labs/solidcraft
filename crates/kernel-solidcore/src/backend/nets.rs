@@ -5,13 +5,13 @@
 
 use solidcore_ops::continuity::ContinuityTolerances as OpsTolerances;
 use solidcore_ops::surface_cvs::{
-    CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceNet as OpsNet, FaceRebuild, GapTrend as OpsTrend,
-    KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape, RemovedKnot as OpsRemoved, edit_faces,
-    face_net_check, face_surface_net,
+    CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceMake, FaceNet as OpsNet, GapTrend as OpsTrend,
+    KnotCheck as OpsKnots, KnotSkip as OpsSkip, KnotTimes as OpsKnot, Make, NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape,
+    RemovedKnot as OpsRemoved, edit_faces_with, face_net_check, face_surface_net,
 };
 use solidcraft_kernel_api::nets::{
-    Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, NearPair,
-    NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetShape, RemovedKnot, RunGap,
+    Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, KnotTimes,
+    NearPair, NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetShape, RemovedKnot, RunGap,
 };
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
 
@@ -147,6 +147,8 @@ fn edit_refused(r: EditRefusal) -> NetEditRefused {
             NetEditRefused::ContinuityLost { edge, before: order(before), after: after.map(order), angle_before_deg, angle_after_deg }
         }
         EditRefusal::TooManySamples { samples, max } => NetEditRefused::TooManySamples { samples, max },
+        EditRefusal::RationalKnots { face } => NetEditRefused::RationalKnots { face },
+        EditRefusal::NoneRemovable { face } => NetEditRefused::NoneRemovable { face },
         EditRefusal::Argument(why) => NetEditRefused::Argument(why),
         // stopped work (cancelled, out of fuel) is passed on as stopped, not as a failure
         EditRefusal::Failed(e) if crate::body::ops_stopped(&e) => NetEditRefused::Stopped(e.to_string()),
@@ -205,16 +207,32 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
     if body.is_mesh() {
         return Err(NetEditRefused::Net { face: edits.first().map_or(0, |e| e.face), why: NetRefused::NoRecord });
     }
+    // the interface's knots as solidcore's
+    let knots = |k: &[KnotTimes]| -> Vec<OpsKnot> {
+        k.iter()
+            .map(|k| OpsKnot {
+                direction: match k.along {
+                    NetDirection::U => Direction::U,
+                    NetDirection::V => Direction::V,
+                },
+                value: k.value,
+                times: k.times,
+            })
+            .collect()
+    };
     let mut asked = Vec::with_capacity(edits.len());
     for e in edits {
-        match e.edit {
-            NetEdit::Rebuild { degree, spans } => asked.push(FaceRebuild { face: e.face, degree, spans }),
+        let make = match &e.edit {
+            NetEdit::Rebuild { degree, spans } => Make::Refit { degree: *degree, spans: *spans },
+            NetEdit::InsertKnots { knots: k } => Make::InsertKnots(knots(k)),
+            NetEdit::RemoveKnots { knots: k } => Make::RemoveKnots(k.as_deref().map(knots)),
             _ => return Err(NetEditRefused::Unsupported),
-        }
+        };
+        asked.push(FaceMake { face: e.face, make });
     }
     let ops_limits = limits(l);
     // under the job's stop token, so a cancelled build stops the edit at the kernel's next check
-    let made = crate::guard("net edit", || Ok(crate::watch::under_stop(|| edit_faces(body.record(), &asked, &ops_limits))))
+    let made = crate::guard("net edit", || Ok(crate::watch::under_stop(|| edit_faces_with(body.record(), &asked, &ops_limits))))
         .map_err(|e| NetEditRefused::Failed(e.to_string()))?;
     let (record, report) = made.map_err(edit_refused)?;
     let failed = |e: crate::KernelError| match e {

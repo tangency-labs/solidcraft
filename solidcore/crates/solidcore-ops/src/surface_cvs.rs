@@ -55,8 +55,9 @@ use solidcore::surface::side::BoxSide;
 mod edit;
 mod field;
 pub use edit::{
-    edit_faces, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport, FaceEdited, FaceRebuild,
-    NetShape, EDIT_MAX_SAMPLES,
+    edit_faces, edit_faces_with, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport,
+    FaceEdited, FaceMake, FaceRebuild, KnotTimes, Make, NetShape, EDIT_MAX_SAMPLES,
+    KNOT_MAX_POINTS,
 };
 pub use field::field_face;
 
@@ -2673,5 +2674,141 @@ mod tests {
         points[2][1][2] += 1.0;
         let check = face_net_check(&s, 0, 1000, 0.05).unwrap();
         assert_eq!(check.knots, KnotCheck::NoneRemovable, "{check:?}");
+    }
+
+    /// A knot edit of face 0 of a sheet, its edges free, no continuity kept.
+    fn knot_edit(
+        s: &Brep,
+        make: Make,
+        tolerance: f64,
+    ) -> std::result::Result<(Brep, EditReport), EditRefusal> {
+        let limits = EditLimits {
+            tolerance,
+            keep: None,
+        };
+        edit_faces_with(s, &[FaceMake { face: 0, make }], &limits)
+    }
+
+    /// `value` in u, `times` times.
+    fn in_u(value: f64, times: usize) -> KnotTimes {
+        KnotTimes {
+            direction: Direction::U,
+            value,
+            times,
+        }
+    }
+
+    /// #26034 step 4: inserting the knot 0.5 into the bicubic's u knots is Boehm's insertion into
+    /// a cubic Bézier (*The NURBS Book* §5.2, every alpha 1/2): the net `bicubic_refined` writes
+    /// down by hand, five rows on 0, 0, 0, 0, 0.5, 1, 1, 1, 1. The surface is the same, so its
+    /// certified bound is rounding, and the sheet's four edges stay free.
+    #[test]
+    fn an_inserted_knot_is_boehm_s_net_and_moves_nothing() {
+        let (after, report) =
+            knot_edit(&bicubic(), Make::InsertKnots(vec![in_u(0.5, 1)]), 1e-9).unwrap();
+        let f = report.faces[0];
+        assert_eq!(
+            (f.before.count, f.after.count),
+            ([4, 4], [5, 4]),
+            "{report:?}"
+        );
+        assert_eq!(f.after.degree, [3, 3]);
+        assert!(f.bound < 1e-12, "{f:?}");
+        assert!(
+            report.edges.iter().all(|e| e.kind == EdgeKind::Free),
+            "{report:?}"
+        );
+        let (made, hand) = (
+            face_net(&after, 0).unwrap(),
+            face_net(&bicubic_refined(), 0).unwrap(),
+        );
+        assert_eq!(made.knots, hand.knots);
+        for (a, b) in made.points.iter().zip(&hand.points) {
+            assert!((0..3).all(|k| (a[k] - b[k]).abs() <= 1e-12), "{a:?} {b:?}");
+        }
+    }
+
+    /// #26034 step 4: a removal of every removable knot takes out what `face_net_check` reports,
+    /// the same call: the refined bicubic back to 4 by 4 within rounding, after which the check
+    /// finds nothing to remove and a second removal is refused as having none.
+    #[test]
+    fn a_removal_takes_out_what_the_check_reports() {
+        let s = bicubic_refined();
+        let KnotCheck::Removable { count, .. } = face_net_check(&s, 0, 1000, 0.05).unwrap().knots
+        else {
+            panic!("the inserted knot is removable")
+        };
+        let (after, report) = knot_edit(&s, Make::RemoveKnots(None), 0.05).unwrap();
+        let f = report.faces[0];
+        assert_eq!(
+            (f.before.count, f.after.count),
+            ([5, 4], count),
+            "{report:?}"
+        );
+        assert!(f.bound < 1e-9, "{f:?}");
+        assert_eq!(
+            face_net_check(&after, 0, 1000, 0.05).unwrap().knots,
+            KnotCheck::NoneRemovable
+        );
+        assert_eq!(
+            knot_edit(&after, Make::RemoveKnots(None), 0.05).err(),
+            Some(EditRefusal::NoneRemovable { face: 0 })
+        );
+    }
+
+    /// #26034 step 4: a named knot is removed whatever it moves, and the certified bound then
+    /// keeps or refuses it. The refined bicubic with its inner point (2, 1) raised by d = 1:
+    /// removing 0.5 (single, cubic) solves for points 1 and 3 from their outer neighbours and
+    /// only checks point 2 (*The NURBS Book* A5.8), so the result is the unraised bicubic
+    /// exactly. The difference is d N2(u) B1(v) along z; refined to Bézier pieces, N2's
+    /// coefficients on 0, 0, 0, 0, 0.5, 0.5, 0.5, 1, 1, 1, 1 are (0, 0, 1/2, 1/2, 1/2, 0, 0)
+    /// (0.5 inserted twice, every alpha 1/2) and B1's are (0, 1, 0, 0), so the largest Bézier
+    /// control distance, the certified bound, is d / 2 = 0.5. Past a 0.05 tolerance it is
+    /// refused with that bound; within 1 it is made, 4 by 4.
+    #[test]
+    fn a_named_knot_past_the_tolerance_is_refused_with_its_bound() {
+        let mut s = bicubic_refined();
+        let Surface::Spline { points, .. } = &mut s.faces[0].surface else {
+            panic!("a spline sheet")
+        };
+        points[2][1][2] += 1.0;
+        let refused = knot_edit(&s, Make::RemoveKnots(Some(vec![in_u(0.5, 1)])), 0.05);
+        let Err(EditRefusal::PastTolerance { face: 0, bound }) = refused else {
+            panic!("refused past the tolerance: {refused:?}")
+        };
+        assert!((bound - 0.5).abs() <= 1e-9, "{bound}");
+        let (_, report) = knot_edit(&s, Make::RemoveKnots(Some(vec![in_u(0.5, 1)])), 1.0).unwrap();
+        let f = report.faces[0];
+        assert_eq!(f.after.count, [4, 4]);
+        assert!((f.bound - 0.5).abs() <= 1e-9, "{f:?}");
+    }
+
+    /// #26034 step 4: a knot edit's arguments are refused by name before anything is made.
+    #[test]
+    fn a_knot_edit_s_arguments_are_refused() {
+        let s = bicubic_refined();
+        let argument = |make: Make| {
+            let got = knot_edit(&s, make, 0.05);
+            assert!(matches!(got, Err(EditRefusal::Argument(_))), "{got:?}");
+        };
+        // an end knot, outside the vector, past the degree (0.5 is there once: 1 + 3 > 3)
+        argument(Make::InsertKnots(vec![in_u(0.0, 1)]));
+        argument(Make::InsertKnots(vec![in_u(1.5, 1)]));
+        argument(Make::InsertKnots(vec![in_u(0.5, 3)]));
+        // none, none at all, not finite, both ways at once
+        argument(Make::InsertKnots(Vec::new()));
+        argument(Make::InsertKnots(vec![in_u(0.5, 0)]));
+        argument(Make::InsertKnots(vec![in_u(f64::NAN, 1)]));
+        argument(Make::RemoveKnots(Some(vec![KnotTimes {
+            direction: Direction::UV,
+            value: 0.5,
+            times: 1,
+        }])));
+        // not one of its knots, more often than it is there
+        argument(Make::RemoveKnots(Some(vec![in_u(0.25, 1)])));
+        argument(Make::RemoveKnots(Some(vec![in_u(0.5, 2)])));
+        // 0.5 twice more makes it three times, the degree: a knot line of position only
+        let (_, report) = knot_edit(&s, Make::InsertKnots(vec![in_u(0.5, 2)]), 1e-9).unwrap();
+        assert_eq!(report.faces[0].after.count, [7, 4]);
     }
 }
