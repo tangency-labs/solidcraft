@@ -2086,19 +2086,14 @@ fn collect_component_keys(s: &Session, prefix: &str, component: u64, path: Optio
             keys.closed.insert("namedviews".into());
             keys.closed.insert("origin".into());
         }
-        // Named Selections and Exploded Views start open and have no eye: Expand All and Collapse
-        // All fold them like the other root folders, and Expand All Visible closes them as it does
-        // Named Views (#35493).
-        let named_selections = !s.doc.named_selections.is_empty();
-        let exploded_views = !s.doc.assembly.exploded.is_empty() || !s.exploded.is_empty();
-        for (key, shown) in [("namedselections", named_selections), ("explodedviews", exploded_views)] {
-            if !shown {
-                continue;
+        // Named Selections and Exploded Views start open: Expand All and Collapse All fold them
+        // like the other root folders (#35493). Expand All Visible leaves them as they are.
+        if !visible_only {
+            if !s.doc.named_selections.is_empty() {
+                keys.open.insert("namedselections".into());
             }
-            if visible_only {
-                keys.close.insert(key.into());
-            } else {
-                keys.open.insert(key.into());
+            if !s.doc.assembly.exploded.is_empty() || !s.exploded.is_empty() {
+                keys.open.insert("explodedviews".into());
             }
         }
         if !s.doc.canvases.is_empty() {
