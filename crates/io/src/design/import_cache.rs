@@ -11,6 +11,10 @@ const IMPORT_CACHE_BYTES: u64 = 512 << 20;
 static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// A converted STEP import's entry ([`ImportCache::step_store`]).
 const STORED_EXT: &str = "step-import";
+/// Framing magic prefixed to `.step-import` entries so stale entries from earlier evaluation
+/// sources can be identified from their header without decompressing their payloads (#35637).
+const STORED_MAGIC: &[u8; 8] = b"SCIMP01\0";
+const MAX_STORED_IDENTITY: usize = 4096;
 /// Writes still waiting for what they store to be complete ([`ImportCache::write_after`]), by
 /// entry path. Each stays listed until it is done, so every reader and [`ImportCache::clear`]
 /// that comes while it runs waits for it.
@@ -189,15 +193,18 @@ impl ImportCache {
         Some(std::sync::Arc::new(StepStore { cache: self.clone(), identity }))
     }
 
-    /// The kept import `key` ([`STORED_EXT`]), decompressed; any absent, oversized or damaged
-    /// entry is a miss.
-    fn read_stored(&self, key: &str) -> Option<Vec<u8>> {
+    /// The kept import `key` ([`STORED_EXT`]), decompressed when its framed identity matches
+    /// `identity`; any absent, mismatched, oversized or damaged entry is a miss.
+    fn read_stored(&self, key: &str, identity: &str) -> Option<Vec<u8>> {
         let path = self.entry(key, STORED_EXT)?;
         let metadata = std::fs::symlink_metadata(&path).ok()?;
         if !metadata.file_type().is_file() || metadata.len() > self.budget {
             return None;
         }
-        let file = std::fs::File::open(&path).ok()?;
+        let mut file = std::fs::File::open(&path).ok()?;
+        if read_stored_identity(&mut file)? != identity.as_bytes() {
+            return None;
+        }
         let limit = max_expanded().saturating_mul(4) as u64;
         let mut bytes = Vec::new();
         flate2::read::DeflateDecoder::new(std::io::BufReader::new(file)).take(limit.saturating_add(1)).read_to_end(&mut bytes).ok()?;
@@ -209,10 +216,20 @@ impl ImportCache {
         Some(bytes)
     }
 
-    /// Keep `bytes` as import `key`, compressed, replacing the file atomically.
-    fn write_stored(&self, key: &str, bytes: &[u8]) -> Result<()> {
+    /// Keep `bytes` as import `key`, framed with `identity` and compressed, replacing the file
+    /// atomically.
+    fn write_stored(&self, key: &str, identity: &str, bytes: &[u8]) -> Result<()> {
         let path = self.entry(key, STORED_EXT).ok_or_else(|| invalid("import cache key"))?;
-        let mut encoder = flate2::write::DeflateEncoder::new(Vec::new(), flate2::Compression::fast());
+        let id_bytes = identity.as_bytes();
+        if id_bytes.len() > MAX_STORED_IDENTITY {
+            return Err(invalid("import store identity size"));
+        }
+        let id_len = u32::try_from(id_bytes.len()).map_err(invalid)?;
+        let mut framed = Vec::new();
+        framed.extend_from_slice(STORED_MAGIC);
+        framed.extend_from_slice(&id_len.to_le_bytes());
+        framed.extend_from_slice(id_bytes);
+        let mut encoder = flate2::write::DeflateEncoder::new(framed, flate2::Compression::fast());
         encoder.write_all(bytes).map_err(invalid)?;
         let packed = encoder.finish().map_err(invalid)?;
         if packed.len() as u64 > self.budget {
@@ -414,12 +431,33 @@ impl ImportCache {
         Ok(entries)
     }
 
-    /// Whether a managed `.sc` entry at `path` can still match this running build. Returns `None`
-    /// when the entry is not a build-bound `.sc` entry, when persistent kernel caching is disabled,
-    /// or on transient I/O errors (so nothing is deleted uncertainly). Returns `Some(false)` for
-    /// entries of earlier builds or corrupt containers that can never match again.
+    /// Whether a managed `.sc` or `.step-import` entry at `path` can still match this running
+    /// build. Returns `None` when [`Self::keep_other_builds`] is set, when persistent kernel
+    /// caching is disabled, for unknown extensions, or on transient I/O errors (so nothing is
+    /// deleted uncertainly). Returns `Some(false)` for entries of earlier builds/evaluation
+    /// sources or corrupt files that can never match again.
     fn entry_matches_current_build(&self, path: &Path) -> Option<bool> {
-        if self.keep_other_builds || !path.extension().is_some_and(|e| e == "sc") {
+        if self.keep_other_builds {
+            return None;
+        }
+        let ext = path.extension().and_then(std::ffi::OsStr::to_str)?;
+        if ext == STORED_EXT {
+            let current_id = native_cache::import_store_identity()?;
+            let meta = std::fs::symlink_metadata(path).ok()?;
+            if !meta.file_type().is_file() {
+                return None;
+            }
+            let mut file = std::fs::File::open(path).ok()?;
+            let file_meta = file.metadata().ok()?;
+            if !file_meta.is_file() {
+                return None;
+            }
+            if file_meta.len() > self.budget {
+                return Some(false);
+            }
+            return Some(read_stored_identity(&mut file).is_some_and(|id| id == current_id.as_bytes()));
+        }
+        if ext != "sc" {
             return None;
         }
         solidcraft_kernel::persistent_cache_kernel()?;
@@ -524,6 +562,24 @@ impl ImportCache {
     }
 }
 
+/// Read the identity header prefixed to a framed `.step-import` file (`STORED_MAGIC` + u32 LE
+/// length + UTF-8 identity bytes), advancing `file` to the start of the Deflate payload.
+fn read_stored_identity(file: &mut std::fs::File) -> Option<Vec<u8>> {
+    let mut prefix = [0u8; 12];
+    file.read_exact(&mut prefix).ok()?;
+    if prefix.get(..8) != Some(STORED_MAGIC.as_slice()) {
+        return None;
+    }
+    let len_bytes: [u8; 4] = prefix.get(8..12)?.try_into().ok()?;
+    let id_len = usize::try_from(u32::from_le_bytes(len_bytes)).ok()?;
+    if id_len > MAX_STORED_IDENTITY {
+        return None;
+    }
+    let mut id = vec![0u8; id_len];
+    file.read_exact(&mut id).ok()?;
+    Some(id)
+}
+
 /// [`ImportCache::step_store`]: the kernel's converted imports, in the cache's folder.
 struct StepStore {
     cache: ImportCache,
@@ -536,11 +592,11 @@ impl solidcraft_kernel::ImportStore for StepStore {
     }
 
     fn read(&self, key: &str) -> Option<Vec<u8>> {
-        self.cache.read_stored(key)
+        self.cache.read_stored(key, &self.identity)
     }
 
     fn write(&self, key: &str, bytes: &[u8]) {
-        if let Err(e) = self.cache.write_stored(key, bytes) {
+        if let Err(e) = self.cache.write_stored(key, &self.identity, bytes) {
             log::info!("a STEP import was not kept: {e}");
         }
     }

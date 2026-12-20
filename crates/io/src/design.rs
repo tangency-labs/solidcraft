@@ -5115,7 +5115,22 @@ mod tests {
         let old_tagged_path = dir.join(format!("{old_tagged_key}.sc"));
         make_stale_entry(&old_legacy_path, &old_tagged_path, "0.67.0", true);
 
-        // Keep an unrelated file and a `.step-import` entry alongside the cache entries.
+        // Also place a legacy unframed `.step-import` (pre-header raw deflate, as 0.55–0.68 wrote)
+        // and a framed `.step-import` from an earlier evaluation source alongside a current one.
+        let old_legacy_step_path = dir.join(format!("{}.step-import", "7".repeat(64)));
+        std::fs::write(&old_legacy_step_path, b"raw-legacy-deflate-bytes").unwrap();
+        let old_framed_step_path = dir.join(format!("{}.step-import", "8".repeat(64)));
+        {
+            let old_id = b"[\"solidcraft-model-cache/10\",\"solidcraft-truck-adapter/4\",\"solidcore\",\"0000/x86_64-linux\"]";
+            let mut framed = Vec::new();
+            framed.extend_from_slice(b"SCIMP01\0");
+            framed.extend_from_slice(&(old_id.len() as u32).to_le_bytes());
+            framed.extend_from_slice(old_id);
+            framed.extend_from_slice(b"payload");
+            std::fs::write(&old_framed_step_path, framed).unwrap();
+        }
+
+        // Keep an unrelated file and a current-build `.step-import` entry alongside the cache.
         let unrelated = dir.join("my-design.sc");
         std::fs::write(&unrelated, b"leave me").unwrap();
         let store = cache.step_store().expect("test build trusts step import store");
@@ -5128,21 +5143,27 @@ mod tests {
         cache.write(&current_key, &doc, &saved, &reply).unwrap();
         cache.write(&second_current_key, &doc, &saved, &reply).unwrap();
 
-        assert!(!old_legacy_path.exists(), "legacy earlier-version entry must be dropped when a new entry is written");
-        assert!(!old_tagged_path.exists(), "tagged earlier-version entry must be dropped when a new entry is written");
+        assert!(!old_legacy_path.exists(), "legacy earlier-version .sc entry must be dropped when a new entry is written");
+        assert!(!old_tagged_path.exists(), "tagged earlier-version .sc entry must be dropped when a new entry is written");
+        assert!(!old_legacy_step_path.exists(), "legacy unframed .step-import entry must be dropped when a new entry is written");
+        assert!(!old_framed_step_path.exists(), "earlier-build framed .step-import entry must be dropped when a new entry is written");
         assert!(cache.read(&current_key).is_some(), "first current-build entry must remain readable");
         assert!(cache.read(&second_current_key).is_some(), "second current-build entry must remain readable");
-        assert_eq!(store.read(&stored_key).as_deref(), Some(b"converted-step-bytes".as_slice()), "stored step import stays intact");
+        assert_eq!(store.read(&stored_key).as_deref(), Some(b"converted-step-bytes".as_slice()), "current-build stored step import stays intact");
         assert_eq!(std::fs::read(&unrelated).unwrap(), b"leave me", "unrelated files must stay untouched");
 
-        // `prune_stale()` drops earlier-version entries at startup without needing a new write.
-        let startup_stale_path = dir.join(format!("{}.sc", "5".repeat(64)));
-        make_stale_entry(&dir.join(format!("{current_key}.sc")), &startup_stale_path, "0.55.0", false);
-        assert!(startup_stale_path.exists());
-        assert_eq!(cache.prune_stale().unwrap(), 1, "prune_stale drops the single dead entry");
-        assert!(!startup_stale_path.exists());
+        // `prune_stale()` drops both earlier-version `.sc` and `.step-import` entries at startup
+        // without needing a new write.
+        let startup_stale_sc = dir.join(format!("{}.sc", "5".repeat(64)));
+        make_stale_entry(&dir.join(format!("{current_key}.sc")), &startup_stale_sc, "0.55.0", false);
+        let startup_stale_step = dir.join(format!("{}.step-import", "9".repeat(64)));
+        std::fs::write(&startup_stale_step, b"legacy-step-import").unwrap();
+        assert!(startup_stale_sc.exists() && startup_stale_step.exists());
+        assert_eq!(cache.prune_stale().unwrap(), 2, "prune_stale drops both dead entries");
+        assert!(!startup_stale_sc.exists() && !startup_stale_step.exists());
         assert!(cache.read(&current_key).is_some());
         assert!(cache.read(&second_current_key).is_some());
+        assert_eq!(store.read(&stored_key).as_deref(), Some(b"converted-step-bytes".as_slice()));
         assert_eq!(cache.prune_stale().unwrap(), 0, "second prune_stale is a no-op");
 
         // A `keep_other_builds()` sub-cache (like `opened-designs`) keeps older-build entries so
