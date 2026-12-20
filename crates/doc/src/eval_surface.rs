@@ -1102,11 +1102,24 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             leave,
             sampled_ends,
             sampled_sections,
+            closed,
         } => {
             use kernel::Continuity::{G0, G1};
             let in_space = sections.iter().any(|s| section_in_space(st, s));
             let sketch_only = sections.iter().all(|s| s.body.is_none());
             let planar = !in_space && sketch_only;
+            // A closed loft (#34056) is solidcore's closed skin through planar sketch sections; it
+            // has no ends, so no end condition.
+            if *closed {
+                if !planar {
+                    return Err(DocError::Invalid("not supported yet: a closed surface loft through 3D sketch curves or a body's edges".into()));
+                }
+                if *continuity != [G0, G0] {
+                    return Err(DocError::Invalid(
+                        "a closed loft has no ends, so it takes no end continuity: set both ends to g0, or open the loft".into(),
+                    ));
+                }
+            }
             // Connectors and end angles (#16528) go where the plain loft does: planar sketch
             // sections, both ends g0.
             let leaving = crate::LoftEndLeave::any_set(leave);
@@ -1259,7 +1272,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let fit = crate::eval::kernel_rail_fit(*rail_fit);
                 let shaped: Vec<super::loft_shape::ShapeSection> =
                     sketches.iter().zip(&secs).map(|(ss, (_, chain))| super::loft_shape::ShapeSection { ss, segs: chain.as_slice() }).collect();
-                let shape = super::loft_shape::kernel_shape(connectors, leave, &shaped)?;
+                let shape = kernel::LoftShape { closed: *closed, ..super::loft_shape::kernel_shape(connectors, leave, &shaped)? };
                 // The pieces of one drawn curve are one curve for the loft (#17014); with `faced`
                 // off, each wall along its skinned surface's normal, as designs saved before it.
                 kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?

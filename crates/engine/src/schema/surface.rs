@@ -1017,6 +1017,12 @@ pub struct SurfaceLoftParams {
     /// are always lofted exactly, whatever this says (the blend never built them).
     #[serde(default)]
     pub sampled_sections: Option<bool>,
+    /// True closes the loft back onto its first section, smooth through every section and the
+    /// first again, with no ends: a solid loft through closed sections is a ring. Needs three
+    /// sections or more. Use it without rails, a centerline, an apex, connectors, an end angle or
+    /// strength, or ends above g0. Default: false.
+    #[serde(default)]
+    pub closed: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
@@ -1218,6 +1224,12 @@ pub struct SolidLoftParams {
     #[serde(default, deserialize_with = "loft_continuity", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "loft_continuity_schema")]
     pub continuity: Option<Value>,
+    /// True closes the loft back onto its first section, smooth through every section and the
+    /// first again, with no ends: a solid loft through closed sections is a ring. Needs three
+    /// sections or more. Use it without rails, a centerline, an apex, connectors, an end angle or
+    /// strength, or ends above g0. Default: false.
+    #[serde(default)]
+    pub closed: Option<bool>,
     /// How the loft combines with bodies. Defaults to a new body.
     #[serde(default)]
     pub operation: Option<OperationParam>,

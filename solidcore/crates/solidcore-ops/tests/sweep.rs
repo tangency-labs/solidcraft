@@ -6511,7 +6511,7 @@ fn closed_loft_through_a_ring_of_circles_is_the_periodic_skin() {
     let mut errors = Vec::new();
     for n in [4, 8, 16] {
         let sections = ring_sections(n, big_r, r);
-        let ring = solidcore_ops::sweep::loft_closed(&sections, true)
+        let ring = loft_with_ends(&sections, true, [LoftEnd::Closed; 2])
             .unwrap_or_else(|e| panic!("{n}: {e:?}"));
         let (area, volume) = ring_area_volume(n, big_r, r);
         let (v, a) = (ring.volume(1e-10).unwrap(), ring.area(1e-10).unwrap());
@@ -6544,7 +6544,7 @@ fn closed_loft_through_a_ring_of_circles_is_the_periodic_skin() {
                 s.order_at_stations
             );
         }
-        let (sheet, _) = solidcore_ops::sweep::loft_sheet_closed(&sections)
+        let (sheet, _) = loft_sheet_with_ends(&sections, [LoftEnd::Closed; 2])
             .unwrap_or_else(|e| panic!("{n}: {e:?}"));
         assert!(
             solidcore_ops::stitch::open_edges(&sheet)
@@ -6584,11 +6584,11 @@ fn closed_loft_refuses_two_sections_and_a_fold_at_the_close() {
         vec![circle([0.0, 0.0, 10.0], Z, x, 1.0)],
     ];
     refused(
-        solidcore_ops::sweep::loft_closed(&two, true),
+        loft_with_ends(&two, true, [LoftEnd::Closed; 2]),
         "three sections",
     );
     refused(
-        solidcore_ops::sweep::loft_sheet_closed(&two).map(|(b, _)| b),
+        loft_sheet_with_ends(&two, [LoftEnd::Closed; 2]).map(|(b, _)| b),
         "three sections",
     );
     let folds = vec![
@@ -6597,7 +6597,7 @@ fn closed_loft_refuses_two_sections_and_a_fold_at_the_close() {
         vec![circle([5.0, 5.0, 0.0], y, x, 1.0)],
     ];
     refused(
-        solidcore_ops::sweep::loft_closed(&folds, true),
+        loft_with_ends(&folds, true, [LoftEnd::Closed; 2]),
         "faces back",
     );
 }

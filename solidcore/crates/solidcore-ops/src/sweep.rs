@@ -2399,7 +2399,7 @@ pub fn loft_with(
         align_circle_seams: options.align_circle_seams,
         ..SkinStarts::default()
     };
-    skinned_loft(sections, degree, cap, [SkinEnd::Free; 2], starts)
+    skinned_loft(sections, degree, cap, [LoftLeave::default(); 2], starts)
 }
 
 /// How a loft leaves its first section and arrives at its last, against the loft with no
@@ -2505,48 +2505,22 @@ pub fn loft_leaving(
     cap: bool,
     leaves: [LoftLeave; 2],
 ) -> Result<Body> {
-    skinned_loft(
-        sections,
-        degree,
-        cap,
-        leave_ends(leaves),
-        SkinStarts::MATCHED,
-    )
+    skinned_loft(sections, degree, cap, leaves, SkinStarts::MATCHED)
 }
 
-/// A skin through `sections` that closes back onto the first one (tangency-labs/solidcraft#34056):
-/// periodic across the sections, cubic and curvature-continuous through every section and the
-/// first again, with no start and no end (the kernel's `sweep::skin_closed`). The sections are
-/// started and paired as [`loft`] starts them; the closing step pairs the last section's curves
-/// with the first's. With `cap` the closed shell is a solid (a ring through closed sections),
-/// without it a closed sheet.
-///
-/// # Errors
-/// [`Error::Argument`] for a section or number refused; [`Error::Refused`] for fewer than three
-/// sections, a last section that faces back from the first, or interpolated weights not all
-/// above 0; the kernel's status; [`Error::Empty`], [`Error::NotSolid`].
-pub fn loft_closed(sections: &[Vec<Curve>], cap: bool) -> Result<Body> {
-    skinned_loft(
-        sections,
-        3,
-        cap,
-        [SkinEnd::Closed; 2],
-        SkinStarts::default(),
-    )
-}
-
-/// The skin of [`loft`], [`loft_with`] and [`loft_leaving`] (and of [`loft_closed`], with closed
-/// `ends`), its sections started as `starts` says.
+/// The skin of [`loft`], [`loft_with`] and [`loft_leaving`], its sections started as `starts`
+/// says.
 fn skinned_loft(
     sections: &[Vec<Curve>],
     degree: u32,
     cap: bool,
-    ends: [SkinEnd; 2],
+    leaves: [LoftLeave; 2],
     starts: SkinStarts,
 ) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES || !(1..=3).contains(&degree) {
         return Err(Error::Argument);
     }
+    let ends = leave_ends(leaves);
     let all: Vec<Curve> = sections.iter().flatten().cloned().collect();
     making("loft", |k| {
         let made = parsed!(parse(k, &all));
@@ -2785,15 +2759,6 @@ pub fn loft_sheet(sections: &[Vec<Curve>], degree: u32) -> Result<(Body, Option<
     skinned_sheet(sections, degree, [SkinEnd::Free; 2], SkinStarts::default())
 }
 
-/// [`loft_sheet`] closed back onto its first section, as [`loft_closed`] closes a loft: a sheet
-/// periodic across the sections, with the sources [`loft_sheet`] gives.
-///
-/// # Errors
-/// As [`loft_sheet`]; [`Error::Refused`] as [`loft_closed`].
-pub fn loft_sheet_closed(sections: &[Vec<Curve>]) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
-    skinned_sheet(sections, 3, [SkinEnd::Closed; 2], SkinStarts::default())
-}
-
 /// [`loft_sheet`] through sections matched and started alike, leaving its first section and
 /// arriving at its last as `leaves` say, as [`loft_leaving`] takes them (an angle needs an end
 /// section that lies in a plane: a straight open section has none; a section whose plane turns
@@ -2827,15 +2792,26 @@ pub fn loft_sheet_with_ends(
 
 /// `ends` as the kernel's skin takes them, checked: at least one square or drafted, each one's
 /// weight a number above 0, its order 1 to [`LOFT_END_MOST_ORDER`] and its draft a number within
-/// [`LOFT_END_MOST_DRAFT`] (a draft of 0 is square).
+/// [`LOFT_END_MOST_DRAFT`] (a draft of 0 is square); or both [`LoftEnd::Closed`], the kernel's
+/// closed skin (one closed end beside another end is refused).
 fn square_ends(ends: [LoftEnd; 2]) -> Result<[SkinEnd; 2]> {
     if ends == [LoftEnd::Free; 2] {
         return Err(Error::Argument);
+    }
+    // (a closed loft has no ends: both or neither)
+    if ends == [LoftEnd::Closed; 2] {
+        return Ok([SkinEnd::Closed; 2]);
     }
     let mut kernel_ends = [SkinEnd::Free; 2];
     for (to, end) in kernel_ends.iter_mut().zip(ends) {
         let (weight, order, angle) = match end {
             LoftEnd::Free => continue,
+            LoftEnd::Closed => {
+                return Err(Error::Refused {
+                    operation: "loft",
+                    reason: "a closed loft has no ends, so it takes no end condition",
+                })
+            }
             LoftEnd::Square { weight, order } => (weight, order, 0.0),
             LoftEnd::Drafted {
                 angle,
@@ -3209,6 +3185,14 @@ pub enum LoftEnd {
         /// The derivatives across the section fixed, 1 to [`LOFT_END_MOST_ORDER`].
         order: usize,
     },
+    /// No end (tangency-labs/solidcraft#34056): at both ends, the loft closes back onto its
+    /// first section, periodic across the sections, cubic and curvature-continuous through
+    /// every section and the first again (the kernel's `sweep::skin_closed`). The closing step
+    /// pairs the last section's curves with the first's. Three sections or more; a closed end
+    /// beside any other end is refused, and a last section that faces back from the first (the
+    /// loft would fold where it closes). Capped, the closed shell is the solid (a ring through
+    /// closed sections); uncapped, a closed sheet.
+    Closed,
 }
 
 /// The largest draft a [`LoftEnd::Drafted`] takes either way: 85 degrees, in radians.
@@ -3244,7 +3228,7 @@ pub fn loft_with_ends(sections: &[Vec<Curve>], cap: bool, ends: [LoftEnd; 2]) ->
         match skin_with_ends(k, &counts, &made.refs(), cap, ends) {
             Ok(Ok(b)) => finish_closed(k, b, if cap { Expect::SOLID } else { Expect::FACES }),
             Ok(Err(e)) => Ok(Err(e)),
-            Err(e) => Ok(Err(status(e))),
+            Err(e) => Ok(Err(leave_refused(&e).unwrap_or_else(|| status(e)))),
         }
     })
 }
