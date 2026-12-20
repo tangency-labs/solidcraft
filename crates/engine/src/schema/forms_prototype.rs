@@ -155,6 +155,11 @@ pub struct Quality {
     pub levels: usize,
 }
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Isolate {
+    pub isolated: bool,
+}
+#[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectionTool {
     Flatten,
@@ -177,10 +182,262 @@ pub struct Project {
     pub direction: Option<[f64; 3]>,
     pub origin: Option<[f64; 3]>,
 }
+/// A line a pulled point moves along: the Form's own normal there, or a fixed world vector.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum PullDirection {
+    /// A world direction; the point moves along it either way.
+    Vector([f64; 3]),
+    /// The Form's normal at the point, averaged over the cage faces around it.
+    Along(PullAlong),
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PullAlong {
+    Normal,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Pull {
+    /// The target body, by name.
+    pub body: String,
+    /// The target's faces (record indices), at least one; all of its faces when omitted.
+    pub faces: Option<Vec<usize>>,
+    /// Form points to pull, at least one; every point of the Form when omitted.
+    pub vertices: Option<Vec<usize>>,
+    /// `surface` (the evaluated Form lands on the target) or `control` (cage points do).
+    #[serde(default)]
+    pub points: ProjectionPoints,
+    /// Distance in mm from the target's material; negative goes into it.
+    #[serde(default)]
+    pub offset: f64,
+    /// Move along this line instead of to the nearest point of the target.
+    pub direction: Option<PullDirection>,
+    /// Points that would land farther than this (mm) from where they are stay put. A raise for
+    /// the clearance comes on top of it.
+    pub max_distance: Option<f64>,
+    /// Keep the offset over the evaluated Form between the pulled points too, not only at them:
+    /// pulled points move further out where the surface between them would come nearer.
+    #[serde(default = "yes")]
+    pub clearance: bool,
+}
+/// What a Pull did: `pull` in the reply of `form.prototype.pull` and of its preview.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct PullReply {
+    /// The pulled Form points, by id.
+    pub vertices: Vec<usize>,
+    /// Where each of them is now (mm), in the order of `vertices`.
+    pub points: Vec<[f64; 3]>,
+    /// How many points were pulled.
+    pub pulled: usize,
+    /// How many selected points stay where they were.
+    pub skipped: usize,
+    /// Each point that stays, with the reason.
+    pub skipped_points: Vec<PullSkipped>,
+    /// The farthest a pulled point went (mm).
+    pub largest_move: f64,
+    /// The offset asked for (mm).
+    pub offset: f64,
+    /// The smallest and the largest signed distance of the pulled points from the target's
+    /// material now (mm); null where one of them could not be measured.
+    pub distance: Option<[f64; 2]>,
+    /// How the evaluated Form stands against the target.
+    pub clearance: PullClearance,
+}
+/// A selected point a Pull left where it was.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct PullSkipped {
+    pub vertex: usize,
+    pub reason: PullSkip,
+    /// With `offset_unreachable`: the signed distance from the target's material (mm) where the
+    /// point came nearest the offset; left out where its way passes through the target before
+    /// it comes to the offset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub distance: Option<f64>,
+}
+/// Why a selected point was not pulled. `unmeasured`: the target could not be measured there.
+/// `no_direction`: the Form has no normal there to pull along. `no_crossing`: the line meets no
+/// face of the target. `occluded`: another face of the target lies in front of the picked ones
+/// along the line. `out_of_reach`: it would land farther away than `max_distance`.
+/// `unclassified`: the kernel could not tell the target's inside from its outside there.
+/// `touching`: the line only touches the target. `no_normal`: the target has no normal at the
+/// point lying on it. `offset_unreachable`: no place at the offset was found (a gap too narrow,
+/// a line along a face, or a way that passes through the target before it comes to the
+/// offset: the place found lies behind a thin part of it). `across_sheet`: the place at the offset lies across a surface body, so the point
+/// would change sides. `mirror_plane`: the point lies on the Form's mirror plane and stays on
+/// it, and its place at the offset is straight off the plane, so the plane lets it go nowhere
+/// (a point the plane lets go part of its way is pulled that far, and `distance` tells how far
+/// from the target the pulled points are). `locked`: a point of a Form Surface's
+/// fixed rim. `frozen`: a frozen point, which edits leave where it is; unfreeze it to pull it.
+// (the reasons are told here and not at each one: with them there the schema gives every reason
+// as a `const` of its own in a `oneOf`, which the schema tests' `conforms` does not check; a
+// plain `enum` it does)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PullSkip {
+    Unmeasured,
+    NoDirection,
+    NoCrossing,
+    Occluded,
+    OutOfReach,
+    Unclassified,
+    Touching,
+    NoNormal,
+    OffsetUnreachable,
+    AcrossSheet,
+    MirrorPlane,
+    Locked,
+    Frozen,
+}
+/// How the evaluated Form stands against the target after a Pull.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum PullClearance {
+    Measured(Box<PullMeasured>),
+    NotMeasured(PullNotMeasured),
+}
+/// The part of the Form the pull moves, judged over its whole evaluated surface.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct PullMeasured {
+    #[serde(flatten)]
+    pub standing: PullStanding,
+    /// The offset asked for (mm).
+    pub offset: f64,
+    /// How much of the offset (mm) may be missing for `kept`.
+    pub tolerance: f64,
+    /// How often the raise search looked at the whole part.
+    pub rounds: usize,
+    /// How many pulled points were raised beyond their offset.
+    pub raised: usize,
+    /// The largest of those raises (mm); 0 with none.
+    pub largest_raise: f64,
+    /// The work spent, of the kernel's limit for one pull.
+    pub looks: usize,
+    /// The rest of the Form, judged the same way; null where the pull moves all of it.
+    pub rest: Option<PullStanding>,
+    /// Raises that were tried and not kept: with them the offset was still measured to be
+    /// missed, or one of them would have passed through a surface body (then `minimum` is null).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tried: Option<PullTried>,
+}
+/// A Form whose surface between the points is not measured: one with refinement, Match or a
+/// Form Surface.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct PullNotMeasured {
+    pub verdict: PullVerdict,
+    pub reached: bool,
+    pub reason: PullReason,
+    /// The offset asked for (mm).
+    pub offset: f64,
+}
+/// How a part of the Form stands against the target.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct PullStanding {
+    pub verdict: PullVerdict,
+    /// True only where the offset is proved for every point of the part (`kept`).
+    pub reached: bool,
+    /// The smallest signed distance from the target's material measured on the part (mm).
+    pub minimum: Option<f64>,
+    /// Where that was measured (mm).
+    pub at: Option<[f64; 3]>,
+    /// Why the verdict is `unproven` or `not_measured`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<PullReason>,
+}
+/// `kept` is proved for the whole part, `broken` is measured at `at`; `unproven` is neither;
+/// `not_measured` where there is nothing to prove against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PullVerdict {
+    Kept,
+    Broken,
+    Unproven,
+    NotMeasured,
+}
+/// Why a verdict is `unproven` or `not_measured`. `work_limit`: the kernel's work limit for one
+/// pull was reached. `target_surface`: a face of the target has a surface the proof does not
+/// bound, or no boundary (a whole sphere or torus without a loop). `target_tolerance`: the target's own tolerance is too coarse for the offset's
+/// tolerance. `side`: the side of the target's material could not be decided at a place.
+/// `sheet`: a surface body without an offset, which has no side to keep to. `failed`: the kernel
+/// failed on the Form or the target. `form_kind`: the Form has refinement, Match or is a Form
+/// Surface.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PullReason {
+    WorkLimit,
+    TargetSurface,
+    TargetTolerance,
+    Side,
+    Sheet,
+    Failed,
+    FormKind,
+}
+/// Raises a Pull tried and did not keep.
+#[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]
+pub struct PullTried {
+    /// The smallest distance measured with them (mm); null where they were not made, because
+    /// one of them would have passed through a surface body.
+    pub minimum: Option<f64>,
+    /// The largest of them (mm).
+    pub largest_raise: f64,
+}
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SmoothMode {
+    /// Toward the average of the neighbours along the cage edges.
+    #[default]
+    Smooth,
+    /// Only the part of that step along the cage.
+    EvenOut,
+}
+fn one() -> usize {
+    1
+}
+fn control_points() -> ProjectionPoints {
+    ProjectionPoints::Control
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Smooth {
+    /// The points to move; every point when empty.
+    #[serde(default)]
+    pub vertices: Vec<usize>,
+    /// One weight from 0 to 1 for each of `vertices`, which scales `strength` for that point.
+    pub weights: Option<Vec<f64>>,
+    #[serde(default)]
+    pub mode: SmoothMode,
+    /// The part of each step a point takes, above 0 and at most 1.
+    #[serde(default = "half")]
+    pub strength: f64,
+    /// 1 to 100.
+    #[serde(default = "one")]
+    pub iterations: usize,
+    /// Control points unless `surface` is given.
+    #[serde(default = "control_points")]
+    pub points: ProjectionPoints,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Symmetry {
     pub axis: Option<usize>,
+}
+/// Points to freeze or unfreeze: given points, both ends of the given edges and the corners of
+/// the given logical faces, or with `all` every point.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Freeze {
+    #[serde(default)]
+    pub vertices: Vec<usize>,
+    #[serde(default)]
+    pub edges: Vec<[usize; 2]>,
+    #[serde(default)]
+    pub faces: Vec<usize>,
+    /// True freezes the points, false unfreezes them.
+    #[serde(default = "yes")]
+    pub freeze: bool,
+    /// Every point instead of the given ones; with `freeze: false` this unfreezes all.
+    #[serde(default)]
+    pub all: bool,
 }
 /// Which side of the mirror plane keeps its shape.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -204,6 +461,34 @@ pub struct MakeSymmetric {
     pub plane: Option<super::types::PlaneOrFace>,
     #[serde(default)]
     pub keep: MirrorKeep,
+    /// In mm (0.01): the report counts differences larger than this. It changes nothing else.
+    pub tolerance: Option<f64>,
+}
+/// What Make Circular keeps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CircularKeep {
+    /// Each group of turned copies meets at its mean.
+    #[default]
+    Average,
+    /// The sector centred on `sector_point` keeps its shape and is copied around.
+    Sector,
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct MakeCircular {
+    /// One of the Form's own axes through its origin: 0 (X), 1 (Y), 2 (Z). Give this or `line`.
+    pub axis: Option<usize>,
+    /// Any other axis: X, Y or Z of the active component, a construction axis by name,
+    /// {origin?, dir} in design coordinates, or a straight or circular edge or round face picked
+    /// on a body.
+    pub line: Option<super::types::AxisLine>,
+    /// Number of equal sectors around the axis, 2..64.
+    pub sectors: usize,
+    #[serde(default)]
+    pub keep: CircularKeep,
+    /// A Form point (control id) off the axis whose sector is kept; required with keep `sector`.
+    pub sector_point: Option<usize>,
     /// In mm (0.01): the report counts differences larger than this. It changes nothing else.
     pub tolerance: Option<f64>,
 }
@@ -314,7 +599,10 @@ pub struct ToolPreview {
     pub matching: Option<Match>,
     pub topology: Option<Topology>,
     pub project: Option<Project>,
+    pub pull: Option<Pull>,
+    pub smooth: Option<Smooth>,
     pub make_symmetric: Option<MakeSymmetric>,
+    pub make_circular: Option<MakeCircular>,
     pub unweld: Option<Unweld>,
     pub weld: Option<Weld>,
 }
@@ -433,6 +721,9 @@ pub struct ExtrudeDrag {
 }
 #[derive(Serialize, JsonSchema)]
 pub struct Reply {
+    /// Only the active Form is shown while sculpting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolated: Option<bool>,
     /// Retained authoring data whose external support needs explicit reattachment (null when
     /// there is none).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -465,17 +756,32 @@ pub struct Reply {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hierarchy: Option<serde_json::Value>,
     /// The Form's own mirror plane through its origin (0 YZ, 1 XZ, 2 XY); null with symmetry off,
-    /// but also with a mirror about another plane, an offset one included.
+    /// but also with circular symmetry and a mirror about another plane, an offset one included.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symmetry: Option<usize>,
-    /// The mirror plane whenever the Form is mirrored: {origin, normal} in mm in the editor's
-    /// frame.
+    /// The mirror plane whenever the Form is mirrored (not with circular symmetry): {origin,
+    /// normal} in mm in the editor's frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symmetry_plane: Option<serde_json::Value>,
+    /// Frozen points: logical point IDs that edits leave where they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<Vec<usize>>,
     /// What Make Symmetric did: groups (mirrored pairs), fixed (points on the plane), moved,
     /// largest_move, mismatched, deviation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub make_symmetric: Option<serde_json::Value>,
+    /// The axis of circular symmetry: {origin, dir, sectors}, origin and dir in the editor's frame
+    /// (mm); absent with a mirror or symmetry off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub symmetry_axis: Option<serde_json::Value>,
+    /// What Make Circular did: groups (of one point per sector), fixed (points on the axis), moved,
+    /// largest_move, mismatched, deviation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub make_circular: Option<serde_json::Value>,
+    /// What Pull did, in its own reply and in its preview's: the points it moved and left, and
+    /// whether the evaluated Form keeps the offset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pull: Option<PullReply>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub edge_creases: Option<serde_json::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
