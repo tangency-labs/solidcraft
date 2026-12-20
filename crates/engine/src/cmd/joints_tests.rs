@@ -2804,6 +2804,32 @@ fn a_loop_through_a_ball_joint_at_rest_drives() {
     }
 }
 
+/// `joint.list` and `joint.inspect` give what they report for reading as the joints' values are
+/// given (#10747): a tilt of 30 degrees, and a link's offset of 30 degrees, read 30 and not
+/// 29.999999999999996.
+#[test]
+fn a_tilt_and_a_links_offset_are_read_back_as_they_were_typed() {
+    let mut s = Session::default();
+    part(&mut s, "Ground", [-1.0, -1.0, 0.0]);
+    let g = occ(&s, "Ground");
+    run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+    for (name, x) in [("Dial", 10.0), ("Rocker", 20.0), ("Lean", 30.0)] {
+        part(&mut s, name, [x - 1.0, -1.0, 0.0]);
+    }
+    pin(&mut s, "revolute", "Dial", "Ground", "Dial", Vec3::new(10.0, 0.0, 0.0), Vec3::Z);
+    pin(&mut s, "revolute", "Rocker", "Ground", "Rocker", Vec3::new(20.0, 0.0, 0.0), Vec3::Z);
+    run(&mut s, "joint.motion_link", json!({"a": "Dial", "b": "Rocker", "ratio": 0.3, "offset": 30}));
+    let at = |o: &str| json!({"occurrence": o, "point": [30, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]});
+    run(&mut s, "joint.create", json!({"type": "angle", "name": "Tilt", "a": at("Ground"), "b": at("Lean"), "angle": 30, "flip": true}));
+    let list = run(&mut s, "joint.list", json!({}));
+    assert_eq!(list["links"][0]["offset"], json!(30.0), "{list}");
+    assert_eq!(list["links"][0]["ratio"], json!(0.3), "{list}");
+    let r = run(&mut s, "joint.inspect", json!({"joint": "Tilt"}));
+    assert_eq!(r["joints"][0]["angle"], json!(30.0), "{r}");
+    let r = run(&mut s, "joint.inspect", json!({"joint": "Rocker"}));
+    assert_eq!(r["joints"][0]["links"][0]["offset"], json!(30.0), "{r}");
+}
+
 /// A link that turns the rocker 100 times as far as its dial: a small turn of the dial is a full
 /// turn of the rocker, which it can't make.
 #[test]
@@ -8734,4 +8760,21 @@ fn joint_origin_body_picks_its_placement_and_refuses_a_body_not_there() {
     let why = s.execute("joint.origin", &elsewhere).unwrap_err().to_string();
     assert!(why.contains("not on that occurrence"), "{why}");
     assert!(on(&s, "BadMissing").is_none() && on(&s, "BadElsewhere").is_none());
+}
+
+/// A number of 1e9 or more for a joint's value index or a motion link's number names nothing: it
+/// is refused as no such value or link, not read as left out (index 0, or a delete naming no link).
+#[test]
+fn a_huge_joint_index_or_link_number_names_nothing_and_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Part", "name": "Joint", "limits": [[-90, 90]]}));
+    let before = s.doc.to_json();
+    for huge in [serde_json::json!(1e9), serde_json::json!(1e12), serde_json::json!(1e300)] {
+        let e = s.execute("joint.limits", &serde_json::json!({"joint": "Joint", "index": huge, "min": -10, "max": 10})).unwrap_err().to_string();
+        assert!(e.contains("no such value"), "index {huge}: {e}");
+        let e = s.execute("joint.delete", &serde_json::json!({"link": huge})).unwrap_err().to_string();
+        assert!(e.contains("no such motion link"), "link {huge}: {e}");
+    }
+    assert_eq!(s.doc.to_json(), before, "nothing changed");
 }
