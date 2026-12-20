@@ -136,7 +136,8 @@ pub(in crate::intersect) fn refused_move(error: &SolidError) -> bool {
 
 /// A failed projection proof is different from finding no curve. Neither
 /// the base tracer nor a coincident-face merge can use a partial boundary.
-pub(crate) fn refused_projection(e: &SolidError) -> bool {
+#[must_use]
+pub fn refused_projection(e: &SolidError) -> bool {
     refused_move(e)
         || matches!(
             e.intersect_failure(),
