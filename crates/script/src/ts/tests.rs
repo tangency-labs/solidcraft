@@ -73,7 +73,9 @@ fn cad() -> (TsRuntime, Arc<AtomicU64>) {
 /// `isFinite` (which replaces the global the check once called, and so called itself).
 #[test]
 fn a_non_finite_number_is_refused_boxed_or_with_a_host_function_named_is_finite() {
-    let r = rt(TsProfile::new(limits()).function("sink", |_, args| Ok(Json::Array(args.to_vec()))).function("isFinite", |_, args| Ok(Json::Array(args.to_vec()))));
+    let r = rt(TsProfile::new(limits())
+        .function("sink", |_, args| Ok(Json::Array(args.to_vec())))
+        .function("isFinite", |_, args| Ok(Json::Array(args.to_vec()))));
     let refused = |src: &str| match error(&r, src) {
         ScriptError::Runtime { message, .. } => message,
         other => panic!("{src}: {other:?}"),
