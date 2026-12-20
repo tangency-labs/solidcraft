@@ -105,8 +105,8 @@ use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::intersect::surface_drop_lib::p3::DropSolveContext;
 use crate::intersect::surface_tracer::{
-    flush_curve, trace_curve_base, NextPoint, SurfaceTrace, SurfaceTracer, TraceOutput, TracePoint,
-    TracePointId, TracePointType,
+    flush_curve_in, trace_curve_base, NextPoint, SurfaceTrace, SurfaceTracer, TraceOutput,
+    TracePoint, TracePointId, TracePointType,
 };
 use crate::kernel::Kernel;
 use crate::math::{EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQ, EFF_ZERO_SQRT};
@@ -1814,7 +1814,8 @@ impl<'s> SurfaceDropCurve<'s> {
     /// # Errors
     ///
     /// `SM_ERR_NULL_POINTER` without breaks; `InvalidInput` for an unknown `start`;
-    /// those of the domain intersection and the flush.
+    /// those of the domain intersection and the flush. A refused boundary
+    /// proof returns its error without queuing this start for a later trace.
     pub fn trace_curve_2(
         &mut self,
         k: &Kernel,
@@ -1835,6 +1836,7 @@ impl<'s> SurfaceDropCurve<'s> {
         cache: Option<&SurfaceCache<O>>,
         mut context: Option<DropSolveContext<'_, O>>,
     ) -> Result<()> {
+        let pending = self.base.curve_points.len();
         self.base.curve_points.push(start);
         // set by `boundary_start_points`, which the caller has not run (its state)
         let breaks = self
@@ -1899,6 +1901,24 @@ impl<'s> SurfaceDropCurve<'s> {
             ) {
                 Ok(d) => Some(d),
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                // A failed containment or movement proof applies to the
+                // entire interval. The base tracer stops at the first
+                // boundary and could report just that prefix as success.
+                Err(e)
+                    if super::surface_drop_lib::boundary_moves::refused_move(&e)
+                        || matches!(
+                            e.intersect_failure(),
+                            Some(
+                                IntersectFailure::UvPolygonNotInDomain
+                                    | IntersectFailure::BoundaryFixRefused
+                            )
+                        ) =>
+                {
+                    // The base trace consumes this list on fallback. A refused
+                    // interval must not supply a point for the next one.
+                    self.base.curve_points.truncate(pending);
+                    return Err(e);
+                }
                 Err(_) => None,
             };
 
@@ -1943,8 +1963,13 @@ impl<'s> SurfaceDropCurve<'s> {
                 // off m_vStartPoints, and this base `TraceCurve` walks the start list too
                 // (end test, AddStartPoint). The port's id `Vec`s do not model that
                 // aliasing; the harness reports such a start list as -3 on both sides.
+                // Direct drops publish their UV curves but leave their starts
+                // on the list. Interpolate only this interval, starting at its
+                // actual parameter: an empty list would reset it to zero.
+                self.base.curve_points.clear();
+                self.base.curve_points.push(start);
                 match trace_curve_base(self, k, start, &out.curves_3d) {
-                    Ok(()) => flush_curve(k, &mut self.base, out, Some(self.curve))?,
+                    Ok(()) => flush_curve_in(k, &mut self.base, out, Some(self.curve), true)?,
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
                     Err(_) => {}
                 }
@@ -2540,6 +2565,140 @@ mod tests {
         t.interior_curves(&Kernel::default(), &mut out).unwrap();
         assert_eq!(out.uv_curves.len(), 1);
         assert_eq!(out.max_drop_dists.len(), 1);
+    }
+
+    #[test]
+    fn drop_and_trim_clears_the_previous_record_on_trace_failure() {
+        use crate::intersect::surface_drop_lib::{p1::DropFailRecord, p2::REFUSE_AFTER_PIECE};
+        use crate::surface::surface::p2::{DropCurveFail, DropOutcome};
+        let k = &Kernel::default();
+        let s = arch();
+        let dom = Extent2d::from_bounds(0., 0., 1., 1.);
+        let c = segment(Vec3::new(0.5, 0.25, 0.5), Vec3::new(0.75, 0.75, 0.375));
+
+        let mut fail = DropCurveFail::<NoObject>::default();
+        let cause = IntersectFailure::MoveNotProved { budget: 0. };
+        // The direct call records the refused interval. The whole-curve
+        // wrapper must not leave those diagnostics attached to a new trace.
+        REFUSE_AFTER_PIECE.set(Some((0, cause)));
+        let direct = s.drop_curve_base(
+            k,
+            &dom,
+            &c,
+            &c.natural_interval(),
+            1e-6,
+            true,
+            Some(DropFailRecord {
+                fail: &mut fail,
+                surface: None,
+                curve: None,
+            }),
+        );
+        assert!(REFUSE_AFTER_PIECE.take().is_none());
+        assert_eq!(direct.err().unwrap().intersect_failure(), Some(&cause));
+        assert!(matches!(fail.outcome, DropOutcome::Stopped(_)));
+        assert!(fail.knots.len() >= 2 && !fail.ctrl_poly.is_empty());
+
+        REFUSE_AFTER_PIECE.set(Some((0, cause)));
+        let result = s.drop_and_trim_curve(
+            k,
+            &dom,
+            &c,
+            &c.natural_interval(),
+            1e-6,
+            true,
+            true,
+            Some(DropFailRecord {
+                fail: &mut fail,
+                surface: None,
+                curve: None,
+            }),
+        );
+        assert!(REFUSE_AFTER_PIECE.take().is_none(), "no nested drop");
+        assert_eq!(result.unwrap_err().intersect_failure(), Some(&cause));
+        assert_eq!(fail.outcome, DropOutcome::Unset);
+        assert!(fail.ctrl_poly.is_empty() && fail.knots.is_empty());
+    }
+
+    #[test]
+    fn fallback_starts_at_its_own_break() {
+        use crate::intersect::surface_drop_lib::p2::REFUSE_AFTER_PIECE;
+        let k = &Kernel::default();
+        let s = arch();
+        let dom = Extent2d::from_bounds(0., 0., 1., 1.);
+        let c = segment(Vec3::new(0.25, 0.25, 0.375), Vec3::new(0.75, 0.75, 0.375));
+        for refuse_middle in [true, false] {
+            let mut t = SurfaceDropCurve::new(k, &s, &dom, &c, &c.natural_interval()).unwrap();
+            t.curve_breaks = Some(vec![0.25, 0.5, 1.0]);
+            t.curve_knot_vector = Some(vec![0.0, 1.0]);
+            let [first, middle, last] = [0.0, 0.25, 0.5].map(|param| {
+                let mut p = TracePoint::zeroed();
+                p.curve_parameter = param;
+                let uv = 0.25 + 0.5 * param;
+                t.compute_point_values_with_prev(k, Vec2::new(uv, uv), &mut p, None)
+                    .unwrap();
+                t.base.new_point(p)
+            });
+            let mut out = TraceOutput::default();
+            t.trace_curve_2(k, first, &mut out).unwrap();
+            assert_eq!(out.uv_curves.len(), 1);
+            if refuse_middle {
+                REFUSE_AFTER_PIECE.set(Some((0, IntersectFailure::NotFinite)));
+                let err = t.trace_curve_2(k, middle, &mut out).unwrap_err();
+                assert_eq!(err.intersect_failure(), Some(&IntersectFailure::NotFinite));
+                assert!(REFUSE_AFTER_PIECE.take().is_none());
+            }
+            // An ordinary miss uses the base tracer. Its interpolation must
+            // begin at the last break, even if a previous drop succeeded.
+            REFUSE_AFTER_PIECE.set(Some((0, IntersectFailure::NotSetUp)));
+            t.trace_curve_2(k, last, &mut out).unwrap();
+            assert!(REFUSE_AFTER_PIECE.take().is_none());
+            assert_eq!(out.uv_curves.len(), 2);
+            let uv = &out.uv_curves[1];
+            let span = uv.natural_interval();
+            assert_eq!((span.min(), span.max()), (0.5, 1.0));
+            assert_eq!(
+                uv.evaluate_point(k, span.min()).unwrap(),
+                Vec3::new(0.5, 0.5, 0.0)
+            );
+            assert!(t.base.curve_points.is_empty());
+        }
+    }
+
+    #[test]
+    fn trace_preserves_a_failed_boundary_proof() {
+        use crate::intersect::surface_drop_lib::p2::REFUSE_AFTER_PIECE;
+        let k = &Kernel::default();
+        let s = arch();
+        let dom = Extent2d::from_bounds(0., 0., 1., 1.);
+        let c = segment(Vec3::new(0.5, 0.25, 0.5), Vec3::new(0.75, 0.75, 0.375));
+        let mut t = SurfaceDropCurve::new(k, &s, &dom, &c, &c.natural_interval()).unwrap();
+        t.curve_breaks = Some(vec![c.natural_interval().max()]);
+        let mut p = TracePoint::zeroed();
+        p.curve_parameter = c.natural_interval().min();
+        t.compute_point_values_with_prev(k, Vec2::new(0.5, 0.25), &mut p, None)
+            .unwrap();
+        let id = t.base.new_point(p);
+        let mut out = TraceOutput::default();
+        REFUSE_AFTER_PIECE.set(Some((0, IntersectFailure::NotFinite)));
+        let result = t.trace_curve_2(k, id, &mut out);
+        assert!(
+            REFUSE_AFTER_PIECE.take().is_none(),
+            "the drop must reach its final flush"
+        );
+        assert_eq!(
+            result.unwrap_err().intersect_failure(),
+            Some(&IntersectFailure::NotFinite)
+        );
+        assert!(out.curves_3d.is_empty() && out.uv_curves.is_empty());
+        assert!(
+            t.base.curve_points.is_empty(),
+            "a refused drop leaked {:?}",
+            t.base.curve_points
+        );
+        t.trace_curve_2(k, id, &mut out).unwrap();
+        assert_eq!(out.uv_curves.len(), 1);
+        assert_eq!(t.base.curve_points, [id]);
     }
 
     /// The arch `(u, v, 2u(1 - u))` over `[0, 1]^2`, a B-spline: quadratic in `u`,
