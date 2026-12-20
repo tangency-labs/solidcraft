@@ -1391,6 +1391,18 @@ impl<O: ClassObject> CurveClassification<O> {
                 let near_vertex = tgt_end.gap_3d(k, geometry, None)? > scaled_zero() * 100.0;
                 let tight_crv_xsect = tgt_beg.gap_3d(k, geometry, None)? < scaled_zero() * 100.0;
 
+                // Not upstream (tangency-labs/solidcraft#35136): the case-2 heuristic takes a
+                // short run that crosses the edge at one end and ends near a vertex for a
+                // mislabel, and removes its vertex end, which joins the run to its neighbour
+                // past the vertex. A run proved to lie within the intersection tolerance of the
+                // edge over its whole length, by enclosure ([`Curve::proved_near`], as #3339
+                // proves a run along a seam), is no mislabel: it is coincident with the edge, as
+                // a straight run on a straight edge is by certificate (#15718), and the vertex
+                // end is a real event. Joined across it, the run took the neighbour's class:
+                // where a tool's end face cut a face that the tool's corner grazed within the
+                // tolerance, the run along one corner edge was labelled as on the other corner
+                // edge beyond their common vertex, its edge definition found no vertex on that
+                // edge at its start, and the cut was left open there.
                 if !rtn
                     && tgt_end.point_class() == PointClassType::Vertex
                     && near_vertex
@@ -1398,6 +1410,18 @@ impl<O: ClassObject> CurveClassification<O> {
                     && (cm_len < edge_len / 10.0
                         || cm_len < total_cc_len / 10.0
                         || cm_len < EFF_ZERO_SQRT)
+                    && (on_surface
+                        || !SeamProofs::proved_near(
+                            proofs.as_deref_mut(),
+                            k,
+                            SeamRun {
+                                curve: tgt_class.curve(),
+                                edge: edge_obj,
+                                tolerance: xsect_tol_3d,
+                            },
+                            (tgt_curve_3d, &tgt_ivl.interval),
+                            (edge_curve, &edge_ivl),
+                        )?)
                 {
                     // remove the non-vertex end of the interval
                     position = end_end;
@@ -4299,7 +4323,7 @@ pub(crate) struct SeamRun<O> {
     /// The handle of the classification's curve (`None` only for a classification with no
     /// curve, which `AreCoincidentMaybe` refuses before it asks).
     pub(crate) curve: Option<O>,
-    /// The seam edge.
+    /// The seam edge (#3339), or the edge a case-2 run ends along (#35136).
     pub(crate) edge: O,
     /// The radius the run is proved within.
     pub(crate) tolerance: f64,
