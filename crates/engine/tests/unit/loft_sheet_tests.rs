@@ -108,7 +108,7 @@ fn a_loft_between_sections_sharing_an_edge_on_their_planes_common_line_is_a_wedg
 /// through three rounded rectangles at x = 70, 120 and 200 (top 97.6, 182.6 and 357.6 mm, corner
 /// radii 43, 67 and 67), whose top wall passes through itself between the first two sections. That
 /// release built it, 4,631,961.9 mm³. Opened now, the user is told the loft came out differently,
-/// and the rebuilt loft is refused because its walls cross.
+/// the saved body is shown and kept, and Undo shows the rebuilt loft refused because its walls cross.
 #[test]
 fn a_loft_whose_walls_cross_saved_by_0_67_1_says_so_on_open() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-walls-cross-0.67.1.sc");
@@ -118,9 +118,14 @@ fn a_loft_whose_walls_cross_saved_by_0_67_1_says_so_on_open() {
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("Loft"), "the user is told about the loft on open: {said}");
     let refused = |s: &Session| s.model.results.iter().filter_map(|r| r.error.as_deref()).any(|e| e.contains("loft walls cross"));
-    if !refused(&opened) {
-        // Kept as saved: Undo shows the rebuild.
-        run(&mut opened, "edit.undo", json!({}));
-    }
-    assert!(refused(&opened), "{:?}", opened.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
+    let errors = |s: &Session| s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>();
+    // Opening forgives: the Loft is no longer built, so the last saved result is shown and kept
+    // as it was saved, 0.67.1's 4,631,961.9 mm³.
+    let names: Vec<String> = opened.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    let got = run(&mut opened, "inspect.measure", json!({"bodies": names}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    assert!((got - 4_631_961.9).abs() < 0.1, "the saved body is shown: {got}");
+    // Undo shows the rebuild, which is refused because its walls cross.
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(refused(&opened), "{:?}", errors(&opened));
 }
