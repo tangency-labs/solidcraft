@@ -1736,8 +1736,14 @@ impl<'a> Loft<'a> {
     fn plain(&self, v: f64) -> Result<Vec<(Plain, NurbCurve)>> {
         interpolate_rail_stations(&self.rows, &self.along, v)?
             .iter()
-            .map(|c| {
-                let p = plain_of(c)?;
+            .zip(self.sections.first().ok_or_else(|| invalid("sections"))?)
+            .map(|(c, (basis, _))| {
+                let mut p = plain_of(c)?;
+                // Pairing has already put the column over one denominator (within
+                // rounding). Keep that fixed basis, as blend does: interpolating its
+                // rounded weights would make skinning cover the denominators again.
+                // This also keeps polynomial columns polynomial.
+                p.weights.clone_from(&basis.weights);
                 let n = p.nurb()?;
                 Ok((p, n))
             })
