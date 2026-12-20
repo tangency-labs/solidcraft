@@ -900,7 +900,7 @@ jobs:
     needs: changes
     if: github.event_name == 'pull_request' && (needs.changes.outputs.native == 'true' || needs.changes.outputs.warm == 'true')
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
-    timeout-minutes: ${{ vars.CI_RUNNER && 90 || 30 }}
+    timeout-minutes: ${{ vars.CI_RUNNER && 90 || 40 }}
     steps: &clippy-steps
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/merge-main
@@ -940,6 +940,21 @@ jobs:
             scope=(); for p in $PACKAGES; do scope+=(-p "$p"); done
           fi
           cargo clippy "${scope[@]}" --all-targets --profile ci --locked -- -D warnings
+      # docs/design/kernel-layer.md §3, the acceptance test: `cargo xtask kernel-stub` builds every
+      # composition root with the stub kernel and without solidcore, and checks that the tests of
+      # the crates between them and the router reach no solidcore crate without their defaults. The
+      # cargo check after it compiles, with the stub kernel, the tests of the crates whose tests
+      # build without solidcore (the stub kernel's twins stand in for what they call). One more
+      # cargo pass in this job, on the same warm target/ disk (main's run seals the stub build's
+      # artifacts
+      # with the rest). About 2 minutes warm; about 9 more on a cold disk, which the job's timeout
+      # (40, was 30) allows for.
+      - name: Stub kernel build
+        run: |
+          cargo xtask kernel-stub
+          cargo check -p solidcraft-kernel -p solidcraft-exchange -p solidcraft-cli -p solidcraft -p solidcraft-engine \
+            -p solidcraft-doc -p solidcraft-io -p solidcraft-ui-egui \
+            --no-default-features --features solidcraft-cli/kernel-stub,solidcraft/kernel-stub --tests --locked
       - name: Seal the build directory
         if: success() && github.ref == 'refs/heads/main'
         run: python3 -I scripts/ci/warm_target.py seal --target target
@@ -949,7 +964,7 @@ jobs:
     needs: changes
     if: github.event_name != 'pull_request' && (needs.changes.outputs.native == 'true' || needs.changes.outputs.warm == 'true')
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-16vcpu-ubuntu-2404' }}
-    timeout-minutes: ${{ vars.CI_RUNNER && 90 || 30 }}
+    timeout-minutes: ${{ vars.CI_RUNNER && 90 || 40 }}
     steps: *clippy-steps
 
   shared-crates:
@@ -1162,7 +1177,13 @@ jobs:
           tool: cargo-nextest
       - name: Build the tests for the target/ disk (a push to main the queue already tested)
         if: needs.changes.outputs.warm == 'true'
-        run: cargo nextest run --workspace --lib --bins --tests --cargo-profile ci --locked --no-run
+        run: |
+          cargo nextest run --workspace --lib --bins --tests --cargo-profile ci --locked --no-run
+          # The loopback step's build too (same flags and target directory as that step below): the
+          # disk's tree index claims everything on the disk was built from this tree, so a build the
+          # warm run skipped kept artefacts from an older tree that a later run took as fresh.
+          CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/loopback" cargo nextest run -p solidcraft-kernel -p solidcraft-kernel-solidcore \
+            --features backend-loopback --lib --cargo-profile ci --locked --no-run
       - name: Run tests
         if: needs.changes.outputs.warm != 'true'
         env:
@@ -1243,6 +1264,11 @@ jobs:
       # Only when a kernel crate is tested: other pull requests pay nothing. `-p` with the feature
       # builds these two libraries again, not the workspace. Its own nextest profile (`ci-features`,
       # the `ci` filter) keeps the step above's junit report, which the timings upload reads.
+      # It builds in its own directory on the target/ disk (target/loopback), which main's warm
+      # build above also builds: `-p` with the feature resolves other features than the workspace
+      # build, so these are other artefacts, and when only the workspace's were rebuilt the disk's
+      # tree index (scripts/ci/warm_target.py) made the older ones look fresh (batch/4598: solidcore-ops
+      # compiled against a solidcore-sweep from before #33205).
       - name: Run the kernel's loopback tests
         if: needs.changes.outputs.warm != 'true'
         env:
@@ -1258,8 +1284,8 @@ jobs:
           junit=target/nextest/ci-features/junit.xml
           rm -f "$junit"
           status=0
-          cargo nextest run -p solidcraft-kernel -p solidcraft-kernel-solidcore --features backend-loopback --lib \
-            --cargo-profile ci --locked --profile ci-features --no-tests=pass || status=$?
+          CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/loopback" cargo nextest run -p solidcraft-kernel -p solidcraft-kernel-solidcore \
+            --features backend-loopback --lib --cargo-profile ci --locked --profile ci-features --no-tests=pass || status=$?
           if [ "$status" -ne 0 ] && [ "$status" -ne 100 ]; then exit "$status"; fi
           cargo xtask known-failing --junit "$junit" --nextest-exit "$status"
       # Every command label needs an English catalog entry (#8542). The label table is the CLI's

@@ -474,6 +474,9 @@ pub(super) fn graph_gk(
                    stats: &mut FillStats,
                    mut probe: Option<&mut Probe>|
      -> core::result::Result<Step, Refusal> {
+        if super::attempt_stopped() {
+            return Err(super::attempt_stop_error().into());
+        }
         let mono = monomials(d);
         let big_m = mono.len();
         // the unknowns: h's coefficients
@@ -982,6 +985,9 @@ pub(super) fn graph_gk(
             };
             return margin.map(Step::Return);
         }
+        if super::attempt_stopped() {
+            return Err(super::attempt_stop_error().into());
+        }
         let rows = sector_rows(&patches, &curvatures, &kernel, &yp, &zn, free)?;
         stats.solves += 1;
         let mut work = QpStats::default();
@@ -1018,17 +1024,17 @@ pub(super) fn graph_gk(
         && probe.as_ref().is_some_and(|p| p.lower_beside)
         && solidcore_par::threads() >= 3;
     let mut made: Vec<Option<Made>> = (0..degrees.len()).map(|_| None).collect();
-    // A fill (not a probe, nor only whether some degree certifies, where 9 decides most and
-    // the scale search's attempts take it at once): the cheap degrees first (up to
-    // CHEAP_DEGREE, a fraction of 9's work: 55 unknowns at 9, 21 at 5), in order, before 9,
-    // where the degrees run one at a time: the least that is
+    // A fill, or only whether some degree certifies (the scale search's attempts and the
+    // growth's trials): the cheap degrees first (up to CHEAP_DEGREE, a fraction of 9's work:
+    // 55 unknowns at 9, 21 at 5), in order, before 9, where the degrees run one at a time:
+    // the least that is
     // certified is the search's answer, as 9 tried first would leave it (a degree that
     // meets the sector conditions meets them raised to 9, so 9 is not proven unmet beside
     // it). One not certified is kept for the loop below, which tries 9 first and takes the
     // kept steps in their order, so that a search none of them ends goes as before: 9's
     // proof stops it, and a cheap degree's refusal is the answer only where 9 does not end
     // the search first.
-    if !lower_beside && !probe_only && !certify_only {
+    if !lower_beside && !probe_only {
         for (i, &d) in degrees.iter().enumerate().skip(1) {
             if d > CHEAP_DEGREE {
                 break;
