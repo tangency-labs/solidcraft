@@ -290,6 +290,8 @@ mod app_plugins;
 mod apply_off_thread_tests;
 #[cfg(test)]
 mod copy_read_audit_tests;
+#[cfg(test)]
+mod edit_value_selected_tests;
 mod export_name;
 mod expression_complete;
 #[cfg(test)]
@@ -1080,6 +1082,13 @@ pub struct SolveApp {
     /// A drawing being read for the Insert SVG/DXF window, on a worker (see
     /// [`dialogs_insert_drawing`]); the operations panel shows it while it runs.
     pub(crate) insert_read: Option<dialogs_insert_drawing::InsertRead>,
+    /// A file dropped on the window that the next Open dialog answers with, without showing: a
+    /// dropped SVG starts Insert SVG or File Open as if it had been picked there (#34522). It is
+    /// set only for that one [`Self::start`] and cleared straight after it.
+    pub(crate) dropped_pick: Option<String>,
+    /// A drop's command is being started: the drawing it reads, and its placement window, are
+    /// marked as dropped ([`dialogs_insert_drawing::dropped_placing`]).
+    pub(crate) starting_drop: bool,
     /// That drawing being measured again for a new Resolution, also on a worker.
     pub(crate) insert_remeasure: Option<dialogs_insert_drawing::Remeasure>,
     pub viewport: viewport::ViewportState,
@@ -1647,6 +1656,8 @@ impl SolveApp {
             thickness_measuring: None,
             drawing_job: None,
             insert_read: None,
+            dropped_pick: None,
+            starting_drop: false,
             insert_remeasure: None,
             viewport: viewport::ViewportState::default(),
             render_workspace,
@@ -5458,10 +5469,7 @@ impl SolveApp {
     pub fn pick_open_file(&mut self) {
         self.pick_open(|app, path| {
             if let Some(path) = path {
-                if cfg!(not(target_arch = "wasm32"))
-                    && app.preferences.ask_import_options
-                    && solidcraft_engine::cmd::drawing_import_command(&path) == Some("sketch.insert_svg")
-                {
+                if app.asks_svg_placement(&path) {
                     dialogs_insert_drawing::start_open(app, path);
                 } else {
                     app.open_chosen_file(&path);
@@ -5470,6 +5478,14 @@ impl SolveApp {
                 app.file_load.home_at_start = false;
             }
         });
+    }
+
+    /// Whether opening `path` shows the SVG placement window first: an SVG, with Preferences'
+    /// "Ask for a file's import options" on, outside the browser.
+    fn asks_svg_placement(&self, path: &str) -> bool {
+        cfg!(not(target_arch = "wasm32"))
+            && self.preferences.ask_import_options
+            && solidcraft_engine::cmd::drawing_import_command(path) == Some("sketch.insert_svg")
     }
 
     /// Open a chosen file; one whose format has import options (a STEP file, a KiCad board) asks
@@ -5550,7 +5566,34 @@ impl SolveApp {
     /// tool with that image chosen (#13926).
     /// A dropped ZIP goes through the plugin install review, which validates its contents
     /// instead of trying to open it as a design (#18761).
+    /// A dropped SVG shows the SVG placement window first, as Insert SVG and File Open do
+    /// ([`Self::drop_starts_svg_command`]).
     pub fn drop_path(&mut self, path: &str) {
+        self.drop_paths(&[path.to_string()]);
+    }
+
+    /// The files of one drop, in order, each as [`Self::drop_path`] takes it. Only an SVG dropped
+    /// on its own asks for its placement: two placements started at once would replace each
+    /// other's read, so in a drop of several files an SVG goes in as it is drawn. While a dropped
+    /// SVG is being placed, another drop is refused with a message: going in, it could open a
+    /// design or start a sketch and so cancel that placement.
+    pub fn drop_paths(&mut self, paths: &[String]) {
+        let paths: Vec<String> = paths.iter().filter(|p| !p.is_empty()).cloned().collect();
+        if paths.is_empty() {
+            return;
+        }
+        if let Some(placing) = dialogs_insert_drawing::dropped_placing(self) {
+            let placing = std::path::Path::new(placing).file_name().map_or_else(|| placing.to_string(), |n| n.to_string_lossy().into_owned());
+            self.set_localized_status(tr!("ui.drop_finish_svg_placement", placing = &placing).to_string(), true);
+            return;
+        }
+        let alone = paths.len() == 1;
+        for path in &paths {
+            self.drop_one(path, alone);
+        }
+    }
+
+    fn drop_one(&mut self, path: &str, alone: bool) {
         if plugin_install::available()
             && std::path::Path::new(path).extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| e.eq_ignore_ascii_case("zip"))
         {
@@ -5566,12 +5609,70 @@ impl SolveApp {
             || solidcraft_engine::io::is_point_cloud_path(path)
             || solidcraft_engine::cmd::drawing_import_command(path).is_some();
         let joins = !self.session.doc.features.is_empty() || !self.session.doc.point_clouds.is_empty();
+        if alone && let Some(id) = self.drop_starts_svg_command(path, joins) {
+            self.dropped_pick = Some(path.to_string());
+            self.starting_drop = true;
+            self.start(id);
+            self.starting_drop = false;
+            // Taken by the command's Open dialog: the placement window is on its way. A command
+            // that stopped before asking for its file leaves it, and the file goes in as before.
+            if self.dropped_pick.take().is_none() {
+                return;
+            }
+        }
         let mesh = solidcraft_engine::io::is_mesh_path(path);
         if import && (joins || (mesh && !self.home.open)) {
             self.insert_path_async(path);
         } else {
             self.open_path_async(path);
         }
+    }
+
+    /// The command a dropped SVG starts, with the file already picked (#34522): Insert SVG when
+    /// the drop `joins` the design shown, else File Open, which a drop on Home always starts, so
+    /// Cancel goes back to Home; each shows the SVG placement window, as they do from the menu.
+    /// `None` keeps the drop's direct import: with "Ask for a file's import options" off, in the
+    /// browser, and whenever something else is under way that the command would refuse to start
+    /// over, ask about first, or race with: a file loading or waiting, a picker, save or disk
+    /// question, another drawing being read or placed (a cancelled read no longer counts), a
+    /// dialog or a feature editor still opening, a question whose answer opens, reloads or imports
+    /// a file ([`Self::file_question_open`]), a Capture Position question (pending, or one the
+    /// command would ask), or the Drawing workspace.
+    fn drop_starts_svg_command(&self, path: &str, joins: bool) -> Option<&'static str> {
+        let id = if joins && !self.home.open { "sketch.insert_svg" } else { "doc.open" };
+        let quiet = !self.file_load_holds()
+            && !self.file_picker_busy()
+            && self.file_load.idle()
+            && self.insert_read.as_ref().is_none_or(|read| read.cancelled)
+            && self.dialog.is_none()
+            && self.pending_feature_edit.is_none()
+            && !self.file_question_open()
+            && self.tree.capture_prompt.is_none()
+            && !browser::needs_capture(self, id)
+            && !drawing_workspace::active(self);
+        (self.asks_svg_placement(path) && quiet).then_some(id)
+    }
+
+    /// A question is waiting whose answer opens, reloads or imports a file, and so could change
+    /// the design shown: a file's import options or mesh unit (shown or waiting), an importer
+    /// plugin's form or refusal, a plugin install review, a network access question, save changes,
+    /// revert, a design opened elsewhere, a workshop link, an existing drawing, linked files in
+    /// other folders, or designs to recover.
+    fn file_question_open(&self) -> bool {
+        self.mesh_units.is_some()
+            || self.import_options.is_some()
+            || !self.import_options_waiting.is_empty()
+            || !self.plugin_menu.dialogs.is_empty()
+            || self.file_load.has_refusal()
+            || self.plugin_install.ask.is_some()
+            || self.network_prompt.is_some()
+            || self.docs.save_prompt_busy()
+            || self.docs.reverting
+            || !self.lock_prompts.is_empty()
+            || self.workshop.ask.is_some()
+            || self.existing_drawing.is_some()
+            || self.link_folders_prompt.iter().any(|p| p.session == self.session.uid)
+            || !self.recoverable.is_empty()
     }
 
     /// The design's own FRONT and TOP changed (#6455): the camera takes them and keeps the picture
@@ -6181,12 +6282,9 @@ impl SolveApp {
             // Files dropped on the tab bar open in tabs of their own there.
             #[cfg(not(target_arch = "wasm32"))]
             documents::take_file_drops(self, ctx);
-            for f in ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files)) {
-                let p = f.path().to_string_lossy().to_string();
-                if !p.is_empty() {
-                    self.drop_path(&p);
-                }
-            }
+            let dropped: Vec<String> =
+                ctx.input_mut(|i| std::mem::take(&mut i.raw.dropped_files)).iter().map(|f| f.path().to_string_lossy().to_string()).collect();
+            self.drop_paths(&dropped);
         }
         let watch = self.design_watch;
         control::publish_design(self, watch);
