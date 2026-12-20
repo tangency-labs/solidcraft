@@ -4170,10 +4170,17 @@ fn a_saved_notch_relief_survives_editing_the_flange() {
     // Choosing a cut replaces it at a junction. Add a following stretch so the cut is not
     // requested at the edge's end, where the dialog deliberately clears cuts.
     add_segment(&mut edge.list);
+    assert_eq!(edge.list.len(), 2);
+    assert_eq!(edge.list[0].to, edge.list[1].from);
+    assert_eq!(edge.list[0].relief, Some((1, "2 mm".into(), "1 mm".into())));
     edge.stretches = edge.list.iter().enumerate().map(|(i, row)| StretchFields::new(i, row, false)).collect();
+    // The dialogue omits notch: choice 2 is Rectangular, saved at shape index 3.
+    assert_eq!(SEGMENT_RELIEF_LABELS[2], "Rectangular");
+    assert_eq!(SEGMENT_RELIEFS[3], "rectangular");
     edge.stretches[0].relief.0 = 2;
     edge.finish(false);
     assert_eq!(edge.list[0].relief.as_ref().map(|r| r.0), Some(3));
+    assert_eq!(edge.list[0].relief, Some((3, "2 mm".into(), "1 mm".into())));
 }
 
 #[test]
