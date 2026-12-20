@@ -763,6 +763,8 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         None => required_expr(p, "distance", cmd, "`distance` is required")?,
     };
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
+    // one expression in every entry is that distance for every face: saved as one, as before
+    let face_distances = if face_distances.iter().all(|e| *e == distance) { Vec::new() } else { face_distances };
     let tolerance = expr(p, "tolerance");
     if let Some(t) = &tolerance {
         check_expr(s, t, Kind::Length, cmd, "tolerance")?;
@@ -5982,6 +5984,10 @@ mod tests {
         let saved: Value = serde_json::from_str(&e.doc.to_json()).unwrap();
         let one = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "One").unwrap().clone();
         assert!(one.get("face_distances").is_none(), "a single distance saves no list: {one}");
+        run(&mut e, "surface.offset", json!({"body": "L", "faces": faces, "distance": ["3", "3"], "body_name": "Same", "name": "Same"}));
+        let saved: Value = serde_json::from_str(&e.doc.to_json()).unwrap();
+        let same = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "Same").unwrap().clone();
+        assert!(same.get("face_distances").is_none(), "one expression in every entry saves none: {same}");
 
         // refused: the wrong length, an entry that isn't a length, nothing added
         let before = s.doc.features.len();
@@ -6024,6 +6030,17 @@ mod tests {
         run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params(json!(3))}));
         // both faces by 3: 23 × 10 twice
         assert!((area(&s, "O") - 460.0).abs() < 1e-9 && (bbox(&s, "O").min.y + 3.0).abs() < 1e-9, "{:?}", bbox(&s, "O"));
+
+        // an edit of `distance` alone moves every face by it, dropping the list; the same
+        // distance changes nothing
+        let mut c = Session::default();
+        l(&mut c);
+        run(&mut c, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        run(&mut c, "timeline.edit", json!({"feature": "Off", "set": {"distance": "2"}}));
+        assert!((bbox(&c, "O").max.x - 24.0).abs() < 1e-9, "unchanged: {:?}", bbox(&c, "O"));
+        run(&mut c, "timeline.edit", json!({"feature": "Off", "set": {"distance": 1}}));
+        let b = bbox(&c, "O");
+        assert!((area(&c, "O") - 420.0).abs() < 1e-9 && (b.min.y + 1.0).abs() < 1e-9 && (b.max.x - 21.0).abs() < 1e-9, "{b:?}");
     }
 
     /// A positive Offset Surface distance goes outward from the solid on a mirrored body too

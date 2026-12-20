@@ -2372,6 +2372,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let set = hole_position_expressions(set, &f.kind);
     let set = box_center_field(set, &f.kind, cmd)?;
     let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);
+    // A Surface Offset given a new `distance` alone moves every face by it (#34044): its list of
+    // distances per face goes, as a `timeline.redefine` with a new distance drops it.
+    if matches!(&f.kind, FeatureKind::SurfaceOffset { face_distances, .. } if !face_distances.is_empty())
+        && set.get("face_distances").is_none()
+        && set.get("distance").is_some_and(|d| Some(d) != before.get("distance"))
+        && let Some(m) = set.as_object_mut()
+    {
+        m.insert("face_distances".into(), Value::Array(Vec::new()));
+    }
     // An Align's `from`, `to` and faces are picks; they, its planes and frames and `flip` decide the stored ways again.
     let align = matches!(f.kind, FeatureKind::Align { .. });
     let align_picks = if align { super::features_more::take_align_picks(&mut set)? } else { [None, None] };

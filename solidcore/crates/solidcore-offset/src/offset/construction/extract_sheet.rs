@@ -254,6 +254,27 @@ fn thicken_and_extract(
     // faces are moved apart for, said (the location best-effort: it only names the place)
     let raw = assemble_raw_offset_surface(k, source, spec, &options.mitre)
         .map_err(|e| not_joined(S2_BUILD, Some(&*source), e))?;
+    // Two faces meeting smoothly at different distances (#34044): their offsets run apart
+    // along the whole edge and never meet, and S2 bridges them with a step wall, which is no
+    // part of either face's offset. A thicken's own side walls bridge a face's unmoved copy (0)
+    // and its offset, so a wall between two moved rails is such a step: not joined there.
+    if let Some(edge) = raw.sheets.iter().find_map(|s| match s.role {
+        SheetRole::StepWall {
+            edge,
+            from_displacement,
+            to_displacement,
+        } if from_displacement != 0.0 && to_displacement != 0.0 => Some(edge),
+        _ => None,
+    }) {
+        return Err(failed(OffsetFailure::SheetNotJoined {
+            defect: SMOOTH_AT_DIFFERENT_DISTANCES,
+            stage: S2_BUILD,
+            cause: None,
+            face: None,
+            edge: Some(edge),
+            unextended: None,
+        }));
+    }
     // A face whose `d`-side sheet S1 found turned inside out (past its centre of curvature)
     // keeps no piece: (ii) refuses every piece of that sheet, and (i) the face without one.
     // So it is refused here, as `extract_sheet` would refuse it, before S3 cuts the sheet up.
@@ -420,6 +441,9 @@ fn corner_not_joined(corner: &VertexGraphCorner) -> SolidError {
 /// What [`OffsetFailure::SheetNotJoined`] says of an edge of a face whose neighbours' mitres
 /// meet past it, the face keeping some of itself ([`turned_over`]).
 const EDGE_TURNS_OVER: &str = "an edge's offset turns over: its neighbours' mitres meet past it";
+const SMOOTH_AT_DIFFERENT_DISTANCES: &str =
+    "two faces meeting smoothly at the edge are offset by different distances, so their offsets \
+     never meet";
 
 /// A failure `e` of the step `stage` of the joined construction as
 /// [`OffsetFailure::SheetNotJoined`]: the step, the kind of `e`, what it found (a defect's own
@@ -1249,6 +1273,18 @@ mod tests {
                 sheets(&k, &mut block, &thicken),
                 "by {d}"
             );
+            // and the whole raw offset surface S2 builds from them (S3 reads only that, and S4
+            // reads the spec where ThickenEach and Thicken are one arm), each from a fresh block
+            let raw = |spec: &OffsetSpec| {
+                let mut k = Kernel::default();
+                let mut block =
+                    create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).unwrap();
+                format!(
+                    "{:?}",
+                    assemble_raw_offset_surface(&k, &mut block, spec, &MitreOptions::default())
+                )
+            };
+            assert_eq!(raw(&one.spec()), raw(&thicken), "S2 by {d}");
             let listed = SheetDistances::of(&block, &vec![d; faces.len()]).unwrap();
             assert_eq!(
                 listed, one,

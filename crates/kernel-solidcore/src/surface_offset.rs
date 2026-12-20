@@ -746,7 +746,9 @@ mod tests {
     /// on x = 20 + d2, and joined their shared edge is where those planes meet, (20 + d2, -d1):
     /// face 1 runs x = 0 … 20 + d2 and face 2 y = -d1 … 20, so the sheet is 10 (20 + d2) +
     /// 10 (20 + d1). By (2, 4): 240 + 220 = 460 mm², y = -2 and x = 24; by (4, 2) the same area,
-    /// y = -4 and x = 22; by (-2, -4) (both moved in): 160 + 180 = 340 mm², y = 2 and x = 16.
+    /// y = -4 and x = 22; by (-2, -4) (both moved in): 160 + 180 = 340 mm², y = 2 and x = 16; by
+    /// (1, 5): 250 + 210 = 460 mm², face 1 reaching 5 past its edge (each sheet is extended as far
+    /// as its neighbour's offset at the neighbour's own distance meets it, not at its own 1).
     #[test]
     fn each_face_moves_by_its_own_distance_and_the_corner_is_where_the_offsets_meet() {
         use solidcore_record::{Plane, Seg2, Vec2};
@@ -755,7 +757,7 @@ mod tests {
             vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }, Seg2::Line { a: Vec2::new(20.0, 0.0), b: Vec2::new(20.0, 20.0) }];
         let l = crate::surfaces::extrude_sheet(&plane, &[segs], 0.0, 10.0).unwrap();
         let faces = [face_at(&l, Vec3::new(10.0, 0.0, 5.0)), face_at(&l, Vec3::new(20.0, 10.0, 5.0))];
-        for (d1, d2) in [(2.0, 4.0), (4.0, 2.0), (-2.0, -4.0)] {
+        for (d1, d2) in [(2.0, 4.0), (4.0, 2.0), (-2.0, -4.0), (1.0, 5.0)] {
             let (out, kept_apart) = offset_surface_each(&l, &faces, &[d1, d2], 0.01, OffsetCorners::Extended).unwrap();
             assert!(kept_apart.is_empty(), "({d1}, {d2}): {kept_apart:?}");
             let m = measure(&out).unwrap();
@@ -847,6 +849,27 @@ mod tests {
             Seg2::Arc { center: Vec2::new(0.0, -10.0), radius: 10.0, start: std::f64::consts::FRAC_PI_2, sweep: -std::f64::consts::FRAC_PI_2 },
         ];
         crate::surfaces::extrude_sheet(&plane, &[segs], 0.0, 10.0).unwrap()
+    }
+
+    /// The joined construction itself never bridges two faces meeting smoothly at different
+    /// distances with a step wall (#34044): asked straight (SMLib, below the refusal above), it
+    /// says the faces are not joined, for that reason, so the caller moves them apart.
+    #[test]
+    fn the_construction_does_not_join_faces_meeting_smoothly_at_different_distances() {
+        use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+        use solidcraft_smlib::Error as Sm;
+        let sheet = tangent_sheet();
+        let (sm, _) = crate::native::smlib_record_ordered(sheet.record(), false).unwrap();
+        match sm.offset_sheet_joined(&[2.0, 4.0]).err() {
+            Some(Sm::Refused(refusal) | Sm::RefusedWithDiagnostic { refusal, .. }) => match refusal {
+                Ops::OffsetRefused { why: Why::SheetNotJoined { defect, edge, .. }, .. } => {
+                    assert!(defect.contains("meeting smoothly") && defect.contains("never meet"), "{defect}");
+                    assert!(edge.is_some(), "the edge is named");
+                }
+                other => panic!("{other:?}"),
+            },
+            other => panic!("{other:?}"),
+        }
     }
 
     /// A plane and a cylinder meeting smoothly at different distances, 2 and 4, lie 2 apart along

@@ -126,7 +126,7 @@ fn edge_reach(
     eu: EdgeuseId,
     parameter: f64,
     offset: f64,
-    unmoved: &[FaceId],
+    other_offset: &dyn Fn(FaceId) -> f64,
     tangent_sine: f64,
 ) -> Result<(End, bool)> {
     let options = eu3::BinormalOptions::default();
@@ -146,10 +146,7 @@ fn edge_reach(
         };
         return Ok((end, false));
     };
-    let other_offset = match eu::face(b, radial)? {
-        Some(f) if unmoved.contains(&f) => 0.0,
-        _ => offset,
-    };
+    let other_offset = eu::face(b, radial)?.map_or(offset, other_offset);
     let other = eu3::evaluate_binormal(k, b, radial, parameter, false, &options)?;
     let n_own = own.face_normal.unitize()?;
     let n_other = other.face_normal.unitize()?;
@@ -197,6 +194,26 @@ pub fn extension_reach(
     unmoved: &[FaceId],
     tangency_tol_radians: f64,
 ) -> Result<Option<f64>> {
+    let other_offset = |f: FaceId| if unmoved.contains(&f) { 0.0 } else { offset };
+    extension_reach_with(k, b, faceuse, offset, &other_offset, tangency_tol_radians)
+}
+
+/// [`extension_reach`] with each neighbour offset by its own distance, `other_offset(face)`
+/// (signed, along its face's normal, as `offset` is along this face's): a neighbour offset by
+/// another distance than `offset` meets the face's offset where the two offsets cross
+/// (tangency-labs/solidcraft#34044, a sheet offset by a distance per face).
+///
+/// # Errors
+///
+/// Those of [`extension_reach`].
+pub fn extension_reach_with(
+    k: &Kernel,
+    b: &mut Brep,
+    faceuse: FaceuseId,
+    offset: f64,
+    other_offset: &dyn Fn(FaceId) -> f64,
+    tangency_tol_radians: f64,
+) -> Result<Option<f64>> {
     if !offset.is_finite() {
         return Err(SolidError::invalid_input(OP, "the offset is not finite"));
     }
@@ -216,7 +233,7 @@ pub fn extension_reach(
             for i in 0..=EDGE_SAMPLES {
                 let parameter = lo + (hi - lo) * f64::from(i) / f64::from(EDGE_SAMPLES);
                 let (end, neighbour) =
-                    edge_reach(k, b, edgeuse, parameter, offset, unmoved, tangent_sine)?;
+                    edge_reach(k, b, edgeuse, parameter, offset, other_offset, tangent_sine)?;
                 met |= neighbour;
                 reach = reach.max(end.reach.abs());
                 if i == 0 {

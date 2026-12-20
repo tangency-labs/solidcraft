@@ -3684,15 +3684,21 @@ mod imp {
     /// order) as SMLib takes them for the sheet it imported from `one` (numbered `order`): one
     /// distance where every face has the same (so a joined offset at one distance asks SMLib
     /// exactly what it asked before distances could differ, #34044), else one per SMLib face in
-    /// its face order.
+    /// its face order. With different distances and SMLib's numbering unknown (`order` None),
+    /// an error: the caller moves the faces apart, said.
     fn sheet_distances(d: &[f64], order: Option<&solidcraft_smlib::history::Order>, one: &Canonical) -> Result<Vec<f64>> {
         let Some(&first) = d.first() else { return Err(invalid("offset: no distance")) };
         if d.iter().all(|x| *x == first) {
             return Ok(vec![first]);
         }
+        // SMLib's numbering unknown: a guess could give a face another's distance, so the faces
+        // move apart (the caller's note) rather than join at the wrong distances
+        let Some(order) = order else {
+            return Err(failed("offset: SMLib's faces could not be matched to the picked faces to give each its own distance"));
+        };
         (0..one.faces.len())
             .map(|i| {
-                canonical_index(order.map(|o| &o.faces), i)
+                canonical_index(Some(&order.faces), i)
                     .and_then(|c| one.faces.get(c))
                     .and_then(|part| d.get(*part))
                     .copied()
