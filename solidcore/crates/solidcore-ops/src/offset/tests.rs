@@ -4129,6 +4129,12 @@ fn a_closed_shell_keeps_a_thin_cavity_across_scales_and_away_from_origin() {
             [60.0, 40.0, 25.0],
             "far block",
         ),
+        // solidcraft#32125, from the #32672 review: the small block placed away from the origin
+        (
+            [100.0, -70.0, 30.0],
+            [0.6, 0.4, 0.25],
+            "small block away from the origin",
+        ),
     ] {
         let body = make_box(corner, [a, b, c]).unwrap();
         let position_bound = 0.25 * body.tolerance().unwrap();
@@ -18448,6 +18454,179 @@ fn an_extruded_rounded_square_with_a_chamfered_rim_keeps_mains_shell() {
         (volume - 134_854.397_528_940_08).abs() <= 1e-9 * volume,
         "volume {volume}"
     );
+}
+
+/// #33411: drafting the +X face of a 20 x 20 x 20 mm cube inward about the top neutral plane
+/// (z = 20) swallows an adjacent 1.5 x 1.5 mm chamfer on the bottom +X edge once the angle
+/// exceeds `atan(1.5 / 20) ≈ 4.289 deg`, leaving a valid 6-face, 12-edge slanted wedge with
+/// exact closed-form volume `8000 - 0.5 * 20 * (20 * tan(angle)) * 20`.
+///
+/// Covers both:
+/// 1. A chamfered cube whose +X face plane has a tight pre-defeature domain `[1.5, 20]` (as
+///    from an extruded profile or trimmed STEP body) drafted inward 25 deg — before this fix,
+///    `move_onto_past` reused the stale pre-defeature drafted plane domain after removing the
+///    chamfer, causing `local_operation` to fold at `z = 20 - 18.5 cos(25 deg)` and roll back
+///    into `step_gaps` (`EdgeVanishes`).
+/// 2. A chamfered cube drafted inward 4.5 deg (just above `atan(1.5 / 20)`) where every vertex
+///    of the planar chamfer lies beyond the drafted plane while its AABB corner `(18.5, y, 1.5)`
+///    does not, plus a 4.0 deg control where the chamfer remains as a 7-face solid.
+#[test]
+#[allow(clippy::disallowed_methods, reason = "closed-form Draft test oracle")]
+fn issue_33411_draft_swallows_adjacent_bottom_chamfer() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+
+    all_fixes();
+
+    // Case 1: extruded 5-vertex chamfered profile (tight +X face plane domain [1.5, 20]) drafted 25 deg.
+    let profile = [
+        Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [18.5, 0.0, 0.0],
+        },
+        Curve::Line {
+            start: [18.5, 0.0, 0.0],
+            end: [20.0, 0.0, 1.5],
+        },
+        Curve::Line {
+            start: [20.0, 0.0, 1.5],
+            end: [20.0, 0.0, 20.0],
+        },
+        Curve::Line {
+            start: [20.0, 0.0, 20.0],
+            end: [0.0, 0.0, 20.0],
+        },
+        Curve::Line {
+            start: [0.0, 0.0, 20.0],
+            end: [0.0, 0.0, 0.0],
+        },
+    ];
+    let extruded = extrude(
+        &profile,
+        [0.0, 1.0, 0.0],
+        20.0,
+        0.0,
+        DraftCorner::Round,
+        true,
+    )
+    .expect("extruded chamfered cube");
+    assert_eq!(extruded.counts().unwrap()[0], 7);
+    let o_ext = order(&extruded);
+    let plus_x_ext = face(&extruded, &o_ext, |bx| {
+        (bx.min().x - 20.0).abs() < 1e-6 && (bx.max().x - 20.0).abs() < 1e-6
+    });
+    let angle_25 = 25.0_f64.to_radians();
+    super::draft(
+        &extruded,
+        &o_ext,
+        &[plus_x_ext],
+        [0.0, 0.0, 20.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        angle_25,
+    )
+    .unwrap_or_else(|e| panic!("issue #33411 extruded 25 deg draft failed: {e:?}"));
+    let report_ext = extruded.check(crate::CheckLevel::All).unwrap();
+    assert!(
+        report_ext.is_valid(),
+        "extruded drafted wedge invalid: {report_ext:?}"
+    );
+    assert_eq!(extruded.counts().unwrap(), [6, 12, 8]);
+    let expected_25 = 8000.0 - 0.5 * 20.0 * (20.0 * angle_25.tan()) * 20.0;
+    let vol_ext = extruded.volume(1e-9).unwrap();
+    assert!(
+        (vol_ext - expected_25).abs() < 1e-5,
+        "extruded 25 deg volume {vol_ext:.6} vs {expected_25:.6}"
+    );
+
+    // Case 2: box + 1.5 mm chamfer drafted at 4.5 deg (just past atan(1.5/20) = 4.289 deg) and 25 deg.
+    for deg in [4.5_f64, 25.0] {
+        let body = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]).unwrap();
+        let o0 = order(&body);
+        let samples = body.edge_samples(&o0, &[0.5]).unwrap();
+        let bottom_x = (0..o0.edges.len())
+            .find(|&e| {
+                let p = samples[e][0];
+                (p[0] - 20.0).abs() < 1e-6 && p[2].abs() < 1e-6
+            })
+            .expect("bottom +X edge");
+        crate::blend::blend_ordered(
+            &body,
+            &o0,
+            Blend::Chamfer,
+            &[bottom_x],
+            &[1.5],
+            &[],
+            Corners::Filled,
+            crate::BlendOptions::default(),
+        )
+        .expect("1.5 mm bottom chamfer must succeed");
+        let o = order(&body);
+        let plus_x = face(&body, &o, |bx| {
+            (bx.min().x - 20.0).abs() < 1e-6 && (bx.max().x - 20.0).abs() < 1e-6
+        });
+        let angle = deg.to_radians();
+        super::draft(
+            &body,
+            &o,
+            &[plus_x],
+            [0.0, 0.0, 20.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, -1.0],
+            angle,
+        )
+        .unwrap_or_else(|e| panic!("issue #33411 box+chamfer {deg} deg draft failed: {e:?}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "{deg} deg drafted wedge invalid: {report:?}"
+        );
+        assert_eq!(body.counts().unwrap(), [6, 12, 8]);
+        let expected = 8000.0 - 0.5 * 20.0 * (20.0 * angle.tan()) * 20.0;
+        let vol = body.volume(1e-9).unwrap();
+        assert!(
+            (vol - expected).abs() < 1e-5,
+            "{deg} deg volume {vol:.6} vs {expected:.6}"
+        );
+    }
+
+    // Control: at 4.0 deg (< atan(1.5/20) = 4.289 deg), the bottom chamfer is NOT swallowed and
+    // stays as a valid 7-face solid.
+    let keep = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]).unwrap();
+    let ok0 = order(&keep);
+    let sk = keep.edge_samples(&ok0, &[0.5]).unwrap();
+    let bx_k = (0..ok0.edges.len())
+        .find(|&e| {
+            let p = sk[e][0];
+            (p[0] - 20.0).abs() < 1e-6 && p[2].abs() < 1e-6
+        })
+        .expect("bottom +X edge");
+    crate::blend::blend_ordered(
+        &keep,
+        &ok0,
+        Blend::Chamfer,
+        &[bx_k],
+        &[1.5],
+        &[],
+        Corners::Filled,
+        crate::BlendOptions::default(),
+    )
+    .unwrap();
+    let ok1 = order(&keep);
+    let px_k = face(&keep, &ok1, |bx| {
+        (bx.min().x - 20.0).abs() < 1e-6 && (bx.max().x - 20.0).abs() < 1e-6
+    });
+    super::draft(
+        &keep,
+        &ok1,
+        &[px_k],
+        [0.0, 0.0, 20.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        4.0_f64.to_radians(),
+    )
+    .expect("4.0 deg draft keeping chamfer must succeed");
+    assert!(keep.check(crate::CheckLevel::All).unwrap().is_valid());
+    assert_eq!(keep.counts().unwrap()[0], 7);
 }
 
 /// #34110: offsetting the outer revolved quadratic Bezier face `(2,0)-(4,2)-(2,4)` (revolved a

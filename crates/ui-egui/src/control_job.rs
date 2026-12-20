@@ -562,8 +562,8 @@ pub(crate) fn reads_design_contents(req: &ControlRequest) -> bool {
 }
 
 /// An `engine.execute` of `document.list`, in any spelling the engine takes: it only reads which
-/// designs are open, so it answers while a file loads or a save is written.
-#[cfg(test)]
+/// designs are open, so it answers while a file loads or a save is written, and while the checks
+/// of the user's last edit run (`SolveApp::control_checks_wait`).
 pub(crate) fn lists_designs(req: &ControlRequest) -> bool {
     matches!(req.method.as_str(), "engine.execute" | "command")
         && executed(&req.params).and_then(|(command, _)| spec_id(command)) == Some("document.list")
@@ -3815,6 +3815,179 @@ mod tests {
             panic!("a revision is answered at once")
         };
         assert_eq!(read_got, direct, "the read came after the change and read it");
+    }
+
+    /// While a request waits held for the checks of the user's last edit, requests that do not
+    /// read the design being checked are still taken off the control channel and answered: a read
+    /// of the design in another tab, and `document.list`. A newer request on the active design
+    /// still waits behind the held one, and both run once the checks end.
+    #[test]
+    fn requests_for_other_designs_answer_while_one_waits_for_the_checks() {
+        let mut h = desktop_window_with_a_box();
+        let doc_a = h.app.session.document_id.clone();
+        crate::documents::new_tab(&mut h.app);
+        h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 4})).unwrap();
+        h.app.session.settle_feature_checks(true);
+        let doc_b = h.app.session.document_id.clone();
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.session.document_id, doc_a);
+        h.frames(1);
+        let end = h.app.session.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+        let (held, held_reply) = ControlRequest::new("document.revision", json!({}));
+        let (other_tab, other_reply) =
+            ControlRequest::new("engine.execute", json!({"document": doc_b, "command": "model.faces", "params": {"body": "Body1"}}));
+        let (list, list_reply) = ControlRequest::new("engine.execute", json!({"command": "document.list", "params": {}}));
+        let (behind, behind_reply) = ControlRequest::new("document.selection", json!({}));
+        for req in [held, other_tab, list, behind] {
+            tx.send(req).unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let (mut other_got, mut list_got) = (None, None);
+        while other_got.is_none() || list_got.is_none() {
+            h.frames(1);
+            other_got = other_got.or_else(|| other_reply.try_recv().ok());
+            list_got = list_got.or_else(|| list_reply.try_recv().ok());
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the other tab's read and document.list wait for the active design's checks (answered: {}, {})",
+                other_got.is_some(),
+                list_got.is_some()
+            );
+            std::thread::yield_now();
+        }
+        assert!(h.app.session.model.checking_features(), "answered while the check runs");
+        let other_got = other_got.unwrap_or_default();
+        assert_eq!(other_got["ok"], true, "{other_got}");
+        assert_eq!(other_got["result"]["faces"].as_array().map(Vec::len), Some(6), "{other_got}");
+        let list_got = list_got.unwrap_or_default();
+        assert_eq!(list_got["ok"], true, "{list_got}");
+        assert_eq!(list_got["result"]["documents"].as_array().map(Vec::len), Some(2), "{list_got}");
+        assert_eq!(list_got["result"]["active_document_id"], json!(doc_a), "{list_got}");
+        // The requests on the active design still wait for the check, in the order they came.
+        assert!(held_reply.try_recv().is_err() && behind_reply.try_recv().is_err(), "the active design's requests wait for the check");
+        assert_eq!(h.app.control_held.len(), 2, "the newer request waits held behind the first");
+        end();
+        let held_got = frames_until(&mut h, &held_reply);
+        let behind_got = frames_until(&mut h, &behind_reply);
+        assert!(!h.app.session.model.checking_features());
+        assert!(h.app.control_held.is_empty());
+        assert_eq!(held_got["ok"], true, "{held_got}");
+        assert_eq!(behind_got["ok"], true, "{behind_got}");
+    }
+
+    #[test]
+    fn background_close_with_then_activate_waits_behind_held_active_edits_while_plain_close_answers() {
+        let mut h = desktop_window_with_a_box();
+        let doc_a = h.app.session.document_id.clone();
+        let docs_a_before = h.app.session.doc.features.len();
+        crate::documents::new_tab(&mut h.app);
+        let doc_b = h.app.session.document_id.clone();
+        crate::documents::new_tab(&mut h.app);
+        let doc_c = h.app.session.document_id.clone();
+        let docs_c_before = h.app.session.doc.features.len();
+        crate::documents::new_tab(&mut h.app);
+        let doc_d = h.app.session.document_id.clone();
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.session.document_id, doc_a);
+        h.frames(1);
+
+        let end = h.app.session.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+
+        let (held_read, held_read_reply) = ControlRequest::new("document.revision", json!({}));
+        let (held_box, held_box_reply) =
+            ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {"length": 3, "width": 3, "height": 3}}));
+        let (close_activate, close_activate_reply) = ControlRequest::new(
+            "engine.execute",
+            json!({"document": doc_b, "command": "document.close", "params": {"document_id": doc_b, "then_activate": doc_c}}),
+        );
+        for req in [held_read, held_box, close_activate] {
+            tx.send(req).unwrap();
+        }
+        h.frames(1);
+
+        assert_eq!(h.app.session.document_id, doc_a, "close with then_activate must not switch active tab while held requests wait");
+        assert!(h.app.session.model.checking_features(), "check still runs");
+        assert_eq!(h.app.docs.count(), 4, "tab B must remain open behind held requests");
+        assert!(held_read_reply.try_recv().is_err());
+        assert!(held_box_reply.try_recv().is_err());
+        assert!(close_activate_reply.try_recv().is_err());
+
+        // Plain background close without `then_activate` still answers right away during checks.
+        let (plain_close, plain_close_reply) = ControlRequest::new("document.close", json!({"document": doc_d}));
+        tx.send(plain_close).unwrap();
+        let plain_got = frames_until(&mut h, &plain_close_reply);
+        assert_eq!(plain_got["ok"], true, "{plain_got}");
+        assert!(h.app.session.model.checking_features(), "check still runs after plain background close");
+        assert_eq!(h.app.session.document_id, doc_a);
+        assert_eq!(h.app.docs.count(), 3);
+
+        end();
+        let held_got = frames_until(&mut h, &held_read_reply);
+        let box_got = frames_until(&mut h, &held_box_reply);
+        let close_got = frames_until(&mut h, &close_activate_reply);
+        assert_eq!(held_got["ok"], true, "{held_got}");
+        assert_eq!(box_got["ok"], true, "{box_got}");
+        assert_eq!(close_got["ok"], true, "{close_got}");
+        assert_eq!(h.app.session.document_id, doc_c, "C becomes active after A's edits finish");
+        assert_eq!(h.app.session.doc.features.len(), docs_c_before, "C must remain untouched");
+        assert_eq!(h.app.docs.count(), 2, "B closed cleanly");
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.session.document_id, doc_a);
+        assert_eq!(h.app.session.doc.features.len(), docs_a_before + 1, "box landed in A, not C");
+    }
+
+    #[test]
+    fn control_checks_barrier_stays_up_when_held_loop_hits_frame_budget() {
+        let mut h = desktop_window_with_a_box();
+        let before = h.app.session.design_revision();
+        let end = h.app.session.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+
+        let mut read_replies = Vec::with_capacity(70);
+        for _ in 0..70 {
+            let (req, rep) = ControlRequest::new("document.revision", json!({}));
+            tx.send(req).unwrap();
+            read_replies.push(rep);
+        }
+        let (edit_req, edit_reply) =
+            ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {"length": 4, "width": 4, "height": 4}}));
+        tx.send(edit_req).unwrap();
+
+        // Drain all 71 requests into `control_held` over 2 frames (`PER_FRAME = 64`) while checks hold.
+        h.frames(2);
+        assert_eq!(h.app.control_held.len(), 71, "all 71 requests queued in control_held");
+        assert!(h.app.control_checks_waiting);
+
+        // End the checks, then stop on the first frame that runs held requests: the frames before
+        // it only settle the checks. It runs 64 reads; 6 reads + solid.box remain held.
+        end();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.control_held.len() == 71 {
+            assert!(std::time::Instant::now() < deadline, "the held requests run once the check ended");
+            h.frames(1);
+        }
+        assert_eq!(h.app.control_held.len(), 7, "budget of 64 left remaining requests held");
+        assert!(edit_reply.try_recv().is_err(), "box still waits in control_held");
+
+        // Send a newer read while `solid.box` is still waiting in `control_held`.
+        let (late_read, late_reply) = ControlRequest::new("document.revision", json!({}));
+        tx.send(late_read).unwrap();
+        let late_got = frames_until(&mut h, &late_reply);
+        let edit_got = frames_until(&mut h, &edit_reply);
+        assert_eq!(edit_got["ok"], true, "{edit_got}");
+        assert_eq!(late_got["ok"], true, "{late_got}");
+        // What `document.revision` answers now: the read answered with it, so it ran after the edit.
+        let after = h.app.session.design_revision();
+        assert_ne!(after, before, "the edit changed the design");
+        assert_eq!(
+            late_got["result"]["revision"], after,
+            "late read must observe the edit ahead of it (before={before}, after={after}, got={late_got})"
+        );
     }
 
     /// #29136 measure (`--include-ignored`): how long the window is held by an agent's read

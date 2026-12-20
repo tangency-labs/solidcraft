@@ -1,6 +1,7 @@
 use super::RouteCheckParams;
 use crate::schema::input_schema_for;
-use crate::schema::tests::assert_keys;
+use crate::schema::tests::{assert_keys, conforms};
+use serde_json::json;
 
 #[test]
 fn route_check_params_list_their_keys() {
@@ -10,6 +11,7 @@ fn route_check_params_list_their_keys() {
             "against",
             "anchors",
             "budget_s",
+            "current_pose",
             "cut_length",
             "from",
             "index",
@@ -25,6 +27,25 @@ fn route_check_params_list_their_keys() {
             "wall",
         ],
     );
+}
+
+#[test]
+fn route_check_schema_separates_current_pose_from_motion() {
+    let input = input_schema_for::<RouteCheckParams>();
+    let root = input.as_value();
+    for (call, valid) in [
+        (json!({"route": 1, "current_pose": true}), true),
+        (json!({"route": 1, "study": "Scan"}), true),
+        (json!({"route": 1, "current_pose": false, "joint": "Turn", "from": 0, "to": 90, "samples": 2}), true),
+        (json!({"route": 1}), false),
+        (json!({"route": 1, "current_pose": false}), false),
+        (json!({"route": 1, "current_pose": true, "study": "Scan"}), false),
+        (json!({"route": 1, "current_pose": true, "joint": "Turn", "from": 0, "to": 90}), false),
+        (json!({"route": 1, "current_pose": true, "samples": 2}), false),
+        (json!({"route": 1, "joint": "Turn", "from": 0}), false),
+    ] {
+        assert_eq!(conforms(root, root, &call), valid, "{call}");
+    }
 }
 
 /// The anchor's own keys: what an entry of `anchors` takes, the `round` flag and a cable's
