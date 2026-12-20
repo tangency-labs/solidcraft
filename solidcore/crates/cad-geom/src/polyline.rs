@@ -58,6 +58,18 @@ pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
     best.map(|(_, f)| f.clamp(0.0, 1.0))
 }
 
+/// Whether a rail that ends at `last` can level off to the end of a path (at `end`, heading
+/// `t_end`) after leaving it at `p` (heading `t`): the rail's end lies ahead of `p`, not past the
+/// path's end plane, and closer to that plane than to the path beside it. `None` when `t_end` has
+/// no direction.
+pub fn rail_end_levels(last: Vec3, p: Vec3, t: Vec3, end: Vec3, t_end: Vec3) -> Option<bool> {
+    let t_end = t_end.normalized()?;
+    let short = (end - last).dot(t_end);
+    let off = last - end;
+    let beside = off.dot(off) - short * short;
+    Some(!((last - p).dot(t) < 0.0 || !(short >= 0.0) || 3.0 * short * short > beside))
+}
+
 #[cfg(test)]
 mod tests {
     use super::{polyline_fraction_at, polyline_point_at};
@@ -87,5 +99,39 @@ mod tests {
         assert_eq!(polyline_fraction_at(&still, Vec3::new(0.0, 0.0, 0.0)), None);
         assert_eq!(polyline_point_at(&still, 0.5), None);
         assert_eq!(polyline_point_at(&line, f64::NAN), None);
+    }
+}
+
+#[cfg(test)]
+mod rail_end_tests {
+    use super::rail_end_levels;
+    use cad_values::Vec3;
+
+    /// A guide rail that stops short of a straight path's end (#34925) levels off when its end
+    /// lies ahead, before the end plane and near it; not when behind, past it or far beside it.
+    #[test]
+    fn rail_end_levels_near_the_end_plane() {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        let (o, end) = (Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0));
+        assert_eq!(
+            rail_end_levels(Vec3::new(9.5, 5.0, 0.0), o, x, end, x),
+            Some(true)
+        );
+        assert_eq!(
+            rail_end_levels(Vec3::new(-1.0, 5.0, 0.0), o, x, end, x),
+            Some(false)
+        );
+        assert_eq!(
+            rail_end_levels(Vec3::new(11.0, 5.0, 0.0), o, x, end, x),
+            Some(false)
+        );
+        assert_eq!(
+            rail_end_levels(Vec3::new(2.0, 1.0, 0.0), o, x, end, x),
+            Some(false)
+        );
+        assert_eq!(
+            rail_end_levels(Vec3::new(9.5, 5.0, 0.0), o, x, end, o),
+            None
+        );
     }
 }

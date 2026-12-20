@@ -366,13 +366,8 @@ fn railed_stations(pts: &[Vec3], tangents: &[Vec3], mitre: &[Option<(Vec3, f64)>
 /// it lies past station `h`'s plane and short of the end's by less than tan 30 deg of its
 /// distance beside the path's end. A rail stopping farther short, or turning back, has no tail.
 fn level_tail(rail: &[Vec3], cursor: (usize, f64), hit: Vec3, pts: &[Vec3], tangents: &[Vec3], h: usize) -> Option<Vec<Vec3>> {
-    let (end, t_end) = (*pts.last()?, tangents.last()?.normalized()?);
     let (p, t) = (*pts.get(h)?, *tangents.get(h)?);
-    let last = *rail.last()?;
-    let short = (end - last).dot(t_end);
-    let off = last - end;
-    let beside = off.dot(off) - short * short;
-    if (last - p).dot(t) < 0.0 || !(short >= 0.0) || 3.0 * short * short > beside {
+    if !cad_geom::polyline::rail_end_levels(*rail.last()?, p, t, *pts.last()?, *tangents.last()?)? {
         return None;
     }
     let mut tail = vec![hit];
