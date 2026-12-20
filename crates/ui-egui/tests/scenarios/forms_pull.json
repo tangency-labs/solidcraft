@@ -1,0 +1,23 @@
+[
+  {"note": "Pull on a flat two-quad sheet under a box: the panel's defaults move every point of the evaluated Form to the nearest point of the box, its bottom face 5 mm above the sheet, and tell that the Form keeps the offset. Apply is one Undo step."},
+  {"call": "ui.resize", "params": {"width": 1280, "height": 1400}},
+  {"call": "ui.prefs", "params": {"forms_compact_editor": true}},
+  {"call": "engine.execute", "params": {"command": "solid.box", "params": {"length": 60, "width": 60, "height": 10, "corner": [-30, -30, 5], "operation": "new", "body_name": "Target"}}},
+  {"call": "engine.execute", "params": {"command": "form.prototype.create", "params": {"primitive": "plane", "dimensions": [24, 18, 1], "segments": [2, 1, 1], "levels": 1}}},
+  {"until": {"shown_handles": ["forms.prototype.align_section"]}},
+  {"until": {"not_shown": "No current CAD fit report."}},
+  {"until": {"not_shown": "The CAD fit report is updating…"}},
+  {"click": {"handle": "forms.prototype.align_section"}},
+  {"until": {"shown_handles": ["forms_pull"]}},
+  {"frames": 20},
+  {"click": {"handle": "forms_pull"}},
+  {"expect": {"shown_handles": ["forms_pull_body", "forms_pull_pick_faces", "forms_pull_direction", "forms_pull_clearance", "forms_tool_apply"]}},
+  {"until": {"not_shown": "Updating preview…", "query": {"command": "form.prototype.inspect", "path": ["points", 0, 2], "value": 5}}},
+  {"expect": {"shown": "Offset kept: proved for the whole pulled part of the Form, to within 0.005 mm."}},
+  {"click": {"handle": "forms_tool_apply"}},
+  {"until": {"hidden_handles": ["forms_tool_apply"]}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 0, 2], "value": 5}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 5, 2], "value": 5}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 5, 0], "value": 12}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["undo"], "value": 1}}}
+]
