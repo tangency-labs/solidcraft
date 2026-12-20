@@ -8925,7 +8925,6 @@ fn a_body_pattern_redefined_to_components_stays_in_the_timeline() {
 fn a_body_pattern_redefined_to_picked_placements_says_why_it_is_refused() {
     let mut s = Session::default();
     run(&mut s, "component.create", json!({"name": "Sub"}));
-    let sub = s.doc.occurrences.iter().find(|o| o.name == "Sub:1").map(|o| o.id).unwrap();
     let part = run(&mut s, "component.create", json!({"name": "Part"}))["occurrence"].as_u64().unwrap();
     run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"corner":[0,0,0],"body_name":"PartBox"}));
     run(&mut s, "component.activate", json!({"component": 0}));
@@ -11249,14 +11248,24 @@ fn a_pattern_of_a_placement_in_a_subassembly_is_a_feature_like_a_pattern_of_its_
         assert_eq!(Some(inspected["definition"]["components"].clone()), listed, "{command}: {inspected}");
         // The copies are the name form's, in the subassembly.
         same(&transforms(&s, &r), &transforms(&by_name, &named));
-        assert!(r["occurrences"].as_array().unwrap().iter().all(|id| s.doc.occurrences.iter().any(|o| Some(o.id) == id.as_u64() && o.parent == component)));
+        assert!(
+            r["occurrences"].as_array().unwrap().iter().all(|id| s
+                .doc
+                .occurrences
+                .iter()
+                .any(|o| Some(o.id) == id.as_u64() && o.parent == component))
+        );
         assert_eq!(corners(&s), corners(&by_name), "{command}");
         let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert_eq!(corners(&reopened), corners(&s), "{command}: reopened");
     }
 
     let (mut s, outer, inner, _) = start();
-    let r = run(&mut s, "solid.pattern.rectangular", json!({"occurrences": [[outer, inner]], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20, "name": "Row"}));
+    let r = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"occurrences": [[outer, inner]], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20, "name": "Row"}),
+    );
     assert!(r["feature"].is_u64(), "{r}");
     // The seed and its copies 20 mm apart along y.
     let gaps = |s: &Session| corners(s).windows(2).map(|w| ((w[1][1] - w[0][1]) * 1e6).round() / 1e6).collect::<Vec<f64>>();
