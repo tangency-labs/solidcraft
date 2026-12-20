@@ -2605,6 +2605,10 @@ mod tests {
         let mut async_reply = save_reply.clone();
         async_reply["result"]["path"] = json!("<file>");
         sync_reply["result"]["path"] = json!("<file>");
+        assert_eq!(async_reply["result"]["bytes"].as_u64(), Some(std::fs::metadata(&path_save).unwrap().len()));
+        assert_eq!(sync_reply["result"]["bytes"].as_u64(), Some(std::fs::metadata(&sync_path).unwrap().len()));
+        async_reply["result"]["bytes"] = json!("<bytes>");
+        sync_reply["result"]["bytes"] = json!("<bytes>");
         assert_eq!(async_reply, sync_reply, "off-thread reply matches synchronous reply");
         assert_eq!(entries_differing(&path_save, &sync_path), Vec::<String>::new());
 
