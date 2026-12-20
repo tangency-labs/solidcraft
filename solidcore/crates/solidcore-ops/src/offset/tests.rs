@@ -1460,8 +1460,8 @@ fn a_cones_side_broken_through_by_a_hole_past_its_seam_shells_to_its_closed_form
 /// axis g short of 11 s from the face x = 0, shelled 3 s inward with its top open. The wall round
 /// the hole reaches r 8 s, g past the side's offset x = 3 s: the floor's offset has two loops,
 /// the sides' and the tube's, which cross at two points 2 sqrt(16 u - u²) s apart (u = g / s) at
-/// the angle θ = atan(sqrt(16 u - u²) / (8 - u)), 0.13° at s = 1, g = 2e-5 and 0.09° at
-/// s = 1000, g = 0.01 (the issue's two recipes). Both were refused as walls that touch.
+/// the angle θ = atan(sqrt(16 u - u²) / (8 - u)). The issue's crossings at these two
+/// scales were refused as walls that touch. A rigid move preserves the angle and volume.
 ///
 /// The cavity is the box [3, 57] x [3, 37] x [3, 25] less the tube's disc, of which the segment
 /// past x = 3 is in the cavity's side wall anyway: the disc's part in the cavity is
@@ -1472,39 +1472,82 @@ fn a_cones_side_broken_through_by_a_hole_past_its_seam_shells_to_its_closed_form
 /// +X: 15 faces, 36 edges, 24 vertices (V - E + F - (L - F) = 0 with the two faces of more
 /// than one loop, genus 1), as at an overlap of 0.0004, crossed at 0.57°, which builds.
 #[test]
-#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn a_holes_wall_crossing_the_side_wall_at_a_shallow_angle_shells_to_its_closed_form() {
     all_fixes();
-    for (s, g) in [(1.0, 2e-5), (1000.0, 0.01)] {
-        let block = make_box([0.0; 3], [60.0 * s, 40.0 * s, 25.0 * s]).unwrap();
-        let hole = make_cylinder([11.0 * s - g, 20.0 * s, 0.0], 5.0 * s, 25.0 * s).unwrap();
-        let body = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
-            .unwrap()
-            .unwrap();
-        let o = order(&body);
-        let top = face(&body, &o, |bx| {
-            (bx.min().z - 25.0 * s).abs() < 1e-9 * s && (bx.max().z - 25.0 * s).abs() < 1e-9 * s
-        });
-        shell(&body, &o, &[top], -3.0 * s).unwrap();
-        assert_eq!(body.counts().unwrap(), [15, 36, 24], "scale {s}");
-        assert!(body.is_manifold_solid().unwrap(), "scale {s}");
-        let report = body.check(crate::CheckLevel::All).unwrap();
-        assert!(report.is_valid(), "scale {s}: {}", report.text);
+    // The issue's rigid move, in Body::transform's row-vector convention.
+    let turn = [
+        [0.6, 0.8, 0.0, 0.0],
+        [-0.224, 0.168, 0.96, 0.0],
+        [0.768, -0.576, 0.28, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+    let far = crate::affine::translation([100_000.0, -200_000.0, 50_000.0]).unwrap();
+    let mut turned_far = turn;
+    turned_far[3] = far[3];
+    let poses = [
+        ("origin", None),
+        ("turned", Some(turn)),
+        ("far", Some(far)),
+        ("turned+far", Some(turned_far)),
+    ];
+
+    let mut refusals = Vec::new();
+    for (s, g) in [
+        (1.0, 2e-5),
+        (1.0, 1e-4),
+        (1000.0, 2e-5),
+        (1000.0, 1e-4),
+        (1000.0, 0.01),
+    ] {
         let u = g / s;
         let h = det::sqrt(16.0 * u - u * u);
         let theta = det::atan2(h, 8.0 - u);
         let disc = 64.0 * PI - (64.0 * theta - (8.0 - u) * h);
         let solid = 60.0 * 40.0 * 25.0 - 25.0 * PI * 25.0 - 22.0 * (54.0 * 34.0 - disc);
         let expected = solid * s * s * s;
-        // (the lens is 4.8e-10 of the volume at s = 1 and 1.7e-10 at s = 1000: the bound
-        // sees it)
-        let v = volume(&body);
-        assert!(
-            rel(v, expected) < 1e-11,
-            "scale {s}: {v:.17} vs {expected:.17}, {:e} apart",
-            rel(v, expected)
-        );
+        for (pose, matrix) in poses {
+            let case = format!("scale {s}, overlap {g}, {pose}");
+            let block = make_box([0.0; 3], [60.0 * s, 40.0 * s, 25.0 * s]).unwrap();
+            let hole = make_cylinder([11.0 * s - g, 20.0 * s, 0.0], 5.0 * s, 25.0 * s).unwrap();
+            let body = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+            let mut opening = [52.5 * s, 20.0 * s, 25.0 * s];
+            if let Some(matrix) = matrix {
+                body.transform(&matrix)
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+                opening = crate::affine::apply_point(&matrix, opening);
+            }
+            let o = order(&body);
+            let top = body
+                .face_at(&o, opening, 1e-6 * s)
+                .unwrap()
+                .unwrap_or_else(|| panic!("{case}: top face missing"));
+            if let Err(e) = shell(&body, &o, &[top], -3.0 * s) {
+                refusals.push(format!("{case}: {e:?}"));
+                continue;
+            }
+            assert_eq!(body.counts().unwrap(), [15, 36, 24], "{case}");
+            assert!(body.is_manifold_solid().unwrap(), "{case}");
+            let report = body.check(crate::CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {}", report.text);
+            let v = volume(&body);
+            let error = rel(v, expected);
+            println!(
+                "{case}: volume {v:.17e}, expected {expected:.17e}, relative error {error:.3e}"
+            );
+            assert!(
+                error < 1e-11,
+                "{case}: {v:.17} vs {expected:.17}, {error:e} apart"
+            );
+        }
     }
+    assert!(
+        refusals.is_empty(),
+        "shell refusals: {}",
+        refusals.join("\n")
+    );
 }
 
 /// solidcraft#31827: a pointed cone 100 high or higher could not be shelled (99.9 built). The
