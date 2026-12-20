@@ -3295,8 +3295,9 @@ impl Assembly {
     }
 
     /// Adds the placed `symbols` after the sketches: a sheet's as they are, a view's moved to its
-    /// view's centre, as its dimensions are. One whose view isn't in the scene, or that would take
-    /// the scene past a paper scene's limits, is left out and says why.
+    /// view's centre, as its dimensions are, each one of the sheet's objects, so the sheet can pick it.
+    /// One whose view isn't in the scene, or that would take the scene past a paper scene's limits, is
+    /// left out and says why.
     fn add_symbols(&mut self, symbols: &[SymbolMark], texts: &[SheetText]) {
         for mark in symbols {
             let (object, view) = (mark.placed.id, mark.placed.anchor.view());
@@ -3332,7 +3333,7 @@ impl Assembly {
             }
             let of = if view.is_some() { DrawnFor::View } else { DrawnFor::Sheet };
             match self.admit(&group, &fonts, of, || group.clone()) {
-                Ok(_) => {}
+                Ok(bounds_mm) => self.objects.extend(SheetObject::on_paper(object, ObjectKind::PlacedSymbol, bounds_mm, None).map(banded(of))),
                 Err(LeftOut::TooManyRecords) => {
                     self.annotation_failures.push(failure(format!("with its lines the sheet exceeds the {MAX_RECORDS} record budget")));
                 }
