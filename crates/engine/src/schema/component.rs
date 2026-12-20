@@ -1189,9 +1189,9 @@ pub struct DeleteResult {
     /// The features that were inside them, by id.
     pub features: Vec<u64>,
     /// The features that worked before the deletion and fail now (a pattern or mirror that named
-    /// only bodies of the deleted components), as `timeline.delete` lists them. Absent when there
-    /// are none. With the history rolled back, the features after the marker are not built, so
-    /// none of them is listed.
+    /// only bodies of the deleted components), as `timeline.delete` lists them — including those
+    /// after a rolled-back history marker, checked on the whole history. Absent when there are
+    /// none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failing: Vec<crate::schema::edit::FailingFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

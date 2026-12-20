@@ -916,11 +916,17 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.delete";
     let id = component(s, p, "component", cmd)?;
     let worked = super::working_features(s);
+    // With the history rolled back, the features after the marker are not built, so they are
+    // checked on the whole history (#3471, as `timeline.delete` checks them).
+    let rolled_back = s.doc.marker.is_some().then(|| (s.doc.clone(), s.model.clone()));
     let mut out = delete_components(s, &[id], cmd)?;
     // A pattern or mirror that named only the bodies that went now fails: say which, as
     // `timeline.delete` does, so the caller need not read the timeline again to find them.
     s.refresh();
-    out.failing = super::newly_failing_features(s, &worked);
+    out.failing = match &rolled_back {
+        Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
+        None => super::newly_failing_features(s, &worked),
+    };
     reply(out)
 }
 

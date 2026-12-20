@@ -2777,3 +2777,27 @@ fn component_delete_names_the_features_it_leaves_failing() {
     let quiet = run(&mut s, "component.delete", json!({"component":other}));
     assert!(quiet.get("failing").is_none(), "{quiet}");
 }
+
+/// With the history rolled back before a mirror, deleting the component whose body it named still
+/// reports the mirror in `failing`, checked on the whole history as `timeline.delete` checks it.
+#[test]
+fn component_delete_names_a_rolled_back_feature_it_leaves_failing() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    let seed = run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Seed"}))["feature"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component":0}));
+    let mirror = run(&mut s, "solid.mirror", json!({"bodies":["Seed"],"plane":"YZ"}))["feature"].as_u64().unwrap();
+    assert!(s.model.result(mirror).is_some_and(|r| r.error.is_none()));
+
+    // Roll back before the mirror so it is not built when `component.delete` runs.
+    run(&mut s, "timeline.rollback", json!({"feature":seed}));
+    assert_eq!(s.doc.marker, Some(s.doc.feature_index(seed).unwrap() + 1));
+    assert!(s.doc.feature_index(mirror).unwrap() >= s.doc.marker.unwrap());
+
+    let deleted = run(&mut s, "component.delete", json!({"component":part}));
+    let failing = deleted["failing"].as_array().expect("the reply lists the rolled-back feature that now fails");
+    assert_eq!(failing.len(), 1, "{deleted}");
+    let name = s.doc.feature(mirror).unwrap().name.clone();
+    assert_eq!(failing[0]["feature"], name.as_str(), "{deleted}");
+    assert!(failing[0]["error"].as_str().unwrap().contains("Seed"), "{deleted}");
+}
