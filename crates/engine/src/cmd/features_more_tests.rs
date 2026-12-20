@@ -9666,10 +9666,13 @@ fn a_closed_loft_through_four_circles_is_a_ring() {
     // included (the stored `closed` refuses the g1 end)
     let p = json!({"feature": "RingLoft", "command": "solid.loft",
         "params": {"sections": sections, "body_name": "Renamed", "continuity": ["g1", "g0"]}});
+    let design_before = serde_json::to_value(&*s.doc).unwrap();
     let refused = s.execute("timeline.redefine", &p).unwrap_err().to_string();
     assert!(refused.contains("no ends"), "{refused}");
     assert!((body_volume(&s, "Ring") - want).abs() < 1e-6 * want);
-    assert!(s.doc.features.iter().all(|f| serde_json::to_value(&f.kind).unwrap()["body_name"] != json!("Renamed")));
+    let design_after = serde_json::to_value(&*s.doc).unwrap();
+    assert!(!design_after.to_string().contains("Renamed"));
+    assert_eq!(design_after, design_before, "the stored design, its body names included");
     let p = json!({"feature": "RingLoft", "command": "solid.loft", "params": {"sections": sections, "closed": false}});
     run(&mut s, "timeline.redefine", p);
     let kind = serde_json::to_value(&s.doc.find_feature("RingLoft").unwrap().kind).unwrap();
