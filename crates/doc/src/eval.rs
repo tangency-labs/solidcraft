@@ -30510,8 +30510,9 @@ fn replay_planned(
                     // not (a source later in the timeline than this copy, or one skipped, unkept
                     // or failed) is checked against the model before it in the timeline, else
                     // against the copies' own inputs: a pick that lies on an edge there (within
-                    // the copied-edge tolerance) is checked as a seed's is, and one that does not
-                    // is left unchecked, as main leaves it.
+                    // the copied-edge tolerance) is checked as a seed's is. A copy with a pick that
+                    // does not lie on an edge there cannot be checked: it is skipped with a warning,
+                    // never blended on whatever edges are nearest.
                     let (seed_state, exact) = match inputs.history.seed_inputs(vals, src) {
                         Some((_, before, _)) => (before, true),
                         None => (inputs.before(sources, src).unwrap_or(&*st), false),
@@ -30542,14 +30543,20 @@ fn replay_planned(
                     }
                 }
                 let mut missing = false;
+                let mut unchecked = false;
                 {
                     for (ti, idx) in &groups {
                         let target = &st.bodies.get(*ti).ok_or_else(|| DocError::Invalid("missing blend copy body".into()))?.body;
                         for i in idx {
                             let copy_pick = *moved_all.get(*i).ok_or_else(|| DocError::Invalid("missing blend copy pick".into()))?;
                             let Some(Some((source, se, sd, sg))) = seed_picks.get(*i) else {
-                                // Unchecked without a seed: blended as before.
-                                missing |= seed_exact;
+                                // A pick that could not be checked: the copy is skipped, not
+                                // blended on the nearest edges.
+                                if seed_exact {
+                                    missing = true;
+                                } else {
+                                    unchecked = true;
+                                }
                                 continue;
                             };
                             let boxes = match target_boxes.entry(*ti) {
@@ -30601,11 +30608,12 @@ fn replay_planned(
                         }
                     }
                 }
-                if missing {
+                if missing || unchecked {
                     if first_missing.is_none() {
                         first_missing = moved_all.first().copied();
                     }
-                    append_warning(warning, format!("{} copy {} skipped: copied edges do not match", src.name, placement.slot.number));
+                    let why = if missing { "copied edges do not match" } else { "its edges could not be checked" };
+                    append_warning(warning, format!("{} copy {} skipped: {why}", src.name, placement.slot.number));
                     continue;
                 }
                 approved.push((placement, each, moved_all, groups));
