@@ -463,6 +463,10 @@ pub struct ViewportState {
     /// Each body's resolved look, kept while its geometry and the design's appearance state are
     /// the same: a theme or visibility rebuild does not resolve every face again.
     appearance: std::sync::Mutex<AppearanceCache>,
+    /// Every appearance resolved for this view, wherever from ([`resolve_appearance`]): the cache
+    /// tests count with it, so a resolve outside the cache is seen too.
+    #[cfg(test)]
+    appearance_resolves: std::sync::atomic::AtomicU32,
     pub nav: Option<NavMode>,
     /// The preset's navigation for the left-button drag under way (Alias: Shift+Alt), taken
     /// when the button went down, so the drag neither selects nor moves sketch geometry.
@@ -2521,9 +2525,6 @@ struct AppearanceCache {
     /// Each body's appearance key, reused while the document and its geometry are unchanged.
     keys: std::collections::HashMap<String, u64>,
     bodies: std::collections::HashMap<String, (u64, std::sync::Arc<ResolvedAppearance>)>,
-    /// Bodies actually resolved (the test asserts an unrelated edit resolves only its body).
-    #[cfg(test)]
-    resolved: u32,
 }
 
 /// A hash per body of the face appearances that name it, in design order (a later assignment
@@ -2660,15 +2661,13 @@ fn cached_appearance(
     let mut appearance = app.viewport.appearance.lock().unwrap_or_else(|e| e.into_inner());
     if appearance.doc == Some((doc_id, colored)) {
         appearance.bodies.insert(b.name.clone(), (identity, resolved.clone()));
-        #[cfg(test)]
-        {
-            appearance.resolved = appearance.resolved.saturating_add(1);
-        }
     }
     resolved
 }
 
 fn resolve_appearance(app: &SolveApp, doc: &solidcraft_engine::doc::Document, b: &solidcraft_engine::doc::ModelBody) -> ResolvedAppearance {
+    #[cfg(test)]
+    app.viewport.appearance_resolves.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let s = &app.session;
     if s.surface_types {
         // Surface Types: every face in its kind's colour, drawn solid; a plane keeps the theme's
@@ -4355,10 +4354,6 @@ fn body_scene(
                     _ => {
                         let resolved = std::sync::Arc::new(resolve_appearance(app, scene_doc, b));
                         appearance.bodies.insert(b.name.clone(), (identity, resolved.clone()));
-                        #[cfg(test)]
-                        {
-                            appearance.resolved = appearance.resolved.saturating_add(1);
-                        }
                         resolved
                     }
                 };
