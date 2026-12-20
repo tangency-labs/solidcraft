@@ -4764,6 +4764,15 @@ fn a_mesh_body_is_drawn_uncut_and_said_so() {
     let cut = section_of(&mut s, front, SectionKind::Full, &[[50.0, -10.0], [50.0, 70.0]], ArrowSide::Right);
     let (set, ..) = drawn_lines(&s, cut);
     assert_eq!((set.bodies.len(), set.uncut.as_deref()), (2, Some("1 mesh body is drawn uncut: a mesh has no faces to cut")));
+    let mesh = set.bodies.iter().find(|part| set.body(part).unwrap().body.is_mesh()).unwrap();
+    let drawing = s.drawing("test").unwrap();
+    let scene = crate::drawing_scene::build(&s, drawing, drawing.sheets[0].id).unwrap();
+    let view = scene.views.iter().find(|v| v.view == cut).unwrap();
+    let parts = view.uncut_bodies.as_deref().unwrap();
+    assert_eq!((parts.count, &parts.names), (1, &mesh.body));
+    let why = view.why.as_deref().unwrap();
+    assert!(why.contains("a mesh has no faces to cut") && why.contains(&mesh.body), "{why}");
+    assert!(scene.views.iter().filter(|v| v.view != cut).all(|v| v.uncut_bodies.is_none()));
 }
 
 /// A line that keeps none of the parts gives the placeholder, and says why.

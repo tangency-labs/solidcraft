@@ -185,6 +185,8 @@ pub struct ShownSet {
     pub bodies: Vec<Shown>,
     /// In a section view, which of its parts it draws uncut, and why ([`measured`]).
     pub uncut: Option<String>,
+    /// The same skipped occurrences, for a translated warning beside the view.
+    pub(crate) uncut_bodies: Option<Arc<UncutBodies>>,
     /// In an offset section view, that a step of its line was closed, and which
     /// ([`ModelBody::section_note`]): a closed step is never silent.
     pub closed: Option<String>,
@@ -193,6 +195,48 @@ pub struct ShownSet {
     pub cut: BTreeMap<usize, CutFaces>,
     /// Section-specific edge visibility, by body index in the state.
     section_edges: BTreeMap<usize, SectionEdges>,
+}
+
+/// A section's skipped placements. The total counts occurrences, even when several
+/// share the same definition. Keep only a few example names for the sheet.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UncutBodies {
+    pub count: usize,
+    pub names: String,
+}
+
+#[derive(Default)]
+struct UncutNames<'a>(Vec<(&'a str, usize)>);
+
+impl<'a> UncutNames<'a> {
+    fn add(&mut self, name: &'a str) {
+        if let Some((_, n)) = self.0.iter_mut().find(|(seen, _)| *seen == name) {
+            *n += 1;
+        } else if self.0.len() < 3 {
+            self.0.push((name, 1));
+        }
+    }
+
+    fn summary(self, count: usize) -> Option<Arc<UncutBodies>> {
+        if count == 0 {
+            return None;
+        }
+        let mut names = Vec::new();
+        let mut shown = 0;
+        for (name, copies) in self.0 {
+            let mut chars = name.chars().filter(|c| !c.is_control());
+            let mut label: String = chars.by_ref().take(32).collect();
+            if label.trim().is_empty() || chars.next().is_some() {
+                label.push('…');
+            }
+            names.push(if copies > 1 { format!("{label} ×{copies}") } else { label });
+            shown += copies;
+        }
+        if shown < count {
+            names.push("…".into());
+        }
+        Some(Arc::new(UncutBodies { count, names: names.join(", ") }))
+    }
 }
 
 /// Edges of a section that draw differently from edges of a plain model view.
@@ -824,7 +868,7 @@ pub fn shown(s: &Session) -> std::result::Result<ShownSet, Unmeasured> {
     if bodies.is_empty() {
         Err(Unmeasured::NoBodies)
     } else {
-        Ok(ShownSet { state, bodies, uncut: None, closed: None, cut: BTreeMap::new(), section_edges: BTreeMap::new() })
+        Ok(ShownSet { state, bodies, uncut: None, uncut_bodies: None, closed: None, cut: BTreeMap::new(), section_edges: BTreeMap::new() })
     }
 }
 
@@ -1091,6 +1135,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
     let planes = cut.line.planes(&cut.parent).map_err(|e| e.to_string());
     let mut state = ModelState::clone(&set.state);
     let (mut bodies, mut meshes, mut failed, mut why_failed) = (Vec::new(), 0usize, 0usize, None);
+    let mut uncut_names = UncutNames::default();
     let mut cut_bodies = BTreeMap::new();
     let to_cut: Vec<&ModelBody> = match &planes {
         Ok(_) => set.bodies.iter().filter(|s| !s.reference).filter_map(|s| set.body(s)).filter(|b| !b.body.is_mesh()).collect(),
@@ -1171,6 +1216,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
         }
         if body.body.is_mesh() {
             meshes += 1;
+            uncut_names.add(&shown.body);
             bodies.push(shown.clone());
             continue;
         }
@@ -1197,6 +1243,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
             SectionCut::Away => {}
             SectionCut::Failed(why) => {
                 failed += 1;
+                uncut_names.add(&shown.body);
                 why_failed.get_or_insert(why);
                 bodies.push(shown.clone());
             }
@@ -1206,13 +1253,14 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
         return Err(Unmeasured::CutAway);
     }
     let count = |n: usize, what: &str| if n == 1 { format!("1 {what}body is") } else { format!("{n} {what}bodies are") };
+    let uncut_bodies = uncut_names.summary(meshes + failed);
     let meshes = (meshes > 0).then(|| format!("{} drawn uncut: a mesh has no faces to cut", count(meshes, "mesh ")));
     let failed = why_failed.map(|why| format!("{} drawn uncut: {why}", count(failed, "")));
     let uncut = match (meshes, failed) {
         (Some(meshes), Some(failed)) => Some(format!("{meshes}; {failed}")),
         (meshes, failed) => meshes.or(failed),
     };
-    Ok((ShownSet { state: Arc::new(state), bodies, uncut, closed, cut: cut_bodies, section_edges }, cuts))
+    Ok((ShownSet { state: Arc::new(state), bodies, uncut, uncut_bodies, closed, cut: cut_bodies, section_edges }, cuts))
 }
 
 /// The extents of the bodies `shown` holds, seen on `basis`, or that they have nothing to measure:
@@ -1626,6 +1674,36 @@ mod tests {
         let result = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || sectioned(&set, &cut)).unwrap();
         assert!(result.cut.is_empty());
         assert!(result.uncut.as_deref().is_some_and(|why| why.contains("cancelled")), "{:?}", result.uncut);
+        let summary = result.uncut_bodies.as_deref().unwrap();
+        assert_eq!((summary.count, summary.names.as_str()), (4, "Block 0, Block 1, Block 2, …"));
+        assert_eq!(result.bodies, set.bodies);
+        for shown in &result.bodies {
+            assert!(result.body(shown).unwrap().body.same(&set.body(shown).unwrap().body));
+        }
+
+        // Both occurrences of a single definition remain whole. The name on the
+        // sheet belongs to the part, not either occurrence's generated world name.
+        let (assembly, _) = crate::drawing_scene::tests::two_cubes();
+        let copies = shown(&assembly).unwrap();
+        let result = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || sectioned(&copies, &cut)).unwrap();
+        let summary = result.uncut_bodies.as_deref().unwrap();
+        assert_eq!((summary.count, summary.names.as_str()), (2, "Cube ×2"));
+        assert_eq!(result.bodies, copies.bodies);
+    }
+
+    /// The same part at two placements counts twice, including a later copy after the
+    /// examples have filled up. A long name is shortened only for display.
+    #[test]
+    fn uncut_warning_counts_placements_and_bounds_the_names() {
+        let mut names = UncutNames::default();
+        let long = "長".repeat(50);
+        for name in ["Pin", "Cover\n", &long, "Omitted", "Pin"] {
+            names.add(name);
+        }
+        let summary = names.summary(5).unwrap();
+        assert_eq!(summary.count, 5);
+        assert_eq!(summary.names, format!("Pin ×2, Cover, {}…, …", "長".repeat(32)));
+        assert!(UncutNames::default().summary(0).is_none());
     }
 
     /// A half section keeps three quarters (#13046). On the front view (paper x is model X, paper y

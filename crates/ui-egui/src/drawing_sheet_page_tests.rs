@@ -6904,6 +6904,52 @@ fn a_views_state_is_in_words() {
     assert!(words(&Status::Drawn, false).is_empty());
 }
 
+/// The section is current even though two pins stayed whole. Its warning is painted
+/// on screen, stays beside Needs update, and never replaces a drawing failure.
+#[test]
+fn uncut_section_warning_is_painted_beside_the_view_without_hiding_failures() {
+    use solidcraft_engine::drawing_view::UncutBodies;
+    let ctx = egui::Context::default();
+    let bounds_mm = Aabb2 { min: Vec2::new(200.0, -150.0), max: Vec2::new(400.0, 50.0) };
+    let objects = [SheetObject { object: 7, kind: ObjectKind::View, bounds_mm, boundary_mm: None }];
+    let mut view = drawing_scene::ViewState {
+        view: 7,
+        status: Status::Drawn,
+        stats: None,
+        why: None,
+        uncut_bodies: Some(Arc::new(UncutBodies { count: 2, names: "Pin ×2".into() })),
+        label: None,
+        hatches: Vec::new(),
+        records: None,
+    };
+    let paint = |state: &drawing_scene::ViewState, stale: &[u64]| {
+        let canvas = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 180.0));
+        let input = egui::RawInput { screen_rect: Some(canvas), ..Default::default() };
+        let out = frame_on(&ctx, input, |ui| {
+            let (_, labels) = view_states(ui.painter(), &OnScreen::for_test(), std::slice::from_ref(state), stale, &objects);
+            for (rect, text, colour, id) in labels {
+                say(ui.painter(), rect, text, colour, id);
+            }
+        });
+        for shape in &out.shapes {
+            if let egui::Shape::Text(text) = &shape.shape {
+                assert!(canvas.contains(text.pos), "the section extends off screen, but its words must be visible");
+            }
+        }
+        texts(&out.shapes).join(" ")
+    };
+    let current = paint(&view, &[]);
+    assert!(current.contains("2") && current.contains("Pin ×2") && !current.contains("Needs update"), "{current}");
+    let stale = paint(&view, &[7]);
+    assert!(stale.contains("Needs update") && stale.contains("Pin ×2"), "{stale}");
+    view.status = Status::Failed("too many lines".into());
+    let failed = paint(&view, &[]);
+    assert!(failed.contains("too many lines") && !failed.contains("Pin"), "{failed}");
+    view.status = Status::Drawn;
+    view.uncut_bodies = None;
+    assert!(paint(&view, &[]).is_empty());
+}
+
 /// Without a drawing open the page shows the first-sheet start (#18159), and the control channel's
 /// sheet page is empty; outside Drawing there is none either.
 #[test]

@@ -207,6 +207,8 @@ pub struct ViewState {
     /// configuration row fails to build, and the joints or motion study its position names that are
     /// gone ([`crate::drawing_view::state_reason`]).
     pub why: Option<String>,
+    /// Skipped cuts in the model lines actually shown. The sheet page translates this warning.
+    pub uncut_bodies: Option<Arc<crate::drawing_view::UncutBodies>>,
     /// Its label, when it draws one ([`Drawing::label_text`]).
     pub label: Option<LabelState>,
     /// A section view's hatching, per body it hatches ([`crate::drawing_view::hatches`]).
@@ -1432,6 +1434,8 @@ struct Drawn {
     owners: Option<Arc<Owners>>,
     /// What it says beside its lines ([`ViewState::why`]).
     why: Option<String>,
+    /// Keep the skipped cuts with their lines, including while a replacement is pending.
+    uncut_bodies: Option<Arc<crate::drawing_view::UncutBodies>>,
     /// A section view's hatching ([`ViewState::hatches`]).
     hatches: Vec<HatchState>,
     /// Paper chord tolerance (`mm`) used to draw this view's curves, when drawn from model lines.
@@ -1670,7 +1674,12 @@ fn draw(
     let placement = crate::drawing_view::unbroken_placement(view, placing, Vec2::ZERO, CMD);
     let boundary = placement.as_ref().ok().map(|(placed, _)| placed.boundary);
     // A section view also says which of its parts it draws uncut, and a view which overlays it leaves out.
+    let uncut_bodies = measured.as_ref().ok().and_then(|(set, ..)| set.uncut_bodies.clone());
     let uncut = measured.as_ref().ok().and_then(|(set, ..)| set.uncut.clone());
+    let uncut = match (uncut, &uncut_bodies) {
+        (Some(why), Some(parts)) => Some(format!("{why} ({})", parts.names)),
+        (why, _) => why,
+    };
     // An offset section also says when it closed a step of its line.
     let uncut = match (measured.as_ref().ok().and_then(|(set, ..)| set.closed.clone()), uncut) {
         (Some(closed), Some(uncut)) => Some(format!("{closed}; {uncut}")),
@@ -1687,6 +1696,7 @@ fn draw(
         frame: None,
         owners: None,
         why: why.clone(),
+        uncut_bodies: None,
         hatches: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
@@ -1847,6 +1857,7 @@ fn draw(
                 frame: Some(frame),
                 owners,
                 why: says,
+                uncut_bodies,
                 hatches,
                 chord_mm: Some(request.chord_mm),
                 fonts: Vec::new(),
@@ -2177,6 +2188,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         frame: None,
         owners: None,
         why: None,
+        uncut_bodies: None,
         hatches: Vec::new(),
         chord_mm: None,
         fonts: Vec::new(),
@@ -2214,6 +2226,7 @@ fn draw_flat(s: &Session, id: u64, view: &DrawnView, of: &FlatOf) -> Drawn {
         frame: Some(frame),
         owners: None,
         why: None,
+        uncut_bodies: None,
         hatches: Vec::new(),
         chord_mm: Some(CHORD_MM),
         fonts,
@@ -3424,6 +3437,7 @@ fn assemble<D: Borrow<Drawn>>(
             status,
             stats: drawn.stats,
             why: drawn.why.clone(),
+            uncut_bodies: drawn.uncut_bodies.clone(),
             label: None,
             hatches: drawn.hatches.clone(),
             records,
