@@ -34,8 +34,8 @@ computed from coordinates lives in `solidcore/`, following
   healing, tessellation, import and export, B-spline and NURBS curves and surfaces (including sketch
   splines), and geometry computed from coordinates for features (cam profiles, dogbone reliefs,
   shaft spline teeth, sheet-metal flat patterns, tube copes, and the like). Plain maths on numbers
-  and `cad-values` types goes in the open maths crates (`solidcore-numerics`, `solidcore-geom`,
-  `solidcore-nurbs`).
+  and `cad-values` types goes in the open maths crates (`solidcore-numerics`, `cad-geom` (planned
+  `solidcore-geom`), and `solidcore-nurbs`).
 - **Feature choices stay in SolidCraft crates:** what serves one SolidCraft feature without
   computing geometry from coordinates — its parameters, tables (gear and thread tables, bend
   allowances), defaults, weld symbol marks as annotation data, which faces or edges it works on, and
@@ -181,7 +181,7 @@ The [architecture page](docs/architecture.md) has the layer table. The short ver
 Whether a change belongs in SolidCraft or in SolidCore is decided by
 [`solidcore/docs/layers.md`](solidcore/docs/layers.md). Its tests: the **kernel** (`solidcore`)
 computes geometry on bodies, curves and surfaces; the **open maths crates** (`solidcore-numerics`,
-`solidcore-geom`, `solidcore-nurbs`) compute geometry maths on plain numbers and `cad-values` types;
+`cad-geom`, planned `solidcore-geom`, and `solidcore-nurbs`) compute geometry maths on plain numbers and `cad-values` types;
 **ops** (`solidcore-ops`) is a recipe of kernel calls for a workflow any CAD app has, with no
 geometric quantity of its own; a **feature crate** (SolidCraft) holds one feature's choices (no
 geometry maths of its own), uses the open maths crates for plain maths, and calls the kernel through

@@ -74,16 +74,18 @@ area instead of one binary per file:
   `solidcore/crates/solidcore/tests/<area>/main.rs`, or `solidcore/crates/solidcore-ops/tests/ops/main.rs`):
 
   ```rust
-  #[path = "my_topic.rs"] // use "../my_topic.rs" inside tests/<area>/main.rs
+  #[path = "my_topic.rs"]
   mod my_topic;
   ```
 
-  Because `autotests = false` skips unregistered files, each of those five crates defines an
-  `every_test_file_is_built` test (`crates/engine/tests/integration.rs`,
+  Inside `tests/<area>/main.rs` (such as `solidcore/crates/solidcore/tests/blend/main.rs` or
+  `solidcore/crates/solidcore-ops/tests/ops/main.rs`), use `#[path = "../my_topic.rs"]` with no
+  trailing comment on the attribute line. Because `autotests = false` skips unregistered files, each
+  of those five crates defines an `every_test_file_is_built` test (`crates/engine/tests/integration.rs`,
   `crates/ui-egui/tests/integration.rs`, `apps/solidcraft-cli/tests/integration.rs`,
   `solidcore/crates/solidcore/tests/topology/main.rs`, and
   `solidcore/crates/solidcore-ops/tests/ops/main.rs`) that fails until each `tests/*.rs` file is
-  mounted in an area binary (with the two-line form required by the three SolidCraft crates) or
+  mounted in an area binary (with the exact two-line form required by the three SolidCraft crates) or
   listed as a `[[test]]` target.
 - **A new `[[test]]` target in `Cargo.toml`** creates a separate compiled and linked test binary.
   Reserve it for tests that need process-level isolation (such as a process-wide panic hook in

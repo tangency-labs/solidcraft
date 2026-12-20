@@ -69,13 +69,15 @@ owns the layer so no new workspace crate or `layers.toml` dependency edge is add
 - Never place code in `crates/solidcore/src/`: `cargo xtask layers` rejects any item there other
   than attributes, `pub use`, and `pub mod NAME { ... }` blocks containing only those.
 - Inside the uncut crate (`crates/solidcore-kernel/src/`), `cargo xtask layers` assigns each file
-  to a planned crate by longest prefix in `layers.toml` `[modules]`, so `<parent>/<child>.rs`
-  inherits `<parent>`'s planned layer automatically unless a more specific prefix overrides it.
-  However, `scripts/ci/layer-violations.tsv` keys grandfathered upward references by exact file
-  path: moving an existing upward reference into a new file creates a new `(file, to)` pair that
-  `cargo xtask layers` rejects (and `--update` refuses). Put only layer-clean code (references
-  within the same planned crate or to strictly lower layers) in new submodules, or eliminate the
-  upward reference before moving it.
+  to a planned crate by longest prefix in `layers.toml` `[modules]`. When `<parent>` matches a
+  prefix in `[modules]`, `<parent>/<child>.rs` inherits that planned crate automatically unless a
+  more specific prefix overrides it; modules with no matching `[modules]` prefix (such as
+  `blend::round_room`) are skipped by the scanner, so check `layers.toml` `[modules]` before
+  relying on that check. Where a module is covered, `scripts/ci/layer-violations.tsv` keys
+  grandfathered upward references by exact file path: moving an existing upward reference into a
+  new file creates a new `(file, to)` pair that `cargo xtask layers` rejects (and `--update`
+  refuses). Put only layer-clean code (references within the same planned crate or to strictly
+  lower layers) in new submodules, or eliminate the upward reference before moving it.
 - Only add a new workspace crate when executing a planned cut from `layers.toml` `[planned]`
   (after all rows pointing into it are gone from `scripts/ci/layer-violations.tsv`) or after
   agreeing on the new layer entry in `layers.toml`.
@@ -95,9 +97,11 @@ same crate:
   crate cannot dev-depend on a higher layer).
 - In `crates/solidcore-kernel/src/`, `cargo xtask layers` (`crates/xtask/src/layers/scan.rs`)
   skips out-of-line `#[cfg(test)] mod <name>;` / `#[cfg(all(test, ...))] mod <name>;` declarations
-  whose file matches `<name>.rs`, and any file whose module name is `tests`, ends with `_tests`, or
-  starts with `test_`. Naming split unit-test files `tests.rs` or `<name>_tests.rs` guarantees the
-  scanner excludes them even with `#[path]`.
+  only when the file sits at the module's default path under `src/` (matching the declared
+  `<parent>::<name>` path, not redirected to a sibling directory by `#[path]`), and any file whose
+  module name is `tests`, ends with `_tests`, or starts with `test_`. Naming split unit-test files
+  `tests.rs` or `<name>_tests.rs` guarantees the scanner excludes them even when redirected by
+  `#[path]`.
 - An inline `#[cfg(test)]` block ends the scan of its file: `cargo xtask layers` ignores every
   reference after the first `{`-delimited `#[cfg(test)]` (or `#[cfg(all(test, ...))]`) block, not
   only the references inside it. Put inline test modules last in a file so production code is never
