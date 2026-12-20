@@ -7048,8 +7048,11 @@ fn a_saved_face_two_bodies_share_shows_on_its_own_body() {
     for (name, x) in [("Left", 0), ("Right", 40)] {
         h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [x, 0, 0], "body_name": name})).unwrap();
     }
+    let world = crate::open_meshing::session_world(&h.app.session);
     for name in ["Left", "Right"] {
-        let saved: GeoRef = serde_json::from_value(json!({"type": "face", "at": [40, 15, 10], "body": name})).unwrap();
+        // Saved as OK saves a pick on that body: named, with the body where the name needs it.
+        let mut saved: GeoRef = serde_json::from_value(json!({"type": "face", "at": [40, 15, 10]})).unwrap();
+        saved.name_picks_on(&world, Some(name));
         let shown = crate::dialogs::model_axis_sel(&h.app.session, &saved);
         assert!(matches!(&shown, Some(Sel::Face { body, .. }) if body == name), "{name}: {shown:?}");
     }
