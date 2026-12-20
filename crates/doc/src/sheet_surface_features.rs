@@ -697,21 +697,63 @@ impl SurfaceSheet {
         let turn = rip.turns.first().copied().ok_or_else(|| DocError::Invalid("the corner has no turn".into()))?;
         let (old_a, old_b) = rip.lap.cuts(turn, self.sheet.thickness);
         let (new_a, new_b) = lap.cuts(turn, self.sheet.thickness);
+        // How far past the shorter flange's side a lap keeps the taller one set back: what it cuts
+        // from a sheet of no thickness, the gap's share alone. A panel that covers is cut none.
+        let run_of = |lap: Lap| match lap {
+            Lap::Overlap { covering_a, gap, .. } => Lap::Overlap { covering_a, amount: None, gap }.cuts(turn, 0.0),
+            other => other.cuts(turn, 0.0),
+        };
+        let ((old_run_a, old_run_b), (new_run_a, new_run_b)) = (run_of(rip.lap), run_of(lap));
+        // Each panel's bend at this corner, as the picks named it, on that panel.
+        let bend_on = |panel: usize| {
+            let bend_joint = if panel == first_panel { first } else { second };
+            match self.sheet.joints.get(bend_joint) {
+                Some(Joint { a: start_side, b: end_side, kind: JointKind::Bend(bend) }) => {
+                    // Both anchors are the same line on the sheet.
+                    Some((if end_side.panel == panel { end_side } else { start_side }, bend))
+                }
+                _ => None,
+            }
+        };
+        // The rip's edges run the same way on both panels. Its end at the corner is the one on a
+        // panel's bend line: the web of a channel meets the far wall's return at its bend to that
+        // wall, not at the bend the web was made by (#34161).
+        let off_bend = |last: bool| {
+            [(a.panel, &rip.edges.0), (b.panel, &rip.edges.1)]
+                .into_iter()
+                .filter_map(|(panel, edge)| {
+                    let (anchor, _) = bend_on(panel)?;
+                    let point = if last { edge.last() } else { edge.first() }?;
+                    Some(cad_geom::circle_points::off_line(anchor.origin, anchor.dir, *point).abs())
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let corner_last = off_bend(true) < off_bend(false);
+        // A step out past the shorter flange clears it only where the two are square to each
+        // other and the meeting line runs square up from the shorter one's bend, as when the
+        // corner was closed (`close_corners_on`).
+        let square = (turn.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9;
+        let upright = |panel: usize, edge: &[Vec2]| {
+            let (Some((anchor, _)), Some(&start), Some(&end)) = (bend_on(panel), edge.first(), edge.last()) else { return false };
+            let length = start.dist(end);
+            length > 0.0 && cad_geom::circle_points::off_line(anchor.origin, anchor.dir.perp(), anchor.origin + (end - start)).abs() < 1e-9 * length
+        };
+        let (clear_a, clear_b) = (square && upright(b.panel, &rip.edges.1), square && upright(a.panel, &rip.edges.0));
         let mut next_origins = self.panel_origin_seeds();
         let rips = self.rip_origin_seeds();
         let mut history_work = crate::sheet::FlatWork::new();
         let mut next = self.sheet.clone();
-        for (panel, edge, old_cut, new_cut) in [(a.panel, &rip.edges.0, old_a, new_a), (b.panel, &rip.edges.1, old_b, new_b)] {
-            if old_cut == new_cut {
+        for (panel, edge, old_cut, new_cut, runs) in [
+            (a.panel, &rip.edges.0, old_a, new_a, clear_a.then_some((old_run_a, new_run_a))),
+            (b.panel, &rip.edges.1, old_b, new_b, clear_b.then_some((old_run_b, new_run_b))),
+        ] {
+            if old_cut == new_cut && runs.is_none_or(|(old_run, new_run)| old_run == new_run) {
                 continue;
             }
-            let bend_joint = if panel == first_panel { first } else { second };
-            let Some(Joint { a: start_side, b: end_side, kind: JointKind::Bend(bend) }) = self.sheet.joints.get(bend_joint) else {
+            let Some((anchor, bend)) = bend_on(panel) else {
                 return err("the corner's bend is no longer present");
             };
-            // The bend's line on this panel: both anchors are the same line on the sheet.
-            let anchor = if end_side.panel == panel { end_side } else { start_side };
-            let (Some(&start), Some(&end)) = (edge.first(), edge.last()) else {
+            let (Some(&start), Some(&end)) = (if corner_last { (edge.last(), edge.first()) } else { (edge.first(), edge.last()) }) else {
                 return err("the corner has no edge");
             };
             let target = next.panels.get_mut(panel).ok_or_else(|| DocError::Invalid("the corner panel is no longer present".into()))?;
@@ -725,6 +767,7 @@ impl SurfaceSheet {
                     bend.length,
                     old_cut,
                     new_cut,
+                    runs,
                 )
                 .map_err(|reason| DocError::Invalid(corner_tail_message(reason).into()))?;
                 let source = tail_origins(&result.outer, source, &mut history_work);
@@ -738,6 +781,7 @@ impl SurfaceSheet {
                     bend.length,
                     old_cut,
                     new_cut,
+                    runs,
                 )
                 .map_err(|reason| DocError::Invalid(corner_tail_message(reason).into()))?;
                 (region, RegionOrigins { outer: Vec::new(), holes: source.holes })
@@ -6873,26 +6917,37 @@ mod tests {
                 unequal_corner(20.0, 40.0, std::f64::consts::FRAC_PI_2)
             };
             for covering in [0, 1] {
-                for (kind, overlap, gap, cut) in [
-                    (CornerJoinKind::FullOverlap, None, None, 0.0),
-                    (CornerJoinKind::PartialOverlap, Some(1.0), Some(0.8), 1.0),
-                    (CornerJoinKind::Butt, None, None, 2.0 + 0.5 / 2.0_f64.sqrt()),
-                    (CornerJoinKind::FullOverlap, None, Some(0.8), 0.0),
+                for (kind, overlap, gap) in [
+                    (CornerJoinKind::FullOverlap, None, None),
+                    (CornerJoinKind::PartialOverlap, Some(1.0), Some(0.8)),
+                    (CornerJoinKind::Butt, None, None),
+                    (CornerJoinKind::FullOverlap, None, Some(0.8)),
                 ] {
                     sheet.set_corner_join(joints, joints[covering], kind, overlap, gap).unwrap();
-                    let cut = if kind != CornerJoinKind::Butt && taller != covering { 2.0 + gap.unwrap_or(0.5) } else { cut };
+                    // Covered, the taller side is set back the thickness and the gap beside the shorter
+                    // flange's 20 and for the gap past it; butted, by the mitre's cut, and for the
+                    // gap's share of it, 0.5 / sqrt 2, past it. Covering, it is not cut past the
+                    // shorter flange at all. Either way it keeps its own line from there to its tip.
+                    let covered = kind != CornerJoinKind::Butt && taller != covering;
+                    let (cut, run) = if covered {
+                        (2.0 + gap.unwrap_or(0.5), gap.unwrap_or(0.5))
+                    } else if kind == CornerJoinKind::Butt {
+                        (2.0 + 0.5 / 2.0_f64.sqrt(), 0.5 / 2.0_f64.sqrt())
+                    } else {
+                        (0.0, 0.0)
+                    };
                     let panel = sheet.sheet.joints[joints[taller]].b.panel;
-                    // The taller side is set back from the shorter flange's 20 on by the first
-                    // mitre's clearance, 0.5 / sqrt 2, and keeps its own line from there to its tip.
                     let across = |x: f64| if taller == 0 { 120.0 - x } else { x };
-                    let step = Vec2::new(across(cut), -20.0 - 0.5 / 2.0_f64.sqrt());
+                    let step = Vec2::new(across(cut), -20.0 - run);
+                    let corners = &sheet.sheet.panels[panel].region.outer.segs;
                     for (corner, there) in [(step, cut != 0.0), (Vec2::new(across(0.0), -40.0), true)] {
                         assert!(
-                            !there || sheet.sheet.panels[panel].region.outer.segs.iter().any(|segment| segment.start().dist(corner) < 1e-9),
-                            "{taller} {covering} {kind:?}: {:?}",
-                            sheet.sheet.panels[panel].region.outer.segs
+                            !there || corners.iter().any(|segment| segment.start().dist(corner) < 1e-9),
+                            "{taller} {covering} {kind:?}: {corners:?}"
                         );
                     }
+                    // Uncut, the side is the two corners at its ends and the shorter flange's end on it.
+                    assert!(cut != 0.0 || corners.len() == 5, "{taller} {covering} {kind:?}: {corners:?}");
                     let folded = sheet.build().unwrap();
                     assert!(folded.face_count() > 0);
                     let area = sheet.regions.iter().map(Region2::area).sum::<f64>();

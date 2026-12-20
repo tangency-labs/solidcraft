@@ -17241,6 +17241,142 @@ fn a_channel_with_returns_is_the_same_part_however_it_was_made() {
     }
 }
 
+/// Corner Join of `kind` at the corner of the two panels whose outer faces `picks` lie on, the
+/// first covering, at `gap` or the rule's.
+fn join_corner(s: &mut Session, what: &str, picks: [Vec3; 2], kind: &str, gap: Option<f64>) {
+    let names = {
+        let state = s.model.state();
+        let (Some(sheet), Some(body)) = (state.surface_sheets.first(), state.bodies.first()) else { panic!("{what}: no sheet") };
+        let [first, second] = sheet.corner_joints_at(&body.body, picks, 1e-6).unwrap_or_else(|e| panic!("{what}: {e}"));
+        [sheet.bend_source_edge(first, body).unwrap().to_string(), sheet.bend_source_edge(second, body).unwrap().to_string()]
+    };
+    let mut params = json!({"covering": names[0], "covered": names[1], "kind": kind});
+    if let Some(gap) = gap {
+        params["gap"] = json!(format!("{gap} mm"));
+    }
+    run(s, "sheet.corner_join", params);
+    assert!(no_errors_or_warnings(s) && one_valid_shell(s), "{what}: {:?}", s.model.results);
+}
+
+/// #34161: Corner Join on both corners of a channel's web, in either order. The channel of #19758
+/// built out from a side wall, where the web meets the far wall's return at its bend to that wall
+/// and not at the bend that made it, and the same channel converted from a box. With c = 1/√2,
+/// the mitre at the rule's gap of 1 cuts the web (8 + c)(1 + c) beside each return, whose panel,
+/// 8 high, ends at 99 − c. Joined:
+/// - the web covering: the web is whole and the return ends the gap off its inner face, at 98;
+/// - the return covering, at gap g: the return runs to the web's outer face, at 100, and the web
+///   is cut 1 + g beside it and for g past its side, (8 + g)(1 + g);
+/// - butt at gap g, with k = g/√2: the mitre again, the web cut (8 + k)(1 + k) and the return
+///   ending at 99 − k.
+///
+/// One corner joined is half way between; butt at the rule's gap again is the channel as made.
+#[test]
+fn corner_join_joins_both_corners_of_a_channels_web_in_either_order() {
+    let wall_first = |s: &mut Session| {
+        base(s, 100.0, 50.0);
+        run(s, "sheet.flange", json!({"edges": [[100, 25, 1]], "height": 60}));
+        run(s, "sheet.flange", json!({"edges": [[99, 25, 60]], "height": 100}));
+        run(s, "sheet.flange", json!({"edges": [[50, 50, 1], [50, 50, 59]], "height": 10}));
+    };
+    let converted = |s: &mut Session| {
+        run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 100, "width": 60, "height": 50, "body_name": "channel"}));
+        run(s, "sheet.convert", json!({"body": "channel", "skip": [[0, 30, 25], [50, 30, 50], [50, 30, 0]], "bends": [[100, 0, 25], [100, 60, 25]]}));
+        run(s, "sheet.flange", json!({"body": "channel", "edges": [[50, 0, 50], [50, 60, 50]], "height": 10, "flip": true}));
+    };
+    // A point on the web's outer face, and one on each return's.
+    type Picks = [Vec3; 3];
+    let builds: [(&str, &dyn Fn(&mut Session), Picks); 2] = [
+        ("side wall first", &wall_first, [Vec3::new(100.0, 25.0, 30.0), Vec3::new(50.0, 50.0, 6.0), Vec3::new(50.0, 50.0, 54.0)]),
+        ("converted", &converted, [Vec3::new(100.0, 30.0, 25.0), Vec3::new(50.0, 6.0, 50.0), Vec3::new(50.0, 54.0, 50.0)]),
+    ];
+    let c = FRAC_1_SQRT_2;
+    let mitre = |k: f64| -(8.0 + k) * (1.0 + k) + 8.0 * (99.0 - k);
+    // What one corner adds to the channel as made, by hand.
+    let joins: [(&str, &str, bool, Option<f64>, f64); 4] = [
+        ("the web covering", "full_overlap", true, None, 8.0 * 98.0 - mitre(c)),
+        ("the return covering", "full_overlap", false, None, -9.0 * 2.0 + 8.0 * 100.0 - mitre(c)),
+        ("the return covering at gap 2", "full_overlap", false, Some(2.0), -10.0 * 3.0 + 8.0 * 100.0 - mitre(c)),
+        ("butt at gap 2", "butt", true, Some(2.0), mitre(2.0_f64.sqrt()) - mitre(c)),
+    ];
+    for (how, build, [web, near, far]) in builds {
+        for (which, kind, web_covers, gap, adds) in joins {
+            for (order, returns) in [("near corner first", [near, far]), ("far corner first", [far, near])] {
+                let what = format!("{how}, {which}, {order}");
+                let mut s = Session::default();
+                rule_19758(&mut s, 1.0);
+                build(&mut s);
+                let open = volume(&mut s);
+                assert!(rel(open, channel_with_returns_volume(1.0)) < 1e-9, "{what}: {open}");
+                for (joined, at) in returns.into_iter().enumerate() {
+                    join_corner(&mut s, &what, if web_covers { [web, at] } else { [at, web] }, kind, gap);
+                    let (got, want) = (volume(&mut s), open + adds * (joined + 1) as f64);
+                    assert!(rel(got, want) < 1e-9, "{what}, corner {}: {got} mm³, not {want}", joined + 1);
+                }
+                let folded = volume(&mut s);
+                run(&mut s, "sheet.unfold", json!({}));
+                run(&mut s, "sheet.refold", json!({}));
+                assert!(rel(volume(&mut s), folded) < 1e-9, "{what}: refolded");
+                for (undone, at) in returns.into_iter().enumerate() {
+                    join_corner(&mut s, &what, [web, at], "butt", None);
+                    let (got, want) = (volume(&mut s), open + adds * (1 - undone) as f64);
+                    assert!(rel(got, want) < 1e-9, "{what}, butt again at corner {}: {got} mm³, not {want}", undone + 1);
+                }
+            }
+        }
+    }
+}
+
+/// #34161 with #19758: `sheet-flange-on-a-converted-channels-web-0.69.0.sc`, written by the 0.69.0
+/// release CLI: the channel converted from a box as above, with a flange 8 high on its web's top,
+/// which 0.69.0 cut down over its whole width. Rebuilt, the web steps back up between the returns
+/// and the flange stands on that piece of its top, 56 − 2(8 + c) wide with c = 1/√2: its bend
+/// starts 2 below the top, and the relief at each end, 1 wide and 0.5 deeper, takes only the
+/// 1.5 − c the step had left there. Corner Join then joins both corners in either order with the
+/// web covering, and the flange stays as it is: a corner adds what it adds without the flange,
+/// 8 x 98 for the return less the mitre's, less 1 + c, as the web is whole beside the flange and
+/// the relief takes all of its 1 x 2.5. Butt at the rule's gap again is the channel as rebuilt.
+#[test]
+fn corner_join_joins_both_corners_of_a_channel_saved_with_a_flange_on_its_web() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("channel.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-flange-on-a-converted-channels-web-0.69.0.sc")).unwrap();
+    let c = FRAC_1_SQRT_2;
+    let rebuilt = channel_with_returns_volume(1.0) + (56.0 - 2.0 * (8.0 + c)) * (6.0 + FRAC_PI_2 * 1.5 - 2.0) - 2.0 * (1.5 - c);
+    let (web, near, far) = (Vec3::new(100.0, 30.0, 25.0), Vec3::new(50.0, 6.0, 50.0), Vec3::new(50.0, 54.0, 50.0));
+    // In the flange at its middle and just inside each end, and past each end.
+    let flange = json!([[95, 30, 49.5], [95, 10.8, 49.5], [95, 49.2, 49.5], [95, 10.6, 49.5], [95, 49.4, 49.5]]);
+    let mitre = -(8.0 + c) * (1.0 + c) + 8.0 * (99.0 - c);
+    let adds = 8.0 * 98.0 - mitre - (1.0 + c);
+    for (what, returns) in [("near corner first", [near, far]), ("far corner first", [far, near])] {
+        let mut s = Session::default();
+        let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!(opened.to_string().contains("came out differently"), "{what}: {opened}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
+        let open = volume(&mut s);
+        assert!(rel(open, rebuilt) < 1e-9, "{what}: rebuilt {open} mm³, not {rebuilt}");
+        let stands = |s: &mut Session, when: &str| {
+            assert_eq!(classes(s, &flange), ["inside", "inside", "inside", "outside", "outside"], "{what}, {when}: the web's flange");
+        };
+        stands(&mut s, "rebuilt");
+        for (joined, at) in returns.into_iter().enumerate() {
+            join_corner(&mut s, what, [web, at], "full_overlap", None);
+            let (got, want) = (volume(&mut s), open + adds * (joined + 1) as f64);
+            assert!(rel(got, want) < 1e-9, "{what}, corner {}: {got} mm³, not {want}", joined + 1);
+            stands(&mut s, "joined");
+        }
+        let folded = volume(&mut s);
+        run(&mut s, "sheet.unfold", json!({}));
+        run(&mut s, "sheet.refold", json!({}));
+        assert!(rel(volume(&mut s), folded) < 1e-9, "{what}: refolded");
+        for at in returns {
+            join_corner(&mut s, what, [web, at], "butt", None);
+        }
+        assert!(rel(volume(&mut s), open) < 1e-9, "{what}: butt again, {} mm³, not {open}", volume(&mut s));
+        stands(&mut s, "butt again");
+    }
+}
+
 /// Two walls on one base are mitred only as far up as the shorter one reaches (#19758), whether
 /// the taller one's lip was made before the shorter one or after it, or the shorter one before
 /// them both. With c = gap/√2, each ends 1 + c = 1.707 from the other's outer face up to
