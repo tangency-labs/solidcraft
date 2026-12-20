@@ -4894,11 +4894,16 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     }
     if matches!(&f.kind, FeatureKind::Scale { about: Some(ScaleAbout::Pick { at: crate::construct::GeoRef::Face { .. } }), .. } | FeatureKind::FramePlate { .. })
         || matches!(&f.kind, FeatureKind::SurfaceMatch { faces, .. } if faces.is_empty())
+        || matches!(&f.kind, FeatureKind::Align { from_frame, to_frame, .. }
+            if [from_frame, to_frame].into_iter().any(|frame| matches!(frame, Some(crate::AlignFrame::Origin { .. }))))
+        || matches!(&f.kind, FeatureKind::Combine { placement, .. } if !placement.is_empty())
     {
         // A Scale about a flat face's middle, a mounting plate centred on its support face and a
         // Match with no pick (taken at its body's first face) read a face's area centroid, which
-        // was its mesh's before #34710 and moved with the chord on a face with a curved rim. No
-        // kernel family numbers them: saved ones rebuild once.
+        // was its mesh's before #34710 and moved with the chord on a face with a curved rim. So
+        // do an Align to or from a joint origin and a Combine placed by joint references, whose
+        // origins at a flat face's centre are its centroid when the face has no hole. No kernel
+        // family numbers them: saved ones rebuild once.
         "face-area-centroid-exact-34710".hash(&mut h);
     }
     let owned;
