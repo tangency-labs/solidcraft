@@ -4161,6 +4161,15 @@ mod tests {
         assert!(hit.on_point);
         assert_eq!(hit.point, pick);
         assert!(locate_edge(&body, &numbered, Vec3::new(100., 100., 100.)).is_err());
+
+        let stop = solidcraft_kernel::Stop::new();
+        stop.stop();
+        stop.within(|| {
+            for name in [name.as_str(), &numbered] {
+                let error = locate_edge(&body, name, pick).unwrap_err();
+                assert_eq!(error, "the operation failed: edge lookup cancelled", "{name}");
+            }
+        });
     }
 
     fn blend_named_box(old_form_on_body: bool) -> ModelBody {
