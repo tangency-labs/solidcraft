@@ -71,6 +71,8 @@ pub(super) struct Exact {
     /// The edges of bodies drawn exact that the view draws and `hlr` doesn't, by shown body and edge:
     /// splits between two faces of one surface (#2455). The caller draws them from the mesh.
     pub split: Vec<(usize, usize)>,
+    /// Exact edges omitted under another stroke. Pick-only, in paper coordinates.
+    pub covered_edges: Vec<(usize, Source, Seg2)>,
     /// Pieces drawn by another piece, left out.
     pub covered: usize,
     /// Pieces whose visibility `hlr` couldn't tell, drawn as visible.
@@ -406,6 +408,7 @@ pub(super) fn lines(
         let mut exact = Exact {
             drawn,
             split: Vec::new(),
+            covered_edges: Vec::new(),
             covered: 0,
             uncertain: 0,
             prepared: made,
@@ -627,6 +630,25 @@ impl Calls<'_> {
             let mut pieces = Vec::with_capacity(line.pieces.len());
             for piece in &line.pieces {
                 let Some(visibility) = shown_as(piece.visibility, piece.covered, hidden, &mut exact.covered, &mut exact.uncertain) else {
+                    // HLR drops coincident strokes. Keep their model references separate from
+                    // the painted paths, bounded per view. Never pick an end-on edge or a chord.
+                    const MAX_COVERED_EDGES: usize = 8192;
+                    if hidden
+                        && !of_reference
+                        && piece.covered
+                        // A coincident trim can be uncertain even when the cover pass has paired it.
+                        && matches!(piece.visibility, Visibility::Hidden | Visibility::Uncertain)
+                        && exact.covered_edges.len() < MAX_COVERED_EDGES
+                        && matches!(source, Source::Edge { .. })
+                        && matches!(piece.accuracy, CurveAccuracy::Analytic)
+                        && let [seg @ (Seg2::Line { .. } | Seg2::Arc { .. })] = piece.geometry.as_slice()
+                        && seg.length() > EPS
+                    {
+                        let paper = self.frame.seg_to_paper(&seg.similar(&self.shift));
+                        if paper_arc_fits(&paper) {
+                            exact.covered_edges.push((i, source, paper));
+                        }
+                    }
                     continue;
                 };
                 // An edge seen end on is a point on the lines that meet at its ends, so `hlr` gives it
