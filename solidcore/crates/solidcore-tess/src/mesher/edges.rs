@@ -61,7 +61,11 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
     let edge = b.edges.get(ei).ok_or_else(|| fail("no such edge".into()))?;
     let vertex = |k: usize| {
         let v = edge.vertices.get(k).and_then(|&v| b.vertices.get(v as usize)).ok_or_else(|| fail("no such vertex".into()))?;
-        Ok::<Vec3, TessError>(Vec3::new(v.point[0], v.point[1], v.point[2]))
+        let point = Vec3::new(v.point[0], v.point[1], v.point[2]);
+        if !point.is_finite() {
+            return Err(fail("non-finite vertex".into()));
+        }
+        Ok(point)
     };
     let (front, back) = (vertex(0)?, vertex(1)?);
     let [t0, t1] = edge.interval;
@@ -69,6 +73,9 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
         return Err(fail(format!("interval [{t0}, {t1}]")));
     }
     if matches!(edge.curve, Curve::Line { .. }) {
+        if h == f64::INFINITY && size_at.is_none() {
+            return Ok(Nodes { points: vec![front, back], params: vec![t0, t1], ..Nodes::default() });
+        }
         // Evenly, as few segments as keep each at most `h`. The ends are the vertices' own
         // points: `front + (back − front) · 1` is not `back` to the last bit, and the face that
         // runs the edge backwards starts its loop with that node, where the face running it
@@ -412,11 +419,30 @@ mod tests {
     }
 
     #[test]
+    fn a_line_with_no_side_limit_keeps_both_finite_vertices() {
+        let mut b = crate::fixtures::fixture("cylinder_r10_h5");
+        let edge = b.edges.iter().position(|e| matches!(e.curve, Curve::Line { .. })).unwrap();
+        let [a, z] = b.edges[edge].vertices.map(|i| i as usize);
+        let want = [[-1e200, 0.0, 0.0], [1e200, 0.0, 0.0]];
+        b.vertices[a].point = want[0];
+        b.vertices[z].point = want[1];
+        let tol = crate::MeshTolerance::chord(0.01);
+        assert_eq!(crate::edge_curve_points(&b, edge, tol, 0.0).unwrap(), want);
+
+        b.vertices[z].point[0] = f64::INFINITY;
+        assert!(crate::edge_curve_points(&b, edge, tol, 0.0).is_err());
+    }
+
+    #[test]
     fn circle_edges_are_within_tolerance_and_end_on_vertices() {
         let cyl = crate::fixtures::fixture("cylinder_r10_h5");
         for tol in [0.1, 0.01, 0.001] {
             for (ei, e) in cyl.edges.iter().enumerate() {
-                let pts = sample(&cyl, ei, &Rules { tol, max_len: f64::INFINITY, turn: None }, f64::INFINITY).points;
+                let pts: Vec<_> = crate::edge_curve_points(&cyl, ei, crate::MeshTolerance::chord(tol), 0.0)
+                    .unwrap()
+                    .into_iter()
+                    .map(|[x, y, z]| Vec3::new(x, y, z))
+                    .collect();
                 assert!(pts.len() >= 2);
                 let [front, back] = ends(&cyl, ei);
                 assert_eq!(pts.first().copied(), Some(front));
