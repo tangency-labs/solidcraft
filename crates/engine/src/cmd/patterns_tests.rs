@@ -12000,3 +12000,275 @@ fn invalid_component_pattern_reports_transform_reason() {
     assert!(warning.contains(&format!("component pattern {id}:")), "{reply}");
     assert!(warning.contains("the pattern's extent must be greater than zero"), "{reply}");
 }
+
+fn mat_point(m: &solidcraft_doc::Mat, p: [f64; 3]) -> [f64; 3] {
+    [
+        m[0][0] * p[0] + m[1][0] * p[1] + m[2][0] * p[2] + m[3][0],
+        m[0][1] * p[0] + m[1][1] * p[1] + m[2][1] * p[2] + m[3][1],
+        m[0][2] * p[0] + m[1][2] * p[1] + m[2][2] * p[2] + m[3][2],
+    ]
+}
+
+fn body_names_in(reply: &Value) -> Vec<String> {
+    let mut names: Vec<String> = reply["bodies"].as_array().unwrap().iter().filter_map(|b| b["name"].as_str().map(str::to_string)).collect();
+    names.sort();
+    names
+}
+
+fn placed_body_box(s: &Session, own_name: &str, path: &[u64]) -> ([f64; 3], [f64; 3]) {
+    let st = s.model.state();
+    let (_, _, _, _, m) = s
+        .doc
+        .body_frames_with_source(&st)
+        .into_iter()
+        .find(|(_, own, _, p, _)| own == own_name && p.as_slice() == path)
+        .unwrap_or_else(|| panic!("body `{own_name}` not shown at {path:?}"));
+    let mb = st.body(own_name).unwrap_or_else(|| panic!("no body `{own_name}`"));
+    let placed = solidcraft_kernel::transform_matrix(&mb.body, m).unwrap();
+    let bb = solidcraft_kernel::measure(&placed).unwrap().bbox;
+    ([bb.min.x, bb.min.y, bb.min.z], [bb.max.x, bb.max.y, bb.max.z])
+}
+
+fn assert_box_near(got: ([f64; 3], [f64; 3]), want: ([f64; 3], [f64; 3]), label: &str) {
+    for i in 0..3 {
+        assert!((got.0[i] - want.0[i]).abs() < 1e-5 && (got.1[i] - want.1[i]).abs() < 1e-5, "{label}: got {got:?}, want {want:?}");
+    }
+}
+
+fn assert_no_timeline_errors(s: &Session, label: &str) {
+    for r in &s.model.results {
+        assert!(r.error.is_none(), "{label}: feature `{}` failed: {:?}", r.name, r.error);
+    }
+}
+
+/// Authoring a templated rectangular pattern of a component's own bare body while another
+/// occurrence is moved must leave `placements` empty so copies stay inside the component when
+/// additional occurrences are placed and rotated.
+#[test]
+fn component_pattern_with_template_keeps_copies_in_component_across_occurrences() {
+    let mut s = Session::default();
+    let fixture = run(&mut s, "component.create", json!({"name": "Fixture", "grounded": false}));
+    let fixture_occ = fixture["occurrence"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": fixture_occ, "translate": [200, 0, 0]}));
+    assert!(crate::frames::placed(&s), "precondition: another occurrence is moved");
+
+    let bracket = run(&mut s, "component.create", json!({"name": "Bracket", "grounded": false}));
+    let (bracket_comp, occ1) = (bracket["component"].as_u64().unwrap(), bracket["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 10, "base": [10, 0, 0], "body_name": "Pin"}));
+    let pat = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Pin"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 20, "body_name_template": "Pin_{i}"}),
+    );
+    assert!(pat["warning"].is_null(), "{pat}");
+    let pat_id = pat["feature"].as_u64().unwrap();
+    assert!(
+        matches!(&s.doc.feature(pat_id).unwrap().kind, solidcraft_doc::FeatureKind::Pattern { placements, .. } if placements.is_empty()),
+        "bare pick of active component's own body must leave placements empty"
+    );
+
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": occ1, "translate": [40, 0, 0]}));
+    let occ2 = run(&mut s, "occurrence.copy", json!({"component": bracket_comp, "translate": [0, 50, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": occ2, "axis": [0, 0, 1], "angle": "180 deg"}));
+
+    for stage in ["before compute_all", "after compute_all"] {
+        if stage == "after compute_all" {
+            run(&mut s, "timeline.compute_all", json!({}));
+        }
+        assert_no_timeline_errors(&s, stage);
+        let comp_props = run(&mut s, "component.properties", json!({"component": bracket_comp, "descendants": false}));
+        assert_eq!(body_names_in(&comp_props), ["Pin", "Pin_1", "Pin_2"], "{stage}");
+        for occ in [occ1, occ2] {
+            let occ_props = run(&mut s, "occurrence.properties", json!({"occurrence": occ}));
+            assert_eq!(body_names_in(&occ_props), ["Pin", "Pin_1", "Pin_2"], "{stage} occ {occ}");
+        }
+        let root_props = run(&mut s, "component.properties", json!({"component": 0, "descendants": false}));
+        assert_eq!(root_props["body_count"], 0, "{stage}: root must own no bodies: {root_props}");
+        let st = s.model.state();
+        for name in ["Pin", "Pin_1", "Pin_2"] {
+            let mb = st.body(name).unwrap();
+            assert_eq!(s.doc.model_body_component(mb), bracket_comp, "{stage} {name}");
+            assert!(!mb.transferred, "{stage} {name}");
+        }
+    }
+}
+
+/// Designs already saved with `f.component == C` and `placements: [[occ1]]` on a component's
+/// Pattern or Mirror must keep their copies in `C` when `C` gets a second rotated occurrence.
+#[test]
+fn saved_component_pattern_and_mirror_with_pinned_placement_stay_in_component() {
+    let mut s = Session::default();
+    let bracket = run(&mut s, "component.create", json!({"name": "Bracket", "grounded": false}));
+    let (bracket_comp, occ1) = (bracket["component"].as_u64().unwrap(), bracket["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 10, "base": [10, 0, 0], "body_name": "Pin"}));
+    let pat_id = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"bodies": ["Pin"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20, "body_name_template": "PatPin_{i}"}),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    let mir = run(&mut s, "solid.mirror", json!({"bodies": ["Pin"], "plane": "YZ", "name": "PinMirror"}));
+    let mir_id = mir["feature"].as_u64().unwrap();
+    let mir_copy = mir["created_bodies"][0].as_str().unwrap().to_string();
+
+    // Simulate a saved design that pinned `placements: [[occ1]]` while `Bracket` had one occurrence.
+    for id in [pat_id, mir_id] {
+        let f = Arc::make_mut(&mut s.doc).feature_mut(id).unwrap();
+        match &mut f.kind {
+            solidcraft_doc::FeatureKind::Pattern { placements, .. } | solidcraft_doc::FeatureKind::Mirror { placements, .. } => {
+                *placements = vec![vec![occ1]];
+            }
+            other => panic!("unexpected feature {other:?}"),
+        }
+    }
+    s.refresh();
+    for name in ["PatPin_1", mir_copy.as_str()] {
+        let st = s.model.state();
+        let mb = st.body(name).unwrap();
+        assert_eq!(s.doc.model_body_component(mb), bracket_comp, "single occurrence {name}");
+        assert!(!mb.transferred, "single occurrence {name}");
+    }
+
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let occ2 = run(&mut s, "occurrence.copy", json!({"component": bracket_comp, "translate": [0, 100, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": occ2, "axis": [0, 0, 1], "angle": "180 deg"}));
+
+    let expected_box = |m: &solidcraft_doc::Mat, center: [f64; 3]| {
+        let c = mat_point(m, center);
+        ([c[0] - 3.0, c[1] - 3.0, c[2] - 5.0], [c[0] + 3.0, c[1] + 3.0, c[2] + 5.0])
+    };
+    let (_, m1) = s.doc.path_placement(&[occ1]).unwrap();
+    let (_, m2) = s.doc.path_placement(&[occ2]).unwrap();
+    assert!((m2[0][0] + 1.0).abs() < 1e-6, "precondition: second occurrence rotated 180 deg about Z: {m2:?}");
+
+    let locals = [("Pin", [10.0, 0.0, 5.0]), ("PatPin_1", [10.0, 20.0, 5.0]), (mir_copy.as_str(), [-10.0, 0.0, 5.0])];
+    for stage in ["before compute_all", "after compute_all"] {
+        if stage == "after compute_all" {
+            run(&mut s, "timeline.compute_all", json!({}));
+        }
+        assert_no_timeline_errors(&s, stage);
+        let root_props = run(&mut s, "component.properties", json!({"component": 0, "descendants": false}));
+        assert_eq!(root_props["body_count"], 0, "{stage}: root must own no bodies: {root_props}");
+        let st = s.model.state();
+        for (name, local_center) in locals {
+            let mb = st.body(name).unwrap();
+            assert_eq!(s.doc.model_body_component(mb), bracket_comp, "{stage} {name}");
+            assert!(!mb.transferred, "{stage} {name}");
+            assert_box_near(placed_body_box(&s, name, &[occ1]), expected_box(&m1, local_center), &format!("{stage} occ1 {name}"));
+            assert_box_near(placed_body_box(&s, name, &[occ2]), expected_box(&m2, local_center), &format!("{stage} occ2 {name}"));
+        }
+    }
+}
+
+/// In a nested sub-assembly `Sub` containing `Housing`, a pattern authored inside `Sub` of
+/// `Housing`'s body keeps copies in `Housing` when `Sub` is copied, and lifts them only to `Sub`
+/// (never root) when `Housing` is placed twice inside `Sub`. A mirror consumer in `Sub` migrates
+/// upward cleanly to `Sub` as well.
+#[test]
+fn nested_subassembly_pattern_stays_in_subassembly_never_root() {
+    let mut s = Session::default();
+    let sub = run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}));
+    let (sub_comp, occ_sub1) = (sub["component"].as_u64().unwrap(), sub["occurrence"].as_u64().unwrap());
+    let housing = run(&mut s, "component.create", json!({"name": "Housing", "grounded": false}));
+    let (housing_comp, occ_h1) = (housing["component"].as_u64().unwrap(), housing["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 6, "width": 6, "height": 4, "body_name": "Block"}));
+
+    run(&mut s, "component.activate", json!({"component": sub_comp}));
+    let pat =
+        run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Block"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 15, "name": "SubPat"}));
+    let pat_id = pat["feature"].as_u64().unwrap();
+    let pat_copy = pat["created_bodies"][0].as_str().unwrap().to_string();
+    assert!(
+        matches!(&s.doc.feature(pat_id).unwrap().kind, solidcraft_doc::FeatureKind::Pattern { placements, .. } if placements == &[vec![occ_sub1, occ_h1]]),
+        "cross-component pick inside Sub must keep placement path [occ_sub1, occ_h1]"
+    );
+
+    // Copying `Sub` keeps `SubPat`'s copy inside `Housing`.
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let occ_sub2 = run(&mut s, "occurrence.copy", json!({"component": sub_comp, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_no_timeline_errors(&s, "after copying Sub");
+    {
+        let st = s.model.state();
+        let mb = st.body(&pat_copy).unwrap();
+        assert_eq!(s.doc.model_body_component(mb), housing_comp, "copy stays in Housing when Sub repeats");
+    }
+    let root_props = run(&mut s, "component.properties", json!({"component": 0, "descendants": false}));
+    assert_eq!(root_props["body_count"], 0, "root must own no bodies after copying Sub");
+
+    // Mirror `pat_copy` inside `Sub` referencing `[occ_sub1, occ_h1]`, then copy `Housing` inside `Sub`.
+    run(&mut s, "component.activate", json!({"component": sub_comp}));
+    let mir = run(&mut s, "solid.mirror", json!({"bodies": [pat_copy.clone()], "placements": [[occ_sub1, occ_h1]], "plane": "YZ", "name": "SubMir"}));
+    let mir_copy = mir["created_bodies"][0].as_str().unwrap().to_string();
+    let _occ_h2 = run(&mut s, "occurrence.copy", json!({"component": housing_comp, "translate": [20, 0, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_no_timeline_errors(&s, "after copying Housing inside Sub");
+
+    {
+        let st = s.model.state();
+        for name in [pat_copy.as_str(), mir_copy.as_str()] {
+            let mb = st.body(name).unwrap();
+            assert_eq!(s.doc.model_body_component(mb), sub_comp, "{name} must lift to Sub, never root");
+            assert!(!mb.transferred, "{name} belongs directly to Sub");
+        }
+    }
+    let (_, ms1) = s.doc.path_placement(&[occ_sub1]).unwrap();
+    let (_, ms2) = s.doc.path_placement(&[occ_sub2]).unwrap();
+    let expected = |m: &solidcraft_doc::Mat, lo: [f64; 3], hi: [f64; 3]| (mat_point(m, lo), mat_point(m, hi));
+    for (label, occ_sub, m) in [("Sub:1", occ_sub1, ms1), ("Sub:2", occ_sub2, ms2)] {
+        assert_box_near(placed_body_box(&s, &pat_copy, &[occ_sub]), expected(&m, [10.0, 15.0, 0.0], [16.0, 21.0, 4.0]), &format!("{label} pat"));
+        assert_box_near(placed_body_box(&s, &mir_copy, &[occ_sub]), expected(&m, [-16.0, 15.0, 0.0], [-10.0, 21.0, 4.0]), &format!("{label} mir"));
+    }
+    let root_props = run(&mut s, "component.properties", json!({"component": 0, "descendants": false}));
+    assert_eq!(root_props["body_count"], 0, "root must own no bodies after copying Housing inside Sub");
+}
+
+/// Root-level patterns and mirrors (`f.component == 0`) of a body in component `Bracket` still
+/// lift their copies to root `0` when `Bracket` gains a second occurrence.
+#[test]
+fn root_pattern_and_mirror_still_lift_copies_to_root_when_component_repeats() {
+    let mut s = Session::default();
+    let bracket = run(&mut s, "component.create", json!({"name": "Bracket", "grounded": false}));
+    let (bracket_comp, occ1) = (bracket["component"].as_u64().unwrap(), bracket["occurrence"].as_u64().unwrap());
+    run(&mut s, "solid.box", json!({"corner": [10, 0, 0], "length": 6, "width": 6, "height": 4, "body_name": "Pin"}));
+
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let pat = run(&mut s, "solid.pattern.rectangular", json!({"bodies": ["Pin"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 20, "name": "RootPat"}));
+    let pat_id = pat["feature"].as_u64().unwrap();
+    let pat_copy = pat["created_bodies"][0].as_str().unwrap().to_string();
+    let mir = run(&mut s, "solid.mirror", json!({"bodies": ["Pin"], "plane": "YZ", "name": "RootMir"}));
+    let mir_id = mir["feature"].as_u64().unwrap();
+    let mir_copy = mir["created_bodies"][0].as_str().unwrap().to_string();
+
+    assert_eq!(s.doc.feature(pat_id).unwrap().component, 0);
+    assert_eq!(s.doc.feature(mir_id).unwrap().component, 0);
+    assert!(
+        matches!(&s.doc.feature(pat_id).unwrap().kind, solidcraft_doc::FeatureKind::Pattern { placements, .. } if placements == &[vec![occ1]]),
+        "root pick of component body must keep placement path"
+    );
+    assert!(
+        matches!(&s.doc.feature(mir_id).unwrap().kind, solidcraft_doc::FeatureKind::Mirror { placements, .. } if placements == &[vec![occ1]]),
+        "root pick of component body must keep placement path"
+    );
+    {
+        let st = s.model.state();
+        for name in [pat_copy.as_str(), mir_copy.as_str()] {
+            assert_eq!(s.doc.model_body_component(st.body(name).unwrap()), bracket_comp, "single occurrence {name}");
+        }
+    }
+
+    let _occ2 = run(&mut s, "occurrence.copy", json!({"component": bracket_comp, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert_no_timeline_errors(&s, "after copying Bracket");
+
+    let st = s.model.state();
+    for name in [pat_copy.as_str(), mir_copy.as_str()] {
+        let mb = st.body(name).unwrap();
+        assert_eq!(s.doc.model_body_component(mb), 0, "{name} must lift to root when authored at root");
+    }
+    assert_box_near(placed_body_box(&s, &pat_copy, &[]), ([10.0, 20.0, 0.0], [16.0, 26.0, 4.0]), "root pat copy");
+    assert_box_near(placed_body_box(&s, &mir_copy, &[]), ([-16.0, 0.0, 0.0], [-10.0, 6.0, 4.0]), "root mir copy");
+}
