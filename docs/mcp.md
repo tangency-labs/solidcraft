@@ -1119,6 +1119,10 @@ Once it is removed, stopped or finished, later calls no longer wait for it and `
 server's own request. To stop one that another client of the same app left running (an agent session that
 was lost), call `running`, then `cancel {"connection": <its connection>, "id": <its id>}`; the outcomes
 are the ones above, and `nothing to cancel: connection N has no such request running` when it is gone.
+The `cancel` tool takes `connection` and `id` as integers. A control client may number its requests with strings
+(such as `"job-a"`): `running` lists them, but `cancel` cannot name one by `id`. Leave `id` out to cancel that connection's
+oldest request. As with `control.cancel`, collect the caller's own finished reply first (`pending`), or the call answers
+for it and cancels nothing on the other connection.
 
 Standard MCP `notifications/cancelled` notifications are also handled out-of-band while a request
 is running: when `params.requestId` matches the in-flight request, a bridged server sends

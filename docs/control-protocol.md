@@ -576,8 +576,9 @@ An ordinary request still runs after the client hangs up, and a change still app
 a timeout. `control.running` lists the request until the app answers it. Its reply is lost with
 the connection.
 
-`control.pending` answers for its own connection. When that has nothing running, it also lists the
-requests of other connections in `others`, as `control.running` shows them. Both it and
+`control.pending` answers for its own connection. When that has no pending request (nothing running, and no finished reply waiting to be collected), it also lists the
+requests of other connections in `others`, as `control.running` shows them. A finished reply that was
+not collected is returned first, without `others`; the next call lists them. Both it and
 `control.running` add a `background` list while the app runs work no connection owns that holds
 others out: a plugin package job (`plugin.install`, `plugin.remove`) with its `command`, `subject`
 (the archive or plugin), `running_s` and `ends_by_itself_in_s`. Such a job is abandoned after
@@ -662,7 +663,10 @@ cancels only its own requests; another id is refused with `nothing to cancel: re
 running on this connection`. `control.cancel {connection, id?}` names a request another connection
 of the same app has running, as `control.running` lists it (`id` picks one when that connection has
 several; without it the oldest is taken): an agent that reconnected can stop what its old
-connection left running. It ends as the request's own connection would end it, as described next.
+connection left running. Read the caller's own finished reply first (`control.pending`), or call from a fresh
+connection: a reply that was not collected is consumed by the call, which then answers for the caller's own request
+(`cancelled: null` with that reply when `id` is left out, a refusal when `id` names another request) and cancels nothing on the
+other connection. It ends as the request's own connection would end it, as described next.
 The reply is `{"cancelled": id, "connection", "by", "method", "outcome", "note"}`, or `nothing to
 cancel: connection N has no such request running` when it is not there, and that connection reads
 the result with its own `control.pending`. What happens depends on where the request is:
