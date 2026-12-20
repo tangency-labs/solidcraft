@@ -19829,9 +19829,14 @@ fn with_references(
         && let Some(o) = &r.circle
     {
         let offset = [val(vals, &o.x, Kind::Length)?, val(vals, &o.y, Kind::Length)?];
-        // The design's origin (#33236) is placed from as a circle's centre is.
+        // The design's origin (#33236) is placed from as a circle's centre is, and its offset
+        // must leave the centre on the face, as reference edges' distances must (#34880 review).
         if r.datum == Some(crate::HoleDatum::Origin) {
-            return crate::hole_reference::origin_frame(st, at, dir, carry)?.place(offset);
+            let centre = crate::hole_reference::origin_frame(st, at, dir, carry)?.place(offset)?;
+            if on_face && !crate::hole_reference::on_origin_face(st, at, dir, centre)? {
+                return Err(DocError::Invalid("the origin reference's offset puts the hole's centre off its face".into()));
+            }
+            return Ok(centre);
         }
         let name = f.edge_names.first().map(String::as_str);
         return crate::hole_reference::circle_frame(st, at, dir, (r.edge.0, name), false)?.place(offset);

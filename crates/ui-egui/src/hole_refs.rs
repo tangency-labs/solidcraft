@@ -77,6 +77,14 @@ pub struct Refs {
     kept_names: Vec<String>,
 }
 
+#[cfg(test)]
+impl Refs {
+    /// The points the kept references hold for their edges, in order (the tests' view of them).
+    pub(crate) fn kept_points(&self) -> Vec<Vec3> {
+        self.kept.iter().map(|r| r.edge.0).collect()
+    }
+}
+
 /// The circle frame found for Reference 1 (none when it is not a circle), and what it was found
 /// for: the design's revision, the place and the edge.
 #[derive(Clone, Debug, PartialEq)]
@@ -718,23 +726,25 @@ fn keep_up(s: &Session, d: &mut Dialog) {
         return;
     }
     let Some(dir) = direction(s, d, p) else { return };
+    // each edge's point taken where its edge is now, found by its name, as the restore takes it: the
+    // saved point of an edge a parameter moved would name another edge when sent (#34880 review)
+    let names = kept_names(refs, refs.kept.len());
+    let frame = datum_world(s, component_of(s, d), &refs.kept);
+    let kept = references_now(s, p, Some(dir), &refs.kept, &names, frame.as_ref());
     if unmoved {
-        let kept = refs.kept.clone();
-        let names = kept_names(refs, kept.len());
-        let now = datum_place(s, p, dir, &kept, &names, datum_world(s, component_of(s, d), &kept).as_ref());
+        let now = datum_place(s, p, dir, &kept, &names, frame.as_ref());
         if let Some(q) = now {
             set_place(d, q);
         }
         if let Some(refs) = refs_mut(d) {
+            refs.kept = kept;
             refs.kept_at = now.or(Some(p));
             refs.kept_revision = s.revision;
         }
         return;
     }
     let st = crate::open_meshing::session_world(s);
-    let mut kept = refs.kept.clone();
-    let names = kept_names(refs, kept.len());
-    let frame = datum_world(s, component_of(s, d), &kept);
+    let mut kept = kept;
     if let [r] = kept.as_mut_slice()
         && r.datum == Some(solidcraft_engine::doc::HoleDatum::Origin)
     {

@@ -568,6 +568,23 @@ fn a_datum_reference_that_cannot_place_a_hole_is_refused() {
     }
 }
 
+/// #34880 review: an offset from the design's origin that takes the hole's centre off the face it
+/// was picked on is refused with that reason, as reference edges' distances are, and adds nothing.
+/// The plate's top is 50 x 40 from the origin: (80, 5) is off it, (45, 35) on it.
+#[test]
+fn an_origin_offset_off_the_face_is_refused() {
+    let mut s = plate();
+    let before = s.doc.features.len();
+    let at = |offset: Value| json!({"position": [10, 8, 10], "diameter": 5, "depth": 4, "references": [{"origin": true, "offset": offset}]});
+    match s.execute("solid.hole", &at(json!([80, 5]))) {
+        Err(EngineError::Internal(..)) | Ok(_) => panic!("a centre off the plate is refused"),
+        Err(e) => assert!(e.to_string().contains("off its face"), "{e}"),
+    }
+    assert_eq!(s.doc.features.len(), before, "a refused hole adds nothing");
+    run(&mut s, "solid.hole", at(json!([45, 35])));
+    bore_at(&s, 45.0, 35.0, 10.0);
+}
+
 #[test]
 fn a_bad_reference_is_refused() {
     let mut s = plate();

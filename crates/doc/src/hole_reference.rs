@@ -318,12 +318,30 @@ pub fn circle_frame(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&s
 /// exact surface and trim, then on the face with its inner loops taken away.
 pub fn on_reference_face(st: &ModelState, frame: &ReferenceFrame, p: Vec3) -> bool {
     let Some(b) = st.bodies.iter().find(|b| b.name == frame.body) else { return false };
+    lies_on_face(b, frame.face, p)
+}
+
+/// Whether `p` lies on the flat face a hole placed from the design's origin goes into at `at`
+/// (drilled along `dir`), its openings counted as face, as [`on_reference_face`] decides for
+/// reference edges: an offset that takes the centre off that face is refused, not drilled into
+/// nothing (#34880 review). `true` where no such face is found at `at`, as for a hole replayed in
+/// its own opening, which [`origin_frame`] places without one.
+pub fn on_origin_face(st: &ModelState, at: Vec3, dir: Vec3, p: Vec3) -> Result<bool> {
+    let down: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
+    let Some(b) = body_for(st, at, &[])? else { return Ok(true) };
+    let Some((face, _, _)) = flat_face(b, at, down, &[])? else { return Ok(true) };
+    Ok(lies_on_face(b, face, p))
+}
+
+/// Whether `p` lies on face `face` of `b`, or in one of its openings: decided on the face's exact
+/// surface and trim, then on the face with its inner loops taken away.
+fn lies_on_face(b: &ModelBody, face: usize, p: Vec3) -> bool {
     let tol = (b.body.size() * 1e-4).max(1e-6);
-    if matches!(b.body.point_lies_on_face(frame.face, p, tol), Ok(Some(_))) {
+    if matches!(b.body.point_lies_on_face(face, p, tol), Ok(Some(_))) {
         return true;
     }
     // Not on the face itself: maybe in one of its openings. Untrim fails on a face without one.
-    crate::kernel::untrim(&b.body, frame.face, crate::kernel::UntrimHoles::All, false, false)
+    crate::kernel::untrim(&b.body, face, crate::kernel::UntrimHoles::All, false, false)
         .is_ok_and(|whole| matches!(whole.point_lies_on_face(0, p, tol), Ok(Some(_))))
 }
 

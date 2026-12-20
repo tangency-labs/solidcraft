@@ -592,6 +592,19 @@ fn block_and_part() -> (Session, u64) {
     (s, part)
 }
 
+/// How many bodies the world holds, each checked to be a block of [`block_and_part`] bored at
+/// (5, 5): material at (7, 5, 3) and none at (5, 5, 3) in that body itself, so a copy displaced
+/// anywhere, or one whose bore missed, fails, whatever the other block holds (#34880 review).
+fn blocks_bored_at_five_five(s: &Session) -> usize {
+    let st = s.world_state().unwrap();
+    for b in &st.bodies {
+        let class = |p: Vec3| b.body.classify_point(p).unwrap();
+        assert_eq!(class(Vec3::new(7.0, 5.0, 3.0)), solidcraft_kernel::PointClass::Inside, "{} holds the block at (7, 5)", b.name);
+        assert_ne!(class(Vec3::new(5.0, 5.0, 3.0)), solidcraft_kernel::PointClass::Inside, "{} is bored at (5, 5)", b.name);
+    }
+    st.bodies.len()
+}
+
 /// The lowest corner of every body in the world, rounded.
 fn world_corners(s: &Session) -> Vec<Vec<f64>> {
     s.world_state()
@@ -823,11 +836,7 @@ fn a_hole_placed_from_the_origin_is_pasted_with_its_block() {
     run(&mut s, "component.move_features", json!({"features": ["S", "Extrude1", "Top", "H"], "component": part}));
     run(&mut s, "timeline.copy", json!({"features": ["S", "Extrude1", "Top", "H"]}));
     run(&mut s, "timeline.paste", json!({"component": 0}));
-    let bored = |s: &Session, p: Vec3| {
-        s.world_state().unwrap().bodies.iter().all(|b| b.body.classify_point(p).unwrap() != solidcraft_kernel::PointClass::Inside)
-    };
-    assert!(s.world_state().unwrap().bodies.len() >= 2, "the copy is a second block");
-    assert!(bored(&s, Vec3::new(5.0, 5.0, 3.0)) && !bored(&s, Vec3::new(7.0, 5.0, 3.0)), "both bores are at (5, 5) in the world");
+    assert_eq!(blocks_bored_at_five_five(&s), 2, "the copy is a second block");
 }
 
 /// #34880 review: the other way, a block and its hole placed from the origin, made in the root
@@ -841,11 +850,7 @@ fn a_hole_placed_from_the_origin_is_pasted_into_a_placed_component_with_its_bloc
     run(&mut s, "solid.hole", json!({"position": [3, 3, 5], "diameter": 2, "name": "H", "references": [{"origin": true, "offset": [5, 5]}]}));
     run(&mut s, "timeline.copy", json!({"features": ["S", "Extrude1", "Top", "H"]}));
     run(&mut s, "timeline.paste", json!({"component": part}));
-    let bored = |s: &Session, p: Vec3| {
-        s.world_state().unwrap().bodies.iter().all(|b| b.body.classify_point(p).unwrap() != solidcraft_kernel::PointClass::Inside)
-    };
-    assert!(s.world_state().unwrap().bodies.len() >= 2, "the copy is a second block");
-    assert!(bored(&s, Vec3::new(5.0, 5.0, 3.0)) && !bored(&s, Vec3::new(7.0, 5.0, 3.0)), "both bores are at (5, 5) in the world");
+    assert_eq!(blocks_bored_at_five_five(&s), 2, "the copy is a second block");
 }
 
 #[test]
