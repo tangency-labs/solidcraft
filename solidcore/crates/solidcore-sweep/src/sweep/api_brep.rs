@@ -208,6 +208,8 @@ fn copy_curves_for_consuming_sweep(
 /// The solid swept by `curves_to_sweep` along `sweep_dir` over `sweep_dist`
 /// (`SmApiCreateLinearSweep`): one repetition, capped at both ends with `cap_ends`.
 /// The caller's curves are copied, never changed.
+/// Internal construction does not check profile crossings; user-facing callers use
+/// [`CheckedLinearSweepProfile::check`] once before sweeping.
 ///
 /// # Errors
 ///
@@ -221,7 +223,6 @@ pub fn create_linear_sweep(
     cap_ends: bool,
 ) -> Result<Brep> {
     crate::profile::profile_scope!(k, "sweep::linear");
-    validate_linear_sweep_profile(k, curves_to_sweep)?;
     create_linear_sweep_prevalidated(k, curves_to_sweep, sweep_dir, sweep_dist, cap_ends)
 }
 
@@ -1637,13 +1638,16 @@ mod tests {
             })
             .unwrap(),
         );
-        let result = create_linear_sweep(
-            &mut k,
-            &[Some(&profile)],
-            Vec3::new(0.0, 0.0, 1.0),
-            3.0,
-            false,
-        );
+        let refs = [Some(&profile)];
+        let result = CheckedLinearSweepProfile::check(&mut k, &refs).and_then(|checked| {
+            checked.sweep(
+                &mut k,
+                &[Some(&profile)],
+                Vec3::new(0.0, 0.0, 1.0),
+                3.0,
+                false,
+            )
+        });
         let error = result.expect_err("a crossing profile sweeps a crossing sheet");
         assert!(
             error.to_string().contains("profile curve crosses itself"),
@@ -1675,14 +1679,18 @@ mod tests {
             })
             .unwrap(),
         );
-        create_linear_sweep(
-            &mut k,
-            &[Some(&profile)],
-            Vec3::new(0.0, 0.0, 1.0),
-            3.0,
-            false,
-        )
-        .expect("a closed periodic profile sweeps");
+        let refs = [Some(&profile)];
+        CheckedLinearSweepProfile::check(&mut k, &refs)
+            .and_then(|checked| {
+                checked.sweep(
+                    &mut k,
+                    &[Some(&profile)],
+                    Vec3::new(0.0, 0.0, 1.0),
+                    3.0,
+                    false,
+                )
+            })
+            .expect("a closed periodic profile sweeps");
     }
 
     #[test]
