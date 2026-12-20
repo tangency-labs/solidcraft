@@ -5907,7 +5907,10 @@ fn chain_fingerprint(
     // one rebuilds once. A mirror of bodies without a torus keeps the key it had.
     let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| mirror_source_holds_torus(doc, f, st)) { fp ^ mirror_torus_salt() } else { fp };
     // An edge flange on a sheet with a cut across a joint rebuilds once (#25042).
-    if !rolled_back && !f.suppressed && st.is_some_and(|st| more::edge_flange_on_cut_sheet(f, st)) { fp ^ edge_flange_cut_salt() } else { fp }
+    let fp =
+        if !rolled_back && !f.suppressed && st.is_some_and(|st| more::edge_flange_on_cut_sheet(f, st)) { fp ^ edge_flange_cut_salt() } else { fp };
+    // A SheetUnfold (unfold or refold) on a sheet with flat cuts rebuilds once (#35449).
+    if !rolled_back && !f.suppressed && st.is_some_and(|st| more::sheet_unfold_on_cut_sheet(f, st)) { fp ^ refold_cut_salt() } else { fp }
 }
 
 /// The salt a mirror of a torus face adds to its fingerprint (a saved model's old fingerprint is
@@ -31508,7 +31511,7 @@ mod model_cache;
 mod more;
 pub use cable_body::{installation_now, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
-pub use more::{align_motion, edge_flange_cut_salt};
+pub use more::{align_motion, edge_flange_cut_salt, refold_cut_salt};
 #[path = "eval_ancestry.rs"]
 mod ancestry;
 #[path = "eval_cell_grid.rs"]

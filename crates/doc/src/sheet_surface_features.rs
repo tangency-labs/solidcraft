@@ -7638,4 +7638,21 @@ mod tests {
             assert!(refolded2.validity().is_empty(), "shift={shift:e}: validity {:?}", refolded2.validity());
         }
     }
+
+    /// `along` keeps its pre-#35449 shortest-edge threshold (`1e-7` mm) separate from the `2e-5` mm
+    /// off-line tolerance, so a zone piece touching a tangent line along a short edge between
+    /// `1e-7` and `2e-5` mm still counts as running along the line.
+    #[test]
+    fn along_keeps_short_tangent_contact_separate_from_offline_tolerance() {
+        let v = Vec2::new;
+        let line = [v(0.0, 0.0), v(10.0, 0.0)];
+        let make_region = |edge_len: f64, y_off: f64| {
+            let outer = Loop2::polygon(&[v(1.0, y_off), v(1.0 + edge_len, y_off), v(1.0 + edge_len, 1.0), v(1.0, 1.0)]).ccw();
+            Region2 { outer, holes: vec![] }
+        };
+        assert!(crate::sheet_surface::along(&make_region(1e-6, 0.0), line), "short 1e-6 mm contact on line must still match");
+        assert!(!crate::sheet_surface::along(&make_region(5e-8, 0.0), line), "sub-1e-7 mm contact must stay rejected");
+        assert!(crate::sheet_surface::along(&make_region(1.0, 1.5e-5), line), "endpoint nudged 1.5e-5 mm off line must match");
+        assert!(!crate::sheet_surface::along(&make_region(1.0, 5e-5), line), "edge 5e-5 mm off line must not match");
+    }
 }
