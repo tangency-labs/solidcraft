@@ -120,9 +120,22 @@ pub(super) fn built_sheet(
     let group = |view: u64| on.binary_search_by_key(&view, |(id, ..)| *id).ok().and_then(|at| on.get(at)).map(|(_, v, _)| v.line_group.value);
     let boxes: Vec<_> = drawn.iter().map(|(id, centre, lines, _)| (*id, *centre, lines.boundary)).collect();
     let near = all_neighbours(drawing, &boxes);
+    // Construct centre annotations in view-local paper coordinates before dimensions, so linear
+    // dimensions anchored to a hole or circle centre can start their extension lines past the end
+    // of the centre mark or centreline. GD&T frames still follow dimensions (`datum_lines`).
+    let mark_frames: BTreeMap<u64, (ViewFrame, Vec2)> = assembly.placed.iter().map(|(id, (frame, _))| (*id, (*frame, Vec2::ZERO))).collect();
+    let centre_marks = marks::centre_groups(s, drawing, &mark_frames, shown.get(&Choice::default()));
+    let mut strokes_by_view: BTreeMap<u64, Vec<(Vec2, Vec2)>> = BTreeMap::new();
+    for mark in &centre_marks {
+        let s = marks::centre_strokes(std::slice::from_ref(mark));
+        if !s.is_empty() {
+            strokes_by_view.entry(mark.view).or_default().extend(s);
+        }
+    }
     let shape = |view: u64| {
         let neighbours = near.get(&view).map_or(&[][..], Vec::as_slice);
-        drawn.iter().find(|(id, ..)| *id == view).map_or_else(ViewShape::default, |(_, _, lines, _)| lines.shape(neighbours))
+        let centre_strokes = strokes_by_view.get(&view).map_or(&[][..], Vec::as_slice);
+        drawn.iter().find(|(id, ..)| *id == view).map_or_else(ViewShape::default, |(_, _, lines, _)| lines.shape(neighbours, centre_strokes))
     };
     let dimensions = draw_dimensions(s, Some(&mut sessions), drawing, &wanted, |view| Some((*frames.get(&view)?, group(view)?)), shape, true);
     assembly.add_dimensions(dimensions.iter());
@@ -134,10 +147,8 @@ pub(super) fn built_sheet(
         slot.0.push(record);
         slot.1.push(lines);
     }
-    // Construct annotations in view-local paper coordinates, just as the provider does,
-    // then translate them once. This keeps one-shot and accepted cached scenes identical.
-    let mark_frames = assembly.placed.iter().map(|(id, (frame, _))| (*id, (*frame, Vec2::ZERO))).collect();
-    let mut marks = marks::groups(s, drawing, &mark_frames, shown.get(&Choice::default()), &datum_lines);
+    let mut marks = gdt::groups(s, drawing, &mark_frames, &datum_lines);
+    marks.extend(centre_marks);
     for state in &assembly.states {
         if !assembly.placed.contains_key(&state.view) {
             marks.extend(marks::unframed(drawing, state.view, &state.status));
@@ -170,6 +181,7 @@ pub(super) fn built_sheet(
     let sketches = std::mem::take(&mut assembly.sketches);
     let tags = std::mem::take(&mut assembly.tags);
     let annotation_failures = std::mem::take(&mut assembly.annotation_failures);
+    let centres = std::mem::take(&mut assembly.centres);
     let (scene, views, objects, dimensions, notes, balloons) = assembly.finish()?;
     // Drawn at once, so nothing is as it last was.
     let out_of_date = Vec::new();
@@ -203,6 +215,7 @@ pub(super) fn built_sheet(
         tables,
         tags,
         annotation_failures,
+        centres,
         out_of_date,
         drawn: owned,
         sketches,
@@ -291,8 +304,8 @@ impl Drawn {
 
     /// What it draws, for its dimensions to keep clear of: its box and its lines, centred on the view,
     /// with the other views' boxes on its sheet, `neighbours` ([`neighbours`]).
-    pub(super) fn shape<'a>(&'a self, neighbours: &'a [Aabb2]) -> ViewShape<'a> {
-        ViewShape { boundary: self.boundary, lines: self.group.as_deref(), neighbours }
+    pub(super) fn shape<'a>(&'a self, neighbours: &'a [Aabb2], centre_strokes: &'a [(Vec2, Vec2)]) -> ViewShape<'a> {
+        ViewShape { boundary: self.boundary, lines: self.group.as_deref(), neighbours, centre_strokes }
     }
 }
 
@@ -720,7 +733,14 @@ pub(super) fn wall_outlines(
             .map(|(plane, edge)| {
                 let project = |p| frame.basis().to_local(plane.to_world(p));
                 let seg = frame.seg_to_paper(&edge.mapped(project, ArcMap::rigid(project)));
-                Item::Stroke { path: vec![seg], closed: false, width_mm: visible_width, pattern: None }
+                let path = if crate::drawing_view::paper_arc_fits(&seg) {
+                    vec![seg]
+                } else {
+                    let mut chords = Vec::new();
+                    crate::drawing_view::flatten_paper_arc(seg, request.chord_mm, &mut chords);
+                    chords
+                };
+                Item::Stroke { path, closed: false, width_mm: visible_width, pattern: None }
             })
             .collect());
     }
@@ -1681,6 +1701,7 @@ impl Assembly {
 
     /// Adds an annotation independently, retaining its failure without rejecting other content.
     pub(super) fn add_centre_annotation(&mut self, mark: Mark, gaps: &mut solidcraft_feature_drawing::drawing_centre_mark::GapCutter<'_>) {
+        let ends = marks::ends(&mark);
         let mut why = mark.why;
         if let Some(group) = mark.group {
             // A frame or a datum box is never cut: its lines cross nothing it must clear.
@@ -1697,6 +1718,7 @@ impl Assembly {
                     if mark.object != mark.view {
                         self.objects.extend(SheetObject::on_paper(mark.object, mark.kind, bounds_mm, None).map(banded(DrawnFor::View)));
                     }
+                    self.centres.extend(ends);
                 }
                 Err(LeftOut::TooManyRecords) => why = Some(format!("with its lines the sheet exceeds the {MAX_RECORDS} record budget")),
                 Err(LeftOut::Invalid(reason)) => why = Some(reason),
@@ -2042,6 +2064,7 @@ pub(super) fn assemble<D: Borrow<Drawn>>(
         sketches,
         fills,
         annotation_failures: Vec::new(),
+        centres: Vec::new(),
         gap_obstacles: Default::default(),
     };
     let views: Vec<(u64, Vec2, D)> = views.collect();

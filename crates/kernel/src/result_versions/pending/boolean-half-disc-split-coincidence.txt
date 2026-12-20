@@ -1,0 +1,1 @@
+boolean: full-period angle mapping keeps both plane/cylinder intersection lines when a cut crosses the angular seam beside a split plane (#32985)
