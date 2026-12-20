@@ -685,6 +685,73 @@ mod tests {
     use super::*;
     use cad_geom::det::DetMath;
 
+    // PROBE (#35351, throwaway, not for the PR): how `analytic` reads the records the
+    // kernel-solidcore probe saved (PROBE_35351_DIR, *.json).
+    #[test]
+    #[ignore]
+    fn probe_35351_classify() {
+        let dir = std::env::var("PROBE_35351_DIR").unwrap_or_else(|_| "/tmp/claude-1000/s/222860134650/scratchpad/p35351".into());
+        let mut names: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "json"))
+            .collect();
+        names.sort();
+        for path in names {
+            let brep: b::Brep = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            eprintln!("=== {}", path.display());
+            let size = extent(&brep);
+            let tol = brep.tolerance.max(1e-9 * size);
+            for (i, f) in brep.faces.iter().enumerate() {
+                let b::Surface::RationalSpline { u_knots, v_knots, homogeneous } = &f.surface else {
+                    eprintln!("  face {i}: not a rational spline");
+                    continue;
+                };
+                let trims = trimmed(&brep, f);
+                eprintln!("  face {i}: trims box {trims:?} domain {:?}", f.domain);
+                let Ok(Some(trims)) = trims else { continue };
+                let net = homogeneous;
+                let linear = |k: &[f64]| k.len() == 4 && k[0] == k[1] && k[2] == k[3] && k[1] < k[2];
+                let (first, arc_knots, arc_range): (Vec<[f64; 4]>, &[f64], [f64; 2]) =
+                    if net.iter().all(|r| r.len() == 2) && linear(v_knots) && !linear(u_knots) {
+                        (net.iter().map(|r| r[0]).collect(), u_knots, trims[0])
+                    } else if net.len() == 2 && linear(u_knots) && !linear(v_knots) {
+                        (net[0].clone(), v_knots, trims[1])
+                    } else {
+                        eprintln!("  face {i}: not linear one way");
+                        continue;
+                    };
+                let quadratic = arc_knots.len() == first.len() + 3;
+                eprintln!("  face {i}: arc knots {arc_knots:?} arc_range {arc_range:?} quadratic {quadratic}");
+                for (k, h) in first.iter().enumerate() {
+                    eprintln!("    ctrl {k}: ({:.6}, {:.6}, {:.6}) w {:.9}", h[0] / h[3], h[1] / h[3], h[2] / h[3], h[3]);
+                }
+                let tol9 = 1e-9 * size.max(1.0);
+                eprintln!("  face {i}: circular_spans {}", circular_spans(arc_knots, &first, tol9));
+                let single = widest_span(arc_knots, first.len());
+                eprintln!("  face {i}: widest_span {single:?}");
+                let arc = ExactCurve::read(&b::Curve::RationalSpline { knots: arc_knots.to_vec(), homogeneous: first.clone() }).unwrap();
+                if let Some(single) = single {
+                    let fit = circle(&arc, single, arc_range);
+                    eprintln!("  face {i}: circle(widest, arc_range) {fit:?}");
+                    eprintln!("  face {i}: circle(widest, widest) {:?}", circle(&arc, single, single));
+                    let refined =
+                        solidcore_ops::curve_fit::refine_circle(arc_knots, &first, single, arc_range, fit.map(|(c, r, n)| (arr(c), r, arr(n))));
+                    eprintln!("  face {i}: refine_circle {refined:?}");
+                }
+                let found = extruded_circle(u_knots, v_knots, homogeneous, trims, tol9);
+                eprintln!("  face {i}: extruded_circle {:?}", found.as_ref().map(|(s, r)| (format!("{s:?}"), *r)));
+                if let Some((mut surface, mut range)) = found {
+                    turn_frame(&mut surface, range[0][0]);
+                    range[0] = [0.0, range[0][1] - range[0][0]];
+                    eprintln!("  face {i}: agree {:?}", agree(i, (&f.surface, f.domain), (&surface, range), tol).map_err(|e| e.to_string()));
+                }
+            }
+            eprintln!("  analytic(): {:?}", analytic(&brep).map(|c| matches!(c, Cow::Owned(_))).map_err(|e| e.to_string()));
+        }
+    }
+
     #[test]
     fn a_revolution_mismatch_names_its_face_and_remains_an_error() {
         let record = b::Surface::PlacedRevolution {

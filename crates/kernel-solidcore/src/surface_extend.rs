@@ -5021,3 +5021,389 @@ mod tests {
         assert!(extend_surface(&s, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&behind), true)).is_err());
     }
 }
+
+// PROBE (#35351, throwaway, not for the PR): measurements of the self-crossing read.
+#[cfg(test)]
+mod probe_35351 {
+    use super::*;
+    use solidcore_record::{Plane, Seg2, Vec2};
+    use std::f64::consts::FRAC_PI_2;
+
+    fn dir() -> String {
+        std::env::var("PROBE_35351_DIR").unwrap_or_else(|_| "/tmp/claude-1000/s/222860134650/scratchpad/p35351".into())
+    }
+    fn hook() -> Body {
+        let v = Vec2::new;
+        let hook = vec![Seg2::Cubic { p0: v(0.0, 0.0), p1: v(15.0, 0.0), p2: v(4.0, 12.0), p3: v(4.0, 6.0) }];
+        crate::extrude_sheet(&Plane::XY, &[hook], 0.0, 20.0).unwrap()
+    }
+    fn qc() -> Body {
+        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 }];
+        crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 20.0).unwrap()
+    }
+    fn parabola() -> Body {
+        let p = vec![Seg2::Conic { a: Vec2::new(0.0, 0.0), apex: Vec2::new(5.0, 0.0), b: Vec2::new(10.0, -5.0), w: 1.0 }];
+        crate::extrude_sheet(&Plane::XZ, &[p], 0.0, 10.0).unwrap()
+    }
+    fn s_curve() -> Body {
+        let v = Vec2::new;
+        let s = vec![Seg2::Cubic { p0: v(-10.0, 5.0), p1: v(-10.0 / 3.0, 0.0), p2: v(10.0 / 3.0, 0.0), p3: v(10.0, -5.0) }];
+        crate::extrude_sheet(&Plane::XZ, &[s], 0.0, 10.0).unwrap()
+    }
+    fn opts(mode: ExtendMode, d: f64) -> ExtendOptions<'static> {
+        ExtendOptions { mode, limit: ExtendLimit::Distance(d), neighbours: true, angle: 0.0 }
+    }
+
+    fn surf_summary(s: &brep::Surface) -> String {
+        match s {
+            brep::Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
+                let nu = homogeneous.len();
+                let nv = homogeneous.first().map_or(0, Vec::len);
+                format!(
+                    "RationalSpline deg [{}, {}] nu {nu} nv {nv} u_knots {u_knots:?} v_knots {v_knots:?}",
+                    u_knots.len() - nu - 1,
+                    v_knots.len() - nv - 1
+                )
+            }
+            brep::Surface::Spline { u_knots, v_knots, points } => {
+                let nu = points.len();
+                let nv = points.first().map_or(0, Vec::len);
+                format!("Spline deg [{}, {}] nu {nu} nv {nv} u_knots {u_knots:?} v_knots {v_knots:?}", u_knots.len() - nu - 1, v_knots.len() - nv - 1)
+            }
+            other => format!("{other:?}").chars().take(300).collect(),
+        }
+    }
+    fn dump_face(tag: &str, b: &Body) {
+        let r = b.record();
+        for (i, f) in r.faces.iter().enumerate() {
+            eprintln!("  [{tag}] face {i}: surface {}", surf_summary(&f.surface));
+            eprintln!("  [{tag}] face {i}: nurbs {:?} domain {:?}", f.nurbs.as_ref().map(surf_summary), f.domain);
+            if let brep::Surface::RationalSpline { homogeneous, .. } = &f.surface {
+                for (k, row) in homogeneous.iter().enumerate() {
+                    let h = row[0];
+                    eprintln!("  [{tag}]   ctrl u{k} v0: ({:.6}, {:.6}, {:.6}) w {:.9}", h[0] / h[3], h[1] / h[3], h[2] / h[3], h[3]);
+                }
+            }
+            if let brep::Surface::Spline { points, .. } = &f.surface {
+                for (k, row) in points.iter().enumerate() {
+                    eprintln!("  [{tag}]   ctrl u{k} v0: {:?}", row[0]);
+                }
+            }
+        }
+    }
+    fn save(name: &str, b: &Body) {
+        let d = dir();
+        let _ = std::fs::create_dir_all(&d);
+        let path = format!("{d}/{name}.json");
+        match serde_json::to_string(b.record()) {
+            Ok(s) => {
+                let _ = std::fs::write(&path, s);
+                eprintln!("  saved {path}");
+            }
+            Err(e) => eprintln!("  save {path} failed: {e}"),
+        }
+    }
+    fn short(e: &KernelError) -> String {
+        e.to_string().chars().take(900).collect()
+    }
+
+    /// Restrict a record spline to `[[u0,u1],[v0,v1]]` (rows restricted exactly by knot insertion).
+    fn restricted(s: &brep::Surface, box_: [[f64; 2]; 2]) -> Option<brep::Surface> {
+        let (u_knots, v_knots, net): (&Vec<f64>, &Vec<f64>, Vec<Vec<[f64; 4]>>) = match s {
+            brep::Surface::RationalSpline { u_knots, v_knots, homogeneous } => (u_knots, v_knots, homogeneous.clone()),
+            brep::Surface::Spline { u_knots, v_knots, points } => {
+                (u_knots, v_knots, points.iter().map(|r| r.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect()).collect())
+            }
+            _ => return None,
+        };
+        let nu = net.len();
+        let nv = net.first()?.len();
+        let pu = u_knots.len() - nu - 1;
+        let pv = v_knots.len() - nv - 1;
+        // u first: each v column.
+        let mut cols = Vec::new();
+        let mut uk = Vec::new();
+        for j in 0..nv {
+            let row: Vec<[f64; 4]> = (0..nu).map(|i| net[i][j]).collect();
+            let (k, r) = solidcore_nurbs::parameter_line::restrict_row(pu, u_knots, &row, box_[0]).ok()?;
+            uk = k;
+            cols.push(r);
+        }
+        let nu2 = cols.first()?.len();
+        let mut out = vec![Vec::new(); nu2];
+        let mut vk = Vec::new();
+        for (i, o) in out.iter_mut().enumerate() {
+            let row: Vec<[f64; 4]> = cols.iter().map(|c| c[i]).collect();
+            let (k, r) = solidcore_nurbs::parameter_line::restrict_row(pv, v_knots, &row, box_[1]).ok()?;
+            vk = k;
+            *o = r;
+        }
+        Some(brep::Surface::RationalSpline { u_knots: uk, v_knots: vk, homogeneous: out })
+    }
+
+    /// The ssi read of `piece` against `body`'s face, with the four tests per sample.
+    fn ssi_read(tag: &str, piece: &Body, body: &Body, restrict: bool) {
+        use solidcraft_smlib::ssi;
+        let pf = &piece.record().faces[0];
+        let bf = &body.record().faces[0];
+        let p_surf = pf.nurbs.as_ref().unwrap_or(&pf.surface);
+        let b_surf = bf.nurbs.as_ref().unwrap_or(&bf.surface);
+        let p_use = if restrict {
+            match restricted(p_surf, pf.domain) {
+                Some(s) => s,
+                None => {
+                    eprintln!("  [{tag}] ssi restricted: could not restrict");
+                    return;
+                }
+            }
+        } else {
+            p_surf.clone()
+        };
+        let (a, b) = match (ssi::Surface::from_record(&p_use, pf.domain), ssi::Surface::from_record(b_surf, bf.domain)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (a, b) => {
+                eprintln!("  [{tag}] ssi from_record failed: piece {:?} face {:?}", a.err(), b.err());
+                return;
+            }
+        };
+        eprintln!("  [{tag}] ssi piece domain {:?} (face domain {:?}), face domain {:?}", a.domain(), pf.domain, b.domain());
+        for method in [ssi::Method::Global, ssi::Method::Advanced] {
+            let t0 = std::time::Instant::now();
+            let got = ssi::intersect(&a, &b, method, 0.0);
+            let ms = t0.elapsed().as_secs_f64() * 1e3;
+            let r = match got {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("  [{tag}] ssi {method:?} ({ms:.1} ms): error {e}");
+                    continue;
+                }
+            };
+            eprintln!("  [{tag}] ssi {method:?} ({ms:.1} ms): {} curves, {} points", r.curves.len(), r.points.len());
+            let tol = on_tolerance(piece, body);
+            let mesh = || KernelError::Invalid("mesh".into());
+            let (Ok(was), Ok(ext)) = (body.ops_body_result("probe", mesh), piece.ops_body_result("probe", mesh)) else {
+                eprintln!("  [{tag}] no ops bodies");
+                return;
+            };
+            let ((ops, order), (pops, porder)) = (&*was, &*ext);
+            let face = solidcore_ops::FaceIn { body: ops, order, face: 0 };
+            let other = solidcore_ops::FaceIn { body: pops, order: porder, face: 0 };
+            let clear = (ops.face_box_least_side(order, 0).unwrap_or(0.0) * 1e-3).max(100.0 * tol);
+            let all_edges: Vec<usize> = (0..body.edge_count()).collect();
+            let pq = solidcore_ops::query::Query::new(piece.record());
+            let bq = solidcore_ops::query::Query::new(body.record());
+            let mut proved = 0;
+            for (ci, c) in r.curves.iter().enumerate() {
+                eprintln!(
+                    "    curve {ci}: {:?} dev {:.3e} interval {:?} uv_a {} uv_b {}",
+                    c.curve_type,
+                    c.deviation,
+                    c.interval,
+                    c.uv_a.is_some(),
+                    c.uv_b.is_some()
+                );
+                let Ok(ec) = ExactCurve::read(&c.curve) else {
+                    eprintln!("    curve {ci}: unreadable");
+                    continue;
+                };
+                let [t0, t1] = c.interval;
+                for k in 1..CROSSING_SAMPLES {
+                    let t = t0 + (t1 - t0) * k as f64 / CROSSING_SAMPLES as f64;
+                    let Some(p) = ec.point(t) else { continue };
+                    let pa = [p.x, p.y, p.z];
+                    let uva = c.uv_a.as_ref().and_then(|u| solidcore_ops::pcurve::eval(u, t));
+                    let uvb = c.uv_b.as_ref().and_then(|u| solidcore_ops::pcurve::eval(u, t));
+                    // (a) on the original face (its trims): the drop onto the face.
+                    let on_face = ops.point_on_face(order, 0, pa, tol).ok().flatten().is_some();
+                    // (b) inside the piece at the intersector's own (u, v): the piece's trim box
+                    // (a rectangle for these extruded pieces), with a 1e-9 slack.
+                    let in_piece_uv = uva.is_some_and(|uv| {
+                        (pf.domain[0][0] - 1e-9..=pf.domain[0][1] + 1e-9).contains(&uv[0])
+                            && (pf.domain[1][0] - 1e-9..=pf.domain[1][1] + 1e-9).contains(&uv[1])
+                    });
+                    let in_piece_drop = pops.point_on_face(porder, 0, pa, tol).ok().flatten().is_some();
+                    // (c) normals at each surface's own (u, v).
+                    // (the piece's record surface at the intersector's (u, v): how far from p,
+                    // to show the (u, v) is the record's own)
+                    let uv_gap = uva.and_then(|uv| pq.face_point(0, uv)).map(|q| (q - p).len());
+                    let na = uva.and_then(|uv| pq.face_normal(0, uv));
+                    let nb = uvb.and_then(|uv| bq.face_normal(0, uv));
+                    let cos = match (na, nb) {
+                        (Some(n), Some(m)) => Some(n.dot(m).abs()),
+                        _ => None,
+                    };
+                    let crossing_normals = cos.map(|c| c < CROSSING_COS);
+                    // (c') the existing drop-based read: on both faces, normals apart.
+                    let fca = solidcore_ops::Body::faces_cross_at(face, other, pa, tol, CROSSING_COS).ok().flatten().is_some();
+                    // (d) clear of the face's edges.
+                    let d_edge = ops.closest_to_point(order, &[], &all_edges, pa).ok().flatten().map(|c| c.distance);
+                    let clear_ok = d_edge.is_some_and(|d| d > clear);
+                    let all = on_face && in_piece_uv && crossing_normals.unwrap_or(false) && clear_ok;
+                    if all {
+                        proved += 1;
+                    }
+                    eprintln!(
+                        "      t {t:.4} p ({:.4}, {:.4}, {:.4}) uv_piece {uva:?} (gap {uv_gap:?}) uv_face {uvb:?} | a:on_face {on_face} b:in_piece_uv {in_piece_uv} (drop {in_piece_drop}) c:|cos| {cos:?} cross {crossing_normals:?} (faces_cross_at {fca}) d:edge {d_edge:?} > {clear:.2e} {clear_ok} => {}",
+                        p.x,
+                        p.y,
+                        p.z,
+                        if all { "CROSSING" } else { "-" }
+                    );
+                }
+            }
+            eprintln!("  [{tag}] ssi {method:?} VERDICT: {proved} proved crossing samples");
+        }
+    }
+
+    fn case(tag: &str, sheet: &Body, at: Vec3, mode: ExtendMode, d: f64, save_as: Option<&str>) {
+        eprintln!("=== {tag}: {mode:?} {d} mm");
+        let t = std::time::Instant::now();
+        let got = extend_surface_noted(sheet, &[at], &opts(mode, d));
+        eprintln!(
+            "  extend_surface_noted ({:.0} ms): {:?}",
+            t.elapsed().as_secs_f64() * 1e3,
+            got.as_ref().map(|(o, n)| (o.face_count(), n.clone())).map_err(short)
+        );
+        let Ok((out, _)) = got else { return };
+        if let Ok(m) = crate::measure(&out) {
+            eprintln!("  bbox {:?}", m.bbox);
+        }
+        eprintln!("  face_surface(body) {:?}", crate::face_surface(sheet, 0).map(|s| format!("{s:?}").chars().take(160).collect::<String>()));
+        eprintln!("  face_surface(out) {:?}", crate::face_surface(&out, 0).map(|s| format!("{s:?}").chars().take(160).collect::<String>()));
+        eprintln!("  body.smlib(): {:?}", sheet.smlib().map(|_| "ok").map_err(|e| short(&e)));
+        eprintln!("  out.smlib(): {:?}", out.smlib().map(|_| "ok").map_err(|e| short(&e)));
+        dump_face("out", &out);
+        if let Some(n) = save_as {
+            save(n, &out);
+        }
+        let record = crate::native::brep_record(sheet).unwrap();
+        let picked = match picked_edges(&record, sheet.size(), &[at]) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("  picked_edges: {}", short(&e));
+                return;
+            }
+        };
+        eprintln!("  runs_back_through_nothing: {:?}", runs_back_through_nothing(sheet, &out, &picked, mode).map_err(|e| short(&e)));
+        let edges: Vec<usize> = picked.iter().map(|(e, _)| *e).collect::<BTreeSet<_>>().into_iter().collect();
+        let pieces = match extension_pieces(sheet, &out, &edges) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("  extension_pieces: ERR {}", short(&e));
+                return;
+            }
+        };
+        eprintln!("  extension_pieces: {} pieces", pieces.len());
+        for (k, piece) in pieces.iter().enumerate() {
+            let pt = format!("{tag} piece {k}");
+            dump_face(&pt, piece);
+            if let Some(n) = save_as {
+                save(&format!("{n}-piece{k}"), piece);
+            }
+            eprintln!("  [{pt}] piece.smlib(): {:?}", piece.smlib().map(|_| "ok").map_err(|e| short(&e)));
+            for (i, got) in [
+                crate::intersection::imprinted_edges(piece, None, sheet, Some(&[0])),
+                crate::intersection::imprinted_edges(sheet, Some(&[0]), piece, None),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let what = if i == 0 { "imprint face onto piece" } else { "imprint piece onto face" };
+                match got {
+                    Ok(Some((_, made))) => eprintln!("  [{pt}] {what}: {} edges made", made.len()),
+                    Ok(None) => eprintln!("  [{pt}] {what}: none"),
+                    Err(e) => eprintln!("  [{pt}] {what}: ERR {}", short(&e)),
+                }
+            }
+            let tool = SplitTool::Face { body: sheet, face: 0 };
+            match crate::splitface::split_counted_if_crossed(piece, &[0], &tool) {
+                Ok(Some((s, _, _))) => eprintln!("  [{pt}] fallback split: {} faces", s.face_count()),
+                Ok(None) => eprintln!("  [{pt}] fallback split: not crossed"),
+                Err(e) => eprintln!("  [{pt}] fallback split: ERR {}", short(&e)),
+            }
+            eprintln!("  [{pt}] crosses_the_face: {:?}", crosses_the_face(piece, sheet).map_err(|e| short(&e)));
+            ssi_read(&format!("{pt} whole"), piece, sheet, false);
+            ssi_read(&format!("{pt} restricted"), piece, sheet, true);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_35351_hook() {
+        let h = hook();
+        dump_face("hook body", &h);
+        let end = Vec3::new(4.0, 6.0, 10.0);
+        for (mode, d) in [
+            (ExtendMode::Tangent, 3.0),
+            (ExtendMode::Tangent, 10.0),
+            (ExtendMode::Tangent, 20.0),
+            (ExtendMode::Natural, 3.0),
+            (ExtendMode::Natural, 10.0),
+            (ExtendMode::Natural, 20.0),
+            (ExtendMode::Curvature, 3.0),
+            (ExtendMode::Curvature, 20.0),
+        ] {
+            case("hook", &h, end, mode, d, None);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_35351_qc() {
+        let c = qc();
+        dump_face("qc body", &c);
+        save("qc-body", &c);
+        let side = Vec3::new(0.0, 10.0, 10.0);
+        for d in [5.0, 8.0, 10.0, 12.0, 15.0] {
+            let name = format!("qc-{d}");
+            case("qc", &c, side, ExtendMode::Tangent, d, Some(&name));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_35351_others() {
+        let p = parabola();
+        for (mode, d) in [(ExtendMode::Tangent, 10.0), (ExtendMode::Curvature, 10.0)] {
+            case("parabola", &p, Vec3::new(10.0, 5.0, 5.0), mode, d, None);
+        }
+        let s = s_curve();
+        for (mode, d) in [(ExtendMode::Natural, 10.0), (ExtendMode::Curvature, 10.0), (ExtendMode::Tangent, 10.0)] {
+            case("s-curve", &s, Vec3::new(10.0, 5.0, -5.0), mode, d, None);
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn probe_35351_blast() {
+        let c = qc();
+        let side = Vec3::new(0.0, 10.0, 10.0);
+        for d in [5.0, 15.0] {
+            eprintln!("=== blast qc {d}");
+            let (out, notes) = extend_surface_noted(&c, &[side], &opts(ExtendMode::Tangent, d)).unwrap();
+            eprintln!("  notes {notes:?}");
+            eprintln!("  out.smlib(): {:?}", out.smlib().map(|_| "ok").map_err(|e| short(&e)));
+            let plane = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 10.0), Vec3::Z).unwrap());
+            eprintln!(
+                "  split by plane z=10: {:?}",
+                crate::splitface::split_counted_if_crossed(&out, &[0], &plane).map(|o| o.map(|(s, _, _)| s.face_count())).map_err(|e| short(&e))
+            );
+            let slab = crate::box_solid(Vec3::new(-20.0, -20.0, 5.0), Vec3::new(20.0, 20.0, 15.0)).unwrap();
+            eprintln!(
+                "  imprint box onto sheet: {:?}",
+                crate::intersection::imprinted_edges(&out, None, &slab, None).map(|o| o.map(|(_, m)| m.len())).map_err(|e| short(&e))
+            );
+            eprintln!(
+                "  boolean cut sheet by box: {:?}",
+                crate::boolean(&out, &slab, crate::BoolOp::Cut).map(|o| o.map(|b| b.face_count())).map_err(|e| short(&e))
+            );
+            eprintln!("  thicken 1: {:?}", crate::thicken(&out, 1.0, false).map(|b| b.face_count()).map_err(|e| short(&e)));
+            eprintln!(
+                "  extend again (natural 2 at far end): {:?}",
+                extend_surface_noted(&out, &[Vec3::new(-d, 10.0, 10.0)], &opts(ExtendMode::Natural, 2.0))
+                    .map(|(b, n)| (b.face_count(), n))
+                    .map_err(|e| short(&e))
+            );
+        }
+    }
+}
