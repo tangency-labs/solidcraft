@@ -95,7 +95,7 @@ pub(in crate::weld_panel) fn numbers(kind: WeldType) -> &'static [&'static str] 
 /// the process picker lists them.
 pub(in crate::weld_panel) fn named(kind: WeldType) -> Vec<(&'static str, &'static str)> {
     let allowed = numbers(kind);
-    PROCESSES.iter().filter(|(_, number, _)| allowed.contains(number)).map(|(name, number, _)| (*number, tr(*name))).collect()
+    PROCESSES.iter().filter(|(_, number, _)| allowed.contains(number)).map(|(name, number, _)| (*number, tr(name))).collect()
 }
 
 pub(super) fn process(host: &mut impl ToolBody, state: &mut WeldPanelState) {

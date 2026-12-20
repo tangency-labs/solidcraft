@@ -1154,7 +1154,7 @@ mod tests {
     #[test]
     fn a_face_turns_the_same_in_any_number_of_strips() {
         let (w, s) = (Vec3::new(-3.0, 0.0, 0.0), Vec3::new(3.0, 0.0, 0.0));
-        let whole = 4.0 * (0.4_f64 / 3.0).atan();
+        let whole = 4.0 * (0.4_f64 / 3.0).det_atan();
         for strips in [2, 6, 16] {
             let got = turn(&profile(w, s, Vec3::Y, 0.4, strips));
             assert!((got - whole).abs() < 1e-9, "{strips}: {got} {whole}");

@@ -870,7 +870,7 @@ fn a_footprint_s_short_column_cuts_what_a_long_one_does() {
     let (pipe_low, pipe_up) = (shell(2.0, 2.8, 2.5), shell(2.8, 3.6, 2.5));
     let dir = radial(0.25, 1.0);
     let on_dome = first_hit(&dome_up, dir.map(|v| 60.0 * v), dir.map(|v| -v));
-    let on_pipe = first_hit(&pipe_low, [0.0; 3], [1.25_f64.cos(), 1.25_f64.sin(), 0.0]);
+    let on_pipe = first_hit(&pipe_low, [0.0; 3], [1.25_f64.det_cos(), 1.25_f64.det_sin(), 0.0]);
     for (both, picked, (face, p), d) in [([&dome_low, &dome_up], 1, on_dome, D), ([&pipe_low, &pipe_up], 0, on_pipe, 1.2)] {
         let site = spot_site_curved(&both, picked, face, p, d).unwrap();
         let (at, u) = (site.at, site.normal);

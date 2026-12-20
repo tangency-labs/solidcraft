@@ -5,6 +5,7 @@
 //! a size is a thin line with a tick across each end and its letter beside it. Only the sizes
 //! the panel has a box for are dimensioned, and the one being typed is drawn stronger.
 
+use cad_geom::det::DetMath;
 use egui::{Color32, FontId, Painter, Pos2, Rect, Sense, Shape, Stroke, TextFormat, Vec2, pos2, vec2};
 use solidcraft_theme::Tokens;
 
@@ -685,7 +686,7 @@ impl Drawing<'_> {
                 let cap: Vec<Pos2> = (0..=CURVE)
                     .map(|i| {
                         let u = across(i);
-                        let shape = if blend { 0.5 * (1.0 + (std::f32::consts::PI * u).cos()) } else { 1.0 - u * u };
+                        let shape = if blend { 0.5 * (1.0 + (std::f32::consts::PI * u).det_cos()) } else { 1.0 - u * u };
                         pos2(middle + reach * u, face.y + out * rise * shape)
                     })
                     .collect();
@@ -727,7 +728,7 @@ impl Drawing<'_> {
         let lens: Vec<Pos2> = (0..48)
             .map(|i| {
                 let angle = std::f32::consts::TAU * i as f32 / 48.0;
-                pos2(centre.x + half_width * angle.cos(), centre.y + half_height * angle.sin())
+                pos2(centre.x + half_width * angle.det_cos(), centre.y + half_height * angle.det_sin())
             })
             .collect();
         self.fill(&lens, self.tokens.accent);

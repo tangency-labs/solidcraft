@@ -37,6 +37,7 @@
 //! process's look.
 
 use crate::weld::WeldSettings;
+use cad_geom::det::DetMath;
 
 /// The bead face width the looks' numbers are for: a fillet a 6 (legs 8.5) is 12 mm across.
 pub const REFERENCE_FACE_MM: f64 = 12.0;
@@ -64,7 +65,7 @@ const WIDE_GROWTH: f64 = 0.75;
 /// slower past [`SINGLE_PASS_FACE_MM`]).
 #[must_use]
 pub fn texture_scale(face_mm: f64) -> f64 {
-    let wide = (face_mm / SINGLE_PASS_FACE_MM).max(1.0).powf(WIDE_GROWTH);
+    let wide = (face_mm / SINGLE_PASS_FACE_MM).max(1.0).det_powf(WIDE_GROWTH);
     face_mm.min(SINGLE_PASS_FACE_MM) * wide / REFERENCE_FACE_MM
 }
 

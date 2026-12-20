@@ -207,7 +207,7 @@ fn a_weld_taller_than_one_pass_lays_is_laid_in_passes_by_itself() {
 fn the_section_s_area_is_the_groove_s() {
     let (_, _, weld) = vee();
     let (h, w, a) = section_size(&weld, &frame()).unwrap();
-    let tan = 30f64.to_radians().tan();
+    let tan = 30f64.to_radians().det_tan();
     assert!((h - T).abs() < 1e-9 && (w - (GAP + 2.0 * T * tan)).abs() < 1e-9, "{h} {w}");
     assert!((a - (GAP * T + T * T * tan)).abs() < 1e-6, "{a}");
 }
@@ -217,7 +217,7 @@ fn the_section_s_area_is_the_groove_s() {
 #[test]
 fn a_prism_weld_s_passes_are_the_body_booleans_passes_kept_to_it() {
     let (left, right, weld) = vee();
-    let b = 30f64.to_radians().tan() * T;
+    let b = 30f64.to_radians().det_tan() * T;
     let p = [[-GAP / 2.0, -T], [GAP / 2.0, -T], [GAP / 2.0 + b, 0.0], [-GAP / 2.0 - b, 0.0]].map(|[x, y]| Vec2::new(x, y));
     let section = Region2 { outer: Loop2 { segs: (0..4).map(|i| Seg2::Line { a: p[i], b: p[(i + 1) % 4] }).collect() }, holes: Vec::new() };
     let layout = [1, 2, 3];

@@ -10948,7 +10948,6 @@ impl Model {
         }
     }
 
-
     /// The state after the last feature evaluated, without a failed sketch held for its editor.
     fn evaluated_state(&self) -> Arc<ModelState> {
         self.results.iter().rev().find(|r| !r.skipped).map(|r| r.state.clone()).unwrap_or_else(|| self.empty.clone())

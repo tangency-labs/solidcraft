@@ -173,7 +173,7 @@ fn a_groove_prepared_as_iso_9692_1_fills_its_plates() {
         let sections = groove_sections(groove, depth, &asked, flips.0, flips.1).unwrap();
         sections.iter().map(|section| volume(&one(&path, section, &flat()).0)).sum()
     };
-    let tan = |deg: f64| deg.to_radians().tan();
+    let tan = |deg: f64| deg.to_radians().det_tan();
     let v_area = 2.0 + (2.0 + 2.0 + 10.0 * tan(25.0)) / 2.0 * 5.0;
     let bevel_area = 18.0 + 4.5 * 4.5 * tan(47.5) / 2.0;
     let x_area = 2.0 * (1.0 + (4.0 + 19.0 * tan(25.0)) / 2.0 * 9.5);
@@ -227,7 +227,7 @@ fn a_groove_s_width_and_angle_set_each_other() {
     let own = GrooveAsked::default();
     let v = groove_dims("v", 6.0, &own).unwrap();
     assert_eq!((v.gap, v.angle, v.included, v.root_face, v.radius), (2.0, Some(50.0), Some(50.0), Some(1.0), None));
-    assert!((v.width - (2.0 + 10.0 * 25f64.to_radians().tan())).abs() < 1e-12, "{v:?}");
+    assert!((v.width - (2.0 + 10.0 * 25f64.to_radians().det_tan())).abs() < 1e-12, "{v:?}");
     let u = groove_dims("u", 15.0, &own).unwrap();
     assert_eq!((u.angle, u.included, u.radius), (Some(10.0), Some(20.0), Some(6.0)));
     for (groove, angle) in [("v", 50.0), ("x", 50.0), ("bevel", 47.5), ("u", 10.0), ("jj", 15.0)] {
@@ -547,8 +547,8 @@ fn along_a_flat_3d_spline_the_weld_is_the_sketch_spline_s() {
 /// spline in no plane.
 fn helix() -> Vec<PathSeg> {
     let rise = 80.0 / (2.0 * PI);
-    let at = |s: f64| v(50.0 * s.cos(), 50.0 * s.sin(), rise * s);
-    let third = |s: f64| v(-50.0 * s.sin(), 50.0 * s.cos(), rise) * (PI / 12.0);
+    let at = |s: f64| v(50.0 * s.det_cos(), 50.0 * s.det_sin(), rise * s);
+    let third = |s: f64| v(-50.0 * s.det_sin(), 50.0 * s.det_cos(), rise) * (PI / 12.0);
     (0..4)
         .map(|i| {
             let (s, e) = (f64::from(i) * PI / 4.0, f64::from(i + 1) * PI / 4.0);
@@ -592,7 +592,7 @@ fn along_a_helix_s_spline_the_weld_is_one_body_on_it() {
     assert_eq!(body.record().faces.len(), 5, "a face a side and one at each end, no line across the bead");
     let rise = 80.0 / (2.0 * PI);
     for (_, p) in path_course(&arcs).unwrap() {
-        let on = v(50.0 * (p[2] / rise).cos(), 50.0 * (p[2] / rise).sin(), p[2]);
+        let on = v(50.0 * (p[2] / rise).det_cos(), 50.0 * (p[2] / rise).det_sin(), p[2]);
         // (the four cubics keep to the helix within 0.05)
         assert!(len(Vec3::from(p) - on) < 0.06, "{p:?} off the helix");
     }
@@ -649,10 +649,10 @@ fn along_a_long_drawn_3d_spline_the_weld_has_a_face_a_side() {
     assert!(left[0] < left[2] && left[1] < whole * 1.01 && left.iter().all(|v| *v > 0.9 * whole), "{left:?} of {whole}");
     // a wavy ring of eight spans round a circle of radius 60, the weld on its inside
     let at = |k: i32| f64::from(k) * PI / 4.0;
-    let on = |a: f64| v((60.0 + 6.0 * (4.0 * a).cos()) * a.cos(), (60.0 + 6.0 * (4.0 * a).cos()) * a.sin(), 0.0);
+    let on = |a: f64| v((60.0 + 6.0 * (4.0 * a).det_cos()) * a.det_cos(), (60.0 + 6.0 * (4.0 * a).det_cos()) * a.det_sin(), 0.0);
     let way = |a: f64| {
-        let (r, dr) = (60.0 + 6.0 * (4.0 * a).cos(), -24.0 * (4.0 * a).sin());
-        v(dr * a.cos() - r * a.sin(), dr * a.sin() + r * a.cos(), 0.0) * (PI / 12.0)
+        let (r, dr) = (60.0 + 6.0 * (4.0 * a).det_cos(), -24.0 * (4.0 * a).det_sin());
+        v(dr * a.det_cos() - r * a.det_sin(), dr * a.det_sin() + r * a.det_cos(), 0.0) * (PI / 12.0)
     };
     let ring: Vec<PathSeg> =
         (0..8).map(|k| cubic([on(at(k)), on(at(k)) + way(at(k)), on(at((k + 1) % 8)) - way(at(k + 1)), on(at((k + 1) % 8))])).collect();

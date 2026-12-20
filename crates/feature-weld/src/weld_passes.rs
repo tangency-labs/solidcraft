@@ -246,7 +246,7 @@ const TOL: f64 = 1e-7;
 enum Run {
     /// Straight along the plane's normal, from `from` to `to` off the plane; `trim`: the weld
     /// each pass is cut to (its ends tapered or rounded).
-    Straight { from: f64, to: f64, trim: Option<Body> },
+    Straight { from: f64, to: f64, trim: Option<Box<Body>> },
     /// A whole turn about the line through `origin` along `axis` (plane coordinates).
     Ring { origin: Vec2, axis: Vec2 },
     /// Swept along `path`, which starts in the plane and leaves it along its normal.
@@ -293,7 +293,7 @@ impl Section {
         // tapered or rounded ends: less than the middle's section all along, and that section
         // the same a quarter of the way in from each end; each pass is then cut to the weld
         if volume < area * (z1 - z0) - fit && [0.25, 0.75].iter().all(|k| section.same_at(weld, n, (z0 + (z1 - z0) * k) - mid, area)) {
-            section.run = Run::Straight { from: z0 - mid, to: z1 - mid, trim: Some(weld.clone()) };
+            section.run = Run::Straight { from: z0 - mid, to: z1 - mid, trim: Some(Box::new(weld.clone())) };
             return Ok(section);
         }
         bad("a weld that does not run straight along its frame")

@@ -455,7 +455,7 @@ fn a_weld_on_the_ends_of_two_bends_at_a_relief_fills_the_corner_as_if_not_cut() 
     let tray = union(union(union(block([9.0, 9.0, 0.0], [60.0, 60.0, 4.0]), front), side), walls);
     let on_face = |p: [f64; 3]| face("tray", tray.nearest_face(p.into()).unwrap().1, p);
     let k = 9.0 - 7.0 / 2.0_f64.sqrt();
-    let want = 2.0 * (9.0_f64.powi(3) - 5.0_f64.powi(3)) / 3.0;
+    let want = 2.0 * (9.0_f64.det_powi(3) - 5.0_f64.det_powi(3)) / 3.0;
     for kind in ["fillet", "edge"] {
         let size: &[(&str, f64)] = if kind == "fillet" { &[("z", 4.0)] } else { &[] };
         let s = saved(kind, size, vec![("line", vec![on_face([9.0, k, k]), on_face([k, 9.0, k])])], |_| {});
@@ -1481,8 +1481,8 @@ fn a_single_j_on_a_t_fills_the_j_from_its_round_picked() {
     use cad_values::{Loop2, Plane, Seg2, Vec2};
     let base = block([0.0, 0.0, -12.0], [120.0, 100.0, 0.0]);
     let (bevel, round) = (20f64.to_radians(), 110f64.to_radians());
-    let (ey, ez) = (51.0 + 8.0 * round.cos(), 8.0 * round.sin());
-    let toe = ez + (60.0 - ey) * bevel.tan();
+    let (ey, ez) = (51.0 + 8.0 * round.det_cos(), 8.0 * round.det_sin());
+    let toe = ez + (60.0 - ey) * bevel.det_tan();
     let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
     let outline = Loop2 {
         segs: vec![
@@ -1500,7 +1500,7 @@ fn a_single_j_on_a_t_fills_the_j_from_its_round_picked() {
     let corners = [(43.0, 0.0), (60.0, 0.0), (60.0, toe), (ey, ez)];
     let polygon = 0.5 * (0..4).map(|i| corners[i].0 * corners[(i + 1) % 4].1 - corners[(i + 1) % 4].0 * corners[i].1).sum::<f64>().abs();
     let swept = 70f64.to_radians();
-    let expected = 120.0 * (polygon + 32.0 * (swept - swept.sin()));
+    let expected = 120.0 * (polygon + 32.0 * (swept - swept.det_sin()));
     // (from the round's centre, in the groove, out to the round)
     let hit = stem.face_hits_by_ray([60.0, 51.0, 0.5], [0.0, -0.8191520, 0.5735764]).unwrap()[0];
     let round_face = face("stem", hit.face, hit.point);
@@ -1682,14 +1682,14 @@ fn leaning_fillet(lean: f64, face_kind: &str) -> (super::BuiltWeld, f64) {
     let turn = affine::rotation([0.0, 0.0, 0.0], [0.0, 1.0, 0.0], lean.to_radians()).unwrap();
     let leaning = transform_matrix(&block([-4.0, -20.0, -20.0], [4.0, 20.0, 60.0]), turn).unwrap();
     let web = boolean(&leaning, &block([-60.0, -30.0, -40.0], [60.0, 30.0, 0.0]), BoolOp::Cut).unwrap().unwrap();
-    let (c, h) = (lean.to_radians().cos(), lean.to_radians().sin());
+    let (c, h) = (lean.to_radians().det_cos(), lean.to_radians().det_sin());
     let (w, b) = ([4.0 * c + (10.0 + 4.0 * h) / c * h, 0.0, 10.0], [15.0, 0.0, 0.0]);
     let line = vec![face("web", face_at(&web, [c, 0.0, -h], w), w), face("base", face_at(&base, UP, b), b)];
     let s = saved("fillet", &[("a", 3.0), ("h", 1.0)], vec![("line", line)], |s| s.face = face_kind.into());
     let weld = build_weld(&s, &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("{e}"));
     let root = [4.0 * c + 4.0 * h * h / c, 0.0, 0.0];
     let half = (90.0 - lean).to_radians() / 2.0;
-    let dir = [half.cos(), 0.0, half.sin()];
+    let dir = [half.det_cos(), 0.0, half.det_sin()];
     let from = [root[0] - 0.5 * dir[0], 0.0, -0.5 * dir[2]];
     let hits = weld.bodies.iter().flat_map(|b| b.face_hits_by_ray(from, dir).unwrap());
     let throat = hits.map(|hit| hit.distance - 0.5).fold(f64::NAN, f64::max);
@@ -1842,7 +1842,7 @@ fn a_butt_weld_round_a_disc_in_a_ring_plate_builds_the_round_v_roundplateinring(
     // the guide's ring plate: bore and bevel cut apart, their seams 35° apart, so the circle where
     // they meet is two arcs (it was refused, "face 7 cannot be proved straight along the joint")
     let bore = turned_about_z(&[(0.0, -1.0), (41.0, -1.0), (41.0, 3.0), (0.0, 3.0)]);
-    let (c, s) = (35.0_f64.to_radians().cos(), 35.0_f64.to_radians().sin());
+    let (c, s) = (35.0_f64.to_radians().det_cos(), 35.0_f64.to_radians().det_sin());
     let turned = cad_values::Plane {
         origin: cad_values::Vec3::new(0.0, 0.0, 0.0),
         x: cad_values::Vec3::new(c, s, 0.0),
@@ -2187,8 +2187,8 @@ fn rounded_box(r: f64) -> Body {
         let next = centres[(k + 1) % 4];
         // the side from this arc's end to the next arc's start
         let t = start + FRAC_PI_2;
-        let a = Vec2::new(c[0] + r * t.cos(), c[1] + r * t.sin());
-        let b = Vec2::new(next[0] + r * t.cos(), next[1] + r * t.sin());
+        let a = Vec2::new(c[0] + r * t.det_cos(), c[1] + r * t.det_sin());
+        let b = Vec2::new(next[0] + r * t.det_cos(), next[1] + r * t.det_sin());
         segs.extend([arc, Seg2::Line { a, b }]);
     }
     let plane = Plane { origin: Vec3::new(0.0, 0.0, 8.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 1.0, 0.0) };
@@ -2472,7 +2472,7 @@ fn all_around_from_an_edge_picked_a_hair_off_it_goes_round_the_foot() {
 /// picked side only, with nothing said.
 #[test]
 fn all_around_a_leaning_web_goes_round_or_says_why() {
-    let (h, lean) = (20.0, 20.0 / 50f64.to_radians().tan());
+    let (h, lean) = (20.0, 20.0 / 50f64.to_radians().det_tan());
     let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
     let corners = [[-10.0, -10.0, 8.0], [10.0, -10.0, 8.0], [10.0 + lean, -10.0, 8.0 + h], [-10.0 + lean, -10.0, 8.0 + h]];
     let profile: Vec<Curve> = (0..4).map(|k| line(corners[k], corners[(k + 1) % 4])).collect();
@@ -3122,7 +3122,7 @@ fn tacks_go_round_a_tube_and_along_a_rod_lying_on_a_plate() {
         round.iter().map(|b| b.exact_bounds().unwrap()).map(|bb| [(bb.min.x + bb.max.x) / 2.0, (bb.min.y + bb.max.y) / 2.0]).collect();
     assert!(middles.iter().any(|m| m[0] > 5.0) && middles.iter().any(|m| m[0] < -5.0), "{middles:?}");
     // evenly: a quarter turn apart, the last from the first too (not side by side at the seam)
-    let mut turns: Vec<f64> = middles.iter().map(|m| m[1].atan2(m[0])).collect();
+    let mut turns: Vec<f64> = middles.iter().map(|m| m[1].det_atan2(m[0])).collect();
     turns.sort_by(f64::total_cmp);
     let gaps: Vec<f64> = (0..4).map(|i| (turns[(i + 1) % 4] - turns[i]).rem_euclid(TAU)).collect();
     assert!(gaps.iter().all(|g| (g - TAU / 4.0).abs() < 0.02), "{gaps:?}");
@@ -3177,8 +3177,8 @@ fn tacks_go_round_a_pipejoint_with_a_gap() {
             // across the gap, from one pipe onto the other, standing out of the skin
             assert!(bb.min.x < -1.0 && bb.max.x > 1.0, "{bb:?}");
             let (y, z) = ((bb.min.y + bb.max.y) / 2.0, (bb.min.z + bb.max.z) / 2.0);
-            assert!(y.hypot(z) > 14.0, "{bb:?}");
-            turns.push(z.atan2(y));
+            assert!(y.det_hypot(z) > 14.0, "{bb:?}");
+            turns.push(z.det_atan2(y));
         }
         turns.sort_by(f64::total_cmp);
         let gaps: Vec<f64> = (0..3).map(|i| (turns[(i + 1) % 3] - turns[i]).rem_euclid(TAU)).collect();
@@ -3843,7 +3843,7 @@ fn a_fillet_all_around_the_playground_box_section_wraps_its_corners() {
     // a bead, z³/3 a corner
     let z = 3.0 * std::f64::consts::SQRT_2;
     let open = 9.0 * 200.0;
-    let (wrapped, mitred) = (open + 4.0 * 9.0 * (z / 3.0) * std::f64::consts::FRAC_PI_2, open + 4.0 * z.powi(3) / 3.0);
+    let (wrapped, mitred) = (open + 4.0 * 9.0 * (z / 3.0) * std::f64::consts::FRAC_PI_2, open + 4.0 * z.det_powi(3) / 3.0);
     // (pg2) every way of picking it: A the foot edge once, B each side's foot edge, C the tube's
     // side and the plate's top; in the file's order (plate first) and the other
     let a = vec![edge_pick(tube_name, foot, [410.0, 520.0, 10.0])];
@@ -3856,7 +3856,7 @@ fn a_fillet_all_around_the_playground_box_section_wraps_its_corners() {
     let (side, top) = ([410.0, 520.0, 50.0], [410.0, 510.0, 10.0]);
     let c = vec![face(tube_name, face_at(&tube, [0.0, -1.0, 0.0], side), side), face(plate_name, face_at(&plate, UP, top), top)];
     // (pg2 W2) one corner clicked to mitre, the other three wrapped
-    let one = open + 3.0 * 9.0 * (z / 3.0) * std::f64::consts::FRAC_PI_2 + z.powi(3) / 3.0;
+    let one = open + 3.0 * 9.0 * (z / 3.0) * std::f64::consts::FRAC_PI_2 + z.det_powi(3) / 3.0;
     let clicked = [440.0, 560.0, 10.0];
     let mitre_at = |at: Option<[f64; 3]>| at.map(|at| crate::weld::CornerAt { at, corners: "mitred".into() }).into_iter().collect::<Vec<_>>();
     for (how, line) in [("A edge once", a.clone()), ("B each side's edge", b), ("C faces", c)] {
@@ -3904,7 +3904,7 @@ fn a_fillet_all_around_the_playground_box_section_wraps_its_corners() {
     for (at, piece) in &ghosts {
         let v = piece.volume_at(1e-9).unwrap();
         let was_clicked = (0..3).all(|i| (at[i] - clicked[i]).abs() < 1e-6);
-        let want = runs + if was_clicked { 9.0 * (z / 3.0) * std::f64::consts::FRAC_PI_2 } else { z.powi(3) / 3.0 };
+        let want = runs + if was_clicked { 9.0 * (z / 3.0) * std::f64::consts::FRAC_PI_2 } else { z.det_powi(3) / 3.0 };
         assert!((v - want).abs() < 2e-3 * want, "{at:?}: {v} against {want}");
     }
 }
@@ -5462,7 +5462,7 @@ fn every_groove_shape_is_read_and_built_as_one_bead() {
 fn a_groove_between_two_tubes_is_read_round_their_axis() {
     let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] };
     // the bevel's run along the axis: 30 degrees across the 6 mm over the root face
-    let o = 6.0 * 30.0_f64.to_radians().tan();
+    let o = 6.0 * 30.0_f64.to_radians().det_tan();
     let tube = |corners: &[[f64; 2]]| -> Body {
         let n = corners.len();
         let outline: Vec<Curve> = (0..n).map(|i| l(corners[i], corners[(i + 1) % n])).collect();

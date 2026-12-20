@@ -159,7 +159,7 @@ fn read_joint(s: &WeldSettings, parts: &[(&str, &Body)], picks: &[WeldPick]) -> 
     let parents: Vec<&Body> = parts.iter().map(|p| p.1).collect();
     let roots = roots_of(&parents, &edges);
     if std::env::var_os("PG_FRAME_TRACE").is_some() {
-        eprintln!(
+        solidcraft_geom::note!(
             "WAIT   in that: {} edges found in {found:.3} s, {} roots read from them in {:.3} s",
             edges.len(),
             roots.len(),
@@ -344,7 +344,7 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
     if std::env::var_os("PG_FRAME_TRACE").is_some() {
         let all = started.elapsed().as_secs_f64();
         let each = || cut.iter().flatten().flatten().map(|bead| bead.stats.trim);
-        eprintln!(
+        solidcraft_geom::note!(
             "WAIT   in that: cut in {all:.3} s; {:.3} s of cuts on all threads together, the slowest {:.3} s",
             each().sum::<f64>(),
             each().fold(0.0, f64::max)
@@ -374,7 +374,7 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
     let joining = web_time::Instant::now();
     let bodies = joined(bodies);
     if std::env::var_os("PG_FRAME_TRACE").is_some() {
-        eprintln!("WAIT   in that: joined into {} bodies in {:.3} s", bodies.len(), joining.elapsed().as_secs_f64());
+        solidcraft_geom::note!("WAIT   in that: joined into {} bodies in {:.3} s", bodies.len(), joining.elapsed().as_secs_f64());
     }
     let mut notices = refusals(&joint.roots);
     if bodies.is_empty() {
@@ -464,7 +464,11 @@ pub(super) fn joined(bodies: Vec<Body>) -> Vec<Body> {
         let left = one_by_one(lumps.as_deref().unwrap_or(pieces));
         if std::env::var_os("PG_FRAME_TRACE").is_some() {
             let at_once = lumps.as_ref().map_or("failed".to_owned(), |l| format!("{} lumps", l.len()));
-            eprintln!("WAIT   in that: {} beads whose boxes meet: united at once {at_once}, one by one {} bodies", pieces.len(), left.len());
+            solidcraft_geom::note!(
+                "WAIT   in that: {} beads whose boxes meet: united at once {at_once}, one by one {} bodies",
+                pieces.len(),
+                left.len()
+            );
         }
         Some(left)
     });

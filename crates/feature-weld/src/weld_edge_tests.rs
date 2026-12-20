@@ -141,12 +141,14 @@ fn a_sharp_corner_runs_the_cap_on_to_its_mitre() {
             check(&sharp.body, "sharp corner");
             assert_eq!(sharp.body.lumps().unwrap().len(), 1);
             // the same corners, each saying how its cap was built: a mitre here, a wrap in `edge_weld`
+            // (each corner's place, for the Weld panel to draw, is told beside it)
             let turns = |e: &Edge, corner: EdgeCorner| -> Vec<SeamNotice> {
                 e.notices
                     .iter()
+                    .filter(|n| !matches!(n, EdgeNotice::Corner { .. }))
                     .map(|n| match *n {
                         EdgeNotice::Path(t, c) if c == corner => t,
-                        other => panic!("{other:?} is not a corner built {corner:?}"),
+                        ref other => panic!("{other:?} is not a corner built {corner:?}"),
                     })
                     .collect()
             };
@@ -210,7 +212,7 @@ fn each_corner_turns_as_its_own_point_asks() {
     let one = EdgeCorners { all: EdgeCorner::Wrap, at: vec![([0.0, 30.0, 0.0], EdgeCorner::Material)] };
     let mixed = edge_weld_cornered(&weld, [EdgeEnd::Square; 2], one).unwrap();
     check(&mixed.body, "one corner sharp");
-    let more = (2.0 * FRAC_PI_4.tan() - FRAC_PI_2) * outer_moment(face);
+    let more = (2.0 * FRAC_PI_4.det_tan() - FRAC_PI_2) * outer_moment(face);
     close(volume(&mixed.body) - volume(&wrap.body), more, 1e-6, "one sharp corner against all wrapped");
     let told: Vec<[f64; 3]> = mixed
         .notices
@@ -507,7 +509,7 @@ fn an_inside_corner_or_a_joint_naming_a_third_part_is_refused() {
 fn quarter_turn(w: f64, h: f64) -> f64 {
     let c = w / 2.0;
     let r = (c * c + h * h) / (2.0 * h);
-    FRAC_PI_2 * (2.0 * c.powi(3) / 3.0 - segment(w, h) * (r - h))
+    FRAC_PI_2 * (2.0 * c.det_powi(3) / 3.0 - segment(w, h) * (r - h))
 }
 
 /// The runs of an edge weld on plates at x 0..3 and 3..6 (y 0..30, z -15..0), along the flush

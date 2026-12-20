@@ -13555,10 +13555,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && app.dialog.is_none()
             && crate::sketch_view::active_sketch(app).is_none()
             && let Some(Hit::Face { body, index, point }) = app.viewport.hover.clone()
+            && !crate::edit_in_place::double_click_face(app, &body)
         {
-            if !crate::edit_in_place::double_click_face(app, &body) {
-                app.edit_feature_of_face(&body, index, point);
-            }
+            app.edit_feature_of_face(&body, index, point);
         }
         // Double-click a construction plane, axis or point: open its editor, as its row in the
         // History does. The origin planes, axes and points have none. A sketch open in any view keeps it from
@@ -15889,7 +15888,7 @@ fn paint_weld_spot(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
     let ring: Vec<Pos2> = (0..SIDES)
         .filter_map(|k| {
             let turn = std::f64::consts::TAU * k as f64 / SIDES as f64;
-            let (c, s) = (r * turn.cos(), r * turn.sin());
+            let (c, s) = (r * turn.det_cos(), r * turn.det_sin());
             proj.to_screen(Vec3::new(at[0] + c * u[0] + s * v[0], at[1] + c * u[1] + s * v[1], at[2] + c * u[2] + s * v[2]))
         })
         .collect();

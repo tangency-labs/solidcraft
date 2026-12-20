@@ -52,6 +52,7 @@
 //!
 //! Joints along free-form curves (a spline edge) are refused as not built yet.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, PI, TAU};
 
 use cad_values::Plane;
@@ -616,7 +617,7 @@ fn wedge(p: [f64; 3], t: [f64; 3], normals: [[f64; 3]; 2], half: f64, r: f64) ->
         return None;
     }
     // the angle the two outer sides share
-    let angle = PI - dot(n0, n1).clamp(-1.0, 1.0).acos();
+    let angle = PI - dot(n0, n1).clamp(-1.0, 1.0).det_acos();
     if angle <= SQUARE {
         return None;
     }

@@ -6,6 +6,7 @@
 //! round on top in one piece, its corners wrapped (T264); beads along joints over a thick and a
 //! thin part, each gap refused by its own limit and all grown by one silent band.
 
+use cad_geom::det::DetMath;
 use std::f64::consts::SQRT_2;
 
 use solidcraft_geom::prelude::*;
@@ -152,12 +153,12 @@ fn a_leg_past_its_face_s_oblique_end_is_trimmed_along_it() {
     let plate = transform_matrix(&cuboid([-4.0, -60.0, 0.0], [4.0, 60.0, 40.0]), turn).unwrap();
     let p = [cuboid([-30.0, -30.0, -5.0], [30.0, 30.0, 0.0]), plate];
     let j = joint(&p, DEFAULT_REACH_MM);
-    let length = 60.0 / 30f64.to_radians().cos();
+    let length = 60.0 / 30f64.to_radians().det_cos();
     assert!((Vec3::from(j.path[0]).dist(Vec3::from(j.path[1])) - length).abs() < 1e-6, "{:?}", j.path);
     let w = weld(&p, &j, &iso()).unwrap();
     let v = validity(&w.body);
     assert!(v.record.is_ok() && matches!(v.smlib, Some(SmlibCheck::Valid)), "{v:?}");
-    let want = 18.0 * length - 30f64.to_radians().tan() * 18.0 * 2.0;
+    let want = 18.0 * length - 30f64.to_radians().det_tan() * 18.0 * 2.0;
     let got = w.body.volume_at(1e-9).unwrap();
     assert!((got - want).abs() <= 1e-6 * want, "volume {got} against {want}");
 }
@@ -210,12 +211,12 @@ fn a_leg_past_its_rising_face_s_leaning_end_is_trimmed_along_it() {
     let web = boolean(&leaning, &cuboid([-60.0, -60.0, -40.0], [60.0, 60.0, 0.0]), BoolOp::Cut).unwrap().unwrap();
     let p = [cuboid([-30.0, -30.0, -5.0], [30.0, 30.0, 0.0]), web];
     let j = joint(&p, DEFAULT_REACH_MM);
-    let length = 40.0 / 30f64.to_radians().cos();
+    let length = 40.0 / 30f64.to_radians().det_cos();
     assert!((Vec3::from(j.path[0]).dist(Vec3::from(j.path[1])) - length).abs() < 1e-6, "{:?}", j.path);
     let w = weld(&p, &j, &iso()).unwrap();
     let v = validity(&w.body);
     assert!(v.record.is_ok() && matches!(v.smlib, Some(SmlibCheck::Valid)), "{v:?}");
-    let want = 18.0 * length - 30f64.to_radians().tan() * 18.0 * 2.0;
+    let want = 18.0 * length - 30f64.to_radians().det_tan() * 18.0 * 2.0;
     let got = w.body.volume_at(1e-9).unwrap();
     assert!((got - want).abs() <= 1e-6 * want, "volume {got} against {want}");
 }
@@ -238,7 +239,7 @@ fn an_obtuse_corner_at_a_leaning_plate_s_flat_cut_foot_builds() {
         })
         .unwrap();
     let w = weld(&p, &j, &iso()).unwrap_or_else(|e| panic!("{e}"));
-    let (got, want) = (w.body.volume_at(1e-9).unwrap(), 6.0 * 6.0 / 2.0 * (90f64.to_radians() + lean).sin() * 40.0);
+    let (got, want) = (w.body.volume_at(1e-9).unwrap(), 6.0 * 6.0 / 2.0 * (90f64.to_radians() + lean).det_sin() * 40.0);
     assert!((got - want).abs() <= 1e-6 * want, "volume {got} against {want}");
 }
 

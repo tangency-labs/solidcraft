@@ -1,6 +1,7 @@
 //! Local Weld form; the dialog adapter saves its settings and supported symbol through commands.
 //! The hidden public module is solely the native preview's entry point.
 
+use cad_geom::det::DetMath;
 use egui::{Rect, Ui};
 use solidcraft_theme::Tokens;
 
@@ -669,10 +670,7 @@ impl WeldPanelState {
     /// The weld types whose bead From/To cuts (6a); a fillet closed round its joint too, laid
     /// from where its ring starts (#24180 W10).
     pub fn extent_built(&self) -> bool {
-        match self.weld_type {
-            WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Seam => true,
-            _ => false,
-        }
+        matches!(self.weld_type, WeldType::Fillet | WeldType::Butt | WeldType::Edge | WeldType::Seam)
     }
 
     /// The weld types whose tacks or spots are numbered for Instances to skip, with no row of
@@ -760,7 +758,7 @@ impl WeldPanelState {
         let [start, length] = spans[k].1;
         let low = k.checked_sub(1).map_or(0.0, |j| spans[j].1[0] + spans[j].1[1]);
         // the last one's room ends at the path's end (a row over corners: its whole length)
-        let run_end = || self.path_length.unwrap_or_else(|| (0..3).map(|k| (run[1][k] - run[0][k]).powi(2)).sum::<f64>().sqrt());
+        let run_end = || self.path_length.unwrap_or_else(|| (0..3).map(|k| (run[1][k] - run[0][k]).det_powi(2)).sum::<f64>().sqrt());
         let high = spans.get(k + 1).map_or_else(run_end, |(_, s)| s[0]);
         Some(SectionSpan { run: *run, start, length, room: [low, high], of: row.len() })
     }

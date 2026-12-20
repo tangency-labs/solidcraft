@@ -3,6 +3,7 @@
 //! of the design, never saved. Hiding a weld (its eye in the Welds folder) is not saved either.
 //! A weld converted to bodies (`weld.to_bodies`) draws none: its bodies are copies, saved as any.
 use crate::Session;
+use cad_geom::det::DetMath;
 use solidcraft_doc::kernel::Body;
 use solidcraft_doc::weld::{WeldPick, WeldSettings};
 use solidcraft_doc::weld_build::{BuiltWeld, WeldBuildRefusal, WeldNotice, WeldTask};
@@ -379,7 +380,7 @@ pub fn in_unit(text: &str, unit: &str, mm_per_unit: f64) -> String {
         return text.to_owned();
     }
     // one more place per tenfold (an inch's 25.4 mm: one)
-    let more = [1.0, 2.0, 3.0, 4.0].iter().filter(|&&p| mm_per_unit >= 10f64.powf(p - 0.5)).count();
+    let more = [1.0, 2.0, 3.0, 4.0].iter().filter(|&&p| mm_per_unit >= 10f64.det_powf(p - 0.5)).count();
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(at) = rest.find(" mm") {

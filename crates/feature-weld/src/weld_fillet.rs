@@ -970,7 +970,7 @@ fn nearest_straight(each: &[JointRead], at: [[f64; 3]; 2], reach: f64) -> Option
 
 /// Whether a path with ends `[a, b]` closes: its ends within `reach`.
 fn closes([a, b]: [[f64; 3]; 2], reach: f64) -> bool {
-    (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt() <= reach
+    (0..3).map(|i| (a[i] - b[i]).det_powi(2)).sum::<f64>().sqrt() <= reach
 }
 
 /// The start of a row round a closed path chosen afresh at its start `at` (#24180 W10), for the

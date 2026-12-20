@@ -548,7 +548,7 @@ pub(crate) fn moved(wall: &[Seg2], up: Vec2) -> Vec<Seg2> {
 /// J's, its lowest point on the root face's top edge).
 fn prepared_wall(g: f64, depth: f64, c: f64, flank: f64, radius: Option<f64>) -> Result<Vec<Seg2>> {
     let land = Vec2::new(g, c - depth);
-    let (sin, cos) = flank.sin_cos();
+    let (sin, cos) = flank.det_sin_cos();
     let up = Vec2::new(sin, cos);
     let mut wall = match radius {
         None => vec![Seg2::Line { a: land + up * (-land.y / cos), b: land }],
@@ -758,13 +758,13 @@ impl EndShape {
         let out = match *section {
             FloatSection::Fillet { angle, flip_side, flip_up, .. } => {
                 let (side, lift) = (if flip_side { -1.0 } else { 1.0 }, if flip_up { -1.0 } else { 1.0 });
-                Vec2::new(side * (angle / 2.0).cos(), lift * (angle / 2.0).sin())
+                Vec2::new(side * (angle / 2.0).det_cos(), lift * (angle / 2.0).det_sin())
             }
             FloatSection::Groove { depth_normal, .. } => depth_normal.unwrap_or(Vec2::new(0.0, 1.0)),
         };
         // the arcs of a face read to a hundredth, added so none of it is missed
         const SAGITTA: f64 = 0.01;
-        let far = region.outer.segs.iter().flat_map(|s| s.polyline(SAGITTA)).map(|p| p.x.hypot(p.y)).fold(0.0, f64::max);
+        let far = region.outer.segs.iter().flat_map(|s| s.polyline(SAGITTA)).map(|p| p.x.det_hypot(p.y)).fold(0.0, f64::max);
         Ok(Self { out, low: -reach(region, Vec2::new(-out.x, -out.y))?, high: reach(region, out)?, reach: far + SAGITTA })
     }
 }
@@ -980,7 +980,7 @@ pub fn float_layer(path: &[PathSeg], up: [f64; 3], thickness: f64) -> Result<Bod
                 let (c, from) = (flat(center)?, flat(a)? - flat(center)?);
                 // the arc's turn seen from the layer's side: against it, the other way
                 let toward = axis.x * n.x + axis.y * n.y + axis.z * n.z;
-                Seg2::Arc { center: c, radius: len(a - center), start: from.y.atan2(from.x), sweep: angle * toward.signum() }
+                Seg2::Arc { center: c, radius: len(a - center), start: from.y.det_atan2(from.x), sweep: angle * toward.signum() }
             }
             PathSeg::Curve { .. } | PathSeg::Bezier(_) => return Err(FloatRefusal::Invalid("a free curve left in a weld's path")),
         };
@@ -1001,7 +1001,7 @@ fn mirrored(wall: &[Seg2], sx: f64, sy: f64) -> Vec<Seg2> {
         .map(|&seg| match seg {
             Seg2::Line { a, b } => Seg2::Line { a: m(a), b: m(b) },
             Seg2::Arc { center, radius, start, sweep } => {
-                Seg2::Arc { center: m(center), radius, start: (sy * start.sin()).atan2(sx * start.cos()), sweep: sweep * sx * sy }
+                Seg2::Arc { center: m(center), radius, start: (sy * start.det_sin()).det_atan2(sx * start.det_cos()), sweep: sweep * sx * sy }
             }
             other => other,
         })

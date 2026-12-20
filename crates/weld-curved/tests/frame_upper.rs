@@ -165,8 +165,8 @@ fn write_corner(
     let (lo, hi) = (centre.map(|x| x - half), centre.map(|x| x + half));
     let window = box_solid(lo.into(), hi.into()).map_err(|e| e.to_string())?;
     let within = |body: &Body| boolean(body, &window, BoolOp::Intersect).ok().flatten();
-    let cut_parts: Vec<Body> = parts.iter().filter_map(|(_, part)| within(*part)).collect();
-    let cut_beads: Vec<(usize, Body)> = beads.iter().filter_map(|(root, bead)| Some((*root, within(*bead)?))).collect();
+    let cut_parts: Vec<Body> = parts.iter().filter_map(|(_, part)| within(part)).collect();
+    let cut_beads: Vec<(usize, Body)> = beads.iter().filter_map(|(root, bead)| Some((*root, within(bead)?))).collect();
     if cut_beads.is_empty() {
         return Err("no bead in the box".to_string());
     }

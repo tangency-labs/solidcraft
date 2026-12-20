@@ -2275,7 +2275,7 @@ pub fn build_floating(s: &WeldSettings, path: FloatPath) -> Result<BuiltWeld> {
             let legs = match fillet_size(s)? {
                 FilletSize::Legs(legs) => legs,
                 // equal legs z about the angle θ have the throat z cos(θ / 2)
-                FilletSize::Throat(a) => [a / (angle / 2.0).cos(); 2],
+                FilletSize::Throat(a) => [a / (angle / 2.0).det_cos(); 2],
             };
             vec![FloatSection::Fillet { legs, angle, flip_side, flip_up: s.flip_up }]
         }
@@ -3493,7 +3493,7 @@ struct Sector {
 fn free_sector(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(&str, &Body)]) -> Option<Sector> {
     let (na, nb) = (on[0].2, on[1].2);
     let t = cross(na, nb);
-    if dot(t, t).sqrt() < 5.0_f64.to_radians().sin() {
+    if dot(t, t).sqrt() < 5.0_f64.to_radians().det_sin() {
         return None;
     }
     let t = vunit(t)?;
@@ -3507,7 +3507,7 @@ fn free_sector(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[
     let v = cross(t, u);
     let ray = |k: usize| {
         let angle = std::f64::consts::TAU * k as f64 / SECTOR_RAYS as f64;
-        vadd(vscale(u, angle.cos()), vscale(v, angle.sin()))
+        vadd(vscale(u, angle.det_cos()), vscale(v, angle.det_sin()))
     };
     let ends: Vec<Vec3> = (0..SECTOR_RAYS).map(|k| vadd(root, vscale(ray(k), SECTOR_REACH)).into()).collect();
     // the part holding each ray's end (none: free)
@@ -3614,7 +3614,7 @@ fn bar_ends(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: 
         // (shortcut: straight sides, exact for a flat face; a convex or concave face leaves the
         // hips a little low or proud, fit its arc here if that shows)
         let top = on_end.min(2.0 * radius);
-        let half = (radius * radius - (top - radius).powi(2)).max(0.0).sqrt();
+        let half = (radius * radius - (top - radius).det_powi(2)).max(0.0).sqrt();
         if top <= 1e-6 {
             continue;
         }
@@ -4311,7 +4311,7 @@ fn spans_of<'a>(edges: impl IntoIterator<Item = (usize, &'a [[f64; 3]])>, body: 
         let center = vadd(a, vscale(vadd(vscale(cross(uxw, u), dot(w, w)), vscale(cross(w, uxw), dot(u, u))), 1.0 / d));
         let turn = |from: [f64; 3], to: [f64; 3]| {
             let (p, q) = (flat(vsub(from, center)), flat(vsub(to, center)));
-            dot(cross(p, q), m).atan2(dot(p, q))
+            dot(cross(p, q), m).det_atan2(dot(p, q))
         };
         let (half, rest) = (turn(a, mid), turn(mid, b));
         if half * rest <= 0.0 {
@@ -4381,7 +4381,7 @@ fn around_run(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<SweptRun> {
             Span::Line(_, b) => b,
             Span::Arc { a, center, angle } => vadd(center, rotate_about_m(vsub(a, center), m, angle)),
         };
-        let angle = dot(cross(on, next.1), m).atan2(dot(on, next.1));
+        let angle = dot(cross(on, next.1), m).det_atan2(dot(on, next.1));
         if angle.abs() > 1e-6 {
             if !one_way(angle) {
                 return None;
@@ -4538,7 +4538,7 @@ fn arc_about(a: Vec3, center: [f64; 3], m: [f64; 3], angle: f64) -> solidcraft_k
 
 /// `v` turned by `angle` about the unit `m` (right hand).
 fn rotate_about_m(v: [f64; 3], m: [f64; 3], angle: f64) -> [f64; 3] {
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.det_sin_cos();
     vadd(vadd(vscale(v, c), vscale(cross(m, v), s)), vscale(m, dot(m, v) * (1.0 - c)))
 }
 
@@ -4777,7 +4777,7 @@ fn fillet_side(
                 .enumerate()
                 .filter_map(|(i, (pick, made))| {
                     let (_, on) = joint_faces(pick, parts)?;
-                    let angle = std::f64::consts::PI - dot(on[0].2, on[1].2).clamp(-1.0, 1.0).acos();
+                    let angle = std::f64::consts::PI - dot(on[0].2, on[1].2).clamp(-1.0, 1.0).det_acos();
                     crate::weld_fillet::concavity_told(family, level, own, scaled(made.as_ref()?.1), face, angle, i + 1).map(WeldNotice::Fillet)
                 })
                 .collect();
@@ -5753,7 +5753,7 @@ fn ring_joint(pair: [[f64; 3]; 2], on: [(usize, usize, [f64; 3]); 2], parts: &[(
     // box is not a ring: at 0.02 up, its foot answered all the way round, pg2-5c)
     for k in 0..8 {
         let angle = std::f64::consts::TAU * f64::from(k) / 8.0;
-        let radial = vadd(vscale(y, angle.cos()), vscale(z, angle.sin()));
+        let radial = vadd(vscale(y, angle.det_cos()), vscale(z, angle.det_sin()));
         let foot = vadd(centre, vscale(radial, radius));
         if !touches(flat, vadd(foot, vscale(radial, out * 0.02))) || !touches(round, vadd(foot, vscale(n, 2.0 * TOUCH))) {
             return None;
@@ -6008,7 +6008,7 @@ fn quick_fillet(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, fa
             // all the way round: each leg lies on its part
             for k in 0..8 {
                 let angle = std::f64::consts::TAU * f64::from(k) / 8.0;
-                let radial = vadd(vscale(ring.y, angle.cos()), vscale(ring.z, angle.sin()));
+                let radial = vadd(vscale(ring.y, angle.det_cos()), vscale(ring.z, angle.det_sin()));
                 let foot = vadd(ring.centre, vscale(radial, ring.radius));
                 if !touches(flat, vadd(foot, vscale(radial, ring.out * (on_flat + run) * 0.98)))
                     || !touches(round, vadd(foot, vscale(ring.n, (on_round + run) * 0.98)))
@@ -6560,7 +6560,7 @@ fn fused_roots(
         let y = cross(along, ta);
         let toes = [Vec2::new(z1, 0.0), Vec2::new(z2 * dot(tb, ta), z2 * dot(tb, y))];
         let (dx, dy) = (toes[1].x - toes[0].x, toes[1].y - toes[0].y);
-        let chord = dx.hypot(dy);
+        let chord = dx.det_hypot(dy);
         if chord < 1e-6 {
             return Err(NOT_DRAWN);
         }

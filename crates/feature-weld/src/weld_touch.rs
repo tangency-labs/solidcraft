@@ -8,6 +8,7 @@
 //! rims. A point too near a rim to tell, and any part with another kind of face, is the kernel's
 //! to answer.
 
+use cad_geom::det::DetMath;
 use std::sync::OnceLock;
 
 use solidcraft_geom::Vec3Geom as _;
@@ -156,7 +157,7 @@ impl Face {
         };
         let place = |q: Vec3| match round {
             None => ((q - p).dot(side), (q - p).dot(ahead)),
-            Some((o, out)) => ((q - o).dot(side).atan2((q - o).dot(out)), (q - p).dot(ahead)),
+            Some((o, out)) => ((q - o).dot(side).det_atan2((q - o).dot(out)), (q - p).dot(ahead)),
         };
         let mut inside = false;
         for rim in &self.rims {

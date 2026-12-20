@@ -173,6 +173,7 @@ pub(crate) fn leg_edge(surf: &Surf, on: Vec3, tan: Vec3, from: Vec3, to: Vec3, t
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// A quarter of a circle of radius 19 in 24 pieces stays within a micrometre of its cylinder.
     #[test]
@@ -180,7 +181,7 @@ mod tests {
         let surf = Surf::Cylinder { origin: Vec3::ZERO, axis: Vec3::Z, radius: 19.0, out: 1.0 };
         let h = std::f64::consts::FRAC_PI_2 / 24.0;
         let at = |i: usize| {
-            let (s, c) = (h * i as f64).sin_cos();
+            let (s, c) = (h * i as f64).det_sin_cos();
             (Vec3::new(19.0 * c, 19.0 * s, 0.0), Vec3::new(-19.0 * s, 19.0 * c, 0.0))
         };
         let (points, rates): (Vec<Vec3>, Vec<Vec3>) = (0..=24).map(at).unzip();
@@ -199,7 +200,7 @@ mod tests {
         let surf = Surf::Cylinder { origin: Vec3::ZERO, axis: Vec3::Z, radius: 19.0, out: 1.0 };
         let h = std::f64::consts::FRAC_PI_2 / 4.0;
         let at = |i: usize| {
-            let (s, c) = (h * i as f64).sin_cos();
+            let (s, c) = (h * i as f64).det_sin_cos();
             (Vec3::new(19.0 * c, 19.0 * s, 0.0), Vec3::new(-s, c, 0.0) * (0.3 + i as f64))
         };
         let (points, mut rates): (Vec<Vec3>, Vec<Vec3>) = (0..=4).map(at).unzip();
@@ -219,8 +220,8 @@ mod tests {
         assert_eq!((ctrl.len(), ctrl[1], ctrl[3]), (7, points[0], points[0]));
         // Unevenly spaced, a smooth chain leaves each point as fast as it reaches it (the arms
         // either side are one length); each piece's own arms do not.
-        let uneven: Vec<Vec3> = [0.0_f64, 0.1, 0.4, 0.5].iter().map(|a| Vec3::new(19.0 * a.cos(), 19.0 * a.sin(), 0.0)).collect();
-        let turning: Vec<Vec3> = [0.0_f64, 0.1, 0.4, 0.5].iter().map(|a| Vec3::new(-a.sin(), a.cos(), 0.0)).collect();
+        let uneven: Vec<Vec3> = [0.0_f64, 0.1, 0.4, 0.5].iter().map(|a| Vec3::new(19.0 * a.det_cos(), 19.0 * a.det_sin(), 0.0)).collect();
+        let turning: Vec<Vec3> = [0.0_f64, 0.1, 0.4, 0.5].iter().map(|a| Vec3::new(-a.det_sin(), a.det_cos(), 0.0)).collect();
         let jump = |smooth: bool| {
             let EdgeSpec::Chain { ctrl, .. } = fair(&uneven, &turning, smooth).unwrap() else { panic!() };
             ((ctrl[3] - ctrl[2]).len() - (ctrl[4] - ctrl[3]).len()).abs()
@@ -242,7 +243,7 @@ mod tests {
         assert!(off_surface(&edge, &surf) <= 1e-7);
         assert!(ctrl.iter().all(|p| (*p - from).dot(lean).abs() < 1e-9));
         assert_eq!(ends(&edge), Some((from, to)));
-        let level = Vec3::new(19.0 * 0.2_f64.cos(), 19.0 * 0.2_f64.sin(), 3.0);
+        let level = Vec3::new(19.0 * 0.2_f64.det_cos(), 19.0 * 0.2_f64.det_sin(), 3.0);
         assert!(matches!(leg_edge(&surf, from, Vec3::Z, from, level, 1e-7), Some(EdgeSpec::Arc { .. })));
         let up = Vec3::new(19.0, 0.0, 7.0);
         assert!(matches!(leg_edge(&surf, from, Vec3::Y, from, up, 1e-7), Some(EdgeSpec::Line { .. })));

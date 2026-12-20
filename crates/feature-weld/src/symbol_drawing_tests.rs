@@ -858,7 +858,7 @@ fn flare_grooves_are_quarter_rounds_curving_away_from_the_root() {
                 .iter()
                 .map(|&(center, radius, start, sweep)| {
                     assert!(center.y.abs() < 1e-12 && (sweep.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{kind:?} in {c:?}");
-                    let at = |t: f64| Vec2::new(center.x + radius * t.cos(), center.y + radius * t.sin());
+                    let at = |t: f64| Vec2::new(center.x + radius * t.det_cos(), center.y + radius * t.det_sin());
                     let (a, b) = (at(start), at(start + sweep));
                     let (foot, top) = if a.y.abs() < 1e-9 { (a, b) } else { (b, a) };
                     assert!(foot.y.abs() < 1e-9 && (top.y.abs() - radius).abs() < 1e-9 && (top.x - center.x).abs() < 1e-9, "{kind:?} in {c:?}");

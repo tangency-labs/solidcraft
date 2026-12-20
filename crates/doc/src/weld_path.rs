@@ -177,7 +177,7 @@ pub fn wire_tangent_chain(sketch: &solidcraft_sketch::Sketch, start: &str, toler
         loop {
             let carries_on = |(id, [a, b]): &(&str, [WireEnd; 2])| {
                 let on = |p: &WireEnd| p.0.dist(end.0) <= MEETS && p.1.dist(-end.1) <= straight;
-                let far = if on(a) { b } else { Some(a).filter(|_| on(b))? };
+                let far = if on(a) { b } else { on(b).then_some(a)? };
                 (!chain.iter().any(|c| c == id)).then(|| (id.to_string(), *far))
             };
             let next: Vec<(String, WireEnd)> = others.iter().filter_map(carries_on).collect();
@@ -218,7 +218,7 @@ mod tests {
         let chain = |id: &str| wire_tangent_chain(&sketch, id, tolerance);
         assert_eq!(chain(&line), [line.clone(), arc.clone()]);
         assert_eq!(chain(&arc), [arc.clone(), line.clone()]);
-        assert_eq!(chain(&spline), [spline.clone()], "a corner ends it");
+        assert_eq!(chain(&spline), std::slice::from_ref(&spline), "a corner ends it");
         assert_eq!(chain("none"), ["none"], "an unknown curve alone");
 
         let segs = |id: &str| {

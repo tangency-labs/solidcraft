@@ -73,11 +73,11 @@ fn fit3(rows: &[[f64; 3]], y: &[f64]) -> Option<[f64; 3]> {
         if !(lead[i].abs() > 1e-12) {
             return None;
         }
-        for k in 0..3 {
+        for (k, row) in a.iter_mut().enumerate() {
             if k != i {
-                let f = a[k][i] / lead[i];
-                for j in i..4 {
-                    a[k][j] -= f * lead[j];
+                let f = row[i] / lead[i];
+                for (x, l) in row[i..].iter_mut().zip(&lead[i..]) {
+                    *x -= f * l;
                 }
             }
         }

@@ -225,7 +225,7 @@ fn a_tack_across_a_root_gap_is_the_slab_of_the_dome_between_the_faces() {
     let tacks = tack_weld(&joint, &TackPlacement::Count { count: 1, length: L }).unwrap();
     // the ellipsoid's section at x across the gap is an ellipse of area π (L/2) r (1 - x²/r²)
     let r = RADIUS;
-    near(vol(&tacks.bodies[0]), PI * (L / 2.0) * r * (g - g.powi(3) / (12.0 * r * r)), "the tack in the gap");
+    near(vol(&tacks.bodies[0]), PI * (L / 2.0) * r * (g - g.det_powi(3) / (12.0 * r * r)), "the tack in the gap");
 }
 
 #[test]

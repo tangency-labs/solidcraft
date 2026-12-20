@@ -99,7 +99,7 @@ mod tests {
     #[test]
     fn a_face_on_a_cylinder_looks_into_its_part() {
         let surf = Surf::Cylinder { origin: Vec3::ZERO, axis: Vec3::Z, radius: 19.0, out: 1.0 };
-        let at = |angle: f64, z: f64| Vec3::new(19.0 * angle.cos(), 19.0 * angle.sin(), z);
+        let at = |angle: f64, z: f64| Vec3::new(19.0 * angle.det_cos(), 19.0 * angle.det_sin(), z);
         let arc = |a: f64, b: f64, z: f64| EdgeSpec::Arc { a: at(a, z), b: at(b, z), mid: at(0.5 * (a + b), z) };
         let line = |a: Vec3, b: Vec3| EdgeSpec::Line { a, b };
         let edges = vec![arc(0.2, 0.6, 0.0), line(at(0.6, 0.0), at(0.6, 4.0)), arc(0.6, 0.2, 4.0), line(at(0.2, 4.0), at(0.2, 0.0))];

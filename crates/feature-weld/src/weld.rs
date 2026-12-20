@@ -1,6 +1,7 @@
 //! Saved weld graphics: manufacturing settings and optional symbols, never features or bodies.
 use crate::symbol_drawing::{MAX_DIMENSION_MM, MIN_DIMENSION_MM, Weld};
 use crate::weld_tolerance::{Band, Deviation, Family, Joint, Level, Sizes, tolerance};
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 pub const MAX_WELDS: usize = 1000;
@@ -682,7 +683,7 @@ impl WeldSettings {
         // placed by clicks is seldom that even, by a pattern or a sketch it is exact
         const EVEN_MM: f64 = 0.01;
         let points: Vec<[f64; 3]> = self.picks.get("point")?.iter().filter_map(|p| p.point).collect();
-        let apart = |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        let apart = |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).det_powi(2) + (a[1] - b[1]).det_powi(2) + (a[2] - b[2]).det_powi(2)).sqrt();
         let (first, last) = (*points.first()?, *points.last()?);
         let pitch = apart(first, *points.get(1)?);
         let n = points.len();

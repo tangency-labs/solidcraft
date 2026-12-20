@@ -371,7 +371,7 @@ fn start_telling(world: Arc<ModelState>, items: &[Sel]) -> Option<Slot<Option<&'
         let started = web_time::Instant::now();
         let told = solidcraft_engine::doc::weld_build::weld_type_for(&parts, &picks);
         if std::env::var_os("PG_FRAME_TRACE").is_some() {
-            eprintln!("APP weld type told in {:.2} s", started.elapsed().as_secs_f64());
+            solidcraft_engine::note!("APP weld type told in {:.2} s", started.elapsed().as_secs_f64());
         }
         told
     }))

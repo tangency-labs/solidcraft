@@ -1512,7 +1512,7 @@ fn meeting(a: &EdgeRun, ea: usize, b: &EdgeRun, eb: usize, corner: EdgeCorner) -
         return Ok(Meeting::Apart);
     }
     let axis = if side > 0.0 { along } else { scale(along, -1.0) };
-    let angle = sine.atan2(dot(na, nb));
+    let angle = sine.det_atan2(dot(na, nb));
     let base = add(at, scale(na, lift));
     if corner == EdgeCorner::Material {
         return sharp([(&a.edge.body, end_a, out_a), (&b.edge.body, end_b, out_b)], base, axis);

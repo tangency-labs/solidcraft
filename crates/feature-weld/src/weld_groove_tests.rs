@@ -547,7 +547,7 @@ fn a_y_groove_is_filled_flat_along_the_whole_joint() {
 /// its real width (p15).
 #[test]
 fn a_v_groove_s_fill_is_g_h_plus_h_squared_tan_beta() {
-    let t = 30.0_f64.to_radians().tan();
+    let t = 30.0_f64.to_radians().det_tan();
     let top = 1.0 + 6.0 * t;
     let left = plate(&[(-40.0, 0.0), (-40.0, -6.0), (-1.0, -6.0), (-top, 0.0)]);
     let right = plate(&[(top, 0.0), (1.0, -6.0), (40.0, -6.0), (40.0, 0.0)]);

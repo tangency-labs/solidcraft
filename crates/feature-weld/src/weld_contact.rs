@@ -18,6 +18,7 @@
 //! and is cut back where its part curves away so far that the face would run through it.
 //! The older loft and boolean builders remain available to the local comparison probes.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::Vec3Geom;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::bead::End;
@@ -197,7 +198,7 @@ fn close(a: [f64; 3], b: [f64; 3]) -> bool {
 /// The angle between `a` and `b` (radians); none where either has no length.
 fn turn(a: [f64; 3], b: [f64; 3]) -> f64 {
     match (unit(a), unit(b)) {
-        (Some(a), Some(b)) => dot(a, b).clamp(-1.0, 1.0).acos(),
+        (Some(a), Some(b)) => dot(a, b).clamp(-1.0, 1.0).det_acos(),
         _ => 0.0,
     }
 }
@@ -280,7 +281,10 @@ fn stations(curve: &EdgeCurve) -> Option<Vec<([f64; 3], [f64; 3])>> {
             // estimate as well as turn and span, even on concave stock
             // where the inside-only refinement sees no penetration.
             Some(&(q, u))
-                if i < steps && turn(u, t) <= TURN && length(sub(p, q)) < MAX_GAP && 0.5 * length(sub(p, q)) * (0.25 * turn(u, t)).tan() <= DIP => {}
+                if i < steps
+                    && turn(u, t) <= TURN
+                    && length(sub(p, q)) < MAX_GAP
+                    && 0.5 * length(sub(p, q)) * (0.25 * turn(u, t)).det_tan() <= DIP => {}
             _ => kept.push((p, t)),
         }
     }
@@ -367,7 +371,7 @@ fn resolve(parts: &[&Body], touches: &[crate::weld_touch::Touch<'_>], e: Contact
     if sign[0] * dot(d1, nw) < 0.0 || sign[1] * dot(d2, nb) < 0.0 {
         return Err(format!("{name}: {OUTSIDE_CORNER}"));
     }
-    let angle = (sign[0] * sign[1] * dot(d1, d2)).clamp(-1.0, 1.0).acos();
+    let angle = (sign[0] * sign[1] * dot(d1, d2)).clamp(-1.0, 1.0).det_acos();
     if !(ANGLE_RANGE[0]..=ANGLE_RANGE[1]).contains(&angle) {
         return Err(format!("{name}: no corner, the faces open at {:.0} degrees", angle.to_degrees()));
     }
@@ -633,7 +637,7 @@ fn node_on_seat(
         let nw = normal(rest, line.wall, p).ok_or("no normal on the wall")?;
         let d1 = scale(unit(cross(nb, t)).ok_or("the face below does not cross the line")?, line.sign[0]);
         let d2 = scale(unit(cross(nw, t)).ok_or("the wall does not cross the line")?, line.sign[1]);
-        let angle = dot(d1, d2).clamp(-1.0, 1.0).acos();
+        let angle = dot(d1, d2).clamp(-1.0, 1.0).det_acos();
         if !(ANGLE_RANGE[0]..=ANGLE_RANGE[1]).contains(&angle) {
             return Err(format!("no corner: the faces open at {:.2} degrees", angle.to_degrees()));
         }
@@ -846,7 +850,7 @@ fn face_reach(path: &[Vec2], from: Vec2) -> usize {
 /// in `n` even pieces from the root, the root left out.
 fn resampled(path: &[Vec2], k: usize, n: usize, share: f64) -> Vec<Vec2> {
     let line = &path[..=k.min(path.len() - 1)];
-    let lens: Vec<f64> = line.windows(2).map(|w| (w[1].x - w[0].x).hypot(w[1].y - w[0].y)).collect();
+    let lens: Vec<f64> = line.windows(2).map(|w| (w[1].x - w[0].x).det_hypot(w[1].y - w[0].y)).collect();
     let total: f64 = share * lens.iter().sum::<f64>();
     (1..=n)
         .map(|i| {
@@ -923,8 +927,8 @@ fn face_turn(out: &[Vec2], back: &[Vec2]) -> f64 {
     let before = |leg: &[Vec2]| leg.iter().rev().nth(1).copied().unwrap_or(root);
     let dot2 = |from: Vec2, p: Vec2, q: Vec2| (p.x - from.x) * (q.x - from.x) + (p.y - from.y) * (q.y - from.y);
     // the flat face's angle with each part at its toe: under 0 where the part rises past the chord
-    let at_a = cross2(a, b, before(out)).atan2(dot2(a, b, before(out)));
-    let at_b = cross2(b, before(back), a).atan2(dot2(b, before(back), a));
+    let at_a = cross2(a, b, before(out)).det_atan2(dot2(a, b, before(out)));
+    let at_b = cross2(b, before(back), a).det_atan2(dot2(b, before(back), a));
     (MIN_TOE - at_a.min(at_b)).clamp(0.0, MAX_CROWN)
 }
 
@@ -933,15 +937,15 @@ fn face_turn(out: &[Vec2], back: &[Vec2]) -> f64 {
 /// arc that leaves the chord by `turn` at each toe, to the right of the way from `a` to `b`.
 fn face_at([a, b]: [Vec2; 2], turn: f64, s: f64) -> Vec2 {
     let (dx, dy) = (b.x - a.x, b.y - a.y);
-    let chord = dx.hypot(dy);
+    let chord = dx.det_hypot(dy);
     if chord < 1e-9 {
         return a;
     }
     // along the chord from `a`, and out from it
     let (along, rise) = if turn > 1e-6 {
-        let r = 0.5 * chord / turn.sin();
+        let r = 0.5 * chord / turn.det_sin();
         let angle = turn * (2.0 * s - 1.0);
-        (0.5 * chord + r * angle.sin(), r * (angle.cos() - turn.cos()))
+        (0.5 * chord + r * angle.det_sin(), r * (angle.det_cos() - turn.det_cos()))
     } else {
         (chord * s, 0.0)
     };
@@ -1010,7 +1014,7 @@ fn section(parts: &[&Body], at: &Node, z: [f64; 2], also: &[usize]) -> Result<(T
     // A flat chord between two straight legs stays clear even when
     // the rail is much shorter than the wall leg. Avoid a local bulge.
     if rail_limited
-        && legs.iter().zip([tb, tw]).all(|(path, toe)| path.iter().all(|&q| (q.x * toe.y - q.y * toe.x).abs() <= ON_FACE * toe.x.hypot(toe.y)))
+        && legs.iter().zip([tb, tw]).all(|(path, toe)| path.iter().all(|&q| (q.x * toe.y - q.y * toe.x).abs() <= ON_FACE * toe.x.det_hypot(toe.y)))
     {
         crown = 0.0;
     }
@@ -1216,7 +1220,7 @@ fn end_share(end: End, u: f64) -> f64 {
     let u = u.clamp(0.0, 1.0);
     let k = match end {
         End::Taper => u,
-        End::Round => (1.0 - (1.0 - u).powi(2)).sqrt(),
+        End::Round => (1.0 - (1.0 - u).det_powi(2)).sqrt(),
         _ => 1.0,
     };
     k.max(END_FLOOR)
@@ -1249,9 +1253,9 @@ fn between(a: &(Plane, Region2), b: &(Plane, Region2), s: f64) -> (Plane, Region
 fn shrunk(r: &Region2, k: f64) -> Region2 {
     let corners: Option<Vec<Vec2>> = r.outer.segs.iter().map(|g| if let Seg2::Line { a, .. } = g { Some(*a) } else { None }).collect();
     // with or without the points of a crowned face between the two legs
-    if let Some(c) = corners
-        .filter(|c| (c.len() == 1 + 2 * LEG_PIECES || c.len() == 2 * LEG_PIECES + FACE_PIECES) && r.holes.is_empty() && c[0].x.hypot(c[0].y) < 1e-9)
-    {
+    if let Some(c) = corners.filter(|c| {
+        (c.len() == 1 + 2 * LEG_PIECES || c.len() == 2 * LEG_PIECES + FACE_PIECES) && r.holes.is_empty() && c[0].x.det_hypot(c[0].y) < 1e-9
+    }) {
         let (root, n) = (c[0], c.len());
         let (a, b) = (c[LEG_PIECES], c[n - LEG_PIECES]);
         let out: Vec<Vec2> = std::iter::once(root).chain(c[1..=LEG_PIECES].iter().copied()).collect();
@@ -1335,7 +1339,7 @@ fn shape_start(lofted: &mut Lofted, end: End, zone: f64, put_in: &PutIn<'_>, ref
             let u = d / zone;
             let share = if radial && matches!(end, End::Taper) {
                 // Ease into full size with zero first and second derivatives.
-                END_FLOOR + (1.0 - END_FLOOR) * (2.0 * u - 2.0 * u.powi(3) + u.powi(4))
+                END_FLOOR + (1.0 - END_FLOOR) * (2.0 * u - 2.0 * u.det_powi(3) + u.det_powi(4))
             } else {
                 end_share(end, u)
             };
@@ -1503,14 +1507,14 @@ fn post_profile(tri: &Tri, face: FilletFace, limited: &std::cell::Cell<bool>) ->
     let (b, w) = (*foot.last().ok_or("missing foot")?, *wall.last().ok_or("missing wall")?);
     let sign = if tri.turn { 1.0 } else { -1.0 };
     let rise = (w.y - b.y) * sign;
-    let chord = b.x.hypot(rise);
+    let chord = b.x.det_hypot(rise);
     let prev = foot[foot.len() - 2];
-    let roll = ((prev.y - b.y) * sign).atan2(b.x - prev.x);
-    let clearance = b.x.atan2(rise).min(rise.atan2(b.x) - roll);
+    let roll = ((prev.y - b.y) * sign).det_atan2(b.x - prev.x);
+    let clearance = b.x.det_atan2(rise).min(rise.det_atan2(b.x) - roll);
     if clearance <= 0.0 {
         return Err("post profile would cross the support".into());
     }
-    let limit = 0.45 * chord * (0.5 * clearance).tan();
+    let limit = 0.45 * chord * (0.5 * clearance).det_tan();
     let h = requested.signum() * smooth_bound(requested.abs(), limit, limit * 0.3);
     if h != requested {
         limited.set(true);
@@ -1526,8 +1530,8 @@ fn post_profile(tri: &Tri, face: FilletFace, limited: &std::cell::Cell<bool>) ->
     let r = chord * chord / (8.0 * h) + 0.5 * h;
     let k = (r - h) / chord;
     let center = Vec2::new((a.x + end.x) * 0.5 - k * (end.y - a.y), (a.y + end.y) * 0.5 + k * (end.x - a.x));
-    let start = (a.y - center.y).atan2(a.x - center.x);
-    let sweep = 4.0 * (2.0 * h / chord).atan();
+    let start = (a.y - center.y).det_atan2(a.x - center.x);
+    let sweep = 4.0 * (2.0 * h / chord).det_atan();
     segs.push(Seg2::Arc { center, radius: r.abs(), start, sweep });
     p = end;
     for q in back.iter().rev().skip(1).copied().chain(std::iter::once(root)) {
@@ -1541,7 +1545,7 @@ fn post_profile(tri: &Tri, face: FilletFace, limited: &std::cell::Cell<bool>) ->
 // the active bound is exact, including the narrowest point on a rail.
 fn smooth_bound(a: f64, b: f64, band: f64) -> f64 {
     let u = ((a - b).abs() / band).min(1.0);
-    a.min(b) - band * (1.0 - u).powi(3) * (3.0 + u) / 16.0
+    a.min(b) - band * (1.0 - u).det_powi(3) * (3.0 + u) / 16.0
 }
 
 // Average a piecewise linear width function in millimetres of travel,
@@ -1581,7 +1585,7 @@ fn fair_widths(samples: &[(Vec3, f64)], ring: bool, reach: f64) -> Vec<f64> {
                             break old[j];
                         }
                     };
-                    total += (v - old[i]) * (1.0 + (std::f64::consts::PI * t / radius).cos());
+                    total += (v - old[i]) * (1.0 + (std::f64::consts::PI * t / radius).det_cos());
                 }
             }
             widths[i] = old[i] + total.min(0.0) / 32.0;
@@ -1616,7 +1620,7 @@ fn rail_transfers(parts: &[&Body], run: &[Line], closed: bool, up: Vec3, leg: f6
             continue;
         };
         let centre = p - x * radius;
-        let radial = |angle: f64| x * angle.cos() + up.cross(x) * angle.sin();
+        let radial = |angle: f64| x * angle.det_cos() + up.cross(x) * angle.det_sin();
         let height = |angle: f64, r: f64| {
             let from = centre + radial(angle) * (radius + r) + up * leg;
             // Rays exactly on a shared trim can miss both faces. Sample
@@ -2626,8 +2630,8 @@ impl BoreClip {
             if cuts.len() % 2 != 0 {
                 return Err("unpaired bore intersection".into());
             }
-            for pair in cuts.chunks_exact(2) {
-                let [(a, out), (b, other)] = [pair[0], pair[1]];
+            for pair in cuts.as_chunks::<2>().0 {
+                let [(a, out), (b, other)] = *pair;
                 if a == b {
                     continue;
                 }
@@ -2708,7 +2712,7 @@ impl CrossingTube {
                 if (a.len() - outer.radius).abs() > ON_FACE || (b.len() - outer.radius).abs() > ON_FACE {
                     return None;
                 }
-                turn += a.cross(b).dot(outer.axis).atan2(a.dot(b));
+                turn += a.cross(b).dot(outer.axis).det_atan2(a.dot(b));
             }
         }
         if (turn.abs() - std::f64::consts::TAU).abs() > TOUCH / outer.radius {
@@ -2749,7 +2753,7 @@ impl CrossingTube {
         let mut count = 16;
         let radius = self.outer.radius;
         let outer = loop {
-            let r = radius / (std::f64::consts::PI / f64::from(count)).cos();
+            let r = radius / (std::f64::consts::PI / f64::from(count)).det_cos();
             if r - radius <= DIP * 0.5 {
                 break r;
             }
@@ -2762,7 +2766,7 @@ impl CrossingTube {
             let points: Vec<_> = (0..count)
                 .map(|k| {
                     let angle = sign * std::f64::consts::TAU * (f64::from(k) + 0.5) / f64::from(count);
-                    Vec2::new(r * angle.cos(), r * angle.sin())
+                    Vec2::new(r * angle.det_cos(), r * angle.det_sin())
                 })
                 .collect();
             Loop2::polygon(&points)
@@ -3231,7 +3235,7 @@ fn wrap_path(options: &[Vec<WrapFit>], closed: bool) -> Result<Vec<usize>, usize
     let mut furthest = 0;
     for seed in 0..options[start].len() {
         let mut cost = vec![f64::INFINITY; options[start].len()];
-        cost[seed] = if closed { 0.0 } else { (1.0 - options[start][seed].share).powi(2) };
+        cost[seed] = if closed { 0.0 } else { (1.0 - options[start][seed].share).det_powi(2) };
         let mut back = Vec::new();
         for step in 1..=steps {
             let i = (start + step - 1) % n;
@@ -3243,7 +3247,7 @@ fn wrap_path(options: &[Vec<WrapFit>], closed: bool) -> Result<Vec<usize>, usize
                     continue;
                 }
                 for (from, a) in options[i].iter().enumerate() {
-                    let loss = cost[from] + (1.0 - b.share).powi(2) + (a.share - b.share).powi(2);
+                    let loss = cost[from] + (1.0 - b.share).det_powi(2) + (a.share - b.share).det_powi(2);
                     if loss < next[to] && folded_strip(&a.row, &b.row).is_none() {
                         next[to] = loss;
                         prev[to] = from;
@@ -3284,7 +3288,7 @@ fn fit_wrap_path(stretch: &mut Stretch, refit: &RefitEnd<'_>, made: &mut Contact
         for (_, region) in sections {
             for segment in &region.outer.segs {
                 if let Seg2::Arc { radius, sweep, .. } = *segment {
-                    while pieces < 24 && radius * (1.0 - (0.5 * sweep / f64::from(pieces)).cos()) > DIP * 0.5 {
+                    while pieces < 24 && radius * (1.0 - (0.5 * sweep / f64::from(pieces)).det_cos()) > DIP * 0.5 {
                         pieces += 2;
                     }
                 }
@@ -3323,7 +3327,7 @@ fn fit_wrap_path(stretch: &mut Stretch, refit: &RefitEnd<'_>, made: &mut Contact
         let j = (i + 1) % n;
         if let Some(strip) = folded_strip(&options[i][0].row, &options[j][0].row) {
             if pending.is_empty() && std::env::var_os("PG_FRAME_TRACE").is_some() {
-                eprintln!("FRAME fold before guides strip {strip}, root {:.4?} to {:.4?}", options[i][0].tri.p, options[j][0].tri.p);
+                solidcraft_geom::note!("FRAME fold before guides strip {strip}, root {:.4?} to {:.4?}", options[i][0].tri.p, options[j][0].tri.p);
             }
             pending.extend([i, j]);
         }
@@ -3534,7 +3538,7 @@ fn post_guide(points: &[Vec3], planes: &[(Plane, Region2)], up: Vec3, closed: bo
     }
     let angle = |i: usize, j: usize| {
         let (a, b) = (planes[i].0.x, planes[j].0.x);
-        up.dot(a.cross(b)).atan2(a.dot(b))
+        up.dot(a.cross(b)).det_atan2(a.dot(b))
     };
     let offset = |i: usize| (points[i] - planes[i].0.origin).dot(planes[i].0.x);
     let (a, b) = (k % n, (k + 1) % n);
@@ -3543,7 +3547,7 @@ fn post_guide(points: &[Vec3], planes: &[(Plane, Region2)], up: Vec3, closed: bo
         return Err("duplicate radial station".into());
     }
     let delta = planes[b].0.origin - planes[a].0.origin;
-    let radius = delta.cross(up).len() / (2.0 * (0.5 * h).sin().abs());
+    let radius = delta.cross(up).len() / (2.0 * (0.5 * h).det_sin().abs());
     let derivative = |i: usize| {
         let slope = |j: usize| {
             let step = angle(i, j);
@@ -3586,11 +3590,11 @@ fn contact_row(plane: &Plane, section: &Region2, post: bool, pieces: i32) -> Res
                 // Keep the same column count as the arc changes along
                 // a saddle. Refuse a chord error over the fit budget.
                 let step = sweep / f64::from(pieces);
-                if radius * (1.0 - (step * 0.5).cos()) > DIP {
+                if radius * (1.0 - (step * 0.5).det_cos()) > DIP {
                     return Err("profile needs finer arcs".into());
                 }
                 for i in 0..pieces {
-                    let (s, c) = (start + step * f64::from(i)).sin_cos();
+                    let (s, c) = (start + step * f64::from(i)).det_sin_cos();
                     push(Vec2::new(center.x + radius * c, center.y + radius * s));
                 }
             }
@@ -3788,7 +3792,7 @@ pub fn shaded_bead_edges(mesh: &solidcraft_geom::Mesh) -> Vec<bool> {
             }
         }
     }
-    let cosine = 6.0_f64.to_radians().cos();
+    let cosine = 6.0_f64.to_radians().det_cos();
     mesh.edges
         .iter()
         .enumerate()
@@ -3836,9 +3840,9 @@ pub fn bead_mesh(mesh: &solidcraft_geom::Mesh, sections: bool) -> solidcraft_geo
             }
         }
     }
-    let cosine = 20.0_f64.to_radians().cos();
+    let cosine = 20.0_f64.to_radians().det_cos();
     // (a crease within the bead's face turns less than this; a toe and an end turn more)
-    let within = 60.0_f64.to_radians().cos();
+    let within = 60.0_f64.to_radians().det_cos();
     let mut joins: HashMap<[i64; 3], Vec<[u32; 2]>> = HashMap::new();
     let mut smooth = vec![false; mesh.edges.len()];
     for (i, (line, faces)) in mesh.edges.iter().zip(&mesh.edge_faces).enumerate() {
@@ -3949,7 +3953,7 @@ fn rolled_profile(x: Vec3, y: Vec3, axis: Vec3, legs: [f64; 2], face: FilletFace
     let across = (v - u * u.dot(v)).normalized()?;
     let a = Vec2::new(legs[0], 0.0);
     let b = Vec2::new(legs[1] * u.dot(v), legs[1] * across.dot(v));
-    let chord = (a.x - b.x).hypot(b.y);
+    let chord = (a.x - b.x).det_hypot(b.y);
     let mut offsets = vec![Vec3::ZERO, u * legs[0]];
     let h = match face {
         FilletFace::Flat => 0.0,
@@ -3959,14 +3963,15 @@ fn rolled_profile(x: Vec3, y: Vec3, axis: Vec3, legs: [f64; 2], face: FilletFace
     if h.abs() > 0.0 {
         // Keep the arc inside both toe tangents. Use one column count
         // over the run, including through the straight and both tips.
-        let limit = if h < 0.0 { b.y.atan2(a.x - b.x).min((a.x * b.y).atan2(legs[1] * legs[1] - a.x * b.x)) } else { std::f64::consts::FRAC_PI_2 };
-        let turn = (2.0 * (2.0 * h.abs() / chord).atan()).min(0.9 * limit);
+        let limit =
+            if h < 0.0 { b.y.det_atan2(a.x - b.x).min((a.x * b.y).det_atan2(legs[1] * legs[1] - a.x * b.x)) } else { std::f64::consts::FRAC_PI_2 };
+        let turn = (2.0 * (2.0 * h.abs() / chord).det_atan()).min(0.9 * limit);
         if !turn.is_finite() || turn <= 0.0 {
             return None;
         }
-        let radius = chord / (2.0 * turn.sin());
+        let radius = chord / (2.0 * turn.det_sin());
         let mut pieces = 4;
-        while radius * (1.0 - (turn / f64::from(pieces)).cos()) > DIP * 0.5 {
+        while radius * (1.0 - (turn / f64::from(pieces)).det_cos()) > DIP * 0.5 {
             if pieces >= 256 {
                 return None;
             }
@@ -3995,9 +4000,9 @@ fn roll_sampling(bound: f64) -> Option<(i32, f64)> {
     let mut count = 16;
     loop {
         let d = std::f64::consts::FRAC_PI_2 / f64::from(count);
-        let rise = 0.5 * (1.0 / d.cos() - 1.0);
+        let rise = 0.5 * (1.0 / d.det_cos() - 1.0);
         // Budget both the lift and the interpolation error.
-        if bound * (rise + 1.0 - (0.5 * d).cos()) <= DIP {
+        if bound * (rise + 1.0 - (0.5 * d).det_cos()) <= DIP {
             return Some((count, rise));
         }
         if count >= 512 {
@@ -4019,15 +4024,15 @@ fn mitre_profile(legs: [f64; 2], face: FilletFace) -> Result<Vec<Vec2>, Why> {
     let (a, b) = (Vec2::new(legs[0], 0.0), Vec2::new(0.0, legs[1]));
     let mut profile = vec![Vec2::new(0.0, 0.0), a];
     if h.abs() > 1e-8 {
-        let chord = legs[0].hypot(legs[1]);
-        let turn = 2.0 * (2.0 * h.abs() / chord).atan();
-        let available = if h < 0.0 { legs[0].min(legs[1]).atan2(legs[0].max(legs[1])) } else { std::f64::consts::FRAC_PI_2 };
+        let chord = legs[0].det_hypot(legs[1]);
+        let turn = 2.0 * (2.0 * h.abs() / chord).det_atan();
+        let available = if h < 0.0 { legs[0].min(legs[1]).det_atan2(legs[0].max(legs[1])) } else { std::f64::consts::FRAC_PI_2 };
         if !turn.is_finite() || turn >= available {
             return Err("mitre contour exceeds the angle available at the toe".into());
         }
-        let radius = chord / (2.0 * turn.sin());
+        let radius = chord / (2.0 * turn.det_sin());
         let mut pieces = 24;
-        while radius * (1.0 - (turn / f64::from(pieces)).cos()) > DIP * 0.5 {
+        while radius * (1.0 - (turn / f64::from(pieces)).det_cos()) > DIP * 0.5 {
             if pieces >= 256 {
                 return Err("mitre profile exceeds fit budget".into());
             }
@@ -4359,13 +4364,14 @@ fn weld_stretches(
                     if let Ok(end) = sample(inside) {
                         put_section(&mut pending, end);
                     }
-                } else if !had_toes && inside < u - 1e-6 {
-                    if let Ok(start) = sample(inside) {
-                        if prev == 0.0 && start.root.dist(Vec3::from(head)) > TOUCH {
-                            finish_weld_stretch(&mut sections, &mut pending);
-                        }
-                        put_section(&mut pending, start);
+                } else if !had_toes
+                    && inside < u - 1e-6
+                    && let Ok(start) = sample(inside)
+                {
+                    if prev == 0.0 && start.root.dist(Vec3::from(head)) > TOUCH {
+                        finish_weld_stretch(&mut sections, &mut pending);
                     }
+                    put_section(&mut pending, start);
                 }
             }
             last = Some((u, here.is_ok()));
@@ -4618,7 +4624,7 @@ fn folded_weld_row(parts: &[&Body], s: &WeldSection, shared_back: bool, supports
         let (mut in_air, mut open) = (0, 0);
         for k in std::iter::once(0).chain((1..12).flat_map(|k| [k, -k])).chain(std::iter::once(12)) {
             let turn = (k as f64 * 15.0).to_radians();
-            let Some(direction) = (back * turn.cos() + side * turn.sin()).normalized() else { continue };
+            let Some(direction) = (back * turn.det_cos() + side * turn.det_sin()).normalized() else { continue };
             for scale in [0.20, 0.40, 0.70, 1.0, 0.10, 0.05] {
                 let rear = s.root + direction * (reach * scale);
                 let row = vec![plate_end, wall_end, b, rear, a];
@@ -4662,7 +4668,7 @@ fn section_crown(parts: &[&Body], s: &WeldSection) -> f64 {
             .filter_map(|(face, _)| {
                 let n = body.face_normal_at(face, toe).ok().flatten()?;
                 let n = (n - plane * n.dot(plane)).normalized()?;
-                Some(way.dot(n).clamp(-1.0, 1.0).asin())
+                Some(way.dot(n).clamp(-1.0, 1.0).det_asin())
             })
             .max_by(f64::total_cmp)
     };
@@ -4694,9 +4700,9 @@ fn crown_face(s: &WeldSection, turn: f64) -> Option<CrownFace> {
         if turn <= 1e-6 {
             return s.plate_toe + along * (chord * share);
         }
-        let r = 0.5 * chord / turn.sin();
+        let r = 0.5 * chord / turn.det_sin();
         let angle = turn * (2.0 * share - 1.0);
-        s.plate_toe + along * (0.5 * chord + r * angle.sin()) + out * (r * (angle.cos() - turn.cos()))
+        s.plate_toe + along * (0.5 * chord + r * angle.det_sin()) + out * (r * (angle.det_cos() - turn.det_cos()))
     };
     let inner: Vec<Vec3> = (1..FACE_PIECES).map(|i| at(i as f64 / FACE_PIECES as f64)).collect();
     let from = [(*inner.first()? - s.plate_toe).normalized()?, (*inner.last()? - s.wall_toe).normalized()?];
@@ -4722,7 +4728,7 @@ fn section_encloses_root(row: &[Vec3], s: &WeldSection) -> bool {
         if a.len() <= 1e-8 || b.len() <= 1e-8 || (cross.abs() <= 1e-12 && dot <= 0.0) {
             return false;
         }
-        winding += cross.atan2(dot);
+        winding += cross.det_atan2(dot);
     }
     (winding.abs() - std::f64::consts::TAU).abs() < 1e-3
 }
@@ -5179,7 +5185,7 @@ mod tests {
         for throat in [2.0, 3.0] {
             let point = |k: i32| {
                 let angle = f64::from(k) * 0.01;
-                let dir = Vec3::new(angle.cos(), angle.sin(), 0.0);
+                let dir = Vec3::new(angle.det_cos(), angle.det_sin(), 0.0);
                 dir * (r + transfer_width(dir * r, throat * std::f64::consts::SQRT_2, r, &limits))
             };
             for i in -120..=120 {
@@ -5209,7 +5215,7 @@ mod tests {
         let samples: Vec<_> = (0..96)
             .map(|i| {
                 let a = f64::from(i) * std::f64::consts::TAU / 96.0;
-                (Vec3::new(a.cos() * 19.0, a.sin() * 19.0, 0.0), if i == 0 { 1.0 } else { 4.0 })
+                (Vec3::new(a.det_cos() * 19.0, a.det_sin() * 19.0, 0.0), if i == 0 { 1.0 } else { 4.0 })
             })
             .collect();
         let fair = fair_widths(&samples, true, 4.0);
@@ -5229,10 +5235,10 @@ mod tests {
         let mut points = Vec::new();
         for i in 0..=48 {
             let t = f64::from(i % 48) * std::f64::consts::TAU / 48.0;
-            let x = Vec3::new(t.cos(), t.sin(), 0.0);
+            let x = Vec3::new(t.det_cos(), t.det_sin(), 0.0);
             let plane = Plane { origin: x * 19.0, x, y: up };
             planes.push((plane, Region2 { outer: Loop2 { segs: vec![] }, holes: vec![] }));
-            points.push(x * (21.0 + t.cos()) + up * (2.0 + t.sin()));
+            points.push(x * (21.0 + t.det_cos()) + up * (2.0 + t.det_sin()));
         }
         let tangent = |i| {
             let EdgeSpec::Chain { ctrl, .. } = post_guide(&points, &planes, up, true, i).unwrap() else { panic!("expected cubic") };
@@ -5470,7 +5476,7 @@ mod tests {
         check_kept(&tool).unwrap();
         for p in crate::weld_build::boundary_points(&tool) {
             let d = wall.depth(p);
-            assert!(d <= 1e-8 && d >= -DIP * 0.5 - 1e-8, "depth {d} at {p:?}");
+            assert!((-DIP * 0.5 - 1e-8..=1e-8).contains(&d), "depth {d} at {p:?}");
         }
         let span = box_solid([-24.0, 2.0, 0.0].into(), [24.0, 3.0, 1.0].into()).unwrap();
         let trimmed = boolean(&span, &tool, BoolOp::Cut).unwrap().unwrap();
@@ -5564,9 +5570,9 @@ mod tests {
         for bound in [18.75, 22.0, 33.0] {
             let (n, rise) = roll_sampling(bound).unwrap();
             let d = std::f64::consts::FRAC_PI_2 / f64::from(n);
-            assert!((1.0 + rise) * (0.5 * d).cos() > 1.0);
-            assert!((1.0 + rise) * d.cos() < 1.0);
-            assert!(bound * (rise + 1.0 - (0.5 * d).cos()) <= DIP);
+            assert!((1.0 + rise) * (0.5 * d).det_cos() > 1.0);
+            assert!((1.0 + rise) * d.det_cos() < 1.0);
+            assert!(bound * (rise + 1.0 - (0.5 * d).det_cos()) <= DIP);
         }
     }
 
@@ -5575,7 +5581,7 @@ mod tests {
         let axis = Vec3::new(0.0, 0.0, 1.0);
         let x = Vec3::new(1.0, 0.0, 0.0);
         for angle in [32.74_f64, 57.26, 90.0] {
-            let (s, c) = angle.to_radians().sin_cos();
+            let (s, c) = angle.to_radians().det_sin_cos();
             let y = Vec3::new(-c, s, 0.0);
             for face in [FilletFace::Flat, FilletFace::Concave { depth: 1.0 }, FilletFace::Convex { height: 1.0 }] {
                 let row = rolled_profile(x, y, axis, [4.0, 4.0], face).unwrap();
@@ -5864,7 +5870,7 @@ mod tests {
         // a square corner: the flat face leaves each part at 45°, and stays flat
         assert!(face_turn(&straight(v(4.0, 0.0)), &straight(v(0.0, 4.0))).abs() < 1e-12);
         // a corner of 170°: the flat face would leave each part at 5°, so it turns out by 17.5°
-        let wide = v(4.0 * f64::cos(170_f64.to_radians()), 4.0 * f64::sin(170_f64.to_radians()));
+        let wide = v(4.0 * 170_f64.to_radians().det_cos(), 4.0 * 170_f64.to_radians().det_sin());
         let (out, back) = (straight(v(4.0, 0.0)), straight(wide));
         let turn = face_turn(&out, &back);
         assert!((turn - 17.5_f64.to_radians()).abs() < 1e-9, "{}", turn.to_degrees());
@@ -5877,10 +5883,10 @@ mod tests {
         assert_eq!(corners.len(), 2 * LEG_PIECES + FACE_PIECES);
         assert!((corners[LEG_PIECES].x - 4.0).abs() < 1e-12 && (corners[LEG_PIECES + FACE_PIECES].x - wide.x).abs() < 1e-12, "{corners:?}");
         // the face's middle: over the chord's middle by half the chord times tan(turn / 2)
-        let half = 0.5 * (wide.x - 4.0).hypot(wide.y);
+        let half = 0.5 * (wide.x - 4.0).det_hypot(wide.y);
         let (mid, top) = (v(0.5 * (4.0 + wide.x), 0.5 * wide.y), corners[LEG_PIECES + FACE_PIECES / 2]);
-        let rise = (top.x - mid.x).hypot(top.y - mid.y);
-        assert!((rise - half * (0.5 * turn).tan()).abs() < 1e-9 && top.y > mid.y, "{top:?} over {mid:?}");
+        let rise = (top.x - mid.x).det_hypot(top.y - mid.y);
+        assert!((rise - half * (0.5 * turn).det_tan()).abs() < 1e-9 && top.y > mid.y, "{top:?} over {mid:?}");
         // without the face's points the same section is the flat one, and a section laid the
         // other way round than its legs run has no area
         let (_, flat) = region(&tri, FilletFace::Flat, false).expect("a section");
@@ -5895,7 +5901,7 @@ mod tests {
             v(0.5 * (got[LEG_PIECES].x + got[LEG_PIECES + FACE_PIECES].x), 0.5 * (got[LEG_PIECES].y + got[LEG_PIECES + FACE_PIECES].y)),
             got[LEG_PIECES + FACE_PIECES / 2],
         );
-        assert!(((top.x - mid.x).hypot(top.y - mid.y) - 0.5 * rise).abs() < 1e-9, "{top:?} over {mid:?}");
+        assert!(((top.x - mid.x).det_hypot(top.y - mid.y) - 0.5 * rise).abs() < 1e-9, "{top:?} over {mid:?}");
     }
 
     #[test]
@@ -6001,7 +6007,7 @@ mod tests {
     fn a_rounded_bead_curves_down_through_four_sections_at_each_end() {
         let mut s = prism_stretch(10.0, &[0.0, 5.0, 10.0]);
         shape_ends(&mut s, End::Round, 2.0, &|_, _, _| None);
-        let k = |u: f64| 4.0 * (1.0 - (1.0 - u).powi(2)).sqrt();
+        let k = |u: f64| 4.0 * (1.0 - (1.0 - u).det_powi(2)).sqrt();
         let want = [
             (0.0, 4.0 * END_FLOOR),
             (0.5, k(0.25)),
@@ -6073,7 +6079,7 @@ mod tests {
             let mut one = prism_stretch(0.0, &[z]);
             Some((one.lofts[0].0.remove(0), one.lofts[0].1.remove(0)))
         };
-        let dip = |a: &Tri, b: &Tri| (b.p[2] - a.p[2]).powi(2) / 48.0;
+        let dip = |a: &Tri, b: &Tri| (b.p[2] - a.p[2]).det_powi(2) / 48.0;
         densified(&mut s.lofts[0], &put_in, &dip);
         let at: Vec<f64> = s.lofts[0].1.iter().map(|t| t.p[2]).collect();
         assert!(at.len() == 17 && at.iter().enumerate().all(|(k, z)| (z - 0.5 * k as f64).abs() < 1e-12), "{at:?}");
@@ -6116,7 +6122,7 @@ mod tests {
         // other straight up; scaled to a half, the round leg's toe would dip 0.36 into the part
         let r = 6.0;
         let round: Vec<Vec2> =
-            (1..=LEG_PIECES).map(|i| (i as f64 / LEG_PIECES as f64) * 0.7).map(|a| Vec2::new(r * f64::sin(a), r * f64::cos(a) - r)).collect();
+            (1..=LEG_PIECES).map(|i| (i as f64 / LEG_PIECES as f64) * 0.7).map(|a| Vec2::new(r * a.det_sin(), r * a.det_cos() - r)).collect();
         let up: Vec<Vec2> = (1..=LEG_PIECES).map(|i| Vec2::new(0.0, 4.0 * i as f64 / LEG_PIECES as f64)).collect();
         let corners: Vec<Vec2> = std::iter::once(Vec2::new(0.0, 0.0)).chain(round.iter().copied()).chain(up.iter().rev().copied()).collect();
         let small = shrunk(&Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() }, 0.5);
@@ -6124,7 +6130,7 @@ mod tests {
         assert_eq!(got.len(), corners.len());
         // the round leg's points on its chords: in the part by at most a chord's sagitta (0.041)
         for p in &got[1..=LEG_PIECES] {
-            let off = p.x.hypot(p.y + r) - r;
+            let off = p.x.det_hypot(p.y + r) - r;
             assert!((-0.045..1e-9).contains(&off), "{p:?} {off}");
         }
         // half the straight leg

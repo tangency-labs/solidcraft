@@ -20,6 +20,7 @@
 //!   them all, and each weld's row has its own eye (W18, the design's
 //!   `visibility.hidden_weld_symbols`); they stay out of the way while a sketch is edited.
 
+use cad_geom::det::DetMath;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
@@ -508,7 +509,7 @@ fn leader(painter: &egui::Painter, elbow: Pos2, arrow: Pos2, head: f32, stroke: 
     }
     let direction = along / length;
     let back = arrow - direction * head;
-    let half = direction.rot90() * head * 15f32.to_radians().tan();
+    let half = direction.rot90() * head * 15f32.to_radians().det_tan();
     painter.line_segment([elbow, back], stroke);
     painter.add(Shape::convex_polygon(vec![arrow, back + half, back - half], stroke.color, Stroke::NONE));
 }
