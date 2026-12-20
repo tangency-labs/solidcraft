@@ -21,6 +21,7 @@
 
 pub mod corner;
 pub mod curved;
+pub mod shrink;
 
 use std::collections::BTreeMap;
 

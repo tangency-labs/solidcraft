@@ -176,7 +176,7 @@ fn too_long(refusal: ExtendRefusal) -> SolidError {
 /// A refusal of the offsets and geodesics as this extension's: an overrun, by its variant, is
 /// the distance too long ([`too_long`]: it folds, or leaves the surface); any other is the
 /// kernel's as it is.
-fn overran(e: GeodesicError) -> SolidError {
+pub(super) fn overran(e: GeodesicError) -> SolidError {
     match e {
         GeodesicError::Overrun(Overrun::Folds) => too_long(ExtendRefusal::Folds),
         GeodesicError::Overrun(Overrun::Leaves) => too_long(ExtendRefusal::LeavesSurface),
@@ -388,7 +388,7 @@ fn tangents(k: &Kernel, s: &Surface, uv: Point2) -> Result<(Vec3, Vec3)> {
 }
 
 /// The unit normal `S_u x S_v` of `s` (over `dom`) at the foot of `p`.
-fn normal_at(k: &Kernel, s: &Surface, dom: &Extent2d, p: Point3) -> Result<Vec3> {
+pub(super) fn normal_at(k: &Kernel, s: &Surface, dom: &Extent2d, p: Point3) -> Result<Vec3> {
     let (uv, _) = foot(k, s, dom, p)?;
     let (su, sv) = tangents(k, s, uv)?;
     su.cross(sv)
@@ -401,7 +401,7 @@ fn normal_at(k: &Kernel, s: &Surface, dom: &Extent2d, p: Point3) -> Result<Vec3>
 /// primary use, read for the upward use's): the face then lies to the loop's left about it.
 /// `old_same`: the upward use runs with the surface's normal. A face is valid only with its
 /// outer loop counter-clockwise about its own normal (the upward use's); any other is refused.
-fn winds_left(k: &Kernel, b: &Brep, f: FaceId, old_same: bool) -> Result<bool> {
+pub(super) fn winds_left(k: &Kernel, b: &Brep, f: FaceId, old_same: bool) -> Result<bool> {
     let l = *fp2::outer_loops(b, f)?
         .first()
         .ok_or_else(|| SolidError::invalid_input(OP, "a face without an outer loop"))?;
@@ -585,7 +585,7 @@ fn crosses_itself(k: &Kernel, trim: &Trim, tol: f64) -> Result<bool> {
 
 /// The geodesic from `from` along `d` on `s` (over `dom`), `reach` long, within a tenth of `tol`
 /// ([`geodesic_from`]): on its own arc length from 0.
-fn geodesic(
+pub(super) fn geodesic(
     k: &Kernel,
     s: &Surface,
     dom: &Extent2d,
@@ -715,7 +715,7 @@ fn corner(
 /// Where two pieces' offsets do not meet within the tolerance the curve turns at the knot (a
 /// corner, the offsets `2 d sin(a / 2)` apart for a turn `a`): refused.
 #[allow(clippy::too_many_arguments)]
-fn offset_by_pieces(
+pub(super) fn offset_by_pieces(
     k: &Kernel,
     s: &Surface,
     dom: &Extent2d,

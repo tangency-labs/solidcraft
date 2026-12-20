@@ -1,0 +1,626 @@
+//! A face pulled back from one or more of its edges by a distance across its surface
+//! ([`shrink_trim`]): the inverse of [`super::extend_trim`] and [`super::curved`]'s growth.
+//!
+//! Not upstream. The same measure as the growth, turned inward:
+//! - The picked edge moves `distance` into the face across the surface: on a plane to its
+//!   in-plane offset ([`super::offset`]: a line's and an arc's exact, a spline's within a tenth
+//!   of the tolerance; a straight edge exactly along its in-plane normal), on a curved surface to
+//!   its geodesic offset ([`super::curved`]'s `offset_by_pieces`), each point the end of the
+//!   geodesic of length `distance` leaving the edge square to it, toward the face.
+//! - The face is trimmed along the moved edge, keeping the side away from the picked one: each
+//!   neighbouring edge is cut where it meets the moved edge, at the meeting nearest the vertex it
+//!   shares with the picked edge (along the neighbour): the moved edge's end itself where it lies
+//!   on the neighbour (a rectangle's side, a cylinder's arc); else where the moved edge crosses
+//!   the neighbour (the face narrowing inward); else where the moved edge carried on past its end
+//!   along the surface's geodesic leaving it along its own direction there crosses it (the face
+//!   widening inward: the moved edge then carried on to the corner by a new edge, a line on a
+//!   plane, lengthening a straight moved edge). Every other edge and every inner loop is kept;
+//!   the surface is the face's own, unchanged (the trim only shrinks within it).
+//! - The face is built again from its loops' 3D curves on its own surface, facing the way it
+//!   did, and checked valid.
+//!
+//! Too far, refused by its kind with the longest distance that builds ([`shrink_trim`]): the
+//! moved edge passes a neighbour's far end (it reaches the face's far side), the neighbours meet
+//! the moved edge the wrong way round (they meet each other first: a triangle's apex), or the
+//! rebuilt face is not valid (the moved edge crosses the face's other edges or holes) are
+//! [`ExtendRefusal::PastFarSide`]; a curved edge's geodesic offset that folds over itself or
+//! leaves the surface keeps its own kind. The longest is the distance found by bisection on the
+//! same construction, to the body's tolerance, that builds.
+//!
+//! Several edges of the face are pulled back one after another, in the order given, each
+//! tracked through the previous step's edge map: a later edge's neighbour may be an earlier one's
+//! moved edge (two sides of a square meeting at their moved corner).
+//!
+//! Deviations: none (no upstream counterpart). No recursion.
+
+use std::collections::BTreeMap;
+
+use crate::curve::curve::Curve;
+use crate::curve::geodesic_offset::{geodesic_end, Side};
+use crate::error::intersect::IntersectFailure;
+use crate::error::{Result, SolidError};
+use crate::geom::extent1d::Extent1d;
+use crate::geom::global_solver::SolverOperation;
+use crate::geom::tol::USE_DEFAULT;
+use crate::intersect::api_intersectors::intersect_curves;
+use crate::kernel::Kernel;
+use crate::math::{Point3, Vec3};
+use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::primitive::api_curves::create_line_segment;
+use crate::surface::extend::ExtendRefusal;
+use crate::surface::surface::Surface;
+use crate::topology::brep::p3::new_brep;
+use crate::topology::brep::validation::{check_brep_with_keys, CheckLevel};
+use crate::topology::face::p1 as face_p1;
+use crate::topology::face::p2 as fp2;
+use crate::topology::loopuse::notify_ref;
+use crate::topology::{Brep, EdgeId, FaceId};
+
+use super::curved::{geodesic, normal_at, offset_by_pieces, overran, winds_left};
+use super::{
+    build_into, is_straight, loops_of, offset, segment, Built, Grown, NewCurve, TrimExtension,
+    Use,
+};
+
+const OP: &str = "topology::brep::trim_extend::shrink_trim";
+
+/// The most bisection steps [`shrink_trim`] takes to find the longest distance that builds: the
+/// bracket halves each step, and 2^64 is past any ratio of finite lengths a tolerance resolves.
+const MAX_HALVINGS: usize = 64;
+
+fn unsupported(reason: &'static str) -> SolidError {
+    SolidError::Unsupported {
+        operation: OP,
+        reason,
+    }
+}
+
+/// A pull-back too far for the face, `refusal` saying why: a step of the construction says no
+/// distance; [`shrink_trim`] names the longest that builds.
+fn too_far(refusal: ExtendRefusal) -> SolidError {
+    SolidError::ExtendRefused {
+        operation: OP,
+        refusal,
+        distance: None,
+    }
+}
+
+/// Face `f` of `b` pulled back `distance` from each of its edges `edges` (on its outer loop),
+/// one after another in that order, across its surface (module docs), as a new one-face body:
+/// each old edge with the edge it is now (a picked edge's the moved edge, a neighbour's the cut
+/// one) and the edges added where a moved edge is carried on to its neighbour. `b` is
+/// unchanged.
+///
+/// # Errors
+///
+/// - `InvalidInput`: a distance not finite and positive, no edges, an edge given twice, an edge
+///   not on the face's outer loop;
+/// - `ExtendRefused` for a distance too far for the face, with the longest distance that builds
+///   where one does (past the body's tolerance): [`ExtendRefusal::PastFarSide`] where a moved
+///   edge passes a neighbour's far end, the neighbours meet it the wrong way round, or the face
+///   rebuilt is not valid; [`ExtendRefusal::Folds`] or [`ExtendRefusal::LeavesSurface`] where a
+///   curved edge's geodesic offset folds over itself or leaves the surface;
+/// - `Unsupported`: a vertex loop, an outer loop of two edges, an edge the outer loop runs along
+///   twice (a seam), a face whose outer loop does not run round it counter-clockwise about its
+///   normal, an edge curve that cannot be offset, a picked edge with a corner within it;
+/// - `NotConverged`: an offset or a geodesic not within a tenth of the body's tolerance;
+/// - those of the curve, intersection and face constructors.
+pub fn shrink_trim(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    edges: &[EdgeId],
+    distance: f64,
+) -> Result<TrimExtension> {
+    if !(distance.is_finite() && distance > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a distance not finite and positive",
+        ));
+    }
+    if edges.is_empty() {
+        return Err(SolidError::invalid_input(OP, "no edges to pull back"));
+    }
+    for (i, e) in edges.iter().enumerate() {
+        if edges.iter().take(i).any(|x| x == e) {
+            return Err(SolidError::invalid_input(OP, "an edge given twice"));
+        }
+    }
+    let refusal = match all_edges(k, b, f, edges, distance)? {
+        Ok(made) => return Ok(made),
+        Err(refusal) => refusal,
+    };
+    // the longest that builds: bisected on the same construction, to the body's tolerance; the
+    // bracket's low end always one that built (none past the tolerance names none)
+    let tol = b.tolerance();
+    let (mut lo, mut hi) = (0.0_f64, distance);
+    let mut steps = 0;
+    while hi - lo > tol && steps < MAX_HALVINGS {
+        steps += 1;
+        let mid = 0.5 * (lo + hi);
+        if all_edges(k, b, f, edges, mid)?.is_ok() {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    Err(SolidError::ExtendRefused {
+        operation: OP,
+        refusal,
+        distance: (lo > tol).then_some(lo),
+    })
+}
+
+/// [`shrink_trim`] at `distance`, a distance too far told by its kind (`Ok(Err(_))`).
+fn all_edges(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    edges: &[EdgeId],
+    distance: f64,
+) -> Result<std::result::Result<TrimExtension, ExtendRefusal>> {
+    // each original edge and the edge it is now, and the edges added so far
+    let mut now: BTreeMap<EdgeId, EdgeId> = BTreeMap::new();
+    let mut added: Vec<EdgeId> = Vec::new();
+    let mut made: Option<TrimExtension> = None;
+    for &e in edges {
+        let (from, face, picked) = match &made {
+            None => (b, f, e),
+            Some(m) => {
+                let Some(&cur) = now.get(&e) else {
+                    // an edge an earlier step cut away entirely is refused there, as too far
+                    return Ok(Err(ExtendRefusal::PastFarSide));
+                };
+                (&m.brep, m.face, cur)
+            }
+        };
+        let step = match once(k, from, face, picked, distance) {
+            Ok(step) => step,
+            Err(SolidError::ExtendRefused { refusal, .. }) => return Ok(Err(refusal)),
+            Err(e) => return Err(e),
+        };
+        let map: BTreeMap<EdgeId, EdgeId> = step.edges.iter().copied().collect();
+        if made.is_none() {
+            now = step.edges.iter().copied().collect();
+        } else {
+            now = now
+                .into_iter()
+                .filter_map(|(o, c)| map.get(&c).map(|n| (o, *n)))
+                .collect();
+            added = added.iter().filter_map(|c| map.get(c).copied()).collect();
+        }
+        added.extend(step.added.iter().copied());
+        made = Some(step);
+    }
+    let Some(last) = made else {
+        return Err(SolidError::invalid_input(OP, "no edges to pull back"));
+    };
+    Ok(Ok(TrimExtension {
+        brep: last.brep,
+        face: last.face,
+        edges: now.into_iter().collect(),
+        added,
+    }))
+}
+
+/// Where a neighbour of the picked edge is cut: the point, the neighbour's parameter there, the
+/// moved edge's parameter there (`None` where it is met by the moved edge carried on past its
+/// end), and the piece that carries the moved edge on from its end to it, if any.
+struct Cut {
+    point: Point3,
+    on_neighbour: f64,
+    on_moved: Option<f64>,
+    added: Option<Curve>,
+}
+
+/// The meetings of `a` and `b`: each point with its parameters on `a` and on `b`. None where they
+/// do not meet (the intersector's typed empty search).
+fn meetings(k: &Kernel, a: &Curve, b: &Curve) -> Result<Vec<(Point3, f64, f64)>> {
+    let found = match intersect_curves(k, a, b, true) {
+        Ok(found) => found,
+        Err(e)
+            if matches!(
+                e.intersect_failure(),
+                Some(IntersectFailure::NoIntersection)
+            ) =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e),
+    };
+    let points = found.points.unwrap_or_default();
+    Ok(points
+        .into_iter()
+        .zip(found.params1)
+        .zip(found.params2)
+        .map(|((p, t1), t2)| (p, t1, t2))
+        .collect())
+}
+
+/// The neighbour `nb`'s parameter at the vertex it shares with the picked edge: its loop end for
+/// the edge before (`before`), its loop start for the edge after.
+fn shared_end(nb: &Use, before: bool) -> f64 {
+    if nb.same == before {
+        nb.interval.max()
+    } else {
+        nb.interval.min()
+    }
+}
+
+/// Where the neighbour `nb` (the edge `before` the picked one in the loop, or the one after) is
+/// cut by the moved edge `moved` (module docs): at the moved edge's end `end` (its parameter
+/// `end_t`) where that lies on the neighbour; else at the moved edge's crossing nearest the
+/// shared vertex along the neighbour; else where `carry` (the moved edge carried on past that
+/// end, made only then) crosses it, nearest the shared vertex. `None` where none meets it past
+/// the tolerance from its far end: the moved edge passes it.
+fn cut(
+    k: &Kernel,
+    nb: &Use,
+    before: bool,
+    moved: &Curve,
+    (end, end_t): (Point3, f64),
+    carry: impl FnOnce() -> Result<Curve>,
+    tol: f64,
+) -> Result<Option<Cut>> {
+    let shared = shared_end(nb, before);
+    let far = if shared == nb.interval.max() {
+        nb.interval.min()
+    } else {
+        nb.interval.max()
+    };
+    let far_point = nb.curve.evaluate_point(k, far)?;
+    // a cut within the tolerance of the neighbour's far end leaves nothing of it
+    let keeps = |p: Point3, t: f64| (p - far_point).length() > tol && (t - far) * (shared - far) > 0.0;
+    let dropped = nb.curve.drop_point(
+        k,
+        &nb.interval,
+        end,
+        None,
+        tol,
+        None,
+        SolverOperation::Minimize,
+    )?;
+    if dropped.success && dropped.distance <= tol {
+        return Ok(keeps(end, dropped.parameter).then_some(Cut {
+            point: end,
+            on_neighbour: dropped.parameter,
+            on_moved: Some(end_t),
+            added: None,
+        }));
+    }
+    // the meeting nearest the shared vertex along the neighbour
+    let nearest = |found: Vec<(Point3, f64, f64)>| {
+        found
+            .into_iter()
+            .filter(|(p, t, _)| keeps(*p, *t))
+            .min_by(|a, b| (a.1 - shared).abs().total_cmp(&(b.1 - shared).abs()))
+    };
+    if let Some((p, t, on)) = nearest(meetings(k, &nb.curve, moved)?) {
+        return Ok(Some(Cut {
+            point: p,
+            on_neighbour: t,
+            on_moved: Some(on),
+            added: None,
+        }));
+    }
+    let on = carry()?;
+    let Some((p, t, along)) = nearest(meetings(k, &nb.curve, &on)?) else {
+        return Ok(None);
+    };
+    // met at the moved edge's own end (within the tolerance): the corner is the end
+    if (p - end).length() <= tol || along <= on.natural_interval().min() + tol {
+        return Ok(Some(Cut {
+            point: end,
+            on_neighbour: t,
+            on_moved: Some(end_t),
+            added: None,
+        }));
+    }
+    let mut piece = on.copy(k)?;
+    let mut ivl = Extent1d::from_raw(on.natural_interval().min(), along);
+    piece.trim(k, &mut ivl, TrimMode::Silent)?;
+    Ok(Some(Cut {
+        point: p,
+        on_neighbour: t,
+        on_moved: None,
+        added: Some(piece),
+    }))
+}
+
+/// The neighbour `nb` kept from its far end to `cut` (at its parameter `t` there): a straight one
+/// as a segment, any other its own curve trimmed; the old edge it is.
+fn kept(k: &Kernel, nb: &Use, before: bool, at: Point3, t: f64, tol: f64) -> Result<NewCurve> {
+    if is_straight(&nb.curve, tol)? {
+        let mut c = if before {
+            segment(nb.start(k)?, at)?
+        } else {
+            segment(at, nb.end(k)?)?
+        };
+        c.from = Some(nb.edge);
+        return Ok(c);
+    }
+    let shared = shared_end(nb, before);
+    let far = if shared == nb.interval.max() {
+        nb.interval.min()
+    } else {
+        nb.interval.max()
+    };
+    let mut curve = nb.curve.copy(k)?;
+    let mut ivl = Extent1d::from_raw(far.min(t), far.max(t));
+    curve.trim(k, &mut ivl, TrimMode::Silent)?;
+    Ok(NewCurve {
+        from: Some(nb.edge),
+        curve,
+        orientation: nb.orientation(),
+    })
+}
+
+/// Face `f` of `b` pulled back `distance` from its edge `e` (module docs), one step of
+/// [`shrink_trim`]; a distance too far refused as `ExtendRefused`, naming none.
+fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result<TrimExtension> {
+    let surf: Surface = b
+        .face(f)?
+        .surface
+        .as_ref()
+        .ok_or_else(|| SolidError::invalid_input(OP, "a face without a surface"))?
+        .clone();
+    let tol = b.tolerance();
+    let dom = surf.natural_uv_domain_with_nurb(k)?;
+    let plane = surf.reaches_past_trims();
+    let loops = loops_of(k, b, f)?;
+    let outer = loops
+        .first()
+        .ok_or_else(|| SolidError::invalid_input(OP, "a face without loops"))?;
+    let Some(at) = outer.iter().position(|u| u.edge == e) else {
+        return Err(SolidError::invalid_input(
+            OP,
+            "an edge not on the face's outer loop",
+        ));
+    };
+    if outer.iter().filter(|u| u.edge == e).count() > 1 {
+        return Err(unsupported(
+            "an edge the outer loop runs along twice (a seam): the face lies on both its sides",
+        ));
+    }
+    let n = outer.len();
+    if n == 2 {
+        return Err(unsupported("an outer loop of two edges"));
+    }
+    let picked = outer
+        .get(at)
+        .cloned()
+        .ok_or_else(|| SolidError::invalid_input(OP, "the picked edge"))?;
+    let old_same = match fp2::upward_faceuse(b, f)? {
+        Some(fu) => b.faceuse(fu)?.orientation == OrientType::Same,
+        None => true,
+    };
+    // the face lies to its outer loop's left about the surface's normal where the loop winds
+    // counter-clockwise about it; inward is to the left of the picked curve's own direction where
+    // the face lies to the loop's left and the loop runs along the curve (or neither)
+    let left = winds_left(k, b, f, old_same)?;
+    let inward_left = left == picked.same;
+    let middle = picked.curve.evaluate_point(k, picked.interval.evaluate(0.5))?;
+    let normal = normal_at(k, &surf, &dom, middle)?;
+    let straight = plane && is_straight(&picked.curve, tol)?;
+    let (v0, v1) = (picked.start(k)?, picked.end(k)?);
+
+    // the face's size: no corner lies farther from the moved edge's end along its continuation
+    let mut size = distance;
+    for u in outer {
+        size += (u.end(k)? - u.start(k)?).length();
+    }
+
+    // the moved edge over the picked curve's own parameters (a straight one exactly: its ends
+    // moved along the in-plane normal), its loop start and end with their parameters, and the
+    // directions it runs on past them (away from it)
+    let (t_start, t_end) = if picked.same {
+        (picked.interval.min(), picked.interval.max())
+    } else {
+        (picked.interval.max(), picked.interval.min())
+    };
+    let side = if inward_left { Side::Left } else { Side::Right };
+    let (moved, m0, m1, away0, away1) = if straight {
+        let run = (v1 - v0)
+            .unitize()
+            .map_err(|_| unsupported("an edge of no length"))?;
+        // left of the run about the normal: n x run
+        let left_of_run = normal.cross(run);
+        let inward = if left { left_of_run } else { -left_of_run };
+        let (p, q) = (v0 + inward * distance, v1 + inward * distance);
+        // its line, far enough both ways to meet the neighbours wherever they lie in the face
+        // (the moved edge is then the segment between the cuts, exactly); on the curve's own
+        // direction
+        let (a, z) = (p - run * size, q + run * size);
+        let (a, z) = if picked.same { (a, z) } else { (z, a) };
+        let c = Curve::from(create_line_segment(a, z)?);
+        (c, p, q, -run, run)
+    } else if plane {
+        // to its right seen from the side the face is not on
+        let toward = if inward_left { -normal } else { normal };
+        let c = offset(k, &picked.curve, toward, distance, 0.1 * tol)?;
+        let ivl = c.natural_interval();
+        let (a, z) = if picked.same {
+            (ivl.min(), ivl.max())
+        } else {
+            (ivl.max(), ivl.min())
+        };
+        let dir = |t: f64, at_max: bool| -> Result<Vec3> {
+            let d = c.evaluate(k, t, 1, at_max, true)?;
+            d.get(1)
+                .copied()
+                .ok_or_else(|| SolidError::invalid_input(OP, "a moved edge without a tangent"))?
+                .unitize()
+                .map_err(|_| unsupported("a moved edge with no tangent at an end"))
+        };
+        let sense = if picked.same { 1.0 } else { -1.0 };
+        let (d0, d1) = (dir(a, a == ivl.max())?, dir(z, z == ivl.max())?);
+        let (p, q) = (c.evaluate_point(k, a)?, c.evaluate_point(k, z)?);
+        (c, p, q, d0 * -sense, d1 * sense)
+    } else {
+        let c = offset_by_pieces(
+            k,
+            &surf,
+            &dom,
+            &picked.curve,
+            &picked.interval,
+            distance,
+            side,
+            tol,
+        )?;
+        let end = |t: f64| {
+            geodesic_end(
+                k,
+                &surf,
+                &dom,
+                &picked.curve,
+                t,
+                distance,
+                side,
+                0.1 * tol,
+            )
+            .map_err(overran)
+        };
+        let sense = if picked.same { 1.0 } else { -1.0 };
+        let ((p, d0), (q, d1)) = (end(t_start)?, end(t_end)?);
+        (c, p, q, d0 * -sense, d1 * sense)
+    };
+    // the moved edge's parameters at its loop start and end (a straight one's own segment runs
+    // from the curve's min end, as the curve does)
+    let ivl = moved.natural_interval();
+    let (mt0, mt1) = if picked.same {
+        (ivl.min(), ivl.max())
+    } else {
+        (ivl.max(), ivl.min())
+    };
+    let carry = |from: Point3, along: Vec3| -> Result<Curve> {
+        if plane {
+            Ok(Curve::from(create_line_segment(from, from + along * size)?))
+        } else {
+            geodesic(k, &surf, &dom, from, along, size, tol)
+        }
+    };
+
+    let mut curves: Vec<NewCurve> = Vec::new();
+    if n == 1 {
+        // a closed edge: no neighbours, the moved edge alone
+        curves.push(NewCurve {
+            from: Some(e),
+            curve: moved,
+            orientation: picked.orientation(),
+        });
+    } else {
+        let round: Vec<Use> = outer.iter().cycle().skip(at + 1).take(n - 1).cloned().collect();
+        let after = round
+            .first()
+            .cloned()
+            .ok_or_else(|| SolidError::invalid_input(OP, "the edge after"))?;
+        let before = round
+            .last()
+            .cloned()
+            .ok_or_else(|| SolidError::invalid_input(OP, "the edge before"))?;
+        let Some(c0) = cut(k, &before, true, &moved, (m0, mt0), || carry(m0, away0), tol)? else {
+            return Err(too_far(ExtendRefusal::PastFarSide));
+        };
+        let Some(c1) = cut(k, &after, false, &moved, (m1, mt1), || carry(m1, away1), tol)? else {
+            return Err(too_far(ExtendRefusal::PastFarSide));
+        };
+        // the cuts in the loop's order along the moved edge: the other way round, the
+        // neighbours meet each other before the distance
+        let (a, z) = (c0.on_moved.unwrap_or(mt0), c1.on_moved.unwrap_or(mt1));
+        let sense = if picked.same { 1.0 } else { -1.0 };
+        let ordered = if straight {
+            // along the run (the long line's parameters are not the edge's)
+            (c1.point - c0.point).dot(away1) > tol
+        } else {
+            (z - a) * sense > 0.0 && (c1.point - c0.point).length() > tol
+        };
+        if !ordered {
+            return Err(too_far(ExtendRefusal::PastFarSide));
+        }
+        // the edges from the one after the picked one round to the one before it, kept
+        let last = round.len().saturating_sub(1);
+        for u in round.iter().take(last).skip(1) {
+            curves.push(NewCurve {
+                from: Some(u.edge),
+                curve: u.curve.copy(k)?,
+                orientation: u.orientation(),
+            });
+        }
+        curves.push(kept(k, &before, true, c0.point, c0.on_neighbour, tol)?);
+        if let Some(added) = c0.added.filter(|_| !straight) {
+            // carried from the moved edge's start to the cut, run toward the moved edge
+            curves.push(NewCurve {
+                from: None,
+                curve: added,
+                orientation: OrientType::Opposite,
+            });
+        }
+        if straight {
+            let mut c = segment(c0.point, c1.point)?;
+            c.from = Some(e);
+            curves.push(c);
+        } else {
+            let mut piece = moved;
+            let mut span = Extent1d::from_raw(a.min(z), a.max(z));
+            piece.trim(k, &mut span, TrimMode::Silent)?;
+            curves.push(NewCurve {
+                from: Some(e),
+                curve: piece,
+                orientation: picked.orientation(),
+            });
+        }
+        if let Some(added) = c1.added.filter(|_| !straight) {
+            curves.push(NewCurve {
+                from: None,
+                curve: added,
+                orientation: OrientType::Same,
+            });
+        }
+        curves.push(kept(k, &after, false, c1.point, c1.on_neighbour, tol)?);
+    }
+    let mut counts = vec![curves.len()];
+    for l in loops.into_iter().skip(1) {
+        counts.push(l.len());
+        for u in l {
+            curves.push(NewCurve {
+                from: Some(u.edge),
+                orientation: u.orientation(),
+                curve: u.curve,
+            });
+        }
+    }
+    let g = Grown {
+        surface: surf,
+        domain: dom,
+        counts,
+        curves,
+        tol,
+    };
+    let mut nb = new_brep(k, USE_DEFAULT, USE_DEFAULT)?;
+    nb.set_tolerance(tol);
+    let Built { face, edges, added } = match build_into(k, &mut nb, g) {
+        Ok(built) => built,
+        // the moved edge crossing the face's other edges makes no face of the loops
+        Err(SolidError::Unsupported { .. }) => return Err(too_far(ExtendRefusal::PastFarSide)),
+        Err(e) => return Err(e),
+    };
+    // built facing the surface's normal (`build_into`): turned over where the old face did not
+    if !old_same {
+        face_p1::turn_over(k, &mut nb, face)?;
+        nb.refresh_cached_topology();
+    }
+    let check = check_brep_with_keys(k, &mut nb, CheckLevel::Level2, &notify_ref)?;
+    if !check.is_valid() {
+        return Err(too_far(ExtendRefusal::PastFarSide));
+    }
+    Ok(TrimExtension {
+        brep: nb,
+        face,
+        edges,
+        added,
+    })
+}
+
+#[cfg(test)]
+mod tests;

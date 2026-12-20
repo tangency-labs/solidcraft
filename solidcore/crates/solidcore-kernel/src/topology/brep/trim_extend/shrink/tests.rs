@@ -1,0 +1,326 @@
+use super::*;
+use crate::geom::axis2_placement::Axis2Placement;
+use crate::geom::extent2d::Extent2d;
+use crate::primitive::api_curves::create_arc;
+use crate::primitive::api_primitives::create_plane;
+use crate::primitive::api_trim_ops::create_planar_faces;
+use crate::surface::cone::Cone;
+use crate::surface::extend::Continuity;
+use crate::topology::brep::side_extend::on_edge;
+use crate::topology::brep::trim_extend::curved::extend_trim_on_surface;
+use crate::topology::brep::trim_extend::extend_trim;
+
+const TOL: f64 = 1e-6;
+const PI: f64 = std::f64::consts::PI;
+
+fn line(a: [f64; 3], b: [f64; 3]) -> Curve {
+    Curve::from(
+        create_line_segment(Point3::new(a[0], a[1], a[2]), Point3::new(b[0], b[1], b[2])).unwrap(),
+    )
+}
+
+fn flat(a: [f64; 2], b: [f64; 2]) -> Curve {
+    line([a[0], a[1], 0.0], [b[0], b[1], 0.0])
+}
+
+/// The edge of `b` through `p`.
+fn edge_at(k: &Kernel, b: &Brep, p: [f64; 3]) -> EdgeId {
+    let p = Point3::new(p[0], p[1], p[2]);
+    *b.edge_list()
+        .iter()
+        .find(|&&e| on_edge(k, b, e, p, 1e-6))
+        .expect("an edge through the point")
+}
+
+fn area(k: &Kernel, b: &mut Brep, f: FaceId) -> f64 {
+    crate::mass::integrator::properties::face_area(k, b, f, 1e-10).unwrap()
+}
+
+/// The box of the body's vertices, `[x0, y0, x1, y1]`.
+fn bounds(b: &Brep) -> [f64; 4] {
+    let mut r = [f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY];
+    for &v in b.vertex_list() {
+        let p = b.vertex(v).unwrap().point;
+        r = [r[0].min(p.x), r[1].min(p.y), r[2].max(p.x), r[3].max(p.y)];
+    }
+    r
+}
+
+fn near(a: [f64; 4], b: [f64; 4]) -> bool {
+    a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9)
+}
+
+/// The 20 by 20 square sheet on z = 0 from the origin (#34042's sheet).
+fn square(k: &mut Kernel) -> (Brep, FaceId) {
+    let b = create_plane(k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0).unwrap();
+    let f = *b.face_list().first().unwrap();
+    (b, f)
+}
+
+/// The square's edge x = 20 pulled back 5: x = 15 exactly, the sides y = 0 and y = 20 cut there,
+/// 15 by 20 = 300 (#34042). Every old edge has its new edge, none added; still a plane.
+#[test]
+fn a_square_s_side_pulled_back_5_is_15_by_20() {
+    let mut k = Kernel::default();
+    let (b, f) = square(&mut k);
+    let e = edge_at(&k, &b, [20.0, 10.0, 0.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 5.0).unwrap();
+    assert!(near(bounds(&out.brep), [0.0, 0.0, 15.0, 20.0]), "{:?}", bounds(&out.brep));
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 300.0).abs() < 1e-9, "{a}");
+    assert_eq!(out.edges.len(), 4);
+    assert!(out.added.is_empty());
+    let moved = out.edges.iter().find(|(o, _)| *o == e).map(|(_, n)| *n).unwrap();
+    assert_eq!(moved, edge_at(&k, &out.brep, [15.0, 10.0, 0.0]));
+    // the face faces the way it did
+    let up = |b: &Brep, f| b.faceuse(fp2::upward_faceuse(b, f).unwrap().unwrap()).unwrap().orientation;
+    assert_eq!(up(&b, f), up(&out.brep, out.face));
+}
+
+/// Pulled back 5 then grown 5 again by the positive extension, the square is 20 by 20 again: its
+/// sides are lines, which the growth carries on along themselves.
+#[test]
+fn pulled_back_then_grown_is_the_square_again() {
+    let mut k = Kernel::default();
+    let (b, f) = square(&mut k);
+    let e = edge_at(&k, &b, [20.0, 10.0, 0.0]);
+    let out = shrink_trim(&mut k, &b, f, &[e], 5.0).unwrap();
+    let moved = edge_at(&k, &out.brep, [15.0, 10.0, 0.0]);
+    let mut back = extend_trim(&mut k, &out.brep, out.face, moved, 5.0).unwrap();
+    assert!(near(bounds(&back.brep), [0.0, 0.0, 20.0, 20.0]), "{:?}", bounds(&back.brep));
+    let a = area(&k, &mut back.brep, back.face);
+    assert!((a - 400.0).abs() < 1e-9, "{a}");
+}
+
+/// Two adjacent sides, x = 20 and y = 20, each pulled back 5: the corner is (15, 15), 15 by 15 =
+/// 225; in either order.
+#[test]
+fn two_adjacent_sides_meet_at_their_moved_corner() {
+    let mut k = Kernel::default();
+    let (b, f) = square(&mut k);
+    let x = edge_at(&k, &b, [20.0, 10.0, 0.0]);
+    let y = edge_at(&k, &b, [10.0, 20.0, 0.0]);
+    for edges in [[x, y], [y, x]] {
+        let mut out = shrink_trim(&mut k, &b, f, &edges, 5.0).unwrap();
+        assert!(near(bounds(&out.brep), [0.0, 0.0, 15.0, 15.0]), "{:?}", bounds(&out.brep));
+        let a = area(&k, &mut out.brep, out.face);
+        assert!((a - 225.0).abs() < 1e-9, "{a}");
+        assert_eq!(out.edges.len(), 4, "every old edge with its new one");
+        let corner = out.brep.vertex_list().iter().any(|&v| {
+            let p = out.brep.vertex(v).unwrap().point;
+            (p.x - 15.0).abs() < 1e-9 && (p.y - 15.0).abs() < 1e-9
+        });
+        assert!(corner);
+    }
+}
+
+/// Pulled back 20 the side reaches the far side x = 0 (no face left), and 25 passes it: refused as
+/// too far, naming the longest that builds, within the body's tolerance below 20 (the bisection's
+/// bracket closes to the tolerance; its low end built).
+#[test]
+fn pulled_back_to_the_far_side_is_refused_naming_the_longest() {
+    let mut k = Kernel::default();
+    let (b, f) = square(&mut k);
+    let e = edge_at(&k, &b, [20.0, 10.0, 0.0]);
+    let tol = b.tolerance();
+    for d in [20.0, 25.0] {
+        match shrink_trim(&mut k, &b, f, &[e], d) {
+            Err(SolidError::ExtendRefused {
+                refusal: ExtendRefusal::PastFarSide,
+                distance: Some(l),
+                ..
+            }) => assert!(l < 20.0 && 20.0 - l <= 2.0 * tol, "{d}: {l}"),
+            other => panic!("{d}: {other:?}"),
+        }
+    }
+    // two opposite sides 12 each: the second reaches the first's moved edge (20 - 12 = 8 < 12);
+    // the longest for both is 10
+    let w = edge_at(&k, &b, [0.0, 10.0, 0.0]);
+    match shrink_trim(&mut k, &b, f, &[e, w], 12.0) {
+        Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::PastFarSide,
+            distance: Some(l),
+            ..
+        }) => assert!(l < 10.0 && 10.0 - l <= 2.0 * tol, "{l}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The edge must be the face's, given once, by a distance finite and positive.
+#[test]
+fn bad_input_is_refused() {
+    let mut k = Kernel::default();
+    let (b, f) = square(&mut k);
+    let e = edge_at(&k, &b, [20.0, 10.0, 0.0]);
+    for d in [0.0, -1.0, f64::NAN] {
+        assert!(matches!(shrink_trim(&mut k, &b, f, &[e], d), Err(SolidError::InvalidInput { .. })));
+    }
+    assert!(matches!(shrink_trim(&mut k, &b, f, &[], 1.0), Err(SolidError::InvalidInput { .. })));
+    assert!(matches!(shrink_trim(&mut k, &b, f, &[e, e], 1.0), Err(SolidError::InvalidInput { .. })));
+}
+
+/// The trapezoid (0, 0), (10, 0), (7, 6), (2, 6) (its left side x = y / 3, its right side
+/// x = 10 - y / 2), its base pulled back 3: the sides narrow upward, so the moved base (y = 3) is
+/// cut by them, at x = 1 and 8.5. Area (7.5 + 5) / 2 * 3 = 18.75. Its top pulled back 3 instead:
+/// below the top the sides widen, so the moved top (y = 3, over x 2 to 7 where it is moved) is
+/// lengthened along its line to meet them at x = 1 and 8.5: area (10 + 7.5) / 2 * 3 = 26.25.
+#[test]
+fn a_trapezoid_s_base_is_cut_by_its_sides_and_its_top_lengthened() {
+    let mut k = Kernel::default();
+    let b = create_planar_faces(
+        &mut k,
+        &[
+            flat([0.0, 0.0], [10.0, 0.0]),
+            flat([10.0, 0.0], [7.0, 6.0]),
+            flat([7.0, 6.0], [2.0, 6.0]),
+            flat([2.0, 6.0], [0.0, 0.0]),
+        ],
+    )
+    .unwrap();
+    let f = *b.face_list().first().unwrap();
+    let base = edge_at(&k, &b, [5.0, 0.0, 0.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[base], 3.0).unwrap();
+    assert!(near(bounds(&out.brep), [1.0, 3.0, 8.5, 6.0]), "{:?}", bounds(&out.brep));
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 18.75).abs() < 1e-9, "{a}");
+    assert!(out.added.is_empty());
+    let top = edge_at(&k, &b, [4.5, 6.0, 0.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[top], 3.0).unwrap();
+    assert!(near(bounds(&out.brep), [0.0, 0.0, 10.0, 3.0]), "{:?}", bounds(&out.brep));
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 26.25).abs() < 1e-9, "{a}");
+    assert_eq!(out.edges.len(), 4);
+}
+
+/// The triangle (0, 0), (10, 0), (5, 5): its base pulled back 5 reaches the apex (the sides meet
+/// there), refused; the longest is 5, the apex's height.
+#[test]
+fn a_triangle_s_base_pulled_back_to_its_apex_is_refused() {
+    let mut k = Kernel::default();
+    let b = create_planar_faces(
+        &mut k,
+        &[flat([0.0, 0.0], [10.0, 0.0]), flat([10.0, 0.0], [5.0, 5.0]), flat([5.0, 5.0], [0.0, 0.0])],
+    )
+    .unwrap();
+    let f = *b.face_list().first().unwrap();
+    let base = edge_at(&k, &b, [5.0, 0.0, 0.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[base], 2.0).unwrap();
+    // the triangle above y = 2: base 6, height 3
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 9.0).abs() < 1e-9, "{a}");
+    match shrink_trim(&mut k, &b, f, &[base], 6.0) {
+        Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::PastFarSide,
+            distance: Some(l),
+            ..
+        }) => assert!(l < 5.0 && 5.0 - l <= 2.0 * b.tolerance(), "{l}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// The half disc of radius 10 about the origin (y >= 0), its arc pulled back 4: the arc of radius
+/// 6, the diameter cut to [-6, 6]: area pi 36 / 2 = 18 pi. Pulled back 10 the arc closes to the
+/// centre: refused.
+#[test]
+fn a_half_disc_s_arc_is_pulled_back_to_a_smaller_arc() {
+    let mut k = Kernel::default();
+    let arc = Curve::from(create_arc(Point3::new(0.0, 0.0, 0.0), 10.0, 0.0, 180.0).unwrap());
+    let b = create_planar_faces(&mut k, &[arc, flat([-10.0, 0.0], [10.0, 0.0])]).unwrap();
+    let f = *b.face_list().first().unwrap();
+    let e = edge_at(&k, &b, [0.0, 10.0, 0.0]);
+    // a loop of two edges: as the growth, refused
+    assert!(matches!(shrink_trim(&mut k, &b, f, &[e], 4.0), Err(SolidError::Unsupported { .. })));
+    // the quarter-and-sides sheet: the arc from (10, 0) to (0, 10) and the two radii
+    let arc = Curve::from(create_arc(Point3::new(0.0, 0.0, 0.0), 10.0, 0.0, 90.0).unwrap());
+    let b = create_planar_faces(
+        &mut k,
+        &[flat([0.0, 0.0], [10.0, 0.0]), arc, flat([0.0, 10.0], [0.0, 0.0])],
+    )
+    .unwrap();
+    let f = *b.face_list().first().unwrap();
+    let e = edge_at(&k, &b, [10.0 * (PI / 4.0).cos(), 10.0 * (PI / 4.0).sin(), 0.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[e], 4.0).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 9.0 * PI).abs() < 1e-6, "{a}");
+    assert!(near(bounds(&out.brep), [0.0, 0.0, 6.0, 6.0]), "{:?}", bounds(&out.brep));
+    // pulled back 10 the arc closes to the centre: refused
+    assert!(shrink_trim(&mut k, &b, f, &[e], 10.0).is_err());
+}
+
+/// The surface of the half cylinder of radius 10 about z, from (10, 0) over (0, 10) to (-10, 0)
+/// (u 0 to 180 degrees), 20 high.
+fn half_cylinder(k: &Kernel) -> Surface {
+    let pl = Axis2Placement::new(Vec3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+    let mut c = Cone::create_canonical(k, &pl, 10.0, 10.0, 20.0, false, false).unwrap();
+    c.adjust_step_uv_domain(k, &Extent2d::from_bounds(0.0, 0.0, 180.0, 20.0)).unwrap();
+    Surface::from(c)
+}
+
+/// The half cylinder's face below z = 15: the bottom half circle, the ruling up x = -10, the
+/// half circle at z = 15 back, the ruling down x = 10 (as the growth's tests build it).
+fn half_cylinder_face(k: &mut Kernel) -> (Brep, FaceId) {
+    let surface = half_cylinder(k);
+    let domain = surface.natural_uv_domain_with_nurb(k).unwrap();
+    let arc = |h: f64| Curve::from(create_arc(Point3::new(0.0, 0.0, h), 10.0, 0.0, 180.0).unwrap());
+    let curve = |c: Curve, o: OrientType| NewCurve {
+        from: None,
+        curve: c,
+        orientation: o,
+    };
+    let g = Grown {
+        surface,
+        domain,
+        counts: vec![4],
+        curves: vec![
+            curve(arc(0.0), OrientType::Same),
+            curve(line([-10.0, 0.0, 0.0], [-10.0, 0.0, 15.0]), OrientType::Same),
+            curve(arc(15.0), OrientType::Opposite),
+            curve(line([10.0, 0.0, 15.0], [10.0, 0.0, 0.0]), OrientType::Same),
+        ],
+        tol: TOL,
+    };
+    let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
+    b.set_tolerance(TOL);
+    let built = build_into(k, &mut b, g).unwrap();
+    assert!(check_brep_with_keys(k, &mut b, CheckLevel::Level2, &notify_ref).unwrap().is_valid());
+    (b, built.face)
+}
+
+/// The half cylinder (R 10, 15 high) pulled back 5 from its ruling x = 10 along its arcs: the
+/// geodesic square to a ruling is the circle round the cylinder, so the moved edge is the ruling
+/// 5 / 10 radian round, and each arc is 5 shorter: 10 pi - 5. Area (10 pi - 5) 15. Pulled back 5
+/// from its top instead (down its rulings): 10 high, 100 pi. And grown back 5 up its rulings by
+/// the positive extension: 15 high again, 150 pi.
+#[test]
+fn a_half_cylinder_pulled_back_along_its_arc_and_down_its_rulings() {
+    let mut k = Kernel::default();
+    let (b, f) = half_cylinder_face(&mut k);
+    let side = edge_at(&k, &b, [10.0, 0.0, 7.5]);
+    let mut out = shrink_trim(&mut k, &b, f, &[side], 5.0).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    let want = (10.0 * PI - 5.0) * 15.0;
+    assert!((a - want).abs() < 1e-5 * want, "{a} against {want}");
+    // the moved side is the ruling at 0.5 radian round
+    let (c, s) = (10.0 * 0.5_f64.cos(), 10.0 * 0.5_f64.sin());
+    edge_at(&k, &out.brep, [c, s, 7.5]);
+    assert!(out.added.is_empty());
+
+    let top = edge_at(&k, &b, [0.0, 10.0, 15.0]);
+    let mut out = shrink_trim(&mut k, &b, f, &[top], 5.0).unwrap();
+    let a = area(&k, &mut out.brep, out.face);
+    assert!((a - 100.0 * PI).abs() < 1e-6 * 100.0 * PI, "{a}");
+    let moved = edge_at(&k, &out.brep, [0.0, 10.0, 10.0]);
+    let mut back =
+        extend_trim_on_surface(&mut k, &out.brep, out.face, moved, 5.0, Continuity::Natural).unwrap();
+    let a = area(&k, &mut back.brep, back.face);
+    assert!((a - 150.0 * PI).abs() < 1e-6 * 150.0 * PI, "{a}");
+    // pulled back its whole height, refused naming the longest (15, within the tolerance)
+    match shrink_trim(&mut k, &b, f, &[top], 15.0) {
+        Err(SolidError::ExtendRefused {
+            refusal: ExtendRefusal::PastFarSide,
+            distance: Some(l),
+            ..
+        }) => assert!(l < 15.0 && 15.0 - l <= 2.0 * TOL, "{l}"),
+        other => panic!("{other:?}"),
+    }
+}

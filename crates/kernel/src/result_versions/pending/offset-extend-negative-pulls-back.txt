@@ -1,0 +1,1 @@
+offset: Surface Extend by a negative distance pulls the edges back into their face along the surface, where it was refused as not positive (#34042)
