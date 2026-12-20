@@ -61,8 +61,8 @@ impl EditFacePreview {
         let model = session.model.state();
         let mb = model.body(&source.body).ok_or_else(|| format!("no body `{}`", source.body))?;
         let at = Vec3::new(source.face[0], source.face[1], source.face[2]);
-        let face = solidcraft_doc::appearance::one_face_at(mb, at)
-            .map_err(|held| solidcraft_doc::appearance::one_face_problem(&source.body, at, &held))?;
+        let face =
+            solidcraft_doc::appearance::one_face_at(mb, at).map_err(|held| solidcraft_doc::appearance::one_face_problem(&source.body, at, &held))?;
         Ok(Self { body: mb.body.clone(), face, moves, locks, frame: source.frame.clone() })
     }
 
