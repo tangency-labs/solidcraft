@@ -19,6 +19,11 @@ use solidcore_record::brep::{Brep, Curve, Loop, OrientedEdge, Shell, Surface};
 use crate::body::Body;
 use crate::{KernelError, Result};
 
+/// The most edges one fillet or chamfer blends in one step: kernel-api's value, the most points
+/// SMLib's blend takes (#35335).
+pub use solidcraft_kernel_api::op_values::MAX_BLEND_EDGES;
+const _: () = assert!(MAX_BLEND_EDGES == solidcraft_smlib::MAX_POINTS);
+
 pub(crate) use solidcraft_kernel_api::fit::trimmed_mm;
 pub use solidcraft_kernel_api::fit::{
     BlendFit, built_fit_note, largest_fit_note, named_blend_fit, named_fit, names_largest_fit, scale_fit_note, with_fit_note, without_fit_note,
@@ -1254,8 +1259,8 @@ pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
     if !(distance.is_finite() && distance > 1e-6 && distance < 1e6) {
         return Err(KernelError::Invalid("chamfer size must be positive".into()));
     }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
     crate::blend_smlib::chamfer(body, edges, distance)
 }
@@ -1294,8 +1299,8 @@ pub fn chamfer_sides(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, fl
         }
         _ => {}
     }
-    if edges.is_empty() || edges.len() > 1000 {
-        return Err(KernelError::Invalid("select 1…1000 edges".into()));
+    if edges.is_empty() || edges.len() > MAX_BLEND_EDGES {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges")));
     }
     match first_directions(body, edges, flip, false) {
         Some(firsts) => crate::blend_smlib::chamfer_sides_each_along(body, edges, d1, side, &firsts),
@@ -1777,8 +1782,8 @@ pub fn tangent_chain_beyond_points(body: &Body, picks: &[Vec3], per_edge: usize)
 /// The picked edges' tangent chain as the body's edge indices (the picked edges first, each
 /// once), and how many of those the picks took.
 fn picked_chain(body: &Body, picks: &[Vec3]) -> Result<(Vec<usize>, usize)> {
-    if picks.is_empty() || picks.len() > 1000 || picks.iter().any(|p| !p.is_finite()) {
-        return Err(KernelError::Invalid("select 1…1000 edges by finite points".into()));
+    if picks.is_empty() || picks.len() > MAX_BLEND_EDGES || picks.iter().any(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid(format!("select 1…{MAX_BLEND_EDGES} edges by finite points")));
     }
     let (seeds, hidden) = crate::blend_smlib::picked_edges(body, picks)?;
     let mut picked: Vec<usize> = Vec::new();

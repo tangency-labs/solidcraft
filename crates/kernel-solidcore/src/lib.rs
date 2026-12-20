@@ -280,6 +280,7 @@ pub mod watch;
 
 pub use backend::Solidcore;
 pub use blend::BlendFit;
+pub use blend::MAX_BLEND_EDGES;
 pub use blend::ChamferSide;
 pub use blend::FilletTurn;
 pub use blend::FitSearch;

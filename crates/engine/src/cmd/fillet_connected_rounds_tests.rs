@@ -624,13 +624,13 @@ thread_local! {
     static LISTED_BEFORE: Cell<usize> = const { Cell::new(0) };
 }
 
-/// [`super::edge_points`] before #28211, word for word but for the counter. The refusal of a pick
-/// that several edges are as near to is worded by [`tied_edges`] in both, so that its words stay
-/// the same here (#12906).
+/// [`super::edge_points`] before #28211, word for word but for the counter and the list's limit,
+/// which follows the handler's (#35335). The refusal of a pick that several edges are as near to
+/// is worded by [`tied_edges`] in both, so that its words stay the same here (#12906).
 fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
     let a = p.get("edges").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`edges` must be a list"))?;
-    if a.is_empty() || a.len() > 1000 {
-        return Err(bad(cmd, "select 1…1000 edges"));
+    if a.is_empty() || a.len() > crate::schema::MAX_EDGE_PICKS {
+        return Err(bad(cmd, crate::schema::edge_count_message(a.len())));
     }
     let verb = match cmd {
         "solid.chamfer" => "chamfer",
@@ -1059,8 +1059,8 @@ fn edge_index_errors_come_at_the_same_pick() {
         (fillet(vec![index("Block", 0), json!({"body": "Block", "index": -1})]), "edge `index` must be a number"),
         (fillet(vec![index("Block", 1), json!([500, 500, 500]), index("Block", 2)]), "edge pick 2 of 3: no edge at [500, 500, 500]"),
         (json!({"edges": [index("Block", 0), index("Rod", 0)], "radius": 1, "body": "Rod"}), "but `body` is `Rod`"),
-        (json!({"edges": vec![index("Block", 0); 1001], "radius": 1}), "select 1…1000 edges"),
-        (json!({"edges": [], "radius": 1}), "select 1…1000 edges"),
+        (json!({"edges": vec![index("Block", 0); 4097], "radius": 1}), "select 1…4096 edges, not 4097"),
+        (json!({"edges": [], "radius": 1}), "select 1…4096 edges, not 0"),
     ];
     for (p, says) in cases {
         let (_, _, out) = same(&s, &p, "solid.fillet");
@@ -1460,4 +1460,32 @@ fn projected_edge_picks_keep_two_body_cursor_ghost_window() {
         assert!(picks.points[0].dist(Vec3::new(0.0, 0.0, 50.0)) < 1e-6);
         assert_eq!(picks.points[1], Vec3::new(100.8, -100.0, 50.0));
     }
+}
+
+/// #35335: one fillet rounds the 1,024 upright edges of 256 studs; it took at most 1,000 edges.
+/// A 132 × 132 × 3 plate with 16 × 16 studs 4 × 4 × 3 on it, 8 apart, is 52272 + 256 × 48 =
+/// 64560 mm³. Each upright edge rounded with r = 0.5 takes off r²(1 − π/4) × 3, so the 1,024 take
+/// 768(1 − π/4) and leave 63792 + 192π. One edge more than the limit is refused, naming it.
+#[test]
+fn one_fillet_rounds_the_1024_upright_edges_of_256_studs() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":132, "width":132, "height":3, "corner":[0,0,0], "operation":"new", "name":"A", "body_name":"A"}));
+    run(&mut s, "solid.box", json!({"length":4, "width":4, "height":3, "corner":[4,4,3], "operation":"join", "name":"B", "targets":["A"]}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features":["B"], "dir1":[1,0,0], "count1":16, "spacing1":8, "dir2":[0,1,0], "count2":16, "spacing2":8}));
+    let edges: Vec<[f64; 3]> = (0..16)
+        .flat_map(|j| (0..16).map(move |i| (4.0 + 8.0 * f64::from(i), 4.0 + 8.0 * f64::from(j))))
+        .flat_map(|(x, y)| [[x, y, 4.5], [x + 4.0, y, 4.5], [x, y + 4.0, 4.5], [x + 4.0, y + 4.0, 4.5]])
+        .collect();
+    assert_eq!(edges.len(), 1024);
+
+    let too_many = json!({"edges": vec![[0.0, 0.0, 4.5]; crate::schema::MAX_EDGE_PICKS + 1], "radius":0.5, "body":"A"});
+    let refused = s.execute("solid.fillet", &too_many).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("select 1…4096 edges, not 4097"), "{refused}");
+
+    run(&mut s, "solid.fillet", json!({"edges": edges, "radius":0.5, "body":"A"}));
+    let value = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(value["body_count"], 1);
+    let volume = value["total"]["volume_mm3"].as_f64().unwrap();
+    let expected = 63792.0 + 192.0 * std::f64::consts::PI;
+    assert!((volume - expected).abs() < 1e-6, "{volume} vs {expected}");
 }
