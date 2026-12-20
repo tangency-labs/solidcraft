@@ -1669,7 +1669,7 @@ mod imp {
     fn swept_run(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg], translate: bool) -> Result<(Brep, [Affine; 3])> {
         // Keep the original spline pieces unless the profile reaches a circular
         // bend's axis. Recognising every path changes seams and saved face names.
-        let circular: Vec<_> = route.iter().map(|s| crate::point_path::circular_bend(s).unwrap_or_else(|| s.clone())).collect();
+        let circular: Vec<_> = route.iter().map(|s| crate::point_path::circular_bend(s).unwrap_or(*s)).collect();
         let touches = if translate { Vec::new() } else { bends_reached(plane, pieces, &circular, true) };
         let route = if touches.iter().any(|r| *r) { circular.as_slice() } else { route };
         let reached = if translate { Vec::new() } else { bends_reached(plane, pieces, route, false) };
