@@ -4052,7 +4052,18 @@ fn reach_on_past_a_contact(
     let stands = |doc: &Document| -> Vec<solidcraft_doc::Mat> {
         doc.placements().into_iter().filter(|(_, path, _)| path.iter().any(|id| touching.contains(id))).map(|(_, _, at)| at).collect()
     };
-    let reach = |s: &Session, joints: BTreeSet<u64>, frame: bool, layout: &mut joints::SharedLayout| {
+    // Every reach below is of the one design: nothing writes it until the joints that go on are
+    // driven. A reach asked again (the joint found free alone, asked at a frame's effort) is the
+    // one found before, and is not worked out again.
+    let mut known: Vec<(BTreeSet<u64>, bool, BTreeMap<u64, Vec<f64>>)> = Vec::new();
+    let mut reach = |s: &Session, joints: BTreeSet<u64>, frame: bool, layout: &mut joints::SharedLayout| {
+        let again = known.iter().find(|(asked, effort, _)| *asked == joints && *effort == frame).map(|(_, _, values)| values.clone());
+        // (Every test works it out again: the same reach, to the last bit.)
+        #[cfg(not(test))]
+        if let Some(values) = again {
+            return values;
+        }
+        let asked_for = (joints.clone(), frame);
         let r = joints::Reach {
             occurrence: asked.occurrence,
             point: asked.point,
@@ -4067,7 +4078,16 @@ fn reach_on_past_a_contact(
         } else {
             reach_on(&s.doc, &s.model.state(), &r, layout)
         };
-        found.map(|found| found.values).unwrap_or_default()
+        let values = found.map(|found| found.values).unwrap_or_default();
+        #[cfg(test)]
+        if let Some(again) = again {
+            let bits =
+                |v: &BTreeMap<u64, Vec<f64>>| v.iter().map(|(j, q)| (*j, q.iter().map(|x| x.to_bits()).collect::<Vec<_>>())).collect::<Vec<_>>();
+            assert_eq!(bits(&again), bits(&values), "a reach asked again past a contact is the one found before");
+            return again;
+        }
+        known.push((asked_for.0, asked_for.1, values.clone()));
+        values
     };
     let (revision, design) = (s.doc_revision(), std::sync::Arc::as_ptr(&s.doc));
     let placed = resolve_uncaptured_on(s, joints::Analysis::Placement, layout);
@@ -4083,6 +4103,11 @@ fn reach_on_past_a_contact(
         }
         let alone = reach(s, BTreeSet::from([joint]), true, layout);
         tried.extend(alone.keys().copied());
+        // One whose reach alone moves nothing goes on with none of the others, wherever the parts
+        // stand: they are not placed again for it.
+        if alone.is_empty() {
+            continue;
+        }
         let after = stands(&placed_with_values(s, &alone, layout));
         let still = before.len() == after.len()
             && before.iter().flatten().flatten().zip(after.iter().flatten().flatten()).all(|(x, y)| (x - y).abs() <= 1e-9);
