@@ -3138,6 +3138,21 @@ fn iso_bridge(
     if gap > tol || !ends_meet {
         return Ok(None);
     }
+    // (#34749 review) the vertex and the gap's end are dropped onto `ext` one by one, so on a
+    // periodic surface they may land on two branches of its period, and the rail between them
+    // then runs the long way round the surface. A bridge across a gap follows the face between
+    // two near points, so it is never longer than twice their chord; a sampled length (which is
+    // at most the true length) past that is such a turn, and is not a bridge.
+    let mut length = 0.0;
+    let mut last = bridge.evaluate_point(bridge_ivl.min())?;
+    for i in 1..=16 {
+        let p = bridge.evaluate_point(bridge_ivl.evaluate(f64::from(i) / 16.0))?;
+        length += p.distance(last);
+        last = p;
+    }
+    if length > 2.0 * from.distance(to) + tol {
+        return Ok(None);
+    }
     // the approximation's own deviation is sampled: the bridge is taken only where a proved
     // bound on its distance from `ext` over its whole length, rounding counted, is within `tol`
     let bound = crate::query::curve_surface_gap::curve_surface_gap_bound_within(
