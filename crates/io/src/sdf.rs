@@ -160,7 +160,7 @@ pub const FILE_URIS_SDF: &str = "model_file_uris.sdf";
 fn file_uri_prefix(folder: &str) -> String {
     // A drive (`C:\…`) or a share (`\\server\…`) separates its folders with `\`; elsewhere `\` is a
     // character of a folder's name, written `%5C`.
-    let windows = matches!(folder.as_bytes(), [b'\\', ..] | [_, b':', ..]);
+    let windows = matches!(folder.as_bytes(), [b'\\', ..] | [b'A'..=b'Z' | b'a'..=b'z', b':', ..]);
     let path = if windows { folder.replace('\\', "/") } else { folder.to_string() };
     // A Windows extended-length path (`\\?\C:\…`, `\\?\UNC\server\…`) without its marker.
     let path = match (path.strip_prefix("//?/UNC/"), path.strip_prefix("//?/")) {
@@ -846,6 +846,7 @@ mod tests {
         assert_eq!(file_uri_prefix("/a/100%#?"), "file:///a/100%25%23%3F/");
         // On Linux and macOS a `\` is part of a folder's name, not between two folders.
         assert_eq!(file_uri_prefix("/tmp/a\\b/Panel"), "file:///tmp/a%5Cb/Panel/");
+        assert_eq!(file_uri_prefix("/:data/a\\b/Panel"), "file:///:data/a%5Cb/Panel/");
         assert_eq!(file_uri_prefix("C:\\Users\\me\\Panel"), "file:///C:/Users/me/Panel/");
         assert_eq!(file_uri_prefix("\\\\?\\C:\\Users\\me\\Panel"), "file:///C:/Users/me/Panel/");
         assert_eq!(file_uri_prefix("\\\\server\\share\\Panel"), "file://server/share/Panel/");

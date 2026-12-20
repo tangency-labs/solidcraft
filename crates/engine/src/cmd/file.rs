@@ -6043,6 +6043,29 @@ fn sdf_folder(path: &str) -> std::path::PathBuf {
     if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sdf")) { p.with_extension("") } else { p.to_path_buf() }
 }
 
+/// The full path of the folder `path` reaches on Linux and macOS, where making it follows each
+/// link among its folders: each `..` goes up from where the folders before it lead, also after a
+/// folder still to be made (a `file://` URI names the model folder so). Windows, which works `..`
+/// out on the text, and the browser take the path as written, `..` worked out.
+fn folder_reached(path: &std::path::Path) -> std::path::PathBuf {
+    #[cfg(unix)]
+    if let Ok(full) = std::path::absolute(path) {
+        let mut out = std::path::PathBuf::new();
+        for part in full.components() {
+            match part {
+                std::path::Component::ParentDir => {
+                    out = out.canonicalize().unwrap_or(out);
+                    out.pop();
+                }
+                std::path::Component::CurDir => {}
+                part => out.push(part),
+            }
+        }
+        return out.canonicalize().unwrap_or(out);
+    }
+    super::design_link::absolute(path)
+}
+
 /// The design as a Gazebo model folder (docs/sdf.md): bodies where the design places them (an
 /// exploded view is shown only), with their colours, and each shown decal where it is shown.
 /// Every path is checked and the package made before anything is written; the folder and its
@@ -6082,14 +6105,10 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`simple_collisions` needs `kinematics: true` (or `expand_linked: true`): the shapes are written for a model's links"));
     }
     let folder = sdf_folder(path);
-    // A file:// URI names the model folder by its full path, with the links among the folders
-    // already there followed, as the writes below follow them (a `..` after a link goes up from
-    // where the link points). A browser's storage has no full path.
+    // A file:// URI names the model folder by the full path the writes below reach. A browser's
+    // storage has no full path.
     let full_folder = || {
-        let full = match (super::design_link::parent_dir(&folder), folder.file_name()) {
-            (Some(dir), Some(name)) => dir.join(name),
-            _ => super::design_link::absolute(&folder),
-        };
+        let full = folder_reached(&folder);
         let text = full.to_string_lossy().to_string();
         if !cfg!(target_arch = "wasm32") && full.is_absolute() && !text.contains("://") {
             Ok(text)

@@ -87,8 +87,9 @@ its folder:
 - A `file://` URI holds the model folder's full path, so a model moved to another folder or
   another computer needs exporting again. A Windows path is written `file:///C:/Users/…`, a
   network share `file://server/share/…`. A character other than a letter, a digit or `-._~/:` is
-  written `%XX` (a space is `%20`, and a `\` in a folder's name on Linux or macOS `%5C`). A
-  folder reached through a link is named by where the link points.
+  written `%XX` (a space is `%20`, and a `\` in a folder's name on Linux or macOS `%5C`). On
+  Linux and macOS a `..` after a link goes up from where the link points, as making the folders
+  does, so the URI names the folder the files are written in.
 - RViz's Robot Model display reads its robot description as URDF. It reads an SDF model only
   with the ROS 2 package `sdformat_urdf` installed, which adds an SDF parser to it. Without that
   package, give RViz a [URDF export](urdf.md) of the design instead.

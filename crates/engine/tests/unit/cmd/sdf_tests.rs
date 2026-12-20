@@ -308,6 +308,25 @@ fn simple_collision_shapes_fit_each_automatic_body() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// `mesh_uris: file` names the model folder the files reach (#35273): a `..` after a link goes up
+/// from where the link points, also after a folder the export makes, as making the folders does.
+#[cfg(unix)]
+#[test]
+fn a_file_uri_names_the_folder_the_files_reach_through_a_link() {
+    let d = temp("file-uris-link");
+    std::fs::create_dir_all(d.join("actual").join("child")).unwrap();
+    std::os::unix::fs::symlink(d.join("actual").join("child"), d.join("alias")).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    // alias/.. is actual, and missing/.. is actual again once missing is made.
+    let path = d.join("alias/../missing/../Model");
+    run(&mut s, "file.export_sdf", json!({"path": path.to_string_lossy(), "mesh_uris": "file"}));
+    let reached = d.join("actual").join("Model").canonicalize().unwrap();
+    let sdf = std::fs::read_to_string(reached.join("model.sdf")).unwrap();
+    assert!(sdf.contains(&format!("<uri>file://{}/meshes/", reached.display())), "{sdf}");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// A linked subassembly (#5526) placed twice, each placement rigid or flexible on its own: the
 /// model moves as the design does, every link where the design has its placement. A rigid copy
 /// is fixed at its own pose, even though the first placement is turned; a flexible copy turns on
