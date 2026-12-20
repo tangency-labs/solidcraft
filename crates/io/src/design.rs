@@ -5085,34 +5085,79 @@ mod tests {
 
         // Write a real entry, then rewrite its manifest to look like an earlier SolidCraft version
         // (0.66.0, different commit & evaluation source, no `identity` in cache/import.json).
-        let old_key = "1".repeat(64);
-        cache.write(&old_key, &doc, &saved, &reply).unwrap();
-        let old_path = dir.join(format!("{old_key}.sc"));
-        let mut entries = parts(&std::fs::read(&old_path).unwrap());
-        let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
-        manifest["app"] = json!("0.66.0");
-        manifest["build"] = json!("0000000000000000000000000000000000000000/x86_64-linux");
-        manifest["evaluation"] = json!(format!("{}/x86_64-linux", "0".repeat(64)));
-        entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
-        let mut binding: Value = serde_json::from_slice(&entries["cache/import.json"]).unwrap();
-        if let Some(obj) = binding.as_object_mut() {
-            obj.remove("identity");
-            obj.remove("evaluation");
-        }
-        entries.insert("cache/import.json".into(), serde_json::to_vec(&binding).unwrap());
-        std::fs::write(&old_path, package(&entries)).unwrap();
+        let old_legacy_key = "1".repeat(64);
+        cache.write(&old_legacy_key, &doc, &saved, &reply).unwrap();
+        let old_legacy_path = dir.join(format!("{old_legacy_key}.sc"));
+        let make_stale_entry = |src: &std::path::Path, dst: &std::path::Path, version: &str, keep_binding_id: bool| {
+            let mut entries = parts(&std::fs::read(src).unwrap());
+            let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+            manifest["app"] = json!(version);
+            manifest["build"] = json!("0000000000000000000000000000000000000000/x86_64-linux");
+            manifest["evaluation"] = json!(format!("{}/x86_64-linux", "0".repeat(64)));
+            entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+            let mut binding: Value = serde_json::from_slice(&entries["cache/import.json"]).unwrap();
+            if let Some(obj) = binding.as_object_mut() {
+                if keep_binding_id {
+                    obj.insert("identity".into(), json!(["solidcraft-model-cache/10", "solidcraft-truck-adapter/4", version, "old/x86_64-linux"]));
+                    obj.insert("evaluation".into(), json!(format!("{}/x86_64-linux", "0".repeat(64))));
+                } else {
+                    obj.remove("identity");
+                    obj.remove("evaluation");
+                }
+            }
+            entries.insert("cache/import.json".into(), serde_json::to_vec(&binding).unwrap());
+            std::fs::write(dst, package(&entries)).unwrap();
+        };
+        make_stale_entry(&old_legacy_path, &old_legacy_path, "0.66.0", false);
 
-        // Keep an unrelated file alongside the cache entries.
+        // Also place a tagged earlier-version entry (with `"identity"` in `cache/import.json`).
+        let old_tagged_key = "2".repeat(64);
+        let old_tagged_path = dir.join(format!("{old_tagged_key}.sc"));
+        make_stale_entry(&old_legacy_path, &old_tagged_path, "0.67.0", true);
+
+        // Keep an unrelated file and a `.step-import` entry alongside the cache entries.
         let unrelated = dir.join("my-design.sc");
         std::fs::write(&unrelated, b"leave me").unwrap();
+        let store = cache.step_store().expect("test build trusts step import store");
+        let stored_key = "3".repeat(64);
+        store.write(&stored_key, b"converted-step-bytes");
 
-        // Write a current-build entry with plenty of budget left (default 512 MiB).
+        // Write two current-build entries with plenty of budget left (default 512 MiB).
         let current_key = ImportCache::key(text.as_bytes(), "box.step", &json!({}));
+        let second_current_key = "4".repeat(64);
         cache.write(&current_key, &doc, &saved, &reply).unwrap();
+        cache.write(&second_current_key, &doc, &saved, &reply).unwrap();
 
-        assert!(!old_path.exists(), "earlier-version entry must be dropped when a new entry is written");
-        assert!(cache.read(&current_key).is_some(), "current-build entry must remain readable");
+        assert!(!old_legacy_path.exists(), "legacy earlier-version entry must be dropped when a new entry is written");
+        assert!(!old_tagged_path.exists(), "tagged earlier-version entry must be dropped when a new entry is written");
+        assert!(cache.read(&current_key).is_some(), "first current-build entry must remain readable");
+        assert!(cache.read(&second_current_key).is_some(), "second current-build entry must remain readable");
+        assert_eq!(store.read(&stored_key).as_deref(), Some(b"converted-step-bytes".as_slice()), "stored step import stays intact");
         assert_eq!(std::fs::read(&unrelated).unwrap(), b"leave me", "unrelated files must stay untouched");
+
+        // `prune_stale()` drops earlier-version entries at startup without needing a new write.
+        let startup_stale_path = dir.join(format!("{}.sc", "5".repeat(64)));
+        make_stale_entry(&dir.join(format!("{current_key}.sc")), &startup_stale_path, "0.55.0", false);
+        assert!(startup_stale_path.exists());
+        assert_eq!(cache.prune_stale().unwrap(), 1, "prune_stale drops the single dead entry");
+        assert!(!startup_stale_path.exists());
+        assert!(cache.read(&current_key).is_some());
+        assert!(cache.read(&second_current_key).is_some());
+        assert_eq!(cache.prune_stale().unwrap(), 0, "second prune_stale is a no-op");
+
+        // A `keep_other_builds()` sub-cache (like `opened-designs`) keeps older-build entries so
+        // `read_design` can still adopt them across updates.
+        let cross = cache.within("opened-designs").keep_other_builds();
+        let cross_key = ImportCache::design_key(&doc.to_json(), "/designs/box.sc");
+        cross.write(&cross_key, &doc, &saved, &json!({})).unwrap();
+        let cross_path = dir.join("opened-designs").join(format!("{cross_key}.sc"));
+        make_stale_entry(&cross_path, &cross_path, "0.66.0", false);
+        assert_eq!(cross.prune_stale().unwrap(), 0, "keep_other_builds must not prune older-build entries");
+        let cross_other_key = "6".repeat(64);
+        cross.write(&cross_other_key, &doc, &saved, &json!({})).unwrap();
+        assert!(cross_path.exists(), "keep_other_builds must retain older-build entry across writes");
+        let (_, is_current) = cross.read_design(&cross_key).expect("older-build opened-design entry remains readable");
+        assert!(!is_current, "older-build opened-design entry is reported as stale");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

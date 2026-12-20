@@ -82,17 +82,29 @@ fn warm_model_measures(bodies: &[solidcraft_kernel::Body]) {
     }
 }
 
-/// One bounded store across application updates. Old builds' entries are evicted along with
-/// current ones, but the normal model reader never adopts another build's evaluation.
+/// One bounded store across application updates. Entries of earlier builds whose build identity
+/// can never match the running build are dropped on write (and via [`Self::prune_stale`] at
+/// startup) unless [`Self::keep_other_builds`] is set (for cross-build stores such as
+/// `opened-designs`, which [`Self::read_design`] still adopts across updates).
 #[derive(Clone)]
 pub struct ImportCache {
     directory: PathBuf,
     pub(super) budget: u64,
+    keep_other_builds: bool,
 }
 
 impl ImportCache {
     pub fn new(directory: PathBuf) -> Self {
-        Self { directory, budget: IMPORT_CACHE_BYTES }
+        Self { directory, budget: IMPORT_CACHE_BYTES, keep_other_builds: false }
+    }
+
+    /// Keep entries written by other builds (only evicting them under the size/count budget):
+    /// for cross-build stores such as `opened-designs`, whose keys exclude the build identity
+    /// ([`Self::design_key`]) and whose entries are still read across updates ([`Self::read_design`]).
+    #[must_use]
+    pub fn keep_other_builds(mut self) -> Self {
+        self.keep_other_builds = true;
+        self
     }
 
     /// Exact source bytes, file name (which affects component names and format detection),
@@ -116,7 +128,7 @@ impl ImportCache {
     /// A cache of its own in the folder `name` inside this one, with the same budget: entries
     /// there never evict this cache's, nor these theirs.
     pub fn within(&self, name: &str) -> Self {
-        Self { directory: self.directory.join(name), budget: self.budget }
+        Self { directory: self.directory.join(name), budget: self.budget, keep_other_builds: self.keep_other_builds }
     }
 
     /// The key of the model this build evaluated for the design read from `content`
@@ -271,13 +283,20 @@ impl ImportCache {
             })
             .collect();
         let has_measures = measures.iter().any(|m| m.mass_bits.is_some() || m.bounds_bits.is_some());
-        let mut binding_json = json!({"key": key, "reply": reply});
-        if has_measures {
-            binding_json["measures"] = serde_json::to_value(&measures).map_err(invalid)?;
-        }
-        let mut binding = serde_json::to_vec(&binding_json).map_err(invalid)?;
+        let make_binding = |with_measures: bool| -> Result<Vec<u8>> {
+            let mut binding_json = json!({"key": key, "reply": reply});
+            if !self.keep_other_builds {
+                binding_json["identity"] = native_cache::identity();
+                binding_json["evaluation"] = json!(native_cache::evaluation());
+            }
+            if with_measures {
+                binding_json["measures"] = serde_json::to_value(&measures).map_err(invalid)?;
+            }
+            serde_json::to_vec(&binding_json).map_err(invalid)
+        };
+        let mut binding = make_binding(has_measures)?;
         if binding.len() > MAX_BINDING && has_measures {
-            binding = serde_json::to_vec(&json!({"key": key, "reply": reply})).map_err(invalid)?;
+            binding = make_binding(false)?;
         }
         if binding.len() > MAX_BINDING {
             return Err(invalid("import reply size"));
@@ -395,19 +414,103 @@ impl ImportCache {
         Ok(entries)
     }
 
+    /// Whether a managed `.sc` entry at `path` can still match this running build. Returns `None`
+    /// when the entry is not a build-bound `.sc` entry, when persistent kernel caching is disabled,
+    /// or on transient I/O errors (so nothing is deleted uncertainly). Returns `Some(false)` for
+    /// entries of earlier builds or corrupt containers that can never match again.
+    fn entry_matches_current_build(&self, path: &Path) -> Option<bool> {
+        if self.keep_other_builds || !path.extension().is_some_and(|e| e == "sc") {
+            return None;
+        }
+        solidcraft_kernel::persistent_cache_kernel()?;
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() {
+            return None;
+        }
+        let file = std::fs::File::open(path).ok()?;
+        let file_meta = file.metadata().ok()?;
+        if !file_meta.is_file() {
+            return None;
+        }
+        if file_meta.len() > self.budget.min(max_design() as u64) {
+            return Some(false);
+        }
+        let Ok(mut archive) = zip::ZipArchive::new(file) else {
+            return Some(false);
+        };
+        let binding_bytes = {
+            let Ok(entry) = archive.by_name(BINDING) else {
+                return Some(false);
+            };
+            let mut buf = Vec::new();
+            if entry.take((MAX_BINDING as u64).saturating_add(1)).read_to_end(&mut buf).is_err() || buf.len() > MAX_BINDING {
+                return Some(false);
+            }
+            buf
+        };
+        let Ok(binding) = serde_json::from_slice::<Value>(&binding_bytes) else {
+            return Some(false);
+        };
+        if let Some(id) = binding.get("identity") {
+            let eval_matches = binding.get("evaluation").and_then(Value::as_str) == Some(native_cache::evaluation().as_str());
+            return Some(*id == native_cache::identity() && eval_matches);
+        }
+        // Entries written by earlier versions without `"identity"` in `cache/import.json`: check
+        // the identity fields of `cache/model.json` directly by streaming.
+        let Ok(manifest_entry) = archive.by_name(native_cache::ENTRIES[0]) else {
+            return Some(false);
+        };
+        let limit = (native_cache::max_manifest() as u64).saturating_add(1);
+        Some(native_cache::manifest_matches_import_build(manifest_entry.take(limit)))
+    }
+
+    fn remove_entry(path: &Path) -> Result<bool> {
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(invalid(e)),
+        }
+    }
+
     fn prune(&self, incoming: u64, count: usize) -> Result<()> {
         let entries = self.entries()?;
-        let mut size = entries.iter().fold(incoming, |n, (_, _, len)| n.saturating_add(*len));
-        let mut left = entries.len();
-        for (_, path, len) in entries {
+        let mut kept = Vec::new();
+        for (modified, path, len) in entries {
+            if !self.keep_other_builds && self.entry_matches_current_build(&path) == Some(false) {
+                let _ = Self::remove_entry(&path)?;
+                continue;
+            }
+            kept.push((modified, path, len));
+        }
+        let mut size = kept.iter().fold(incoming, |n, (_, _, len)| n.saturating_add(*len));
+        let mut left = kept.len();
+        for (_, path, len) in kept {
             if size <= self.budget && left <= count {
                 break;
             }
-            std::fs::remove_file(path).map_err(invalid)?;
+            let _ = Self::remove_entry(&path)?;
             size = size.saturating_sub(len);
             left = left.saturating_sub(1);
         }
         Ok(())
+    }
+
+    /// Drop any managed `.sc` entries in this store whose build identity can never match the
+    /// running build, returning how many entries were removed. No-op when [`Self::keep_other_builds`]
+    /// is set or persistent kernel caching is disabled.
+    pub fn prune_stale(&self) -> Result<usize> {
+        if self.keep_other_builds || solidcraft_kernel::persistent_cache_kernel().is_none() {
+            return Ok(0);
+        }
+        let _writer = WRITER.lock().map_err(|_| invalid("import cache lock"))?;
+        let entries = self.entries()?;
+        let mut removed = 0usize;
+        for (_, path, _) in entries {
+            if self.entry_matches_current_build(&path) == Some(false) && Self::remove_entry(&path)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
     }
 
     pub fn clear(&self) -> Result<usize> {
