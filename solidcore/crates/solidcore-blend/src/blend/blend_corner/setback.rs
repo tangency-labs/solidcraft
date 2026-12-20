@@ -2280,10 +2280,11 @@ fn trial_certifies(
 /// its room less a quarter radius, and its rails' certified reach less the ease where a far
 /// corner cuts them, #13647) and fills the hole from the least degree up. Where the model's
 /// rounds grew them already (`Growth::model_grown`), their next thousandth first, the answer
-/// where it certifies. Else twice them, then the planar search's bisection on the grid of
-/// thousandths (`certified_scale`, the fork's 20b1c01, where 37c9e1d bisected to `1e-2`): the
-/// smallest certifying scale whose neighbour below fails, in at most 11 trials (12 where the
-/// next thousandth was asked first). A trial is certified only by more than its
+/// where it certifies. Else twice them, or the last scale before the placement or spring
+/// checks stop growth on a cylinder with unequal rounds. Then the planar search's bisection on
+/// the grid of thousandths (`certified_scale`, the fork's 20b1c01, where 37c9e1d bisected to
+/// `1e-2`): the smallest certifying scale whose neighbour below fails, in at most 11 trials
+/// (12 where the next thousandth was asked first). A trial is certified only by more than its
 /// certificate's rounding bound (`Probe::rounding_margin`, #2243), so that the corner built
 /// afresh there, as the caller builds it or a caller asking that setback would, is certified
 /// too. None up to twice them: refused, naming none; where the rails' reach
@@ -2315,27 +2316,34 @@ fn grow_curved<S: SetbackSolvers>(
             None => growth.trial(pseudo, corner, solvers, 1.001)?,
         };
     let top = (hi_scale * 1000.0) as i32;
-    let mut trim_top = top;
+    let mut clear_top = top;
+    let mut trim_limited = false;
     if growth.adjusts_cylindrical_springs() {
-        // Bracket the trim limit first so the upper curvature trial uses a
-        // proved spring too. The starting setback passed the trim check.
-        let mut off = |i| -> Result<bool> {
-            Ok(growth
-                .place(pseudo, corner, solvers, f64::from(i) / 1000.0)?
-                .is_none()
-                || growth.cylindrical_springs(pseudo, corner)?.is_none())
+        // Bracket the scales with both placed ends and proved springs before
+        // testing curvature. Each rejection replaces the upper end of the
+        // bracket. Only a spring failure after placement sets a trim limit.
+        let mut blocked = |step| -> Result<bool> {
+            let scale = f64::from(step) / 1000.0;
+            match growth.place(pseudo, corner, solvers, scale)? {
+                None => trim_limited = false,
+                Some(_) if growth.cylindrical_springs(pseudo, corner)?.is_none() => {
+                    trim_limited = true;
+                }
+                Some(_) => return Ok(false),
+            }
+            Ok(true)
         };
-        if off(top)? {
-            trim_top = bisect_thousandths(1000, top, &mut off)? - 1;
+        if blocked(top)? {
+            clear_top = bisect_thousandths(1000, top, &mut blocked)? - 1;
         }
     }
-    let trial_scale = if trim_top == top {
+    let trial_scale = if clear_top == top {
         2.0
     } else {
-        f64::from(trim_top) / 1000.0
+        f64::from(clear_top) / 1000.0
     };
-    if !next && (trim_top <= 1000 || !growth.trial(pseudo, corner, solvers, trial_scale)?) {
-        if trim_top < top {
+    if !next && (clear_top <= 1000 || !growth.trial(pseudo, corner, solvers, trial_scale)?) {
+        if trim_limited {
             return Ok(Err(SetbackRefusal::no_room(
                 "Fillet Error: no setback fill is certified within the spring curve's trim limit",
                 Some(0.0),
@@ -2386,7 +2394,7 @@ fn grow_curved<S: SetbackSolvers>(
     let hi = if next {
         1001
     } else {
-        bisect_thousandths(1000, trim_top, |i| {
+        bisect_thousandths(1000, clear_top, |i| {
             growth.trial(pseudo, corner, solvers, f64::from(i) / 1000.0)
         })?
     };
