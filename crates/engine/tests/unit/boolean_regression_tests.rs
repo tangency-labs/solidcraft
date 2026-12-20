@@ -2212,11 +2212,13 @@ fn noncoplanar_face_extrude_review_edit_and_scope() {
     let mut p = params;
     p["to"] = json!([40, 10, 50]);
     p["to_body_apart"] = json!(true);
-    let before_volume = volume(&s, "A");
-    let before_faces = s.model.state().body("A").unwrap().body.face_count();
     s.execute("solid.extrude", &p).unwrap();
-    assert!((volume(&s, "A") - before_volume).abs() < 1e-6);
-    assert_eq!(s.model.state().body("A").unwrap().body.face_count(), before_faces);
+    // `to_body_apart` controls the destination body, not the source Join target A.
+    // The free point gives 15 mm above z=35 and 15 mm beyond x=25.
+    // Original + top + right = 25*20*35 + 25*20*15 + 15*20*35 = 35,500 mm³.
+    assert!((volume(&s, "A") - 35_500.).abs() < 1e-6);
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!(s.model.state().body("A").unwrap().body.validity().is_empty());
 }
 
 #[test]
