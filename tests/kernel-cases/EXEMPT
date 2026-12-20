@@ -63,6 +63,7 @@ body.rename                       a body name
 body.triangle_edges               display only: which mesh bodies draw their triangle edges (crates/engine/src/cmd/component_properties_tests.rs)
 browser.collapse_all              the browser tree: order, groups and folding
 browser.expand_all                the browser tree: order, groups and folding
+browser.expand_visible            the browser tree: order, groups and folding
 browser.find                      the browser tree: search by name; crates/engine/src/browser_find_tests.rs
 browser.group                     the browser tree: order, groups and folding
 browser.isolate                   visibility only: crates/engine/src/cmd/browser.rs tests
@@ -312,6 +313,7 @@ form.prototype.insert_loop       Forms topology: insert_loop_contract_accepts_le
 form.prototype.insert_points     Forms topology: exact_insert_points_ignore_preview_quality_and_keep_reverse_parameter_undo_and_reopen in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.inspect           Forms state query in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.isolate           Forms independent surface: independent_form_keeps_the_sculpt_and_unlocks_topology_without_replacing_the_support in crates/engine/src/cmd/forms_prototype.rs
+form.prototype.make_circular     Forms symmetry: make_circular_repeats_a_pulled_sector_and_turned_copies_follow_edits_scale_undo_and_reopen in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.make_symmetric    Forms symmetry: make_symmetric_about_a_tilted_plane_holds_through_edits_scale_undo_and_reopen in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.match             Forms matching: associative_match_preview_cancel_history_and_upstream_recompute in crates/engine/src/cmd/forms_prototype.rs
 form.prototype.parameters        Forms primitives: changing_a_primitive_preserves_the_previous_sculpt_in_undo in crates/engine/src/cmd/forms_prototype.rs
@@ -754,6 +756,7 @@ sketch.unlink_curve_group         2D sketch only (crates/engine/src/cmd/sketch_c
 sketch.update_references          projection links: engine tests in crates/engine/src/cmd/sketch_link_manage_tests.rs
 solid.cam                         parametric radial lift cam; tested in crates/engine/tests/unit/cmd/cam_tests.rs (analytical volumes and kinematics) and crates/feature-cam/src/lib.rs
 solid.cell_grid                   crates/engine/tests/unit/cmd/cell_grid_tests.rs (volumes against hand-derived values) and the planner tests in crates/feature-cell-grid/src/tests.rs
+solid.convert_blend               in-place Fillet/Chamfer conversion; tested in crates/engine/src/cmd/edit_tests.rs and crates/ui-egui/src/timeline.rs
 solid.dogbone                     inside-corner reliefs; tested in crates/engine/tests/unit/cmd/dogbone_tests.rs (and solidcore's and solidcore-ops' dogbone unit tests)
 solid.finger_joint                finger-joint geometry and command behavior: crates/engine/tests/unit/cmd/finger_joint_tests.rs
 solid.living_hinge                crates/engine/tests/unit/cmd/living_hinge_tests.rs (volumes and slot counts against hand-derived values) and the planner tests in crates/feature-cell-grid/src/living_hinge/
@@ -769,6 +772,7 @@ storage.list                      plugins: a plugin's own data in the design, no
 storage.patch                     plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs
 storage.set                       plugins: a plugin's own data in the design, no geometry; crates/engine/src/plugin/tests.rs
 surface.chamfer                   tested in the engine: crates/engine/src/cmd/surface.rs (surface_chamfer_* tests); the trim, sewing and chamfer are existing kernel operations with their own cases
+surface.edit_face                 tested in the engine: crates/engine/src/cmd/edit_face_tests.rs and in solidcore: solidcore/crates/solidcore-ops/tests/face_cvs.rs; the offset field over the face's own net is kernel::nets::field_face
 surface.fillet                    tested in the engine: crates/engine/src/cmd/surface.rs (surface_fillet_* tests); the trim, sewing and fillet are existing kernel operations with their own cases
 surface.loft.handles              read-only query of what the app draws to edit a surface loft's shape (crates/ui-egui/tests/scenarios/surface_loft_outline_click_unpicks.json); builds no body
 surface.midsurface                tested in the engine: crates/engine/tests/unit/schema/surface_midsurface_tests.rs and crates/engine/tests/unit/midsurface_samples_tests.rs (the pairing and sheets in crates/doc/src/midsurface.rs tests)
@@ -776,6 +780,11 @@ surface.midsurface_analyze        read-only analysis, no geometry made: crates/e
 surface.morph                     tested in the engine: crates/engine/src/cmd/surface_morph.rs (and solidcore deform:: unit tests in solidcore/crates/solidcore-deform/src/deform/brep.rs)
 surface.offset_curve              a linked 3D sketch curve: crates/engine/tests/unit/cmd/surface_offset_curve_tests.rs (closed-form offsets) and the kernel's crates/kernel-solidcore/src/offset_curve_tests.rs
 surface.rebuild                   tested in the engine: crates/engine/src/cmd/net_edits_tests.rs (closed-form counts, bounds, volumes and areas) and solidcore-ops surface_cvs rebuild tests
+surface.tspline                   tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the cage and its sheet in solidcore/crates/solidcore-nurbs/src/tspline/tests.rs)
+surface.tspline.merge             tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the merge in solidcore/crates/solidcore-nurbs/src/tspline/tests.rs)
+surface.tspline.move_points       tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the edge shares in solidcore/crates/solidcore-nurbs/src/tspline/tests.rs)
+surface.tspline.net               read-only query of the cage the app draws to edit a T-spline Surface: crates/engine/src/cmd/surface_tspline_tests.rs; builds no body
+surface.tspline.split             tested in the engine: crates/engine/src/cmd/surface_tspline_tests.rs (the split in solidcore/crates/solidcore-nurbs/src/tspline/tests.rs)
 tab.layout.apply                   manages an application view layout; no geometry, tested in the engine and UI
 tab.layout.list                    manages an application view layout; no geometry, tested in the engine and UI
 tab.layout.remove                  manages an application view layout; no geometry, tested in the engine and UI
@@ -891,9 +900,11 @@ weld.edit                         sets the manufacturing data of weld records, n
 weld.execution_class              the design's EN 1090-2 class, a record, no geometry: crates/engine/src/schema/weld.rs::tests::weld_execution_class_is_set_read_undone_cleared_and_saved
 weld.export                       reads the saved weld records into a JSON or CSV list, nothing built: crates/engine/src/cmd/weld_export_tests.rs
 weld.import_points                places a CSV file's spot-weld points and builds each with the weld builders before saving: crates/doc/src/weld_import_place_tests.rs and crates/engine/src/cmd/weld_import_tests.rs
+weld.sequence                     the design's weld sequence, a list of weld ids, no geometry: crates/engine/src/schema/weld.rs::tests::weld_sequence_is_set_read_undone_and_left_by_a_deleted_weld
 weld.size_up_to                   a fillet's size up to a picked edge, face or vertex, measured on the parts: crates/feature-weld/src/weld_build_tests.rs and crates/engine/src/schema/weld.rs
 weld.status                       reads where each weld stands with its parts, nothing saved: crates/doc/src/weld_follow_tests.rs and crates/engine/src/schema/weld.rs
 weld.symbol.place                 moves a weld symbol's 3D place, no geometry: crates/engine/src/schema/weld.rs::tests::weld_symbol_place
+weld.symbol.visibility            hides or shows one weld's symbol on its own, a display record, no geometry: crates/engine/src/schema/weld.rs::tests::weld_symbol_visibility
 window.options.use_as_default     copies pop-out presentation settings to preferences; no geometry
 
 # Commands that make or change geometry and have no case yet. This section only shrinks: the
