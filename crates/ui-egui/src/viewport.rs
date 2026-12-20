@@ -1983,7 +1983,7 @@ pub(crate) fn glass_alpha(opacity: f64, display: f64) -> u8 {
 }
 
 /// A colour at `display` ([`SolveApp::display_opacity`]) of its own alpha.
-fn at_display([r, g, b, a]: [u8; 4], display: f64) -> [u8; 4] {
+pub(crate) fn at_display([r, g, b, a]: [u8; 4], display: f64) -> [u8; 4] {
     [r, g, b, (f64::from(a) * display.clamp(0.0, 1.0)).round() as u8]
 }
 
