@@ -177,6 +177,113 @@ These tools can act on control points or points on the evaluated Form. Some
 topology operations require a base cage; unsupported inputs leave the accepted
 source intact.
 
+**Pull…** in the same section moves Form points onto a CAD body, so a cowling
+hugs a motor, a canopy a fuselage or a fairing a wing root. Choose the **Target
+body**; **Pick faces** limits the target to the faces you click (click again to
+drop one), otherwise every face of the body counts. The points selected when
+the tool opened are pulled; with none selected every point of the Form is.
+With symmetry on, of each partner group only the point nearest the target is
+pulled, and its partners follow; a point on the mirror plane stays on it and
+goes as far towards its place as the plane lets it (where that is nowhere, it
+stays where it is and is reported). Each point moves to the nearest point of the
+target, measured on its exact faces, or with a **Direction** (the Form's normal
+at the point, or X, Y or Z) along that line, either way, to the nearest place
+it crosses the target; a picked face counts only where no other face of the
+body lies in front of it on that line, otherwise the point stays. By default
+the points on the evaluated Form land on the target, through the same inverse
+solve a surface drag uses; **Pull control points** (the Align points section's
+choice, as for Flatten and Straighten) moves the cage points instead, and the
+Form then lies inside them.
+
+A positive **Offset** keeps the Form that far outside the target's material,
+for a wall thickness or a clearance; a negative offset puts it inside, at least
+that deep. The offset is the measured distance from the whole body, at edges and
+in corners too: off a convex edge a point keeps the offset from the edge (the
+rounded offset), next to a concave edge or in an inner corner it moves on until
+it is the offset from every face. A point with no place at the offset (a gap
+narrower than twice the offset, a line that runs along a face nearer than the
+offset, a place that lies behind a thin wall of the body) stays where it is and
+is reported. A surface body (open sheets) has no
+inside: each point keeps its own side of the sheet, and a negative offset is
+refused. Where the sheet folds back, a point between two of its walls stays
+between them: if the offset has no room there, the point stays where it is and
+is reported, and is not put behind the other wall. The points on the fixed rim
+of a Form Surface are not pulled; they are reported as staying, and a pull of
+rim points alone is refused. Frozen points, and with symmetry on their partners,
+which are frozen with them, are not pulled either: they are reported with the
+reason `frozen`, and a pull of frozen points alone is refused; unfreeze them to
+pull them. Freezing holds the control point: with surface points pulled, the
+surface through a frozen point still follows its pulled neighbours. On a refined
+Form a frozen finer point that a pulled coarser point would carry along stays
+where it is, as in any edit.
+
+**Between the points.** The panel says whether the evaluated Form keeps the
+offset over the whole part the pull moves (the faces around the moved points and
+the next ring, symmetry partners included), and on a line of its own whether the
+rest of the Form does:
+
+- **Kept** is a proof for every point of that part, not a sample. With a
+  positive offset no point is nearer the target than the offset less 0.005 mm.
+  Without an offset the Form may touch the target and nowhere cuts deeper than
+  0.005 mm into it. With a negative offset every point is inside, at least the
+  offset less 0.005 mm deep. A pin or ridge of any width is seen.
+- **Not kept** means a place was measured that misses the offset; the view marks
+  it.
+- **Not proved** means neither: the work limit was reached, or the target does
+  not allow a proof (a face without an exact enclosure, a face without a
+  boundary as an imported whole sphere can have, edges with a tolerance coarser
+  than the offset needs). Take it for not kept.
+
+With **Keep the offset between points** (on by default) the pulled points move
+further out, along their lines or straight away from the target, where the Form
+between them does not keep the offset (further in for a negative offset): by the
+smallest amounts found, each at most 5 mm or twice the offset, where that is
+more. The Form with the raised points is judged again. If it is then still
+measured to miss the offset, no point is raised and the panel says so; refine
+the Form there, or pull more points. Raises that leave the offset unproved stay,
+and the panel says **Not proved**, never Kept. A point that would land farther
+than the **Reach** from where it is stays where it is; a raise comes on top of
+the Reach. Apply keeps one Undo step. A surface pull moves at most 256 points at once, symmetry partners
+included; pull control points, or fewer at once, for more.
+
+What is proved is the evaluated Form. The CAD body made from it by Finish can be
+nearer by the CAD tolerance on top, and a kept offset does not promise that
+Finish succeeds.
+
+Scripts use `form.prototype.pull` with `body`, optional `faces` (face indices
+of that body), `vertices` (Form point ids; all when omitted, an empty list is
+refused, as for `faces`), `points` (`surface` or `control`), `offset` in mm,
+`direction` (`"normal"` or a vector `[x, y, z]`), `max_distance` in mm and
+`clearance` (`true` by default: raise the points where the Form between them
+does not keep the offset). The reply's `pull`, also part of the reply of
+`form.prototype.tool.preview`, lists the pulled `vertices`, where they ended
+(`points`), how many were `pulled` and `skipped`, each skipped point with its
+reason in `skipped_points` (`out_of_reach`, `occluded`, `no_crossing`,
+`no_direction`, `touching`, `unclassified`, `unmeasured`, `no_normal`,
+`across_sheet` for a place behind another wall of a surface body,
+`mirror_plane` for a point of the mirror plane whose place is straight off the
+plane,
+`locked` for the fixed rim of a Form Surface, `frozen` for a frozen point, or
+`offset_unreachable` with the
+nearest `distance` reached, and without one where the point's way passes through
+the target before it comes to the offset), the `largest_move`,
+the measured signed `distance` of the pulled points from the target (smallest
+and largest), and `clearance`, with `clearance` off as well:
+
+| Field | Meaning |
+| --- | --- |
+| `verdict` | `kept`, `broken`, `unproven` or `not_measured`, for the part the pull moves |
+| `reached` | `true` only for `kept` |
+| `reason` | why it is `unproven` (`work_limit`, `target_surface`, `target_tolerance`, `side`, `failed`) or `not_measured` (`form_kind`, `sheet`) |
+| `minimum`, `at` | of the places measured the one that keeps the offset least: its signed distance and where it is. The Form can be a little lower between the places measured; what holds for all of it is `offset` less `tolerance`, when `kept` |
+| `raised`, `largest_raise`, `rounds` | how many points were raised, the most any was, and how often the search looked at the Form |
+| `looks` | the work of all of this together, the search for raises included, in looks at a piece or a point of the Form. A pull has 1 048 576; the pulled part, the search, the pulled part with the raises and the rest each take at most half of what is left, and one that needs more is `unproven` with `work_limit` |
+| `tried` | only when the raises were dropped, because the Form with them was still measured to miss the offset (or a raise would have passed a surface body): the `minimum` it came to and its `largest_raise` |
+| `rest` | `verdict`, `reached`, `reason`, `minimum` and `at` for the rest of the Form; `null` when the pull moves all of it |
+
+A missing target, a mesh body, and a pull where no point can be placed are
+refused without changing the Form.
+
 **Smooth** in the same section takes bumps and uneven spacing out of the
 selected points, or out of every point when none is selected. The mode
 **Smooth** steps each point toward the average of the points it shares a cage
@@ -286,37 +393,63 @@ Both sides must have the same layout, and the plane must lie between them: when
 it cuts into the kept side, move the plane or keep the other side. The symmetry
 row shows a plane other than the Form's own three as **Other plane**.
 
-Make symmetric works on an unrefined Form without Match or Form Surface, and
-Apply is one Undo step.
+**Make circular…** repeats the cage around an axis, for spinners, cowls and
+hubs: edit one sector and the others follow. Choose one of the Form's own axes
+or a construction axis, the number of **Sectors** (2 to 64), and what is kept:
+the **Average of all sectors**, or the **Sector of the selected point**, the
+one centred on the point selected when the tool opened. Points on the axis then
+move only along it. A layout that does not repeat that many times is refused
+with the counts that do fit: a cylinder's square end caps repeat two or four
+times around, a tube with eight points around its ring two, four or eight times.
+A cage of many hundred points is refused without those counts. A result that
+would fold is refused too, as with an axis far off the middle: a face that
+would face the other way than all of its copies did, with three or more sectors
+an edge that would run across the axis, or a face the axis passes through that
+is not its own copy. So is one in which points that belong around the axis
+would meet their copies on it, with no neighbouring point to show where they
+belong. Faces are not tested against each other, so copies that overlap
+anywhere else are made as they are; the preview shows them before Apply. The
+symmetry row shows **Circular** with the sector count; choose **Off** to turn
+it off.
+
+Both tools work on an unrefined Form without Match or Form Surface, and Apply is
+one Undo step.
+
+A saved circular symmetry has to be the cage's own: every point's partner one
+sector further around, with the faces and creases to match. A design in which
+it is not, which no command writes, opens with that Form's symmetry turned off
+and a warning that names the Form.
 
 ### Freeze
 
 **Freeze** in the Edit Form panel freezes the selected points; a selected edge
 or face freezes its points. Frozen points are drawn in their own colour and keep
-their place while you shape the rest: drags, numeric moves and Flatten or
-Straighten move only the other selected points, and soft selection holds them
-like the rim of a Form Surface. On a refined Form, a frozen point that a moved
-coarser point would carry along is held where it is. Freezing holds control
-points, not the surface: the surface through a frozen point still follows its
-free neighbours, and an edit that adds faces at a frozen point keeps the point
-but changes the surface there.
+their place while you shape the rest: drags, numeric moves, Flatten or
+Straighten and Pull move only the other selected points, and soft selection
+holds them like the rim of a Form Surface. On a refined Form, a frozen point
+that a moved coarser point would carry along is held where it is. Freezing holds
+control points, not the surface: the surface through a frozen point still
+follows its free neighbours, and an edit that adds faces at a frozen point keeps
+the point but changes the surface there.
 
 A tool that would move or remove a frozen point, such as Delete of its face, a
-Weld that merges it, Make symmetric where it has to move it or a dimension
-change, is refused and names the point. Tools that leave it in place keep it
-frozen, also when they renumber the points: Delete of another face, Extrude,
-Insert Edge and Bridge. Thicken cannot move a frozen point, because it leaves
-the points of the sheet where they are and builds the second skin from new ones.
-Make symmetric also freezes the mirror partners of the frozen points. Unweld
-keeps each frozen point in the part it lands in, and a point on the cut stays
-frozen on both sides. Weld refuses another Form that has frozen points; unfreeze
-them there first. Refine adds a finer level; the frozen points keep their place
-on the coarser level, and the surface does not change.
+Weld that merges it, Make symmetric or Make circular where it has to move it or
+a dimension change, is refused and names the point. Tools that leave it in place
+keep it frozen, also when they renumber the points: Delete of another face,
+Extrude, Insert Edge and Bridge. Thicken cannot move a frozen point, because it
+leaves the points of the sheet where they are and builds the second skin from
+new ones. Make symmetric also freezes the mirror partners of the frozen points,
+and Make circular all their turned copies. Unweld keeps each frozen point in the
+part it lands in, and a point on the cut stays frozen on both sides. Weld
+refuses another Form that has frozen points; unfreeze them there first. Refine
+adds a finer level; the frozen points keep their place on the coarser level, and
+the surface does not change.
 
 Moving or scaling the whole Form, by Place or by moving all its points, takes
-frozen points along, and so does a support that Match or a Form Surface follows
+frozen points along (Pull leaves frozen points out, so it never moves them all), and so does a support that Match or a Form Surface follows
 when it changes. With symmetry on, a point and its mirror partner freeze and
-unfreeze together. **Unfreeze** and **Unfreeze all** free them again. Each
+unfreeze together; with circular symmetry, a point and all its turned copies
+around the axis. **Unfreeze** and **Unfreeze all** free them again. Each
 change is one Undo step, and the frozen points are saved with the Form. Freezing
 a point of a Form Pipe stops it from following its path, like any other
 sculpting.
@@ -422,6 +555,8 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.insert_edge`, `form.prototype.insert_points`, `form.prototype.insert_loop` | Insert topology |
 | `form.prototype.match` | Associate an opening with CAD support |
 | `form.prototype.symmetry`, `form.prototype.make_symmetric` | Mirror about the Form's planes, or make a cage symmetric about any plane |
+| `form.prototype.make_circular` | Repeat a cage around an axis and keep circular symmetry |
+| `form.prototype.pull` | Move Form points onto a CAD body, optionally an offset off it |
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
 | `form.surface`, `form.pipe` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
@@ -442,7 +577,20 @@ an active Form for export does not finish or mutate the live editor.
 
 - With symmetry on, Insert Point, Bridge, Weld, Unweld, refined Erase and Fill,
   Collapse, New cap, derived caps, trim walls and Form Surface stay unavailable.
-  Make symmetric does not add or remove points.
+  Circular symmetry also refuses Match and refined Insert Loop, and does not
+  keep a mirror inside each sector. With as many sectors as faces around the
+  axis, a side face touches its own copies, so it extrudes along the axis only.
+  Make symmetric and Make circular do not add or remove points.
+- Pull is a one-off edit: the Form keeps no reference to the target, so it
+  does not follow when the body changes; pull again. Whether the Form keeps the
+  offset between the points is told only for a Form evaluated straight from its
+  cage (no refinement hierarchy, Match or Form Surface grid). On a surface body
+  pulled without an offset nothing is told either: the sheet has no inside. A
+  fit whose smallest distance is within a few ten-thousandths of a millimetre of
+  the offset less 0.005 mm can stay not proved, and so can, without an offset, a
+  creased Form edge that runs along an edge of the target. Many points pulled
+  from a concave side crowd along the corner the offset leaves there, and the
+  finished CAD body of such a Form can be refused. Mesh bodies cannot be targets.
 - Some topology operations require a base cage. Shift extrusion also supports
   trimmed boundary edges, mirrored free boundary edges and matched faces.
   Extrusion retains the matched opening; a candidate that fails the requested

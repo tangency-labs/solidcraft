@@ -3553,7 +3553,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 end_fit = access.geometry_end_sections_fit(k, solver, self)?.0;
             }
             let bounded_cliff = continued && judged.fit && end_fit;
-            unbounded_overflow |= !(bounded_cliff && judged.across_cliff_join);
+            unbounded_overflow |= !(bounded_cliff
+                && (judged.across_cliff_join
+                    || (judged.concave_overflow_trim && !self.roll_over_pass)));
             let crashes = !bounded_cliff
                 && adds_material
                 && judged.into_material
@@ -3599,7 +3601,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             concave = true;
         }
         // whether the other blends add material (concave), when one overflows other than
-        // across a cliff join's rim
+        // across a cliff join's rim or a bounded concave-rim trim
         let mut index = 0;
         while overflow
             && unbounded_overflow
