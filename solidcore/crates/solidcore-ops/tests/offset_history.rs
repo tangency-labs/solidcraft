@@ -77,6 +77,76 @@ fn a_shelled_box_s_inner_walls_are_its_faces_offsets() {
     );
 }
 
+/// The shell route for a prism opened at one end (`solidcore::prism::shell`) gives the history the
+/// general shell gives: a 95 x 66 x 24 block with radius-6 vertical edges, shelled 2 inward open
+/// at its top, has the general shell's 19 faces and volume, every face it keeps kept, and each
+/// inner wall and the floor the offset (`OffsetOf`) of the face it lies 2 inside, as the cube's
+/// are above. Volume: `A(w,d,r) h - A(w-2t,d-2t,r-t)(h-t)`, `A` the rounded rectangle's area.
+#[test]
+fn a_shelled_rounded_block_s_inner_walls_are_its_faces_offsets() {
+    use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    all_fixes();
+    let (w, d, h, r, t) = (95.0, 66.0, 24.0, 6.0, 2.0);
+    let v = Vec2::new;
+    let arc = |c: Vec2, start: f64| Seg2::Arc {
+        center: c,
+        radius: r,
+        start,
+        sweep: PI / 2.0,
+    };
+    let outline = Loop2 {
+        segs: vec![
+            Seg2::Line {
+                a: v(r, 0.0),
+                b: v(w - r, 0.0),
+            },
+            arc(v(w - r, r), -PI / 2.0),
+            Seg2::Line {
+                a: v(w, r),
+                b: v(w, d - r),
+            },
+            arc(v(w - r, d - r), 0.0),
+            Seg2::Line {
+                a: v(w - r, d),
+                b: v(r, d),
+            },
+            arc(v(r, d - r), PI / 2.0),
+            Seg2::Line {
+                a: v(0.0, d - r),
+                b: v(0.0, r),
+            },
+            arc(v(r, r), PI),
+        ],
+    };
+    let region = Region2 {
+        outer: outline,
+        holes: Vec::new(),
+    };
+    let b = solidcore_ops::prism::extrude_planar_regions(&Plane::XY, &[region], 0.0, h).unwrap();
+    let (_, o) = b.to_record().unwrap();
+    assert_eq!(o.faces.len(), 10);
+    let top = face_at(&b, &o, [w / 2.0, d / 2.0, h]);
+    let taken = solidcore::prism::shell::routes_taken();
+    let hist = recorded(&b, &o, Made::Offset, || shell(&b, &o, &[top], -t)).unwrap();
+    // the prism route made it, not the general shell after it
+    assert_eq!(solidcore::prism::shell::routes_taken(), taken + 1);
+    let area = |w: f64, d: f64, r: f64| w * d - (4.0 - PI) * r * r;
+    let want = area(w, d, r) * h - area(w - 2.0 * t, d - 2.0 * t, r - t) * (h - t);
+    assert!(
+        near(b.volume(1e-8).unwrap(), want, 1e-9),
+        "{} against {want}",
+        b.volume(1e-8).unwrap()
+    );
+    assert_eq!(hist.faces.len(), 19);
+    let closed: Vec<FaceOrigin> = (0..10)
+        .filter(|&f| f != top)
+        .map(FaceOrigin::OffsetOf)
+        .collect();
+    assert_eq!(origins(&hist, Change::Generated), closed, "{hist:?}");
+    let kept: Vec<FaceOrigin> = (0..10).map(FaceOrigin::Face).collect();
+    assert_eq!(origins(&hist, Change::Kept), kept, "{hist:?}");
+}
+
 /// A 10 × 10 square sheet thickened 1: volume 100. The sheet stays, its copy is its offset,
 /// and each of the four walls stands on its own edge of the square.
 #[test]

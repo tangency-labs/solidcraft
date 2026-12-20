@@ -6,9 +6,11 @@
 //! `SmFilletRemoval`, `SmCurveFilletExecutive`, `SmFeatureExecutive` in `source/SMLib`, and
 //! `SM_API/SmApiFillets`.
 
+pub mod apex_cone;
 pub mod band_room;
 pub mod blend_corner;
 pub mod blend_refusal;
+pub mod bore_cone;
 pub use solidcore_kernel::blend::blend_setback;
 pub mod carried_face;
 pub mod chain_seams;
@@ -41,8 +43,11 @@ pub use solidcore_kernel::blend::hcr;
 pub mod identify_fillet;
 pub use solidcore_kernel::blend::ids;
 pub mod law_corners;
+pub mod past_opening;
 pub mod pinched_wall;
 pub mod rim_cone;
+pub mod round_chain;
+pub mod round_into_wall;
 pub use solidcore_kernel::blend::round_room;
 pub mod run_out;
 pub mod seam_pieces;

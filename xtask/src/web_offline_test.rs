@@ -144,6 +144,10 @@ pub fn run_api(site: &str, smoke: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn startup_failure(loading_text: Option<&str>) -> Option<String> {
+    loading_text.filter(|text| text.contains("failed to start")).map(|text| format!("web-api-test smoke: startup: {text}"))
+}
+
 /// One launch, a synthetic saved design opened through the real UI thread, and three
 /// token-correlated frames after camera changes. The full API and offline tests remain separate.
 fn smoke_test(cdp: &mut Cdp, port: u16, downloads: &Path) -> Result<(), String> {
@@ -153,7 +157,7 @@ fn smoke_test(cdp: &mut Cdp, port: u16, downloads: &Path) -> Result<(), String> 
     cdp.call("Emulation.setDeviceMetricsOverride", json!({"width": 1280, "height": 720, "deviceScaleFactor": 1, "mobile": false}))?;
     cdp.call("Page.navigate", json!({"url": format!("http://127.0.0.1:{port}{PREFIX}")}))?;
     loop {
-        let state = match cdp.eval("({error: window.smokeError, ready: !!window.solidcraft && !document.getElementById('solidcraft_loading')})") {
+        let state = match cdp.eval("({error: window.smokeError, loadingText: document.getElementById('solidcraft_loading')?.textContent, ready: !!window.solidcraft && !document.getElementById('solidcraft_loading')})") {
             Ok(state) => state,
             // Navigation can replace about:blank's execution context during the first poll.
             Err(e) if e.contains("Execution context was destroyed") || e.contains("Cannot find context") => Value::Null,
@@ -161,6 +165,9 @@ fn smoke_test(cdp: &mut Cdp, port: u16, downloads: &Path) -> Result<(), String> 
         };
         if let Some(error) = state["error"].as_str() {
             return Err(format!("web-api-test smoke: startup: {error}"));
+        }
+        if let Some(error) = startup_failure(state["loadingText"].as_str()) {
+            return Err(error);
         }
         if state["ready"] == true {
             break;
@@ -542,13 +549,15 @@ const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
         await app.execute('form.prototype.create', {primitive:'face', segments:[1,1,1], levels:0});
         await app.execute('form.prototype.refine', {faces:[0], counts:[2,2]});
     };
+    // Check is on the FORM tab (the shared environment card has no Check button of its own).
     const openCheck = async () => {
+        const button = 'button:form.prototype.validate';
         const handles = await wait(
-            () => app.request('ui.handles', {prefix:'forms_check_cad'}),
-            values => values.some(h => h.name === 'forms_check_cad'),
+            () => app.request('ui.handles', {prefix:button}),
+            values => values.some(h => h.name === button),
             'Form CAD check button did not appear',
         );
-        const {x, y} = handles.find(h => h.name === 'forms_check_cad');
+        const {x, y} = handles.find(h => h.name === button);
         await app.request('ui.click', {x, y});
     };
     const current = () => wait(inspect, value => !value.pending && (value.report || value.error), 'Form CAD check did not settle');
@@ -590,7 +599,7 @@ const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
             'worker did not certify the reopened solid: ' + JSON.stringify(checked));
     };
     try {
-        await app.request('ui.prefs', {forms_compact_editor:false, forms_cad_tolerance:0.05});
+        await app.request('ui.prefs', {forms_cad_tolerance:0.05});
         await app.execute('file.new');
         await roundTrip();
         if (roundTripOnly) return 'sculpted box cage and measured solid survived save/reopen and a real worker CAD check';
@@ -655,7 +664,6 @@ const FORM_PREVIEW_TEST: &str = r#"(async () => {
         throw new Error(label);
     };
     try {
-        await app.request('ui.prefs', {forms_compact_editor:false});
         await app.execute('file.new');
         await app.execute('solid.box', {corner:[-0.5,-0.5,-0.5], length:1, width:1, height:1, body_name:'Base'});
         await app.execute('form.prototype.create', {size:8, segments:[1,1,1], levels:2});
@@ -920,8 +928,8 @@ pub fn run(root: &Path, site: Option<&str>, required: bool) -> Result<(), String
                 let html = std::fs::read_to_string(&index).map_err(|e| format!("{}: {e}", index.display()))?;
                 std::fs::write(&index, mark(&html, build)?).map_err(|e| format!("{}: {e}", index.display()))?;
             }
-            // The wasm ran: the loading message is gone (started) or says why it couldn't start.
-            "(() => { const el = document.getElementById('solidcraft_loading'); return !el || !el.innerText.startsWith('Loading'); })()"
+            // The wasm ran: the loading screen is gone (started) or says why it couldn't start.
+            "(() => { const el = document.getElementById('solidcraft_loading'); return !el || el.innerText.includes('failed to start'); })()"
         }
         None => {
             let registration = registration_script(root)?;
@@ -1917,6 +1925,15 @@ impl Cdp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_failure_reports_the_loading_error() {
+        let text = "SolidCraft failed to start: failed to create wgpu surface: webgl2 not available. A browser with WebGPU or WebGL2 is required.";
+        assert_eq!(startup_failure(Some(text)), Some(format!("web-api-test smoke: startup: {text}")));
+        assert_eq!(startup_failure(Some("Loading 23.4 / 61.2 MB (38%)")), None);
+        assert_eq!(startup_failure(Some("Starting…")), None);
+        assert_eq!(startup_failure(None), None);
+    }
 
     #[test]
     fn the_registration_comes_from_the_web_apps_page() {
