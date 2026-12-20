@@ -544,7 +544,11 @@ pub fn bounds(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL]) ->
     let k = degree(n);
     let (mid, left, mut right) = casteljau(&homogeneous(n, p, w), 0.5);
     right.reverse();
-    let mut out: crate::Aabb2 = [p.first(), p.get(k)].into_iter().flatten().copied().collect();
+    let mut out: crate::Aabb2 = [p.first(), p.get(k)]
+        .into_iter()
+        .flatten()
+        .copied()
+        .collect();
     out.add(project(mid));
     for half in [left, right] {
         let Some(Seg2::Rational { n, p: hp, w: hw }) = from_homogeneous(&half) else {
