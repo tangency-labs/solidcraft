@@ -6010,7 +6010,7 @@ mod tests {
         let check = |s: &Session| {
             let (a, b) = own_area_and_box(s, "Flange");
             assert!((a - 200.0).abs() < 1e-9, "{a}");
-            let y = 20.0 + 10.0 * (30f64.to_radians().cos());
+            let y = 20.0 + 10.0 * 30f64.to_radians().det_cos();
             assert!((b.max.y - y).abs() < 1e-9 && (b.max.z - 25.0).abs() < 1e-9 && (b.min.y - 20.0).abs() < 1e-9, "{b:?}");
             assert!((volume(s, "Box") - 8000.0).abs() < 1e-6, "{}", volume(s, "Box"));
             assert!(s.world_state().unwrap().body("Flange").unwrap().body.is_surface());
