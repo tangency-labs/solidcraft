@@ -2,7 +2,7 @@
 use crate::SolveApp;
 pub(crate) use crate::modules::view_navigation::canvas_caps;
 use crate::modules::view_navigation::{
-    ISOLATE, SELECTION_MODE, SHEET_ZOOM, isolating, live_preferences, own_pick, projection_locked, shows, slot_icon,
+    ISOLATE, LINE_WIDTH, SELECTION_MODE, SHEET_ZOOM, isolating, live_preferences, own_pick, projection_locked, shows, slot_icon,
 };
 use crate::nav_bar::{self, Bar, BarLabels, ContextItem, NavAction, SlotView};
 use crate::navigation::NavCaps;
@@ -19,12 +19,15 @@ pub(crate) fn measured(app: &SolveApp, ctx: &egui::Context, content: Rect) -> Ba
     let prefs = live_preferences(app);
     let zoom = format!("{} %", crate::drawing_sheet_page::zoom_percent(app, ctx));
     let label_width = |slot: &Slot| {
+        if slot.id == LINE_WIDTH {
+            return 0.0;
+        }
         let label = if slot.id == SHEET_ZOOM { &zoom } else { slot_text(app, slot) };
         ctx.fonts_mut(|fonts| fonts.layout_no_wrap(label.to_owned(), crate::ui_kit::type_face::medium(ui_kit::NAV_TEXT), t.form_ink).size().x)
     };
     let (caps, own_pick) = (canvas_caps(app), own_pick(app));
     let has_sheet = crate::drawing_workspace::active(app) && crate::drawing_sheet_page::active_sheet(app).is_some();
-    let shown = |slot: &Slot| shows(slot, caps, own_pick) && (slot.id != SHEET_ZOOM || has_sheet);
+    let shown = |slot: &Slot| shows(slot, caps, own_pick) && (slot.id != SHEET_ZOOM || has_sheet) && (slot.id != LINE_WIDTH || has_sheet);
     let mut bar = measure(content, &prefs, shown, label_width);
     let Some(_) = app.universal_panel_frame() else {
         return bar;
@@ -100,6 +103,12 @@ fn tip(app: &SolveApp, slot: &Slot, hidden: Option<&str>, key: bool) -> String {
         tr!(app, "navbar.unisolate").to_owned()
     } else if slot.id == "projection" && projection_locked(app) {
         tr!(app, "nav.perspective.sketch").to_owned()
+    } else if slot.id == LINE_WIDTH {
+        if crate::drawing_sheet_page::line_width_is_ideal(app) {
+            tr!(app, "navbar.line_width.to_paper").to_owned()
+        } else {
+            tr!(app, "navbar.line_width.to_ideal").to_owned()
+        }
     } else if slot.id == "zoom" && key {
         tr!(app, "navbar.zoom_hold_tip").to_owned()
     } else {
@@ -128,7 +137,13 @@ fn preview_slot(app: &SolveApp, bar: &BarLayout, slot: &'static Slot, index: usi
         enabled: true,
         hidden: hidden.is_some(),
         // A strong slot is its icon alone, labels or not (`Catalogue::strong`).
-        show_text: if slot.kind == NavigationKind::Menu { bar.values && value } else { bar.labels && !navigation_bar::strong(slot.id) },
+        show_text: if slot.id == LINE_WIDTH {
+            false
+        } else if slot.kind == NavigationKind::Menu {
+            bar.values && value
+        } else {
+            bar.labels && !navigation_bar::strong(slot.id)
+        },
         rect,
         // The View menu's slot, by the name older scenarios use.
         alias: (slot.id == "display").then_some("nav:view"),
@@ -251,7 +266,9 @@ fn live_slot<'a>(app: &SolveApp, root: &'a Node, bar: &BarLayout, slot: &'static
         enabled: true,
         hidden: false,
         key: if is_menu { slot.command.and_then(|id| crate::keymap::display_for(app, id)) } else { None },
-        show_text: if is_menu {
+        show_text: if slot.id == LINE_WIDTH {
+            false
+        } else if is_menu {
             bar.values && prefs.menu_display(slot.id) == MenuDisplay::IconAndValue
         } else {
             bar.labels && !navigation_bar::strong(slot.id)
@@ -337,6 +354,9 @@ fn current_value<'a>(app: &'a SolveApp, slot: &Slot) -> Option<&'a str> {
 }
 
 pub(crate) fn slot_text<'a>(app: &'a SolveApp, slot: &Slot) -> &'a str {
+    if slot.id == LINE_WIDTH {
+        return app.tr_by_id(if crate::drawing_sheet_page::line_width_is_ideal(app) { "navbar.line_width.ideal" } else { "navbar.line_width.paper" });
+    }
     match current_value(app, slot) {
         Some(value) if app.preferences.navigation_bar.menu_display(slot.id) == MenuDisplay::IconAndValue => value,
         _ => app.tr_by_id(slot.label),
@@ -688,5 +708,32 @@ mod tests {
             }
         }
         assert!(find("future_slot").is_none(), "unknown slots have no catalogue description");
+    }
+
+    /// On a drawing sheet the line-width switch is on the bar beside Home and one click changes
+    /// the open sheet's mode. The model bar does not carry it. The mode is not a preference.
+    #[test]
+    fn the_line_width_switch_sits_beside_home_on_a_drawing_sheet() {
+        crate::navigation_slots::install();
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+        h.frames(4);
+        assert!(!crate::drawing_sheet_page::line_width_is_ideal(&h.app));
+        assert!((crate::drawing_sheet_page::line_width_scale_now(&h.app) - 1.0).abs() < 1e-9);
+        let home = solidcraft_ui_registry::handle_at("nav:slot:home").expect("Home is on the bar");
+        let width = solidcraft_ui_registry::handle_at("nav:slot:line_width").expect("the line-width switch is on the bar");
+        assert!(width.x > home.x, "the switch sits to the right of Home: {width:?} {home:?}");
+        crate::test_support::click(&mut h, "nav:slot:line_width");
+        h.frames(2);
+        assert!(crate::drawing_sheet_page::line_width_is_ideal(&h.app));
+        crate::drawing_workspace::enter(&mut h.app, false).unwrap();
+        h.frames(3);
+        assert!(!crate::drawing_workspace::active(&h.app), "Design is showing");
+        assert!(live_preferences(&h.app).slots.iter().all(|id| id != LINE_WIDTH), "the model bar does not gain the line-width switch");
     }
 }
