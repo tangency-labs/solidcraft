@@ -2814,6 +2814,49 @@ fn a_combine_or_primitive_cut_that_misses_the_body_says_it_removes_no_material()
     Ok(())
 }
 
+/// A join whose material lies wholly inside the body adds nothing and says so, naming the body, as
+/// a cut that takes nothing does (#9969): a profile drawn inside the body, or an extrude run down
+/// into it, is the usual cause. Reaching out of the body adds material and warns of nothing.
+/// `Base` is a 10 mm cube at the origin, and the material a 4 mm cube or cylinder, or a 4 mm square.
+#[test]
+fn a_join_wholly_inside_the_body_says_it_adds_no_material() -> crate::Result<()> {
+    for command in ["solid.box", "solid.cylinder", "solid.extrude", "solid.combine"] {
+        for inside in [true, false] {
+            let mut s = crate::session();
+            s.execute("solid.box", &json!({"length":10,"width":10,"height":10,"body_name":"Base"}))?;
+            // Inside the cube, or standing 3 mm out of its top.
+            let z = if inside { 3.0 } else { 7.0 };
+            let params = match command {
+                "solid.box" => json!({"corner":[3,3,z],"length":4,"width":4,"height":4,"operation":"join"}),
+                "solid.cylinder" => json!({"base":[5,5,z],"radius":2,"height":4,"operation":"join"}),
+                "solid.extrude" => {
+                    s.execute("sketch.create", &json!({"plane":"XY","offset":z,"name":"S"}))?;
+                    s.execute("sketch.rectangle.two_point", &json!({"p0":[3,3],"p1":[7,7]}))?;
+                    s.execute("sketch.finish", &json!({}))?;
+                    json!({"sketch":"S","distance":4,"operation":"join"})
+                }
+                _ => {
+                    s.execute("solid.box", &json!({"corner":[3,3,z],"length":4,"width":4,"height":4,"body_name":"Tool","operation":"new"}))?;
+                    json!({"target":"Base","tools":["Tool"],"operation":"join","keep_tools":true})
+                }
+            };
+            let result = s.execute(command, &params)?;
+            let said = result.get("warning").and_then(Value::as_str).unwrap_or_default().to_string();
+            if inside {
+                assert!((volume(&s, "Base") - 1000.0).abs() < 1e-6, "{command}: {}", volume(&s, "Base"));
+                assert!(said.contains("the join adds no material: what it builds lies inside"), "{command}: {said:?}");
+                if command != "solid.combine" {
+                    assert!(said.contains("inside `Base` already"), "{command}: {said:?}");
+                }
+            } else {
+                assert!(volume(&s, "Base") > 1000.0, "{command}: {}", volume(&s, "Base"));
+                assert!(!said.contains("adds no material"), "{command}: {said:?}");
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A Thicken cut and a Boundary Fill cut whose tool lies clear of the body remove nothing and
 /// say so, naming what to move, as a primitive cut does. Over the body each removes material and
 /// warns of nothing. `Base` is a 10 mm cube at the origin.
@@ -6244,6 +6287,66 @@ fn filling_a_hex_pocket_preserves_a_side_hole_ending_at_its_corner() {
     let want = 100.29 * 32.0 * 10.0 - std::f64::consts::PI * 1.25 * 1.25 * (50.145 - r);
     let got = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
     assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+}
+
+/// The split retains both parts of a radius 20 bar of length 20. The bore removes
+/// pi * 6² * 18, and the two half discs remove pi * 4² * 2 from its floor.
+/// Both holes lie inside the bar, hence the total is (8000 - 648 - 32) pi mm³.
+fn check_half_disc_cut_beside_split(gap: f64) {
+    let mut s = crate::session();
+    let y = 8.0 + gap;
+    let plane = |x: f64| json!({"origin": [x, 0, 0], "x_dir": [0, 0, -1], "y_dir": [0, 1, 0]});
+    for (command, params) in [
+        ("sketch.create", json!({"plane": plane(0.0)})),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 20})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 20, "start_offset": 10, "body_name": "Bar"})),
+        ("solid.split_body", json!({"body": "Bar", "plane": {"origin": [0, 8, 0], "normal": [0, 1, 0]}})),
+        ("sketch.create", json!({"plane": plane(30.0)})),
+        ("sketch.circle.center", json!({"center": [0, y], "radius": 6})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 18, "direction": "negative", "operation": "cut"})),
+        ("sketch.create", json!({"plane": plane(12.0)})),
+        ("sketch.circle.center", json!({"center": [0, y], "radius": 4})),
+        ("sketch.line", json!({"points": [[-6, y], [6, y]], "infer": false})),
+        ("sketch.finish", json!({})),
+        (
+            "solid.extrude",
+            json!({"distance": 2, "direction": "negative", "operation": "cut", "profiles": [{"point": [0, y + 2.0]}, {"point": [0, y - 2.0]}]}),
+        ),
+    ] {
+        s.execute(command, &params).unwrap();
+    }
+    // A plane through the bar leaves two solids; subsequent cuts cannot join them.
+    assert_eq!(s.model.state().bodies.len(), 2);
+    let mut total = 0.0;
+    for b in &s.model.state().bodies {
+        assert!(b.body.validity().is_empty(), "{:?}", b.body.validity());
+        let m = solidcraft_kernel::measure(&b.body).unwrap();
+        assert!(b.body.is_manifold_solid().unwrap());
+        total += m.volume;
+    }
+    assert!((total - 7320.0 * std::f64::consts::PI).abs() < 1e-3, "{total}");
+}
+
+#[test]
+fn half_disc_cut_beside_split_zero() {
+    check_half_disc_cut_beside_split(0.0);
+}
+
+#[test]
+fn half_disc_cut_beside_split_1e8() {
+    check_half_disc_cut_beside_split(1e-8);
+}
+
+#[test]
+fn half_disc_cut_beside_split_1e7() {
+    check_half_disc_cut_beside_split(1e-7);
+}
+
+#[test]
+fn half_disc_cut_beside_split_5e6() {
+    check_half_disc_cut_beside_split(5e-6);
 }
 
 /// `solid.living_hinge` `target_features` dynamically tracks upstream body count changes, refuses
