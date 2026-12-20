@@ -5983,6 +5983,10 @@ pub(crate) struct JointGlyph {
 /// ones. Each is sized to the view and to the parts it joins; one whose centre falls inside a
 /// glyph planned before it is faded, unless it is picked. A badge style
 /// (`joint_symbols`) reaches as far as its badge, the same wherever the joint sits.
+///
+/// The pick, the paint and the quiet-motion check each ask for the plan in one frame, with the
+/// same projection and joints (#31636): the last plan is kept with what it was made from, and
+/// handed out again while all of that is unchanged.
 pub(crate) fn joint_glyph_plan(app: &SolveApp, proj: &Proj) -> Vec<JointGlyph> {
     // Sizing joint markers needs the bounds of every occurrence. Wait until
     // the editable design lands and background open meshing finishes so this
@@ -5994,6 +5998,58 @@ pub(crate) fn joint_glyph_plan(app: &SolveApp, proj: &Proj) -> Vec<JointGlyph> {
     if drawn.is_empty() {
         return Vec::new();
     }
+    let s = &app.session;
+    let key = GlyphPlanKey {
+        revision: s.revision,
+        design: std::sync::Arc::as_ptr(&s.doc),
+        model: std::sync::Arc::as_ptr(&s.model.state()),
+        pending: s.pending_moves.clone(),
+        drag: s.drag_moves().clone(),
+        vp: proj.vp,
+        rect: proj.rect,
+        half_height: app.cam.half_height(),
+        badge: crate::joint_symbols::badge_reach(app.preferences.joint_symbols),
+        drawn,
+    };
+    if let Some(plan) = GLYPH_PLAN.with_borrow(|kept| kept.as_ref().filter(|(k, _)| *k == key).map(|(_, plan)| plan.clone())) {
+        return plan;
+    }
+    #[cfg(test)]
+    GLYPH_PLANS_MADE.with(|n| n.set(n.get() + 1));
+    let plan = plan_joint_glyphs(app, proj, key.drawn.clone());
+    GLYPH_PLAN.set(Some((key, plan.clone())));
+    plan
+}
+
+/// What a joint glyph plan is made from ([`joint_glyph_plan`]): the design and its revision, the
+/// moves shown, the projection, the view's height, the mark style and the joints drawn.
+#[derive(PartialEq)]
+struct GlyphPlanKey {
+    revision: u64,
+    design: *const solidcraft_engine::doc::Document,
+    model: *const solidcraft_engine::doc::ModelState,
+    pending: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
+    drag: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
+    vp: solidcraft_viewport::Mat4,
+    rect: egui::Rect,
+    half_height: f64,
+    badge: Option<f32>,
+    drawn: Vec<(u64, bool)>,
+}
+
+thread_local! {
+    /// The last joint glyph plan, with what it was made from.
+    static GLYPH_PLAN: std::cell::RefCell<Option<(GlyphPlanKey, Vec<JointGlyph>)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many joint glyph plans were made, not handed out again.
+    pub(crate) static GLYPH_PLANS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`joint_glyph_plan`] made afresh, for the joints `drawn`.
+fn plan_joint_glyphs(app: &SolveApp, proj: &Proj, drawn: Vec<(u64, bool)>) -> Vec<JointGlyph> {
     let frames = joint_frames_world(&app.session);
     let sizes = occurrence_sizes(&app.session);
     let view_len = app.cam.half_height() * 2.0 * GLYPH_VIEW_SHARE;

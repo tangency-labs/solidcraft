@@ -3440,7 +3440,8 @@ fn projecting_what_the_face_sketch_already_shows_adds_no_second_copy() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10}));
     run(&mut s, "solid.fillet", json!({"edges":[[0,0,5],[40,0,5],[40,30,5],[0,30,5]],"radius":5}));
-    run(&mut s, "sketch.create", json!({"plane":{"face":[20,15,10]}}));
+    let created = run(&mut s, "sketch.create", json!({"plane":{"face":[20,15,10]}}));
+    let border_link = created["projected"].as_str().unwrap().to_string();
     let shown = |s: &mut Session| {
         let si = inspect(s);
         (si["curves"].as_array().unwrap().len(), si["points"].as_array().unwrap().len())
@@ -3448,13 +3449,17 @@ fn projecting_what_the_face_sketch_already_shows_adds_no_second_copy() {
     let border = shown(&mut s);
     assert_eq!(border.0, 8, "four sides and four rounded corners");
     let corner = 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
-    // These references name no body, so the refusal names the kind alone: it must not end in
-    // "face of " with nothing after the "of" (#4929).
+    // These references name no body, so the refusal names the kind alone: it must not say
+    // "face of " with nothing after the "of" (#4929). It names the projected reference the new
+    // sketch made of its face, which already holds the outline, so the user finds it there and
+    // sees no fault (#34593).
     let cases = [(json!([{"face":[20,15,10]}]), "face"), (json!([{"edge":[20,0,10]}]), "edge"), (json!([{"edge":[corner,corner,10]}]), "edge")];
     for (refs, what) in cases {
         let e = s.execute("sketch.project", &json!({"refs": refs})).unwrap_err().to_string();
         assert!(e.contains("already projected"), "{refs}: {e}");
-        assert!(e.ends_with(&format!("already projected into this sketch: {what}")), "{refs}: {e}");
+        let shown_as = format!("already projected into this sketch: {what} (in this sketch as projected reference {border_link} from face");
+        assert!(e.contains(&shown_as), "{refs}: {e}");
+        assert!(e.ends_with(')') && !e.contains("of (") && !e.contains("of )"), "{refs}: {e}");
         assert_eq!(shown(&mut s), border, "{refs}");
     }
     // Something new still projects, and alongside it a reference already shown is skipped.

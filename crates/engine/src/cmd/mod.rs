@@ -86,6 +86,7 @@ mod drawing_template_import;
 mod drawing_ui;
 mod drawing_view;
 mod edit;
+pub use edit::convert_blend_refusal;
 mod edit_face;
 mod envelopes;
 mod export_stamp;
