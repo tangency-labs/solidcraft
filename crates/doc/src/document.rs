@@ -10479,10 +10479,20 @@ impl Document {
     /// Give the texts of a sketch the numbers and words their expressions come to (in place): a
     /// text's height, place, angle and spacing that were typed as expressions, and its words built from
     /// text parameters. A text's outlines are rebuilt from them when the sketch's links are
-    /// refreshed, so this comes before that. What was typed as such is left as it is.
+    /// refreshed, so this comes before that. What was typed as such is left as it is. An offset
+    /// curve's distance typed as an expression (#34047) is evaluated here too, before its link is
+    /// resolved from it.
     pub fn apply_text_values(&self, vals: &std::collections::BTreeMap<String, expr::Value>, sk: &mut Sketch) -> Result<()> {
         use crate::eval::val;
         for link in &mut sk.links {
+            if let solidcraft_sketch::LinkSource::FaceOffset { distance, distance_expr: Some(e), .. } = &mut link.source {
+                let v = val(vals, e, Kind::Length).map_err(|error| DocError::Expr(format!("offset curve distance: {error}")))?;
+                if !(v.is_finite() && v > 0.0) {
+                    return Err(DocError::Invalid(format!("offset curve distance: `{e}` comes to {v} mm; it must be more than 0")));
+                }
+                *distance = v;
+                continue;
+            }
             let solidcraft_sketch::LinkSource::Text { text, at, height, angle, style, exprs, .. } = &mut link.source else { continue };
             let number = |e: &Option<String>, kind: Kind, what: &str| -> Result<Option<f64>> {
                 match e {

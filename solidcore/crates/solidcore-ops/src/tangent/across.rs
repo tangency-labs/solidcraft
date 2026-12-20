@@ -40,7 +40,7 @@ use solidcore::{Brep, EdgeId, FaceId, Kernel, Point3, SolidError};
 use solidcore_record::brep::{check_curve, check_interval, Budget, Curve, Invalid};
 
 use super::{angle_ok, face_walk, index_of, Smooth};
-use crate::curve::OffsetSide;
+use crate::curve::{OffsetMeasure, OffsetSide};
 use crate::session::with_body;
 use crate::sweep::coord_ok;
 use crate::{Body, Error, Order, Result};
@@ -243,8 +243,44 @@ pub fn offset_across_faces(
     angle: f64,
     on_face: &dyn Fn(usize, [f64; 3]) -> bool,
 ) -> Result<AcrossOffset> {
+    offset_across_faces_measured(
+        body,
+        order,
+        face,
+        curve,
+        range,
+        distance,
+        side,
+        tolerance,
+        angle,
+        on_face,
+        OffsetMeasure::Surface,
+    )
+}
+
+/// [`offset_across_faces`] with the distance measured as `measure` says (#34047): along the
+/// faces, or in a straight line (each point that far from the curve in 3D, on the faces).
+///
+/// # Errors
+/// As [`offset_across_faces`]; for [`OffsetMeasure::Straight`] also the kernel's refusal of a
+/// station with no point of the faces that far in a straight line.
+#[allow(clippy::too_many_arguments)]
+pub fn offset_across_faces_measured(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curve: &Curve,
+    range: [f64; 2],
+    distance: f64,
+    side: OffsetSide,
+    tolerance: f64,
+    angle: f64,
+    on_face: &dyn Fn(usize, [f64; 3]) -> bool,
+    measure: OffsetMeasure,
+) -> Result<AcrossOffset> {
     offset_across_faces_legs(
         body, order, face, curve, range, distance, side, tolerance, angle, on_face, MAX_LEGS,
+        measure,
     )
 }
 
@@ -262,6 +298,7 @@ fn offset_across_faces_legs(
     angle: f64,
     on_face: &dyn Fn(usize, [f64; 3]) -> bool,
     max_legs: usize,
+    measure: OffsetMeasure,
 ) -> Result<AcrossOffset> {
     let positive = |x: f64| x.is_finite() && x > 0.0;
     if !positive(distance) || !coord_ok(&[distance]) || !positive(tolerance) || !angle_ok(angle) {
@@ -338,6 +375,7 @@ fn offset_across_faces_legs(
             side,
             tolerance,
             max_legs,
+            measure.kernel(),
         ) {
             Ok(made) => made,
             Err(e) => return Ok(Err(crate::error::status(e))),

@@ -40,6 +40,8 @@
 //! one geodesic from a point along a direction, as a curve, built the same way.
 
 use crate::curve::curve::Curve;
+pub use crate::curve::straight_offset::Measure;
+use crate::curve::straight_offset::{straight_end, Faces};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
@@ -126,11 +128,59 @@ pub fn geodesic_offset(
     side: Side,
     tolerance: f64,
 ) -> Result<GeodesicOffset> {
+    geodesic_offset_measured(
+        k,
+        surface,
+        domain,
+        curve,
+        interval,
+        distance,
+        side,
+        tolerance,
+        Measure::Surface,
+    )
+}
+
+/// [`geodesic_offset`] with the distance measured as `measure` says: along the surface, or in a
+/// straight line ([`super::straight_offset`]: each point the end of the geodesic's first length
+/// whose chord is the distance, polished onto the plane square to the curve). The fit and the
+/// fold-over refusal are the same.
+///
+/// # Errors
+/// As [`geodesic_offset`]; for [`Measure::Straight`] also a station with no point of the
+/// surface the distance away in a straight line, or whose point lies off the parameter box.
+#[allow(clippy::too_many_arguments)]
+pub fn geodesic_offset_measured(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    curve: &Curve,
+    interval: &Extent1d,
+    distance: f64,
+    side: Side,
+    tolerance: f64,
+    measure: Measure,
+) -> Result<GeodesicOffset> {
     let shoot = Shoot::new(k, surface, domain, Some(curve), distance, side, tolerance)?;
     let ivl = *interval;
     if !(ivl.min().is_finite() && ivl.max().is_finite() && ivl.min() < ivl.max()) {
         return Err(invalid("an interval of the curve finite and increasing"));
     }
+    let one = [(surface, *domain)];
+    let none = [Vec::new()];
+    let anywhere = |_: usize, _: Point3| true;
+    let faces = Faces {
+        k,
+        faces: &one,
+        joined: &none,
+        on_face: &anywhere,
+    };
+    let end_at = |t: f64| match measure {
+        Measure::Surface => shoot.end_at(t),
+        Measure::Straight => straight_end(&faces, curve, t, distance, shoot.settle, |s| {
+            shoot.end_at_length(t, s).map(|(p, c)| (p, c, 0))
+        }),
+    };
     fitted(
         k,
         |count| {
@@ -138,14 +188,14 @@ pub fn geodesic_offset(
             let mut ends = Vec::new();
             let mut tangents = Vec::new();
             for &t in &params {
-                let (end, tangent) = shoot.end_at(t)?;
+                let (end, tangent) = end_at(t)?;
                 ends.push(end);
                 tangents.push(tangent);
             }
             unfolded(&ends, &tangents)?;
             Ok((params, ends))
         },
-        |t| Ok(shoot.end_at(t)?.0),
+        |t| Ok(end_at(t)?.0),
         tolerance,
     )
 }
@@ -787,11 +837,16 @@ impl Shoot<'_> {
         ]))
     }
 
-    /// The end of the geodesic of length `distance` from state `start` in `steps` equal steps of
+    /// The end of the geodesic of length `length` from state `start` in `steps` equal steps of
     /// the classical Runge-Kutta rule, and its parameter direction there; refused where it
     /// leaves the box.
-    fn integrate(&self, start: [f64; 4], steps: usize) -> Result<(Point2, (f64, f64))> {
-        let (end, along, stopped) = self.integrate_over(start, steps, self.distance)?;
+    fn integrate(
+        &self,
+        start: [f64; 4],
+        steps: usize,
+        length: f64,
+    ) -> Result<(Point2, (f64, f64))> {
+        let (end, along, stopped) = self.integrate_over(start, steps, length)?;
         if stopped.is_some() {
             return Err(leaves());
         }
@@ -1000,6 +1055,15 @@ impl Shoot<'_> {
     /// geodesic's direction `w`; carried along a geodesic it keeps that angle to the geodesic's
     /// direction, so at the end it is the same expression in the end's `w` and `n`.
     fn end_at(&self, t: f64) -> Result<(Point3, Vec3)> {
+        self.end_at_length(t, self.distance)
+    }
+
+    /// [`Shoot::end_at`] for a geodesic of length `length` (the straight measure's search runs
+    /// the geodesic out to where its chord is the distance, [`super::straight_offset`]).
+    fn end_at_length(&self, t: f64, length: f64) -> Result<(Point3, Vec3)> {
+        if !(length.is_finite() && length > 0.0) {
+            return Err(invalid("a distance finite and positive"));
+        }
         let k = self.k;
         let curve = self.curve.ok_or_else(|| invalid("a station of no curve"))?;
         let c = curve.evaluate(k, t, 1, false, true)?;
@@ -1034,10 +1098,12 @@ impl Shoot<'_> {
         let (a, b) = Self::parameter_direction(&d, w)?;
         let start = [uv.x, uv.y, a, b];
         let mut steps = FIRST_STEPS;
-        let mut last = self.derivs(self.integrate(start, steps)?.0, (0.0, 0.0))?.p;
+        let mut last = self
+            .derivs(self.integrate(start, steps, length)?.0, (0.0, 0.0))?
+            .p;
         while steps < MAX_STEPS {
             steps *= 2;
-            let (end, (a, b)) = self.integrate(start, steps)?;
+            let (end, (a, b)) = self.integrate(start, steps, length)?;
             // read on the spans the geodesic arrives from
             let d = self.derivs(end, (-a, -b))?;
             let next = d.p;

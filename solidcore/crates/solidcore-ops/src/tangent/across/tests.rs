@@ -9,7 +9,7 @@ use solidcore_record::Vec3;
 use super::{
     boundary_chain, chain_stops, offset_across_faces, offset_across_faces_legs, AcrossOffset,
 };
-use crate::curve::{arc_length, OffsetSide};
+use crate::curve::{arc_length, OffsetMeasure, OffsetSide};
 use crate::query::Query;
 use crate::sweep::{extrude, Curve, DraftCorner};
 use crate::{Body, Error, Order};
@@ -369,6 +369,7 @@ fn a_geodesic_past_its_legs_is_not_read_as_leaving() {
             ANGLE,
             &anywhere,
             legs,
+            OffsetMeasure::Surface,
         )
     };
     // the side into the plane: the one that builds with the legs it needs

@@ -649,3 +649,229 @@ fn offset_curve_past_a_hole_on_its_own_face_is_the_single_face_offset() {
     let total: f64 = pts.iter().map(|p| length(p)).sum();
     assert!((total - 10.0).abs() < 1e-4, "{total} {r}");
 }
+
+/// The exact pieces of sketch `sketch`'s wires as the model holds them now, `n` steps each.
+fn sketch_wire_points(s: &Session, sketch: u64, n: usize) -> Vec<Vec<Vec3>> {
+    use solidcraft_kernel::api::eval::CurveEval as _;
+    let st = s.model.state();
+    let sk = &st.sketch(sketch).unwrap().sketch;
+    let mut out = Vec::new();
+    for w in &sk.wires {
+        for piece in &w.exact {
+            let e = solidcraft_kernel::record_curve(&piece.curve).unwrap();
+            let [a, b] = piece.interval;
+            out.push((0..=n).map(|k| e.point(a + (b - a) * k as f64 / n as f64).unwrap()).collect());
+        }
+    }
+    out
+}
+
+/// The issue's case (#34047): parameter L = 10 mm, the 20 × 20 sheet's edge y = 0 offset by
+/// `L/2`: the line y = 5 (the plane's offset is the parallel line). The link keeps the
+/// expression; after L = 16 mm the curve is the line y = 8 (16 / 2), and after renaming L the
+/// expression names the new name and the curve stays.
+#[test]
+fn offset_curve_distance_follows_a_parameter() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+    run(&mut s, "sketch.create3d", json!({"name": "C"}));
+    let id = s.active_sketch.unwrap();
+    let r = run(&mut s, "surface.offset_curve", json!({"face": [10, 10, 0], "body": "Sheet", "from": {"edge": [10, 0, 0]}, "distance": "L/2"}));
+    let link = r["link"].as_str().unwrap().to_string();
+    match the_link(&s, &link) {
+        solidcraft_sketch::LinkSource::FaceOffset { distance, distance_expr, .. } => {
+            assert!((distance - 5.0).abs() < 1e-12 && distance_expr.as_deref().is_some_and(|e| e.contains('L')), "{distance} {distance_expr:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let on_y = |s: &Session, y: f64| {
+        let pieces = sketch_wire_points(s, id, 8);
+        assert_eq!(pieces.len(), 1, "{pieces:?}");
+        for p in &pieces[0] {
+            assert!((p.y - y).abs() < 1e-6 && p.z.abs() < 1e-9 && p.x > -1e-6 && p.x < 20.0 + 1e-6, "{p:?} {y}");
+        }
+        assert!((length(&pieces[0]) - 20.0).abs() < 1e-6);
+    };
+    on_y(&s, 5.0);
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "16 mm"}));
+    on_y(&s, 8.0);
+    run(&mut s, "parameters.rename", json!({"name": "L", "new_name": "width"}));
+    on_y(&s, 8.0);
+    let st = s.model.state();
+    let sk = &st.sketch(id).unwrap().sketch;
+    assert!(sk.text_exprs().iter().any(|(_, e)| e.contains("width")), "{:?}", sk.text_exprs());
+}
+
+/// An expression with no parameter is the number it comes to (as a text's height): nothing to
+/// follow, nothing kept. One that comes to 0 or less, or names no parameter of the design, is
+/// refused and adds nothing.
+#[test]
+fn offset_curve_distance_expressions_refused_and_plain() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "10 mm"}));
+    let line = plate_with_a_mark(&mut s);
+    let call = |d: Value| json!({"face": [30, 15, 0], "from": {"sketch": "Mark", "curve": line}, "distance": d});
+    let r = run(&mut s, "surface.offset_curve", call(json!("3 + 2")));
+    match the_link(&s, r["link"].as_str().unwrap()) {
+        solidcraft_sketch::LinkSource::FaceOffset { distance, distance_expr, .. } => assert!(distance == 5.0 && distance_expr.is_none()),
+        other => panic!("{other:?}"),
+    }
+    for (d, why) in [(json!("L - 20 mm"), "more than 0"), (json!("Q / 2"), "Q"), (json!(" "), "distance")] {
+        let e = s.execute("surface.offset_curve", &call(d.clone())).unwrap_err().to_string();
+        assert!(e.contains(why), "{d}: {e}");
+    }
+    let st = s.model.state();
+    assert_eq!(st.sketch(s.active_sketch.unwrap()).unwrap().sketch.links.len(), 1);
+}
+
+/// A half cylinder R10 (the arc (10, 0) → (−10, 0) through (0, 10), 30 up z), offset 10 from its
+/// ruling edge at (10, 0). Along the face the geodesic is the circle at the ruling's height: 10
+/// along it the angle is 10 / 10 = 1 rad, (10 cos 1, 10 sin 1) = (5.403, 8.415), whose chord from
+/// the ruling is 2R sin(d / 2R) = 20 sin 0.5 = 9.589. In a straight line the point is 10 from the
+/// ruling: the chord 2R sin(φ / 2) = 10 gives φ = 2 asin(1/2) = 60°, (5, 8.660). Each is the
+/// ruling there: a line up z, 30 long.
+#[test]
+fn offset_curve_straight_on_a_cylinder_is_the_chord() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [10, 0], "end": [-10, 0], "through": [0, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Arc", "curves": ["a1"], "distance": 30, "body_name": "Half"}));
+    run(&mut s, "sketch.create3d", json!({"name": "C"}));
+    let call = |measure: &str| json!({"face": [0, 10, 15], "body": "Half", "from": {"edge": [10, 0, 15]}, "distance": 10, "measure": measure, "tolerance": 1e-5});
+    let at = |s: &Session, r: &Value, want: [f64; 2]| {
+        let pieces = wire_points(s, r, 8);
+        assert_eq!(pieces.len(), 1, "{r}");
+        for p in &pieces[0] {
+            assert!((p.x - want[0]).abs() < 1e-4 && (p.y - want[1]).abs() < 1e-4, "{p:?} {want:?}");
+        }
+        assert!((length(&pieces[0]) - 30.0).abs() < 1e-4);
+    };
+    let r = run(&mut s, "surface.offset_curve", call("surface"));
+    at(&s, &r, [10.0 * 1f64.det_cos(), 10.0 * 1f64.det_sin()]);
+    let p = wire_points(&s, &r, 1)[0][0];
+    assert!((p.dist(Vec3::new(10.0, 0.0, p.z)) - 20.0 * 0.5f64.det_sin()).abs() < 1e-4, "{p:?}");
+    let r = run(&mut s, "surface.offset_curve", call("straight"));
+    at(&s, &r, [5.0, 75f64.sqrt()]);
+    let p = wire_points(&s, &r, 1)[0][0];
+    assert!((p.dist(Vec3::new(10.0, 0.0, p.z)) - 10.0).abs() < 1e-5, "{p:?}");
+    match the_link(&s, r["link"].as_str().unwrap()) {
+        solidcraft_sketch::LinkSource::FaceOffset { measure, .. } => assert_eq!(measure, solidcraft_sketch::FaceOffsetMeasure::Straight),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// On a plane the straight line between two points of it is the path along it: the issue's sheet
+/// offset 5 in a straight line from its edge y = 0 is the line y = 5, as along the face. Editing
+/// that curve with no `measure` (as the dialog does) keeps it straight: distance 6 gives y = 6.
+#[test]
+fn offset_curve_straight_on_a_plane_is_the_surface_offset() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+    run(&mut s, "sketch.create3d", json!({"name": "C"}));
+    let r = run(
+        &mut s,
+        "surface.offset_curve",
+        json!({"face": [10, 10, 0], "body": "Sheet", "from": {"edge": [10, 0, 0]}, "distance": 5, "measure": "straight"}),
+    );
+    for p in &wire_points(&s, &r, 8)[0] {
+        assert!((p.y - 5.0).abs() < 1e-6 && p.z.abs() < 1e-9, "{p:?}");
+    }
+    let link = r["link"].as_str().unwrap().to_string();
+    let r =
+        run(&mut s, "surface.offset_curve", json!({"face": [10, 10, 0], "body": "Sheet", "from": {"edge": [10, 0, 0]}, "distance": 6, "link": link}));
+    for p in &wire_points(&s, &r, 8)[0] {
+        assert!((p.y - 6.0).abs() < 1e-6, "{p:?}");
+    }
+    match the_link(&s, &link) {
+        solidcraft_sketch::LinkSource::FaceOffset { measure, .. } => assert_eq!(measure, solidcraft_sketch::FaceOffsetMeasure::Straight),
+        other => panic!("{other:?}"),
+    }
+    let e = s
+        .execute(
+            "surface.offset_curve",
+            &json!({"face": [10, 10, 0], "body": "Sheet", "from": {"edge": [10, 0, 0]}, "distance": 6, "measure": "chord"}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("measure"), "{e}");
+}
+
+/// Past what the face reaches. On a three-quarter cylinder R10 (the arc (10, 0) → (0, −10)
+/// through (−10, 0)) the chord from the ruling at (10, 0) grows to 2R = 20 at the far side
+/// (180°) and then shrinks: no point of the face is 25 from the ruling in a straight line, and
+/// the offset is refused as such. On the half cylinder the geodesic reaches the face's far edge
+/// (chord 20) before the chord reaches 25: the offset runs off the face everywhere.
+#[test]
+fn offset_curve_straight_past_the_faces_reach_is_refused() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Arc"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [10, 0], "end": [0, -10], "through": [-10, 0]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Arc", "curves": ["a1"], "distance": 30, "body_name": "Most"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Half"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [40, 0], "end": [20, 0], "through": [30, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "Half", "curves": ["a1"], "distance": 30, "body_name": "Half"}));
+    run(&mut s, "sketch.create3d", json!({"name": "C"}));
+    let e = s
+        .execute(
+            "surface.offset_curve",
+            &json!({"face": [-10, 0, 15], "body": "Most", "from": {"edge": [10, 0, 15]}, "distance": 25, "measure": "straight"}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("turns back"), "{e}");
+    let e = s
+        .execute(
+            "surface.offset_curve",
+            &json!({"face": [30, 10, 15], "body": "Half", "from": {"edge": [40, 0, 15]}, "distance": 25, "measure": "straight"}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("runs off the face everywhere"), "{e}");
+    // 15 reaches: the chord 15 at φ = 2 asin(15 / 20) on the three-quarter cylinder
+    let r = run(
+        &mut s,
+        "surface.offset_curve",
+        json!({"face": [-10, 0, 15], "body": "Most", "from": {"edge": [10, 0, 15]}, "distance": 15, "measure": "straight", "tolerance": 1e-5}),
+    );
+    let phi = 2.0 * 0.75f64.det_asin();
+    for p in &wire_points(&s, &r, 8)[0] {
+        assert!((p.x - 10.0 * phi.det_cos()).abs() < 1e-4 && (p.y - 10.0 * phi.det_sin()).abs() < 1e-4, "{p:?}");
+    }
+}
+
+/// Across a smooth edge (#34046's sheet: the plane y = 0 from x = 0 to 20, then the quarter
+/// cylinder R10 about (20, 10)), offset from the plane's far edge, the line x = y = 0 up z, by
+/// 25 in a straight line. Every point lies on the cylinder where (20 + 10 sin θ)² + (10 − 10 cos θ)²
+/// = 25², that is 400 sin θ − 200 cos θ = 25, 16 sin θ − 8 cos θ = 1: θ = atan2(8, 16) +
+/// asin(1 / √320) = 0.5196 rad, (24.965, 1.320). Along the face it would be 5 onto the cylinder,
+/// θ = 0.5: (24.794, 1.224).
+#[test]
+fn offset_curve_straight_runs_on_across_a_smooth_edge() {
+    let mut s = crate::session();
+    tangent_sheet(&mut s, &[arc()]);
+    let call =
+        |measure: &str| json!({"face": [10, 0, 2], "body": "W", "from": {"edge": [0, 0, 5]}, "distance": 25, "measure": measure, "tolerance": 1e-5});
+    let r = run(&mut s, "surface.offset_curve", call("straight"));
+    let theta = 8f64.det_atan2(16.0) + (1.0 / 320f64.sqrt()).det_asin();
+    let want = [20.0 + 10.0 * theta.det_sin(), 10.0 - 10.0 * theta.det_cos()];
+    assert!((want[0] - 24.965).abs() < 1e-3 && (want[1] - 1.320).abs() < 1e-3, "{want:?}");
+    for p in wire_points(&s, &r, 8).iter().flatten() {
+        assert!((p.x - want[0]).abs() < 1e-4 && (p.y - want[1]).abs() < 1e-4, "{p:?} {want:?}");
+        assert!((p.x.det_hypot(p.y) - 25.0).abs() < 1e-5, "{p:?}");
+    }
+    let r = run(&mut s, "surface.offset_curve", call("surface"));
+    for p in wire_points(&s, &r, 8).iter().flatten() {
+        assert!((p.x - (20.0 + 10.0 * 0.5f64.det_sin())).abs() < 1e-4 && (p.y - (10.0 - 10.0 * 0.5f64.det_cos())).abs() < 1e-4, "{p:?}");
+    }
+}

@@ -49,6 +49,8 @@ pub use solidcraft_kernel_api::op_values::OffsetFrom;
 
 pub use solidcraft_kernel_api::op_values::FaceOffset;
 
+pub use solidcraft_kernel_api::op_values::OffsetMeasure;
+
 /// One source curve on its range, the face it lies on (into which an edge's offset goes), and
 /// the side to offset to.
 #[derive(Clone)]
@@ -71,6 +73,8 @@ struct Region<'a> {
     on: &'a [OnFace<'a>],
     /// The SMLib form the offset across the joined faces reads; none where the face is alone.
     ops: Option<crate::body::OpsForm>,
+    /// Along the faces or in a straight line (#34047).
+    measure: OffsetMeasure,
 }
 
 impl Region<'_> {
@@ -85,7 +89,16 @@ impl Region<'_> {
     /// single-face offset (before #34046).
     fn alone(&self, s: &Source, range: [f64; 2], distance: f64, tolerance: f64) -> std::result::Result<(brep::Curve, f64), solidcore_ops::Error> {
         let sheet = crate::surfaces::face_sheet(self.body, s.face).map_err(|e| solidcore_ops::Error::Record(e.to_string()))?;
-        solidcore_ops::curve::offset_on_surface_over(&s.curve, range, sheet.record(), distance, s.side, tolerance).map(|o| (o.curve, o.deviation))
+        solidcore_ops::curve::offset_on_surface_measured_over(&s.curve, range, sheet.record(), distance, s.side, tolerance, self.ops_measure())
+            .map(|o| (o.curve, o.deviation))
+    }
+
+    /// The kernel's name for [`Region::measure`].
+    fn ops_measure(&self) -> solidcore_ops::curve::OffsetMeasure {
+        match self.measure {
+            OffsetMeasure::Surface => solidcore_ops::curve::OffsetMeasure::Surface,
+            OffsetMeasure::Straight => solidcore_ops::curve::OffsetMeasure::Straight,
+        }
     }
 
     /// `s` over `range` offset `distance` within `tolerance`: on its face alone where the face has
@@ -93,7 +106,9 @@ impl Region<'_> {
     /// other than by leaving them or by a stop (a fold past a neighbour's curvature, a fit past
     /// the tolerance), the face alone: nothing that built before is refused. `probe` is the
     /// tolerance a probe of a sliver of the source runs at alone (main's: the distance); across,
-    /// the crossing's settling and join need the offset's own.
+    /// the crossing's settling and join need the offset's own. A straight measure's probe runs at
+    /// the offset's own tolerance too: its chord search settles to a tenth of it, and a probe
+    /// settled to a tenth of the distance could stay where the offset itself leaves.
     fn offset(
         &self,
         s: &Source,
@@ -102,11 +117,12 @@ impl Region<'_> {
         tolerance: f64,
         probe: Option<f64>,
     ) -> std::result::Result<(brep::Curve, f64), solidcore_ops::Error> {
+        let probe = if self.measure == OffsetMeasure::Straight { None } else { probe };
         let Some(form) = &self.ops else { return self.alone(s, range, distance, probe.unwrap_or(tolerance)) };
         let (ops, order) = &**form;
         // a geodesic over a face's trims (a hole) leaves it
         let on_face = |f: usize, p: [f64; 3]| self.holds(f, Vec3::from(p), tolerance);
-        match solidcore_ops::tangent::across::offset_across_faces(
+        match solidcore_ops::tangent::across::offset_across_faces_measured(
             ops,
             order,
             s.face,
@@ -117,6 +133,7 @@ impl Region<'_> {
             tolerance,
             crate::smooth_edges::ANGLE,
             &on_face,
+            self.ops_measure(),
         ) {
             Ok(o) => Ok((o.curve, o.deviation)),
             Err(e) if leaves_surface(&e) || crate::body::ops_stopped(&e) => Err(e),
@@ -144,6 +161,26 @@ pub fn offset_on_face_to(
     toward: Vec3,
     tolerance: f64,
     flip: bool,
+) -> Result<FaceOffset> {
+    offset_on_face_measured(body, face, from, distance, toward, tolerance, flip, OffsetMeasure::Surface)
+}
+
+/// [`offset_on_face_to`] with the distance measured as `measure` says (#34047): along the face
+/// (each point the end of the geodesic of that length leaving the source square to it), or in a
+/// straight line (each point that far from the source in 3D, on the face: the kernel's
+/// `solidcore::curve::straight_offset`). The source, the side, the faces joined smoothly, the
+/// cut to the outline and the refusals are the same; a straight distance the face does not
+/// reach from the source is refused.
+#[allow(clippy::too_many_arguments)]
+pub fn offset_on_face_measured(
+    body: &Body,
+    face: usize,
+    from: OffsetFrom<'_>,
+    distance: f64,
+    toward: Vec3,
+    tolerance: f64,
+    flip: bool,
+    measure: OffsetMeasure,
 ) -> Result<FaceOffset> {
     if flip && matches!(from, OffsetFrom::Edge(_)) {
         return Err(KernelError::Invalid(
@@ -189,7 +226,7 @@ pub fn offset_on_face_to(
         trims.push(FaceTrims::new(body, face)?);
     }
     let ons: Vec<OnFace<'_>> = trims.iter().map(|t| OnFace { trims: t, accept, eps: t.widths(size * 1e-6 + 1e-7) }).collect();
-    let region = Region { body, ops: if alone { None } else { form.clone() }, faces: if alone { vec![face] } else { faces }, on: &ons };
+    let region = Region { body, ops: if alone { None } else { form.clone() }, faces: if alone { vec![face] } else { faces }, on: &ons, measure };
     let on_face = |f: usize| region.faces.iter().position(|&g| g == f).and_then(|i| ons.get(i));
     let on = on_face(face).ok_or_else(|| KernelError::Failed("offset curve: the face's trims".into()))?;
     let sheet = crate::surfaces::face_sheet(body, face)?;
@@ -629,7 +666,7 @@ mod region_tests {
         let size = body.size().max(1e-9);
         let trims = FaceTrims::new(&body, 0).unwrap();
         let ons = [OnFace { trims: &trims, accept: size * 1e-6 + 1e-6, eps: trims.widths(size * 1e-6 + 1e-7) }];
-        let region = Region { body: &body, faces: vec![0], on: &ons, ops: None };
+        let region = Region { body: &body, faces: vec![0], on: &ons, ops: None, measure: OffsetMeasure::Surface };
         let off = Vec3::new(10.0, 1e-3, 5.0);
         assert!(!ons[0].inside(off));
         assert!(region.holds(0, off, 1e-2));

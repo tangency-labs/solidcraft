@@ -3312,6 +3312,27 @@ pub fn offset_on_surface(
     offset_on_surface_over(curve, range, sheet, distance, side, tolerance)
 }
 
+/// How an offset along a surface measures its distance (#34047).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OffsetMeasure {
+    /// Along the surface: each point the end of the geodesic of that length leaving the curve
+    /// square to it.
+    #[default]
+    Surface,
+    /// In a straight line: each point that far from the curve in 3D, on the surface (where the
+    /// tube of that radius about the curve meets it).
+    Straight,
+}
+
+impl OffsetMeasure {
+    fn kernel(self) -> solidcore::curve::geodesic_offset::Measure {
+        match self {
+            OffsetMeasure::Surface => solidcore::curve::geodesic_offset::Measure::Surface,
+            OffsetMeasure::Straight => solidcore::curve::geodesic_offset::Measure::Straight,
+        }
+    }
+}
+
 /// [`offset_on_surface`] of `curve` over `range` of its record parameter only (a part of it: an
 /// edge's interval on its curve). The offset's own parameter runs over the same range.
 ///
@@ -3328,7 +3349,33 @@ pub fn offset_on_surface_over(
     side: OffsetSide,
     tolerance: f64,
 ) -> Result<SurfaceOffset> {
-    use solidcore::curve::geodesic_offset::{geodesic_offset, Side};
+    offset_on_surface_measured_over(
+        curve,
+        range,
+        sheet,
+        distance,
+        side,
+        tolerance,
+        OffsetMeasure::Surface,
+    )
+}
+
+/// [`offset_on_surface_over`] with the distance measured as `measure` says (the kernel's
+/// [`solidcore::curve::geodesic_offset::geodesic_offset_measured`]).
+///
+/// # Errors
+/// As [`offset_on_surface_over`]; for [`OffsetMeasure::Straight`] also the kernel's refusal of a
+/// station with no point of the surface that far in a straight line.
+pub fn offset_on_surface_measured_over(
+    curve: &Curve,
+    range: [f64; 2],
+    sheet: &solidcore_record::brep::Brep,
+    distance: f64,
+    side: OffsetSide,
+    tolerance: f64,
+    measure: OffsetMeasure,
+) -> Result<SurfaceOffset> {
+    use solidcore::curve::geodesic_offset::{geodesic_offset_measured, Side};
     let positive = |x: f64| x.is_finite() && x > 0.0;
     if !positive(distance) || !coord_ok(&[distance]) || !positive(tolerance) {
         return Err(Error::Argument);
@@ -3360,7 +3407,7 @@ pub fn offset_on_surface_over(
             Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
             Err(e) => return Err(e),
         };
-        let offset = match geodesic_offset(
+        let offset = match geodesic_offset_measured(
             k,
             surface,
             &face.uv_domain,
@@ -3369,6 +3416,7 @@ pub fn offset_on_surface_over(
             distance,
             side,
             tolerance,
+            measure.kernel(),
         ) {
             Ok(o) => o,
             Err(e) => return Ok(Err(crate::error::status(e))),

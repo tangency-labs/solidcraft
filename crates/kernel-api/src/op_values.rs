@@ -50,6 +50,18 @@ pub struct MeetingEdge {
     pub points: Vec<Vec3>,
 }
 
+/// How an offset of a curve along a face measures its distance (#34047).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OffsetMeasure {
+    /// Along the face: each point the end of the straightest path on the face of that length
+    /// leaving the source square to it.
+    #[default]
+    Surface,
+    /// In a straight line: each point that far from the source in 3D, on the face (where a ball
+    /// of that radius rolled along the source touches it).
+    Straight,
+}
+
 /// An offset of a curve along a face (`offset_on_face`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceOffset {

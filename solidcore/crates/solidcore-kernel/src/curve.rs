@@ -49,6 +49,7 @@ pub mod projected_curve;
 pub mod proximity;
 pub mod spline_projection;
 pub mod step_edge;
+pub mod straight_offset;
 pub mod stretch;
 pub mod tangent_field;
 

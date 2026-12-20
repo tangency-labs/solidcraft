@@ -1571,6 +1571,24 @@ pub fn offset_on_face_to(
     refused("offset on face")
 }
 
+/// [`offset_on_face_to`] with the distance measured along the face or in a straight line.
+///
+/// # Errors
+/// Always, in the stub build.
+#[allow(clippy::too_many_arguments)]
+pub fn offset_on_face_measured(
+    _body: &Body,
+    _face: usize,
+    _from: solidcraft_kernel_api::op_values::OffsetFrom<'_>,
+    _distance: f64,
+    _toward: Vec3,
+    _tolerance: f64,
+    _flip: bool,
+    _measure: solidcraft_kernel_api::op_values::OffsetMeasure,
+) -> Result<solidcraft_kernel_api::op_values::FaceOffset> {
+    refused("offset on face")
+}
+
 /// Where a loft end's arrows point: unanswered in the stub build.
 #[must_use]
 pub fn loft_end_arrows(_given: &solidcraft_kernel_api::op_values::LoftArrowsGiven) -> Option<(Vec3, Option<Vec3>)> {
