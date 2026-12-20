@@ -859,10 +859,14 @@ impl<'d> Reader<'d, '_, '_> {
                 self.stray_indices += indices.len() % 3;
             }
         }
-        // Degenerate triangles (a repeated corner) close nothing.
+        // Degenerate triangles (a repeated corner) close nothing. Only the ones a file lists as
+        // TRIANGLES are counted as left out: a strip or fan repeats an index on purpose to stitch
+        // runs together, and those joins are not triangles the file meant.
         let whole = tris.len();
         tris.retain(|t| t[0] != t[1] && t[1] != t[2] && t[0] != t[2]);
-        self.degenerate += whole - tris.len();
+        if matches!(mode, Mode::Triangles) {
+            self.degenerate += whole - tris.len();
+        }
         if tris.is_empty() {
             return Ok(None);
         }
