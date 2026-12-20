@@ -1614,6 +1614,28 @@ An MCP caller uses `execute` with the same `<plugin>.<entry>` command and an env
 and `event`, remain entry data and do not invoke `ui-provider.on-event`. Programmatic calls open
 no forms.
 
+Buttons, including items in a `toolbar`, accept an optional `enabled` property:
+
+```json
+{"widget": {"toolbar": [
+  {"label": "Edit", "icon": null, "entry": "edit", "enabled": {"bind": "/picked"}}
+]}}
+```
+
+Omitting `enabled` keeps the button enabled. A literal `true` or `false` sets its state directly.
+A binding reads a boolean from the panel's data, just like a `controls` flag property:
+set `/picked` to `flag(true)` when a row is picked and `flag(false)` when the selection clears.
+A missing or non-boolean bound value disables the button, as does an invalid binding path.
+The host draws disabled buttons with the UI kit's disabled style; clicking one runs no entry.
+For typed declarations with `enabled`, target `panel-plugin-v2` (or `panel-dialog-plugin-v2`
+for dialog hooks). These worlds use the additive `ui-v2` interface and `ui-provider-v2` export
+within `craft:plugin@0.2`; they do not change the package version. The WIT field is
+`option<bindable-bool>`, whose cases are `literal(bool)` and `bind(string)`.
+Return matching declarations from `ui-provider-v2.describe`. The original `ui`, `ui-provider`
+and panel worlds remain unchanged, so existing compiled plugins keep working.
+Set `min_host_version` to a release that supports these interfaces and `enabled`:
+older hosts refuse unknown button fields or interfaces.
+
 A button's event carries in `row` the selection of the table or item list the user picked in last;
 tables with `select: "none"` leave it alone, and with nothing picked there is no `row`. A
 multi-select table sends its picked row ids joined with commas.
@@ -1801,7 +1823,11 @@ past the open design are grouped (`file`, `doc`, `app`, `plugin`) and refused un
 manifest asks for the group in `permissions.command_groups` and the user grants it.
 File access requires approved folder grants. The reserved `net` permission is
 refused with a typed error. Traps, missing permissions, failed commands, limits
-and invalid manifest fields return structured errors (see Errors below). Phase 2 adds importers
+and invalid manifest fields return structured errors (see Errors below). A command's own error
+(`command-failed`: a body that is not there, a shell too thick for its part) comes back from
+`commands.run` and the run goes on, so a plugin can try something and do something else when it
+is refused. A missing permission, a limit, a cancel, or a command that fails because a path
+outside the granted folders was refused ends the run, even when the plugin handles the error. Phase 2 adds importers
 and exporters (below) and the author tools (`plugin check` and `plugin test`, below); browser
 execution follows.
 
@@ -2258,6 +2284,8 @@ The desktop app fills this cache in the background by itself; existing call beha
 does not change. Scripts and control clients can use `plugin.precompile` with
 `{"plugin":"id"}`, returning `plugin`, `version`, `cached` (`already` or
 `written`) and elapsed `seconds`.
+
+Entry dialogs with supported fields offer **Restore defaults**: it resets schema values and user edits without running the entry. If the entry declares a dialog hook, it refreshes the hook once to apply suggestions. Live preview updates after the hook completes, or directly if there is no hook.
 
 ### Reading usage during a command
 

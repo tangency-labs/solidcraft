@@ -75,6 +75,79 @@ fn repair_identifies_closed_shells_sharing_edges_instead_of_only_reporting_holes
     assert!(!shells_sharing_edges(&points, &triangles, NEVER).unwrap());
 }
 
+#[test]
+fn repair_says_where_one_closed_surface_touches_itself_along_an_edge() {
+    // #33929: five 10 mm cubes as one shell, its own corners to each facet as an STL gives them.
+    // The cubes at (0, 0, 0) and (1, 1, 0) meet only along the edge x = y = 10, z 0..10, which
+    // has four facets; the cubes above join them into one surface. The repair cannot close it,
+    // and says where it touches itself.
+    let cells = [[0, 0, 0], [1, 1, 0], [0, 0, 1], [0, 1, 1], [1, 1, 1]];
+    let mut points = Vec::new();
+    let mut triangles = Vec::new();
+    for c in cells {
+        for axis in 0..3 {
+            for side in [0, 1] {
+                let mut beyond = c;
+                beyond[axis] += if side == 1 { 1 } else { -1 };
+                if cells.contains(&beyond) {
+                    continue;
+                }
+                let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                let mut corners = [[0, 0], [1, 0], [1, 1], [0, 1]];
+                if side == 0 {
+                    corners.reverse();
+                }
+                let first = u32::try_from(points.len()).unwrap();
+                for [du, dv] in corners {
+                    let mut p = c;
+                    p[axis] += side;
+                    p[u] += du;
+                    p[v] += dv;
+                    points.push(p.map(|k| f64::from(k) * 10.0));
+                }
+                triangles.extend([[first, first + 1, first + 2], [first, first + 2, first + 3]]);
+            }
+        }
+    }
+    let answer = repair(&points, &triangles, NEVER).unwrap();
+    assert!(!answer.report.closed(), "{:?}", answer.report);
+    assert!(!answer.report.shells_sharing_edges, "{:?}", answer.report);
+    assert_eq!(answer.report.pinched_edges, 1, "{:?}", answer.report);
+    assert_eq!(
+        answer.report.first_pinched_edge,
+        Some([[10., 10., 0.], [10., 10., 10.]])
+    );
+
+    // Two boxes meeting along an edge are shells sharing it, said as such; an open mesh and a
+    // facet given twice are no such surface.
+    let (shells, shell_triangles) = {
+        let (mut p, mut t) = cuboid([0., 0., 0.], [10., 10., 10.]);
+        let (q, u) = cuboid([10., 10., 0.], [20., 20., 10.]);
+        t.extend(u.into_iter().map(|t| t.map(|c| c + 8)));
+        p.extend(q);
+        (p, t)
+    };
+    assert_eq!(
+        pinched_edges(&shells, &shell_triangles, NEVER).unwrap(),
+        None
+    );
+    let shared = repair(&shells, &shell_triangles, NEVER).unwrap().report;
+    if !shared.closed() {
+        assert!(
+            shared.shells_sharing_edges
+                && shared.pinched_edges == 0
+                && shared.first_pinched_edge.is_none(),
+            "{shared:?}"
+        );
+    }
+    assert_eq!(
+        pinched_edges(&points, &triangles[1..], NEVER).unwrap(),
+        None
+    );
+    triangles.push(triangles[0]);
+    assert_eq!(pinched_edges(&points, &triangles, NEVER).unwrap(), None);
+}
+
 /// A closed prism of `sides` round a circle of `radius` (mm) from z = 0 to `height`, facing out;
 /// each cap is a fan about its centre. The bottom cap's triangles come first.
 fn cylinder(sides: u32, radius: f64, height: f64) -> (Vec<V3>, Vec<Tri>) {

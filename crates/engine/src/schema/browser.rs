@@ -856,7 +856,7 @@ impl JsonSchema for ShownItems {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         keys_schema(
-            "Sketches (id as a number, or name), bodies, construction items, joints or origin items (O, X, Y, Z, XY, XZ, YZ), by name. Text is a name first: a body named 1 is that body; text that names nothing is read as an id.",
+            "Sketches (id as a number, or name), bodies, construction items, joints, named joint origins or origin items (O, X, Y, Z, XY, XZ, YZ), by name. Text is a name first: a body named 1 is that body; text that names nothing is read as an id.",
             MAX_ITEM_CHARS,
         )
     }
@@ -871,20 +871,28 @@ impl JsonSchema for ShownFeatures {
     }
 }
 
-/// `browser.visibility`'s `joints`: one to 10000 joint ids or names.
+/// `browser.visibility` accepts up to 10000 joints and named joint origins.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShownJoints(pub Vec<Value>);
+
+impl ShownJoints {
+    /// An explicit origin target works even when a joint or body has the same name.
+    pub(crate) fn origin(value: &Value) -> Option<&str> {
+        let map = value.as_object().filter(|map| map.len() == 1)?;
+        map.get("origin")?.as_str().filter(|name| !name.is_empty())
+    }
+}
 
 impl<'de> Deserialize<'de> for ShownJoints {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         let list = match Value::deserialize(d)? {
             Value::Array(a) if !a.is_empty() && a.len() <= MAX_LIST => a,
-            _ => return Err(D::Error::custom(whole("`joints` must list 1..10000 joint ids or names"))),
+            _ => return Err(D::Error::custom(whole("`joints` must list 1..10000 joints or joint origins"))),
         };
-        if list.iter().all(|j| j.is_number() || j.is_string()) {
+        if list.iter().all(|j| j.is_number() || j.is_string() || Self::origin(j).is_some()) {
             Ok(ShownJoints(list))
         } else {
-            Err(D::Error::custom(whole("`joint` must be an id or a name")))
+            Err(D::Error::custom(whole("give a joint id or name, or a named joint origin as {origin: name}")))
         }
     }
 }
@@ -895,9 +903,12 @@ impl JsonSchema for ShownJoints {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "Joint ids (numbers) or names.",
+            "description": "Joint ids or names, or named joint origins. A joint takes precedence over an origin of the same name.",
             "type": "array",
-            "items": {"type": ["number", "string"]},
+            "items": {"oneOf": [
+                {"type": ["number", "string"]},
+                {"type": "object", "required": ["origin"], "properties": {"origin": {"type": "string", "minLength": 1}}, "additionalProperties": false}
+            ]},
             "minItems": 1,
             "maxItems": MAX_LIST
         })
@@ -935,7 +946,7 @@ impl JsonSchema for PlacementPath {
     }
 }
 
-/// `browser.expand_all` and `browser.collapse_all`'s `path`: 1 to 64 occurrence ids.
+/// `browser.expand_all`, `browser.expand_visible`, and `browser.collapse_all`'s `path`: 1 to 64 occurrence ids.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FoldPath(pub Vec<u64>);
 
@@ -1100,12 +1111,12 @@ pub struct BrowserVisibilityParams {
     #[serde(default, deserialize_with = "some_visible", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Visible")]
     pub visible: Option<Visible>,
-    /// Sketches, bodies, construction items, joints or origin items, by key. With `isolate` and
+    /// Sketches, bodies, construction items, joints, joint origins or origin items, by key. With `isolate` and
     /// `visible: true`: the bodies to keep.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ShownItems")]
     pub items: Option<ShownItems>,
-    /// Joints, by id or name: their glyphs (they still constrain and move parts).
+    /// Joint glyphs by id or name, and joint origin triads by name. Use `{origin: name}` to select an origin explicitly.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ShownJoints")]
     pub joints: Option<ShownJoints>,
@@ -1161,6 +1172,12 @@ pub struct VisibilityState {
     /// Joints whose glyphs are hidden, by id. Present when there are any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_joints: Vec<u64>,
+    /// Welds whose symbols are hidden, by graphic id. Present when there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_weld_symbols: Vec<u64>,
+    /// Joint origins whose triads are hidden, by name. Present when there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_joint_origins: Vec<String>,
     /// Whether the Origin folder is hidden. Present when set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_hidden: Option<bool>,
@@ -1232,6 +1249,8 @@ impl From<&solidcraft_doc::Visibility> for VisibilityState {
             hidden_sketches: v.hidden_sketches.clone(),
             shown_sketches: v.shown_sketches.clone(),
             hidden_joints: v.hidden_joints.clone(),
+            hidden_weld_symbols: v.hidden_weld_symbols.clone(),
+            hidden_joint_origins: v.hidden_joint_origins.clone(),
             origin_hidden: v.origin_hidden,
             shown_component_origins: v.shown_component_origins.clone(),
             hidden_profiles: v.hidden_profiles.clone(),
@@ -1385,7 +1404,7 @@ pub struct BrowserVisibilityResult {
     /// What was asked for.
     pub visible: bool,
     /// How many hide or show settings the call changed (bodies, placements, sketches,
-    /// construction and origin items, joints, browser folders and groups), each counted once: a
+    /// construction and origin items, joints, joint origins, browser folders and groups), each counted once: a
     /// target already hidden or shown as asked is not counted. Not given by an isolate, nor by an
     /// unisolate that puts back what isolates hid.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1431,7 +1450,7 @@ pub struct OccurrenceEnableResult {
     pub param_warnings: Vec<String>,
 }
 
-/// The component id `browser.expand_all` and `browser.collapse_all` read: a whole number.
+/// The component id `browser.expand_all`, `browser.expand_visible`, and `browser.collapse_all` read: a whole number.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FoldComponent(pub u64);
 
@@ -1450,7 +1469,7 @@ impl JsonSchema for FoldComponent {
     }
 }
 
-/// A browser folder `browser.expand_all` and `browser.collapse_all` can scope to.
+/// A browser folder `browser.expand_all`, `browser.expand_visible`, and `browser.collapse_all` can scope to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FoldFolder(pub &'static str);
 
@@ -1479,7 +1498,7 @@ impl JsonSchema for FoldFolder {
     }
 }
 
-/// The group id `browser.expand_all` and `browser.collapse_all` read: a whole number.
+/// The group id `browser.expand_all`, `browser.expand_visible`, and `browser.collapse_all` read: a whole number.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FoldGroup(pub u64);
 
@@ -1498,9 +1517,11 @@ impl JsonSchema for FoldGroup {
     }
 }
 
-/// Open every row of the Browser below a row (`browser.expand_all`) or close them, the row
-/// itself staying open (`browser.collapse_all`). Display only: not saved with the design and not
-/// an undo step. Give `path` or `component`, not both; and `folder` or `group`, not both.
+/// Open every row of the Browser below a row (`browser.expand_all`), open only the visible
+/// branches while closing hidden and non-visibility rows (`browser.expand_visible`), or close
+/// them, the row itself staying open (`browser.collapse_all`). Display only: not saved with the
+/// design and not an undo step. Give `path` or `component`, not both; and `folder` or `group`,
+/// not both.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserFoldParams {
@@ -1522,16 +1543,20 @@ pub struct BrowserFoldParams {
     pub group: Option<FoldGroup>,
 }
 
-/// What `browser.expand_all` and `browser.collapse_all` return: which Browser rows start open
-/// and which closed.
+/// What `browser.expand_all`, `browser.expand_visible`, and `browser.collapse_all` return: which
+/// Browser rows start open and which closed.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserFoldResult {
-    /// True after `browser.expand_all`, false after `browser.collapse_all`.
+    /// True after `browser.expand_all` or `browser.expand_visible`, false after `browser.collapse_all`.
     pub open: bool,
     /// Tree keys of the rows that start open, sorted.
     pub open_by_default: Vec<String>,
     /// Tree keys of the rows that start closed (Origin, Named Views, Features…), sorted.
     pub closed_by_default: Vec<String>,
+    /// Tree keys to close (`browser.expand_visible` closes hidden and non-visibility rows so only
+    /// visible branches remain open), sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub close: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

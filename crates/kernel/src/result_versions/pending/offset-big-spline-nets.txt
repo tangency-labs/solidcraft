@@ -1,1 +1,0 @@
-offset: an offset, shell or thicken of a spline face whose offset net passes 2^18 control points builds instead of being refused as too large (an imported aircraft loft, its offset 869 x 515 points)

@@ -1,0 +1,1 @@
+blend: a corner setback on a cubic or rational spline edge takes its length from the faster certified bound, where it hit the piece cap before
