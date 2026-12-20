@@ -260,6 +260,54 @@ fn index_of(net: &Net, p: [f64; 3]) -> (usize, usize) {
     (n / net.cols, n % net.cols)
 }
 
+/// The top of a prism on the quadrilateral (0, 0), (4, 0), (t, t), (0, 4), 1 high: its Coons
+/// spline is the bilinear patch of the four corners, whose normal component at (t, t) is the
+/// cross product of its two sides there, `(t, t - 4) x (t - 4, t) = 8t - 16`. A dart (t below 2)
+/// folds at its reflex corner however close t is to 2, where a grid inside the box misses the
+/// fold (t = 1.95 was built and its edit came out with the wrong sign of volume, found by SCX's
+/// truth catalogue); a convex outline (t above 2) folds nowhere and keeps its net.
+#[test]
+fn a_darts_coons_patch_folding_at_its_reflex_corner_is_refused_and_a_convex_one_is_not() {
+    let top_of = |t: f64| {
+        let corners = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [t, t, 0.0],
+            [0.0, 4.0, 0.0],
+        ];
+        let outline: Vec<Curve3> = (0..4)
+            .map(|i| Curve3::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            })
+            .collect();
+        let prism = extrude(
+            &outline,
+            [0.0, 0.0, 1.0],
+            1.0,
+            0.0,
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap();
+        let r = record(&prism);
+        let top = face_at_height(&r, 1.0);
+        (r, top)
+    };
+    for t in [1.5, 1.95, 1.99] {
+        let (r, top) = top_of(t);
+        match face_net(&r, top) {
+            Err(Error::Unsupported(why)) => assert!(why.contains("folds"), "t {t}: {why}"),
+            other => panic!("t {t}: the folded patch must be refused, got {other:?}"),
+        }
+    }
+    for t in [2.05, 2.5, 3.0] {
+        let (r, top) = top_of(t);
+        let net = face_net(&r, top).unwrap_or_else(|e| panic!("t {t}: {e}"));
+        assert_eq!(net.points.len(), net.rows * net.cols, "t {t}");
+    }
+}
+
 /// A box's top face with a corner CV raised along the box's vertical edge there (the corner gap
 /// #16577 left): the two top edges at the corner tilt within their walls, and the vertical edge
 /// between those walls runs on to the raised corner. The body stays a valid closed solid, its

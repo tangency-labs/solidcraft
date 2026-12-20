@@ -13,6 +13,8 @@ dogbone
   face points: [0, 0, 0]
 frame_gusset
   moves: supports[0].plane.axis_dir[0], supports[0].plane.axis_dir[1], supports[0].plane.axis_origin[0], supports[0].plane.axis_origin[1], supports[0].plane.axis_origin[2], supports[1].plane.axis_dir[0], supports[1].plane.axis_dir[1], supports[1].plane.axis_origin[0], supports[1].plane.axis_origin[1], supports[1].plane.axis_origin[2]
+frame_joint_plate
+  moves: joints[0].plane.axis_dir[0], joints[0].plane.axis_dir[1], joints[0].plane.axis_origin[0], joints[0].plane.axis_origin[1], joints[0].plane.axis_origin[2]
 body_transfer
 sketch
   moves: plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2]
@@ -118,6 +120,9 @@ dome
   face points: [0, 0, 0]
 draft
   moves: faces[0][0], faces[0][1], faces[0][2], neutral.axis_dir[0], neutral.axis_dir[1], neutral.axis_origin[0], neutral.axis_origin[1], neutral.axis_origin[2], pull[0], pull[2]
+  face points: [0, 0, 0]
+parting_draft
+  moves: exclude[0][0], exclude[0][1], exclude[0][2], normal[0], normal[2], plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2]
   face points: [0, 0, 0]
 construction_plane
   moves: plane.axis_dir[0], plane.axis_dir[1], plane.axis_origin[0], plane.axis_origin[1], plane.axis_origin[2]
@@ -273,6 +278,9 @@ surface_fair
   face points: [0, 0, 0]
 surface_rebuild
   moves: faces[0][0], faces[0][1], faces[0][2]
+  face points: [0, 0, 0]
+edit_face
+  moves: face[0], face[1], face[2], field.vectors[2][0], field.vectors[2][2], field.vectors[3][0], field.vectors[3][2]
   face points: [0, 0, 0]
 surface_morph
   moves: base_face[0], base_face[1], base_face[2], control_face[0], control_face[1], control_face[2], faces[0][0], faces[0][1], faces[0][2], projection.dir[0], projection.dir[1]
