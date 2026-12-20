@@ -455,8 +455,29 @@ mod tests {
         doc.set_driven_dimension_param(sk_id, &cid, None).unwrap();
         assert!(doc.parameter_tags.get("measured").is_empty());
 
-        // M-01: Deleting the sketch removes tags for its named driven dimensions.
+        // M-01: Deleting a single driven dimension constraint (pruned via prune_model_params)
+        // removes its tags without disturbing surviving parameter tags.
+        doc.add_user_param("keep_param", "8 mm", Some("mm"), None).unwrap();
+        doc.set_param_tags("keep_param", &["Mechanical".into()]).unwrap();
         doc.set_driven_dimension_param(sk_id, &cid, Some("span_ref")).unwrap();
+        doc.set_param_tags("span_ref", &["Reference".into()]).unwrap();
+        if let Some(crate::FeatureKind::Sketch { sketch, .. }) = doc.features.iter_mut().find(|f| f.id == sk_id).map(|f| &mut f.kind) {
+            sketch.constraints.retain(|c| c.id != cid);
+        }
+        doc.prune_model_params();
+        assert!(doc.parameter_tags.get("span_ref").is_empty());
+        assert_eq!(doc.parameter_tags.get("keep_param"), &["Mechanical"]);
+
+        // Re-adding a driven constraint and deleting the whole sketch also clears its tags.
+        let mut readded = false;
+        if let Some(crate::FeatureKind::Sketch { sketch, .. }) = doc.features.iter_mut().find(|f| f.id == sk_id).map(|f| &mut f.kind) {
+            let id = sketch.add_constraint(solidcraft_sketch::ConstraintKind::Length { l: line, value: 10.0 }, None).unwrap();
+            let c = sketch.constraints.iter_mut().find(|c| c.id == id).unwrap();
+            c.driven = true;
+            c.driven_param = Some("span_ref".into());
+            readded = true;
+        }
+        assert!(readded);
         doc.set_param_tags("span_ref", &["Reference".into()]).unwrap();
         doc.delete_feature(sk_id).unwrap();
         assert!(doc.parameter_tags.get("span_ref").is_empty());

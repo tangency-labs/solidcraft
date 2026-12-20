@@ -57,7 +57,7 @@ pub struct LegacyParamRecord {
     pub unit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_string_or_number")]
     pub comment: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_favorite")]
     pub favorite: Option<bool>,
 }
 
@@ -98,7 +98,7 @@ pub struct InterchangeParam {
     pub unit: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_string_or_number")]
     pub comment: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "deserialize_opt_favorite")]
     pub favorite: Option<bool>,
     /// Organizational folder segment path (e.g. `["Enclosure"]`) for flat user parameters.
     /// Qualified parameters (`servo.width`) derive their namespace from their name.
@@ -173,6 +173,14 @@ fn value_as_string_or_number(v: &Value) -> Option<String> {
 fn deserialize_opt_string_or_number<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<String>, D::Error> {
     let raw = Option::<Value>::deserialize(d)?;
     Ok(raw.as_ref().and_then(value_as_string_or_number))
+}
+
+fn deserialize_opt_favorite<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<Option<bool>, D::Error> {
+    match Option::<Value>::deserialize(d)? {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(b)) => Ok(Some(b)),
+        Some(other) => crate::params::favorite_mark(other.as_str().unwrap_or_default()).map(Some).map_err(serde::de::Error::custom),
+    }
 }
 
 impl<'de> Deserialize<'de> for ParameterInterchange {
@@ -414,11 +422,10 @@ fn parse_csv_import(text: &str) -> Result<CanonicalParameterImport> {
         let expression = get(Some(ei)).unwrap_or_default();
         let unit = get(ui);
         let comment = ci.and_then(|idx| c.get(idx)).cloned();
-        let favorite = fi.and_then(|idx| c.get(idx)).and_then(|s| match s.trim().to_ascii_lowercase().as_str() {
-            "true" => Some(true),
-            "false" => Some(false),
-            _ => None,
-        });
+        let favorite = match get(fi).filter(|mark| !mark.is_empty()) {
+            Some(mark) => Some(crate::params::favorite_mark(&mark)?),
+            None => None,
+        };
         let group = match gi.and_then(|idx| c.get(idx)) {
             Some(raw) if !raw.trim().is_empty() => {
                 let segs = decode_csv_group_path(raw, MAX_GROUP_DEPTH)?;
@@ -756,28 +763,29 @@ impl Document {
 
         // 6. Apply favorite and organizational group metadata in input order (last duplicate wins).
         for row in rows {
+            let name = row.name.trim();
             if let Some(fav) = row.favorite {
-                next.set_favorite(&row.name, fav)?;
+                next.set_favorite(name, fav)?;
             }
             if let Some(path) = &row.group {
-                if row.name.contains('.') {
-                    let expected = qualified_group(&row.name, &namespaces)?;
+                if name.contains('.') {
+                    let expected = qualified_group(name, &namespaces)?;
                     let actual = find_group_by_path(&next, path).ok_or_else(|| DocError::Unknown(format!("parameter group `{}`", path.join("."))))?;
                     if actual != expected {
-                        return Err(DocError::Invalid(format!("qualified parameter `{}` does not match group `{}`", row.name, path.join("."))));
+                        return Err(DocError::Invalid(format!("qualified parameter `{name}` does not match group `{}`", path.join("."))));
                     }
-                } else if next.is_groupable_parameter(&row.name) {
+                } else if next.is_groupable_parameter(name) {
                     let target_id =
                         find_group_by_path(&next, path).ok_or_else(|| DocError::Unknown(format!("parameter group `{}`", path.join(" / "))))?;
-                    next.assign_user_parameter_group(&row.name, Some(target_id))?;
+                    next.assign_user_parameter_group(name, Some(target_id))?;
                 }
-            } else if row.group_present && !row.name.contains('.') && next.is_groupable_parameter(&row.name) {
-                next.assign_user_parameter_group(&row.name, None)?;
+            } else if row.group_present && !name.contains('.') && next.is_groupable_parameter(name) {
+                next.assign_user_parameter_group(name, None)?;
             }
             if !row.tags.is_empty() {
-                next.set_param_tags(&row.name, &row.tags)?;
+                next.set_param_tags(name, &row.tags)?;
             } else if row.tags_present {
-                next.set_param_tags(&row.name, &[])?;
+                next.set_param_tags(name, &[])?;
             }
         }
 
@@ -1144,5 +1152,40 @@ mod tests {
         dst.import_params_with_options(&partial, ImportOptions::default()).unwrap();
         assert_eq!(dst.param("w").unwrap().comment, "keep me");
         assert!(dst.favorites.contains("w"));
+    }
+
+    #[test]
+    fn favorite_mark_validates_strictly_across_csv_and_json_imports() {
+        let mut doc = Document::new("fav-strict");
+        doc.add_user_param("w", "10 mm", Some("mm"), None).unwrap();
+
+        // String "true"/"false" and null in JSON match upstream #34572 semantics.
+        let str_json = json!([{"name": "w", "expression": "12 mm", "favorite": "true"}]).to_string();
+        doc.import_params(&str_json).unwrap();
+        assert!(doc.favorites.contains("w"));
+        let null_json = json!([{"name": "w", "expression": "13 mm", "favorite": null}]).to_string();
+        doc.import_params(&null_json).unwrap();
+        assert!(doc.favorites.contains("w"));
+        let clear_json =
+            json!({"schema": STRUCTURED_SCHEMA_V3, "parameters": [{"name": "w", "expression": "14 mm", "favorite": "false"}]}).to_string();
+        doc.import_params(&clear_json).unwrap();
+        assert!(!doc.favorites.contains("w"));
+
+        // Invalid favorite values fail atomically in CSV, legacy JSON, and structured v3 JSON.
+        let before = doc.clone();
+        let bad_csv = doc.import_params("name,expression,favorite\nw,15 mm,maybe\n").unwrap_err().to_string();
+        assert!(bad_csv.contains("favorite"), "{bad_csv}");
+        assert_eq!(doc, before);
+
+        let bad_json = doc.import_params(&json!([{"name": "w", "expression": "15 mm", "favorite": "maybe"}]).to_string()).unwrap_err().to_string();
+        assert!(bad_json.contains("favorite"), "{bad_json}");
+        assert_eq!(doc, before);
+
+        let bad_num_json = doc
+            .import_params(&json!({"schema": STRUCTURED_SCHEMA_V3, "parameters": [{"name": "w", "expression": "15 mm", "favorite": 1}]}).to_string())
+            .unwrap_err()
+            .to_string();
+        assert!(bad_num_json.contains("favorite"), "{bad_num_json}");
+        assert_eq!(doc, before);
     }
 }

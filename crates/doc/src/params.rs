@@ -1090,7 +1090,7 @@ impl Document {
 
     /// Import user parameters (CSV with a header, legacy flat JSON array, or Generation 3
     /// structured JSON): existing ones are updated, new ones added, all checked before anything
-    /// changes.
+    /// changes. A `favorite` column or field, which export writes, sets or clears the favourite mark.
     pub fn import_params(&mut self, text: &str) -> Result<Vec<String>> {
         self.import_params_with_options(text, crate::param_interchange::ImportOptions::default()).map(|outcome| outcome.imported)
     }
@@ -3069,6 +3069,15 @@ impl Document {
             return Err(DocError::Invalid("too many parameters".into()));
         }
         self.set_param(name.trim(), expr_s, unit, comment)
+    }
+}
+
+/// The `favorite` cell export writes: `true` or `false`.
+pub(crate) fn favorite_mark(text: &str) -> Result<bool> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "true" => Ok(true),
+        "false" => Ok(false),
+        other => Err(DocError::Invalid(format!("`favorite` must be true or false, not `{other}`"))),
     }
 }
 

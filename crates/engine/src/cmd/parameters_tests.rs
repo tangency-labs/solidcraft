@@ -622,6 +622,33 @@ fn csv_and_json_round_trip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Export writes a `favorite` column and field; import reads it back, so a favourite stays one.
+#[test]
+fn favorites_survive_export_and_import() {
+    let mut s = Session::default();
+    block(&mut s);
+    run(&mut s, "parameters.favorite", json!({"name": "len", "favorite": false}));
+    run(&mut s, "parameters.add", json!({"name": "note", "expression": "len / 4", "favorite": true}));
+    let csv = run(&mut s, "parameters.export", json!({"format": "csv"}))["text"].as_str().unwrap_or_default().to_string();
+    let json_text = run(&mut s, "parameters.export", json!({"format": "json"}))["text"].as_str().unwrap_or_default().to_string();
+    for (format, text) in [("csv", csv.clone()), ("json", json_text)] {
+        let mut t = Session::default();
+        run(&mut t, "parameters.import", json!({"text": text}));
+        let marked: Vec<_> = t.doc.param_rows().into_iter().filter(|r| r.favorite).map(|r| r.name).collect();
+        assert_eq!(marked, ["note"], "{format}");
+    }
+    // A column that says `false` clears a mark; a table without the column leaves marks alone.
+    run(&mut s, "parameters.import", json!({"text": "name,expression,favorite\nnote,len / 4,false\n"}));
+    assert!(!s.doc.param_rows().iter().any(|r| r.favorite));
+    run(&mut s, "parameters.favorite", json!({"name": "note"}));
+    run(&mut s, "parameters.import", json!({"text": "name,expression\nnote,len / 5\n"}));
+    assert!(s.doc.param_rows().iter().any(|r| r.name == "note" && r.favorite));
+    // A mark that is neither true nor false is refused, and nothing changes.
+    let refused = err(&mut s, "parameters.import", json!({"text": "name,expression,favorite\nnote,len / 6,maybe\n"}));
+    assert!(refused.contains("favorite"), "{refused}");
+    assert_eq!(s.doc.param("note").map(|p| p.expr.as_str()), Some("len / 5"));
+}
+
 /// A design whose only parameters are its dimensions (a sketch's dimensions, an extrude's
 /// distance) exports an empty table, since export writes user parameters only. The reply says
 /// so: how many dimension parameters were left out, and a note on what to do (#28815). With
@@ -2713,10 +2740,11 @@ fn structured_export_and_opt_in_dotted_import_round_trip_in_one_undo_step() {
     let opted = run(&mut fresh, "parameters.import", json!({"text":flat,"create_namespace_groups":true}));
     assert_eq!(opted["created_groups"], json!(["servo", "servo.mounting"]));
     assert_eq!(expr_of(&mut fresh, "servo.mounting.hole_fit"), "servo.mounting.hole + 0.2 mm");
-    // Idempotent second import creates zero duplicate groups.
+    // Idempotent second import creates zero duplicate groups and adds no no-op undo step.
+    let undo_before = fresh.undo.len();
     let second = run(&mut fresh, "parameters.import", json!({"text":flat,"create_namespace_groups":true}));
     assert!(second.get("created_groups").is_none());
-    run(&mut fresh, "edit.undo", json!({}));
+    assert_eq!(fresh.undo.len(), undo_before);
     run(&mut fresh, "edit.undo", json!({}));
     assert!(fresh.doc.params.is_empty());
     assert!(fresh.doc.user_parameter_groups.is_empty());
@@ -2795,23 +2823,26 @@ fn parameter_group_reordering_and_tags_keep_geometry_untouched() {
 #[test]
 fn driven_dimension_tags_survive_clone_extract_and_delete_and_tag_limit_propagates() {
     let mut s = Session::default();
-    let comp_id = run(&mut s, "component.create", json!({"name": "Bracket"}))["id"].as_u64().unwrap();
+    let comp_id = run(&mut s, "component.create", json!({"name": "Bracket"}))["component"].as_u64().unwrap();
     run(&mut s, "component.activate", json!({"component": comp_id}));
-    let sk_id = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
-    run(&mut s, "sketch.line", json!({"x1": 0, "y1": 0, "x2": 20, "y2": 0}));
-    run(&mut s, "sketch.dimension", json!({"curve": "l1", "value": 20, "driven": true, "param": "measured"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 10]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "measured"}));
     run(&mut s, "sketch.finish", json!({}));
+    let sk_id = s.doc.features.last().map(|f| f.id).unwrap();
     run(&mut s, "parameters.tags.set", json!({"name": "measured", "tags": ["Critical"]}));
     assert_eq!(s.doc.parameter_tags.get("measured"), &["Critical"]);
 
     // M-04: Same-document component clone installs remapped sketches before copying tags (`measured_2`).
     run(&mut s, "component.activate", json!({"component": 0}));
-    let (cloned_session, _, _) =
-        crate::cmd::component_clone::build_into(&s, &crate::cmd::component_clone::Source::of(&s), comp_id, 0, Vec::new()).unwrap();
-    assert_eq!(cloned_session.doc.parameter_tags.get("measured_2"), &["Critical"]);
+    run(&mut s, "component.paste_new", json!({"component": comp_id}));
+    assert_eq!(s.doc.parameter_tags.get("measured_2"), &["Critical"]);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc.parameter_tags.get("measured_2").is_empty());
 
     // M-02: Extracting component preserves surviving driven-dimension tags.
-    let extract_path = std::env::temp_dir().join(format!("sc_gen3_extract_driven_tags_{}.solidcraft", std::process::id()));
+    let extract_path = std::env::temp_dir().join(format!("sc_gen3_extract_driven_tags_{}.sc", std::process::id()));
     let _ = std::fs::remove_file(&extract_path);
     run(&mut s, "component.extract", json!({"component": comp_id, "path": extract_path.to_string_lossy()}));
     let extracted_bytes = std::fs::read(&extract_path).unwrap();
@@ -2819,17 +2850,19 @@ fn driven_dimension_tags_survive_clone_extract_and_delete_and_tag_limit_propagat
     let extracted_doc = solidcraft_io::read_design(&extracted_bytes).unwrap();
     assert_eq!(extracted_doc.parameter_tags.get("measured"), &["Critical"]);
 
-    // M-01: timeline.delete removes deleted sketch's driven-dimension tags.
-    run(&mut s, "timeline.delete", json!({"features": [sk_id]}));
+    // Restore Bracket's own sketch via undo before testing timeline.delete (M-01).
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.parameter_tags.get("measured"), &["Critical"]);
+    run(&mut s, "timeline.delete", json!({"feature": sk_id}));
     assert!(s.doc.parameter_tags.get("measured").is_empty());
 
     // M-03: Filling target to MAX_TAGS_PER_DOC causes clone/copy tag propagation to error cleanly instead of dropping tags.
     let mut capped = Session::default();
-    let src_comp = run(&mut capped, "component.create", json!({"name": "Src"}))["id"].as_u64().unwrap();
+    let src_comp = run(&mut capped, "component.create", json!({"name": "Src"}))["component"].as_u64().unwrap();
     run(&mut capped, "component.activate", json!({"component": src_comp}));
     run(&mut capped, "sketch.create", json!({"plane": "XY"}));
-    run(&mut capped, "sketch.line", json!({"x1": 0, "y1": 0, "x2": 10, "y2": 0}));
-    run(&mut capped, "sketch.dimension", json!({"curve": "l1", "value": 10, "driven": true, "param": "m_tag"}));
+    run(&mut capped, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+    run(&mut capped, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "m_tag"}));
     run(&mut capped, "sketch.finish", json!({}));
     run(&mut capped, "parameters.tags.set", json!({"name": "m_tag", "tags": ["Tag0"]}));
     run(&mut capped, "component.activate", json!({"component": 0}));
@@ -2841,12 +2874,14 @@ fn driven_dimension_tags_survive_clone_extract_and_delete_and_tag_limit_propagat
     }
     // Foreign paste of a parameter carrying TagOverflow must fail instead of silently losing the tag.
     let mut foreign = Session::default();
-    let fc = run(&mut foreign, "component.create", json!({"name": "Foreign"}))["id"].as_u64().unwrap();
-    run(&mut foreign, "component.activate", json!({"component": fc}));
+    let fc = run(&mut foreign, "component.create", json!({"name": "Foreign"}));
+    let fc_occ = fc["occurrence"].as_u64().unwrap();
     run(&mut foreign, "parameters.add", json!({"name": "fw", "expression": "5 mm", "tags": ["TagOverflow"]}));
     run(&mut foreign, "solid.box", json!({"length": "fw", "width": 5, "height": 5}));
-    let clone_res = crate::cmd::component_clone::build_into(&capped, &crate::cmd::component_clone::Source::other_design(&foreign), fc, 0, Vec::new());
-    assert!(clone_res.is_err(), "exceeding 256 document tags during foreign copy must return Err rather than silently dropping tags");
+    run(&mut foreign, "component.activate", json!({"component": 0}));
+    capped.foreign_copy = Some(std::sync::Arc::new(crate::ForeignCopy::of(&foreign, Vec::new(), vec![vec![fc_occ]]).unwrap()));
+    let clone_err = err(&mut capped, "component.paste_from_design", json!({}));
+    assert!(clone_err.contains("256") || clone_err.contains("tag"), "unexpected error: {clone_err}");
 }
 
 #[test]
