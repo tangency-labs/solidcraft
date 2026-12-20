@@ -264,6 +264,18 @@ pub static COMMANDS: &[CommandSpec] = &[
          omit all for the whole tree, including folders that start closed (Origin, Named Views, Features). \
          Display only: open/closed rows are not saved in the design and are not an undo step → open, open_by_default, closed_by_default",
     ),
+    CommandSpec::new("browser.expand_visible", "Expand All Visible", crate::checked!("browser.expand_visible", expand_visible))
+        .icon("folder")
+        .noundo()
+        .contract(&FOLD_CONTRACT)
+        .output(output_schema_for::<BrowserFoldResult>)
+        .params(
+        "path?: [occurrence ids] (that placement and its descendants); component?: id (that component's own folders); \
+         folder?: bodies|sketches|construction (that folder and its groups, scoped by path or component); \
+         group?: id (that group and its nested subgroups, optionally scoped by path or component); \
+         omit all for the whole tree; expands only visible branches by eye state and collapses hidden rows and non-visibility folders (Document Settings, Named Views, Features). \
+         Display only: open/closed rows are not saved in the design and are not an undo step → open, open_by_default, closed_by_default, close",
+    ),
     CommandSpec::new("browser.collapse_all", "Collapse All", crate::checked!("browser.collapse_all", collapse_all))
         .icon("folder")
         .key("Alt+Shift+C")
@@ -1267,8 +1279,10 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     // Showing all of a kind also shows the browser folders and groups that hold it.
     if visible && let Some(f) = str_(p, "folder") {
         if f == "all" {
-            // Everything includes the folders and groups themselves, and nothing is isolated.
+            // Everything includes the folders and groups themselves, every weld symbol hidden by
+            // its row's eye (#24180 W18), and nothing is isolated.
             s.visibility.hidden_folders.clear();
+            s.visibility.hidden_weld_symbols.clear();
             s.visibility.before_isolate = None;
         } else {
             let groups: Vec<String> = s.doc.browser_groups.iter().filter(|g| g.folder == f).map(|g| format!("/g{}", g.id)).collect();
@@ -1307,6 +1321,7 @@ struct OwnStates {
     joint_origins: Vec<String>,
     folders: Vec<String>,
     component_origins: Vec<Vec<u64>>,
+    weld_symbols: Vec<u64>,
     origin_hidden: Option<bool>,
 }
 
@@ -1322,12 +1337,14 @@ impl OwnStates {
             joint_origins: v.hidden_joint_origins.clone(),
             folders: v.hidden_folders.clone(),
             component_origins: v.shown_component_origins.clone(),
+            weld_symbols: v.hidden_weld_symbols.clone(),
             origin_hidden: v.origin_hidden,
         }
     }
 
     /// How many bodies, placements, construction and origin items, joints, sketches, browser
-    /// folders and groups are hidden or shown in `v` and were not before, each counted once.
+    /// folders and groups and weld symbols are hidden or shown in `v` and were not before, each
+    /// counted once.
     fn changed(&self, v: &crate::Visibility) -> usize {
         fn moved<'a, T: Eq + std::hash::Hash>(before: &'a [T], after: &'a [T]) -> HashSet<&'a T> {
             if before == after {
@@ -1346,6 +1363,7 @@ impl OwnStates {
             + moved(&self.joint_origins, &v.hidden_joint_origins).len()
             + moved(&self.folders, &v.hidden_folders).len()
             + moved(&self.component_origins, &v.shown_component_origins).len()
+            + moved(&self.weld_symbols, &v.hidden_weld_symbols).len()
             + usize::from(self.origin_hidden != v.origin_hidden)
     }
 }
@@ -1742,18 +1760,27 @@ fn category_folders(s: &Session, names: &[String], sketches: bool) -> (Vec<Strin
     (keys, keep)
 }
 
-/// Browser rows that start open (`c0`, Bodies, placements) vs closed (Origin, Features).
+/// Browser rows that start open (`c0`, Bodies, placements) vs closed (Origin, Features), plus
+/// any rows that `browser.expand_visible` explicitly closes.
 struct FoldKeys {
     open: BTreeSet<String>,
     closed: BTreeSet<String>,
+    close: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FoldMode {
+    ExpandAll,
+    ExpandVisible,
+    CollapseAll,
 }
 
 enum FoldScope {
     Tree,
     Component(u64),
     Occurrence(Vec<u64>),
-    Folder { prefix: String, component: u64, folder: &'static str },
-    Group { prefix: String, component: u64, id: ObjectId },
+    Folder { prefix: String, component: u64, folder: &'static str, path: Option<Vec<u64>> },
+    Group { prefix: String, component: u64, id: ObjectId, path: Option<Vec<u64>> },
 }
 
 const MAX_FOLD_KEYS: usize = 10_000;
@@ -1803,7 +1830,7 @@ fn fold_scope(s: &Session, p: &Value, cmd: &str) -> Result<FoldScope> {
             (None, Some(id)) => (format!("c{id}"), id),
             (None, None) => ("c0".to_string(), 0),
         };
-        return Ok(FoldScope::Folder { prefix, component: comp, folder });
+        return Ok(FoldScope::Folder { prefix, component: comp, folder, path });
     }
     if has_group {
         let id = p.get("group").and_then(Value::as_u64).map(ObjectId::numbered).ok_or_else(|| bad(cmd, "`group` must be a group id"))?;
@@ -1824,7 +1851,7 @@ fn fold_scope(s: &Session, p: &Value, cmd: &str) -> Result<FoldScope> {
             }
             (None, None) => format!("c{}", g.component),
         };
-        return Ok(FoldScope::Group { prefix, component: g.component, id });
+        return Ok(FoldScope::Group { prefix, component: g.component, id, path });
     }
     if let Some(path) = path {
         return Ok(FoldScope::Occurrence(path));
@@ -1850,10 +1877,41 @@ fn sketch_has_children(sketch: &solidcraft_sketch::Sketch) -> bool {
     !sketch.patterns.is_empty() || !sketch.links.is_empty() || !sketch.groups.is_empty()
 }
 
-fn collect_folder_keys(s: &Session, prefix: &str, component: u64, folder: &str, keys: &mut FoldKeys) {
-    keys.open.insert(format!("{prefix}/{folder}"));
+fn group_visible(s: &Session, prefix: &str, id: ObjectId) -> bool {
+    !std::iter::successors(Some(id), |id| s.doc.browser_group(*id).and_then(|g| g.parent))
+        .take(solidcraft_doc::MAX_GROUP_NESTING + 1)
+        .any(|id| s.folder_hidden(&format!("{prefix}/g{id}")))
+}
+
+fn sketch_row_visible(s: &Session, prefix: &str, component: u64, path: Option<&[u64]>, id: u64) -> bool {
+    if path.is_some_and(|p| !s.occurrence_visible(p)) {
+        return false;
+    }
+    !s.item_folder_hidden(prefix, component, "sketches", &id.to_string())
+        && !s.visibility.hidden_sketches.contains(&id)
+        && (s.active_sketch == Some(id)
+            || s.feature_edit_sketch == Some(id)
+            || s.visibility.shown_sketches.contains(&id)
+            || !crate::view::sketch_consumed(s, id))
+}
+
+fn collect_folder_keys(s: &Session, prefix: &str, component: u64, folder: &str, path: Option<&[u64]>, mode: FoldMode, keys: &mut FoldKeys) {
+    let visible_only = mode == FoldMode::ExpandVisible;
+    let placement_visible = !visible_only || path.is_none_or(|p| s.occurrence_visible(p));
+    let folder_key = format!("{prefix}/{folder}");
+    let folder_visible = placement_visible && (!visible_only || !s.folder_hidden(&folder_key));
+    if folder_visible {
+        keys.open.insert(folder_key);
+    } else {
+        keys.close.insert(folder_key);
+    }
     for g in s.doc.browser_groups.iter().filter(|g| g.component == component && g.folder == folder) {
-        keys.open.insert(format!("{prefix}/g{}", g.id));
+        let key = format!("{prefix}/g{}", g.id);
+        if folder_visible && (!visible_only || group_visible(s, prefix, g.id)) {
+            keys.open.insert(key);
+        } else {
+            keys.close.insert(key);
+        }
     }
     if folder == "sketches" {
         let occurrence = prefix.starts_with("o:");
@@ -1862,16 +1920,28 @@ fn collect_folder_keys(s: &Session, prefix: &str, component: u64, folder: &str, 
                 && sketch_has_children(sketch)
             {
                 let key = if occurrence { format!("{prefix}/s:{}/patterns", f.id) } else { format!("s:{}/patterns", f.id) };
-                keys.open.insert(key);
+                if folder_visible && (!visible_only || sketch_row_visible(s, prefix, component, path, f.id)) {
+                    keys.open.insert(key);
+                } else {
+                    keys.close.insert(key);
+                }
             }
         }
     }
 }
 
-fn collect_group_keys(s: &Session, prefix: &str, component: u64, id: ObjectId, keys: &mut FoldKeys) {
+fn collect_group_keys(s: &Session, prefix: &str, component: u64, id: ObjectId, path: Option<&[u64]>, mode: FoldMode, keys: &mut FoldKeys) {
+    let visible_only = mode == FoldMode::ExpandVisible;
+    let placement_visible = !visible_only || path.is_none_or(|p| s.occurrence_visible(p));
+    let folder_visible = !visible_only || s.doc.browser_group(id).is_some_and(|g| !s.folder_hidden(&format!("{prefix}/{}", g.folder)));
     let mut sketch_ids = BTreeSet::new();
     for g in s.doc.browser_groups.iter().filter(|g| g.component == component && s.doc.group_within(g.id, id)) {
-        keys.open.insert(format!("{prefix}/g{}", g.id));
+        let key = format!("{prefix}/g{}", g.id);
+        if placement_visible && folder_visible && (!visible_only || group_visible(s, prefix, g.id)) {
+            keys.open.insert(key);
+        } else {
+            keys.close.insert(key);
+        }
         if g.folder == "sketches" {
             for key in g.item_keys() {
                 if let Ok(fid) = key.parse::<u64>() {
@@ -1887,7 +1957,11 @@ fn collect_group_keys(s: &Session, prefix: &str, component: u64, id: ObjectId, k
                 && sketch_has_children(sketch)
             {
                 let key = if occurrence { format!("{prefix}/s:{}/patterns", f.id) } else { format!("s:{}/patterns", f.id) };
-                keys.open.insert(key);
+                if placement_visible && folder_visible && (!visible_only || sketch_row_visible(s, prefix, component, path, f.id)) {
+                    keys.open.insert(key);
+                } else {
+                    keys.close.insert(key);
+                }
             }
         }
     }
@@ -1897,46 +1971,148 @@ fn has_native_features(s: &Session, component: u64) -> bool {
     s.doc.features.iter().any(|f| f.component == component && !matches!(f.kind, FeatureKind::Sketch { .. }))
 }
 
-fn collect_component_keys(s: &Session, prefix: &str, component: u64, root_extras: bool, keys: &mut FoldKeys) {
+fn collect_annotation_keys(s: &Session, component: u64, mode: FoldMode, keys: &mut FoldKeys) {
+    let planes: Vec<_> = s.doc.annotations.planes.iter().filter(|p| p.component == component).collect();
+    let has_unattached_notes =
+        s.doc.notes.iter().any(|n| {
+            n.component == component && n.plane.filter(|id| s.doc.annotations.plane(*id).is_some_and(|p| p.component == component)).is_none()
+        });
+    let has_welds = component == 0 && s.doc.welds.iter().any(|r| r.symbol.is_some() || r.settings.symbol().is_ok());
+    if planes.is_empty() && !has_unattached_notes && !has_welds {
+        return;
+    }
+    let visible_only = mode == FoldMode::ExpandVisible;
+    let folder_key = format!("c{component}/annotations");
+    let folder_visible = !visible_only || !s.folder_hidden(&folder_key);
+    if folder_visible {
+        keys.open.insert(folder_key);
+    } else {
+        keys.close.insert(folder_key);
+    }
+    for plane in planes {
+        let has_children =
+            !plane.datums.is_empty() || !plane.frames.is_empty() || s.doc.notes.iter().any(|n| n.component == component && n.plane == Some(plane.id));
+        if !has_children {
+            continue;
+        }
+        let key = format!("annotation_plane:{}", plane.id);
+        if folder_visible && (!visible_only || !plane.hidden) {
+            keys.open.insert(key);
+        } else {
+            keys.close.insert(key);
+        }
+    }
+    if has_unattached_notes {
+        let key = format!("c{component}/annotations/notes");
+        if folder_visible && (!visible_only || !s.folder_hidden(&key)) {
+            keys.open.insert(key);
+        } else {
+            keys.close.insert(key);
+        }
+    }
+    if has_welds {
+        let key = "c0/annotations/welds".to_string();
+        if folder_visible && (!visible_only || !s.folder_hidden(&key)) {
+            keys.open.insert(key);
+        } else {
+            keys.close.insert(key);
+        }
+    }
+}
+
+fn collect_component_keys(s: &Session, prefix: &str, component: u64, path: Option<&[u64]>, root_extras: bool, mode: FoldMode, keys: &mut FoldKeys) {
+    let visible_only = mode == FoldMode::ExpandVisible;
     keys.open.insert(prefix.to_string());
     for folder in FOLDERS {
         if folder_has_items(s, component, folder) {
-            keys.open.insert(format!("{prefix}/{folder}"));
+            let key = format!("{prefix}/{folder}");
+            if !visible_only || !s.folder_hidden(&key) {
+                keys.open.insert(key);
+            } else {
+                keys.close.insert(key);
+            }
         }
     }
     for g in s.doc.browser_groups.iter().filter(|g| g.component == component) {
-        keys.open.insert(format!("{prefix}/g{}", g.id));
+        let key = format!("{prefix}/g{}", g.id);
+        if !visible_only || (!s.folder_hidden(&format!("{prefix}/{}", g.folder)) && group_visible(s, prefix, g.id)) {
+            keys.open.insert(key);
+        } else {
+            keys.close.insert(key);
+        }
     }
     if has_native_features(s, component) {
-        keys.closed.insert(format!("{prefix}/features"));
+        let key = format!("{prefix}/features");
+        if visible_only {
+            keys.close.insert(key);
+        } else {
+            keys.closed.insert(key);
+        }
     }
     let occurrence = prefix.starts_with("o:");
     if occurrence {
-        keys.closed.insert(format!("{prefix}/origin"));
+        let key = format!("{prefix}/origin");
+        if visible_only && s.folder_hidden(&key) {
+            keys.close.insert(key);
+        } else {
+            keys.closed.insert(key);
+        }
+    } else {
+        collect_annotation_keys(s, component, mode, keys);
     }
     for f in s.doc.features.iter().filter(|f| f.component == component) {
         if let FeatureKind::Sketch { sketch, .. } = &f.kind
             && sketch_has_children(sketch)
         {
             let key = if occurrence { format!("{prefix}/s:{}/patterns", f.id) } else { format!("s:{}/patterns", f.id) };
-            keys.open.insert(key);
+            if !visible_only || sketch_row_visible(s, prefix, component, path, f.id) {
+                keys.open.insert(key);
+            } else {
+                keys.close.insert(key);
+            }
         }
     }
     if root_extras {
-        keys.closed.insert("docsettings".into());
-        keys.closed.insert("namedviews".into());
-        keys.closed.insert("origin".into());
+        if visible_only {
+            keys.close.insert("docsettings".into());
+            keys.close.insert("namedviews".into());
+            if s.visibility.origin_hidden == Some(true) {
+                keys.close.insert("origin".into());
+            } else {
+                keys.closed.insert("origin".into());
+            }
+        } else {
+            keys.closed.insert("docsettings".into());
+            keys.closed.insert("namedviews".into());
+            keys.closed.insert("origin".into());
+        }
         if !s.doc.canvases.is_empty() {
-            keys.open.insert("canvases".into());
+            if visible_only && s.folder_hidden("c0/canvases") {
+                keys.close.insert("canvases".into());
+            } else {
+                keys.open.insert("canvases".into());
+            }
         }
         if !s.doc.point_clouds.is_empty() {
-            keys.open.insert("point_clouds".into());
+            if visible_only && s.folder_hidden(crate::view::POINT_CLOUDS_FOLDER) {
+                keys.close.insert("point_clouds".into());
+            } else {
+                keys.open.insert("point_clouds".into());
+            }
         }
         if !s.doc.assembly.joints.is_empty() {
-            keys.open.insert("c0/joints".into());
+            if visible_only && s.folder_hidden("c0/joints") {
+                keys.close.insert("c0/joints".into());
+            } else {
+                keys.open.insert("c0/joints".into());
+            }
         }
         if !s.section.is_empty() || !s.section_hidden.is_empty() {
-            keys.open.insert("analysis".into());
+            if visible_only && s.section_folder.is_some() {
+                keys.close.insert("analysis".into());
+            } else {
+                keys.open.insert("analysis".into());
+            }
         }
     }
 }
@@ -1945,7 +2121,7 @@ fn collect_component_keys(s: &Session, prefix: &str, component: u64, root_extras
 /// component's placements under each placement of it, an id already on the path left out. The
 /// walk reads the design's placements only, so one placement whose transform or component is
 /// broken neither stops the fold nor costs a world placement per row (#11866).
-fn walk_fold(s: &Session, start: &[u64], root_extras: bool, keys: &mut FoldKeys, cmd: &str) -> Result<()> {
+fn walk_fold(s: &Session, start: &[u64], root_extras: bool, mode: FoldMode, keys: &mut FoldKeys, cmd: &str) -> Result<()> {
     let start_component = if start.is_empty() { 0 } else { s.occurrence_placement(start)?.component };
     let mut children: BTreeMap<u64, Vec<(u64, u64)>> = BTreeMap::new();
     for o in &s.doc.occurrences {
@@ -1959,7 +2135,11 @@ fn walk_fold(s: &Session, start: &[u64], root_extras: bool, keys: &mut FoldKeys,
             return Err(bad(cmd, "expand/collapse exceeds 100000 placements"));
         }
         let prefix = if path.is_empty() { "c0".to_string() } else { occurrence_fold_key(&path) };
-        collect_component_keys(s, &prefix, component, root_extras && path.is_empty(), keys);
+        if mode == FoldMode::ExpandVisible && !path.is_empty() && !s.occurrence_visible(&path) {
+            keys.close.insert(prefix);
+            continue;
+        }
+        collect_component_keys(s, &prefix, component, (!path.is_empty()).then_some(path.as_slice()), root_extras && path.is_empty(), mode, keys);
         if path.len() >= 64 {
             continue;
         }
@@ -1976,16 +2156,19 @@ fn walk_fold(s: &Session, start: &[u64], root_extras: bool, keys: &mut FoldKeys,
     Ok(())
 }
 
-fn fold_tree(s: &mut Session, p: &Value, open: bool, cmd: &str) -> Result<Value> {
+fn fold_tree(s: &mut Session, p: &Value, mode: FoldMode, cmd: &str) -> Result<Value> {
     let scope = fold_scope(s, p, cmd)?;
-    let mut keys = FoldKeys { open: BTreeSet::new(), closed: BTreeSet::new() };
+    let mut keys = FoldKeys { open: BTreeSet::new(), closed: BTreeSet::new(), close: BTreeSet::new() };
     match &scope {
-        FoldScope::Component(id) => collect_component_keys(s, &format!("c{id}"), *id, false, &mut keys),
-        FoldScope::Tree => walk_fold(s, &[], true, &mut keys, cmd)?,
-        FoldScope::Occurrence(path) => walk_fold(s, path, false, &mut keys, cmd)?,
-        FoldScope::Folder { prefix, component, folder } => collect_folder_keys(s, prefix, *component, folder, &mut keys),
-        FoldScope::Group { prefix, component, id } => collect_group_keys(s, prefix, *component, *id, &mut keys),
+        FoldScope::Component(id) => collect_component_keys(s, &format!("c{id}"), *id, None, false, mode, &mut keys),
+        FoldScope::Tree => walk_fold(s, &[], true, mode, &mut keys, cmd)?,
+        FoldScope::Occurrence(path) => walk_fold(s, path, false, mode, &mut keys, cmd)?,
+        FoldScope::Folder { prefix, component, folder, path } => {
+            collect_folder_keys(s, prefix, *component, folder, path.as_deref(), mode, &mut keys);
+        }
+        FoldScope::Group { prefix, component, id, path } => collect_group_keys(s, prefix, *component, *id, path.as_deref(), mode, &mut keys),
     }
+    let open = mode != FoldMode::CollapseAll;
     if !open {
         // Collapse All folds what is under the clicked row; the row itself stays open.
         let own = match &scope {
@@ -1997,19 +2180,24 @@ fn fold_tree(s: &mut Session, p: &Value, open: bool, cmd: &str) -> Result<Value>
         };
         keys.open.remove(&own);
     }
-    if keys.open.len().saturating_add(keys.closed.len()) > MAX_FOLD_KEYS {
+    if keys.open.len().saturating_add(keys.closed.len()).saturating_add(keys.close.len()) > MAX_FOLD_KEYS {
         return Err(bad(cmd, "expand/collapse exceeds 10000 browser rows"));
     }
-    let (open_by_default, closed_by_default) = (keys.open.into_iter().collect(), keys.closed.into_iter().collect());
-    reply(cmd, BrowserFoldResult { open, open_by_default, closed_by_default, param_warnings: Vec::new() })
+    let (open_by_default, closed_by_default, close) =
+        (keys.open.into_iter().collect(), keys.closed.into_iter().collect(), keys.close.into_iter().collect());
+    reply(cmd, BrowserFoldResult { open, open_by_default, closed_by_default, close, param_warnings: Vec::new() })
 }
 
 fn expand_all(s: &mut Session, p: &Value) -> Result<Value> {
-    fold_tree(s, p, true, "browser.expand_all")
+    fold_tree(s, p, FoldMode::ExpandAll, "browser.expand_all")
+}
+
+fn expand_visible(s: &mut Session, p: &Value) -> Result<Value> {
+    fold_tree(s, p, FoldMode::ExpandVisible, "browser.expand_visible")
 }
 
 fn collapse_all(s: &mut Session, p: &Value) -> Result<Value> {
-    fold_tree(s, p, false, "browser.collapse_all")
+    fold_tree(s, p, FoldMode::CollapseAll, "browser.collapse_all")
 }
 
 /// `features` (and `path`) of `browser.visibility`: the bodies those features made (#5099).
@@ -7358,6 +7546,153 @@ mod tests {
         assert_eq!(strs(&exp_occ_folder, "open_by_default"), vec![format!("o:{occ}/bodies"), format!("o:{occ}/g{pg}"), format!("o:{occ}/g{sub}")]);
         let col_occ_group = run(&mut s, "browser.collapse_all", json!({"path": [occ], "group": pg}));
         assert_eq!(strs(&col_occ_group, "open_by_default"), vec![format!("o:{occ}/g{sub}")]);
+    }
+
+    #[test]
+    fn expand_visible_opens_visible_branches_and_closes_hidden_and_metadata_rows() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "RootBody"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.finish", json!({}));
+        let open_group =
+            run(&mut s, "browser.group", json!({"folder": "bodies", "name": "OpenGroup", "items": ["RootBody"]}))["group"].as_u64().unwrap();
+        let hidden_group = run(&mut s, "browser.group", json!({"folder": "bodies", "name": "HiddenGroup"}))["group"].as_u64().unwrap();
+        let nested_under_hidden =
+            run(&mut s, "browser.group", json!({"folder": "bodies", "name": "NestedHidden", "parent": hidden_group}))["group"].as_u64().unwrap();
+
+        let vis_part = run(&mut s, "component.create", json!({"name": "VisiblePart"}));
+        let vis_occ = vis_part["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+
+        let hid_part = run(&mut s, "component.create", json!({"name": "HiddenPart"}));
+        let hid_occ = hid_part["occurrence"].as_u64().unwrap();
+        let hid_child = run(&mut s, "component.create", json!({"name": "HiddenChild", "parent_path": [hid_occ]}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "component.activate", json!({"component": 0}));
+
+        // Hide the body inside root Bodies (open-eye folder still expands), hide HiddenGroup,
+        // hide VisiblePart's Sketches folder, hide HiddenPart, and hide root Origin.
+        run(&mut s, "browser.visibility", json!({"items": ["RootBody"], "visible": false}));
+        run(
+            &mut s,
+            "browser.visibility",
+            json!({"tree_folders": [format!("c0/g{hidden_group}"), format!("o:{vis_occ}/sketches")], "visible": false}),
+        );
+        run(&mut s, "browser.visibility", json!({"paths": [[hid_occ]], "visible": false}));
+        s.visibility.origin_hidden = Some(true);
+        s.visibility.shown_component_origins.push(vec![vis_occ]);
+
+        let n = s.undo.len();
+        let r = run(&mut s, "browser.expand_visible", json!({}));
+        assert_eq!(s.undo.len(), n, "display-only: no undo step");
+        assert_eq!(r["open"], true);
+        let open = strs(&r, "open_by_default");
+        let closed = strs(&r, "closed_by_default");
+        let close = strs(&r, "close");
+
+        assert!(open.contains(&"c0".into()), "{open:?}");
+        assert!(open.contains(&"c0/bodies".into()), "open-eye folder expands even when its body is hidden: {open:?}");
+        assert!(open.contains(&format!("c0/g{open_group}")), "{open:?}");
+        assert!(open.contains(&format!("o:{vis_occ}")), "{open:?}");
+        assert!(open.contains(&format!("o:{vis_occ}/bodies")), "{open:?}");
+        assert!(closed.contains(&format!("o:{vis_occ}/origin")), "shown component origin opens: {closed:?}");
+
+        assert!(close.contains(&"docsettings".into()), "{close:?}");
+        assert!(close.contains(&"namedviews".into()), "{close:?}");
+        assert!(close.contains(&"origin".into()), "hidden root origin closes: {close:?}");
+        assert!(close.contains(&"c0/features".into()), "{close:?}");
+        assert!(close.contains(&format!("c0/g{hidden_group}")), "{close:?}");
+        assert!(close.contains(&format!("c0/g{nested_under_hidden}")), "{close:?}");
+        assert!(close.contains(&format!("o:{vis_occ}/sketches")), "{close:?}");
+        assert!(close.contains(&format!("o:{vis_occ}/features")), "{close:?}");
+        assert!(close.contains(&format!("o:{hid_occ}")), "hidden placement closes: {close:?}");
+        assert!(!open.contains(&format!("o:{hid_occ}/{hid_child}")), "hidden subtree is not expanded: {open:?}");
+
+        // Showing root Origin puts it in closed_by_default instead of close.
+        s.visibility.origin_hidden = Some(false);
+        let r2 = run(&mut s, "browser.expand_visible", json!({}));
+        assert!(strs(&r2, "closed_by_default").contains(&"origin".into()));
+        assert!(!strs(&r2, "close").contains(&"origin".into()));
+
+        // Scoped to a hidden folder / group / placement closes that branch cleanly.
+        let scoped_folder = run(&mut s, "browser.expand_visible", json!({"path": [vis_occ], "folder": "sketches"}));
+        assert!(strs(&scoped_folder, "close").contains(&format!("o:{vis_occ}/sketches")));
+        let scoped_group = run(&mut s, "browser.expand_visible", json!({"group": hidden_group}));
+        assert!(strs(&scoped_group, "close").contains(&format!("c0/g{hidden_group}")));
+        assert!(strs(&scoped_group, "close").contains(&format!("c0/g{nested_under_hidden}")));
+        let scoped_occ = run(&mut s, "browser.expand_visible", json!({"path": [hid_occ]}));
+        assert_eq!(strs(&scoped_occ, "close"), vec![format!("o:{hid_occ}")]);
+
+        // Hostile scopes are refused just like expand_all.
+        assert!(s.execute("browser.expand_visible", &json!({"path": []})).is_err());
+        assert!(s.execute("browser.expand_visible", &json!({"folder": "origin"})).is_err());
+    }
+
+    #[test]
+    fn expand_visible_handles_annotations_and_rollback_sketches() {
+        // A consumed sketch right before the history marker has its eye off in the Browser, so
+        // Expand All Visible closes its children row instead of following the viewport marker override.
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]}));
+        let line = run(&mut s, "sketch.line", json!({"points": [[20, 0], [25, 0]]}))["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "sketch.pattern.circular", json!({"entities": [line], "center": [20, 5], "count": 4}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sketch_id = s.doc.features.last().unwrap().id;
+        run(&mut s, "solid.extrude", json!({"distance": 5}));
+        run(&mut s, "timeline.rollback", json!({"position": 1}));
+        let sketch_key = format!("s:{sketch_id}/patterns");
+        let r = run(&mut s, "browser.expand_visible", json!({}));
+        assert!(strs(&r, "close").contains(&sketch_key), "consumed sketch before marker closes: {r}");
+        assert!(!strs(&r, "open_by_default").contains(&sketch_key), "{r}");
+        run(&mut s, "browser.visibility", json!({"items": [sketch_id], "visible": true}));
+        let r = run(&mut s, "browser.expand_visible", json!({}));
+        assert!(strs(&r, "open_by_default").contains(&sketch_key), "explicitly shown sketch opens: {r}");
+        assert!(!strs(&r, "close").contains(&sketch_key), "{r}");
+
+        // Annotations folder, planes with children, and unattached notes follow their Browser eyes.
+        let mut s = Session::default();
+        let plane_vis = run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}))["plane"].as_u64().unwrap();
+        let plane_hid = run(&mut s, "annotation.plane.add", json!({"on": {"view": "top"}}))["plane"].as_u64().unwrap();
+        let plane_empty = run(&mut s, "annotation.plane.add", json!({"on": {"view": "right"}}))["plane"].as_u64().unwrap();
+        run(&mut s, "note.add", json!({"anchor": [0, 0, 0], "text": "Visible plane note", "plane": plane_vis}));
+        run(&mut s, "note.add", json!({"anchor": [0, 0, 0], "text": "Hidden plane note", "plane": plane_hid}));
+        run(&mut s, "note.add", json!({"anchor": [0, 0, 0], "text": "Unattached note"}));
+        run(&mut s, "annotation.plane.edit", json!({"plane": plane_hid, "set": {"hidden": true}}));
+
+        let vis_key = format!("annotation_plane:{plane_vis}");
+        let hid_key = format!("annotation_plane:{plane_hid}");
+        let empty_key = format!("annotation_plane:{plane_empty}");
+        let r = run(&mut s, "browser.expand_visible", json!({}));
+        let open = strs(&r, "open_by_default");
+        let close = strs(&r, "close");
+        assert!(open.contains(&"c0/annotations".into()), "{open:?}");
+        assert!(open.contains(&vis_key), "{open:?}");
+        assert!(open.contains(&"c0/annotations/notes".into()), "{open:?}");
+        assert!(close.contains(&hid_key), "{close:?}");
+        assert!(!open.contains(&empty_key) && !close.contains(&empty_key), "empty plane has no fold row: {r}");
+
+        run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations/notes"], "visible": false}));
+        let r = run(&mut s, "browser.expand_visible", json!({}));
+        assert!(strs(&r, "close").contains(&"c0/annotations/notes".into()), "{r}");
+        assert!(!strs(&r, "open_by_default").contains(&"c0/annotations/notes".into()), "{r}");
+
+        run(&mut s, "browser.visibility", json!({"tree_folders": ["c0/annotations"], "visible": false}));
+        let r = run(&mut s, "browser.expand_visible", json!({}));
+        let close = strs(&r, "close");
+        assert!(close.contains(&"c0/annotations".into()), "{close:?}");
+        assert!(close.contains(&vis_key), "{close:?}");
+        assert!(close.contains(&hid_key), "{close:?}");
+        assert!(close.contains(&"c0/annotations/notes".into()), "{close:?}");
+
+        let collapsed = run(&mut s, "browser.collapse_all", json!({}));
+        let open = strs(&collapsed, "open_by_default");
+        assert!(open.contains(&"c0/annotations".into()), "{open:?}");
+        assert!(open.contains(&vis_key), "{open:?}");
+        assert!(open.contains(&hid_key), "{open:?}");
+        assert!(open.contains(&"c0/annotations/notes".into()), "{open:?}");
     }
 
     /// #5099: a feature's bodies show and hide by the feature, in every placement or one.

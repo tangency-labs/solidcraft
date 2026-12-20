@@ -1586,6 +1586,81 @@ fn inspect_gives_the_stored_pick_names_beside_the_definition() {
     assert_eq!(inspect(&mut s, "Round")["pick_names"], round);
 }
 
+/// `timeline.inspect {features}` reads several features at one state of the design (#33000): each
+/// item is what the read of that one feature gives, plus its component (0 for the root), and the
+/// reply carries `document.revision`'s identity and revision. An id that names no feature goes
+/// to `missing`; a name in the list, and `features` beside `feature`, are refused.
+#[test]
+fn inspect_reads_several_features_at_one_revision() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "name": "Block"}));
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": 10, "name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let id = |s: &Session, name: &str| s.doc.find_feature(name).unwrap().id;
+    let (sketch, block, pin) = (id(&s, "Sketch1"), id(&s, "Block"), id(&s, "Pin"));
+    // What the read of one feature gives, with the component the list adds.
+    let listed = |s: &mut Session, feature: u64, component: u64| {
+        let mut one = run(s, "timeline.inspect", json!({"feature": feature}));
+        one["component"] = json!(component);
+        one
+    };
+    let revision = |s: &mut Session| run(s, "document.revision", json!({}));
+
+    let r = run(&mut s, "timeline.inspect", json!({"features": [block, pin]}));
+    assert_eq!(r["features"], json!([listed(&mut s, block, 0), listed(&mut s, pin, part)]), "{r}");
+    assert_ne!(part, 0);
+    assert_eq!(r["missing"], json!([]), "{r}");
+    let now = revision(&mut s);
+    assert_eq!((&r["document_id"], &r["revision"]), (&now["document_id"], &now["revision"]), "{r}");
+
+    // Every feature, in timeline order.
+    let all = run(&mut s, "timeline.inspect", json!({"features": "all"}));
+    let order: Vec<(u64, u64)> = s.doc.features.iter().map(|f| (f.id, f.component)).collect();
+    let each: Vec<Value> = order.iter().map(|&(f, c)| listed(&mut s, f, c)).collect();
+    assert_eq!(all["features"], Value::Array(each), "{all}");
+    let order: Vec<u64> = order.into_iter().map(|(f, _)| f).collect();
+    assert_eq!(all["features"].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()).collect::<Vec<_>>(), order);
+    assert_eq!(all["revision"], r["revision"], "no change, the same state");
+
+    // A change to the design gives a new revision.
+    run(&mut s, "timeline.rename", json!({"feature": "Block", "name": "Slab"}));
+    let renamed = run(&mut s, "timeline.inspect", json!({"features": [block]}));
+    assert_ne!(renamed["revision"], r["revision"], "{renamed}");
+    assert_eq!(renamed["revision"], revision(&mut s)["revision"], "{renamed}");
+
+    // A deleted feature is missing, the others are read, each once.
+    run(&mut s, "timeline.delete", json!({"feature": pin}));
+    let r = run(&mut s, "timeline.inspect", json!({"features": [pin, sketch, pin, sketch]}));
+    assert_eq!((r["features"].clone(), r["missing"].clone()), (json!([listed(&mut s, sketch, 0)]), json!([pin])), "{r}");
+
+    // Ids only, and `features` alone.
+    for (p, message) in [
+        (json!({"features": [sketch, "Slab"]}), "`features` takes feature ids, not names"),
+        (json!({"features": [sketch], "feature": sketch}), "give `features` alone, without `feature` or `group`"),
+    ] {
+        let e = s.execute("timeline.inspect", &p).unwrap_err().to_string();
+        assert!(e.contains(message), "{p}: {e}");
+    }
+
+    // With the history marker at the start, every feature is read, rolled back. The read of the
+    // sketch alone is what it was before the list read existed: no points or curves.
+    run(&mut s, "timeline.rollback", json!({"position": 0}));
+    let all = run(&mut s, "timeline.inspect", json!({"features": "all"}));
+    let items = all["features"].as_array().unwrap();
+    assert!(items.len() == s.doc.features.len() && items.iter().all(|f| f["rolled_back"] == json!(true)), "{all}");
+    assert_eq!(items[0], listed(&mut s, sketch, 0));
+    assert_eq!(
+        run(&mut s, "timeline.inspect", json!({"feature": sketch})),
+        json!({"definition": {"plane": {"name": "XY", "type": "origin"}}, "error": null, "id": sketch, "inputs": [], "name": "Sketch1",
+            "omitted": [{"field": "sketch", "what": "the sketch geometry (sketch.inspect; edit it with the sketch commands)"}],
+            "rolled_back": true, "suppressed": false, "type": "sketch", "type_name": "Sketch", "warning": null})
+    );
+}
+
 /// `timeline.edit` changes a feature's definition. Its name, its suppression and the component
 /// that holds it are changed by `timeline.rename`, `timeline.suppress` and
 /// `component.move_features`, which check what they change; a change to one given in `set` is
@@ -5920,6 +5995,47 @@ fn inspecting_a_linked_designs_feature_leaves_out_its_records() {
     assert!(inspected.to_string().len() < 16 * 1024, "{inspected}");
     // The design keeps them.
     assert!(matches!(&s.doc.find_feature("Bracket").unwrap().kind, FeatureKind::Import { records: Some(_), .. }));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A linked design's feature also keeps the names the design gives its faces (`link_faces`, one
+/// per face of each body) and the threads it carries (`link_threads`). `timeline.inspect` leaves
+/// them out with the records: a linked feature of three bodies gave tens of thousands of lines of
+/// face names, and a large linked sub-assembly several MB.
+#[test]
+fn inspecting_a_linked_designs_feature_leaves_out_its_face_names_and_threads() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-inspect-link-faces-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Stud.sc");
+    let mut part = Session::default();
+    run(&mut part, "solid.cylinder", json!({"radius": 3, "height": 10, "body_name": "Stud"}));
+    run(&mut part, "solid.thread", json!({"face": [3, 0, 5], "designation": "M6", "length": 5, "from": [3, 0, 0]}));
+    run(&mut part, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [20, 0, 0], "body_name": "Plate"}));
+    run(&mut part, "file.save", json!({"path": path.to_string_lossy()}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": path.to_string_lossy(), "name": "Stud"}));
+    let f = s.doc.find_feature("Stud").unwrap();
+    assert!(!f.link_faces.is_empty() && !f.link_threads.is_empty(), "the link keeps face names and threads");
+    let id = f.id;
+
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": id}));
+    let def = &inspected["definition"];
+    for field in ["link_faces", "link_threads", "records"] {
+        assert!(def.get(field).is_none(), "`{field}` is left out: {def}");
+    }
+    assert!(def["file"].is_string(), "the rest of the definition stays: {def}");
+    let omitted: Vec<&str> = inspected["omitted"].as_array().unwrap().iter().filter_map(|o| o["field"].as_str()).collect();
+    for field in ["link_faces", "link_threads", "records"] {
+        assert!(omitted.contains(&field), "the reply says it left out `{field}`: {omitted:?}");
+    }
+    // The design keeps them.
+    let f = s.doc.find_feature("Stud").unwrap();
+    assert!(!f.link_faces.is_empty() && !f.link_threads.is_empty());
+    // timeline.edit's unknown-field message does not offer them as fields to set.
+    let e = s.execute("timeline.edit", &json!({"feature": id, "set": {"bogus": 1}})).unwrap_err().to_string();
+    assert!(e.contains("unknown field `bogus`") && !e.contains("link_faces") && !e.contains("link_threads"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
