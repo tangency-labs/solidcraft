@@ -69,6 +69,27 @@ fn look_ats_own_key_faces_the_open_sketch_with_nothing_selected() {
     assert!((h.app.cam.back() - Vec3::new(0.0, 0.0, 1.0)).len() < 1e-6, "a repeat changes nothing: {:?}", h.app.cam.back());
 }
 
+/// With a profile of the open sketch selected, Look At still frames the whole sketch, squared to
+/// the screen; with the sketch finished, its key looks straight at the profile (#33732).
+#[test]
+fn look_ats_own_key_keeps_the_open_sketch_and_faces_a_finished_ones_profile() {
+    let (mut h, id) = far_sketch();
+    crate::keymap::bind(&mut h.app, "view.normal_to", "N", true).unwrap();
+    h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch: id, index: 0 }];
+    for open in [true, false] {
+        h.app.session.active_sketch = open.then_some(id);
+        h.app.cam.yaw = 0.7;
+        h.app.cam.pitch = 0.4;
+        crate::keymap::press(&mut h.app, "N", false);
+        h.settle();
+        assert!((h.app.cam.back() - Vec3::new(0.0, 0.0, 1.0)).len() < 1e-6, "open {open}: {:?}", h.app.cam.back());
+        if open {
+            let (right, _, _) = h.app.cam.basis();
+            assert!(right.x.abs() > 0.999, "the open sketch's x to the right: {right:?}");
+        }
+    }
+}
+
 #[test]
 fn an_empty_sketch_keeps_its_planes_origin() {
     let mut h = Harness::new();

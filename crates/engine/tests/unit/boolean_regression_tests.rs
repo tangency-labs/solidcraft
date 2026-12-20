@@ -2119,6 +2119,108 @@ fn faces_in_different_planes_extrude_each_from_the_picked_body() {
     assert_eq!(s.undo.len(), before + 1);
 }
 
+/// The two prisms share an edge, not the 10 x 20 x 10 corner (#3703).
+#[test]
+fn noncoplanar_face_extrude_keeps_the_preview_notch_on_reopen() {
+    for reverse in [false, true] {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length":25,"width":20,"height":35,"body_name":"Body1"})).unwrap();
+        let mut faces = vec![json!([8.547041440060411, 9.98612130452915, 35.0]), json!([25.0, 12.066325489179121, 19.212576173961054])];
+        if reverse {
+            faces.reverse();
+        }
+        let undo = s.undo.len();
+        s.execute("solid.extrude", &json!({"faces":faces,"face_body":"Body1","distance":"10 mm","direction":"positive","operation":"join"})).unwrap();
+        assert_eq!(s.undo.len(), undo + 1);
+        let check = |session: &Session| {
+            let state = session.model.state();
+            assert_eq!(state.bodies.len(), 1);
+            let body = state.body("Body1").unwrap();
+            let actual = solidcraft_kernel::measure(&body.body).unwrap().volume;
+            // 25*20*35 + 25*20*10 + 10*20*35 = 29,500 mm³ exactly.
+            assert!((actual - 29_500.0).abs() < 1e-6, "{actual}");
+            assert!(body.body.validity().is_empty());
+            let mesh = body.mesh();
+            assert!(!mesh.contains(cad_values::Vec3::new(30.0, 10.0, 40.0)));
+            assert!(mesh.contains(cad_values::Vec3::new(20.0, 10.0, 40.0)));
+            assert!(mesh.contains(cad_values::Vec3::new(30.0, 10.0, 30.0)));
+        };
+        check(&s);
+        let document = serde_json::from_value(serde_json::to_value(s.doc.as_ref()).unwrap()).unwrap();
+        let mut reopened = crate::unit::session_with_doc(std::sync::Arc::new(document));
+        reopened.refresh();
+        check(&reopened);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.redo", &json!({})).unwrap();
+        check(&s);
+    }
+}
+
+#[test]
+fn noncoplanar_face_extrude_review_edit_and_scope() {
+    use solidcraft_doc::{FeatureKind, Operation};
+    let base = || {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length":25,"width":20,"height":35,"body_name":"A"})).unwrap();
+        s
+    };
+    let params = json!({"faces":[[10,10,35],[25,10,15]],"face_body":"A","distance":10,"operation":"join"});
+    let volume = |s: &Session, name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume;
+    let mut s = base();
+    s.execute("solid.extrude", &params).unwrap();
+    let members: Vec<_> = s.doc.features.iter().filter_map(|f| matches!(f.kind, FeatureKind::Extrude { .. }).then_some(f.id)).collect();
+    assert_eq!(members.len(), 2);
+    s.execute("timeline.edit", &json!({"feature":members[0],"set":{"extent.distance":"15 mm"}})).unwrap();
+    // The top adds 25*20*5 to the original 29,500 mm³.
+    assert!((volume(&s, "A") - 32_000.).abs() < 1e-6);
+    for id in members {
+        assert!(matches!(s.doc.feature(id).unwrap().kind, FeatureKind::Extrude { operation: Operation::Join, .. }));
+    }
+    assert!(!s.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Combine { .. })));
+    for scope in ["participants", "all_bodies_touched", "targets"] {
+        let mut s = base();
+        let distant = scope == "targets";
+        s.execute("solid.box", &json!({"corner":if distant {[100,0,40]} else {[0,0,40]},"length":40,"width":20,"height":5,"body_name":"B"})).unwrap();
+        let mut p = params.clone();
+        p[scope] = match scope {
+            "participants" => json!(["B"]),
+            "targets" => json!(["A", "B"]),
+            _ => json!(true),
+        };
+        s.execute("solid.extrude", &p).unwrap();
+        if scope == "participants" {
+            assert!((volume(&s, "A") - 17_500.).abs() < 1e-6, "source A must not participate");
+            // B (z 40..45) meets only the top prism (z 35..45); the right prism (x 25..35, z 0..35)
+            // touches the top one along an edge alone, so it stays a body of its own.
+            // B + top - B/top overlap: 40*20*5 + 25*20*10 - 25*20*5 = 6,500 mm³, and the right
+            // prism 10*20*35 = 7,000 mm³: 13,500 mm³ between them.
+            let bodies: Vec<_> =
+                s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).map(|m| m.volume).ok())).collect();
+            assert!((volume(&s, "B") - 6_500.).abs() < 1e-6, "B {} bodies {bodies:?}", volume(&s, "B"));
+            let others: Vec<f64> = bodies.iter().filter(|(n, _)| n != "A" && n != "B").filter_map(|(_, v)| *v).collect();
+            assert_eq!(others.len(), 1, "{bodies:?}");
+            assert!((others.iter().sum::<f64>() - 7_000.).abs() < 1e-6, "{bodies:?}");
+        } else if distant {
+            // B is 40*20*5, and neither extrusion can reach x=100.
+            assert!((volume(&s, "B") - 4_000.).abs() < 1e-6);
+            assert!((volume(&s, "A") - 29_500.).abs() < 1e-6);
+        } else {
+            assert!(s.model.state().body("B").is_none(), "All must absorb the reached B");
+        }
+    }
+    let mut s = base();
+    let mut p = params;
+    p["to"] = json!([40, 10, 50]);
+    p["to_body_apart"] = json!(true);
+    s.execute("solid.extrude", &p).unwrap();
+    // `to_body_apart` controls the destination body, not the source Join target A.
+    // The free point gives 15 mm above z=35 and 15 mm beyond x=25.
+    // Original + top + right = 25*20*35 + 25*20*15 + 15*20*35 = 35,500 mm³.
+    assert!((volume(&s, "A") - 35_500.).abs() < 1e-6);
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!(s.model.state().body("A").unwrap().body.validity().is_empty());
+}
+
 #[test]
 fn imported_rotated_face_extrusions_preserve_other_operations_and_bodies() {
     use cad_values::Vec3;
@@ -6142,4 +6244,160 @@ fn filling_a_hex_pocket_preserves_a_side_hole_ending_at_its_corner() {
     let want = 100.29 * 32.0 * 10.0 - std::f64::consts::PI * 1.25 * 1.25 * (50.145 - r);
     let got = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
     assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+}
+
+/// `solid.living_hinge` `target_features` dynamically tracks upstream body count changes, refuses
+/// silent fallback to all bodies when the referenced feature is suppressed, and survives save/reload.
+#[test]
+fn feature_body_selection_living_hinge_target_features() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"length": 30, "width": 30, "height": 3, "corner": [0, 0, 0], "body_name": "Plate", "name": "PlateBox"})).unwrap();
+    let pat_id = s
+        .execute("solid.pattern.rectangular", &json!({"bodies": ["Plate"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40, "name": "PlatePat"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let sk = s.execute("sketch.create", &json!({"plane": "XY", "name": "HingeSk"})).unwrap()["sketch"].as_u64().unwrap();
+    // Two separate hinge bands: one on Plate (2) (x=40..70) and one on future Plate (3) (x=80..110).
+    s.execute("sketch.rectangle.two_point", &json!({"p0": [45, 5], "p1": [65, 25]})).unwrap();
+    s.execute("sketch.rectangle.two_point", &json!({"p0": [85, 5], "p1": [105, 25]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+
+    let hinge_id = s
+        .execute(
+            "solid.living_hinge",
+            &json!({
+                "sketch": sk,
+                "slot_length": 10,
+                "bridge": 3,
+                "row_spacing": 4,
+                "slot_width": 0.5,
+                "angle": "90 deg",
+                "target_features": [pat_id],
+                "name": "PatHinge"
+            }),
+        )
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+
+    let uncut_vol = 30.0 * 30.0 * 3.0;
+    {
+        let st = s.model.state();
+        let v1 = solidcraft_kernel::measure(&st.body("Plate").unwrap().body).unwrap().volume;
+        let v2 = solidcraft_kernel::measure(&st.body("Plate (2)").unwrap().body).unwrap().volume;
+        assert!((v1 - uncut_vol).abs() < 1e-3, "seed Plate must stay uncut: {v1}");
+        assert!(v2 < uncut_vol - 1.0, "Plate (2) must be cut by LivingHinge: {v2}");
+    }
+
+    // Grow pattern count 2 -> 3: Plate (3) is cut automatically.
+    s.execute("timeline.edit", &json!({"feature": pat_id, "set": {"pattern.count1": 3}})).unwrap();
+    {
+        let st = s.model.state();
+        let v1 = solidcraft_kernel::measure(&st.body("Plate").unwrap().body).unwrap().volume;
+        let v2 = solidcraft_kernel::measure(&st.body("Plate (2)").unwrap().body).unwrap().volume;
+        let v3 = solidcraft_kernel::measure(&st.body("Plate (3)").unwrap().body).unwrap().volume;
+        assert!((v1 - uncut_vol).abs() < 1e-3, "seed Plate must stay uncut after grow: {v1}");
+        assert!(v2 < uncut_vol - 1.0, "Plate (2) must stay cut: {v2}");
+        assert!(v3 < uncut_vol - 1.0, "Plate (3) must be cut automatically: {v3}");
+    }
+
+    // Suppressing the pattern leaves zero targets and fails instead of silently cutting Plate.
+    s.execute("timeline.suppress", &json!({"feature": pat_id, "suppressed": true})).unwrap();
+    let res = s.model.result(hinge_id).unwrap();
+    assert!(res.error.is_some(), "expected LivingHinge error when pattern is suppressed");
+    let v1 = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+    assert!((v1 - uncut_vol).abs() < 1e-3, "suppressed target_features must not fall back to Plate: {v1}");
+
+    // Unsuppress and verify save/reload round-trip preserves `target_features`.
+    s.execute("timeline.suppress", &json!({"feature": pat_id, "suppressed": false})).unwrap();
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let loaded = solidcraft_doc::format::read(&saved).unwrap();
+    let loaded_hinge = loaded.feature(hinge_id).unwrap();
+    assert_eq!(loaded_hinge.kind.target_features(), &[solidcraft_doc::FeatureId(pat_id)]);
+}
+
+/// `solid.split_body` `tool_body_features` dynamically splits with all live surface bodies of
+/// upstream features (both alongside a primary `tool` and standalone without `tool`), warns and
+/// keeps cutting with surviving tools when a feature is suppressed, and survives save/reload.
+#[test]
+fn feature_body_selection_split_tool_body_features() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"length": 100, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    // Vertical surface sheet at X = 25 spanning Y = -5..25, Z = -5..25.
+    let sk = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    s.execute("sketch.line", &json!({"points": [[25, -5], [25, 25]]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let line = s.model.state().sketch(sk).unwrap().sketch.curves[0].id.clone();
+    s.execute("surface.extrude", &json!({"sketch": sk, "curves": [line], "distance": 30, "start_offset": -5, "body_name": "Sheet"})).unwrap();
+    let pat_id = s
+        .execute("solid.pattern.rectangular", &json!({"bodies": ["Sheet"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 25, "name": "SheetPat"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+
+    // Refusals: incompatible with tool_sheet != "body" or sketch curves.
+    assert!(
+        s.execute(
+            "solid.split_body",
+            &json!({"body": "Block", "tool": {"body": "Sheet", "point": [25, 10, 10]}, "tool_sheet": "extended", "tool_body_features": [pat_id]})
+        )
+        .is_err()
+    );
+    assert!(s.execute("solid.split_body", &json!({"body": "Block", "tool_sheet": "extended", "tool_body_features": [pat_id]})).is_err());
+
+    // 1. Mixed primary `tool` ("Sheet" at X=25) + dynamic `tool_body_features` ([SheetPat] at X=50).
+    let split_id = s
+        .execute(
+            "solid.split_body",
+            &json!({
+                "body": "Block",
+                "tool": {"body": "Sheet", "point": [25, 10, 10]},
+                "tool_sheet": "body",
+                "tool_body_features": [pat_id],
+                "name": "MixedSplit"
+            }),
+        )
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+
+    let solid_count = |s: &solidcraft_engine::Session| s.model.state().bodies.iter().filter(|b| !b.is_surface()).count();
+    assert_eq!(solid_count(&s), 3, "X=25 and X=50 sheets should split Block into 3 solids");
+
+    // Grow SheetPat count 2 -> 3 (adds X=75 sheet): Block automatically splits into 4 solids.
+    s.execute("timeline.edit", &json!({"feature": pat_id, "set": {"pattern.count1": 3}})).unwrap();
+    assert_eq!(solid_count(&s), 4, "X=25, X=50, X=75 sheets should split Block into 4 solids");
+
+    // Suppress SheetPat: MixedSplit warns and still splits with primary Sheet (2 solids).
+    s.execute("timeline.suppress", &json!({"feature": pat_id, "suppressed": true})).unwrap();
+    assert_eq!(solid_count(&s), 2, "suppressed pattern should still split with primary Sheet");
+    assert!(
+        s.model.result(split_id).unwrap().warning.as_deref().is_some_and(|w| w.contains("suppressed")),
+        "expected suppression warning: {:?}",
+        s.model.result(split_id).unwrap().warning
+    );
+
+    // Unsuppress and remove MixedSplit, then test standalone feature-only `tool_body_features` (no `tool`).
+    s.execute("timeline.suppress", &json!({"feature": pat_id, "suppressed": false})).unwrap();
+    s.execute("timeline.delete", &json!({"feature": split_id})).unwrap();
+    let feat_only_id = s
+        .execute(
+            "solid.split_body",
+            &json!({
+                "body": "Block",
+                "tool_sheet": "body",
+                "tool_body_features": [pat_id],
+                "name": "FeatureOnlySplit"
+            }),
+        )
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(solid_count(&s), 3, "SheetPat alone (X=50, X=75) should split Block into 3 solids");
+
+    // Save/reload round-trip preserves `tool_body_features`.
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let loaded = solidcraft_doc::format::read(&saved).unwrap();
+    assert_eq!(loaded.feature(feat_only_id).unwrap().kind.feature_body_ids(), vec![solidcraft_doc::FeatureId(pat_id)]);
 }
