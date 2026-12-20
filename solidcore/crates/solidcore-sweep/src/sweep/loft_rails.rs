@@ -814,7 +814,7 @@ pub fn interpolate_rail_stations(
     (0..lead.len())
         .map(|k| {
             // The window's section curves of column `k`, each paired with the span's first.
-            let mut plains = Vec::with_capacity(last - first + 1);
+            let mut plains = Vec::new();
             for s in first..=last {
                 let c = sections
                     .get(s)
@@ -835,10 +835,10 @@ pub fn interpolate_rail_stations(
                     return Err(invalid("a rail station's section curves do not pair"));
                 }
             }
-            let mut points = Vec::with_capacity(base.points.len());
-            let mut weights = Vec::with_capacity(base.points.len());
+            let mut points = Vec::new();
+            let mut weights = Vec::new();
             for j in 0..base.points.len() {
-                let mut column: Vec<[f64; 4]> = Vec::with_capacity(plains.len());
+                let mut column: Vec<[f64; 4]> = Vec::new();
                 for p in &plains {
                     let q = p.points.get(j).ok_or_else(|| invalid("sections"))?;
                     let w = p
