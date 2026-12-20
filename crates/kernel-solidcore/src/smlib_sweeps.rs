@@ -3162,13 +3162,19 @@ mod imp {
             return Err(KernelError::Invalid("a loft to a point needs a section".into()));
         };
         // each run of one drawn curve one curve of its row, as a joined loft skins it (#17014)
-        let rows = if base.iter().any(|x| x.joins_previous) {
+        let joined = base.iter().any(|x| x.joins_previous);
+        let rows = if joined {
             loft_section_curves(sections, true)?
         } else {
             sections.iter().map(|(pl, pieces)| curves(pl, pieces)).collect::<Result<Vec<_>>>()?
         };
-        // each row given by its pieces' starts; solidcore places the rows along the loft
-        let starts: Vec<Vec<[f64; 3]>> = sections.iter().map(|(pl, pieces)| pieces.iter().map(|x| p(pl.to_world(x.seg.start()))).collect()).collect();
+        // each row given by its curves' starts, a drawn curve's own and not those of the pieces
+        // it is split into (its row skins it as one curve), so a split does not move the rows;
+        // solidcore places the rows along the loft
+        let starts: Vec<Vec<[f64; 3]>> = sections
+            .iter()
+            .map(|(pl, pieces)| pieces.iter().filter(|x| !(joined && x.joins_previous)).map(|x| p(pl.to_world(x.seg.start()))).collect())
+            .collect();
         let along = solidcore_ops::sweep::loft_row_params(&starts, p(apex))
             .map_err(|_| KernelError::Invalid("a loft to a point needs its sections and the point apart from one another".into()))?;
         let brep = Brep::loft_to_point_through(&rows, p(apex), &along).map_err(|e| failed("loft to a point", e))?;
