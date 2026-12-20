@@ -994,6 +994,10 @@ pub struct Snapshot {
     /// The part of the design the step changed: a drawing (by id), or the model and the list of
     /// drawings (`None`). Undo and redo go through one part's steps (`edit.undo`).
     pub part: Option<u64>,
+    /// A drawing's step: the bill of materials views whose saved item numbers it changed
+    /// ([`solidcraft_doc::bom::renumbered_views`]). Item numbers are the design's, not the
+    /// drawing's, so undo and redo put these views back with the drawing (#3874).
+    pub numbers: Vec<(u64, solidcraft_doc::bom::View)>,
     /// The Section Analysis before a step that changed it (none: the step left it alone).
     pub section: Option<SectionState>,
     /// The model's evaluation at this step, for the newest steps only
@@ -1024,6 +1028,7 @@ impl Snapshot {
             last_capture_state: s.last_capture_state.clone(),
             visibility: s.visibility.clone(),
             part: None,
+            numbers: Vec::new(),
             section: None,
             evaluated: None,
         }
@@ -1047,6 +1052,7 @@ impl Snapshot {
             last_capture_state: None,
             visibility: Default::default(),
             part: None,
+            numbers: Vec::new(),
             section: None,
             evaluated: None,
         }
@@ -1071,6 +1077,7 @@ impl Snapshot {
             last_capture_state: self.last_capture_state.clone(),
             visibility: self.visibility.clone(),
             part: self.part,
+            numbers: self.numbers.clone(),
             section: self.section.clone(),
             evaluated: None,
         }
@@ -1367,10 +1374,17 @@ impl ComputedCommands {
             return;
         }
         let part = self.computed.undo[0].part;
+        // Every view a step of the batch renumbered, which its one step puts back.
+        let mut numbers = Vec::new();
+        for view in self.computed.undo.iter().flat_map(|step| &step.numbers) {
+            if !numbers.contains(view) {
+                numbers.push(*view);
+            }
+        }
         let steps = self.computed.undo.iter().map(|s| s.steps).sum::<usize>().max(1);
         self.computed.undo.truncate(1);
         if let Some(first) = self.computed.undo.first_mut() {
-            *first = Snapshot { part, steps, ..Snapshot::of(&self.source, label) };
+            *first = Snapshot { part, numbers, steps, ..Snapshot::of(&self.source, label) };
         }
     }
 
@@ -1520,6 +1534,10 @@ pub struct Session {
     /// Live host view identities; never restored from history or a worker snapshot.
     pub view_context: ViewContext,
     sketch_finish_events: std::collections::VecDeque<SketchFinishEvent>,
+    /// The bill of materials views the running command numbered on purpose (a renumber, an item set):
+    /// a drawing step's undo puts them back even when they had no numbers before
+    /// ([`solidcraft_doc::bom::renumbered_views`]). Cleared as each outermost command starts.
+    pub(crate) numbered_views: Vec<(u64, solidcraft_doc::bom::View)>,
     sketch_finish_sequence: u64,
     sketch_finish_pending: bool,
     /// The commands that leave the evaluation of their change to the next command that reads
@@ -2143,6 +2161,7 @@ const SETS_A_VALUE: &[&str] = &[
     "material.assign",
     "occurrence.ground",
     "body.collision",
+    "body.mass",
     "component.physical_override",
     "timeline.suppress",
     "timeline.roll_to",
@@ -2745,6 +2764,7 @@ impl Session {
             sketching_view: None,
             view_context: ViewContext::default(),
             sketch_finish_events: Default::default(),
+            numbered_views: Vec::new(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
             leaves_evaluation: &[],
@@ -5347,6 +5367,10 @@ impl Session {
                     self.doc_mut().triangle_edge_bodies.insert(copy.clone());
                     changed = true;
                 }
+                if self.doc.adds_mass(&copy) && !self.doc.adds_mass(&source) {
+                    self.doc_mut().massless_bodies.insert(copy.clone());
+                    changed = true;
+                }
                 if !self.doc.collision_shapes.contains_key(&copy)
                     && let Some(shape) = self.doc.collision_shapes.get(&source).copied()
                 {
@@ -5849,6 +5873,7 @@ impl Session {
         let mut usage_operation = false;
         if outermost {
             frames::reset_inner_undoable();
+            self.numbered_views.clear();
         }
         let world_picks = frames::take_host_world_picks() || outermost;
         let mut mapped = if world_picks { frames::prepare_world_picks(self, spec.id, params)? } else { None };
@@ -6061,6 +6086,7 @@ impl Session {
                         }
                         false
                     };
+                    let drawing_step = saves && before.part.is_some();
                     if saves {
                         // An operation for usage statistics: the action that made this undo step
                         // (`usage`). A drag's frames make none until it ends; replays make none.
@@ -6115,6 +6141,11 @@ impl Session {
                         if cmd::record_item_numbers(self) {
                             self.refresh_render(&numbered);
                         }
+                    }
+                    // A drawing's step keeps the views whose saved numbers it changed, the new
+                    // rows' just saved included, so its undo puts them back with the drawing.
+                    if drawing_step && let Some(step) = self.undo.last_mut() {
+                        step.numbers = solidcraft_doc::bom::renumbered_views(&step.doc, &self.doc, &self.numbered_views);
                     }
                     if pin {
                         if !display_only
@@ -6532,6 +6563,7 @@ impl Session {
             sketching_view: self.sketching_view,
             view_context: self.view_context.clone(),
             sketch_finish_events: Default::default(),
+            numbered_views: Vec::new(),
             sketch_finish_sequence: self.sketch_finish_sequence,
             sketch_finish_pending: self.sketch_finish_pending,
             leaves_evaluation: &[],
@@ -6782,6 +6814,7 @@ impl Session {
             sketching_view: None,
             view_context: ViewContext::default(),
             sketch_finish_events: Default::default(),
+            numbered_views: Vec::new(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
             leaves_evaluation: &[],
@@ -8499,6 +8532,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         collision_shapes,
         edgeless_bodies,
         triangle_edge_bodies,
+        massless_bodies,
         user_materials,
         appearances,
         body_components,
@@ -8571,6 +8605,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *collision_shapes == b.collision_shapes
         && *edgeless_bodies == b.edgeless_bodies
         && *triangle_edge_bodies == b.triangle_edge_bodies
+        && *massless_bodies == b.massless_bodies
         && *user_materials == b.user_materials
         && *appearances == b.appearances
         && *body_components == b.body_components

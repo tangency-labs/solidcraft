@@ -833,7 +833,7 @@ pub const SECTIONS: &[Section] = &[
         tab: "SURFACE",
         panel: "FORMS",
         promoted: 3,
-        ids: &["form.prototype.create", "form.pipe", "form.surface", "form.refined_weld", "form.blend.import", "form.blend.export"],
+        ids: &["form.prototype.create", "form.pipe", "form.surface", "form.edit_face", "form.refined_weld", "form.blend.import", "form.blend.export"],
     },
     Section {
         tab: "SURFACE",
