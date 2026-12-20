@@ -712,6 +712,22 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             solidcraft_sketch::limits::CEILING_POINTS
         )));
     }
+    // A text keeps its own turn (an SVG `rotate(90)` is a quarter turn) and takes the insert's `angle`
+    // on top of it; the design stores the sum, and a file holds no angle past 1e9 radians.
+    if let Some(sum) = geom
+        .iter()
+        .filter_map(|g| if let Geom2::Text { angle: own, .. } = g { Some(own + angle) } else { None })
+        .find(|a| a.abs() > solidcraft_doc::format::MAX_REAL)
+    {
+        return Err(bad(
+            cmd,
+            format!(
+                "`angle` {:e} degrees turns a text of the drawing to {sum:e} radians, past the {:e} radians a design file holds: give a smaller angle",
+                angle.to_degrees(),
+                solidcraft_doc::format::MAX_REAL
+            ),
+        ));
+    }
     let fixed = bool_(p, "fixed").unwrap_or(false);
     // `sketch::edit`, but keeping the solve as a typed value for the reply.
     let target = sketch_store::target(s, p, cmd)?;
@@ -2356,6 +2372,38 @@ EOF
         }
         s.execute("sketch.insert_svg", &json!({"text": PLATE, "group": true, "angle": 5.0e10})).unwrap();
         assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok(), "an angle near the limit opens again");
+    }
+
+    /// A drawing's text keeps its own turn on top of the insert's `angle`, and the design stores the
+    /// sum: an angle that is within 1e9 radians by itself but not with the text's quarter turn was
+    /// accepted, and the saved design did not open again. One of the two signs adds to the quarter
+    /// turn, so it is refused; the other, and any angle of a drawing without text, stays accepted.
+    #[test]
+    fn an_insert_angle_that_with_a_texts_own_turn_passes_the_file_limit_is_refused() {
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><text x="5" y="20" font-size="10" transform="rotate(90 5 20)">Hi</text></svg>"#;
+        let edge = solidcraft_doc::format::MAX_REAL.to_degrees();
+        let mut refused = 0;
+        for angle in [edge, -edge] {
+            let mut s = Session::default();
+            s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+            let before = s.doc.to_json();
+            match s.execute("sketch.insert_svg", &json!({"text": svg, "angle": angle})) {
+                Ok(_) => {
+                    assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok(), "angle {angle:e}: the saved design does not open again")
+                }
+                Err(e) => {
+                    refused += 1;
+                    let e = e.to_string();
+                    assert!(e.contains("`angle`") && e.contains("radians"), "{e}");
+                    assert_eq!(s.doc.to_json(), before, "the refused insert changed the design");
+                }
+            }
+        }
+        assert_eq!(refused, 1, "exactly the sign that adds to the text's own turn is refused");
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.insert_svg", &json!({"text": PLATE, "angle": edge})).unwrap();
+        assert!(solidcraft_doc::Document::from_json(&s.doc.to_json()).is_ok());
     }
 
     /// A 20 × 10 rectangle drawn at (10, 10) on a 100 × 50 sheet.
