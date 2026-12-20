@@ -1,0 +1,1 @@
+blend: a concave round wider than the face beside its edge rolls on that face's sharp far edge when the edge is neither a line nor a circle (its pipe swept along it), where it was refused (#16948)
