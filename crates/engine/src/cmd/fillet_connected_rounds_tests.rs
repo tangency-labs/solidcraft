@@ -229,8 +229,7 @@ fn two_rounds_side_by_side_at_a_pocket_floor_corner_build_a_closed_step() {
     // The separating plane has zero volume: no extra corner term is needed.
     let phi = (15.0_f64 / 200.0).det_atan();
     let area = |turn: f64| 1.5_f64.powi(2) * ((turn / 2.0).det_tan() - turn / 2.0);
-    let expected = 72000.0 * 40.0 - 60.0 * 28.0 * 15.0
-        - 25.0 * area(phi) - 15.0 * area(std::f64::consts::FRAC_PI_2 + phi);
+    let expected = 72000.0 * 40.0 - 60.0 * 28.0 * 15.0 - 25.0 * area(phi) - 15.0 * area(std::f64::consts::FRAC_PI_2 + phi);
     for tangent_chain in [true, false] {
         let mut s = outline_with_pocket();
         let edges = if tangent_chain { json!([[300, 150, 10]]) } else { json!([[300, 150, 10], [300, 150, 32]]) };

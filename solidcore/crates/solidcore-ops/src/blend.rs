@@ -8905,9 +8905,7 @@ fn step_ends_on_original(
     let out = out.ok_or(Error::Empty)?;
     // the combined solid meets the blend's contract as a single End's does, before its faces
     // are read and before anything is installed
-    with_body("blend_step_ends", &out, |k, b| {
-        Ok(done(k, b, expect, options.contract)?)
-    })??;
+    with_body("blend_step_ends", &out, |k, b| done(k, b, expect, options.contract))??;
     let made = take_step_end_faces(&out)?;
     if !body.take_from_unchanged(&out, seen) {
         return Err(Error::ChangedMeanwhile);
