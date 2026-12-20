@@ -4892,18 +4892,23 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     {
         "press-in-hardware-length-in-design-unit-30852".hash(&mut h);
     }
-    if matches!(&f.kind, FeatureKind::Scale { about: Some(ScaleAbout::Pick { at: crate::construct::GeoRef::Face { .. } }), .. } | FeatureKind::FramePlate { .. })
-        || matches!(&f.kind, FeatureKind::SurfaceMatch { faces, .. } if faces.is_empty())
-        || matches!(&f.kind, FeatureKind::Align { from_frame, to_frame, .. }
-            if [from_frame, to_frame].into_iter().any(|frame| matches!(frame, Some(crate::AlignFrame::Origin { .. }))))
-        || matches!(&f.kind, FeatureKind::Combine { placement, .. } if !placement.is_empty())
-    {
-        // A Scale about a flat face's middle, a mounting plate centred on its support face and a
-        // Match with no pick (taken at its body's first face) read a face's area centroid, which
-        // was its mesh's before #34710 and moved with the chord on a face with a curved rim. So
-        // do an Align to or from a joint origin and a Combine placed by joint references, whose
-        // origins at a flat face's centre are its centroid when the face has no hole. No kernel
-        // family numbers them: saved ones rebuild once.
+    // A Scale about a flat face's middle, a mounting plate centred on its support face and a Match
+    // with no pick (taken at its body's first face) read a face's area centroid, which was its
+    // mesh's before #34710 and moved with the chord on a face with a curved rim. So do an Align to
+    // or from a joint origin and a Combine placed by joint references, whose origins at a flat
+    // face's centre are its centroid when the face has no hole. No kernel family numbers them:
+    // saved ones rebuild once.
+    let reads_face_centroid = match &f.kind {
+        FeatureKind::Scale { about: Some(ScaleAbout::Pick { at }), .. } => matches!(at, crate::construct::GeoRef::Face { .. }),
+        FeatureKind::FramePlate { .. } => true,
+        FeatureKind::SurfaceMatch { faces, .. } => faces.is_empty(),
+        FeatureKind::Align { from_frame, to_frame, .. } => {
+            [from_frame, to_frame].into_iter().any(|frame| matches!(frame, Some(crate::AlignFrame::Origin { .. })))
+        }
+        FeatureKind::Combine { placement, .. } => !placement.is_empty(),
+        _ => false,
+    };
+    if reads_face_centroid {
         "face-area-centroid-exact-34710".hash(&mut h);
     }
     let owned;
