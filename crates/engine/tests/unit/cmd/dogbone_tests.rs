@@ -550,7 +550,11 @@ fn a_corner_a_hair_more_open_than_the_largest_angle_is_relieved_and_one_past_it_
     let out = run(&mut s, "solid.dogbone", json!({"edges": [[30, 8, 7], [10, 8, 7]], "diameter": 3}));
     assert_eq!(out["relieved"], 1, "{out}");
     assert!(out["warning"].as_str().is_some_and(|w| w.contains("too open (corner angle 90.02°, largest angle 90°)")), "{out}");
-    assert_eq!(out["skipped"][0]["reason"], "too_open", "{out}");
+    let skipped = out["skipped"].as_array().unwrap();
+    assert_eq!(skipped.len(), 1, "{out}");
+    assert_eq!(skipped[0]["reason"], "too_open", "{out}");
+    let at: Vec<f64> = skipped[0]["at"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+    assert!(at.len() == 3 && (at[0] - 10.0).abs() < 1e-3 && (at[1] - 8.0).abs() < 1e-9 && (at[2] - 7.0).abs() < 1e-9, "{out}");
     assert!(rel(volume(&mut s), before - relief_at(1.5, FRAC_PI_2, 6.0)) < 1e-7, "{}", volume(&mut s));
     let (mut s, _) = leaning_pocket(lean);
     let e = s.execute("solid.dogbone", &json!({"edges": [[10, 8, 7]], "diameter": 3})).unwrap_err().to_string();
