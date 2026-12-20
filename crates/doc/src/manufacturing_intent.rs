@@ -541,18 +541,21 @@ impl Document {
         Ok(())
     }
 
-    /// A body was renamed: its saved intent follows it.
-    pub(crate) fn rename_intent_body(&mut self, old: &str, new: &str) {
+    /// Bodies were renamed: their saved intent follows them, all at once, so a swap of two
+    /// names swaps their intent instead of merging it.
+    pub(crate) fn rename_intent_bodies(&mut self, renames: &std::collections::HashMap<&str, &str>) {
         for setup in self.manufacturing_intent.setups.iter_mut() {
             if let SetupTarget::Body { body } = &mut setup.target
-                && body == old
+                && let Some(&new) = renames.get(body.as_str())
             {
                 *body = new.to_string();
             }
         }
-        for x in self.manufacturing_intent.items.iter_mut().filter(|x| x.target.body == old) {
-            x.target.body = new.to_string();
-            x.id = format!("{}:{}:{}", x.kind, new, x.target.faces.first().map_or("", String::as_str));
+        for x in self.manufacturing_intent.items.iter_mut() {
+            if let Some(&new) = renames.get(x.target.body.as_str()) {
+                x.target.body = new.to_string();
+                x.id = format!("{}:{}:{}", x.kind, new, x.target.faces.first().map_or("", String::as_str));
+            }
         }
     }
 }
