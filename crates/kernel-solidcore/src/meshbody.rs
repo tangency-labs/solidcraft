@@ -458,3 +458,22 @@ mod point_inside_tests {
         assert!(body.point_inside_face(7).is_err(), "a facet with no triangle has no inside point");
     }
 }
+
+impl Body {
+    /// Distance to a flat facet group of a mesh body, whose triangles are its model geometry.
+    /// B-rep callers must use the exact face queries instead.
+    pub fn mesh_facet_distance(&self, face: usize, at: Vec3, tol: f64) -> Result<f64> {
+        if !self.is_mesh() {
+            return Err(KernelError::Invalid("facet distance requires a mesh body".into()));
+        }
+        let mesh = self.mesh(&crate::MeshTolerance::chord(tol))?;
+        Ok(mesh
+            .triangles
+            .iter()
+            .zip(&mesh.tri_face)
+            .filter(|(_, group)| **group as usize == face)
+            .filter_map(|(triangle, _)| mesh.tri(triangle))
+            .map(|[a, b, c]| solidcraft_geom::compare::closest_on_triangle(at, a, b, c).dist(at))
+            .fold(f64::INFINITY, f64::min))
+    }
+}

@@ -33030,7 +33030,13 @@ fn face_plane(st: &ModelState, picked: &Plane, at: Vec3, name: Option<&str>) -> 
         };
         let b = st.bodies.get(hit.body).ok_or_else(|| DocError::reselect(name))?;
         let tol = (b.body.size() * 1e-3).max(1e-3);
-        let face = b.body.planar_face(hit.face).ok_or_else(|| DocError::reselect(name))?;
+        let face = if b.body.is_mesh() {
+            let facet = b.body.faces(tol)?.into_iter().find(|f| f.index == hit.face).ok_or_else(|| DocError::reselect(name))?;
+            Plane::from_normal(facet.centroid, facet.plane_normal.ok_or_else(|| DocError::reselect(name))?)
+                .ok_or_else(|| DocError::reselect(name))?
+        } else {
+            b.body.planar_face(hit.face).ok_or_else(|| DocError::reselect(name))?
+        };
         if face.normal().dot(n) <= 1.0 - 1e-6 {
             return Err(DocError::reselect(name));
         }
@@ -33046,6 +33052,16 @@ fn face_plane(st: &ModelState, picked: &Plane, at: Vec3, name: Option<&str>) -> 
     let mut best: Option<(f64, f64, usize, usize)> = None;
     for (bi, b) in st.bodies.iter().enumerate() {
         if b.body.is_mesh() {
+            let tol = (b.body.size() * 1e-3).max(1e-3);
+            for f in b.body.faces(tol)? {
+                if !f.plane_normal.is_some_and(|normal| normal.dot(n) >= 1.0 - 1e-6) {
+                    continue;
+                }
+                let d = b.body.mesh_facet_distance(f.index, at, tol)?;
+                if best.is_none_or(|x| d < x.0) {
+                    best = Some((d, f.centroid.dot(n), bi, f.index));
+                }
+            }
             continue;
         }
         for index in 0..b.body.face_count() {
@@ -39412,6 +39428,36 @@ fn sketch_line_plane_in(doc: &Document, st: &ModelState, sketch: u64, line: &str
 mod named_face_lookup_tests {
     use super::*;
     use crate::naming::FaceHit;
+
+    #[test]
+    fn sketch_attach_mesh_body_planar_face_named_and_unnamed() {
+        let mesh = kernel::mesh_body(
+            &[
+                Vec3::new(0.0, 0.0, 10.0),
+                Vec3::new(10.0, 0.0, 10.0),
+                Vec3::new(10.0, 10.0, 10.0),
+                Vec3::new(0.0, 10.0, 10.0),
+            ],
+            &[[0, 1, 2], [0, 2, 3]],
+        )
+        .unwrap();
+        let other = kernel::box_solid(Vec3::new(0.0, 0.0, 19.0), Vec3::new(10.0, 10.0, 20.0)).unwrap();
+        let facet = ModelBody::new("Mesh".into(), mesh, 1);
+        let names = crate::naming::face_names(&facet);
+        let name = names[0].clone();
+        let at = Vec3::new(3.0, 4.0, 10.0);
+        let picked = Plane::from_normal(at, Vec3::Z).unwrap();
+        for mesh_first in [false, true] {
+            let brep = ModelBody::new("Other".into(), other.clone(), 2);
+            let mut st = ModelState::default();
+            st.bodies = if mesh_first { vec![facet.clone(), brep] } else { vec![brep, facet.clone()] };
+            for name in [Some(name.as_str()), None] {
+                let (reopened, note) = face_plane(&st, &picked, at, name).unwrap();
+                assert_eq!(reopened, picked, "mesh first: {mesh_first}, name: {name:?}");
+                assert_eq!(note, None);
+            }
+        }
+    }
 
     #[test]
     fn face_plane_uses_exact_circular_cap_distance() {
