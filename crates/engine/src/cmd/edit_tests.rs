@@ -2361,6 +2361,133 @@ fn select_sharp_edges_tells_the_rim_of_a_bore_from_the_foot_of_a_boss() {
     assert_eq!(convex + reply["selected"].as_u64().unwrap(), all, "every sharp edge is one or the other");
 }
 
+/// When the kernel cannot classify a sharp edge's side (returning `None` or failing/panicking),
+/// both `convex` and `concave` leave the edge out of the selection and list it as `unclassified`.
+#[cfg(feature = "solidcore")]
+#[test]
+fn select_sharp_edges_lists_unreadable_edges_as_unclassified() {
+    use solidcraft_kernel::api::query::{AxialExtent, OutlineStretch, QueryRefused};
+    use solidcraft_kernel::api::record::brep::Brep;
+    use solidcraft_kernel::api::{BackendError, BackendId, Exported, HeldBody, HeldQueries, HeldTopology};
+
+    #[derive(Debug)]
+    struct UnreadableSides(Brep);
+    struct UnreadableQueries;
+
+    impl HeldBody for UnreadableSides {
+        fn backend(&self) -> BackendId {
+            BackendId("unreadable-sides")
+        }
+        fn export(&self) -> Result<Exported, BackendError> {
+            Ok(Exported { record: self.0.clone(), history: None })
+        }
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+        fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
+            Some(Ok(solidcraft_kernel::api::topology::of_record(&self.0)))
+        }
+        fn queries(&self) -> Option<Result<Box<dyn HeldQueries + '_>, BackendError>> {
+            Some(Ok(Box::new(UnreadableQueries)))
+        }
+    }
+
+    impl HeldQueries for UnreadableQueries {
+        fn edge_at(&self, _: u64, _: f64) -> Option<([f64; 3], [f64; 3])> {
+            None
+        }
+        fn edge_interval(&self, _: u64) -> Option<[f64; 2]> {
+            None
+        }
+        fn edge_faces(&self, _: u64) -> Vec<u64> {
+            Vec::new()
+        }
+        fn edge_is_line(&self, _: u64) -> bool {
+            false
+        }
+        fn edge_points(&self, _: u64, _: f64) -> Option<Vec<(f64, [f64; 3])>> {
+            None
+        }
+        fn outline_stretches(&self, _: [f64; 3], _: f64) -> Result<Vec<OutlineStretch>, QueryRefused> {
+            Ok(Vec::new())
+        }
+        fn edge_distance(&self, _: u64, _: [f64; 3], _: f64) -> Option<f64> {
+            None
+        }
+        fn face_uv(&self, _: u64, _: [f64; 3], _: f64) -> Option<[f64; 2]> {
+            None
+        }
+        fn face_normal(&self, _: u64, _: [f64; 2]) -> Option<[f64; 3]> {
+            None
+        }
+        fn face_point(&self, _: u64, _: [f64; 2]) -> Option<[f64; 3]> {
+            None
+        }
+        fn face_contains(&self, _: u64, _: [f64; 3], _: f64) -> bool {
+            false
+        }
+        fn faces_at(&self, _: [f64; 3], _: f64) -> Vec<(f64, u64)> {
+            Vec::new()
+        }
+        fn faces_against(&self, _: [f64; 3], _: &[([f64; 3], [f64; 3])], _: f64) -> Vec<u64> {
+            Vec::new()
+        }
+        fn ray(&self, _: [f64; 3], _: [f64; 3], _: f64, _: f64) -> Result<Vec<(f64, u64, [f64; 3])>, u64> {
+            Ok(Vec::new())
+        }
+        fn ray_known(&self, _: [f64; 3], _: [f64; 3], _: f64, _: f64) -> (Vec<(f64, u64, [f64; 3])>, Option<u64>) {
+            (Vec::new(), None)
+        }
+        fn cylinder_angle_in_v(&self, _: u64) -> Option<bool> {
+            None
+        }
+        fn cylinder_axial_extent(&self, _: u64, _: f64) -> Option<AxialExtent> {
+            None
+        }
+        fn closest_in_ball_known(&self, _: [f64; 3], _: f64, _: f64) -> (Option<(f64, u64, [f64; 3])>, Vec<u64>) {
+            (None, Vec::new())
+        }
+        fn sharp_edge_side(&self, edge: u64, _: f64, _: f64) -> Option<bool> {
+            if edge.is_multiple_of(2) {
+                panic!("cannot read sharp edge side");
+            }
+            None
+        }
+        fn sharp_convex_edges(&self, _: f64, _: f64) -> Vec<(u64, [f64; 2])> {
+            Vec::new()
+        }
+        fn point_near_edges(&self, _: &[(u64, [f64; 2])], _: [f64; 3], _: f64) -> bool {
+            false
+        }
+    }
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":10,"width":10,"height":10,"body_name":"Block"}));
+    let rec = s.world_state().unwrap().body("Block").unwrap().body.record().clone();
+    let held = solidcraft_kernel::Body::held(std::sync::Arc::new(UnreadableSides(rec)));
+    let last = s.model.results.last_mut().expect("box feature result");
+    let mut next = (*last.state).clone();
+    next.bodies.push(solidcraft_doc::ModelBody::new("Unreadable".into(), held, last.id));
+    last.state = std::sync::Arc::new(next);
+
+    assert_eq!(run(&mut s, "select.sharp_edges", json!({"body": "Unreadable"}))["selected"], 12);
+    for convexity in ["convex", "concave"] {
+        let reply = run(&mut s, "select.sharp_edges", json!({"body": "Unreadable", "convexity": convexity}));
+        assert_eq!(reply["selected"], 0, "{convexity}: {reply}");
+        assert!(s.selection.is_empty(), "{convexity}: {:?}", s.selection);
+        let unclassified = reply["unclassified"].as_array().unwrap_or_else(|| panic!("{convexity}: {reply}"));
+        let mut edges: Vec<usize> = unclassified
+            .iter()
+            .map(|entry| {
+                assert_eq!(entry["body"], "Unreadable", "{convexity}: {entry}");
+                entry["edge"].as_u64().unwrap() as usize
+            })
+            .collect();
+        edges.sort_unstable();
+        assert_eq!(edges, (0..12).collect::<Vec<_>>(), "{convexity}: {reply}");
+    }
+}
+
 /// #18096: Select Parallel Edges takes the straight edges parallel to one, by their exact lines:
 /// the four edges of a box that run along the picked one (two of them shortened by the round). With no parameters (command search, a
 /// key, the menu) it takes the selected edge. A curved edge is refused.

@@ -205,10 +205,11 @@ pub struct SharpEdgesParams {
 pub struct SharpEdgesResult {
     /// How many items are selected now.
     pub selected: usize,
-    /// With `convexity` `convex` or `concave`: the sharp edges that bound no two distinct faces (a
-    /// seam of one face, or an edge of three or more), which the kernel cannot call outward or
-    /// inward. They are in neither selection. Left out when there are none. (An edge the kernel
-    /// fails to evaluate along its whole length is not detected and counts as inward.)
+    /// With `convexity` `convex` or `concave`: the sharp edges the kernel could not classify as
+    /// outward or inward (an edge that bounds no two distinct faces, such as a seam of one face or
+    /// an edge of three or more, one whose adjacent faces cannot be evaluated or disagree, one
+    /// whose sampled stations are all smooth or reverse direction, or one whose query failed). They
+    /// are in neither selection. Left out when there are none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unclassified: Vec<UnclassifiedEdge>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

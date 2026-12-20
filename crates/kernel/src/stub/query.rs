@@ -138,6 +138,13 @@ impl<'a> Query<'a> {
         unanswered("query::closest_in_ball_known", (None, Vec::new()))
     }
 
+    /// Whether manifold edge `e` meets its two adjacent faces outward or inward by more than
+    /// `min_angle_rad`: none, in the stub build.
+    #[must_use]
+    pub fn sharp_edge_side(&self, _e: usize, _min_angle_rad: f64, _accept: f64) -> Option<bool> {
+        None
+    }
+
     /// The spans of edges whose faces meet convexly by more than `min_angle_rad`: counted, since
     /// the stub reads no face.
     #[must_use]
