@@ -35,7 +35,7 @@
 //! Deviations: none (not a port). Bounded work: at most [`MAX_LEVEL`] halvings of
 //! [`SPANS_0`] spans, each span enclosed on [`BOXES`] boxes; no recursion.
 
-use crate::blend::fillet_section::interval::{round_up, Ivl};
+use crate::blend::fillet_section::interval::{Ivl, round_up};
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 
@@ -229,7 +229,15 @@ impl Piece {
                 b,
                 w1,
                 kappa,
-            } => ok(a) && ok(p1) && ok(b) && *w1 > 0.0 && *kappa > 0.0 && kappa.is_finite(),
+            } => {
+                ok(a)
+                    && ok(p1)
+                    && ok(b)
+                    && *w1 > 0.0
+                    && w1.is_finite()
+                    && *kappa > 0.0
+                    && kappa.is_finite()
+            }
         }
     }
 
