@@ -246,7 +246,21 @@ pub(super) fn finish_in_form(s: &mut Session, name: Option<&Value>) -> Result<Va
     if form.tool_original.is_some() {
         return Err(EngineError::Other("apply or cancel the active Form tool first".into()));
     }
-    let moves = crate::forms_prototype::edit_face_preview::net_moves(form, source);
+    // Where the points are now, the Form's placement included (a move of every point is kept as
+    // the Form's placement, not in its cage), read back in the body's own frame.
+    let placed: Vec<Vec3> = form.control_positions().into_iter().map(|p| source.frame.local_point(p)).collect();
+    let moves: Vec<Value> = source
+        .point_of
+        .iter()
+        .enumerate()
+        .filter_map(|(n, &id)| {
+            let (now, then) = (placed.get(id)?, source.start.get(id)?);
+            let by = *now - *then;
+            // An unmoved point read back through a turned placement is off by round-off only.
+            let moved = by.x.abs().max(by.y.abs()).max(by.z.abs()) > 1e-9;
+            moved.then(|| serde_json::json!({"at": [n / source.count[1], n % source.count[1]], "by": by}))
+        })
+        .collect();
     if moves.is_empty() {
         return Err(bad("form.prototype.commit", "no point of the face was moved: move one, or Cancel"));
     }

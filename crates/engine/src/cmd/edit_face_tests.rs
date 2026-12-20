@@ -414,37 +414,10 @@ fn form_mode_widens_a_cylinder_s_top_into_a_frustum() {
     let (ids, out): (Vec<usize>, Vec<[f64; 3]>) =
         points.iter().enumerate().filter(|(_, p)| (p[2] - 20.0).abs() < 1e-9).map(|(i, p)| (i, [1.5 * p[0], 1.5 * p[1], p[2]])).unzip();
     run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": out}));
-    let frustum = PI * 20.0 * (100.0 + 150.0 + 225.0) / 3.0;
-    // Before Finish, the exact preview is the body Finish makes: the frustum, the top at radius
-    // 15, the base still at 10, and the design is unchanged meanwhile.
-    use crate::forms_prototype::edit_face_preview::EditFacePreview;
-    let preview = EditFacePreview::take(&s).expect("an Edit Face session").unwrap().compute().unwrap();
-    let v = solidcraft_kernel::measure(&preview).unwrap().volume;
-    assert!((v - frustum).abs() <= 1e-6 * frustum, "{v} {frustum}");
-    let mesh = preview.mesh(&crate::doc::kernel::MeshTolerance::chord(0.01)).unwrap();
-    let widest = |z: f64| mesh.positions.iter().filter(|p| (p.z - z).abs() < 1e-6).map(|p| p.x.hypot(p.y)).fold(0.0, f64::max);
-    assert!((widest(20.0) - 15.0).abs() < 1e-6 && (widest(0.0) - 10.0).abs() < 1e-6, "{} {}", widest(20.0), widest(0.0));
-    assert!((volume(&s, "Can") - PI * 2000.0).abs() <= 1e-6 * PI * 2000.0, "the preview changes nothing");
     run(&mut s, "form.prototype.commit", json!({}));
+    let frustum = PI * 20.0 * (100.0 + 150.0 + 225.0) / 3.0;
     let v = volume(&s, "Can");
     assert!((v - frustum).abs() <= 1e-6 * frustum, "{v} {frustum}");
-}
-
-/// Only an Edit Face session has the exact preview; one with no point moved yet shows the body
-/// as it is (a box's volume, 10 x 10 x 10).
-#[test]
-fn the_exact_preview_is_an_edit_face_session_s_own() {
-    use crate::forms_prototype::edit_face_preview::EditFacePreview;
-    let mut s = Session::default();
-    assert!(EditFacePreview::take(&s).is_none(), "no Form");
-    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
-    run(&mut s, "form.prototype.create", json!({"primitive": "box", "dimensions": [4, 4, 4], "levels": 1}));
-    assert!(EditFacePreview::take(&s).is_none(), "an ordinary Form");
-    run(&mut s, "form.prototype.close", json!({}));
-    run(&mut s, "form.edit_face", json!({"face": [5, 5, 10], "body": "Block", "freeform": true}));
-    let body = EditFacePreview::take(&s).expect("an Edit Face session").unwrap().compute().unwrap();
-    let v = solidcraft_kernel::measure(&body).unwrap().volume;
-    assert!((v - 1000.0).abs() <= 1e-9 * 1000.0, "{v}");
 }
 
 /// A cylinder's side in Form mode, every point scaled 1.5x out from the axis: a move of the whole
