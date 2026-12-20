@@ -1466,23 +1466,16 @@ fn pass(
         Vec::new()
     };
     if !corners.is_empty() && turned_corner_test() != TurnedCornerTest::NotTried {
-        // Everything the turned pass may leave behind besides `b` (which it rolls back): what
-        // stopped, the session note, the faces logged as made and the trim's notes. A discarded
-        // turned pass leaves none of it to the pass below.
-        let (given, note) = (stopped.clone(), crate::session::note());
-        let (log, trim) = (k.blend_face_log.clone(), p.trim.noted());
-        match crate::attempts::run_nested("ops.pass.turning_corner_sphere_seams", || {
-            pass_turning_corner_seams(k, b, p.clone(), stopped, corners)
-        }) {
-            Ok(Ok(made)) => return Ok(Ok(made)),
-            Err(e) if e.is_cancelled() => return Err(e),
-            // the turned pass refused or failed: the pass as below, on `b` as it was
-            Ok(Err(_)) | Err(_) => {}
+        let trim = p.trim;
+        let kept = kept_or_put_back(k, stopped, trim, |k, stopped| {
+            crate::attempts::run_nested("ops.pass.turning_corner_sphere_seams", || {
+                pass_turning_corner_seams(k, b, p.clone(), stopped, corners)
+            })
+        })?;
+        if let Some(made) = kept {
+            return Ok(Ok(made));
         }
-        *stopped = given;
-        crate::session::note_back(note);
-        k.blend_face_log = log;
-        p.trim.note_back(trim);
+        // the turned pass refused or failed: the pass as below, on `b` as it was
     }
     if let [selected] = p.edges {
         if matches!(p.section, Section::Round(_))
@@ -1629,6 +1622,32 @@ fn pass_turning_corner_seams(
         },
         |r| matches!(r, Ok(Ok(_))),
     )
+}
+
+/// (T-7759) `attempt`'s result where it built; otherwise (it refused or failed, other than by
+/// cancellation) `None`, with everything an attempt may leave behind besides the body (which it
+/// rolls back itself) put back as it was before it: what stopped, the session note, the faces
+/// the kernel logged as made ([`with_made_faces`] reads them) and the trim's notes (a discarded
+/// `taken` would send a later failure to the untrimmed retry). A discarded attempt leaves none of
+/// it to the pass after it.
+fn kept_or_put_back<T, R>(
+    k: &mut Kernel,
+    stopped: &mut Stopped,
+    trim: &ConcaveTrim,
+    attempt: impl FnOnce(&mut Kernel, &mut Stopped) -> solidcore::Result<std::result::Result<T, R>>,
+) -> solidcore::Result<Option<T>> {
+    let (given, note) = (stopped.clone(), crate::session::note());
+    let (log, noted) = (k.blend_face_log.clone(), trim.noted());
+    match attempt(k, stopped) {
+        Ok(Ok(made)) => return Ok(Some(made)),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(Err(_)) | Err(_) => {}
+    }
+    *stopped = given;
+    crate::session::note_back(note);
+    k.blend_face_log = log;
+    trim.note_back(noted);
+    Ok(None)
 }
 
 /// How this crate's unit tests run [`pass_turning_corner_seams`]: as it is, discarded after it
