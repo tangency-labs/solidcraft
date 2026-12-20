@@ -595,3 +595,62 @@ fn a_hidden_body_in_another_frame_does_not_move_a_pick() {
         assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 11, "v": 2}), "{hidden} hidden: {r}");
     }
 }
+
+/// A knot edit `c` that is refused: its message.
+fn knots_refused(s: &mut Session, c: &str, p: Value) -> String {
+    match s.execute(c, &p) {
+        Ok(r) => panic!("{c} {p} was not refused: {r}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// #26034 step 4: knots inserted into the lens's wall (`lens`: u along the spline, degree 3 on
+/// the domain [0, 4]) are Boehm's insertion, so the surface does not move: two more points along
+/// u, a bound at roundoff, every edge held where it was or the seam, the volume 4880 mm³. Removing
+/// every removable knot then leaves the 7 × 2 net that holds the lens exactly (four even C2
+/// spans clamped: 4 + 3), whatever knots the extrusion wrote the wall on, with the volume and the
+/// face names as they were; a second removal has nothing left to take.
+#[test]
+fn the_lens_wall_s_knots_inserted_then_removed_come_back_to_seven_by_two() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let before = names(&mut s, "Lens");
+    let (u, v) = count(&mut s, "Lens", LENS_WALL);
+    let r = run(&mut s, "surface.insert_knot", json!({"face": LENS_WALL, "direction": "u", "value": 0.5, "times": 2}));
+    let face = &r["faces"][0];
+    assert_eq!(face["after"]["count"], json!({"u": u + 2, "v": v}), "{r}");
+    assert!(face["bound_mm"].as_f64().unwrap() <= 1e-9, "{r}");
+    assert!(r["edges"].as_array().unwrap().iter().all(|e| e["kind"] == "held" || e["kind"] == "seam"), "{r}");
+    assert!((volume(&s, "Lens") - 4880.0).abs() <= 1e-6, "{}", volume(&s, "Lens"));
+    let r = run(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "tolerance": 1e-6}));
+    assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 7, "v": 2}), "{r}");
+    assert!(r["faces"][0]["bound_mm"].as_f64().unwrap() <= 1e-6, "{r}");
+    assert!((volume(&s, "Lens") - 4880.0).abs() <= 1e-6, "{}", volume(&s, "Lens"));
+    assert_eq!(names(&mut s, "Lens"), before);
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (7, 2));
+    let why = knots_refused(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "tolerance": 1e-6}));
+    assert!(why.contains("none_removable"), "{why}");
+}
+
+/// #26034 step 4: a named knot comes out as it went in (0.5 inserted once along u and removed
+/// once: the count back, the bound at roundoff), and the refusals say why: a knot that is not one
+/// of the face's, a knot at the end of its vector, and a face on a rational surface (a revolve).
+#[test]
+fn a_named_knot_is_removed_and_the_refusals_name_their_cause() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let (u, _) = count(&mut s, "Lens", LENS_WALL);
+    run(&mut s, "surface.insert_knot", json!({"face": LENS_WALL, "direction": "u", "value": 0.5}));
+    let r = run(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "knots": [{"direction": "u", "value": 0.5}], "tolerance": 1e-6}));
+    assert_eq!(r["faces"][0]["after"]["count"]["u"], json!(u), "{r}");
+    assert!(r["faces"][0]["bound_mm"].as_f64().unwrap() <= 1e-9, "{r}");
+    let why =
+        knots_refused(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "knots": [{"direction": "u", "value": 0.25}], "tolerance": 1e-6}));
+    assert!(why.contains("(argument)"), "{why}");
+    let why = knots_refused(&mut s, "surface.insert_knot", json!({"face": LENS_WALL, "direction": "u", "value": 0.0}));
+    assert!(why.contains("(argument)"), "{why}");
+    let curve = spline(&mut s, json!("XY"), "Profile", json!([[10, 0], [14, 5], [12, 10]]), false);
+    run(&mut s, "surface.revolve", json!({"sketch": "Profile", "curves": [curve], "axis": "y", "angle": "90 deg", "body_name": "Turned"}));
+    let why = knots_refused(&mut s, "surface.insert_knot", json!({"body": "Turned", "face": [14, 5, 0], "direction": "u", "value": 0.5}));
+    assert!(why.contains("(rational)"), "{why}");
+}

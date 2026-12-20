@@ -51,7 +51,7 @@ pub enum RebuildFace {
 }
 
 /// `v` as a face to rebuild, as both the contract and the handler read it.
-fn rebuild_face(v: &Value) -> Option<RebuildFace> {
+pub(crate) fn rebuild_face(v: &Value) -> Option<RebuildFace> {
     if let Some(p) = params::vec3(v) {
         return Some(RebuildFace::Point(p));
     }
@@ -271,4 +271,161 @@ pub struct RebuildResult {
     pub tolerance_mm: f64,
     pub faces: Vec<RebuiltFace>,
     pub edges: Vec<RebuiltEdge>,
+}
+
+pub(crate) const FACE: &str = "`face` must be a point [x,y,z] on the face or {\"name\": its name}";
+pub(crate) const DIRECTION: &str = "`direction` must be \"u\" or \"v\" (the knot vector, as model.control_net reads them)";
+pub(crate) const VALUE: &str = "`value` must be a finite number on the face's own parameters, strictly inside its knots";
+pub(crate) const TIMES: &str = "`times` must be 1 to 16";
+pub(crate) const KNOTS: &str = "`knots` must list 1 to 64 knots, each {\"direction\": \"u\"|\"v\", \"value\": number, \"times\"?: 1 to 16}";
+
+/// The most knots one removal names.
+pub const MAX_KNOTS: usize = 64;
+
+/// The most times one knot is inserted or removed: a degree's most.
+pub const MAX_TIMES: u32 = MAX_DEGREE;
+
+/// A knot vector of a face's net.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum KnotAlong {
+    U,
+    V,
+}
+
+/// `v` as a knot vector's name, as both the contract and the handler read it.
+pub(crate) fn knot_along(v: Option<&Value>) -> Option<KnotAlong> {
+    match v?.as_str()? {
+        "u" => Some(KnotAlong::U),
+        "v" => Some(KnotAlong::V),
+        _ => None,
+    }
+}
+
+/// `v` as a knot value: a finite number.
+pub(crate) fn knot_value(v: Option<&Value>) -> Option<f64> {
+    v?.as_f64().filter(|x| x.is_finite())
+}
+
+/// `v` as how many times (absent or null: once), 1 to [`MAX_TIMES`].
+pub(crate) fn knot_times(v: Option<&Value>) -> Option<u32> {
+    match v {
+        None | Some(Value::Null) => Some(1),
+        Some(v) => v.as_u64().and_then(|n| u32::try_from(n).ok()).filter(|n| (1..=MAX_TIMES).contains(n)),
+    }
+}
+
+/// `v` as the knots of a removal (absent or null: every removable knot, `Some(empty)`), each
+/// `{direction, value, times?}`, 1 to [`MAX_KNOTS`] of them.
+pub(crate) fn net_knots(v: Option<&Value>) -> Option<Vec<(KnotAlong, f64, u32)>> {
+    let Some(v) = v.filter(|v| !v.is_null()) else { return Some(Vec::new()) };
+    let a = v.as_array().filter(|a| !a.is_empty() && a.len() <= MAX_KNOTS)?;
+    a.iter()
+        .map(|k| {
+            let o = k.as_object().filter(|o| o.keys().all(|key| ["direction", "value", "times"].contains(&key.as_str())))?;
+            Some((knot_along(o.get("direction"))?, knot_value(o.get("value"))?, knot_times(o.get("times"))?))
+        })
+        .collect()
+}
+
+/// The face of a knot edit, as the contract reads it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct KnotFace(pub RebuildFace);
+
+impl<'de> Deserialize<'de> for KnotFace {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        rebuild_face(&v).map(KnotFace).ok_or_else(|| D::Error::custom(whole(FACE)))
+    }
+}
+
+impl JsonSchema for KnotFace {
+    fn schema_name() -> Cow<'static, str> {
+        "KnotFace".into()
+    }
+
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let point = generator.subschema_for::<super::types::Point3>();
+        json_schema!({
+            "description": "The face: a point on it, or {\"name\": face name} (model.faces).",
+            "oneOf": [
+                point,
+                {"type": "object", "properties": {"name": {"type": "string", "minLength": 1, "maxLength": MAX_NAME}}, "required": ["name"], "additionalProperties": false}
+            ]
+        })
+    }
+}
+
+fn times<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    let v = Value::deserialize(d)?;
+    knot_times(Some(&v)).map(Some).ok_or_else(|| D::Error::custom(whole(TIMES)))
+}
+
+fn times_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": ["integer", "null"], "minimum": 1, "maximum": MAX_TIMES, "default": 1})
+}
+
+fn value<'de, D: Deserializer<'de>>(d: D) -> Result<f64, D::Error> {
+    let v = Value::deserialize(d)?;
+    knot_value(Some(&v)).ok_or_else(|| D::Error::custom(whole(VALUE)))
+}
+
+/// Insert a knot into one B-spline face's net: the same surface on more control points, its
+/// edges held. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct InsertKnotParams {
+    /// The body the face is on; else the body the pick finds.
+    #[serde(default, deserialize_with = "body")]
+    #[schemars(schema_with = "body_schema")]
+    pub body: Option<String>,
+    pub face: KnotFace,
+    /// The knot vector: `u` or `v`.
+    pub direction: KnotAlong,
+    /// The knot's value on the face's own parameters (model.control_net's `knots`), strictly
+    /// inside them.
+    #[serde(deserialize_with = "value")]
+    pub value: f64,
+    /// How many times (default 1); with the knot's multiplicity at most the degree that way.
+    #[serde(default, deserialize_with = "times")]
+    #[schemars(schema_with = "times_schema")]
+    pub times: Option<u32>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
+}
+
+/// One knot to remove.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct KnotToRemove {
+    pub direction: KnotAlong,
+    #[serde(deserialize_with = "value")]
+    pub value: f64,
+    #[serde(default, deserialize_with = "times")]
+    #[schemars(schema_with = "times_schema")]
+    pub times: Option<u32>,
+}
+
+/// Remove knots from one B-spline face's net within a tolerance: every knot the kernel removes
+/// within it (inspect.control_net_check's removable_knots) or the knots named, refused unless the
+/// kernel certifies the face within the tolerance. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct RemoveKnotsParams {
+    #[serde(default, deserialize_with = "body")]
+    #[schemars(schema_with = "body_schema")]
+    pub body: Option<String>,
+    pub face: KnotFace,
+    /// The knots to remove; absent: every knot removable within the tolerance.
+    #[serde(default)]
+    #[schemars(length(min = 1, max = 64))]
+    pub knots: Option<Vec<KnotToRemove>>,
+    /// How far the face may move at any point: a length, a bare number in the design's unit,
+    /// greater than 0 and at most 100 mm.
+    pub tolerance: LengthExpr,
+    #[serde(default, deserialize_with = "continuity")]
+    #[schemars(schema_with = "continuity_schema")]
+    pub continuity: Option<RebuildContinuity>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: FeatureCommon,
 }

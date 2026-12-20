@@ -100,6 +100,7 @@ impl FeatureKind {
             | FeatureKind::SurfaceFair { .. }
             | FeatureKind::SurfaceRebuild { .. }
             | FeatureKind::SurfaceMorph { .. } => &["faces"],
+            FeatureKind::SurfaceInsertKnot { .. } | FeatureKind::SurfaceRemoveKnots { .. } => &["face"],
             FeatureKind::SplitFace { .. } => &["faces", "face_bodies", "tool"],
             FeatureKind::Split { .. } => &["tool", "tool_faces"],
             FeatureKind::SurfaceTrim { .. } => &["tool"],
@@ -145,7 +146,9 @@ impl FeatureKind {
             | FeatureKind::SheetSurfaceConvert { body, .. }
             | FeatureKind::SheetRecognize { body, .. }
             | FeatureKind::SurfaceRuled { body, .. }
-            | FeatureKind::SurfaceRebuild { body, .. } => Some(body.as_ref()),
+            | FeatureKind::SurfaceRebuild { body, .. }
+            | FeatureKind::SurfaceInsertKnot { body, .. }
+            | FeatureKind::SurfaceRemoveKnots { body, .. } => Some(body.as_ref()),
             FeatureKind::SurfaceUntrim { face, .. } | FeatureKind::Split { tool: Some(face), .. } => Some(face.body.as_ref()),
             _ => None,
         }

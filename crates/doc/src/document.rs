@@ -4218,6 +4218,37 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "NetContinuity::is_keep")]
         continuity: NetContinuity,
     },
+    /// A knot inserted into the net of the B-spline face at `face` of `body` (`surface.insert_knot`):
+    /// `value` (on the face's own parameters, as `model.control_net` reads its knots) added
+    /// `times` times to the knot vector along `direction`. The surface is the same, written on
+    /// more control points (Boehm's insertion), so the face moves only by rounding, within the
+    /// body's tolerance by the kernel's certified bound; every edge is held where it is. Refused
+    /// for a value not strictly inside its knot vector, past the degree's multiplicity, a trimmed,
+    /// rational or non-spline face.
+    SurfaceInsertKnot {
+        body: BodyName,
+        face: FacePick,
+        direction: KnotDirection,
+        value: f64,
+        #[serde(default = "one_time", skip_serializing_if = "is_one_time")]
+        times: u32,
+    },
+    /// Knots removed from the net of the B-spline face at `face` of `body`
+    /// (`surface.remove_knots`): with no `knots`, every knot the kernel removes within
+    /// `tolerance` (what `inspect.control_net_check` reports as removable knots), refused when
+    /// there is none; else those knots, each `times` times, refused unless the kernel certifies
+    /// the face within `tolerance` of where it was. The body's topology is kept, and the edges
+    /// are held or followed as Rebuild Surface's are; `continuity` as there.
+    SurfaceRemoveKnots {
+        body: BodyName,
+        face: FacePick,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        knots: Vec<NetKnot>,
+        #[walk(length = "Tolerance")]
+        tolerance: Expr,
+        #[serde(default, skip_serializing_if = "NetContinuity::is_keep")]
+        continuity: NetContinuity,
+    },
     /// Morph a solid or sheet body (or selected `faces` of it) by mapping a base reference surface
     /// (`base`, optional `base_face` pick) onto a target reference surface (`control`, optional
     /// `control_face` pick) (`surface.morph`).
@@ -4618,6 +4649,36 @@ impl NetContinuity {
     pub fn is_keep(&self) -> bool {
         *self == NetContinuity::Keep
     }
+}
+
+/// Which knot vector of a face's net a knot is in: the u knots or the v knots (as
+/// `model.control_net` reads them).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KnotDirection {
+    U,
+    V,
+}
+
+/// A knot of a face's net to remove (`FeatureKind::SurfaceRemoveKnots`): its knot vector, its
+/// value on the face's own parameters, and how many times.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetKnot {
+    pub direction: KnotDirection,
+    pub value: f64,
+    #[serde(default = "one_time", skip_serializing_if = "is_one_time")]
+    pub times: u32,
+}
+
+/// A knot inserted or removed once unless said otherwise.
+fn one_time() -> u32 {
+    1
+}
+
+/// Whether `times` is the default, once.
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's skip_serializing_if passes a reference
+fn is_one_time(times: &u32) -> bool {
+    *times == 1
 }
 
 /// How Extend continues a surface past its edges.
@@ -5935,6 +5996,8 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => "MatchFeature",
             FeatureKind::SurfaceFair { .. } => "FairFeature",
             FeatureKind::SurfaceRebuild { .. } => "RebuildFeature",
+            FeatureKind::SurfaceInsertKnot { .. } => "InsertKnotFeature",
+            FeatureKind::SurfaceRemoveKnots { .. } => "RemoveKnotsFeature",
             FeatureKind::SurfaceMorph { .. } => "MorphFeature",
             FeatureKind::Stitch { .. } => "StitchFeature",
             FeatureKind::Thicken { .. } => "ThickenFeature",
@@ -6056,6 +6119,8 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => "surface_match",
             FeatureKind::SurfaceFair { .. } => "surface_fair",
             FeatureKind::SurfaceRebuild { .. } => "surface_rebuild",
+            FeatureKind::SurfaceInsertKnot { .. } => "surface_insert_knot",
+            FeatureKind::SurfaceRemoveKnots { .. } => "surface_remove_knots",
             FeatureKind::SurfaceMorph { .. } => "surface_morph",
             FeatureKind::SurfaceTrim { .. } => "surface_trim",
             FeatureKind::SurfaceFillet { .. } => "surface_fillet",
@@ -6164,6 +6229,8 @@ impl FeatureKind {
             "MatchFeature" => "surface_match",
             "FairFeature" => "surface_fair",
             "RebuildFeature" => "surface_rebuild",
+            "InsertKnotFeature" => "surface_insert_knot",
+            "RemoveKnotsFeature" => "surface_remove_knots",
             "MorphFeature" => "surface_morph",
             "StitchFeature" => "stitch",
             "ThickenFeature" => "thicken",
@@ -6292,6 +6359,8 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => DefaultFeatureKind::Match,
             FeatureKind::SurfaceFair { .. } => DefaultFeatureKind::Fair,
             FeatureKind::SurfaceRebuild { .. } => DefaultFeatureKind::Rebuild,
+            FeatureKind::SurfaceInsertKnot { .. } => DefaultFeatureKind::InsertKnot,
+            FeatureKind::SurfaceRemoveKnots { .. } => DefaultFeatureKind::RemoveKnots,
             FeatureKind::SurfaceMorph { .. } => DefaultFeatureKind::Morph,
             FeatureKind::Stitch { .. } => DefaultFeatureKind::Stitch,
             FeatureKind::Thicken { .. } => DefaultFeatureKind::Thicken,
@@ -6539,6 +6608,8 @@ define_default_feature_kinds!(
     Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
     Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
     Rebuild => ("Rebuild", "feature_name.Rebuild", Some("cmd.surface_rebuild")),
+    InsertKnot => ("InsertKnot", "feature_name.InsertKnot", Some("cmd.surface_insert_knot")),
+    RemoveKnots => ("RemoveKnots", "feature_name.RemoveKnots", Some("cmd.surface_remove_knots")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),
     Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),
     Thicken => ("Thicken", "feature_name.Thicken", Some("cmd.surface_thicken")),

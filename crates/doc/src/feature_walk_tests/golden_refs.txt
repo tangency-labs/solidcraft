@@ -299,6 +299,10 @@ surface_fair
   remap_bodies: body
 surface_rebuild
   remap_bodies: body
+surface_insert_knot
+  remap_bodies: body
+surface_remove_knots
+  remap_bodies: body
 surface_morph
   remap_bodies: base, body, control
 unstitch

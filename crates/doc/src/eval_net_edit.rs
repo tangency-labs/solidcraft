@@ -1,10 +1,11 @@
-//! Evaluation of the control-net edits: Rebuild Surface (`FeatureKind::SurfaceRebuild`,
-//! `kernel::nets::edit_nets`). The body keeps its name, its faces, edges and their names: only
+//! Evaluation of the control-net edits: Rebuild Surface (`FeatureKind::SurfaceRebuild`), Insert
+//! Knot (`FeatureKind::SurfaceInsertKnot`) and Remove Knots (`FeatureKind::SurfaceRemoveKnots`),
+//! each one `kernel::nets::edit_nets`. The body keeps its name, its faces, edges and their names: only
 //! the surfaces of the picked faces, and the trims of the faces beside them, are made again.
 
 use super::*;
-use crate::{NetContinuity, NetCounts};
-use kernel::nets::{Continuity, EditLimits, FaceEdit, NetEdit, NetEditRefused};
+use crate::{KnotDirection, NetContinuity, NetCounts, NetKnot};
+use kernel::nets::{Continuity, EditLimits, FaceEdit, KnotTimes, NetDirection, NetEdit, NetEditRefused};
 
 /// The largest tolerance a rebuild takes, in mm: a refit that may move a face farther is not a
 /// rebuild of it.
@@ -107,6 +108,68 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
     // The kernel's history maps every face and edge to the one it was, so the body keeps its
     // names.
     let remade = mb.remade(mb.traced().then(rebuilt));
+    if let Some(slot) = st.bodies.get_mut(i) {
+        *slot = remade;
+    }
+    st.net_edits.insert(f.id, report);
+    Ok(())
+}
+
+/// The kernel's knot for the design's.
+fn knot(direction: KnotDirection, value: f64, times: u32) -> KnotTimes {
+    let along = match direction {
+        KnotDirection::U => NetDirection::U,
+        KnotDirection::V => NetDirection::V,
+    };
+    KnotTimes { along, value, times: times as usize }
+}
+
+/// A knot edit's refusal as the design's error, named by `what` (`Insert Knot`, `Remove Knots`):
+/// as [`refused`], with a bound past the tolerance said in millimetres beside the tolerance.
+fn knots_refused(what: &str, tol: f64) -> impl Fn(NetEditRefused) -> DocError + '_ {
+    move |why| match why {
+        NetEditRefused::Stopped(words) => DocError::Kernel(kernel::KernelError::Stopped(format!("{what}: {words}"))),
+        NetEditRefused::PastTolerance { face, bound } => DocError::Invalid(format!(
+            "{what}: the kernel can only certify face {face} within {bound:.3e} mm of where it was, past the tolerance of {tol} mm (past_tolerance)"
+        )),
+        why => DocError::Invalid(format!("{what}: {why} ({})", why.code())),
+    }
+}
+
+/// `SurfaceInsertKnot` and `SurfaceRemoveKnots`: the face of `body` at the feature's pick with
+/// its knots inserted or removed in place. An insertion moves the face by rounding only, so it is
+/// held to the body's own tolerance; a removal to the feature's.
+pub(super) fn eval_knots(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState) -> Result<()> {
+    let (what, body, face, edit, tolerance, continuity) = match &f.kind {
+        FeatureKind::SurfaceInsertKnot { body, face, direction, value, times } => {
+            ("Insert Knot", body, face, NetEdit::InsertKnots { knots: vec![knot(*direction, *value, *times)] }, None, NetContinuity::Keep)
+        }
+        FeatureKind::SurfaceRemoveKnots { body, face, knots, tolerance, continuity } => {
+            let knots: Option<Vec<KnotTimes>> =
+                (!knots.is_empty()).then(|| knots.iter().map(|k: &NetKnot| knot(k.direction, k.value, k.times)).collect());
+            ("Remove Knots", body, face, NetEdit::RemoveKnots { knots }, Some(tolerance), *continuity)
+        }
+        _ => return Err(DocError::Invalid("not a knot edit".into())),
+    };
+    let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+    let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+    let tol = match tolerance {
+        Some(t) => {
+            let tol = val(vals, t, Kind::Length)?;
+            if !(tol.is_finite() && tol > 0.0 && tol <= MAX_REBUILD_TOLERANCE_MM) {
+                return Err(DocError::Invalid(format!("{what}: the tolerance must be greater than 0 and at most 100 mm, not {tol}")));
+            }
+            tol
+        }
+        None => mb.body.tolerance(),
+    };
+    let fi = crate::appearance::one_face_at(&mb, face.0)
+        .map_err(|held| DocError::Invalid(format!("{what}: {}", crate::appearance::one_face_problem(body, face.0, &held))))?;
+    let limits = EditLimits { tolerance: tol, continuity: kernel_continuity(continuity) };
+    let (edited, report) = kernel::nets::edit_nets(&mb.body, &[FaceEdit { face: fi, edit }], &limits).map_err(knots_refused(what, tol))?;
+    // The kernel's history maps every face and edge to the one it was, so the body keeps its
+    // names.
+    let remade = mb.remade(mb.traced().then(edited));
     if let Some(slot) = st.bodies.get_mut(i) {
         *slot = remade;
     }

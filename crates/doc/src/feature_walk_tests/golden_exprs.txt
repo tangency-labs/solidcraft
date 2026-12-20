@@ -701,6 +701,11 @@ surface_rebuild
   inputs:
     Tolerance = srebuild.tolerance (Length)
   expressions: srebuild.tolerance
+surface_insert_knot
+surface_remove_knots
+  inputs:
+    Tolerance = sremk.tolerance (Length)
+  expressions: sremk.tolerance
 surface_morph
   inputs:
     Scale factor = smorph.scale (Unitless)
