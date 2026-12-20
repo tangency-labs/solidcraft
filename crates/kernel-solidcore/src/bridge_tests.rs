@@ -521,3 +521,49 @@ fn the_solid_of_two_cylinders_joined_by_a_blend_shells() {
     let grown = crate::offset_solid(&solid, 3.0, false).unwrap_or_else(|e| panic!("outward: {e}"));
     assert_eq!((grown.face_count(), grown.edge_count(), grown.vertex_count()), (5, 7, 4), "outward");
 }
+
+#[test]
+fn closed_chain_line_keeps_last_edge_parameter_at_seam() {
+    // 1. ChainLine::of stores the last edge's own end parameter on the closing sample.
+    let cyl = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let top = face_at(&cyl, Vec3::new(0.0, 0.0, 20.0));
+    let loop_chain = loop_of(&cyl, top);
+    let built = ChainLine::of(&cyl, &loop_chain).unwrap();
+    assert!(built.closed);
+    let prev = built.samples[built.samples.len() - 2];
+    let closing = built.samples[built.samples.len() - 1];
+    assert_eq!(closing.edge, prev.edge);
+    assert_eq!(closing.t, prev.t);
+
+    // 2. Two half-circle edges with distinct intervals [0, pi] and [pi, 2*pi] and a small
+    // closing gap (> 1e-12): evaluating at the seam must never interpolate t backwards from
+    // 2*pi toward 0 on the last edge.
+    let circle = solidcore_record::brep::Curve::Circle {
+        frame: solidcore_record::brep::Frame { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
+        radius: 1.0,
+    };
+    let pi = std::f64::consts::PI;
+    let tau = std::f64::consts::TAU;
+    let c0 = ExactCurve::read(&circle).unwrap();
+    let c1 = ExactCurve::read(&circle).unwrap();
+    let gap = 1e-5;
+    let p_start = Vec3::new(1.0, 0.0, 0.0);
+    let p_mid = Vec3::new(-1.0, 0.0, 0.0);
+    let p_end = Vec3::new(1.0, -gap, 0.0);
+    let line = ChainLine {
+        curves: vec![(c0, [0.0, pi]), (c1, [pi, tau])],
+        samples: vec![
+            Sample { p: p_start, s: 0.0, edge: 0, t: 0.0 },
+            Sample { p: p_mid, s: pi, edge: 0, t: pi },
+            Sample { p: p_mid, s: pi, edge: 1, t: pi },
+            Sample { p: p_end, s: tau - gap, edge: 1, t: tau - gap },
+            Sample { p: p_start, s: tau, edge: 1, t: tau - gap },
+        ],
+        closed: true,
+    };
+    let st = line.at(tau - 0.5 * gap).unwrap();
+    assert_eq!(st.edge, 1);
+    assert!(st.p.dist(p_start) < 1e-4, "seam teleported to {:?}", st.p);
+    let (_, dist) = line.nearest_with_distance(Vec3::new(1.0, -0.5 * gap, 0.0));
+    assert!(dist.unwrap() < 1e-4, "unexpected seam distance: {dist:?}");
+}

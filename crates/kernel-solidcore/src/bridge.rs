@@ -176,8 +176,8 @@ impl ChainLine {
             curves.push((c, [a, z]));
         }
         let closed = closes(r, chain);
-        if closed && let Some(first) = samples.first().copied() {
-            push(&mut samples, first.p, chain.len().saturating_sub(1), first.t);
+        if closed && let (Some(first), Some(last)) = (samples.first().copied(), samples.last().copied()) {
+            push(&mut samples, first.p, last.edge, last.t);
         }
         let line = ChainLine { curves, samples, closed };
         let total = line.length();
@@ -204,7 +204,7 @@ impl ChainLine {
         let (lo, hi) = (self.samples.get(hi - 1).ok_or_else(fail)?, self.samples.get(hi).ok_or_else(fail)?);
         let span = hi.s - lo.s;
         // The zero-length join between two edges: the end of the edge it belongs to.
-        let t = if span > 1e-12 { lo.t + (hi.t - lo.t) * ((s - lo.s) / span).clamp(0.0, 1.0) } else { lo.t };
+        let t = if span > 1e-12 && lo.edge == hi.edge { lo.t + (hi.t - lo.t) * ((s - lo.s) / span).clamp(0.0, 1.0) } else { lo.t };
         Ok(Station { p: self.point(lo.edge, t)?, edge: lo.edge, t })
     }
 
