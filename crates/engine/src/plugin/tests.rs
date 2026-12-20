@@ -720,6 +720,23 @@ fn failing_shell(suppressed: bool) -> Value {
     json!({"feature": {"type": "shell", "name": "Thin", "faces": [[5, 5, 10]], "thickness": "6 mm", "suppressed": suppressed}})
 }
 
+/// A `sketch.edit` for a sketch that is not there first closes the open sketch, as it does from a
+/// script, then fails. The plugin's run goes on and keeps that exit (#25682).
+#[test]
+fn a_failed_sketch_edit_keeps_the_exit_of_the_sketch_it_closed() {
+    let mut session = Session::default();
+    session.execute("sketch.create", &json!({"plane": "XY", "name": "Base"})).unwrap();
+    let base = session.active_sketch.unwrap();
+    let mut host = design_host(session);
+    host.begin_transaction().unwrap();
+    let refused = host.run_command("sketch.edit", &json!({"sketch": "Nope"}));
+    assert!(matches!(&refused, Err(HostError::CommandFailed { .. })), "{refused:?}");
+    assert_eq!(host.transaction.as_ref().unwrap().active_sketch, None, "the sketch stays closed");
+    assert_eq!(host.sketch_exits, vec![Some(base)]);
+    host.commit_transaction().unwrap();
+    assert_eq!(host.session.active_sketch, None);
+}
+
 /// A run whose only change is which component is active or which drawing is open keeps it.
 #[test]
 fn a_transaction_that_only_activates_or_opens_something_keeps_it() {
@@ -1268,7 +1285,7 @@ fn read_only_folder_allows_step_insert_but_refuses_file_writes() {
     assert!(inserted.is_ok(), "read-only insert should work: {inserted:?}");
     let output = read.join("forbidden.sc");
     let write = host.run_command("file.save_as", &json!({"path":output}));
-    assert!(matches!(&write, Err(HostError::CommandFailed { .. })), "the same grant cannot save files: {write:?}");
+    assert!(matches!(&write, Err(HostError::PermissionDenied { .. })), "the same grant cannot save files: {write:?}");
     assert!(!output.exists(), "no file was written under a read-only grant");
     let output = read.join("forbidden.stl");
     assert!(host.run_command("file.export_stl", &json!({"path":output})).is_err(), "export also requires write authority");
@@ -1324,7 +1341,7 @@ fn read_only_grant_refuses_step_split_to_files() {
     ] {
         let refused = host.run_command("file.insert_step", &split);
         assert!(
-            matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains(&format!("needs write access to {input_shown}"))),
+            matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains(&format!("needs write access to {input_shown}"))),
             "{split}: {refused:?}"
         );
     }
@@ -1388,7 +1405,7 @@ fn file_commands_name_files_in_granted_folders_by_the_grants_name() {
         for path in ["grant:outbox/nul.step", "grant:outbox/part.step:stream"] {
             let refused = host.run_command("file.export_step", &json!({"path": path}));
             assert!(
-                matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains("not allowed for this agent")),
+                matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains("not allowed for this agent")),
                 "{path}: {refused:?}"
             );
         }
@@ -1444,7 +1461,7 @@ fn link_commands_read_designs_in_granted_folders_by_the_grants_name() {
     assert_eq!(relinked["path"], json!(lib.join("other.sc").to_string_lossy()), "{relinked}");
 
     let outside = host.run_command("component.relink", &json!({"component":"Part","path":root.join("outside.sc")}));
-    assert!(matches!(&outside, Err(HostError::CommandFailed { .. })), "a design outside the folders is refused: {outside:?}");
+    assert!(matches!(&outside, Err(HostError::PermissionDenied { .. })), "a design outside the folders is refused: {outside:?}");
     let links = host.run_command("component.links", &json!({})).unwrap();
     assert_eq!(links["links"][0]["file"], json!(lib.join("other.sc").to_string_lossy()), "the refused relink changed nothing: {links}");
 
@@ -1569,7 +1586,7 @@ fn a_sensitive_command_is_refused_unless_granted_and_a_granted_file_command_sees
     save(&mut host, &granted.join("a.sc")).unwrap();
     assert!(granted.join("a.sc").is_file());
     let outside = save(&mut host, &root.join("outside.sc")).unwrap_err();
-    assert!(matches!(outside, HostError::CommandFailed { .. }), "{outside}");
+    assert!(matches!(outside, HostError::PermissionDenied { .. }), "{outside}");
     assert!(!root.join("outside.sc").exists());
     std::fs::remove_dir_all(&root).unwrap();
 }
@@ -1984,6 +2001,95 @@ mod native {
         let refused = f.run(&mut s).unwrap_err().to_string();
         assert!(refused.contains("`Thin`"), "{refused}");
         assert_eq!(s.doc.to_json(), before, "a refused run changes nothing");
+    }
+
+    /// What a failed command is for the plugin that ran it (#25682): only its own error is
+    /// `command_failed`, which the plugin gets back; the others end the run.
+    #[test]
+    fn a_failed_commands_error_keeps_the_hosts_refusals() {
+        let denied = HostError::PermissionDenied { permission: "storage of plugin other".into() };
+        let error = |e: EngineError, refused_path: bool| command_error("storage.get", e, refused_path);
+        assert_eq!(error(EngineError::Plugin(denied.clone()), false), denied, "a typed host refusal stays");
+        assert!(matches!(error(EngineError::Refused { cmd: "solid.box".into(), reason: "no".into() }, false), HostError::PermissionDenied { .. }));
+        assert_eq!(error(EngineError::Cancelled("solid.box".into()), false), HostError::Cancelled);
+        assert!(matches!(error(EngineError::Other("outside".into()), true), HostError::PermissionDenied { .. }), "a refused path");
+        let own = error(EngineError::BadParams { cmd: "model.faces".into(), msg: "no body `Nope`".into() }, false);
+        assert!(matches!(own, HostError::CommandFailed { .. }), "{own:?}");
+        let nested = HostError::CommandFailed { command: "model.faces".into(), reason: "no body".into() };
+        assert!(matches!(error(EngineError::Plugin(nested), false), HostError::CommandFailed { .. }));
+    }
+
+    /// A command that refuses its own input comes back to the plugin as an error, and the run
+    /// goes on and commits (#25682): a read (`model.faces` for a body that is not there) and an
+    /// edit that is undone (a shell too thick for its box), each followed by the plugin's box.
+    #[test]
+    fn a_plugin_run_goes_on_after_a_command_refuses_its_input() {
+        let f = Fixture::new("call $box");
+        let mut m = manifest();
+        m["runtime"]["commands"] = json!(["solid.box", "solid.shell", "model.faces"]);
+        std::fs::write(f.0.join("sample/plugin.json"), m.to_string()).unwrap();
+        let shell = r#"{"body":"S","faces":[[20,15,10]],"thickness":20,"name":"Sh"}"#;
+        for (command, args) in [("model.faces", r#"{"body":"Nope"}"#), ("solid.shell", shell)] {
+            let refused = format!("i32.const 2048 i32.const {} i32.const 2560 i32.const {} i32.const 0 call $run", command.len(), args.len());
+            let segments = format!("(data (i32.const 2048) \"{command}\") (data (i32.const 2560) \"{}\")", args.replace('"', r"\22"));
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", &format!("      {refused}\n      call $box\n"))
+                .replace("(data (;2;) (i32.const 2048) \"file.export\")", &segments);
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"length": 40, "width": 30, "height": 10, "body_name": "S"})).unwrap();
+            let run = f.run(&mut s).unwrap_or_else(|e| panic!("{command}: {e}"));
+            assert_eq!(s.doc.features.len(), 2, "{command}: the box S and the plugin's box: {run}");
+            assert!(s.doc.find_feature("Sh").is_none(), "{command}: the refused shell left nothing behind");
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{command}");
+        }
+    }
+
+    /// A plugin granted `plugin` runs an installed plugin by name (`plugin.run` with `named`).
+    /// When that run is refused a permission (a folder it was not granted, a write from a read
+    /// entry), the refusal ends the calling plugin's run too, even though the caller handles the
+    /// error and goes on to make its box (#25682).
+    #[test]
+    fn a_named_run_refused_a_permission_ends_the_run_of_the_plugin_that_called_it() {
+        let f = Fixture::new("call $box");
+        let mut s = Session::default();
+        let mut inner = manifest();
+        inner["id"] = json!("inner");
+        inner["runtime"]["permissions"] = json!({"files":[{"name":"project","read":true,"write":true}]});
+        let mut read_entry = inner.clone();
+        read_entry["runtime"]["entries"] = json!([{"name":"make","effect":"read","input_schema":{"type":"object"}}]);
+        let folder = json!({"folders":[{"name":"project","path":f.0,"read":true,"write":true}]});
+        for (inner, approve, refusal) in [(inner, json!({}), "files.write:project"), (read_entry, folder, "write-file")] {
+            let mut outer = manifest();
+            outer["runtime"]["commands"] = json!(["solid.box", "plugin.run"]);
+            outer["runtime"]["permissions"] = json!({"command_groups":["plugin"]});
+            std::fs::write(f.0.join("sample/plugin.json"), outer.to_string()).unwrap();
+            f.install(&mut s, json!({}));
+            let package = f.0.join("inner.zip");
+            let bytes =
+                solidcraft_io::safe_zip::write(&[("plugin.json", &serde_json::to_vec(&inner).unwrap()), ("plugin.wasm", &file_component(true))]);
+            std::fs::write(&package, bytes.unwrap()).unwrap();
+            s.execute("plugin.install", &json!({"path":package,"replace":true,"approve":approve})).unwrap();
+            let installed = s.plugin_state.packages["inner"].clone();
+            let approval = read_package(&installed).unwrap().approval;
+            // The caller ignores what its plugin.run returns and makes its box.
+            let args = json!({"path":installed,"approval":approval,"entry":"make","named":true}).to_string();
+            let call = format!("i32.const 2048 i32.const 10 i32.const 2560 i32.const {} i32.const 0 call $run", args.len());
+            let segments =
+                format!("(data (i32.const 2048) \"plugin.run\") (data (i32.const 2560) \"{}\")", args.replace('\\', r"\5c").replace('"', r"\22"));
+            let source = component_template()
+                .replace("      call $box\n      call $box\n", &format!("      {call}\n      call $box\n"))
+                .replace("(data (;2;) (i32.const 2048) \"file.export\")", &segments);
+            std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
+            f.install(&mut s, json!({"command_groups":["plugin"]}));
+            let error = f.run(&mut s).unwrap_err();
+            assert!(
+                matches!(error.host_error(), Some(HostError::PermissionDenied { permission }) if permission.contains(refusal)),
+                "{refusal}: {error}"
+            );
+            assert!(s.doc.features.is_empty(), "{refusal}: the caller's box was not kept");
+            assert!(!f.0.join("secret.txt").exists(), "{refusal}");
+        }
     }
 
     #[test]

@@ -641,7 +641,15 @@ pub fn groups(tab: &str, panel: &str) -> &'static [CommandGroup] {
             },
             CommandGroup {
                 label: "Bodies",
-                ids: &["solid.shell", "solid.combine", "solid.finger_joint", "solid.split_body", "solid.scale", "solid.remove"],
+                ids: &[
+                    "solid.shell",
+                    "solid.combine",
+                    "solid.finger_joint",
+                    "solid.split_body",
+                    "solid.parting_draft",
+                    "solid.scale",
+                    "solid.remove",
+                ],
             },
             CommandGroup { label: "Specialise", ids: &["sheet.convert", "solid.dogbone", "solid.tab_slot"] },
         ],
@@ -904,6 +912,17 @@ pub const SECTIONS: &[Section] = &[
     // opening the four choices, its icon the one chosen.
     Section { tab: ASSEMBLE_MODE_TAB, panel: "DRAG", promoted: 1, ids: &["assembly.drag_scope"] },
     Section { tab: ASSEMBLE_MODE_TAB, panel: "FINISH ASSEMBLE", promoted: 2, ids: &["assemble.finish", "assemble.cancel"] },
+    // The tab a Form opens while it is edited (`environment::Form`): the cage tools, and Finish
+    // and Cancel pinned at the right as on SKETCH. The buttons start the Form panel's own tools
+    // (`forms_prototype::start_from_header`).
+    Section {
+        tab: crate::environment::FORM_TAB,
+        panel: "EDIT",
+        promoted: 4,
+        ids: &["form.prototype.insert_edge", "form.prototype.insert_points", "form.prototype.weld", "form.prototype.unweld"],
+    },
+    Section { tab: crate::environment::FORM_TAB, panel: "SYMMETRY", promoted: 1, ids: &["form.prototype.make_symmetric"] },
+    Section { tab: crate::environment::FORM_TAB, panel: "FINISH FORM", promoted: 2, ids: &["form.prototype.commit", "form.prototype.close"] },
     Section {
         tab: "INSERT",
         panel: "FILES",
@@ -1247,6 +1266,9 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("drawing.view.section.planned", "Section View"),
     ("document.units", "Units"),
     ("explode.create", "Explode"),
+    ("form.prototype.insert_edge", "Insert Edge"),
+    ("form.prototype.insert_points", "Insert Point"),
+    ("form.prototype.make_symmetric", "Symmetric"),
     ("frame.rotate_member", "Rotate"),
     ("frame.trim", "Trim"),
     ("generator.insert", "Ordering Code"),
@@ -2394,7 +2416,9 @@ mod tests {
         assert_eq!(panels("DRAWING REVIEW"), ["CHANGES", "REVISION", "OUTPUT"]);
         let (tables, _) = layout("DRAWING PARTS", "TABLES", &specs).unwrap();
         assert_eq!(tables.iter().map(|command| command.id).collect::<Vec<_>>(), ["drawing.revision_table", "drawing.table.edit.planned"]);
-        assert!(tables.iter().all(|command| command.planned.is_some() && !command.info(&h.app.session).enabled));
+        // Revision Table works; Edit Table is still to come.
+        assert!(tables.iter().skip(1).all(|command| command.planned.is_some() && !command.info(&h.app.session).enabled));
+        assert!(tables.first().is_some_and(|command| command.planned.is_none()));
         h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
         h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
@@ -2564,6 +2588,7 @@ mod tests {
                 "solid.combine",
                 "solid.finger_joint",
                 "solid.split_body",
+                "solid.parting_draft",
                 "solid.scale",
                 "solid.remove",
                 "sheet.convert",

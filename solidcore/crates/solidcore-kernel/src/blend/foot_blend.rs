@@ -126,6 +126,11 @@ const PROVED_LEG_STEPS: usize = 16;
 /// the leg. Chosen with [`PROVED_LEG_STEPS`]: ten halvings reach it.
 const PROVED_LEG_BRACKET: f64 = 1e-3;
 
+/// How many steps [`FootBlend::angle_range`] reads the angle at along the joint. Round a whole
+/// saddle a step is under 6 degrees of the tube, where an extreme reads short by under a
+/// thousandth of its swing (`1 - cos(3 degrees)`). Chosen for that, not derived from the faces.
+pub const ANGLE_SAMPLES: u32 = 64;
+
 /// One support of a foot blend: its surface, the face it is on the part (where the blend was
 /// made from one), and the face's side.
 #[derive(Debug, Clone)]
@@ -948,7 +953,52 @@ impl FootBlend {
     /// Native invalid input for a support the middle of the leader does not lie on, or with no
     /// normal there; those of the evaluations.
     pub fn middle_angle(&self, k: &Kernel) -> Result<f64> {
-        let (root, tangent) = self.root_at(k, self.interval.evaluate(0.5))?;
+        self.angle_at(k, self.interval.evaluate(0.5))
+    }
+
+    /// The least and the greatest angle (radians) between the two supports along the joint,
+    /// each with the root it is read at, least first: [`FootBlend::angle_at`] at
+    /// [`ANGLE_SAMPLES`] stations evenly over the leader's interval, ends included. Round a
+    /// tube on a tube (a saddle) the angle changes all the way round. (not upstream, #24180
+    /// W20.)
+    ///
+    /// shortcut: sampled, not enclosed, so an extreme between two stations reads up to its
+    /// change over one step short; enclose it if the reading ever refuses or sizes a bead.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::angle_at`].
+    pub fn angle_range(&self, k: &Kernel) -> Result<[(f64, Point3); 2]> {
+        let mut range: Option<[(f64, Point3); 2]> = None;
+        for i in 0..=ANGLE_SAMPLES {
+            let t = self
+                .interval
+                .evaluate(f64::from(i) / f64::from(ANGLE_SAMPLES));
+            let angle = self.angle_at(k, t)?;
+            let (root, _) = self.root_at(k, t)?;
+            range = Some(match range {
+                None => [(angle, root); 2],
+                Some([least, most]) => [
+                    if angle < least.0 {
+                        (angle, root)
+                    } else {
+                        least
+                    },
+                    if angle > most.0 { (angle, root) } else { most },
+                ],
+            });
+        }
+        range.ok_or_else(|| defect("an angle range read at no station"))
+    }
+
+    /// The angle (radians) between the two supports at the leader's parameter `t`, as
+    /// [`FootBlend::middle_angle`] reads it at the middle.
+    ///
+    /// # Errors
+    ///
+    /// As [`FootBlend::middle_angle`]'s, at `t`.
+    pub fn angle_at(&self, k: &Kernel, t: f64) -> Result<f64> {
+        let (root, tangent) = self.root_at(k, t)?;
         let mut into = [Vec3::ZERO; 2];
         for (slot, side) in into.iter_mut().zip(&self.sides) {
             let domain = side.surface.natural_uv_domain_with_nurb(k)?;
@@ -2321,6 +2371,88 @@ impl FootBlend {
         self.toes_held(k, Toes::One(target), legs, within, ends, excused, false)
     }
 
+    /// Whether both toes at the legs `legs` lie on their faces of `target` at the leader's
+    /// parameter `t`, with square ends: the station's feet from the root's direction alone
+    /// ([`FootBlend::try_station`] with no station before it), each classified on its face as
+    /// [`FootBlend::toes_on_faces`] classifies them (a foot past a periodic support's seam
+    /// moved into the domain first; a toe off its face but on a face that continues its
+    /// surface past a split holds there, [`FootBlend::onward`]). A station where a support
+    /// gives no toe at its leg is off; one not made otherwise (a solve that does not converge
+    /// from the root alone) holds, left to the build as [`FootBlend::toes_on_faces`] leaves
+    /// it; a support with no face holds. `target` is left as it came in.
+    ///
+    /// (not upstream, #24180 W20: a fillet weld round a tube on a tube stops where its leg
+    /// runs off its face, `solidcore_blend::blend::weld_bead::bead_stretches`.)
+    ///
+    /// # Errors
+    ///
+    /// Native invalid input for a leg that is not finite and positive; those of the station's
+    /// evaluation and of the classification.
+    pub fn toes_on_faces_at(
+        &self,
+        k: &Kernel,
+        target: &mut Brep,
+        legs: [f64; 2],
+        t: f64,
+    ) -> Result<bool> {
+        self.toes_at(k, Toes::One(target), legs, t)
+    }
+
+    /// [`FootBlend::toes_on_faces_at`] with each support's face on its own body (support `i`'s
+    /// face a face of `targets[i]`, as [`FootBlend::of_faces`] makes them), with the same rule
+    /// for a station not made: no toe at the leg is off, any other miss holds. Each target is
+    /// left as it came in; the caller passes standing copies
+    /// ([`Brep::clone_standing_for_self`]), as [`FootBlend::toes_on_bodies`] classifies on.
+    ///
+    /// (not upstream, #24180 W20: a fillet weld round a branch tube on a main tube, two parts,
+    /// stops where its leg runs off its face, `solidcore_blend::blend::weld_bead::joint_stretches`.)
+    ///
+    /// # Errors
+    ///
+    /// Those of [`FootBlend::toes_on_faces_at`].
+    pub fn toes_on_bodies_at(
+        &self,
+        k: &Kernel,
+        targets: [&mut Brep; 2],
+        legs: [f64; 2],
+        t: f64,
+    ) -> Result<bool> {
+        self.toes_at(k, Toes::Two(targets), legs, t)
+    }
+
+    /// [`FootBlend::toes_on_faces_at`] on `targets`, one body or two.
+    fn toes_at(&self, k: &Kernel, mut targets: Toes<'_>, legs: [f64; 2], t: f64) -> Result<bool> {
+        check_legs(legs)?;
+        // no toe at the leg is off; a station not made otherwise (a solve that does not
+        // converge from the root alone) is left to the build, as `toes_held` leaves it
+        let s = match self.try_station(k, t, legs, None)? {
+            Ok(s) => s,
+            Err(Miss::Foot {
+                kind: MissKind::NoToe,
+                ..
+            }) => return Ok(false),
+            Err(_) => return Ok(true),
+        };
+        for (i, side) in self.sides.iter().enumerate() {
+            let (Some(face), Some(&uv), Some(&foot), Some(target)) =
+                (side.face, s.uv.get(i), s.feet.get(i), targets.get(i))
+            else {
+                continue;
+            };
+            let domain = side.surface.natural_uv_domain_with_nurb(k)?;
+            let periods = periods_of(k, &side.surface, &domain)?;
+            if face_holds(k, target, face, wrapped(&domain, periods, uv))? {
+                continue;
+            }
+            let onward = self.onward(k, target, face, legs)?;
+            let onward = with_holes(k, target, &onward)?;
+            if !held_on_any(k, target, &onward, foot)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// [`FootBlend::toes_on_faces`] with each support's face on its own body (support `i`'s
     /// face a face of `targets[i]`, as [`FootBlend::of_faces`] makes them: two bodies, or the
     /// same one twice), and the strip
@@ -3233,9 +3365,14 @@ impl FootBlend {
     ///   stations `t*` reaches, the edge's points widened by the edge's and the face's
     ///   tolerances, with at least one box over those stations ([`FootBlend::strip_cover`]: the
     ///   chains' boxes, every point of the strip from the root to the toe in one of them); or
-    ///   `t*` is in an end's margin. The edge's points taken `pad` about its curve have their
-    ///   stations within `t*`'s widened by `pad |e′| / |g_t|` (the mean value form of `g` in
-    ///   `t`): the enclosure's boxes over those are asked.
+    ///   `t*` is in an end's margin. On the joint's own edge (its curve the leader itself) a
+    ///   pair is cleared too where the box of `e′` over the hull of its two pieces has a
+    ///   positive product with `e′` over the joint's piece: `(e(τ) − e(t))·e′(t)` is then zero
+    ///   at `τ = t` only, the root, and a point within `pad` of the curve is at most
+    ///   `pad (1 + |m| |e′| / (m·e′))` from its station's root, which must be under `η` too
+    ///   (else the pair is proved as any other edge's). The edge's points taken `pad` about
+    ///   its curve have their stations within `t*`'s widened by `pad |e′| / |g_t|` (the mean
+    ///   value form of `g` in `t`): the enclosure's boxes over those are asked.
     ///
     /// Each span's band's points on the strip are one connected piece (one point at each `t` and
     /// distance, [`FootBlend::prove_chain`]), on the face's surface: with no boundary in it and
@@ -3438,6 +3575,8 @@ impl FootBlend {
             let cn = NurbsCurve::of(&form)?;
             let (knots, _) = form.knots(None)?;
             let range = edge::interval(target, e)?;
+            // the joint's own edge: its curve the leader itself, its points the root's
+            let on_joint = cn == joint;
             // the edge is on the face's surface only to the edge's and the face's tolerances:
             // its points are taken that far about its curve against the strip's enclosure
             let pad = edge::tolerance(target, e)? + face_tolerance;
@@ -3445,6 +3584,26 @@ impl FootBlend {
             let pair = |ep: [f64; 2], jp: [f64; 2], span: [f64; 2]| -> Result<StripPair> {
                 let [ta, tb] = jp;
                 let [ua, ub] = ep;
+                // the joint's own edge: a point `e(τ)` is in the station plane of `t` where
+                // `g = (e(τ) − e(t))·e′(t) = 0`, and `g = (τ − t) m·e′(t)` with `m` the mean of
+                // `e′` between `t` and `τ`, inside the box of `e′` over the hull of the two
+                // pieces. Where that box's product with `e′` over the joint's piece is
+                // positive, `g` is zero only at `τ = t`, where the point is the root itself
+                // (`|w| = 0 < η`); a point taken `pad` about the curve is within the bound
+                // below of its root, so where that is under `η` no point of the pair is in the
+                // band. Without it the pairs
+                // along the diagonal `τ ≈ t` were halved until `|w|` fell under `η`: some 30000
+                // pairs of a bead round a rod, against at most a few hundred for any other edge
+                if on_joint {
+                    let hull = Ivl::new(ua.min(ta), ub.max(tb));
+                    let over_hull = curve_derivs_over(&joint, hull, 1, None)?;
+                    let over_piece = curve_derivs_over(&joint, Ivl::new(ta, tb), 1, None)?;
+                    if let (Some(&m), Some(&d)) = (over_hull.get(1), over_piece.get(1)) {
+                        if joint_pair_clears(m, d, pad, eta) {
+                            return Ok(StripPair::Clear);
+                        }
+                    }
+                }
                 let um = 0.5 * (ua + ub);
                 let o = curve.evaluate_point(k, um)?;
                 let about = [o.x, o.y, o.z];
@@ -6598,8 +6757,8 @@ fn net_in_plane(net: &BSplineSurface, plane: &crate::surface::plane::Plane, eps:
 #[cfg(test)]
 mod tests {
     use super::{
-        foot_on_cell, least_bound, on_rim, part_bound, toe_bound_over, wrapped, ArcBound,
-        BoundPiece, BoundSide, Ft, PiecePath, StripCover,
+        foot_on_cell, joint_pair_clears, least_bound, on_rim, part_bound, strip_margin,
+        toe_bound_over, wrapped, ArcBound, BoundPiece, BoundSide, Ft, PiecePath, StripCover,
     };
     use crate::blend::fillet_section::certificate::NurbsCurve;
     use crate::blend::fillet_section::interval::Ivl;
@@ -6608,6 +6767,39 @@ mod tests {
     use crate::geom::extent2d::Extent2d;
     use crate::geom::vector2d::Point2;
     use crate::math::det;
+
+    /// A pair of the joint's own edge is cleared without the generic proof only where a point
+    /// taken the pad about the curve is still within the band's margin `η` of its root:
+    /// `pad (1 + |m| |e′| / (m·e′)) < η`. A straight joint (`m = e′ = x`) with an edge's pad of
+    /// `1e-4` clears at a leg of 1 (`η = 0.01`); a loose imported edge (pad `1e-3`) at a leg of
+    /// 0.01 (`η = 1.25e-3`) does not (reach `2e-3`), nor does a joint whose `e′` turns over the
+    /// hull (`m·e′ ≥ 0.2`, `|m| ≈ 1.4`: reach `8 pad`) at a pad of `2e-4` on that leg, though it
+    /// does on the leg of 1. A box with `m·e′` not positive never clears.
+    #[test]
+    fn a_joint_pair_is_cleared_only_where_the_pad_stays_inside_the_band() {
+        let at = |v: f64| Ivl::new(v, v);
+        let x = V3 {
+            x: at(1.0),
+            y: at(0.0),
+            z: at(0.0),
+        };
+        assert!(joint_pair_clears(x, x, 1e-4, strip_margin(1.0)));
+        assert!(joint_pair_clears(x, x, 1e-3, strip_margin(1.0)));
+        assert!(!joint_pair_clears(x, x, 1e-3, strip_margin(0.01)));
+        let turning = V3 {
+            x: Ivl::new(0.2, 1.0),
+            y: Ivl::new(0.0, 0.98),
+            z: at(0.0),
+        };
+        assert!(joint_pair_clears(turning, x, 2e-4, strip_margin(1.0)));
+        assert!(!joint_pair_clears(turning, x, 2e-4, strip_margin(0.01)));
+        let across = V3 {
+            x: Ivl::new(-0.1, 1.0),
+            y: at(1.0),
+            z: at(0.0),
+        };
+        assert!(!joint_pair_clears(across, x, 0.0, strip_margin(1.0)));
+    }
 
     /// The strip's enclosure clears an edge's points only where they lie farther than the pad
     /// (the edge's and the face's tolerances) and the form's distance from the support
@@ -7790,6 +7982,27 @@ type Centred = (
     crate::blend::fillet_section::series::V3<Ivl>,
     crate::blend::fillet_section::series::V3<Ivl>,
 );
+
+/// Whether a pair of the joint's own edge holds no point of the strip's band
+/// ([`FootBlend::strip_off_faces`]): `m` the box of `e′` over the hull of the two pieces,
+/// `d` the box of `e′` over the joint's piece, `pad` how far the edge's points are taken about
+/// its curve and `eta` the band's margin. Where `m·d > 0`, `(e(τ) − e(t))·e′(t)` is zero at
+/// `τ = t` only; a point `e(τ) + δ`, `|δ| ≤ pad`, in `t`'s station plane has
+/// `|τ − t| ≤ pad |d| / (m·d)` and so lies within `pad (1 + |m| |d| / (m·d))` of the root,
+/// which must be under `eta` (else the generic proof looks at the pair).
+fn joint_pair_clears(
+    m: crate::blend::fillet_section::series::V3<Ivl>,
+    d: crate::blend::fillet_section::series::V3<Ivl>,
+    pad: f64,
+    eta: f64,
+) -> bool {
+    let md = idot(m, d).lo;
+    if md <= 0.0 || !md.is_finite() {
+        return false;
+    }
+    let reach = pad * (1.0 + ivl_norm(m) * ivl_norm(d) / md) * (1.0 + 16.0 * f64::EPSILON);
+    reach < eta
+}
 
 /// `a . b` in intervals.
 fn idot(
