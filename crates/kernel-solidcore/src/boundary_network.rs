@@ -12,6 +12,7 @@
 //! general case: three or four sides, interior curves, 3D curves and edges.
 
 use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::network::guide::{self, GuideEnd, StraightGuide, align_guide_controls};
 use solidcore_ops::network::{
     self as ops_net, Beside, BoundaryCurve as OpsCurve, CurveId, EdgePiece, Family, Fitted, NetworkSurfaceRefusal, SourceRefusal,
 };
@@ -446,13 +447,6 @@ fn path_pieces(path: &PointPath) -> Result<Vec<(solidcore_record::brep::Curve, [
     Ok(out)
 }
 
-#[derive(Clone, Copy)]
-struct GuideEnd {
-    point: Vec3,
-    normal: Vec3,
-    curvature: Option<f64>,
-}
-
 /// Adapt the guide only at planar supports, as existing saved lofts request.
 pub fn adapt_boundary_guide(path: &PointPath, sections: &[BoundaryCurve<'_>]) -> Result<PointPath> {
     aligned_guide(path, sections, None)
@@ -475,7 +469,7 @@ fn crop_straight_guide(path: &PointPath, sections: &[BoundaryCurve<'_>]) -> Resu
         return Ok(None);
     }
     let (a, b) = (seg.start(), seg.end());
-    let Some(direction) = (b - a).normalized() else { return Ok(None) };
+    let Some(line) = StraightGuide::new(a, b) else { return Ok(None) };
     let Some(first) = sections.first() else { return Ok(None) };
     let Some(last) = sections.last() else { return Ok(None) };
     let crossing = |section: &BoundaryCurve<'_>| -> Result<Option<Vec3>> {
@@ -490,10 +484,11 @@ fn crop_straight_guide(path: &PointPath, sections: &[BoundaryCurve<'_>]) -> Resu
             let Some(edge) = body.record().edges.get(index) else { continue };
             // A rail running along an edge has no unique crossing.
             let param = solidcore_ops::curve::closest_point_over(edge.parameters(), edge.interval, hit.to, CROSS_TOLERANCE).ok().flatten();
-            let Some(tangent) = param.and_then(|hit| ExactCurve::read(edge.parameters()).ok()?.derivs(hit.parameter)?.1.normalized()) else {
+            let Some(tangent) = param.and_then(|hit| ExactCurve::read(edge.parameters()).ok()?.derivs(hit.parameter).map(|(_, tangent)| tangent))
+            else {
                 return Ok(None);
             };
-            if tangent.cross(direction).len() <= 1e-6 {
+            if !line.crosses(tangent) {
                 return Ok(None);
             }
             let at = Vec3::from(hit.from);
@@ -508,7 +503,7 @@ fn crop_straight_guide(path: &PointPath, sections: &[BoundaryCurve<'_>]) -> Resu
     if first.dist(last) <= CROSS_TOLERANCE {
         return Ok(None);
     }
-    let (from, to) = if (last - first).dot(direction) > 0.0 { (first, last) } else { (last, first) };
+    let (from, to) = line.ordered(first, last);
     if from.dist(a) <= CROSS_TOLERANCE && to.dist(b) <= CROSS_TOLERANCE {
         return Ok(None);
     }
@@ -551,18 +546,18 @@ fn aligned_guide(path: &PointPath, sections: &[BoundaryCurve<'_>], selected: Opt
                 }
                 let match_curvature = section.continuity == Continuity::G2;
                 let end = if let Some(pl) = plane {
-                    GuideEnd { point: p, normal: pl.x.cross(pl.y), curvature: match_curvature.then_some(0.0) }
+                    GuideEnd { point: p, normal: guide::plane_normal(pl.x, pl.y), curvature: match_curvature.then_some(0.0) }
                 } else {
                     let fail = || KernelError::Invalid(format!("{}: could not align the guide to the support face", section.label));
                     let beside = beside(&section.label, record, index, forward)?;
                     let surface = solidcore_ops::eval_surface::ExactSurface::new(&beside.surface).map_err(|_| fail())?;
                     let uv = surface.project(p, None, CROSS_TOLERANCE).ok_or_else(fail)?;
                     let (_, su, sv) = surface.derivs(uv[0], uv[1]).ok_or_else(fail)?;
-                    let normal = su.cross(sv).normalized().ok_or_else(fail)?;
+                    let normal = guide::unit_normal(su, sv).ok_or_else(fail)?;
                     let curvature = if match_curvature {
                         let rail = ExactCurve::read(curve).map_err(|_| fail())?;
                         let (_, tangent) = rail.derivs(interval[stop]).ok_or_else(fail)?;
-                        let direction = (tangent - normal * tangent.dot(normal)).normalized().ok_or_else(fail)?;
+                        let direction = guide::tangent_direction(tangent, normal).ok_or_else(fail)?;
                         Some(crate::fill::normal_curvature(&surface, uv, normal, direction)?)
                     } else {
                         None
@@ -631,24 +626,6 @@ fn adapt_guide_span(curve: solidcore_record::brep::Curve, support: GuideEnd, rev
     };
     align_guide_controls(points, support, reversed);
     guide_bezier(elevated)
-}
-
-/// Correct the endpoint derivatives without moving the endpoint. For degree d the speed is
-/// d|P1-P0|, and the normal acceleration after projecting P1 is d(d-1) times P2's height.
-fn align_guide_controls(points: &mut [[f64; 3]], support: GuideEnd, reversed: bool) {
-    let degree = points.len().saturating_sub(1);
-    let index = |offset: usize| if reversed { degree.saturating_sub(offset) } else { offset };
-    let Some(first) = points.get_mut(index(1)).filter(|_| degree >= 1) else { return };
-    let delta = Vec3::from(*first) - support.point;
-    let tangent = delta - support.normal * delta.dot(support.normal);
-    *first = (support.point + tangent).into();
-    if let Some(curvature) = support.curvature
-        && let Some(second) = points.get_mut(index(2)).filter(|_| degree >= 2)
-    {
-        let height = curvature * tangent.len2() * degree as f64 / (degree - 1) as f64;
-        let delta = Vec3::from(*second) - support.point;
-        *second = (Vec3::from(*second) + support.normal * (height - delta.dot(support.normal))).into();
-    }
 }
 
 fn guide_bezier(curve: solidcore_record::brep::Curve) -> Result<PathSeg> {
