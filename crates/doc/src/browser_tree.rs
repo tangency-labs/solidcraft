@@ -1,16 +1,17 @@
 //! The browser's groups as a tree: how deep a group sits, who holds whom, and pruning what a
 //! saved design says about the browser down to what still exists.
 use crate::document::{BROWSER_FOLDERS, BrowserEntry, BrowserGroup, Document, MAX_GROUP_NESTING};
+use crate::ids::ObjectId;
 use std::collections::{BTreeMap, BTreeSet};
 
 impl Document {
-    pub fn browser_group(&self, id: u64) -> Option<&BrowserGroup> {
+    pub fn browser_group(&self, id: ObjectId) -> Option<&BrowserGroup> {
         self.browser_groups.iter().find(|g| g.id == id)
     }
 
     /// The level of a group: 1 for a top-level group, 2 for a child of one, and so on. A chain
     /// that loops or runs past the limit counts as one level too deep.
-    pub fn group_level(&self, id: u64) -> usize {
+    pub fn group_level(&self, id: ObjectId) -> usize {
         let mut level = 0;
         let mut at = Some(id);
         while let Some(g) = at {
@@ -24,7 +25,7 @@ impl Document {
     }
 
     /// Whether `ancestor` is `id` or holds it, at any depth.
-    pub fn group_within(&self, id: u64, ancestor: u64) -> bool {
+    pub fn group_within(&self, id: ObjectId, ancestor: ObjectId) -> bool {
         let mut at = Some(id);
         for _ in 0..=MAX_GROUP_NESTING {
             match at {
@@ -37,8 +38,8 @@ impl Document {
     }
 
     /// How many levels the group and the groups under it take: 1 for a group with no child group.
-    pub fn group_height(&self, id: u64) -> usize {
-        fn height(d: &Document, id: u64, left: usize) -> usize {
+    pub fn group_height(&self, id: ObjectId) -> usize {
+        fn height(d: &Document, id: ObjectId, left: usize) -> usize {
             if left == 0 {
                 return 1;
             }
@@ -52,12 +53,12 @@ impl Document {
     /// groups it does not name (in creation order) go just after the last group it names, or
     /// first when it names none, so they sit above the items as they always have. Entries for
     /// groups that are not the holder's children are dropped.
-    pub fn ordered_entries(&self, component: u64, folder: &str, holder: Option<u64>) -> Vec<BrowserEntry> {
+    pub fn ordered_entries(&self, component: u64, folder: &str, holder: Option<ObjectId>) -> Vec<BrowserEntry> {
         let listed: &[BrowserEntry] = match holder {
             Some(g) => self.browser_group(g).map_or(&[], |g| &g.items),
             None => self.browser_order.get(&format!("{component}/{folder}")).map_or(&[], Vec::as_slice),
         };
-        let mine: Vec<u64> =
+        let mine: Vec<ObjectId> =
             self.browser_groups.iter().filter(|g| g.component == component && g.folder == folder && g.parent == holder).map(|g| g.id).collect();
         let mut out: Vec<BrowserEntry> = Vec::with_capacity(listed.len() + mine.len());
         for e in listed {
@@ -116,11 +117,7 @@ impl Document {
         if self.browser_groups == previous.browser_groups && self.browser_order == previous.browser_order {
             return false;
         }
-        let mut normalized = previous.clone();
-        normalized.browser_groups.clone_from(&self.browser_groups);
-        normalized.browser_order.clone_from(&self.browser_order);
-        normalized.next_id = self.next_id;
-        *self == normalized
+        self.same_apart_from(previous, &[crate::DesignPart::Browser])
     }
 
     /// What [`Document::browser_pruned`] depends on, cheaply: it can only find something to drop
@@ -161,14 +158,14 @@ impl Document {
         let mut groups = self.browser_groups.clone();
         let mut order = self.browser_order.clone();
         groups.retain(|g| component_exists(g.component) && BROWSER_FOLDERS.contains(&g.folder.as_str()));
-        let known: BTreeMap<u64, (u64, String)> = groups.iter().map(|g| (g.id, (g.component, g.folder.clone()))).collect();
-        let parents: BTreeMap<u64, Option<u64>> = groups
+        let known: BTreeMap<ObjectId, (u64, String)> = groups.iter().map(|g| (g.id, (g.component, g.folder.clone()))).collect();
+        let parents: BTreeMap<ObjectId, Option<ObjectId>> = groups
             .iter()
             .map(|g| (g.id, g.parent.filter(|p| *p != g.id && known.get(p).is_some_and(|(c, f)| *c == g.component && *f == g.folder))))
             .collect();
         // A loop, or a chain too deep, is cut at the group that makes it.
-        let too_deep = |id: u64| std::iter::successors(Some(id), |g| parents.get(g).copied().flatten()).nth(MAX_GROUP_NESTING).is_some();
-        let kept: BTreeMap<u64, Option<u64>> = parents.iter().map(|(id, p)| (*id, if too_deep(*id) { None } else { *p })).collect();
+        let too_deep = |id: ObjectId| std::iter::successors(Some(id), |g| parents.get(g).copied().flatten()).nth(MAX_GROUP_NESTING).is_some();
+        let kept: BTreeMap<ObjectId, Option<ObjectId>> = parents.iter().map(|(id, p)| (*id, if too_deep(*id) { None } else { *p })).collect();
         for g in &mut groups {
             g.parent = kept[&g.id];
         }
@@ -181,7 +178,8 @@ impl Document {
                 BrowserEntry::Item(k) => item_exists(&folder, component, k) && taken.insert((component, folder.clone(), k.clone())),
             });
         }
-        let top = |c: u64, folder: &str, id: u64| kept.get(&id) == Some(&None) && known.get(&id).is_some_and(|(kc, kf)| *kc == c && kf == folder);
+        let top =
+            |c: u64, folder: &str, id: ObjectId| kept.get(&id) == Some(&None) && known.get(&id).is_some_and(|(kc, kf)| *kc == c && kf == folder);
         order.retain(|key, list| {
             let Some((c, folder)) = key.split_once('/') else { return false };
             let Some(c) = c.parse::<u64>().ok().filter(|c| component_exists(*c)) else { return false };

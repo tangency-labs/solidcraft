@@ -99,7 +99,7 @@ fn rename_into_a_hidden_group_rebuilds_the_scene() {
     let mut app = app();
     // The group kept a body name after that body was removed from the design.
     std::sync::Arc::make_mut(&mut app.session.doc).browser_groups.push(BrowserGroup {
-        id: 42,
+        id: solidcraft_engine::doc::ids::ObjectId::numbered(42),
         name: "Hidden".into(),
         folder: "bodies".into(),
         items: vec![BrowserEntry::item("Panel")],

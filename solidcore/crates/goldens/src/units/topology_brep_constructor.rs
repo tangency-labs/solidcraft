@@ -1398,81 +1398,98 @@ fn builtin() -> Vec<(String, Script)> {
 #[cfg(test)]
 mod wr446_tests {
     use super::*;
-    use solidcore::topology::edgeuse::{p1 as eu1, p3 as eu3};
+    use solidcore::topology::brep::validation;
+    use solidcore::topology::edgeuse::p1 as eu1;
+    use solidcore::topology::loopuse::notify_ref;
 
-    /// The `[sum, weighted sum]` digest of each 256-entry block, as the golden stores an
-    /// integer array longer than 16.
-    fn digest(xs: &[i64]) -> Vec<[i64; 2]> {
-        xs.chunks(256)
-            .map(|b| {
-                let (mut sum, mut weighted) = (0i64, 0i64);
-                for (j, &x) in b.iter().enumerate() {
-                    sum = sum.wrapping_add(x);
-                    weighted = weighted.wrapping_add((j as i64 + 1).wrapping_mul(x));
+    /// The edge uses of `b` that hold a UV trim, and those without one whose
+    /// counter-clockwise neighbour (the edge use whose `cw` they are) holds one: the
+    /// trims upstream's pointer check would make (`sm_CheckEdgeuseGeometry` evaluates the
+    /// clockwise neighbour with `ok_to_make_uv_trim_curve`).
+    fn trims(b: &solidcore::topology::Brep) -> (Vec<String>, usize) {
+        let mut with = Vec::new();
+        let mut missing = 0;
+        for eu in b.edgeuses().ids().collect::<Vec<_>>() {
+            if eu1::uv_trim_curve(b, eu).unwrap().0.is_none() {
+                continue;
+            }
+            with.push(format!("{eu:?}"));
+            if let Some(cw) = b.edgeuse(eu).unwrap().cw {
+                if eu1::uv_trim_curve(b, cw).unwrap().0.is_none() {
+                    missing += 1;
                 }
-                [sum, weighted]
-            })
-            .collect()
+            }
+        }
+        (with, missing)
     }
 
-    /// WR-446: the three rows whose topology moved when `validation_does_not_make_uv_trims`
-    /// was retired. `EndShell(TRUE)`'s `ValidatePointers` no longer makes UV trims. The
-    /// body each case now builds, given the trims upstream's check made (for every edge
-    /// use with a trim, its clockwise neighbour's, evaluated at its end with
-    /// `ok_to_make_uv_trim_curve` as upstream passed it, until none is missing), dumps to
-    /// exactly the topology of the rows before the retirement (their digests below, from
-    /// `expected/topology.brep_constructor.jsonl` at the merge base). So the rows differ
-    /// only by the trims the check used to store, and the check no longer edits the body
-    /// it checks.
+    /// WR-446: the pointer check (`ValidatePointers`, run by `EndShell(TRUE)`) checks a
+    /// body and does not edit it, so it makes no UV trim. For every case of the unit that
+    /// builds a body, a second pointer check stores no new UV trim (the edge uses with one
+    /// are the same before and after); and the rows the WR-446 retirement moved
+    /// (`fan_four_shared_stitched`, `fan_three_shared_stitched`, `gen0011`) build bodies
+    /// where an edge use with a trim has a clockwise neighbour without one: upstream's
+    /// check would have made that trim at `EndShell`, so its absence is the check
+    /// leaving the body alone (the kernel's own `issue_891_tests` check the same on a
+    /// half disc).
     #[test]
-    fn validation_rows_differ_only_by_the_trims_the_check_made() {
-        let before: [(&str, &[[i64; 2]]); 3] = [
-            ("fan_four_shared_stitched", &[[1435, 242_487], [1827, 182_248]]),
-            ("fan_three_shared_stitched", &[[1340, 221_155], [539, 29821]]),
-            ("gen0011", &[[1339, 221_973], [540, 29816]]),
+    fn the_pointer_check_makes_no_uv_trims() {
+        // the cases that build no body (the malformed scripts the unit refuses on purpose,
+        // and deferred ones), exact: a new refusal or a fixed one fails the test
+        const UNBUILT: [&str; 10] = [
+            // a generated script the constructor refuses
+            "gen0002",
+            // the unit's malformed scripts (`malformed()`), refused on purpose
+            "empty",
+            "end_brep_without_start",
+            "calls_without_brep",
+            "start_vertex_without_brep",
+            "start_vertex_of_loop_without_brep",
+            "set_face_surface_without_face",
+            "square_no_curve_on_edge",
+            "square_null_3d_curve",
+            "square_curve_set_twice",
+        ];
+        // the built bodies the pointer check refuses (malformed scripts), exact
+        const CHECK_FAILED: [&str; 1] = [
+            // a malformed script whose square has no end loop: a missing topology link
+            "square_without_end_loop: InvalidInput",
         ];
         let ctx = CaseContext {
             root: crate::case::repo_root(),
             seeds: 16,
         };
-        let cases = Runner.cases(&ctx).unwrap();
-        for (name, old) in before {
-            let case = cases.iter().find(|c| c.name == name).unwrap();
-            let i: Inputs = case.parse().unwrap();
-            let s = script::decode(&i.script).unwrap();
+        let moved = ["fan_four_shared_stitched", "fan_three_shared_stitched", "gen0011"];
+        let (mut bodies, mut seen) = (0, 0);
+        let mut unbuilt = Vec::new();
+        let mut check_failed: Vec<String> = Vec::new();
+        for case in Runner.cases(&ctx).unwrap() {
+            let name = case.name.as_str();
+            let i: Inputs = case.parse().unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let s = script::decode(&i.script).unwrap_or_else(|e| panic!("{name}: {e:?}"));
             let (k, b, deferred) = constructor::build_brep(&s);
-            assert!(deferred.is_none(), "{name}: deferred");
-            let mut b = b.unwrap();
-            let bound = 4 * s.ops.len() + 16;
-            let ints = |t: Vec<f64>| t.into_iter().map(|x| x as i64).collect::<Vec<i64>>();
-            let now = ints(constructor::dump(&k, &b, bound).unwrap().0);
-            assert_ne!(digest(&now), old, "{name}: the row did not move");
-            let mut made = 0;
-            loop {
-                let mut missing = Vec::new();
-                for eu in b.edgeuses().ids().collect::<Vec<_>>() {
-                    if eu1::uv_trim_curve(&b, eu).unwrap().0.is_none() {
-                        continue;
-                    }
-                    if let Some(cw) = b.edgeuse(eu).unwrap().cw {
-                        if eu1::uv_trim_curve(&b, cw).unwrap().0.is_none() {
-                            missing.push(cw);
-                        }
-                    }
-                }
-                if missing.is_empty() {
-                    break;
-                }
-                for cw in missing {
-                    if eu1::uv_trim_curve(&b, cw).unwrap().0.is_none() {
-                        eu3::normalized_evaluate(&k, &mut b, cw, 1.0, true, false, true).unwrap();
-                        made += 1;
-                    }
-                }
+            let (Some(mut b), None) = (b, deferred) else {
+                // a case that builds no body is not judged: it must be on `UNBUILT`
+                unbuilt.push(name.to_string());
+                continue;
+            };
+            bodies += 1;
+            let (before, missing) = trims(&b);
+            if moved.contains(&name) {
+                seen += 1;
+                assert!(missing > 0, "{name}: every neighbour has its trim: the check made them");
             }
-            assert!(made > 0, "{name}: no trim to make");
-            let upstream = ints(constructor::dump(&k, &b, bound).unwrap().0);
-            assert_eq!(digest(&upstream), old, "{name}: {made} trims made");
+            // a check that fails still must not have stored a trim; which cases fail it is
+            // pinned by name below
+            if let Err(e) = validation::validate_pointers(&k, &mut b, None, 0, false, &notify_ref) {
+                check_failed.push(format!("{name}: {:?}", e.kind()));
+            }
+            let (after, _) = trims(&b);
+            assert_eq!(before, after, "{name}: the pointer check stored UV trims");
         }
+        assert_eq!(seen, moved.len(), "the moved rows ran");
+        assert_eq!(unbuilt, UNBUILT, "the cases that build no body are exactly the expected ones");
+        assert_eq!(check_failed, CHECK_FAILED, "the bodies the pointer check refuses are exactly the expected ones");
+        assert!(bodies > 100, "{bodies} bodies");
     }
 }

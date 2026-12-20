@@ -122,3 +122,19 @@ fn a_cylinder_foot_round_on_the_reported_six_section_loft_builds() {
     let body = &state.body("LoftBody").unwrap().body;
     assert!(body.validity().is_empty(), "{:?}", body.validity());
 }
+
+#[test]
+fn cylinder_top_to_offset_circle_adds_frustum_volume() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":10,"height":10,"body_name":"Cylinder"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane":"XY","offset":30}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":5}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.loft", json!({"sections":[{"body":"Cylinder","face":[0,0,10]},{"sketch":sketch,"profiles":[0]}],"operation":"join"}));
+    // Integrating pi*(R + (r-R)*z/h)^2 from 0 to h gives
+    // pi*h*(R² + R*r + r²)/3; R=10, r=5, h=20 mm.
+    let expected = std::f64::consts::PI * 20.0 * (100.0 + 50.0 + 25.0) / 3.0;
+    let added = volume(&mut s) - before;
+    assert!(rel(added, expected) < 1e-3, "{added} vs {expected}");
+}

@@ -3,7 +3,7 @@ use super::{
     Definition,
     support::{BoundaryBinding, BoundaryCoordinate, BoundarySupport},
 };
-use crate::kernel::form_curves::{continued_control, continued_control_within_roundoff, fitted_station, stations_agree};
+use crate::kernel::form_maths::{continued_control, continued_control_within_roundoff, fitted_station, stations_agree};
 use crate::{BodyName, DocError, ModelBody, ModelState, Result};
 use serde::{Deserialize, Serialize};
 use solidcraft_feature_forms::{
@@ -67,6 +67,10 @@ impl SupportRef {
         match self {
             Self::Face { body, .. } | Self::Wire { body, .. } => body,
         }
+    }
+    /// Whether both name the same face, wherever their picks are.
+    pub fn same_face(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Face { body: a, name: m, .. }, Self::Face { body: b, name: n, .. }) if a == b && m == n)
     }
     pub fn transform_picks(&mut self, matrix: &crate::Mat) {
         match self {

@@ -177,6 +177,27 @@ fn references_match_the_golden_record() {
     check_golden("golden_refs.txt", GOLDEN_REFS, &ref_record());
 }
 
+/// #31340: a face pick that keeps the body it was picked on (a split body's cut face, whose
+/// name both halves hold) names that body as a reference, so a copy and a rename rewrite it
+/// with the body; a face pick without one has no body to rewrite.
+#[test]
+fn a_face_picks_body_is_remapped_with_the_body() {
+    use crate::construct::GeoRef;
+    let face = |body: Option<&str>| {
+        Box::new(GeoRef::Face {
+            at: cad_values::Vec3::new(10.0, 20.0, 5.0),
+            name: Some("F2:section".into()),
+            body: body.map(|b| crate::BodyName(b.into())),
+        })
+    };
+    let mut kind =
+        FeatureKind::ConstructionPlane { plane: crate::PlaneRef::Midplane { a: face(Some("Body1 (1)")), b: face(None), old_frame: false } };
+    kind.remap_bodies(&BTreeMap::from([("Body1 (1)".into(), "Body1 (2)".into()), ("Other".into(), "Other (1)".into())]));
+    let FeatureKind::ConstructionPlane { plane: crate::PlaneRef::Midplane { a, b, .. } } = &kind else { panic!("a midplane") };
+    assert!(matches!(&**a, GeoRef::Face { body: Some(on), .. } if *on == "Body1 (2)"), "{a:?}");
+    assert!(matches!(&**b, GeoRef::Face { body: None, .. }), "{b:?}");
+}
+
 /// A whole-sheet cutter is a body reference, not a face pick. Copies and renames must
 /// rewrite that reference, and older face-tool designs must keep their saved shape.
 #[test]
@@ -321,6 +342,27 @@ fn a_conversion_without_bends_still_picks_its_first_face() {
         let kind: FeatureKind = serde_json::from_value(v).unwrap();
         assert_eq!(kind.face_points().len(), 2, "bends {bends}: both picked faces are face picks");
     }
+}
+
+/// An Edit Face's displacements are vectors in its body's frame: moved into a turned frame, they
+/// turn with it as its face pick moves, and the frame's shift does not move them.
+#[test]
+fn an_edit_faces_displacements_turn_with_its_frame() {
+    let v = serde_json::json!({"type": "edit_face", "body": "B", "face": [1.0, 2.0, 3.0],
+        "field": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]},
+            "vectors": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 2.0, 0.0]]},
+        "made_on": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}}});
+    let mut kind: FeatureKind = serde_json::from_value(v).unwrap();
+    // A quarter turn about X (y to z, z to -y), shifted by (5, 6, 7).
+    let quarter = [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, -1.0, 0.0, 0.0], [5.0, 6.0, 7.0, 1.0]];
+    kind.transform_geometry(&quarter);
+    let FeatureKind::EditFace { face, field, .. } = &kind else { panic!("not an Edit Face") };
+    let want = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 2.0]];
+    for (got, want) in field.vectors.iter().zip(want) {
+        assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-12), "{got:?}, want {want:?}");
+    }
+    let pick = [face.0.x, face.0.y, face.0.z];
+    assert!(pick.iter().zip([6.0, 3.0, 9.0]).all(|(g, w)| (g - w).abs() < 1e-12), "the pick moves with the frame: {pick:?}");
 }
 
 /// A Morph's projection direction is a direction of the model: moved into a turned frame (a

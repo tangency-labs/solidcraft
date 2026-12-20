@@ -67,6 +67,74 @@ fn a_copy_with_another_solid_makes_its_own_meshes() {
     assert_eq!(m.triangles.len(), other.mesh(&crate::MeshTolerance::chord(0.5)).unwrap().triangles.len());
 }
 
+#[test]
+fn cylinder_end_at_finds_both_ends_without_tessellating() {
+    let base = Vec3::new(1.0, 2.0, 3.0);
+    for axis in [Vec3::Z, Vec3::new(-2.0, 3.0, 6.0) / 7.0] {
+        let body = cylinder(base, axis, 2.0, 5.0).unwrap().keeping_meshes();
+        // Two caps and the wall, two rim edges and the seam, one vertex per rim.
+        let topology = crate::topo::merged_topology(&body).unwrap();
+        assert_eq!((topology.faces, topology.edges, topology.vertices, body.record().shells.len()), (3, 3, 2, 1));
+        let top = base + axis * 5.0;
+        for (center, outward) in [(base, -axis), (top, axis)] {
+            let hit = crate::cylinder_end_at(&body, center).unwrap();
+            let start = hit.axis_point + hit.axis * hit.start;
+            let end = hit.axis_point + hit.axis * hit.end;
+            let (at, direction) = if start.dist(center) < end.dist(center) { (start, -hit.axis) } else { (end, hit.axis) };
+            assert!(at.dist(center) < 1e-9, "{at:?} vs {center:?}");
+            assert!(direction.dist(outward) < 1e-9, "{direction:?} vs {outward:?}");
+            assert!((hit.radius - 2.0).abs() < 1e-9 && !hit.internal, "{hit:?}");
+            assert!(((hit.end - hit.start) - 5.0).abs() < 1e-9, "{hit:?}");
+        }
+        assert!(crate::cylinder_end_at(&body, base + axis * 2.5).is_none());
+        assert!(crate::cylinder_end_at(&body, top + Vec3::X * 0.1).is_none());
+        assert!(body.meshes.as_ref().unwrap().made.lock().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn cylinder_end_at_obeys_a_cancelled_watch() {
+    struct Cancelled;
+    impl crate::watch::Watch for Cancelled {
+        fn cancelled(&self) -> bool {
+            true
+        }
+
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+
+    let body = cylinder(Vec3::ZERO, Vec3::Z, 2.0, 5.0).unwrap().keeping_meshes();
+    assert!(crate::watch::watching(std::sync::Arc::new(Cancelled), || crate::cylinder_end_at(&body, Vec3::ZERO)).is_none());
+    assert!(body.meshes.as_ref().unwrap().made.lock().unwrap().is_empty());
+}
+
+#[test]
+fn cylinder_end_at_uses_the_extreme_of_an_oblique_trim() {
+    let tube = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+    let slant = solidcore_record::Plane { origin: Vec3::Z * 10.0, x: Vec3::X, y: Vec3::new(0.0, 2.0, -1.0).normalized().unwrap() };
+    let lower = crate::split_by_plane(&tube, &slant).unwrap().into_iter().find(|body| body.exact_bounds().unwrap().min.z < 1.0).unwrap();
+    // On x² + y² = 25, the cap z = 10 - y/2 reaches its maximum at y = -5.
+    let hit = crate::cylinder_end_at(&lower, Vec3::Z * 12.5).unwrap();
+    let end = hit.axis_point + hit.axis * hit.end;
+    assert!(end.dist(Vec3::Z * 12.5) < 1e-9, "projected axial extreme: {end:?}");
+}
+
+#[test]
+fn cylinder_end_at_distinguishes_a_bore_from_a_mesh_body() {
+    let stock = box_solid(Vec3::new(-4.0, -4.0, 0.0), Vec3::new(4.0, 4.0, 3.0)).unwrap();
+    let tool = cylinder(-Vec3::Z, Vec3::Z, 1.0, 5.0).unwrap();
+    let bore = boolean(&stock, &tool, BoolOp::Cut).unwrap().unwrap().keeping_meshes();
+    let hit = crate::cylinder_end_at(&bore, Vec3::Z * 3.0).unwrap();
+    assert!(hit.internal, "{hit:?}");
+    assert!((hit.radius - 1.0).abs() < 1e-9, "{hit:?}");
+    assert!(((hit.end - hit.start) - 3.0).abs() < 1e-9, "{hit:?}");
+    assert!(bore.meshes.as_ref().unwrap().made.lock().unwrap().is_empty());
+
+    let mesh = bore.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
+    let triangles = crate::mesh_body(&mesh.positions, &mesh.triangles).unwrap();
+    assert!(crate::cylinder_end_at(&triangles, Vec3::Z * 3.0).is_none());
+}
+
 /// A placed copy that shows its original's display is planned as the original, moved: the same
 /// triangles on every face, its points the original's placed (so within the original's chord of
 /// the copy's surfaces), and the original planned once for every copy.
@@ -109,6 +177,33 @@ fn a_mesh_made_with_the_plan_is_the_mesh_planned_afresh() {
     let (a, b) = (copy(), copy());
     let plan = a.mesh_plan_shared(&t).unwrap();
     assert!(same_mesh(&a.mesh_with_plan(&t, &plan).unwrap(), &b.mesh(&t).unwrap()));
+}
+
+/// A placed copy's mesh is made of the plan its share made of the original at that tolerance:
+/// the viewport asks for a copy's display plan first and its mesh next, and the original was
+/// planned a second time for the mesh (every new shared part of a large assembly twice, on the
+/// window thread). Here the share holds, under the display tolerance, the original's plan at a
+/// coarser one, so a mesh made of that plan is told apart from one planned again.
+#[test]
+fn a_placed_copys_mesh_takes_the_plan_its_share_made() {
+    let part = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let t = display_tolerance(part.size());
+    let coarse = crate::MeshTolerance { chord: t.chord * 20.0, angle: None };
+    let at = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [50., -20., 5., 1.]];
+    let share = DisplayShare::new(part.clone());
+    let copy = crate::transform(&part, Vec3::new(50.0, -20.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap().with_display_share(&share, at);
+    let held = share.0.original.mesh_plan_untimed(&coarse).map(MadePlan::new).unwrap();
+    share.0.plans.lock().unwrap().push((t.key(), std::sync::Arc::new(held)));
+    let want = part.mesh(&coarse).unwrap();
+    let afresh = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap().mesh(&t).unwrap();
+    assert_ne!(want.triangles.len(), afresh.triangles.len(), "the two tolerances mesh differently");
+    let mesh = copy.mesh(&t).unwrap();
+    assert_eq!(mesh.triangles, want.triangles, "the copy's mesh planned the original again");
+    assert_eq!(mesh.tri_face, want.tri_face);
+    // Moved into the copy's place, as before.
+    let placed = placed_mesh(&want, &at).unwrap();
+    let far = mesh.positions.iter().zip(&placed.positions).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
+    assert!(far < 1e-9, "{far}");
 }
 
 /// The mesh path is strict about its spec (an angle past the shaping's bound is refused, never
@@ -161,6 +256,49 @@ fn a_mesh_kept_by_record_is_the_mesh_made_afresh() {
     assert!(same_mesh(&other.mesh(&ot).unwrap(), &other.mesh_of(&other.mesh_plan(&ot).unwrap()).unwrap()));
 }
 
+/// `Body::faces` reads the triangles of `Body::mesh` at its tolerance, to the bit, without the
+/// display edges' flags: its areas and centroids are those of the flagged mesh, the unflagged
+/// triangles kept by record never stand in for a mesh (the next `mesh` is the flagged one made
+/// afresh), and a flagged mesh kept first is read as it is.
+#[test]
+fn face_centres_read_the_meshes_triangles_without_its_edge_flags() {
+    let faces_of = |m: &Mesh, n: usize| -> Vec<(u64, [u64; 3])> {
+        let mut acc = vec![(0.0_f64, Vec3::ZERO); n];
+        for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+            let [a, b, c] = m.tri(t).unwrap();
+            let ar = (b - a).cross(c - a).len() * 0.5;
+            let slot = &mut acc[*f as usize];
+            slot.0 += ar;
+            slot.1 += (a + b + c) * (ar / 3.0);
+        }
+        acc.into_iter()
+            .map(|(ar, c)| {
+                let c = if ar > 0.0 { c / ar } else { Vec3::ZERO };
+                (ar.to_bits(), [c.x.to_bits(), c.y.to_bits(), c.z.to_bits()])
+            })
+            .collect()
+    };
+    let bits = |fs: &[FaceInfo]| -> Vec<(u64, [u64; 3])> {
+        fs.iter().map(|f| (f.area.to_bits(), [f.centroid.x.to_bits(), f.centroid.y.to_bits(), f.centroid.z.to_bits()])).collect()
+    };
+    let tol = 0.01;
+    let t = crate::MeshTolerance::chord(tol);
+    // Unflagged first: the faces of the flagged mesh made afresh.
+    let body = plate();
+    let fresh = body.mesh_of(&body.mesh_plan(&t).unwrap()).unwrap();
+    let faces = body.faces(tol).unwrap();
+    assert_eq!(bits(&faces), faces_of(&fresh, body.face_count()));
+    // The triangles kept for the record are not given for a mesh: that is flagged, as made afresh.
+    assert!(same_mesh(&body.mesh(&t).unwrap(), &fresh));
+    // Flagged first (now kept): the same faces again.
+    assert_eq!(bits(&body.faces(tol).unwrap()), bits(&faces));
+    // A body made anew, meshed before its faces are asked for.
+    let other = plate();
+    let mesh = other.mesh(&t).unwrap();
+    assert_eq!(bits(&other.faces(tol).unwrap()), faces_of(&mesh, other.face_count()));
+    assert!(same_mesh(&other.mesh(&t).unwrap(), &mesh));
+}
+
 /// #24520: the export of the issue's 20 x 10 x 5 box with its flat faces compact is the 12
 /// triangles of its six rectangles; `export_mesh` is `export_mesh_with` shaped, bit for bit, and
 /// gives more.
@@ -211,4 +349,129 @@ fn compact_planar_faces_leave_a_curved_wall_as_it_was() {
     };
     let (vc, vd) = (volume(&compact), volume(&default));
     assert!((vc - vd).abs() < 1e-6 * vd.abs(), "{vc} against {vd}");
+}
+
+/// A part, a copy of it moved by `at`'s translation that shows the part's shared display, and
+/// the share.
+fn copy_sharing_its_display() -> (Body, Body, DisplayShare) {
+    let part = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let at = [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [50., -20., 5., 1.]];
+    let share = DisplayShare::new(part.clone());
+    let copy = crate::transform(&part, Vec3::new(50.0, -20.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap().with_display_share(&share, at);
+    (part, copy, share)
+}
+
+/// A refinement planning a part finer through one of its placed copies, on its own thread,
+/// holds nothing another copy's display plan needs: the window asked for that plan meanwhile
+/// and waited on the share's lock until the fine plan was made, tens of seconds on a large part
+/// (#32123). The fine plan's making is held here until the display plan has come; a display
+/// plan that waits for it fails the test after 20 s.
+#[test]
+fn a_copys_display_plan_does_not_wait_for_a_finer_plan_being_made() {
+    let (part, copy, share) = copy_sharing_its_display();
+    let t = display_tolerance(part.size());
+    let fine = crate::MeshTolerance { chord: t.chord / 16.0, angle: t.angle };
+    let (shared, copy, t, fine) = (&share.0, &copy, &t, &fine);
+    let (started, making) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (answer, answered) = std::sync::mpsc::channel();
+    let got = std::thread::scope(|s| {
+        let maker = s.spawn(move || {
+            remembered(&shared.plans, fine, || {
+                let _ = started.send(());
+                let _ = held.recv();
+                shared.original.mesh_plan_untimed(fine).map(MadePlan::new)
+            })
+            .is_ok()
+        });
+        making.recv().unwrap();
+        s.spawn(move || {
+            let _ = answer.send(copy.mesh_plan_shared(t).is_ok());
+        });
+        let got = answered.recv_timeout(std::time::Duration::from_secs(20));
+        // The fine plan goes on whatever came, so that every thread ends.
+        let _ = release.send(());
+        assert!(maker.join().unwrap(), "the fine plan");
+        got
+    });
+    assert_eq!(got, Ok(true), "the copy's display plan waited for a finer plan being made");
+    let kept = share.0.plans.lock().unwrap();
+    assert!(kept.iter().any(|(k, _)| *k == t.key()) && kept.iter().any(|(k, _)| *k == fine.key()), "both plans kept");
+}
+
+/// Threads asking a share for the same plan at once still plan the part once: the second takes
+/// the first's plan, the same allocation, whether it came while the plan was being made (and
+/// waited for it) or after.
+#[test]
+fn threads_asking_a_share_for_the_same_plan_plan_it_once() {
+    let (part, _, share) = copy_sharing_its_display();
+    let t = display_tolerance(part.size());
+    let fine = crate::MeshTolerance { chord: t.chord / 16.0, angle: t.angle };
+    let (shared, fine) = (&share.0, &fine);
+    let (started, making) = std::sync::mpsc::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let again = std::sync::atomic::AtomicBool::new(false);
+    let again = &again;
+    let (first, second) = std::thread::scope(|s| {
+        let first = s.spawn(move || {
+            remembered(&shared.plans, fine, || {
+                let _ = started.send(());
+                let _ = held.recv();
+                shared.original.mesh_plan_untimed(fine).map(MadePlan::new)
+            })
+            .unwrap()
+        });
+        making.recv().unwrap();
+        let second = s.spawn(move || {
+            remembered(&shared.plans, fine, || {
+                again.store(true, std::sync::atomic::Ordering::SeqCst);
+                shared.original.mesh_plan_untimed(fine).map(MadePlan::new)
+            })
+            .unwrap()
+        });
+        let _ = release.send(());
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert!(!again.load(std::sync::atomic::Ordering::SeqCst), "the part was planned twice");
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+    assert_eq!(share.0.plans.lock().unwrap().len(), 1);
+}
+
+/// The plan a share's copies are drawn from stays kept while refinement plans the part finer
+/// step after step (the application's four steps, each halving the chord, and one more): the
+/// next copy takes it rather than plan the part again on the window thread (#32123).
+#[test]
+fn refined_plans_leave_a_shares_display_plan_kept() {
+    let (part, copy, share) = copy_sharing_its_display();
+    let t = display_tolerance(part.size());
+    copy.mesh_plan_shared(&t).unwrap();
+    for k in 1..=5 {
+        let fine = crate::MeshTolerance { chord: t.chord / f64::from(1u32 << k), angle: t.angle };
+        copy.mesh_plan_shared(&fine).unwrap();
+    }
+    let kept = share.0.plans.lock().unwrap();
+    assert!(kept.len() <= MEMO_MESHES);
+    assert!(kept.iter().any(|(k, _)| *k == t.key()), "a refined plan pushed the display plan out");
+}
+
+#[test]
+fn a_full_memo_keeps_the_finer_plan_it_just_made() {
+    let (part, copy, share) = copy_sharing_its_display();
+    let t = display_tolerance(part.size());
+    let at = |k: u32| crate::MeshTolerance { chord: t.chord / f64::from(1u32 << k), angle: t.angle };
+    for k in 0..MEMO_MESHES as u32 {
+        copy.mesh_plan_shared(&at(k)).unwrap();
+    }
+    let finer = at(MEMO_MESHES as u32);
+    let made = std::sync::atomic::AtomicUsize::new(0);
+    for _ in 0..2 {
+        remembered(&share.0.plans, &finer, || {
+            made.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            share.0.original.mesh_plan_untimed(&finer).map(MadePlan::new)
+        })
+        .unwrap();
+    }
+    assert_eq!(made.load(std::sync::atomic::Ordering::SeqCst), 1, "the finer plan just made was pushed out at once");
+    let kept = share.0.plans.lock().unwrap();
+    assert!(kept.iter().any(|(k, _)| *k == t.key()), "the display plan was pushed out");
 }
