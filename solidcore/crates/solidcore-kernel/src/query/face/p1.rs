@@ -758,28 +758,32 @@ fn loose_face_box(
                         }
                         steps += 1;
                         let eu_rec = b.edgeuse(cur)?;
-                        if let Some(e) = eu_rec.edge {
-                            if let Some(cached) = edge_boxes.get(e) {
-                                if b.edge(e)?.curve.is_some() {
-                                    let mut e_box = cached;
-                                    e_box.expand_absolute(edge::tolerance(b, e)?);
-                                    face_box = face_box.union(&e_box);
-                                }
-                            } else if let Some(curve) = edge::curve(b, e)? {
-                                let mut e_box = curve
-                                    .calculate_bounding_box(
-                                        k,
-                                        &edge::interval(b, e)?,
-                                        NORMAL_BOX,
-                                        true,
-                                    )?
-                                    .normal
-                                    .ok_or_else(|| {
-                                        SolidError::invalid_input(OP_FACE_BOX, "missing edge box")
-                                    })?;
+                        let e = eu_rec.edge.ok_or_else(|| {
+                            SolidError::invalid_input(
+                                OP_FACE_BOX,
+                                "GetEdges: edge use without edge",
+                            )
+                        })?;
+                        if let Some(cached) = edge_boxes.get(e) {
+                            if b.edge(e)?.curve.is_some() {
+                                let mut e_box = cached;
                                 e_box.expand_absolute(edge::tolerance(b, e)?);
                                 face_box = face_box.union(&e_box);
                             }
+                        } else if let Some(curve) = edge::curve(b, e)? {
+                            let mut e_box = curve
+                                .calculate_bounding_box(
+                                    k,
+                                    &edge::interval(b, e)?,
+                                    NORMAL_BOX,
+                                    true,
+                                )?
+                                .normal
+                                .ok_or_else(|| {
+                                    SolidError::invalid_input(OP_FACE_BOX, "missing edge box")
+                                })?;
+                            e_box.expand_absolute(edge::tolerance(b, e)?);
+                            face_box = face_box.union(&e_box);
                         }
                         eu = eu_rec.ccw;
                         if eu == Some(start) {

@@ -564,6 +564,7 @@ pub fn has_lamina_edge(b: &Brep, f: FaceId) -> Result<bool> {
     let mut lo = 0usize;
     let mut hi = loopuses.len();
     let mut from_back = true;
+    let mut found = false;
     while lo < hi {
         let lu = if from_back {
             hi -= 1;
@@ -577,22 +578,17 @@ pub fn has_lamina_edge(b: &Brep, f: FaceId) -> Result<bool> {
         let Some(lu) = lu else {
             continue;
         };
-        let mut found = false;
         for_each_loopuse_edgeuse(b, lu, |edgeuse| {
             let e = b.edgeuse(edgeuse)?.edge.ok_or_else(|| {
                 SolidError::invalid_input("topology::face::p4", "GetEdges: edge use without edge")
             })?;
-            if eu::edge_is_lamina(b, e)? {
+            if !found && eu::edge_is_lamina(b, e)? {
                 found = true;
-                return Ok(false);
             }
             Ok(true)
         })?;
-        if found {
-            return Ok(true);
-        }
     }
-    Ok(false)
+    Ok(found)
 }
 
 /// Check lamina edges before advancing the mark and traversing the face uses.
@@ -1260,10 +1256,14 @@ fn dsu_find(parent: &mut [usize], mut x: usize) -> Option<usize> {
 /// `Some(false)` (outward normals) when `vol.lo > 0`, and `None` otherwise so [`is_inner_shell`]
 /// falls back to ray casting.
 #[allow(clippy::too_many_lines)]
-fn certified_planar_is_inner_shell(b: &Brep, faceuses: &[FaceuseId]) -> Option<bool> {
+fn certified_planar_is_inner_shell(
+    k: &Kernel,
+    b: &Brep,
+    faceuses: &[FaceuseId],
+) -> Result<Option<bool>> {
     let n_fus = faceuses.len();
     if n_fus < 4 {
-        return None;
+        return Ok(None);
     }
 
     let mut seen_fus: HashSet<FaceuseId> = HashSet::new();
@@ -1277,33 +1277,44 @@ fn certified_planar_is_inner_shell(b: &Brep, faceuses: &[FaceuseId]) -> Option<b
     let mut vol_6x = Ivl::from(0.0);
 
     for (fu_idx, &fu_id) in faceuses.iter().enumerate() {
+        k.check_cancelled(OP)?;
         if !seen_fus.insert(fu_id) {
-            return None;
+            return Ok(None);
         }
-        let fu = b.faceuse(fu_id).ok()?;
+        let Ok(fu) = b.faceuse(fu_id) else {
+            return Ok(None);
+        };
         let fu_sign = match fu.orientation {
             OrientType::Same => 1.0,
             OrientType::Opposite => -1.0,
-            OrientType::Unknown => return None,
+            OrientType::Unknown => return Ok(None),
         };
-        let face_id = fu.face?;
+        let Some(face_id) = fu.face else {
+            return Ok(None);
+        };
         if !seen_faces.insert(face_id) {
-            return None;
+            return Ok(None);
         }
-        let face = b.face(face_id).ok()?;
+        let Ok(face) = b.face(face_id) else {
+            return Ok(None);
+        };
         let face_tol = face.tolerance;
         if !face_tol.is_finite() || face_tol < 0.0 {
-            return None;
+            return Ok(None);
         }
         let u_len = face.uv_domain.u_interval().length();
         let v_len = face.uv_domain.v_interval().length();
         if !(u_len.is_finite() && v_len.is_finite() && u_len > EFF_ZERO && v_len > EFF_ZERO) {
-            return None;
+            return Ok(None);
         }
-        let surf = face.surface.as_ref()?;
-        surf.owner()?;
+        let Some(surf) = face.surface.as_ref() else {
+            return Ok(None);
+        };
+        if surf.owner().is_none() {
+            return Ok(None);
+        }
         let SurfaceKind::Plane(plane) = surf.kind() else {
-            return None;
+            return Ok(None);
         };
         let scale = plane.uv_scale();
         if !(scale.x.is_finite()
@@ -1311,19 +1322,19 @@ fn certified_planar_is_inner_shell(b: &Brep, faceuses: &[FaceuseId]) -> Option<b
             && scale.x.abs() > EFF_ZERO
             && scale.y.abs() > EFF_ZERO)
         {
-            return None;
+            return Ok(None);
         }
         let pos = plane.position();
         let plane_origin = pos.origin();
         let x_axis = pos.x_axis();
         let y_axis = pos.y_axis();
         if !vec3_finite(plane_origin) || !axes_are_orthonormal(x_axis, y_axis) {
-            return None;
+            return Ok(None);
         }
         let z_raw = ivl_vec_cross(ivl_vec_exact(x_axis), ivl_vec_exact(y_axis));
         let z_len = ivl_vec_dot(z_raw, z_raw).sqrt();
         if !z_len.is_finite() || z_len.lo <= 0.5 {
-            return None;
+            return Ok(None);
         }
         let n_ivl = [
             (z_raw[0] / z_len).mul_f64(fu_sign),
@@ -1331,12 +1342,12 @@ fn certified_planar_is_inner_shell(b: &Brep, faceuses: &[FaceuseId]) -> Option<b
             (z_raw[2] / z_len).mul_f64(fu_sign),
         ];
         if !(n_ivl[0].is_finite() && n_ivl[1].is_finite() && n_ivl[2].is_finite()) {
-            return None;
+            return Ok(None);
         }
         let plane_origin_ivl = ivl_vec_exact(plane_origin);
 
         if fu.loopuses.is_empty() {
-            return None;
+            return Ok(None);
         }
 
         let mut face_origin: Option<Vec3> = None;
@@ -1345,31 +1356,49 @@ fn certified_planar_is_inner_shell(b: &Brep, faceuses: &[FaceuseId]) -> Option<b
         let mut area_2x = Ivl::from(0.0);
 
         for &lu_id in &fu.loopuses {
-            let lu = b.loopuse(lu_id).ok()?;
+            let Ok(lu) = b.loopuse(lu_id) else {
+                return Ok(None);
+            };
             let LoopuseStart::Edgeuse(Some(start_eu)) = lu.start else {
-                return None;
+                return Ok(None);
             };
             let mut cur_eu = start_eu;
             let mut steps = 0usize;
             loop {
+                k.check_cancelled(OP)?;
                 steps += 1;
                 if steps > max_eu_steps {
-                    return None;
+                    return Ok(None);
                 }
-                let eu_rec = b.edgeuse(cur_eu).ok()?;
-                let next_eu = eu_rec.ccw?;
-                let edge_id = eu_rec.edge?;
+                let Ok(eu_rec) = b.edgeuse(cur_eu) else {
+                    return Ok(None);
+                };
+                let Some(next_eu) = eu_rec.ccw else {
+                    return Ok(None);
+                };
+                let Some(edge_id) = eu_rec.edge else {
+                    return Ok(None);
+                };
                 let eu_orient = eu_rec.orientation;
                 if eu_orient == OrientType::Unknown {
-                    return None;
+                    return Ok(None);
                 }
-                let start_vu = eu_rec.vertexuse?;
-                let start_v_id = b.vertexuse(start_vu).ok()?.vertex?;
-                let end_vu = b.edgeuse(next_eu).ok()?.vertexuse?;
-                let end_v_id = b.vertexuse(end_vu).ok()?.vertex?;
+                let Some(start_vu) = eu_rec.vertexuse else {
+                    return Ok(None);
+                };
+                let Some(start_v_id) = b.vertexuse(start_vu).ok().and_then(|r| r.vertex) else {
+                    return Ok(None);
+                };
+                let Some(end_vu) = b.edgeuse(next_eu).ok().and_then(|r| r.vertexuse) else {
+                    return Ok(None);
+                };
+                let Some(end_v_id) = b.vertexuse(end_vu).ok().and_then(|r| r.vertex) else {
+                    return Ok(None);
+                };
 
-                let v_start = b.vertex(start_v_id).ok()?;
-                let v_end = b.vertex(end_v_id).ok()?;
+                let (Ok(v_start), Ok(v_end)) = (b.vertex(start_v_id), b.vertex(end_v_id)) else {
+                    return Ok(None);
+                };
                 let (p_start, t_start) = (v_start.point, v_start.tolerance);
                 let (p_end, t_end) = (v_end.point, v_end.tolerance);
                 if !vec3_finite(p_start)
@@ -1379,25 +1408,27 @@ fn certified_planar_is_inner_shell(b: &Brep, faceuses: &[FaceuseId]) -> Option<b
                     || !t_end.is_finite()
                     || t_end < 0.0
                 {
-                    return None;
+                    return Ok(None);
                 }
 
-                let edge_rec = b.edge(edge_id).ok()?;
+                let Ok(edge_rec) = b.edge(edge_id) else {
+                    return Ok(None);
+                };
                 let edge_tol = edge_rec.tolerance;
                 if !edge_tol.is_finite() || edge_tol < 0.0 {
-                    return None;
+                    return Ok(None);
                 }
                 let ivl_min = edge_rec.interval.min();
                 let ivl_max = edge_rec.interval.max();
                 if !ivl_min.is_finite() || !ivl_max.is_finite() || ivl_min > ivl_max {
-                    return None;
+                    return Ok(None);
                 }
 
                 let r_start = face_tol + edge_tol + t_start;
                 let r_end = face_tol + edge_tol + t_end;
                 let r_edge = face_tol + edge_tol;
                 if !r_start.is_finite() || !r_end.is_finite() {
-                    return None;
+                    return Ok(None);
                 }
                 max_face_tol = max_face_tol.max(r_start).max(r_end);
 
@@ -1411,7 +1442,7 @@ fn certified_planar_is_inner_shell(b: &Brep, faceuses: &[FaceuseId]) -> Option<b
                     || dev_start.mag() > r_start
                     || dev_end.mag() > r_end
                 {
-                    return None;
+                    return Ok(None);
                 }
 
                 if shift_origin.is_none() {
@@ -1447,20 +1478,27 @@ fn certified_planar_is_inner_shell(b: &Brep, faceuses: &[FaceuseId]) -> Option<b
                             orient: prev_orient,
                         } = *slot
                         else {
-                            return None;
+                            return Ok(None);
                         };
                         if prev_fu == fu_idx
                             || prev_start != end_v_id
                             || prev_end != start_v_id
                             || prev_orient == eu_orient
                         {
-                            return None;
+                            return Ok(None);
                         }
                         *slot = PlanarEdgePairing::Two;
-                        let ra = dsu_find(&mut parent, prev_fu)?;
-                        let rb = dsu_find(&mut parent, fu_idx)?;
+                        let Some(ra) = dsu_find(&mut parent, prev_fu) else {
+                            return Ok(None);
+                        };
+                        let Some(rb) = dsu_find(&mut parent, fu_idx) else {
+                            return Ok(None);
+                        };
                         if ra != rb {
-                            *parent.get_mut(rb)? = ra;
+                            let Some(slot_rb) = parent.get_mut(rb) else {
+                                return Ok(None);
+                            };
+                            *slot_rb = ra;
                             merges += 1;
                         }
                     }
@@ -1478,40 +1516,52 @@ fn certified_planar_is_inner_shell(b: &Brep, faceuses: &[FaceuseId]) -> Option<b
                     Some(())
                 };
 
-                let curve = edge_rec.curve.as_ref()?;
+                let Some(curve) = edge_rec.curve.as_ref() else {
+                    return Ok(None);
+                };
                 match curve.kind() {
                     CurveKind::Line(line) => {
                         let p_min = line.evaluate_point(ivl_min);
                         let p_max = line.evaluate_point(ivl_max);
                         if !vec3_finite(p_min) || !vec3_finite(p_max) {
-                            return None;
+                            return Ok(None);
                         }
                         let (c_start, c_end) = match eu_orient {
                             OrientType::Same => (p_min, p_max),
                             OrientType::Opposite => (p_max, p_min),
-                            OrientType::Unknown => return None,
+                            OrientType::Unknown => return Ok(None),
                         };
-                        if norm_up(
-                            c_start.x - p_start.x,
-                            c_start.y - p_start.y,
-                            c_start.z - p_start.z,
-                        )? > t_start + edge_tol
-                            || norm_up(c_end.x - p_end.x, c_end.y - p_end.y, c_end.z - p_end.z)?
-                                > t_end + edge_tol
-                        {
-                            return None;
+                        let (Some(ds), Some(de)) = (
+                            norm_up(
+                                c_start.x - p_start.x,
+                                c_start.y - p_start.y,
+                                c_start.z - p_start.z,
+                            ),
+                            norm_up(c_end.x - p_end.x, c_end.y - p_end.y, c_end.z - p_end.z),
+                        ) else {
+                            return Ok(None);
+                        };
+                        if ds > t_start + edge_tol || de > t_end + edge_tol {
+                            return Ok(None);
                         }
-                        add_segment(p_start, r_start, p_end, r_end)?;
+                        if add_segment(p_start, r_start, p_end, r_end).is_none() {
+                            return Ok(None);
+                        }
                     }
                     CurveKind::BSpline(bs) => {
-                        let nurb = bs.gw_nurb()?;
-                        if nurb.degree() != 1 || bs.dim() != 3 || bs.is_rational().ok()? {
-                            return None;
+                        let Some(nurb) = bs.gw_nurb() else {
+                            return Ok(None);
+                        };
+                        if nurb.degree() != 1
+                            || bs.dim() != 3
+                            || bs.is_rational().ok() != Some(false)
+                        {
+                            return Ok(None);
                         }
                         let cpts = nurb.cpts();
                         let knots = nurb.knots();
                         if cpts.len() < 2 || knots.len() != cpts.len() + 2 {
-                            return None;
+                            return Ok(None);
                         }
                         let (u0, um) = nurb.param_bounds();
                         if !u0.is_finite()
@@ -1521,38 +1571,46 @@ fn certified_planar_is_inner_shell(b: &Brep, faceuses: &[FaceuseId]) -> Option<b
                             || !knots.iter().all(|k| k.is_finite())
                             || !knots.windows(2).all(|w| w.first() <= w.get(1))
                         {
-                            return None;
+                            return Ok(None);
                         }
                         if cpts.len() == 2 {
                             if ivl_min < u0 || ivl_max > um {
-                                return None;
+                                return Ok(None);
                             }
-                            let p_min = bs.evaluate_point(ivl_min).ok()?;
-                            let p_max = bs.evaluate_point(ivl_max).ok()?;
+                            let (Ok(p_min), Ok(p_max)) =
+                                (bs.evaluate_point(ivl_min), bs.evaluate_point(ivl_max))
+                            else {
+                                return Ok(None);
+                            };
                             if !vec3_finite(p_min) || !vec3_finite(p_max) {
-                                return None;
+                                return Ok(None);
                             }
                             let (c_start, c_end) = match eu_orient {
                                 OrientType::Same => (p_min, p_max),
                                 OrientType::Opposite => (p_max, p_min),
-                                OrientType::Unknown => return None,
+                                OrientType::Unknown => return Ok(None),
                             };
-                            if norm_up(
-                                c_start.x - p_start.x,
-                                c_start.y - p_start.y,
-                                c_start.z - p_start.z,
-                            )? > t_start + edge_tol
-                                || norm_up(c_end.x - p_end.x, c_end.y - p_end.y, c_end.z - p_end.z)?
-                                    > t_end + edge_tol
-                            {
-                                return None;
+                            let (Some(ds), Some(de)) = (
+                                norm_up(
+                                    c_start.x - p_start.x,
+                                    c_start.y - p_start.y,
+                                    c_start.z - p_start.z,
+                                ),
+                                norm_up(c_end.x - p_end.x, c_end.y - p_end.y, c_end.z - p_end.z),
+                            ) else {
+                                return Ok(None);
+                            };
+                            if ds > t_start + edge_tol || de > t_end + edge_tol {
+                                return Ok(None);
                             }
-                            add_segment(p_start, r_start, p_end, r_end)?;
+                            if add_segment(p_start, r_start, p_end, r_end).is_none() {
+                                return Ok(None);
+                            }
                         } else {
                             // Multi-segment degree-1 polyline: require full unclamped span and
                             // sum every control-polygon segment (never collapse to endpoints).
                             if ivl_min != u0 || ivl_max != um {
-                                return None;
+                                return Ok(None);
                             }
                             let cp_pt = |idx: usize| -> Option<Vec3> {
                                 let cp = cpts.get(idx)?;
@@ -1570,20 +1628,27 @@ fn certified_planar_is_inner_shell(b: &Brep, faceuses: &[FaceuseId]) -> Option<b
                                     n_cpts - 1 - step
                                 }
                             };
-                            let first_cp = cp_pt(idx_at(0))?;
-                            let last_cp = cp_pt(idx_at(n_cpts - 1))?;
-                            if norm_up(
-                                first_cp.x - p_start.x,
-                                first_cp.y - p_start.y,
-                                first_cp.z - p_start.z,
-                            )? > t_start + edge_tol
-                                || norm_up(
+                            let (Some(first_cp), Some(last_cp)) =
+                                (cp_pt(idx_at(0)), cp_pt(idx_at(n_cpts - 1)))
+                            else {
+                                return Ok(None);
+                            };
+                            let (Some(ds), Some(de)) = (
+                                norm_up(
+                                    first_cp.x - p_start.x,
+                                    first_cp.y - p_start.y,
+                                    first_cp.z - p_start.z,
+                                ),
+                                norm_up(
                                     last_cp.x - p_end.x,
                                     last_cp.y - p_end.y,
                                     last_cp.z - p_end.z,
-                                )? > t_end + edge_tol
-                            {
-                                return None;
+                                ),
+                            ) else {
+                                return Ok(None);
+                            };
+                            if ds > t_start + edge_tol || de > t_end + edge_tol {
+                                return Ok(None);
                             }
                             let mut prev_pt = p_start;
                             let mut prev_r = r_start;
@@ -1591,23 +1656,27 @@ fn certified_planar_is_inner_shell(b: &Brep, faceuses: &[FaceuseId]) -> Option<b
                                 let (next_pt, next_r) = if step + 1 == n_cpts {
                                     (p_end, r_end)
                                 } else {
-                                    let p = cp_pt(idx_at(step))?;
+                                    let Some(p) = cp_pt(idx_at(step)) else {
+                                        return Ok(None);
+                                    };
                                     let dev = ivl_vec_dot(
                                         ivl_vec_sub(ivl_vec_exact(p), plane_origin_ivl),
                                         n_ivl,
                                     );
                                     if !dev.is_finite() || dev.mag() > r_edge {
-                                        return None;
+                                        return Ok(None);
                                     }
                                     (p, r_edge)
                                 };
-                                add_segment(prev_pt, prev_r, next_pt, next_r)?;
+                                if add_segment(prev_pt, prev_r, next_pt, next_r).is_none() {
+                                    return Ok(None);
+                                }
                                 prev_pt = next_pt;
                                 prev_r = next_r;
                             }
                         }
                     }
-                    _ => return None,
+                    _ => return Ok(None),
                 }
 
                 if next_eu == start_eu {
@@ -1620,19 +1689,20 @@ fn certified_planar_is_inner_shell(b: &Brep, faceuses: &[FaceuseId]) -> Option<b
         // Every planar face use in a properly oriented shell must enclose strictly positive area
         // about its face-use normal; an inverted or degenerate loop falls back to ray casting.
         if !area_2x.is_finite() || area_2x.lo <= 0.0 {
-            return None;
+            return Ok(None);
         }
-        let v0 = face_origin?;
-        let c = shift_origin?;
+        let (Some(v0), Some(c)) = (face_origin, shift_origin) else {
+            return Ok(None);
+        };
         let h_raw =
             ivl_vec_dot(ivl_vec_sub(ivl_vec_exact(v0), ivl_vec_exact(c)), n_ivl) - face_origin_dev;
         let h_ivl = h_raw + Ivl::new(-max_face_tol, max_face_tol);
         if !h_ivl.is_finite() {
-            return None;
+            return Ok(None);
         }
         vol_6x = vol_6x + h_ivl * area_2x;
         if !vol_6x.is_finite() {
-            return None;
+            return Ok(None);
         }
     }
 
@@ -1644,15 +1714,15 @@ fn certified_planar_is_inner_shell(b: &Brep, faceuses: &[FaceuseId]) -> Option<b
             .all(|pairing| matches!(pairing, PlanarEdgePairing::Two))
         || merges + 1 != n_fus
     {
-        return None;
+        return Ok(None);
     }
 
     if vol_6x.hi < 0.0 {
-        Some(true)
+        Ok(Some(true))
     } else if vol_6x.lo > 0.0 {
-        Some(false)
+        Ok(Some(false))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -1682,7 +1752,7 @@ pub fn is_inner_shell(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> R
     if faceuses.is_empty() {
         return Err(SolidError::topology(OP, TopologyFailure::NoFaceUses));
     }
-    if let Some(inner) = certified_planar_is_inner_shell(b, faceuses) {
+    if let Some(inner) = certified_planar_is_inner_shell(k, b, faceuses)? {
         return Ok(inner);
     }
     is_inner_shell_rays(k, b, faceuses)
@@ -2387,7 +2457,7 @@ mod tests {
         let mut results = Vec::new();
         for s in shells {
             let fus = box_b.shell(s).unwrap().get_faceuses().unwrap();
-            let fast = certified_planar_is_inner_shell(&box_b, &fus);
+            let fast = certified_planar_is_inner_shell(&k, &box_b, &fus).unwrap();
             let rays = is_inner_shell_rays(&mut k, &mut box_b, &fus).unwrap();
             assert_eq!(fast, Some(rays));
             results.push(rays);
@@ -2404,7 +2474,7 @@ mod tests {
         let mut holed_res = Vec::new();
         for s in holed_shells {
             let fus = holed.shell(s).unwrap().get_faceuses().unwrap();
-            let fast = certified_planar_is_inner_shell(&holed, &fus);
+            let fast = certified_planar_is_inner_shell(&k, &holed, &fus).unwrap();
             let rays = is_inner_shell_rays(&mut k, &mut holed, &fus).unwrap();
             assert_eq!(fast, Some(rays));
             holed_res.push(rays);
@@ -2421,7 +2491,7 @@ mod tests {
         let mut hollow_res = Vec::new();
         for s in hollow_shells {
             let fus = hollow.shell(s).unwrap().get_faceuses().unwrap();
-            let fast = certified_planar_is_inner_shell(&hollow, &fus);
+            let fast = certified_planar_is_inner_shell(&k, &hollow, &fus).unwrap();
             let rays = is_inner_shell_rays(&mut k, &mut hollow, &fus).unwrap();
             assert_eq!(fast, Some(rays));
             hollow_res.push(rays);
@@ -2433,10 +2503,24 @@ mod tests {
         let mut far = create_box(&mut k, Vec3::new(1.0e8, -2.0e8, 3.0e8), 2.0, 3.0, 4.0).unwrap();
         for s in crate::topology::brep::p1::shells(&mut k, &far, None).unwrap() {
             let fus = far.shell(s).unwrap().get_faceuses().unwrap();
-            let fast = certified_planar_is_inner_shell(&far, &fus);
+            let fast = certified_planar_is_inner_shell(&k, &far, &fus).unwrap();
             let rays = is_inner_shell_rays(&mut k, &mut far, &fus).unwrap();
             assert_eq!(fast, Some(rays));
         }
+
+        // 5. Cancellation is propagated from the planar-shell certificate.
+        let cancel = crate::kernel::CancelToken::new();
+        cancel.cancel();
+        k.set_cancel_token(cancel);
+        let fus0 = far
+            .shell(crate::topology::brep::p1::shells(&mut k, &far, None).unwrap()[0])
+            .unwrap()
+            .get_faceuses()
+            .unwrap();
+        assert!(matches!(
+            is_inner_shell(&mut k, &mut far, &fus0),
+            Err(SolidError::Cancelled { .. })
+        ));
     }
 
     #[test]
@@ -2445,7 +2529,9 @@ mod tests {
         use crate::nurbs::b_spline_curve::BSplineCurve;
         use crate::nurbs::crv_basic::Curve as NlCurve;
         use crate::nurbs::math::CPoint;
+        use crate::primitive::api_curves::create_line_segment;
         use crate::primitive::api_primitives::{create_box, create_cylinder};
+        use crate::primitive::api_trim_ops::create_planar_faces;
 
         let mut k = Kernel::default();
         let mut b = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
@@ -2454,30 +2540,42 @@ mod tests {
         let s1_fus = b.shell(shells[1]).unwrap().get_faceuses().unwrap();
 
         // Open shell (missing one faceuse) must fall back.
-        assert_eq!(certified_planar_is_inner_shell(&b, &s0_fus[..5]), None);
+        assert_eq!(
+            certified_planar_is_inner_shell(&k, &b, &s0_fus[..5]).unwrap(),
+            None
+        );
 
         // Duplicate faceuse must fall back.
         let mut dup = s0_fus.clone();
         dup.push(s0_fus[0]);
-        assert_eq!(certified_planar_is_inner_shell(&b, &dup), None);
+        assert_eq!(certified_planar_is_inner_shell(&k, &b, &dup).unwrap(), None);
 
         // Disconnected two-shell union (outward + inward) must fall back so volumes can't cancel.
         let mut both = s0_fus.clone();
         both.extend_from_slice(&s1_fus);
-        assert_eq!(certified_planar_is_inner_shell(&b, &both), None);
+        assert_eq!(
+            certified_planar_is_inner_shell(&k, &b, &both).unwrap(),
+            None
+        );
 
         // Curved shell (cylinder) must fall back.
         let cyl = create_cylinder(&mut k, Vec3::ZERO, 5.0, 10.0).unwrap();
         for s in crate::topology::brep::p1::shells(&mut k, &cyl, None).unwrap() {
             let fus = cyl.shell(s).unwrap().get_faceuses().unwrap();
-            assert_eq!(certified_planar_is_inner_shell(&cyl, &fus), None);
+            assert_eq!(
+                certified_planar_is_inner_shell(&k, &cyl, &fus).unwrap(),
+                None
+            );
         }
 
         // Paper-thin box smaller than vertex/face/edge tolerances must fall back.
         let thin = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 1.0e-7).unwrap();
         for s in crate::topology::brep::p1::shells(&mut k, &thin, None).unwrap() {
             let fus = thin.shell(s).unwrap().get_faceuses().unwrap();
-            assert_eq!(certified_planar_is_inner_shell(&thin, &fus), None);
+            assert_eq!(
+                certified_planar_is_inner_shell(&k, &thin, &fus).unwrap(),
+                None
+            );
         }
 
         // Inverted faceuse orientation (negative 2D loop area) must fall back.
@@ -2486,7 +2584,10 @@ mod tests {
             OrientType::Same => OrientType::Opposite,
             _ => OrientType::Same,
         };
-        assert_eq!(certified_planar_is_inner_shell(&b, &s0_fus), None);
+        assert_eq!(
+            certified_planar_is_inner_shell(&k, &b, &s0_fus).unwrap(),
+            None
+        );
         b.faceuse_mut(s0_fus[0]).unwrap().orientation = orig_orient;
 
         // Multi-segment degree-1 non-rational B-spline edge: off-plane bend must fall back,
@@ -2509,10 +2610,49 @@ mod tests {
         };
         b.edge_mut(e0).unwrap().curve = Some(mk_poly(off_plane));
         b.edge_mut(e0).unwrap().interval = crate::geom::extent1d::Extent1d::from_min_max(0.0, 1.0);
-        assert_eq!(certified_planar_is_inner_shell(&b, &s0_fus), None);
+        assert_eq!(
+            certified_planar_is_inner_shell(&k, &b, &s0_fus).unwrap(),
+            None
+        );
 
         b.edge_mut(e0).unwrap().curve = Some(mk_poly(mid));
-        assert!(certified_planar_is_inner_shell(&b, &s0_fus).is_some());
+        assert!(certified_planar_is_inner_shell(&k, &b, &s0_fus)
+            .unwrap()
+            .is_some());
+
+        // has_lamina_edge must still report a missing edge link on loop 0 even when the last
+        // loop has a lamina edge.
+        let mut sheet_curves = Vec::new();
+        for pts in [
+            [
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(20.0, 0.0, 0.0),
+                Vec3::new(20.0, 20.0, 0.0),
+                Vec3::new(0.0, 20.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+            ],
+            [
+                Vec3::new(5.0, 5.0, 0.0),
+                Vec3::new(10.0, 5.0, 0.0),
+                Vec3::new(10.0, 10.0, 0.0),
+                Vec3::new(5.0, 10.0, 0.0),
+                Vec3::new(5.0, 5.0, 0.0),
+            ],
+        ] {
+            for w in pts.windows(2) {
+                sheet_curves.push(Curve::from(create_line_segment(w[0], w[1]).unwrap()));
+            }
+        }
+        let mut sheet = create_planar_faces(&mut k, &sheet_curves).unwrap();
+        let sheet_f = sheet.face_list()[0];
+        assert!(has_lamina_edge(&sheet, sheet_f).unwrap());
+        let up_fu = sheet.face(sheet_f).unwrap().faceuse.unwrap();
+        let lu0 = sheet.faceuse(up_fu).unwrap().loopuses[0];
+        let LoopuseStart::Edgeuse(Some(eu0)) = sheet.loopuse(lu0).unwrap().start else {
+            panic!("expected edge loop");
+        };
+        sheet.edgeuse_mut(eu0).unwrap().edge = None;
+        assert!(has_lamina_edge(&sheet, sheet_f).is_err());
     }
 
     #[test]

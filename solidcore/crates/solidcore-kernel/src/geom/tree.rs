@@ -1196,6 +1196,12 @@ impl<O: Copy + PartialEq> Tree<O> {
         };
 
         if split {
+            if found_node.aux_type != AuxDataType::ObjectList {
+                return Err(SolidError::InvalidInput {
+                    operation: "geom::tree::Tree::node_object_list",
+                    reason: "node is not an object list node",
+                });
+            }
             let curr_ext = found_node.bbox;
             let child1 = NodeId(self.nodes.len());
             let child2 = NodeId(self.nodes.len() + 1);
@@ -2268,5 +2274,22 @@ mod tests {
             .map(|(i, _)| i)
             .collect();
         assert_eq!(got, expected);
+
+        // Mutating the root's aux_type away from ObjectList must prevent splitting without
+        // mutating split links or detaching objects.
+        let mut bad: Tree<usize> = Tree::new_spatial(&root_box);
+        let root_id = bad.top_id("test").unwrap();
+        bad.node_mut(root_id).unwrap().aux_type = AuxDataType::None;
+        let mut split_err = None;
+        for i in 0..16usize {
+            let b = ext([0.0, 0.0, 0.0], [64.0, 64.0, 64.0]);
+            if let Err(e) = bad.add_to_spatial_tree(&b, Some(i), NodeGeomType::Default) {
+                split_err = Some(e);
+                break;
+            }
+        }
+        assert!(matches!(split_err, Some(SolidError::InvalidInput { .. })));
+        assert_eq!(bad.all_tree_nodes().len(), 1);
+        assert!(bad.node(root_id).unwrap().list_head().is_some());
     }
 }

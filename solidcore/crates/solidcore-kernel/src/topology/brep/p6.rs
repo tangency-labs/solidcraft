@@ -2431,6 +2431,7 @@ fn nest_shells(
         // A point strictly outside the closed inner shell's bounding box lies in the outer
         // (`rays.other`) region; skip building `Shape`, `ProvenBrepIdentity` and firing a
         // ray when it is culled.
+        k.check_cancelled(OP)?;
         let cull_margin = nest_cull_margin(point, brep_zone_tol);
         let found = if target.may_contain(point, cull_margin) {
             let (query, brep_radius) = ray_ctx.query_and_radius(k, brep)?;

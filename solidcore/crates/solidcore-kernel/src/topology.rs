@@ -784,6 +784,25 @@ pub struct Brep {
     /// geometry owned under its identities ([`Brep::mark_geometry_writes`]). A copy starts
     /// without one.
     geometry_writes: Stamped<GeometryWriteLog>,
+    /// (not upstream) Faces whose skeleton caches (`Face::loops` and every member
+    /// `Loop::{face, edges}`) are verified equal to their authoritative use-arena derivation
+    /// as of the recorded `(faces, faceuses, loopuses, edgeuses, loops)` write stamps. Any
+    /// mutation to those arenas outside an incremental sync automatically invalidates it.
+    synced_face_caches: Stamped<FaceCacheSyncTracker>,
+}
+
+/// Verified face-cache sync stamps for [`Brep`]; `Debug` hides internal stamp state just like
+/// [`GeometryWriteLog`].
+#[derive(Default, Clone, PartialEq, Eq)]
+struct FaceCacheSyncTracker {
+    stamps: Option<[Stamp; 5]>,
+    faces: [Option<FaceId>; 2],
+}
+
+impl core::fmt::Debug for FaceCacheSyncTracker {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("FaceCacheSyncTracker")
+    }
 }
 
 /// [`Brep::mark_geometry_writes`]' log, if marked. Its `Debug` shows nothing of it: no
@@ -968,6 +987,7 @@ impl Brep {
             attributes: Stamped::new((*self.attributes).clone(), &origin),
             trim_cover_raises: Stamped::new((*self.trim_cover_raises).clone(), &origin),
             geometry_writes: Stamped::new(GeometryWriteLog::default(), &origin),
+            synced_face_caches: Stamped::new(FaceCacheSyncTracker::default(), &origin),
         }
     }
 }
@@ -975,9 +995,40 @@ impl Brep {
 /// The write stamps of every field of a [`Brep`] ([`Brep::write_stamps`]): equal for
 /// two readings exactly when no field was mutably accessed or replaced between them.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WriteStamps([Stamp; 33]);
+pub struct WriteStamps([Stamp; 34]);
 
 impl Brep {
+    /// Current arena write stamps covering every authoritative source of `Face::loops` and
+    /// `Loop::{face, edges}` caches.
+    fn face_cache_sync_stamps(&self) -> [Stamp; 5] {
+        [
+            self.faces.stamp(),
+            self.faceuses.stamp(),
+            self.loopuses.stamp(),
+            self.edgeuses.stamp(),
+            self.loops.stamp(),
+        ]
+    }
+
+    /// Whether `face`'s `Face::loops` and every member `Loop::{face, edges}` cache are proven
+    /// synchronized with the current authoritative use arenas.
+    #[must_use]
+    pub(crate) fn is_face_cache_synced(&self, face: FaceId) -> bool {
+        self.synced_face_caches.stamps == Some(self.face_cache_sync_stamps())
+            && self.synced_face_caches.faces.contains(&Some(face))
+    }
+
+    /// Records that `primary` (and optional `secondary`, e.g. a split face) have completely
+    /// synchronized `Face::loops` and member `Loop::{face, edges}` caches as of the current
+    /// authoritative arena write stamps.
+    pub(crate) fn mark_faces_cache_synced(&mut self, primary: FaceId, secondary: Option<FaceId>) {
+        let stamps = self.face_cache_sync_stamps();
+        *self.synced_face_caches = FaceCacheSyncTracker {
+            stamps: Some(stamps),
+            faces: [Some(primary), secondary],
+        };
+    }
+
     /// (not upstream) The stamps of every field (see [`stamped`]). Two readings are
     /// equal only when nothing wrote to the B-rep between them: no `*_mut` accessor, no
     /// record added or removed, no setter, no copy put in its place. A mutable access
@@ -1018,6 +1069,7 @@ impl Brep {
             attributes,
             trim_cover_raises,
             geometry_writes,
+            synced_face_caches,
         } = self;
         WriteStamps([
             shells.stamp(),
@@ -1053,6 +1105,7 @@ impl Brep {
             attributes.stamp(),
             trim_cover_raises.stamp(),
             geometry_writes.stamp(),
+            synced_face_caches.stamp(),
         ])
     }
 }
@@ -1094,6 +1147,7 @@ impl Default for Brep {
             attributes: Stamped::new(AttributeStore::default(), &origin),
             trim_cover_raises: Stamped::new(TrimCoverRaises::default(), &origin),
             geometry_writes: Stamped::new(GeometryWriteLog::default(), &origin),
+            synced_face_caches: Stamped::new(FaceCacheSyncTracker::default(), &origin),
         }
     }
 }

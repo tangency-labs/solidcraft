@@ -830,6 +830,11 @@ pub fn make_vertex_loop(
     env: &mut edge::NotifyEnv<'_>,
 ) -> Result<(LoopId, VertexId)> {
     b.face(face)?;
+    let listened = env
+        .context
+        .as_deref()
+        .is_some_and(crate::geom::context::Context::has_notify_observers);
+    let face_loops_synced = !listened && b.is_face_cache_synced(face);
     face_notify(b, face, env, NotifyOperation::PreEdit)?;
     // the caller's face as supplied: checked before any record is made, so a face without
     // face uses leaves the B-rep as it was
@@ -869,13 +874,6 @@ pub fn make_vertex_loop(
         b.vertexuse_mut(vu)?.vertex = Some(vertex);
     }
     ignore_status(set_vertex_point(b, vertex, point, env))?;
-    let face_loops_synced = b.face(face)?.loops.len() == b.faceuse(fu1)?.loopuses.len()
-        && b.face(face)?.loops.last().copied()
-            == b.faceuse(fu1)?
-                .loopuses
-                .last()
-                .copied()
-                .and_then(|lu| b.loopuse(lu).ok().and_then(|r| r.loop_));
     b.loop_mut(loop_)?.loopuse = Some(lu1);
     for (lu, mate, fu, vu) in [(lu1, lu2, fu1, vu1), (lu2, lu1, fu2, vu2)] {
         *b.loopuse_mut(lu)? = Loopuse {
@@ -906,10 +904,6 @@ pub fn make_vertex_loop(
         None,
         None,
     )?;
-    let listened = env
-        .context
-        .as_deref()
-        .is_some_and(crate::geom::context::Context::has_notify_observers);
     if listened {
         face_notify(b, face, env, NotifyOperation::PostEdit)?;
     } else {
@@ -924,6 +918,7 @@ pub fn make_vertex_loop(
     } else {
         sync_face_cache(b, face)?;
     }
+    b.mark_faces_cache_synced(face, None);
     Ok((loop_, vertex))
 }
 
@@ -1850,6 +1845,11 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
     } else {
         actual_face
     };
+    let listened = env
+        .context
+        .as_deref()
+        .is_some_and(crate::geom::context::Context::has_notify_observers);
+    let face_synced_before = !listened && b.is_face_cache_synced(face);
     let start_vertex = required(b.vertexuse(start)?.vertex, "start VU without vertex")?;
     let end_vertex = required(b.vertexuse(end)?.vertex, "end VU without vertex")?;
     let domain = required(b.face(face)?.surface.as_ref(), "face without surface")?
@@ -2060,19 +2060,6 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         loop_: None,
         face: None,
     };
-    let face_synced_before = fp2::upward_faceuse(b, face)?.is_some_and(|up| {
-        b.faceuse(up).is_ok_and(|fu_rec| {
-            b.face(face).is_ok_and(|f_rec| {
-                f_rec.loops.len() == fu_rec.loopuses.len()
-                    && f_rec.loops.last().copied()
-                        == fu_rec
-                            .loopuses
-                            .last()
-                            .copied()
-                            .and_then(|lu| b.loopuse(lu).ok().and_then(|r| r.loop_))
-            })
-        })
-    });
     let cache_delta = if start_loop == end_loop {
         edge::insert_manifold_edge_end(b, edge_id, Some(start), true)?;
         let old_top = required(
@@ -2437,6 +2424,7 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         }
     }
     sync_edge_cache(b, edge_id)?;
+    b.mark_faces_cache_synced(face, output.face);
     Ok(output)
 }
 
@@ -5505,5 +5493,50 @@ mod tests {
                 }
             }
         }
+
+        // Splitting a boundary edge invalidates the stamp tracker so the next
+        // make_vertex_loop falls back to full sync_face_cache and repairs Loop.edges.
+        let target_f = b.face_list()[0];
+        let target_l = b.face(target_f).unwrap().loops[0];
+        let boundary_e = b.loop_(target_l).unwrap().edges[0].edge;
+        let split_t = b.edge(boundary_e).unwrap().interval.mid();
+        let curve_ref = |e: EdgeId, kind: i64| crate::geom::object::ObjectRef {
+            type_code: kind,
+            key: crate::geom::attribute::ObjectKey(u64::from(e.index())),
+        };
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = crate::geom::attribute::AttributeStore::default();
+        let mut env = edge::NotifyEnv {
+            records: &mut records,
+            attributes: &mut attributes,
+            context: None,
+            key_of: &crate::topology::loopuse::notify_ref,
+        };
+        let split_out =
+            make_vertex_split_edge(&mut k, &mut b, boundary_e, split_t, &mut env, &curve_ref)
+                .unwrap();
+        assert!(split_out.split);
+        let [_, new_edge] = split_out.edges.unwrap();
+        assert!(!b.is_face_cache_synced(target_f));
+        let _ = make_vertex_loop(
+            &mut b,
+            target_f,
+            Point3::new(0.25, 0.25, 0.0),
+            OrientType::Opposite,
+            &mut env,
+        )
+        .unwrap();
+        assert!(b.is_face_cache_synced(target_f));
+        let after_split = snapshot(&b);
+        assert!(
+            b.loop_(target_l)
+                .unwrap()
+                .edges
+                .iter()
+                .any(|le| le.edge == new_edge),
+            "expected split edge in repaired Loop.edges cache"
+        );
+        sync_face_cache(&mut b, target_f).unwrap();
+        assert_eq!(after_split, snapshot(&b));
     }
 }

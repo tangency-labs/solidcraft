@@ -644,7 +644,11 @@ fn split_end_joins(k: &Kernel, b: &Brep) -> Result<SplitEndJoins> {
         }
         points.push((p, tol, tolerance_scale(tol, p), v));
     }
-    if points.len() < 2 {
+    if points.is_empty() {
+        return Ok(none());
+    }
+    if points.len() == 1 {
+        k.check_cancelled(OP)?;
         return Ok(none());
     }
     let mut scales: Vec<Option<i32>> = points.iter().map(|&(_, _, s, _)| s).collect();
@@ -3453,5 +3457,18 @@ mod tests {
             assert!(!vertex::edges(&multi_b, keep, None).unwrap().is_empty());
             assert!(!vertex::edges(&multi_b, drop, None).unwrap().is_empty());
         }
+
+        // Case 3: Singleton vertex polls cancellation / fuel once before returning no joins,
+        // while an empty B-rep stays poll-free.
+        let empty_b = Brep::default();
+        let mut one_v_b = Brep::default();
+        let _ = one_v_b.add_vertex(Vec3::ZERO);
+        let mut k_zero_fuel = Kernel::default();
+        k_zero_fuel.set_cancel_token(crate::kernel::CancelToken::with_fuel(0));
+        assert!(split_end_joins(&k_zero_fuel, &empty_b).is_ok());
+        assert!(matches!(
+            split_end_joins(&k_zero_fuel, &one_v_b),
+            Err(SolidError::OutOfFuel { .. })
+        ));
     }
 }
