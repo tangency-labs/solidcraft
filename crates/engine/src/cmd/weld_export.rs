@@ -276,6 +276,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
                 number: format!("W{}", weld.number),
                 status: WeldStatusKind::Suppressed,
                 why: Some(format!("{} is suppressed", weld.label.clone().unwrap_or_else(|| format!("W{}", weld.number)))),
+                notices: Vec::new(),
                 size: None,
                 fits_mm: None,
                 part: None,
