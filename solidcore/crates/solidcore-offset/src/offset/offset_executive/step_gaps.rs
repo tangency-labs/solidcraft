@@ -3141,16 +3141,24 @@ fn iso_bridge(
     // (#34749 review) the vertex and the gap's end are dropped onto `ext` one by one, so on a
     // periodic surface they may land on two branches of its period, and the rail between them
     // then runs the long way round the surface. A bridge across a gap follows the face between
-    // two near points, so it is never longer than twice their chord; a sampled length (which is
-    // at most the true length) past that is such a turn, and is not a bridge.
-    let mut length = 0.0;
-    let mut last = bridge.evaluate_point(bridge_ivl.min())?;
-    for i in 1..=16 {
-        let p = bridge.evaluate_point(bridge_ivl.evaluate(f64::from(i) / 16.0))?;
-        length += p.distance(last);
-        last = p;
+    // two near points, so it is never longer than twice their chord. The bound is the control
+    // polygon's length, which no non-rational B-spline exceeds (so no excursion between
+    // samples escapes it); a rational bridge, which that does not bound, is not taken.
+    let Ok(net) = bridge.nurb_ref() else {
+        return Ok(None);
+    };
+    if net.is_rational() {
+        return Ok(None);
     }
-    if length > 2.0 * from.distance(to) + tol {
+    let length: f64 = net
+        .cpts()
+        .windows(2)
+        .map(|w| match w {
+            [a, b] => Vec3::new(b.x - a.x, b.y - a.y, b.z - a.z).length(),
+            _ => 0.0,
+        })
+        .sum();
+    if length.is_nan() || length > 2.0 * from.distance(to) + tol {
         return Ok(None);
     }
     // the approximation's own deviation is sampled: the bridge is taken only where a proved
