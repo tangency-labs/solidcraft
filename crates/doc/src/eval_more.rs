@@ -2907,6 +2907,15 @@ fn extrude_cut(st: &ModelState, f: &Feature) -> Result<Option<ExtrudeCut>> {
     Ok(Some(ExtrudeCut { plane: ss.plane, regions, text, operation: *operation }))
 }
 
+/// The sketch of `f`, an extrude cut, with its plane and the regions it cuts along (see
+/// [`extrude_cut`]): what names the walls a cut across a bend leaves (see
+/// `sheet_surface_cuts::CutSketch`). None for any other feature.
+pub(super) fn cut_sketch(st: &ModelState, f: &Feature) -> Option<crate::sheet_surface_cuts::CutSketch> {
+    let FeatureKind::Extrude { sketch, .. } = &f.kind else { return None };
+    let cut = extrude_cut(st, f).ok().flatten().filter(|c| c.operation == Operation::Cut)?;
+    Some(crate::sheet_surface_cuts::CutSketch { feature: f.id, sketch: st.sketch(sketch.0)?.clone(), plane: cut.plane, regions: cut.regions })
+}
+
 /// Whether body `b` takes part in feature `f`, as `apply_traced_with` picks the bodies a boolean
 /// changes: the feature's own `targets`, else its explicit participants (`*` for all),
 /// else the bodies of its component and what it made itself. A sheet made from surfaces is one
