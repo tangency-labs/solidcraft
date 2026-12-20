@@ -1888,12 +1888,7 @@ pub(crate) fn absorb(
         let mapped = named
             .map(|named| {
                 let sketch = crate::eval::sketch_in_feature_frame(doc, &named.sketch, now.component)?;
-                Ok::<_, crate::DocError>(CutSketch {
-                    feature: named.feature,
-                    plane: sketch.plane,
-                    sketch,
-                    regions: named.regions.clone(),
-                })
+                Ok::<_, crate::DocError>(CutSketch { feature: named.feature, plane: sketch.plane, sketch, regions: named.regions.clone() })
             })
             .transpose()?;
         match cut(sk, &was.body, &now.body, weigh, drawn, mapped.as_ref()) {

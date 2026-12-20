@@ -13206,13 +13206,9 @@ fn refolded_notch_curve_names(zero_taper: bool, other_component: bool) {
     let mut cut_id = None;
     for left in [150.0, 140.0, 150.0] {
         let mut sketch = Sketch::new();
-        let points = [
-            Vec2::new(left - offset, 80.0),
-            Vec2::new(201.0 - offset, 80.0),
-            Vec2::new(201.0 - offset, 160.0),
-            Vec2::new(left - offset, 160.0),
-        ]
-        .map(|p| sketch.add_point(p, None).unwrap());
+        let points =
+            [Vec2::new(left - offset, 80.0), Vec2::new(201.0 - offset, 80.0), Vec2::new(201.0 - offset, 160.0), Vec2::new(left - offset, 160.0)]
+                .map(|p| sketch.add_point(p, None).unwrap());
         for i in 0..4 {
             sketch.add_line_pts(points[i], points[(i + 1) % 4], None).unwrap();
         }
