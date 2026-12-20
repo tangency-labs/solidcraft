@@ -2638,20 +2638,27 @@ impl Body {
 
     /// Exact plane sections labelled by record face, retaining shared boundaries per face.
     pub fn plane_sections(&self, plane: &solidcore_record::Plane) -> Result<Vec<(usize, Curve, [f64; 2])>> {
+        self.selected_plane_sections(plane, &(0..self.face_count()).collect::<Vec<_>>())
+    }
+
+    /// Exact sections of selected record faces, without sectioning unrelated faces.
+    pub fn selected_plane_sections(&self, plane: &solidcore_record::Plane, faces: &[usize]) -> Result<Vec<(usize, Curve, [f64; 2])>> {
         let form = self.ops_body().ok_or_else(|| KernelError::Invalid("plane section requires an exact body".into()))?;
         let (body, order) = &*form;
         let p = plane.origin;
         let n = plane.normal();
-        guard("plane section", || match solidcore_ops::sweep::body_sections(body, order, [p.x, p.y, p.z], [n.x, n.y, n.z], self.tolerance()) {
-            Ok(curves) => curves
-                .into_iter()
-                .map(|(face, curve, interval)| {
-                    let record = curve.to_record().map_err(|e| KernelError::Failed(format!("plane section curve: {e}")))?;
-                    Ok((face, record.nurbs.unwrap_or(record.curve), interval))
-                })
-                .collect(),
-            Err(solidcore_ops::Error::Empty) => Ok(Vec::new()),
-            Err(e) => Err(KernelError::Failed(format!("plane section: {e}"))),
+        guard("plane section", || {
+            match solidcore_ops::sweep::selected_sections(body, order, faces, [p.x, p.y, p.z], [n.x, n.y, n.z], self.tolerance()) {
+                Ok(curves) => curves
+                    .into_iter()
+                    .map(|(face, curve, interval)| {
+                        let record = curve.to_record().map_err(|e| KernelError::Failed(format!("plane section curve: {e}")))?;
+                        Ok((face, record.nurbs.unwrap_or(record.curve), interval))
+                    })
+                    .collect(),
+                Err(solidcore_ops::Error::Empty) => Ok(Vec::new()),
+                Err(e) => Err(KernelError::Failed(format!("plane section: {e}"))),
+            }
         })
     }
 

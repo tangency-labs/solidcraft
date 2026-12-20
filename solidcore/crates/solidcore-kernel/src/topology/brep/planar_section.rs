@@ -334,8 +334,10 @@ pub struct SectionOutputs {
 }
 
 /// The optional arguments of [`create_planar_section_curves`].
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct PlanarSectionOptions {
+    /// Only section these faces when supplied, in the body's face order.
+    pub subset_faces: Option<Vec<FaceId>>,
     /// Not upstream: keep a curve on an edge two faces share once for each of them, so a
     /// section of either face has it. Upstream keeps it for the first face alone.
     pub shared_for_each_face: bool,
@@ -419,6 +421,13 @@ pub fn create_planar_section_curves(
 
     // for every face
     for f in faces {
+        if opts
+            .subset_faces
+            .as_ref()
+            .is_some_and(|selected| !selected.contains(&f))
+        {
+            continue;
+        }
         let uv_domain = face2::uv_domain(b, f)?;
         // the face's surface, as an evaluation copy (same owner and cache slot)
         let surface = face2::surface(b, f)?
@@ -932,6 +941,43 @@ mod tests {
         let through = create_plane_from_bbox(&k, &bbox, Point3::new(0.0, 0.0, 0.5), Vec3::Z, 0.0);
         assert!(through.unwrap().is_some());
         assert!(create_plane_from_bbox(&k, &bbox, Point3::ZERO, Vec3::ZERO, 0.0).is_err());
+    }
+
+    #[test]
+    fn selected_sections_keep_only_requested_faces_in_body_order() {
+        let mut k = Kernel::default();
+        let mut b = box_10(&mut k);
+        let mut opts = PlanarSectionOptions {
+            shared_for_each_face: true,
+            outputs: SectionOutputs {
+                curves_3d: true,
+                faces: true,
+                ..SectionOutputs::default()
+            },
+            ..PlanarSectionOptions::default()
+        };
+        let at = Point3::new(5.0, 5.0, 5.0);
+        let all = create_planar_section_curves(&k, &mut b, at, Vec3::X, &opts).unwrap();
+        let faces = all.faces.unwrap();
+        assert_eq!(faces.len(), 4);
+        let face = faces[2];
+        opts.subset_faces = Some(vec![face, face]);
+        let selected = create_planar_section_curves(&k, &mut b, at, Vec3::X, &opts).unwrap();
+        assert_eq!(selected.faces.unwrap(), vec![face]);
+        let curve = selected.curves_3d.unwrap().pop().unwrap();
+        let expected = &all.curves_3d.as_ref().unwrap()[2];
+        for t in [
+            curve.natural_interval().min(),
+            curve.natural_interval().max(),
+        ] {
+            assert_eq!(
+                curve.evaluate_point(&k, t).unwrap(),
+                expected.evaluate_point(&k, t).unwrap()
+            );
+        }
+        opts.subset_faces = Some(Vec::new());
+        let empty = create_planar_section_curves(&k, &mut b, at, Vec3::X, &opts).unwrap();
+        assert!(empty.curves_3d.unwrap().is_empty());
     }
 
     #[test]

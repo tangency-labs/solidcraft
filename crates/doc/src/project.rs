@@ -5534,7 +5534,8 @@ fn exact_face_sections(body: &crate::ModelBody, plane: &Plane, faces: &[u32]) ->
     if out.iter().all(Option::is_some) {
         return Ok(out);
     }
-    let Ok(sections) = body.body.plane_sections(plane) else {
+    let remaining: Vec<_> = faces.iter().zip(&out).filter(|(_, slot)| slot.is_none()).map(|(face, _)| *face as usize).collect();
+    let Ok(sections) = body.body.selected_plane_sections(plane, &remaining) else {
         return Ok(out);
     };
     let mut by_face = BTreeMap::<usize, Vec<_>>::new();
@@ -5602,7 +5603,7 @@ fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> s
         // A face whose exact section fails is cut from the display mesh, as before, rather than
         // refusing the whole section.
         let mut from_mesh = std::collections::BTreeSet::new();
-        match body.body.plane_sections(plane) {
+        match body.body.selected_plane_sections(plane, &remaining) {
             Ok(sections) => {
                 let mut by_face = BTreeMap::<_, Vec<_>>::new();
                 for (face, curve, interval) in sections {
