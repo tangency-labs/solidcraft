@@ -235,6 +235,28 @@ mod weld_tests {
         assert_eq!(s.doc, before);
     }
     #[test]
+    fn a_background_tab_lets_go_of_its_weld_beads_kernel_forms() {
+        // CodeRabbit on #29046: the beads are not in the model's state, so a tab sent to the
+        // background let go of its parts' kernel forms but kept the beads'. They go too, and come
+        // back when the bead is used again
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":100,"width":100,"height":10,"corner":[0,0,0],"body_name":"Base"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":10,"height":60,"corner":[0,45,10],"operation":"new","body_name":"Stem"})).unwrap();
+        let picks = json!({"line":[{"face":[50,30,10],"body":"Base","index":0},{"face":[50,45,40],"body":"Stem","index":3}]});
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":"4 mm"},"face":"flat","picks":picks})).unwrap();
+        let bead = s.weld_beads()[0].clone();
+        let volume = bead.body.volume_at(1e-6).unwrap();
+        assert!(bead.body.holds_kernel_form(), "measuring the bead builds its kernel form");
+        let forms = s.release_background_forms();
+        assert!(!forms.is_empty());
+        assert!(!bead.body.holds_kernel_form(), "the bead's kernel form is let go with the tab's");
+        assert!(!s.weld_beads()[0].body.holds_kernel_form());
+        // built again on use, the same bead
+        assert!(s.weld_beads()[0].body.reads_back().is_ok());
+        assert!(s.weld_beads()[0].body.holds_kernel_form(), "using the bead builds its kernel form again");
+        assert!((s.weld_beads()[0].body.volume_at(1e-6).unwrap() - volume).abs() < 1e-9 * volume);
+    }
+    #[test]
     fn a_built_weld_s_bead_is_drawn_in_a_design_with_components() {
         // #24180 W77: with a component placed, the weld's bead is drawn as before, where its
         // parts are (a weld is no component's, so the root's place, the identity), and is still
@@ -2818,10 +2840,19 @@ fn an_occurrence_given_a_bodys_name_says_it_is_a_body() {
     assert!(error.ends_with("no occurrence `Nothing`"), "{error}");
 }
 
-/// Common verbs recover the command in the same namespace, without executing an alias.
+/// Common verbs recover the command in the same namespace, and the design file's namespaces
+/// (`doc`, `document`, `file`) the same verb in a sibling one, without executing an alias.
 #[test]
 fn unknown_commands_suggest_equivalent_verbs_in_the_same_namespace() {
-    for (id, candidate) in [("note.create", "notes.add"), ("render.lights.create", "render.cameras.add"), ("create", "add"), (".create", ".add")] {
+    for (id, candidate) in [
+        ("note.create", "notes.add"),
+        ("render.lights.create", "render.cameras.add"),
+        ("create", "add"),
+        (".create", ".add"),
+        ("doc.", "file."),
+        ("doc.save", "file.open"),
+        ("doc.save", "view.save"),
+    ] {
         assert!(!crate::cmd::command_verb_alternative(id, candidate), "{id}: {candidate}");
     }
     let mut s = Session::default();
@@ -2833,6 +2864,12 @@ fn unknown_commands_suggest_equivalent_verbs_in_the_same_namespace() {
         ("parameters.create", "parameters.add"),
         ("render.lights.create", "render.lights.add"),
         ("render.lights.delete", "render.lights.remove"),
+        // The design file's namespaces: the same verb in a sibling namespace comes first.
+        ("doc.save", "file.save"),
+        ("document.save", "file.save"),
+        ("doc.export", "file.export"),
+        ("file.open", "doc.open"),
+        ("file.close", "document.close"),
     ] {
         let error = s.execute(id, &json!({})).unwrap_err();
         assert!(matches!(error, crate::EngineError::UnknownCommand(_)), "{id}: {error}");
@@ -2946,6 +2983,16 @@ fn silhouette_is_an_agent_command_not_a_toolbar_button() {
     let spec = specs.iter().find(|c| c.id == "inspect.silhouette").unwrap();
     assert!(spec.tab.is_empty(), "{} › {}", spec.tab, spec.panel);
     assert!(!spec.undoable);
+}
+
+#[test]
+fn silhouette_stops_when_cancelled() {
+    let mut s = Session::default();
+    silhouette_box(&mut s, "Box", 0.0, 20.0, 30.0);
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let err = stop.within(|| s.execute("inspect.silhouette", &json!({"rows": 60}))).unwrap_err();
+    assert!(matches!(err, crate::EngineError::Cancelled(_)), "{err:?}");
 }
 
 #[test]
@@ -6517,6 +6564,50 @@ fn split_body_pieces_stay_in_the_component_of_the_split_body() {
     // The design's owner sets agree.
     let st = s.model.state();
     assert_eq!(s.doc.body_owners(&st), std::collections::HashSet::from([component]));
+}
+
+/// A design placing more than the placement walk reaches (#34440): the world, and so
+/// `inspect.measure`, has only the bodies of the placements walked, and the reply says the rest
+/// are left out of its count and totals rather than give short totals as the whole design's. Made
+/// with depth, the walk's other limit, which `placements_complete` checks the same way as the
+/// 100,000 placements of the report: a chain of components one inside the next down to the
+/// deepest level the walk places, with the part's occurrence moved into the last of them, whose
+/// children the walk does not expand. Bodies named one by one are measured without the warning.
+#[test]
+fn measuring_an_assembly_past_the_walks_limit_says_bodies_are_left_out() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Base"}));
+    let (component, occurrence) = block_in_component(&mut s);
+    let whole = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(whole["body_count"], 2, "{whole}");
+    assert!((whole["total"]["volume_mm3"].as_f64().unwrap() - 9000.0).abs() < 1e-6, "{whole}");
+    assert!(whole.get("warnings").is_none(), "{whole}");
+    // Levels 0..=64: the occurrence of level k has a path k + 1 long, so the last one's path is
+    // MAX_PLACEMENT_DEPTH + 1 long and the walk places it but nothing inside it.
+    let depth = solidcraft_doc::MAX_PLACEMENT_DEPTH as u64;
+    let doc = s.doc_mut();
+    for level in 0..=depth {
+        let (id, parent) = (1000 + level, if level == 0 { 0 } else { 1000 + level - 1 });
+        doc.components.push(solidcraft_doc::Component { id, name: format!("L{level}"), parent, ..Default::default() });
+        // From JSON, so a field another change adds to occurrences takes its default here.
+        let placed = json!({"id": 5000 + level, "component": id, "parent": parent, "name": format!("L{level}")});
+        doc.occurrences.push(serde_json::from_value(placed).unwrap());
+    }
+    doc.components.iter_mut().filter(|c| c.id == component).for_each(|c| c.parent = 1000 + depth);
+    doc.occurrences.iter_mut().filter(|o| o.id == occurrence).for_each(|o| o.parent = 1000 + depth);
+    assert!(!s.doc.placements_complete());
+    let short = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(short["body_count"], 1, "{short}");
+    assert!((short["total"]["volume_mm3"].as_f64().unwrap() - 8000.0).abs() < 1e-6, "{short}");
+    let said =
+        |reply: &Value| reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap_or_default().contains("100000 placements")));
+    assert!(said(&short), "{short}");
+    for asked in [json!({"count_only": true}), json!({"names_only": true}), json!({"within": {"min": [-100, -100, -100], "max": [100, 100, 100]}})] {
+        let reply = run(&mut s, "inspect.measure", asked.clone());
+        assert!(said(&reply), "{asked}: {reply}");
+    }
+    let named = run(&mut s, "inspect.measure", json!({"bodies": ["Base"]}));
+    assert!(named.get("warnings").is_none(), "{named}");
 }
 
 /// The same for a body moved into a component after it was made.
@@ -10759,6 +10850,71 @@ fn combine_cut_offset_round_edges() {
     assert!(rel(v, 32000.0 - grown) < 1e-9, "{v} vs {}", 32000.0 - grown);
     let saved = serde_json::to_value(&s.doc.features.last().unwrap().kind).unwrap();
     assert_eq!(saved["offset_edges"], "round", "{saved}");
+}
+
+/// Regression for #34848: when `solid.combine` cuts with a clearance offset whose grown tool body
+/// fails the kernel validity check, the cut must refuse with a message naming the offset and the
+/// tool body rather than leaving the target unchanged with "the cut removes no material; check
+/// that the tool bodies overlap".
+#[test]
+fn combine_cut_offset_round_invalid_tool_is_refused_naming_offset() {
+    let build = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"diameter": 64, "height": 70, "base": [0, 0, 36], "name": "Ring", "body_name": "Band"}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"diameter": 55, "height": 110, "base": [0, 0, 34], "operation": "cut", "targets": ["Band"], "name": "Bore"}),
+        );
+        run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [-40, -7.5, 31], "length": 20, "width": 15, "height": 120, "operation": "intersect", "targets": ["Band"], "name": "Trim"}),
+        );
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "ArmSketch"}));
+        run(
+            &mut s,
+            "sketch.line",
+            json!({"points": [[-28.6264, -36.3648], [1.6885, -30.6], [24, -30.6], [24, -26.6], [1.3115, -26.6], [-29.3736, -32.4352]], "closed": true}),
+        );
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 15, "direction": "symmetric", "operation": "join", "name": "Arm"}));
+        run(&mut s, "solid.box", json!({"corner": [-45, -20, 20], "length": 40, "width": 40, "height": 30, "name": "Target", "body_name": "Target"}));
+        s
+    };
+
+    // Control: without an offset, Band overlaps Target and cuts ~2416 mm^3 cleanly.
+    let mut without_offset = build();
+    run(
+        &mut without_offset,
+        "solid.combine",
+        json!({"target": "Target", "tools": ["Band"], "operation": "cut", "keep_tools": true, "name": "Direct cut"}),
+    );
+    let direct_vol = solidcraft_kernel::measure(&without_offset.model.state().body("Target").unwrap().body).unwrap().volume;
+    assert!(direct_vol < 46_000.0, "Band must overlap Target without offset, got volume {direct_vol}");
+
+    // With a 0.5 mm round offset: either a valid grown tool cuts material from Target, or the
+    // invalid grown tool is refused naming the offset and `Band` (never silently leaving Target
+    // at 48000 mm^3 with "the cut removes no material").
+    let mut s = build();
+    let res = s.execute(
+        "solid.combine",
+        &json!({"target": "Target", "tools": ["Band"], "operation": "cut", "keep_tools": true, "offset": "0.5", "offset_edges": "round", "name": "Clearance cut"}),
+    );
+    match res {
+        Ok(val) => {
+            let vol = solidcraft_kernel::measure(&s.model.state().body("Target").unwrap().body).unwrap().volume;
+            assert!(
+                vol < direct_vol,
+                "if the 0.5 mm round offset cut succeeds it must remove more material than the un-offset cut ({direct_vol:.2}), got {vol:.2} (reply={val})"
+            );
+        }
+        Err(err) => {
+            let msg = err.to_string();
+            assert!(msg.contains("offset") && msg.contains("Band"), "refusal must name the offset and tool body `Band`, got: {msg}");
+            assert!(!msg.contains("removes no material"), "must not blame tool overlap when the grown offset failed: {msg}");
+        }
+    }
 }
 
 /// A 100 × 60 × 10 plate with a 4 mm pilot hole at (`hx`, 20), and a 10 mm pin 30 tall standing far
@@ -15412,6 +15568,7 @@ fn setting_a_value_it_already_has_adds_no_undo_step_and_keeps_redo() {
         ("material.assign", json!({"bodies": ["Block"], "material": "Steel"})),
         ("occurrence.ground", json!({"occurrence": "Part:1", "grounded": true})),
         ("body.collision", json!({"body": "Block", "shape": "box"})),
+        ("body.mass", json!({"body": "Block", "include": false})),
         ("component.physical_override", json!({"component": "Part", "mass": 3.0})),
     ];
     // Once to give each its value; the second time changes nothing.
@@ -15431,6 +15588,50 @@ fn setting_a_value_it_already_has_adds_no_undo_step_and_keeps_redo() {
         assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "{command}");
         assert!(std::sync::Arc::ptr_eq(&s.doc, &doc), "{command}");
     }
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.doc.params.iter().any(|p| p.name == "later"));
+}
+
+/// The settings and table commands too: given what is already set, they add no undo step.
+#[test]
+fn repeating_a_setting_command_with_the_same_values_adds_no_undo_step() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "Tab"}));
+    let tab = s.doc.features.last().unwrap().name.clone();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "config.configure", json!({"params": ["w"]}));
+    let rule = json!({"id": "span", "name": "Width range", "condition": {"type": "always"},
+        "effect": {"type": "parameter_range", "parameter": "w", "minimum": "5 mm", "maximum": "100 mm"}});
+    let settings = [
+        ("timeline.suppress", json!({"feature": tab, "suppressed": true})),
+        ("timeline.roll_to", json!({"position": "end"})),
+        ("config.row", json!({"name": "Wide", "values": {"param:w": "20 mm"}})),
+        ("config.rule", json!({"rules": [rule]})),
+        ("config.activate", json!({"row": "Wide"})),
+        ("sheet.manage_rules", json!({"name": "Test", "thickness": "2 mm", "bend_radius": "2 mm", "k_factor": "0.44", "active": true})),
+        ("parameters.import", json!({"text": "name,unit,expression,value,comment,favorite\nlen,mm,3,3,,false\n"})),
+        ("body.print_face", json!({"body": "Block", "point": [5, 5, 10]})),
+        ("contact.enable_sets", json!({"enabled": false})),
+        ("component.rename", json!({"component": "Part", "name": "Part"})),
+    ];
+    // Once to give each its value; the second time changes nothing.
+    for (command, params) in &settings {
+        run(&mut s, command, params.clone());
+    }
+    run(&mut s, "parameters.add", json!({"name": "later", "expression": "1 mm"}));
+    run(&mut s, "edit.undo", json!({}));
+    let (undo, redo, doc) = (s.undo.len(), s.redo.len(), s.doc.clone());
+    let mut steps = Vec::new();
+    for (command, params) in settings {
+        run(&mut s, command, params);
+        if (s.undo.len(), s.redo.len()) != (undo, redo) || !std::sync::Arc::ptr_eq(&s.doc, &doc) {
+            steps.push(command);
+        }
+    }
+    assert!(steps.is_empty(), "these made an undo step with nothing to change: {steps:?}");
     run(&mut s, "edit.redo", json!({}));
     assert!(s.doc.params.iter().any(|p| p.name == "later"));
 }
