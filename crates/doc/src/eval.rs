@@ -30592,7 +30592,8 @@ fn replay_planned(
             {
                 return Err(copied_edge_missing(
                     DocError::Kernel(solidcraft_kernel::KernelError::Invalid(format!(
-                        "no edge near the pick at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z
+                        "no edge near the pick at ({:.3}, {:.3}, {:.3})",
+                        p.x, p.y, p.z
                     ))),
                     src,
                     f,
