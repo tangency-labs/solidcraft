@@ -259,6 +259,50 @@ fn a_profile_menu_with_two_sketches_selected_follows_the_profile_under_the_point
 }
 
 #[test]
+fn edit_sketch_in_place_follows_edit_sketch_and_requires_one_built_sketch() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let mut sketches = Vec::new();
+    for name in ["Base", "Guide"] {
+        sketches.push(app.run("sketch.create", json!({"plane":"XY","name":name})).unwrap()["sketch"].as_u64().unwrap());
+        app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+    }
+    let id = sketches[0];
+    app.run("select.set", json!({"items":[{"type":"profile","sketch":id,"index":0}]})).unwrap();
+    for target in [Target::Sketch { id }, Target::Timeline { feature: id }, Target::Viewport] {
+        let items = context_menu::items(&app, &target);
+        let edit = items.iter().position(|item| item.label == "Edit Sketch").unwrap();
+        assert_eq!(items[edit + 1].label, "Edit Sketch in Place");
+        assert_eq!(items[edit + 1].params, Some(json!({"sketch":id})));
+        assert!(items[edit + 1].enabled);
+    }
+    app.run("select.set", json!({"items":[{"type":"feature","id":id},{"type":"feature","id":sketches[1]}]})).unwrap();
+    for target in [Target::Sketch { id }, Target::Timeline { feature: id }] {
+        assert!(!find(&context_menu::items(&app, &target), "Edit Sketch in Place").enabled);
+    }
+    app.run("select.clear", json!({})).unwrap();
+    app.run("solid.extrude", json!({"sketch":"Guide","distance":10})).unwrap();
+    app.edit_sketch(sketches[1]);
+    assert_eq!(app.session.doc.marker, Some(2));
+    for target in [Target::Sketch { id }, Target::Timeline { feature: id }] {
+        let items = context_menu::items(&app, &target);
+        assert!(!find(&items, "Edit Sketch in Place").enabled);
+        assert!(find(&items, "Edit Sketch").enabled);
+    }
+    // A stale menu action must not finish Guide and restore its marker either.
+    app.open_sketch(id, None, None, crate::SketchOpen::InPlace);
+    assert_eq!(app.session.active_sketch, Some(sketches[1]));
+    assert_eq!(app.session.doc.marker, Some(2));
+    app.finish_sketch();
+    assert_eq!(app.session.doc.marker, None);
+    assert!(find(&context_menu::items(&app, &Target::Sketch { id }), "Edit Sketch in Place").enabled);
+    app.run("timeline.roll_to", json!({"position":0})).unwrap();
+    let items = context_menu::items(&app, &Target::Timeline { feature: id });
+    assert!(!find(&items, "Edit Sketch in Place").enabled);
+    assert!(find(&items, "Edit Sketch").enabled);
+}
+
+#[test]
 fn brush_3d_from_the_context_menu_discards_an_untouched_empty_sketch() {
     let mut h = crate::scenario::Harness::new();
     let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
@@ -1205,6 +1249,7 @@ fn expand_and_collapse_all_open_the_browser_tree_from_the_design_menu() {
     let n = app.session.undo.len();
     let root = Target::Component { id: 0 };
     assert!(context_menu::entries(&app, &root).iter().any(|i| i.label == "Expand All" && i.id == "browser.expand_all"));
+    assert!(context_menu::entries(&app, &root).iter().any(|i| i.label == "Expand All Visible" && i.id == "browser.expand_visible"));
     act(&mut app, &root, "Collapse All");
     assert!(app.tree.collapsed.contains("c0/bodies"), "{:?}", app.tree.collapsed);
     assert!(!app.tree.collapsed.contains("c0"), "the design row stays open: {:?}", app.tree.collapsed);
@@ -1212,6 +1257,11 @@ fn expand_and_collapse_all_open_the_browser_tree_from_the_design_menu() {
     act(&mut app, &root, "Expand All");
     assert!(!app.tree.collapsed.contains("c0/bodies"), "{:?}", app.tree.collapsed);
     assert!(app.tree.expanded.contains("origin") && app.tree.expanded.contains("c0/features"), "{:?}", app.tree.expanded);
+    assert_eq!(app.session.undo.len(), n);
+
+    act(&mut app, &root, "Expand All Visible");
+    assert!(!app.tree.collapsed.contains("c0/bodies"), "{:?}", app.tree.collapsed);
+    assert!(app.tree.collapsed.contains("docsettings") && app.tree.collapsed.contains("namedviews") && app.tree.collapsed.contains("c0/features"));
     assert_eq!(app.session.undo.len(), n);
 
     let created = app.run("component.create", json!({"name": "Part"})).unwrap();
@@ -1224,6 +1274,11 @@ fn expand_and_collapse_all_open_the_browser_tree_from_the_design_menu() {
     assert!(!app.tree.collapsed.contains("c0/bodies"), "a placement's collapse leaves the rest of the tree: {:?}", app.tree.collapsed);
     act(&mut app, &Target::Occurrence { path: path.clone() }, "Expand Below");
     assert!(!app.tree.collapsed.contains(&format!("o:{occ}/{child}")), "{:?}", app.tree.collapsed);
+
+    app.run("browser.visibility", json!({"paths": [[occ, child]], "visible": false})).unwrap();
+    act(&mut app, &Target::Occurrence { path: path.clone() }, "Expand Visible Below");
+    assert!(!app.tree.collapsed.contains(&format!("o:{occ}")), "{:?}", app.tree.collapsed);
+    assert!(app.tree.collapsed.contains(&format!("o:{occ}/{child}")), "hidden child placement collapses: {:?}", app.tree.collapsed);
 
     // #11866: Collapse All on a nested placement rolls up the whole tree, every placement at every
     // level, as it does from the design row; the design row stays open.
@@ -2021,6 +2076,22 @@ fn v_toggles_what_is_selected() {
     context_menu::toggle_visibility(&mut app);
     assert_eq!(app.session.visibility.hidden_bodies, vec![b]);
     assert_eq!(find(&context_menu::items(&app, &Target::Body { name: body(&app) }), "Show/Hide").shortcut, "V");
+}
+
+/// A body clicked in the view is what V hides, not a component picked in the browser before
+/// the click: the design row stays picked after activating it, and V hid the whole assembly
+/// (#34383).
+#[test]
+fn v_after_a_click_in_the_view_hides_only_the_clicked_body() {
+    let mut app = sample_app();
+    app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap();
+    let clicked = app.session.model.state().bodies.last().unwrap().name.clone();
+    assert!(app.session.model.state().bodies.len() > 1, "the design has other bodies");
+    app.tree.picked_components = vec![0];
+    crate::viewport::select(&mut app, Some(solidcraft_engine::Sel::Body { name: clicked.clone() }), false, false);
+    assert!(app.tree.picked_components.is_empty(), "the click lets go of the picked component");
+    context_menu::toggle_visibility(&mut app);
+    assert_eq!(app.session.visibility.hidden_bodies, vec![clicked]);
 }
 
 /// V pressed with a browser menu open runs that menu's Show/Hide, as its row says, on the row

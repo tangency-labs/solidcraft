@@ -210,6 +210,11 @@ impl Document {
         self.body_components.retain(|_, c| !inside.contains(c));
         // A part's images and decals go with it: with the component gone they have no place to show.
         self.canvases.retain(|c| !removed_components.contains(&c.component));
+        // So do its annotation planes and the notes written on the part or on one of those planes.
+        let gone_planes: BTreeSet<u64> = self.annotations.planes.iter().filter(|p| removed_components.contains(&p.component)).map(|p| p.id).collect();
+        self.annotations.planes.retain(|p| !gone_planes.contains(&p.id));
+        self.annotations.standards.retain(|c, _| !removed_components.contains(c));
+        self.notes.retain(|n| !removed_components.contains(&n.component) && !n.plane.is_some_and(|p| gone_planes.contains(&p)));
         let surviving: BTreeSet<String> =
             self.features.iter().flat_map(|f| f.body_names.iter().cloned()).chain(self.body_components.keys().cloned()).collect();
         {
