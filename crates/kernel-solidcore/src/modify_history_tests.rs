@@ -18,6 +18,22 @@ use crate::history::BodyHistory;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, History};
 use crate::{BoolOp, boolean, box_solid, cylinder, extrude};
 
+/// #34749 review: a shell's cusp heal is taken only where it keeps the result's numbering, and
+/// equal counts do not show that. A cube's record keeps its own numbering; the same record with
+/// two edges swapped, or with two vertices swapped, has every count equal and is refused.
+#[test]
+fn a_cusp_heal_that_renumbers_edges_or_vertices_with_equal_counts_is_not_taken() {
+    let cube = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let record = cube.kernel_record().as_ref().clone();
+    assert!(crate::offset_backend::records_keep_numbering_for_tests(&record, &record));
+    let mut edges = record.clone();
+    edges.edges.swap(0, 1);
+    assert!(!crate::offset_backend::records_keep_numbering_for_tests(&record, &edges), "two edges swapped");
+    let mut vertices = record.clone();
+    vertices.vertices.swap(0, 1);
+    assert!(!crate::offset_backend::records_keep_numbering_for_tests(&record, &vertices), "two vertices swapped");
+}
+
 const TOL: f64 = 0.05;
 
 const fn face(face: usize) -> FaceOrigin {

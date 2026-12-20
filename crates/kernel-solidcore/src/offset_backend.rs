@@ -260,16 +260,38 @@ pub(crate) fn cusps_healed(name: &str, body: &Body, detail: &str) -> Result<Opti
 
 /// (#34749 review) Whether the cusp-healed body `made` keeps the numbering of `body`, the shell's
 /// result, so the history read from that result names the same faces, edges and vertices of
-/// it: no edge split, every face where it was (the heal's `face_source` the identity), and as
-/// many edges and vertices. The heal rebuilds curves in place and writes the body in its walk
-/// order, which over the same faces in the same order and the same topology meets the edges
-/// and vertices in the same order. A heal that renumbers anything is not taken.
+/// it: no edge split, every face where it was (the heal's `face_source` the identity), and
+/// every edge and vertex where it was ([`records_keep_numbering`]). The healed body is written
+/// by solidcore's canonical walk of a copy, and the shell's result by SMLib's export: equal
+/// counts do not show that the two walks met the edges in the same order, so each edge's and
+/// vertex's place is compared. A heal that renumbers anything is not taken.
 fn keeps_numbering(body: &Body, made: &Body, heal: &crate::tolerance_heal::CurveCuspHeal) -> bool {
     heal.split_edges == 0
         && heal.face_source.len() == body.face_count()
         && heal.face_source.iter().enumerate().all(|(i, &f)| i == f)
-        && made.edge_count() == body.edge_count()
-        && made.vertex_count() == body.vertex_count()
+        && records_keep_numbering(body.kernel_record(), made.kernel_record())
+}
+
+/// (#34749 review) Whether record `made` numbers its edges and vertices as `body` does, over the
+/// same faces: as many of each, every edge with the same end vertices and the same uses (face,
+/// loop, place in the loop, side), and every vertex within its tolerance of where it was. An
+/// edge's uses are its place in the faces' loops, so two edges swapped, or a loop walked from
+/// another start, differ here even where the counts agree.
+fn records_keep_numbering(body: &solidcore_record::brep::Brep, made: &solidcore_record::brep::Brep) -> bool {
+    body.faces.len() == made.faces.len()
+        && body.edges.len() == made.edges.len()
+        && body.vertices.len() == made.vertices.len()
+        && body.edges.iter().zip(&made.edges).all(|(a, b)| a.vertices == b.vertices && a.uses == b.uses)
+        && body.vertices.iter().zip(&made.vertices).all(|(a, b)| {
+            let [dx, dy, dz] = [a.point[0] - b.point[0], a.point[1] - b.point[1], a.point[2] - b.point[2]];
+            let tol = a.tolerance.max(b.tolerance);
+            dx * dx + dy * dy + dz * dz <= tol * tol
+        })
+}
+
+#[cfg(test)]
+pub(crate) fn records_keep_numbering_for_tests(body: &solidcore_record::brep::Brep, made: &solidcore_record::brep::Brep) -> bool {
+    records_keep_numbering(body, made)
 }
 
 /// (#34749) Whether SMLib's check refused a result for an edge or vertex tolerance past what the
