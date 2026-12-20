@@ -39,6 +39,7 @@ pub mod hash;
 pub mod helix;
 pub mod interval;
 pub mod lean_geom;
+pub mod loop_close;
 pub mod loop_corner;
 pub mod loop_flatten;
 pub mod loop_lines;
