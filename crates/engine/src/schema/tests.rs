@@ -1021,7 +1021,11 @@ fn shared_types_keep_the_handlers_messages() {
         ("solid.shell", json!({"thickness": 1, "faces": [true]}), json!({"faces": [true]})),
         ("solid.shell", json!({"thickness": 1, "faces": [""]}), json!({"faces": [""]})),
         ("solid.fillet", json!({"radius": 1, "edges": {}}), json!({"edges": {}})),
-        ("solid.fillet", json!({"radius": 1, "edges": vec![[0, 0, 0]; crate::schema::MAX_EDGE_PICKS + 1]}), json!({"edges": vec![[0, 0, 0]; crate::schema::MAX_EDGE_PICKS + 1]})),
+        (
+            "solid.fillet",
+            json!({"radius": 1, "edges": vec![[0, 0, 0]; crate::schema::MAX_EDGE_PICKS + 1]}),
+            json!({"edges": vec![[0, 0, 0]; crate::schema::MAX_EDGE_PICKS + 1]}),
+        ),
         ("solid.fillet", json!({"radius": 1, "edges": [[1, 2]]}), json!({"edges": [[1, 2]]})),
         ("solid.fillet", json!({"radius": 1, "edges": [{"body": "Body1", "index": "0"}]}), json!({"edges": [{"body": "Body1", "index": "0"}]})),
         ("solid.sweep", json!({"path_sketch": true, "path": ["l1"]}), json!({"path_sketch": true})),
