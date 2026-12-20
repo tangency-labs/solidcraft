@@ -1342,6 +1342,22 @@ struct ConcaveTrim {
 }
 
 impl ConcaveTrim {
+    /// What the blend's sessions have noted so far: taken, auto turn asked, met a turn.
+    fn noted(&self) -> [bool; 3] {
+        [
+            self.taken.get(),
+            self.auto_turn_asked.get(),
+            self.met_a_turn.get(),
+        ]
+    }
+
+    /// Puts back what [`Self::noted`] gave, after a pass whose result was discarded.
+    fn note_back(&self, [taken, auto_turn_asked, met_a_turn]: [bool; 3]) {
+        self.taken.set(taken);
+        self.auto_turn_asked.set(auto_turn_asked);
+        self.met_a_turn.set(met_a_turn);
+    }
+
     /// The trim on (every blend but [`blend_session`]'s retry), not taken yet.
     fn on() -> Self {
         Self::with(true)
@@ -1449,8 +1465,12 @@ fn pass(
     } else {
         Vec::new()
     };
-    if !corners.is_empty() {
+    if !corners.is_empty() && turned_corner_test() != TurnedCornerTest::NotTried {
+        // Everything the turned pass may leave behind besides `b` (which it rolls back): what
+        // stopped, the session note, the faces logged as made and the trim's notes. A discarded
+        // turned pass leaves none of it to the pass below.
         let (given, note) = (stopped.clone(), crate::session::note());
+        let (log, trim) = (k.blend_face_log.clone(), p.trim.noted());
         match crate::attempts::run_nested("ops.pass.turning_corner_sphere_seams", || {
             pass_turning_corner_seams(k, b, p.clone(), stopped, corners)
         }) {
@@ -1461,6 +1481,8 @@ fn pass(
         }
         *stopped = given;
         crate::session::note_back(note);
+        k.blend_face_log = log;
+        p.trim.note_back(trim);
     }
     if let [selected] = p.edges {
         if matches!(p.section, Section::Round(_))
@@ -1592,6 +1614,9 @@ fn pass_turning_corner_seams(
                 ..p
             };
             let made = pass_on(k, b, q, stopped, &turned, Some(names))?;
+            if made.is_ok() && turned_corner_test() == TurnedCornerTest::Discarded {
+                return Ok(Err(Refused::Error(Error::Status(1001))));
+            }
             if made.is_ok() {
                 let now = validation::standing(k, &mut b.clone_standing_for_self()?)?;
                 if !now.check.failures_beyond(&input.check).is_empty()
@@ -1604,6 +1629,35 @@ fn pass_turning_corner_seams(
         },
         |r| matches!(r, Ok(Ok(_))),
     )
+}
+
+/// How this crate's unit tests run [`pass_turning_corner_seams`]: as it is, discarded after it
+/// built (as an unsound result is), or not tried at all (the pass as before T-7759).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))] // set by the unit tests only
+enum TurnedCornerTest {
+    AsItIs,
+    Discarded,
+    NotTried,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`TurnedCornerTest`] on this thread (unit tests only).
+    static TURNED_CORNER_TEST: std::cell::Cell<TurnedCornerTest> =
+        const { std::cell::Cell::new(TurnedCornerTest::AsItIs) };
+}
+
+/// [`TurnedCornerTest`] on this thread: always [`TurnedCornerTest::AsItIs`] outside unit tests.
+fn turned_corner_test() -> TurnedCornerTest {
+    #[cfg(test)]
+    {
+        TURNED_CORNER_TEST.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        TurnedCornerTest::AsItIs
+    }
 }
 
 /// (solidcraft#25576) [`pass_turning_seams`] with the spheres `turns` (a round ending on one
@@ -8895,3 +8949,6 @@ mod tests;
 
 #[cfg(test)]
 mod overflow_contract_tests;
+
+#[cfg(test)]
+mod turned_corner_tests;
