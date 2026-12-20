@@ -815,13 +815,16 @@ mod tests {
             [2.0, 1.0, 0.0],
         ];
         assert_eq!(rigid_anchors(&flat, 1e-9), vec![0, 1, 2]);
+        // The farthest from the origin is (4, 0, 0), which gives the X axis. Off that axis (1, 1, 3)
+        // is sqrt(10) away and (1, 2, 0) only 2, so it comes third; the plane through the three
+        // is normal to (0, -3, 1), and (1, 2, 0) lies 6 off it, so it comes last.
         let solid = [
             [0.0, 0.0, 0.0],
             [4.0, 0.0, 0.0],
             [1.0, 2.0, 0.0],
             [1.0, 1.0, 3.0],
         ];
-        assert_eq!(rigid_anchors(&solid, 1e-9), vec![0, 1, 2, 3]);
+        assert_eq!(rigid_anchors(&solid, 1e-9), vec![0, 1, 3, 2]);
         assert_eq!(rigid_anchors(&[[1.0, 1.0, 1.0]; 3], 1e-9), vec![0]);
         assert!(rigid_anchors(&[], 1e-9).is_empty());
     }

@@ -1703,9 +1703,10 @@ fn move_towards_accepts_a_small_translation_and_rejects_fixed_motion() {
     for (index, position) in [(0, v(0.0, 5.0, 0.0)), (1, v(10.0, 5.0, 0.0))] {
         sk.add_wire_constraint(WireConstraintKind::Fix { p: WirePoint { wire: a.clone(), index }, at: position, exprs: None }).unwrap();
     }
-    // A translation by 1e-7 in X adds that amount to each endpoint's X coordinate.
-    // Its total squared motion is 2e-14, below the constraint acceptance squared.
-    let targets = [(b.clone(), 0, v(1e-7, 0.0, 0.0)), (b.clone(), 1, v(10.0 + 1e-7, 0.0, 0.0))];
+    // A translation by 1e-5 in X adds that amount to each endpoint's X coordinate. It is small,
+    // but ten times the 1e-6 mm a move must reach towards its target to count (below that is
+    // the solver's own rounding), so it is carried out.
+    let targets = [(b.clone(), 0, v(1e-5, 0.0, 0.0)), (b.clone(), 1, v(10.0 + 1e-5, 0.0, 0.0))];
     sk.move_drawn_points_towards(&targets).unwrap();
     assert_eq!(at(&sk, &format!("{b}.start")), targets[0].2);
     assert_eq!(at(&sk, &format!("{b}.end")), targets[1].2);
