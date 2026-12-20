@@ -3721,9 +3721,17 @@ pub fn compute_uv_vectors(tsect: &mut TsectPnt) -> Result<()> {
 /// both be nonzero), so the trace's finite differences from such a corner step nowhere on
 /// that surface, the stepped-off normals stay parallel and the round is not traced. `None`
 /// where both partials or neither vanish (`smsurf_DropVectors`'s own cases).
+///
+/// A partial counts as vanished where it is zero or below `COLLAPSED` of the other: a boundary
+/// collapsed only to within its spline's fit (|Sv| ~ 1e-10 against |Su| ~ 1 at the pinched end
+/// of a chamfer) reads a rate along it of ~1e10 per unit step, which throws the step off the
+/// domain.
 fn along_the_only_partial(du: Vec3, dv: Vec3, t: Vec3) -> Option<Vec2> {
+    /// The ratio of the partials' lengths below which the shorter one has collapsed.
+    const COLLAPSED: f64 = 1.0e-8;
     let (lu, lv) = (du.length_squared(), dv.length_squared());
-    match (lu < EFF_ZERO_SQ, lv < EFF_ZERO_SQ) {
+    let gone = |l: f64, other: f64| l < EFF_ZERO_SQ || l < COLLAPSED * COLLAPSED * other;
+    match (gone(lu, lv), gone(lv, lu)) {
         (false, true) => Some(Vec2::new(t.dot(du) / lu, 0.0)),
         (true, false) => Some(Vec2::new(0.0, t.dot(dv) / lv)),
         _ => None,
