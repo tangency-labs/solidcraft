@@ -130,10 +130,18 @@ fn whole_profile_indices_lenient(
         let Some((found, note)) = fallback_loop(ss, &identity.outer) else {
             return Err(DocError::Unknown(format!("complete source profile in {}", ss.name)));
         };
-        if !identity.holes.is_empty()
-            && !found.iter().all(|index| current.get(*index).and_then(Option::as_ref).is_some_and(|cand| cand.holes == identity.holes))
-        {
-            return Err(DocError::Unknown(format!("complete source profile in {}", ss.name)));
+        if !identity.holes.is_empty() {
+            let mut holes = Vec::new();
+            for index in &found {
+                let Some(piece_holes) = ss.profiles.get(*index).and_then(solidcraft_sketch::Profile::whole_hole_boundaries) else {
+                    return Err(DocError::Unknown(format!("complete source profile in {}", ss.name)));
+                };
+                holes.extend(piece_holes.iter().cloned());
+            }
+            holes.sort();
+            if holes != identity.holes {
+                return Err(DocError::Unknown(format!("complete source profile in {}", ss.name)));
+            }
         }
         notes.push(note);
         for index in found {
@@ -2261,5 +2269,50 @@ mod tests {
         assert_eq!(cut_indices.len(), 2, "{cut_indices:?}");
         assert_eq!(cut_notes.len(), 1, "{cut_notes:?}");
         assert!(cut_notes[0].contains("is cut by another curve now"), "{cut_notes:?}");
+
+        // 4. Ellipse with a circular hole split by a chord not touching the hole: neither piece
+        // has a complete outer boundary and only one holds the hole, yet the saved hole is intact
+        // across the pieces. Adding a second hole still refuses.
+        let mut ell = Sketch::new();
+        let ec = ell.add_point(Vec2::new(0., 0.), None).unwrap();
+        let em = ell.add_point(Vec2::new(20., 0.), None).unwrap();
+        ell.add_curve(solidcraft_sketch::CurveKind::Ellipse { c: ec, m: em, r: 10. }, Some("e1")).unwrap();
+        ell.add_circle(Vec2::new(-8., 0.), 2., None, Some("h1")).unwrap();
+        let cp0 = ell.add_point(Vec2::new(4., -12.), None).unwrap();
+        let cp1 = ell.add_point(Vec2::new(4., 12.), None).unwrap();
+        ell.add_line_pts(cp0, cp1, Some("chord")).unwrap();
+        let ell_report = solve(&mut ell);
+        let ell_profiles = find_profiles(&ell);
+        let ell_ss = SolvedSketch {
+            feature: 3,
+            name: "EllipseSketch".into(),
+            plane: Plane::XY,
+            sketch: ell.clone(),
+            report: ell_report,
+            profiles: ell_profiles,
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+        };
+        let ell_sel =
+            ProfileSel::WholeBoundaries { profiles: vec![WholeProfileBoundary { outer: vec!["e1".into()], holes: vec![vec!["h1".into()]] }] };
+        let (ell_indices, ell_notes) = profile_selection_indices_lenient(&ell_ss, &ell_sel).expect("holed ellipse split by chord falls back");
+        assert_eq!(ell_indices.len(), 2, "{ell_indices:?}");
+        assert_eq!(ell_notes.len(), 1, "{ell_notes:?}");
+        assert!(ell_notes[0].contains("is cut by another curve now"), "{ell_notes:?}");
+
+        ell.add_circle(Vec2::new(10., 0.), 1.5, None, Some("h2")).unwrap();
+        let ell_report2 = solve(&mut ell);
+        let ell_profiles2 = find_profiles(&ell);
+        let ell_ss2 = SolvedSketch {
+            feature: 3,
+            name: "EllipseSketch".into(),
+            plane: Plane::XY,
+            sketch: ell,
+            report: ell_report2,
+            profiles: ell_profiles2,
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+        };
+        assert!(profile_selection_indices_lenient(&ell_ss2, &ell_sel).is_err(), "changed hole set must still be refused");
     }
 }
