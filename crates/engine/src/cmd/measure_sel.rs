@@ -1117,7 +1117,10 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
     for x in &sels {
         described.push(describe(s, &world, x).ok_or_else(|| match unmeasured_curve(s, &world, x) {
             Some(kind) => bad(cmd, format!("a sketch {kind} can't be measured yet: Measure reads sketch lines, circles and arcs (#30971)")),
-            None => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
+            None => match x {
+                Sel::Body { name } if world.body(name).is_none() => bad(cmd, format!("no body named '{name}'")),
+                _ => bad(cmd, "an item can't be measured (pick vertices, edges, faces, bodies, sketch curves or profiles)"),
+            },
         })?);
     }
     let mut out =
