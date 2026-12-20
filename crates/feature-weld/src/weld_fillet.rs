@@ -2374,7 +2374,7 @@ mod tests {
     fn a_concave_half_round_a_saddle_builds_at_the_sagitta_it_is_refused_with() {
         let fits = |w: &FilletWeld| -> f64 {
             let e = fillet_weld(w).unwrap_err().to_string();
-            e.rsplit("fits is ").next().and_then(|f| f.trim().parse().ok()).unwrap_or_else(|| panic!("{e}"))
+            e.rsplit("fits is ").next().and_then(|f| f.trim().trim_end_matches("mm").trim().parse().ok()).unwrap_or_else(|| panic!("{e}"))
         };
         let (part, picks) = branch_on_main(18.0, Vec3::new(1.0, 0.0, 0.0));
         let (main, branch, apart) = branch_apart(19.0, 60.0);
