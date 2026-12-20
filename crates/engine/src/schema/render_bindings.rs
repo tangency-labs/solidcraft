@@ -256,7 +256,8 @@ pub struct SurfaceBindingRemoved {
     pub name: String,
     /// The setup as saved, as the render settings commands give it.
     pub setup: Value,
-    /// Whether the body had a surface binding to remove; `false` leaves the setup as it was.
+    /// Whether the body had a surface binding to remove. With no `set` patch, `false` leaves the
+    /// setup as it was; a `set` patch is saved either way.
     pub removed: bool,
     /// Always `definition_local_mm`: the maps are placed in the body's own millimetres.
     pub mapping_space: String,

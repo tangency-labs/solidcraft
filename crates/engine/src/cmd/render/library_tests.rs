@@ -541,6 +541,11 @@ fn saved_surface_rejects_changed_feature_and_hidden_target_and_can_be_removed_of
     let again = s.execute("render.library.surface.unbind", &json!({"name":"P","target":target})).unwrap();
     assert_eq!(again["removed"], false, "nothing left to remove: {again}");
     assert_eq!((s.revision, s.undo.len()), history, "removing nothing leaves no undo step");
+    let patched = s.execute("render.library.surface.unbind", &json!({"name":"P","target":target,"set":{"width":16}})).unwrap();
+    assert_eq!(patched["removed"], false, "nothing to remove, but the patch is still saved: {patched}");
+    assert_eq!(s.doc.render.setups["P"].width, 16, "a patch given with an unbind that removes nothing is saved");
+    assert_eq!(s.undo.len(), history.1 + 1, "and it is one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc, previous);
     let before = s.doc.to_json();
