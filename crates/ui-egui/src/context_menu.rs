@@ -209,7 +209,7 @@ pub enum Target {
     },
     /// A note's callout in the view (#1631).
     Note {
-        id: u64,
+        id: solidcraft_engine::doc::ids::ObjectId,
     },
     /// A frame's or datum's box on the model (RFC 0025).
     Annotation {
@@ -1236,8 +1236,9 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         zoom_item(vec![Sel::Feature { id }], exists),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(find).on(exists),
     ]);
-    // A body transfer leads back to where its bodies came from (#26732).
+    // In-place Fillet <-> Chamfer conversion (#31985) and body transfer links (#26732).
     if let Some(f) = feature.filter(|_| !rule.many) {
+        items.extend(crate::timeline::convert_blend_items(&f.kind, id));
         items.extend(crate::timeline::transfer_items(&f.kind, id));
     }
     // With the history in the browser its rows put features in timeline folders, as the
@@ -3271,6 +3272,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
             if let Err(error) = result {
                 app.set_status(error, true);
             }
+        }
+        "solid.convert_blend" => {
+            let _ = app.run_heavy("solid.convert_blend", p);
         }
         id if item.params.is_some() => {
             let _ = app.run(id, p);

@@ -3908,6 +3908,40 @@ fn blend_impl_in(
                 }
                 Ok(None) | Err(_) => {}
             }
+            // (not upstream) a convex round wider than a face beside its edge whose far edge is
+            // concave (a low step's top edge): the round keeps that edge, or rolled past it is
+            // trimmed at its crease with the floor's plane, as a round wider than its wall is
+            // asked to ([`EdgeOverflow`]: a lone round's choice, rounds of several roll past)
+            if kind == Blend::Round && in_turn == InTurn::No && !any_swept(turn, edge_turns) {
+                let keep_edges =
+                    edges.len() == 1 && options.edge_overflow == EdgeOverflow::KeepEdges;
+                match crate::attempts::run_opt("ops.blend.past_narrow_side", || {
+                    blend_running_out(
+                        body,
+                        order,
+                        kind,
+                        edges,
+                        &each,
+                        options.contract,
+                        options.judge,
+                        RunOutPlan::PastNarrowSide { keep_edges },
+                    )
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => {
+                        return Err(e);
+                    }
+                    Ok(None) | Err(_) => {}
+                }
+            }
             // (#22798) rounds refused only for bands that cross past free ends of their edges,
             // and (#19967) chamfers for bands that meet near them, built in turns; where they
             // do not build, the refusal goes on to the attempts below
@@ -7275,7 +7309,7 @@ fn blend_running_out(
     which: RunOutPlan,
 ) -> Result<Option<Vec<usize>>> {
     use solidcore::blend::run_out::{
-        plan, plan_past_narrow_ends, plan_past_swallowed_edges, RunOutKind,
+        plan, plan_past_narrow_ends, plan_past_narrow_side, plan_past_swallowed_edges, RunOutKind,
     };
     let kind = match kind {
         Blend::Chamfer => RunOutKind::Chamfer,
@@ -7307,6 +7341,10 @@ fn blend_running_out(
             RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
             RunOutPlan::PastSwallowedEdges => plan_past_swallowed_edges(k, b, &picked, kind, each)?,
             RunOutPlan::Refused => plan(k, b, &picked, kind, each)?,
+            RunOutPlan::PastNarrowSide { keep_edges } => match kind {
+                RunOutKind::Round => plan_past_narrow_side(k, b, &picked, each, keep_edges)?,
+                RunOutKind::Chamfer => None,
+            },
         };
         let Some(plans) = planned else {
             return Ok(Ok(None));
@@ -7400,6 +7438,13 @@ enum RunOutPlan {
     /// After the executives refused: edges ending on a narrow curved face
     /// ([`solidcore::blend::run_out::plan`]).
     Refused,
+    /// After the executives refused: convex rounds wider than a face beside them whose far
+    /// edge is concave, keeping that edge or rolled past it
+    /// ([`solidcore::blend::run_out::plan_past_narrow_side`]).
+    PastNarrowSide {
+        /// The round keeps the far edge ([`EdgeOverflow::KeepEdges`]).
+        keep_edges: bool,
+    },
 }
 
 /// A run-out's section carried along its edge's line, as the record's planar region.
@@ -7419,6 +7464,31 @@ impl Prism {
         let v2 = |p: [f64; 2]| Vec2::new(p[0], p[1]);
         let section = match p.section {
             RunOutSection::Triangle(corners) => Loop2::polygon(&corners.map(v2)),
+            RunOutSection::PastSide {
+                centre,
+                radius,
+                start,
+                sweep,
+                end,
+                then,
+                lines,
+            } => {
+                let mut segs = vec![Seg2::Arc {
+                    center: v2(centre),
+                    radius,
+                    start,
+                    sweep,
+                }];
+                let mut from = end;
+                for &p in then.iter().take(lines) {
+                    segs.push(Seg2::Line {
+                        a: v2(from),
+                        b: v2(p),
+                    });
+                    from = p;
+                }
+                Loop2 { segs }
+            }
             RunOutSection::Round {
                 t0,
                 t1,
