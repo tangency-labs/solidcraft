@@ -856,7 +856,7 @@ fn binary_airfoil_error(p: &Value) -> EngineError {
 /// Keep binary controls out of line errors, which quote the offending token. Older
 /// files can have a name and comments in a local encoding above the coordinates.
 fn binary_airfoil(bytes: &[u8], prefix: bool) -> bool {
-    if bytes.iter().any(|b| b.is_ascii_control() && !b.is_ascii_whitespace()) {
+    if bytes.iter().any(|&b| b.is_ascii_control() && !char::from(b).is_whitespace()) {
         return true;
     }
     // A prefix can end in the middle of a UTF-8 character.
@@ -865,7 +865,8 @@ fn binary_airfoil(bytes: &[u8], prefix: bool) -> bool {
         return false;
     }
     if !bytes.contains(&b'\n') {
-        return true;
+        // The prefix may be just the start of a long name in a local encoding.
+        return !prefix;
     }
     bytes.split(|&b| b == b'\n').map(<[u8]>::trim_ascii).filter(|line| !line.is_empty() && !line.starts_with(b"#")).skip(1).any(undecodable)
 }
@@ -2984,11 +2985,17 @@ EOF
         std::fs::write(&path, large).unwrap();
         let e = s.execute("sketch.insert_airfoil", &params).unwrap_err().to_string();
         assert!(e.contains("file too large"), "{e}");
+        let mut long_name = b"Fl\xfcgel".to_vec();
+        long_name.resize(solidcraft_io::MAX_AIRFOIL_BYTES, b' ');
+        long_name.extend_from_slice(b"\n1 0\n");
+        std::fs::write(&path, long_name).unwrap();
+        let e = s.execute("sketch.insert_airfoil", &params).unwrap_err().to_string();
+        assert!(e.contains("file too large"), "{e}");
         std::fs::write(&path, b"Fl\xfcgel\n1 0\n0.5 ......\n").unwrap();
         let e = s.execute("sketch.insert_airfoil", &params).unwrap_err().to_string();
         assert_eq!(e, "wing.jpeg: line 3: not a number: `......`");
         for name in ["\u{feff}Flügel".as_bytes(), b"Fl\xfcgel"] {
-            std::fs::write(&path, [name, b"\r\n1\t0\r\n0.5 0.05\r\n0 0\r\n0.5 -0.05\r\n1 0\r\n"].concat()).unwrap();
+            std::fs::write(&path, [name, b"\r\n1\t0\r\n0.5\x0b0.05\r\n0 0\r\n0.5 -0.05\r\n1 0\r\n"].concat()).unwrap();
             let r = Session::default().execute("sketch.insert_airfoil", &params).unwrap();
             assert_eq!(r["format"], "selig");
             assert_eq!(r["points"], 5);
