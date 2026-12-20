@@ -35,6 +35,7 @@ use crate::error::offset::OffsetFailure;
 use crate::error::{EntityRef, Failure, Result, Site, SolidError, TargetEdge, TargetFace};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::kernel::Kernel;
 use crate::math::{det, max2, Point2, Point3, Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
@@ -118,7 +119,7 @@ fn point_at(k: &Kernel, b: &mut Brep, u: EdgeuseId, t: f64) -> Result<Point3> {
 /// need only lie within its vertex's tolerance; §3.1: a tolerance region is the entity's own).
 /// Every vertex of the faces round `v` other than `v` (the far ends of `v`'s own edges
 /// included) must lie farther than `r` plus its own tolerance, and every edge of those faces
-/// not at `v` farther than `r` plus the edge's tolerance (a closest point solve over the edge).
+/// not at `v` farther than `r` plus the edge's tolerance, proved by boxes ([`curve_clears`]).
 ///
 /// Pinned by `a_vertex_ball_that_reaches_another_vertex_is_not_clear`; with [`tolerance_gap`]
 /// it lets the dome of #34749 shell with its side face or small end open at 1 and 2 mm, which
@@ -161,24 +162,81 @@ fn ball_is_clear(kernel: &Kernel, b: &Brep, v: VertexId, r: f64) -> Result<bool>
             };
             let ivl = b.edge(o)?.interval;
             let reach = r + b.edge(o)?.tolerance;
-            let sols = curve.global_point_solve(
-                kernel,
-                &ivl,
-                SolverOperation::Minimize,
-                p,
-                reach,
-                SolutionRequested::Single,
-                &GlobalPointSolveOptions::<NoObject>::default(),
-            )?;
-            // a search that finds no closest point proves nothing (the solve passes over a
-            // failed span), so it refuses the growth as a ball that reaches the edge does
-            // (#34749 review)
-            if sols.get(0).is_none_or(|s| s.start.solution_value <= reach) {
+            // only a proof clears the edge: a closest point solve passes over the spans it fails
+            // on, so a point it returns beyond the reach proves nothing (#34749 review)
+            if curve_clears(kernel, curve, &ivl, p, reach)? != Some(true) {
                 return Ok(false);
             }
         }
     }
     Ok(true)
+}
+
+/// The most certified boxes [`curve_clears`] takes for one edge before it gives up.
+const CLEAR_BOXES: usize = 256;
+
+/// Not upstream (#34749 review): whether every point of `curve` over `ivl` lies farther than
+/// `reach` from `p`, proved with boxes that hold the curve ([`Curve::certified_bounding_box`]):
+/// the interval is halved until each piece's box lies beyond `reach` (`Some(true)`), or the
+/// curve at an end or at a piece's middle lies within it (`Some(false)`). `None` when a piece
+/// has no certified box, the curve cannot be evaluated there (a composite curve), or the proof
+/// takes more than [`CLEAR_BOXES`] boxes: one count for the whole search, so the work stays
+/// bounded however the halves branch.
+///
+/// Pinned by `a_curve_is_cleared_only_by_its_boxes` and, through [`ball_is_clear`],
+/// `a_vertex_ball_that_reaches_another_vertex_is_not_clear`.
+///
+/// # Errors
+///
+/// A cancellation, a kernel defect, and those of the boxes.
+fn curve_clears(
+    kernel: &Kernel,
+    curve: &Curve,
+    ivl: &Extent1d,
+    p: Point3,
+    reach: f64,
+) -> Result<Option<bool>> {
+    const OP: &str = "step_gaps::curve_clears";
+    let at = Extent3d::from_points(p, p);
+    let point = |t: f64| -> Result<Option<Point3>> {
+        match curve.evaluate_point(kernel, t) {
+            Ok(q) => Ok(Some(q)),
+            Err(e) if e.is_cancelled() || e.is_defect() => Err(e),
+            Err(_) => Ok(None),
+        }
+    };
+    for t in [ivl.min(), ivl.max()] {
+        match point(t)? {
+            Some(q) if q.distance(p) <= reach => return Ok(Some(false)),
+            Some(_) => {}
+            None => return Ok(None),
+        }
+    }
+    let mut pieces = vec![(ivl.min(), ivl.max())];
+    let mut boxes = 0_usize;
+    while let Some((lo, hi)) = pieces.pop() {
+        kernel.check_cancelled(OP)?;
+        boxes += 1;
+        if boxes > CLEAR_BOXES {
+            return Ok(None);
+        }
+        let Some(bounds) = curve.certified_bounding_box(kernel, &Extent1d::from_min_max(lo, hi))?
+        else {
+            return Ok(None);
+        };
+        if bounds.min_distance(&at) > reach {
+            continue;
+        }
+        let mid = 0.5 * (lo + hi);
+        match point(mid)? {
+            Some(q) if q.distance(p) <= reach => return Ok(Some(false)),
+            Some(_) => {}
+            None => return Ok(None),
+        }
+        pieces.push((lo, mid));
+        pieces.push((mid, hi));
+    }
+    Ok(Some(true))
 }
 
 /// The parameter and value of the first solution of `pCurve->GlobalPointSolve(ivl,
@@ -1463,8 +1521,10 @@ impl OffsetExecutive {
         // without swallowing the other (`certified_vertex_gaps`), so it refused the shell.
         // The grown tolerance's ball must reach nothing the vertex does not bound (#34749
         // review): where another vertex or edge lies inside it, the gap is bridged as before.
+        // It is twice the gap, so the gap lies within half the vertex's tolerance, as every
+        // body's vertex/edge gaps must (docs/validity-and-tolerances.md, #34749 review).
         let gap_length = vertex_point.distance(gap_end);
-        let grown = gap_length + b.tolerance();
+        let grown = max2(2.0 * gap_length, b.tolerance());
         if gap_length <= tolerance_gap(b) && ball_is_clear(kernel, b, v, grown)? {
             crate::topology::vertex::set_tolerance(b, v, grown, true, false)?;
             return Ok(None);
@@ -5610,6 +5670,40 @@ mod tests {
             .unwrap();
         assert!(ball_is_clear(&kernel, &b, v, 9.9).unwrap());
         assert!(!ball_is_clear(&kernel, &b, v, 10.5).unwrap());
+    }
+
+    /// (#34749 review) An edge clears a ball only by a proof: the quadratic arc through
+    /// (0, 0, 0), (5, 2, 0) and (10, 0, 0) (control point (5, 4, 0)) comes within 1 mm of
+    /// (5, 3, 0) at its top and nowhere nearer, so a reach of 0.9 mm is cleared by boxes and one
+    /// of 1.1 mm is not, while its ends lie 5.8 mm away; and a reach that only its end meets is
+    /// not cleared either.
+    #[test]
+    fn a_curve_is_cleared_only_by_its_boxes() {
+        let kernel = Kernel::default();
+        let arc = Curve::from(spline(
+            &[[0.0, 0.0, 0.0], [5.0, 4.0, 0.0], [10.0, 0.0, 0.0]],
+            2,
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ));
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let top = Point3::new(5.0, 3.0, 0.0);
+        assert_eq!(
+            curve_clears(&kernel, &arc, &ivl, top, 0.9).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            curve_clears(&kernel, &arc, &ivl, top, 1.1).unwrap(),
+            Some(false)
+        );
+        let past_end = Point3::new(10.5, 0.0, 0.0);
+        assert_eq!(
+            curve_clears(&kernel, &arc, &ivl, past_end, 0.6).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            curve_clears(&kernel, &arc, &ivl, past_end, 0.4).unwrap(),
+            Some(true)
+        );
     }
 
     /// (#34749 review) An overlap of a bridge with another edge is exempt at a joint only where
