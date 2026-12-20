@@ -275,6 +275,16 @@ fn tangent_rail_crossings(
     Ok(crossings)
 }
 
+/// `first`, the pair built with its ends' crossings on their faces; where that is refused
+/// for any reason but a cancel, an unported call or a spent work budget, `mains_route`:
+/// the pair as main builds it, so no pair main builds is refused (#14073 review).
+fn or_mains_route<T>(first: Result<T>, mains_route: impl FnOnce() -> Result<T>) -> Result<T> {
+    match first {
+        Err(err) if !err.is_unported_or_cancelled() => mains_route(),
+        first => first,
+    }
+}
+
 /// A rail-limited pair's ends, their fillets' geometries and surfaces, the ends' points
 /// before the pair is solved, and the fillets' tolerances.
 struct RailLimitedPair<'s> {
@@ -1275,19 +1285,19 @@ impl FilletBrep {
             tol,
             angle_tol,
         };
-        // Not upstream (#14073): where the split Turn's route at a tangent seam is refused,
-        // the pair is built as before it: each end the nearest crossing, the fillets
-        // intersected between them, and the side cut's end at the seam no tangent end
+        // Not upstream (#14073): where the pair's route with its ends' crossings on their
+        // faces is refused (the split Turn's at a tangent seam, or an end off the seam
+        // whose crossing on its face is not the nearest), the pair is built as before it:
+        // each end the nearest crossing, the fillets intersected between them, and a side
+        // cut's end at a seam no tangent end
         let seam = pair.seam_ends(self, k)?;
-        let curves = match self.rail_limited_section(k, &pair, target, true) {
-            Err(err) if !seam.is_empty() && !err.is_unported_or_cancelled() => {
-                for &far in &seam {
-                    self.fillet_vertex_mut(far)?.set_tangent_end(false);
-                }
-                self.rail_limited_section(k, &pair, target, false)?
+        let first = self.rail_limited_section(k, &pair, target, true);
+        let curves = or_mains_route(first, || {
+            for &far in &seam {
+                self.fillet_vertex_mut(far)?.set_tangent_end(false);
             }
-            curves => curves?,
-        };
+            self.rail_limited_section(k, &pair, target, false)
+        })?;
         let curve = curves
             .curve_3d
             .ok_or_else(|| broken_link(OP_INT_FILLET, SSI_NO_CURVE))?;
@@ -4762,6 +4772,64 @@ mod tests {
             .unwrap_err();
             assert!(e.is_cancelled(), "{e:?}");
         }
+    }
+
+    /// #14073 review: a refused rail-limited pair is built by main's route whatever refused
+    /// it, seam or not (an end off the seam whose crossing on its face is not main's), and
+    /// only a cancel, an unported call or a spent budget stops without it; a pair built
+    /// never runs main's route.
+    #[test]
+    fn a_refused_rail_limited_pair_is_built_by_mains_route() {
+        let mut ran = 0;
+        let refused = |why| {
+            Err::<i32, _>(SolidError::blend(
+                OP_INT_FILLET,
+                BlendFailure::SplitEndRailMissesFillet { tolerance: why },
+            ))
+        };
+        assert_eq!(
+            or_mains_route(refused(4e-5), || {
+                ran += 1;
+                Ok(2)
+            })
+            .unwrap(),
+            2
+        );
+        assert_eq!(
+            or_mains_route(Err(SolidError::invalid_input(OP_INT_FILLET, "ssi")), || {
+                ran += 1;
+                Ok(3)
+            })
+            .unwrap(),
+            3
+        );
+        assert_eq!(ran, 2);
+        // main's own refusal is the pair's
+        let e = or_mains_route(refused(4e-5), || refused(1e-3)).unwrap_err();
+        assert_eq!(
+            e.blend_failure(),
+            Some(&BlendFailure::SplitEndRailMissesFillet { tolerance: 1e-3 })
+        );
+        for stop in [
+            SolidError::cancelled(OP_INT_FILLET),
+            SolidError::unported("sm_SrfSrfIntersection", "fillet_geom"),
+        ] {
+            let e = or_mains_route(Err::<i32, _>(stop), || {
+                ran += 1;
+                Ok(4)
+            })
+            .unwrap_err();
+            assert!(e.is_unported_or_cancelled(), "{e:?}");
+        }
+        assert_eq!(
+            or_mains_route(Ok(1), || {
+                ran += 1;
+                Ok(5)
+            })
+            .unwrap(),
+            1
+        );
+        assert_eq!(ran, 2);
     }
 
     fn fb_with_points(k: &Kernel, pts: &[Point3]) -> (FilletBrep, Vec<VertexId>) {
