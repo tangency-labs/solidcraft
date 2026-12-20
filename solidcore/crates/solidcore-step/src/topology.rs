@@ -329,7 +329,7 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>, threads: usize, mut 
         });
         let context = *context;
         let read = match ahead.remove(&item) {
-            // (it had the whole budget to itself: it is the same where what is left holds it)
+            // (it had faces enough of its own: it is the same where what is left holds them)
             Some((read, faces)) if faces <= budget => {
                 budget -= faces;
                 read
@@ -352,10 +352,12 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>, threads: usize, mut 
     out
 }
 
-/// The solids of `items` read on up to `threads` threads, each with the faces it took from a
-/// `budget` of its own, the items of most faces first so that a large one does not run alone at
-/// the end. An item is missing where its read was cancelled or panicked, and all are with one
-/// thread or one item: the caller reads those itself.
+/// The solids of `items` read on up to `threads` threads, each with the faces it took, the items
+/// of most faces first so that a large one does not run alone at the end. Only the first items
+/// whose faces `budget` holds together are read, each with its own faces as its budget, so no
+/// more is made than the caller would make of them itself (shells the items share count each
+/// time). An item is missing past those, where it took more faces than it lists, and where its read was
+/// cancelled or panicked, and all are with one thread or one item: the caller reads those itself.
 #[cfg(not(target_arch = "wasm32"))]
 fn read_ahead(
     ex: &Exchange,
@@ -367,15 +369,25 @@ fn read_ahead(
     budget: usize,
 ) -> HashMap<u64, (R<Solid>, usize)> {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let threads = threads.min(items.len());
     if threads < 2 {
         return HashMap::new();
     }
     let faces = |item: u64| -> usize {
         let shells = item_shells(ex, item).map(|(shells, _)| shells).unwrap_or_default();
-        shells.iter().filter_map(|&s| Some(ex.get(s)?.params().get(1)?.as_list()?.len())).sum()
+        shells.iter().filter_map(|&s| Some(shell_faces(ex, s).ok()?.0.len())).fold(0, usize::saturating_add)
     };
-    let mut order: Vec<(usize, u64)> = items.iter().take(MAX_SOLIDS).map(|&item| (faces(item), item)).collect();
+    let mut left = budget;
+    let mut order: Vec<(usize, u64)> = Vec::new();
+    for &item in items.iter().take(MAX_SOLIDS) {
+        let faces = faces(item);
+        let Some(rest) = left.checked_sub(faces) else { break };
+        left = rest;
+        order.push((faces, item));
+    }
+    let threads = threads.min(order.len());
+    if threads < 2 {
+        return HashMap::new();
+    }
     order.sort_by(|a, b| b.cmp(a));
     let token = solidcore_ops::cancel::current();
     let next = AtomicUsize::new(0);
@@ -384,17 +396,19 @@ fn read_ahead(
         let mut read = || {
             let mut readers: HashMap<u64, (Reader<'_>, units::Context)> = HashMap::new();
             while !solidcore_ops::cancel::is_cancelled() {
-                let Some(&(_, item)) = order.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
+                let Some(&(faces, item)) = order.get(next.fetch_add(1, Ordering::Relaxed)) else { break };
                 let ctx = index.context.get(&item).copied();
                 let (reader, context) = readers.entry(ctx.unwrap_or(0)).or_insert_with(|| {
                     let c = ctx.map(|c| units::context(ex, c)).unwrap_or_default();
                     (Reader::new(ex, c.units), c)
                 });
-                let (context, mut left) = (*context, budget);
+                // (one more than it lists, so that only a count that fell short leaves none)
+                let given = faces.saturating_add(1);
+                let (context, mut left) = (*context, given);
                 let solid = read_with(ex, reader, item, context, &mut left, trims, &HashSet::new(), false, edge_partners);
                 // (a cancelled kernel call may have ended as another failure)
-                if !solidcore_ops::cancel::is_cancelled() {
-                    made.push((item, (solid, budget.saturating_sub(left))));
+                if left > 0 && !solidcore_ops::cancel::is_cancelled() {
+                    made.push((item, (solid, given.saturating_sub(left))));
                 }
             }
         };
