@@ -199,7 +199,8 @@ fn wr_306_keeps_small_closed_curves_inside_the_capture_ball() {
 /// the vertex, past half its tolerance). The union, difference and intersection are still
 /// wrong there, as on the pinned C++ (open, tangency-labs/solidcore#1794; the
 /// `boolean.api_brep` rows `wr614_strip_*_d1.5e-05` are known failing): recorded, whatever
-/// they give.
+/// they give, a refusal too (the intersection kept both faces of the strip the intersection
+/// took for one coincident pair, bounded by the same edges, and is refused for it, #35697).
 #[test]
 fn wr_619_strip_1_5e5_is_recorded() {
     type Op = fn(&mut Kernel, Brep, Brep) -> solidcore::Result<Brep>;
@@ -211,7 +212,13 @@ fn wr_619_strip_1_5e5_is_recorded() {
     for (name, op) in ops {
         let mut k = Kernel::default();
         let (a, b) = strip_cubes(&mut k, 1.5e-5);
-        let mut r = op(&mut k, a, b).unwrap();
+        let mut r = match op(&mut k, a, b) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!("WR619 1.5e-5 {name}: Err {e:?}");
+                continue;
+            }
+        };
         let store = AttributeStore::default();
         let attrs = PropertyAttributes {
             store: &store,
@@ -302,6 +309,8 @@ mod issue_35136_corner_grazing_the_face_the_cut_ends_in {
     use solidcore::boolean::api_brep::boolean_difference;
     use solidcore::curve::curve::Curve;
     use solidcore::curve::ellipse::Ellipse;
+    use solidcore::error::boolean::BooleanFailure;
+    use solidcore::error::SolidError;
     use solidcore::geom::attribute::{AttributeStore, ObjectKey};
     use solidcore::geom::axis2_placement::Axis2Placement;
     use solidcore::geom::extent1d::Extent1d;
@@ -431,15 +440,27 @@ mod issue_35136_corner_grazing_the_face_the_cut_ends_in {
     /// The cut at C h above P: its solids, whether manifold, the level-2 check's failures
     /// and the volume, or the refusal.
     fn cut(h: f64, x1: f64, arc: bool) -> Result<(usize, bool, usize, f64), String> {
+        cut_with(Some(TOLERANCE), h, x1, arc).map_err(|e| format!("{e:?}"))
+    }
+
+    /// [`cut`] with both bodies at `tolerance`, or at the default tolerance (1e-5) for `None`.
+    fn cut_with(
+        tolerance: Option<f64>,
+        h: f64,
+        x1: f64,
+        arc: bool,
+    ) -> Result<(usize, bool, usize, f64), SolidError> {
         let mut k = Kernel {
             fixes: UpstreamFixes::all(),
             ..Default::default()
         };
         let mut a = part(&mut k);
-        set_tolerance(&k, &mut a, TOLERANCE, false, true).unwrap();
         let mut b = tool(&mut k, h, x1, arc);
-        set_tolerance(&k, &mut b, TOLERANCE, false, true).unwrap();
-        let mut r = boolean_difference(&mut k, a, b).map_err(|e| format!("{e:?}"))?;
+        if let Some(t) = tolerance {
+            set_tolerance(&k, &mut a, t, false, true).unwrap();
+            set_tolerance(&k, &mut b, t, false, true).unwrap();
+        }
+        let mut r = boolean_difference(&mut k, a, b)?;
         let solids = p1::regions(&r, None)
             .unwrap()
             .into_iter()
@@ -486,5 +507,85 @@ mod issue_35136_corner_grazing_the_face_the_cut_ends_in {
         assert_one_solid_of_its_volume("C 2e-6 above P", 2e-6, TOOL_X1, true);
         assert_one_solid_of_its_volume("the tool through the part", 6.64e-6, 20.0, true);
         assert_one_solid_of_its_volume("A a plane", 6.64e-6, TOOL_X1, false);
+    }
+
+    /// tangency-labs/solidcraft#35697: the 2e-6 case above at the default tolerance 1e-5 (C
+    /// 5.48e-6 above P, 0.55 of the tolerance). W crosses P at y = `YC + h / W_SLOPE`, about
+    /// 0.2013, inside the part, and on either side of that line one of the two faces lies within
+    /// the intersection tolerance 2e-5 of the other's plane over its whole extent (W at most
+    /// 5.48e-6 below P on one side, P at most 1.75e-5 off W at y = `PART_Y` on the other). So the
+    /// intersection takes their pieces there for one coincident pair and makes no edge where they
+    /// cross. The merge kept a strip of each, bounded by the same four edges, which close a
+    /// bow-tie sliver thinner than the tolerance between them: two solids, not manifold, returned
+    /// as success. A coincident pair leaves at most one face, so the result is refused, naming
+    /// the cause; building it right needs the merge to treat the pair as the intersection
+    /// declared it.
+    #[test]
+    fn a_cut_whose_coincident_pair_the_merge_keeps_twice_is_refused() {
+        let got = cut_with(None, 5.48e-6, TOOL_X1, true);
+        let e = match got {
+            Ok(r) => panic!("the cut returned a body (solids, manifold, failures, volume) {r:?}"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                e.boolean_failure(),
+                Some(BooleanFailure::CoincidentPairKeptTwice { .. })
+            ),
+            "{e:?}"
+        );
+        assert!(
+            e.to_string()
+                .ends_with(BooleanFailure::COINCIDENT_PAIR_KEPT_TWICE),
+            "{e}"
+        );
+    }
+
+    /// The cuts beside it at the default tolerance build one solid of the closed-form volume:
+    /// C 1.82e-5 above P (the 6.64e-6 case above scaled to the tolerance), also with A a plane
+    /// and with the tool run through the part, C 4.11e-5 above P (the 1.5e-5 case scaled), and C
+    /// 2e-6 above P, where P at y = `PART_Y` lies 2.09e-5 off W's plane, past the intersection
+    /// tolerance, so the crossing stays an edge.
+    #[test]
+    fn the_cuts_beside_it_at_the_default_tolerance_build() {
+        for (what, h, x1, arc) in [
+            ("C 1.82e-5 above P", 1.82e-5, TOOL_X1, true),
+            ("C 1.82e-5 above P, A a plane", 1.82e-5, TOOL_X1, false),
+            (
+                "C 1.82e-5 above P, the tool through the part",
+                1.82e-5,
+                20.0,
+                true,
+            ),
+            ("C 4.11e-5 above P", 4.11e-5, TOOL_X1, true),
+            ("C 2e-6 above P", 2e-6, TOOL_X1, true),
+        ] {
+            let (solids, manifold, failures, v) = cut_with(None, h, x1, arc)
+                .unwrap_or_else(|e| panic!("{what}: the cut is refused: {e}"));
+            assert_eq!((solids, manifold, failures), (1, true, 0), "{what}");
+            let want = expected_volume(h, x1, arc);
+            let b = bound(x1.min(PART_X));
+            assert!(
+                (v - want).abs() <= b,
+                "{what}: volume {v}, closed form {want} +- {b}"
+            );
+        }
+    }
+
+    /// The tool run through the part at the default tolerance with C 5.48e-6 above P keeps the
+    /// pair twice the same way (it returned two solids, not manifold): refused alike.
+    #[test]
+    fn the_tool_through_the_part_keeping_the_pair_twice_is_refused() {
+        let e = match cut_with(None, 5.48e-6, 20.0, true) {
+            Ok(r) => panic!("the cut returned a body (solids, manifold, failures, volume) {r:?}"),
+            Err(e) => e,
+        };
+        assert!(
+            matches!(
+                e.boolean_failure(),
+                Some(BooleanFailure::CoincidentPairKeptTwice { .. })
+            ),
+            "{e:?}"
+        );
     }
 }

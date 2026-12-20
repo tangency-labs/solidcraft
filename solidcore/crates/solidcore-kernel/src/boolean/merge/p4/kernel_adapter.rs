@@ -881,6 +881,14 @@ impl RegionLookup for Regions<'_> {
 }
 
 impl ManifoldKernelAdapter<'_> {
+    /// Not upstream (#35697): the planar face pairs whose crossing the intersection declared
+    /// to lie inside one coincident pair of their pieces
+    /// ([`TopologyIntersector::coincident_strip_normals`]).
+    #[must_use]
+    pub fn coincident_strip_normals(&self) -> &[[Vec3; 2]] {
+        self.intersector.coincident_strip_normals()
+    }
+
     /// [`ManifoldIntersector::transform_brep`], or with `kept` the temporary scope's
     /// [`ManifoldIntersector::shift_brep`]: the operand moved in its live kernel with the
     /// adapter's notification records and the scope's attributes.

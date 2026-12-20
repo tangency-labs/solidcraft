@@ -1,0 +1,1 @@
+boolean: a cut or join whose merge keeps a face on each of two planes the intersection took for one coincident pair, both bounded by the same edges, is refused naming the cause instead of returned as two solids that are not manifold (#35697)
