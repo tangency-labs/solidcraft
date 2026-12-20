@@ -541,12 +541,18 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let (Some(ba), Some(bb)) = (st.body(&na), st.body(&nb)) else { return Err(bad(cmd, "no such body")) };
     // Meshed within a quarter of the tolerance (the kernel goes no finer than a millionth of a
     // body's size), so two meshes of one surface agree well within it.
+    if caller_cancelled() {
+        return Err(crate::EngineError::Cancelled(cmd.into()));
+    }
     let chord = tolerance / 4.0;
     let mut done = solidcraft_kernel::map_on_threads(&[ba, bb], 2, |b| {
         (super::inspect::measure_json(b), b.body.mesh(&solidcraft_kernel::MeshTolerance::chord(chord)))
     })
     .into_iter()
     .zip([&na, &nb]);
+    if caller_cancelled() {
+        return Err(crate::EngineError::Cancelled(cmd.into()));
+    }
     let mut next = || -> Result<(Value, solidcraft_geom::Mesh)> {
         let Some((r, name)) = done.next() else { return Err(bad(cmd, "no such body")) };
         let (m, mesh) = r.ok_or_else(|| bad(cmd, format!("`{name}`: measuring it failed")))?;
@@ -562,7 +568,9 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
         let jobs: Vec<usize> = (0..n).collect();
         solidcraft_kernel::for_each_on_threads(&jobs, 16, |i| job(*i));
     };
-    let c = compare::compare(&mesh_a, &mesh_b, &options, &each);
+    let Some(c) = compare::compare_until(&mesh_a, &mesh_b, &options, &each, &caller_cancelled) else {
+        return Err(crate::EngineError::Cancelled(cmd.into()));
+    };
     // The regions' exact volumes, from the cuts of two bodies that enclose volumes, with a
     // sampled fallback when a cut fails, hits its work budget, or times out.
     let (measures, exact_notes) = if c.regions.is_empty() {
@@ -573,7 +581,11 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
             vec!["not asked (measure_regions: false): the regions' volumes are not measured".to_string()],
         )
     } else if ba.is_closed() && bb.is_closed() {
-        exact_regions(&ba.body, &bb.body, &c, c.spacing.max(tolerance))
+        let out = exact_regions(&ba.body, &bb.body, &c, c.spacing.max(tolerance));
+        if caller_cancelled() {
+            return Err(crate::EngineError::Cancelled(cmd.into()));
+        }
+        out
     } else {
         (vec![RegionMeasure::Unmeasured; c.regions.len()], vec!["a body encloses no volume, so the regions' volumes are not measured".to_string()])
     };
