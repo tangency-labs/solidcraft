@@ -719,6 +719,9 @@ fn the_profiles_schema_matches_the_contract() {
         json!({"offset_boundaries": []}),
         json!({"offset_boundaries": ["a", "a"]}),
         json!({"type": "offset_boundaries", "associations": ["a", "b"]}),
+        json!({"type": "drawn_material"}),
+        json!({"type": "drawn_material", "loops": []}),
+        json!({"type": "drawn_material", "offset_boundaries": ["a"]}),
         json!({"type": "something"}),
         serde_json::from_str("18446744073709551616").unwrap_or_default(),
         // The helper's precedence: all items with `point` are points; `curves` before `loops`;
