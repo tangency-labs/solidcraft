@@ -55,7 +55,9 @@ fn smooth(
         return false;
     };
     let apart = |p: &[f64; 3]| {
-        (p[0] - middle[0]).powi(2) + (p[1] - middle[1]).powi(2) + (p[2] - middle[2]).powi(2)
+        det::powi(p[0] - middle[0], 2)
+            + det::powi(p[1] - middle[1], 2)
+            + det::powi(p[2] - middle[2], 2)
     };
     // The unit normal of the face's triangle with a corner nearest the edge's middle.
     let normal = |face: &usize| -> Option<[f64; 3]> {
@@ -85,7 +87,7 @@ fn smooth(
         return false;
     };
     first != second
-        && n[0] * m[0] + n[1] * m[1] + n[2] * m[2] >= style.smooth_highlight.to_radians().cos()
+        && n[0] * m[0] + n[1] * m[1] + n[2] * m[2] >= det::cos(style.smooth_highlight.to_radians())
 }
 
 /// An RGB picture, rows top to bottom.
