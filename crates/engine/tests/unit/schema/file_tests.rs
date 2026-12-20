@@ -61,7 +61,7 @@ fn schemas_and_the_key_check_agree() {
             "static",
         ],
     );
-    assert_keys(input_schema_for::<ExportMjcfParams>(), &["expand_linked", "path", "pose"]);
+    assert_keys(input_schema_for::<ExportMjcfParams>(), &["expand_linked", "path", "pose", "tendons"]);
     assert_keys(
         input_schema_for::<ExportParams>(),
         &[
@@ -99,6 +99,7 @@ fn schemas_and_the_key_check_agree() {
             "solids",
             "stamp",
             "static",
+            "tendons",
             "velocity",
             "visible_only",
             "writer",
