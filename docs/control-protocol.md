@@ -478,7 +478,7 @@ app has replaced it: it names another port, or another app now holds that port's
 Flatpak windows, each with its own loopback, can listen on the same port number). It holds only
 the port, never the token. `solidcraft-cli mcp` with no
 arguments reads it, checks that something listens there and bridges to that app; with no app
-running, or with `--headless`, it runs a session of its own. `--connect HOST:PORT` and the
+running, or with `--headless`, it runs a session of its own. `--connect 127.0.0.1:PORT` (only an address on this machine: loopback or `localhost`) and the
 other arguments still decide first. With several windows open, the most recently started one is
 the one found; use `--connect` for another.
 
