@@ -15,11 +15,22 @@ impl Renderer {
     /// multisampled result, replace this renderer only if the same scene works at 1x.
     /// Native only: browsers cannot synchronously poll a device. No result is cached on disk.
     pub fn check_msaa(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) -> Result<MsaaCheck> {
-        self.check_msaa_with(device, queue, 0)
+        self.check_msaa_watching(device, queue, &crate::DeviceLost::default())
     }
 
+    /// [`Renderer::check_msaa`] for a device `lost` watches: a loss the submission meets ends the
+    /// check with [`GpuError::DeviceLost`], where waiting on the lost device would panic inside wgpu (#35617).
+    pub fn check_msaa_watching(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, lost: &crate::DeviceLost) -> Result<MsaaCheck> {
+        self.check_msaa_in(device, queue, 0, lost)
+    }
+
+    #[cfg(test)]
     pub(super) fn check_msaa_with(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, blank_samples: u32) -> Result<MsaaCheck> {
-        if self.probe_msaa(device, queue, blank_samples)? {
+        self.check_msaa_in(device, queue, blank_samples, &crate::DeviceLost::default())
+    }
+
+    fn check_msaa_in(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, blank_samples: u32, lost: &crate::DeviceLost) -> Result<MsaaCheck> {
+        if self.probe_msaa(device, queue, blank_samples, lost)? {
             return Ok(MsaaCheck::Passed);
         }
         if self.target.samples == 1 {
@@ -36,7 +47,7 @@ impl Renderer {
         if let Some(error) = error {
             return Err(GpuError::Render(error.to_string()));
         }
-        if !replacement.probe_msaa(device, queue, blank_samples)? {
+        if !replacement.probe_msaa(device, queue, blank_samples, lost)? {
             return Ok(MsaaCheck::FailedAtOne);
         }
         replacement.tess = self.tess.take();
@@ -48,7 +59,7 @@ impl Renderer {
         Ok(MsaaCheck::Fallback)
     }
 
-    fn probe_msaa(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, blank_samples: u32) -> Result<bool> {
+    fn probe_msaa(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, blank_samples: u32, lost: &crate::DeviceLost) -> Result<bool> {
         if !matches!(
             self.window.format,
             wgpu::TextureFormat::Rgba8Unorm
@@ -59,7 +70,7 @@ impl Renderer {
             return Err(GpuError::Unsupported("anti-aliasing check colour format".into()));
         }
         let scopes = [wgpu::ErrorFilter::OutOfMemory, wgpu::ErrorFilter::Internal, wgpu::ErrorFilter::Validation].map(|f| device.push_error_scope(f));
-        let result = self.probe_pixels(device, queue, blank_samples);
+        let result = self.probe_pixels(device, queue, blank_samples, lost);
         // Discard the probe's uploads and picture even on errors, before the real scene arrives.
         self.pic.model = Batches::default();
         self.pic.sketch = Batches::default();
@@ -81,7 +92,11 @@ impl Renderer {
         result
     }
 
-    fn probe_pixels(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, blank_samples: u32) -> Result<bool> {
+    fn probe_pixels(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, blank_samples: u32, lost: &crate::DeviceLost) -> Result<bool> {
+        // Waiting on a device already lost would panic inside wgpu.
+        if lost.is_lost() {
+            return Err(GpuError::DeviceLost);
+        }
         const SIZE: u32 = 16;
         let mut model = GpuScene::default();
         let red = model.color([255, 0, 0, 255]);
@@ -199,6 +214,10 @@ impl Renderer {
             wgpu::Extent3d { width: 3, height: 1, depth_or_array_layers: 1 },
         );
         queue.submit([encoder.finish()]);
+        // A submission that meets a loss marks it; waiting on that device would panic inside wgpu.
+        if lost.is_lost() {
+            return Err(GpuError::DeviceLost);
+        }
         let slice = read.slice(..);
         let (tx, rx) = std::sync::mpsc::sync_channel(1);
         slice.map_async(wgpu::MapMode::Read, move |r| {
