@@ -3359,6 +3359,9 @@ pub(crate) fn close_clean_tab(
         }
         None => None,
     };
+    if let Some(slot) = app.docs.slot_mut(at) {
+        slot.jobs.chat_jobs.prune_draining_saves();
+    }
     let Some(slot) = app.docs.slot(at) else {
         return Err("document.close: background tab unavailable".into());
     };
@@ -3456,6 +3459,7 @@ pub(crate) fn close_clean(app: &mut SolveApp, p: &Value) -> Result<Value, String
     } else {
         None
     };
+    app.chat_jobs.prune_draining_saves();
     if app.file_picker_busy()
         || app.file_load.busy()
         || app.saving.is_some()

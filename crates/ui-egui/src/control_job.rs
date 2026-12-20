@@ -752,6 +752,24 @@ impl ControlJob {
         }
     }
 
+    fn draining_save_from(work: Work, done: Receiver<Option<Value>>) -> Option<crate::deferred::DrainingSave> {
+        let Work::Save { params, progress, .. } = work else { return None };
+        progress.cancel();
+        match done.try_recv() {
+            Err(TryRecvError::Empty) => {
+                let path = params.get("path").and_then(Value::as_str).map(str::to_owned);
+                Some(crate::deferred::DrainingSave { done, path })
+            }
+            Ok(_) | Err(TryRecvError::Disconnected) => None,
+        }
+    }
+
+    /// If this job is an off-thread `Work::Save` whose worker has not yet exited, cancel its
+    /// progress watch and return a [`crate::deferred::DrainingSave`] to track until it exits.
+    pub(crate) fn into_draining_save(self) -> Option<crate::deferred::DrainingSave> {
+        Self::draining_save_from(self.work, self.done)
+    }
+
     /// Return this job's request to a held queue if it was not cancelled meanwhile.
     pub(crate) fn into_requeued_request(self) -> Option<ControlRequest> {
         self.cancel_progress();
@@ -770,7 +788,7 @@ impl ControlJob {
         self.req.chat_turn.is_some()
     }
 
-    pub(crate) fn cancel_for_close(self) {
+    pub(crate) fn cancel_for_close(self) -> Option<crate::deferred::DrainingSave> {
         self.req.ticket.stop();
         self.cancel_progress();
         let reply = if self.req.chat_turn.is_some() {
@@ -779,6 +797,7 @@ impl ControlJob {
             json!({"ok": false, "error": "the design tab was closed"})
         };
         let _ = self.req.reply.send(reply);
+        self.into_draining_save()
     }
 
     /// The owning tab's revision moved from `before` to `after` only because the view refreshed on
@@ -1702,7 +1721,12 @@ impl SolveApp {
                 job.cancel_progress();
                 job.req.ticket.stop();
                 let writes_file = matches!(job.work, Work::Plugin { .. } | Work::Save { .. } | Work::Answer { writes_file: true, .. });
-                Some((job.req.reply, job.label, writes_file))
+                let reply = job.req.reply;
+                let label = job.label;
+                if let Some(draining) = ControlJob::draining_save_from(job.work, job.done) {
+                    self.chat_jobs.draining_saves.push(draining);
+                }
+                Some((reply, label, writes_file))
             }
             None => self.agent.stop().map(|(reply, label)| (reply, label, false)),
         };
@@ -2136,6 +2160,10 @@ impl SolveApp {
             };
             if let Some(job) = taken {
                 job.cancel_progress();
+                if let Some(draining) = job.into_draining_save() {
+                    self.chat_jobs.draining_saves.push(draining);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
             }
             return;
         }
@@ -2270,11 +2298,17 @@ impl SolveApp {
             if !job.req.ticket.back() {
                 progress.cancel();
                 let _ = job.req.reply.send(stopped_reply(&job.label, true));
+                if matches!(job.done.try_recv(), Err(TryRecvError::Empty)) {
+                    let path = params.get("path").and_then(Value::as_str).map(str::to_owned);
+                    self.chat_jobs.draining_saves.push(crate::deferred::DrainingSave { done: job.done, path });
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
                 return;
             }
             self.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
             let outcome = outcome.try_recv().ok();
-            let request = crate::save_job::ControlSave { reply: job.req.reply, params, check, scope, chat_turn: job.req.chat_turn };
+            let request =
+                crate::save_job::ControlSave { reply: job.req.reply, params, check, scope, chat_turn: job.req.chat_turn, defer_also_export: false };
             crate::save_job::finish_control_save(self, command, outcome, request, "agent");
             ctx.request_repaint();
             return;
@@ -2326,6 +2360,9 @@ impl SolveApp {
     pub(crate) fn poll_control_jobs(&mut self, ctx: &egui::Context) {
         if !self.agent_replies.is_empty() {
             self.forward_agent_replies();
+        }
+        if self.chat_jobs.prune_draining_saves() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
         self.poll_answering(ctx, JobTarget::App);
         self.poll_answering(ctx, JobTarget::Chat);
@@ -2380,9 +2417,11 @@ impl SolveApp {
         }
     }
 
-    /// Poll off-thread `ChatJobs` (`answering` and `job`) on all background tabs.
+    /// Poll off-thread `ChatJobs` (`answering`, `job`, and `draining_saves`) on all background tabs.
     fn poll_background_chat_jobs(&mut self, ctx: &egui::Context) {
-        let any_active = self.docs.background_mut().any(|slot| slot.jobs.chat_jobs.job.is_some() || !slot.jobs.chat_jobs.answering.is_empty());
+        let any_active = self.docs.background_mut().any(|slot| {
+            slot.jobs.chat_jobs.job.is_some() || !slot.jobs.chat_jobs.answering.is_empty() || !slot.jobs.chat_jobs.draining_saves.is_empty()
+        });
         if !any_active {
             return;
         }
@@ -2423,6 +2462,13 @@ impl SolveApp {
                 read_answers: None,
             };
             for slot in docs.background_mut() {
+                let had_draining = !slot.jobs.chat_jobs.draining_saves.is_empty();
+                if slot.jobs.chat_jobs.prune_draining_saves() {
+                    need_poll_repaint = true;
+                } else if had_draining {
+                    need_repaint = true;
+                    check_idle_release = true;
+                }
                 if !slot.jobs.chat_jobs.answering.is_empty() {
                     let mut i = 0;
                     while i < slot.jobs.chat_jobs.answering.len() {
@@ -2450,6 +2496,10 @@ impl SolveApp {
                 if job.req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut slot.session, &job.req) {
                     if let Some(job) = slot.jobs.chat_jobs.job.take() {
                         job.cancel_progress();
+                        if let Some(draining) = job.into_draining_save() {
+                            slot.jobs.chat_jobs.draining_saves.push(draining);
+                            need_poll_repaint = true;
+                        }
                     }
                     check_idle_release = true;
                     continue;
@@ -2556,12 +2606,24 @@ impl SolveApp {
                     if !job.req.ticket.back() {
                         progress.cancel();
                         let _ = job.req.reply.send(stopped_reply(&job.label, true));
+                        if matches!(job.done.try_recv(), Err(TryRecvError::Empty)) {
+                            let path = params.get("path").and_then(Value::as_str).map(str::to_owned);
+                            slot.jobs.chat_jobs.draining_saves.push(crate::deferred::DrainingSave { done: job.done, path });
+                            need_poll_repaint = true;
+                        }
                         continue;
                     }
                     slot.big_operation |= crate::now_ms() - job.started >= crate::recovery_ui::BIG_OPERATION_MS;
                     let outcome = outcome.try_recv().ok();
                     let req_shared = shared_chat.as_deref_mut().filter(|_| job.req.chat_turn.is_some());
-                    let request = crate::save_job::ControlSave { reply: job.req.reply, params, check, scope, chat_turn: job.req.chat_turn };
+                    let request = crate::save_job::ControlSave {
+                        reply: job.req.reply,
+                        params,
+                        check,
+                        scope,
+                        chat_turn: job.req.chat_turn,
+                        defer_also_export: false,
+                    };
                     if let Some(followup) = crate::save_job::finish_background_control(slot, &mut bg, req_shared, command, outcome, request) {
                         saved_followups.push(followup);
                     }
@@ -2702,7 +2764,8 @@ impl SolveApp {
                             check_idle_release = true;
                         }
                     }
-                    if slot.jobs.chat_jobs.job.is_some() {
+                    slot.jobs.chat_jobs.prune_draining_saves();
+                    if slot.jobs.chat_jobs.job.is_some() || slot.jobs.chat_jobs.is_saving() {
                         break;
                     }
                     // A request cancelled while it waited is answered now: it does not wait for an
@@ -3286,7 +3349,8 @@ fn offload_background_chat_control(
         && !slot.session.provisional
         && !slot.session.rechecking()
     {
-        if slot.jobs.chat_jobs.job.is_some() {
+        slot.jobs.chat_jobs.prune_draining_saves();
+        if slot.jobs.chat_jobs.job.is_some() || slot.jobs.chat_jobs.is_saving() {
             requeue_held(&mut slot.jobs.chat_jobs.held, req);
             return None;
         }

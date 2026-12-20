@@ -30,6 +30,10 @@ pub(crate) struct ControlSave {
     /// The caller's folders, which what the save is taken up with stays within.
     pub(crate) scope: Option<solidcraft_engine::io::vfs::PathScope>,
     pub(crate) chat_turn: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    /// Whether implicit `metadata.also_export` was stripped from the worker and deferred to
+    /// [`crate::also_export::after_save`] on completion (true for foreground `start_control`,
+    /// false for background saves which execute implicit exports inside the save worker).
+    pub(crate) defer_also_export: bool,
 }
 
 /// An off-thread `file.save` or `file.save_as` started for a background tab (#35348).
@@ -43,12 +47,11 @@ pub(crate) struct BackgroundSaveJob {
     pub(crate) done: Receiver<Option<Value>>,
 }
 
-/// Follow-up work (`edit_in_place::on_file_saved`, `also_export::after_save`) collected from a
-/// completed background tab save and run once the `docs` borrow ends.
+/// Follow-up work (`edit_in_place::on_file_saved`) collected from a completed background tab save
+/// and run once the `docs` borrow ends.
 pub(crate) struct BackgroundSaveFollowup {
     command: &'static str,
     copy: Session,
-    params: Value,
 }
 
 struct PreparedControlSave {
@@ -63,6 +66,7 @@ struct SpawnControlSave {
     check: Option<solidcraft_engine::schema::ParamCheck>,
     progress: std::sync::Arc<solidcraft_engine::doc::progress::Progress>,
     language: String,
+    defer_also_export: bool,
     on_done: Option<Sender<Option<Value>>>,
     #[cfg(test)]
     gate: Option<std::sync::Arc<std::sync::Mutex<Receiver<()>>>>,
@@ -223,33 +227,36 @@ pub fn start(app: &mut SolveApp, command: &'static str, mut params: Value) -> bo
     // A save keeps print faces only when the user keeps them (#11512).
     crate::print_face_ui::sync(&mut app.session, &app.preferences);
     #[cfg(not(target_arch = "wasm32"))]
-    if app.saving.is_none() && !app.chat_jobs.is_saving() && app.file_picker.is_none() && !app.file_load_holds() {
-        let mut copy = app.session.scratch();
-        // The copy has no file: the command saves to this session's (and names the design after it).
-        copy.path.clone_from(&app.session.path);
-        // This is the user's own Save: only this path may sign with the keyring.
-        copy.signing_allowed = true;
-        let (tx, rx) = std::sync::mpsc::channel();
-        // The design's Also save as files are written after the save, by `also_export`.
-        let mut given = params.clone();
-        crate::also_export::not_in_the_save(&mut given);
-        let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
-        let watching = progress.clone();
-        // The save's notices are in the window's language, as an open's are.
-        let language = app.preferences.language.clone();
-        let job = std::thread::Builder::new().name("save".into()).spawn(move || {
-            let _language = solidcraft_ui_text::scope(&language);
-            let result = solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &given));
-            let _ = tx.send((copy, result));
-        });
-        if job.is_ok() {
-            app.saving = Some(Saving::single(command, rx, progress));
-            return true;
-        }
-        // No worker could start: check before the synchronous save so it can still offer a copy.
-        if command == "file.save" && params.get("overwrite").and_then(Value::as_bool) != Some(true) && app.session.disk_changed() {
-            app.disk_prompt = true;
-            return false;
+    {
+        app.chat_jobs.prune_draining_saves();
+        if app.saving.is_none() && !app.chat_jobs.is_saving() && app.file_picker.is_none() && !app.file_load_holds() {
+            let mut copy = app.session.scratch();
+            // The copy has no file: the command saves to this session's (and names the design after it).
+            copy.path.clone_from(&app.session.path);
+            // This is the user's own Save: only this path may sign with the keyring.
+            copy.signing_allowed = true;
+            let (tx, rx) = std::sync::mpsc::channel();
+            // The design's Also save as files are written after the save, by `also_export`.
+            let mut given = params.clone();
+            crate::also_export::not_in_the_save(&mut given);
+            let progress = std::sync::Arc::new(solidcraft_engine::doc::progress::Progress::default());
+            let watching = progress.clone();
+            // The save's notices are in the window's language, as an open's are.
+            let language = app.preferences.language.clone();
+            let job = std::thread::Builder::new().name("save".into()).spawn(move || {
+                let _language = solidcraft_ui_text::scope(&language);
+                let result = solidcraft_engine::doc::progress::watch(watching, || copy.execute(command, &given));
+                let _ = tx.send((copy, result));
+            });
+            if job.is_ok() {
+                app.saving = Some(Saving::single(command, rx, progress));
+                return true;
+            }
+            // No worker could start: check before the synchronous save so it can still offer a copy.
+            if command == "file.save" && params.get("overwrite").and_then(Value::as_bool) != Some(true) && app.session.disk_changed() {
+                app.disk_prompt = true;
+                return false;
+            }
         }
     }
     let r = {
@@ -281,6 +288,7 @@ fn spawn_control_save(session: &Session, spec: SpawnControlSave) -> Option<Recei
         check,
         progress,
         language,
+        defer_also_export,
         on_done,
         #[cfg(test)]
         gate,
@@ -293,9 +301,13 @@ fn spawn_control_save(session: &Session, spec: SpawnControlSave) -> Option<Recei
         copy.param_check = level;
     }
     let (tx, rx) = std::sync::mpsc::channel();
-    // An agent's save that names no `also_export` follows the design's: written after it.
+    // Foreground agent saves defer implicit `metadata.also_export` to `also_export::after_save`;
+    // background tab saves run implicit exports on this worker inside `files.run` so the reply
+    // preserves `also_exported` results and enforces the caller's VFS scope.
     let mut run = params;
-    crate::also_export::not_in_the_save(&mut run);
+    if defer_also_export {
+        crate::also_export::not_in_the_save(&mut run);
+    }
     let watching = progress;
     let files = solidcraft_engine::io::vfs::ThreadContext::current();
     let job = std::thread::Builder::new().name("save".into()).spawn(move || {
@@ -349,6 +361,7 @@ pub(crate) fn start_control(app: &mut SolveApp, command: &'static str, req: &cra
                 check,
                 progress: progress.clone(),
                 language: solidcraft_ui_text::language().to_owned(),
+                defer_also_export: true,
                 on_done: None,
                 #[cfg(test)]
                 gate: None,
@@ -356,7 +369,7 @@ pub(crate) fn start_control(app: &mut SolveApp, command: &'static str, req: &cra
         ) else {
             return false;
         };
-        let request = ControlSave { reply: req.reply.clone(), params, check, scope, chat_turn: req.chat_turn.clone() };
+        let request = ControlSave { reply: req.reply.clone(), params, check, scope, chat_turn: req.chat_turn.clone(), defer_also_export: true };
         app.saving = Some(Saving { command, done: SaveDone::Single(rx), progress, request: Some(Box::new(request)) });
         true
     })
@@ -392,6 +405,7 @@ pub(crate) fn start_background_control(
                 check,
                 progress: progress.clone(),
                 language: preferences.language.clone(),
+                defer_also_export: false,
                 on_done: Some(done_tx),
                 #[cfg(test)]
                 gate,
@@ -421,10 +435,12 @@ pub(crate) fn finish_control_save(
     request: ControlSave,
     op_key: &str,
 ) {
-    let ControlSave { reply, params, check, scope, chat_turn } = request;
+    let ControlSave { reply, params, check, scope, chat_turn, defer_also_export } = request;
     let cancelled = matches!(&outcome, Some((_, Err(solidcraft_engine::EngineError::Cancelled(_)))));
     let r = solidcraft_engine::io::vfs::scoped(scope, || {
-        crate::agent_chat::with_tool_request(app, chat_turn.as_ref(), |app| take_up_control(app, command, &params, outcome, cancelled))
+        crate::agent_chat::with_tool_request(app, chat_turn.as_ref(), |app| {
+            take_up_control(app, command, &params, outcome, cancelled, defer_also_export)
+        })
     });
     let ended = match &r {
         Ok(_) => crate::operations::Outcome::Done,
@@ -445,7 +461,7 @@ pub(crate) fn finish_background_control(
     outcome: Option<(Session, solidcraft_engine::Result<Value>)>,
     request: ControlSave,
 ) -> Option<BackgroundSaveFollowup> {
-    let ControlSave { reply, params, check, scope, chat_turn } = request;
+    let ControlSave { reply, check, scope, chat_turn, .. } = request;
     let cancelled = matches!(&outcome, Some((_, Err(solidcraft_engine::EngineError::Cancelled(_)))));
     let language = solidcraft_ui_text::Locale::for_language(&bg.preferences.language);
     let apply = |session: &mut Session| {
@@ -464,7 +480,7 @@ pub(crate) fn finish_background_control(
                 if let Some(path) = path {
                     bg.saved_recent_paths.push(path);
                 }
-                (Ok(v), Some(BackgroundSaveFollowup { command, copy, params }))
+                (Ok(v), Some(BackgroundSaveFollowup { command, copy }))
             }
             Some((_, Err(e))) => (Err(e.to_string()), None),
             None => (Err(format!("{command}: the save stopped")), None),
@@ -501,13 +517,12 @@ pub(crate) fn finish_background_control(
 /// Complete app-level follow-up actions for a finished background tab save once `docs` is no
 /// longer mutably borrowed.
 pub(crate) fn run_background_followup(app: &mut SolveApp, followup: BackgroundSaveFollowup) {
-    let BackgroundSaveFollowup { command, copy, params } = followup;
+    let BackgroundSaveFollowup { command, copy } = followup;
     if command == "file.save"
         && let Some(path) = copy.path.as_deref()
     {
         crate::edit_in_place::on_file_saved(app, path, &copy.doc);
     }
-    crate::also_export::after_save(app, copy, Some(&params));
 }
 
 fn take_up_control(
@@ -516,6 +531,7 @@ fn take_up_control(
     params: &Value,
     outcome: Option<(Session, solidcraft_engine::Result<Value>)>,
     cancelled: bool,
+    defer_also_export: bool,
 ) -> Result<Value, String> {
     let (revision, selected) = (app.session.revision, app.session.selection.clone());
     let Some((copy, result)) = outcome else {
@@ -533,8 +549,10 @@ fn take_up_control(
                 let previous = app.session.path.clone();
                 app.session.adopt_save(&copy);
                 crate::control::post_design_saved(app, &copy.document_id, previous);
-                // An agent's save follows the preference too, unless it named its own formats.
-                crate::also_export::after_save(app, copy, Some(params));
+                if defer_also_export {
+                    // An agent's save follows the preference too, unless it named its own formats.
+                    crate::also_export::after_save(app, copy, Some(params));
+                }
                 Ok(v)
             }
             Err(e) => Err(e.to_string()),
@@ -544,7 +562,9 @@ fn take_up_control(
     let (r, saved_path) = match result {
         Ok(v) => {
             let saved_path = adopt_off_screen(app, command, &copy);
-            crate::also_export::after_save(app, copy, Some(params));
+            if defer_also_export {
+                crate::also_export::after_save(app, copy, Some(params));
+            }
             (Ok(v), saved_path)
         }
         Err(e) => (Err(e.to_string()), None),
@@ -872,19 +892,28 @@ fn report_save_all_status(
     app.set_localized_status(status, false);
 }
 
+fn prune_all_draining_saves(app: &mut SolveApp) {
+    app.chat_jobs.prune_draining_saves();
+    for slot in app.docs.background_mut() {
+        slot.jobs.chat_jobs.prune_draining_saves();
+    }
+}
+
 fn pending_save_uids_and_paths(app: &SolveApp) -> (Vec<u64>, Vec<String>) {
     let mut uids: Vec<u64> = app.host_saves.iter().map(|s| s.copy.uid).collect();
     let mut paths: Vec<String> = app.host_saves.iter().flat_map(|s| [s.copy.path.clone(), s.original_path.clone()].into_iter().flatten()).collect();
     if app.chat_jobs.is_saving() {
         uids.push(app.session.uid);
-        if let Some(path) = app.chat_jobs.saving_path().or(app.session.path.as_deref()) {
+        paths.extend(app.chat_jobs.saving_paths().map(str::to_owned));
+        if let Some(path) = app.session.path.as_deref() {
             paths.push(path.to_owned());
         }
     }
     for slot in app.docs.background_slots() {
         if slot.jobs.chat_jobs.is_saving() {
             uids.push(slot.session.uid);
-            if let Some(path) = slot.jobs.chat_jobs.saving_path().or(slot.session.path.as_deref()) {
+            paths.extend(slot.jobs.chat_jobs.saving_paths().map(str::to_owned));
+            if let Some(path) = slot.session.path.as_deref() {
                 paths.push(path.to_owned());
             }
         }
@@ -893,6 +922,7 @@ fn pending_save_uids_and_paths(app: &SolveApp) -> (Vec<u64>, Vec<String>) {
 }
 
 fn collect_save_all_targets(app: &mut SolveApp) -> (Vec<SaveAllTarget>, Vec<SaveAllSkippedEntry>) {
+    prune_all_draining_saves(app);
     let refreshing_assembly = app.edit_in_place.refreshing_assembly_path().map(str::to_owned);
     let (pending_uids, pending_paths) = pending_save_uids_and_paths(app);
     let prefs_keep_print_faces = app.preferences.keep_print_faces;
@@ -1135,6 +1165,7 @@ pub(crate) fn run_save_all(app: &mut SolveApp, p: &Value) -> Result<Value, Strin
     if app.services.persist_design.is_some() {
         return Err("file.save_all cannot run synchronously with browser host storage".into());
     }
+    prune_all_draining_saves(app);
     let refreshing_assembly = app.edit_in_place.refreshing_assembly_path().map(str::to_owned);
     let (pending_uids, pending_paths) = pending_save_uids_and_paths(app);
     let keep_print_faces = app.preferences.keep_print_faces;
@@ -2746,5 +2777,191 @@ mod tests {
         h.app.apply_gate = None;
         h.app.poll_control_jobs(&h.ctx);
         assert!(h.app.session.is_dirty(), "remaining tab is unaffected");
+    }
+
+    /// #35348: a background tab's off-thread save keeps implicit `metadata.also_export` in the
+    /// `"save"` worker so `also_exported` results stay in the reply (matching synchronous
+    /// execution), does not queue a duplicate deferred `also_export::after_save`, and enforces the
+    /// caller's `allow_paths` scope on every sibling export.
+    #[test]
+    fn background_tab_save_preserves_implicit_also_export_and_enforces_allow_paths() {
+        let (mut h, tx, doc_bg) = bg_save_harness(true);
+        h.app.docs.slot_mut(0).unwrap().session.execute("document.metadata.set", &json!({"key": "also_export", "value": ["stl"]})).unwrap();
+        let allowed = h.dir.join("allowed");
+        std::fs::create_dir_all(&allowed).unwrap();
+        let path_ok = allowed.join("Bracket.sc");
+
+        let (req, reply) = crate::control::ControlRequest::new(
+            "engine.execute",
+            json!({
+                "document": doc_bg,
+                "command": "file.save",
+                "params": {"path": path_ok},
+                "allow_paths": [allowed.to_string_lossy()],
+            }),
+        );
+        tx.send(req).unwrap();
+        h.app.drain_control(&h.ctx);
+        let save_reply = wait_background_reply(&mut h, &reply);
+        assert_eq!(save_reply["ok"], true, "{save_reply}");
+        let expected_stl = allowed.join("Bracket.stl");
+        assert!(expected_stl.is_file(), "implicit metadata.also_export wrote sibling STL");
+        assert_eq!(
+            save_reply["result"]["also_exported"],
+            json!([{"format": "stl", "path": expected_stl.to_string_lossy()}]),
+            "reply preserves implicit also_exported results: {save_reply}"
+        );
+        assert!(h.app.also_exports.is_empty(), "background save must not also queue deferred after_save");
+
+        #[cfg(unix)]
+        {
+            let outside = h.dir.join("outside");
+            std::fs::create_dir_all(&outside).unwrap();
+            let escaped = outside.join("escaped.stl");
+            std::fs::write(&escaped, b"sentinel").unwrap();
+            let path_link = allowed.join("LinkTest.sc");
+            std::os::unix::fs::symlink(&escaped, allowed.join("LinkTest.stl")).unwrap();
+            let (req, reply) = crate::control::ControlRequest::new(
+                "engine.execute",
+                json!({
+                    "document": doc_bg,
+                    "command": "file.save_as",
+                    "params": {"path": path_link},
+                    "allow_paths": [allowed.to_string_lossy()],
+                }),
+            );
+            tx.send(req).unwrap();
+            h.app.drain_control(&h.ctx);
+            let link_reply = wait_background_reply(&mut h, &reply);
+            assert_eq!(link_reply["ok"], true, "{link_reply}");
+            assert!(path_link.is_file());
+            let entries = link_reply["result"]["also_exported"].as_array().expect("also_exported array");
+            assert_eq!(entries.len(), 1, "{link_reply}");
+            assert_eq!(entries[0]["format"], "stl");
+            assert!(entries[0]["error"].as_str().is_some(), "symlink outside allow_paths must be refused: {link_reply}");
+            assert_eq!(std::fs::read(&escaped).unwrap(), b"sentinel", "outside target must remain untouched");
+            assert!(h.app.also_exports.is_empty());
+        }
+    }
+
+    /// #35348: `file.save_all` must still save other dirty tabs when the active tab has a
+    /// background-started `chat_jobs` save in flight, skipping only the busy saving tab.
+    #[test]
+    fn file_save_all_saves_other_dirty_tabs_while_active_tab_has_chat_save_in_flight() {
+        let (mut h, tx, doc_bg) = bg_save_harness(true);
+        let path_bg = h.dir.join("TabBg.sc");
+        let path_other = h.dir.join("TabOther.sc");
+
+        // Give tab 1 (active) a file path and leave it dirty.
+        h.app.run("file.save_as", json!({"path": path_other})).unwrap();
+        h.app.run("solid.sphere", json!({"diameter": 2})).unwrap();
+        assert!(h.app.session.is_dirty());
+
+        // Give tab 0 (background) a file path and leave it dirty.
+        {
+            let slot0 = h.app.docs.slot_mut(0).unwrap();
+            slot0.session.execute("file.save_as", &json!({"path": path_bg})).unwrap();
+            slot0
+                .session
+                .execute("solid.box", &json!({"corner": [20, 0, 0], "length": 2, "width": 2, "height": 2, "operation": "new_body"}))
+                .unwrap();
+            assert!(slot0.session.is_dirty());
+        }
+
+        // Start a gated off-thread save on background tab 0, then switch to tab 0 so the in-flight
+        // `chat_jobs` save becomes active.
+        let (release, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        let (req, reply) = crate::control::ControlRequest::new("engine.execute", json!({"document": doc_bg, "command": "file.save", "params": {}}));
+        tx.send(req).unwrap();
+        h.app.drain_control(&h.ctx);
+        assert!(h.app.docs.slot(0).unwrap().jobs.chat_jobs.is_saving());
+
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.docs.active, 0);
+        assert!(h.app.chat_jobs.is_saving());
+        assert!(h.app.run("file.save", json!({})).is_err(), "concurrent single save on the busy tab stays refused");
+
+        let save_all = h.app.run("file.save_all", json!({})).expect("file.save_all saves non-busy dirty tabs");
+        assert_eq!(save_all["saved_count"], 1, "{save_all}");
+        assert_eq!(save_all["skipped_count"], 1, "{save_all}");
+        assert_eq!(save_all["saved"][0]["path"], path_other.to_string_lossy().as_ref(), "{save_all}");
+        assert_eq!(save_all["skipped"][0]["document_id"], doc_bg, "{save_all}");
+        assert_eq!(save_all["skipped"][0]["reason"], "busy", "{save_all}");
+        assert!(!h.app.docs.slot(1).unwrap().session.is_dirty(), "other dirty tab was saved");
+        assert!(h.app.session.is_dirty(), "active busy tab stayed dirty while its worker is gated");
+
+        release.send(()).unwrap();
+        let save_reply = wait_background_reply(&mut h, &reply);
+        h.app.apply_gate = None;
+        assert_eq!(save_reply["ok"], true, "{save_reply}");
+        assert!(!h.app.chat_jobs.is_saving());
+        assert!(!h.app.session.is_dirty());
+    }
+
+    /// #35348: cancelling an in-flight background save replies immediately, but retains the
+    /// draining worker handle so `is_saving()` stays true and blocks concurrent saves and closes
+    /// until the worker exits and polling prunes it.
+    #[test]
+    fn cancelling_gated_background_save_keeps_is_saving_until_worker_drains() {
+        let (mut h, tx, doc_bg) = bg_save_harness(true);
+        let path_cancelled = h.dir.join("Cancelled.sc");
+        let path_after = h.dir.join("AfterDrain.sc");
+
+        let (release, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(std::sync::Arc::new(std::sync::Mutex::new(gate)));
+        let (req1, reply1) = crate::control::ControlRequest::new(
+            "engine.execute",
+            json!({"document": doc_bg, "command": "file.save_as", "params": {"path": path_cancelled}}),
+        );
+        let ticket1 = req1.ticket.clone();
+        tx.send(req1).unwrap();
+        h.app.drain_control(&h.ctx);
+        assert!(h.app.docs.slot(0).unwrap().jobs.chat_jobs.job.is_some());
+        assert!(h.app.docs.slot(0).unwrap().jobs.chat_jobs.is_saving());
+
+        // Cancel the ticket while the worker is still blocked on the gate.
+        ticket1.cancel();
+        h.app.poll_control_jobs(&h.ctx);
+        let cancelled = reply1.try_recv().expect("cancelled save replies immediately");
+        assert_eq!(cancelled["ok"], false, "{cancelled}");
+        {
+            let slot = h.app.docs.slot(0).unwrap();
+            assert!(slot.jobs.chat_jobs.job.is_none());
+            assert!(slot.jobs.chat_jobs.is_saving(), "draining worker keeps is_saving() true");
+            assert!(slot.jobs.chat_jobs.is_busy(), "draining worker keeps is_busy() true");
+            assert!(!slot.jobs.is_idle(), "draining worker keeps DocJobs non-idle");
+        }
+
+        // Remove the gate for future workers: a second save and clean close must still wait/refuse
+        // until the cancelled worker actually drains.
+        h.app.apply_gate = None;
+        let (req2, reply2) = crate::control::ControlRequest::new(
+            "engine.execute",
+            json!({"document": doc_bg, "command": "file.save_as", "params": {"path": path_after}}),
+        );
+        tx.send(req2).unwrap();
+        h.app.drain_control(&h.ctx);
+        assert!(h.app.docs.slot(0).unwrap().jobs.chat_jobs.job.is_none(), "second save must not start while first worker drains");
+        assert_eq!(h.app.docs.slot(0).unwrap().jobs.chat_jobs.held.len(), 1, "second save stays held");
+        assert!(reply2.try_recv().is_err());
+
+        let (close_req, close_reply) = crate::control::ControlRequest::new("document.close", json!({"document": doc_bg, "discard": true}));
+        tx.send(close_req).unwrap();
+        h.app.drain_control(&h.ctx);
+        let closed = close_reply.try_recv().expect("document.close replies immediately");
+        assert_eq!(closed["ok"], false, "{closed}");
+        assert_eq!(h.app.docs.count(), 2, "tab stays open while cancelled save worker drains");
+
+        // Release the cancelled worker: polling prunes the draining save and the held save runs.
+        release.send(()).unwrap();
+        let save_after = wait_background_reply(&mut h, &reply2);
+        assert_eq!(save_after["ok"], true, "{save_after}");
+        let slot = h.app.docs.slot(0).unwrap();
+        assert!(!slot.jobs.chat_jobs.is_saving());
+        assert!(slot.jobs.chat_jobs.draining_saves.is_empty());
+        assert_eq!(slot.session.path.as_deref(), path_after.to_str());
+        assert!(!slot.session.is_dirty());
+        assert!(path_after.is_file());
     }
 }

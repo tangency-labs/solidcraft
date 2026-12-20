@@ -39,6 +39,8 @@ struct Job {
     formats: Vec<&'static str>,
     writer: Option<&'static str>,
     language: String,
+    #[cfg(not(target_arch = "wasm32"))]
+    files: solidcraft_engine::io::vfs::ThreadContext,
 }
 
 /// Start the exports for a save that wrote `copy` (the session the save ran on, now its file's)
@@ -53,7 +55,14 @@ pub(crate) fn after_save(app: &mut SolveApp, copy: Session, params: Option<&Valu
     let Some(path) = copy.path.clone().filter(|_| !formats.is_empty() && !cfg!(target_arch = "wasm32")) else { return };
     // STEP as File › Export writes it: cadmpeg's writer while that preference is on.
     let writer = app.preferences.cadmpeg_export.then_some("cadmpeg");
-    let job = Job { copy, formats, writer, language: app.preferences.language.clone() };
+    let job = Job {
+        copy,
+        formats,
+        writer,
+        language: app.preferences.language.clone(),
+        #[cfg(not(target_arch = "wasm32"))]
+        files: solidcraft_engine::io::vfs::ThreadContext::current(),
+    };
     // A newer save of the same design waits for the one still writing; it replaces any older
     // save that was waiting, which has nothing left to add.
     if let Some(running) = app.also_exports.iter_mut().find(|r| crate::documents::same_path(&r.path, &path)) {
@@ -69,10 +78,11 @@ fn start(path: String, job: Job) -> Running {
     {
         let (tx, rx) = std::sync::mpsc::channel();
         let design = path.clone();
-        let Job { mut copy, formats, writer, language } = job;
+        let Job { mut copy, formats, writer, language, files } = job;
         let spawned = std::thread::Builder::new().name("also-export".into()).spawn(move || {
             let _language = solidcraft_ui_text::scope(&language);
-            let _ = tx.send(solidcraft_engine::cmd::also_export::export_beside(&mut copy, &design, &formats, writer));
+            let written = files.run(|| solidcraft_engine::cmd::also_export::export_beside(&mut copy, &design, &formats, writer));
+            let _ = tx.send(written);
         });
         Running { path, done: spawned.ok().map(|_| rx), waiting: None }
     }

@@ -161,3 +161,30 @@ fn design_properties_sets_the_designs_choice() {
     h.step(&json!({"widget": "OK"})).unwrap();
     assert_eq!(h.app.session.doc.metadata.get("also_export"), None);
 }
+
+/// Deferred exports spawned by `after_save` (including queued `waiting` jobs) enforce the VFS
+/// scope that was active when `after_save` was called, even after the worker runs outside that
+/// lexical scope.
+#[test]
+fn after_save_enforces_callers_vfs_scope_on_worker() {
+    let mut h = harness();
+    choose(&mut h, &["stl"]);
+    let allowed = h.dir.join("allowed");
+    let outside = h.dir.join("outside");
+    std::fs::create_dir_all(&allowed).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let design = outside.join("Escaped.sc").to_string_lossy().into_owned();
+    let scope = solidcraft_engine::io::vfs::PathScope::new([allowed]);
+    solidcraft_engine::io::vfs::scoped(Some(scope), || {
+        for _ in 0..2 {
+            let mut copy = h.app.session.scratch();
+            copy.path = Some(design.clone());
+            super::after_save(&mut h.app, copy, None);
+        }
+    });
+    super::finish(&mut h.app);
+    assert!(h.app.also_exports.is_empty());
+    assert!(!outside.join("Escaped.stl").exists(), "deferred export must not escape caller's allow_paths");
+    let (said, _, error) = h.app.status.clone().expect("refused export reports an error status");
+    assert!(error && said.contains("STL"), "{said}");
+}
