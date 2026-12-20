@@ -435,7 +435,7 @@ pub(super) fn winds_left(k: &Kernel, b: &Brep, f: FaceId, old_same: bool) -> Res
 /// B-spline) is given back as extended: the recogniser only samples it
 /// ([`crate::surface::plane::Plane::is_nurb_surface_plane`]'s ten points, a 7 by 7 grid of
 /// parameters), so a spline with a bump between the samples would come back a plane without it.
-fn grown(
+pub(super) fn grown(
     k: &Kernel,
     s: &Surface,
     sides: &[BoxSide],
