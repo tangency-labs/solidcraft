@@ -564,7 +564,7 @@ fn an_unchanged_snapped_chamfer_drag_takes_focus_from_the_other_distance() {
     for flip in [false, true] {
         for secondary in [false, true] {
             let (mut h, _) = blend_beside_its_arrow("solid.chamfer", true, flip, secondary);
-            let step = crate::canvas::snap_step(h.app.cam.half_height());
+            let step = crate::canvas::snap_step(h.app.cam.half_height(), solidcraft_engine::view::GridDrawContext::default());
             let decimals = h.app.preferences.length_decimals;
             let first = crate::canvas::format_len_drag(&h.app.session.doc, 3.0, step, decimals);
             let second = crate::canvas::format_len_drag(&h.app.session.doc, 7.0, step, decimals);
