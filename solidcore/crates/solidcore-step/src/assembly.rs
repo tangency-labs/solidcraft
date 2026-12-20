@@ -3144,18 +3144,25 @@ impl<'t> Assembly<'t> {
     /// Works `faces` out on up to `workers` threads, into `specs`: each once every face of them
     /// before it that shares an edge or vertex with it ([`Self::faces_after`]) is, on a copy of the
     /// body that holds what those changed, as the faces one after another would leave it. So a
-    /// face is not worked out on tolerances a neighbour then raises, and again after it. The copy
-    /// only says what to work out: [`Self::spec_is_clean`] decides what is taken.
+    /// face is not worked out on tolerances a neighbour then raises, and again after it. A result
+    /// `specs` has already is kept where that state still bears it out, and a face known not to be
+    /// worked out on its own is left. A thread with no face ready works out the first face still
+    /// waiting on the copy as it is, to be kept when the face is ready if the copy bears it out
+    /// then: neighbours do not always change what the faces after them use. The copy only says
+    /// what to work out: [`Self::spec_is_clean`] decides what is taken.
     #[cfg(not(target_arch = "wasm32"))]
-    fn work_out_in_order(&self, faces: &[usize], after: &[Vec<usize>], specs: &mut [Option<SpeculativeFacePcurves>], workers: usize) {
+    fn work_out_in_order(&self, faces: &[usize], after: &[Vec<usize>], specs: &mut [WorkedOut], workers: usize) {
         use std::cmp::Reverse;
         use std::collections::BinaryHeap;
         use std::sync::{Condvar, Mutex, PoisonError, RwLock};
 
-        /// The faces ready to be worked out, the faces each other one waits for, and how many are
-        /// not done.
+        /// The faces ready to be worked out, the faces each other one waits for, how many are not
+        /// done, and what is known of them.
         struct Queue {
+            known: HashMap<usize, Option<SpeculativeFacePcurves>>,
             ready: BinaryHeap<Reverse<usize>>,
+            /// The faces waiting that no thread has worked out ahead yet.
+            ahead_of_time: std::collections::BTreeSet<usize>,
             waits: HashMap<usize, usize>,
             left: usize,
         }
@@ -3171,6 +3178,7 @@ impl<'t> Assembly<'t> {
                     if let Some(n) = q.waits.get_mut(fj) {
                         *n = n.saturating_sub(1);
                         if *n == 0 {
+                            q.ahead_of_time.remove(fj);
                             q.ready.push(Reverse(*fj));
                         }
                     }
@@ -3187,12 +3195,14 @@ impl<'t> Assembly<'t> {
             }
         }
         let ready = faces.iter().filter(|fi| waits.get(fi) == Some(&0)).map(|&fi| Reverse(fi)).collect();
+        let ahead_of_time = faces.iter().filter(|fi| waits.get(fi) != Some(&0)).copied().collect();
+        let known = faces.iter().filter_map(|&fi| Some((fi, specs.get_mut(fi)?.take()?))).collect();
         let mut ahead = self.clone();
-        for spec in specs.iter().flatten() {
+        for spec in specs.iter().flatten().flatten() {
             ahead.take_updates(spec);
         }
         let ahead = RwLock::new(ahead);
-        let (queue, changed) = (Mutex::new(Queue { ready, waits, left: faces.len() }), Condvar::new());
+        let (queue, changed) = (Mutex::new(Queue { known, ready, ahead_of_time, waits, left: faces.len() }), Condvar::new());
         let token = solidcore_ops::cancel::current();
         let run_worker = || -> Vec<(usize, Option<SpeculativeFacePcurves>)> {
             let mut made = Vec::new();
@@ -3203,15 +3213,36 @@ impl<'t> Assembly<'t> {
                         if q.left == 0 || solidcore_ops::cancel::is_cancelled() {
                             return;
                         }
-                        match q.ready.pop() {
-                            Some(Reverse(fi)) => break fi,
-                            None => q = changed.wait(q).unwrap_or_else(PoisonError::into_inner),
+                        if let Some(Reverse(fi)) = q.ready.pop() {
+                            break fi;
+                        }
+                        let Some(fi) = q.ahead_of_time.pop_first() else {
+                            q = changed.wait(q).unwrap_or_else(PoisonError::into_inner);
+                            continue;
+                        };
+                        if q.known.contains_key(&fi) {
+                            continue;
+                        }
+                        drop(q);
+                        let one = ahead.read().unwrap_or_else(PoisonError::into_inner).one_face(fi);
+                        let spec = one.and_then(OneFace::work_out);
+                        q = queue.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(spec) = spec {
+                            q.known.entry(fi).or_insert(Some(spec));
                         }
                     };
+                    let known = q.known.remove(&fi);
                     drop(q);
                     let _working = Working(fi, after, &queue, &changed);
-                    let one = ahead.read().unwrap_or_else(PoisonError::into_inner).one_face(fi);
-                    let spec = one.and_then(OneFace::work_out);
+                    let spec = {
+                        let body = ahead.read().unwrap_or_else(PoisonError::into_inner);
+                        match known {
+                            Some(Some(spec)) if body.spec_is_clean(&spec) => Ok(Some(spec)),
+                            Some(None) => Ok(None),
+                            _ => Err(body.one_face(fi)),
+                        }
+                    };
+                    let spec = spec.unwrap_or_else(|one| one.and_then(OneFace::work_out));
                     if let Some(spec) = &spec
                         && !(spec.edge_updates.is_empty() && spec.vertex_updates.is_empty())
                     {
@@ -3237,7 +3268,7 @@ impl<'t> Assembly<'t> {
         });
         for (fi, spec) in made {
             if let Some(slot) = specs.get_mut(fi) {
-                *slot = spec;
+                *slot = Some(spec);
             }
         }
     }
@@ -3263,20 +3294,20 @@ impl<'t> Assembly<'t> {
         }
 
         let after = self.faces_after();
-        let mut specs: Vec<Option<SpeculativeFacePcurves>> = (0..n).map(|_| None).collect();
+        let mut specs: Vec<WorkedOut> = (0..n).map(|_| None).collect();
         self.work_out_in_order(&(0..n).collect::<Vec<_>>(), &after, &mut specs, workers);
         self.take_in_order(&after, specs, workers)
     }
 
     /// Takes `specs` in ascending face order. A face whose result the state it is taken in does
     /// not bear out is worked out then, as one after another; where that changes an edge or
-    /// vertex, the faces that follow from it are worked out afresh, up to `MAX_REDONE` times.
+    /// vertex, the faces that follow from it are gone through again, up to `MAX_REDONE` times.
     #[cfg(not(target_arch = "wasm32"))]
     #[allow(clippy::type_complexity)]
     fn take_in_order(
         &mut self,
         after: &[Vec<usize>],
-        mut specs: Vec<Option<SpeculativeFacePcurves>>,
+        mut specs: Vec<WorkedOut>,
         workers: usize,
     ) -> Vec<R<(Vec<Vec<Curve2>>, [[f64; 2]; 2], bool, Option<BSurface>)>> {
         const MIN_REDONE_FACES: usize = 16;
@@ -3285,7 +3316,7 @@ impl<'t> Assembly<'t> {
         let mut redone = 0;
         let mut outcomes = Vec::new();
         for fi in 0..n {
-            if let Some(spec) = specs.get_mut(fi).and_then(Option::take)
+            if let Some(Some(spec)) = specs.get_mut(fi).and_then(Option::take)
                 && self.spec_is_clean(&spec)
             {
                 outcomes.push(self.commit_spec_face_pcurves(fi, spec));
@@ -3305,11 +3336,6 @@ impl<'t> Assembly<'t> {
             }
             if follows.len() >= MIN_REDONE_FACES {
                 redone += 1;
-                for &fj in &follows {
-                    if let Some(slot) = specs.get_mut(fj) {
-                        *slot = None;
-                    }
-                }
                 self.work_out_in_order(&follows.into_iter().collect::<Vec<_>>(), after, &mut specs, workers);
             }
         }
@@ -3504,6 +3530,11 @@ impl<'t> Assembly<'t> {
         self.tol.min(crate::topology::DEFAULT_TOLERANCE)
     }
 }
+
+/// What is known of a face's result ([`Assembly::work_out_in_order`]): `None` before it is worked
+/// out, `Some(None)` where it is not worked out on its own (the body's edges change with it).
+#[cfg(not(target_arch = "wasm32"))]
+type WorkedOut = Option<Option<SpeculativeFacePcurves>>;
 
 /// One face of a body on its own ([`Assembly::one_face`]): `mini` holds it and the edges and
 /// vertices it uses, numbered in the order of `seen_edges` and `seen_verts`, which hold each one's

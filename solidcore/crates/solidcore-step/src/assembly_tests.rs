@@ -2625,10 +2625,26 @@ fn parallel_face_pcurves_and_cover_ends_match_serial_with_raised_tolerances() {
         let mut specs: Vec<_> = (0..G * G).map(|_| None).collect();
         ordered.work_out_in_order(&(0..G * G).collect::<Vec<_>>(), &after, &mut specs, 4);
         for (fi, spec) in specs.into_iter().enumerate() {
-            let spec = spec.expect("worked out");
+            let spec = spec.flatten().expect("worked out");
             assert!(ordered.spec_is_clean(&spec), "face {fi}");
             assert_eq!(ordered.commit_spec_face_pcurves(fi, spec), serial_out[fi]);
         }
+        // Gone through again, a result its state still bears out is kept: one marked is the same
+        // one after. Where a neighbour before it raised its edges since, it is worked out afresh.
+        let all: Vec<usize> = (0..G * G).collect();
+        let mut specs: Vec<WorkedOut> = all.iter().map(|_| None).collect();
+        given.work_out_in_order(&all, &after, &mut specs, 4);
+        for spec in specs.iter_mut().flatten().flatten() {
+            spec.loops_joined = 7;
+        }
+        given.work_out_in_order(&all, &after, &mut specs, 4);
+        assert!(specs.iter().flatten().flatten().all(|s| s.loops_joined == 7), "kept");
+        let mut raised = given.clone();
+        for edge in &mut raised.edges {
+            edge.tolerance *= 1.5;
+        }
+        raised.work_out_in_order(&all, &after, &mut specs, 4);
+        assert!(specs.iter().flatten().flatten().all(|s| s.loops_joined == 0), "worked out afresh");
         // With nothing made ahead each face is worked out in turn, and those after it afresh.
         let mut redone = given.clone();
         assert_eq!(redone.take_in_order(&after, (0..G * G).map(|_| None).collect(), 4), serial_out);
