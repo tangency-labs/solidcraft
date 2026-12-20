@@ -1096,6 +1096,19 @@ impl Context {
         k: &mut Kernel,
         edit: impl FnOnce(&mut Kernel) -> Result<T>,
     ) -> Result<T> {
+        Self::with_notifications_kept_if(k, edit, Result::is_ok)
+    }
+
+    /// Run a trial edit that its caller may still undo after it ran (a repair rolled back by
+    /// its own snapshot when `keep` refuses its result, as an offset's seam mating, #34749
+    /// review): its observer calls and metadata are published in order only when `keep`
+    /// accepts the result, and dropped otherwise, the enclosing notification scope returned
+    /// either way. An unwound edit discards them too.
+    pub fn with_notifications_kept_if<T>(
+        k: &mut Kernel,
+        edit: impl FnOnce(&mut Kernel) -> T,
+        keep: impl FnOnce(&T) -> bool,
+    ) -> T {
         use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
         let checkpoint = k
             .context
@@ -1103,28 +1116,30 @@ impl Context {
             .clone()
             .map(MetadataCheckpoint::new);
         if k.context.user_notify_callback.is_none() && k.context.sys_notify_callback.is_none() {
-            let result = edit(k);
-            if result.is_ok() {
+            let value = edit(k);
+            if keep(&value) {
                 if let Some(checkpoint) = checkpoint {
                     checkpoint.commit();
                 }
             }
-            return result;
+            return value;
         }
         let outer = k.context.pending_notifications.replace(Vec::new());
         let outcome = catch_unwind(AssertUnwindSafe(|| edit(k)));
         let events = std::mem::replace(&mut k.context.pending_notifications, outer);
         let value = match outcome {
-            Ok(result) => result?,
+            Ok(value) => value,
             Err(panic) => resume_unwind(panic),
         };
-        for event in events.into_iter().flatten() {
-            k.context.deliver_observers(event);
+        if keep(&value) {
+            for event in events.into_iter().flatten() {
+                k.context.deliver_observers(event);
+            }
+            if let Some(checkpoint) = checkpoint {
+                checkpoint.commit();
+            }
         }
-        if let Some(checkpoint) = checkpoint {
-            checkpoint.commit();
-        }
-        Ok(value)
+        value
     }
 
     /// Takes the user and the system notify callbacks out with this context's identity

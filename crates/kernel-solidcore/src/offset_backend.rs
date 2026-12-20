@@ -214,6 +214,9 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     if step == Step::Check
         && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.kernel_record())?
     {
+        if let Some(healed) = cusps_healed(name, &body, &detail)? {
+            return Ok((healed, history));
+        }
         // on a copy, as the boolean checks its operands: `sb` is the body's kept form, which later operations share
         let input = sb.try_clone().and_then(|c| c.check(CheckLevel::All));
         // With its history, so what the step carried over untouched may keep the warnings its
@@ -227,6 +230,53 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     }
     let body = if step == Step::Defer { body.left_unchecked(&format!("SMLib {name}"), &[b]) } else { body };
     Ok((body, history))
+}
+
+/// (#34749) The shell's result rebuilt by the certified cusp heal STEP import uses
+/// ([`crate::tolerance_heal::heal_curve_cusps`]), where SMLib's check refused it for a curve bent
+/// too sharply (its tests #13 and #14). The heal rebuilds a trim or edge curve only within its
+/// edge's own tolerance, raises no tolerance, and keeps the body only when SMLib's check then
+/// accepts it. An offset trim fitted across its face's knot line a few micrometres short of its
+/// end vertex, where a mated seam put that vertex just past the face's edge, bends so (the
+/// #20595 loft at 5 mm, by 7e-6 to 1e-5 mm). Only a heal that keeps the result's numbering is
+/// taken ([`keeps_numbering`]), so the step's history read from it stays as the shell made it.
+/// A stop of the heal is the shell's stop ([`KernelError::Stopped`]), the one kind the shell's
+/// second try and its thinner walls pass on at once (#34749 review). `None`
+/// for another operation or refusal, or where the heal keeps nothing; a heal that cannot run
+/// leaves the refusal as it was.
+/// Pinned by `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall` (5 mm): without it
+/// that wall is refused by test #13.
+pub(crate) fn cusps_healed(name: &str, body: &Body, detail: &str) -> Result<Option<Body>> {
+    if name != "shell" || !detail.contains("Bad CurveCusp") {
+        return Ok(None);
+    }
+    match crate::tolerance_heal::heal_curve_cusps(body) {
+        Ok(healed) => Ok(healed.filter(|(made, heal)| keeps_numbering(body, made, heal) && heal.check.is_none()).map(|(healed, _)| healed)),
+        Err(KernelError::Heal(crate::tolerance_heal::HealFailure::CouldNotRun(_))) => Ok(None),
+        Err(e @ KernelError::Heal(crate::tolerance_heal::HealFailure::Stopped)) => Err(KernelError::Stopped(format!("SMLib {name}: {e}"))),
+        Err(e) => Err(e),
+    }
+}
+
+/// (#34749 review) Whether the cusp-healed body `made` keeps the numbering of `body`, the shell's
+/// result, so the history read from that result names the same faces, edges and vertices of
+/// it: no edge split, every face where it was (the heal's `face_source` the identity), and as
+/// many edges and vertices. The heal rebuilds curves in place and writes the body in its walk
+/// order, which over the same faces in the same order and the same topology meets the edges
+/// and vertices in the same order. A heal that renumbers anything is not taken.
+fn keeps_numbering(body: &Body, made: &Body, heal: &crate::tolerance_heal::CurveCuspHeal) -> bool {
+    heal.split_edges == 0
+        && heal.face_source.len() == body.face_count()
+        && heal.face_source.iter().enumerate().all(|(i, &f)| i == f)
+        && made.edge_count() == body.edge_count()
+        && made.vertex_count() == body.vertex_count()
+}
+
+/// (#34749) Whether SMLib's check refused a result for an edge or vertex tolerance past what the
+/// B-rep allows (`SmBrep` tests #59 and #82), what a stitch across parted tangent copies leaves.
+fn edges_too_wide(e: &KernelError) -> bool {
+    let text = e.to_string();
+    text.contains("SmBrep::Test #59 ") || text.contains("SmBrep::Test #82 ")
 }
 
 /// The faces picked at `at`, in `b`'s own order (`input`, for the operation's history) and in
@@ -295,13 +345,18 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     let opened = picked_faces("shell", b, &sb, order.as_ref(), open, true)?.smlib;
     let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;
     let seen = std::cell::RefCell::new(None);
+    let own = std::cell::RefCell::new(None);
     // Each wall tried is checked as it is built, whatever the evaluation checks: a wall that
     // builds is one SMLib's check accepts, so the first wall stands or falls by it and a thinner
     // wall the refusal names does build. The kernel's shell gives its result by the topology test
     // alone (the plain call's contract), so this check is the one the result gets.
-    let attempt = |t: f64| {
+    let run = |t: f64| {
+        // (what this wall's own offset said, not an earlier wall's: `seen` keeps the last one
+        // said, as the refusal's words read it)
+        *own.borrow_mut() = None;
         crate::validation::validating(crate::Validation::EachStep, || {
             let result = tagged.shell_faces(&opened, -t).map_err(|e| {
+                *own.borrow_mut() = Some(e.clone());
                 *seen.borrow_mut() = Some(e.clone());
                 refused("shell", Some(t), e)
             })?;
@@ -309,8 +364,34 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
         })
         .0
     };
+    // (#34749) A wall whose edges the stitch left wider than the B-rep allows (SMLib's tests #59
+    // and #82), or whose offset walls do not close into a solid (copies parted too far for the
+    // stitch to join), is tried once more with the offset mating the tangent edges whose copies
+    // part ([`solidcore_ops::session::mating_parted_tangent_edges`]); a wall that builds or is
+    // refused for anything else stands as upstream's construction makes it. A body with no
+    // such edge offsets the same way twice, only where the first wall was refused.
+    let attempt = |t: f64| match run(t) {
+        Err(e) if edges_too_wide(&e) || own.borrow().as_ref().is_some_and(|f| shell_refusal_cause(f) == NOT_SOLID) => {
+            // a second refusal leaves the first one's word, its SMLib error and its failure code
+            // as they were; a stop of the second try is the answer (#34749 review)
+            let first = seen.borrow().clone();
+            let code = crate::failure::code_for(&e);
+            match solidcore_ops::session::mating_parted_tangent_edges(true, || run(t)) {
+                // a stop or an internal failure of the second try is the answer
+                Err(e @ (crate::KernelError::Stopped(_) | crate::KernelError::Internal(_))) => Err(e),
+                Err(_) => {
+                    *seen.borrow_mut() = first;
+                    Err(crate::failure::remember(e, code))
+                }
+                made => made,
+            }
+        }
+        made => made,
+    };
     let (r, h) = match attempt(thickness) {
         Ok(done) => done,
+        // a stopped or internally failed run tries no thinner wall: that is the answer
+        Err(stop @ (crate::KernelError::Stopped(_) | crate::KernelError::Internal(_))) => return Err(stop),
         Err(first) => {
             let code = crate::failure::code_for(&first);
             let failure = seen.borrow().clone();
@@ -333,7 +414,21 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
                     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                         crate::rigor::worded_by_rigor();
                     }
-                    thinner_shell_hint(thickness, &f, first, |t| attempt(t).is_ok())
+                    // a stop during a thinner wall's try ends the search (taken as found) and
+                    // is the answer, not one more wall tried (#34749 review)
+                    let mut stopped = None;
+                    let hint = thinner_shell_hint(thickness, &f, first, |t| match attempt(t) {
+                        Ok(_) => true,
+                        Err(stop @ (KernelError::Stopped(_) | KernelError::Internal(_))) => {
+                            stopped = Some(stop);
+                            true
+                        }
+                        Err(_) => false,
+                    });
+                    if let Some(stop) = stopped {
+                        return Err(stop);
+                    }
+                    hint
                 }
                 _ => first,
             };
@@ -403,6 +498,9 @@ pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: Kerne
     }
 }
 
+/// The refusal of a shell whose walls do not close into a solid ([`shell_refusal_cause`]).
+const NOT_SOLID: &str = "the walls offset from this body do not close into a solid";
+
 /// Why the kernel refused a shell's wall, in the words of the cause it gives (#18284, #18239):
 /// a fold only where it says the wall folds, an edge of the offset that closes to nothing
 /// where it says so (a thin crest), and a result that is not a solid only where its check
@@ -410,7 +508,6 @@ pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: Kerne
 /// it, never a cause it did not give.
 fn shell_refusal_cause(failure: &SmError) -> String {
     use solidcore_ops::{Error as Ops, OffsetRefusal as Why, Unsoundness};
-    const NOT_SOLID: &str = "the walls offset from this body do not close into a solid";
     let refusal = match failure {
         SmError::WallFolds { .. } => return "a face curves tighter than the wall is thick, so its offset would fold".into(),
         SmError::NotSolid => return NOT_SOLID.into(),

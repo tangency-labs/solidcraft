@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::p1::{forget_seconds, OffsetExecutive, OffsetOperation};
 use super::p2::OffsetNotifications;
+use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::intersect::IntersectFailure;
@@ -34,13 +35,17 @@ use crate::error::offset::OffsetFailure;
 use crate::error::{EntityRef, Failure, Result, Site, SolidError, TargetEdge, TargetFace};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
+use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::kernel::Kernel;
 use crate::math::{det, max2, Point2, Point3, Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
+use crate::nurbs::b_spline_curve::p2::ControlPointForm;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
+use crate::offset::offset_geometry_creation::same_curve_within;
 use crate::query::edge::closest_point;
 use crate::surface::plane::Plane;
 use crate::surface::surface::p2::SurfaceKind;
@@ -107,6 +112,131 @@ fn edgeuse_vertex(b: &Brep, u: EdgeuseId) -> Result<VertexId> {
 /// `pEU->NormalizedEvaluate(t, FALSE, rPoint)`.
 fn point_at(k: &Kernel, b: &mut Brep, u: EdgeuseId, t: f64) -> Result<Point3> {
     Ok(eu3::normalized_evaluate(k, b, u, t, false, false, true)?.point)
+}
+
+/// Not upstream (#34749 review): whether a ball of radius `r` about vertex `v` reaches nothing
+/// `v` does not bound, so that `v`'s tolerance may grow to `r` (Jackson 1995, §3.2: a curve end
+/// need only lie within its vertex's tolerance; §3.1: a tolerance region is the entity's own).
+/// Every vertex of the faces round `v` other than `v` (the far ends of `v`'s own edges
+/// included) must lie farther than `r` plus its own tolerance, and every edge of those faces
+/// not at `v` farther than `r` plus the edge's tolerance, proved by boxes ([`curve_clears`]).
+///
+/// Pinned by `a_vertex_ball_that_reaches_another_vertex_is_not_clear`; with [`tolerance_gap`]
+/// it lets the dome of #34749 shell with its side face or small end open at 1 and 2 mm, which
+/// `main` refuses (#34749).
+///
+/// # Errors
+///
+/// A cancellation; those of the topology reads and the solves.
+fn ball_is_clear(kernel: &Kernel, b: &Brep, v: VertexId, r: f64) -> Result<bool> {
+    const OP: &str = "step_gaps::ball_is_clear";
+    let p = b.vertex(v)?.point;
+    let at_v = crate::topology::vertex::edges(b, v, None)?;
+    let mut faces: Vec<FaceId> = Vec::new();
+    for &e in &at_v {
+        for g in edge::faces(b, e, None)? {
+            if !faces.contains(&g) {
+                faces.push(g);
+            }
+        }
+    }
+    let mut seen: Vec<EdgeId> = Vec::new();
+    for g in faces {
+        for o in crate::topology::topology_traverser::face_edges(b, g)? {
+            if seen.contains(&o) {
+                continue;
+            }
+            seen.push(o);
+            kernel.check_cancelled(OP)?;
+            for w in edge::vertices(b, o, None)?.into_iter().flatten() {
+                let x = b.vertex(w)?;
+                if w != v && x.point.distance(p) <= r + x.tolerance {
+                    return Ok(false);
+                }
+            }
+            if at_v.contains(&o) {
+                continue;
+            }
+            let Some(curve) = b.edge(o)?.curve.as_ref() else {
+                continue;
+            };
+            let ivl = b.edge(o)?.interval;
+            let reach = r + b.edge(o)?.tolerance;
+            // only a proof clears the edge: a closest point solve passes over the spans it fails
+            // on, so a point it returns beyond the reach proves nothing (#34749 review)
+            if curve_clears(kernel, curve, &ivl, p, reach)? != Some(true) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// The most certified boxes [`curve_clears`] takes for one edge before it gives up.
+const CLEAR_BOXES: usize = 256;
+
+/// Not upstream (#34749 review): whether every point of `curve` over `ivl` lies farther than
+/// `reach` from `p`, proved with boxes that hold the curve ([`Curve::certified_bounding_box`]):
+/// the interval is halved until each piece's box lies beyond `reach` (`Some(true)`), or the
+/// curve at an end or at a piece's middle lies within it (`Some(false)`). `None` when a piece
+/// has no certified box, the curve cannot be evaluated there (a composite curve), or the proof
+/// takes more than [`CLEAR_BOXES`] boxes: one count for the whole search, so the work stays
+/// bounded however the halves branch.
+///
+/// Pinned by `a_curve_is_cleared_only_by_its_boxes` and, through [`ball_is_clear`],
+/// `a_vertex_ball_that_reaches_another_vertex_is_not_clear`.
+///
+/// # Errors
+///
+/// A cancellation, a kernel defect, and those of the boxes.
+fn curve_clears(
+    kernel: &Kernel,
+    curve: &Curve,
+    ivl: &Extent1d,
+    p: Point3,
+    reach: f64,
+) -> Result<Option<bool>> {
+    const OP: &str = "step_gaps::curve_clears";
+    let at = Extent3d::from_points(p, p);
+    let point = |t: f64| -> Result<Option<Point3>> {
+        match curve.evaluate_point(kernel, t) {
+            Ok(q) => Ok(Some(q)),
+            Err(e) if e.is_cancelled() || e.is_defect() => Err(e),
+            Err(_) => Ok(None),
+        }
+    };
+    for t in [ivl.min(), ivl.max()] {
+        match point(t)? {
+            Some(q) if q.distance(p) <= reach => return Ok(Some(false)),
+            Some(_) => {}
+            None => return Ok(None),
+        }
+    }
+    let mut pieces = vec![(ivl.min(), ivl.max())];
+    let mut boxes = 0_usize;
+    while let Some((lo, hi)) = pieces.pop() {
+        kernel.check_cancelled(OP)?;
+        boxes += 1;
+        if boxes > CLEAR_BOXES {
+            return Ok(None);
+        }
+        let Some(bounds) = curve.certified_bounding_box(kernel, &Extent1d::from_min_max(lo, hi))?
+        else {
+            return Ok(None);
+        };
+        if bounds.min_distance(&at) > reach {
+            continue;
+        }
+        let mid = 0.5 * (lo + hi);
+        match point(mid)? {
+            Some(q) if q.distance(p) <= reach => return Ok(Some(false)),
+            Some(_) => {}
+            None => return Ok(None),
+        }
+        pieces.push((lo, mid));
+        pieces.push((mid, hi));
+    }
+    Ok(Some(true))
 }
 
 /// The parameter and value of the first solution of `pCurve->GlobalPointSolve(ivl,
@@ -705,6 +835,12 @@ impl OffsetExecutive {
                             continue;
                         }
                         let sv = b.vertex(v)?.point;
+                        // both ends within the vertex's tolerance: the joint is covered, as a gap
+                        // of a few tolerances is closed in `close_loop_gap` (#34749)
+                        let vt = b.vertex(v)?.tolerance.min(tolerance_gap(b));
+                        if end.distance(sv) <= vt && start.distance(sv) <= vt {
+                            continue;
+                        }
                         // the original vertex the gap is the offset of: where the
                         // original edge use of `next` starts (the end of its mate's)
                         let vertex = match self.edgeuse_to_edgeuses.firsts(next).as_slice() {
@@ -1121,6 +1257,213 @@ impl OffsetExecutive {
                 edge::set_interval(b, e, &new_ivl)?;
                 return Ok(None);
             }
+            // (#34749) The vertex moved into the edge along the iso-parametric line the edge
+            // runs on, but lies off the edge's curve by more than `tol` (0.0007 mm at the 2.5 mm
+            // wall of #20595's test body, where the open face's plane cuts a lofted face's end
+            // section 3.2 mm short of the edge's end): the edge is trimmed to the vertex's place
+            // along it, and the short rest of the gap, across the line, is bridged below like
+            // any gap. Only within a hundredth of the gap, and only on such a line (`iso_line`,
+            // which only chooses to try this; the edit is installed on its own proofs below).
+            let near = max2(tol, 0.01 * vertex_point.distance(gap_end));
+            if !pinched && value <= near {
+                let key = (notifications.result_key_of)(EntityRef::Face(f)).key.0;
+                let margin = self
+                    .offset_extension_margin(f)
+                    .max(vertex_point.distance(gap_end));
+                let ext = self
+                    .get_create_extended_surface(kernel, key, &surface, margin)?
+                    .clone();
+                let ext_domain = ext.natural_uv_domain_with_nurb(kernel)?;
+                let inside = iso_line(
+                    kernel,
+                    &ext,
+                    &ext_domain,
+                    &curve,
+                    [vertex_point, gap_end],
+                    tol,
+                )?
+                .iter()
+                .any(|line| !line.beyond && line.off <= near);
+                let mut keep = if at_curve_start {
+                    Extent1d::from_min_max(at, ivl.max())
+                } else {
+                    Extent1d::from_min_max(ivl.min(), at)
+                };
+                if inside && keep.length() > EFF_ZERO * (1.0 + ivl.max_dimension()) {
+                    let untrimmed = curve.clone();
+                    curve.trim(kernel, &mut keep, TrimMode::Notify)?;
+                    let kept = curve.natural_interval();
+                    let end = curve.evaluate_point(if at_curve_start {
+                        kept.min()
+                    } else {
+                        kept.max()
+                    })?;
+                    // the edge now ends `value` short of the vertex, across the line. Its end pole
+                    // is its end point (a clamped end), so moving that pole to the vertex ends the
+                    // edge there and moves no point of it by more than `value` (the basis sums to
+                    // one), keeping its parameters: the edge of the face across, which runs to
+                    // the vertex along the same line, still matches it where they are sewn. A
+                    // straight piece joined on instead would take half of the parameter range
+                    // for a length of `value`, and the two copies of the edge would not be sewn
+                    // into one (#34749, a wall of 2.5 mm). A curve whose end is not its pole, or
+                    // a rational one, keeps that join.
+                    let (poles, weights) = curve.control_polygon()?;
+                    let last = if at_curve_start {
+                        Some(0)
+                    } else {
+                        poles.len().checked_sub(1)
+                    };
+                    let clamped = last
+                        .and_then(|i| poles.get(i))
+                        .is_some_and(|p| weights.is_empty() && p.distance(end) <= tol);
+                    match last {
+                        Some(i) if clamped => curve.set_control_point(
+                            ControlPointForm::NonRational,
+                            i,
+                            vertex_point,
+                            1.0,
+                        )?,
+                        _ => {
+                            let mut piece =
+                                BSplineCurve::create_line_segment(3, vertex_point, end)?;
+                            curve.join_with(
+                                kernel,
+                                !at_curve_start,
+                                &mut piece,
+                                true,
+                                Some(value),
+                            )?;
+                        }
+                    }
+                    let joined = curve.natural_interval();
+                    // an end whose pole is not its point (an unclamped end whose pole only lies
+                    // near it) is not moved onto the vertex by the pole: the new end is checked,
+                    // not assumed (#34749 review)
+                    let new_end = curve.evaluate_point(if at_curve_start {
+                        joined.min()
+                    } else {
+                        joined.max()
+                    })?;
+                    let ends_there = new_end.distance(vertex_point) <= tol;
+                    // the edit moves no point by more than `value`, which bounds its distance
+                    // from the edge's old place, not from the face: it is installed only where a
+                    // proved bound on its distance from the face over its whole length is within
+                    // the tolerance it is given; else the edge stays as it was, for the gap's
+                    // bridge below (#34749 review)
+                    let on_face = crate::query::curve_surface_gap::curve_surface_gap_bound_within(
+                        kernel,
+                        &ext,
+                        &ext_domain,
+                        &curve,
+                        [joined.min(), joined.max()],
+                        CHORD_BOUND_FLOOR * tol,
+                        [max2(tol, value), max2(tol, value)],
+                        self.create_offset_solid(),
+                    )?
+                    .is_some_and(|g| g <= max2(tol, value));
+                    // (#34749 review) and on every other face of the edge alike: the edit moves
+                    // the curve every one of its faces holds, and the tolerance it raises is the
+                    // edge's on each of them
+                    let mut on_others = on_face;
+                    if on_face {
+                        for g in edge::faces(b, e, None)? {
+                            if g == f {
+                                continue;
+                            }
+                            let Some(surface_g) = b.face(g)?.surface.clone() else {
+                                on_others = false;
+                                break;
+                            };
+                            let key_g = (notifications.result_key_of)(EntityRef::Face(g)).key.0;
+                            let margin_g = self
+                                .offset_extension_margin(g)
+                                .max(vertex_point.distance(gap_end));
+                            let ext_g = self
+                                .get_create_extended_surface(kernel, key_g, &surface_g, margin_g)?
+                                .clone();
+                            let domain_g = ext_g.natural_uv_domain_with_nurb(kernel)?;
+                            let held =
+                                crate::query::curve_surface_gap::curve_surface_gap_bound_within(
+                                    kernel,
+                                    &ext_g,
+                                    &domain_g,
+                                    &curve,
+                                    [joined.min(), joined.max()],
+                                    CHORD_BOUND_FLOOR * tol,
+                                    [max2(tol, value), max2(tol, value)],
+                                    self.create_offset_solid(),
+                                )?
+                                .is_some_and(|d| d <= max2(tol, value));
+                            if !held {
+                                on_others = false;
+                                break;
+                            }
+                        }
+                    }
+                    // the tolerance it is given stays one the B-rep's check accepts (test #59),
+                    // or the edit would leave a body refused for that edge (#34749 review)
+                    let allowed = value < crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
+                    // the tolerance raised to `value` covers the edge's far end too: a gap there
+                    // wider than the edge's own tolerance but within `value` would pass under the
+                    // raised one, so it refuses the edit; a far gap wider than `value` stays seen,
+                    // and is bridged on its own (#34749 review)
+                    let far_vertex = if at_curve_start {
+                        edge::end_vertex(b, e)?
+                    } else {
+                        edge::start_vertex(b, e)?
+                    };
+                    let far_end = curve.evaluate_point(if at_curve_start {
+                        joined.max()
+                    } else {
+                        joined.min()
+                    })?;
+                    // on every face of the edge (the edit moves the curve each of them
+                    // holds, #34749 review): the far joint stays seen, and the edited curve
+                    // stays inside the face, crossing none of its other edges, a hole's included
+                    let mut on_every_face = ends_there && on_others && allowed;
+                    if on_every_face {
+                        for g in edge::faces(b, e, None)? {
+                            let far_meets = match far_vertex {
+                                Some(w) => {
+                                    self.far_joint_stays_seen(kernel, b, g, e, w, far_end, value)?
+                                }
+                                None => true,
+                            };
+                            if !far_meets
+                                || Self::bridge_crosses_face(
+                                    kernel, b, g, e, v, &curve, tol, false,
+                                )?
+                            {
+                                on_every_face = false;
+                                break;
+                            }
+                        }
+                    }
+                    // each end whose vertex the raised tolerance grows keeps a clear ball of that
+                    // size: an edge or vertex of a face round it inside the new zone would be
+                    // excused by it (#34749 review)
+                    if on_every_face {
+                        for w in [Some(v), far_vertex].into_iter().flatten() {
+                            if b.vertex(w)?.tolerance < value
+                                && !ball_is_clear(kernel, b, w, value)?
+                            {
+                                on_every_face = false;
+                                break;
+                            }
+                        }
+                    }
+                    let clear = on_every_face;
+                    if clear {
+                        set_edge_curve(kernel, b, e, curve, notifications)?;
+                        edge::set_interval(b, e, &joined)?;
+                        // (its vertices' tolerances follow, so each still covers the edge's,
+                        // #34749 review)
+                        edge::set_tolerance(b, e, value, true, true)?;
+                        return Ok(None);
+                    }
+                    curve = untrimmed;
+                }
+            }
         }
 
         // (#1126) The edge's two vertices met at the gap and its curve misses them: the
@@ -1171,6 +1514,22 @@ impl OffsetExecutive {
             return Ok(None);
         }
 
+        // (#34749) A gap of a few tolerances (0.00012 to 0.00023 mm against 0.00001 at the
+        // open wall of the #25995 dome, the rounding of two intersections) is closed by the
+        // vertex's tolerance, as a moved vertex covers the ends of its edges above: a bridge
+        // that short would be a sliver edge, whose vertex the merge cannot grow over one end
+        // without swallowing the other (`certified_vertex_gaps`), so it refused the shell.
+        // The grown tolerance's ball must reach nothing the vertex does not bound (#34749
+        // review): where another vertex or edge lies inside it, the gap is bridged as before.
+        // It is twice the gap, so the gap lies within half the vertex's tolerance, as every
+        // body's vertex/edge gaps must (docs/validity-and-tolerances.md, #34749 review).
+        let gap_length = vertex_point.distance(gap_end);
+        let grown = max2(2.0 * gap_length, b.tolerance());
+        if gap_length <= tolerance_gap(b) && ball_is_clear(kernel, b, v, grown)? {
+            crate::topology::vertex::set_tolerance(b, v, grown, true, false)?;
+            return Ok(None);
+        }
+
         // The straight segment must lie on the face's surface (as extended for the offset:
         // the face's own surface ends at its old boundary). Its far end is no farther past
         // the face than its length.
@@ -1207,13 +1566,29 @@ impl OffsetExecutive {
                 notifications,
             )? {
                 Some(c) => (c.clone(), Some(c)),
-                None => {
-                    // The bridge could not be established within tolerance. Refuse here,
-                    // before the result is judged.
-                    return Err(self.loop_gap_uncertified(original, f));
-                }
+                None => match iso_bridge(
+                    kernel,
+                    &ext,
+                    &ext_domain,
+                    &curve,
+                    [vertex_point, gap_end],
+                    tol,
+                    exact,
+                )? {
+                    Some(c) => (c.clone(), Some(c)),
+                    None => {
+                        // The bridge could not be established within tolerance. Refuse
+                        // here, before the result is judged.
+                        return Err(self.loop_gap_uncertified(original, f));
+                    }
+                },
             }
         };
+        // (#34749 review) A bridge chosen by samples joins the right ends on the face, but it
+        // could still cross another edge of the face between them; one that does is refused.
+        if bridge.is_some() && Self::bridge_crosses_face(kernel, b, f, e, v, &segment, tol, true)? {
+            return Err(self.loop_gap_uncertified(original, f));
+        }
         curve.join_with(kernel, !at_curve_start, &mut segment, true, Some(tol))?;
 
         // Where they join: the parameter of the gap end on the joined curve.
@@ -1286,6 +1661,185 @@ impl OffsetExecutive {
         } else {
             (gap_end, vertex_point, reversed(bridge)?)
         }))
+    }
+
+    /// (#34749 review) Whether `segment`, a bridge about to be joined to edge `e` of face `f` or
+    /// the edge's edited curve, crosses any other edge of the face's loops
+    /// ([`super::crossing_loops::curves_cross`]). Only contacts at the segment's own two ends
+    /// are passed over (the edges it meets there); a contact anywhere else, the end of an
+    /// unrelated edge included, counts, and a search that fails counts as a crossing.
+    ///
+    /// # Errors
+    ///
+    /// A cancellation; those of the topology queries and the curves' evaluations.
+    /// Whether a near trim of edge `e` to tolerance `value` leaves its far joint (at vertex
+    /// `w`, where the edited curve ends at `far_end`) as the gap scan sees it: the scan skips a
+    /// joint within ten times the larger tolerance of its two edges (and the approximation's),
+    /// so a raised tolerance would hide a gap between the old threshold and the new one. Such a
+    /// trim is refused, and the far gap is closed on its own (#34749 review).
+    #[allow(clippy::too_many_arguments)]
+    fn far_joint_stays_seen(
+        &self,
+        kernel: &Kernel,
+        b: &Brep,
+        f: FaceId,
+        e: EdgeId,
+        w: VertexId,
+        far_end: Point3,
+        value: f64,
+    ) -> Result<bool> {
+        let approx_tol = self.approximation_tol_3d();
+        let fu = face2::upward_faceuse(b, f)?.ok_or_else(|| null("face without face use"))?;
+        let own_tol = b.edge(e)?.tolerance;
+        for lu in b.faceuse(fu)?.loopuses.clone() {
+            for other in eu::loopuse_edgeuses(b, lu)? {
+                let Some(o) = eu::edge(b, other)? else {
+                    continue;
+                };
+                if o == e {
+                    continue;
+                }
+                let (starts, ends) = (
+                    edge::start_vertex(b, o)? == Some(w),
+                    edge::end_vertex(b, o)? == Some(w),
+                );
+                if !starts && !ends {
+                    continue;
+                }
+                let Some(curve) = b.edge(o)?.curve.as_ref() else {
+                    continue;
+                };
+                let ivl = b.edge(o)?.interval;
+                // each end of it at `w` (both for a closed neighbour, #34749 review)
+                let at_w = [(starts, ivl.min()), (ends, ivl.max())]
+                    .into_iter()
+                    .filter_map(|(at, t)| at.then_some(t));
+                let o_tol = b.edge(o)?.tolerance;
+                let before = 10.0 * max2(max2(own_tol, o_tol), approx_tol);
+                let after = 10.0 * max2(max2(value, o_tol), approx_tol);
+                for t in at_w {
+                    // each joint as the scan judges it, with this pair's own tolerances: a gap
+                    // the scan sees now and would skip after the raise is hidden (#34749 review)
+                    let gap = curve.evaluate_point(kernel, t)?.distance(far_end);
+                    if gap > before && gap <= after {
+                        return Ok(false);
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Whether `segment`, joined to the loop of face `f` at the gap of edge `e` and vertex `v`,
+    /// crosses or overlaps any edge of that face away from the joints the topology gives it.
+    ///
+    /// Pinned by `an_overlap_that_leaves_its_joint_and_returns_is_not_exempt` and
+    /// `a_bridge_that_crosses_the_gaps_own_edge_away_from_their_joint_is_found`; a stricter
+    /// check must still let every wall of the engine's
+    /// `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall` build (#34749).
+    #[allow(clippy::too_many_arguments)]
+    fn bridge_crosses_face(
+        kernel: &Kernel,
+        b: &Brep,
+        f: FaceId,
+        e: EdgeId,
+        v: VertexId,
+        segment: &BSplineCurve,
+        tol: f64,
+        check_own: bool,
+    ) -> Result<bool> {
+        let sine = det::sin(crate::geom::tol::ANG_TOL_DEG.to_radians());
+        let bridge = Curve::from(segment.clone());
+        let bridge_ivl = bridge.natural_interval();
+        let bridge_ends = [
+            bridge.evaluate_point(kernel, bridge_ivl.min())?,
+            bridge.evaluate_point(kernel, bridge_ivl.max())?,
+        ];
+        let fu = face2::upward_faceuse(b, f)?.ok_or_else(|| null("face without face use"))?;
+        // The bridge's two joints, by the topology: the gap's edge `e` meets it at the gap's
+        // end (the bridge's end nearest that edge's ends), the edges at vertex `v` at the
+        // vertex (its end nearest the vertex). The gap's own edge is checked too where
+        // `check_own` (a separate bridge may cross it away from their joint, #34749 review);
+        // not where `segment` is that edge's own edited curve.
+        let v_point = b.vertex(v)?.point;
+        let at_v = crate::topology::vertex::edges(b, v, None)?;
+        // where `segment` is the gap's edge's own edited curve, its far end is a joint as well:
+        // the edges at `e`'s other vertex meet it there (#34749 review)
+        let far = if check_own {
+            None
+        } else {
+            match edge::other_vertex(b, e, Some(v))? {
+                Some(w) if w != v => Some((
+                    crate::topology::vertex::edges(b, w, None)?,
+                    b.vertex(w)?.point,
+                )),
+                _ => None,
+            }
+        };
+        let nearest_end = |p: Point3| {
+            if bridge_ends[0].distance(p) <= bridge_ends[1].distance(p) {
+                bridge_ends[0]
+            } else {
+                bridge_ends[1]
+            }
+        };
+        let mut seen: Vec<EdgeId> = Vec::new();
+        for lu in b.faceuse(fu)?.loopuses.clone() {
+            for other in eu::loopuse_edgeuses(b, lu)? {
+                let Some(o) = eu::edge(b, other)? else {
+                    continue;
+                };
+                if seen.contains(&o) || (o == e && !check_own) {
+                    continue;
+                }
+                seen.push(o);
+                let Some(curve) = b.edge(o)?.curve.as_ref() else {
+                    continue;
+                };
+                let ivl = b.edge(o)?.interval;
+                // a contact is exempt only at a joint this edge meets the bridge at in the
+                // topology (#34749 review): an edge that merely ends near a joint has none
+                let o_ends = [
+                    curve.evaluate_point(kernel, ivl.min())?,
+                    curve.evaluate_point(kernel, ivl.max())?,
+                ];
+                let mut joints: Vec<Point3> = Vec::new();
+                if o == e {
+                    let j = if o_ends[0]
+                        .distance(bridge_ends[0])
+                        .min(o_ends[1].distance(bridge_ends[0]))
+                        <= o_ends[0]
+                            .distance(bridge_ends[1])
+                            .min(o_ends[1].distance(bridge_ends[1]))
+                    {
+                        bridge_ends[0]
+                    } else {
+                        bridge_ends[1]
+                    };
+                    joints.push(j);
+                }
+                if at_v.contains(&o) {
+                    joints.push(nearest_end(v_point));
+                }
+                if let Some((at_w, w_point)) = &far {
+                    if at_w.contains(&o) {
+                        joints.push(nearest_end(*w_point));
+                    }
+                }
+                if super::crossing_loops::curves_cross(
+                    kernel,
+                    (&bridge, &bridge_ivl, tol),
+                    (curve, &ivl, b.edge(o)?.tolerance),
+                    &joints,
+                    tol,
+                    sine,
+                    true,
+                )? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
     }
 
     /// (#29124) The original edge uses related to the uses of offset edge `from`, related
@@ -1449,9 +2003,11 @@ impl OffsetExecutive {
     /// them, and its control polygon lies within `tol` of the plane, which bounds the curve
     /// there.
     ///
-    /// Returns `None` where no such plane holds both ends, or no single held open section
-    /// through both ends is found ([`held_section`]); a plane whose section is empty
-    /// (`IntersectFailure::NoIntersection`) is passed over for the next.
+    /// Returns `None` where no such plane holds both ends, or no held open section through
+    /// both ends is found ([`held_section`]); a plane whose section is empty
+    /// (`IntersectFailure::NoIntersection`) is passed over for the next. Two held sections
+    /// refuse the gap ([`OffsetFailure::LoopGapUncertified`]): which of them bridges it is not
+    /// known, so no other bridge is tried in their place.
     ///
     /// # Errors
     ///
@@ -1537,7 +2093,9 @@ impl OffsetExecutive {
             }
             match held_section(kernel, &curves, ends, &off, tol)? {
                 Held::One(piece) => return Ok(Some(piece)),
-                Held::Two => return Ok(None),
+                // two held sections: which one bridges is not known, so the gap is refused
+                // here, not handed to another construction (#34749 review)
+                Held::Two => return Err(self.loop_gap_uncertified(original, f)),
                 Held::None => {}
             }
         }
@@ -1644,7 +2202,11 @@ impl OffsetExecutive {
                 let ok_ext = chord_on_surface(kernel, ext, &ext_dom, &piece, tol, exact)?;
                 let ok_g = chord_on_surface(kernel, &g_ext, &g_dom, &piece, tol, exact)?;
                 if ok_ext && ok_g {
-                    if found.is_some() {
+                    if let Some(first) = &found {
+                        // one section returned twice is one bridge (#34749)
+                        if same_piece(kernel, first, &piece, tol)? {
+                            continue;
+                        }
                         ambiguous = true;
                         break;
                     }
@@ -1652,7 +2214,7 @@ impl OffsetExecutive {
                 }
             }
             if ambiguous {
-                return Ok(None);
+                return Err(self.loop_gap_uncertified(original, f));
             }
             if let Some(piece) = found {
                 return Ok(Some(piece));
@@ -2502,6 +3064,194 @@ fn straight_edge_ends(
 /// # Errors
 ///
 /// Those of the probes' solves; the bound's unported and cancelled statuses.
+/// Not upstream (#34749): `close_loop_gap`'s bridge where the edge at the gap runs along an
+/// iso-parametric line of the face's surface `ext` (as extended) and the vertex lies on that
+/// line's continuation: the piece of the line from the vertex to the gap's end (`ends`, in
+/// that order). A lofted face's offset has such edges, the offsets of its end sections. Where
+/// the shell's open face cuts one, the offset vertex is on the open face's plane, while the
+/// edge's curve ends at the original vertex moved along the face's normal, short of the plane
+/// by the normal's slant (0.65 mm at the 2.5 mm wall of #20595's test body). The straight
+/// segment between the two leaves the curved surface, and no plane holds both ends
+/// ([`OffsetExecutive::plane_section_bridge`]), so without this the gap is refused.
+///
+/// The line is chosen by samples ([`iso_line`]: the edge's gap end and its points a quarter, a
+/// half and three quarters of the way along lie within `tol` of it). The samples only choose
+/// which line to try; they prove nothing of the edge between them, and nothing rests on that:
+/// what is installed is the bridge, and its own properties are proved. It is built on `ext`,
+/// a proved bound on its distance from `ext` over its whole length is within `tol`, and its ends
+/// lie within `tol` of `ends`, the checks [`OffsetExecutive::plane_section_bridge`] makes of
+/// its section. A line the edge does not in fact follow gives a bridge on the face between the
+/// gap's ends all the same.
+///
+/// Returns `None` where any of these does not hold.
+///
+/// Pinned by the engine's `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall`:
+/// without it the loft's 2.5 and 3 mm walls, and the #20595 file's, are refused.
+///
+/// # Errors
+///
+/// Those of the point solves, the evaluations and the iso-line's construction.
+fn iso_bridge(
+    kernel: &Kernel,
+    ext: &Surface,
+    ext_domain: &Extent2d,
+    edge: &BSplineCurve,
+    [from, to]: [Point3; 2],
+    tol: f64,
+    exact_offset: bool,
+) -> Result<Option<BSplineCurve>> {
+    // The vertex continues the line past the gap's end, away from the edge, and lies off it by
+    // a hundredth of the gap at most: the line's own continuation, not a turn. Of the two
+    // candidate lines (constant u, constant v), the one that meets this is taken.
+    let lines = iso_line(kernel, ext, ext_domain, edge, [from, to], tol)?;
+    let reach = max2(tol, 0.01 * from.distance(to));
+    let Some(line) = lines
+        .into_iter()
+        .find(|line| line.beyond && line.off <= reach)
+    else {
+        return Ok(None);
+    };
+    // The rail starts at the vertex's own (u, v), not at its place on the line: the vertex may lie
+    // off the line by more than `tol` (within a hundredth of the gap; so it does at the 3.5 mm wall
+    // of #20595's test body), and a rail along the line would then end that far from it, leaving
+    // the gap open. The rail is a (u, v) segment on `ext`, so the bridge is on the face (the
+    // whole-length bound below) and its ends are held to the vertex and the gap's end.
+    let mut rail = CrvOnSurf::from_uv_line(
+        kernel,
+        line.at_from,
+        line.at_to,
+        ext.clone(),
+        Some(*ext_domain),
+        0,
+    )?;
+    let knots = rail.uv_curve().knots(kernel, None)?.0;
+    let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
+        return Ok(None);
+    };
+    let breaks: Vec<f64> = (0..=8)
+        .map(|i| first + (last - first) * f64::from(i) / 8.0)
+        .collect();
+    let (bridge, gap) = rail.approximate_curve(kernel, &breaks, tol, true)?;
+    let bridge_ivl = bridge.natural_interval();
+    let ends_meet = bridge.evaluate_point(bridge_ivl.min())?.distance(from) <= tol
+        && bridge.evaluate_point(bridge_ivl.max())?.distance(to) <= tol;
+    if gap > tol || !ends_meet {
+        return Ok(None);
+    }
+    // the approximation's own deviation is sampled: the bridge is taken only where a proved
+    // bound on its distance from `ext` over its whole length, rounding counted, is within `tol`
+    let bound = crate::query::curve_surface_gap::curve_surface_gap_bound_within(
+        kernel,
+        ext,
+        ext_domain,
+        &bridge,
+        [bridge_ivl.min(), bridge_ivl.max()],
+        CHORD_BOUND_FLOOR * tol,
+        [tol, tol],
+        exact_offset,
+    )?;
+    Ok(bound.is_some_and(|g| g <= tol).then_some(bridge))
+}
+
+/// (#34749) An iso-parametric line of `ext` the edge at a gap seems to run along: the edge's
+/// gap end `to` and its points a quarter, a half and three quarters of the way lie within `tol`
+/// of the line. A choice of which repair to try, not a proof about the edge between the
+/// samples: each repair proves its own result ([`iso_bridge`], the near trim in
+/// `close_loop_gap`). `from` is the vertex across the gap.
+struct IsoLine {
+    /// `from` and `to` in `ext`'s (u, v).
+    at_from: Point2,
+    at_to: Point2,
+    /// Whether `from` lies past `to` along the line, away from the edge (else within the edge's
+    /// side of `to`).
+    beyond: bool,
+    /// How far `from` lies off the line.
+    off: f64,
+}
+
+/// The [`IsoLine`]s the edge at a gap may run along, the constant-u line first: each candidate
+/// whose checked points lie on it, so a caller takes the one that also meets its own
+/// conditions. None where a point does not drop onto `ext` within `tol`.
+///
+/// # Errors
+///
+/// Those of the point solves and the evaluations.
+fn iso_line(
+    kernel: &Kernel,
+    ext: &Surface,
+    ext_domain: &Extent2d,
+    edge: &BSplineCurve,
+    [from, to]: [Point3; 2],
+    tol: f64,
+) -> Result<Vec<IsoLine>> {
+    let mut lines = Vec::new();
+    let drop = |p: Point3| -> Result<Option<Point2>> {
+        let sols = global_point_solve_starts(
+            kernel,
+            ext,
+            ext_domain,
+            SolverOperation::Minimize,
+            p,
+            tol,
+            SolutionRequested::Single,
+        )?;
+        Ok(sols.first().filter(|s| s.solution_value <= tol).map(|s| {
+            let [u, v, ..] = s.parameters;
+            Point2::new(u, v)
+        }))
+    };
+    let (Some(at_from), Some(at_to)) = (drop(from)?, drop(to)?) else {
+        return Ok(lines);
+    };
+    let ivl = edge.natural_interval();
+    let mut points = vec![(to, at_to)];
+    for f in [0.25, 0.5, 0.75] {
+        let p = edge.evaluate_point(ivl.evaluate(f))?;
+        let Some(uv) = drop(p)? else {
+            return Ok(lines);
+        };
+        points.push((p, uv));
+    }
+    for param in [SurfParamType::U, SurfParamType::V] {
+        // the line's fixed parameter, at the gap's end; the other one runs along it
+        let split = |uv: Point2| {
+            if param == SurfParamType::U {
+                (uv.x, uv.y)
+            } else {
+                (uv.y, uv.x)
+            }
+        };
+        let (fixed, to_free) = split(at_to);
+        let mut on_line = true;
+        for &(p, uv) in &points {
+            let (_, free) = split(uv);
+            let moved = if param == SurfParamType::U {
+                Point2::new(fixed, free)
+            } else {
+                Point2::new(free, fixed)
+            };
+            on_line &= ext.evaluate_point(kernel, moved)?.distance(p) <= tol;
+        }
+        if !on_line {
+            continue;
+        }
+        let (_, from_free) = split(at_from);
+        let (_, mid_free) = split(points.get(2).map_or(at_to, |&(_, uv)| uv));
+        let on_line_at = if param == SurfParamType::U {
+            Point2::new(fixed, from_free)
+        } else {
+            Point2::new(from_free, fixed)
+        };
+        lines.push(IsoLine {
+            at_to,
+            at_from,
+            beyond: (from_free - to_free) * (mid_free - to_free) < 0.0,
+            off: ext.evaluate_point(kernel, on_line_at)?.distance(from),
+        });
+    }
+    Ok(lines)
+}
+
 fn chord_on_surface(
     kernel: &Kernel,
     ext: &Surface,
@@ -2544,6 +3294,28 @@ fn chord_on_surface(
 /// not a failure to intersect them.
 fn is_no_section(e: &SolidError) -> bool {
     e.intersect_failure() == Some(&IntersectFailure::NoIntersection)
+}
+
+/// Whether bridge pieces `a` and `b` (each run between the same two ends, the same way) are
+/// one section found twice: proved within `tol` of each other over their whole length, on
+/// control points ([`same_curve_within`]); points sampled along them prove nothing between
+/// the samples (#34749 review). The surface intersector can return a section as two overlapping
+/// curves; on #20595's loft shelled 3.8 and 4 mm thick the two copies of a bridge lay
+/// 5e-7 mm and 9e-5 mm apart against tolerances of 0.016 and 0.0002, and the gap was refused
+/// as ambiguous although only one bridge exists (#34749). Two pieces that part by more than
+/// `tol` anywhere, or that cannot be proved one, are still two bridges.
+///
+/// # Errors
+///
+/// Those of the proof's drops and piece extraction.
+fn same_piece(kernel: &Kernel, a: &BSplineCurve, b: &BSplineCurve, tol: f64) -> Result<bool> {
+    same_curve_within(
+        kernel,
+        &Curve::from(a.clone()),
+        &Curve::from(b.clone()),
+        false,
+        tol,
+    )
 }
 
 /// `plane_section_bridge`'s pick among the sections `curves` of a face's surface by a plane
@@ -2598,7 +3370,11 @@ fn held_section(
         if polygon.iter().any(|&p| off(p) > tol) {
             continue;
         }
-        if found.is_some() {
+        if let Some(first) = &found {
+            // one section returned twice is one bridge (#34749)
+            if same_piece(kernel, first, &piece, tol)? {
+                continue;
+            }
             // two held pieces through both ends: none is the bridge
             return Ok(Held::Two);
         }
@@ -2649,6 +3425,21 @@ fn reversed(curve: Option<BSplineCurve>) -> Result<Option<BSplineCurve>> {
     let ivl = c.natural_interval();
     c.reverse_parameterization(&ivl)?;
     Ok(Some(c))
+}
+
+/// The longest loop gap, in multiples of the body's tolerance, that [`OffsetExecutive::close_loop_gap`]
+/// closes by the vertex's tolerance instead of a bridge edge (#34749): a gap this short is the
+/// rounding of the two intersections that end there, and an edge that short is a sliver the
+/// merge refuses. 64 tolerances is 0.00064 mm at the B-rep's usual 0.00001 mm.
+const TOLERANCE_GAP_FACTOR: f64 = 64.0;
+
+/// The longest loop gap closed by a vertex's tolerance: [`TOLERANCE_GAP_FACTOR`] times the
+/// body's tolerance (6.4e-4 mm at 1e-5), never the loop's own working tolerance, which is ten
+/// times its edges' or the approximation's and would let a vertex swallow millimetres (#34749).
+/// Pinned by the engine's `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall`: by
+/// the loop's tolerance, the loft's 1, 3.8 and 4 mm walls were refused.
+fn tolerance_gap(b: &Brep) -> f64 {
+    TOLERANCE_GAP_FACTOR * b.tolerance()
 }
 
 /// One gap of an offset face's loop at vertex `v` (at `vertex_point`), as
@@ -4389,7 +5180,7 @@ impl OffsetExecutive {
 }
 
 /// `pEdge->SetCurve(pCurve, TRUE); pCurve->SetOwner(pEdge)` on the offset B-rep.
-fn set_edge_curve(
+pub(super) fn set_edge_curve(
     kernel: &mut Kernel,
     b: &mut Brep,
     e: EdgeId,
@@ -4786,6 +5577,256 @@ mod tests {
         Surface::from(BSplineSurface::from_nurb(nurb, false))
     }
 
+    /// (#34749 review) Two bridge pieces between the same ends are one only where that is
+    /// proved over their whole length. A line from (0, 0, 0) to (1, 0, 0), and a path between
+    /// the same ends that rises to y = 0.1 at x = 1/16 and is back on the line at x = 1/8,
+    /// agree at every eighth of either curve's parameter (the bump lies between the eighths of
+    /// the path's), where the old check sampled them, yet part by 0.1: two pieces. The line and
+    /// the same line as a cubic are one.
+    #[test]
+    fn a_bump_between_the_sample_points_keeps_two_bridge_pieces_apart() {
+        let kernel = Kernel::default();
+        let line = spline(
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+        );
+        let bumped = spline(
+            &[
+                [0.0, 0.0, 0.0],
+                [0.0625, 0.1, 0.0],
+                [0.125, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ],
+            1,
+            &[0.0, 0.0, 0.05, 0.1, 1.0, 1.0],
+        );
+        assert!(!same_piece(&kernel, &line, &bumped, 1e-3).unwrap());
+        assert!(!same_piece(&kernel, &bumped, &line, 1e-3).unwrap());
+        let cubic = spline(
+            &[
+                [0.0, 0.0, 0.0],
+                [1.0 / 3.0, 0.0, 0.0],
+                [2.0 / 3.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+            ],
+            3,
+            &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        );
+        assert!(same_piece(&kernel, &line, &cubic, 1e-3).unwrap());
+    }
+
+    /// (#34749) Two copies of one bridge need not share a parameterisation: a line from
+    /// (0, 0, 0) to (1, 0, 0), and a cubic 2e-5 beside it whose x runs `0.96 s + 0.12 s² −
+    /// 0.08 s³` (control points at x = 0, 0.32, 0.68, 1), are one piece within 1e-4. On the
+    /// quarters of the line alone the control points part by more than 1e-3, as the cubic's
+    /// parameter runs ahead of the line's; the pieces that bound is over 1e-4 are halved until it
+    /// is under, as #20595's 4 mm walls need. The bump of the test above still keeps its pieces
+    /// apart.
+    #[test]
+    fn copies_of_a_bridge_parametrised_differently_are_one_piece() {
+        let kernel = Kernel::default();
+        let line = spline(
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+        );
+        let uneven = spline(
+            &[
+                [0.0, 2e-5, 0.0],
+                [0.32, 2e-5, 0.0],
+                [0.68, 2e-5, 0.0],
+                [1.0, 2e-5, 0.0],
+            ],
+            3,
+            &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        );
+        assert!(same_piece(&kernel, &line, &uneven, 1e-4).unwrap());
+        assert!(same_piece(&kernel, &uneven, &line, 1e-4).unwrap());
+        // 2e-5 apart: not one piece within 1e-5, however finely it is halved
+        assert!(!same_piece(&kernel, &line, &uneven, 1e-5).unwrap());
+    }
+
+    /// (#34749 review) A vertex's tolerance may grow over a sliver gap only where its ball
+    /// reaches nothing else: on a 10 mm box, a ball of 9.9 mm about the corner (0, 0, 10) holds
+    /// no other vertex or edge of the three faces round it, while one of 10.5 mm holds the
+    /// corners 10 mm away and the edges through them.
+    #[test]
+    fn a_vertex_ball_that_reaches_another_vertex_is_not_clear() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut kernel = Kernel::default();
+        let b = create_box(&mut kernel, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let v = bp1::vertices(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&v| {
+                b.vertex(v)
+                    .unwrap()
+                    .point
+                    .distance(Point3::new(0.0, 0.0, 10.0))
+                    < 1e-9
+            })
+            .unwrap();
+        assert!(ball_is_clear(&kernel, &b, v, 9.9).unwrap());
+        assert!(!ball_is_clear(&kernel, &b, v, 10.5).unwrap());
+    }
+
+    /// (#34749 review) An edge clears a ball only by a proof: the quadratic arc through
+    /// (0, 0, 0), (5, 2, 0) and (10, 0, 0) (control point (5, 4, 0)) comes within 1 mm of
+    /// (5, 3, 0) at its top and nowhere nearer, so a reach of 0.9 mm is cleared by boxes and one
+    /// of 1.1 mm is not, while its ends lie 5.8 mm away; and a reach that only its end meets is
+    /// not cleared either.
+    #[test]
+    fn a_curve_is_cleared_only_by_its_boxes() {
+        let kernel = Kernel::default();
+        let arc = Curve::from(spline(
+            &[[0.0, 0.0, 0.0], [5.0, 4.0, 0.0], [10.0, 0.0, 0.0]],
+            2,
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ));
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let top = Point3::new(5.0, 3.0, 0.0);
+        assert_eq!(
+            curve_clears(&kernel, &arc, &ivl, top, 0.9).unwrap(),
+            Some(true)
+        );
+        assert_eq!(
+            curve_clears(&kernel, &arc, &ivl, top, 1.1).unwrap(),
+            Some(false)
+        );
+        let past_end = Point3::new(10.5, 0.0, 0.0);
+        assert_eq!(
+            curve_clears(&kernel, &arc, &ivl, past_end, 0.6).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            curve_clears(&kernel, &arc, &ivl, past_end, 0.4).unwrap(),
+            Some(true)
+        );
+    }
+
+    /// (#34749 review) An overlap of a bridge with another edge is exempt at a joint only where
+    /// the whole overlapping piece lies near it, proved on its control points: a quadratic that
+    /// runs from the origin out to x = 0.5 and back to x = 0.001 has both ends within 0.01 of
+    /// the origin, the old test, yet its middle is 0.5 away. A piece of a line within 0.001 of
+    /// the origin is near it throughout.
+    #[test]
+    fn an_overlap_that_leaves_its_joint_and_returns_is_not_exempt() {
+        use super::super::crossing_loops::piece_within;
+
+        let out_and_back = Curve::from(spline(
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.001, 0.0, 0.0]],
+            2,
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ));
+        assert!(!piece_within(&out_and_back, 0.0, 1.0, Point3::ZERO, 0.01));
+        let line = Curve::from(spline(
+            &[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+        ));
+        assert!(piece_within(&line, 0.0, 0.001, Point3::ZERO, 0.01));
+    }
+
+    /// (#34749 review) The rounding allowance counts the poles the cut combines, not only the
+    /// piece it gives: a line with x poles `±2^40` on `[-1, 1]`, moved into the frame of a joint
+    /// at `x = -2^-15`, loses the joint's `2^-15` to rounding, so the piece cut over
+    /// `[0, 2^-52]` reads `[0, 2^-12]`, within 0.00025 of the joint, while it truly runs out to
+    /// `2^-12 + 2^-15` (0.000275) from it. With the moved poles' size counted, the allowance
+    /// (`γ(36) 2^40`, 0.0044) refuses the piece at 0.00025, and a ball of 0.01 still takes it,
+    /// so the cut is made. An allowance at the piece's own poles' size alone took it at 0.00025.
+    #[test]
+    fn an_overlap_cut_from_far_poles_counts_their_rounding() {
+        use super::super::crossing_loops::piece_within;
+
+        let far = 1_099_511_627_776.0; // 2^40
+        let line = Curve::from(spline(
+            &[[-far, 0.0, 0.0], [far, 0.0, 0.0]],
+            1,
+            &[-1.0, -1.0, 1.0, 1.0],
+        ));
+        let joint = Point3::new(-1.0 / 32_768.0, 0.0, 0.0);
+        assert!(!piece_within(&line, 0.0, f64::EPSILON, joint, 0.000_25));
+        assert!(piece_within(&line, 0.0, f64::EPSILON, joint, 0.01));
+    }
+
+    /// A separate bridge is checked against the gap's own edge too (#34749 review): on a 10 mm
+    /// box, the edge from (0, 0, 10) to (10, 0, 10) is the gap's edge, its joint the vertex at
+    /// (0, 0, 10), and a bridge on the top face from (1, -1, 10) to (5, 1, 10) crosses that edge
+    /// at (3, 0, 10), 3 mm from the joint, and the face's other edges not at all. With the gap's
+    /// own edge checked the crossing is found; passed over, as before, it was not. A bridge that
+    /// meets the edge only at the joint, (0, 0, 10) to (5, 5, 10), crosses nothing.
+    #[test]
+    fn a_bridge_that_crosses_the_gaps_own_edge_away_from_their_joint_is_found() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut kernel = Kernel::default();
+        let b = create_box(&mut kernel, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let at = |v: VertexId| b.vertex(v).unwrap().point;
+        let (e, v) = bp1::edges(&b, None)
+            .unwrap()
+            .into_iter()
+            .find_map(|e| {
+                let s = edge::start_vertex(&b, e).unwrap()?;
+                let t = edge::end_vertex(&b, e).unwrap()?;
+                let ends = [at(s), at(t)];
+                let near =
+                    |p: Point3, q: [f64; 3]| p.distance(Point3::new(q[0], q[1], q[2])) < 1e-9;
+                let on = |q: [f64; 3]| ends.iter().any(|&p| near(p, q));
+                (on([0.0, 0.0, 10.0]) && on([10.0, 0.0, 10.0])).then_some((
+                    e,
+                    if near(ends[0], [0.0, 0.0, 10.0]) {
+                        s
+                    } else {
+                        t
+                    },
+                ))
+            })
+            .unwrap();
+        // the top face (z = 10), on which the bridges lie
+        let f = edge::faces(&b, e, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let surface = b.face(f).unwrap().surface.clone().unwrap();
+                let at = crate::query::api_queries::surface_closest_point(
+                    &kernel,
+                    &surface,
+                    Point3::new(5.0, 5.0, 10.0),
+                );
+                at.unwrap()
+                    .closest
+                    .point
+                    .distance(Point3::new(5.0, 5.0, 10.0))
+                    < 1e-9
+            })
+            .unwrap();
+        let crosses = |from: [f64; 3], to: [f64; 3], check_own: bool| {
+            let segment = spline(&[from, to], 1, &[0.0, 0.0, 1.0, 1.0]);
+            OffsetExecutive::bridge_crosses_face(&kernel, &b, f, e, v, &segment, 1e-6, check_own)
+                .unwrap()
+        };
+        assert!(
+            crosses([1.0, -1.0, 10.0], [5.0, 1.0, 10.0], true),
+            "the crossing of the gap's own edge is found"
+        );
+        assert!(
+            !crosses([1.0, -1.0, 10.0], [5.0, 1.0, 10.0], false),
+            "no other edge of the face is crossed"
+        );
+        assert!(
+            !crosses([0.0, 0.0, 10.0], [5.0, 5.0, 10.0], true),
+            "a contact at the joint is the bridge's own"
+        );
+        // the gap's edge's own curve, as a near trim leaves it, meets the edges at its far
+        // vertex (10, 0, 10) only there: a joint too, not a crossing (#34749 review)
+        assert!(
+            !crosses([0.0, 0.0, 10.0], [10.0, 0.0, 10.0], false),
+            "the edited edge meets the edges at its far vertex at their joint"
+        );
+    }
+
     /// Review r4674266684: the straight bridge along `z = 0` from `x = 0` to `x = 1` meets
     /// the quintic extrusion at both ends and at all three probes (its quarters, roots of
     /// `q`), yet leaves it between them by up to about `|q(0.1)| = 0.0035`: it is not on the
@@ -4845,7 +5886,8 @@ mod tests {
 
     /// Review r4674266697: of a plane's sections through both ends, one held by the plane
     /// and one whose piece leaves it, the held one is the bridge in either order; two held
-    /// pieces leave it ambiguous.
+    /// pieces on different paths leave it ambiguous, while the same piece returned twice is one
+    /// bridge.
     #[test]
     fn a_section_the_plane_does_not_hold_never_makes_the_bridge_ambiguous() {
         let k = Kernel::default();
@@ -4869,7 +5911,20 @@ mod tests {
             1,
             &[0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0],
         ));
+        // through both ends too, but bowing aside in the plane: held, and another bridge
         let other_held = Curve::from(spline(
+            &[
+                [-0.5, 0.0, 0.0],
+                [0.0, 0.0, 0.0],
+                [0.5, 0.5, 0.0],
+                [1.0, 0.0, 0.0],
+                [1.5, 0.0, 0.0],
+            ],
+            1,
+            &[0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0],
+        ));
+        // the held line again, longer: the same section returned twice, one bridge
+        let held_again = Curve::from(spline(
             &[[-1.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
             1,
             &[0.0, 0.0, 1.0, 1.0],
@@ -4888,6 +5943,17 @@ mod tests {
         assert!(matches!(
             held_section(&k, std::slice::from_ref(&leaving), ends, &off, tol).unwrap(),
             Held::None
+        ));
+        assert!(matches!(
+            held_section(
+                &k,
+                &[held.clone(), leaving.clone(), held_again],
+                ends,
+                &off,
+                tol
+            )
+            .unwrap(),
+            Held::One(_)
         ));
         assert!(matches!(
             held_section(&k, &[held, leaving, other_held], ends, &off, tol).unwrap(),

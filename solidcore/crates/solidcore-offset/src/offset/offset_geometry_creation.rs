@@ -327,6 +327,12 @@ const OP_VERTEX: &str = "offset::offset_geometry_creation::vertex_offset";
 const OP_UPDATE: &str = "offset::offset_geometry_creation::update_face_surface_domain";
 const OP_EXTEND: &str = "offset::offset_geometry_creation::extend_trim_edges";
 const OP_MATE: &str = "offset::offset_geometry_creation::mate_edges";
+/// Why a mate whose second offset edge could not be replaced after the first was is refused.
+const HALF_MATED: &str =
+    "the second offset edge of a mated pair could not be replaced after the first was";
+/// (not upstream, #34749 review) the first replacement's failure: the pair may be unchanged
+/// or the first edge half replaced, so it is a defect too, said apart from the second's.
+const FIRST_UNMATED: &str = "the first offset edge of a mated pair could not be replaced";
 const OP_TRIM: &str = "offset::offset_geometry_creation::trim_extended_edge";
 const OP_EDGEUSE: &str = "offset::offset_geometry_creation::edgeuse_offset";
 const OP_EXACT_PIECE: &str = "offset::offset_geometry_creation::exact_piece";
@@ -2400,6 +2406,7 @@ fn mate_exact_pieces(
             }
         }
     }
+    drop_repeated_pieces(k, ssi, tol)?;
     join_through_tangent_points(k, ssi, surfaces, tol, tangency_tol_radians)
 }
 
@@ -3094,6 +3101,322 @@ fn remove_exact_joint_knot_together(joined: &mut [(BSplineCurve, f64); 3]) -> Re
         }
     }
     Ok(bound_3d)
+}
+
+/// Not upstream (#34749): `ssi` without the pieces that repeat another piece. Marching started
+/// again on a curve it has traced already returns that curve again; at a tangent point of the
+/// two surfaces, where several branches of their intersection meet and start points lie, the
+/// 2.5 mm shell of #20595's test body returns one span of a mitre three times. Each repeat is
+/// one more end at each end of the span, so [`join_through_tangent_points`] finds two or three
+/// ends continuing the branch that runs on into it and joins none; the mate keeps that branch
+/// alone, with its end at the tangent point dropped onto it, 0.65 mm from the offset vertex.
+/// Marching methods that trace an intersection in pieces connect the pieces by matching their
+/// ends (Krishnan's dissertation, 4.3.1); a repeated piece has to go first, or an end has more
+/// than one match.
+///
+/// Two pieces are one curve when their ends meet (either way round) and each lies on the other
+/// ([`curve_lies_on`]), within the intersection's tolerance `tol` plus both pieces' deviations:
+/// each lies within its deviation of the surfaces' intersection, so two traces of one curve lie
+/// within the sum of theirs of each other. Of the two, the one with the smaller deviation stays
+/// (the earlier one on a tie). Only pieces whose ends meet are compared along their length, so
+/// the cost is a few end distances per pair of pieces.
+///
+/// # Errors
+///
+/// Those of the evaluations and of the drops.
+///
+/// Pinned by the engine's `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall`: the
+/// loft's 3.8 and 4 mm walls were refused as an ambiguous bridge when one section came twice.
+fn drop_repeated_pieces(k: &Kernel, ssi: &mut SurfaceIntersection, tol: f64) -> Result<()> {
+    const OP: &str = "offset_geometry_creation::drop_repeated_pieces";
+    let mut later = 1;
+    while later < ssi.curves_3d.len() {
+        let mut repeated = None;
+        for earlier in 0..later {
+            // each comparison may solve along a piece: a long list stays cancellable
+            k.check_cancelled(OP)?;
+            if repeats(k, ssi, later, earlier, tol)? {
+                repeated = Some(earlier);
+                break;
+            }
+        }
+        let Some(earlier) = repeated else {
+            later += 1;
+            continue;
+        };
+        let deviation = |i: usize| ssi.deviations.get(i).copied().unwrap_or(f64::INFINITY);
+        // the pieces after the dropped one move down by one. With the later piece dropped,
+        // `later` names the next piece not yet compared; with the earlier one dropped, the
+        // kept piece is now at `later - 1`, and is compared again with every piece before it
+        // (those between the two included). Each drop shortens the list, so this ends.
+        let drop = if deviation(later) < deviation(earlier) {
+            later = later.saturating_sub(1);
+            earlier
+        } else {
+            later
+        };
+        drop_index(&mut ssi.surface1_uv_curves, drop);
+        drop_index(&mut ssi.surface2_uv_curves, drop);
+        drop_index(&mut ssi.curves_3d, drop);
+        drop_index(&mut ssi.curve_types, drop);
+        drop_index(&mut ssi.deviations, drop);
+    }
+    Ok(())
+}
+
+/// Whether pieces `a` and `b` of `ssi` are one curve ([`drop_repeated_pieces`]): their ends meet
+/// either way round, and the two curves are proved within `tol` plus their deviations of each
+/// other over their whole length ([`same_curve_within`]). `false` for a piece [`piece_ends`]
+/// leaves alone, and wherever that cannot be proved: both pieces are then kept.
+fn repeats(k: &Kernel, ssi: &SurfaceIntersection, a: usize, b: usize, tol: f64) -> Result<bool> {
+    let (Some([a0, a1]), Some([b0, b1])) = (piece_ends(k, ssi, a)?, piece_ends(k, ssi, b)?) else {
+        return Ok(false);
+    };
+    let deviation = |i: usize| ssi.deviations.get(i).copied().unwrap_or(f64::INFINITY);
+    let within = tol + deviation(a) + deviation(b);
+    if !within.is_finite() {
+        return Ok(false);
+    }
+    let meet = |p: Point3, q: Point3| p.distance(q) <= within;
+    let same_way = meet(a0.point, b0.point) && meet(a1.point, b1.point);
+    let other_way = meet(a0.point, b1.point) && meet(a1.point, b0.point);
+    let (Some(ca), Some(cb)) = (ssi.curves_3d.get(a), ssi.curves_3d.get(b)) else {
+        return Ok(false);
+    };
+    // each way round whose ends meet is tried: two traces of one closed curve from one point
+    // meet both ways, and only the way they run proves them one curve (#34749 review)
+    if same_way && same_curve_within(k, ca, cb, false, within)? {
+        return Ok(true);
+    }
+    Ok(other_way && same_curve_within(k, ca, cb, true, within)?)
+}
+
+/// Not upstream (#34749): whether curves `a` and `b` (`b` taken the other way round when
+/// `reversed`) lie within `within` of each other over their whole length, proved on control
+/// points. Two traces of one intersection curve need not share a parameterisation, so `b` is
+/// matched to `a` piece by piece: each of `a`'s knot spans is cut in four, the cut points dropped
+/// onto `b` give the matching parameters of `b` (with the ends matched to the ends), and each
+/// pair of pieces is brought to one basis (common degree, the union of their knots, one interval:
+/// [`make_compatible_exact`]). Then `a(t) − b(φ(t)) = Σ Nᵢ(t) (Pᵢ − Qᵢ)` with `Nᵢ ≥ 0` summing to
+/// one, so the largest distance between paired control points, plus rounding, bounds the
+/// distance at every `t`, where `φ` is the continuous, increasing map the pieces define. Every
+/// point of either curve then has a point of the other within that bound. The drops only choose
+/// `φ`: the bound holds for any such map, so a poor match can fail the proof but never pass a
+/// wrong one. A pair of pieces whose bound is over `within` is halved at the middle of `a`'s
+/// piece, matched by a drop, and each half proved on its own, at most [`MAX_HALVINGS`] times in
+/// the whole proof: as the pieces shrink, their control points close on the curves and `φ` on
+/// the true match, so curves that are within `within` of each other prove where the quarters
+/// alone do not (#20595's loft shelled 4 mm thick: two copies of a bridge 9e-5 mm apart bounded
+/// 2.9e-4 on the quarters against 2e-4, and the wall was refused; #34749). Not proved (`false`,
+/// the caller keeps both pieces): a pair that is not two clamped, non-rational 3D B-splines, a
+/// drop that fails, matching parameters that do not increase, or a piece still over `within`
+/// when the halvings run out.
+///
+/// Pinned by `copies_of_a_bridge_parametrised_differently_are_one_piece` and
+/// `a_bump_between_the_sample_points_keeps_two_bridge_pieces_apart` (`step_gaps`) and by the
+/// engine's `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall`: a one-pass proof
+/// refused the 4 mm walls, and samples instead of control points passed a bump, so a change
+/// here (fewer halvings, samples, a looser bound) runs all three first (#34749).
+///
+/// # Errors
+///
+/// A cancellation; those of the drops, the piece extraction and the reversal.
+pub(crate) fn same_curve_within(
+    k: &Kernel,
+    ca: &Curve,
+    cb: &Curve,
+    reversed: bool,
+    within: f64,
+) -> Result<bool> {
+    const OP: &str = "offset_geometry_creation::same_curve_within";
+    let (CurveKind::BSpline(a), CurveKind::BSpline(b)) = (ca.kind(), cb.kind()) else {
+        return Ok(false);
+    };
+    let (Ok(a), Ok(b)) = (a.nurb_ref(), b.nurb_ref()) else {
+        return Ok(false);
+    };
+    if [a, b]
+        .iter()
+        .any(|c| c.is_rational() || !c.is_3d() || !is_clamped(c.knots(), c.degree()))
+    {
+        return Ok(false);
+    }
+    // (#34749 review) the bound is taken in the curves' own frame, so that its rounding follows
+    // their size and not their distance from the origin: both are moved by `a`'s first control
+    // point once, here (each coordinate then rounds once, at the moved value's size: one
+    // operation more in [`piece_bound`]); the drops below use the curves as they are
+    let origin = a.cpts().first().map(|c| (c.x, c.y, c.z));
+    let local = |c: &crate::nurbs::crv_basic::Curve| {
+        let mut c = c.clone();
+        if let Some((x, y, z)) = origin {
+            for p in c.cpts_mut() {
+                p.x -= x;
+                p.y -= y;
+                p.z -= z;
+            }
+        }
+        c
+    };
+    let (a_local, b_local) = (local(a), local(b));
+    let (ia, ib) = (ca.natural_interval(), cb.natural_interval());
+    let mut cuts = vec![ia.min()];
+    let inner = a
+        .knots()
+        .iter()
+        .copied()
+        .filter(|&t| ia.min() < t && t < ia.max());
+    let mut breaks = vec![ia.min()];
+    breaks.extend(inner);
+    breaks.push(ia.max());
+    breaks.dedup();
+    for span in breaks.windows(2) {
+        let &[lo, hi] = span else { continue };
+        // three cuts inside the span, then the stored knot itself: `lo + 1.0 * (hi - lo)` can
+        // round short of `hi`, and the proof would then leave that tail of `a` unchecked
+        // (#34749 review)
+        cuts.extend([0.25, 0.5, 0.75].map(|f| lo + f * (hi - lo)));
+        cuts.push(hi);
+    }
+    // the matching parameters on `b`, in `a`'s direction
+    let (b_start, b_end) = if reversed {
+        (ib.max(), ib.min())
+    } else {
+        (ib.min(), ib.max())
+    };
+    let mut matched = Vec::new();
+    let last = cuts.len().saturating_sub(1);
+    let mut from = None;
+    for (i, &t) in cuts.iter().enumerate() {
+        // each drop and each piece below solves or refines: a long curve stays cancellable
+        k.check_cancelled(OP)?;
+        let s = if i == 0 {
+            b_start
+        } else if i == last {
+            b_end
+        } else {
+            let p = ca.evaluate_point(k, t)?;
+            let drop =
+                |from| cb.drop_point(k, &ib, p, None, within, from, SolverOperation::Minimize);
+            let on = |d: &DroppedPoint| d.success && d.distance <= within;
+            // from where the point before it fell, then over the whole curve: a local solve
+            // can settle on another branch of a long curve
+            let mut d = drop(from)?;
+            if !on(&d) {
+                d = drop(None)?;
+            }
+            if !on(&d) {
+                // a point of `a` farther than `within` from `b`: not one curve
+                return Ok(false);
+            }
+            d.parameter
+        };
+        from = Some(s);
+        matched.push(s);
+    }
+    // the pairs of pieces still to prove, `a` on `[t0, t1]` with `b` on `[s0, s1]`, next last
+    let mut todo: Vec<[f64; 4]> = cuts
+        .windows(2)
+        .zip(matched.windows(2))
+        .rev()
+        .filter_map(|(t, s)| match (t, s) {
+            (&[t0, t1], &[s0, s1]) => Some([t0, t1, s0, s1]),
+            _ => None,
+        })
+        .collect();
+    let mut halvings = 0usize;
+    while let Some([t0, t1, s0, s1]) = todo.pop() {
+        k.check_cancelled(OP)?;
+        let rising = if reversed { s1 < s0 } else { s0 < s1 };
+        if !(t0 < t1 && rising) {
+            return Ok(false);
+        }
+        let Some(bound) = piece_bound(&a_local, &b_local, [t0, t1], [s0, s1], reversed)? else {
+            return Ok(false);
+        };
+        if !bound.is_finite() {
+            return Ok(false);
+        }
+        if bound <= within {
+            continue;
+        }
+        if halvings >= MAX_HALVINGS {
+            return Ok(false);
+        }
+        halvings += 1;
+        // the middle of `a`'s piece, dropped onto `b` from the middle of `b`'s, then over the
+        // whole curve; a match outside `b`'s piece fails the rising check of a half
+        let tm = t0 + 0.5 * (t1 - t0);
+        let p = ca.evaluate_point(k, tm)?;
+        let drop = |from| cb.drop_point(k, &ib, p, None, within, from, SolverOperation::Minimize);
+        let on = |d: &DroppedPoint| d.success && d.distance <= within;
+        let mut d = drop(Some(s0 + 0.5 * (s1 - s0)))?;
+        if !on(&d) {
+            d = drop(None)?;
+        }
+        if !on(&d) {
+            return Ok(false);
+        }
+        todo.push([tm, t1, d.parameter, s1]);
+        todo.push([t0, tm, s0, d.parameter]);
+    }
+    Ok(true)
+}
+
+/// The most times [`same_curve_within`] halves a pair of pieces in one proof: each halving costs
+/// a drop and a refinement, and two curves that part by about `within` would halve forever.
+/// #20595's 4 mm walls prove with a few dozen; fewer refuse them again (#34749).
+const MAX_HALVINGS: usize = 256;
+
+/// [`same_curve_within`]'s bound on one pair of pieces: `a` on `t` against `b` on `s` (run the
+/// other way round when `reversed`), both brought to one basis ([`make_compatible_exact`]): the
+/// largest distance between paired control points plus the rounding of the move into the
+/// curves' own frame ([`same_curve_within`]), the extraction, the refinement and the subtraction
+/// (`γ` of `8 p + 17` operations plus four per inserted control point, of the coordinates' size
+/// in that frame: the source curves' poles as well as the pieces', since the extraction and the
+/// refinement round at the size of the poles they combine, which can be far larger than the
+/// pieces they give, #34749 review). `None` where the two cannot be brought to one basis.
+///
+/// # Errors
+///
+/// Those of the extraction and the reversal.
+fn piece_bound(
+    a: &crate::nurbs::crv_basic::Curve,
+    b: &crate::nurbs::crv_basic::Curve,
+    [t0, t1]: [f64; 2],
+    [s0, s1]: [f64; 2],
+    reversed: bool,
+) -> Result<Option<f64>> {
+    let piece_a = a.extract_seg(t0, t1)?;
+    let piece_b = if reversed {
+        b.extract_seg(s1, s0)?.reversed()?
+    } else {
+        b.extract_seg(s0, s1)?
+    };
+    let before = piece_a.cpts().len() + piece_b.cpts().len();
+    let mut pair = [piece_a, piece_b];
+    if crate::nurbs::crv_tool::p2::make_compatible_exact(&mut pair).is_err() {
+        return Ok(None);
+    }
+    let [pa, pb] = &pair;
+    if pa.cpts().len() != pb.cpts().len() {
+        return Ok(None);
+    }
+    // each control point the refinement adds is a convex combination of two others, a few
+    // roundings more on the points it moves (#34749 review)
+    let inserted = (2 * pa.cpts().len()).saturating_sub(before);
+    let ops = 8 * pa.degree() + 17 + 4 * inserted;
+    let mut worst = 0.0_f64;
+    let mut size = a.cpts().iter().chain(b.cpts()).fold(0.0_f64, |m, p| {
+        m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+    });
+    for (p, q) in pa.cpts().iter().zip(pb.cpts()) {
+        let (dx, dy, dz) = (p.x - q.x, p.y - q.y, p.z - q.z);
+        worst = worst.max((dx * dx + dy * dy + dz * dz).sqrt());
+        size = [p.x, p.y, p.z, q.x, q.y, q.z]
+            .iter()
+            .fold(size, |m, x| m.max(x.abs()));
+    }
+    Ok(Some(worst + gamma(ops) * size))
 }
 
 /// Removes the element at `index` when it exists; an out-of-range index leaves the list as is.
@@ -9989,6 +10312,27 @@ impl OffsetGeometryCreation {
         let keep = KeepOld::Decided(
             !inverted && Self::keeps_old_edge(k, brep, offset_edgeuse, curve_3d_found, [&s1, &s2])?,
         );
+        // (not upstream, #34749 review) both decisions are taken before either edge changes:
+        // the other offset edge is read as it is now, which the first replacement does not
+        // touch (the two do not share an edge yet, see below)
+        let other_keep = KeepOld::Decided(
+            !inverted
+                && Self::keeps_old_edge(k, brep, other_offset_edgeuse, copy_3d_h, [&s1, &s2])?,
+        );
+        // (not upstream, #34749 review) a replacement can fail after it has set the edge's
+        // curve (its interval, tolerance and trim follow), and a caller that takes a failed mate
+        // as "no curve" would go on to extend and trim the half-replaced edges: a failure of
+        // either replacement is a defect, which every caller passes on ([`mating_result`]); a
+        // stop is passed on as it is. No cause is chained: the deepest classed error decides an
+        // error's class, so a refusal cause would make the defect read as a refusal. An
+        // unported call is passed on as it is too: it names the missing port, not the mate.
+        let whole = |why: &'static str| {
+            move |e: SolidError| match e {
+                SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. } => e,
+                e if e.is_defect() || e.is_unported_or_cancelled() => e,
+                _ => defect(OP_MATE, why, SM_ERR),
+            }
+        };
         Self::replace_edge_curves_in(
             k,
             brep,
@@ -9999,15 +10343,13 @@ impl OffsetGeometryCreation {
             keep,
             inverted,
             None,
-        )?;
+        )
+        .map_err(whole(FIRST_UNMATED))?;
 
         // when appropriate - change the pOtherOffsetEdgeuse geometry
         // GWC:BUG?? These two Edgeuses point to the same edge - these two calls should
         //           have the same 3DCurve. It's ok: At this point they do not (yet) point to the same edge.
-        let keep = KeepOld::Decided(
-            !inverted
-                && Self::keeps_old_edge(k, brep, other_offset_edgeuse, copy_3d_h, [&s1, &s2])?,
-        );
+        // (once the first edge is replaced, a failure here leaves the pair half mated: `whole`)
         Self::replace_edge_curves_in(
             k,
             brep,
@@ -10015,10 +10357,11 @@ impl OffsetGeometryCreation {
             Some(copy_3d_h),
             Some(uv_curve2_found),
             Some(other_edgeuse),
-            keep,
+            other_keep,
             inverted,
             None,
-        )?;
+        )
+        .map_err(whole(HALF_MATED))?;
         if inverted {
             for off in [offset_edgeuse, other_offset_edgeuse] {
                 if let Some(face) = brep.edgeuse_face(off)? {
@@ -10042,6 +10385,44 @@ impl OffsetGeometryCreation {
 
         // all done
         Ok(())
+    }
+
+    /// Whether the edges of offset edge uses `a` and `b`, one tangent edge offset by each of its
+    /// faces, part by more than half the B-rep's tolerance somewhere ([`curve_lies_on`] at a
+    /// quarter, half and three quarters, and each curve's two ends, both ways round) (not
+    /// upstream, #34749; the ends, #34749 review). The stitch
+    /// joins two such copies by widening the kept edge's tolerance to twice their gap, so
+    /// beyond half the B-rep's tolerance the joined edge would no longer fit it; nearer
+    /// copies are left to extend and trim as before.
+    fn copies_part<O: ClassObject + SolutionObject>(
+        k: &Kernel,
+        brep: &impl OffsetBrep<O>,
+        a: O,
+        b: O,
+    ) -> Result<bool> {
+        let ea = brep
+            .edgeuse_edge(a)?
+            .ok_or(dangling("edge use without edge"))?;
+        let eb = brep
+            .edgeuse_edge(b)?
+            .ok_or(dangling("edge use without edge"))?;
+        let ca = brep.edge_curve(ea)?.ok_or(dangling("edge without curve"))?;
+        let cb = brep.edge_curve(eb)?.ok_or(dangling("edge without curve"))?;
+        let half = brep.brep_tolerance(ea)? / 2.0;
+        let (ia, ib) = (brep.edge_interval(ea)?, brep.edge_interval(eb)?);
+        let (ca, cb) = (curve_of(brep, ca)?, curve_of(brep, cb)?);
+        // the ends too: copies that agree between their ends may part at one
+        for (c, i, o, oi) in [(ca, &ia, cb, &ib), (cb, &ib, ca, &ia)] {
+            for t in [i.min(), i.max()] {
+                let p = c.evaluate_point(k, t)?;
+                let d = o.drop_point(k, oi, p, None, half, None, SolverOperation::Minimize)?;
+                if !(d.success && d.distance <= half) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(!(curve_lies_on(k, ca, &ia, cb, &ib, half)?
+            && curve_lies_on(k, cb, &ib, ca, &ia, half)?))
     }
 
     /// `HaveTangentGaps(lNumSamples, cpOffsetEdgeuse, cpOtherOffsetEdgeuse)`: whether
@@ -10597,6 +10978,39 @@ impl OffsetGeometryCreation {
                             Some((orig_edge, &|f| executive.moves_face_surface(f))),
                         )?);
                         out.closing_wall = true;
+                        return Ok(out);
+                    }
+                }
+            }
+
+            // Not upstream (#34749), asked for by `Kernel::mate_parted_tangent_edges`: faces
+            // tangent only within the tangency tolerance (0.18 degrees apart along the long
+            // side edges of #20595's lofted body) offset their edge to two copies that part by
+            // up to `d * angle` (0.0063 at 2 mm, 0.0078 at 2.5). Extended and trimmed apart,
+            // the stitch joins them by widening the edge's tolerance past what the B-rep allows
+            // (SMLib's tests #59 and #82) from 2.5 on. Their offset surfaces still cross along
+            // the edge: such an edge is mated as one whose faces meet at an angle, and is
+            // extended and trimmed as before where the copies lie within half the B-rep's
+            // tolerance of each other ([`Self::copies_part`]) or the mate finds no curve. Off
+            // by default: where the stitch's edge fits, upstream's construction stands (near
+            // tangent surfaces cross at a shallow angle, and their crossing can bend sharply).
+            if k.mate_parted_tangent_edges && tan_sec && !lamina {
+                if let (Some(other), Some(off), Some(other_off)) =
+                    (other_original_edgeuse, offset_edgeuse, other_offset_edgeuse)
+                {
+                    if Self::copies_part(k, brep, off, other_off)?
+                        && mating_result(self.mate_edges(
+                            k,
+                            brep,
+                            executive,
+                            Some(original_edgeuse),
+                            Some(other),
+                            Some(off),
+                            Some(other_off),
+                            mark,
+                        ))?
+                        .is_some()
+                    {
                         return Ok(out);
                     }
                 }
