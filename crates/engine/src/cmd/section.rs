@@ -222,6 +222,8 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let origin = origin - normal * offset;
     let normal = if bool_(p, "flip").unwrap_or(false) { -normal } else { normal };
+    // `+ 0.0` turns a negative zero (a flipped axis, a plane's own cross product) into a plain zero in the reply.
+    let normal = Vec3::new(normal.x + 0.0, normal.y + 0.0, normal.z + 0.0);
     let slice = length("slice")?;
     if slice.is_some_and(|t| !t.is_finite() || t < 0.0) {
         return Err(bad(cmd, "`slice` must be a thickness of 0 or more"));

@@ -4,7 +4,10 @@
 //! adapter's `angle_between` has no caller and no stub twin: the name is solidcore's vector maths
 //! (`cargo xtask maths-copies`).
 
-pub use solidcraft_kernel_api::bead_values::{BeadFace, Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, Run, Size};
+pub use solidcraft_kernel_api::bead_values::{
+    AngleRange, BeadFace, BeadStop, BeadStretch, Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, PlacedStop, Run, Size,
+    StopCause,
+};
 
 use super::body::{Body, refused};
 use crate::Result;
@@ -43,19 +46,44 @@ pub fn angle(_body: &Body, _edge: usize, _faces: Option<[usize; 2]>) -> Result<f
     refused(WHAT)
 }
 
+/// The least and the greatest angle between the faces of a bead's corner along edge `edge`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn angle_range(_body: &Body, _edge: usize, _faces: Option<[usize; 2]>) -> Result<AngleRange> {
+    refused(WHAT)
+}
+
+/// The stretches of `run`'s edge a bead builds along when it stops past `max_angle` or where a
+/// toe runs off its face.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn run_stretches(_body: &Body, _run: &Run, _face: BeadFace, _max_angle: f64) -> Result<Vec<BeadStretch>> {
+    refused(WHAT)
+}
+
 /// One weld's beads along `runs` of `body`, as one body.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn weld(_body: &Body, _runs: &[Run], _face: BeadFace, _spans: &[[f64; 2]], _ends: [End; 2]) -> Result<Body> {
+pub fn weld(_body: &Body, _runs: &[Run], _face: BeadFace, _spans: &[[f64; 2]], _within: &[Option<Vec<[f64; 2]>>], _ends: [End; 2]) -> Result<Body> {
     refused(WHAT)
 }
 
-/// One weld's beads along `joints` among separate parts, as one body.
+/// One weld's beads along `joints` among separate parts, as one body, and where the joints with
+/// a limit in `stops` stop.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn weld_among(_parts: &[&Body], _joints: &[Placed], _face: BeadFace, _spans: &[[f64; 2]], _ends: [End; 2]) -> Result<Body> {
+pub fn weld_among(
+    _parts: &[&Body],
+    _joints: &[Placed],
+    _face: BeadFace,
+    _spans: &[[f64; 2]],
+    _ends: [End; 2],
+    _stops: &[Option<f64>],
+) -> Result<(Body, Vec<PlacedStop>)> {
     refused(WHAT)
 }
 
