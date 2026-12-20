@@ -2645,10 +2645,11 @@ fn an_older_designs_fold_keeps_the_side_the_build_that_saved_it_kept() {
     assert_eq!(fold_stays(&s), Some(Right));
     let made = bbox(&mut s);
     let volume_made = volume(&mut s);
-    // The file such a build saved: no side on the fold, and a format before this change's.
+    // Format 96 predates the fold-side migration in format 97.
     let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     strip_stays(&mut file);
-    file["format_pending"].as_array_mut().unwrap().retain(|n| n != "fold-side-as-before");
+    file["format"] = json!("solidcraft/96");
+    file.as_object_mut().unwrap().remove("format_pending");
     let older = solidcraft_doc::Document::from_json(&file.to_string()).unwrap();
     assert!(as_before(&older));
     let mut s = Session::new(older);

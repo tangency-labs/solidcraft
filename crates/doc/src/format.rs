@@ -1180,11 +1180,6 @@ fn finish_decode(
     mint_plate_keys(&mut d)?;
     // Fill in what older designs (and hand-edited files) may lack; a no-op otherwise.
     normalise(&mut d, unit_words)?;
-    for feature in &mut d.features {
-        if let crate::FeatureKind::SheetFold { stays: None, fixed: None, side_as_before, .. } = &mut feature.kind {
-            *side_as_before = true;
-        }
-    }
     d.recover_unit_word_params(recovered)?;
     for drawing in &drawings {
         d.load_warnings.extend(drawing.load_warnings.iter().cloned());
