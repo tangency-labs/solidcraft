@@ -39,6 +39,8 @@ mod form_fields;
 
 /// The menu row that installs a plugin.
 const INSTALL: &str = "install";
+/// Open Workshop: the Workshop site in the system browser.
+const OPEN_WORKSHOP: &str = "open_workshop";
 /// Last import report…: the report of the last file an importer plugin opened, again.
 const LAST_REPORT: &str = "last_import_report";
 
@@ -1259,6 +1261,7 @@ pub(crate) fn rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     use crate::ui_kit::Item;
     let mut rows = vec![
         Item::action(INSTALL, tr!(app, "ui.plugin_menu_install"), ""),
+        Item::action(OPEN_WORKSHOP, tr!(app, "workshop.open_site"), ""),
         Item::action(LAST_REPORT, tr!(app, "ui.plugin_menu_last_report"), "").on_if(app.import_report.is_some()),
         Item::sep(),
     ];
@@ -1449,7 +1452,16 @@ pub(crate) fn menu(app: &mut SolveApp, ctx: &egui::Context) {
     if let Some(picked) = out.picked
         && !choose_pin(app, &picked.id)
     {
-        choose(app, &picked.id);
+        choose_with(app, ctx, &picked.id);
+    }
+}
+
+/// [`choose`] for the rows that need the window's context: Open Workshop opens the site.
+pub(crate) fn choose_with(app: &mut SolveApp, ctx: &egui::Context, id: &str) {
+    if id == OPEN_WORKSHOP {
+        crate::links::open(ctx, crate::workshop::SITE_URL);
+    } else {
+        choose(app, id);
     }
 }
 

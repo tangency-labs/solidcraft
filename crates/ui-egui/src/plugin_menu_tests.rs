@@ -6447,3 +6447,23 @@ fn every_plugin_dialog_message_has_text() {
     missing.dedup();
     assert!(missing.is_empty(), "no text for {missing:?}");
 }
+
+/// Plugins › Open Workshop sits right after Install plugin… and opens the Workshop site.
+#[test]
+fn open_workshop_follows_install_and_opens_the_site() {
+    crate::i18n::install();
+    let mut h = Harness::new();
+    let ids: Vec<_> = rows(&h.app).into_iter().map(|row| row.id).collect();
+    assert!(ids[0] == INSTALL && ids[1] == "open_workshop", "{ids:?}");
+    let ctx = egui::Context::default();
+    ctx.begin_pass(egui::RawInput::default());
+    choose_with(&mut h.app, &ctx, "open_workshop");
+    let mut out = ctx.end_pass();
+    out.textures_delta.clear();
+    let opened = out.platform_output.commands.iter().find_map(|c| match c {
+        egui::OutputCommand::OpenUrl(u) => Some(u.url.clone()),
+        _ => None,
+    });
+    assert_eq!(opened.as_deref(), Some("https://workshop.solidcraft.io"));
+    assert_eq!(solidcraft_ui_text::tr_by_id("workshop.open_site"), "Open Workshop");
+}

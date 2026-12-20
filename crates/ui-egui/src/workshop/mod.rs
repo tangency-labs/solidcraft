@@ -20,6 +20,7 @@
 pub mod index;
 pub mod library;
 pub mod link;
+pub mod register;
 #[cfg(test)]
 mod tests;
 
@@ -32,6 +33,10 @@ use solidcraft_ui_text::tr;
 use crate::{SolveApp, ui_kit};
 use index::{Refusal, Resolved, Tier};
 use link::{Kind, Link};
+
+/// The Workshop's address: Help › Open Workshop and Plugins › Open Workshop open it in the system
+/// browser, next to [`index::HOST`].
+pub const SITE_URL: &str = "https://workshop.solidcraft.io";
 
 /// One HTTPS answer from workshop.solidcraft.io, with its signature headers.
 #[derive(Clone, Debug, Default)]
@@ -53,6 +58,8 @@ pub(crate) struct State {
     pub(crate) ask: Option<Resolved>,
     /// When the question first drew (`egui::InputState::time`), for [`KEY_DELAY`].
     asked_at: Option<f64>,
+    /// Preferences › General › Workshop links (`register`).
+    pub(crate) links: register::Links,
 }
 
 /// How long, in seconds, the question ignores keys that would answer it (Enter, a button's first
