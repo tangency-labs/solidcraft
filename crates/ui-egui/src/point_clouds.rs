@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use egui::{Painter, Shape};
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::point_cloud::Keep;
 use solidcraft_engine::doc::point_cloud::{ColorBy, On, PLAIN, PointCloud, Source, byte};
 use solidcraft_engine::doc::point_cloud_distribution::color_range_by;
@@ -60,11 +61,11 @@ type Records = [Arc<Vec<u8>>; 3];
 
 thread_local! {
     /// Records by cloud id: what they were made from, their version and bytes.
-    static RECORDS: RefCell<HashMap<u64, (Key, u64, Records)>> = RefCell::new(HashMap::new());
+    static RECORDS: RefCell<HashMap<ObjectId, (Key, u64, Records)>> = RefCell::new(HashMap::new());
     static VERSION: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// By cloud id, the values its coloured property takes over what is kept, worked out off the
     /// frame (one worker a cloud, so that each keeps its own geometry).
-    static EXTENTS: RefCell<HashMap<u64, Tracks>> = RefCell::new(HashMap::new());
+    static EXTENTS: RefCell<HashMap<ObjectId, Tracks>> = RefCell::new(HashMap::new());
 }
 
 /// The ramp's range of `c` as drawn ([`as_drawn`]): the one set, else, by a property, exactly
@@ -267,7 +268,7 @@ pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
                     }
                 };
                 let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(c.id, k));
-                GpuCloud { id: c.id, version, dots, segments, triangles, style: style(ctx, c, playing) }
+                GpuCloud { id: c.id.bits(), version, dots, segments, triangles, style: style(ctx, c, playing) }
             })
             .collect()
     })
