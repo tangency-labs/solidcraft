@@ -23,6 +23,7 @@ use crate::{DocError, Document, Result};
 mod face_names;
 pub use crate::sheet_surface_convert::bend_edge_names;
 pub(crate) use face_names::{FOLD_ROLE, FaceNamer, FaceRole, carried, carried_from, fold_cap_roles, ranked};
+pub use solidcraft_feature_sheet_metal::BendReliefShape;
 
 /// The most work one sheet's flat may take (see [`FlatWork`]).
 const MAX_FLAT_WORK: usize = 500_000_000;
@@ -324,47 +325,6 @@ impl ReliefShape {
             ReliefShape::Rectangular => "rectangular",
             ReliefShape::Tear => "tear",
         }
-    }
-}
-
-/// The shape of the bend relief cut beside a bend's end where its panel runs on past it (a
-/// rule's `bend_relief_shape`, or an edge flange's own).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum BendReliefShape {
-    /// A slot `relief_width` wide from `relief_depth` inside the panel's tangent line out past
-    /// the flange.
-    #[default]
-    Rectangular,
-    /// The same slot, its inner end a half round `relief_width` across: no sharp inside corner
-    /// for a laser or a crack to start from.
-    Obround,
-    /// No material removed: the panel is torn from the bend along the bend's end as it folds.
-    Tear,
-}
-
-impl BendReliefShape {
-    pub const ALL: [BendReliefShape; 3] = [BendReliefShape::Rectangular, BendReliefShape::Obround, BendReliefShape::Tear];
-
-    pub fn parse(s: &str) -> Option<BendReliefShape> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "rectangular" => Some(BendReliefShape::Rectangular),
-            "obround" => Some(BendReliefShape::Obround),
-            "tear" => Some(BendReliefShape::Tear),
-            _ => None,
-        }
-    }
-
-    pub fn name(self) -> &'static str {
-        match self {
-            BendReliefShape::Rectangular => "rectangular",
-            BendReliefShape::Obround => "obround",
-            BendReliefShape::Tear => "tear",
-        }
-    }
-
-    pub fn is_rectangular(&self) -> bool {
-        *self == BendReliefShape::Rectangular
     }
 }
 

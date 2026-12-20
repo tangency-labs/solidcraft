@@ -63,6 +63,59 @@ pub enum CornerRelief {
     Square,
 }
 
+/// A corner relief a bend's feature asked for in place of the sheet's (see
+/// [`Bend::corner_relief`]).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct OwnCornerRelief {
+    pub relief: CornerRelief,
+    /// Its size, as a sheet's rule gives one.
+    pub size: f64,
+    /// The place in the timeline of the feature that made the bend: where both bends at a corner
+    /// have their own, the later feature's is cut, never the earlier bend's.
+    pub order: usize,
+}
+
+/// The shape of the bend relief cut beside a bend's end where its panel runs on past it (a
+/// sheet's rule, or a bend's own: [`Bend::relief_shape`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BendReliefShape {
+    /// A slot `relief_width` wide from `relief_depth` inside the panel's tangent line out past
+    /// the flange.
+    #[default]
+    Rectangular,
+    /// The same slot, its inner end a half round `relief_width` across: no sharp inside corner
+    /// for a laser or a crack to start from.
+    Obround,
+    /// No material removed: the panel is torn from the bend along the bend's end as it folds.
+    Tear,
+}
+
+impl BendReliefShape {
+    pub const ALL: [BendReliefShape; 3] = [BendReliefShape::Rectangular, BendReliefShape::Obround, BendReliefShape::Tear];
+
+    pub fn parse(s: &str) -> Option<BendReliefShape> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "rectangular" => Some(BendReliefShape::Rectangular),
+            "obround" => Some(BendReliefShape::Obround),
+            "tear" => Some(BendReliefShape::Tear),
+            _ => None,
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            BendReliefShape::Rectangular => "rectangular",
+            BendReliefShape::Obround => "obround",
+            BendReliefShape::Tear => "tear",
+        }
+    }
+
+    pub fn is_rectangular(&self) -> bool {
+        *self == BendReliefShape::Rectangular
+    }
+}
+
 /// A face of the sheet. Its region is drawn in its surface's own parameters, so whatever is drawn
 /// on the panel keeps its place on the surface, and the surface's flow (its parameter lines)
 /// carries to the flat exactly. An empty region is a panel with no material of its own, which
@@ -187,6 +240,14 @@ pub struct Bend {
     /// gives is more than 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub k_factor: Option<f64>,
+    /// The corner relief the bend's feature asked for at the corners the bend meets, in place of
+    /// the sheet's. `None`: the sheet's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corner_relief: Option<OwnCornerRelief>,
+    /// The bend relief the bend's feature asked for at the bend's free ends, in place of the
+    /// sheet's. `None`: the sheet's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relief_shape: Option<BendReliefShape>,
 }
 
 /// What is cut at one end of a bend's zone, from both its panels alike. Reliefs are the bend's,
