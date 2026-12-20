@@ -1,0 +1,1 @@
+offset: FilletSession's round outline (fillet_outline.rs) gains the foot-of-a-step end (blend-round-keeps-the-foot-of-a-step); the offset put-back shares that path
