@@ -357,6 +357,9 @@ pub(crate) struct FaceB {
     pub(crate) forward: bool,
     /// A round face's box on its label (`crate::kernel::form::extent`), once measured.
     pub(crate) extent: Option<[[f64; 2]; 2]>,
+    /// The faces beside it settle which side of its loops the face is on
+    /// ([`Assembly::settle_lunes`]): its box is that side's, not the nearest way round.
+    pub(crate) sided: bool,
     /// The producer's own pcurves ([`Assembly::add_face_with_pcurves`]): the face's surface and
     /// edge loops as they were given, and each use's pcurve. Taken only while the surface and
     /// the loops are still those (a seam moved round a closed patch moves its parameters).
@@ -782,7 +785,7 @@ impl<'t> Assembly<'t> {
             }
         }
         let i = index(self.faces.len())?;
-        self.faces.push(FaceB { origin, surface, loops: bounds, outer, forward, extent: None, given: None });
+        self.faces.push(FaceB { origin, surface, loops: bounds, outer, forward, extent: None, sided: false, given: None });
         Ok(i)
     }
 
@@ -1310,6 +1313,9 @@ impl<'t> Assembly<'t> {
         if at_poles > 0 {
             notes.push(format!("{at_poles} edges split where they pass through a face's pole"));
         }
+        // A face past both poles of its surface, wider than half a turn where the faces beside
+        // it say so, before its box is measured.
+        self.settle_lunes(&shells, kind)?;
         self.reduce_pole_closed_seams()?;
         self.start_splines_clear_of_faces()?;
         let (seams, split_bands) = self.add_seams(&mut shells)?;
@@ -2352,7 +2358,7 @@ impl<'t> Assembly<'t> {
             }
             boundary.push(b);
         }
-        Ok(crate::kernel::form::extent(&face.surface, &boundary, reach))
+        Ok(crate::kernel::form::extent(&face.surface, &boundary, reach, face.sided))
     }
 
     /// The pcurves of a face's edge loops (in its edge-loop order), its domain, whether it was
