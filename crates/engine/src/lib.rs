@@ -1821,6 +1821,9 @@ pub struct Session {
     joint_cycle_refused: bool,
     /// The same for the build that ends a drag's hold, which runs before its command.
     joint_release_refused: bool,
+    /// Whether a frame of the drag held by [`Session::joint_value_hold`] has pushed its undo step:
+    /// the frames after it take that step's place, so the drag is one undo step.
+    joint_hold_pushed: bool,
     /// The components a Move/Copy just moved bodies inside: the next refresh lets the joints on
     /// their occurrences keep the parts where they are before it solves them (#26624).
     hold_after_body_move: std::collections::BTreeSet<u64>,
@@ -2866,6 +2869,7 @@ impl Session {
             joint_unsettled_start: false,
             joint_cycle_refused: false,
             joint_release_refused: false,
+            joint_hold_pushed: false,
             hold_after_body_move: std::collections::BTreeSet::new(),
             names_pinned: None,
             occurrence_visibility_cache: Default::default(),
@@ -4565,6 +4569,7 @@ impl Session {
         let frame = matches!(id, "joint.drive" | "joint.reach") && params.get("frame").and_then(Value::as_bool) == Some(true);
         if frame {
             if self.joint_value_hold.is_none() && self.doc.has_joint_value_params() {
+                self.joint_hold_pushed = false;
                 self.joint_value_hold = Some(Arc::new(JointHold {
                     values: self.doc.joint_value_params().into_iter().map(|p| ((p.joint, p.index), p.value.v)).collect(),
                     start: self.doc.clone(),
@@ -4577,6 +4582,7 @@ impl Session {
             return Ok(());
         }
         let Some(hold) = self.joint_value_hold.take() else { return Ok(()) };
+        self.joint_hold_pushed = false;
         self.joint_param_cycle = None;
         // A cycle found now fails the release and puts the start design back.
         self.joint_release_refused = !hold.unsettled;
@@ -4623,6 +4629,19 @@ impl Session {
         }
         self.redo = kept;
         dropped
+    }
+
+    /// [`Session::push_step`] for a command that may be a frame of a held drag: the first frame
+    /// pushes the step (its `before` is the design the drag began with), the frames after it
+    /// push none, and `None` says so.
+    fn push_drag_step(&mut self, before: Snapshot, keep: bool) -> Option<Vec<(usize, Snapshot)>> {
+        if self.joint_value_hold.is_some() {
+            if self.joint_hold_pushed {
+                return None;
+            }
+            self.joint_hold_pushed = true;
+        }
+        Some(self.push_step(before, keep))
     }
 
     /// A refresh found a feature that changes a joint value it reads: the reason is kept for the
@@ -6394,9 +6413,11 @@ impl Session {
                         // A new step ends what could be redone in its part; the other parts' redo
                         // steps still hold, as undo puts back only the part a step changed.
                         let in_play = outermost && (before.doc.has_joint_value_params() || self.doc.has_joint_value_params());
-                        pushed_step = true;
-                        deferred_trim = in_play;
-                        superseded = self.push_step(before, in_play);
+                        if let Some(dropped) = self.push_drag_step(before, in_play) {
+                            pushed_step = true;
+                            deferred_trim = in_play;
+                            superseded = dropped;
+                        }
                         self.trim_step_evaluations();
                     }
                     let is_save = matches!(spec.id, "file.save" | "file.save_as");
@@ -6456,9 +6477,11 @@ impl Session {
                     }
                 } else if sectioned && spec.undoable {
                     let in_play = outermost && (before.doc.has_joint_value_params() || self.doc.has_joint_value_params());
-                    pushed_step = true;
-                    deferred_trim = in_play;
-                    superseded = self.push_step(before, in_play);
+                    if let Some(dropped) = self.push_drag_step(before, in_play) {
+                        pushed_step = true;
+                        deferred_trim = in_play;
+                        superseded = dropped;
+                    }
                 }
                 if let Some((before_doc, before)) = &rolled_back_before {
                     let failing = cmd::newly_failing_in_history(self, before_doc, before);
@@ -6475,6 +6498,9 @@ impl Session {
                 // fails, and the design, the undo step and the redo steps are as they were.
                 match self.joint_param_cycle.take() {
                     Some(why) if outermost && spec.undoable && self.replacements == replacements && !self.joint_unsettled_start => {
+                        if let Some(nets) = before_control_nets {
+                            self.control_nets = nets;
+                        }
                         if pushed_step && let Some(step) = self.undo.pop() {
                             for (at, dropped) in std::mem::take(&mut superseded) {
                                 self.redo.insert(at.min(self.redo.len()), dropped);
@@ -6980,6 +7006,7 @@ impl Session {
             joint_unsettled_start: self.joint_unsettled_start,
             joint_cycle_refused: false,
             joint_release_refused: false,
+            joint_hold_pushed: false,
             hold_after_body_move: self.hold_after_body_move.clone(),
             // Read again by the copy: handing it these references measured more peak memory on a
             // large design (the rover, evaluated ahead) for no change in what it pins.
@@ -7235,6 +7262,7 @@ impl Session {
             joint_unsettled_start: false,
             joint_cycle_refused: false,
             joint_release_refused: false,
+            joint_hold_pushed: false,
             hold_after_body_move: std::collections::BTreeSet::new(),
             made_bodies: MadeBodies::new(),
             names_pinned: None,

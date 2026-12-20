@@ -595,3 +595,30 @@ fn joint_value_failed_release_at_the_undo_cap_keeps_the_history() {
     assert!(s.undo.first().map(|x| &x.doc).zip(oldest.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)), "the oldest step is kept");
     assert!(s.undo.last().map(|x| &x.doc).zip(newest.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)), "and no step of the drag");
 }
+
+/// The frames of one drag are one undo step: the design the drag began with.
+#[test]
+fn joint_value_frames_of_one_drag_are_one_undo_step() {
+    let mut s = pier_on_the_rocker();
+    let (undo, revision) = (s.undo.len(), s.design_revision.clone());
+    let joints = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
+    for i in 0..50 {
+        run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 5 + i, "continuous": true, "frame": true, "quiet": true}));
+    }
+    assert_eq!(s.undo.len(), undo + 1, "one step for the whole drag");
+    run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 54, "continuous": true, "quiet": true}));
+    assert_ne!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "the drag moved the joint");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "one undo is the design before the drag");
+    assert_eq!((s.undo.len(), &s.design_revision), (undo, &revision));
+}
+
+/// A refused circular command re-evaluates once, for the restore, not again for the design it
+/// built before it was refused.
+#[test]
+fn joint_value_refused_loop_evaluates_once_for_the_restore() {
+    let mut s = pier_on_the_rocker();
+    let before = s.evaluations;
+    failure(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    assert_eq!(s.evaluations, before + 1, "only the restore evaluates");
+}
