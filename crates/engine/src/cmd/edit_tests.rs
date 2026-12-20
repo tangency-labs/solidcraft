@@ -5268,6 +5268,24 @@ fn package_without_history_keeps_joints_for_brep_and_refuses_unknown_bodies() {
     assert!(flattened(&linked, &FlattenOptions::default()).is_err());
 }
 
+/// Packaging without history takes the welds and the weld sequence with it (#29436): a flattened
+/// copy never keeps a weld_sequence pointing at welds it no longer has.
+#[test]
+fn package_without_history_clears_the_weld_sequence_with_the_welds() {
+    use crate::cmd::package_flatten::{FlattenOptions, flattened};
+    use solidcraft_doc::weld::{WeldRecord, WeldSettings};
+
+    let mut s = flatten_assembly();
+    let settings = WeldSettings::default();
+    settings.validate().unwrap();
+    s.doc_mut().welds.push(WeldRecord { id: 7, number: 1, label: None, settings, symbol: None, symbol_place: None });
+    s.doc_mut().weld_sequence = vec![7];
+    let out = flattened(&s, &FlattenOptions::default()).unwrap();
+    assert!(out.left_out.iter().any(|l| l.contains("weld")), "{:?}", out.left_out);
+    assert!(out.session.doc.welds.is_empty());
+    assert!(out.session.doc.weld_sequence.is_empty(), "no sequence left pointing at welds that are gone");
+}
+
 /// `direction: null` on a hole (#24113) clears an explicit direction: the hole drills along its
 /// face's normal again, in one undoable step.
 #[test]
@@ -6034,6 +6052,47 @@ fn inspecting_a_linked_designs_feature_leaves_out_its_records() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A linked design's feature also keeps the names the design gives its faces (`link_faces`, one
+/// per face of each body) and the threads it carries (`link_threads`). `timeline.inspect` leaves
+/// them out with the records: a linked feature of three bodies gave tens of thousands of lines of
+/// face names, and a large linked sub-assembly several MB.
+#[test]
+fn inspecting_a_linked_designs_feature_leaves_out_its_face_names_and_threads() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-inspect-link-faces-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Stud.sc");
+    let mut part = Session::default();
+    run(&mut part, "solid.cylinder", json!({"radius": 3, "height": 10, "body_name": "Stud"}));
+    run(&mut part, "solid.thread", json!({"face": [3, 0, 5], "designation": "M6", "length": 5, "from": [3, 0, 0]}));
+    run(&mut part, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [20, 0, 0], "body_name": "Plate"}));
+    run(&mut part, "file.save", json!({"path": path.to_string_lossy()}));
+
+    let mut s = Session::default();
+    run(&mut s, "component.insert_design", json!({"path": path.to_string_lossy(), "name": "Stud"}));
+    let f = s.doc.find_feature("Stud").unwrap();
+    assert!(!f.link_faces.is_empty() && !f.link_threads.is_empty(), "the link keeps face names and threads");
+    let id = f.id;
+
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": id}));
+    let def = &inspected["definition"];
+    for field in ["link_faces", "link_threads", "records"] {
+        assert!(def.get(field).is_none(), "`{field}` is left out: {def}");
+    }
+    assert!(def["file"].is_string(), "the rest of the definition stays: {def}");
+    let omitted: Vec<&str> = inspected["omitted"].as_array().unwrap().iter().filter_map(|o| o["field"].as_str()).collect();
+    for field in ["link_faces", "link_threads", "records"] {
+        assert!(omitted.contains(&field), "the reply says it left out `{field}`: {omitted:?}");
+    }
+    // The design keeps them.
+    let f = s.doc.find_feature("Stud").unwrap();
+    assert!(!f.link_faces.is_empty() && !f.link_threads.is_empty());
+    // timeline.edit's unknown-field message does not offer them as fields to set.
+    let e = s.execute("timeline.edit", &json!({"feature": id, "set": {"bogus": 1}})).unwrap_err().to_string();
+    assert!(e.contains("unknown field `bogus`") && !e.contains("link_faces") && !e.contains("link_threads"), "{e}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A body named while the history is rolled back skips the names the features after the marker give
 /// their bodies: it is numbered as a second body of that name is. Rolled forward, the later body
 /// keeps its name and the later features that name it, the Fillet and the Join, still act on it.
@@ -6409,4 +6468,135 @@ fn a_new_parameter_takes_no_comment_or_favorite_from_a_deleted_one() {
     run(&mut s, "timeline.delete", json!({"features": ["Old"]}));
     dimensioned(&mut s, "New");
     assert_eq!(marks(&first(&mut s)), ("d1".into(), String::new(), false), "sketch dimension");
+}
+
+#[test]
+fn convert_blend_switches_fillet_and_chamfer_in_place_preserving_picks_expressions_and_undo() {
+    use solidcraft_doc::{FeatureKind, FilletStyle};
+
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "edge_r", "expression": "3 mm"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
+    let id_of = |v: Value| v["feature"].as_u64().unwrap();
+    let blend_id = id_of(run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[20, 0, 20]], "radius": "edge_r", "body": "Block", "tangent_chain": false, "name": "EdgeTreat"}),
+    ));
+    let after_id = id_of(run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [60, 0, 0], "body_name": "After"})));
+    let block_vol =
+        |s: &Session| s.model.state().body("Block").unwrap().body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.0001)).unwrap().measure().volume;
+    let fillet_vol = block_vol(&s);
+    let expected_fillet_vol = 40.0 * 30.0 * 20.0 - (9.0 - 0.25 * std::f64::consts::PI * 9.0) * 40.0;
+    assert!((fillet_vol - expected_fillet_vol).abs() < 1e-2, "fillet_vol={fillet_vol}");
+
+    // Fillet -> Chamfer in place, keeping id, name, position, picks, tangent_chain, and expression.
+    let res = run(&mut s, "solid.convert_blend", json!({"feature": "EdgeTreat", "target": "chamfer"}));
+    assert_eq!(
+        (res["feature"].as_u64(), res["name"].as_str(), res["from"].as_str(), res["to"].as_str()),
+        (Some(blend_id), Some("EdgeTreat"), Some("fillet"), Some("chamfer"))
+    );
+    assert!(res.get("warnings").is_none(), "default fillet converts without warnings: {res}");
+    let order: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
+    assert_eq!(order[1], blend_id, "stays in place before downstream feature");
+    assert_eq!(order[2], after_id);
+    match &s.doc.feature(blend_id).unwrap().kind {
+        FeatureKind::Chamfer { distance, distance2, angle, body, tangent_chain, edges, .. } => {
+            assert_eq!(distance.as_str(), "edge_r");
+            assert_eq!(*distance2, None);
+            assert_eq!(*angle, None);
+            assert_eq!(body.as_ref().map(|b| b.0.as_str()), Some("Block"));
+            assert!(!tangent_chain);
+            assert_eq!(edges.len(), 1);
+        }
+        other => panic!("expected Chamfer, got {other:?}"),
+    }
+    let chamfer_vol = block_vol(&s);
+    let expected_chamfer_vol = 40.0 * 30.0 * 20.0 - 0.5 * 3.0 * 3.0 * 40.0;
+    assert!((chamfer_vol - expected_chamfer_vol).abs() < 1e-2, "chamfer_vol={chamfer_vol}");
+
+    // Undo restores the original Fillet in one step.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(matches!(&s.doc.feature(blend_id).unwrap().kind, FeatureKind::Fillet { radius, .. } if radius.as_str() == "edge_r"));
+    assert!((block_vol(&s) - fillet_vol).abs() < 1e-2);
+
+    // Omitting `target` toggles Fillet -> Chamfer -> Fillet.
+    let res2 = run(&mut s, "solid.convert_blend", json!({"feature": blend_id}));
+    assert_eq!((res2["from"].as_str(), res2["to"].as_str()), (Some("fillet"), Some("chamfer")));
+    let res3 = run(&mut s, "solid.convert_blend", json!({"feature": blend_id}));
+    assert_eq!((res3["from"].as_str(), res3["to"].as_str()), (Some("chamfer"), Some("fillet")));
+    match &s.doc.feature(blend_id).unwrap().kind {
+        FeatureKind::Fillet { radius, body, tangent_chain, style, .. } => {
+            assert_eq!(radius.as_str(), "edge_r");
+            assert_eq!(body.as_ref().map(|b| b.0.as_str()), Some("Block"));
+            assert!(!tangent_chain);
+            assert!(matches!(style, FilletStyle::Constant));
+        }
+        other => panic!("expected Fillet, got {other:?}"),
+    }
+
+    // Two-distance Chamfer <-> Two-distance Fillet preserves both distance expressions and flip.
+    run(&mut s, "parameters.add", json!({"name": "d_two", "expression": "4 mm"}));
+    let two_d = id_of(run(
+        &mut s,
+        "solid.chamfer",
+        json!({"edges": [[20, 30, 20]], "distance": "edge_r", "distance2": "d_two", "flip": true, "body": "Block", "name": "TwoD"}),
+    ));
+    run(&mut s, "solid.convert_blend", json!({"feature": two_d, "target": "fillet"}));
+    match &s.doc.feature(two_d).unwrap().kind {
+        FeatureKind::Fillet { radius, style: FilletStyle::TwoDistance { distance2, flip }, .. } => {
+            assert_eq!(radius.as_str(), "edge_r");
+            assert_eq!(distance2.as_str(), "d_two");
+            assert!(*flip);
+        }
+        other => panic!("expected two-distance Fillet, got {other:?}"),
+    }
+    run(&mut s, "solid.convert_blend", json!({"feature": two_d, "target": "chamfer"}));
+    match &s.doc.feature(two_d).unwrap().kind {
+        FeatureKind::Chamfer { distance, distance2, flip, .. } => {
+            assert_eq!(distance.as_str(), "edge_r");
+            assert_eq!(distance2.as_deref(), Some("d_two"));
+            assert!(*flip);
+        }
+        other => panic!("expected two-distance Chamfer, got {other:?}"),
+    }
+
+    // Refusals: already target type, non-blend feature, variable/chord/curvature/per-edge/setback/face fillets, distance-and-angle chamfer.
+    let err = s.execute("solid.convert_blend", &json!({"feature": blend_id, "target": "fillet"})).unwrap_err().to_string();
+    assert!(err.contains("already a fillet"), "{err}");
+    let err = s.execute("solid.convert_blend", &json!({"feature": after_id})).unwrap_err().to_string();
+    assert!(err.contains("only Fillet and Chamfer"), "{err}");
+
+    let angled =
+        id_of(run(&mut s, "solid.chamfer", json!({"edges": [[65, 0, 10]], "distance": 2, "angle": "30 deg", "body": "After", "name": "Angled"})));
+    let err = s.execute("solid.convert_blend", &json!({"feature": angled})).unwrap_err().to_string();
+    assert!(err.contains("distance-and-angle"), "{err}");
+
+    let var = id_of(run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[65, 10, 10]], "type": "variable", "radius": 1, "radius2": 2, "start": [60, 10, 10], "body": "After", "name": "Var"}),
+    ));
+    let err = s.execute("solid.convert_blend", &json!({"feature": var})).unwrap_err().to_string();
+    assert!(err.contains("variable-radius"), "{err}");
+
+    let chord_cmd = json!({"edges": [[65, 0, 0]], "type": "chord", "radius": 2, "tangent_chain": false, "body": "After", "name": "ChordF"});
+    let chord = id_of(run(&mut s, "solid.fillet", chord_cmd));
+    let err = s.execute("solid.convert_blend", &json!({"feature": chord})).unwrap_err().to_string();
+    assert!(err.contains("chord-length"), "{err}");
+
+    // Non-default fillet `turn` warns explicitly when converted to chamfer.
+    let swept_cmd = json!({"edges": [[65, 10, 0]], "radius": 1, "turn": "swept", "tangent_chain": false, "body": "After", "name": "SweptF"});
+    let swept = id_of(run(&mut s, "solid.fillet", swept_cmd));
+    let swept_res = run(&mut s, "solid.convert_blend", json!({"feature": swept, "target": "chamfer"}));
+    let warnings = swept_res["warnings"].as_array().expect("warning for dropped turn");
+    assert!(warnings.iter().any(|w| w.as_str().is_some_and(|t| t.contains("swept"))), "{swept_res}");
+
+    // Converting a feature behind the history marker validates the converted blend and restores the marker.
+    run(&mut s, "timeline.roll_to", json!({"position": 1}));
+    assert_eq!(s.doc.marker, Some(1));
+    let behind = run(&mut s, "solid.convert_blend", json!({"feature": blend_id, "target": "chamfer"}));
+    assert_eq!(behind["to"].as_str(), Some("chamfer"));
+    assert_eq!(s.doc.marker, Some(1), "history marker stays where the user put it");
+    assert!(matches!(&s.doc.feature(blend_id).unwrap().kind, FeatureKind::Chamfer { .. }));
 }

@@ -910,6 +910,22 @@ Each pair is disjoint at the body's tolerance or has one matching mated edge on 
 to rounding, with the rest of each loop clear of it. The stitch uses the certified copy and keeps
 the established edge ends when their separation exceeds its stitch tolerance.
 
+**A cut beside an open dome** (`offset_executive/reach/opening_sides.rs`). Where a wall's offset
+runs straight on into an open face and ends there along a curve C (§5.2), the open face's other
+edges may come nearer the tangent edge than C is. A capsule's dome with a flat cut down its side has
+the flat's arc, and the rim was cut off flat where the dome begins. Such an edge is no hindrance
+where the face N beyond it is a wall: the cavity ends on N's inset N', and the part of C inside N'
+lies a wall away from N, so on the open face. The edge is mated where N' cuts C off as N cuts off the
+tangent edge. Proved in rounded interval arithmetic: some of C lies inside the insets beyond both
+ends; followed from there past each end, over the pieces a seam splits the edge into and on round its
+circle, C leaves that end's inset first; the open face's seam does not run across C there, and its
+pole lies inside; and every other wall beside the open face is clear of both insets. An open face's
+tangent edges are all mated or all bridged. A dome cut off below C, one only nicked at its foot, and
+one whose flat's inset has passed the pole keep the bridge
+(`a_capsule_with_a_flat_side_keeps_the_dome_up_to_the_inner_wall`,
+`a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_is_still_bridged`,
+`solidcore-ops/src/offset/tests.rs`).
+
 **An opening the body passes through** (`offset_executive/past_opening.rs`). The open faces
 lie on one plane P, the body reaches past P only in faces that pass through it (or lie on the
 surface of one that does, the piece a seam splits off), and a concave edge E on the body's
