@@ -869,12 +869,12 @@ fn grid_and_strip_trim_builds(n: u32) -> u64 {
 /// back into one face, one piece at a time, each merge asking whether the face's plane covers
 /// the next piece. Each cover drops points of the piece on the plane; the drop tested each
 /// against the trims of the face, which the merge before had deleted, so every cover built
-/// the whole merged face's UV trims again: 715 and 4099 trims for 4 x 4 and 8 x 8 strips,
+/// the whole merged face's UV trims again: 693 and 4057 trims for 4 x 4 and 8 x 8 strips,
 /// growing with the square of the pieces. A plane's drop is its one closed-form projection,
-/// and the cover asks about the plane, not the face, so it no longer tests the trims: 343
-/// and 1197, the trims the intersections and the merges themselves make.
+/// and the cover asks about the plane, not the face, so it no longer tests the trims: 321
+/// and 1155, the trims the intersections and the merges themselves make.
 #[test]
 fn a_strip_across_a_woven_grid_merges_its_walls_back_without_rebuilding_their_trims() {
     let counts = [4, 8].map(grid_and_strip_trim_builds);
-    assert_eq!(counts, [343, 1197]);
+    assert_eq!(counts, [321, 1155]);
 }
