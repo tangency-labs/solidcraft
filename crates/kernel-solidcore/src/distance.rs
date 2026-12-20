@@ -566,15 +566,7 @@ impl Body {
             let expanded = ba.inflated(tol);
             for (b, bb) in boxes_b.iter().enumerate() {
                 if expanded.meets(bb) {
-                    let gap = [
-                        (ba.min.x, ba.max.x, bb.min.x, bb.max.x),
-                        (ba.min.y, ba.max.y, bb.min.y, bb.max.y),
-                        (ba.min.z, ba.max.z, bb.min.z, bb.max.z),
-                    ]
-                    .into_iter()
-                    .map(|(lo_a, hi_a, lo_b, hi_b)| (lo_a - hi_b).max(lo_b - hi_a).max(0.0))
-                    .fold(0.0_f64, |sum, d| sum + d * d);
-                    pairs.push((gap, a, b));
+                    pairs.push((ba.distance_to_box(bb), a, b));
                 }
             }
         }
