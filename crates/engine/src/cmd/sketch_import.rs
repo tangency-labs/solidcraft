@@ -114,6 +114,22 @@ fn drawing_error(p: &Value, svg: bool, msg: String) -> EngineError {
 /// Adds the geometry; end points closer than `q` (mm) become one point, so drawings whose
 /// ends almost meet still make closed profiles.
 pub(super) fn add_geometry(sk: &mut Sketch, geom: &[Geom2], f: &dyn Fn(Vec2) -> Vec2, k: f64, q: f64) -> Result<(Vec<usize>, Vec<Geom2>)> {
+    add_geometry_counting(sk, geom, f, k, q).map(|(curves, texts, _)| (curves, texts))
+}
+
+/// The shapes of a drawing that made no curve, by kind (a point and a text are not curves, so
+/// they are not counted).
+type Dropped = std::collections::BTreeMap<&'static str, usize>;
+
+/// [`add_geometry`], also counting the shapes that made no curve: a line, arc or conic whose ends
+/// came to one point, a circle or ellipse with no size, a spline with fewer than two distinct points.
+pub(super) fn add_geometry_counting(
+    sk: &mut Sketch,
+    geom: &[Geom2],
+    f: &dyn Fn(Vec2) -> Vec2,
+    k: f64,
+    q: f64,
+) -> Result<(Vec<usize>, Vec<Geom2>, Dropped)> {
     // A dense drawing adds tens of thousands of points and curves: a batch finds each new id
     // without searching the whole sketch, so the insert takes time in proportion to its size.
     let sk = &mut sk.batch();
@@ -136,6 +152,7 @@ pub(super) fn add_geometry(sk: &mut Sketch, geom: &[Geom2], f: &dyn Fn(Vec2) -> 
     };
     let mut curves = Vec::new();
     let mut texts = Vec::new();
+    let mut dropped = Dropped::new();
     for g in geom {
         let made = match g {
             Geom2::Point(p) => {
@@ -267,13 +284,29 @@ pub(super) fn add_geometry(sk: &mut Sketch, geom: &[Geom2], f: &dyn Fn(Vec2) -> 
                 None
             }
         };
-        if let Some(kind) = made
-            && let Ok(c) = sk.add_curve(kind, None)
-        {
-            curves.push(c);
+        match made.and_then(|kind| sk.add_curve(kind, None).ok()) {
+            Some(c) => curves.push(c),
+            None => {
+                let name = match g {
+                    Geom2::Point(_) | Geom2::Text { .. } => continue,
+                    Geom2::Line(..) => "line",
+                    Geom2::Circle(..) => "circle",
+                    Geom2::Arc { .. } => "arc",
+                    Geom2::Ellipse { .. } => "ellipse",
+                    Geom2::Spline { .. } | Geom2::Nurbs { .. } => "spline",
+                    Geom2::Conic { .. } => "elliptical arc",
+                };
+                *dropped.entry(name).or_default() += 1;
+            }
         }
     }
-    Ok((curves, texts))
+    Ok((curves, texts, dropped))
+}
+
+/// The note for the shapes of a DXF that came to nothing to draw.
+fn dropped_note(dropped: &Dropped) -> Option<String> {
+    let list: Vec<String> = dropped.iter().map(|(name, n)| format!("{n} {name}(s)")).collect();
+    (!list.is_empty()).then(|| format!("{} with no length or size to draw were left out", list.join(", ")))
 }
 
 /// The box around a drawing's geometry (arcs, circles and curves by their extent).
@@ -628,6 +661,9 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         warnings
             .push("the drawing leaves one plane; it was flattened onto the sketch plane. Pass `three_d: true` to keep its Z in a 3D sketch".into());
     }
+    if !svg {
+        warnings.extend(solidcraft_io::dxf_unit_note(&text));
+    }
     // The drawing's own span, for `simplify`'s cap: `size_from` below may replace `lo` and `hi`
     // with the SVG's sheet, which is not what is simplified.
     let drawing_span = (hi.x - lo.x).max(hi.y - lo.y);
@@ -707,9 +743,9 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     let fixed = bool_(p, "fixed").unwrap_or(false);
     // `sketch::edit`, but keeping the solve as a typed value for the reply.
     let target = sketch_store::target(s, p, cmd)?;
-    let ((curves, texts, n_fixed, made), report) = edit_solved(s, target, false, Analysis::Freedom, |sk, _| {
+    let ((curves, texts, n_fixed, made, dropped), report) = edit_solved(s, target, false, Analysis::Freedom, |sk, _| {
         let first = sk.points.len();
-        let (cs, texts) = add_geometry(sk, &geom, &f, k, tol)?;
+        let (cs, texts, dropped) = add_geometry_counting(sk, &geom, &f, k, tol)?;
         let added = first..sk.points.len();
         let ids = ids_of(sk, &cs);
         // As a group: the curves keep their shape about an origin where the placement puts the
@@ -755,8 +791,12 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
                 batch.add_constraint(ConstraintKind::Fix { p: *q }, None)?;
             }
         }
-        Ok(((ids, texts, to_fix.len(), made), Left::Unsolved))
+        Ok(((ids, texts, to_fix.len(), made, dropped), Left::Unsolved))
     })?;
+    // Said of a DXF only: an SVG's import is the subject of its own notes.
+    if !svg {
+        warnings.extend(dropped_note(&dropped));
+    }
     if group && made.is_none() {
         warnings.push("the drawing has no curves to make a group of; nothing was made a group".into());
     }
@@ -1446,6 +1486,60 @@ mod tests {
     use solidcraft_io::Geom2;
 
     use crate::Session;
+
+    /// A flat DXF insert says what it assumed or dropped that no entity kind explains: the length
+    /// unit when `$INSUNITS` is a code the DXF reference does not list (the lengths are read as mm,
+    /// as ever), and the shapes that have no length or size to draw, counted by kind. A drawing
+    /// without either says nothing, and what is drawn does not change.
+    #[test]
+    fn a_dxf_says_which_shapes_have_nothing_to_draw_and_which_unit_it_assumed() {
+        const LINE: &str = "0\nLINE\n10\n0\n20\n0\n11\n10\n21\n0\n";
+        let file = |header: &str, entities: &str| {
+            format!("0\nSECTION\n2\nHEADER\n{header}0\nENDSEC\n0\nSECTION\n2\nENTITIES\n{entities}0\nENDSEC\n0\nEOF\n")
+        };
+        let insert = |text: &str| Session::default().execute("sketch.insert_dxf", &json!({"text": text}));
+        let words = |r: &serde_json::Value| -> Vec<String> {
+            r.get("warnings")
+                .and_then(|w| w.as_array())
+                .map(|w| w.iter().filter_map(|w| w.as_str().map(str::to_string)).collect())
+                .unwrap_or_default()
+        };
+        // A drawing of one line, in mm, in inches, unitless or with no unit given: no warnings.
+        for header in ["", "9\n$INSUNITS\n70\n4\n", "9\n$INSUNITS\n70\n1\n", "9\n$INSUNITS\n70\n0\n"] {
+            let r = insert(&file(header, LINE)).unwrap();
+            assert_eq!(r["curves"], 1, "{header:?}: {r}");
+            assert!(r.get("warnings").is_none(), "{header:?}: {r}");
+        }
+        // A unit code the reference does not list (or that is no number) is read as mm, and the
+        // reply says so; the line is the one a drawing with no unit gets.
+        for code in ["99", "-1", "1.5", "mm"] {
+            let r = insert(&file(&format!("9\n$INSUNITS\n70\n{code}\n"), LINE)).unwrap();
+            let note = format!("$INSUNITS {code} is not a unit the DXF reference lists, so lengths are read as 1 mm per unit");
+            assert_eq!(words(&r), [note], "{code}: {r}");
+            assert_eq!(r["curves"], 1, "{code}: {r}");
+        }
+        // Shapes with no length or size to draw, by kind. The line is the only curve made; a
+        // point, which is not a curve, is not counted.
+        let none = "0\nCIRCLE\n10\n0\n20\n0\n40\n0\n0\nCIRCLE\n10\n0\n20\n0\n40\n-2\n\
+                    0\nARC\n10\n0\n20\n0\n40\n5\n50\n30\n51\n30\n\
+                    0\nLINE\n10\n3\n20\n3\n11\n3\n21\n3\n\
+                    0\nELLIPSE\n10\n0\n20\n0\n11\n5\n21\n0\n40\n0\n\
+                    0\nPOINT\n10\n1\n20\n1\n";
+        let r = insert(&file("", &format!("{LINE}{none}"))).unwrap();
+        assert_eq!(r["curves"], 1, "{r}");
+        assert_eq!(words(&r), ["1 arc(s), 2 circle(s), 1 ellipse(s), 1 line(s) with no length or size to draw were left out"], "{r}");
+        // Both notes, and a coordinate beyond what a drawing holds leaves its line to the notes
+        // of the entities the import does not read.
+        let both = file("9\n$INSUNITS\n70\n99\n", &format!("{LINE}0\nCIRCLE\n10\n0\n20\n0\n40\n0\n0\nLINE\n10\n1e13\n20\n0\n11\n1\n21\n1\n"));
+        let r = insert(&both).unwrap();
+        assert_eq!(r["curves"], 1, "{r}");
+        assert_eq!(words(&r).len(), 2, "{r}");
+        // A file of nothing the import reads, and an empty one, are refused as before.
+        for text in [file("9\n$INSUNITS\n70\n99\n", "0\nHATCH\n"), file("", "")] {
+            let err = insert(&text).unwrap_err().to_string();
+            assert!(err.contains("no entities SolidCraft reads"), "{err}");
+        }
+    }
 
     #[test]
     fn a_dxf_that_leaves_the_plane_comes_in_as_a_3d_sketch_when_asked() {
