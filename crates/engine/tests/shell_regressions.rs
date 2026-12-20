@@ -187,7 +187,10 @@ fn a_closed_shell_of_a_cone_with_a_variable_rim_round_is_never_the_solid_unchang
         json!({"edges": [[0, -1, 3]], "radius": 0.14, "type": "variable", "radius2": 0.14, "start": [1, 0, 3], "mid": [[0.5, 0.28]]}),
     );
     let solid = volume(&s);
-    let error = s.execute("solid.shell", &json!({"faces": [], "thickness": 0.12, "body": "Part"})).unwrap_err().to_string();
+    let refused = s.execute("solid.shell", &json!({"faces": [], "thickness": 0.12, "body": "Part"})).unwrap_err();
+    // an internal error carries its reason's words too: it is told apart by its kind first
+    assert!(!matches!(refused, solidcraft_engine::EngineError::Internal(..)), "an internal error, not a refusal: {refused}");
+    let error = refused.to_string();
     assert!(
         error.contains("cavity")
             || error.contains("SmBrep::Test #59 ")

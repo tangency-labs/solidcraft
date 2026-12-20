@@ -170,7 +170,10 @@ fn ball_is_clear(kernel: &Kernel, b: &Brep, v: VertexId, r: f64) -> Result<bool>
                 SolutionRequested::Single,
                 &GlobalPointSolveOptions::<NoObject>::default(),
             )?;
-            if sols.get(0).is_some_and(|s| s.start.solution_value <= reach) {
+            // a search that finds no closest point proves nothing (the solve passes over a
+            // failed span), so it refuses the growth as a ball that reaches the edge does
+            // (#34749 review)
+            if sols.get(0).is_none_or(|s| s.start.solution_value <= reach) {
                 return Ok(false);
             }
         }

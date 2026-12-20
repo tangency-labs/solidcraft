@@ -130,10 +130,10 @@ pub(super) fn mate_wide_seams(
         }
         // a seam this pass cannot mate keeps the stitch's result, which is what `main` gives: a
         // refusal of the geometry leaves the seam as it was, so the optional repair never fails
-        // the offset; a stop and a kernel defect are passed on (#34749 review)
+        // the offset; a stop, a kernel defect and an unported call are passed on (#34749 review)
         let mated = match mated {
             Ok(m) => m,
-            Err(e) if e.is_cancelled() || e.is_defect() => return Err(e),
+            Err(e) if e.is_cancelled() || e.is_defect() || e.is_unported() => return Err(e),
             Err(_) => None,
         };
         if let Some(faces) = mated {
@@ -170,7 +170,7 @@ pub(super) fn mate_wide_seams(
             (*notifications.records, *notifications.attributes) = stores;
         }
         if let Err(e) = moved {
-            if e.is_cancelled() || e.is_defect() {
+            if e.is_cancelled() || e.is_defect() || e.is_unported() {
                 return Err(e);
             }
         }
@@ -338,7 +338,7 @@ fn mate_seam(
         // a fit the geometry refuses leaves the seam as it was; a stop and a kernel defect are
         // passed on, as from the first fit above (#34749 review)
         if let Err(e) = eu3::get_or_create_uv_trim_curve(k, b, u, false, false, true)?.status {
-            if e.is_cancelled() || e.is_defect() {
+            if e.is_cancelled() || e.is_defect() || e.is_unported() {
                 return Err(e);
             }
             return Ok(None);
@@ -562,15 +562,12 @@ fn recentre_vertex(
     Ok(true)
 }
 
-/// Whether `s` is a procedural blend, or an offset of one.
+/// Whether `s` is a blend, by its kind or by the definition its net carries
+/// ([`Surface::procedural_blend`]), or an offset of one: extending such a face would leave the
+/// definition behind, so its seam is left as the stitch made it (#34749 review).
 fn is_blend(s: &Surface) -> bool {
-    match s.kind() {
-        SurfaceKind::ProceduralBlend(_) => true,
-        SurfaceKind::OffsetSurface(o) => {
-            matches!(o.base_surface().kind(), SurfaceKind::ProceduralBlend(_))
-        }
-        _ => false,
-    }
+    s.procedural_blend().is_some()
+        || matches!(s.kind(), SurfaceKind::OffsetSurface(o) if o.base_surface().procedural_blend().is_some())
 }
 
 fn componentwise(a: Vec3, c: Vec3, pick: fn(f64, f64) -> f64) -> Vec3 {
