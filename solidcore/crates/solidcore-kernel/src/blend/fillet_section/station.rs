@@ -1848,7 +1848,8 @@ impl<'s, 'a, T: GnScalar + PartialEq> GnIncremental<'s, 'a, T> {
 /// through face j beside a curved face i.
 ///
 /// # Errors
-/// [`gn_cross_term_free`]'s, where a face's first jet runs along the other's tangent plane.
+/// [`gn_cross_term_free`]'s, only for an enclosure that straddles its fall-back to the
+/// unscaled jets; the floating-point jets never fail here.
 pub fn gn_top_jets<T: GnScalar>(
     top: usize,
     tr: Trunc,
@@ -1919,15 +1920,26 @@ pub fn gn_top_jets<T: GnScalar>(
 /// and face j's own terms decide its height's `t^3` term (0 on a plane). Between planes
 /// `lambda` is 1 and nothing moves.
 ///
+/// Where `N_j . c_i1` is 0 or the quadratic has no real root, face i keeps its jets as
+/// [`gn_top_jets`] left them (`lambda_i` 1, main's section), so no section that built
+/// before stops here.
+///
 /// # Errors
-/// `SectionDegenerate` where `N_j . c_i1` is 0 or the quadratic has no real root (for an
-/// enclosure, where it is not kept off 0 over the box, which leaves that box unproved): the
-/// faces' first jets run along each other's tangent planes, between which no section turns.
+/// `SectionDegenerate` only for an enclosure whose `N_j . c_i1` or `b^2 - 4 a c` is not
+/// kept off 0 over the box, so that some of its points scale and some do not: that box is
+/// left unproved, and its parts are tried.
 fn gn_cross_term_free<T: GnScalar>(
     tr: Trunc,
     n: &[VSer<T>; 2],
     f: &mut [VSer<T>; 2],
 ) -> Result<()> {
+    #[derive(Clone, Copy, PartialEq)]
+    enum Sign {
+        Positive,
+        Negative,
+        Zero,
+        Unknown,
+    }
     let sigma = Trunc::new(tr.s(), 0).unwrap_or(tr);
     let zero_s = T::of(0.0);
     let zero = V3 {
@@ -1985,6 +1997,18 @@ fn gn_cross_term_free<T: GnScalar>(
         }
         Ok(y)
     };
+    // the sign of a series' constant; Unknown where an enclosure straddles 0
+    let sign = |x: T| {
+        if x.is_positive() {
+            Sign::Positive
+        } else if (zero_s - x).is_positive() {
+            Sign::Negative
+        } else if x == zero_s {
+            Sign::Zero
+        } else {
+            Sign::Unknown
+        }
+    };
     let mut scales = Vec::with_capacity(2);
     for i in 0..2 {
         let j = 1 - i;
@@ -1999,14 +2023,19 @@ fn gn_cross_term_free<T: GnScalar>(
         let disc = b
             .mul(&b, sigma)
             .sub(&a.mul(&c, sigma).scale(T::of(4.0), sigma), sigma);
+        // no real root, or b = 0 (sign(b) undefined): main's jets, lambda_i = 1
+        let b_sign = sign(b.at(0, 0));
+        let disc_sign = sign(disc.at(0, 0));
+        match (disc_sign, b_sign) {
+            (Sign::Negative | Sign::Zero, _) | (Sign::Positive, Sign::Zero) => continue,
+            (Sign::Unknown, _) | (_, Sign::Unknown) => return Err(vanishes()),
+            _ => {}
+        }
         let r = root(&disc)?;
-        let b0 = b.at(0, 0);
-        let q = if b0.is_positive() {
+        let q = if b_sign == Sign::Positive {
             b.add(&r, sigma)
-        } else if (zero_s - b0).is_positive() {
-            b.sub(&r, sigma)
         } else {
-            return Err(vanishes());
+            b.sub(&r, sigma)
         };
         let lambda = c.scale(T::of(2.0), sigma).mul(&recip(&q)?, sigma);
         scales.push((i, lambda));
@@ -4713,5 +4742,81 @@ mod tests {
         let b = NurbsMemo::of(&k, &pb).unwrap();
         assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(*a, Nurbs::of(&pb).unwrap());
+    }
+
+    /// Feet jets with eps-orders 0..=2 (sigma order 0) from three vectors each.
+    fn cross_term_jets<T: GnScalar>(c: [[[f64; 3]; 3]; 2]) -> [VSer<T>; 2] {
+        c.map(|face| {
+            let zero = T::of(0.0);
+            let mut v = VSer::constant(V3 {
+                x: zero,
+                y: zero,
+                z: zero,
+            });
+            for (k, ck) in face.iter().enumerate() {
+                for (axis, x) in ck.iter().enumerate() {
+                    if let Some(comp) = v.a.get_mut(axis) {
+                        comp.set(0, k, T::of(*x));
+                    }
+                }
+            }
+            v
+        })
+    }
+
+    /// Where `b^2 < 4 a c` or `b = N_j . c_i1` is 0, a face's G2 jets stay main's (lambda 1)
+    /// instead of failing, for floating-point jets and for enclosures that keep the sign;
+    /// an enclosure that straddles the fall-back is left unproved.
+    #[test]
+    fn gn_cross_term_free_falls_back_to_unscaled_jets() {
+        let tr = Trunc::new(0, 2).unwrap();
+        // face 0 the plane z = 0, face 1 the plane x = 0
+        let nrm = [
+            [[0.0, 0.0, 1.0], [0.0; 3], [0.0; 3]],
+            [[1.0, 0.0, 0.0], [0.0; 3], [0.0; 3]],
+        ];
+        let n64 = cross_term_jets::<f64>(nrm);
+        let nivl = cross_term_jets::<Ivl>(nrm);
+        // face 0: c = N_1.(c00 - c10) = 1, b = N_1.c01 = -1, a = N_1.c02 = 1: b^2 - 4ac = -3;
+        // face 1 likewise over face 0: c = 1, b = -1, a = 1
+        let no_root = [
+            [[1.0, 0.0, 0.0], [-1.0, 0.0, 0.0], [1.0, 0.5, 0.0]],
+            [[0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, 0.3, 1.0]],
+        ];
+        let mut f = cross_term_jets::<f64>(no_root);
+        let want = f;
+        gn_cross_term_free(tr, &n64, &mut f).unwrap();
+        assert_eq!(f, want);
+        let mut fi = cross_term_jets::<Ivl>(no_root);
+        let want_i = fi.clone();
+        gn_cross_term_free(tr, &nivl, &mut fi).unwrap();
+        assert_eq!(fi, want_i);
+
+        // face 1 with b = N_0.c11 = 0 (its first jet along face 0's plane), a = -1/2
+        let b_zero = [
+            no_root[0],
+            [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, -0.5]],
+        ];
+        let mut f = cross_term_jets::<f64>(b_zero);
+        let want = f;
+        gn_cross_term_free(tr, &n64, &mut f).unwrap();
+        assert_eq!(f, want);
+
+        // the same with b over a box that straddles 0: some points scale, some do not
+        let mut straddle = cross_term_jets::<Ivl>(b_zero);
+        if let Some(fz) = straddle.get_mut(1).and_then(|v| v.a.get_mut(2)) {
+            fz.set(0, 1, Ivl::new(-1e-3, 1e-3));
+        }
+        assert!(gn_cross_term_free(tr, &nivl, &mut straddle).is_err());
+
+        // where the root exists it scales: face 1 with c = N_0.(c10 - c00) = 1,
+        // b = N_0.c11 = 2, a = 0: c - lambda b = 0, lambda = 1/2, so c11's z goes 2 -> 1
+        let mut scaled = cross_term_jets::<f64>([
+            no_root[0],
+            [[0.0, 0.0, 1.0], [0.0, 0.0, 2.0], [0.0, 0.0, 0.0]],
+        ]);
+        gn_cross_term_free(tr, &n64, &mut scaled).unwrap();
+        let z1 = scaled.get(1).and_then(|v| v.a.get(2)).map(|s| s.at(0, 1));
+        assert_eq!(z1, Some(1.0));
     }
 }
