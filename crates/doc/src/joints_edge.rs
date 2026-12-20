@@ -86,9 +86,9 @@ fn leaving(b: &ModelBody, i: usize, p: Vec3, tol: f64) -> Option<Vec3> {
     let curve = b.body.edge_curve(i)?;
     let [a, z] = curve.interval();
     if curve.point(a)?.dist(p) <= tol {
-        curve.tangent(a).map(|v| if z < a { -v } else { v })
+        curve.tangent(cad_geom::frame::inside_end([a, z], false)?).map(|v| if z < a { -v } else { v })
     } else if curve.point(z)?.dist(p) <= tol {
-        curve.tangent(z).map(|v| if z < a { v } else { -v })
+        curve.tangent(cad_geom::frame::inside_end([a, z], true)?).map(|v| if z < a { v } else { -v })
     } else {
         None
     }

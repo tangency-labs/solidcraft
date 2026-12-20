@@ -6,6 +6,17 @@
 
 use crate::vector::{add, cross, dot, length, length_and_unit, length_squared, scaled, sub};
 
+/// A parameter immediately inside an interval at the selected end. This avoids
+/// taking the next piece's derivative at a kink on a trimmed curve.
+pub fn inside_end([a, b]: [f64; 2], end: bool) -> Option<f64> {
+    let (at, toward) = if end { (b, a) } else { (a, b) };
+    if !at.is_finite() || !toward.is_finite() || at == toward {
+        return None;
+    }
+    let t = if toward > at { at.next_up() } else { at.next_down() };
+    ((t > a.min(b)) && (t < a.max(b))).then_some(t)
+}
+
 /// A direction whose length is not above this has no direction for [`frame`].
 pub const DIRECTION_EPS: f64 = 1e-9;
 
