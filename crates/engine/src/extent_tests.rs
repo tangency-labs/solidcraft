@@ -472,7 +472,7 @@ fn revolve_to_a_plane_a_few_micrometres_away_builds_or_says_too_close() {
         run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": offset, "name": "P"}));
         revolve_stop_profile(&mut s);
         let reply = s.execute("solid.revolve", &revolve_stop_params(json!("P")));
-        if offset >= 5e-5 {
+        if offset >= 2e-5 {
             reply.expect("a reachable plane builds");
             let volume = solidcraft_kernel::measure(&s.model.state().body("B").unwrap().body).unwrap().volume;
             let want = revolve_to_offset_plane_volume(offset, 5.0, 8.0);
