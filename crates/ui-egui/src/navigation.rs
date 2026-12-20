@@ -1615,9 +1615,15 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
         decide_orbit_roll(app, button, mods);
         if left_right_tilt {
             // Gesture's two-button sideways drag tilts around the view's line of sight.
+            let (pivot, kept) = orbit_pivot(app, rect, (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at), press.unwrap_or(rect.center()));
+            (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
+            app.viewport.orbit_mark = orbit_mark(app, pivot);
             app.viewport.orbit_from = None;
             app.viewport.orbit_free = None;
+            let about = pivot.unwrap_or(app.cam.target);
+            let coords = app.cam.frame_coords(about);
             app.cam.roll_by(-f64::from(delta.x) * 0.01);
+            app.cam.place(about, coords);
         } else if app.viewport.orbit_roll == Some(true) {
             // A dial: the cursor isn't wrapped, which would jump it across the centre.
             let now = ui.input(|i| i.pointer.latest_pos());

@@ -22599,12 +22599,18 @@ mod tests {
         hover_frame(&mut app, &ctx, vec![middle(true)]);
         hover_frame(&mut app, &ctx, vec![middle(false)]);
         assert!(app.viewport.centred_pivot.is_some(), "middle click sets the rotation point");
+        crate::navigation::set_centred_pivot(&mut app, None);
+        app.preferences.orbit_around_selection = true;
+        let pivot = crate::navigation::selection_pivot(&app).expect("the selected body's center");
+        let pivot_before = projection(&app, app.viewport.rect.unwrap()).to_screen(pivot).unwrap();
         let before = app.cam;
         hover_frame(&mut app, &ctx, vec![button(true, at)]);
         hover_frame(&mut app, &ctx, vec![right(true, at)]);
         hover_frame(&mut app, &ctx, vec![Event::PointerMoved(at + vec2(35.0, 0.0))]);
         assert_eq!((app.cam.yaw, app.cam.pitch), (before.yaw, before.pitch), "two buttons tilt without orbiting");
         assert_ne!(app.cam.roll, before.roll, "a sideways two-button drag tilts the view");
+        let pivot_after = projection(&app, app.viewport.rect.unwrap()).to_screen(pivot).unwrap();
+        assert!(pivot_before.distance(pivot_after) < 1.0, "tilting holds the selected body on screen");
         hover_frame(&mut app, &ctx, vec![right(false, at + vec2(35.0, 0.0)), button(false, at + vec2(35.0, 0.0))]);
     }
 
