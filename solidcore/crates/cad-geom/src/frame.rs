@@ -265,7 +265,7 @@ mod tests {
         let mut worst = 0.0_f64;
         for i in 0..200 {
             let eps = 1.5e-5 + f64::from(i) * 1.3e-7;
-            let b = unit([eps.sin(), 0.0, -eps.cos()]).unwrap();
+            let b = unit([crate::det::sin(eps), 0.0, -crate::det::cos(eps)]).unwrap();
             assert!(dot([0.0, 0.0, 1.0], b) >= -1.0 + 1e-10, "{eps}");
             let carried = transport(u, [0.0, 0.0, 1.0], b).unwrap();
             let expected = unit([s * b[2], s, -s * b[0]]).unwrap();
