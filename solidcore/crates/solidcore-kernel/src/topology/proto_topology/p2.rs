@@ -1655,9 +1655,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
     ///
     /// Symmetric AND rule: `ed` reuses `edge` only if every such mirror `other` either already
     /// reused `own_edge` or (when not yet imprinted) also proves `own_edge` on `other_face`.
-    /// Conversely, if `ed` found no existing edge but an already-imprinted mirror `other`
-    /// already committed `(edge, own_edge)`, `ed` follows that commitment so endpoint fitting
-    /// on the second definition cannot split a pair that already agreed.
+    /// Never invents a reuse when `ed` itself found no existing edge (`candidate` is `None`).
     fn reconcile_mirror_edge(
         &self,
         k: &Kernel,
@@ -1667,6 +1665,9 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         (start, end): (O, O),
         candidate: Option<(O, Option<f64>)>,
     ) -> Result<Option<(O, Option<f64>)>> {
+        let Some((cand_edge, _)) = candidate else {
+            return Ok(None);
+        };
         if start == end {
             return Ok(candidate);
         }
@@ -1702,95 +1703,55 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
             for other in siblings.into_iter().filter(|&o| o != ed) {
                 k.check_cancelled(OP_IMPRINT_ED)?;
                 let o = self.ed_ref(other)?;
+                if o.src_topo_type(which) != PointClassType::Edge
+                    || o.src_topo_type(across) != PointClassType::Face
+                {
+                    continue;
+                }
+                let (Some(other_edge), Some(other_face)) = (
+                    as_kind(o.src_topo(which), ClassObjectKind::Edge),
+                    as_kind(o.src_topo(across), ClassObjectKind::Face),
+                ) else {
+                    continue;
+                };
+                if cand_edge != other_edge {
+                    continue;
+                }
                 let other_start_pv = self.pv_live(self.edge_def_start_proto_vertex(other)?)?;
                 let other_end_pv = self.pv_live(self.edge_def_end_proto_vertex(other)?)?;
                 let other_ends = (other_start_pv, other_end_pv);
                 if other_ends != ends && other_ends != (ends.1, ends.0) {
                     continue;
                 }
-                match candidate {
-                    Some((cand_edge, _)) => {
-                        // Already-imprinted sibling: if it already owns `cand_edge` on `which`
-                        // paired with a different edge on `across`, reusing `cand_edge` here
-                        // would relate `cand_edge` to two distinct edges in `across` (regardless
-                        // of whether imprinting split `other`'s face).
-                        if o.final_edge(which) == Some(cand_edge) {
-                            match o.final_edge(across) {
-                                Some(final_across) if final_across != own_edge => return Ok(None),
-                                Some(_) => continue,
-                                None => {}
-                            }
-                        }
-                        if o.src_topo_type(which) != PointClassType::Edge
-                            || o.src_topo_type(across) != PointClassType::Face
-                        {
-                            continue;
-                        }
-                        let (Some(other_edge), Some(other_face)) = (
-                            as_kind(o.src_topo(which), ClassObjectKind::Edge),
-                            as_kind(o.src_topo(across), ClassObjectKind::Face),
-                        ) else {
-                            continue;
-                        };
-                        if cand_edge != other_edge {
-                            continue;
-                        }
-                        let s = brep.edge_start_vertex(other_edge)?;
-                        let e = brep.edge_other_vertex(other_edge, s)?;
-                        let between = (s, e) == (Some(start), Some(end))
-                            || (s, e) == (Some(end), Some(start));
-                        if !between
-                            || !brep.edge_is_connected_to_face(other_edge, face)?
-                            || !brep.edge_is_connected_to_face(own_edge, other_face)?
-                        {
-                            continue;
-                        }
-                        if o.final_edge(across).is_none() {
-                            let (Some(other_s), Some(other_e)) = (
-                                self.proto_vertex_final_vertex(
-                                    k,
-                                    brep,
-                                    other_start_pv,
-                                    across,
-                                    other,
-                                    true,
-                                )?,
-                                self.proto_vertex_final_vertex(
-                                    k,
-                                    brep,
-                                    other_end_pv,
-                                    across,
-                                    other,
-                                    false,
-                                )?,
-                            ) else {
-                                return Ok(None);
-                            };
-                            let mirror_found = self.existing_edge_for_face_def(
-                                k,
-                                brep,
-                                other,
-                                across,
-                                (other_s, other_e),
-                            )?;
-                            if mirror_found.map(|(edge, _)| edge) != Some(own_edge) {
-                                return Ok(None);
-                            }
-                        }
-                    }
-                    None => {
-                        if o.final_edge(across) == Some(own_edge) {
-                            if let Some(other_edge) = o.final_edge(which) {
-                                let s = brep.edge_start_vertex(other_edge)?;
-                                let e = brep.edge_other_vertex(other_edge, s)?;
-                                let between = (s, e) == (Some(start), Some(end))
-                                    || (s, e) == (Some(end), Some(start));
-                                if between && brep.edge_is_connected_to_face(other_edge, face)? {
-                                    return Ok(Some((other_edge, None)));
-                                }
-                            }
-                        }
-                    }
+                // Already-imprinted mirror: if `other` already committed `cand_edge` on `which`
+                // paired with a different edge on `across` (for example, it imprinted a new edge
+                // on `other_face` and may have split `other_face` away from `own_edge`), drop
+                // `cand_edge` here so both sides imprint instead of conflicting in `relate`.
+                match o.final_edge(across) {
+                    Some(final_across) if final_across != own_edge => return Ok(None),
+                    Some(_) => continue,
+                    None => {}
+                }
+                let s = brep.edge_start_vertex(other_edge)?;
+                let e = brep.edge_other_vertex(other_edge, s)?;
+                let between =
+                    (s, e) == (Some(start), Some(end)) || (s, e) == (Some(end), Some(start));
+                if !between
+                    || !brep.edge_is_connected_to_face(other_edge, face)?
+                    || !brep.edge_is_connected_to_face(own_edge, other_face)?
+                {
+                    continue;
+                }
+                let (Some(other_s), Some(other_e)) = (
+                    self.proto_vertex_final_vertex(k, brep, other_start_pv, across, other, true)?,
+                    self.proto_vertex_final_vertex(k, brep, other_end_pv, across, other, false)?,
+                ) else {
+                    return Ok(None);
+                };
+                let mirror_found =
+                    self.existing_edge_for_face_def(k, brep, other, across, (other_s, other_e))?;
+                if mirror_found.map(|(edge, _)| edge) != Some(own_edge) {
+                    return Ok(None);
                 }
             }
         }
