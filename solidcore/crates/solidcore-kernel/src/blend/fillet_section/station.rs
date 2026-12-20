@@ -1841,9 +1841,22 @@ impl<'s, 'a, T: GnScalar + PartialEq> GnIncremental<'s, 'a, T> {
 /// parametrization's. The jet of order k >= n is that normal part, `N (N . C_k)`, so the
 /// section is as continuous as the face's n-th partials. `f` holds C on entry, the jets on
 /// return; `n` the faces' unit normals at the feet.
-pub fn gn_top_jets<T: GnScalar>(top: usize, tr: Trunc, n: &[VSer<T>; 2], f: &mut [VSer<T>; 2]) {
+///
+/// Not the fork's: for a G2 section (`top` 2) each face's jets are then taken at the
+/// parameter scale that leaves the other face j with no `t^3` term along `N_j` from them
+/// ([`gn_cross_term_free`]), where the normal part alone left one that dips the section
+/// through face j beside a curved face i.
+///
+/// # Errors
+/// [`gn_cross_term_free`]'s, where a face's first jet runs along the other's tangent plane.
+pub fn gn_top_jets<T: GnScalar>(
+    top: usize,
+    tr: Trunc,
+    n: &[VSer<T>; 2],
+    f: &mut [VSer<T>; 2],
+) -> Result<()> {
     if top < 1 || top > tr.e() {
-        return;
+        return Ok(());
     }
     let sigma = Trunc::new(tr.s(), 0).unwrap_or(tr);
     let zero_s = T::of(0.0);
@@ -1877,6 +1890,145 @@ pub fn gn_top_jets<T: GnScalar>(top: usize, tr: Trunc, n: &[VSer<T>; 2], f: &mut
             }
         }
     }
+    if top == 2 {
+        gn_cross_term_free(tr, n, f)?;
+    }
+    Ok(())
+}
+
+/// The G2 section's jets, each face's reparametrized so that the other face sees no `t^3`
+/// term from them (not the fork's). The section is `P = sum_k (c_0k g_0k + c_1k g_1k) / W`
+/// ([`super::form::gn_form_t`], n = 2), with `g_00 + g_10 = W`, so its height over face j's
+/// tangent plane at the foot `F_j = c_j0` is `N_j . (P - F_j)`. Face i's terms enter it at
+/// the order `t^(n+1)` of `g_ik`, `t^3 (1 - w)^n (-1)^k`, over `W(0) = (1 - w)^n`: the
+/// height's `t^3` term from face i is `h_i = N_j . (c_i0 - c_i1 + c_i2 - F_j)`. With the
+/// face curve's whole second coefficient the sum is the curve's quadratic run back to the
+/// edge (`tau = 0`), which lies on face j, so `h_i` is a third-order remainder. The normal
+/// part alone ([`gn_top_jets`]) drops the tangent acceleration of a foot that runs round a
+/// curved face: beside a cylinder of radius R, `h_i` is about -1.1 to -1.5 r^2 / R, and the
+/// section dips through face j (half a cylinder of radius 10, its upright edge rounded 1.6:
+/// 7e-5 deep, refused as a piece of the blend on the body's boundary).
+///
+/// Face i's jets are taken at `lambda_i eps` instead of eps: `c_ik` times `lambda_i^k`. That
+/// is the polynomial `sum_k c_ik u^k` of face i's end at `u = lambda_i ...`, the same curve
+/// near its foot, so the section's contact with face i, its G2 and the order of its height
+/// there are face i's as before (that height's `t^3` term is `lambda_i^3` times what it was,
+/// which is 0 on a circle). `lambda_i` is the root nearest 1 of
+/// `N_j . (c_i0 - F_j) - lambda b + lambda^2 a = 0`, `b = N_j . c_i1`, `a = N_j . c_i2`,
+/// `lambda = 2 c / (b + sign(b) sqrt(b^2 - 4 a c))`, `c = N_j . (c_i0 - F_j)`: `h_i` is 0,
+/// and face j's own terms decide its height's `t^3` term (0 on a plane). Between planes
+/// `lambda` is 1 and nothing moves.
+///
+/// # Errors
+/// `SectionDegenerate` where `N_j . c_i1` is 0 or the quadratic has no real root (for an
+/// enclosure, where it is not kept off 0 over the box, which leaves that box unproved): the
+/// faces' first jets run along each other's tangent planes, between which no section turns.
+fn gn_cross_term_free<T: GnScalar>(
+    tr: Trunc,
+    n: &[VSer<T>; 2],
+    f: &mut [VSer<T>; 2],
+) -> Result<()> {
+    let sigma = Trunc::new(tr.s(), 0).unwrap_or(tr);
+    let zero_s = T::of(0.0);
+    let zero = V3 {
+        x: zero_s,
+        y: zero_s,
+        z: zero_s,
+    };
+    let one = Ser::constant(T::of(1.0));
+    // eps-order k of a series, as a series in sigma
+    let order = |v: &VSer<T>, k: usize| {
+        let mut out = VSer::constant(zero);
+        for (dst, src) in out.a.iter_mut().zip(&v.a) {
+            for i in 0..=tr.s() {
+                dst.set(i, 0, src.at(i, k));
+            }
+        }
+        out
+    };
+    let vanishes = || {
+        SolidError::blend(
+            "blend::fillet_section::station::gn_cross_term_free",
+            BlendFailure::SectionDegenerate(SectionDegeneracy::VectorVanishes),
+        )
+    };
+    // 1 / x in sigma, by the recurrence y_m = -(sum_1^m x_k y_(m-k)) / x_0
+    let recip = |x: &Ser<T>| -> Result<Ser<T>> {
+        let x0 = x.at(0, 0);
+        if !(x0.is_positive() || (zero_s - x0).is_positive()) {
+            return Err(vanishes());
+        }
+        let mut y = Ser::constant(T::of(1.0) / x0);
+        for m in 1..=tr.s() {
+            let mut acc = zero_s;
+            for kk in 1..=m {
+                acc = acc + x.at(kk, 0) * y.at(m - kk, 0);
+            }
+            y.set(m, 0, (zero_s - acc) / x0);
+        }
+        Ok(y)
+    };
+    // sqrt(x) in sigma for x_0 > 0, by y_m = (x_m - sum_1^(m-1) y_k y_(m-k)) / (2 y_0)
+    let root = |x: &Ser<T>| -> Result<Ser<T>> {
+        let x0 = x.at(0, 0);
+        if !x0.is_positive() {
+            return Err(vanishes());
+        }
+        let y0 = x0.sqrt();
+        let mut y = Ser::constant(y0);
+        for m in 1..=tr.s() {
+            let mut acc = x.at(m, 0);
+            for kk in 1..m {
+                acc = acc - y.at(kk, 0) * y.at(m - kk, 0);
+            }
+            y.set(m, 0, acc / (T::of(2.0) * y0));
+        }
+        Ok(y)
+    };
+    let mut scales = Vec::with_capacity(2);
+    for i in 0..2 {
+        let j = 1 - i;
+        let (Some(fi), Some(fj), Some(nj)) = (f.get(i), f.get(j), n.get(j)) else {
+            continue;
+        };
+        let nj = order(nj, 0);
+        let c = nj.dot(&order(fi, 0).sub(&order(fj, 0), sigma), sigma);
+        let b = nj.dot(&order(fi, 1), sigma);
+        let a = nj.dot(&order(fi, 2), sigma);
+        // the root nearest 1: 2 c / (b + sign(b) sqrt(b^2 - 4 a c)), without cancellation
+        let disc = b
+            .mul(&b, sigma)
+            .sub(&a.mul(&c, sigma).scale(T::of(4.0), sigma), sigma);
+        let r = root(&disc)?;
+        let b0 = b.at(0, 0);
+        let q = if b0.is_positive() {
+            b.add(&r, sigma)
+        } else if (zero_s - b0).is_positive() {
+            b.sub(&r, sigma)
+        } else {
+            return Err(vanishes());
+        };
+        let lambda = c.scale(T::of(2.0), sigma).mul(&recip(&q)?, sigma);
+        scales.push((i, lambda));
+    }
+    for (i, lambda) in scales {
+        let Some(fi) = f.get_mut(i) else { continue };
+        let mut power = one.clone();
+        for k in 1..=tr.e() {
+            power = power.mul(&lambda, sigma);
+            for fc in &mut fi.a {
+                let mut col = Ser::constant(zero_s);
+                for si in 0..=tr.s() {
+                    col.set(si, 0, fc.at(si, k));
+                }
+                let scaled = col.mul(&power, sigma);
+                for si in 0..=tr.s() {
+                    fc.set(si, k, scaled.at(si, 0));
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// First-order dual number `c0 + c1 eps` (`Trunc(0, 1)` on the stack, zero heap
@@ -2913,7 +3065,7 @@ fn solve_station_body(
         (f, v, n)
     };
     let curves = StationCurves { c: f, n };
-    gn_top_jets(opts.top, tr, &n, &mut f);
+    gn_top_jets(opts.top, tr, &n, &mut f)?;
     let zero = V3 {
         x: 0.0,
         y: 0.0,
@@ -4501,10 +4653,10 @@ mod tests {
             inc.evaluate_final(&sx, tr, need_top).unwrap();
             let (mut got_f, got_v, got_n) = inc.into_fv(tr, need_top);
             if let Some(nrm) = got_n {
-                gn_top_jets(n, tr, &nrm, &mut got_f);
+                gn_top_jets(n, tr, &nrm, &mut got_f).unwrap();
             }
             let (_, mut want_f, want_v, want_n) = gn_evaluate_vn(&sys, &sx, tr).unwrap();
-            gn_top_jets(n, tr, &want_n, &mut want_f);
+            gn_top_jets(n, tr, &want_n, &mut want_f).unwrap();
             assert_eq!(got_f, want_f);
             assert_eq!(got_v, want_v);
         }
