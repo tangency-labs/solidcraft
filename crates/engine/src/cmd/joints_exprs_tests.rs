@@ -462,20 +462,22 @@ fn joint_value_four_bar_follower_updates_a_part() {
     assert!(reader_volume > 0.0 && v1 > reader_volume, "{v1} {reader_volume}");
 }
 
-/// A loop whose origin sits on the face of a feature that reads a joint's value settles when the
-/// feature's change moves the value by less each time. (A feature that moved the value by as much
-/// as it changed would refuse; see the doc crate's cycle tests and `Session::joint_param_cycle`.)
+/// A loop whose origin sits on the face of a feature that reads a joint's value: the feature
+/// moves the origin, which moves the value it reads. A joint value may change the model once and
+/// the model may not change it again, so the command is refused, naming the parameter, the
+/// feature and the joints, and the design is as it was.
 #[test]
-fn joint_value_loop_origin_on_the_readers_face_settles() {
+fn joint_value_loop_origin_on_the_readers_moved_face_is_refused() {
     let (mut s, _, _) = super::tests::four_bar();
     run(&mut s, "parameters.name_joint_value", json!({"joint": "Rocker", "name": "rk"}));
     run(&mut s, "component.activate", json!({"component": "Ground"}));
     run(&mut s, "solid.box", json!({"length": "20 mm + 12 mm * cos(rk)", "width": 10, "height": 5, "corner": [35, -5, -5], "body_name": "Pier"}));
-    run(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
-    let rocker = joint_value_of(&mut s, "Rocker");
-    let length = 20.0 + 12.0 * rocker.to_radians().cos();
-    let pier = 10.0 * 5.0 * length;
-    let total = total_volume(&mut s);
-    // Four 2 mm cubes besides the pier.
-    assert!((total - 32.0 - pier).abs() < 1e-3, "pier {pier} for a rocker at {rocker} degrees; total {total}");
+    let before = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
+    let features = s.doc.features.len();
+    let e = failure(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    assert!(e.contains("`rk` is circular") && e.contains("Rocker") && e.contains("uses it"), "{e}");
+    assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), before, "the design is as it was");
+    assert_eq!(s.doc.features.len(), features);
+    // And it still rebuilds: the rocker's value reads as before.
+    assert!(joint_value_of(&mut s, "Rocker").is_finite());
 }
