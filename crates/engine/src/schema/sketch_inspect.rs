@@ -321,7 +321,10 @@ pub struct MinimumRadii {
 pub struct RadiusItem {
     /// A sketch curve's id, `edge@x,y,z`, `face@x,y,z` (the point given) or `<body>:face<n>`.
     pub item: String,
-    /// Its smallest radius of curvature (mm); `null` when it is straight or flat.
+    /// Why the exact reading was refused, naming the body and face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+    /// Its smallest radius of curvature (mm); `null` when straight, flat or refused (see `note`).
     pub min_radius: Option<f64>,
     /// Where that is; only with a radius.
     #[serde(skip_serializing_if = "Option::is_none")]

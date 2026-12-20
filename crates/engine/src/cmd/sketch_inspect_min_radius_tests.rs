@@ -428,3 +428,56 @@ fn bench_every_face_min_radius() {
         bench_row(&format!("{} ({} faces, {} triangles)", b.name, face_count(&m), m.triangles.len()), &m);
     }
 }
+
+/// Kernel refusals are injected on real visible bodies so the reply policy is deterministic.
+#[test]
+fn min_radius_skips_a_failed_body_query_but_reports_it_when_no_face_wins() {
+    let mut s = Session::default();
+    s.execute("solid.cylinder", &json!({"radius": 2, "height": 4})).unwrap();
+    s.execute("solid.cylinder", &json!({"base": [20, 0, 0], "radius": 3, "height": 4})).unwrap();
+    let calls = Cell::new(0_u32);
+    let query = |body: &crate::kernel::Body, at, reach| {
+        let call = calls.get();
+        calls.set(call + 1);
+        if call.is_multiple_of(2) {
+            Err(crate::EngineError::Other("face at point: refused".into()))
+        } else {
+            Ok(body.faces_within(at, reach)?)
+        }
+    };
+    let read = |body: &crate::kernel::Body, face| Ok(crate::kernel::face_min_radius(body, face)?);
+    let r = super::minimum_radius_with(&mut s, &json!({"faces": [[23, 0, 2]]}), query, read).unwrap();
+    assert_eq!(calls.get(), 2, "both visible bodies were queried");
+    assert_eq!(r["items"][0]["min_radius"], 3.0);
+    let error = super::minimum_radius_with(&mut s, &json!({"faces": [[100, 0, 2]]}), query, read).unwrap_err();
+    assert!(error.to_string().contains("face at point: refused"), "{error}");
+}
+
+#[test]
+fn min_radius_a_refused_picked_face_keeps_the_other_picks_and_names_the_face() {
+    let mut s = Session::default();
+    s.execute("solid.cylinder", &json!({"radius": 2, "height": 4})).unwrap();
+    s.execute("solid.cylinder", &json!({"base": [20, 0, 0], "radius": 3, "height": 4})).unwrap();
+    let calls = Cell::new(0_u32);
+    let r = super::minimum_radius_with(
+        &mut s,
+        &json!({"faces": [[2, 0, 2], [23, 0, 2]]}),
+        |body, at, reach| Ok(body.faces_within(at, reach)?),
+        |body, face| {
+            calls.set(calls.get() + 1);
+            if calls.get() == 1 {
+                Err(crate::EngineError::Other("minimum radius: refused".into()))
+            } else {
+                Ok(crate::kernel::face_min_radius(body, face)?)
+            }
+        },
+    )
+    .unwrap();
+    assert_eq!(r["items"].as_array().unwrap().len(), 2);
+    assert!(r["items"][0]["min_radius"].is_null(), "{r}");
+    let note = r["items"][0]["note"].as_str().unwrap();
+    assert!(note.contains(":face") && note.contains("minimum radius: refused"), "{r}");
+    assert_eq!(r["items"][1]["min_radius"], 3.0);
+    assert!(r["items"][1].get("note").is_none(), "{r}");
+    assert_eq!(r["min_radius"], 3.0);
+}

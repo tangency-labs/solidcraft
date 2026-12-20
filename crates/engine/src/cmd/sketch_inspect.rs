@@ -331,7 +331,22 @@ fn mesh_body_minimum_radii(b: &solidcraft_doc::ModelBody, face: Option<u32>) -> 
 }
 
 fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
+    minimum_radius_with(
+        s,
+        p,
+        |body, at, reach| Ok(body.faces_within(at, reach)?),
+        |body, face| Ok(crate::kernel::face_min_radius(body, face)?),
+    )
+}
+
+fn minimum_radius_with(
+    s: &mut Session,
+    p: &Value,
+    query: impl Fn(&crate::kernel::Body, Vec3, f64) -> Result<Vec<(usize, f64)>>,
+    read: impl Fn(&crate::kernel::Body, usize) -> Result<Option<(f64, Vec3)>>,
+) -> Result<Value> {
     let cmd = "inspect.minimum_radius";
+    let mut notes = std::collections::BTreeMap::new();
     // Curves, edges and faces are read, and every face listed, as they are shown: a placed
     // component's where its occurrence puts it, each body placement once. A hidden body's edges
     // and faces are neither picked nor listed, as the other analyses leave hidden bodies out.
@@ -365,9 +380,17 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
         // A B-rep face's from its exact surface (#32050); a mesh body has only its mesh. A pick
         // reaches as far as the mesh's did: 1 mm, or the body's pick tolerance where larger.
         let mut nearest = None;
+        let mut query_error = None;
         for body in world.bodies.iter().filter(|b| s.body_visible(&b.name) && !b.body.is_mesh()) {
             let reach = solidcraft_doc::appearance::pick_tolerance(body).max(PICK_REACH);
-            for (f, distance) in body.body.faces_within(*at, reach)? {
+            let candidates = match query(&body.body, *at, reach) {
+                Ok(candidates) => candidates,
+                Err(error) => {
+                    query_error.get_or_insert(error);
+                    continue;
+                }
+            };
+            for (f, distance) in candidates {
                 if nearest.is_none_or(|(d, _, _)| distance < d) {
                     nearest = Some((distance, body, f));
                 }
@@ -379,9 +402,16 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
             let body = world.bodies.get(bi).ok_or_else(|| bad(cmd, "body"))?;
             items.push((item, mesh_body_minimum_radii(body, Some(f))?.into_iter().next().flatten()));
         } else if let Some((_, body, f)) = nearest {
-            items.push((item, crate::kernel::face_min_radius(&body.body, f)?));
+            let radius = match read(&body.body, f) {
+                Ok(radius) => radius,
+                Err(error) => {
+                    notes.insert(items.len(), format!("{}:face{f}: {error}", body.name));
+                    None
+                }
+            };
+            items.push((item, radius));
         } else {
-            return Err(bad(cmd, "no face there"));
+            return Err(query_error.unwrap_or_else(|| bad(cmd, "no face there")));
         }
     }
     if items.is_empty() {
@@ -401,7 +431,11 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let overall = items.iter().filter_map(|i| i.1).min_by(|a, b| a.0.total_cmp(&b.0));
-    let items = items.into_iter().map(|(item, x)| RadiusItem { item, min_radius: x.map(|x| x.0), at: x.map(|x| x.1.into()) }).collect();
+    let items = items
+        .into_iter()
+        .enumerate()
+        .map(|(i, (item, x))| RadiusItem { note: notes.remove(&i), item, min_radius: x.map(|x| x.0), at: x.map(|x| x.1.into()) })
+        .collect();
     reply(cmd, MinimumRadii { items, min_radius: overall.map(|o| o.0), at: overall.map(|o| o.1.into()), param_warnings: Vec::new() })
 }
 
