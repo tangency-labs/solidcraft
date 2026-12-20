@@ -10466,7 +10466,7 @@ fn variable_chamfer_replay_keeps_the_named_start_after_resizing() {
     let changed = run(&mut s, "parameters.change", json!({"name": "block_height", "expression": "30 mm"}));
     assert_eq!(changed["errors"].as_array().unwrap().len(), 0, "{changed}");
     let has_short_setback = |s: &Session, height: f64| {
-        s.model.state().bodies[0].body.record().vertices.iter().any(|v| {
+        s.model.state().bodies[0].body.try_record().unwrap().vertices.iter().any(|v| {
             let [x, y, z] = v.point;
             (x - 1.0).abs() < 1e-6 && y.abs() < 1e-6 && (z - height).abs() < 1e-6
         })
