@@ -3487,6 +3487,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     distance2,
                     angle: None,
                     flip,
+                    profile: None,
                     body: body.clone(),
                     tangent_chain: *tangent_chain,
                     // Made now, so measured as a new chamfer is.
@@ -3498,10 +3499,13 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                 warnings,
             ))
         }
-        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _, corner, overflow: _ } => {
+        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, profile, body, tangent_chain, measure: _, corner, overflow: _ } => {
             let to = target.unwrap_or(BlendTarget::Fillet);
             if to == BlendTarget::Chamfer {
                 return Err("feature is already a chamfer".into());
+            }
+            if profile.is_some() {
+                return Err("cannot convert a variable-distance chamfer to a fillet".into());
             }
             if angle.is_some() {
                 return Err("cannot convert a distance-and-angle chamfer to a fillet".into());
