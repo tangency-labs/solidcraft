@@ -22,7 +22,12 @@ fn plate() -> Fold {
     let sheet = Sheet {
         thickness: T,
         k_factor: 0.44,
-        panels: vec![Panel { name: "P".into(), surface: Surface::Plane, region: Region2 { outer: Loop2::polygon(&pts).ccw(), holes: Vec::new() } }],
+        panels: vec![Panel {
+            name: "P".into(),
+            surface: Surface::Plane,
+            region: Region2 { outer: Loop2::polygon(&pts).ccw(), holes: Vec::new() },
+            beads: Vec::new(),
+        }],
         joints: Vec::new(),
         corners: Vec::new(),
         cuts: Vec::new(),

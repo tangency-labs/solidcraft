@@ -131,7 +131,7 @@ pub fn develop(sheet: &Sheet, anchors: &[(usize, Rigid2)]) -> Result<Development
     let mut origins = Vec::new();
     for (i, (panel, map)) in sheet.panels.iter().zip(&maps).enumerate() {
         let (region, from) = map.region(&panel.region).map_err(|why| Refusal::Panel { panel: i, why })?;
-        neutral.panels.push(Panel { name: panel.name.clone(), surface: Surface::Plane, region });
+        neutral.panels.push(Panel { name: panel.name.clone(), surface: Surface::Plane, region, beads: Vec::new() });
         origins.push(from.into_iter().map(|l| l.into_iter().map(EdgeFrom::Own).collect::<Vec<_>>()).collect::<Vec<_>>());
     }
     // What each rip takes off its panels, worked out on their own surfaces and carried into their
