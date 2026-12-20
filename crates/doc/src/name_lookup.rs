@@ -4102,6 +4102,64 @@ mod tests {
         assert_eq!(Some(hit.point), solidcraft_kernel::edge_middle(&body.body, i).unwrap());
     }
 
+    #[test]
+    fn a_numbered_edge_keeps_its_pick_when_the_exact_distance_query_fails() {
+        use solidcraft_kernel::api::{BackendError, BackendId, Exported, HeldBody, HeldMesh, HeldTopology, topology::of_record};
+
+        #[derive(Debug)]
+        struct HeldBox {
+            topology: HeldTopology,
+            mesh: HeldMesh,
+        }
+
+        impl HeldBody for HeldBox {
+            fn backend(&self) -> BackendId {
+                BackendId("held test box")
+            }
+            fn export(&self) -> Result<Exported, BackendError> {
+                Err(BackendError::Failed("test box cannot export an exact record".into()))
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn counts(&self) -> Option<(usize, usize)> {
+                Some((self.topology.faces.len(), self.topology.edges.len()))
+            }
+            fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
+                Some(Ok(self.topology.clone()))
+            }
+            fn tessellate(&self, _chord: f64, _angle: Option<f64>) -> Option<Result<HeldMesh, BackendError>> {
+                Some(Ok(self.mesh.clone()))
+            }
+        }
+
+        // The backend can draw the box and answer topology queries without exporting a record.
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
+        let topology = of_record(solid.try_record().unwrap());
+        let mesh = solid.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+        let mesh = HeldMesh {
+            edges: mesh.edges.iter().map(|edge| edge.iter().map(|p| [p.x, p.y, p.z]).collect()).collect(),
+            edge_faces: mesh.edge_faces.iter().map(|faces| faces.iter().map(|&f| u64::from(f)).collect()).collect(),
+            edge_ids: topology.edges.iter().map(|edge| edge.id).collect(),
+            ..HeldMesh::default()
+        };
+        let body = ModelBody::new("HeldBox".into(), solidcraft_kernel::Body::held(Arc::new(HeldBox { topology, mesh })), 1);
+        let i = 0;
+        let pick = edge_mid(&body.mesh(), i).unwrap();
+        assert_eq!(body.body.topology().edge_faces(i).len(), 2);
+        assert!(matches!(solidcraft_kernel::edge_distance(&body.body, i, pick), Err(solidcraft_kernel::KernelError::Failed(_))));
+
+        let name = &edge_name_index(&body).names[i];
+        let numbered = format!("{name}~1");
+        assert!(name.contains('|'), "{name}");
+        assert!(edge_name_index(&body).find_exact(&numbered).is_none(), "{numbered}");
+        let hit = locate_edge(&body, &numbered, pick).unwrap_or_else(|e| panic!("`{numbered}`: {e}"));
+        assert_eq!(hit.edge, i);
+        assert!(hit.on_point);
+        assert_eq!(hit.point, pick);
+        assert!(locate_edge(&body, &numbered, Vec3::new(100., 100., 100.)).is_err());
+    }
+
     fn blend_named_box(old_form_on_body: bool) -> ModelBody {
         let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
         let mut body = ModelBody::new("BlendBox".into(), solid, 1);
