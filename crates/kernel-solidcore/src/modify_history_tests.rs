@@ -356,7 +356,12 @@ fn transform_face_refusal_names_the_edge_that_closes_and_how_far_the_move_gets()
     let b = cube();
     let top = Vec3::new(20.0, 15.0, 20.0);
     let e = crate::transform_face(&b, top, Vec3::Z * -25.0, top, Vec3::Z, 0.0).unwrap_err().to_string();
-    assert!(e.contains("closes once the move reaches 20 mm of its 25 mm"), "{e}");
+    // the enclosure's low end is within 25 * 1e-9 below 20, so the bound reads 19.999999 or 20
+    assert!(
+        e.contains("closes when the move reaches 20 mm of its 25 mm (a move below 19.999999 mm keeps it)")
+            || e.contains("closes when the move reaches 20 mm of its 25 mm (a move below 20 mm keeps it)"),
+        "{e}"
+    );
     assert!(e.contains(", 10), between faces "), "{e}");
 }
 

@@ -1302,46 +1302,52 @@ pub struct EdgeCloses {
     pub middle: [f64; 3],
     /// The fraction of the move at which it closes, as an enclosure `[lo, hi]` in `(0, 1]`.
     pub at: [f64; 2],
-    /// How far the move has gone at `at[0]`, mm: the edge stays while the move is shorter.
-    pub moved: f64,
+    /// How far the move has gone at `at[0]` and at `at[1]`, mm: a move shorter than the first
+    /// keeps the edge.
+    pub moved: [f64; 2],
     /// The length of the whole move's translation, mm.
     pub distance: f64,
-    /// How far the move has turned at `at[0]`, radians (not signed).
-    pub turned: f64,
+    /// How far the move has turned at `at[0]` and at `at[1]`, radians (not signed).
+    pub turned: [f64; 2],
     /// The whole move's turn, radians (not signed).
     pub angle: f64,
 }
 
 impl std::fmt::Display for EdgeCloses {
-    /// "the edge through (x, y, z), between faces a and b, closes once the move reaches 15 mm
-    /// of its 20 mm", with "and 15° of its 20° turn" for a move that turns (the limit rounded
-    /// down, as [`degrees_down`] does).
+    /// "the edge through (x, y, z), between faces a and b, closes when the move reaches 15 mm of
+    /// its 20 mm (a move below 14.999999 mm keeps it)", with the turn in degrees beside it for a
+    /// move that turns: where it closes rounded to nearest, from the enclosure's high end, and
+    /// the bound rounded down, from its low end, so the bound never reads past itself.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let [x, y, z] = self.middle;
         let [a, b] = self.faces;
-        let mut parts = Vec::new();
+        let mut reaches = Vec::new();
+        let mut below = Vec::new();
         if self.distance > 0.0 {
-            parts.push(format!(
+            reaches.push(format!(
                 "{} mm of its {} mm",
-                length_down(self.moved),
+                Length(self.moved[1]),
                 Length(self.distance)
             ));
+            below.push(format!("{} mm", length_down(self.moved[0])));
         }
         if self.angle > 0.0 {
-            parts.push(format!(
+            reaches.push(format!(
                 "{} of its {} turn",
-                degrees_down(self.turned),
+                degrees(self.turned[1]),
                 degrees(self.angle)
             ));
+            below.push(degrees_down(self.turned[0]));
         }
         write!(
             f,
-            "the edge through ({}, {}, {}), between faces {a} and {b}, closes once the move \
-             reaches {}",
+            "the edge through ({}, {}, {}), between faces {a} and {b}, closes when the move \
+             reaches {} (a move below {} keeps it)",
             Length(x),
             Length(y),
             Length(z),
-            parts.join(" and ")
+            reaches.join(" and "),
+            below.join(" and ")
         )
     }
 }
@@ -1504,10 +1510,9 @@ impl std::fmt::Display for OffsetRefusal {
                 f,
                 "an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end"
             ),
-            OffsetRefusal::EdgeVanishes { closes: Some(c) } => write!(
-                f,
-                "an edge closes to nothing: {c}; the edge stays only while the move is less than that"
-            ),
+            OffsetRefusal::EdgeVanishes { closes: Some(c) } => {
+                write!(f, "an edge closes to nothing: {c}")
+            }
             OffsetRefusal::SheetFaceVanishes { distance } => write!(
                 f,
                 "its offset by {} is trimmed away by its neighbours' offsets across their sharp \
@@ -2206,15 +2211,24 @@ impl std::fmt::Display for Length {
     }
 }
 
-/// A limit in mm as [`Length`] words it, but rounded down to its six decimals: the limit says
-/// what fits, so a value just under it must not read as one past it (as [`degrees_down`]). A
-/// sliver of float noise is allowed, so an exact 15 still reads `15`.
-#[allow(
-    clippy::float_arithmetic,
-    reason = "message text: a rounding for display, not geometry (as `degrees_down`, #3145)"
-)]
+/// A limit in mm (not negative) as [`Length`] words it, but rounded down to six decimals, so it
+/// never reads past the value it stands for. The cut is made on the value's exact decimal
+/// expansion (1074 places hold every `f64` exactly), so no rounding can carry into the last
+/// place kept, and no arithmetic is done on the value. A negative or non-finite value is worded
+/// as [`Length`] words it.
 fn length_down(mm: f64) -> String {
-    Length(((mm + 1e-9) * 1e6).floor() / 1e6).to_string()
+    if !(mm.is_finite() && mm >= 0.0) {
+        return Length(mm).to_string();
+    }
+    let exact = format!("{mm:.1074}");
+    let (whole, places) = exact.split_once('.').unwrap_or((exact.as_str(), ""));
+    let kept: String = places.chars().take(6).collect();
+    let kept = kept.trim_end_matches('0');
+    if kept.is_empty() {
+        whole.to_string()
+    } else {
+        format!("{whole}.{kept}")
+    }
 }
 
 /// An operation's result.
@@ -3890,44 +3904,50 @@ mod chamfer_angle_message_tests {
         assert!(e.to_string().ends_with("below 89.99° fits"), "{e}");
     }
 
-    /// DM-1.1: a move that slides and turns says how far it gets of each; one that only turns
-    /// says only the turn. The turn's limit is rounded down: 0.3 rad is 17.188733...°.
+    /// DM-1.1: a refused move says where the edge closes, rounded to nearest, and the bound a
+    /// move below keeps it, rounded down so it never reads past the bound: of the slide in mm and
+    /// of the turn in degrees. 0.4 rad is 22.918311...°, 0.3 rad 17.188733...°.
     #[test]
     fn an_edge_that_closes_names_the_slide_and_the_turn_the_move_gets_to() {
-        let closes = |distance: f64, moved: f64| EdgeCloses {
+        let closes = |distance: f64, moved: [f64; 2]| EdgeCloses {
             edge: 7,
             faces: [2, 5],
             middle: [10.0, 0.0, 7.5],
             at: [0.75, 0.75],
             moved,
             distance,
-            turned: 0.3,
+            turned: [0.3, 0.3],
             angle: 0.4,
         };
-        let why = |c| OffsetRefusal::EdgeVanishes {
-            closes: Some(Box::new(c)),
+        let words = |distance, moved| {
+            OffsetRefusal::EdgeVanishes {
+                closes: Some(Box::new(closes(distance, moved))),
+            }
+            .to_string()
         };
         assert_eq!(
-            why(closes(20.0, 15.0)).to_string(),
+            words(20.0, [15.0, 15.0]),
             "an edge closes to nothing: the edge through (10, 0, 7.5), between faces 2 and 5, \
-             closes once the move reaches 15 mm of its 20 mm and 17.18° of its 22.92° turn; the \
-             edge stays only while the move is less than that"
+             closes when the move reaches 15 mm of its 20 mm and 17.19° of its 22.92° turn (a \
+             move below 15 mm and 17.18° keeps it)"
         );
+        // a move that only turns says only the turn
+        let turn = words(0.0, [0.0, 0.0]);
         assert!(
-            why(closes(0.0, 0.0))
-                .to_string()
-                .contains("reaches 17.18° of its 22.92° turn;"),
-            "{}",
-            why(closes(0.0, 0.0))
+            turn.contains("reaches 17.19° of its 22.92° turn (a move below 17.18° keeps it)"),
+            "{turn}"
         );
-        // the limit rounded down to the micrometre, so it never reads past where the edge
-        // closes: 15.1234567 reads 15.123456, not 15.123457; the whole move as it is
-        assert!(
-            why(closes(20.5, 15.123_456_7))
-                .to_string()
-                .contains("reaches 15.123456 mm of its 20.5 mm and"),
-            "{}",
-            why(closes(20.5, 15.123_456_7))
-        );
+        // the bound is cut on the exact value: just below a six-decimal boundary it stays below
+        for (moved, at, below) in [
+            ([15.123_456_7, 15.123_456_8], "15.123457", "15.123456"),
+            ([15.123_455_999_5, 15.123_455_999_6], "15.123456", "15.123455"),
+        ] {
+            let w = words(20.5, moved);
+            assert!(
+                w.contains(&format!("reaches {at} mm of its 20.5 mm and"))
+                    && w.contains(&format!("(a move below {below} mm and")),
+                "{w}"
+            );
+        }
     }
 }

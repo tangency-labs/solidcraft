@@ -996,12 +996,17 @@ pub fn transform_face_with(
 /// where the events show no edge that closes, or a read fails: the refusal then keeps its
 /// plain words.
 fn edge_closes(body: &Body, order: &Order, face: usize, motion: Motion) -> Option<EdgeCloses> {
-    // the reads below are calls of their own: one that fails must not leave its failure code and
-    // words in place of the refusal's, which the application reports
+    keeping_failure(|| edge_closes_read(body, order, face, motion))
+}
+
+/// `read` run with the failure code and kernel words the last failed call left put back after
+/// it: the reads that name a refused move's edge are calls of their own, and one that fails
+/// must not leave its failure in place of the refusal's, which the application reports.
+fn keeping_failure<T>(read: impl FnOnce() -> Option<T>) -> Option<T> {
     let failed = crate::session::failed_so_far();
-    let closes = edge_closes_read(body, order, face, motion);
+    let found = read();
     crate::session::failure_back(failed);
-    closes
+    found
 }
 
 /// [`edge_closes`]'s reads.
@@ -1027,8 +1032,10 @@ fn edge_closes_read(body: &Body, order: &Order, face: usize, motion: Motion) -> 
         angle,
     )
     .ok()?;
-    let (moved, turned) = motion.reach(at[0]);
+    let (low, low_turn) = motion.reach(at[0]);
+    let (high, high_turn) = motion.reach(at[1]);
     let (distance, angle) = motion.reach(1.0);
+    let (moved, turned) = ([low, high], [low_turn, high_turn]);
     Some(EdgeCloses {
         edge,
         faces: [a, b],
