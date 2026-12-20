@@ -367,6 +367,21 @@ fn points_lines_and_broken_triangles_are_counted_as_left_out() {
     assert!(read(&clean.glb()).unwrap().feature.warnings.is_empty());
 }
 
+/// A strip stitched from two runs repeats an index on purpose: the four zero-area triangles at
+/// its joins are not part of the model, so nothing is said to be left out.
+#[test]
+fn a_strips_stitched_joins_are_not_triangles_left_out() {
+    let mut f = Fixture::default();
+    let (p, _) = cube(0.01);
+    let m = f.mesh("Part", &[(&p, &[0u16, 1, 2, 3, 3, 4, 4, 5, 6, 7], None)]);
+    f.meshes[m]["primitives"][0]["mode"] = json!(5);
+    let n = f.node(json!({"mesh": m}));
+    f.roots = vec![n];
+    let g = read(&f.glb()).unwrap();
+    assert_eq!(meshes(&g)[0].triangles.len(), 4, "the four real triangles of the strip");
+    assert!(g.feature.warnings.is_empty(), "{:?}", g.feature.warnings);
+}
+
 /// The plan makes each component at its first placement, inside one made before (never inside
 /// itself), and puts bodies only in components it makes.
 fn plan_ok(p: &MeshPlan) -> bool {
