@@ -412,7 +412,11 @@ impl Interpolant {
                 }
             }
             let big = seam_row.iter().fold(0.0_f64, |m, x| m.max(x.abs()));
-            let unit = if big > 0.0 && big.is_finite() { 1.0 / big } else { 1.0 };
+            let unit = if big > 0.0 && big.is_finite() {
+                1.0 / big
+            } else {
+                1.0
+            };
             let r = nodes.len() + der;
             let row = a_mat.get_mut(r * n..(r + 1) * n).ok_or(Refusal::Index)?;
             for (x, v) in row.iter_mut().zip(&seam_row) {
@@ -1148,12 +1152,15 @@ mod tests {
     /// A span of 1e-8 beside the seam: with cubic breaks `[0, 1e-8, 0.5, 1]` the first B-splines'
     /// second derivatives at 0 are of order `6 / h₁² = 6e16` (`h₁` = 1e-8), so the curvature
     /// seam row scaled by the domain's length (1) alone set the pivot floor near 6000 and the
-    /// system was refused as singular. Equilibrated, it is
-    /// built. A constant is periodic, so constant data gives every control value that constant
-    /// (the interpolant is unique). `cos 2πt` at the nodes is met at the nodes, and the seam
-    /// closes: each seam row's residual, divided by its largest weight, is at rounding level
-    /// (the derivative of order d at `a` is itself only known to that weight times `ε` times
-    /// the controls' size).
+    /// system was refused as singular. Equilibrated, it is built. A constant is periodic, so
+    /// constant data gives every control value that constant (the interpolant is unique), to
+    /// the system's conditioning: the slope seam row's weights at `b` are `3 / 0.5 = 6` against
+    /// `3 / h₁ = 3e8` at `a`, so the controls next to `b` are fixed only through a coupling of
+    /// `2e-8` and carry rounding of `ε / 2e-8 ≈ 1.1e-8` of their size (bounded here by 1e-7,
+    /// a margin of ten). `cos 2πt` at the nodes is met at the nodes, and the seam closes: each
+    /// seam row's residual, divided by its largest weight, is at rounding level (the derivative
+    /// of order d at `a` is itself only known to that weight times `ε` times the controls'
+    /// size).
     #[test]
     fn periodic_interpolation_beside_a_very_short_span_is_built() {
         use cad_geom::det::cos;
@@ -1167,18 +1174,24 @@ mod tests {
         );
         let operator = Interpolant::periodic(space, nodes.clone()).unwrap();
         let one = operator.fit(&[2.5; 3]).unwrap();
-        assert!(one.iter().all(|x| (x - 2.5).abs() < 1e-12), "{one:?}");
+        assert!(one.iter().all(|x| (x - 2.5).abs() < 1e-7 * 2.5), "{one:?}");
         let data: Vec<f64> = nodes.iter().map(|t| cos(2.0 * PI * t)).collect();
         let c = operator.fit(&data).unwrap();
         let sp = operator.space();
         let size = c.iter().fold(1.0_f64, |m, x| m.max(x.abs()));
         for (t, y) in nodes.iter().zip(&data) {
-            assert!((sp.eval(&c, *t, 0).unwrap() - y).abs() < 1e-12 * size, "{t}");
+            assert!(
+                (sp.eval(&c, *t, 0).unwrap() - y).abs() < 1e-12 * size,
+                "{t}"
+            );
         }
         for der in 0..3 {
             let jump = sp.eval(&c, 1.0, der).unwrap() - sp.eval(&c, 0.0, der).unwrap();
             let w = seam_weight(sp, der);
-            assert!(jump.abs() <= 1e-12 * w * size, "order {der}: {jump} (weight {w})");
+            assert!(
+                jump.abs() <= 1e-12 * w * size,
+                "order {der}: {jump} (weight {w})"
+            );
         }
     }
 
