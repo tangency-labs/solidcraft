@@ -92,7 +92,7 @@ pub struct Row<'a> {
     pub tip: Option<&'a str>,
     /// Component rows: is it the active one?
     pub radio: Option<bool>,
-    /// Trailing badges: "lock", "pin".
+    /// Trailing badges: "lock", "pin", "free".
     pub badges: &'a [&'a str],
     /// A button right after the name: (icon, tooltip label), e.g. a feature's profile sketch.
     pub action: Option<(&'a str, &'a str)>,
@@ -473,11 +473,16 @@ pub(crate) fn tree_row_with_badges(
         solidcraft_ui_registry::publish_handle(&format!("status:{}:{handle}", status.icon()), sr.center());
         right -= t.space_4;
     }
-    for text in [row.count, row.secondary, if row.compact { row.subtitle } else { "" }] {
+    // The secondary text may take what the whole name leaves free, so a short name beside a
+    // longer detail ("Mount   Base:1 – Arm:1") shows both; it never takes less than its share.
+    let name_width = if row.secondary.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(label_display.clone(), font.clone(), col).size().x };
+    for (i, text) in [row.count, row.secondary, if row.compact { row.subtitle } else { "" }].into_iter().enumerate() {
         if text.is_empty() {
             continue;
         }
-        let max_width = (right - x).max(0.0) * if row.compact { 0.65 } else { 0.45 };
+        let share = (right - x).max(0.0) * if row.compact { 0.65 } else { 0.45 };
+        let free = right - x - name_width - badges_width - name_action_width - t.space_8;
+        let max_width = if i == 1 { share.max(free) } else { share };
         let mut job = egui::text::LayoutJob::simple(text.to_string(), FontId::proportional(t.font_small), t.text_dim, max_width);
         job.wrap.max_rows = 1;
         job.wrap.overflow_character = Some('\u{2026}');
@@ -604,7 +609,17 @@ pub(crate) fn tree_row_with_badges(
         }
         (Some(t), _) => resp.backing_on_hover_text(t),
         // It names the feature itself, so a name cut short is said there.
-        (None, _) if let Some(status) = row.status_tip => resp.backing_on_hover_status(status),
+        (None, _) if let Some(status) = row.status_tip => match row.eye_note {
+            Some(note) => {
+                let mut status = status.clone();
+                if !status.tail.is_empty() {
+                    status.tail.push('\n');
+                }
+                status.tail.push_str(note);
+                resp.backing_on_hover_status(&status)
+            }
+            None => resp.backing_on_hover_status(status),
+        },
         (None, Some(state)) if elided => resp.backing_on_hover_text(format!("{label_display}\n{state}")),
         (None, Some(state)) => resp.backing_on_hover_text(state),
         (None, None) if !row.secondary.is_empty() || !row.count.is_empty() => {

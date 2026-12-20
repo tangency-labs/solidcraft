@@ -1,1 +1,0 @@
-offset: a boolean that a shell, thicken or face offset runs inside stops its exact spline-face coincidence check at the first unequal span and within a work limit, so near-identical spline faces go to the tolerance checks instead of hanging (#32773)
