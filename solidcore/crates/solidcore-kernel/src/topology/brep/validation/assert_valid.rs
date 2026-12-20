@@ -501,13 +501,7 @@ pub fn check_brep_local(
         }
     }
     let mut reports = AssertArray::new();
-    // A local repair probes only a handful of lists. Bound the direct scans
-    // and retain the full index for larger validation jobs.
-    let index = if edge_list.len().saturating_add(face_list.len()) <= 64 {
-        base::Index::Direct
-    } else {
-        base::Index::new(b)
-    };
+    let index = base::Index::for_local(b, &face_list, &edge_list, &vertex_list);
     let mut cx = Cx {
         rep: Rep {
             array: Some(&mut reports),
