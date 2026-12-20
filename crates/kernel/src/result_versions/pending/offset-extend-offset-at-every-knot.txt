@@ -1,1 +1,0 @@
-offset: Surface Extend on a curved face grown across its surface offsets the picked edge piece by piece between every knot of the edge, not only where it is at most once differentiable: more pieces, each converging with fewer stations, so a moved edge may sit elsewhere within the tolerance, and an edge across a cubic's simple knots (a fit-point loft's) is built (#32916)

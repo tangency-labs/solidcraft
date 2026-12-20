@@ -4816,7 +4816,8 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     // "B"), as Extract names its new file's design; the name stored in the design only when
     // there is no file (one held in memory).
     let name = str_(p, "name")
-        .filter(|n| !n.trim().is_empty())
+        .map(str::trim)
+        .filter(|n| !n.is_empty())
         .map(str::to_string)
         .or_else(|| source.file().and_then(crate::cmd::file::import::file_stem_name))
         .unwrap_or(design_name);
@@ -8642,6 +8643,30 @@ mod tests {
         let mut part = Session::default();
         run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": height, "body_name": "Plate"}));
         run(&mut part, "file.save", json!({"path": path}));
+    }
+
+    /// The reply names the component the insert made, as the design holds it: a name is trimmed,
+    /// and a blank one is the file's name.
+    #[test]
+    fn insert_design_replies_with_the_name_the_component_holds() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-name-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("part.sc");
+        let mut source = Session::default();
+        run(&mut source, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"}));
+        run(&mut source, "file.save", json!({"path": part}));
+        let mut s = Session::default();
+        let padded = run(&mut s, "component.insert_design", json!({"path": part, "name": "  Bracket  "}));
+        assert_eq!(padded["name"], json!("Bracket"), "{padded}");
+        let blank = run(&mut s, "component.insert_design", json!({"path": part, "name": "   "}));
+        for reply in [&padded, &blank] {
+            let held = s.doc.components.iter().find(|c| Some(c.id) == reply["component"].as_u64()).map(|c| c.name.clone());
+            assert_eq!(reply["name"].as_str(), held.as_deref(), "{reply}");
+        }
+        // The name the reply gives finds the component again.
+        let found = run(&mut s, "component.activate", json!({"component": padded["name"]}));
+        assert_eq!(found["active"], padded["component"], "{found}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// #25107: a design inserted as a component keeps the bodies it saved hidden hidden, as
