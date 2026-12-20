@@ -1595,7 +1595,7 @@ fn tapered_note(tapers: &[Option<kernel::Taper>]) -> Option<String> {
 /// runs on into the edges that continue the picked one as a constant round does; a pick on a
 /// chain an earlier pick took is that chain, rounded once. On a closed chain the law starts
 /// at the vertex nearest `start`. Without `tangent_chain` the picked edge alone is rounded.
-/// An open chain the kernel cannot round with the law (SMLib refuses some laws that vary
+/// A chain the kernel cannot round with the law (SMLib refuses some laws that vary
 /// along a chain through a curved edge) also takes the
 /// picked edge alone, as before chains were followed, and `warning` says so with the reason.
 fn law_by_law(
@@ -1633,9 +1633,11 @@ fn law_by_law(
                 made
             }
             Some(Err(e @ kernel::KernelError::Internal(_))) => return Err(e.into()),
-            Some(Err(e)) if closed => return Err(e.into()),
             Some(Err(e)) => {
-                let made = kernel::fillet_variable_spline(&b.body, p, start, law)?;
+                let made = match kernel::fillet_variable_spline(&b.body, p, start, law) {
+                    Ok(made) => made,
+                    Err(single) => return Err(if closed { e } else { single }.into()),
+                };
                 append_warning(
                     warning,
                     format!(
