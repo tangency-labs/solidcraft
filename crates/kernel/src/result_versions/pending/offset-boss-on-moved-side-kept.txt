@@ -1,0 +1,1 @@
+offset: a boss standing on a drafted or moved side stays and runs on to the side's new surface, instead of being taken for a notch the move passes and dropped (#33729)
