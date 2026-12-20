@@ -27,6 +27,14 @@ Add and edit user parameters through the existing **Change Parameters** command.
 **3** Model parameters, grouped by the sketch or feature they belong to · **4** An expression ·
 **5** The value it works out to
 
+To reorder user parameters, drag a name onto another user parameter in the same section.
+Drop on the top half of the row to place it above, or the bottom half to place it below.
+The line shows where it will go. One **Undo** reverses the move. You can also use **Move up**
+or **Move down** in the row menu.
+
+If **Name** shows a sort arrow, click the heading until the arrow disappears to restore manual
+order. When **Select cell ranges** is on, dragging selects cells. Turn it off to drag names.
+
 ## Organize user parameters with groups
 
 In **Named**, choose **New Parameter Group** and enter a group name. Use
@@ -186,6 +194,7 @@ an unchanged field cannot reinterpret it. Computed sizes and tolerances keep the
 precision when written back into editable fields, independently of display precision.
 
 By default, `parameters.export` writes user parameters to CSV or JSON for `parameters.import`.
+Import reads the `favorite` column or field too: `true` marks the parameter, `false` clears the mark, and a table without it leaves marks alone.
 For a report that also includes sketch dimensions, named driven dimensions and feature inputs,
 call `parameters.export` with `{"include_model": true}`. Add `"format": "json"` for JSON.
 Each row then includes its `source` (`user`, `sketch`, `driven` or `feature`), its `owner` (the
