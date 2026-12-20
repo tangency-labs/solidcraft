@@ -2251,17 +2251,6 @@ fn typed(e: SolidError) -> Error {
                 reason: BooleanFailure::FACE_LOOPS_TOUCH,
             }
         }
-        // a Boolean whose solids meet but none of whose intersection could be imprinted (#33616)
-        e if matches!(
-            e.boolean_failure(),
-            Some(BooleanFailure::IntersectionNotImprinted)
-        ) =>
-        {
-            Error::Refused {
-                operation: e.operation(),
-                reason: BooleanFailure::INTERSECTION_NOT_IMPRINTED,
-            }
-        }
         // a Boolean along an edge of a screw-swept wall longer than half a turn, which the merge
         // was measured to classify wrong (`screw_edge_run`)
         e if matches!(
