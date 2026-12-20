@@ -114,8 +114,9 @@ impl Colors {
             replaced_ghost: true,
             glass_new: false,
             style: 0,
-            wire_edge: c(t.text),
-            hidden_edge: c(t.text.gamma_multiply(0.35)),
+            // The view's side, not `t`'s window text (#34528).
+            wire_edge: c(crate::viewport::wire_ink()),
+            hidden_edge: c(crate::viewport::wire_ink().gamma_multiply(0.35)),
         }
     }
 
@@ -3014,6 +3015,7 @@ pub fn paint_sketches(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
                 | crate::dialogs::Kind::InsertDrawing(_)
                 | crate::dialogs::Kind::InsertAirfoil(_)
                 | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(_))
+                | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Helix(_))
         ) && d.previews()
     }) {
         return;

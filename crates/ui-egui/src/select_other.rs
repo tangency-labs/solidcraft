@@ -92,7 +92,9 @@ impl Category {
             Sel::Edge { .. } => Category::Edges,
             Sel::Vertex { .. } | Sel::PointCloudPoint { .. } => Category::Vertices,
             Sel::Body { .. } | Sel::Occurrence { .. } => Category::Bodies,
-            Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } | Sel::Drawing { .. } => Category::Construction,
+            Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } | Sel::Drawing { .. } | Sel::JointOrigin { .. } => {
+                Category::Construction
+            }
         }
     }
 
@@ -631,7 +633,7 @@ fn rank(s: &Sel, sketching: bool) -> (u8, u8) {
         Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::ExternalSketchPoint { .. } | Sel::PlacedSketchPoint { .. } => 0,
         Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. } => 1,
         Sel::SketchConstraint { .. } => 2,
-        Sel::Vertex { .. } | Sel::ConstructionPoint { .. } | Sel::PointCloudPoint { .. } => 3,
+        Sel::Vertex { .. } | Sel::ConstructionPoint { .. } | Sel::PointCloudPoint { .. } | Sel::JointOrigin { .. } => 3,
         Sel::Edge { .. } => 4,
         Sel::Face { .. } | Sel::Feature { .. } => 5,
         Sel::Body { .. } | Sel::Occurrence { .. } => 6,
@@ -738,6 +740,7 @@ pub fn label(app: &SolveApp, sel: &Sel) -> String {
         Sel::Edge { body, index, .. } => format!("Edge {} · {body}", index + 1),
         Sel::Face { body, index, .. } => format!("Face {} · {body}", index + 1),
         Sel::Body { name } => format!("Body · {name}"),
+        Sel::JointOrigin { name } => name.clone(),
         Sel::Occurrence { path } => format!("Occurrence {path:?}"),
         Sel::Drawing { object, .. } => format!("Drawing object {object}"),
         Sel::Feature { id } => app.session.doc.feature(*id).map(|f| f.name.clone()).unwrap_or_else(|| format!("Feature {id}")),
@@ -777,6 +780,7 @@ fn icon(app: &SolveApp, sel: &Sel) -> &'static str {
         Sel::Edge { .. } => "fillet",
         Sel::Face { .. } | Sel::Feature { .. } => "presspull",
         Sel::Body { .. } => "body",
+        Sel::JointOrigin { .. } => "joint_origin",
         Sel::Occurrence { .. } | Sel::Drawing { .. } => "component",
         Sel::Profile { .. } => "sketch",
         Sel::Plane { .. } => "plane",
@@ -926,7 +930,12 @@ fn hierarchy_for(app: &SolveApp, sel: &Sel) -> Vec<GroupSeg> {
             let comp = app.session.doc.feature(*id).map(|f| f.component).unwrap_or(0);
             component_chain(app, comp)
         }
-        Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } | Sel::PointCloudPoint { .. } | Sel::Drawing { .. } => Vec::new(),
+        Sel::Plane { .. }
+        | Sel::Axis { .. }
+        | Sel::ConstructionPoint { .. }
+        | Sel::PointCloudPoint { .. }
+        | Sel::Drawing { .. }
+        | Sel::JointOrigin { .. } => Vec::new(),
     }
 }
 

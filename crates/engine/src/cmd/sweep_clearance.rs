@@ -437,6 +437,18 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
 
+    // For a slide, verify joints do not hold the occurrence in place before computing boxes or
+    // measuring position 0 (#32749). Keep the posed copy so that position is not posed again.
+    let mut slide_kept: Option<(usize, Session)> = None;
+    if matches!(motion, Motion::Slide { .. })
+        && let Some((idx, &x)) = positions.iter().enumerate().find(|(_, x)| **x != 0.0)
+    {
+        if cancelled() {
+            return Err(bad(CMD, "cancelled"));
+        }
+        slide_kept = Some((idx, pose(s, &motion, x, &cache)?));
+    }
+
     // Each body's box over the whole travel: bodies whose boxes stay apart are never tested.
     // Keep each body's box at each position as well so far pairs are skipped at positions that
     // cannot be in contact or beat the least distance already measured for the pair.
@@ -516,7 +528,8 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let pairs_culled = (moving.len() * candidates.len()).saturating_sub(tested.len());
     // Pairs declared intended, for the session or saved in the design (#32248), are not tested:
-    // listed apart, with why.
+    // listed apart, with why. `Declared` indexes the declarations, so each pair costs a few hash
+    // probes however many are saved, and the pair limit below still counts the rest.
     let declared = super::interference::Declared::new(s);
     let mut intended = Vec::new();
     tested.retain(|(a, b)| match declared.reason(a, b) {
@@ -568,7 +581,12 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         // start-pose boxes; measure any unpruned pairs on that same pose.
         let mut slide_pose: Option<Session> = None;
         let slide_row: Vec<Aabb3> = if is_slide {
-            let t = pose(s, &motion, x, &cache)?;
+            // The trial copy posed above for the held-occurrence check is this position's own
+            // (#32749): it is not posed a second time.
+            let t = match slide_kept.take_if(|(i, _)| *i == step) {
+                Some((_, t)) => t,
+                None => pose(s, &motion, x, &cache)?,
+            };
             let row = if states.iter().any(|st| !st.frozen && st.min.is_some_and(|(d, _)| d.is_finite())) {
                 let at = t.world_state()?;
                 state_row(&at, &relevant, &body_index, body_count)
@@ -621,6 +639,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The copies of positions not measured (every pair stopped early) are let go before refining.
     drop(kept);
+    drop(slide_kept);
 
     // First contacts: the first position in contact, or with `contact_tolerance` the middle of
     // the interval, halved until it is that small, between it and the clear position before it.

@@ -1047,26 +1047,27 @@ impl Drawing {
                 && child.kind.parent().is_some_and(|id| broken.binary_search(&id).is_ok())
         });
         require(!marked_child, || "not supported yet: a section trace or detail marker on a broken parent view".into())?;
-        let linear = self.dimensions.iter().filter(|dimension| broken.binary_search(&dimension.view).is_ok()).all(|dimension| {
+        let mapped = self.dimensions.iter().filter(|dimension| broken.binary_search(&dimension.view).is_ok()).all(|dimension| {
             // Each of these is laid out between its anchors, which the break moves with the
             // geometry; a shaft's length between its end faces and its diameter between its
-            // silhouettes are among them.
+            // silhouettes are among them. An angle is laid out on its two edges' lines, which a
+            // break moves without turning while neither crosses it at a slant: the commands that
+            // add a dimension or a break check that on the model (#34337).
             matches!(
                 dimension.kind,
                 DimensionKind::Linear { .. }
                     | DimensionKind::Length { .. }
+                    | DimensionKind::Angle { .. }
                     | DimensionKind::Faces { .. }
                     | DimensionKind::Silhouettes { .. }
                     | DimensionKind::Cylinder { .. }
             )
         });
-        require(linear, || {
-            "not supported yet: a non-linear dimension (an angle, radial, sphere, cone, chain, baseline or ordinate one) on a broken view".into()
-        })?;
+        require(mapped, || "not supported yet: a radial, sphere, cone, chain, baseline or ordinate dimension on a broken view".into())?;
         let mut contents = self.with_contents(broken);
         contents.views.clear();
         contents.dimensions.clear();
-        require(contents.is_empty(), || "not supported yet: annotations or sketches on a broken view, other than linear dimensions".into())
+        require(contents.is_empty(), || "not supported yet: annotations or sketches on a broken view, other than linear and angle dimensions".into())
     }
 
     /// Whether a view can be made from view `parent`, the one rule a new view, a saved one and a

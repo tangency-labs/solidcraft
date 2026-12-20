@@ -127,8 +127,12 @@ mod measure;
 mod normal_drop;
 #[path = "../offset_history.rs"]
 mod offset_history;
+#[path = "../offset_split_step.rs"]
+mod offset_split_step;
 #[path = "../offset_surface.rs"]
 mod offset_surface;
+#[path = "../offset_turned_top_tangent_boss.rs"]
+mod offset_turned_top_tangent_boss;
 #[path = "../pick.rs"]
 mod pick;
 #[path = "../pie_slices_off_centre_arc.rs"]
@@ -185,6 +189,8 @@ mod tube_smb_round_trip;
 mod turn_over;
 #[path = "../turns_about.rs"]
 mod turns_about;
+#[path = "../variable_round_square_to_edge.rs"]
+mod variable_round_square_to_edge;
 #[path = "../wedge.rs"]
 mod wedge;
 
