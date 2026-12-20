@@ -71,6 +71,10 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
             crate::dialogs_frame::remove_picked(app);
         }
         "ui.loftAddConnector" => crate::loft_handles::add_from_menu(app),
+        "ui.tsplineSplit" => crate::tspline_edit::split(app),
+        "ui.tsplineMerge" => crate::tspline_edit::merge(app),
+        "ui.tsplineFinish" => crate::tspline_edit::finish(app),
+        "ui.tsplineCancel" => crate::tspline_edit::cancel(app),
         "ui.togglePlacementDiameter" => {
             if !crate::dim_view::toggle_radial_placement(app)
                 && let Some(t) = app.tool.as_mut()
@@ -122,6 +126,11 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
         "ui.editOffsetCurve" => {
             if let Some(link) = p.get("link").and_then(Value::as_str) {
                 crate::dialogs_offset_curve::edit(app, link);
+            }
+        }
+        "ui.editHelix" => {
+            if let Some(link) = p.get("link").and_then(Value::as_str) {
+                crate::dialogs_helix::edit(app, link);
             }
         }
         "ui.editEquationCurve" => {
