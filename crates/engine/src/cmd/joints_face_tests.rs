@@ -875,6 +875,9 @@ fn a_round_origin_saved_without_an_end_takes_the_end_it_took_before() {
         for (name, want) in [("High", high), ("Low", Some(low))] {
             let Some((o, z)) = want else { continue };
             let got = origin_frame(&s, name);
+            // Exact rims determine the end, but evaluating the axis and applying
+            // the frame can round its coordinates. Keep the original geometric
+            // comparison rather than requiring bitwise equality to integer inputs.
             assert!(got.is_some_and(|(go, gz)| near(go, o) && near(gz, z)), "T = {t}, {name}: {got:?}, expected {o:?} {z:?}");
         }
     }
@@ -1694,6 +1697,27 @@ fn between_faces_on_a_prisms_ends_sits_at_their_centre() {
     let (snap, m) = frame(&s, json!({"occurrence": "Plate:1", "faces": [[312, 12, 0], [316, 12, 4]]}));
     assert!(matches!(snap, Snap::BetweenFaces { snap: None, .. }), "{snap:?}");
     assert!(near(Vec3::new(m[3][0], m[3][1], m[3][2]), Vec3::new(314.0, 12.0, 2.0)), "{m:?}");
+}
+
+/// A long prism whose far end leans 8e-10 rad off parallel to the near one, as an imported
+/// part's can, still offers its ends' centre: recognising the ends keeps the angular window it
+/// had. Center itself takes the walls as parallel within 1e-9 (`construct::midway`), but over
+/// the bar's 50 m that lean moves the far end 4e-5 mm, past the 1e-5 length tolerance the
+/// kernel now pairs a flat wall by, so the ends were no longer recognised.
+#[test]
+fn between_faces_on_a_slightly_leaning_prisms_ends_sits_at_their_centre() {
+    let mut s = slot();
+    run(&mut s, "component.create", json!({"name": "Bar"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    // 1000 wide: the far end runs 1000 * 8e-10 = 8e-7 further out at its top.
+    let lean = 1000.0 * 8e-10;
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [50000, 0], [50000.0 + lean, 1000], [0, 1000]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Profile", "distance": 10}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let origin =
+        s.joint_origin_for_alignment(&json!({"occurrence": "Bar:1", "faces": [[0, 500, 5], [50000.0 + lean / 2.0, 500, 5]]})).expect("origin");
+    assert!(matches!(origin.snap, Snap::BetweenFaces { snap: Some(_), .. }), "{:?}", origin.snap);
 }
 
 /// What the rule does not take is refused, with the design left as it was.

@@ -312,6 +312,9 @@ SolidCraft changes:
   any other screen the pointer jumped far away between the press and its release, so egui saw no
   click and the application bar's tabs, their close buttons and its other buttons did nothing
   there. Test: `a_mouse_moved_event_this_process_posted_reports_where_the_pointer_is`.
+- `src/platform_impl/macos/window_delegate.rs` (`set_visible`): a window created hidden with
+  `with_active(false)` takes no focus when it is first shown, as on Windows. winit focused it, and
+  the main window's focus loss cancelled the drag that takes a panel out of it.
 
 ## occt-capi (MIT OR Apache-2.0; Open CASCADE itself LGPL-2.1-only WITH OCCT-exception-1.0)
 
