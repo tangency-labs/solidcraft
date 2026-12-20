@@ -2297,18 +2297,8 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         let end_gap = curve_end
             .distance(vertex::point(b, end_vertex)?)
             .max(farthest_end_gap(k, b, end_vertex)?);
-        // (not upstream) each gap is a distance between points of coordinates the size of
-        // the vertex's, each rounded to its last place, so the check's own measure of it may
-        // differ by a few of those: the tolerance covers twice the gap plus that rounding, or
-        // the check finds the end over half the tolerance by a rounding (a fillet edge
-        // squeezed into one vertex, whose two ends the vertex covers)
-        let rounding = |v| -> Result<f64> {
-            Ok(16.0 * f64::EPSILON * (1.0 + vertex::point(b, v)?.max_dimension()))
-        };
-        let start_tol = 2.0 * (start_gap + rounding(start_vertex)?);
-        let end_tol = 2.0 * (end_gap + rounding(end_vertex)?);
-        vertex::set_tolerance(b, start_vertex, start_tol, true, true)?;
-        vertex::set_tolerance(b, end_vertex, end_tol, true, true)?;
+        vertex::set_tolerance(b, start_vertex, 2.0 * start_gap, true, true)?;
+        vertex::set_tolerance(b, end_vertex, 2.0 * end_gap, true, true)?;
     }
     // These skeleton caches are derived from the authoritative use lists.
     sync_face_cache(b, face)?;
@@ -2328,7 +2318,7 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
 ///
 /// [`SolidError::NotFound`] for a dangling `v`; those of evaluating a curve. An edge at
 /// `v` whose start and end vertices cannot be resolved is skipped, not an error.
-fn farthest_end_gap(k: &Kernel, b: &Brep, v: VertexId) -> Result<f64> {
+pub fn farthest_end_gap(k: &Kernel, b: &Brep, v: VertexId) -> Result<f64> {
     let p = vertex::point(b, v)?;
     let mut worst: f64 = 0.0;
     for e in vertex::edges(b, v, None)? {
