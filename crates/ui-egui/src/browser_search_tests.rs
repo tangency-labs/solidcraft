@@ -266,6 +266,21 @@ fn select_all_selects_what_was_found() {
     assert_eq!(h.app.tree.picked_joints, [h.app.session.doc.assembly.joints[0].id]);
 }
 
+#[test]
+fn joint_origin_browser_search_selects_the_matching_origin() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10})).unwrap();
+    h.app.run("joint.origin", json!({"face":[10,10,10],"name":"Top pivot"})).unwrap();
+    h.app.run("joint.origin", json!({"face":[10,10,0],"name":"Bottom pivot"})).unwrap();
+    search(&mut h, "top pivot");
+    assert!(handle_at("row:Top pivot").is_some());
+    assert!(handle_at("row:Bottom pivot").is_none());
+    click(&mut h, "browser:search:select-all");
+    assert_eq!(h.app.session.selection, [Sel::JointOrigin { name: "Top pivot".into() }]);
+    assert!(h.app.tree.picked_joints.is_empty());
+}
+
 /// Construction geometry is planes, axes and points: the kind list offers Construction for an axis
 /// and a point alone, and the search lists and selects each as its row does.
 #[test]

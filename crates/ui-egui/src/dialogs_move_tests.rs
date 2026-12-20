@@ -389,17 +389,27 @@ fn the_box_shows_the_dragged_axis() {
     let app = SolveApp::new(s, Services::default());
     let mut d = move_dialog(FREE);
     let g = |handle, change| crate::gizmo::Drag { handle, change, started: true, done: true };
-    drag(&app, &mut d, g(crate::gizmo::Handle::Axis(1), Change::Translate(Vec3::new(0.0, 5.0, 0.0))));
+    drag(
+        &app,
+        &mut d,
+        g(crate::gizmo::Handle::Axis(1), Change::Translate(Vec3::new(0.0, 5.0, 0.0))),
+        solidcraft_engine::view::GridDrawContext::default(),
+    );
     let (label, kind, value) = d.primary().unwrap();
     assert_eq!((label, kind, value.as_str()), ("Y", ValueKind::Length, "5 mm"));
     *value = "7 mm".into();
     let Kind::Move { x, y, .. } = &d.kind else { panic!("not a move") };
     assert_eq!((x.as_str(), y.as_str()), ("0 mm", "7 mm"), "typing edits Y");
-    drag(&app, &mut d, g(crate::gizmo::Handle::Ring(2), Change::Rotate { axis: 2, angle: 0.5 }));
+    drag(&app, &mut d, g(crate::gizmo::Handle::Ring(2), Change::Rotate { axis: 2, angle: 0.5 }), solidcraft_engine::view::GridDrawContext::default());
     assert_eq!(d.primary().map(|p| (p.0, p.1)), Some(("Z Angle", ValueKind::Angle)));
     // Translate has no rings: a ring index past its values leaves the box on a distance.
     let mut t = move_dialog(TRANSLATE);
-    drag(&app, &mut t, g(crate::gizmo::Handle::Axis(2), Change::Translate(Vec3::new(0.0, 0.0, 3.0))));
+    drag(
+        &app,
+        &mut t,
+        g(crate::gizmo::Handle::Axis(2), Change::Translate(Vec3::new(0.0, 0.0, 3.0))),
+        solidcraft_engine::view::GridDrawContext::default(),
+    );
     assert_eq!(t.primary().map(|p| p.0), Some("Z"));
 }
 
@@ -1162,8 +1172,12 @@ fn changing_move_types_keeps_an_off_origin_rotation() {
     let mut h = translated_box();
     let mut d = h.app.dialog.take().unwrap();
     switch_type(&h.app, &mut d, FREE);
-    d.extra.insert("pivot".into(), json!([20.0, 15.0, 5.0]));
-    d.extra.insert("origin".into(), json!(["20 mm", "15 mm", "5 mm"]));
+    // Free Move keeps Translate's 10 mm along X (owner, 2026-12-17) and turns before it, so the
+    // turn about the box's centre as it stood, (10, 15, 5), lands where a turn about the moved
+    // box's centre (20, 15, 5) after the translation did.
+    assert!(matches!(&d.kind, Kind::Move { x, .. } if x == "10 mm"), "{:?}", d.kind);
+    d.extra.insert("pivot".into(), json!([10.0, 15.0, 5.0]));
+    d.extra.insert("origin".into(), json!(["10 mm", "15 mm", "5 mm"]));
     if let Kind::Move { rz, .. } = &mut d.kind {
         *rz = "90 deg".into();
     }
@@ -1901,6 +1915,43 @@ fn the_browser_move_opens_move_copy_on_the_component() {
     let d = h.app.dialog.as_ref().expect("Move/Copy opens");
     assert!(matches!(d.kind, Kind::Move { mode: FREE, .. }));
     assert_eq!(placements(d), vec![vec![occurrence]]);
+}
+
+#[test]
+fn move_copy_moves_selected_placements_from_ribbon() {
+    assert_move_copy_moves_selected_placements(|app, _| app.start("solid.move"));
+}
+
+#[test]
+fn move_copy_moves_selected_placements_from_browser() {
+    assert_move_copy_moves_selected_placements(|app, clicked| {
+        let target = crate::context_menu::Target::Occurrence { path: vec![clicked] };
+        let item = crate::context_menu::items(app, &target).into_iter().find(|item| item.id == "ui.moveOccurrence").unwrap();
+        crate::context_menu::run_item(app, &item, egui::Pos2::ZERO);
+    });
+}
+
+fn assert_move_copy_moves_selected_placements(open: impl Fn(&mut crate::SolveApp, u64)) {
+    let (mut h, first) = part_harness();
+    let second = h.app.run("occurrence.copy", json!({"occurrence":first,"translate":[50,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let third = h.app.run("occurrence.copy", json!({"occurrence":first,"translate":[100,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":first,"translate":[5,0,0],"capture":false})).unwrap();
+
+    let selected = vec![occurrence(&[first]), occurrence(&[second])];
+    h.app.run("select.set", json!({"items":selected})).unwrap();
+    open(&mut h.app, second);
+    assert!(h.app.tree.capture_prompt.is_none(), "Move/Copy can continue from a pending position");
+    assert_eq!(picks(&h), selected);
+    crate::dialogs::cancel(&mut h.app);
+    assert_eq!(h.app.session.selection, selected);
+
+    open(&mut h.app, second);
+    type_x(&mut h, "10 mm");
+    press_ok(&mut h);
+    assert!(h.app.dialog.is_none());
+    assert!((placement_x(&h, first) - 15.0).abs() < 1e-6);
+    assert!((placement_x(&h, second) - 60.0).abs() < 1e-6);
+    assert!((placement_x(&h, third) - 100.0).abs() < 1e-6);
 }
 
 #[test]
@@ -2782,7 +2833,12 @@ fn a_dragged_angle_stays_within_one_turn() {
             *rx = from.into();
         }
         let change = Change::Rotate { axis: 0, angle: f64::to_radians(by) };
-        drag(&app, &mut d, crate::gizmo::Drag { handle: crate::gizmo::Handle::Ring(0), change, started: true, done: true });
+        drag(
+            &app,
+            &mut d,
+            crate::gizmo::Drag { handle: crate::gizmo::Handle::Ring(0), change, started: true, done: true },
+            solidcraft_engine::view::GridDrawContext::default(),
+        );
         let Kind::Move { rx, .. } = &d.kind else { panic!("not a move") };
         assert_eq!(rx, want, "{from} turned by {by}");
     }
@@ -2801,7 +2857,12 @@ fn a_ring_dragged_back_to_its_start_is_back_at_its_angle() {
     };
     let ring = |d: &mut Dialog, by: f64, started: bool, done: bool| {
         let change = Change::Rotate { axis: 0, angle: f64::to_radians(by) };
-        drag(&app, d, crate::gizmo::Drag { handle: crate::gizmo::Handle::Ring(0), change, started, done });
+        drag(
+            &app,
+            d,
+            crate::gizmo::Drag { handle: crate::gizmo::Handle::Ring(0), change, started, done },
+            solidcraft_engine::view::GridDrawContext::default(),
+        );
     };
     let mut d = move_dialog(FREE);
     if let Kind::Move { rx, .. } = &mut d.kind {
@@ -2933,7 +2994,12 @@ fn a_reopened_turned_move_has_its_triad_on_the_body() {
     assert_eq!((&p["translate"][0], &p["angle"]), (&json!("30 mm"), &json!("90 deg")), "the stored values stay: {p}");
 
     let change = Change::Rotate { axis: 2, angle: 10_f64.to_radians() };
-    drag(&h.app, &mut d, crate::gizmo::Drag { handle: crate::gizmo::Handle::Ring(2), change, started: true, done: true });
+    drag(
+        &h.app,
+        &mut d,
+        crate::gizmo::Drag { handle: crate::gizmo::Handle::Ring(2), change, started: true, done: true },
+        solidcraft_engine::view::GridDrawContext::default(),
+    );
     let Kind::Move { rz, .. } = &d.kind else { panic!("not a move") };
     assert_eq!(rz, "100 deg");
     let at = triad(&h.app, &d).unwrap().center;
@@ -3480,7 +3546,12 @@ fn slider_joint_limits_triad_drag_and_drives_joint() {
 
     // Drag off-axis in world space (+25 X, +40 Y, +15 Z): only the projection onto joint Z (+X = +25) applies.
     let mut d = h.app.dialog.take().unwrap();
-    drag(&h.app, &mut d, Drag { handle: gizmo::Handle::Axis(2), change: Change::Translate(Vec3::new(25.0, 40.0, 15.0)), started: true, done: true });
+    drag(
+        &h.app,
+        &mut d,
+        Drag { handle: gizmo::Handle::Axis(2), change: Change::Translate(Vec3::new(25.0, 40.0, 15.0)), started: true, done: true },
+        solidcraft_engine::view::GridDrawContext::default(),
+    );
     let Kind::Move { ref x, ref y, ref z, .. } = d.kind else { panic!("expected Kind::Move") };
     assert_eq!(len(&h.app, x).unwrap(), 0.0, "constrained X stays 0");
     assert_eq!(len(&h.app, y).unwrap(), 0.0, "constrained Y stays 0");
@@ -3574,7 +3645,12 @@ fn slider_joint_clamps_triad_drag_and_commands_to_limits() {
 
     // Drag past the 15 mm upper limit (+40 mm along Z): drag clamps to 15 mm.
     let mut d = h.app.dialog.take().unwrap();
-    drag(&h.app, &mut d, Drag { handle: gizmo::Handle::Axis(2), change: Change::Translate(Vec3::new(0.0, 0.0, 40.0)), started: true, done: true });
+    drag(
+        &h.app,
+        &mut d,
+        Drag { handle: gizmo::Handle::Axis(2), change: Change::Translate(Vec3::new(0.0, 0.0, 40.0)), started: true, done: true },
+        solidcraft_engine::view::GridDrawContext::default(),
+    );
     let Kind::Move { ref z, .. } = d.kind else { panic!("expected Kind::Move") };
     assert!((len(&h.app, z).unwrap() - 15.0).abs() < 1e-6, "drag should clamp to 15 mm limit, got {z}");
 
@@ -4312,7 +4388,12 @@ fn snapped_move_drags_follow_length_decimals_and_free_drag_keeps_precision() {
     let delta = Vec3::new(-192.760594754321, -192.408620015432, -98.662434869123);
     let mut d = move_dialog(FREE);
     crate::tool_modifiers::set_manipulator_free(false);
-    drag(&app, &mut d, crate::gizmo::Drag { handle: crate::gizmo::Handle::Ball, change: Change::Translate(delta), started: true, done: true });
+    drag(
+        &app,
+        &mut d,
+        crate::gizmo::Drag { handle: crate::gizmo::Handle::Ball, change: Change::Translate(delta), started: true, done: true },
+        solidcraft_engine::view::GridDrawContext::default(),
+    );
     let Kind::Move { x, y, z, .. } = &d.kind else { panic!("not a move") };
     assert_eq!((x.as_str(), y.as_str(), z.as_str()), ("-192.76 mm", "-192.41 mm", "-98.66 mm"));
 
@@ -4320,21 +4401,31 @@ fn snapped_move_drags_follow_length_decimals_and_free_drag_keeps_precision() {
     let mut whole = move_dialog(FREE);
     let axis_x =
         crate::gizmo::Drag { handle: crate::gizmo::Handle::Axis(0), change: Change::Translate(Vec3::new(20.0, 0.0, 0.0)), started: true, done: true };
-    drag(&app, &mut whole, axis_x);
+    drag(&app, &mut whole, axis_x, solidcraft_engine::view::GridDrawContext::default());
     let Kind::Move { x, y, z, .. } = &whole.kind else { panic!("not a move") };
     assert_eq!((x.as_str(), y.as_str(), z.as_str()), ("20 mm", "0 mm", "0 mm"));
 
     // Respects a coarser Length decimals setting too when the zoom snap step allows it.
     app.preferences.length_decimals = 1;
     let mut d1 = move_dialog(FREE);
-    drag(&app, &mut d1, crate::gizmo::Drag { handle: crate::gizmo::Handle::Ball, change: Change::Translate(delta), started: true, done: true });
+    drag(
+        &app,
+        &mut d1,
+        crate::gizmo::Drag { handle: crate::gizmo::Handle::Ball, change: Change::Translate(delta), started: true, done: true },
+        solidcraft_engine::view::GridDrawContext::default(),
+    );
     let Kind::Move { x, y, z, .. } = &d1.kind else { panic!("not a move") };
     assert_eq!((x.as_str(), y.as_str(), z.as_str()), ("-192.8 mm", "-192.4 mm", "-98.7 mm"));
 
     // Free drag (Alt held) keeps full model precision rather than rounding to Length decimals.
     let mut free = move_dialog(FREE);
     crate::tool_modifiers::set_manipulator_free(true);
-    drag(&app, &mut free, crate::gizmo::Drag { handle: crate::gizmo::Handle::Ball, change: Change::Translate(delta), started: true, done: true });
+    drag(
+        &app,
+        &mut free,
+        crate::gizmo::Drag { handle: crate::gizmo::Handle::Ball, change: Change::Translate(delta), started: true, done: true },
+        solidcraft_engine::view::GridDrawContext::default(),
+    );
     crate::tool_modifiers::set_manipulator_free(false);
     let Kind::Move { x, y, z, .. } = &free.kind else { panic!("not a move") };
     assert_eq!(x.as_str(), crate::length_input::model(&app.session.doc, delta.x));
