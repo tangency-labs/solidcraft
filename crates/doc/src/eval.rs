@@ -791,6 +791,13 @@ impl ModelBody {
     pub fn source_key(&self) -> u64 {
         self.source_key
     }
+    /// This body with `mesh` as its reference mesh, to show what does not depend on it.
+    #[cfg(test)]
+    pub(crate) fn with_reference_mesh_for_test(mut self, mesh: Mesh) -> Self {
+        self.mesh = Arc::new(OnceLock::from(Arc::new(mesh)));
+        self
+    }
+
     /// Display mesh, computed once: chord tolerance 1/1000 of the body size, and no facet of a
     /// curved face or edge turning more than [`kernel::DISPLAY_ANGLE`], so that a bend or a
     /// hole that is small beside the body is still drawn round.
@@ -4570,6 +4577,17 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved stitches in a design with placed bodies, which sewed a body of another, moved
         // component where it is modelled rather than where it is shown, rebuild once.
         "stitch-shown-frame".hash(&mut h);
+    }
+    if let FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } = &f.kind
+        && features
+            .iter()
+            .filter_map(|id| doc.feature(id.0))
+            .any(|g| matches!(g.kind, FeatureKind::Stitch { form_seam: None, .. }) && g.body_names.first().is_some_and(|n| !n.trim().is_empty()))
+    {
+        // Saved patterns and mirrors of a Stitch that names its result, whose copies sewed into
+        // that result rather than into each instance's copy of the first body (#31010), rebuild
+        // once, so a design that comes out differently says so.
+        "named-stitch-copies-31010".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::SheetConvert { .. } | FeatureKind::SheetSurfaceConvert { .. } | FeatureKind::SheetRecognize { .. }) {
         // Saved converted sheets predating panels keyed by the names of the faces they were, not
@@ -8878,11 +8896,18 @@ fn resolve_migrated_placement<'a>(
 }
 
 /// Whether only the bodies `f` makes follow where parts are placed: a mirror of placed bodies
-/// into new bodies. A feature after it reads its copies only by naming them, so a pose change
-/// need not evaluate features that don't (#12139).
+/// into new bodies, or a cable's body laid through its route's anchors. A feature after it
+/// reads those bodies only by naming them, so a pose change need not evaluate features that
+/// don't (#12139): a joint drive lays again only the cables whose anchors it moved, not every
+/// cable after the first one it moved.
 fn pose_only(f: &Feature) -> bool {
-    matches!(&f.kind, FeatureKind::Mirror { features, bodies, placements, combine: false, .. }
-        if features.is_empty() && !bodies.is_empty() && !placements.is_empty())
+    match &f.kind {
+        FeatureKind::Mirror { features, bodies, placements, combine: false, .. } => {
+            features.is_empty() && !bodies.is_empty() && !placements.is_empty()
+        }
+        FeatureKind::CableBody { .. } => true,
+        _ => false,
+    }
 }
 
 /// The new bodies of pose-only `f`, evaluated again (to `state`) for its pose alone: the result
@@ -8960,6 +8985,8 @@ fn reads_none_of(f: &Feature, st: &ModelState, moved: &[(u64, Vec<ModelBody>)], 
     }
     let reads: Vec<String> = match &f.kind {
         _ if placement_reuse::local_geometry(f, components) => Vec::new(),
+        // A cable is laid through its route's anchors, which are on placements, not bodies.
+        FeatureKind::CableBody { .. } => Vec::new(),
         FeatureKind::Sketch { plane, sketch } if sketch.links.is_empty() && sketch.wires.is_empty() && placement_reuse::local_plane(plane, 0) => {
             Vec::new()
         }
@@ -28712,6 +28739,45 @@ fn replayed_body_copies(st: &ModelState, pattern: u64, seed: &ModelBody) -> Vec<
     copies
 }
 
+/// The bodies `pattern` made that are copies of `seed` itself, as `(instance, index)`, for the
+/// copies of Remove `src`: each body whose own line of descent starts at a copy of `seed` (the
+/// first operand of its lineage, through each stage it went through, see
+/// [`crate::lineage::Lineage::own_sources`]), or that a copy made `seed`'s copy too (a named
+/// Stitch's result, see `Traced::also_copy_of`). A body a copy of `seed` was only cut from,
+/// joined to or sewn into holds `seed`'s copy among its other operands and is not one
+/// ([`replayed_body_copies`] counts those too). Refused for a piece a cut split off a body
+/// (`split_from`), and where a copy of `seed` was split into pieces: the pieces of a copy are put
+/// in the source's order only when the pattern ends, so which of them is `seed`'s is not known yet.
+fn copies_of_itself(st: &ModelState, pattern: u64, seed: &ModelBody, src: &Feature) -> Result<Vec<(usize, usize)>> {
+    use crate::lineage::{Made, Operand};
+    let pieces =
+        || DocError::Invalid(format!("{} removes `{}`, a piece of a split body, so it cannot be patterned or mirrored yet", src.name, seed.name));
+    if seed.split_from.is_some() {
+        return Err(pieces());
+    }
+    let copy_of = |op: &Operand| match op {
+        Operand::CopiedTool { feature, instance, source, .. }
+            if *feature == seed.feature && source.as_deref().is_none_or(|name| name == seed.name) =>
+        {
+            Some(*instance)
+        }
+        Operand::Copy { body, instance } if *body == seed.name => Some(*instance),
+        _ => None,
+    };
+    let mut copies: Vec<(usize, usize)> = Vec::new();
+    for (i, body) in st.bodies.iter().enumerate().filter(|(_, b)| b.feature == pattern) {
+        let Made::Traced(lineage) = &body.made else { continue };
+        if let Some(instance) = lineage.own_sources().into_iter().find_map(copy_of) {
+            if copies.iter().any(|(n, _)| *n == instance) {
+                return Err(pieces());
+            }
+            copies.push((instance, i));
+        }
+    }
+    copies.sort_unstable();
+    Ok(copies)
+}
+
 /// New bodies built by replaying `seed`'s creator, grouped by pattern instance. Names and
 /// positions alone cannot distinguish a copy from an unrelated coincident body.
 fn replayed_face_owners(st: &ModelState, pattern: u64, seed: &ModelBody) -> Vec<(usize, usize)> {
@@ -29006,6 +29072,8 @@ fn pattern_tool_positions(
             Some(b) => Ok(vec![(single, [b.body.exact_bounds()?.center(); 2])]),
             None => Ok(Vec::new()),
         },
+        // A Remove leaves nothing at its copies to mark: the bodies it removes are gone.
+        FeatureKind::Remove { .. } => Ok(Vec::new()),
         FeatureKind::Thread { face, .. } | FeatureKind::TransformFace { face, .. } => Ok(vec![(single, [face.0; 2])]),
         FeatureKind::Pattern { bodies, placements, .. } if !bodies.is_empty() => body_pattern_sources(st, src.id, bodies, placements)
             .into_iter()
@@ -30939,6 +31007,47 @@ fn replay_planned(
             }
             continue;
         }
+        // A Remove removes, instance by instance, this pattern's own copies of the bodies it
+        // removed (#31010), as they are by then: what the copies before it in the timeline have
+        // done with them goes too. The bodies are taken as the Remove found them, since they are
+        // gone now. An instance the pattern made no copy of a body for has nothing more to
+        // remove: the body itself is gone already. Only the copies of each body itself go, never
+        // a body a copy of it was cut from, joined to or sewn into ([`copies_of_itself`]).
+        if let FeatureKind::Remove { bodies, body_features } = &src.kind {
+            if let Some(batch) = pending.take() {
+                flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
+            }
+            let before = inputs.before(sources, src)?;
+            // The bodies it removed, named or by the features that made them (its own warnings
+            // were given when it ran).
+            let bodies = resolve_body_inputs(doc, before, src, bodies, body_features, &mut None)?;
+            let mut gone: Vec<usize> = Vec::new();
+            for n in &bodies {
+                let seed = before.body(n).ok_or_else(|| DocError::Unknown(format!("body `{n}`, removed by {}", src.name)))?;
+                for (instance, i) in copies_of_itself(st, f.id, seed, src)? {
+                    let kept = mats.iter().any(|p| p.instance == instance && p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))));
+                    if kept && !gone.contains(&i) {
+                        gone.push(i);
+                    }
+                }
+            }
+            gone.sort_unstable();
+            // A removed copy gives up its output slot too, so the copies left keep their names.
+            if keep_output_slots {
+                let made: Vec<usize> = st.bodies.iter().enumerate().filter(|(_, b)| b.feature == f.id).map(|(i, _)| i).collect();
+                if made.len() == made_slots.len() {
+                    for i in gone.iter().rev() {
+                        if let Some(k) = made.iter().position(|m| m == i) {
+                            made_slots.remove(k);
+                        }
+                    }
+                }
+            }
+            for i in gone.into_iter().rev() {
+                st.bodies.remove(i);
+            }
+            continue;
+        }
         // A Stitch sews copies of its other bodies, moved, into its first body, with its tolerance
         // (#31010). The bodies are taken as the Stitch found them: it has sewn them into the first.
         // As a Combine's copies change its target, the copies sew into the same body, or into this
@@ -30968,13 +31077,33 @@ fn replay_planned(
                     Ok(b)
                 })
                 .collect::<Result<_>>()?;
-            // The body the Stitch left its result in.
-            let into = stitch_result(doc, st, src)
-                .and_then(|i| st.bodies.get(i))
-                .map(|b| b.name.clone())
-                .ok_or_else(|| DocError::Unknown(format!("the body {} sewed `{first}` into", src.name)))?;
+            // The body the Stitch left its result in. Once a later feature has removed it, each
+            // copy sews into this pattern's copy of the first body as the Stitch found it, and
+            // there is nothing to sew into for an instance the pattern made no copy of it for.
+            let missing = || DocError::Unknown(format!("the body {} sewed `{first}` into", src.name));
+            // Each instance's copies of the first body as the Stitch found it (`None`: the
+            // pattern copied it for none).
+            let first_copies = || {
+                let owners = replayed_face_owners(st, f.id, before.body(first)?);
+                let per: Vec<Vec<String>> = mats
+                    .iter()
+                    .map(|p| owners.iter().filter(|(n, _)| *n == p.instance).filter_map(|(_, i)| st.bodies.get(*i)).map(|b| b.name.clone()).collect())
+                    .collect();
+                (!owners.is_empty()).then_some(per)
+            };
+            // A result the Stitch named is a body of its own, which the pattern does not copy: each
+            // copy sews into the pattern's copy of the first body, as an unnamed result's do, and
+            // that copy is then the copy of the result too, so the copies of the features after
+            // the Stitch that name its result find it (removing it, say).
+            let named = src.body_names.first().is_some_and(|n| !n.trim().is_empty());
+            let (into, per_instance, of_first) = match stitch_result(doc, st, src).and_then(|i| st.bodies.get(i)) {
+                Some(result) => match instance_targets(st, f.id, std::slice::from_ref(&result.name), mats) {
+                    None if named => (Some(result.name.clone()), first_copies(), true),
+                    own => (Some(result.name.clone()), own, false),
+                },
+                None => (None, Some(first_copies().ok_or_else(missing)?), true),
+            };
             let at = kept_in(doc, st, own, src);
-            let per_instance = instance_targets(st, f.id, std::slice::from_ref(&into), mats);
             let mut sewn: Vec<String> = Vec::new();
             for (k, placement) in mats.iter().enumerate() {
                 if !placement.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))) {
@@ -30984,7 +31113,8 @@ fn replay_planned(
                     Some(at) => moved_in(&placement.transform, at)?,
                     None => placement.transform,
                 };
-                let name = per_instance.as_ref().and_then(|per| per.get(k)).and_then(|names| names.first()).unwrap_or(&into).clone();
+                let name =
+                    per_instance.as_ref().and_then(|per| per.get(k)).and_then(|names| names.first()).or(into.as_ref()).ok_or_else(missing)?.clone();
                 let i = st.bodies.iter().position(|b| b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
                 let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
                 let copies: Vec<Traced> = sewn_in
@@ -30995,7 +31125,11 @@ fn replay_planned(
                 let made = kernel::stitch(&refs, tol)?;
                 let onto = mb.traced();
                 let operands: Vec<&Traced> = std::iter::once(&onto).chain(&copies).collect();
-                let mut out = mb.remade(Traced::step(made, &operands));
+                let mut sewn_copy = Traced::step(made, &operands);
+                if named && of_first && into.as_ref() != Some(&name) {
+                    sewn_copy = sewn_copy.also_copy_of(src.id, placement.instance);
+                }
+                let mut out = mb.remade(sewn_copy);
                 // Sewn closed, a surface body is a solid, as the Stitch's own result is.
                 out.sheet = false;
                 if let Some(slot) = st.bodies.get_mut(i) {

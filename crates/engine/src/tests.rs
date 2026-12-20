@@ -15568,6 +15568,7 @@ fn setting_a_value_it_already_has_adds_no_undo_step_and_keeps_redo() {
         ("material.assign", json!({"bodies": ["Block"], "material": "Steel"})),
         ("occurrence.ground", json!({"occurrence": "Part:1", "grounded": true})),
         ("body.collision", json!({"body": "Block", "shape": "box"})),
+        ("body.mass", json!({"body": "Block", "include": false})),
         ("component.physical_override", json!({"component": "Part", "mass": 3.0})),
     ];
     // Once to give each its value; the second time changes nothing.
