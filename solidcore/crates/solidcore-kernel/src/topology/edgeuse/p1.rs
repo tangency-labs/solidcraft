@@ -959,7 +959,7 @@ pub(crate) fn samples_ahead(
     // the serial walk rather than allocating a worker slot for every trim.
     const MAX_JOBS: usize = 2048;
     let mut pending = std::collections::BTreeMap::new();
-    if crate::beside::declines(k) {
+    if cfg!(target_arch = "wasm32") || crate::beside::declines(k) {
         return pending;
     }
     let mut jobs = Vec::new();
