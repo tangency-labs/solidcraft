@@ -795,23 +795,52 @@ impl<'d> NetSurface<'d> {
     /// or the domain's end): across a line the surface is C^1 across, the box is enclosed as it
     /// is, and a snap there could move a witness far in space on a steeply scaled surface and
     /// loosen a bound that held (#34749 review).
+    /// Only the one knot [`snap_onto_knot`] names is checked ([`Self::low_knot`]), so a piece
+    /// pays no scan of the knot vectors (#34749 review).
     /// Pinned by `a_piece_across_a_corner_of_two_knot_lines_by_rounding_is_bounded` and
     /// `a_piece_across_a_smooth_knot_line_keeps_its_feet`.
     fn onto_knot_lines(&self, [w0, w1]: [Point2; 2]) -> [Point2; 2] {
         let n = &self.net;
         let (du, dv) = self.domain();
-        let (lu, lv) = self.low_lines(du, dv);
+        let lowered = self.offset.is_some();
         // a snap onto `k` stands where `k` is a low line or an end of the domain
-        let target = |(a, z): (f64, f64), k: (f64, f64), low: &[f64], d: Ivl| {
-            if k.0 == k.1 && (low.contains(&k.0) || k.0 == d.lo || k.0 == d.hi) {
+        let target = |(a, z): (f64, f64), k: (f64, f64), knots: &[f64], p: usize, d: Ivl| {
+            if k.0 == k.1
+                && (k.0 == d.lo || k.0 == d.hi || Self::low_knot(knots, p, lowered, k.0, d))
+            {
                 k
             } else {
                 (a, z)
             }
         };
-        let (u0, u1) = target((w0.x, w1.x), snap_onto_knot(w0.x, w1.x, &n.u, du), &lu, du);
-        let (v0, v1) = target((w0.y, w1.y), snap_onto_knot(w0.y, w1.y, &n.v, dv), &lv, dv);
+        let (u0, u1) = target(
+            (w0.x, w1.x),
+            snap_onto_knot(w0.x, w1.x, &n.u, du),
+            &n.u,
+            n.p,
+            du,
+        );
+        let (v0, v1) = target(
+            (w0.y, w1.y),
+            snap_onto_knot(w0.y, w1.y, &n.v, dv),
+            &n.v,
+            n.q,
+            dv,
+        );
         [Point2::new(u0, v0), Point2::new(u1, v1)]
+    }
+
+    /// Whether `x`, strictly inside `d`, is a knot of `knots` across which a surface of degree
+    /// `p` is not C^1: a multiplicity of at least `p`, or for an offset (`lowered`), one order
+    /// less continuous than its net, at least `p - 1` and at least one. The one rule of
+    /// [`Self::low_lines`] and [`Self::onto_knot_lines`].
+    fn low_knot(knots: &[f64], p: usize, lowered: bool, x: f64, d: Ivl) -> bool {
+        let p = if lowered {
+            p.saturating_sub(1).max(1)
+        } else {
+            p
+        };
+        x > d.lo && x < d.hi && knots.iter().filter(|&&y| y == x).count() >= p
     }
 
     /// The knot lines strictly inside `u x v` across which the surface is not C^1 (a knot of
@@ -822,26 +851,18 @@ impl<'d> NetSurface<'d> {
     pub(crate) fn low_lines(&self, u: Ivl, v: Ivl) -> (Vec<f64>, Vec<f64>) {
         let n = &self.net;
         let lowered = self.offset.is_some();
-        let lines = |knots: &[f64], p: usize, lo: f64, hi: f64| {
-            let p = if lowered {
-                p.saturating_sub(1).max(1)
-            } else {
-                p
-            };
+        let lines = |knots: &[f64], p: usize, d: Ivl| {
             let mut out: Vec<f64> = Vec::new();
             for &x in knots {
-                if x > lo && x < hi && out.last() != Some(&x) {
-                    let m = knots.iter().filter(|&&y| y == x).count();
-                    if m >= p {
-                        out.push(x);
-                    }
+                if out.last() != Some(&x) && Self::low_knot(knots, p, lowered, x, d) {
+                    out.push(x);
                 }
             }
             out.sort_by(f64::total_cmp);
             out.dedup();
             out
         };
-        (lines(&n.u, n.p, u.lo, u.hi), lines(&n.v, n.q, v.lo, v.hi))
+        (lines(&n.u, n.p, u), lines(&n.v, n.q, v))
     }
 
     /// The net's domain: `([u_lo, u_hi], [v_lo, v_hi])`.

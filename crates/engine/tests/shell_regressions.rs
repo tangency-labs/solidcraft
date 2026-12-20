@@ -755,8 +755,9 @@ fn shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall() {
         let mut s = crate::session();
         s.execute("file.insert_step", &json!({"path": FILE})).map_err(|e| format!("insert: {e}"))?;
         let outside = volume_and_area(&s).1;
+        // an internal error carries its reason's words too: it is told apart by its kind
         s.execute("solid.shell", &json!({"body": "ruled loft", "faces": [[0, 0, 30]], "thickness": format!("{t} mm"), "direction": "inside"}))
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| if matches!(e, solidcraft_engine::EngineError::Internal(..)) { format!("internal error: {e}") } else { e.to_string() })?;
         Ok((s, outside))
     };
     // One closed sound body whose volume lies within the wall times the outside it lines.
@@ -799,6 +800,7 @@ fn shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall() {
     }
     match shell(30.0) {
         Ok(_) => failures.push("30 mm: built, though the walls cannot fit".into()),
+        Err(e) if e.starts_with("internal error: ") => failures.push(format!("30 mm: an internal error, not a refusal: {e}")),
         Err(e) => match e.rsplit("a wall of ").next().and_then(|rest| rest.strip_suffix(" mm builds")).and_then(|w| w.parse::<f64>().ok()) {
             // the wall the refusal names must build as every wall above does, not only be
             // accepted (#34749 review)
