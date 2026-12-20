@@ -2041,7 +2041,7 @@ fn enclose_over_cells(
         (f, v, need_top.then_some(nrm))
     };
     if let Some(nrm) = nrm {
-        gn_top_jets(n, tr, &nrm, &mut f);
+        gn_top_jets(n, tr, &nrm, &mut f)?;
     }
     // the faces' first partials over the box: |S_u| |du| + |S_v| |dv| bounds |dS| for a uv
     // step (du, dv) (#2690: kept apart, where the fork sums them)

@@ -772,7 +772,7 @@ pub fn gn_enclose_tm(
     tm_try!(evaluated);
     let (mut f, v, nrm) = series.into_fv(tr, need_top);
     if let Some(nrm) = nrm {
-        gn_top_jets(n, tr, &nrm, &mut f);
+        gn_top_jets(n, tr, &nrm, &mut f)?;
     }
     let range_ser = |s: &Ser<Ft>| {
         let mut o = Ser::constant(IZ);

@@ -1841,9 +1841,22 @@ impl<'s, 'a, T: GnScalar + PartialEq> GnIncremental<'s, 'a, T> {
 /// parametrization's. The jet of order k >= n is that normal part, `N (N . C_k)`, so the
 /// section is as continuous as the face's n-th partials. `f` holds C on entry, the jets on
 /// return; `n` the faces' unit normals at the feet.
-pub fn gn_top_jets<T: GnScalar>(top: usize, tr: Trunc, n: &[VSer<T>; 2], f: &mut [VSer<T>; 2]) {
+///
+/// Not the fork's: for a G2 section (`top` 2) the second jet's tangent part, which face i's
+/// own continuity leaves free, is chosen for the other face j ([`gn_cross_term_free`]): the
+/// section leaves face j with no `t^3` term along `N_j` from face i's jets, where the normal
+/// part alone left one that dips the section through face j beside a curved face i.
+///
+/// # Errors
+/// [`gn_cross_term_free`]'s, for faces whose normals are parallel at the feet.
+pub fn gn_top_jets<T: GnScalar>(
+    top: usize,
+    tr: Trunc,
+    n: &[VSer<T>; 2],
+    f: &mut [VSer<T>; 2],
+) -> Result<()> {
     if top < 1 || top > tr.e() {
-        return;
+        return Ok(());
     }
     let sigma = Trunc::new(tr.s(), 0).unwrap_or(tr);
     let zero_s = T::of(0.0);
@@ -1877,6 +1890,93 @@ pub fn gn_top_jets<T: GnScalar>(top: usize, tr: Trunc, n: &[VSer<T>; 2], f: &mut
             }
         }
     }
+    if top == 2 {
+        gn_cross_term_free(tr, n, f)?;
+    }
+    Ok(())
+}
+
+/// The G2 section's second jets given the tangent parts that free each face of the other's
+/// `t^3` term (not the fork's). The section is `P = sum_k (c_0k g_0k + c_1k g_1k) / W`
+/// ([`super::form::gn_form_t`], n = 2), with `g_00 + g_10 = W`, so its height over face j's
+/// tangent plane at the foot `F_j = c_j0` is `N_j . (P - F_j)`. Face i's terms enter it at
+/// the order `t^(n+1)` of `g_ik`, `t^3 (1 - w)^n (-1)^k`, over `W(0) = (1 - w)^n`: the
+/// height's `t^3` term from face i is `N_j . (c_i0 - c_i1 + c_i2 - F_j)`. Face i's jets are
+/// its face curve's Taylor coefficients, so with its whole second coefficient the sum is the
+/// curve's quadratic run back to the edge (`tau = 0`), within its third order of the edge,
+/// which lies on face j. Its normal part alone drops the tangent acceleration of a foot that
+/// runs round a curved face: beside a cylinder of radius R the term is about -1.1 to
+/// -1.5 r^2 / R in the section's parameter, and the section dips through face j by up to
+/// r (r / R)^5 or so (half a cylinder of radius 10, its upright edge rounded 1.6: 7e-5,
+/// refused as a piece on the body's boundary). The second jet takes
+/// `-N_j . (c_i0 - c_i1 + c_i2 - F_j) d_i / |d_i|^2`, `d_i = N_j - N_i (N_i . N_j)` the
+/// part of `N_j` in face i's tangent plane (`|d_i|^2 = 1 - (N_i . N_j)^2`), which makes the
+/// term 0 and changes neither the jet's normal part nor anything of face i's continuity.
+/// Between planes both sums are 0 already and nothing moves.
+///
+/// # Errors
+/// `SectionDegenerate` ([`Ser::inv_sqrt`]) where `1 - (N_i . N_j)^2` is not positive: faces
+/// whose normals are parallel at the feet, between which no section turns.
+fn gn_cross_term_free<T: GnScalar>(
+    tr: Trunc,
+    n: &[VSer<T>; 2],
+    f: &mut [VSer<T>; 2],
+) -> Result<()> {
+    const TOP: usize = 2;
+    let sigma = Trunc::new(tr.s(), 0).unwrap_or(tr);
+    let zero_s = T::of(0.0);
+    let zero = V3 {
+        x: zero_s,
+        y: zero_s,
+        z: zero_s,
+    };
+    // a series' eps-order 0, as a series in sigma
+    let in_sigma = |v: &VSer<T>, of: &dyn Fn(&Ser<T>, usize) -> T| {
+        let mut out = VSer::constant(zero);
+        for (dst, src) in out.a.iter_mut().zip(&v.a) {
+            for i in 0..=tr.s() {
+                dst.set(i, 0, of(src, i));
+            }
+        }
+        out
+    };
+    let normals = [
+        in_sigma(&n[0], &|c, i| c.at(i, 0)),
+        in_sigma(&n[1], &|c, i| c.at(i, 0)),
+    ];
+    let mut shifts = Vec::with_capacity(2);
+    for (i, ni) in normals.iter().enumerate() {
+        let j = 1 - i;
+        let (Some(nj), Some(fi), Some(fj)) = (normals.get(j), f.get(i), f.get(j)) else {
+            continue;
+        };
+        // c_i0 - c_i1 + c_i2 - F_j
+        let mut back = VSer::constant(zero);
+        for ((dst, ci), cj) in back.a.iter_mut().zip(&fi.a).zip(&fj.a) {
+            for si in 0..=tr.s() {
+                dst.set(
+                    si,
+                    0,
+                    ci.at(si, 0) - ci.at(si, 1) + ci.at(si, TOP) - cj.at(si, 0),
+                );
+            }
+        }
+        let cos = ni.dot(nj, sigma);
+        let d = nj.sub(&ni.times(&cos, sigma), sigma);
+        let d2 = Ser::constant(T::of(1.0)).sub(&cos.mul(&cos, sigma), sigma);
+        let inv = d2.inv_sqrt(sigma)?;
+        let mu = nj.dot(&back, sigma).mul(&inv.mul(&inv, sigma), sigma);
+        shifts.push((i, d.times(&mu, sigma)));
+    }
+    for (i, shift) in shifts {
+        let Some(fi) = f.get_mut(i) else { continue };
+        for (fc, sc) in fi.a.iter_mut().zip(&shift.a) {
+            for si in 0..=tr.s() {
+                fc.set(si, TOP, fc.at(si, TOP) - sc.at(si, 0));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// First-order dual number `c0 + c1 eps` (`Trunc(0, 1)` on the stack, zero heap
@@ -2913,7 +3013,7 @@ fn solve_station_body(
         (f, v, n)
     };
     let curves = StationCurves { c: f, n };
-    gn_top_jets(opts.top, tr, &n, &mut f);
+    gn_top_jets(opts.top, tr, &n, &mut f)?;
     let zero = V3 {
         x: 0.0,
         y: 0.0,
@@ -4501,10 +4601,10 @@ mod tests {
             inc.evaluate_final(&sx, tr, need_top).unwrap();
             let (mut got_f, got_v, got_n) = inc.into_fv(tr, need_top);
             if let Some(nrm) = got_n {
-                gn_top_jets(n, tr, &nrm, &mut got_f);
+                gn_top_jets(n, tr, &nrm, &mut got_f).unwrap();
             }
             let (_, mut want_f, want_v, want_n) = gn_evaluate_vn(&sys, &sx, tr).unwrap();
-            gn_top_jets(n, tr, &want_n, &mut want_f);
+            gn_top_jets(n, tr, &want_n, &mut want_f).unwrap();
             assert_eq!(got_f, want_f);
             assert_eq!(got_v, want_v);
         }
