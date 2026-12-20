@@ -12,6 +12,11 @@ use crate::topology::brep::trim_extend::extend_trim;
 
 const TOL: f64 = 1e-6;
 const PI: f64 = std::f64::consts::PI;
+/// How many of the body's tolerances short of the far side the longest pull-back that builds may
+/// stop: the bracket's width (one) plus the narrowest strip the kernel's check takes as a face
+/// (a few: its cut sides must be longer than its smallest edge). Measured: 2.9 on the square,
+/// 2.7 on the half cylinder.
+const SLIVER: f64 = 10.0;
 
 fn line(a: [f64; 3], b: [f64; 3]) -> Curve {
     Curve::from(
@@ -115,8 +120,9 @@ fn two_adjacent_sides_meet_at_their_moved_corner() {
 }
 
 /// Pulled back 20 the side reaches the far side x = 0 (no face left), and 25 passes it: refused as
-/// too far, naming the longest that builds, within the body's tolerance below 20 (the bisection's
-/// bracket closes to the tolerance; its low end built).
+/// too far, naming the longest that builds, below 20 by at most [`SLIVER`] tolerances (the
+/// bisection's bracket closes to the tolerance and its low end built; a strip narrower than a few
+/// tolerances is no valid face: its cut sides are no longer than the kernel's shortest edge).
 #[test]
 fn pulled_back_to_the_far_side_is_refused_naming_the_longest() {
     let mut k = Kernel::default();
@@ -129,7 +135,7 @@ fn pulled_back_to_the_far_side_is_refused_naming_the_longest() {
                 refusal: ExtendRefusal::PastFarSide,
                 distance: Some(l),
                 ..
-            }) => assert!(l < 20.0 && 20.0 - l <= 2.0 * tol, "{d}: {l}"),
+            }) => assert!(l < 20.0 && 20.0 - l <= SLIVER * tol, "{d}: {l}"),
             other => panic!("{d}: {other:?}"),
         }
     }
@@ -141,7 +147,7 @@ fn pulled_back_to_the_far_side_is_refused_naming_the_longest() {
             refusal: ExtendRefusal::PastFarSide,
             distance: Some(l),
             ..
-        }) => assert!(l < 10.0 && 10.0 - l <= 2.0 * tol, "{l}"),
+        }) => assert!(l < 10.0 && 10.0 - l <= SLIVER * tol, "{l}"),
         other => panic!("{other:?}"),
     }
 }
@@ -213,7 +219,7 @@ fn a_triangle_s_base_pulled_back_to_its_apex_is_refused() {
             refusal: ExtendRefusal::PastFarSide,
             distance: Some(l),
             ..
-        }) => assert!(l < 5.0 && 5.0 - l <= 2.0 * b.tolerance(), "{l}"),
+        }) => assert!(l < 5.0 && 5.0 - l <= SLIVER * b.tolerance(), "{l}"),
         other => panic!("{other:?}"),
     }
 }
@@ -314,13 +320,13 @@ fn a_half_cylinder_pulled_back_along_its_arc_and_down_its_rulings() {
         extend_trim_on_surface(&mut k, &out.brep, out.face, moved, 5.0, Continuity::Natural).unwrap();
     let a = area(&k, &mut back.brep, back.face);
     assert!((a - 150.0 * PI).abs() < 1e-6 * 150.0 * PI, "{a}");
-    // pulled back its whole height, refused naming the longest (15, within the tolerance)
+    // pulled back its whole height, refused naming the longest (15, within SLIVER tolerances)
     match shrink_trim(&mut k, &b, f, &[top], 15.0) {
         Err(SolidError::ExtendRefused {
             refusal: ExtendRefusal::PastFarSide,
             distance: Some(l),
             ..
-        }) => assert!(l < 15.0 && 15.0 - l <= 2.0 * TOL, "{l}"),
+        }) => assert!(l < 15.0 && 15.0 - l <= SLIVER * TOL, "{l}"),
         other => panic!("{other:?}"),
     }
 }

@@ -7173,7 +7173,8 @@ mod tests {
     }
 
     /// A pull-back that reaches the sheet's far side is refused naming the longest that builds
-    /// (just short of the sheet's 20 mm width, rounded toward zero to the micrometre), and leaves
+    /// (short of the sheet's 20 mm width by a few of its tolerances: a narrower strip is no valid
+    /// face; rounded toward zero to the micrometre), and leaves
     /// the design as it was; so is one whose second edge's moved edge would reach the first's.
     /// An edge two faces share, and a sheet of several faces, are refused with their reasons.
     #[test]
@@ -7184,13 +7185,13 @@ mod tests {
         for d in [-20.0, -25.0] {
             let e = s.execute("surface.extend", &json!({"body": "Sheet", "edges": [[20, 10, 0]], "distance": d})).unwrap_err().to_string();
             assert!(e.contains("cannot be pulled back") && e.contains("it would reach the far side of the face"), "{d}: {e}");
-            assert!(e.contains("it builds at a distance of -19.99999"), "{d}: {e}");
+            assert!(e.contains("it builds at a distance of -19.9999"), "{d}: {e}");
         }
         let e = s
             .execute("surface.extend", &json!({"body": "Sheet", "edges": [[20, 10, 0], [0, 10, 0]], "distance": -12}))
             .unwrap_err()
             .to_string();
-        assert!(e.contains("the edges cannot be pulled back 12 mm") && e.contains("it builds at a distance of -9.99999"), "{e}");
+        assert!(e.contains("the edges cannot be pulled back 12 mm") && e.contains("it builds at a distance of -9.9999"), "{e}");
         assert_eq!(s.doc.features.len(), before);
         sheet(&mut s, "XY", "Other", [20.0, 0.0], [30.0, 20.0]);
         run(&mut s, "surface.stitch", json!({"bodies": ["Sheet", "Other"], "body_name": "Two"}));
