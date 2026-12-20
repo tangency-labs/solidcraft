@@ -29850,12 +29850,17 @@ fn replay_planned(
                         // on the floor: the re-probed start is taken only when the spot lies on a face
                         // in the model before the hole, or the start was found by going on along the
                         // drilling direction, that is, when the spot is on or above the hole's entry face.
-                        let at = if reprobe_own_bore && (at - moved_spot).dot(d) > own_bore_eps && starts_on_own_bore(st, src, at, hole_scope(src)) {
+                        let at = if reprobe_own_bore
+                            && kernel::affine::distance_along(moved_spot.into(), d.into(), at.into()) > own_bore_eps
+                            && starts_on_own_bore(st, src, at, hole_scope(src))
+                        {
                             inputs
                                 .before(sources, src)
                                 .map(|before| hole_on_surface_hit(before, moved_spot, d, hole_scope(src), from_inside))
                                 .ok()
-                                .filter(|&(first, on_face)| on_face || (first - moved_spot).dot(d) > own_bore_eps)
+                                .filter(|&(first, on_face)| {
+                                    on_face || kernel::affine::distance_along(moved_spot.into(), d.into(), first.into()) > own_bore_eps
+                                })
                                 .map_or(at, |(first, _)| first)
                         } else {
                             at
