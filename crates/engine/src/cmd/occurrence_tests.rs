@@ -453,6 +453,20 @@ fn body_and_component_renames_keep_hidden_copies_through_history() {
 }
 
 #[test]
+fn a_component_rename_keeps_a_locked_copy_locked() {
+    let mut s = Session::default();
+    let (component, first) = created(&mut s, "Knob");
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Knob"}));
+    let second = run(&mut s, "occurrence.copy", json!({"component": component, "translate": [20, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let name = |s: &Session, path: &[u64]| s.occurrence_placement(path).unwrap().bodies[0].world.clone();
+    let copy = name(&s, &[second]);
+    s.visibility.locked_bodies.push(copy);
+    run(&mut s, "component.rename", json!({"component": component, "name": "Dial"}));
+    assert_eq!(s.visibility.locked_bodies, [name(&s, &[second])], "the copy is still locked, under its new name");
+    assert!(!s.visibility.locked_bodies.contains(&name(&s, &[first])), "the first copy was never locked");
+}
+
+#[test]
 fn renaming_a_parent_preserves_hidden_nested_copies_with_ambiguous_labels() {
     let mut s = Session::default();
     let (parent, first_parent) = created(&mut s, "Assembly");
