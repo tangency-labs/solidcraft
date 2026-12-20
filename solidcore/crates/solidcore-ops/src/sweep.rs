@@ -2399,7 +2399,7 @@ pub fn loft_with(
         align_circle_seams: options.align_circle_seams,
         ..SkinStarts::default()
     };
-    skinned_loft(sections, degree, cap, [LoftLeave::default(); 2], starts)
+    skinned_loft(sections, degree, cap, [SkinEnd::Free; 2], starts)
 }
 
 /// How a loft leaves its first section and arrives at its last, against the loft with no
@@ -2469,6 +2469,14 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
         SweepFailure::LoftEndFolds { .. } => {
             "the loft's walls may fold with the angle and strength at the last section: lower the strength or the angle"
         }
+        SweepFailure::LoftClosedSections { .. } => "a closed loft needs three sections or more",
+        SweepFailure::LoftClosedWithEnds => "a closed loft has no ends, so it takes no end condition",
+        SweepFailure::LoftClosedFacesBack => {
+            "the closed loft's last section faces back from its first, so the loft would fold where it closes"
+        }
+        SweepFailure::LoftClosedWeights => {
+            "the closed loft's weights through the sections are not all above 0"
+        }
         _ => return None,
     };
     Some(Error::Refused {
@@ -2497,22 +2505,48 @@ pub fn loft_leaving(
     cap: bool,
     leaves: [LoftLeave; 2],
 ) -> Result<Body> {
-    skinned_loft(sections, degree, cap, leaves, SkinStarts::MATCHED)
+    skinned_loft(
+        sections,
+        degree,
+        cap,
+        leave_ends(leaves),
+        SkinStarts::MATCHED,
+    )
 }
 
-/// The skin of [`loft`], [`loft_with`] and [`loft_leaving`], its sections started as `starts`
-/// says.
+/// A skin through `sections` that closes back onto the first one (tangency-labs/solidcraft#34056):
+/// periodic across the sections, cubic and curvature-continuous through every section and the
+/// first again, with no start and no end (the kernel's `sweep::skin_closed`). The sections are
+/// started and paired as [`loft`] starts them; the closing step pairs the last section's curves
+/// with the first's. With `cap` the closed shell is a solid (a ring through closed sections),
+/// without it a closed sheet.
+///
+/// # Errors
+/// [`Error::Argument`] for a section or number refused; [`Error::Refused`] for fewer than three
+/// sections, a last section that faces back from the first, or interpolated weights not all
+/// above 0; the kernel's status; [`Error::Empty`], [`Error::NotSolid`].
+pub fn loft_closed(sections: &[Vec<Curve>], cap: bool) -> Result<Body> {
+    skinned_loft(
+        sections,
+        3,
+        cap,
+        [SkinEnd::Closed; 2],
+        SkinStarts::default(),
+    )
+}
+
+/// The skin of [`loft`], [`loft_with`] and [`loft_leaving`] (and of [`loft_closed`], with closed
+/// `ends`), its sections started as `starts` says.
 fn skinned_loft(
     sections: &[Vec<Curve>],
     degree: u32,
     cap: bool,
-    leaves: [LoftLeave; 2],
+    ends: [SkinEnd; 2],
     starts: SkinStarts,
 ) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES || !(1..=3).contains(&degree) {
         return Err(Error::Argument);
     }
-    let ends = leave_ends(leaves);
     let all: Vec<Curve> = sections.iter().flatten().cloned().collect();
     making("loft", |k| {
         let made = parsed!(parse(k, &all));
@@ -2749,6 +2783,15 @@ type Traced = Option<Vec<(FaceId, Vec<usize>)>>;
 /// kernel's status; [`Error::Empty`].
 pub fn loft_sheet(sections: &[Vec<Curve>], degree: u32) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
     skinned_sheet(sections, degree, [SkinEnd::Free; 2], SkinStarts::default())
+}
+
+/// [`loft_sheet`] closed back onto its first section, as [`loft_closed`] closes a loft: a sheet
+/// periodic across the sections, with the sources [`loft_sheet`] gives.
+///
+/// # Errors
+/// As [`loft_sheet`]; [`Error::Refused`] as [`loft_closed`].
+pub fn loft_sheet_closed(sections: &[Vec<Curve>]) -> Result<(Body, Option<Vec<Vec<usize>>>)> {
+    skinned_sheet(sections, 3, [SkinEnd::Closed; 2], SkinStarts::default())
 }
 
 /// [`loft_sheet`] through sections matched and started alike, leaving its first section and

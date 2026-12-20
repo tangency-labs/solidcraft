@@ -96,6 +96,7 @@ use crate::sweep::skin_ends::{
     end_tangents_of, leave_regular, leaves_of, skinned_surface_leaving,
     skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
 };
+use crate::sweep::skin_closed::skinned_surface_closed;
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
 
@@ -1016,6 +1017,11 @@ impl PrimitiveCreation {
         self.init_entity_maps();
         new_faces.clear();
         let _ = target(self, brep)?;
+        // Not upstream (#34056): a closed skin has no ends, so both are closed or neither.
+        let closed = ends.contains(&SkinEnd::Closed);
+        if closed && ends != [SkinEnd::Closed; 2] {
+            return Err(SolidError::sweep(OP, SweepFailure::LoftClosedWithEnds));
+        }
         let mut skin_curves = Vec::new();
         let mut layers = Vec::new();
         let mut layer_count = 0;
@@ -1177,6 +1183,21 @@ impl PrimitiveCreation {
             previous_loops = current_loops;
             previous_circles = current_circles;
         }
+        // Not upstream (#34056): the closing step, from the last section back to the first, is
+        // judged as each step was: a section facing back from the one before is turned round,
+        // but the first section is paired with the second as given, so a last section that
+        // faces back from it would fold the skin where it closes.
+        if closed {
+            if let (Some((last, last_normal)), Some(Some((first, first_normal)))) =
+                (previous_section, section_planes.first().copied())
+            {
+                let step = first - last;
+                let (before, after) = (last_normal.dot(step), first_normal.dot(step));
+                if (before < 0.0 && after > 0.0) || (before > 0.0 && after < 0.0) {
+                    return Err(SolidError::sweep(OP, SweepFailure::LoftClosedFacesBack));
+                }
+            }
+        }
         if faces.is_empty() {
             skin_curves.extend_from_slice(profiles);
             layer_count = 1;
@@ -1196,7 +1217,7 @@ impl PrimitiveCreation {
         let want_maps = untraced.is_none();
         // Not upstream: the directions square ends leave along, every layer alike. Free ends
         // ask nothing of the sections.
-        let end_tangents = if ends == [SkinEnd::Free; 2] {
+        let end_tangents = if ends == [SkinEnd::Free; 2] || closed {
             [None, None]
         } else {
             // (not upstream) the end sections and their neighbours with their integrated
@@ -1241,6 +1262,10 @@ impl PrimitiveCreation {
         let can_certify_wall = layer_count == 1 && leaves.is_none();
         // Each layer's skin at chord-length parameters, as upstream.
         let skin = |k: &crate::kernel::Kernel, curves: &[BSplineCurve], params: Option<&[f64]>| {
+            // Not upstream (#34056): closed, periodic across the sections at its own parameters.
+            if closed {
+                return skinned_surface_closed(curves, want_maps);
+            }
             if end_tangents.iter().any(Option::is_some) {
                 return skinned_surface_with_end_tangents(
                     curves,
@@ -1290,6 +1315,10 @@ impl PrimitiveCreation {
         // (an end the caller conditions keeps its condition, on upstream's compatible sections)
         let free_ends = end_tangents.iter().all(Option::is_none) && leaves.is_none();
         let plan = (|| -> Result<SkinPlan<_>> {
+            // (a closed skin's parameters are its closed chain's: no other plan)
+            if closed {
+                return Ok(SkinPlan::ChordLength);
+            }
             let Some(planes) = SectionPlanes::of(&*a, faces)? else {
                 return Ok(SkinPlan::ChordLength);
             };

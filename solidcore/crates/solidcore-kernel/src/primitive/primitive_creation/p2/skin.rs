@@ -339,6 +339,11 @@ fn skin_with_scratch(
     starts: SkinStarts,
     trace: Option<&mut SkinTrace>,
 ) -> Result<()> {
+    // Not upstream (#34056): a closed skin has no ends to cap; its walls close on themselves,
+    // and the stitch below closes the shell (a solid where the caller asked for one).
+    if ends == [SkinEnd::Closed; 2] {
+        cap_ends = false;
+    }
     // Loop provenance is needed for wall construction even without a sources request.
     let mut local_trace = SkinTrace::default();
     let mut trace = Some(trace.unwrap_or(&mut local_trace));

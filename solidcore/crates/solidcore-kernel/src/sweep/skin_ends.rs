@@ -260,6 +260,10 @@ pub enum SkinEnd {
     /// default leave), cubic across the sections ([`skin_leaving`]); with every leave the
     /// default the skin is the free one.
     Leave(Leave),
+    /// No end: the skin closes back onto its first section, periodic across the sections
+    /// ([`crate::sweep::skin_closed`]). Both ends or neither: a closed end beside any other is
+    /// refused.
+    Closed,
 }
 
 /// The end tangents `ends` ask for of a skin whose sections lie on planes: `sections` each
@@ -296,7 +300,7 @@ pub(crate) fn end_tangents_of(
                 weight,
                 order,
             } => (weight, order, angle),
-            SkinEnd::Free | SkinEnd::Leave(_) => return Ok(None),
+            SkinEnd::Free | SkinEnd::Leave(_) | SkinEnd::Closed => return Ok(None),
         };
         let (centre, normal) = plane(at)?;
         let (other, _) = plane(beside)?;
@@ -351,7 +355,7 @@ pub(crate) fn leaves_of(ends: [SkinEnd; 2]) -> Result<Option<[Leave; 2]>> {
         match end {
             SkinEnd::Leave(l) => *slot = l,
             SkinEnd::Free => {}
-            SkinEnd::Square { .. } | SkinEnd::Drafted { .. } => {
+            SkinEnd::Square { .. } | SkinEnd::Drafted { .. } | SkinEnd::Closed => {
                 return Err(SolidError::invalid_input(
                     "sweep::skin_ends::leaves_of",
                     "an end square to its section beside an end with an angle or strength",
@@ -460,7 +464,7 @@ pub(crate) fn skinned_surface_leaving(
 /// sections within a thousandth of the range to one value and keeps the control points: every
 /// such section changes shape (by 33 µm on the six ellipses of #15863), and the skin passes
 /// through the changed sections. The union keeps short spans that upstream's tolerance merges.
-fn prepared(
+pub(crate) fn prepared(
     cur: &mut [Curve],
     params: Option<&[f64]>,
     maps: Option<&mut [Option<KnotMap>]>,
