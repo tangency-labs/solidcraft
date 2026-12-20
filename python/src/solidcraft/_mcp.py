@@ -127,8 +127,10 @@ def locate_cli(pinned: bool = False) -> tuple[str, str]:
 
 
 def find_cli(pinned: bool = False) -> str:
-    """The path to the ``solidcraft-cli`` to run (``locate_cli``'s order); may download it
-    the first time. Pass ``pinned=True`` to always use this package's own version."""
+    """The ``solidcraft-cli`` to run (``locate_cli``'s order); may download it the first time.
+    A bare ``SOLIDCRAFT_CLI`` command name is returned as set (resolve it with ``shutil.which``
+    before opening or statting it). Pass ``pinned=True`` to always return the file path of this
+    package's own version."""
     return locate_cli(pinned=pinned)[0]
 
 
