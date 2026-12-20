@@ -35,6 +35,7 @@ pub(super) fn recompute(s: &Session, definition: &mut Definition, component: u64
     Ok(())
 }
 pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
+    super::keeps_net(s)?;
     let args: params::Pipe = parse(p)?;
     if s.active_sketch.is_some() {
         return Err(error("finish the sketch before creating a Form Pipe"));
