@@ -143,22 +143,39 @@ pub fn arc_between(arc: &Seg2, a: Vec2, b: Vec2) -> Option<Seg2> {
     else {
         return None;
     };
+    let turn = std::f64::consts::TAU;
+    if !(center.x.is_finite()
+        && center.y.is_finite()
+        && start.is_finite()
+        && sweep.is_finite()
+        && sweep != 0.0
+        && sweep.abs() < turn
+        && a.x.is_finite()
+        && a.y.is_finite()
+        && b.x.is_finite()
+        && b.y.is_finite()
+        && a != center
+        && b != center)
+    {
+        return None;
+    }
     let s0 = (a.y - center.y).det_atan2(a.x - center.x);
     let s1 = (b.y - center.y).det_atan2(b.x - center.x);
-    let turn = std::f64::consts::TAU;
-    let mut sw = (s1 - s0).rem_euclid(turn);
-    if sweep < 0.0 {
-        sw -= turn;
-    }
-    // A cut that turned the arc round runs over the other side of the circle: its middle is
-    // opposite the arc's. A long arc cut much shorter keeps its middle on the arc's side, so the
-    // change in sweep alone is no test (an arc of TAU - 0.4 cut to 1.25 is right).
-    let middle_turn = (s0 + sw / 2.0) - (start + sweep / 2.0);
-    (sw.abs() > 1e-9 && sw.abs() < turn && middle_turn.det_cos() > 0.0).then_some(Seg2::Arc {
+    // Measure angles along the arc's direction from the middle of the unused exterior gap
+    // (opposite the arc's midpoint) into [0, TAU). The original arc occupies
+    // [PI - |sweep|/2, PI + |sweep|/2], so any valid trim or extension that does not cross
+    // the gap's middle keeps t0 < t1, while reversing the endpoints gives t0 > t1 instead of
+    // wrapping to nearly a full circle.
+    let sign = sweep.signum();
+    let gap_mid = start + sweep * 0.5 + std::f64::consts::PI;
+    let t0 = ((s0 - gap_mid) * sign).rem_euclid(turn);
+    let t1 = ((s1 - gap_mid) * sign).rem_euclid(turn);
+    let span = t1 - t0;
+    (span > 1e-9 && span < turn).then_some(Seg2::Arc {
         center,
         radius,
         start: s0,
-        sweep: sw,
+        sweep: sign * span,
     })
 }
 
@@ -498,5 +515,79 @@ mod tests {
         assert!(arc_between(&moved, a, a).is_none());
         let line = Seg2::Line { a, b };
         assert!(arc_between(&line, a, b).is_none());
+    }
+
+    #[test]
+    fn arc_between_keeps_asymmetric_sub_arcs_and_rejects_reversed_near_zero_cuts() {
+        let pt = |angle: f64| Vec2::new(angle.det_cos(), angle.det_sin());
+        let o = Vec2::new(0.0, 0.0);
+        // 240° CCW arc trimmed asymmetrically to [0°, 40°] and [200°, 240°].
+        let wide_ccw = Seg2::Arc {
+            center: o,
+            radius: 1.0,
+            start: 0.0,
+            sweep: 240.0_f64.to_radians(),
+        };
+        let Some(Seg2::Arc { sweep: s_first, .. }) =
+            arc_between(&wide_ccw, pt(0.0), pt(40.0_f64.to_radians()))
+        else {
+            panic!("first 40° sub-arc of 240° CCW arc must be kept");
+        };
+        assert!((s_first - 40.0_f64.to_radians()).abs() < 1e-12, "{s_first}");
+        let Some(Seg2::Arc { sweep: s_last, .. }) = arc_between(
+            &wide_ccw,
+            pt(200.0_f64.to_radians()),
+            pt(240.0_f64.to_radians()),
+        ) else {
+            panic!("last 40° sub-arc of 240° CCW arc must be kept");
+        };
+        assert!((s_last - 40.0_f64.to_radians()).abs() < 1e-12, "{s_last}");
+        assert!(arc_between(&wide_ccw, pt(40.0_f64.to_radians()), pt(0.0)).is_none());
+
+        // 240° CW arc trimmed asymmetrically to [0°, -40°].
+        let wide_cw = Seg2::Arc {
+            center: o,
+            radius: 1.0,
+            start: 0.0,
+            sweep: -240.0_f64.to_radians(),
+        };
+        let Some(Seg2::Arc { sweep: s_cw, .. }) =
+            arc_between(&wide_cw, pt(0.0), pt(-40.0_f64.to_radians()))
+        else {
+            panic!("first 40° sub-arc of 240° CW arc must be kept");
+        };
+        assert!((s_cw + 40.0_f64.to_radians()).abs() < 1e-12, "{s_cw}");
+        assert!(arc_between(&wide_cw, pt(-40.0_f64.to_radians()), pt(0.0)).is_none());
+
+        // Slightly reversed near-zero cut near the start of a long arc must be rejected.
+        let long_arc = Seg2::Arc {
+            center: o,
+            radius: 1.0,
+            start: 0.0,
+            sweep: 4.0,
+        };
+        assert!(arc_between(&long_arc, pt(0.1), pt(0.1 - 1e-12)).is_none());
+
+        // Extension past original endpoints of a 90° arc.
+        let quarter = Seg2::Arc {
+            center: o,
+            radius: 1.0,
+            start: 0.0,
+            sweep: std::f64::consts::FRAC_PI_2,
+        };
+        let Some(Seg2::Arc { sweep: s_ext, .. }) = arc_between(
+            &quarter,
+            pt(-15.0_f64.to_radians()),
+            pt(105.0_f64.to_radians()),
+        ) else {
+            panic!("extended arc must be kept");
+        };
+        assert!((s_ext - 120.0_f64.to_radians()).abs() < 1e-12, "{s_ext}");
+        assert!(arc_between(
+            &quarter,
+            pt(105.0_f64.to_radians()),
+            pt(-15.0_f64.to_radians())
+        )
+        .is_none());
     }
 }
