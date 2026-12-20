@@ -516,6 +516,12 @@ mod tests {
             assert!(app.messages.iter().all(|m| !m.text.contains("must be an id or a name")));
         }
         app.session.selection.clear();
+        // Standard Parts looks the library over first, and Insert Part opens on the part picked
+        // there (`parts_gallery`).
+        app.start("parts.library");
+        assert!(app.parts_gallery.open, "the gallery, not the dialog, comes first");
+        app.parts_gallery.open = false;
+        app.parts_pick = Some(crate::parts_gallery::Pick { family: "hex_nut".into(), size: None, grade: None });
         app.start("parts.library");
         assert!(matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Part(_))));
 
@@ -584,6 +590,8 @@ mod tests {
             ("washer_gost", "M6", None),
             ("washer_large_gost", "M6", None),
             ("dowel_pin_gost", "6", Some(20.0)),
+            ("hex_nut_thin", "M6", None),
+            ("parallel_pin_unhardened", "2", Some(10.0)),
             ("hex_cap_screw_inch", "1/2-13 UNC", Some(2.0 * 25.4)),
             ("hex_nut_inch", "1/2-13 UNC", None),
             ("washer_sae", "1/2", None),

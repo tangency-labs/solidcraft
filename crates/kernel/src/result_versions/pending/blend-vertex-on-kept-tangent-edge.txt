@@ -1,0 +1,1 @@
+blend: a fillet run-out fill's vertex on an edge whose faces stay and are tangent (the local operation's kept tangent edge) is that edge's crossing with the moved face's new edge, and a closed edge through it starts there (#34027)
