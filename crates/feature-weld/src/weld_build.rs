@@ -452,6 +452,13 @@ impl std::fmt::Display for WeldNotice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Fillet(n) => match n {
+                FilletNotice::ConvexBuiltFlat => {
+                    write!(f, "a convex face was asked on a joint whose bead can only be flat there (the inside of a curved face): it is built flat")
+                }
+                FilletNotice::SectionsJoined { numbers: [a, b] } => write!(f, "lengths {a} and {b} of the row overlap: they are built as one"),
+                FilletNotice::SectionNotInRow { number } => {
+                    write!(f, "length {number} of the row is set on its own, but the row has fewer lengths: the edit is kept, not built")
+                }
                 FilletNotice::OtherSideIsAnotherEdge { joint } => {
                     write!(f, "joint {joint} was picked as a solid's edge: its other side is another edge, so the bead lies on the side picked")
                 }
@@ -542,6 +549,11 @@ impl std::fmt::Display for WeldNotice {
             },
             Self::Stake(n) => match n {
                 StakeNotice::Moved { by } => write!(f, "the line was moved {by:.2} mm onto the web's middle"),
+                StakeNotice::OneHalf => write!(
+                    f,
+                    "the two clicks lie so nearly opposite each other on the round web that either half is as near: the weld runs the half \
+                     counterclockwise as seen from the top sheet"
+                ),
                 StakeNotice::Gap { gap } => {
                     write!(f, "the web stands {gap:.2} mm under the top sheet at the start: the zone bridges it")
                 }
@@ -572,8 +584,15 @@ impl std::fmt::Display for WeldNotice {
                             "the path turns a corner at joint {joint} by {degrees:.1}°: the cap rounds the corner on its outer side, \
                              leaving the plates' corner bare"
                         ),
+                        EdgeCorner::Round => write!(
+                            f,
+                            "the path turns a corner at joint {joint} by {degrees:.1}°: the cap is bent round the corner, its outside \
+                             an arc as wide as the cap"
+                        ),
                     }
                 }
+                // where a corner is, for the Weld panel to draw: no words of its own
+                EdgeNotice::Corner { .. } => Ok(()),
                 EdgeNotice::Step { by, outside } => match outside {
                     Some(source) => {
                         write!(f, "the plates' ends lie {by:.2} mm apart: the cap stands on the lowest and fills the step, past {source}'s limit")
@@ -639,6 +658,9 @@ impl std::fmt::Display for WeldNotice {
                 }
             }
             Self::SpansNotShown => write!(f, "the weld saves intermittent lengths, which only a fillet builds for now: it is built whole"),
+            // the weld tool's words; the notices it draws or lists (a path's length and course,
+            // its corners, its passes and lengths) have none
+            other => other.text().map_or(Ok(()), |text| f.write_str(&text)),
         }
     }
 }
@@ -7893,8 +7915,8 @@ fn spot_stack(top: usize, face: usize, named_sheets: &[usize], at: [f64; 3], par
         let mut hits: Vec<(f64, usize)> = Vec::new();
         for i in (0..parts.len()).filter(|&i| i != top) {
             // a part the kernel casts no ray through (a mesh body) is no sheet of the stack
-            let Ok(hits) = parts[i].1.face_hits_by_ray(at, inward) else { continue };
-            let near = hits.into_iter().map(|h| h.distance).min_by(f64::total_cmp);
+            let Ok(found) = parts[i].1.face_hits_by_ray(at, inward) else { continue };
+            let near = found.into_iter().map(|h| h.distance).min_by(f64::total_cmp);
             if let Some(d) = near
                 && d <= STACK_REACH
             {

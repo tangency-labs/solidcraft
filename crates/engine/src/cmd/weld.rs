@@ -449,7 +449,7 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
                     if let Some(alone) = notices.iter().find(|n| matches!(n, solidcraft_doc::weld_build::WeldNotice::SpotJoinsNothing { .. })) {
                         (entry.status, entry.why) = (WeldStatusKind::Failed, alone.text());
                     }
-                    entry.notices = notices.iter().map(ToString::to_string).collect();
+                    entry.notices = notices.iter().map(ToString::to_string).filter(|t| !t.is_empty()).collect();
                     entry.notes = notices
                         .iter()
                         .filter_map(solidcraft_doc::weld_build::WeldNotice::told)
