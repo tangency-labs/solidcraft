@@ -634,7 +634,9 @@ fn read_at<'a>(
                 let source = match provenance {
                     Ok(source) => source,
                     Err(why) if left_out.contains(&f) => {
-                        solid.notes.push(format!("face #{f} not imported: excluded while recovering the remaining faces; provenance could not be resolved: {why}"));
+                        solid.notes.push(format!(
+                            "face #{f} not imported: excluded while recovering the remaining faces; provenance could not be resolved: {why}"
+                        ));
                         continue;
                     }
                     Err(why) => return Err(why),
