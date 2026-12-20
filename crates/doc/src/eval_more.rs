@@ -92,6 +92,17 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     if old.same_content(&b.body) {
                         return true;
                     }
+                    // A changed face count or material volume rules out a no-op without
+                    // another boolean. Only ambiguous rebuilt bodies need the exact difference.
+                    if old.face_count() != b.body.face_count() {
+                        return false;
+                    }
+                    let Some((was, now)) = old.volume_at(0.0).zip(b.body.volume_at(0.0)) else {
+                        return false;
+                    };
+                    if !was.is_finite() || !now.is_finite() || (was - now).abs() > 1e-9 * was.abs().max(now.abs()).max(1.0) {
+                        return false;
+                    }
                     let (larger, smaller) = if *deboss { (old, &b.body) } else { (&b.body, old) };
                     matches!(kernel::boolean(larger, smaller, BoolOp::Cut), Ok(None))
                 });

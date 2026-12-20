@@ -6029,11 +6029,25 @@ fn an_emboss_enclosed_by_a_cylinder_warns_without_refusing() {
 }
 
 #[test]
-fn an_emboss_plane_crossing_the_cylinder_axis_names_the_orientation() {
+fn an_emboss_plane_crossing_the_cylinder_axis_still_builds_on_a_target_face() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 100, "height": 300, "base": [0, 0, -150]}));
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     run(&mut s, "sketch.line", json!({"points": [[-20, -7], [20, -7], [20, 7], [-20, 7]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = volume(&mut s);
+    let reply = run(&mut s, "solid.emboss", json!({"sketch": "Sketch1", "depth": "1 mm", "face": [100, 0, 0]}));
+    assert!(reply["warning"].is_null(), "{reply}");
+    assert!(volume(&mut s) > before);
+}
+
+#[test]
+fn an_emboss_plane_crossing_the_cylinder_axis_names_the_orientation_when_too_wide() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 100, "height": 300, "base": [0, 0, -150]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    // Half-width 200 exceeds the radius: the profile cannot land on this wall.
+    run(&mut s, "sketch.line", json!({"points": [[-200, -7], [200, -7], [200, 7], [-200, 7]], "closed": true}));
     run(&mut s, "sketch.finish", json!({}));
     let error = s.execute("solid.emboss", &json!({"sketch": "Sketch1", "depth": "1 mm", "face": [100, 0, 0]})).unwrap_err().to_string();
     assert!(error.contains("sketch plane must face the selected wall") && error.contains("parallel to the axis"), "{error}");

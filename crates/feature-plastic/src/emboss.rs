@@ -241,9 +241,6 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
         let overlap = (d * 0.2).clamp(0.1, 2.0);
         let (lo, hi) = if depth > 0.0 { (-overlap, d) } else { (-d, overlap) };
         if let Some(Surf::Cylinder { o, a, r, convex }) = face_surf(body, face) {
-            if cad_geom::cylinder::plane_is_transverse(plane.normal().into(), a.into()) {
-                return Err(refuse("the sketch plane must face the selected wall: parallel to the axis and outside it"));
-            }
             // The prisms below reach at most the radius either side of the wall (further, they
             // would meet the ring's far side), so a deeper slab would be cut short.
             if d + overlap >= r {
@@ -318,6 +315,9 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
                 let reach = if convex == (depth > 0.0) { 1.0 } else { r_in / r };
                 let lands = |(t, h): (f64, f64)| (t - theta).abs() <= reach && on_wall((theta + (t - theta).det_asin(), h));
                 if !on_wall((theta, height)) || !corners.into_iter().all(|p| lands(laid(p))) {
+                    if cad_geom::cylinder::plane_is_transverse(plane.normal().into(), a.into()) {
+                        return Err(refuse("the sketch plane must face the selected wall: parallel to the axis and outside it"));
+                    }
                     return Err(refuse(NOT_FITTING));
                 }
                 let radial = radial0 * theta.det_cos() + tangent0 * theta.det_sin();
