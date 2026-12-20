@@ -728,7 +728,10 @@ pub fn end(app: &mut SolveApp) {
     if from.as_array().is_some_and(|f| !f.is_empty()) {
         params["from"] = from;
     }
-    let _ = app.run("joint.reach", params);
+    let result = app.run("joint.reach", params.clone());
+    // The reach is `continuous` like the frames, which the journal skips: the release is the
+    // drag's one command, so it is written down.
+    crate::issue_report::ticket::record_released(app, "joint.reach", &params, &result);
 }
 
 /// Let go of a drag with contact sets on: the design its frames reached on the copy becomes the
@@ -1448,7 +1451,10 @@ mod tests {
         let shown_y = shown_arm_reach(&h);
         assert!((shown_y - 60.0).abs() < 0.5, "the view shows the arm turned a quarter round: {shown_y}");
         let target = shown(&h).and_then(|sh| sh.last.as_ref().map(|l| l.1.to)).expect("a frame");
+        let reaches = |h: &Harness| h.app.issue_report.steps.iter().filter(|s| s["command"] == "joint.reach").count();
+        assert_eq!(reaches(&h), 0, "the frames of a drag are not steps");
         release(&mut h, b);
+        assert_eq!(reaches(&h), 1, "the release is written down once, as the drag's one command");
         assert!(h.app.session.drag_preview.is_none());
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
         assert!((shown_arm_reach(&h) - shown_y).abs() < 1e-6, "the design ends where the last frame showed it");

@@ -38,8 +38,9 @@ a larger body, unsampled face directions and very small geometric details remain
 
 A drive does not check every position of that even spacing. It goes from one checked position to the
 next as far as the pairs of the set allow: of each pair, how far one body moves against the other
-(the corners of its box, in the other's frame) may be the sampling step plus the gap between their
-boxes at the start of the stretch, and the joints may turn 10 degrees in all. A pair that does not
+(the corners of its box, in the other's frame) may be the gap between their boxes at the start of
+the stretch plus the sampling step, or plus what the pair moves in one even spacing where that is
+less, and the joints may turn 10 degrees in all. A pair that does not
 move against the other costs nothing, and pairs far apart need no fine positions. A stretch is
 judged through its middle too: where a joint turns back inside it, as a four-bar's rocker does at
 its dead point, it is cut there. Where a stretch ends with bodies passing into each other, the even
