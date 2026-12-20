@@ -517,6 +517,9 @@ pub(crate) fn paper_under(app: &SolveApp, at: Pos2) -> Option<(u64, Vec2)> {
 /// Fit Sheet: the sheet is framed again on the next frame.
 pub fn fit(app: &mut SolveApp) {
     app.drawing_workspace.page.fitted = None;
+    // Discard the previous wheel gesture's smoothing tail. Shared navigation still
+    // applies fresh wheel events and restores the user's smoothing choice at idle.
+    app.viewport.wheel_zoom_raw_until_idle = true;
 }
 
 /// Clear the selected view or cancel its drag.

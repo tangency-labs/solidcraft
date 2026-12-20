@@ -92,6 +92,13 @@ fn origin(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[Sh
     Some((view_at(objects, pointer, at)?, pointer))
 }
 
+// A mapped left drag has the same precedence as the Pan and Zoom tools. Orbit
+// can stay latched after leaving Design and must not suppress sheet edits.
+fn camera_drag(app: &SolveApp) -> bool {
+    use crate::viewport::NavMode;
+    [app.viewport.nav, app.viewport.primary_nav].into_iter().any(|mode| matches!(mode, Some(NavMode::Pan | NavMode::Zoom)))
+}
+
 pub(super) fn owns_drag(
     app: &SolveApp,
     response: &egui::Response,
@@ -105,7 +112,7 @@ pub(super) fn owns_drag(
     // With the Dimension tool in hand what is placed on the sheet still drags, as a sketch's
     // dimension text does; a view does not.
     let tool = drawing_workspace::placing_dimension(app);
-    !matches!(app.viewport.nav, Some(crate::viewport::NavMode::Pan | crate::viewport::NavMode::Zoom))
+    !camera_drag(app)
         && !drawing_workspace::placing_view(app)
         && !drawing_workspace::placing_note(app)
         && !drawing_workspace::placing_balloon(app)
@@ -359,7 +366,7 @@ impl Canvas<'_> {
             crate::tool_modifiers::selection_click(crate::tool_modifiers::Held::from_modifiers(mods), app.preferences.selection_shift_add_only);
         // The Dimension tool leaves what is placed on the sheet draggable, as the sketch's does.
         let tool = placing && drawing_workspace::placing_dimension(app);
-        let navigating = matches!(app.viewport.nav, Some(crate::viewport::NavMode::Pan | crate::viewport::NavMode::Zoom));
+        let navigating = camera_drag(app);
         if navigating {
             state.drag = None;
             state.region = None;

@@ -870,7 +870,7 @@ pub(crate) struct CameraInput {
 /// and orbit snapping. Every camera page calls this, so the mouse moves the camera the same way
 /// in every workspace (#1454). With `caps.pick` off nothing under the pointer is treated as
 /// selectable, so a press that would start a selection navigates as on empty space; with
-/// `caps.orbit` off, bindings that orbit do nothing and pan and zoom work as usual.
+/// `caps.orbit` off, orbit is suppressed. A drawing sheet uses the middle orbit drag to pan.
 pub(crate) fn handle(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::Response, caps: NavCaps) -> CameraInput {
     remember_selection_pivot(app);
     consume_middle_paste(app, ui, rect, resp);
@@ -1468,8 +1468,14 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // FreeCAD's Blender style pans when the left and right buttons are dragged together. The
     // Blender preset binds neither button to pan, so add the chord only in arcball mode.
     let left_right_pan = app.preferences.arcball_orbit && app.preferences.nav == "blender" && right_drag && primary_down && !middle && dragging;
-    let button_mode = if left_right_pan { Some(NavMode::Pan) } else { button_mode };
-    // Without orbit (a flat page), bindings that orbit do nothing.
+    // A sheet cannot turn. Use its otherwise idle middle orbit drag to move the page.
+    // Resolve the preset, modifiers and drag lock first, leaving chords, Zoom and Nothing intact.
+    let sheet_pan = !caps.orbit
+        && middle
+        && chord.is_none()
+        && button_mode == Some(NavMode::Orbit)
+        && (crate::drawing_workspace::active(app) || crate::workspace::sheet_scope(app));
+    let button_mode = if left_right_pan || sheet_pan { Some(NavMode::Pan) } else { button_mode };
     let allowed = |m: NavMode| caps.orbit || m != NavMode::Orbit;
     let motion = match toggled_hover {
         Some(p) => modifier_motion(app, ui, ui.is_enabled(), Some(p), mods, picking),
