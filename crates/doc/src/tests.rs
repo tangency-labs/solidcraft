@@ -10195,9 +10195,12 @@ fn joint_value_param_evaluation_hits_the_cache_with_the_joint_table_present() {
     for _ in 0..4 {
         assert!((doc.param_values().0["twice"].v - 10.0).abs() < 1e-9);
     }
-    assert_eq!(crate::expr::WORKED.with(std::cell::Cell::get), 1, "worked out once, then read from the cache");
+    // Adding the parameter worked them out for this joint table; the reads find that result.
+    assert_eq!(crate::expr::WORKED.with(std::cell::Cell::get), 0, "read from the cache");
     // Another value of the joint is a different key.
     doc.assembly.joints[0].values = vec![6.0];
     assert!((doc.param_values().0["twice"].v - 12.0).abs() < 1e-9);
-    assert_eq!(crate::expr::WORKED.with(std::cell::Cell::get), 2);
+    assert_eq!(crate::expr::WORKED.with(std::cell::Cell::get), 1);
+    assert!((doc.param_values().0["twice"].v - 12.0).abs() < 1e-9);
+    assert_eq!(crate::expr::WORKED.with(std::cell::Cell::get), 1);
 }
