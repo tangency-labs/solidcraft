@@ -331,12 +331,7 @@ fn mesh_body_minimum_radii(b: &solidcraft_doc::ModelBody, face: Option<u32>) -> 
 }
 
 fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
-    minimum_radius_with(
-        s,
-        p,
-        |body, at, reach| Ok(body.faces_within(at, reach)?),
-        |body, face| Ok(crate::kernel::face_min_radius(body, face)?),
-    )
+    minimum_radius_with(s, p, |body, at, reach| Ok(body.faces_within(at, reach)?), |body, face| Ok(crate::kernel::face_min_radius(body, face)?))
 }
 
 fn minimum_radius_with(

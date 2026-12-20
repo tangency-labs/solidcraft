@@ -439,16 +439,13 @@ fn min_radius_skips_a_failed_body_query_but_reports_it_when_no_face_wins() {
     let query = |body: &crate::kernel::Body, at, reach| {
         let call = calls.get();
         calls.set(call + 1);
-        if call.is_multiple_of(2) {
-            Err(crate::EngineError::Other("face at point: refused".into()))
-        } else {
-            Ok(body.faces_within(at, reach)?)
-        }
+        if call.is_multiple_of(2) { Err(crate::EngineError::Other("face at point: refused".into())) } else { Ok(body.faces_within(at, reach)?) }
     };
     let read = |body: &crate::kernel::Body, face| Ok(crate::kernel::face_min_radius(body, face)?);
     let r = super::minimum_radius_with(&mut s, &json!({"faces": [[23, 0, 2]]}), query, read).unwrap();
     assert_eq!(calls.get(), 2, "both visible bodies were queried");
-    assert_eq!(r["items"][0]["min_radius"], 3.0);
+    // The exact surface query evaluates curvature numerically; allow 1e-12 relative round-off.
+    assert!((r["items"][0]["min_radius"].as_f64().unwrap() - 3.0).abs() <= 3.0e-12, "{r}");
     let error = super::minimum_radius_with(&mut s, &json!({"faces": [[100, 0, 2]]}), query, read).unwrap_err();
     assert!(error.to_string().contains("face at point: refused"), "{error}");
 }
@@ -477,7 +474,8 @@ fn min_radius_a_refused_picked_face_keeps_the_other_picks_and_names_the_face() {
     assert!(r["items"][0]["min_radius"].is_null(), "{r}");
     let note = r["items"][0]["note"].as_str().unwrap();
     assert!(note.contains(":face") && note.contains("minimum radius: refused"), "{r}");
-    assert_eq!(r["items"][1]["min_radius"], 3.0);
+    // The exact surface query evaluates curvature numerically; allow 1e-12 relative round-off.
+    assert!((r["items"][1]["min_radius"].as_f64().unwrap() - 3.0).abs() <= 3.0e-12, "{r}");
     assert!(r["items"][1].get("note").is_none(), "{r}");
-    assert_eq!(r["min_radius"], 3.0);
+    assert_eq!(r["min_radius"], r["items"][1]["min_radius"]);
 }
