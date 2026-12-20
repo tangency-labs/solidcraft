@@ -176,3 +176,45 @@ fn a_design_saved_with_a_hole_to_a_point_near_a_face_keeps_its_saved_hole_and_sa
     assert!((volumes(&window)[0].1 - kept).abs() < 1e-6, "kept as saved");
     crate::wait_for_kept_designs();
 }
+
+/// #33713: a design a release saved with an M5 thread, its ends chamfered 1 mm (`cone_tip`), on a
+/// hole with a 10 mm 90 degree countersink holds the body with the ring ledge the chamfer's cone
+/// left below the countersink. The thread's fingerprint is salted, so opening it rebuilds the
+/// thread (the saved fingerprint is the new one without the salt), keeps the saved body at
+/// first, and says it came out differently; Undo shows the rebuilt body, without the ledge.
+#[test]
+fn a_thread_on_a_countersunk_hole_saved_by_the_last_release_says_it_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let thread = |cone_tip: bool| {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 12, "body_name": "B"})).unwrap();
+        let hole = json!({"position": [10, 10, 12], "diameter": 5, "type": "countersink", "cs_diameter": 10, "cs_angle": 90});
+        s.execute("solid.hole", &hole).unwrap();
+        let thread = json!({"face": [12.5, 10, 6], "designation": "M5", "chamfer_depth": 1, "tip": "both", "cone_tip": cone_tip, "modeled": false});
+        s.execute("solid.thread", &thread).unwrap();
+        s
+    };
+    let this_build = thread(true);
+    // The release cut the chamfer's cone before the countersink: the ledge stays.
+    let older = thread(false);
+    let (kept, made) = (volumes(&older)[0].1, volumes(&this_build)[0].1);
+    assert!((kept - made).abs() > 1e-3, "the ledge is in the saved body only: {kept} against {made}");
+
+    let mut saved = this_build.model.saved(&this_build.doc).unwrap();
+    saved.bodies = older.model.saved(&older.doc).unwrap().bodies;
+    // The release's fingerprint of that thread, before the salt.
+    let thread_record = saved.records["features"].as_array_mut().unwrap().last_mut().unwrap();
+    let now = u64::from_str_radix(thread_record["fingerprint"].as_str().unwrap(), 16).unwrap();
+    thread_record["fingerprint"] = json!(format!("{:016x}", now ^ solidcraft_doc::thread_cone_tip_salt()));
+    let path = with_stale_model(dir.path(), "thread-on-countersink.sc", &this_build.doc, &saved);
+
+    let mut window = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    window.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!((volumes(&window)[0].1 - kept).abs() < 1e-6, "shown as saved, with the ledge");
+    let said = window.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((volumes(&window)[0].1 - kept).abs() < 1e-6, "kept as saved");
+    window.execute("edit.undo", &json!({})).unwrap();
+    assert!((volumes(&window)[0].1 - made).abs() < 1e-6, "Undo shows the rebuilt body, without the ledge");
+    crate::wait_for_kept_designs();
+}

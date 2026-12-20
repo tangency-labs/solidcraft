@@ -13115,6 +13115,35 @@ fn a_mirror_of_a_combine_with_a_torus_tool_is_salted() {
     assert_eq!(now, mirror_fingerprint_before_salt(&doc, id, &model) ^ super::mirror_torus_salt());
 }
 
+/// #33713: a Thread with `cone_tip` and chamfered ends no longer leaves a ring ledge where an end
+/// opens into a countersink, so one saved before rebuilds once (its fingerprint is the old one
+/// XOR the salt). A thread without chamfered ends, or without `cone_tip`, keeps its key and its
+/// saved result.
+#[test]
+fn a_thread_with_cone_tips_is_salted_and_one_without_is_not() {
+    use crate::thread_forms::ThreadTip;
+    let fingerprints = |cone_tip: bool, tip: ThreadTip| {
+        let mut doc = holed_plate();
+        let at = tapped_spots()[0];
+        let mut kind = marking(Vec3::new(at.x + 2.0, at.y, 5.0));
+        if let FeatureKind::Thread { cone_tip: c, tip: t, .. } = &mut kind {
+            (*c, *t) = (cone_tip, tip);
+        }
+        let id = doc.add_feature(kind, None).unwrap();
+        let model = built(&doc);
+        (model.result(id).unwrap().fingerprint, mirror_fingerprint_before_salt(&doc, id, &model))
+    };
+    let (now, old) = fingerprints(true, ThreadTip::Both);
+    assert_eq!(now, old ^ super::thread_cone_tip_salt());
+    assert_ne!(now, old);
+    let (now, old) = fingerprints(true, ThreadTip::Start);
+    assert_eq!(now, old ^ super::thread_cone_tip_salt());
+    for (cone_tip, tip) in [(true, ThreadTip::None), (false, ThreadTip::Both), (false, ThreadTip::None)] {
+        let (now, old) = fingerprints(cone_tip, tip);
+        assert_eq!(now, old, "cone_tip {cone_tip}, tip {tip:?} keeps its fingerprint");
+    }
+}
+
 // Reproduce the previous hash without the tapped hole's thread marker.
 fn fingerprint_before_hole_thread_note(
     doc: &Document,

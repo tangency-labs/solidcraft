@@ -5873,6 +5873,13 @@ fn chain_fingerprint(
     if !rolled_back && !f.suppressed && st.is_some_and(|st| mirror_source_holds_torus(doc, f, st)) { fp ^ mirror_torus_salt() } else { fp }
 }
 
+/// The salt a Thread with `cone_tip` and chamfered ends adds to its fingerprint (a saved model's
+/// old fingerprint is the new one XOR this; a test of a saved design reads it).
+#[doc(hidden)]
+pub fn thread_cone_tip_salt() -> u64 {
+    0
+}
+
 /// The salt a mirror of a torus face adds to its fingerprint (a saved model's old fingerprint is
 /// the new one XOR this; a test of a saved design reads it).
 #[doc(hidden)]
