@@ -4468,7 +4468,7 @@ fn a_planar_cut_across_a_rounded_cylinder_moves_inward() {
     body.check_solid().unwrap();
     assert!(rim_has_kind(&body, &o, |kind| matches!(
         kind,
-        SurfaceKind::BSpline(_)
+        SurfaceKind::SurfOfRevolution(_)
     )));
     assert_offset_plane(
         &body,
