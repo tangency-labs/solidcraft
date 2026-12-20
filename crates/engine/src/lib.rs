@@ -4331,6 +4331,11 @@ impl Session {
     /// Refresh normally, retaining the last joint solve for commands that report its outcome.
     fn refresh_with_joint_report(&mut self, want_joint_report: bool) -> Option<solidcraft_doc::joints::Solution> {
         let mut solved = None;
+        // An unsettled design is looked at again at each refresh: its readers show the reason
+        // for as long as it is so, and the first refresh after it is put right sees that.
+        if self.joint_unsettled_now {
+            self.joints_settled = None;
+        }
         self.model.set_background_checks(self.background_checks && !self.is_copy);
         let evaluated = match self.held_design() {
             Some(held) => self.model.evaluate_shared(&held),
