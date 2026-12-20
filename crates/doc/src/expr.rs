@@ -1728,13 +1728,13 @@ pub fn eval_params_with_driven(
     eval_params_uncached_with(params, driven.clone(), unavailable.clone(), doc_len)
 }
 
-/// [`eval_params`] with read-only `values` known beforehand (a design's joint values): like
 #[cfg(test)]
 thread_local! {
     /// How many times [`eval_params_with_values`] worked its parameters out on this thread.
     pub(crate) static WORKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// [`eval_params`] with read-only `values` known beforehand (a design's joint values): like
 /// [`eval_params_with_driven`], but the last few results are kept (per thread) for the same
 /// definitions and values, compared to the bit, so a design with named joint values evaluates
 /// its parameters no more often than one without.
