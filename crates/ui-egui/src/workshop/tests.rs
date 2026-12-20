@@ -750,8 +750,9 @@ mod links {
         let mut h = crate::scenario::Harness::new();
         h.app.workshop.links = Links::new(Box::new(register::NoRegistry), None);
         let ctx = crate::fonts::test_context();
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| crate::ui_kit::scope(ui, |ui| register::prefs_section(&mut h.app, ui)));
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| crate::ui_kit::scope(ui, |ui| register::prefs_section(&mut h.app, ui)));
         let text = crate::test_support::text_shapes(&output).map(|shape| shape.galley.text().to_owned()).collect::<Vec<_>>().join("\n");
+        output.textures_delta.clear();
         assert!(text.contains(solidcraft_ui_text::tr_by_id("workshop.links_package")), "{text}");
     }
 }
