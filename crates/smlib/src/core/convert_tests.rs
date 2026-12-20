@@ -1105,7 +1105,7 @@ fn a_rounds_cylinders_far_from_the_origin_read_back_with_their_written_radius() 
                 match (&mut rec.faces[*face].surface, change) {
                     (b::Surface::Cylinder { radius, .. }, 0) => *radius = 5.001,
                     (b::Surface::Cylinder { frame, .. }, _) => frame.origin[0] += 0.01,
-                    _ => unreachable!(),
+                    _ => panic!("{what}: face {face} is not a cylinder"),
                 }
             }
             let back = cylinders(&Brep::from_record(&rec, true).unwrap().to_native().unwrap());
