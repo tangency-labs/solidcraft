@@ -139,7 +139,6 @@ drawing_leader	false
 drawing_model_dimensions	false
 drawing_note	false
 drawing_parts_list	false
-drawing_parts_renumber	false
 drawing_replace_model	false
 drawing_revision	false
 drawing_revision_table	false
@@ -205,6 +204,7 @@ gusset	false
 gusset_side_center	false
 gusset_side_negative	false
 gusset_side_positive	false
+helix	false
 help	false
 hem	false
 hole	false
@@ -425,6 +425,9 @@ surface_stitch	false
 surface_sweep	false
 surface_thicken	false
 surface_trim	false
+surface_tspline	false
+surface_tspline_merge	false
+surface_tspline_split	false
 surface_unstitch	false
 surface_untrim	false
 svg	false

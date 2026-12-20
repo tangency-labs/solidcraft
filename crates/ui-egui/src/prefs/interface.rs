@@ -212,7 +212,8 @@ fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
                 part("top", ui_kit::color_field(ui, top).rect);
                 // The middle colour starts halfway between the two.
                 let mut middle = prefs.viewport_background_middle.is_some();
-                let option = ui_kit::checkbox(ui, tr!("prefs.viewport_background_middle"), &mut middle);
+                let option = ui_kit::checkbox(ui, tr!("prefs.viewport_background_middle"), &mut middle)
+                    .backing_on_hover_text(tr!("prefs.viewport_background_middle_tip"));
                 part("middle_option", option.rect);
                 if option.changed() {
                     let halfway = std::array::from_fn(|k| ((u16::from(top[k]) + u16::from(bottom[k])) / 2) as u8);
@@ -342,7 +343,8 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                             }
                         });
                         ui_kit::row(ui, tr!(app, "prefs.tooltips"), |ui| {
-                            let response = ui_kit::checkbox(ui, tr!(app, "prefs.tooltip_descriptions"), &mut app.preferences.ribbon_help);
+                            let response = ui_kit::checkbox(ui, tr!(app, "prefs.tooltip_descriptions"), &mut app.preferences.ribbon_help)
+                                .backing_on_hover_text(tr!(app, "prefs.tooltip_descriptions_tip"));
                             crate::scenario::publish_target("prefs:ribbon_help", response.rect);
                         });
                         let response = setting::construct_menu_groups(app, ui);
@@ -597,6 +599,17 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         ui_kit::Segments { intrinsic: true, ..Default::default() },
                     ) {
                         app.preferences.history_sketches = if selected == 1 { HistorySketches::UnderFeature } else { HistorySketches::InOrder };
+                        // Only a vertical History nests sketches: with the History along the
+                        // bottom alone, the choice would show nothing, so the History moves into
+                        // the Browser as well.
+                        if selected == 1 && !app.preferences.history_in_browser && !crate::panel_runtime::history_at_side(app) {
+                            app.preferences.history_in_browser = true;
+                            // A closed Browser would leave no History at all; Cancel closes it
+                            // again with the rest of the Preferences transaction.
+                            if !crate::browser::panel_open(app) {
+                                let _ = app.run("view.browser", json!({"visible": true}));
+                            }
+                        }
                     }
                 });
                 for (key, label) in [("in_order", "prefs.history_sketches_in_order"), ("under_feature", "prefs.history_sketches_under_feature")] {
@@ -711,6 +724,18 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         help: msg!("prefs.browser_body_features_note"),
                         key: "browser_body_features",
                         value: |p| &mut p.browser_body_features,
+                    },
+                    Check {
+                        label: msg!("prefs.browser_indent_guides"),
+                        help: msg!("prefs.browser_indent_guides_note"),
+                        key: "browser_indent_guides",
+                        value: |p| &mut p.browser_indent_guides,
+                    },
+                    Check {
+                        label: msg!("prefs.browser_color_tabs"),
+                        help: msg!("prefs.browser_color_tabs_note"),
+                        key: "browser_color_tabs",
+                        value: |p| &mut p.browser_color_tabs,
                     },
                 ],
             );
