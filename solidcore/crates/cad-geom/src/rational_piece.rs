@@ -532,6 +532,34 @@ fn bernstein_roots(c: &[f64]) -> Vec<f64> {
     out
 }
 
+/// The smallest box round the rational piece of degree `n` over `p` with weights `w`, from its own
+/// points (as [`crate::profile::Seg2Geom::bounds`] gives every kind): its ends, its middle and
+/// the points where x or y turns, the roots in (0, 1) of [`slope_along`] `+x` and `+y`
+/// ([`bernstein_roots`]), each point read on the curve, so it is exact to round-off. As in
+/// [`ray_crossings`], each half is read from its own end: weights far apart can crowd a turn into
+/// the last 1e-13 of the parameter, where `t` near 1 keeps only a few digits of `1 − t`. The
+/// middle is the end of both halves, which neither half's roots count. The control points' box
+/// (which holds a piece of positive weights) for a half whose weights are not positive and finite.
+pub fn bounds(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL]) -> crate::Aabb2 {
+    let k = degree(n);
+    let (mid, left, mut right) = casteljau(&homogeneous(n, p, w), 0.5);
+    right.reverse();
+    let mut out: crate::Aabb2 = [p.first(), p.get(k)].into_iter().flatten().copied().collect();
+    out.add(project(mid));
+    for half in [left, right] {
+        let Some(Seg2::Rational { n, p: hp, w: hw }) = from_homogeneous(&half) else {
+            out = out.union(&p.iter().take(k + 1).copied().collect());
+            continue;
+        };
+        for way in [Vec2::X, Vec2::Y] {
+            for t in bernstein_roots(&slope_along(n, &hp, &hw, way).0) {
+                out.add(point_at(n, &hp, &hw, t));
+            }
+        }
+    }
+    out
+}
+
 /// How many times a ray from `q` toward +x crosses the rational piece of degree `n` over `p` with
 /// weights `w`, whose end is taken as `end` (the start of the next segment of its loop). As for
 /// any segment of a loop, the piece is taken in parts along which y only rises or only falls, each
@@ -1239,5 +1267,46 @@ mod tests {
         assert!(derivative_bounds(&[Vec2::ZERO, Vec2::X], &[1.0, f64::NAN]).is_none());
         assert!(derivative_bounds(&[Vec2::ZERO, Vec2::X], &[1.0, 0.0]).is_none());
         assert!(derivative_bounds(&[Vec2::ZERO, Vec2::X], &[1.0, 2.0]).is_some());
+    }
+
+    /// A rational piece's box is where it turns, as a conic's is (#34336): the unit circle's third
+    /// from (1/2, -√3/2) by (2, 0) to (1/2, √3/2), the conic of middle weight 1/2, raised to degree
+    /// 4 ([`raised`]: the curve and its parameter unchanged), turns in x at (1, 0), so its box is
+    /// [1/2, 1] × [-√3/2, √3/2]. Its weights scaled by `rⁱ` give the same curve ([`balanced`]'s
+    /// Möbius map); with r = 1e-6 they span 1e24 and the turn moves to u = 1 / (1 + r), 1e-6 from
+    /// the end, where the right half read from its own end keeps its digits. Turned a quarter (x,
+    /// y → -y, x), y turns instead, at (0, 1): the box [-√3/2, √3/2] × [1/2, 1]. Every bound to
+    /// round-off of coordinates of size 1, the same through [`Seg2Geom::bounds`].
+    #[test]
+    fn a_rational_pieces_bounds_are_where_it_turns() {
+        let h = crate::det::sqrt(3.0) / 2.0;
+        let (pts, wts) = raised(
+            &[Vec2::new(0.5, -h), Vec2::new(2.0, 0.0), Vec2::new(0.5, h)],
+            &[1.0, 0.5, 1.0],
+            4,
+        )
+        .unwrap();
+        let piece = |turn: bool, r: f64| {
+            let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+            let mut scale = 1.0;
+            for (i, (q, k)) in pts.iter().zip(&wts).enumerate() {
+                p[i] = if turn { Vec2::new(-q.y, q.x) } else { *q };
+                w[i] = k * scale;
+                scale *= r;
+            }
+            (p, w)
+        };
+        for (turn, want) in [(false, [0.5, -h, 1.0, h]), (true, [-h, 0.5, h, 1.0])] {
+            for r in [1.0, 1e-6] {
+                let (p, w) = piece(turn, r);
+                for b in [bounds(4, &p, &w), Seg2::Rational { n: 4, p, w }.bounds()] {
+                    let got = [b.min.x, b.min.y, b.max.x, b.max.y];
+                    assert!(
+                        got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-12),
+                        "{turn} {r}: {got:?} {want:?}"
+                    );
+                }
+            }
+        }
     }
 }

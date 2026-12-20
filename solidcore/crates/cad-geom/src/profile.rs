@@ -450,9 +450,11 @@ pub trait Seg2Geom {
     /// by up to its chord error, #34336): a line's ends; an arc's ends and the quarter points it
     /// passes; a cubic's and a conic's ends and the points where x or y turns, the roots of their
     /// derivatives (a quadratic in t for both, a conic's being the numerator of its quotient rule),
-    /// exact to round-off. A higher-degree Bézier's is never smaller than it and larger by at most
-    /// a billionth of its largest coordinate: the union of its parts' control boxes, halved until
-    /// each lies within the box of the points reached on the curve grown by that much.
+    /// exact to round-off; a rational piece's the same, the roots of its derivative's numerator in
+    /// the Bernstein form ([`crate::rational_piece::bounds`]). A higher-degree Bézier's is never
+    /// smaller than it and larger by at most a billionth of its largest coordinate: the union of
+    /// its parts' control boxes, halved until each lies within the box of the points reached on
+    /// the curve grown by that much.
     fn bounds(&self) -> Aabb2;
     /// Its length along the curve.
     fn length(&self) -> f64;
@@ -781,6 +783,7 @@ impl Seg2Geom for Seg2 {
                 turning_box(self, n2 * e1 - n1 * e2, (n2 - n0 * e2) * 2.0, n1 - n0 * e1)
             }
             Seg2::Bezier { n, ref p } => halved_box(bez(n, p)),
+            Seg2::Rational { n, ref p, ref w } => crate::rational_piece::bounds(n, p, w),
         }
     }
     fn length(&self) -> f64 {
