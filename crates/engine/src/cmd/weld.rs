@@ -38,7 +38,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("weld: weld.create's parameters (its line picks name the joint; its sizes are not read); size: z|a|z1|z2 (fillet); target: an edge, face or fixed point (a vertex) pick → value_mm, measured once, nothing saved"),
     CommandSpec::new("weld.status", "Weld Status", crate::checked!("weld.status", status))
         .icon("weld").noundo().read_only().contract(&STATUS).output(output_schema_for::<WeldStatuses>)
-        .params("id?: one weld's identity (else every weld) → welds: [{id, number, status: built|no_longer_fits|lost|ambiguous|failed|suppressed, why?, size?, fits_mm?, part?, faces?, last_good_shape?: true when its bead on show is its last good shape, drawn in the error colour}], each weld found again by its picks' names on the parts as they are now; nothing saved"),
+        .params("id?: one weld's identity (else every weld) → welds: [{id, number, status: built|no_longer_fits|lost|ambiguous|failed|suppressed, why?, notices?, size?, fits_mm?, part?, faces?, last_good_shape?: true when its bead on show is its last good shape, drawn in the error colour}], each weld found again by its picks' names on the parts as they are now; notices: a built weld's builder's words about it (a gap bridged, a leg cut short); nothing saved"),
     CommandSpec::new("weld.symbol.place", "Move Weld Symbol", crate::checked!("weld.symbol.place", symbol_place))
         .icon("move").contract(&SYMBOL_PLACE).output(output_schema_for::<WeldSymbolPlaced>)
         .params("id: weld graphic identity; offset?: [x,y,z] mm, the symbol's elbow from its arrow in the weld's frame (along the run, toward the leader's side, across both), moving with the parts; along?: 0..1, where the arrow lands along the run; reset?: bool, back to the default place first → id, offset?, along?"),
@@ -144,6 +144,7 @@ pub(crate) fn statuses_of(s: &Session, mut doc: solidcraft_doc::Document, cmd: &
                 number: format!("W{number}"),
                 status: WeldStatusKind::Built,
                 why: None,
+                notices: Vec::new(),
                 size: None,
                 fits_mm: None,
                 part: None,
@@ -155,6 +156,7 @@ pub(crate) fn statuses_of(s: &Session, mut doc: solidcraft_doc::Document, cmd: &
             match w.status {
                 WeldStatus::Built => {
                     let notices = w.built.map(|b| b.notices).unwrap_or_default();
+                    entry.notices = notices.iter().map(ToString::to_string).collect();
                     entry.notes = notices
                         .iter()
                         .filter_map(solidcraft_doc::weld_build::WeldNotice::told)
