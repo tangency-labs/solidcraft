@@ -1273,20 +1273,12 @@ fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
 const MEETING_GRID: usize = 17;
 
 /// Where one-face `piece` (its face `other`) crosses face `face`, read on the piece's own
-/// surface with no imprint and no split, for where SMLib refuses both: the piece's parameter box
-/// sampled on a [`MEETING_GRID`] grid, each sample inside the piece (within `tolerance`) measured
-/// against the face, signed along the face's normal at its nearest point there, where that point
-/// is clear of the face's body's edges `edges` by `clear` (a nearest point on an edge has no
-/// side). Between two neighbouring samples on opposite sides the piece passes through the face's
-/// surface; that span of the piece's parameters is halved down to a point of the piece within
-/// `tolerance` of the face. It is a crossing where the piece's normal there (from its own
-/// parameters, not a point dropped onto its surface, which a piece of a surface that curls back
-/// through the face carries twice, [`solidcore_ops::Body::edge_crosses_face_at_middle`]) and the
-/// face's are apart by more than 1° ([`CROSSING_COS`]). The point of the face there, each.
-///
-/// The span lies within one cell of the grid, between two samples inside the piece: the piece
-/// is taken as unbroken across a cell (a sixteenth of its box each way), as the strip an
-/// extension adds past an edge is.
+/// surface with no imprint and no split, for where SMLib refuses both: solidcore's grid read
+/// ([`solidcore_ops::Body::crossings_on_grid`], on a [`MEETING_GRID`] grid of the piece's
+/// parameter box), clear of the face's body's edges `edges` by `clear`, normals apart by more
+/// than 1° ([`CROSSING_COS`]). The piece's normal there comes from its own parameters, not from
+/// a point dropped onto its surface, which a piece of a surface that curls back through the face
+/// carries twice ([`solidcore_ops::Body::edge_crosses_face_at_middle`]).
 fn sampled_meetings(
     piece: &Body,
     other: solidcore_ops::FaceIn<'_>,
@@ -1295,74 +1287,9 @@ fn sampled_meetings(
     clear: f64,
     tolerance: f64,
 ) -> Result<Vec<[f64; 3]>> {
-    const MAX_LEADS: usize = 16;
-    const HALVINGS: usize = 48;
-    let ops_failed = |e| crate::body::ops_failure("reading where the extension meets the face", e);
     let Some(f) = piece.record().faces.first() else { return Ok(Vec::new()) };
-    let Ok(surf) = solidcore_ops::eval_surface::ExactSurface::new(f.parameters()) else { return Ok(Vec::new()) };
-    let [[u0, u1], [v0, v1]] = f.domain;
-    if !(u0.is_finite() && u1.is_finite() && v0.is_finite() && v1.is_finite()) {
-        return Ok(Vec::new());
-    }
-    let at = |s: [f64; 2]| [u0 + (u1 - u0) * s[0], v0 + (v1 - v0) * s[1]];
-    // The piece's point at `s` (a share of its box each way), the face's nearest point to it and
-    // which side of the face it is on, how far: `None` off the piece (only asked of a grid
-    // sample), or where the face's nearest point is not clear of its edges, or has no normal.
-    let side = |s: [f64; 2], inside: bool| -> Result<Option<(f64, [f64; 3], [f64; 3])>> {
-        let Some(q) = surf.point(at(s)) else { return Ok(None) };
-        let q = [q.x, q.y, q.z];
-        if inside && other.body.point_on_face(other.order, other.face, q, tolerance).map_err(ops_failed)?.is_none() {
-            return Ok(None);
-        }
-        let Some(near) = face.body.closest_to_point(face.order, &[face.face], &[], q).map_err(ops_failed)? else { return Ok(None) };
-        let c = near.to;
-        if face.body.closest_to_point(face.order, &[], edges, c).map_err(ops_failed)?.is_none_or(|e| e.distance <= clear) {
-            return Ok(None);
-        }
-        let Some(n) = face.body.face_normal_at_point(face.order, face.face, c).map_err(ops_failed)? else { return Ok(None) };
-        Ok(Some(((0..3).map(|k| (q[k] - c[k]) * n.value[k]).sum(), c, n.value)))
-    };
-    let last = (MEETING_GRID - 1) as f64;
-    let share = |i: usize, j: usize| [i as f64 / last, j as f64 / last];
-    let mut grid = vec![vec![None; MEETING_GRID]; MEETING_GRID];
-    for (i, row) in grid.iter_mut().enumerate() {
-        for (j, slot) in row.iter_mut().enumerate() {
-            *slot = side(share(i, j), true)?.map(|(s, _, _)| s);
-        }
-    }
-    let mut found = Vec::new();
-    let pairs = (0..MEETING_GRID).flat_map(|i| (0..MEETING_GRID).flat_map(move |j| [(i, j, i + 1, j), (i, j, i, j + 1)]));
-    for (i, j, k, l) in pairs {
-        if found.len() >= MAX_LEADS {
-            break;
-        }
-        let (Some(Some(a)), Some(Some(b))) = (grid.get(i).and_then(|r| r.get(j)), grid.get(k).and_then(|r| r.get(l))) else { continue };
-        if a.signum() == b.signum() {
-            continue;
-        }
-        // Halve the span [p, q], keeping the change of side inside it.
-        let (mut p, mut q, mut sp) = (share(i, j), share(k, l), *a);
-        for _ in 0..HALVINGS {
-            let m = [(p[0] + q[0]) / 2.0, (p[1] + q[1]) / 2.0];
-            let Some((sm, c, n)) = side(m, false)? else { break };
-            if sm.abs() <= tolerance / 2.0 {
-                let [u, v] = at(m);
-                let Some((_, du, dv)) = surf.derivs(u, v) else { break };
-                let w = [du.y * dv.z - du.z * dv.y, du.z * dv.x - du.x * dv.z, du.x * dv.y - du.y * dv.x];
-                let len = (w[0] * w[0] + w[1] * w[1] + w[2] * w[2]).sqrt();
-                if len > 0.0 && ((w[0] * n[0] + w[1] * n[1] + w[2] * n[2]) / len).abs() < CROSSING_COS {
-                    found.push(c);
-                }
-                break;
-            }
-            if sm.signum() == sp.signum() {
-                (p, sp) = (m, sm);
-            } else {
-                q = m;
-            }
-        }
-    }
-    Ok(found)
+    solidcore_ops::Body::crossings_on_grid(other, f.parameters(), f.domain, face, edges, clear, tolerance, CROSSING_COS, MEETING_GRID)
+        .map_err(|e| crate::body::ops_failure("reading where the extension meets the face", e))
 }
 
 /// The first face of `b` whose loops use record edge `e`.
