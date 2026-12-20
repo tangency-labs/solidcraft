@@ -363,7 +363,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if keep && !(samples * per_sample as f64 <= MAX_OUTPUT as f64) {
         return Err(bad(CMD, format!("the run would return more than {MAX_OUTPUT} numbers: take a longer output_interval")));
     }
-    let traj = dyn_::simulate(&model, &settings).map_err(|e| bad(CMD, e.to_string()))?;
+    let traj = dyn_::simulate(&model, &settings).map_err(|e| {
+        let unsolvable =
+            matches!(e, dyn_::DynamicsError::Diverged { .. } | dyn_::DynamicsError::StepTooSmall { .. } | dyn_::DynamicsError::Singular { .. });
+        bad(CMD, if unsolvable { format!("{e}{}", inputs::drive_hint(&map, &inputs)) } else { e.to_string() })
+    })?;
     let first = traj.samples.first().ok_or_else(|| bad(CMD, "the simulation returned no samples"))?;
     let mut ball_near = BTreeMap::new();
     let samples = if keep {
@@ -382,6 +386,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let mut warnings = map.warnings.clone();
     warnings.extend(inputs.warnings.iter().cloned());
     warnings.extend(inputs::limit_warnings(&map, &inputs, &traj.samples));
+    warnings.extend(inputs::torn_warning(&map, &inputs, &traj.samples));
     warnings.extend(stop_warnings(&map, &traj.samples));
     warnings.extend(stops.warnings.iter().cloned());
     let (impacts, impact_warnings) = limits::report(&stops, &model, &map, &traj.impacts, &traj.stop_energy, duration);
