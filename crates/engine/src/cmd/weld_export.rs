@@ -121,7 +121,7 @@ struct Side {
 }
 
 /// Weld `record`'s entry; `laid`: what its builder said when its beads were last laid
-/// (`Model::weld_notices`), which gives the passes a weld with no layout saved
+/// (`Session::weld_notices`), which gives the passes a weld with no layout saved
 /// was laid in by itself; `status`: where it stands, when asked for; `class`: the design's
 /// execution class (EN 1090-2), which every weld of it takes.
 fn entry(record: &WeldRecord, laid: Option<&[WeldNotice]>, status: Option<&WeldStatusEntry>, class: Option<String>) -> Entry {

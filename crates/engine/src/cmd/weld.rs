@@ -440,7 +440,7 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
                 notes: Vec::new(),
                 last_good_shape: false,
             };
-            entry.last_good_shape = !matches!(w.status, WeldStatus::Built) && s.model.weld_shows_last_good(w.id);
+            entry.last_good_shape = !matches!(w.status, WeldStatus::Built) && s.weld_shows_last_good(w.id);
             match w.status {
                 WeldStatus::Built => {
                     let notices = w.built.map(|b| b.notices).unwrap_or_default();

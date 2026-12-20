@@ -468,6 +468,18 @@ mod weld_tests {
         let refused =
             s.execute("weld.create", &json!({"weld_type":"butt","groove":"v","picks":{"groove":[{"body":"PlateA","index":end,"face":[-3,0,3]}]}}));
         assert!(refused.is_err_and(|e| e.to_string().contains("at most 4.0 mm")), "a V on 6 mm gap is refused at 4 mm");
+        // the Weld panel's kept preview of the square butt is not taken for the V asked at OK: the
+        // groove sets the gap limit, so the V is still refused, and nothing is saved
+        let square = json!({"weld_type":"butt","groove":"square","picks":{"groove":[{"body":"PlateA","index":end,"face":[-3,0,3]}]}});
+        let (settings, world) = s.weld_preview_plan(&square).unwrap().expect("a place");
+        let beads = s.weld_preview(&square).unwrap();
+        assert!(!beads.is_empty());
+        s.keep_weld_preview(settings, &world, beads, Vec::new().into());
+        let before = s.doc.clone();
+        let refused =
+            s.execute("weld.create", &json!({"weld_type":"butt","groove":"v","picks":{"groove":[{"body":"PlateA","index":end,"face":[-3,0,3]}]}}));
+        assert!(refused.is_err_and(|e| e.to_string().contains("at most 4.0 mm")), "the square's preview is not the V's bead");
+        assert_eq!(s.doc, before);
     }
     /// WW1 (weld test guide, workflows): one fillet along two stems' feet; one stem deleted, the
     /// other joint is still built and the weld says which joint went, instead of the whole weld
@@ -710,6 +722,44 @@ mod weld_tests {
         assert!(both.len() == 1 && both[0].fits(&shift(0.0, 0.0, 50.0)), "both parts moved: the weld moves whole");
         s.set_weld_hidden(s.doc.welds[0].id, true);
         assert!(s.welds_carried_by(&world, &["Stem".to_string()]).is_empty(), "a hidden weld is not drawn");
+    }
+    /// A part whose face changed shape while its vertices stayed (a stem's arc side bent further,
+    /// its ends kept) is no weldment moved as one: its weld's beads are built again, not carried
+    /// over by the identity motion its unchanged vertices give.
+    #[test]
+    fn a_part_whose_face_changed_shape_with_its_vertices_kept_does_not_carry_its_beads() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":200,"width":60,"height":8,"corner":[-100,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("sketch.create", &json!({"plane":"XY","name":"Foot"})).unwrap();
+        s.execute("sketch.line", &json!({"points":[[50,0],[50,-4],[-50,-4],[-50,0]]})).unwrap();
+        s.execute("sketch.arc.three_point", &json!({"start":[-50,0],"end":[50,0],"through":[0,5],"id":"a1"})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"distance":40})).unwrap();
+        let stem = s.model.state().bodies.iter().find(|b| b.name != "Plate").expect("the stem").name.clone();
+        let pick = |body: &str| solidcraft_doc::weld::WeldPick {
+            point: None,
+            edge: None,
+            face: Some([0.0, 0.0, 0.0]),
+            body: Some(body.into()),
+            index: Some(0),
+            name: None,
+            from_edges: None,
+            source: None,
+        };
+        let mut settings = solidcraft_doc::weld::WeldSettings::default();
+        settings.picks.insert("line".into(), vec![pick("Plate"), pick(&stem)]);
+        let was = s.world_state().unwrap();
+        s.execute("sketch.edit", &json!({"sketch":"Foot"})).unwrap();
+        s.execute("sketch.delete", &json!({"entities":["a1"]})).unwrap();
+        s.execute("sketch.arc.three_point", &json!({"start":[-50,0],"end":[50,0],"through":[0,12]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let now = s.world_state().unwrap();
+        let (a, b) = (&was.body(&stem).unwrap().body, &now.body(&stem).unwrap().body);
+        assert_eq!((a.vertex_count(), a.face_count()), (b.vertex_count(), b.face_count()), "the same vertices and faces");
+        assert!(solidcraft_doc::weld_beads::carried_motion(&settings, &was, &now).is_none(), "the beads are built again");
+        // the same parts moved as one are carried
+        s.execute("solid.move", &json!({"bodies":["Plate", stem],"translate":[5,0,0]})).unwrap();
+        assert!(solidcraft_doc::weld_beads::carried_motion(&settings, &now, &s.world_state().unwrap()).is_some());
     }
     /// Welded parts act as one fixed joint (#24180): moving or aligning one moves the parts welded
     /// to it in the same feature, and its beads are carried by the move, not built again. A copy

@@ -4406,8 +4406,6 @@ pub struct Model {
     evaluated_values: Option<Arc<BTreeMap<String, Value>>>,
     /// A failed sketch shown while it is edited ([`Model::hold_failed_sketch`]).
     held: Option<HeldSketch>,
-    /// The design's weld beads, display only, built on the final state ([`Model::lay_weld_beads`]).
-    beads: crate::weld_beads::Beads,
     /// The [`placement_digest`] each [`pose_only`] feature was last evaluated at, by feature id.
     /// Their fingerprints leave it out, so a pose change doesn't reach the features after them.
     poses: std::collections::HashMap<u64, u64>,
@@ -10941,7 +10939,7 @@ impl Model {
     }
 
     /// The final model state. The welds' beads are not in it: they are shown apart, in the
-    /// Welds folder ([`Model::weld_beads`]).
+    /// Welds folder ([`crate::weld_beads`]).
     pub fn state(&self) -> Arc<ModelState> {
         let last = self.evaluated_state();
         match &self.held {
@@ -10950,51 +10948,6 @@ impl Model {
         }
     }
 
-    /// What weld `id`'s builder said of it when its beads were last laid
-    /// ([`Model::lay_weld_beads`]); `None` when they are not laid on the model's final state (a
-    /// state replaced since, as a rename replaces it, gives none) or it did not build.
-    pub fn weld_notices(&self, id: u64) -> Option<&[crate::weld_build::WeldNotice]> {
-        self.beads.notices_on(&self.state(), id)
-    }
-
-    /// Builds the beads of `doc`'s welds on the final state ([`crate::weld_beads`]): each weld
-    /// built where its picks' names find its parts. [`Model::evaluate`] does it; call it again
-    /// when only the welds changed and the timeline was not evaluated. A weld whose settings and
-    /// parts did not change is not built again.
-    pub fn lay_weld_beads(&mut self, doc: &Document) {
-        // weld playground (local only): beads are display only (weld design decision: no bodies
-        // until "Convert welds to bodies"); the engine draws them (engine `weld_beads`), so
-        // main's beads as model bodies (#28342) are never laid here
-        // (off in this crate's own tests, which keep testing main's laying)
-        const PLAYGROUND_DISPLAY_ONLY_BEADS: bool = !cfg!(test);
-        if self.shown_only || PLAYGROUND_DISPLAY_ONLY_BEADS {
-            return;
-        }
-        let base = self.state();
-        self.beads.lay(doc, &base);
-    }
-
-    /// What the viewport draws: [`Model::state`] with the welds' beads after its bodies, the same
-    /// state (the same `Arc`) until the beads are laid again. For drawing only: the beads are
-    /// still not bodies of the model, so measuring, exports and the Bodies list read
-    /// [`Model::state`].
-    pub fn drawn_state(&self) -> Arc<ModelState> {
-        let state = self.state();
-        self.beads.drawn_on(&state).unwrap_or(state)
-    }
-
-    /// The welds' beads on the final state, shown in the Welds folder: display only, not bodies
-    /// of the model. They are not in [`Model::state`], so mass properties and exports leave
-    /// them out. Empty until [`Model::lay_weld_beads`] has laid them on the current state.
-    pub fn weld_beads(&self) -> Arc<[ModelBody]> {
-        self.beads.on(&self.state()).unwrap_or_else(|| Arc::from([]))
-    }
-
-    /// Whether the weld `id` does not build now and its beads are its last good shape (#24180 W67),
-    /// to be drawn in the theme's error colour rather than as a built bead.
-    pub fn weld_shows_last_good(&self, id: u64) -> bool {
-        self.beads.shows_last_good(id)
-    }
 
     /// The state after the last feature evaluated, without a failed sketch held for its editor.
     fn evaluated_state(&self) -> Arc<ModelState> {
@@ -11487,7 +11440,6 @@ impl Model {
     pub fn evaluate(&mut self, doc: &Document) {
         let rigor = kernel::rigor::for_design(doc.certify_geometry);
         kernel::with_rigor(rigor, || self.evaluate_at(doc, rigor));
-        self.lay_weld_beads(doc);
     }
 
     /// [`Model::evaluate`] at `rigor`, which the calling thread's kernel work already runs at.
@@ -13309,8 +13261,6 @@ impl Model {
         }
         self.name_body(doc, at, old, new);
         self.refingerprint(doc);
-        // the welds on the renamed state, so their beads and notices follow it
-        self.lay_weld_beads(doc);
         self.last_recomputed = 0;
         self.last_restored = 0;
         true
@@ -13460,8 +13410,6 @@ impl Model {
             }
         }
         self.refingerprint(doc);
-        // the welds on the renamed state, so their beads and notices follow it
-        self.lay_weld_beads(doc);
         self.last_recomputed = 0;
         self.last_restored = 0;
         true
@@ -13560,8 +13508,6 @@ impl Model {
             r.state = state;
         }
         self.refingerprint(doc);
-        // the welds on the renamed state, so their beads and notices follow it
-        self.lay_weld_beads(doc);
         self.last_recomputed = 0;
         self.last_restored = 0;
         true

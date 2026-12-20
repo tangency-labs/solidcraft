@@ -81,14 +81,14 @@ pub enum WeldNews {
 type Kept = Option<(Weak<ModelState>, WeldSettings, Vec<Body>)>;
 
 /// The beads `kept` holds, when they were made for `settings` on `world`, and the `start` picks
-/// they were made with. The groove's name builds nothing: the bead follows the plates as they are
-/// cut; nor does a start the preview chose afresh, which the weld asked for has not got yet.
+/// they were made with. The groove counts (a butt's gap limit is the groove's: a square on a 6 mm
+/// gap builds where a V is refused); a start the preview chose afresh does not, which the weld
+/// asked for has not got yet.
 fn made_for(kept: &Kept, settings: &WeldSettings, world: &Arc<ModelState>) -> Option<(Vec<Body>, Option<Vec<WeldPick>>)> {
     let (built_on, built_from, beads) = kept.as_ref()?;
     let start = built_from.picks.get("start").cloned();
     let same = {
         let mut built_from = built_from.clone();
-        built_from.groove.clone_from(&settings.groove);
         (built_from.bead_colour, built_from.plain_texture) = (settings.bead_colour, settings.plain_texture);
         if !settings.picks.contains_key("start") {
             built_from.picks.remove("start");
@@ -909,17 +909,15 @@ impl Session {
         made_for(&held.refused, settings, world).map(|_| held.refused_why.clone())
     }
 
-    /// Build the beads of the welds never built in this session (one with no view, the CLI, draws
-    /// none), so every weld ties the parts its beads touch before a command moves or solves parts
-    /// ([`touched`]): a spot picked on its top sheet holds the sheet under it there too. Welds the
-    /// view built are left as they are (no build on the window thread).
-    pub(crate) fn tie_unbuilt_welds(&self) {
-        let unbuilt = self.weld_beads.lock().is_ok_and(|held| self.doc.welds.iter().any(|w| !w.suppressed && !held.built.contains_key(&w.id)));
-        if unbuilt && let Ok(world) = self.world_state() {
+    /// Bring every weld's beads up to the model as it is now (built where never built, the CLI
+    /// draws none, or built again where the model changed under them), so the parts each weld's
+    /// beads touch, which it ties ([`touched`]), are those of this model before a command moves
+    /// or solves parts: a spot picked on its top sheet holds the sheet under it, and lets it go
+    /// once an edit moved it away, the same in the app and the CLI. Beads current for this model
+    /// (the view's) are taken as they are.
+    pub(crate) fn tie_welds_to_model(&self) {
+        if let Ok(world) = self.world_state() {
             self.with_weld_beads(world);
-        } else if let Ok(held) = self.weld_beads.lock() {
-            // beads kept as placed (weld.create) are known but not yet shared with the design
-            self.share_touches(&held);
         }
     }
 
@@ -1276,6 +1274,14 @@ impl Session {
             .iter()
             .any(|b| b.feature == made.feature && b.body.solid_id() == body.body.solid_id())
             .then(|| self.doc.welds.iter().find(|w| w.id == made.weld))?
+    }
+
+    /// Whether weld `id` does not build now and the beads drawn for it are its last good shape
+    /// (#24180 W67, Q24), drawn in the theme's error colour rather than as a built bead.
+    pub fn weld_shows_last_good(&self, id: u64) -> bool {
+        self.weld_beads
+            .lock()
+            .is_ok_and(|held| held.built.get(&id).is_some_and(|b| b.failed.is_some() && b.beads.as_ref().is_ok_and(|beads| !beads.is_empty())))
     }
 
     /// The beads of weld `id` as last built ([`Session::with_weld_beads`]), or why it has none.

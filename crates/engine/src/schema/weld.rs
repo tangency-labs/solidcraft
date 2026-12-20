@@ -531,6 +531,11 @@ mod tests {
         assert_eq!(note["code"], "hole_under_toe", "{reply}");
         assert_eq!(note["words"]["part"], "Base", "{reply}");
         assert_eq!(note["values"]["joint"].as_f64(), Some(1.0), "{reply}");
+        // renamed, the base keeps its geometry and the note names it by its new name
+        s.execute("body.rename", &json!({"body":"Base","name":"Plate"})).unwrap();
+        let reply = s.execute("weld.status", &json!({"id":id})).unwrap();
+        let notes = reply["welds"][0]["notes"].as_array().unwrap_or_else(|| panic!("{reply}"));
+        assert!(notes.iter().any(|n| n["code"] == "hole_under_toe" && n["words"]["part"] == "Plate"), "{reply}");
     }
     /// #24180 W21: a concave fillet given by its legs (4.5, concave 0.5) builds the throat 2.68,
     /// under the legs' own 3.18: weld.status tells it, with the band's source, and builds it.
