@@ -315,6 +315,7 @@ fn convert_to_freeform_opens_the_selected_face_s_net_in_form_mode() {
     let form = h.app.session.forms_prototype.as_ref().expect("Convert to Freeform opens Form mode");
     assert!(form.edit_face.as_ref().is_some_and(|f| f.freeform && f.body == "Can"));
     assert_eq!(open(&h.app).map(|env| env.tab()), Some(FORM_TAB));
+    assert!(crate::scenario::handle_at("forms_result").is_none(), "Edit Face makes an Edit Face: no Solid/Surface Result row");
 }
 
 /// Form mode's panel is the compact, sketch-like one by default: Finish and Cancel, the
@@ -329,6 +330,7 @@ fn form_mode_panel_is_slim_like_a_sketch() {
     h.frames(3);
     let shown = crate::scenario::handle_at;
     assert!(shown("forms_finish").is_some() && shown("forms_cancel").is_some() && shown("forms_pick_vertex").is_some());
+    assert!(shown("forms_result").is_some(), "a Form's card offers Solid or Surface");
     assert!(shown("forms_create_primitive").is_none() && shown("forms_create_surface").is_none() && shown("forms_create_pipe").is_none());
     assert!(shown("forms_check_cad").is_none(), "Check Form CAD is on the FORM tab");
     assert!(shown("button:form.prototype.validate").is_some() && shown("button:form.surface").is_some());

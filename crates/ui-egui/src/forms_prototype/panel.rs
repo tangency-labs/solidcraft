@@ -80,8 +80,9 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             if !profile {
                 // While Insert Edge or Insert Points is on, the card is that tool's: its options
-                // stay where they were, in view, and Result comes back when it ends.
-                if !tools::active(app) {
+                // stay where they were, in view, and Result comes back when it ends. Edit Face
+                // makes an Edit Face feature, never a Form, so it has no Result to choose.
+                if !tools::active(app) && !combine_preview::edit_face(app) {
                     controls::result(app, ui);
                 }
                 tools::show_switches(app, ui, true);

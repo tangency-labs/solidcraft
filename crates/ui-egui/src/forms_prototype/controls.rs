@@ -420,7 +420,8 @@ pub(super) fn result(app: &mut SolveApp, ui: &mut egui::Ui) {
     let label = tr!(app, "forms.prototype.result").to_owned();
     let options = [tr!(app, "forms.prototype.result_solid").to_owned(), tr!(app, "forms.prototype.result_surface").to_owned()];
     let mut choice = usize::from(now == FormResult::Surface);
-    crate::ui_kit::choice_row(ui, &label, "forms_result", &mut choice, &options.iter().map(String::as_str).collect::<Vec<_>>());
+    let response = crate::ui_kit::choice_row(ui, &label, "forms_result", &mut choice, &options.iter().map(String::as_str).collect::<Vec<_>>());
+    crate::scenario::publish_handle("forms_result", response.rect.center());
     let picked = if choice == 1 { FormResult::Surface } else { FormResult::Solid };
     if picked != now
         && let Err(error) = app.session.execute("form.prototype.finish_options", &json!({"result": picked.name()}))
