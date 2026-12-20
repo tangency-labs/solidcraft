@@ -1,4 +1,4 @@
-//! `route.check`: what a motion asks of a cable, hose or wire route, on a copy (the design is
+//! `route.check`: a cable, hose or wire route in the current pose or over a motion (the design is
 //! not changed). The route is its anchors, points on parts as Motion Trace's; the motion is
 //! walked once, as a trace walks it, and every anchor is read at each pose: the length between
 //! the anchors at every pose (the cut length a cable must cover, and the swing, which is what
@@ -24,10 +24,10 @@ use solidcraft_geom::mesh_distance::TriangleSet;
 use crate::params::bad;
 use crate::schema::motion_play::{ContactStop, LoopStop};
 use crate::schema::route_check::{
-    MAX_ANCHORS, RouteAnchorParam, RouteBend, RouteCheckParams, RouteChecked, RouteClearance, RouteJointValues, RouteLength, RouteOverlap, RoutePose,
-    RouteRibbon, RouteRibbonBend, RouteRibbonTwist, RouteRibbonUnlaid, RouteRounded, RouteRoundedSample, RouteSelfContact, RouteShape,
-    RouteShapeSample, RouteSlackLoop, RouteSolvedInterference, RouteSolvedSample, RouteSolvedVerdict, RouteTurn, RouteUnresolved, RouteUnrounded,
-    RouteWallSample,
+    MAX_ANCHORS, MOTION_KEYS, RouteAnchorParam, RouteBend, RouteCheckParams, RouteChecked, RouteClearance, RouteJointValues, RouteLength,
+    RouteOverlap, RoutePose, RouteRibbon, RouteRibbonBend, RouteRibbonTwist, RouteRibbonUnlaid, RouteRounded, RouteRoundedSample, RouteSelfContact,
+    RouteShape, RouteShapeSample, RouteSlackLoop, RouteSolvedInterference, RouteSolvedSample, RouteSolvedVerdict, RouteTurn, RouteUnresolved,
+    RouteUnrounded, RouteWallSample,
 };
 use crate::{Result, Session, Vec3};
 
@@ -51,7 +51,9 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      what the cable did at each pose: free | contact {at} | unsupported {reason} | not_solved); \
      cut_length?: the length the cable is cut to (mm, above 0): the \
      spare length at every pose, and the deepest slack loop a span forms with it; budget_s?: seconds the clearance and overlap checks run for \
-     (above 0, at most 86400; past them they stop with what they found); study: id|name, or joint: id|name with from and to (degrees for \
+     (above 0, at most 86400; past them they stop with what they found); current_pose: true for one sample where the parts are placed, \
+     ignoring uncaptured moves and exploded views (omit study, joint, from, to, index and samples). Otherwise give \
+     study: id|name, or joint: id|name with from and to (degrees for \
      angles, mm for distances, or expressions) and index? (which value, default 0); samples? (2…500, default the study's steps + 1, \
      or 100) → anchors, samples, lengths_mm (each sample's straight polyline through the anchors, not the cable along its \
      bends), routed_mm (each sample's cable along the path the route lays, bends included: the solved shape with lengths, the \
@@ -187,6 +189,11 @@ enum WallAnchor {
 pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "route.check";
     let params: RouteCheckParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    if params.current_pose
+        && let Some(key) = MOTION_KEYS.into_iter().find(|key| p.get(*key).is_some())
+    {
+        return Err(bad(cmd, format!("leave out `{key}` when checking the `current_pose`")));
+    }
     let default_radius = radius(params.radius, cmd, "`radius`")?;
     // The route to check: its anchors given here, or a saved route by id or name — not both,
     // and not neither. A saved route's anchors are already resolved to the parts they sit
@@ -418,8 +425,13 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let ribbon = saved.and_then(|route| route.section.map(|section| (route, section)));
     let mut sampled_normals: Vec<Vec<Option<Vec3>>> = Vec::new();
     let count = saved.map_or(anchored.len(), |route| route.anchors.len());
-    let (default, given, mut plan) = super::motion_plan(s, p, cmd)?;
-    let n = super::sample_count(p, default.min(super::MAX_TRACE), super::MAX_TRACE, cmd)?;
+    let (n, mut motion) = if params.current_pose {
+        (1, None)
+    } else {
+        let (default, given, plan) = super::motion_plan(s, p, cmd)?;
+        let n = super::sample_count(p, default.min(super::MAX_TRACE), super::MAX_TRACE, cmd)?;
+        (n, Some((given, plan)))
+    };
     let mut sampled = Vec::with_capacity(n);
     let mut stop = (None, Value::Null, Value::Null);
     let mut clearance_best: Option<(usize, String, [f64; 3], f64)> = None;
@@ -435,8 +447,15 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     // The wall where each reached pose leaves its part, when one was given.
     let mut wall_poses: Vec<Option<Wall>> = Vec::new();
     for k in 0..n {
-        let want = plan(&mut t, k, n)?;
-        let (r, _) = super::drive_with_contact(&mut t, &want, &given)?;
+        // A current-pose check reads the placed parts directly. Even an empty drive
+        // would solve the joints again and could move them before the measurement.
+        let (want, r) = if let Some((given, plan)) = &mut motion {
+            let want = plan(&mut t, k, n)?;
+            let (r, _) = super::drive_with_contact(&mut t, &want, given)?;
+            (want, r)
+        } else {
+            (Vec::new(), Value::Null)
+        };
         if let Some((targets, _, _)) = &solved_targets {
             solved_requested.push(want.iter().map(|(joint, values)| (*joint, values.clone())).collect());
             let placed = crate::cmd::joints::active_joint_values(&t.doc);
