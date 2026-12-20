@@ -1682,9 +1682,11 @@ fn moved_faces(b: &mut Brep) -> solidcore::Result<bool> {
 }
 
 /// A face the kernel cannot draft, as the operation's error: a pull in the neutral plane is
-/// the draft's own argument ([`Error::Argument`]); a cone that would close within the face or a
-/// neutral plane at or past its apex is a geometric refusal ([`Error::OffsetRefused`]); any other
-/// refusal names what the face is ([`Error::Unsupported`]).
+/// the draft's own argument ([`Error::Argument`]); a cone that would close within the face, a
+/// neutral plane at or past its apex, and a plane's draft angle past what its hinge or a right
+/// angle allows (naming the largest the face can turn by) are geometric refusals
+/// ([`Error::OffsetRefused`]); any other refusal names what the face is
+/// ([`Error::Unsupported`]).
 fn draft_refused(r: DraftRefusal) -> Error {
     match r {
         DraftRefusal::PullInNeutralPlane => Error::Argument,
@@ -1706,15 +1708,17 @@ fn draft_refused(r: DraftRefusal) -> Error {
             "a drafted plane is parallel, or too near parallel, to the neutral plane: it has no \
              line on it to turn about",
         ),
-        DraftRefusal::LeanPastSquare => Error::Unsupported(
-            "a drafted plane's own lean plus the draft angle reaches a right angle to the pull",
-        ),
+        DraftRefusal::LeanPastSquare { largest } => Error::OffsetRefused {
+            face: None,
+            why: OffsetRefusal::DraftLeansPastSquare { largest },
+        },
         DraftRefusal::HingeAlongPull => {
             Error::Unsupported("a drafted plane meets the neutral plane along the pull")
         }
-        DraftRefusal::AngleBeyondHinge => Error::Unsupported(
-            "a drafted plane's line on the neutral plane is too near the pull for the draft angle",
-        ),
+        DraftRefusal::AngleBeyondHinge { largest } => Error::OffsetRefused {
+            face: None,
+            why: OffsetRefusal::DraftBeyondHinge { largest },
+        },
         DraftRefusal::AxisNotAlongPull => {
             Error::Unsupported("a drafted cone or cylinder's axis is not along the pull")
         }

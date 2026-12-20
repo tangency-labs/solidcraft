@@ -33,6 +33,8 @@ pub(super) fn refused(error: solidcore_ops::Error, diagnostic: String) -> Error 
                 solidcore_ops::OffsetRefusal::Phrase { .. }
                 | solidcore_ops::OffsetRefusal::DraftConeCloses
                 | solidcore_ops::OffsetRefusal::DraftNeutralPlanePastApex
+                | solidcore_ops::OffsetRefusal::DraftBeyondHinge { .. }
+                | solidcore_ops::OffsetRefusal::DraftLeansPastSquare { .. }
                 | solidcore_ops::OffsetRefusal::SectionOrderLost { .. },
             ..
         } => Error::Refused(error),

@@ -563,6 +563,34 @@ fn draft_adds_its_angle_to_a_side_that_already_leans() {
 
     let upright = leaned.draft(&side, 0.1, [0.0; 3], up, up, -5.0 * deg).unwrap();
     assert!((upright.volume(ACC).unwrap() - 8000.0).abs() < 1e-6);
+
+    // 86° more would lean the 5° side past square to the pull: refused naming the largest
+    // draft that keeps it below, just under 85°.
+    let Err(Error::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::DraftLeansPastSquare { largest }, .. })) =
+        leaned.draft(&side, 0.1, [0.0; 3], up, up, 86.0 * deg)
+    else {
+        panic!("a 5° side drafted 86° more is past square")
+    };
+    assert!(largest < 85.0 * deg && 85.0 * deg - largest < 1e-12, "{largest}");
+}
+
+/// The part from #29743: the profile (y, z) (0, 0), (30, 0), (45, 20), (0, 20) extruded 40
+/// along x, its slanted wall y = 30 + 0.75 z leaning atan 0.75 = 36.87° against the pull -z.
+/// Drafted 45° - atan 0.75 about z = 0.4, the angle adds to that lean, so the wall ends at 45°
+/// through its line on z = 0.4 (y = 30.3): y = 29.9 at the bottom, 49.9 at the top, and the
+/// part is 40 × 20 × (29.9 + 49.9) / 2 = 31920.
+#[test]
+fn draft_turns_the_slanted_wall_of_29743_to_45_degrees() {
+    let profile: Vec<crate::sweeps::Curve> = {
+        let pts = [[-20.0, 0.0, 0.0], [-20.0, 30.0, 0.0], [-20.0, 45.0, 20.0], [-20.0, 0.0, 20.0]];
+        (0..4).map(|i| crate::sweeps::Curve::Line { start: pts[i], end: pts[(i + 1) % 4] }).collect()
+    };
+    let part = Brep::extrude(&profile, [1.0, 0.0, 0.0], 40.0, 0.0, crate::sweeps::DraftCorner::default(), true).unwrap();
+    assert!((part.volume(ACC).unwrap() - 40.0 * 20.0 * (30.0 + 45.0) / 2.0).abs() < 1e-6);
+    let angle = std::f64::consts::FRAC_PI_4 - 0.75f64.det_atan();
+    let drafted = part.draft(&[[0.0, 37.5, 10.0]], 0.1, [0.0, 0.0, 0.4], [0.0, 0.0, 1.0], [0.0, 0.0, -1.0], angle).unwrap();
+    assert!((drafted.volume(ACC).unwrap() - 31920.0).abs() < 1e-6);
+    assert_eq!(drafted.counts().unwrap(), part.counts().unwrap());
 }
 
 /// Draft and Offset Faces of a face given by its index give the body its point pick gives: the

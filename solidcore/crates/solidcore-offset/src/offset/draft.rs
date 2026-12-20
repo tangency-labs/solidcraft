@@ -22,13 +22,15 @@
 //! (|sin θ| > sin α) is refused. A plane that already leans against the pull, its normal
 //! meeting the pull at A = n · p = sin λ (λ its own lean), turns so that the draft angle adds
 //! to its lean, as a cone's turns its half-angle: the normal's component along the pull goes
-//! from A to A cos φ + B sin φ = sin(λ + θ), B = sin α, so with R = hypot(A, B) and
-//! ψ = atan2(A, B), φ = asin(sin(λ + θ) / R) − ψ, refused where |sin(λ + θ)| > R or where
-//! |λ + θ| reaches a right angle (the face would tip past square to the pull). A plane
-//! within 1e-6 of parallel to the pull has λ = 0 and turns as above; a plane within 1e-6 of
-//! square to the pull (a top or a floor) has no side to lean and is refused. For p along N,
-//! α is square and φ = θ: SolidCraft's turn
-//! about n × p. SolidCraft hinged the plane on the face's internal point moved along the
+//! from A to A cos φ + B sin φ = sin(λ + θ), B = sin α. With n, d × n and d orthonormal,
+//! A² + B² = 1 − (d · p)², so with ψ = atan2(A, B) the turn is
+//! φ = atan2(sin(λ + θ), √(cos²(λ + θ) − (d · p)²)) − ψ: no sine is inverted, so a lean
+//! near square keeps its resolution. It is refused where cos(λ + θ) < |d · p| (past what the
+//! hinge allows) or where |λ + θ| reaches a right angle (the face would tip past square to
+//! the pull), each refusal naming the largest draft angle the face can turn by. A plane within 1e-6
+//! of parallel to the pull has λ = 0 and turns as above; a plane within 1e-6 of square to
+//! the pull (a top or a floor) has no side to lean and is refused. For p along N, α is
+//! square and φ = θ: SolidCraft's turn about n × p. SolidCraft hinged the plane on the face's internal point moved along the
 //! pull onto the neutral plane, about n × p: for a pull oblique to N that line is not on the
 //! neutral plane's trace, and the plane depends on which interior point the face gives. A
 //! face parallel to the neutral plane, or so near it that its hinge is not proved, is
@@ -984,7 +986,11 @@ mod tests {
     /// (cos 35, 0, sin 35). With the pull and the neutral plane oblique, the turned normal
     /// still meets the pull at sin(lean + 5 degrees), stays square to the hinge, and the hinge
     /// lies on both planes. Leaning 30 degrees and drafted 60 more tips it past square to the
-    /// pull, refused as such.
+    /// pull, refused naming the largest draft that keeps it below, just under 60 degrees,
+    /// which the face turns by. A draft 1e-8 radians short of square turns by exactly the angle asked:
+    /// the turn inverts no sine, so it keeps its resolution there. About the oblique pull an
+    /// 80 degree draft is past what the hinge allows, refused naming the largest the face can
+    /// turn by, which it turns by, meeting the pull at sin(lean + largest).
     #[test]
     fn a_side_that_already_leans_turns_by_the_draft_angle_more() {
         let lean = 30.0 * core::f64::consts::PI / 180.0;
@@ -1015,12 +1021,39 @@ mod tests {
         let on_neutral = (d.hinge - oblique.neutral_origin()).dot(oblique.neutral_normal());
         assert!(on_neutral.abs() < 1e-12);
 
-        let sixty = 60.0 * core::f64::consts::PI / 180.0;
-        let past = Draft::new(Point3::ZERO, Vec3::Z, Vec3::Z, sixty).unwrap();
-        assert_eq!(
-            plane_draft(origin, n, &past).unwrap_err(),
-            DraftRefusal::LeanPastSquare
-        );
+        let up_by = |angle: f64| Draft::new(Point3::ZERO, Vec3::Z, Vec3::Z, angle).unwrap();
+        let sixty = core::f64::consts::FRAC_PI_3;
+        let Err(DraftRefusal::LeanPastSquare { largest }) = plane_draft(origin, n, &up_by(sixty))
+        else {
+            panic!("a 30 degree side drafted 60 more is past square")
+        };
+        assert!(largest < sixty && sixty - largest < 1e-14, "{largest}");
+        assert!(plane_draft(origin, n, &up_by(largest)).is_ok());
+
+        let short = core::f64::consts::FRAC_PI_3 - 1e-8;
+        let d = plane_draft(origin, n, &up_by(short)).unwrap();
+        assert!((d.turn - short).abs() < 1e-15, "{} {}", d.turn, short);
+
+        let oblique_by = |angle: f64| {
+            Draft::new(
+                Point3::new(0.0, 0.0, 1.0),
+                Vec3::new(0.0, 0.2, 1.0),
+                Vec3::new(0.0, 0.3, 1.0),
+                angle,
+            )
+            .unwrap()
+        };
+        let eighty = 80.0 * core::f64::consts::PI / 180.0;
+        let Err(DraftRefusal::AngleBeyondHinge { largest }) =
+            plane_draft(origin, n, &oblique_by(eighty))
+        else {
+            panic!("80 degrees more is past the oblique hinge")
+        };
+        assert!(largest > 0.0 && largest < eighty, "{largest}");
+        let d = plane_draft(origin, n, &oblique_by(largest)).unwrap();
+        let target = det::sin(det::asin(n.dot(p)) + largest);
+        assert!((turned(&d).dot(p) - target).abs() < 1e-12);
+        assert!(plane_draft(origin, n, &oblique_by(largest + 1e-9)).is_err());
     }
 
     /// The neutral plane oblique to the pull: the hinge is the line where the face's plane
@@ -1409,7 +1442,8 @@ mod tests {
     }
 
     /// A draft steeper than its hinge allows: the hinge x = 10, 0.99 y + 0.141 z = 0 is at
-    /// sin alpha = 0.141 to the pull, so 10 degrees (sin 0.174) cannot be reached about it;
+    /// sin alpha = 0.141 / |(0, 0.99, 0.141)| to the pull, so 10 degrees (sin 0.174) cannot be
+    /// reached about it, refused naming alpha as the largest it can turn by, which it does;
     /// 5 degrees (sin 0.087) can.
     #[test]
     fn a_draft_steeper_than_its_hinge_is_refused() {
@@ -1418,10 +1452,18 @@ mod tests {
         let f = flat_face(&k, &b, 0, 10.0);
         let n = Vec3::new(0.0, 0.99, 0.141);
         let steep = Draft::new(Point3::ZERO, n, Vec3::Z, 2.0 * THETA).unwrap();
-        assert_eq!(
-            draft_surface(&k, &b, f, &steep).unwrap().unwrap_err(),
-            DraftRefusal::AngleBeyondHinge
+        let Err(DraftRefusal::AngleBeyondHinge { largest }) =
+            draft_surface(&k, &b, f, &steep).unwrap()
+        else {
+            panic!("10 degrees is past the hinge")
+        };
+        let alpha = det::asin(0.141 / n.length());
+        assert!(
+            largest < alpha && alpha - largest < 1e-13,
+            "{largest} {alpha}"
         );
+        let widest = Draft::new(Point3::ZERO, n, Vec3::Z, largest).unwrap();
+        assert!(draft_surface(&k, &b, f, &widest).unwrap().is_ok());
         let fine = Draft::new(Point3::ZERO, n, Vec3::Z, THETA).unwrap();
         let s = draft_surface(&k, &b, f, &fine).unwrap().unwrap();
         assert_eq!(s.procedural_blend().unwrap().recertify(&k).unwrap(), 0.0);
