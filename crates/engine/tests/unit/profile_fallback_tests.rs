@@ -487,9 +487,6 @@ fn a_point_picked_twin_keeps_its_region_when_a_curve_moves_past_the_point() {
     for (id, params) in script {
         run(&mut s, id, params);
     }
-    let saved = serde_json::to_value(&s.doc.find_feature("E").unwrap().kind).unwrap().to_string();
-    assert!(saved.contains("\"sided_curves\""), "saved by the sides of its curves: {saved}");
-    assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc, "the saved pick reopens");
     for d in [9.0, 10.9, 11.1, 12.5] {
         run(&mut s, "parameters.change", json!({"name": "d", "expression": format!("{d} mm")}));
         assert_eq!(result(&s, "E"), (None, None), "d = {d}");
@@ -497,6 +494,9 @@ fn a_point_picked_twin_keeps_its_region_when_a_curve_moves_past_the_point() {
         let built = volume(&s);
         assert!((built - expected).abs() < 0.05, "d = {d}: {built} mm³, the ring sector is {expected}");
     }
+    let saved = serde_json::to_value(&s.doc.find_feature("E").unwrap().kind).unwrap().to_string();
+    assert!(saved.contains("\"sided_curves\""), "saved by the sides of its curves: {saved}");
+    assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc, "the saved pick reopens");
 }
 
 /// The area (mm²) of the lens inside a circle of radius 20 and one of radius 10 whose centres are

@@ -684,10 +684,7 @@ fn twin_regions_picked_by_a_mixed_list_follow_a_change_of_the_regions() {
     assert_eq!(picks.len(), 5);
     // Each point is kept as it is alone in a list, by the sides of the curves its twin region lies
     // on (#35324); the ellipse's region is saved by its boundary.
-    assert!(
-        matches!(&picks[1..4], [ProfileSel::SidedCurves { .. }, ProfileSel::SidedCurves { .. }, ProfileSel::SidedCurves { .. }]),
-        "{picks:?}"
-    );
+    assert!(matches!(&picks[1..4], [ProfileSel::SidedCurves { .. }, ProfileSel::SidedCurves { .. }, ProfileSel::SidedCurves { .. }]), "{picks:?}");
     assert!(matches!(&picks[4], ProfileSel::WholeBoundaries { .. }), "{picks:?}");
     assert_eq!(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap(), *s.doc, "the saved picks reopen");
     assert!((total(&s) - total(&by_points("3.04 mm", &TWIN_PICKS))).abs() < 1e-3);
