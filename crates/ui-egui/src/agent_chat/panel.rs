@@ -48,6 +48,15 @@ pub enum PanelAction {
     ExportConversation {
         include_tools: bool,
     },
+    /// Open the previous-chats history dialog for this design.
+    #[cfg(not(target_arch = "wasm32"))]
+    OpenHistory,
+    /// Restore an archived conversation by its id.
+    #[cfg(not(target_arch = "wasm32"))]
+    RestoreArchive(String),
+    /// Delete an archived conversation by its id.
+    #[cfg(not(target_arch = "wasm32"))]
+    DeleteArchive(String),
     /// Look for installed agents again (desktop only, as discovery and agents are).
     #[cfg(not(target_arch = "wasm32"))]
     Refresh,
@@ -135,6 +144,12 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         PanelAction::NewChat => new_chat(app),
         #[cfg(not(target_arch = "wasm32"))]
         PanelAction::ExportConversation { include_tools } => save_conversation(app, ctx, include_tools),
+        #[cfg(not(target_arch = "wasm32"))]
+        PanelAction::OpenHistory => super::request_history(app),
+        #[cfg(not(target_arch = "wasm32"))]
+        PanelAction::RestoreArchive(id) => super::restore_archive(app, &id),
+        #[cfg(not(target_arch = "wasm32"))]
+        PanelAction::DeleteArchive(id) => super::delete_archive(app, &id),
         #[cfg(not(target_arch = "wasm32"))]
         PanelAction::Refresh => refresh(app, ctx),
         #[cfg(not(target_arch = "wasm32"))]
@@ -602,6 +617,7 @@ pub(crate) fn finish_shared(app: &mut SolveApp, ctx: &egui::Context) {
     if !shared_section(app).is_some_and(|section| section.location.zone() == solidcraft_engine::panels::Zone::Window) {
         gallery_window(&mut app.agent_chat, ctx);
         export_dialog(&mut app.agent_chat, ctx);
+        history_dialog(&mut app.agent_chat, ctx);
     }
     show_drop_hint(&app.agent_chat, ctx);
 }
@@ -640,6 +656,7 @@ pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui, flow: Flow) 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn finish_native_window(app: &mut SolveApp, ctx: &egui::Context) {
     export_dialog(&mut app.agent_chat, ctx);
+    history_dialog(&mut app.agent_chat, ctx);
     run_actions(app, ctx);
 }
 
@@ -1202,6 +1219,13 @@ fn header(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, prefs: &mut
                     button.backing_on_disabled_hover_text(tr!("ui.agent_chat_export_empty"));
                 }
                 let (rect, _) = ui.allocate_exact_size(vec2(t.form_close_size, t.form_close_size), Sense::hover());
+                let history = ui_kit::icon_button_at(ui, rect, "restore", tr!("ui.agent_chat_history"));
+                solidcraft_ui_registry::publish_target("agent_chat:chat-history", history.rect);
+                solidcraft_ui_registry::publish_handle("agent_chat:chat-history", history.rect.center());
+                if history.clicked() {
+                    chat.actions.push(PanelAction::OpenHistory);
+                }
+                let (rect, _) = ui.allocate_exact_size(vec2(t.form_close_size, t.form_close_size), Sense::hover());
                 if view.follow_opened_tabs {
                     ui.painter().rect_filled(rect.shrink(t.space_2), t.radius_sm, t.selected_bg);
                 }
@@ -1222,6 +1246,69 @@ fn body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, prefs: &mut A
     header(chat, view, ui, prefs);
     content(chat, view, ui, Flow::Tall, prefs);
     export_dialog(chat, ui.ctx());
+    history_dialog(chat, ui.ctx());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn history_dialog(chat: &mut AgentChat, ctx: &egui::Context) {
+    if !chat.history_open {
+        return;
+    }
+    let t = Tokens::get();
+    let entries = chat.history_entries.clone();
+    let now = crate::now_ms();
+    let mut open_id: Option<String> = None;
+    let mut delete_id: Option<String> = None;
+    let (closed, action) = ui_kit::Confirm::new(Id::unique("sc_assistant_history"), "restore", tr!("ui.agent_chat_history_title"))
+        .actions(tr!("ui.close"), "", None)
+        .show(ctx, true, |ui| {
+            if entries.is_empty() {
+                ui_kit::text(ui, tr!("ui.agent_chat_history_empty"), ui_kit::Text::Report("assistant_history_empty", false));
+                return;
+            }
+            egui::ScrollArea::vertical().max_height(320.0).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = t.space_8;
+                for entry in &entries {
+                    ui_kit::assistant_tool_detail(ui, |ui| {
+                        ui.set_min_width(ui.available_width().max(260.0));
+                        let title = if entry.title.is_empty() { tr!("ui.agent_chat_history_untitled") } else { entry.title.as_str() };
+                        ui.add(egui::Label::new(RichText::new(title).color(t.text).strong().size(t.font_body)).truncate());
+                        let msgs = if entry.message_count == 1 {
+                            tr!("ui.agent_chat_history_messages_one").to_string()
+                        } else {
+                            solidcraft_ui_text::format("ui.agent_chat_history_messages", &[("n", &entry.message_count.to_string())])
+                        };
+                        let stamp = super::times::Stamp { at: entry.updated_at as f64, took: None };
+                        let mut meta_parts = vec![msgs];
+                        if !entry.model.is_empty() {
+                            meta_parts.push(entry.model.clone());
+                        } else if let Some(agent) = &entry.agent_id {
+                            meta_parts.push(agent.clone());
+                        }
+                        if let Some(ago) = super::times::ago(&stamp, now) {
+                            meta_parts.push(ago);
+                        }
+                        ui.label(RichText::new(meta_parts.join(" · ")).color(t.text_dim).size(t.font_small));
+                        ui.horizontal(|ui| {
+                            if ui_kit::button(ui, tr!("ui.agent_chat_history_open"), ui_kit::Button::Primary).clicked() {
+                                open_id = Some(entry.id.clone());
+                            }
+                            if ui_kit::button(ui, tr!("ui.agent_chat_history_delete"), ui_kit::Button::Ghost).clicked() {
+                                delete_id = Some(entry.id.clone());
+                            }
+                        });
+                    });
+                }
+            });
+        });
+    if let Some(id) = open_id {
+        chat.actions.push(PanelAction::RestoreArchive(id));
+    } else if let Some(id) = delete_id {
+        chat.actions.push(PanelAction::DeleteArchive(id));
+    }
+    if closed || action != ui_kit::Action::None {
+        chat.history_open = false;
+    }
 }
 
 fn content(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, flow: Flow, prefs: &AgentPanelPrefs) {

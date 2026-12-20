@@ -155,6 +155,8 @@ pub(crate) fn post_design_saved_for(
     disk: Option<solidcraft_engine::io::design_lock::FileStamp>,
     previous: Option<String>,
 ) {
+    #[cfg(not(target_arch = "wasm32"))]
+    crate::agent_chat::on_design_saved(app, document_id, path.as_deref(), previous.as_deref());
     let watch = app.design_watch;
     if !watch.subscribed() {
         return;

@@ -12468,3 +12468,232 @@ fn format_usage_reflects_claude_auto_compact_window_and_keeps_model_window_in_to
     assert_eq!(short, "100k / 200k (50%)");
     assert!(tip.contains("Context window: 200000"), "{tip}");
 }
+
+#[test]
+fn persistence_round_trip_on_reopen_clears_file_read_permissions_and_keeps_draft() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-persist-reopen-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let design_path = dir.join("opener-v1.sc").to_string_lossy().into_owned();
+
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.store_root = Some(dir.join("store"));
+    app.session.path = Some(design_path.clone());
+    app.agent_chat.agent_id = Some("antigravity".into());
+    app.agent_chat.model = "gemini-4-neon".into();
+    app.agent_chat.push(Item::User {
+        text: "Design a jar opener for my mom".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: vec!["brief.txt".into()],
+        quotes: Vec::new(),
+    });
+    app.agent_chat.push(Item::Agent { thought: false, text: "Sure, let's sketch the handle.".into() });
+    app.agent_chat.input = "Make the grip 28mm wide".into();
+    app.agent_chat.pending.push(Pending {
+        text: "Also add fillets".into(),
+        image: false,
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    app.agent_chat.by_path.push(dir.join("secret.txt"));
+
+    flush_all_chats(&mut app);
+
+    // Reopen the design in a fresh app instance (e.g. after closing or updating SolidCraft).
+    let mut reopened = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    reopened.agent_chat.store_root = Some(dir.join("store"));
+    reopened.session.path = Some(design_path.clone());
+    restore_for_path(&mut reopened, &design_path);
+
+    assert_eq!(reopened.agent_chat.items.len(), 2);
+    assert_eq!(reopened.agent_chat.input, "Make the grip 28mm wide");
+    assert_eq!(reopened.agent_chat.pending.len(), 1);
+    assert!(reopened.agent_chat.stopped, "restored queued messages wait for explicit Send");
+    assert_eq!(reopened.agent_chat.agent_id.as_deref(), Some("antigravity"));
+    assert_eq!(reopened.agent_chat.model, "gemini-4-neon");
+    assert!(reopened.agent_chat.by_path.is_empty(), "restored chats must never bring back file-read access (#16458)");
+    assert!(reopened.agent_chat.restored_from_store);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistence_save_as_copies_active_chat_and_preserves_original_and_archives() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-persist-saveas-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let v1 = dir.join("opener-v1.sc").to_string_lossy().into_owned();
+    let v2 = dir.join("opener-v2.sc").to_string_lossy().into_owned();
+
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.store_root = Some(dir.join("store"));
+    app.session.path = Some(v1.clone());
+    app.agent_chat.push(Item::User {
+        text: "First prototype chat".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    // Starting a new chat archives the first one on v1.
+    new_chat(&mut app);
+    assert!(app.agent_chat.items.is_empty());
+
+    app.agent_chat.push(Item::User {
+        text: "Second prototype chat".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    let doc_id = app.session.document_id.clone();
+    app.session.path = Some(v2.clone());
+    on_design_saved(&mut app, &doc_id, Some(&v2), Some(&v1));
+
+    let store = store::Store::new(dir.join("store"));
+    let k1 = store::StoreKey::design(&v1).unwrap();
+    let k2 = store::StoreKey::design(&v2).unwrap();
+    assert_eq!(store.list_archives(&k1).len(), 1, "v1 keeps its archived chat");
+    assert!(store.list_archives(&k2).is_empty(), "Save As does not duplicate archived history onto v2");
+    assert_eq!(store.load_active(&k1).unwrap().unwrap().items.len(), 1, "v1 retains its active chat");
+    assert_eq!(store.load_active(&k2).unwrap().unwrap().items.len(), 1, "v2 receives a copy of the active chat");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistence_history_switch_archives_current_and_deletes_selected() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-persist-history-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("part.sc").to_string_lossy().into_owned();
+
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.store_root = Some(dir.join("store"));
+    app.session.path = Some(path.clone());
+    app.agent_chat.push(Item::User {
+        text: "Chat one".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    new_chat(&mut app);
+
+    app.agent_chat.push(Item::User {
+        text: "Chat two".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    persist_active_now(&mut app);
+
+    request_history(&mut app);
+    assert!(app.agent_chat.history_open);
+    assert_eq!(app.agent_chat.history_entries.len(), 1);
+    let first_id = app.agent_chat.history_entries[0].id.clone();
+
+    // Switching back to Chat one archives Chat two automatically so nothing is lost.
+    restore_archive(&mut app, &first_id);
+    assert!(!app.agent_chat.history_open);
+    assert!(matches!(&app.agent_chat.items[..], [Item::User { text, .. }] if text == "Chat one"));
+    assert_eq!(app.agent_chat.history_entries.len(), 1);
+    assert_eq!(app.agent_chat.history_entries[0].title, "Chat two");
+
+    let second_id = app.agent_chat.history_entries[0].id.clone();
+    delete_archive(&mut app, &second_id);
+    assert!(app.agent_chat.history_entries.is_empty());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistence_unsaved_recovery_promotion_and_shared_session_round_trip() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-persist-unsaved-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store_dir = dir.join("store");
+
+    // 1. Unsaved tab flushed with a recovery id (e.g. app update / crash restart).
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.store_root = Some(store_dir.clone());
+    app.agent_chat.push(Item::User {
+        text: "Unsaved sketch chat".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    flush_chat_with_key(Some(&store_dir), false, None, Some("rec-old"), &mut app.agent_chat);
+
+    // 2. Recover into a fresh app under a new recovery id, then first-save to a real path.
+    let mut recovered_app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    recovered_app.agent_chat.store_root = Some(store_dir.clone());
+    let uid = recovered_app.session.uid;
+    on_design_recovered(&mut recovered_app, uid, "rec-old", Some("rec-new"));
+    assert!(matches!(&recovered_app.agent_chat.items[..], [Item::User { text, .. }] if text == "Unsaved sketch chat"));
+
+    // 3. Shared-session mode saves & restores under the dedicated `shared/` key.
+    let mut shared = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    shared.agent_chat.store_root = Some(store_dir.clone());
+    shared.preferences.agent_shared_session = true;
+    shared.agent_chat.push(Item::User {
+        text: "Shared cross-tab chat".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    persist_active_now(&mut shared);
+
+    let mut shared_restarted = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    shared_restarted.agent_chat.store_root = Some(store_dir.clone());
+    shared_restarted.preferences.agent_shared_session = true;
+    begin(&mut shared_restarted);
+    assert!(matches!(&shared_restarted.agent_chat.items[..], [Item::User { text, .. }] if text == "Shared cross-tab chat"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistence_adopting_saved_design_over_blank_tab_restores_without_wiping_disk() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-adopt-reopen-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let design_path = dir.join("adopted.sc").to_string_lossy().into_owned();
+
+    // Launch 1: save conversation for `adopted.sc`.
+    let mut app1 = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app1.agent_chat.store_root = Some(dir.join("store"));
+    app1.session.path = Some(design_path.clone());
+    app1.agent_chat.push(Item::User {
+        text: "Keep me across adopt!".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    persist_active_now(&mut app1);
+
+    // Launch 2: fresh blank startup tab adopts `adopted.sc` via `documents::adopt` + `design_opened`.
+    let mut app2 = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app2.agent_chat.store_root = Some(dir.join("store"));
+    let mut opened = solidcraft_engine::Session::default();
+    opened.path = Some(design_path.clone());
+    assert!(crate::documents::adopt(&mut app2, opened));
+    crate::documents::design_opened(&mut app2, &design_path);
+
+    assert!(
+        matches!(&app2.agent_chat.items[..], [Item::User { text, .. }] if text == "Keep me across adopt!"),
+        "adopting a saved design over a blank tab must not wipe its persisted chat: {:?}",
+        app2.agent_chat.items
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

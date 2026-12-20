@@ -1467,6 +1467,11 @@ fn recovered(app: &mut SolveApp, request: &Request) {
     if let Some(Ok(_)) = kept {
         let _ = app.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let new_id = app.autosave.as_ref().and_then(|a| a.active.as_ref()).map(|s| s.id.clone());
+        crate::agent_chat::on_design_recovered(app, app.session.uid, id, new_id.as_deref());
+    }
     app.set_localized_status(format!("recovered {}: save it to keep it", request.path), false);
     app.say_newer_file();
     app.say_plugin_data();
@@ -1481,6 +1486,11 @@ fn recovered_behind(app: &mut SolveApp, uid: u64, id: &str, dir: Option<&str>) {
     let kept = autosave.as_mut().map(|a| a.save_background(slot));
     if let Some(Ok(_)) = kept {
         let _ = slot.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let new_id = slot.autosave.as_ref().map(|s| s.id.clone());
+        crate::agent_chat::on_design_recovered(app, uid, id, new_id.as_deref());
     }
 }
 
@@ -2589,6 +2599,10 @@ fn adopt_preview(app: &mut SolveApp, session: Session) {
     crate::open_meshing::start(app, None);
     // Shown at its own Home view, as the rebuilt design that keeps this camera would be (#28968).
     crate::documents::show_opened_home(app);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(path) = app.session.path.clone() {
+        crate::agent_chat::restore_for_path(app, &path);
+    }
     // The progressive open already has a live progress card.
     if !progressive {
         app.set_localized_status(tr!("file_load.provisional_waits", name = &name), false);
