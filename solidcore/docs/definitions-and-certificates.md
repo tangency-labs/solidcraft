@@ -621,7 +621,9 @@ A reviewer checks each of these on a change that touches a definition, a net or 
    constant radius or one linear radius span. The linear law requires an exact NURBS form for
    both supports and proof on the support pieces its feet reach. The law defines the span
    outside its ends only when continuation is enabled. For a constant-radius Gⁿ section with a
-   fixed thumbweight, one rational form in t takes the feet's jets to the section. The net's
+   fixed thumbweight, one rational form in t takes the feet's jets to the section. At the equal
+   area thumbweight the form follows w(s), which is enclosed from the feet as the certificate
+   encloses it, so the form's rows become series in s. The net's
    longitudinal domain must map onto the leader, and the feet and trims must stay in the
    supported domains. A round whose definition cannot be enclosed at a point or along a trim
    is read on B. The sign of a body's volume (the solid test and
