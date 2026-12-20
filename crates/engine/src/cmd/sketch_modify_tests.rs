@@ -4356,10 +4356,8 @@ fn an_ellipse_given_a_minor_point_and_a_minor_radius_that_disagree_is_refused() 
         json!({"center": [0, 80], "major": [10, 80], "minor": [9.999999999999, 80.000001788854381999832], "minor_radius": 4}),
     );
     assert_eq!(profiles(&s).len(), 3);
-    let err = s
-        .execute("sketch.ellipse", &json!({"center": [0, 120], "major": [10, 120], "minor": [10, 121], "minor_radius": 4}))
-        .unwrap_err()
-        .to_string();
+    let err =
+        s.execute("sketch.ellipse", &json!({"center": [0, 120], "major": [10, 120], "minor": [10, 121], "minor_radius": 4})).unwrap_err().to_string();
     assert!(err.contains("disagree") && err.contains("at its end"), "{err}");
     assert_eq!(profiles(&s).len(), 3);
 }
