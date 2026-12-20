@@ -19,13 +19,15 @@ use crate::schema::sketch_modify::{
     BreakParams, BreakResult, ChamferDistanceAngleParams, ChamferEqualParams, ChamferResult, ChamferTwoParams, CircularPatternParams, ExtendParams,
     ExtendResult, FilletParams, FilletResult, MAX_BREAK_POINTS, MAX_COPIES, MAX_INSTANCES, MAX_PATH_POINTS, MirrorParams, MirrorResult, MoveParams,
     MoveResult, OffsetBreakParams, OffsetBreakResult, OffsetParams, OffsetResult, OffsetSide, PatternResult, RectangularPatternParams, ScaleParams,
-    ScaleResult, TransformParams, TransformResult, TrimOutcome, TrimParams, TrimPathParams, TrimPathResult, TrimResult,
+    ScaleResult, SpatialMoveParams, TransformParams, TransformResult, TrimOutcome, TrimParams, TrimPathParams, TrimPathResult, TrimResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
 #[path = "sketch_pattern.rs"]
 mod pattern;
+#[path = "sketch_spatial_move.rs"]
+mod spatial_move;
 #[path = "sketch_support.rs"]
 pub(super) mod support;
 
@@ -170,7 +172,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("sketch_move")
         .key("M")
         .enabled(in_sketch)
-        .params(concat!("entities: [ids], translate?: [dx,dy], angle?: deg, center?: [x,y], copy?: bool, z?: mm along the sketch's normal (3D sketches: the moved lines, arcs and fit-point splines become drawn 3D curves (arcs exact) that far off the plane, and drawn picks move that far along it); rotate_constraints?: bool (default true; false keeps constraints unchanged); a rotation turns the constraints tied to the sketch axes when all their geometry moves (horizontal and vertical relations and dimensions swap at odd quarter turns and stay at half turns, line angles turn with the line) and removes the horizontal and vertical ones that cannot hold at other angles; picking a text outline or linked point transforms its whole text source once, and copies remain editable text; copy also accepts drawn 3D curves, preserving exact arcs and height above the sketch plane; a turned rectangle keeps its shape: parallel and perpendicular relations replace the horizontal and vertical ones lost; `wire@index` (or `wire.start`, `wire.end`, `wire.through`, `wire.<n>`) picks a drawn 3D point, a drawn curve's id the whole curve: they move with the rest, along the plane and by `z` along its normal; returns `released`: the constraints tying the moved geometry to what stays that the move let go, as {id, kind}, and `added`: the relations put in their place, as {id, kind}", sketch_target_doc!(), created_doc!())),
+        .params(concat!("entities: [ids], translate?: [dx,dy], angle?: deg, center?: [x,y], copy?: bool, z?: mm along the sketch's normal (3D sketches: the moved lines, arcs and fit-point splines become drawn 3D curves (arcs exact) that far off the plane, and drawn picks move that far along it); rotate_constraints?: bool (default true; false keeps constraints unchanged); a rotation turns the constraints tied to the sketch axes when all their geometry moves (horizontal and vertical relations and dimensions swap at odd quarter turns and stay at half turns, line angles turn with the line) and removes the horizontal and vertical ones that cannot hold at other angles; picking a text outline or linked point transforms its whole text source once, and copies remain editable text; copy also accepts drawn 3D curves, preserving exact arcs and height above the sketch plane; a turned rectangle keeps its shape: parallel and perpendicular relations replace the horizontal and vertical ones lost; `wire@index` (or `wire.start`, `wire.end`, `wire.through`, `wire.<n>`) picks a drawn 3D point, a drawn curve's id the whole curve: they move with the rest, along the plane and by `z` along its normal; returns `released`: the constraints tying the moved geometry to what stays that the move let go, as {id, kind}, and `added`: the relations put in their place, as {id, kind}", sketch_target_doc!(), " Optional `spatial`: {center?: [x,y,z] world mm, rotation?: [rx,ry,rz] world degrees (X then Y then Z), translate?: [dx,dy,dz] world mm}. It excludes top-level translate, angle, center and z. Entire planar curves can become exact 3D curves; Copy leaves the originals. The reply adds promoted (newly spatial IDs) and removed_constraints.", created_doc!())),
     CommandSpec::new("sketch.mirror", "Mirror", crate::checked!("sketch.mirror", mirror))
         .in_sketch_part()
         .contract(&MIRROR_CONTRACT)
@@ -1241,11 +1243,14 @@ fn release_trim_offsets(sk: &mut Sketch, doc: &mut TrimDoc<'_>, ci: usize, at: V
     Ok(released)
 }
 
-/// Release the offset associations at `affected` (indices into `sk.offsets`, without a
-/// topology) into ordinary curves that still follow their sources: each line stays parallel to
-/// its source at the offset's distance, as a point-line dimension, and each arc keeps its
-/// source's centre with the gap between their radii dimensioned. The dimensions keep the
-/// offset's driving parameter; without one, the stored distance stays a fixed distance.
+/// Release the offset associations at `affected` (indices into `sk.offsets`) into ordinary
+/// curves that still follow their sources: each line stays parallel to its source at the
+/// offset's distance, as a point-line dimension, and each arc keeps its source's centre with the
+/// gap between their radii dimensioned. The dimensions keep the offset's driving parameter;
+/// without one, the stored distance stays a fixed distance. A convex offset (one with a
+/// topology) pairs each source with its role's curve; a corner round its inset has used up
+/// (a retired role) leaves the two lines on either side meeting at a sharp corner, whose two
+/// points are held together (#34674).
 fn release_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, mut affected: Vec<usize>, cmd: &str) -> Result<Vec<String>> {
     affected.sort_unstable();
     affected.dedup();
@@ -1264,7 +1269,7 @@ fn release_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, mut affected
             .iter()
             .find(|c| {
                 matches!(&c.kind,
-            ConstraintKind::OffsetDistance { output, .. } if record.outputs.contains(output))
+            ConstraintKind::OffsetDistance { output, .. } if record.owns_output(output))
             })
             .cloned();
         let value = match dimension.as_ref().map(|c| &c.kind) {
@@ -1272,7 +1277,7 @@ fn release_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, mut affected
             _ => record.distance.abs(),
         };
         let kept_param = dimension.as_ref().filter(|c| c.kind.value().is_none_or(|v| v >= 0.0)).and_then(|c| c.param.clone());
-        sk.constraints.retain(|c| !matches!(&c.kind, ConstraintKind::OffsetDistance { output, .. } if record.outputs.contains(output)));
+        sk.constraints.retain(|c| !matches!(&c.kind, ConstraintKind::OffsetDistance { output, .. } if record.owns_output(output)));
         for output in &record.outputs {
             let target = sk.curve_index(output).ok_or_else(|| bad(cmd, "missing offset line"))?;
             let points = sk.curves.get(target).map(|c| c.kind.point_ids()).unwrap_or_default();
@@ -1285,7 +1290,26 @@ fn release_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, mut affected
                 }
             }
         }
-        for (index, ((source, _), output)) in record.sources.iter().zip(&record.outputs).enumerate() {
+        let pairs: Vec<(&String, &String)> = match &record.topology {
+            Some(topology) => {
+                for role in topology.roles.iter().filter(|role| role.retired) {
+                    if let (Some(p), Some(q)) = (sk.point_index(&role.start), sk.point_index(&role.end))
+                        && p != q
+                    {
+                        add_c(sk, ConstraintKind::Coincident { p, q })?;
+                    }
+                }
+                record
+                    .sources
+                    .iter()
+                    .zip(&topology.roles)
+                    .filter(|(_, role)| !role.retired)
+                    .map(|((source, _), role)| (source, &role.output))
+                    .collect()
+            }
+            None => record.sources.iter().zip(&record.outputs).map(|((source, _), output)| (source, output)).collect(),
+        };
+        for (index, (source, output)) in pairs.into_iter().enumerate() {
             let source = sk.curve_index(source).ok_or_else(|| bad(cmd, "missing offset source"))?;
             let target = sk.curve_index(output).ok_or_else(|| bad(cmd, "missing offset line"))?;
             let kind = match sk.curves.get(target).map(|c| &c.kind) {
@@ -3129,10 +3153,19 @@ fn refuse_offset_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
 
 /// A fillet or chamfer at a corner of an offset's output releases the offset first (#8903): its
 /// curves become ordinary lines and arcs that keep following their sources at the offset's
-/// distance (see [`release_offsets`]), so the corner can be cut like any other. Offsets of
-/// smooth convex boundaries, free-form offsets and chains with circles keep their association,
-/// and [`refuse_offset_corner`] still refuses their corners.
-fn release_corner_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, corners: &[Value], cmd: &str) -> Result<Vec<String>> {
+/// distance (see [`release_offsets`]), so the corner can be cut like any other. An offset of a
+/// smooth convex boundary (a rounded outline) is released the same way (#34674): inset past its
+/// corner rounds, its corners are sharp, and refusing them left Break as the only way to round
+/// them. A feature that takes its boundary as a profile by the association keeps those curves
+/// (`sketch` is the design sketch edited, `None` on a sheet). Free-form offsets and chains with
+/// circles keep their association, and [`refuse_offset_corner`] still refuses their corners.
+fn release_corner_offsets(
+    sk: &mut Sketch,
+    doc: &mut solidcraft_doc::Document,
+    sketch: Option<u64>,
+    corners: &[Value],
+    cmd: &str,
+) -> Result<Vec<String>> {
     let mut at: Vec<String> = Vec::new();
     for q in corners {
         match str_(q, "point").and_then(|r| sk.resolve_point(r)) {
@@ -3143,19 +3176,25 @@ fn release_corner_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, corne
     let line_or_arc = |id: &String| {
         sk.curve_index(id).and_then(|i| sk.curves.get(i)).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. }))
     };
-    let affected = sk
+    let affected: Vec<usize> = sk
         .offsets
         .iter()
         .enumerate()
         .filter(|(_, o)| {
-            o.topology.is_none()
-                && o.sources.len() == o.outputs.len()
+            o.sources.len() == o.topology.as_ref().map_or(o.outputs.len(), |t| t.roles.len())
                 && o.outputs.iter().any(|id| at.contains(id))
                 && o.outputs.iter().all(line_or_arc)
                 && o.sources.iter().all(|(id, _)| line_or_arc(id))
         })
         .map(|(i, _)| i)
         .collect();
+    if let Some(sketch) = sketch {
+        let associations: Vec<String> =
+            affected.iter().filter_map(|i| sk.offsets.get(*i)).filter_map(|o| o.topology.as_ref()).map(|t| t.id.clone()).collect();
+        for association in &associations {
+            freeze_offset_profiles(doc, sketch, sk, association, cmd)?;
+        }
+    }
     release_offsets(sk, doc, affected, cmd)
 }
 
@@ -3982,6 +4021,8 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, rounded);
     }
     let on_sheet = s.sheet_sketching();
+    // The design sketch edited, whose features' offset-boundary profiles a released offset freezes.
+    let design_sketch = if on_sheet { None } else { Some(sketch_store::target(s, p, cmd)?) };
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         for q in &corners {
             refuse_group_corner(sk, q, cmd)?;
@@ -4004,7 +4045,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         for q in &corners {
             refuse_group_corner(sk, q, cmd)?;
         }
-        let released = release_corner_offsets(sk, doc, &corners, cmd)?;
+        let released = release_corner_offsets(sk, doc, design_sketch, &corners, cmd)?;
         let corners = cut_crossing_circles(sk, corners, cmd)?;
         let pname = if on_sheet { r_expr.to_string() } else { doc.new_model_param(&r_expr, &super::sketch::drawn_unit(doc, &r_expr))? };
         // The arcs by id: a fillet that takes a whole line removes it, which renumbers the curves.
@@ -4570,6 +4611,8 @@ fn chamfer_dimension_binding(doc: &mut solidcraft_doc::Document, on_sheet: bool,
 fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: ChamferSecond) -> Result<Value> {
     let corners = corner_list(p, cmd)?;
     let on_sheet = s.sheet_sketching();
+    // The design sketch edited, whose features' offset-boundary profiles a released offset freezes.
+    let design_sketch = if on_sheet { None } else { Some(sketch_store::target(s, p, cmd)?) };
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         for q in &corners {
             refuse_group_corner(sk, q, cmd)?;
@@ -4579,7 +4622,7 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
         for q in &corners {
             refuse_group_corner(sk, q, cmd)?;
         }
-        let released = release_corner_offsets(sk, doc, &corners, cmd)?;
+        let released = release_corner_offsets(sk, doc, design_sketch, &corners, cmd)?;
         // Every corner is cut alike, in one edit: a corner that can't be cut refuses them all.
         // A corner named twice (its point, then its two lines, say) would be cut again where
         // the first cut left a new corner, so it is refused. Two lines that share no end are
@@ -5787,6 +5830,28 @@ fn offset_ladder(
     Ok((sides, sources))
 }
 
+fn unknown_curve_error(doc: &solidcraft_doc::Document, cmd: &str, id: &str) -> crate::EngineError {
+    let mut others: Vec<&str> = doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Sketch { sketch, .. } if sketch.curve_index(id).is_some() => Some(f.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    others.truncate(3);
+    match others.as_slice() {
+        [] => bad(cmd, format!("unknown curve `{id}`")),
+        [one] => {
+            bad(cmd, format!("unknown curve `{id}` in the sketch being edited (belongs to `{one}`; edit that sketch or project the curve first)"))
+        }
+        many => {
+            let names = many.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
+            bad(cmd, format!("unknown curve `{id}` in the sketch being edited (found in {names}; edit that sketch or project the curve first)"))
+        }
+    }
+}
+
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.offset";
     let ids = string_list(cmd, p, "curves")?;
@@ -5834,6 +5899,11 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let ((sides, param, param2), info) = edit(s, p, cmd, true, |sk, doc| {
         super::sketch_group::refuse_members(sk, &ids, cmd)?;
         sk.refresh_offsets()?;
+        for id in &ids {
+            if sk.curve_index(id).is_none() {
+                return Err(unknown_curve_error(doc, cmd, id));
+            }
+        }
         let rep = solve_current(sk, doc)?;
         if !rep.keeps_orientation() {
             return Err(bad(cmd, rep.failure(|_| "solve existing constraints before offsetting".into())));
@@ -6594,6 +6664,14 @@ fn drawn_copy_selection(s: &Session, p: &Value, ids: Vec<String>) -> Result<(Vec
 
 fn move_copy(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.move";
+    if let Some(spatial) = SpatialMoveParams::read(p).map_err(|e| bad(cmd, e))? {
+        return spatial_move::run(s, p, spatial);
+    }
+    move_copy_in_plane(s, p)
+}
+
+fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.move";
     let t = if p.get("translate").is_some() { req_move2(cmd, p, "translate")? } else { Vec2::ZERO };
     let ang = if p.get("angle").is_some() { num(p, "angle").ok_or_else(|| bad(cmd, "`angle` must be finite"))? } else { 0.0 }.to_radians();
     let copy = bool_(p, "copy").unwrap_or(false);
@@ -6649,7 +6727,16 @@ fn move_copy(s: &mut Session, p: &Value) -> Result<Value> {
             let curves = moved_ids;
             return reply(
                 cmd,
-                MoveResult { curves, released: Vec::new(), added: Vec::new(), sketch: info, created: None, param_warnings: Vec::new() },
+                MoveResult {
+                    curves,
+                    released: Vec::new(),
+                    added: Vec::new(),
+                    promoted: None,
+                    removed_constraints: None,
+                    sketch: info,
+                    created: None,
+                    param_warnings: Vec::new(),
+                },
             );
         }
     }
@@ -6743,10 +6830,25 @@ fn move_copy(s: &mut Session, p: &Value) -> Result<Value> {
         let (mut wires, info) = super::sketch_3d::lift(s, p, cmd, &out, &moved_points, n * z)?;
         wires.extend(drawn_copies);
         wires.extend(moved_ids);
-        return reply(cmd, MoveResult { curves: wires, released, added, sketch: info, created: None, param_warnings: Vec::new() });
+        return reply(
+            cmd,
+            MoveResult {
+                curves: wires,
+                released,
+                added,
+                promoted: None,
+                removed_constraints: None,
+                sketch: info,
+                created: None,
+                param_warnings: Vec::new(),
+            },
+        );
     }
     let curves: Vec<String> = out.into_iter().chain(drawn_copies).chain(moved_ids).collect();
-    reply(cmd, MoveResult { curves, released, added, sketch: info, created: None, param_warnings: Vec::new() })
+    reply(
+        cmd,
+        MoveResult { curves, released, added, promoted: None, removed_constraints: None, sketch: info, created: None, param_warnings: Vec::new() },
+    )
 }
 
 /// Scale, turn and move the entities in one step: scaled about `center` (by `scale_x` and
