@@ -18,7 +18,7 @@
     "ui.drawing_panel.tolerance_fit": "Doikuntza",
     "ui.drawing_panel.tolerance_limits": "Mugak",
     "ui.drawing_panel.tolerance_lower": "Beheko muga",
-    "ui.drawing_panel.tolerance_minus": "Gutxi",
+    "ui.drawing_panel.tolerance_minus": "Ken",
     "ui.drawing_panel.tolerance_plus": "Gehi",
     "ui.drawing_panel.tolerance_upper": "Goiko muga",
     "ui.drawing_panel.tolerance_with_role": "Erreferentziazko edo oinarrizko kotak ez du tolerantziarik erakusten.",
