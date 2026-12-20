@@ -375,6 +375,9 @@ struct Picked {
     /// The knots the refit is made to have, u and v: planned before any fit (the space's, then
     /// each held row's own, then each inner edge's shared), and installed on the fit after it.
     knots: [Vec<f64>; 2],
+    /// Whether `knots` are the made surface's own (a knot edit's): its control points are already
+    /// on them, so an inner edge may never replace them ([`share_knots`]), only agree with them.
+    own_knots: bool,
     bound: f64,
 }
 
@@ -979,6 +982,7 @@ fn read(body: &Brep, asked: &FaceMake, tol: f64) -> Result<Picked, EditRefusal> 
         uses,
         degree,
         knots,
+        own_knots: !matches!(asked.make, Make::Refit { .. }),
         bound: 0.0,
     })
 }
@@ -1205,6 +1209,13 @@ fn share_knots(
         held.iter()
             .any(|(hf, hs, _)| *hf == f && direction(*hs) == d)
     };
+    // a knot edit's knots are its made surface's own: like a held row's, they lead or must agree
+    let own_knots: Vec<usize> = picked
+        .iter()
+        .filter(|(_, p)| p.own_knots)
+        .map(|(&f, _)| f)
+        .collect();
+    let fixed = |m: (usize, usize)| held_along(m) || own_knots.contains(&m.0);
     let knots_of = |picked: &BTreeMap<usize, Picked>, (f, d): (usize, usize)| {
         picked
             .get(&f)
@@ -1215,7 +1226,7 @@ fn share_knots(
         let Some(&(lead, lead_way, _)) = group
             .members
             .iter()
-            .find(|m| held_along(m.0))
+            .find(|m| fixed(m.0))
             .or_else(|| group.members.first())
         else {
             continue;
@@ -1241,8 +1252,9 @@ fn share_knots(
                 faces: [lead.0, member.0],
             };
             let carried = carried.ok_or_else(refused)?;
-            if held_along(member) {
-                // a held boundary keeps its knots: they must be the group's already
+            if fixed(member) {
+                // a held boundary, or a knot edit's own surface, keeps its knots: they must be
+                // the group's already
                 if carried != onto {
                     return Err(refused());
                 }
