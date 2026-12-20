@@ -128,16 +128,16 @@ pub(super) fn stacked(stack: Stack) -> ProfileCage {
     }
 }
 
-/// Closes two rings of `cage`, the sides of a closed profile, each with the grid of quads that
+/// Closes rings of `cage`, the sides of a closed profile, each with the grid of quads that
 /// fills the profile's own ring of `controls`, which runs anticlockwise about `normal` and has
 /// its `sharp` corners. `ends` names each ring and whether the grid faces outward there as it
-/// is, or turned over; `place` carries a control of the grid to a ring. Both rims stay sharp.
+/// is, or turned over; `place` carries a control of the grid to a ring. Every rim stays sharp.
 pub(super) fn capped(
     cage: &mut ProfileCage,
     controls: &[Vec3],
     sharp: &[bool],
     normal: Vec3,
-    ends: [(usize, bool); 2],
+    ends: impl IntoIterator<Item = (usize, bool)>,
     place: impl Fn(usize, Vec3) -> Vec3,
 ) -> Result<(), Refused> {
     if cap::sharp_corner_turns_inward(controls, sharp, normal) {

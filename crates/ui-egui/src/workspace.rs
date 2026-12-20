@@ -839,6 +839,7 @@ pub const SECTIONS: &[Section] = &[
             "form.surface",
             "form.extrude",
             "form.revolve",
+            "form.loft",
             "form.sweep",
             "form.refined_weld",
             "form.blend.import",

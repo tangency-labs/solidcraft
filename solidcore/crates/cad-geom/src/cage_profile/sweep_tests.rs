@@ -1,6 +1,6 @@
 //! Expected controls, points on the surface, counts and volumes are worked out by hand in each
 //! test.
-use super::revolve_tests::limit_points;
+use super::revolve_tests::{TIPS, limit_points};
 use super::tests::{forward, open_edges, sides, volume};
 use super::*;
 use std::f64::consts::PI;
@@ -148,10 +148,9 @@ fn a_polygon_path_without_corners_carries_the_profile_as_a_turn_about_its_centre
         corner_angle: 30.0,
         caps: true,
         faces: usize::MAX,
+        tips: TIPS,
     };
-    let expected = revolved(&forward(&sides(&profile)), None, &turn)
-        .unwrap()
-        .cage;
+    let expected = revolved(&forward(&sides(&profile)), None, &turn).unwrap();
     // The same controls, in another order where the two run the profile the other way round.
     assert_eq!(
         (cage.points.len(), cage.faces.len()),

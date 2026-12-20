@@ -46,6 +46,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     msg!("forms.extrude.edit_title")
                 } else if generator == Some(tool_panel::Mode::Revolve) {
                     msg!("forms.revolve.edit_title")
+                } else if generator == Some(tool_panel::Mode::Loft) {
+                    msg!("forms.loft.edit_title")
                 } else if generator == Some(tool_panel::Mode::Sweep) {
                     msg!("forms.sweep.edit_title")
                 } else if pipe {
@@ -89,24 +91,20 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     });
                 }
                 header_status(app, ui);
-                if !compact || !modal {
+                if !modal {
                     diagnostics::show_status(app, ui);
                 }
-                if !compact {
+                if !compact && !modal {
                     diagnostics::show_legacy_details(app, ui);
                 }
                 ui.separator();
                 ui.add_enabled_ui(!busy, |ui| {
-                    let scroll = match (compact, modal) {
-                        (true, true) => "forms_active_tool_scroll",
-                        (true, false) => "forms_compact_panel_scroll",
-                        _ => "forms_panel_scroll",
-                    };
+                    if modal {
+                        tool_panel::show(app, ui);
+                        return;
+                    }
+                    let scroll = if compact { "forms_compact_panel_scroll" } else { "forms_panel_scroll" };
                     egui::ScrollArea::vertical().id_salt(scroll).auto_shrink([false, false]).show(ui, |ui| {
-                        if tool_panel::active(app) {
-                            tool_panel::show(app, ui);
-                            return;
-                        }
                         if app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some()) {
                             repair_settings(app, ui);
                             return;
@@ -427,21 +425,28 @@ fn primitive(app: &mut SolveApp, ui: &mut egui::Ui) {
     if r.clicked() {
         tool_panel::start(app, tool_panel::Mode::Extrude);
     }
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.loft.create"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_create_loft", r.rect.center());
+    if r.clicked() {
+        tool_panel::start(app, tool_panel::Mode::Loft);
+    }
 }
 /// The tool that made the open Form of its source when that is no pipe along it: Form Extrude,
-/// Form Revolve or Form Sweep.
+/// Form Revolve, Form Loft or Form Sweep.
 fn generator(app: &SolveApp) -> Option<tool_panel::Mode> {
     use solidcraft_engine::doc::forms::Generator;
     match app.session.forms_prototype.as_ref()?.pipe.as_ref()?.generator.as_ref()? {
         Generator::Extrude(_) => Some(tool_panel::Mode::Extrude),
         Generator::Revolve(_) => Some(tool_panel::Mode::Revolve),
+        Generator::Loft(_) => Some(tool_panel::Mode::Loft),
         Generator::Sweep(_) => Some(tool_panel::Mode::Sweep),
     }
 }
 fn pipe_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
     let generator = generator(app);
-    let (extrude, revolve, sweep) =
-        (generator == Some(tool_panel::Mode::Extrude), generator == Some(tool_panel::Mode::Revolve), generator == Some(tool_panel::Mode::Sweep));
+    let is = |mode: tool_panel::Mode| generator == Some(mode);
+    let (extrude, revolve, loft, sweep) =
+        (is(tool_panel::Mode::Extrude), is(tool_panel::Mode::Revolve), is(tool_panel::Mode::Loft), is(tool_panel::Mode::Sweep));
     if let Some(pipe) = app.session.forms_prototype.as_ref().and_then(|f| f.pipe.as_ref()) {
         let named = |source: &solidcraft_engine::doc::forms::PipeSource| match source {
             solidcraft_engine::doc::forms::PipeSource::Sketch { sketch, .. } => app
@@ -453,8 +458,11 @@ fn pipe_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
             solidcraft_engine::doc::forms::PipeSource::Edges { body, .. } => body.0.clone(),
         };
         let source = named(&pipe.source);
+        let sections = pipe.sources().count();
         ui.label(if extrude {
             tr!("forms.extrude.summary", source = &source)
+        } else if loft {
+            tr!("forms.loft.summary", source = &source, count = &sections.to_string())
         } else if revolve {
             tr!("forms.revolve.summary", source = &source)
         } else if let Some(path) = pipe.path() {
@@ -465,10 +473,12 @@ fn pipe_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
         let status = match (pipe.follow_path, generator) {
             (true, Some(tool_panel::Mode::Extrude)) => tr!(app, "forms.extrude.parametric"),
             (true, Some(tool_panel::Mode::Revolve)) => tr!(app, "forms.revolve.parametric"),
+            (true, Some(tool_panel::Mode::Loft)) => tr!(app, "forms.loft.parametric"),
             (true, Some(tool_panel::Mode::Sweep)) => tr!(app, "forms.sweep.parametric"),
             (true, _) => tr!(app, "forms.prototype.pipe_parametric"),
             (false, Some(tool_panel::Mode::Extrude)) => tr!(app, "forms.extrude.sculpted"),
             (false, Some(tool_panel::Mode::Revolve)) => tr!(app, "forms.revolve.sculpted"),
+            (false, Some(tool_panel::Mode::Loft)) => tr!(app, "forms.loft.sculpted"),
             (false, Some(tool_panel::Mode::Sweep)) => tr!(app, "forms.sweep.sculpted"),
             (false, _) => tr!(app, "forms.prototype.pipe_sculpted"),
         };
@@ -478,6 +488,8 @@ fn pipe_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
         tr!(app, "forms.extrude.settings")
     } else if revolve {
         tr!(app, "forms.revolve.settings")
+    } else if loft {
+        tr!(app, "forms.loft.settings")
     } else if sweep {
         tr!(app, "forms.sweep.settings")
     } else {

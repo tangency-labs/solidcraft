@@ -1,10 +1,12 @@
 //! Pipe and profile source selection and bounded expression fields for the shared modal preview.
 use super::*;
+use cad_geom::cage_profile::MAX_SECTIONS;
 use solidcraft_engine::doc::AxisRef;
 use solidcraft_engine::doc::ModelState;
 use solidcraft_engine::doc::forms::{Generator, PipeSource};
 use solidcraft_feature_forms::pipe_network::PipeSettings;
 use solidcraft_feature_forms::profile_extrusion::ExtrudeSettings;
+use solidcraft_feature_forms::profile_loft::LoftSettings;
 use solidcraft_feature_forms::profile_revolution::RevolveSettings;
 use solidcraft_feature_forms::profile_sweep::SweepSettings;
 
@@ -65,6 +67,23 @@ struct Sweep {
     scale: String,
     caps: bool,
 }
+/// Form Loft's fields. Its sections take the place of the source rows: each is a sketch of the
+/// list, whose curves are all of it unless the Form names some.
+struct Loft {
+    /// The sketch of each section in loft order, as an index into the list: [`UNRESOLVED`] for
+    /// one that is CAD edges or a sketch the list does not have.
+    rows: Vec<usize>,
+    /// The curves each section names, kept until its sketch is changed: none for the whole sketch.
+    curves: Vec<Vec<String>>,
+    /// Whether the rows still read the open Form's sections. Then the command is not given any
+    /// and keeps the Form's, CAD edges among them.
+    kept: bool,
+    segments: String,
+    layers: String,
+    corner_angle: String,
+    opened_corner: f64,
+    caps: bool,
+}
 /// An axis the panel offers for a Form Revolve.
 #[derive(Clone, Debug, PartialEq)]
 enum Axis {
@@ -78,6 +97,7 @@ const WORLD_AXES: [&str; 3] = ["forms.revolve.axis_x", "forms.revolve.axis_y", "
 enum Generated {
     Extrude(Extrude),
     Revolve(Revolve),
+    Loft(Loft),
     Sweep(Sweep),
 }
 pub(super) struct Inputs {
@@ -190,6 +210,36 @@ impl Inputs {
                     caps: settings.caps,
                 }))
             }
+            Mode::Loft => {
+                let (settings, kept) = match generator {
+                    Some(Generator::Loft(loft)) => (loft.settings.clone(), true),
+                    _ => (LoftSettings::default(), false),
+                };
+                // The open Form's sections, or the first two sketches of the list for a new loft.
+                let (rows, curves) = match (kept, pipe) {
+                    (true, Some(pipe)) => pipe
+                        .sources()
+                        .map(|source| match source {
+                            PipeSource::Sketch { sketch: id, curves } => {
+                                (sketches.iter().position(|(n, _)| *n == id.0).unwrap_or(UNRESOLVED), curves.clone())
+                            }
+                            PipeSource::Edges { .. } => (UNRESOLVED, Vec::new()),
+                        })
+                        .unzip(),
+                    _ => ((0..2).map(|index| if index < sketches.len() { index } else { UNRESOLVED }).collect(), vec![Vec::new(); 2]),
+                };
+                source_kind = 0;
+                Some(Generated::Loft(Loft {
+                    rows,
+                    curves,
+                    kept,
+                    segments: settings.segments.to_string(),
+                    layers: settings.layers.to_string(),
+                    corner_angle: settings.corner_angle.to_string(),
+                    opened_corner: settings.corner_angle,
+                    caps: settings.caps,
+                }))
+            }
             _ => None,
         };
         let mut inputs = Self {
@@ -246,6 +296,12 @@ impl Inputs {
             _ => None,
         }
     }
+    fn loft(&self) -> Option<&Loft> {
+        match &self.generated {
+            Some(Generated::Loft(l)) => Some(l),
+            _ => None,
+        }
+    }
     fn sweep(&self) -> Option<&Sweep> {
         match &self.generated {
             Some(Generated::Sweep(s)) => Some(s),
@@ -287,8 +343,9 @@ impl Inputs {
     /// The axis chosen is `kept`, the one the open Form turns about, when the list has it. A
     /// Form that keeps another axis (a CAD edge, a line of another sketch, a sketch axis, a
     /// construction axis, a stated line) has none chosen, and the command then keeps the
-    /// Form's. Without a Form's axis the first of the list is taken, which is the Z axis where
-    /// the sketch has no line.
+    /// Form's. Without a Form's axis the first line of the list is taken. A sketch without a
+    /// line takes the first of X, Y and Z that lies in its plane, as a Revolve needs it: X on
+    /// the XY plane. CAD edges, and a sketch whose plane holds none of them, take Z.
     fn list_axes(&mut self, state: &ModelState, kept: Option<&AxisRef>) {
         let sketch = if self.source_kind == 0 { self.sketches.get(self.sketch).and_then(|(id, _)| state.sketch(*id)) } else { None };
         let Some(Generated::Revolve(r)) = &mut self.generated else { return };
@@ -302,14 +359,11 @@ impl Inputs {
         lines.sort_by_key(|(rank, _)| *rank);
         r.axes = lines.into_iter().map(|(_, id)| Axis::Line(id)).chain((0..3).map(Axis::World)).collect();
         let world = lines_first_world(&r.axes);
+        // The test a Revolve makes of a world axis.
+        let in_plane = solidcraft_engine::doc::world_axis_in_plane;
         r.axis = match kept {
-            None => {
-                if world == 0 {
-                    2
-                } else {
-                    0
-                }
-            }
+            None if world > 0 => 0,
+            None => sketch.and_then(|solved| [Vec3::X, Vec3::Y, Vec3::Z].into_iter().position(|d| in_plane(&solved.plane, d))).unwrap_or(2),
             // A line of the profile's sketch, whether the axis names that sketch or leaves it out.
             Some(AxisRef::SketchLine { curve, sketch: of }) if sketch.is_some_and(|solved| of.is_none_or(|of| of == solved.feature)) => {
                 r.axes.iter().position(|axis| *axis == Axis::Line(curve.clone())).unwrap_or(UNRESOLVED)
@@ -393,7 +447,7 @@ pub(super) fn has_path(state: &State) -> bool {
     state.pipe.as_ref().is_none_or(|p| p.sweep().is_none_or(|w| w.path.is_some() || w.keeps_edges || edges || !p.path_sketches().is_empty()))
 }
 pub(super) fn cad(state: &State) -> bool {
-    state.pipe.as_ref().is_some_and(|p| p.source_kind == 1)
+    state.pipe.as_ref().is_some_and(|p| p.source_kind == 1 && p.loft().is_none())
 }
 pub(super) fn picked(state: &mut State) {
     if let Some(p) = &mut state.pipe {
@@ -429,6 +483,35 @@ pub(super) fn extrude_asks_for_loop_for_test(state: &State) -> bool {
 #[cfg(test)]
 pub(super) fn choose_extrude_loop_for_test(state: &mut State, index: usize) {
     state.pipe.as_mut().unwrap().choose_loop(index);
+}
+/// The sketch of each Form Loft section as the rows read it, `None` for one they do not offer.
+#[cfg(test)]
+pub(super) fn loft_rows_for_test(state: &State) -> Vec<Option<u64>> {
+    let p = state.pipe.as_ref().unwrap();
+    let Some(Generated::Loft(l)) = &p.generated else { panic!("a loft") };
+    l.rows.iter().map(|&row| p.sketches.get(row).map(|(id, _)| *id)).collect()
+}
+/// Gives the Form Loft section rows the sketches `ids`, as choosing them in the rows does.
+#[cfg(test)]
+pub(super) fn set_loft_rows_for_test(state: &mut State, ids: &[u64]) {
+    let p = state.pipe.as_mut().unwrap();
+    let rows = ids.iter().map(|id| p.sketches.iter().position(|(n, _)| n == id).unwrap()).collect();
+    let Some(Generated::Loft(l)) = &mut p.generated else { panic!("a loft") };
+    l.curves = vec![Vec::new(); ids.len()];
+    l.rows = rows;
+    l.kept = false;
+}
+/// Types `text` into the field `field` of Form Loft: `segments`, `layers` or `corner_angle`.
+#[cfg(test)]
+pub(super) fn set_loft_field_for_test(state: &mut State, field: &str, text: &str) {
+    let Some(Generated::Loft(l)) = &mut state.pipe.as_mut().unwrap().generated else { panic!("a loft") };
+    let target = match field {
+        "segments" => &mut l.segments,
+        "layers" => &mut l.layers,
+        "corner_angle" => &mut l.corner_angle,
+        other => panic!("no field {other}"),
+    };
+    *target = text.into();
 }
 #[cfg(test)]
 pub(super) fn set_extrude_corner_angle_for_test(state: &mut State, corner_angle: &str) {
@@ -515,6 +598,30 @@ fn integer(app: &SolveApp, text: &str, min: usize, max: usize) -> Result<usize, 
 pub(super) fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     use solidcraft_engine::doc::expr::Kind;
     let p = state.pipe.as_ref().ok_or_else(|| tr!(app, "forms.prototype.pipe_source_required").to_owned())?;
+    if let Some(l) = p.loft() {
+        let settings = LoftSettings {
+            segments: integer(app, &l.segments, 3, 256)?,
+            layers: integer(app, &l.layers, 1, 64)?,
+            corner_angle: degrees(app, &l.corner_angle, l.opened_corner)?,
+            caps: l.caps,
+        };
+        settings.validate().map_err(|_| tr!(app, "forms.prototype.invalid_number").to_owned())?;
+        let mut given = serde_json::to_value(&settings).map_err(|e| e.to_string())?;
+        given["regenerate"] = json!(p.regenerate);
+        // Rows that still read the Form's sections leave them to the command, which keeps them.
+        if !(l.kept || (p.was_sculpted && !p.regenerate)) {
+            let mut sections = Vec::new();
+            for (&row, curves) in l.rows.iter().zip(&l.curves) {
+                let (id, _) = p.sketches.get(row).ok_or_else(|| tr!(app, "forms.loft.sections_required").to_owned())?;
+                sections.push(if curves.is_empty() { json!({"sketch":id}) } else { json!({"sketch":id,"curves":curves}) });
+            }
+            if sections.len() < 2 {
+                return Err(tr!(app, "forms.loft.sections_required").to_owned());
+            }
+            given["sections"] = json!(sections);
+        }
+        return Ok(json!({"loft":given}));
+    }
     if let Some(w) = p.sweep() {
         let settings = SweepSettings {
             segments: integer(app, &w.segments, 1, 256)?,
@@ -628,6 +735,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
         let (label, help) = match &p.generated {
             Some(Generated::Extrude(_)) => (tr!(app, "forms.extrude.regenerate"), tr!(app, "forms.extrude.sculpted_help")),
             Some(Generated::Revolve(_)) => (tr!(app, "forms.revolve.regenerate"), tr!(app, "forms.revolve.sculpted_help")),
+            Some(Generated::Loft(_)) => (tr!(app, "forms.loft.regenerate"), tr!(app, "forms.loft.sculpted_help")),
             Some(Generated::Sweep(_)) => (tr!(app, "forms.sweep.regenerate"), tr!(app, "forms.sweep.sculpted_help")),
             None => (tr!(app, "forms.prototype.pipe_regenerate"), tr!(app, "forms.prototype.pipe_sculpted_help")),
         };
@@ -636,6 +744,10 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
         ui.add(egui::Label::new(help).wrap());
     }
     ui.add_enabled_ui(!p.was_sculpted || p.regenerate, |ui| {
+        if let Some(Generated::Loft(l)) = &mut p.generated {
+            loft_rows(app, ui, &p.sketches, l);
+            return;
+        }
         let old = p.source_kind;
         let options = [tr!(app, "forms.prototype.pipe_source_sketch"), tr!(app, "forms.prototype.pipe_source_edges")];
         let r = crate::ui_kit::choice_row(ui, tr!(app, "forms.prototype.pipe_source"), "forms_pipe_source_kind", &mut p.source_kind, &options);
@@ -819,11 +931,59 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     let help = match &p.generated {
         Some(Generated::Extrude(_)) => tr!(app, "forms.extrude.help"),
         Some(Generated::Revolve(_)) => tr!(app, "forms.revolve.help"),
+        Some(Generated::Loft(_)) => tr!(app, "forms.loft.help"),
         Some(Generated::Sweep(_)) => tr!(app, "forms.sweep.help"),
         None => tr!(app, "forms.prototype.pipe_help"),
     };
     ui.add(egui::Label::new(help).wrap());
     state.pipe = Some(p);
+}
+/// Form Loft's rows: a sketch for each section in loft order, a button that adds one while there
+/// are fewer than 32 and one that takes the last away while there are more than two, and the
+/// fields.
+fn loft_rows(app: &SolveApp, ui: &mut egui::Ui, sketches: &[(u64, String)], l: &mut Loft) {
+    let labels: Vec<_> = sketches.iter().map(|(_, name)| name.as_str()).collect();
+    if labels.is_empty() {
+        ui.label(tr!(app, "forms.prototype.pipe_source_required"));
+    }
+    for (index, row) in l.rows.iter_mut().enumerate() {
+        let old = *row;
+        let id = format!("forms_loft_section_{}", index + 1);
+        let r = crate::ui_kit::choice_row(ui, &tr!("forms.loft.section", index = &(index + 1).to_string()), &id, row, &labels);
+        crate::scenario::publish_handle(&id, r.rect.center());
+        if old != *row {
+            if let Some(curves) = l.curves.get_mut(index) {
+                curves.clear();
+            }
+            l.kept = false;
+        }
+    }
+    // A row without a sketch is reported by the panel's error line, from `params`; a kept
+    // section that the rows do not offer, such as CAD edges, stays as the Form saved it.
+    ui.horizontal(|ui| {
+        let more = l.rows.len() < MAX_SECTIONS;
+        let r = crate::ui_kit::button(ui, tr!(app, "forms.loft.add_section"), crate::ui_kit::Button::Enabled(more));
+        crate::scenario::publish_handle("forms_loft_add_section", r.rect.center());
+        if r.clicked() && more {
+            l.rows.push(UNRESOLVED);
+            l.curves.push(Vec::new());
+            l.kept = false;
+        }
+        let fewer = l.rows.len() > 2;
+        let r = crate::ui_kit::button(ui, tr!(app, "forms.loft.remove_section"), crate::ui_kit::Button::Enabled(fewer));
+        crate::scenario::publish_handle("forms_loft_remove_section", r.rect.center());
+        if r.clicked() && fewer {
+            l.rows.pop();
+            l.curves.pop();
+            l.kept = false;
+        }
+    });
+    ui.label(tr!(app, "forms.prototype.segments"));
+    crate::ui_kit::expr_row(ui, tr!(app, "forms.loft.segments"), &mut l.segments);
+    crate::ui_kit::expr_row(ui, tr!(app, "forms.loft.layers"), &mut l.layers);
+    crate::ui_kit::expr_row(ui, tr!(app, "forms.extrude.corner_angle"), &mut l.corner_angle);
+    let r = crate::ui_kit::checkbox(ui, tr!(app, "forms.extrude.caps"), &mut l.caps);
+    crate::scenario::publish_handle("forms_loft_caps", r.rect.center());
 }
 pub(super) fn overlay(app: &SolveApp, ui: &egui::Ui, proj: &Proj, state: &State) {
     let Some(p) = &state.pipe else {
@@ -836,7 +996,7 @@ pub(super) fn overlay(app: &SolveApp, ui: &egui::Ui, proj: &Proj, state: &State)
             }
             return;
         }
-        Some(Generated::Revolve(_) | Generated::Sweep(_)) => return,
+        Some(Generated::Revolve(_) | Generated::Loft(_) | Generated::Sweep(_)) => return,
         None => {}
     }
     let Some(form) = &app.session.forms_prototype else {

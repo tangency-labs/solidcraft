@@ -581,7 +581,7 @@ pub fn swept(profile: &[Path], path: &[Path], sweep: &Sweep) -> Result<ProfileCa
         .iter()
         .map(|path| path.tolerance)
         .fold(0.0, f64::max);
-    if meets_itself(&chain, closed, normal, tolerance)? {
+    if meets_itself(&chain, closed, normal, tolerance, &mut 0)? {
         return Err(Refused::MeetsItself);
     }
     let capped = closed && !looped && sweep.caps;

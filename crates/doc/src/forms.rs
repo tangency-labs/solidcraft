@@ -27,7 +27,7 @@ pub use association::{MatchRequest, Matching, NamedEdge, SupportRef, match_openi
 pub(crate) use capping::cap;
 pub use collapse::{PreparedBoundaryCollapse, author_boundary_collapse, prepare_boundary_collapse};
 pub use edge_curve::{EdgeCurve, edge_curves};
-pub use pipe::{Generator, Pipe, PipeSource, Revolve, SourceModel, Sweep};
+pub use pipe::{Generator, Loft, Pipe, PipeSource, Revolve, SourceModel, Sweep};
 pub use placement::Placement;
 pub(crate) use planar_wall::build as build_planar_wall;
 pub use planar_wall::can_build_planar_wall;
@@ -93,6 +93,20 @@ pub struct ConversionReport {
     pub trimmed_roots: bool,
     pub solid: bool,
 }
+impl Definition {
+    /// Turns off a saved circular symmetry that is not the cage's own: partners that are not each
+    /// other's turned copies, or faces or creases that do not follow them. Says what was turned
+    /// off, for the design's load warnings. A record no command writes. A mirror record is left
+    /// as it is, and so is a damaged one (no axis, or not a partner for every control): the Form
+    /// reports that when it is built.
+    pub(crate) fn turn_off_mismatched_symmetry(&mut self) -> Option<String> {
+        let symmetry = self.symmetry.as_ref().filter(|symmetry| symmetry.circular.is_some())?;
+        symmetry.validate(&self.cage).ok()?;
+        let why = symmetry.validate_reflection(&self.cage).err()?;
+        self.symmetry = None;
+        Some(format!("its saved circular symmetry does not match its cage ({}); symmetry was turned off", why.0))
+    }
+}
 fn validate_definition(definition: &Definition) -> Result<()> {
     if let Some(imported) = &definition.imported {
         imported.validate()?;
@@ -114,7 +128,10 @@ fn validate_definition(definition: &Definition) -> Result<()> {
         matching.validate(&definition.cage, definition.hierarchy.as_ref())?;
     }
     if let Some(symmetry) = &definition.symmetry {
-        symmetry.validate(&definition.cage).map_err(|e| DocError::Invalid(e.to_string()))?;
+        symmetry.validate_record(&definition.cage).map_err(|e| DocError::Invalid(e.to_string()))?;
+        if symmetry.circular.is_some() && definition.matching.is_some() {
+            return Err(DocError::Invalid("Match keeps a mirror symmetry only, not circular symmetry".into()));
+        }
     }
     if let Some(hierarchy) = &definition.hierarchy {
         if hierarchy.has_boundary_collapse() && (definition.matching.is_some() || definition.symmetry.is_some() || definition.pipe.is_some()) {
@@ -135,15 +152,19 @@ fn validate_definition(definition: &Definition) -> Result<()> {
     }
     validate_frozen(definition)
 }
-/// `frozen` with the mirror partner of each point, so that a symmetric edit cannot pull a frozen
-/// point through its partner.
+/// `frozen` with every copy of each point: its mirror partner, or each of its turned copies around
+/// a circular axis, so that a symmetric edit cannot pull a frozen point through a copy.
 pub fn frozen_closure(
     mut frozen: std::collections::BTreeSet<usize>,
     symmetry: Option<&solidcraft_feature_forms::symmetry::Symmetry>,
 ) -> std::collections::BTreeSet<usize> {
     if let Some(symmetry) = symmetry {
-        let partners: Vec<_> = frozen.iter().filter_map(|&id| symmetry.partners.get(id).copied()).collect();
-        frozen.extend(partners);
+        // One step fewer than the order reaches every copy. The record may not be checked yet, so
+        // its sector count is capped where a valid one ends, which bounds the walk.
+        let steps = symmetry.order().min(solidcraft_feature_forms::MAX_SECTORS).saturating_sub(1);
+        let copies: Vec<_> =
+            frozen.iter().flat_map(|&id| std::iter::successors(Some(id), |&v| symmetry.partners.get(v).copied()).skip(1).take(steps)).collect();
+        frozen.extend(copies);
     }
     frozen
 }
@@ -152,8 +173,8 @@ pub fn frozen_closure(
 pub fn editable_control(hierarchy: Option<&solidcraft_feature_forms::hierarchy::Hierarchy>, id: usize) -> bool {
     hierarchy.is_none_or(|h| h.controls.contains_key(&id) && !h.is_retired_collapse_control(id))
 }
-/// Frozen points name points of the cage, and with symmetry on their mirror partners are frozen
-/// too. A pipe that follows its path regenerates its cage, so it has none.
+/// Frozen points name points of the cage, and with symmetry on their mirror partners or turned
+/// copies are frozen too. A pipe that follows its path regenerates its cage, so it has none.
 pub fn validate_frozen(definition: &Definition) -> Result<()> {
     let frozen = &definition.frozen;
     if frozen.is_empty() {
@@ -165,8 +186,10 @@ pub fn validate_frozen(definition: &Definition) -> Result<()> {
     if let Some(id) = frozen.iter().find(|&&id| id >= definition.cage.points.len()) {
         return Err(DocError::Invalid(format!("frozen Form point {id} is not a point of the Form")));
     }
-    if let Some(partner) = frozen_closure(frozen.clone(), definition.symmetry.as_ref()).difference(frozen).next() {
-        return Err(DocError::Invalid(format!("Form point {partner} is the mirror partner of a frozen point but is not frozen")));
+    let symmetry = definition.symmetry.as_ref();
+    if let Some(copy) = frozen_closure(frozen.clone(), symmetry).difference(frozen).next() {
+        let what = if symmetry.is_some_and(|symmetry| symmetry.circular.is_some()) { "a turned copy" } else { "the mirror partner" };
+        return Err(DocError::Invalid(format!("Form point {copy} is {what} of a frozen point but is not frozen")));
     }
     Ok(())
 }
@@ -1351,6 +1374,179 @@ mod tests {
         assert!(record(json!({"sweep": {"path": line}})).unwrap_err().to_string().contains("missing field `settings`"));
         assert!(record(json!({"sweep": {"path": line, "settings": {}, "rail": 1}})).unwrap_err().to_string().contains("unknown field `rail`"));
         assert!(record(json!({"sweep": {"path": line, "settings": {"rail": 1}}})).unwrap_err().to_string().contains("unknown field `rail`"));
+    }
+    #[test]
+    fn a_loft_generator_follows_every_section_and_saves_them_beside_the_source() {
+        use crate::walk::{Geo, Ref, Walk};
+        use serde_json::json;
+        use solidcraft_feature_forms::{pipe_network::PipeSettings, profile_loft::LoftSettings};
+        use solidcraft_kernel::api::{Plane, Vec2, Vec3};
+        // A circle of radius 10 about the Z axis in sketch 7 on XY and in sketch 8 on the plane
+        // 30 mm above it.
+        let circle = |feature: u64, z: f64| {
+            let mut sketch = solidcraft_sketch::Sketch::new();
+            sketch.add_circle(Vec2::new(0.0, 0.0), 10.0, None, Some("rim")).unwrap();
+            let report = solidcraft_sketch::solve(&mut sketch);
+            crate::SolvedSketch {
+                feature,
+                name: format!("Section {feature}"),
+                plane: Plane { origin: Vec3::new(0.0, 0.0, z), ..Plane::XY },
+                sketch,
+                report,
+                profiles: Vec::new(),
+                profiles_3d: Vec::new(),
+                ends: Default::default(),
+            }
+        };
+        let (low, high) = (circle(7, 0.0), circle(8, 30.0));
+        let pipe = Pipe {
+            source: PipeSource::from_sketch(&low, &[]).unwrap(),
+            settings: PipeSettings::default(),
+            follow_path: true,
+            generator: Some(Generator::Loft(Loft {
+                sections: vec![PipeSource::from_sketch(&high, &[]).unwrap()],
+                settings: LoftSettings::default(),
+            })),
+        };
+        let doc = crate::Document::default();
+        let mut state = crate::ModelState::default();
+        state.sketches.push(std::sync::Arc::new(low));
+        state.sketches.push(std::sync::Arc::new(high));
+        let built = pipe.rebuild(&SourceModel::new(&doc, 0, &state)).unwrap();
+        // Seventeen rings of 16 and two caps of 4 by 4 quads with 3 by 3 controls inside; a
+        // generator has no pipe segments.
+        assert_eq!((built.cage.points.len(), built.cage.faces.len()), (17 * 16 + 2 * 9, 16 * 16 + 2 * 16));
+        assert!(built.segments.is_empty());
+        let reach = |cage: &Cage, of: fn(&Vec3) -> f64| {
+            cage.points.iter().map(of).fold([f64::MAX, f64::MIN], |[low, high], value| [low.min(value), high.max(value)])
+        };
+        let [bottom, top] = reach(&built.cage, |p| p.z);
+        assert!(bottom.abs() < 1e-9 && (top - 30.0).abs() < 1e-9, "{bottom} {top}");
+        // A ring's controls lie outside the circle they round off to, 3 / (2 + cos 22.5 degrees)
+        // = 1.026034 of its radius.
+        let [low_x, high_x] = reach(&built.cage, |p| p.x);
+        assert!((low_x + 10.2603).abs() < 1e-3 && (high_x - 10.2603).abs() < 1e-3, "{low_x} {high_x}");
+        // The cage follows the second sketch: at radius 20 the top ring reaches 20.52 mm out.
+        let solved = std::sync::Arc::make_mut(&mut state.sketches[1]);
+        let solidcraft_sketch::CurveKind::Circle { r, .. } = &mut solved.sketch.curves[0].kind else { panic!("circle") };
+        *r = 20.0;
+        let model = SourceModel::new(&doc, 0, &state);
+        let wider = pipe.recompute(&built.cage, &model).unwrap();
+        let [_, high_x] = reach(&wider, |p| p.x);
+        assert!((high_x - 20.5207).abs() < 1e-3, "{high_x}");
+        let mut frozen = pipe.clone();
+        frozen.follow_path = false;
+        assert_eq!(frozen.recompute(&built.cage, &model).unwrap(), built.cage);
+        // Without the second sketch there is no loft, and the refusal names the section.
+        let mut alone = state.clone();
+        alone.sketches.truncate(1);
+        let error = pipe.rebuild(&SourceModel::new(&doc, 0, &alone)).err().unwrap().to_string();
+        assert!(error.contains("section 2: the section's sketch is missing"), "{error}");
+        // The same sources are every section in order, whatever the settings.
+        fn loft_of(pipe: &mut Pipe) -> &mut Loft {
+            let Some(Generator::Loft(loft)) = &mut pipe.generator else { panic!("a loft") };
+            loft
+        }
+        let mut other = pipe.clone();
+        loft_of(&mut other).settings.segments = 8;
+        assert!(pipe.same_sources(&other));
+        loft_of(&mut other).sections[0] = PipeSource::Sketch { sketch: crate::SketchId(9), curves: vec!["rim".into()] };
+        assert!(!pipe.same_sources(&other));
+        loft_of(&mut other).sections.clear();
+        assert!(!pipe.same_sources(&other) && !other.same_sources(&pipe));
+        // The Form names both sketches, and a rename reaches both.
+        let mut definition = Definition {
+            imported: None,
+            pipe: Some(Box::new(pipe.clone())),
+            profile: None,
+            matching: None,
+            placement: Default::default(),
+            cage: built.cage.clone(),
+            parameters: Parameters::default(),
+            symmetry: None,
+            hierarchy: None,
+            frozen: Default::default(),
+        };
+        let names = |definition: &Definition| {
+            let mut named = Vec::new();
+            definition.walk_refs(&mut |item| {
+                if let Ref::Sketch(sketch) = item {
+                    named.push(sketch.0);
+                }
+            });
+            named
+        };
+        assert_eq!(names(&definition), [7, 8]);
+        definition.walk_refs_mut(&mut |item| {
+            if let Ref::Sketch(sketch) = item {
+                sketch.0 += 100;
+            }
+        });
+        assert_eq!(names(&definition), [107, 108]);
+        // A section of CAD edges has its picks walked and carried as the source's are.
+        let edges = PipeSource::Edges { body: "Body 1".into(), edges: vec![NamedEdge { name: "f3:e1".into(), pick: Vec3::new(1.0, 2.0, 3.0) }] };
+        let mut on_body =
+            Pipe { generator: Some(Generator::Loft(Loft { sections: vec![edges], settings: LoftSettings::default() })), ..pipe.clone() };
+        let mut picks = Vec::new();
+        on_body.walk_geometry(&mut |item| {
+            if let Geo::Pos(pick) = item {
+                picks.push(*pick);
+            }
+        });
+        assert_eq!(picks, [Vec3::new(1.0, 2.0, 3.0)]);
+        let shifted = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.5, 0.0, 0.0, 1.0]];
+        on_body.transform_picks(&shifted);
+        let moved = on_body.sources().find_map(|source| match source {
+            PipeSource::Edges { edges, .. } => edges.first().map(|edge| edge.pick),
+            PipeSource::Sketch { .. } => None,
+        });
+        assert_eq!(moved, Some(Vec3::new(1.5, 2.0, 3.0)));
+        on_body.walk_geometry_mut(&mut |item| {
+            if let Geo::Pos(pick) = item {
+                pick.z = 9.0;
+            }
+        });
+        let Some(Generator::Loft(loft)) = &on_body.generator else { panic!("a loft") };
+        let PipeSource::Edges { edges, .. } = &loft.sections[0] else { panic!("edges") };
+        assert_eq!(edges[0].pick, Vec3::new(1.5, 2.0, 9.0));
+        // The generator is saved beside the source, without the pipe settings it does not read.
+        let saved = serde_json::to_value(&pipe).unwrap();
+        let expected = json!({
+            "source": {"kind": "sketch", "sketch": 7, "curves": ["rim"]},
+            "follow_path": true,
+            "generator": {"loft": {
+                "sections": [{"kind": "sketch", "sketch": 8, "curves": ["rim"]}],
+                "settings": {"segments": 16, "layers": 16, "corner_angle": 30.0, "caps": true}
+            }}
+        });
+        assert_eq!(saved, expected);
+        assert_eq!(serde_json::from_value::<Pipe>(saved).unwrap(), pipe);
+        // A loft joins 2 to 32 sections, with settings in range; a record without its sections,
+        // or with a key it does not know, is not read.
+        let section = PipeSource::Sketch { sketch: crate::SketchId(8), curves: vec!["rim".into()] };
+        let lofted = |sections: usize, settings: LoftSettings| Pipe {
+            generator: Some(Generator::Loft(Loft { sections: vec![section.clone(); sections], settings })),
+            ..pipe.clone()
+        };
+        assert!(lofted(31, LoftSettings::default()).validate().is_ok());
+        for sections in [0, 32] {
+            let error = lofted(sections, LoftSettings::default()).validate().unwrap_err().to_string();
+            assert!(error.contains(&format!("joins 2 to 32 sections, and {} were given", sections + 1)), "{error}");
+        }
+        let error = lofted(1, LoftSettings { segments: 2, ..LoftSettings::default() }).validate().unwrap_err().to_string();
+        assert!(error.contains("3 to 256 segments around the sections"), "{error}");
+        // A further section is checked as the source is: one that names no curve is refused.
+        let mut empty = lofted(1, LoftSettings::default());
+        let Some(Generator::Loft(loft)) = &mut empty.generator else { panic!("a loft") };
+        loft.sections[0] = PipeSource::Sketch { sketch: crate::SketchId(8), curves: Vec::new() };
+        let error = empty.validate().unwrap_err().to_string();
+        assert!(error.contains("1..128 distinct bounded curve identities"), "{error}");
+        let source = json!({"kind": "sketch", "sketch": 7, "curves": ["rim"]});
+        let record =
+            |generator: serde_json::Value| serde_json::from_value::<Pipe>(json!({"source": source, "follow_path": true, "generator": generator}));
+        assert!(record(json!({"loft": {"sections": [source], "settings": {}}})).is_ok());
+        assert!(record(json!({"loft": {"settings": {}}})).unwrap_err().to_string().contains("missing field `sections`"));
+        assert!(record(json!({"loft": {"sections": [], "settings": {}, "rails": []}})).unwrap_err().to_string().contains("unknown field `rails`"));
     }
     #[test]
     fn network_pipe_build_covers_the_prepared_chains_once_in_requested_order() {
@@ -3105,6 +3301,65 @@ mod tests {
         assert!(Placement::from_matrix(&invalid).is_err());
         invalid[0][0] = 2.0;
         assert!(Placement::from_matrix(&invalid).is_err());
+    }
+    /// A cube of 20 mm is mirrored about its YZ plane and repeats twice about its Z axis: saved
+    /// with either symmetry it opens with it, and without a warning. The same records with every
+    /// control as its own partner still lead from partner to partner as they should, but they are
+    /// not the cube's symmetry: its corner at (10, 10, 10) lies 10 mm from the plane and 14 mm
+    /// from the axis. With the circular record the Form opens as it was saved, without symmetry,
+    /// and the design says so. The mirror record is read as before, by its partners alone.
+    #[test]
+    fn a_saved_circular_symmetry_that_is_not_the_cages_own_is_turned_off_when_the_design_opens() {
+        use crate::{Document, FeatureKind, Operation};
+        use cad_geom::symmetry::{CircularAxis, SymmetryMap};
+        use solidcraft_feature_forms::symmetry::Symmetry;
+        use solidcraft_kernel::api::Vec3;
+        let parameters = Parameters { dimensions: [20.0; 3], segments: [1; 3], ..Default::default() };
+        let cage = parameters.build().unwrap();
+        assert_eq!(cage.points.len(), 8);
+        let mirror = Symmetry::new(&cage, 0).unwrap();
+        let turn = SymmetryMap::Circular(CircularAxis::new(Vec3::ZERO, Vec3::Z, 2).unwrap());
+        let circular = Symmetry::of(turn, Vec::new()).rederive(&cage).unwrap();
+        let saved = |symmetry: &Symmetry| Definition { symmetry: Some(symmetry.clone()), ..plain_form(parameters.clone(), cage.clone()) };
+        let opened = |definition: &Definition| {
+            let mut document = Document::new("Symmetry");
+            let kind = FeatureKind::Form {
+                definition: Box::new(definition.clone()),
+                tolerance: "0.05 mm".into(),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+            };
+            let id = document.add_feature(kind, None).unwrap();
+            let reopened = Document::from_json(&document.to_json()).unwrap();
+            let FeatureKind::Form { definition, .. } = &reopened.feature(id).unwrap().kind else { panic!("expected saved Form") };
+            (definition.as_ref().clone(), reopened.load_warnings.clone(), reopened)
+        };
+        for symmetry in [&mirror, &circular] {
+            let (definition, warnings, _) = opened(&saved(symmetry));
+            assert_eq!((definition.symmetry.as_ref(), warnings), (Some(symmetry), Vec::new()));
+            convert(&definition, 0.05).unwrap();
+        }
+        let own = |symmetry: &Symmetry| Symmetry { partners: (0..8).collect(), ..symmetry.clone() };
+        own(&circular).validate(&cage).unwrap();
+        assert!(convert(&saved(&own(&circular)), 0.05).is_err());
+        let (definition, warnings, reopened) = opened(&saved(&own(&circular)));
+        assert_eq!(definition, Definition { symmetry: None, ..saved(&circular) });
+        assert_eq!(
+            warnings,
+            ["Form1: its saved circular symmetry does not match its cage (control positions must repeat around the axis); symmetry was turned off"]
+        );
+        convert(&definition, 0.05).unwrap();
+        // Saved again, it is a Form without symmetry: nothing is left to say.
+        assert!(Document::from_json(&reopened.to_json()).unwrap().load_warnings.is_empty());
+        let (definition, warnings, _) = opened(&saved(&own(&mirror)));
+        assert_eq!((definition.symmetry, warnings), (Some(own(&mirror)), Vec::new()));
+        convert(&saved(&own(&mirror)), 0.05).unwrap();
+        // A damaged record, with a partner short, is not turned off: the Form reports it when it
+        // is built, as it did.
+        let short = Symmetry { partners: (0..7).collect(), ..circular.clone() };
+        let (definition, warnings, _) = opened(&saved(&short));
+        assert_eq!((definition.symmetry.as_ref(), warnings), (Some(&short), Vec::new()));
+        assert!(convert(&definition, 0.05).unwrap_err().to_string().contains("invalid saved symmetry"));
     }
     #[test]
     fn sharp_thickened_sheet_is_a_valid_cad_solid_of_the_requested_height() {

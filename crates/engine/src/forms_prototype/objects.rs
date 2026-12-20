@@ -50,7 +50,7 @@ impl Form {
             return Err(error("finish staged Forms before adopting a pipe source"));
         }
         // A pipe on another path, or a sweep along another path, replaces the Form; regenerating
-        // one keeps its frozen points or is refused.
+        // one keeps its frozen points or is refused. A loft keeps its path only with every section.
         let check = self.pipe.as_ref().zip(definition.pipe.as_ref()).is_some_and(|(a, b)| a.same_sources(b));
         // Freeze stops a pipe from following its path, also one regenerated in place.
         if check
