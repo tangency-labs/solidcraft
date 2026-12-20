@@ -105,6 +105,8 @@ const PORTED: &[&str] = &[
     "make_sphere",
     "shell",
     "offset_faces",
+    "offset_sheet",
+    "offset_sheet_joined",
     "transform_face",
     "split_faces",
     "extend_sheet",
@@ -711,6 +713,20 @@ fn call_with_copy(
             let (picked, order) = faces(&mut s, &p["faces"])?;
             let d = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
             let r = offset::offset_faces(&s.body, &order, &picked, d);
+            in_place(Slot { order: None, ..s }, r)
+        }
+        // A sheet's faces moved together, under the contract SolidCraft's adapter gives them
+        // (`crates/smlib/src/core/offset.rs`): each face on its own, or (#32027) joined across
+        // the sharp edges they share.
+        "offset_sheet" | "offset_sheet_joined" => {
+            let s = copy_for_edit(&first()?)?;
+            let d = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
+            let closed = solidcore_ops::Contract::Closed;
+            let r = if op == "offset_sheet" {
+                offset::offset_sheet_with(&s.body, d, closed)
+            } else {
+                offset::offset_sheet_joined(&s.body, d, closed)
+            };
             in_place(Slot { order: None, ..s }, r)
         }
         "transform_face" => {
@@ -5807,6 +5823,57 @@ fn tangent_cliff_and_a_separate_concave_blend_build_together() {
     assert!(
         (both - alone).abs() <= 1e-9 * before,
         "together {both}, alone {alone}"
+    );
+}
+
+/// A bounded cliff on the same plate still refuses a separate concave chamfer that has no room
+/// on its own (here d = 7.0 on the inset R = 1 cylinder at x = -6 runs past x = -9, y = +/-6,
+/// and across the R = 3 cylinder wall).
+#[test]
+fn tangent_cliff_still_refuses_a_separate_concave_chamfer_without_room() {
+    use solidcore_ops::blend::blend_with;
+    use solidcore_ops::{make_box, make_cylinder, pick, Error};
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let plate = make_box([-9.0, -6.0, -9.0], [12.0, 12.0, 9.0]).unwrap();
+    let tangent = make_cylinder([0.0, 0.0, -1.0], 3.0, 18.0).unwrap();
+    let inset = make_cylinder([-6.0, 0.0, -1.0], 1.0, 18.0).unwrap();
+    let plate = boolean(plate, tangent, BooleanOp::Union).unwrap().unwrap();
+    let body = boolean(plate, inset, BooleanOp::Union).unwrap().unwrap();
+    let inset_point = [-6.0, 1.0, 0.0];
+    let points = [[0.0, 3.0, 0.0], inset_point];
+    let inset_only = body.copy().unwrap();
+    let inset_pick = pick::edges(&inset_only, &[inset_point], 1e-4)
+        .unwrap()
+        .unwrap();
+    let inset_d = 7.0;
+    let err_alone = blend_with(
+        &inset_only,
+        Blend::Chamfer,
+        &inset_pick,
+        &[inset_d],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_alone, Error::NoRoom | Error::TooLarge { .. }),
+        "inset chamfer at d={inset_d} should refuse alone as too large / no room, got {err_alone:?}"
+    );
+    let picks = pick::edges(&body, &points, 1e-4).unwrap().unwrap();
+    let err_both = blend_with(
+        &body,
+        Blend::Chamfer,
+        &picks,
+        &[0.75, inset_d],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_both, Error::NoRoom | Error::TooLarge { .. }),
+        "tangent cliff + oversized inset chamfer should refuse as too large / no room, got {err_both:?}"
     );
 }
 
