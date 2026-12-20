@@ -20630,10 +20630,26 @@ fn exact_face_lookup_salt_covers_object_limits_only_when_active() {
         for (suppressed, rolled_back) in [(false, false), (true, false), (false, true)] {
             feature.suppressed = suppressed;
             let old = super::chain_fingerprint_unsalted(
-                &doc, &vals, &feature, before.fingerprint, rolled_back, &steps, Some(&before.state), &constructions, &components,
+                &doc,
+                &vals,
+                &feature,
+                before.fingerprint,
+                rolled_back,
+                &steps,
+                Some(&before.state),
+                &constructions,
+                &components,
             );
             let now = super::chain_fingerprint(
-                &doc, &vals, &feature, before.fingerprint, rolled_back, &steps, Some(&before.state), &constructions, &components,
+                &doc,
+                &vals,
+                &feature,
+                before.fingerprint,
+                rolled_back,
+                &steps,
+                Some(&before.state),
+                &constructions,
+                &components,
             );
             let salt = if side != 0 && !suppressed && !rolled_back { super::exact_face_lookup_salt() } else { 0 };
             assert_eq!(now, old ^ salt, "side {side}, suppressed {suppressed}, rolled back {rolled_back}");

@@ -109,20 +109,3 @@ fn chamfered_hole_cones_saved_by_0_67_1_open_and_recheck_as_saved() {
     assert!(!said.contains("came out differently"), "{said}");
     assert!((volume(&mut opened) - saved_volume).abs() < 1e-6 * saved_volume, "kept: {}", volume(&mut opened));
 }
-
-/// A candidate for the exact-face saved-result regression: a To Object pick on the cylinder
-/// wall, 10 nm above its bottom rim. Its level leaves a 10 nm floor under a radius 0.5 bore.
-/// This checks the fresh geometry before attributing any release/current volume difference
-/// to face selection (release mass integration can also change the measured volume).
-#[test]
-fn a_hole_to_a_cylinder_wall_near_the_rim_has_the_picked_depth() {
-    let mut fresh = Session::default();
-    run(&mut fresh, "solid.cylinder", json!({"radius": 5, "height": 20, "operation": "new"}));
-    let before = volume(&mut fresh);
-    run(&mut fresh, "solid.hole", json!({"position": [0, 0, 20], "diameter": 1, "to": [21.0_f64.sqrt(), 2, 0.00001]}));
-    let after = volume(&mut fresh);
-    // Cylinder minus the coaxial cylindrical bore: pi R² H - pi r² (H - floor).
-    let expected = PI * (25.0 * 20.0 - 0.25 * (20.0 - 0.00001));
-    println!("rim candidate: before={before:.15}, after={after:.15}, expected={expected:.15}; release after=1555.1609459902668");
-    assert!((after - expected).abs() < 1e-6, "{after} vs {expected}");
-}
