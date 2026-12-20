@@ -638,7 +638,7 @@ fn assert_test_surface5(k: &Kernel, s: &Surface) -> Result<bool> {
 
 /// `SmTol::GetApproxTol3d(pSurface)`: half the zone tolerance of the surface's face,
 /// else of the system.
-fn surface_approx_tol(k: &Kernel, s: &Surface) -> Result<f64> {
+pub(crate) fn surface_approx_tol(k: &Kernel, s: &Surface) -> Result<f64> {
     if let Some(zone) = s.face_zone_tol_3d()? {
         return Ok(approx_tol3d(k, 0.5 * zone));
     }
@@ -652,77 +652,89 @@ fn assert_test_surface6(k: &Kernel, s: &Surface) -> Result<bool> {
     let a_tol = surface_approx_tol(k, s)?;
 
     // Compare opposite boundaries for overlap
-    for ii in 0..2 {
-        // U direction 1st pass, V dir second.
-        let dir = if ii == 1 {
-            SurfParamType::V
-        } else {
-            SurfParamType::U
-        };
-
-        // Okay if the surface is closed
-        let domain = s.natural_uv_domain_with_nurb(k)?;
-        let (closed, _) = s.is_closed(k, &domain, dir, None, false)?;
-        if closed {
-            continue;
-        }
-
-        // Get iso parameter boundaries
-        // (a failed CreateIsoBoundaries leaves the curves uninitialised upstream;
-        // boundaries that cannot be built or compared fail the test, as the fork does,
-        // WR-663, tangency-labs/smlib 21dcf69)
-        let (crv1, crv2) = match s.create_iso_boundaries(k, dir, a_tol) {
-            Ok(Some(c)) => c,
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => return Ok(false),
-            _ => {
-                return Err(invalid(
-                    "no iso boundaries (upstream reads uninitialised curves)",
-                ))
-            }
-        };
-
-        if crv1.is_degenerate(k, EFF_ZERO, None)? || crv2.is_degenerate(k, EFF_ZERO, None)? {
-            continue;
-        }
-
-        // Look for partial coincidence or G0 discontinuous
-        let x_tol = xsect_tol_3d_from_zones(
-            k,
-            zone_tol_3d_of_curve(k, &crv1)?,
-            zone_tol_3d_of_curve(k, &crv2)?,
-        );
-        let ivl1 = crv1.natural_interval();
-        let ivl2 = crv2.natural_interval();
-        let found = match crv1.global_coincidence_checker(
-            k,
-            &ivl1,
-            &crv2,
-            &ivl2,
-            x_tol,
-            true,
-            [
-                Some(OperandObject::Curve(0, ivl1)),
-                Some(OperandObject::Curve(1, ivl2)),
-            ],
-        ) {
-            Ok(f) => f,
-            Err(e) if !e.is_unported_or_cancelled() => return Ok(false),
-            Err(e) => return Err(e),
-        };
-
-        // Range of Values implies G0 discontinuous non-seam closure of surface
-        if found
-            .solutions
-            .iter()
-            .any(|sol| sol.solution_type == SolutionType::RangeOfValues)
-        {
+    // U direction 1st pass, V dir second.
+    for dir in [SurfParamType::U, SurfParamType::V] {
+        // boundaries that cannot be built or compared fail the test
+        if opposite_boundaries_coincide(k, s, dir, a_tol)? != Some(false) {
             return Ok(false);
         }
     }
 
     // Good Surfaces are closed or don't have a non-seam closure
     Ok(true)
+}
+
+/// Test #6 ([`Surface::assert_valid`]) in one direction, with `a_tol` the approximation
+/// tolerance of `s`'s face (`SmTol::GetApproxTol3d`): whether `s`'s opposite natural
+/// boundaries in `dir` coincide over a range (`Some(true)`, a failure of the test), or the
+/// surface is closed in `dir`, a boundary degenerate or the two apart (`Some(false)`), or
+/// the boundaries could not be built or compared (`None`, which fails the test as well).
+///
+/// # Errors
+///
+/// Those of the domain, closure and degeneracy queries; an unported or cancelled boundary
+/// build or comparison; `InvalidInput` where no boundaries are given.
+pub(crate) fn opposite_boundaries_coincide(
+    k: &Kernel,
+    s: &Surface,
+    dir: SurfParamType,
+    a_tol: f64,
+) -> Result<Option<bool>> {
+    // Okay if the surface is closed
+    let domain = s.natural_uv_domain_with_nurb(k)?;
+    let (closed, _) = s.is_closed(k, &domain, dir, None, false)?;
+    if closed {
+        return Ok(Some(false));
+    }
+
+    // Get iso parameter boundaries
+    // (a failed CreateIsoBoundaries leaves the curves uninitialised upstream;
+    // boundaries that cannot be built or compared fail the test, as the fork does,
+    // WR-663, tangency-labs/smlib 21dcf69)
+    let (crv1, crv2) = match s.create_iso_boundaries(k, dir, a_tol) {
+        Ok(Some(c)) => c,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+        _ => {
+            return Err(invalid(
+                "no iso boundaries (upstream reads uninitialised curves)",
+            ))
+        }
+    };
+
+    if crv1.is_degenerate(k, EFF_ZERO, None)? || crv2.is_degenerate(k, EFF_ZERO, None)? {
+        return Ok(Some(false));
+    }
+
+    // Look for partial coincidence or G0 discontinuous
+    let x_tol = xsect_tol_3d_from_zones(
+        k,
+        zone_tol_3d_of_curve(k, &crv1)?,
+        zone_tol_3d_of_curve(k, &crv2)?,
+    );
+    let ivl1 = crv1.natural_interval();
+    let ivl2 = crv2.natural_interval();
+    let found = match crv1.global_coincidence_checker(
+        k,
+        &ivl1,
+        &crv2,
+        &ivl2,
+        x_tol,
+        true,
+        [
+            Some(OperandObject::Curve(0, ivl1)),
+            Some(OperandObject::Curve(1, ivl2)),
+        ],
+    ) {
+        Ok(f) => f,
+        Err(e) if !e.is_unported_or_cancelled() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+
+    // Range of Values implies G0 discontinuous non-seam closure of surface
+    Ok(Some(found.solutions.iter().any(|sol| {
+        sol.solution_type == SolutionType::RangeOfValues
+    })))
 }
 
 // ---- SmBSplineSurface ---------------------------------------------------------------

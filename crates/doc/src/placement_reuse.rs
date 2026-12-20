@@ -591,7 +591,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
     }
     match &f.kind {
         // It reads its anchors' placements from the root.
-        FeatureKind::CableBody { route: _ } => false,
+        FeatureKind::CableBody { .. } => false,
         FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
         | FeatureKind::MeshImport { file: _, meshes: _ } => no_attachments(f),
         FeatureKind::Sketch { plane, sketch } => {
@@ -1038,7 +1038,20 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                     None => before.surface_sheets.last().is_some_and(|s| body_owned_by(doc, components, before, &s.body, f.component)),
                 }
         }
-        FeatureKind::SheetFold { sketch, curve: _, a: _, b: _, angle: _, radius: _, position: _, flip: _, fixed: _, stays: _, body } => {
+        FeatureKind::SheetFold {
+            sketch,
+            curve: _,
+            a: _,
+            b: _,
+            angle: _,
+            radius: _,
+            position: _,
+            flip: _,
+            fixed: _,
+            stays: _,
+            side_as_before: _,
+            body,
+        } => {
             no_attachments(f)
                 && sketch.is_none_or(|sk| own_sketch(doc, components, sk.0, f.component))
                 && match body {
@@ -1263,9 +1276,11 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::SurfaceBlend { .. }
         | FeatureKind::SurfaceBoundary { .. }
         | FeatureKind::SurfaceNetwork { .. }
+        | FeatureKind::SurfaceTspline { .. }
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceRebuild { .. }
+        | FeatureKind::EditFace { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceTrim { .. }
         | FeatureKind::SurfaceFillet { .. }
