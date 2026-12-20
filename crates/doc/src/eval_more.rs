@@ -1253,6 +1253,26 @@ fn convert_rule(rv: &crate::sheet::RuleValues) -> crate::ConvertRule {
     }
 }
 
+/// The model's names for the faces of the body Convert reads, by their places in it: `mb`, or
+/// `plain`, `mb` with its threaded holes made plain, and the lineage of its faces from `mb`'s. A
+/// face of `plain` is named as the face of `mb` it was; one the plain holes made, by `plain`'s
+/// own name for it.
+fn converted_face_names(mb: &ModelBody, plain: Option<&(ModelBody, crate::lineage::Lineage)>) -> Vec<String> {
+    use solidcraft_kernel::history::FaceOrigin;
+    let names = crate::naming::face_names(mb);
+    let Some((plain, lineage)) = plain else { return names.to_vec() };
+    let own = crate::naming::face_names(plain);
+    (0..plain.body.face_count())
+        .map(|i| {
+            let was = lineage.history.faces.get(i).and_then(|prov| match prov.origins.as_slice() {
+                [FaceOrigin::Face { face, .. }] => names.get(*face).cloned(),
+                _ => None,
+            });
+            was.or_else(|| own.get(i).cloned()).unwrap_or_default()
+        })
+        .collect()
+}
+
 /// Converts the body `body` to sheet metal from its surfaces (#6748), its `faces` as Convert or
 /// Recognize chooses them, the faces at `engrave` engravings of Convert's panels, and the model
 /// keeps the sheet. The sheet is the rule's: its thickness and bends are, whatever the body's.
@@ -1295,7 +1315,8 @@ fn convert_to_sheet(
         },
         None => mb.name.clone(),
     };
-    let (sheet, solid) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &conversion, f.id)?;
+    let names = converted_face_names(&mb, plain.as_ref());
+    let (sheet, solid) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &conversion, f.id, &names)?;
     // Recognizing, a shell's or a plate's recesses are the sheet's, from either face: read where
     // the body has its own thickness, and kept, each as deep from its face, at the rule's.
     // Converting, the body has none of its own: only the engravings the user picked are kept,
@@ -1718,7 +1739,9 @@ pub(super) fn replay_sheet_fold(
     st: &mut ModelState,
     sources: Option<&SourceStates>,
 ) -> Result<()> {
-    let FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, stays, body } = &src.kind else { return Ok(()) };
+    let FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, stays, side_as_before, body } = &src.kind else {
+        return Ok(());
+    };
     let ang = val(vals, angle, Kind::Angle)?;
     let run = match st.fold_runs.get(&src.id).cloned() {
         Some(run) => run,
@@ -1740,7 +1763,7 @@ pub(super) fn replay_sheet_fold(
                     let sheet_comp = before.body(&sk.body).map(|b| doc.model_body_component(b)).unwrap_or(src.component);
                     let m = relative_transform(doc, src.component, sheet_comp).unwrap_or(crate::IDENTITY);
                     let fixed_sheet = fixed.map(|p| apply_point(&m, p.0));
-                    sk.fold_side(a0, b0, ang, rr0, position, *flip, fixed_sheet)?
+                    sk.fold_side(a0, b0, ang, rr0, position, *flip, fixed_sheet, *side_as_before)?
                 }
             };
             let markers = sk.fold_markers(a0, b0, ang, rr0, *flip, resolved_stays)?;
@@ -1834,7 +1857,9 @@ impl Document {
         if let FeatureKind::SheetJog { .. } = kind {
             return self.jog_side_at(st, kind, component);
         }
-        let FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, body, .. } = kind else { return Ok(None) };
+        let FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, side_as_before, body, .. } = kind else {
+            return Ok(None);
+        };
         let Some((i, a, b)) = surface_fold_sheet(self, st, body, sketch, curve, a, b, component) else { return Ok(None) };
         let Some(sk) = st.surface_sheets.get(i).filter(|sk| !sk.unfolded) else { return Ok(None) };
         let vals = self.evaluation_values();
@@ -1846,7 +1871,7 @@ impl Document {
         let sheet_comp = st.body(&sk.body).map(|b| self.model_body_component(b)).unwrap_or(component);
         let m = relative_transform(self, component, sheet_comp).unwrap_or(crate::IDENTITY);
         let fixed_sheet = fixed.map(|p| apply_point(&m, p.0));
-        sk.fold_side(a, b, ang, rr, position, *flip, fixed_sheet).map(Some)
+        sk.fold_side(a, b, ang, rr, position, *flip, fixed_sheet, *side_as_before).map(Some)
     }
 
     /// Whether a fold's or a jog's `fixed` point touches no material of the sheet made from
@@ -1905,8 +1930,13 @@ impl Document {
             let (FeatureKind::SheetFold { stays: None, .. } | FeatureKind::SheetJog { stays: None, .. }) = &f.kind else { continue };
             let Ok(Some(side)) = self.fold_side_at(&model.state_before(f.id), &f.kind, f.component) else { continue };
             let doc = out.get_or_insert_with(|| self.clone());
-            if let Some(FeatureKind::SheetFold { stays, .. } | FeatureKind::SheetJog { stays, .. }) = doc.feature_mut(f.id).map(|x| &mut x.kind) {
-                *stays = Some(side);
+            match doc.feature_mut(f.id).map(|x| &mut x.kind) {
+                Some(FeatureKind::SheetFold { stays, side_as_before, .. }) => {
+                    *stays = Some(side);
+                    *side_as_before = false;
+                }
+                Some(FeatureKind::SheetJog { stays, .. }) => *stays = Some(side),
+                _ => {}
             }
         }
         out
@@ -2583,7 +2613,7 @@ pub(super) fn sheet_eval(
             rebuild_surface_sheet(st, i)
         }
         FeatureKind::SheetHem { edges, body, .. } => Err(no_free_edge(doc, st, body, edges.first().map(|p| p.0), f.component)),
-        FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, stays, body }
+        FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, stays, side_as_before, body }
             if surface_fold_sheet(doc, st, body, sketch, curve, a, b, f.component).is_some() =>
         {
             let (i, a, b) = surface_fold_sheet(doc, st, body, sketch, curve, a, b, f.component).ok_or_else(|| DocError::Invalid("sheet".into()))?;
@@ -2605,7 +2635,7 @@ pub(super) fn sheet_eval(
                     let sheet_comp = st.body(&sk.body).map(|b| doc.model_body_component(b)).unwrap_or(f.component);
                     let m = relative_transform(doc, f.component, sheet_comp).unwrap_or(crate::IDENTITY);
                     let fixed_sheet = fixed.map(|p| apply_point(&m, p.0));
-                    sk.fold_side(a, b, ang, rr, position, *flip, fixed_sheet)?
+                    sk.fold_side(a, b, ang, rr, position, *flip, fixed_sheet, *side_as_before)?
                 }
             };
             let markers = sk.fold_markers(a, b, ang, rr, *flip, stays)?;
@@ -2833,7 +2863,7 @@ pub(super) fn sheet_eval(
         FeatureKind::SheetUnfold { body, refold, fixed } => {
             let i = surface_sheet_for(st, body, |s| s.unfolded == *refold).ok_or_else(|| match body {
                 Some(_) => no_sheet(body),
-                None => DocError::Invalid(if *refold { "no unfolded sheet to refold".into() } else { "no sheet metal body to unfold".into() }),
+                None => DocError::Invalid(if *refold { sheet::no_unfolded_sheet() } else { "no sheet metal body to unfold".into() }),
             })?;
             if let Some(sk) = st.surface_sheets.get_mut(i) {
                 // The panel at `fixed` stays where it is: the flat lies in its plane from now on.
@@ -3987,7 +4017,7 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                 let i = st.bodies.iter().position(|b| b.name == target).ok_or_else(|| DocError::Invalid("boss body".into()))?;
                 let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("boss body".into())) };
                 let mut warn = None;
-                let edges: Vec<Vec3> = resolve_edges(&mb.body, &root, &[], false, &mut warn)?.into_iter().map(|(_, p)| p).collect();
+                let edges: Vec<Vec3> = resolve_edges(&mb.body, &root, &[], false, &mut warn, &mut Vec::new())?.into_iter().map(|(_, p)| p).collect();
                 let nb = mb.traced().then(kernel::fillet(&mb.body, &edges, rf)?);
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(nb);

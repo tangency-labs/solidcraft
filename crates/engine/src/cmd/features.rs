@@ -325,7 +325,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "features: [names] | bodies: [names] | components: [names]; ",
             "body_name_start?: integer >= 0 (default 1); body_name_template?: string template (body or feature copies, join false; {i} starts at body_name_start (default 1); {j} required for multiple new bodies per feature copy; original unchanged); ",
-            "axis: X|Y|Z | construction axis name (followed when edited) | {origin, dir} (origin coordinates may be length expressions; the pattern follows them) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes); ",
+            "axis: X|Y|Z | construction axis name (followed when edited) | {origin, dir} (origin coordinates may be length expressions; the pattern follows them) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes) | {sketch, curve} (a line of a sketch, followed as the sketch changes); ",
             "count; ",
             "angle? (default 360 deg; partial arcs include both ends); ",
             "alignment?: left|center|right (default right; original stays fixed); ",
@@ -5211,7 +5211,8 @@ fn source_features(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidcraft_d
 }
 
 /// An axis line from its parameter, with what it follows: an edge or round face of the model
-/// ({edge|face: [x,y,z]}) or a construction axis by name ([`named_axis_line`]).
+/// ({edge|face: [x,y,z]}), a sketch line ({sketch, curve}) or a construction axis by name
+/// ([`named_axis_line`]).
 fn axis_line(
     s: &Session,
     p: &Value,
@@ -5219,6 +5220,12 @@ fn axis_line(
 ) -> Result<(Vec3, Vec3, Option<solidcraft_doc::construct::GeoRef>, Option<solidcraft_doc::FeatureId>)> {
     if let Some((geo, o, d)) = super::construct::model_axis_param(s, p.get("axis"), cmd)? {
         return Ok((o, d, Some(geo), None));
+    }
+    if p.get("axis").is_some_and(super::construct::is_sketch_curve_ref) {
+        let line = super::construct::geo(s, p.get("axis"), cmd, "axis")?;
+        let (origin, dir) = solidcraft_doc::construct::model_axis_in(Some(&s.doc), &*s.world_state()?, &line, 0)
+            .map_err(|e: solidcraft_doc::DocError| bad(cmd, format!("`axis`: {e}")))?;
+        return Ok((origin, dir, Some(line), None));
     }
     named_axis_line(s, p, cmd)
 }
@@ -5261,7 +5268,7 @@ fn named_axis_line(
         let (origin, dir) = s.origin_axis(a).ok_or_else(|| bad(cmd, format!("no axis `{a}`")))?;
         return Ok((origin, dir, Some(solidcraft_doc::construct::GeoRef::Datum { datum }), None));
     }
-    Err(bad(cmd, "axis must be X, Y, Z, a construction axis, {origin, dir} or {edge|face: [x,y,z]}"))
+    Err(bad(cmd, "axis must be X, Y, Z, a construction axis, {origin, dir}, {edge|face: [x,y,z]} or {sketch, curve}"))
 }
 
 /// An axis line `{origin?, dir}` as [`named_axis_line`] reads it: the origin (default: the
@@ -6191,7 +6198,7 @@ fn pattern_end(s: &Session, p: &Value, cmd: &str, k: &str) -> Result<Option<Box<
 /// The line a circular pattern or a plane at an angle turns about, as [`axis_line`] reads it,
 /// except that the origin of `{origin, dir}` may be length expressions, kept so the feature
 /// follows them (#10852).
-fn axis_line_exprs(
+pub(super) fn axis_line_exprs(
     s: &Session,
     p: &Value,
     cmd: &str,
@@ -6199,6 +6206,7 @@ fn axis_line_exprs(
     if let Some(a @ Value::Object(o)) = p.get("axis")
         && o.contains_key("origin")
         && !super::is_model_axis(a)
+        && !super::construct::is_sketch_curve_ref(a)
     {
         // Read under its full name, so a refusal says which origin it means.
         let origin = point_param(s, &json!({ "axis.origin": o.get("origin") }), "axis.origin", cmd)?;
@@ -7028,16 +7036,7 @@ fn plane_angle(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // The plane follows the edge, face, sketch line or construction axis it turns about, or the
     // length expressions of an `{origin, dir}` axis's origin.
-    let (axis_origin, axis_dir, line, axis_feature) = if sketch_line {
-        // A sketch line with a base plane (#28545): the base turns about the line, and the line
-        // is kept as the reference, so the plane moves when the sketch does.
-        let line = super::construct::geo(s, p.get("axis"), cmd, "axis")?;
-        let (origin, dir) = solidcraft_doc::construct::model_axis_in(Some(&s.doc), &*s.world_state()?, &line, 0)
-            .map_err(|e: solidcraft_doc::DocError| bad(cmd, format!("`axis`: {e}")))?;
-        (solidcraft_doc::point_expr(origin), dir, Some(line), None)
-    } else {
-        axis_line_exprs(s, p, cmd)?
-    };
+    let (axis_origin, axis_dir, line, axis_feature) = axis_line_exprs(s, p, cmd)?;
     let line = line.or_else(|| axis_feature.map(|feature| solidcraft_doc::construct::GeoRef::Axis { feature }));
     let angle = req_expr(cmd, p, "angle")?;
     check_expr(s, &angle, Kind::Angle, cmd, "angle")?;

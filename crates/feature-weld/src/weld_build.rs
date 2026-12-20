@@ -37,7 +37,7 @@ use solidcraft_kernel::{Body, Contour, FillOptions, KernelError};
 use crate::up_to;
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
 use crate::weld_edge::{EdgeAsked, EdgeCorner, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as};
-use crate::weld_fillet::{Fillet, FilletFace, FilletPick, FilletSize, FilletWeld, Row, fillet_weld};
+use crate::weld_fillet::{Fillet, FilletFace, FilletNotice, FilletPick, FilletSize, FilletWeld, Row, TubeZone, fillet_weld};
 use crate::weld_fillet_apart::{fillet_weld_between, fillet_weld_between_joints};
 use crate::weld_flare::{FlareRefusal, rod_on_plate, rounds_side_by_side};
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
@@ -125,6 +125,220 @@ pub enum WeldNotice {
     /// its builder lays its bead along a span; a spot, plug, stud or surfacing weld has no length
     /// to lay them along, and a tack weld is laid out by its own length and pitch or count.
     SpansNotShown,
+}
+
+/// The path's sharp corner at joint `joint` by `angle` radians, in the builder's words (a seam's
+/// notice; an edge weld's [`EdgeNotice::Path`] says how its cap was built there instead).
+fn corner_words(joint: usize, angle: f64) -> String {
+    format!("the path turns a sharp corner at joint {joint} by {:.1}°: a seam wheel cannot follow it, the band is rounded there", angle.to_degrees())
+}
+
+/// Where round a tube on a tube an angle notice lies, as words after the angle (none off a tube).
+fn zone_words(zone: Option<TubeZone>) -> &'static str {
+    match zone {
+        None => "",
+        Some(TubeZone::Heel) => " (the tube joint's heel)",
+        Some(TubeZone::Side) => " (the tube joint's side)",
+        Some(TubeZone::Toe) => " (the tube joint's toe)",
+    }
+}
+
+/// What a weld's builder had to say about it, in its words: sizes in mm to two decimals, angles in
+/// degrees. The one source of these words: `weld.status` reports them (#24180 W83). The Weld panel
+/// still words its notices itself; its half of W83, showing these words, is to come.
+impl std::fmt::Display for WeldNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fillet(n) => match n {
+                FilletNotice::OtherSideIsAnotherEdge { joint } => {
+                    write!(f, "joint {joint} was picked as a solid's edge: its other side is another edge, so the bead lies on the side picked")
+                }
+                FilletNotice::ConvexityPastStandard { joint, height, limit, source, half } => {
+                    let whose = match half {
+                        None => "the convex face's",
+                        Some(1) => "the first half's convex face's",
+                        Some(2) => "the second half's convex face's",
+                        Some(_) => "a half's convex face's",
+                    };
+                    write!(f, "joint {joint}: {whose} height {height:.2} mm passes {source}'s limit of {limit:.2} mm for this weld's face width")
+                }
+                FilletNotice::AngleOutsideStandard { joint, degrees, band, source, zone } => write!(
+                    f,
+                    "the faces of joint {joint} meet at {degrees:.1}°{}, outside the {:.0} to {:.0}° {source} gives for a fillet weld: \
+                     the bead builds on the real faces all the same",
+                    zone_words(*zone),
+                    band[0],
+                    band[1]
+                ),
+                FilletNotice::AngleOutsidePreparation { joint, degrees, band, source, zone } => write!(
+                    f,
+                    "the faces of joint {joint} meet at {degrees:.1}°{}, outside the {:.0} to {:.0}° {source} recommends for a T welded \
+                     from one side: advice on the preparation, not a strength problem",
+                    zone_words(*zone),
+                    band[0],
+                    band[1]
+                ),
+                FilletNotice::BranchPastPrequalified { joint, beta, limit, source } => write!(
+                    f,
+                    "joint {joint} is a branch tube on a main tube with a diameter ratio of {beta:.2}, past the {limit:.2} {source} \
+                     prequalifies a fillet weld for: the weld builds all the same"
+                ),
+                FilletNotice::StopsPastFilletAngle { joint, degrees, zone, source } => write!(
+                    f,
+                    "the bead on joint {joint} stops where the tubes' faces open past {degrees:.1}°{}: beyond it a groove weld is \
+                     needed ({source})",
+                    zone_words(Some(*zone))
+                ),
+                FilletNotice::StopsWhereLegLeavesFace { joint, degrees, zone } => write!(
+                    f,
+                    "the bead on joint {joint} stops where a leg runs off its face, the faces meeting at {degrees:.1}°{}",
+                    zone_words(Some(*zone))
+                ),
+                FilletNotice::StopsAtPartEnd { joint, length, edge_length } => write!(
+                    f,
+                    "on joint {joint} an edge runs past the end of the part it lies on: the bead stops where that part ends, \
+                     {length:.2} mm of the edge's {edge_length:.2} mm"
+                ),
+                FilletNotice::RowPastJoint { joint, length, built, saved } => write!(
+                    f,
+                    "the intermittent lengths reach past the end of joint {joint}, {length:.2} mm long: {built} of the {saved} are \
+                     built, the last one cut at the joint's end where it runs past"
+                ),
+                FilletNotice::ThroatUnderMinimum { joint, throat, minimum, source } => write!(
+                    f,
+                    "joint {joint}'s effective throat {throat:.2} mm is under the {minimum:.2} mm {source} gives for a fillet weld: \
+                     the weld builds all the same"
+                ),
+                FilletNotice::LegUnderMinimum { joint, leg, minimum, thickness, source } => write!(
+                    f,
+                    "joint {joint}'s smaller leg {leg:.2} mm is under the {minimum:.2} mm {source} gives for its thicker part \
+                     ({thickness:.2} mm): the weld builds all the same"
+                ),
+                FilletNotice::StopsAtGap { joint, stretches, length } => write!(
+                    f,
+                    "the bead on joint {joint} stops at a gap in the joint (a hole, cope or notch): built in {stretches} stretches, \
+                     {length:.2} mm in all"
+                ),
+                FilletNotice::HoleUnderToe { joint, part } => {
+                    write!(f, "a hole lies under a toe of joint {joint}'s bead in part {part}, without crossing the joint: the bead is built over it")
+                }
+                FilletNotice::ConcavityPastStandard { joint, throat, size, source } => write!(
+                    f,
+                    "joint {joint}: the concave face takes the throat to {throat:.2} mm, under the {size:.2} mm throat its legs give: \
+                     a throat short along the whole weld is a long imperfection, not permitted by {source}"
+                ),
+                FilletNotice::LegPastEdge { joint, leg, limit, thickness, source } => write!(
+                    f,
+                    "on joint {joint} the leg {leg:.2} mm runs up the edge of a plate {thickness:.2} mm thick and passes {source}'s \
+                     limit of {limit:.2} mm: the toe reaches the plate's corner, where the edge melts away"
+                ),
+            },
+            Self::FilletApart(n) => write!(f, "{n}"),
+            Self::Groove(n) => write!(f, "{}", n.text),
+            Self::Seam(n) => match n {
+                SeamNotice::Corner { joint, angle } => write!(f, "{}", corner_words(*joint, *angle)),
+            },
+            Self::Stake(n) => match n {
+                StakeNotice::Moved { by } => write!(f, "the line was moved {by:.2} mm onto the web's middle"),
+                StakeNotice::Gap { gap } => {
+                    write!(f, "the web stands {gap:.2} mm under the top sheet at the start: the zone bridges it")
+                }
+                StakeNotice::Overlap { by } => {
+                    write!(f, "the web reaches {by:.2} mm up into the top sheet at the start: the zone is cut to each part's metal, overlap and all")
+                }
+                StakeNotice::SkinUneven { piece, by } => write!(
+                    f,
+                    "under piece {piece} the top sheet is not whole and even: a pocket, a step or a hole in its underside comes \
+                     {by:.2} mm nearer its middle than half its thickness"
+                ),
+                StakeNotice::WebNotAlong { piece, by } => write!(
+                    f,
+                    "under piece {piece} the web does not run whole along the path: it turns off, ends or has a hole or a gap there, \
+                     coming {by:.2} mm nearer the path than at the start"
+                ),
+            },
+            Self::Edge(n) => match n {
+                EdgeNotice::Path(SeamNotice::Corner { joint, angle }, corner) => {
+                    let degrees = angle.to_degrees();
+                    match corner {
+                        EdgeCorner::Material => write!(
+                            f,
+                            "the path turns a corner at joint {joint} by {degrees:.1}°: the cap is mitred there, covering the plates' corner"
+                        ),
+                        EdgeCorner::Wrap => write!(
+                            f,
+                            "the path turns a corner at joint {joint} by {degrees:.1}°: the cap rounds the corner on its outer side, \
+                             leaving the plates' corner bare"
+                        ),
+                    }
+                }
+                EdgeNotice::Step { by, outside } => match outside {
+                    Some(source) => {
+                        write!(f, "the plates' ends lie {by:.2} mm apart: the cap stands on the lowest and fills the step, past {source}'s limit")
+                    }
+                    None => write!(f, "the plates' ends lie {by:.2} mm apart: the cap stands on the lowest and fills the step"),
+                },
+                EdgeNotice::Gap { by } => write!(f, "the plates stand {by:.2} mm apart: the cap bridges the gap"),
+                EdgeNotice::Overlap { by } => write!(f, "the plates reach {by:.2} mm into each other: the cap stands on the outer faces"),
+                EdgeNotice::Tilt { degrees } => {
+                    write!(f, "an end leans {degrees:.1}° off the first plate's: the cap meets each end where it is")
+                }
+                EdgeNotice::Drift { by } => {
+                    write!(f, "the stack's width changes by up to {by:.2} mm along the path: each piece takes the width at its start")
+                }
+                EdgeNotice::Wider { asked, spans } => {
+                    write!(f, "the cap was asked {asked:.2} mm wide, wider than the plates' stack: it spans the stack, {spans:.2} mm wide")
+                }
+            },
+            Self::Stud(n) => match n {
+                StudNotice::Tilted { degrees } => {
+                    write!(f, "the stud's axis leans {degrees:.1}° off the face's normal: the collar is built round the stud's axis")
+                }
+                StudNotice::Gap { by } => write!(f, "the stud's foot stands {by:.2} mm above the face: the collar bridges the gap"),
+                StudNotice::Sunk { by } => write!(f, "the stud's foot lies {by:.2} mm into the face: the collar is built round the stud's axis"),
+            },
+            Self::Surfacing(n) => match n {
+                SurfacingNotice::EdgesSquare { why } => {
+                    write!(f, "the edges asked for were refused by the kernel ({why}): they stay square")
+                }
+                SurfacingNotice::RegionSnapped { within } => {
+                    write!(f, "the region came within {within:.2} mm of the picked faces' edges all round: the whole faces were laid")
+                }
+            },
+            Self::Tack(n) => match n {
+                TackNotice::Cut { tack, length } => {
+                    write!(f, "tack {tack} ran past an end of the joint and was cut there to {length:.2} mm")
+                }
+                TackNotice::Overlap { tack } => write!(f, "tack {tack} overlaps another tack"),
+                TackNotice::Moved { tack, distance } => {
+                    write!(f, "tack {tack}'s point lay {distance:.2} mm off the joint and was moved onto it")
+                }
+                TackNotice::Gap { tack, gap } => {
+                    write!(f, "at tack {tack} the parts stand {gap:.2} mm apart: the tack bridges it")
+                }
+            },
+            Self::PlugGap { gap } => write!(f, "the part below the plug weld lies {gap:.2} mm under the hole: the gap is not filled"),
+            Self::HoleUnderToe { joint, part } => {
+                write!(f, "a hole lies under a toe of joint {joint}'s bead in {part}, without crossing the joint: the bead is built over it")
+            }
+            Self::PassesNotShown => write!(f, "the weld's passes are drawn on straight grooves only for now"),
+            Self::FitUp { part, projection, notice } => {
+                let (sheet, what) = match notice {
+                    SpotNotice::Gap { sheet, gap } => (*sheet, format!("stands {gap:.2} mm off the sheet before it")),
+                    SpotNotice::Overlap { sheet, overlap } => (*sheet, format!("is pressed {overlap:.2} mm into the sheet before it")),
+                    SpotNotice::Tilted { sheet, angle, .. } => {
+                        (*sheet, format!("has a face tilted {:.1}° off square to the line", angle.to_degrees()))
+                    }
+                };
+                let who = if part.is_empty() { format!("sheet {sheet}") } else { part.clone() };
+                match projection {
+                    Some(i) => write!(f, "{who} (projection {i}): {what}"),
+                    None => write!(f, "{who}: {what}"),
+                }
+            }
+            Self::SpansNotShown => write!(f, "the weld saves intermittent lengths, which only a fillet builds for now: it is built whole"),
+        }
+    }
 }
 
 /// A notice as the user is told it ([`WeldNotice::told`]): a stable code the panel words, and the

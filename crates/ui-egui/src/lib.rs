@@ -119,6 +119,7 @@ pub mod dialogs_surface;
 pub mod dialogs_sweep;
 pub mod dialogs_tab_slot;
 mod dialogs_thread;
+pub mod dialogs_tspline;
 pub mod dialogs_urdf;
 pub mod dialogs_view_dxf;
 pub mod dialogs_weld;
@@ -287,6 +288,10 @@ mod app_bar_custom;
 mod app_plugins;
 #[cfg(test)]
 mod apply_off_thread_tests;
+#[cfg(test)]
+mod copy_read_audit_tests;
+#[cfg(test)]
+mod edit_value_selected_tests;
 mod export_name;
 mod expression_complete;
 #[cfg(test)]
@@ -535,6 +540,7 @@ pub mod toolbar;
 pub mod toolbar_custom;
 pub mod tools;
 mod touch_keyboard;
+pub mod tspline_edit;
 use solidcraft_ui_intent as ui_intent;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
@@ -1415,9 +1421,11 @@ pub struct SolveApp {
     /// change computes.
     control_held: std::collections::VecDeque<ControlRequest>,
     /// A request on the active design waits held for the SMLib checks the window's last refresh
-    /// left running ([`SolveApp::control_checks_wait`], #29136): nothing newer is taken off the
-    /// control channel until the held requests have had their turn, so they run in the order
-    /// they came, as when the window waited for the checks.
+    /// left running ([`SolveApp::control_checks_wait`], #29136): newer requests on the active
+    /// design wait held behind it until the held requests have had their turn, so they run in the
+    /// order they came, as when the window waited for the checks. A request for a design in
+    /// another tab, or one that only lists the open designs, does not read the design being
+    /// checked: it is taken and answered meanwhile.
     control_checks_waiting: bool,
     /// An agent's design change computing off the window thread ([`control_job`]).
     control_job: Option<control_job::ControlJob>,
@@ -2918,18 +2926,29 @@ impl SolveApp {
                 self.preferences.layout = layout;
                 self.ui.layout = layout;
             }
-            if matches!(id, "browser.expand_all" | "browser.collapse_all") {
+            if matches!(id, "browser.expand_all" | "browser.expand_visible" | "browser.collapse_all") {
                 let strings = |key: &str| -> Vec<String> {
                     v.get(key)
                         .and_then(Value::as_array)
                         .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).take(10_000).collect())
                         .unwrap_or_default()
                 };
+                let open_by_default = strings("open_by_default");
+                let mut closed_by_default = strings("closed_by_default");
+                let mut close = strings("close");
+                if id == "browser.expand_visible" && !self.origin_shown() {
+                    let before = closed_by_default.len();
+                    closed_by_default.retain(|k| k != "origin");
+                    if closed_by_default.len() != before && !close.iter().any(|k| k == "origin") {
+                        close.push("origin".into());
+                    }
+                }
                 browser::apply_fold(
                     self,
-                    v.get("open").and_then(Value::as_bool).unwrap_or(id == "browser.expand_all"),
-                    &strings("open_by_default"),
-                    &strings("closed_by_default"),
+                    v.get("open").and_then(Value::as_bool).unwrap_or(id != "browser.collapse_all"),
+                    &open_by_default,
+                    &closed_by_default,
+                    &close,
                 );
             }
             if id == "view.render_focus"
@@ -3800,6 +3819,7 @@ impl SolveApp {
                 | "tab.view.open"
                 | "tab.view.reopen"
                 | "browser.expand_all"
+                | "browser.expand_visible"
                 | "browser.collapse_all"
         ) {
             let _ = self.run(id, json!({}));
@@ -3924,8 +3944,12 @@ impl SolveApp {
         if sketch_text::editing(self) || self.dialog.as_ref().is_some_and(|d| matches!(d.kind, dialogs::Kind::TextMove(_))) {
             dialogs::cancel(self);
         }
-        // A component moved without Capture Position: ask first (Capture, Revert or Cancel).
-        if browser::needs_capture(self, id) && !(id == "sketch.dimension" && self.session.active_sketch.is_some()) {
+        // Moving selected placements can continue from their pending positions. A tool that
+        // edits geometry still asks whether to capture or revert them first.
+        let moving_placements = id == "solid.move"
+            && !self.session.selection.is_empty()
+            && self.session.selection.iter().all(|sel| matches!(sel, solidcraft_engine::Sel::Occurrence { .. }));
+        if !moving_placements && browser::needs_capture(self, id) && !(id == "sketch.dimension" && self.session.active_sketch.is_some()) {
             self.tree.capture_prompt = Some(id.to_string());
             return;
         }
@@ -4603,7 +4627,8 @@ impl SolveApp {
         let open = self.dialog.as_ref().is_some_and(|d| d.editing.is_some_and(|(feature, _)| feature == id))
             || self.pending_feature_edit.as_ref().is_some_and(|pending| pending.feature() == Some(id))
             || self.session.active_sketch == Some(id)
-            || forms_prototype::editing_feature(self, id);
+            || forms_prototype::editing_feature(self, id)
+            || self.dialog.as_ref().is_some_and(|d| matches!(&d.kind, dialogs::Kind::TsplineEdit(e) if e.feature == id));
         if open {
             return;
         }
@@ -4627,6 +4652,20 @@ impl SolveApp {
         let Some(f) = self.session.doc.feature(id) else { return };
         if matches!(f.kind, FeatureKind::Form { .. }) {
             forms_prototype::enter(self, id);
+            return;
+        }
+        // A T-spline Surface opens its cage editor: redefining it would rebuild a flat grid. A
+        // sketch being drawn is finished first (Finish Sketch, as Forms' editor does) and its tool
+        // ends; when the finish is refused, the sketch stays open and no editor opens.
+        if matches!(f.kind, FeatureKind::SurfaceTspline { .. }) {
+            if self.session.active_sketch.is_some() {
+                self.finish_sketch();
+                if self.session.active_sketch.is_some() {
+                    return;
+                }
+            }
+            self.tool = None;
+            tspline_edit::open(self, id);
             return;
         }
         if matches!(f.kind, FeatureKind::Sketch { .. }) {
@@ -6887,6 +6926,26 @@ impl SolveApp {
         control::post_request_open_close(self);
     }
 
+    fn is_doc_close_request(req: &ControlRequest) -> bool {
+        req.method == "document.close"
+            || (matches!(req.method.as_str(), "engine.execute" | "command")
+                && req
+                    .params
+                    .get("command")
+                    .or_else(|| req.params.get("id"))
+                    .and_then(Value::as_str)
+                    .and_then(solidcraft_engine::find_command)
+                    .is_some_and(|spec| spec.id == "document.close"))
+    }
+
+    fn doc_close_activates_another_tab(req: &ControlRequest) -> bool {
+        if !Self::is_doc_close_request(req) {
+            return false;
+        }
+        let params = if req.method == "document.close" { Some(&req.params) } else { req.params.get("params") };
+        params.and_then(|p| p.get("then_activate")).is_some_and(|v| !v.is_null())
+    }
+
     fn route_background_tab_request(&mut self, ctx: &egui::Context, tab_id: u64, mut req: ControlRequest, max_held: usize) {
         documents::strip_document_param(&req.method, &mut req.params);
         if Self::is_mutating_existing_tab(&req)
@@ -6895,16 +6954,7 @@ impl SolveApp {
             let _ = req.reply.send(json!({"ok": false, "error": reason}));
             return;
         }
-        let is_doc_close = req.method == "document.close"
-            || (matches!(req.method.as_str(), "engine.execute" | "command")
-                && req
-                    .params
-                    .get("command")
-                    .or_else(|| req.params.get("id"))
-                    .and_then(Value::as_str)
-                    .and_then(solidcraft_engine::find_command)
-                    .is_some_and(|spec| spec.id == "document.close"));
-        if is_doc_close {
+        if Self::is_doc_close_request(&req) {
             let reply = match control::request_scope(self, &req.params) {
                 Ok(scope) => {
                     let mut params =
@@ -7006,9 +7056,9 @@ impl SolveApp {
         }
         let rx = self.control_rx.take();
         for _ in 0..PER_FRAME {
-            // Requests held for the checks run first, in the order they came: until then, newer
-            // ones stay on the channel, as they did while the window waited for the checks.
-            if self.control_checks_waiting {
+            // Requests held for the checks run first, in the order they came: newer ones on the
+            // active design wait held behind them, and stay on the channel once the queue is full.
+            if self.control_checks_waiting && self.control_held.len() >= MAX_HELD {
                 break;
             }
             let Some(mut req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { break };
@@ -7022,8 +7072,28 @@ impl SolveApp {
                     continue;
                 }
             };
+            // Another tab's design is not the one being checked: its requests go there as usual,
+            // also while requests wait held for the checks — except a close that switches the
+            // active tab (`then_activate`), which must wait in order behind held requests so an
+            // earlier active-design request cannot land in the newly activated tab.
             if let documents::RequestTab::Background(tab_id) = target_tab {
+                if Self::doc_close_activates_another_tab(&req)
+                    && (self.control_checks_waiting || !self.control_held.is_empty() || !self.chat_jobs.held.is_empty())
+                {
+                    if self.control_held.len() < MAX_HELD {
+                        self.control_held.push_back(req);
+                    } else {
+                        let _ = req.reply.send(json!({"ok": false, "error": "a file operation is in progress"}));
+                    }
+                    continue;
+                }
                 self.route_background_tab_request(ctx, tab_id, req, MAX_HELD);
+                continue;
+            }
+            // While requests wait held for the checks, a newer one that reads the active design
+            // waits behind them; `document.list` reads none and is answered now.
+            if self.control_checks_waiting && !control_job::lists_designs(&req) {
+                self.control_held.push_back(req);
                 continue;
             }
             if Self::is_mutating_existing_tab(&req)
@@ -7047,10 +7117,10 @@ impl SolveApp {
             }
             // It would wait for the checks on this thread (`control::handle`): unless they end
             // at once, it waits held, first in line, and runs on the frame that settles them (#29136).
-            if self.control_held.len() < MAX_HELD && self.control_checks_hold() {
+            if self.control_held.len() < MAX_HELD && !control_job::lists_designs(&req) && self.control_checks_hold() {
                 self.control_held.push_front(req);
                 self.control_checks_waiting = true;
-                break;
+                continue;
             }
             documents::strip_document_param(&req.method, &mut req.params);
             self.dispatch_control_request(ctx, req, control_job::JobTarget::App);
@@ -7058,6 +7128,7 @@ impl SolveApp {
         self.control_rx = rx;
         // Drain held external MCP requests (`control_held`) and foreground per-tab Assistant
         // requests (`chat_jobs.held`) fairly in FIFO `serial` order while nothing holds them.
+        let mut hit_held_budget = true;
         for _ in 0..PER_FRAME {
             while self.control_held.front().is_some_and(|r| control::chat_turn_cancelled(r.chat_turn.as_deref())) {
                 if let Some(req) = self.control_held.pop_front() {
@@ -7102,9 +7173,12 @@ impl SolveApp {
                 Some(control_job::JobTarget::Chat) => self.chat_jobs.held.front(),
                 None => None,
             }
-            .is_some_and(|req| matches!(documents::resolve_request_tab(self, req), Ok(documents::RequestTab::Active)));
+            .is_some_and(|req| {
+                !control_job::lists_designs(req) && matches!(documents::resolve_request_tab(self, req), Ok(documents::RequestTab::Active))
+            });
             if next_on_the_active_design && self.control_checks_hold() {
                 self.control_checks_waiting = true;
+                hit_held_budget = false;
                 break;
             }
             match next {
@@ -7118,11 +7192,15 @@ impl SolveApp {
                         self.dispatch_held_request(ctx, req, control_job::JobTarget::Chat, MAX_HELD);
                     }
                 }
-                None => break,
+                None => {
+                    hit_held_budget = false;
+                    break;
+                }
             }
         }
-        // The held requests have had their turn: the channel is read again from the next frame.
-        if !self.control_checks_wait() {
+        // Only lower the barrier when the held loop did not stop on its per-frame cap (or when
+        // both queues are now empty) so newer channel reads stay behind queued edits (#29136).
+        if (!hit_held_budget || (self.control_held.is_empty() && self.chat_jobs.held.is_empty())) && !self.control_checks_wait() {
             self.control_checks_waiting = false;
         }
         self.drain_background_chat_jobs(ctx);
