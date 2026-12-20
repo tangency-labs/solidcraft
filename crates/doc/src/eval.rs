@@ -9686,7 +9686,12 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                     }
                 }
             } else if let Some(target) = target {
-                frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
+                // A law strip may stand alone, kept in the feature's frame (#35407): its
+                // placements are read from there, so moving the sheet and its target together
+                // evaluates it again too.
+                if *mode != crate::ExtendMode::Law {
+                    frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
+                }
                 reads.placed_body(st, body);
                 reads.placed_body(st, target);
             } else if *mode == crate::ExtendMode::Law {

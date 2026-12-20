@@ -238,14 +238,14 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
     {
         return Err(two_edges());
     }
+    if opts.face.is_some() && opts.mode != ExtendMode::Law {
+        return Err(KernelError::Invalid("a reference face belongs to a law extension".into()));
+    }
     let record = crate::native::brep_record(body)?;
     if let ExtendLimit::EachOther = opts.limit {
         // The usual refusals: edges between two faces, edges of holes.
         let picked = picked_edges(&record, body.size(), at)?;
         return each_other(body, &picked, opts.mode).map(alone);
-    }
-    if opts.face.is_some() && opts.mode != ExtendMode::Law {
-        return Err(KernelError::Invalid("a reference face belongs to a law extension".into()));
     }
     if opts.mode == ExtendMode::Law {
         // Edges between two faces: the strip stands alone (#35407).
@@ -4981,6 +4981,11 @@ mod tests {
         assert!(e.to_string().contains("belongs to a law"), "{e}");
         let e = extend_surface(&b, &at, &law(0.0, ExtendLimit::Distance(5.0))).unwrap_err();
         assert!(e.to_string().contains("new body"), "{e}");
+        // Up to each other too, whatever the edges.
+        let two = [Vec3::new(10.0, 20.0, 0.0), Vec3::new(20.0, 10.0, 0.0)];
+        let each = ExtendOptions { face: Some(Vec3::new(10.0, 10.0, 0.0)), ..with(ExtendMode::Natural, ExtendLimit::EachOther, true) };
+        let e = extend_surface(&sheet, &two, &each).unwrap_err();
+        assert!(e.to_string().contains("belongs to a law"), "{e}");
     }
 
     // ---- Two strips at a base's corner (#31078) ----------------------------------------------
