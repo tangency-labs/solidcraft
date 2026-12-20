@@ -203,6 +203,20 @@ Evaluation solves one station per point (Newton from the seeds, then derivatives
 the implicit function theorem) and the section in closed form along it. The Jacobian is singular
 exactly at the events of §3, so a definition never evaluates through an event silently.
 
+One such event is reached by the definition itself: the point where the two contacts merge, for a
+ball of one radius with no law on two supports that are not blends and share one height profile over
+a plane: two tubes, tori or cylinders, whose centre lines lie in one plane and whose circles run on
+one parameter, such as the rounds of one radius along two edges of a planar face's rim, whose mitre
+is rounded in turn. There the normals agree and
+`V1 = V2` is singular: the offset points' height is stationary in the tube's parameter. On such a
+pair the height of `V` is one function of that parameter on both supports, so the station takes the
+equality of the two parameters in place of the equality of the heights. It has the same roots on the
+mitre's branch and stays regular up to and at the point, where the section's arc closes to nothing,
+so the last span is enclosed and certified as any other
+(`fillet_section/shared_profile.rs`). The pair is proved from the supports' forms: each lies on its
+tube, with one plane and one radius for both, the profiles' weights and heights agree within
+rounding, and the ball is inside both tubes or outside both. On any other pair a round whose rails meet at an end is not yet built as its definition.
+
 The net B is a certified approximation of the definition S, kept beside it. B serves bounding boxes,
 the surface cache, tessellation and display; final intersection points, projections, the model check
 and continuity grading are solved on S. B is never an operand, so error does not stack under later
@@ -627,7 +641,7 @@ never returns "no kind": a configuration the table does not name is a Setback.
 | **Turn** | two blends sharing a face, turning at a sharp unrounded side edge (a boss base, a pocket's floor or rim; also blends meeting G1 where a side edge between their faces is sharp, such as a ruled loft's side edge at its rim), or at a vertex of four edges where an end face lies between the blends' other faces, or one closed blend meeting itself at an angle (a teardrop's tip) | **Mitre** (default) or **Swept** (option). The mitre ends at the rails' crossing, where the two blends touch and their traced intersection is not determined: two rounds of one radius on one plane, kept as their definitions, their other faces square to that plane, take it section by section, where the spines' offsets by one distance cross; which mitres do is read off the two definitions, and the mitre is proved within the corner's tolerance of both rounds or refused (`blend_corner/section_mitre.rs`) |
 | **Ball** | equal rounds of one convexity on every edge at a vertex without setback. Four or more rounds can share a ball on a ring of planes or a ring of spheres | the corner ball's sphere |
 | **Chamfer** | every edge at the vertex chamfered, each chamfer a plane between two planes, the chamfers of one convexity, or three of both convexities (Mitre only) | **Mitre** (default): the chamfer planes run on to their common point; or **Facet** (option): one plane through the rails' crossings |
-| **Roll-over** | a convex round and a concave round sharing a face at the vertex, with no crossing to mitre on, every other edge at the vertex unblended | one Roll-over event runs the convex pass, then the concave pass: the convex round ends as it would alone; the concave round rolls over the convex round's surface and end face, and any overflow is trimmed at the crease (§3.4). The order is fixed by convexity, convex first, so the result does not depend on the order of selection. Every face is exact: the corner is a `Circle`-class torus where the convex round is a cylinder square to the end face, otherwise a procedural blend; the crease is certified with its pcurve (`crease.rs` of the Roll-over build). Until that build lands, this corner is refused with `CornerUnsupported` (`FilletErrorType`, from `session/trim_at_creases.rs`: "a corner's face between blends that add and blends that take off material"; `tests/fork_smlib125_open_setbacks.rs`) The second pass asked on its own also takes a concave round along the foot of a cylinder that stands through its end face (a tube above a fin's top whose root is rounded tangent into the tube): the cylinder is in B1's place, and the round has a cliff at each end (#19476). A seam of that cylinder is no event: where its vertex lies on the chain and the round has no whole section there (its rail leaves the end face at the seam's section), the pass turns the cylinder's face about its axis in its own copy, so the seam misses the chain, and gives the face its surface back afterwards, so the result's seam is on the input's ruling (#19505). |
+| **Roll-over** | a convex round and a concave round sharing a face at the vertex, with no crossing to mitre on, every other edge at the vertex unblended | one Roll-over event runs the convex pass, then the concave pass: the convex round ends as it would alone; the concave round rolls over the convex round's surface and end face, and any overflow is trimmed at the crease (§3.4). The order is fixed by convexity, convex first, so the result does not depend on the order of selection. Every face is exact: the corner is a `Circle`-class torus where the convex round is a cylinder square to the end face, otherwise a procedural blend; the crease is certified with its pcurve (`crease.rs` of the Roll-over build). Until that build lands, this corner is refused with `CornerUnsupported` (`FilletErrorType`, from `session/trim_at_creases.rs`: "a corner's face between blends that add and blends that take off material"; `tests/fork_smlib125_open_setbacks.rs`) The notch (#23148) is a Roll-over too: the seam between the convex round's face and the face beyond it sharp and concave, and that face's edge with the end face sharp and convex (a rib whose slope starts at a block's front edge, or a wall flush with a plate's notch); there is no cliff, and the second pass is a plain pass of the chain, handed the first pass's faces. Where B1 and B2 continue each other G1 across V they meet end to end on F3; where they meet at a sharp angle, the second pass runs only where B1 left an end arc on E continuing B2 G1 whose free end meets a smooth seam on B1's face (`notch_chain_rolls_over`), its ball rolling over the convex round down to the seam. The second pass asked on its own also takes a concave round along the foot of a cylinder that stands through its end face (a tube above a fin's top whose root is rounded tangent into the tube): the cylinder is in B1's place, and the round has a cliff at each end (#19476). A seam of that cylinder is no event: where its vertex lies on the chain and the round has no whole section there (its rail leaves the end face at the seam's section), the pass turns the cylinder's face about its axis in its own copy, so the seam misses the chain, and gives the face its surface back afterwards, so the result's seam is on the input's ruling (#19505). |
 | **Setback** | every corner not named above: unequal radii, mixed convexity with every edge rounded, any corner where G2 is selected, and three equal constant rounds of one convexity between planes at a vertex set back by a given distance (marked set back with no distance, such a vertex stays the N x N corner; a marked corner of rounds the Setback does not take, such as variable rounds or G1 rounds of mixed convexity, keeps the N x N corner's uncertified patch. A marked corner beside a curved face keeps that patch too until the curved Setback is the default; the design makes it a Setback, and the curved Setback of `blend_setback/curved.rs` is that step) | the setback hole and its certified fill: convex at a corner of one convexity, a saddle with a certified normal at a mixed one |
 
 **An End past a smooth edge.** Where a rail of the round crosses a smooth edge onto another
@@ -666,6 +680,17 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   such a pair (`FilletSession::bands_crossing_past_ends`) where it is all that refuses, and ops
   builds the rounds in turns, so the later one runs on into the earlier one's face and the two are
   trimmed on their crossing, a mitre that ends on the face beyond (SolidCraft #22798).
+  Along a chain of mitred blends a short edge between two others can be swallowed: on a face it
+  shares with both, the line its band ends on crosses the line from its start neighbour past
+  where it crosses the line from its end neighbour, so the neighbours' bands meet each other
+  across it, in a crease above its own, which ends in a three-sided face under the point where
+  the three blends meet. What each blend of a mitre takes off is its wedge's prism, and the corner
+  is where the prisms overlap, so the chain is still their union: where every edge of the chain is
+  straight between flat faces and convex, only convex edges meet its ends, each band lies on its
+  own faces, and no vertex or face has all its edges blended, the swallow is decided from those
+  lines before anything is built, and each edge's prism, carried along its line, is cut from the
+  part as it was (`blend::run_out::plan_past_swallowed_edges`). Tests: `blend_room.rs`
+  `a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands`.
   Where the rounded edges meet G1 at a vertex of three edges and the side edge leaves the
   vertex along one of them (a chamfer's top edge running tangent into a cone's rim, the cone
   cutting into the chamfer), the face between that edge and the side edge closes to a point
@@ -1104,7 +1129,17 @@ given.
   with the radius that would pass. A crease by default with a rounded turn as an option matches the
   documented practice of most systems.
 - **Three or more rounds of unequal radii at a vertex: Setback with a certified convex fill by
-  default.** Common practice offers setback corners as an option the user sets up.
+  default.** Common practice offers setback corners as an option the user sets up. The corners
+  the two-pass planner takes (`blend_corner/mixed_saddle.rs`) are built in two passes instead.
+  One more is built in two passes only where the single pass and every other route refuse the
+  selection for a corner they do not build, as where a neighbouring mitre of the same rim cuts
+  the Setback's setback off: a smaller round on an edge between two cylinders square to a plane
+  whose whole rim is rounded with the larger radius, the three edges of one convexity. A
+  selection that builds otherwise keeps its corners. In the two passes the rim
+  goes first; its mitre above the wall leaves along the walls' common ruling and ends where the
+  rails cross on the plane, and the smaller round runs on along it to that point, by its
+  definition where the two rim rounds share one profile (§2.3; where their nets do not, it is
+  skinned as before). That corner needs no setback. A swept turn asked for keeps the Setback.
 - **Default setback: max(1.5 r, contact-line minimum + 0.25 r)**, grown automatically to the
   smallest scale that certifies; an explicit setback that does not fit is refused, naming the size.
   Common practice has the user enter it.

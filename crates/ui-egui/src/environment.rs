@@ -1,5 +1,5 @@
 //! Contextual environments: places you enter from a feature or a command, work in with their own
-//! tools in the header, and leave with Finish or Cancel. Sketch and Assemble are the ones today.
+//! tools in the header, and leave with Finish or Cancel: Sketch, Assemble and Form.
 //!
 //! An environment has two halves. The engine half is its row in the mode table
 //! (`solidcraft_engine::cmd::mode`): the commands that enter it, Finish and Cancel, what each
@@ -7,7 +7,7 @@
 //! as it was entered, for Cancel, and the undo steps taken in it, which Finish folds into one.
 //! The UI half is [`ContextualEnvironment`] here: the contextual tab it opens in the header, the
 //! Finish and Cancel group pinned at that tab's right, the ribbon context it holds while open,
-//! which document features it opens for editing, and how much of the design stays drawn.
+//! and which document features it opens for editing.
 //!
 //! Every place that used to name SKETCH or ASSEMBLE MODE (the tab row, the contextual tab look,
 //! the Exit group, going back to the tab a mode was started from, a double-click on a feature)
@@ -136,9 +136,47 @@ impl ContextualEnvironment for Assemble {
     }
 }
 
+/// Form: a T-spline or subdivision cage, created from SURFACE › FORMS or opened from a Form
+/// feature. Finish fits it: a closed cage becomes a solid and an open one a surface. Cancel drops
+/// it; the design was not changed while it was open.
+pub(crate) struct Form;
+
+/// The contextual tab Form opens while a Form is edited.
+pub(crate) const FORM_TAB: &str = "FORM";
+
+impl ContextualEnvironment for Form {
+    fn mode(&self) -> Mode {
+        Mode::Form
+    }
+
+    fn tab(&self) -> &'static str {
+        FORM_TAB
+    }
+
+    fn finish_panel(&self) -> &'static str {
+        "FINISH FORM"
+    }
+
+    fn context_key(&self) -> &'static str {
+        "form"
+    }
+
+    fn context(&self, app: &SolveApp) -> Option<String> {
+        app.session.forms_prototype.is_some().then(|| self.context_key().to_string())
+    }
+
+    fn edits(&self, kind: &FeatureKind) -> bool {
+        matches!(kind, FeatureKind::Form { .. })
+    }
+
+    fn enter_feature(&self, app: &mut SolveApp, id: u64) {
+        crate::forms_prototype::enter(app, id);
+    }
+}
+
 /// Every environment, in the order the open one is looked for: a sketch opened inside Assemble
 /// mode shows SKETCH.
-pub(crate) static ENVIRONMENTS: &[&dyn ContextualEnvironment] = &[&Sketch, &Assemble];
+pub(crate) static ENVIRONMENTS: &[&dyn ContextualEnvironment] = &[&Sketch, &Assemble, &Form];
 
 /// The environment open in the design and view shown, if any.
 pub(crate) fn open(app: &SolveApp) -> Option<&'static dyn ContextualEnvironment> {
