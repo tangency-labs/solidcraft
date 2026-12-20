@@ -35,7 +35,7 @@ fn clicks_that_move_place_their_points() {
         ("sketch.line", vec![[-20.0, 0.0], [20.0, 5.0]], Some("Escape")),
         ("sketch.arc.three_point", vec![[-20.0, 0.0], [20.0, 0.0], [0.0, 10.0]], None),
         ("sketch.rectangle.three_point", vec![[-20.0, 0.0], [20.0, 0.0], [20.0, 10.0]], None),
-        ("sketch.rectangle.center_three_point", vec![[0.0, 0.0], [20.0, 0.0], [20.0, 10.0]], None),
+        ("sketch.rectangle.center_three_point", vec![[10.0, 5.0], [20.0, 5.0], [10.0, 15.0]], None),
         ("sketch.circle.three_point", vec![[-20.0, 0.0], [20.0, 0.0], [0.0, 20.0]], None),
         ("sketch.ellipse", vec![[0.0, 0.0], [25.0, 0.0], [0.0, 10.0]], None),
         ("sketch.spline.fit_point", vec![[-20.0, 0.0], [0.0, 10.0], [20.0, 0.0]], Some("right")),
@@ -61,6 +61,13 @@ fn clicks_that_move_place_their_points() {
         // (A three-point circle keeps only its centre: through all three, its radius is 20.)
         let through = sk.curves.iter().any(|c| matches!(c.kind, CurveKind::Circle { r, .. } if (r - 20.0).abs() < 0.5));
         assert!(sk.points.iter().any(|p| (p.pos - first).len() < 0.5) || through, "{command}: no point at {first:?}");
+        if command == "sketch.rectangle.center_three_point" {
+            let midpoint = sk.constraints.iter().find_map(|c| match c.kind {
+                solidcraft_engine::sketch::ConstraintKind::Midpoint { p, .. } => sk.points.get(p).map(|q| q.pos),
+                _ => None,
+            });
+            assert!(midpoint.is_some_and(|p| (p - first).len() < 0.5), "{command}: centre is not on the diagonal at {first:?}");
+        }
     }
 }
 

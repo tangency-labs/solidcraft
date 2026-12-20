@@ -151,6 +151,11 @@ pub fn rectangle_center_three_point(
     }
     let ([cx, cy], [sx, sy], [ax, ay]) = (center, side, across);
     let (dx, dy) = (sx - cx, sy - cy);
+    // Collinearity is checked before normalising: rounding the normal's projection can leave a
+    // tiny nonzero width for points that lie exactly on the ray.
+    if crate::exact::diff_products_sign(dx, ay - cy, dy, ax - cx)? == 0 {
+        return None;
+    }
     let half_length = det::hypot(dx, dy);
     if !(half_length.is_finite() && half_length > 0.0) {
         return None;
@@ -253,6 +258,9 @@ mod tests {
     fn center_three_point_rectangle_refuses_degenerate_or_bad_numbers() {
         assert!(rectangle_center_three_point([0.0, 0.0], [0.0, 0.0], [1.0, 1.0]).is_none());
         assert!(rectangle_center_three_point([0.0, 0.0], [1.0, 0.0], [2.0, 0.0]).is_none());
+        // Rotated collinear points stay collinear even though normalising rounds the projection.
+        assert!(rectangle_center_three_point([0.0, 0.0], [3.0, 4.0], [6.0, 8.0]).is_none());
+        assert!(rectangle_center_three_point([0.0, 0.0], [3.0, 4.0], [6.0, 9.0]).is_some());
         assert!(rectangle_center_three_point([f64::NAN, 0.0], [1.0, 0.0], [0.0, 1.0]).is_none());
         assert!(rectangle_center_three_point([0.0, 0.0], [1e308, 1e308], [0.0, 1.0]).is_none());
     }

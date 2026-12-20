@@ -1657,6 +1657,22 @@ fn center_three_point_rectangle_centres_in_both_directions_at_every_stage() {
 }
 
 #[test]
+fn center_three_point_rectangle_untyped_click_keeps_the_axis_snapped_preview() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.cam.distance = 50.0;
+    h.step(&json!({"start": "sketch.rectangle.center_three_point"})).unwrap();
+    h.step(&json!({"click": {"sketch": [0, 0]}})).unwrap();
+    h.step(&json!({"move": {"sketch": [24, 1]}})).unwrap();
+    let tool = h.app.tool.as_ref().unwrap();
+    let preview = super::shown(&h.app, tool, tool.hover.as_ref().unwrap());
+    assert!(preview.y.abs() < 1e-9, "near-axis preview snaps horizontal: {preview:?}");
+    h.step(&json!({"click": {"sketch": [24, 1]}})).unwrap();
+    let placed = h.app.tool.as_ref().unwrap().pts[1].0;
+    assert!((placed - preview).len() < 1e-9, "click placed {placed:?}, preview showed {preview:?}");
+}
+
+#[test]
 fn center_three_point_rectangle_typed_length_angle_and_width_become_dimensions() {
     use solidcraft_engine::sketch::ConstraintKind;
     let mut h = Harness::new();

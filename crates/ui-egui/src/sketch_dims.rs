@@ -372,6 +372,11 @@ pub fn placed(app: &SolveApp, t: &Tool, p: &(Vec2, Option<String>)) -> (Vec2, Op
     if line && let Some(q) = on_curve_axis(app, t, p) {
         return q;
     }
+    // A centred rectangle's first point keeps the axis snap its preview shows; a point snap
+    // stays where it snapped.
+    if t.cmd == "sketch.rectangle.center_three_point" && p.1.is_none() {
+        return (effective(app, t, p.0), None);
+    }
     p.clone()
 }
 
