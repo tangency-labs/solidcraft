@@ -71,6 +71,19 @@ fn need<T>(value: Option<T>, reason: &'static str) -> Result<T> {
 /// Recognise rational cylinders too, but certify the entire net before choosing
 /// natural continuation. Keep the original parametrisation for the cap's trims.
 fn cylindrical_end_wall(k: &Kernel, surface: &Surface) -> Result<bool> {
+    optional_cylinder_proof(cylindrical_end_wall_proof(k, surface))
+}
+
+fn optional_cylinder_proof(proof: Result<bool>) -> Result<bool> {
+    match proof {
+        Err(error) if error.is_cancelled() => Err(error),
+        // Recognition is optional evidence for Natural, not a new refusal.
+        Err(_) => Ok(false),
+        answer => answer,
+    }
+}
+
+fn cylindrical_end_wall_proof(k: &Kernel, surface: &Surface) -> Result<bool> {
     match surface.kind() {
         SurfaceKind::Cone(cone) => Ok(cone.is_cylinder()),
         SurfaceKind::BSpline(net) => {
@@ -2112,6 +2125,61 @@ mod tests {
     use crate::primitive::api_curves::create_line_segment;
     use crate::sweep::api_brep::create_linear_sweep;
     use crate::topology::{edge, Brep, EdgeId, VertexId};
+
+    #[test]
+    fn recognition_error_falls_back_to_tangent_and_round_builds() {
+        use crate::blend::fillet_executive::api::fillet_edges;
+        use crate::error::SolidError;
+        use crate::surface::extend::Continuity;
+
+        let recognised = super::optional_cylinder_proof(Err(SolidError::invalid_input(
+            "recognition test",
+            "injected recognition failure",
+        )))
+        .unwrap();
+        assert!(!recognised);
+        let extension = if recognised {
+            Continuity::Natural
+        } else {
+            Continuity::Tangent
+        };
+        assert_eq!(extension, Continuity::Tangent);
+        let mut k = Kernel {
+            fixes: crate::kernel::UpstreamFixes::all(),
+            ..Kernel::default()
+        };
+        let mut body = prism(
+            &mut k,
+            &[(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
+            10.0,
+        );
+        // Continue the end walls using the decision made from the failed proof,
+        // then build the round on those supports.
+        for face in body.face_list().to_vec() {
+            let surface = body.face(face).unwrap().surface.as_ref().unwrap();
+            let extended = surface
+                .extended_sides(&k, &super::BoxSide::ALL, extension, 1.0)
+                .unwrap()
+                .surface;
+            body.face_mut(face).unwrap().surface = Some(extended);
+        }
+        let edge = body.edge_list()[0];
+        fillet_edges(&mut k, &mut body, &[edge], 1.0, 1, 1, 1.0).unwrap();
+        crate::topology::integrity::check(&body).unwrap();
+        assert!(crate::topology::brep::p2::is_manifold_solid(&body).unwrap());
+        for error in [
+            SolidError::cancelled("recognition test"),
+            SolidError::OutOfFuel {
+                operation: "recognition test",
+                spent: 1,
+                limit: 1,
+            },
+        ] {
+            assert!(super::optional_cylinder_proof(Err(error))
+                .unwrap_err()
+                .is_cancelled());
+        }
+    }
 
     #[test]
     fn a_sloped_trim_does_not_become_constant_when_its_endpoints_round() {
