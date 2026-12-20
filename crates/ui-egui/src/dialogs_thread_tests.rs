@@ -1492,8 +1492,8 @@ fn the_thread_dialog_offers_a_bsw_size_and_its_classes() {
     assert!(params(&h).get("class").is_none());
 }
 
-/// A class chosen for a size is dropped when the size goes back to automatic: the command takes a
-/// class only with its designation, so the dialog must not send one without (#35314).
+/// A class chosen for a size is not sent when the size goes back to automatic: the command takes a
+/// class only with its designation. The dialog keeps it meanwhile (#35314).
 #[test]
 fn a_class_is_not_sent_once_the_size_is_automatic_again() {
     let mut h = shaft();
@@ -1506,6 +1506,7 @@ fn a_class_is_not_sent_once_the_size_is_automatic_again() {
     click(&mut h, &["dialog:Automatic size"]);
     let p = params(&h);
     assert!(p.get("designation").is_none() && p.get("class").is_none(), "{p}");
+    assert_eq!(options(&h).class.as_deref(), Some("2A"), "the dialog keeps the class meanwhile");
 }
 
 /// The Hole dialog offers the Pg series for a tapped hole and its sizes: Pg 9 (DIN 40430, 15.2 mm,

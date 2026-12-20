@@ -12006,6 +12006,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 common["designation"] = json!(designation.trim());
             }
             crate::dialogs_thread::put_params(&mut common, length, options, &d.inputs);
+            // A class is a class of a size: with the size automatic (no designation sent) the command refuses
+            // one. The dialog keeps it meanwhile, so a size chosen again finds it (#35314).
+            if common.get("designation").is_none()
+                && let Some(params) = common.as_object_mut()
+            {
+                params.remove("class");
+            }
             if common.get("tip").is_some() && options.tip != crate::dialogs_thread::sent_tip(options, &app.session.doc) {
                 common["tip"] = json!(crate::dialogs_thread::sent_tip(options, &app.session.doc));
             }
