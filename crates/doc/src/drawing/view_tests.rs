@@ -629,6 +629,8 @@ fn the_views_rules_are_kept_on_reading() {
         documents: None,
         excluded: Excluded::default(),
         line_group: None,
+        terminator: None,
+        scale: None,
     }));
     let other_id = ids::encode(other);
     assert_eq!(
@@ -764,6 +766,48 @@ fn a_views_own_line_group_beats_its_sheets_and_its_children_follow() {
     let saved = v["views"].as_array().unwrap().iter().find(|v| v["id"] == json!(ids::encode(right))).unwrap();
     assert_eq!(saved["settings"]["line_group"], json!("0.7"));
     assert_eq!(Drawing::from_json(&v.to_string()).unwrap().resolve_view(top).unwrap().line_group.value, LineGroup::Mm0_7);
+}
+
+/// A base view with no scale of its own, and the views projected from it, draw at its sheet's; its
+/// own beats the sheet's. With neither, the drawing is refused.
+#[test]
+fn a_base_view_with_no_scale_follows_its_sheets() {
+    let (mut d, _, [front, right, top]) = three();
+    assert!(file(&d)["sheets"][0].get("scale").is_none(), "a sheet with no scale saves none");
+    Arc::make_mut(&mut d.sheets[0]).scale = Some("1:5".parse().unwrap());
+    let scale = |d: &Drawing, view: u64| d.resolve_view(view).unwrap().scale;
+    assert_eq!(scale(&d, front), Setting { value: "1:2".parse().unwrap(), set_by: SetBy::This });
+    assert_eq!(scale(&d, top), Setting { value: "1:2".parse().unwrap(), set_by: SetBy::Parent(front) });
+    assert_eq!(d.sheet_scale(d.sheets[0].id), Some("1:5".parse().unwrap()), "the sheet's own, whatever its views draw at");
+    view_mut(&mut d, front).settings.scale = None;
+    d.validate().unwrap();
+    for view in [front, right, top] {
+        assert_eq!(scale(&d, view), Setting { value: "1:5".parse().unwrap(), set_by: SetBy::Sheet });
+    }
+    // Saved with the sheet, not the view, and read back.
+    let v = file(&d);
+    assert_eq!(v["sheets"][0]["scale"], json!("1:5"));
+    assert!(v["views"].as_array().unwrap().iter().all(|view| view["settings"].get("scale").is_none()), "{v}");
+    assert_eq!(scale(&Drawing::from_json(&v.to_string()).unwrap(), top).value, "1:5".parse().unwrap());
+    let why = refused(&d, |v| {
+        v["sheets"][0].as_object_mut().unwrap().remove("scale");
+    });
+    assert!(why.contains("has a scale"), "{why}");
+}
+
+/// When a sheet stops having a scale, the base views that followed it keep it as their own; a view
+/// with its own and the projected views, which follow their parents, are left as they are.
+#[test]
+fn views_keep_the_scale_their_sheet_had() {
+    let (mut d, mut id_source, [front, right, top]) = three();
+    let source = d.sources[0].id;
+    let base = ViewKind::Base { source, view: ViewDirection::Named(NamedView::Top) };
+    let own = add(&mut d, &mut id_source, base, ViewPlace::At([80.0, 80.0]), scaled("2:1"));
+    view_mut(&mut d, front).settings.scale = None;
+    d.keep_scale(d.sheets[0].id, "1:5".parse().unwrap());
+    let set = |id: u64| d.view(id).unwrap().settings.scale.map(|scale| scale.to_string());
+    assert_eq!([front, right, top, own].map(set), [Some("1:5".into()), None, None, Some("2:1".into())]);
+    d.validate().unwrap();
 }
 
 /// A view placed at a point is there; one lined up with its parent takes its own place along the
@@ -1744,6 +1788,8 @@ fn a_turned_views_rules_are_kept() {
 
     view_mut(&mut d, top).rotation = 45.0;
     let refusal = "not supported yet: a section, auxiliary, looking or detail view of a turned view";
+    assert_eq!(d.can_section(top).unwrap_err().to_string(), refusal);
+    assert!(d.can_section(front).is_ok());
     for kind in [section(top), auxiliary(top, [1.0, 0.0])] {
         let mut made = d.clone();
         let child = add(&mut made, &mut id_source, kind, ViewPlace::At([60.0, 60.0]), ViewOverrides::default());

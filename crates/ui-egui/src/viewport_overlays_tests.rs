@@ -78,8 +78,9 @@ fn thickness_details_edit_each_limit_in_mm() {
     h.app.run("inspect.thickness", json!({"min":2})).unwrap();
     let effect = h.app.session.status_items().remove(0);
     let details = crate::viewport_details::description(&h.app, &effect);
-    assert_eq!(details.settings.len(), 3);
-    assert_eq!(details.key.len(), 3);
+    assert_eq!(details.settings.len(), 6);
+    assert_eq!(details.key.len(), 4);
+    assert!(details.key[0].pattern, "below-min legend row is hatched");
     // Without a thickest wall the card shows where the colours end: twice the thinnest.
     assert!(matches!(details.settings[1].value, V::Check(false)));
     assert!(matches!(details.settings[2].value, V::Length { value, .. } if value == 4.0));
@@ -89,16 +90,37 @@ fn thickness_details_edit_each_limit_in_mm() {
     let params = crate::viewport_details::edit_params(&h.app, &effect, "max", &inch).unwrap();
     assert_eq!(params, json!({"min": "2 mm", "max": "25.4 mm"}));
     h.app.run(&effect.command, params).unwrap();
-    assert_eq!(h.app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 2.0, max: Some(25.4) }));
+    assert_eq!(
+        h.app.session.analysis,
+        Some(solidcraft_engine::SurfaceAnalysis::Thickness {
+            min: 2.0,
+            max: Some(25.4),
+            method: solidcraft_engine::ThicknessMethod::Ray,
+            focus: false,
+            edge_margin: 0.0,
+        })
+    );
     let effect = h.app.session.status_items().remove(0);
+    let with_max = crate::viewport_details::description(&h.app, &effect);
+    assert_eq!(with_max.key.len(), 5, "above-max hatched row appears when max is set");
+    assert!(with_max.key[4].pattern, "above-max legend row is hatched");
     let params = crate::viewport_details::edit_params(&h.app, &effect, "min", &V::Length { value: 1.5, units: "mm".into(), decimals: 2 }).unwrap();
     assert_eq!(params, json!({"min": "1.5 mm", "max": "25.4 mm"}));
     // Unchecking the limit takes the thickest wall away and keeps the thinnest.
-    assert!(matches!(crate::viewport_details::description(&h.app, &effect).settings[1].value, V::Check(true)));
+    assert!(matches!(with_max.settings[1].value, V::Check(true)));
     let params = crate::viewport_details::edit_params(&h.app, &effect, "limit", &V::Check(false)).unwrap();
     assert_eq!(params, json!({"min": "2 mm"}));
     h.app.run(&effect.command, params).unwrap();
-    assert_eq!(h.app.session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { min: 2.0, max: None }));
+    assert_eq!(
+        h.app.session.analysis,
+        Some(solidcraft_engine::SurfaceAnalysis::Thickness {
+            min: 2.0,
+            max: None,
+            method: solidcraft_engine::ThicknessMethod::Ray,
+            focus: false,
+            edge_margin: 0.0,
+        })
+    );
 }
 
 #[test]
@@ -350,6 +372,42 @@ fn section_details_offset_steps_with_the_wheel_when_value_stepping_is_on() {
             assert_eq!(h.app.cam, cam, "the view did not zoom");
         } else {
             assert_eq!(offset(&h), 4.0, "stepping off leaves the Offset");
+        }
+    }
+}
+
+#[test]
+fn section_details_offset_hover_steps_without_focus_when_value_stepping_is_on() {
+    let offset = |h: &Harness| match h.app.session.status_items()[0].setting {
+        solidcraft_engine::status_items::StatusSetting::Section { origin_mm, .. } => origin_mm[2],
+        _ => panic!("a section setting"),
+    };
+    for on in [false, true] {
+        let mut h = Harness::new();
+        h.app.preferences.step_values = on;
+        h.app.run("inspect.section", json!({"plane":"XY","at":4})).unwrap();
+        h.frames(3);
+        let owner = crate::viewport_status::identity(&h.app.session.status_items()[0]);
+        h.step(&json!({"click":{"handle":format!("viewport_status:{owner}:setting")}})).unwrap();
+        h.frames(3);
+        // Surrender focus from the Offset field so we test unfocused hover-scrolling.
+        if let Some(focused) = h.ctx.memory(|m| m.focused()) {
+            h.ctx.memory_mut(|m| m.surrender_focus(focused));
+        }
+        h.frames(2);
+        let rect = crate::scenario::rect_of("details:field:offset").unwrap();
+        let (x, y) = (rect.center().x, rect.center().y);
+        let cam = h.app.cam;
+        h.call("ui.scroll", json!({"x": x, "y": y, "delta": 40.0}));
+        h.frames(3);
+        if on {
+            assert!((offset(&h) - 4.5).abs() < 1e-6, "hover notch up steps unfocused Offset by 0.5, got {}", offset(&h));
+            h.call("ui.scroll", json!({"x": x, "y": y, "delta": -80.0}));
+            h.frames(3);
+            assert!((offset(&h) - 3.5).abs() < 1e-6, "two hover notches down step by 1.0, got {}", offset(&h));
+            assert_eq!(h.app.cam, cam, "the view did not zoom");
+        } else {
+            assert_eq!(offset(&h), 4.0, "stepping off leaves unfocused Offset unchanged");
         }
     }
 }
@@ -3783,4 +3841,23 @@ fn viewport_overlay_describes_the_anchored_status_fixture_and_render_message() {
     let preparing = children.iter().find(|n| n["id"] == "viewport_overlay/preparing").unwrap();
     assert_eq!(preparing["kind"]["text"]["text"]["msg"]["id"], "starting.view");
     assert_eq!(preparing["hints"]["anchor"], json!({"viewport":"centre"}));
+}
+
+/// #7961: an edge's highlight looked up the normals beside it with one pass over every vertex of
+/// the body's mesh per edge (a thread's edge of 296 pieces held a hover 7.6 s). With the mesh's
+/// lookup kept ([`edge_normals_of`]), every edge of a box costs no further pass, and each gets
+/// the normals the one-edge lookup finds, bit for bit.
+#[test]
+fn a_kept_lookup_lights_every_edge_of_a_mesh_from_one_pass() {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("solid.box", &serde_json::json!({"length": 40, "width": 20, "height": 10})).unwrap();
+    let m = s.world_state().unwrap().bodies[0].mesh();
+    assert!(m.edges.len() >= 12, "a box's edges");
+    let fresh: Vec<_> = m.edges.iter().map(|e| edge_normal_lookup(&m, [e.as_slice()])(e)).collect();
+    MESH_PASSES.with(|c| c.set(0));
+    edge_normals_of(&m);
+    edge_normals_of(&m);
+    let kept: Vec<_> = m.edges.iter().map(|e| edge_normals(&m, e)).collect();
+    assert_eq!(MESH_PASSES.with(std::cell::Cell::get), 1, "one pass for every edge");
+    assert_eq!(kept, fresh, "the same normals as the one-edge lookup");
 }

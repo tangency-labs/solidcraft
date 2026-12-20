@@ -4,6 +4,82 @@
 use serde_json::{Value, json};
 use solidcraft_ui_egui::scenario::{Harness, check, rect_of};
 
+/// Read the caption the start screen actually paints, then create the layout and compare its
+/// saved settings. A custom file's contents are unknown until it is opened.
+#[test]
+fn first_sheet_caption_matches_the_preferred_template_and_projection() {
+    use solidcraft_engine::doc::drawing::Units;
+    use solidcraft_engine::geom::cell::Projection;
+    use solidcraft_engine::geom::drawing_sheet::{Orientation, PaperSize, SheetSize};
+
+    let mut source = Harness::new();
+    source.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+    source
+        .app
+        .run(
+            "drawing.create",
+            json!({
+                "template":"iso-a4-part", "first_sheet_paper":{"size":{"standard":"a4"},"orientation":"portrait"},
+                "units":"in", "projection":"third"
+            }),
+        )
+        .unwrap();
+    let file = source.dir.join("fixture.scdwgt");
+    source.app.run("drawing.template.save", json!({"path":file})).unwrap();
+
+    for (assembly, expected, width, height) in [
+        (false, "Standard view layout · fixture.scdwgt · First angle", 960, 640),
+        (true, "Standard view layout · ISO A1 · First angle · Model units", 1280, 720),
+    ] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":40,"width":20,"height":10})).unwrap();
+        if assembly {
+            h.app.run("component.create", json!({"name":"Bracket"})).unwrap();
+            h.app.run("solid.box", json!({"length":12,"width":8,"height":3})).unwrap();
+            h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        }
+        let prefs = h.call(
+            "ui.prefs",
+            json!({
+                "part_drawing_template": file, "assembly_drawing_template": "iso-a1-assembly", "default_projection": "first"
+            }),
+        );
+        assert_eq!(prefs["ok"], true, "{prefs}");
+        h.call("ui.resize", json!({"width":width,"height":height}));
+        solidcraft_ui_egui::workspace::enter(&mut h.app, "drawing").unwrap();
+        // Collect the first font atlas as well, so an optional screenshot has all its textures.
+        h.ctx = egui::Context::default();
+        solidcraft_ui_egui::fonts::setup_bundled_fonts(&h.ctx);
+        let mut textures = std::collections::HashMap::new();
+        let size = egui::vec2(width as f32, height as f32);
+        for _ in 0..4 {
+            crate::raster::paint_at(&mut h, &mut textures, Vec::new(), size);
+        }
+        let out = crate::raster::paint_at(&mut h, &mut textures, Vec::new(), size);
+        let found = out.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == expected));
+        if let Some(dir) = std::env::var_os("SOLIDCRAFT_DRAWING_CAPTION_CAPTURE") {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            crate::raster::raster(&mut h, &textures, out).save(dir.join(format!("drawing-start-{width}x{height}.png"))).unwrap();
+        }
+        assert!(found, "the sheet setup page should show {expected:?}");
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"drawing:first:standard"}})).unwrap();
+        let drawing = h.app.session.drawing("test").unwrap();
+        assert_eq!(drawing.views.len(), 4);
+        assert_eq!(drawing.projection, Projection::First);
+        let (paper, orientation, units) = if assembly {
+            (PaperSize::A1, Orientation::Landscape, Units::FollowModel)
+        } else {
+            (PaperSize::A4, Orientation::Portrait, Units::Fixed { unit: "in".into() })
+        };
+        assert_eq!(drawing.sheets[0].sheet.size, SheetSize::Standard(paper));
+        assert_eq!(drawing.sheets[0].sheet.orientation, orientation);
+        assert_eq!(drawing.units, units);
+    }
+}
+
 /// A box body (its sketch finished) to give feature dialogs something to work on.
 fn harness() -> Harness {
     let mut h = Harness::new();
@@ -198,4 +274,119 @@ fn finish_sketch_stays_at_the_right_when_groups_collapse() {
         h.step(&json!({"click":{"handle":"button:sketch.finish"}})).unwrap();
         assert!(h.app.session.active_sketch.is_none());
     }
+}
+
+/// Pick the rectangle of a real image, move the placement on paper, then delete and undo it.
+#[test]
+fn a_placed_sheet_image_can_be_picked_dragged_deleted_and_restored() {
+    for (width, height) in [(1280, 720), (960, 640)] {
+        placed_sheet_image_interactions(width, height);
+    }
+}
+
+fn placed_sheet_image_interactions(width: u32, height: u32) {
+    use solidcraft_engine::{Sel, doc::ids};
+    use solidcraft_ui_egui::{drawing_sheet_page, fonts, workspace};
+
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width":width,"height":height}));
+    let file = h.dir.join("inspection.png");
+    image::RgbImage::from_pixel(60, 40, image::Rgb([41, 98, 134])).save(&file).unwrap();
+    h.app.run("solid.box", json!({"length":80,"width":50,"height":30})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    h.app.run("drawing.view.base", json!({"sheet":"Sheet 1","position_mm":[120,165],"scale":"1:1"})).unwrap();
+    let initial = [200.0, 130.0, 260.0, 170.0];
+    let made = h.app.run("drawing.image.add", json!({"sheet":"Sheet 1","rect_mm":initial,"file":file})).unwrap();
+    let image = ids::decode(made["image"].as_str().unwrap()).unwrap();
+    let drawing = h.app.session.drawing("test").unwrap().id;
+    let read = |h: &Harness| h.app.session.drawing("test").unwrap().sheet_images.by_id(image).map(|p| p.rect_mm);
+    workspace::enter(&mut h.app, "drawing").unwrap();
+    // Keep every texture update from the real sheet for the optional review pictures.
+    h.ctx = egui::Context::default();
+    fonts::setup_fonts(&h.ctx);
+    solidcraft_theme::apply(&h.ctx);
+    h.ctx.enable_accesskit();
+    let size = egui::vec2(width as f32, height as f32);
+    let image_ready = |page: &Value| {
+        page["pictures"].as_array().is_some_and(|pictures| {
+            pictures.iter().any(|picture| {
+                picture["source"].as_u64() == Some(image)
+                    && picture["shown"] == "pixels"
+                    && picture["tiles"].as_u64().is_some_and(|tiles| tiles > 0)
+                    && picture["stale"] == false
+                    && picture["why"].is_null()
+            })
+        })
+    };
+    let mut textures = std::collections::HashMap::new();
+    let mut frame = |h: &mut Harness, events, picture: Option<&str>| {
+        let mut out = crate::raster::paint_at(h, &mut textures, events, size);
+        // Both evidence states require the placed image's pixels, including after its grid moves.
+        if picture.is_some() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let page = drawing_sheet_page::inspect(&h.app);
+                if image_ready(&page) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "the image pixels did not become ready: {page}");
+                std::thread::yield_now();
+                out = crate::raster::paint_at(h, &mut textures, vec![], size);
+            }
+        }
+        if let (Some(name), Some(dir)) = (picture, std::env::var_os("SOLIDCRAFT_SHEET_IMAGE_CAPTURE")) {
+            let dir = std::path::PathBuf::from(dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            crate::raster::raster(h, &textures, out).save(dir.join(format!("{name}-{width}x{height}.png"))).unwrap();
+        }
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        frame(&mut h, vec![], None);
+        let page = drawing_sheet_page::inspect(&h.app);
+        if page["working"] == false
+            && page["views"][0]["status"] == "drawn"
+            && page["views"][0]["out_of_date"] == false
+            && image_ready(&page)
+            && rect_of("sheet:paper").is_some()
+        {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "the native sheet did not finish drawing: {page}");
+        std::thread::yield_now();
+    }
+    let paper = rect_of("sheet:paper").unwrap();
+    let mm = h.app.session.drawing("test").unwrap().sheets[0].sheet.size_mm().unwrap();
+    let screen = |x: f64, y: f64| egui::pos2(paper.left() + paper.width() * (x / mm.x) as f32, paper.bottom() - paper.height() * (y / mm.y) as f32);
+    let from = screen(230.0, 150.0);
+    let to = screen(270.0, 180.0);
+    frame(&mut h, vec![], Some("before-selection"));
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    frame(&mut h, vec![egui::Event::PointerMoved(from)], None);
+    assert_eq!(drawing_sheet_page::inspect(&h.app)["hover"]["object"], made["image"], "hover identifies the placement");
+    frame(&mut h, vec![button(from, true)], None);
+    frame(&mut h, vec![button(from, false)], None);
+    let picked = [Sel::Drawing { drawing, object: image }];
+    assert_eq!(h.app.session.selection.as_slice(), picked);
+    let undo = h.app.session.undo.len();
+    frame(&mut h, vec![button(from, true)], None);
+    frame(&mut h, vec![egui::Event::PointerMoved(from.lerp(to, 0.5))], None);
+    frame(&mut h, vec![egui::Event::PointerMoved(to)], None);
+    frame(&mut h, vec![button(to, false)], None);
+    let moved = read(&h).unwrap();
+    for (got, expected) in moved.into_iter().zip([240.0, 160.0, 300.0, 200.0]) {
+        assert!((got - expected).abs() < 0.1, "the whole rectangle follows the 40 × 30 mm drag: {moved:?}");
+    }
+    assert_eq!(h.app.session.undo.len(), undo + 1);
+    frame(&mut h, vec![], Some("after-drag"));
+    assert_eq!(drawing_sheet_page::inspect(&h.app)["hover"]["object"], made["image"]);
+    h.step(&json!({"key":"Delete"})).unwrap();
+    h.settle();
+    assert_eq!(read(&h), None);
+    assert_eq!(h.app.session.undo.len(), undo + 2);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(read(&h), Some(moved), "undo Delete restores the moved image");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(read(&h), Some(initial), "undo the drag restores its original rectangle");
 }

@@ -982,3 +982,33 @@ fn a_run_with_contact_sets_enabled_warns_that_it_does_not_use_them() {
     run(&mut s, "contact.disable_all", json!({}));
     assert!(!says(&run_it(&mut s)));
 }
+
+/// A motion link to a suppressed joint was refused as tying to "one inside a rigid group".
+#[test]
+fn a_link_to_a_joint_that_is_not_simulated_is_refused_for_what_holds_it() {
+    let mut s = Session::default();
+    frame(&mut s);
+    bar(&mut s, "Left", 0.0);
+    bar(&mut s, "Right", 60.0);
+    run(&mut s, "joint.gear", json!({"a": "Left hinge", "b": "Right hinge", "ra": 10, "rb": 20}));
+    for name in ["Left hinge", "Right hinge"] {
+        run(&mut s, "joint.edit", json!({"joint": name, "suppressed": true}));
+        let e = s.execute("motion.simulate", &json!({"duration": 0.1})).unwrap_err().to_string();
+        assert!(e.contains(&format!("motion link 0 ties a simulated joint to the suppressed joint `{name}`")), "{e}");
+        run(&mut s, "joint.edit", json!({"joint": name, "suppressed": false}));
+    }
+    run(&mut s, "motion.simulate", json!({"duration": 0.1}));
+    // A joint between two grounded parts holds nothing that moves.
+    part(&mut s, "Stand", true, [10.0, 10.0, 10.0], [135.0, -5.0, -10.0]);
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "revolute", "name": "Stand hinge", "flip": true,
+               "a": {"occurrence": "Frame", "point": [140, 0, 0], "z": [0, 1, 0]},
+               "b": {"occurrence": "Stand", "point": [140, 0, 0], "z": [0, 1, 0]}}),
+    );
+    run(&mut s, "joint.delete", json!({"link": 0}));
+    run(&mut s, "joint.motion_link", json!({"a": "Stand hinge", "b": "Left hinge", "ratio": 1}));
+    let e = s.execute("motion.simulate", &json!({"duration": 0.1})).unwrap_err().to_string();
+    assert!(e.contains("motion link 0 ties a simulated joint to one between fixed parts"), "{e}");
+}
