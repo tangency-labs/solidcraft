@@ -2,6 +2,7 @@
 //! navigation bar keep the same tools and lifecycles as the desktop workspace.
 
 use crate::SolveApp;
+use crate::modules::view_navigation::LINE_WIDTH;
 use crate::ui_kit;
 use egui::{Rect, pos2, vec2};
 use solidcraft_theme::Tokens;
@@ -31,7 +32,7 @@ pub(crate) fn navigation_layout(content: Rect, shown: impl Fn(&crate::navigation
         labels: false,
         values: false,
     };
-    let slots: Vec<_> = ["fit", "home", "selection_mode", "visual_style", "display"]
+    let slots: Vec<_> = ["fit", "home", LINE_WIDTH, "selection_mode", "visual_style", "display"]
         .into_iter()
         .filter_map(crate::navigation_bar::find)
         .filter(|slot| shown(slot))

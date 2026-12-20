@@ -30,18 +30,20 @@ pub struct WindowInput {
 }
 
 impl WindowInput {
-    pub fn attach(&mut self, window: &dyn raw_window_handle::HasWindowHandle) {
-        if std::mem::replace(&mut self.tried, true) {
-            return;
+    /// Try opening the window's XInput2 reader once and return whether it is active.
+    pub fn attach(&mut self, window: &dyn raw_window_handle::HasWindowHandle) -> bool {
+        if !self.tried {
+            self.tried = true;
+            match Reader::open(window) {
+                Ok(reader) => self.reader = reader,
+                Err(e) => log::warn!("pen input: devices not read through XInput2 ({e}); the pen stays the mouse"),
+            }
         }
-        match Reader::open(window) {
-            Ok(reader) => self.reader = reader,
-            Err(e) => log::warn!("pen input: devices not read through XInput2 ({e}); the pen stays the mouse"),
-        }
+        self.reader.is_some()
     }
 
-    /// Drain the native samples before the next winit event or the end of the frame.
-    pub fn poll(&mut self, input: &mut WinitPointers, pixels_per_point: f32) {
+    /// Drain the native samples and return whether the reader is still active.
+    pub fn poll(&mut self, input: &mut WinitPointers, pixels_per_point: f32) -> bool {
         if let Some(reader) = &mut self.reader {
             let mut events = Vec::new();
             let read = reader.poll(pixels_per_point, input.start.elapsed().as_secs_f64(), &mut events);
@@ -55,7 +57,9 @@ impl WindowInput {
                 input.frame.lost = true;
             }
         }
-        input.external_mouse = self.reader.is_some();
+        let active = self.reader.is_some();
+        input.external_mouse = active;
+        active
     }
 }
 
