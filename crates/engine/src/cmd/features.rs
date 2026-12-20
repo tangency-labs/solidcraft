@@ -8563,8 +8563,12 @@ fn carry_datum_frames(s: &Session, refs: &mut [solidcraft_doc::HoleReference]) {
     else {
         return;
     };
+    // a datum the feature had keeps its own frame; a new one (Origin changed to an axis) takes
+    // the frame any datum of the feature had, which one Move gave them all (as
+    // `keep_datum_frames` does after the edit)
+    let any = before.iter().find_map(|b| b.datum.and(b.datum_frame));
     for r in refs.iter_mut().filter(|r| r.datum.is_some() && r.datum_frame.is_none()) {
-        r.datum_frame = before.iter().find(|b| b.datum == r.datum).and_then(|b| b.datum_frame);
+        r.datum_frame = before.iter().find(|b| b.datum == r.datum).and_then(|b| b.datum_frame).or(any);
     }
 }
 

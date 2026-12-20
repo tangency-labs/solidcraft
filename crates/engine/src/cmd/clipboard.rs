@@ -402,6 +402,15 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 explicit_planes(plane);
             }
             kind.transform_geometry(&m);
+            // A hole, cylinder or cone placed from the design's origin or an axis (#33236) moves
+            // with its copy as a Move takes it: its references carry the paste's map, composed
+            // onto any frame a Move into a placed component gave them (#34880 review).
+            if let FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } = &mut kind
+            {
+                for r in references.iter_mut().filter(|r| r.datum.is_some()) {
+                    r.datum_frame = Some(r.datum_frame.map_or(m, |d| solidcraft_doc::mat_mul(&m, &d)));
+                }
+            }
         }
         // A cylinder Emboss finds its face only by the persistent name recorded when it was made
         // (#1035): the copy keeps that name, pointed at the pasted features and bodies.

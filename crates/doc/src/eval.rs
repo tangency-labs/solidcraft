@@ -19657,8 +19657,7 @@ fn hole_dir_was_mirrored(vals: &BTreeMap<String, Value>, f: &Feature, dir: Vec3)
     if points.as_ref().is_some_and(|sp| !sp.single) {
         return Ok(true);
     }
-    let d = dir - self::direction(vals, direction, "direction")?;
-    Ok(d.dot(d) > 1e-18)
+    Ok(cad_geom::hole_lines::directions_differ(dir.into(), self::direction(vals, direction, "direction")?.into()))
 }
 
 /// The carry of `src`'s copies (`carried`, from [`moves_since`]), moving them once: a Cylinder

@@ -122,7 +122,7 @@ pub fn reference_frame_with(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRe
     if refs.len() > MAX_HOLE_REFERENCES {
         return Err(DocError::Invalid(format!("a hole takes at most {MAX_HOLE_REFERENCES} reference edges")));
     }
-    let dir = dir.normalized().ok_or_else(|| DocError::Invalid("hole direction".into()))?;
+    let dir: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
     let finite = |r: &LineRef| match r {
         LineRef::Edge(p, _) => p.is_finite(),
         LineRef::Axis { through, along } => through.is_finite() && along.is_finite(),
@@ -146,18 +146,17 @@ pub fn reference_frame_with(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRe
     let (face, origin, normal) = flat_face(b, at, dir, &edges)?.ok_or_else(|| {
         DocError::Invalid("reference edges need the hole on a flat face: no flat face facing the drill at the hole or along its edges".into())
     })?;
-    let flat = |q: Vec3| q - normal * (q - origin).dot(normal);
+    use cad_geom::hole_lines;
+    let (o3, n3) = (origin.into(), normal.into());
     // The side of a line (through `mid`, square to it along `across`) the hole is on.
-    let hole_side = |mid: Vec3, across: Vec3| if (at - mid).dot(across) < 0.0 { -1.0 } else { 1.0 };
+    let hole_side = |mid: Vec3, across: Vec3| hole_lines::side_of(at.into(), mid.into(), across.into());
     let mut lines = Vec::with_capacity(refs.len());
     for (k, (r, edge)) in refs.iter().zip(&found).enumerate() {
         let line = match (r, edge) {
             (_, Some((a, z, _))) => {
-                let (a, z) = (flat(*a), flat(*z));
-                let along = (z - a).normalized().ok_or_else(|| DocError::Invalid(format!("reference edge {} is square to the face", k + 1)))?;
-                let across =
-                    normal.cross(along).normalized().ok_or_else(|| DocError::Invalid(format!("reference edge {} is square to the face", k + 1)))?;
-                let mid = (a + z) * 0.5;
+                let l = hole_lines::edge_on_plane((*a).into(), (*z).into(), o3, n3)
+                    .ok_or_else(|| DocError::Invalid(format!("reference edge {} is square to the face", k + 1)))?;
+                let (mid, along, across) = (Vec3::from(l.point), Vec3::from(l.along), Vec3::from(l.across));
                 // The side the face is on next to the edge; an edge the face doesn't border (or
                 // borders on both sides) takes the side the hole is on.
                 let side = face_side(b, face, mid, across, normal, size).unwrap_or_else(|| hole_side(mid, across));
@@ -167,9 +166,8 @@ pub fn reference_frame_with(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRe
                 // The axis taken onto the face's plane: its part along the face, through the
                 // origin's foot on the plane.
                 let square = || DocError::Invalid(format!("reference {} is an axis square to the face: pick an axis along it", k + 1));
-                let along = (*axis - normal * axis.dot(normal)).normalized().filter(|v| v.dot(*axis).abs() > 1e-6).ok_or_else(square)?;
-                let across = normal.cross(along).normalized().ok_or_else(square)?;
-                let point = flat(*through);
+                let l = hole_lines::axis_on_plane((*through).into(), (*axis).into(), o3, n3).ok_or_else(square)?;
+                let (point, along, across) = (Vec3::from(l.point), Vec3::from(l.along), Vec3::from(l.across));
                 ReferenceLine { point, along, toward: across * hole_side(point, across) }
             }
             (LineRef::Edge(..), None) => return Err(DocError::Invalid(format!("reference edge {} no longer exists", k + 1))),
@@ -177,7 +175,7 @@ pub fn reference_frame_with(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRe
         lines.push(line);
     }
     if let [a, b] = lines.as_slice()
-        && a.along.cross(b.along).len() < 1e-6
+        && !cad_geom::hole_lines::directions_cross(a.along.into(), b.along.into())
     {
         return Err(DocError::Invalid("the reference edges are parallel: pick edges that cross".into()));
     }
@@ -203,7 +201,9 @@ pub fn origin_frame(st: &ModelState, at: Vec3, dir: Vec3, carry: Option<&crate::
     // the drill runs along finds that face but no flat face it enters: that one is refused)
     let square = || DocError::Invalid("the origin reference needs the drill square to the face: tilt the hole or pick edges instead".into());
     match flat_face(b, at, down, &[])? {
-        Some((_, _, normal)) if normal.dot(down).abs() < 1.0 - 1e-9 => return Err(square()),
+        Some((_, _, normal)) if cad_geom::affine::direction_cosine(normal.into(), down.into()).is_none_or(|c| c.abs() < 1.0 - 1e-9) => {
+            return Err(square());
+        }
         Some(_) => {}
         None => {
             let tol = (b.body.size().max(1e-9) * 1e-4).max(1e-6);

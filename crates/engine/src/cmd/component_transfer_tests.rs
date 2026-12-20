@@ -793,6 +793,43 @@ fn an_edit_with_parameter_names_keeps_the_origin_frame_of_a_moved_hole() {
     }
 }
 
+/// #34880 review: a hole placed from the origin and moved into a component placed 100 mm along X,
+/// then redefined to be placed from the two axes instead, takes the frame its origin reference had:
+/// the axes it now names are where the move left the origin, so 5 from each puts it back at (5, 5)
+/// in the world. Without the frame the constructor measured from the component's own axes, 100 mm
+/// off, the centre left the block and the redefine was refused.
+#[test]
+fn a_moved_hole_redefined_from_the_origin_to_the_axes_keeps_the_moved_frame() {
+    let (mut s, part) = block_and_part();
+    run(&mut s, "solid.hole", json!({"position": [3, 3, 5], "diameter": 2, "name": "H", "references": [{"origin": true, "offset": [5, 5]}]}));
+    run(&mut s, "component.move_features", json!({"features": ["S", "Extrude1", "Top", "H"], "component": part}));
+    let params = json!({"position": [5, 5, 5], "diameter": 2, "references": [{"axis": "y", "distance": 5}, {"axis": "x", "distance": 5}]});
+    run(&mut s, "timeline.redefine", json!({"feature": "H", "command": "solid.hole", "params": params}));
+    let bored = |s: &Session, p: Vec3| {
+        s.world_state().unwrap().bodies.iter().all(|b| b.body.classify_point(p).unwrap() != solidcraft_kernel::PointClass::Inside)
+    };
+    assert!(bored(&s, Vec3::new(5.0, 5.0, 3.0)) && !bored(&s, Vec3::new(7.0, 5.0, 3.0)), "the bore is still at (5, 5) in the world");
+}
+
+/// #34880 review: a copy of a block and its hole placed from the origin, taken from a component
+/// placed 100 mm along X and pasted into the design's root, comes back where the block is in the
+/// world, and its hole with it: the paste carries the origin reference's frame by its own map, as a
+/// Move does. Kept as the move left it, the frame took the copy's origin 100 mm off, and the copy's
+/// bore missed (5, 5).
+#[test]
+fn a_hole_placed_from_the_origin_is_pasted_with_its_block() {
+    let (mut s, part) = block_and_part();
+    run(&mut s, "solid.hole", json!({"position": [3, 3, 5], "diameter": 2, "name": "H", "references": [{"origin": true, "offset": [5, 5]}]}));
+    run(&mut s, "component.move_features", json!({"features": ["S", "Extrude1", "Top", "H"], "component": part}));
+    run(&mut s, "timeline.copy", json!({"features": ["S", "Extrude1", "Top", "H"]}));
+    run(&mut s, "timeline.paste", json!({"component": 0}));
+    let bored = |s: &Session, p: Vec3| {
+        s.world_state().unwrap().bodies.iter().all(|b| b.body.classify_point(p).unwrap() != solidcraft_kernel::PointClass::Inside)
+    };
+    assert!(s.world_state().unwrap().bodies.len() >= 2, "the copy is a second block");
+    assert!(bored(&s, Vec3::new(5.0, 5.0, 3.0)) && !bored(&s, Vec3::new(7.0, 5.0, 3.0)), "both bores are at (5, 5) in the world");
+}
+
 #[test]
 fn move_features_refusals_change_nothing() {
     let (mut s, part) = block_and_part();
