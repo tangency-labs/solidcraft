@@ -2574,6 +2574,37 @@ mod tests {
     use crate::topology::brep::validation::{check_brep, CheckLevel};
 
     #[test]
+    fn global_width_pass_tightens_a_body_wider_than_its_thin_faces() {
+        let height = 0.001;
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 10.0, height)
+                .unwrap();
+        let wide = 0.00105;
+        b.set_tolerance(wide);
+        for f in b.face_list().to_vec() {
+            face::p3::set_tolerance(&mut b, f, wide, false, false).unwrap();
+        }
+        for e in b.edge_list().to_vec() {
+            edge::set_tolerance(&mut b, e, wide, false, true).unwrap();
+            assert!(trims_cover_faces(&b, e).unwrap());
+        }
+        let failures = |k: &mut Kernel, b: &Brep| {
+            b.face_list()
+                .iter()
+                .filter(|&&f| fails_spacing_tests(k, b, f).unwrap())
+                .count()
+        };
+        assert_eq!(failures(&mut k, &b), 4);
+        // No local candidates. Only the global spacing pass can lower the widths.
+        let result = tighten_wide_tolerances(&mut k, &mut b, []).unwrap();
+        assert!(result.body);
+        assert_eq!(result.edges, 12);
+        assert!(b.tolerance() < height);
+        assert_eq!(failures(&mut k, &b), 0);
+    }
+
+    #[test]
     fn edge_width_reuses_the_proved_trim_bound_on_both_box_faces() {
         let mut k = Kernel::default();
         let mut b =
