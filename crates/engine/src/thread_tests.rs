@@ -7413,3 +7413,52 @@ fn automatic_modelled_thread_on_seven_mm_shaft_selects_m7() {
     let got = exact_volume(&s, "Shaft");
     assert!(got > PI * minor_radius * minor_radius * 10.0 && got < PI * 3.5 * 3.5 * 10.0, "{got}");
 }
+
+/// A spline rim may exhaust the extent budget without losing its cylindrical support.
+#[cfg(feature = "solidcore")]
+#[test]
+fn thread_on_cylinder_face_with_capped_rim_still_builds() {
+    use solidcraft_kernel::api::record::brep::Curve;
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":10,"height":10,"body_name":"Rod"}));
+    let mut record = s.model.state().body("Rod").unwrap().body.record().clone();
+    let top = record.edges.iter_mut().find(|e| matches!(&e.curve, Curve::Circle { frame, .. } if frame.origin[2] == 10.0)).unwrap();
+    // As in the kernel extent cap test, 4000 asymmetric arches require more
+    // halvings than MAX_PIECES. Rational circle arcs keep the rim on r=10.
+    let spans = 4000usize;
+    let mut knots = vec![0.0; 3];
+    let mut homogeneous = vec![[10.0, 0.0, 10.0, 1.0]];
+    let step = 2.0 * PI / spans as f64;
+    let w = (step / 2.0).det_cos();
+    for i in 0..spans {
+        let mid = (i as f64 + 0.5) * step;
+        let end = (i + 1) as f64 * step;
+        let (sm, cm) = mid.det_sin_cos();
+        let (se, ce) = end.det_sin_cos();
+        homogeneous.push([10.0 * cm, 10.0 * sm, 12.0 * w, w]);
+        homogeneous.push([10.0 * ce, 10.0 * se, if i % 2 == 0 { 10.5 } else { 10.0 }, 1.0]);
+        knots.extend([end, end]);
+    }
+    knots.push(2.0 * PI);
+    top.curve = Curve::RationalSpline { knots, homogeneous };
+    top.interval = [0.0, 2.0 * PI];
+    let cylinder = record.faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
+    let extent = solidcraft_kernel::query::Query::new(&record).cylinder_axial_extent(cylinder, record.tolerance).unwrap();
+    assert!(!extent.within_tolerance, "the rim must exhaust the subdivision budget: {extent:?}");
+    let body = solidcraft_kernel::Body::from_record(record).unwrap();
+    let face = solidcraft_kernel::cylinder_face_at(&body, Vec3::new(10.0, 0.0, 5.0)).expect("capped rim remains a thread target");
+    let a = face.axis_point.z + face.axis.z * face.start;
+    let b = face.axis_point.z + face.axis.z * face.end;
+    // Each polynomial arch [10,12,10.5] peaks at 78/7 mm. The
+    // rational weight cos(pi/4000) differs from 1 by less than 3.1e-7;
+    // its height differs by less than 4e-6 mm. Allow the capped sampling
+    // range 0.01 mm, while excluding either endpoint or the control hull.
+    assert!(a.min(b).abs() < 1e-8, "{face:?}");
+    assert!((a.max(b) - 78.0 / 7.0).abs() < 0.01, "{face:?}");
+    let state = std::sync::Arc::make_mut(&mut s.model.results.last_mut().unwrap().state);
+    state.bodies[0].body = body;
+    let reply = run(&mut s, "solid.thread", json!({"face":[10,0,5],"designation":"M20","length":5}));
+    assert_eq!(reply["thread"]["designation"], "M20");
+    assert_eq!(s.model.state().threads.len(), 1);
+}
