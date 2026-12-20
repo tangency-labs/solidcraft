@@ -1824,6 +1824,73 @@ fn a_host_keeps_the_design_and_gives_it_back_with_its_timeline() {
     }
 }
 
+/// #35623: a host opens designs behind the shown one and puts a kept design back into its tab
+/// there. The shown design, its tab and its camera never move, and the tab keeps its id.
+#[test]
+fn a_host_opens_and_puts_back_designs_behind_the_shown_one() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-behind-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("kept.solidcraft").to_string_lossy().into_owned();
+    let mut saved = solidcraft_engine_app::session();
+    saved.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5})).unwrap();
+    saved.execute("file.save_as", &json!({"path": file})).unwrap();
+
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.settle();
+    let shown = h.app.session.document_id.clone();
+    let camera = json!(h.app.cam);
+    let still_shown = |h: &Harness| {
+        assert_eq!(h.app.session.document_id, shown, "the shown tab stays shown");
+        assert_eq!(h.app.session.doc.features.len(), 1, "the shown design is as it was");
+        assert_eq!(json!(h.app.cam), camera, "the shown camera stays");
+    };
+
+    // A new design, behind the shown one.
+    let made = h.call_queued("engine.execute", json!({"command": "file.new", "params": {"name": "Behind", "background": true}})).0;
+    assert_eq!(made["ok"], true, "{made}");
+    assert_eq!(made["result"]["background"], true, "{made}");
+    let behind = made["result"]["document_id"].as_str().expect("the reply names the design").to_string();
+    assert_ne!(behind, shown);
+    assert!(h.app.docs.background().any(|s| s.document_id == behind && s.doc.name == "Behind"));
+    assert_eq!(h.app.docs.count(), 2);
+    still_shown(&h);
+
+    // A file, behind it too; opened again, it stays where it is.
+    let opened = h.call_queued("engine.execute", json!({"command": "doc.open", "params": {"path": file, "background": true}})).0;
+    assert_eq!(opened["ok"], true, "{opened}");
+    assert_eq!(opened["result"]["background"], true, "{opened}");
+    let file_id = opened["result"]["document_id"].as_str().expect("the reply names the design").to_string();
+    assert!(h.app.docs.background().any(|s| s.document_id == file_id && s.path.as_deref() == Some(file.as_str())));
+    assert_eq!(h.app.docs.count(), 3);
+    still_shown(&h);
+    let again = h.call_queued("engine.execute", json!({"command": "doc.open", "params": {"path": file, "background": true}})).0;
+    assert_eq!(again["ok"], true, "{again}");
+    assert_eq!((&again["result"]["already_open"], &again["result"]["background"]), (&json!(true), &json!(true)), "{again}");
+    assert_eq!(again["result"]["document_id"], json!(file_id));
+    assert_eq!(h.app.docs.count(), 3);
+    still_shown(&h);
+
+    // The shown design, as a host keeps it, goes back into the tab behind.
+    let kept = h.call("document.export", json!({}))["result"].clone();
+    let back = h.call_queued("document.import", json!({"document": behind, "text": kept["text"], "name": "Kept"})).0;
+    assert_eq!(back["ok"], true, "{back}");
+    assert_eq!(back["result"]["document_id"], json!(behind), "the tab keeps its id");
+    assert_eq!(back["result"]["errors"], 0, "{back}");
+    let s = h.app.docs.background().find(|s| s.document_id == behind).expect("the tab keeps its id");
+    assert_eq!((s.doc.name.as_str(), s.doc.features.len(), s.is_dirty(), s.undo.is_empty()), ("Kept", 1, false, true));
+    let revision = h.call_queued("document.revision", json!({"document": behind})).0;
+    assert_eq!(back["result"]["revision"], revision["result"]["revision"], "{revision}");
+    assert_eq!(h.app.docs.count(), 3);
+    still_shown(&h);
+
+    // A text that does not read changes nothing.
+    assert_eq!(h.call_queued("document.import", json!({"document": behind, "text": "{"})).0["ok"], false);
+    assert!(h.app.docs.background().any(|s| s.document_id == behind && s.doc.name == "Kept"));
+    still_shown(&h);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Every text the last frame painted.
 fn painted_texts(h: &Harness) -> Vec<String> {
     fn walk(shape: &egui::Shape, out: &mut Vec<String>) {
