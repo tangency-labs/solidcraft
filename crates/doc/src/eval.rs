@@ -19833,8 +19833,16 @@ fn with_references(
         // must leave the centre on the face, as reference edges' distances must (#34880 review).
         if r.datum == Some(crate::HoleDatum::Origin) {
             let centre = crate::hole_reference::origin_frame(st, at, dir, carry)?.place(offset)?;
-            if on_face && !crate::hole_reference::on_origin_face(st, at, dir, centre)? {
-                return Err(DocError::Invalid("the origin reference's offset puts the hole's centre off its face".into()));
+            if on_face {
+                match crate::hole_reference::on_origin_face(st, at, dir, centre)? {
+                    Some(true) => {}
+                    Some(false) => return Err(DocError::Invalid("the origin reference's offset puts the hole's centre off its face".into())),
+                    None => {
+                        return Err(DocError::Invalid(
+                            "the origin reference places a hole, or a cylinder's or cone's base, on a flat face, and there is no flat face at this point: a base in empty space is placed from the origin by its own point".into(),
+                        ));
+                    }
+                }
             }
             return Ok(centre);
         }

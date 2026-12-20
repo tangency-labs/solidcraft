@@ -21,6 +21,20 @@ fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
+/// Whether every coordinate of `p` is finite: [`unit`] passes a NaN length, so a NaN or
+/// infinite point or direction would make a line of NaNs (#34880 review).
+fn finite(p: [f64; 3]) -> bool {
+    p.iter().all(|x| x.is_finite())
+}
+
+/// `line` when its point and directions are finite.
+fn checked(line: PlaneLine) -> Option<PlaneLine> {
+    [line.point, line.along, line.across]
+        .into_iter()
+        .all(finite)
+        .then_some(line)
+}
+
 fn add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
     [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
 }
@@ -32,7 +46,8 @@ pub fn onto_plane(q: [f64; 3], origin: [f64; 3], normal: [f64; 3]) -> [f64; 3] {
 }
 
 /// The edge from `a` to `z` taken onto the plane through `origin` with unit `normal`: through its
-/// middle, along it. `None` where the edge is square to the plane (no direction is left).
+/// middle, along it. `None` where the edge is square to the plane (no direction is left), or
+/// an input is not finite.
 #[must_use]
 pub fn edge_on_plane(
     a: [f64; 3],
@@ -40,10 +55,13 @@ pub fn edge_on_plane(
     origin: [f64; 3],
     normal: [f64; 3],
 ) -> Option<PlaneLine> {
+    if ![a, z, origin, normal].into_iter().all(finite) {
+        return None;
+    }
     let (a, z) = (onto_plane(a, origin, normal), onto_plane(z, origin, normal));
     let along = unit(sub(z, a))?;
     let across = unit(cross(normal, along))?;
-    Some(PlaneLine {
+    checked(PlaneLine {
         point: scaled(add(a, z), 0.5),
         along,
         across,
@@ -52,7 +70,8 @@ pub fn edge_on_plane(
 
 /// The design axis through `through` along `axis` taken onto the plane through `origin` with unit
 /// `normal`: its part along the plane, through the foot of `through`. `None` where the axis is
-/// square to the plane (its part along the plane is not a direction the axis has).
+/// square to the plane (its part along the plane is not a direction the axis has), or an input
+/// is not finite.
 #[must_use]
 pub fn axis_on_plane(
     through: [f64; 3],
@@ -60,12 +79,15 @@ pub fn axis_on_plane(
     origin: [f64; 3],
     normal: [f64; 3],
 ) -> Option<PlaneLine> {
+    if ![through, axis, origin, normal].into_iter().all(finite) {
+        return None;
+    }
     let along = unit(sub(axis, scaled(normal, dot(axis, normal))))?;
     if dot(along, axis).abs() <= 1e-6 {
         return None;
     }
     let across = unit(cross(normal, along))?;
-    Some(PlaneLine {
+    checked(PlaneLine {
         point: onto_plane(through, origin, normal),
         along,
         across,
@@ -121,6 +143,20 @@ mod tests {
     }
 
     /// An edge or an axis square to the face gives no line, and the Z axis on a top face is one.
+    /// A NaN or infinite point or direction makes no line: `unit` passes a NaN length, so both
+    /// constructors returned a line of NaNs (#34880 review). Finite inputs still make one.
+    #[test]
+    fn a_non_finite_input_makes_no_line() {
+        let (o, n) = ([0.0; 3], [0.0, 0.0, 1.0]);
+        assert!(edge_on_plane([f64::NAN, 0.0, 0.0], [1.0, 0.0, 0.0], o, n).is_none());
+        assert!(edge_on_plane(o, [f64::INFINITY, 0.0, 0.0], o, n).is_none());
+        assert!(edge_on_plane(o, [1.0, 0.0, 0.0], o, [0.0, f64::NAN, 1.0]).is_none());
+        assert!(axis_on_plane(o, [f64::NAN, 1.0, 0.0], o, n).is_none());
+        assert!(axis_on_plane([0.0, f64::NAN, 0.0], [1.0, 0.0, 0.0], o, n).is_none());
+        assert!(edge_on_plane(o, [1.0, 0.0, 0.0], o, n).is_some());
+        assert!(axis_on_plane(o, [1.0, 0.0, 0.0], o, n).is_some());
+    }
+
     #[test]
     fn a_line_square_to_the_face_is_refused() {
         let (o, n) = ([0.0, 0.0, 10.0], [0.0, 0.0, 1.0]);

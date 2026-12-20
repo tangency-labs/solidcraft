@@ -328,13 +328,14 @@ pub fn on_reference_face(st: &ModelState, frame: &ReferenceFrame, p: Vec3) -> bo
 /// Whether `p` lies on the flat face a hole placed from the design's origin goes into at `at`
 /// (drilled along `dir`), its openings counted as face, as [`on_reference_face`] decides for
 /// reference edges: an offset that takes the centre off that face is refused, not drilled into
-/// nothing (#34880 review). `true` where no such face is found at `at`, as for a hole replayed in
-/// its own opening, which [`origin_frame`] places without one.
-pub fn on_origin_face(st: &ModelState, at: Vec3, dir: Vec3, p: Vec3) -> Result<bool> {
+/// nothing (#34880 review). `None` where no such face is found at `at`: a base in empty space,
+/// which a placement that must lie on a face refuses (#34880 review), while a hole replayed in
+/// its own opening does not ask.
+pub fn on_origin_face(st: &ModelState, at: Vec3, dir: Vec3, p: Vec3) -> Result<Option<bool>> {
     let down: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
-    let Some(b) = body_for(st, at, &[])? else { return Ok(true) };
-    let Some((face, _, _)) = flat_face(b, at, down, &[])? else { return Ok(true) };
-    Ok(lies_on_face(b, face, p))
+    let Some(b) = body_for(st, at, &[])? else { return Ok(None) };
+    let Some((face, _, _)) = flat_face(b, at, down, &[])? else { return Ok(None) };
+    Ok(Some(lies_on_face(b, face, p)))
 }
 
 /// Whether `p` lies on face `face` of `b`, or in one of its openings: decided on the face's exact

@@ -585,6 +585,24 @@ fn an_origin_offset_off_the_face_is_refused() {
     bore_at(&s, 45.0, 35.0, 10.0);
 }
 
+/// #34880 review: a cylinder placed from the design's origin whose base point has no flat face
+/// (here 50 mm above the plate) is refused and adds nothing, while the nearest body is far away:
+/// before, the plate was taken as its body and the cylinder was built in empty space. The same
+/// cylinder with its base on the plate's top builds.
+#[test]
+fn a_cylinder_on_the_origin_in_empty_space_is_refused() {
+    let mut s = plate();
+    let before = s.doc.features.len();
+    let at = |z: f64| json!({"base": [25, 20, z], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "new", "references": [{"origin": true, "offset": [25, 20]}]});
+    match s.execute("solid.cylinder", &at(60.0)) {
+        Err(EngineError::Internal(..)) | Ok(_) => panic!("a base in empty space is refused"),
+        Err(e) => assert!(e.to_string().contains("no flat face at this point"), "{e}"),
+    }
+    assert_eq!(s.doc.features.len(), before, "a refused cylinder adds nothing");
+    run(&mut s, "solid.cylinder", at(10.0));
+    assert_eq!(s.doc.features.len(), before + 1, "on the plate's top it builds");
+}
+
 #[test]
 fn a_bad_reference_is_refused() {
     let mut s = plate();
