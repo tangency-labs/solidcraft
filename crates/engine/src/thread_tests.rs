@@ -1291,13 +1291,36 @@ fn per_turn(a: f64, b: f64, width: impl Fn(f64) -> f64) -> f64 {
 
 #[test]
 fn modelled_external_threads_m3_to_m20() {
+    let slope = (PI / 6.0).det_tan();
     for (d, p) in SIZES {
         let mut s = Session::default();
         let len = 4.0 * p;
         run(&mut s, "solid.cylinder", json!({"radius": d / 2.0, "height": len + 2.0, "body_name": "Shaft"}));
+        let before = exact_volume(&s, "Shaft");
         let th = run(&mut s, "solid.thread", json!({"face": [d / 2.0, 0, 1], "length": len, "modeled": true}));
         assert!(th["thread"].is_null(), "a modelled thread is real geometry, not an annotation: {th}");
         assert_eq!(s.model.state().bodies.len(), 1, "{th}");
+        // ISO 68-1: depth h = 5H/8, root flat f = P/4, width w(x) = f + k*x,
+        // x = r - root, k = 2*tan(30°). Integrate 2π(root+x)*w(x) exactly.
+        let h = 5.0 * p * 3f64.sqrt() / 16.0;
+        let root = d / 2.0 - h;
+        let (f, k) = (p / 4.0, 2.0 * slope);
+        let turn = 2.0 * PI * (root * f * h + (root * k + f) * h * h / 2.0 + k * h.powi(3) / 3.0);
+        let want = turn * len / p;
+        // The start runs past the free end; the other end is inside the shaft, with
+        // no runout. At radius r the section spans [-w/2,w/2]. A terminal half-section
+        // contributes at most ∫[0,w/2] z dz = w²/8 of axial/section area, hence
+        // E = (2π/P)∫root^major r*w(r)²/8 dr. The free-end and terminal wedges
+        // cancel for the symmetric ideal sweep; conservatively allow one wedge without
+        // relying on that cancellation. Here w(major)=7P/8, so its half-width is
+        // below P (the free-end extension) and below 2 mm (the remaining shaft).
+        let end_bound = PI / (4.0 * p)
+            * (root * f * f * h
+                + (f * f + 2.0 * root * f * k) * h * h / 2.0
+                + (2.0 * f * k + root * k * k) * h.powi(3) / 3.0
+                + k * k * h.powi(4) / 4.0);
+        let got = before - exact_volume(&s, "Shaft");
+        assert!((got - want).abs() <= end_bound, "M{d}: removed {got}, ISO profile {want}, end bound {end_bound}");
     }
 }
 

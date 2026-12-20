@@ -997,7 +997,7 @@ fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, 
         // The same exact boundary query as the picked face: sampling the chart can miss
         // an extremum between its vertices and change whether the wall overlaps the groove.
         let Some(extent) = query.cylinder_axial_extent(f, body.tolerance()) else { continue };
-        let [a, b] = certified_wall_range(extent)?;
+        let [a, b] = extent.range;
         let own = CylinderFace { axis_point: arr(origin), axis: arr(*axis), radius, material_toward_axis: material_inward };
         let Ok([x0, x1]) = axial_range_in(&host, &own, [a, b]) else { continue };
         if x1.min(along.1) - x0.max(along.0) <= gap_tol {
@@ -1008,13 +1008,6 @@ fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, 
         }
     }
     Ok(cut)
-}
-
-/// A wall's axial range. One whose subdivision budget ran out is the extent reached on the
-/// boundary, which is at least what main's mesh reading gave, so the thread is checked against
-/// it rather than refused.
-fn certified_wall_range(extent: kernel::query::AxialExtent) -> Result<[f64; 2]> {
-    Ok(extent.range)
 }
 
 /// The end of the face (0: its start, 1: its end) a thread of limited length starts at: the end
@@ -2362,17 +2355,6 @@ pub(super) fn replace_empty_trim_for_test(value: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn an_uncertified_wall_range_is_used_not_refused() {
-        // A thread main built beside such a wall is checked against the range reached, as main
-        // checked it against the mesh, never refused.
-        for range in [[0.0, 1.0], [10.0, 11.0]] {
-            for within_tolerance in [false, true] {
-                assert_eq!(certified_wall_range(kernel::query::AxialExtent { range, within_tolerance }).unwrap(), range);
-            }
-        }
-    }
 
     /// #28937 review: the box that tells two taps' groove tools apart, before they are joined
     /// without a check, reaches past the groove's root once a clearance moved it out (#4087). A
