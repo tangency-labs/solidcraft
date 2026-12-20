@@ -1012,6 +1012,34 @@ fn box_g2(name: &'static str, w: f64, cut: f64) -> Case {
     }
 }
 
+/// Face i's G2 jets `c` taken at `lambda eps`: `c_k lambda^k`, `lambda` the root nearest 1
+/// of `c_0' - lambda b + lambda^2 a = 0` (`c_0' = n_j . (c_0 - f_j)`, `b = n_j . c_1`,
+/// `a = n_j . c_2`), so that face j (its foot `f_j`, normal `n_j`) sees no `t^3` term in
+/// the section's height over it from face i's jets.
+fn nearest_one_rescaled(c: [P2; 3], f_j: P2, n_j: P2) -> [P2; 3] {
+    let dot = |p: P2| p[0] * n_j[0] + p[1] * n_j[1];
+    let c0 = dot([c[0][0] - f_j[0], c[0][1] - f_j[1]]);
+    let (b, a) = (dot(c[1]), dot(c[2]));
+    let disc = b * b - 4.0 * a * c0;
+    let roots: Vec<f64> = if a == 0.0 {
+        vec![c0 / b]
+    } else if disc >= 0.0 {
+        let r = disc.sqrt();
+        vec![(b - r) / (2.0 * a), (b + r) / (2.0 * a)]
+    } else {
+        vec![1.0]
+    };
+    let lambda = roots
+        .into_iter()
+        .min_by(|x, y| (x - 1.0).abs().total_cmp(&(y - 1.0).abs()))
+        .unwrap_or(1.0);
+    [
+        c[0],
+        [c[1][0] * lambda, c[1][1] * lambda],
+        [c[2][0] * lambda * lambda, c[2][1] * lambda * lambda],
+    ]
+}
+
 fn pipe_g2(name: &'static str, w: f64, volume: f64) -> Case {
     let (mut plate, mut pipe) = pipe_jets(2.0);
     // the section's jets of order n are the face curves' normal parts since the fork's
@@ -1021,6 +1049,14 @@ fn pipe_g2(name: &'static str, w: f64, volume: f64) -> Case {
     let radial = [(pipe[0][0] - 20.0) / 10.0, (pipe[0][1] - 16.0) / 10.0];
     let c1 = pipe[1][0] * pipe[1][0] + pipe[1][1] * pipe[1][1];
     pipe[2] = [-c1 / 20.0 * radial[0], -c1 / 20.0 * radial[1]];
+    // each face's jets then taken at lambda eps, lambda the root nearest 1 that leaves the
+    // other face no t^3 term from them (the corpus case pipe-on-plate-r2's method): the
+    // plate's 1, the pipe's 1.266873708
+    let plate_n = [0.0, 1.0];
+    let (plate, pipe) = (
+        nearest_one_rescaled(plate, pipe[0], radial),
+        nearest_one_rescaled(pipe, plate[0], plate_n),
+    );
     Case {
         name,
         build: pipe_on_plate,
@@ -1098,7 +1134,9 @@ fn the_box_edge_at_thumbweight_one_half_is_g3_with_its_planes() {
 
 #[test]
 fn the_pipe_root_at_order_2_is_g2_with_its_faces() {
-    assert_order_2(&pipe_g2("pipe_on_plate_g2", 0.0, 40267.709270590589));
+    // 40165.784613529 + 60 times the closed-form section's area (Gauss-Legendre 64 x 40 on
+    // the section above): 40252.7048150867; the normal-part jets alone gave 40267.70925
+    assert_order_2(&pipe_g2("pipe_on_plate_g2", 0.0, 40252.704815086_7));
 }
 
 #[test]
@@ -1106,7 +1144,8 @@ fn the_pipe_root_at_thumbweight_one_half_is_g2_with_its_faces() {
     assert_order_2(&pipe_g2(
         "pipe_on_plate_g2_thumbweight_half",
         0.5,
-        40228.830404662585,
+        // closed form as above at w = 1/2 (40228.83039 with the normal-part jets alone)
+        40212.718626016_8,
     ));
 }
 

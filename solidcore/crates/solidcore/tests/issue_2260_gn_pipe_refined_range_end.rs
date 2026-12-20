@@ -11,9 +11,9 @@
 //! the answer it is and leaves an end alone only for a range with no fraction; solidcore
 //! now does that too (#2264).
 //!
-//! Expected volume: the tangency-labs/smlib 729f893 build run on the same construction by
-//! `SmApiBrepComputeVolume`, 40267.709270590589 at accuracy 1e-7 (3bc54a4 and c596548
-//! give the same), checked to the 1e-7 accuracy the volume is integrated to.
+//! Expected volume: the closed form below for today's jets, 40252.7048150867, checked to
+//! the 1e-7 accuracy the volume is integrated to. (The tangency-labs/smlib 729f893 build
+//! gave 40267.709270590589 by `SmApiBrepComputeVolume`, the jets of 3bc54a4 below.)
 //!
 //! The round is the plate's and the pipe's section swept along x, so its volume is the
 //! union's, `24000 + 60 (100 pi - (100 acos 0.6 - 48)) = 40165.784613529`, plus 60 times the
@@ -25,6 +25,11 @@
 //!   3e-9;
 //! - with the feet's Taylor jets before it, area 1.545983045903 and volume 40258.5435962833.
 //!   That was the d01d7b0 build's 40258.543608517233, the value this test used to expect.
+//! - with each face's jets since then taken at `lambda eps`, `lambda` the root nearest 1 that
+//!   leaves the other face no `t^3` term from them (the plate's 1, the pipe's 1.266873708;
+//!   `nearest_one_rescaled` there, and the corpus case pipe-on-plate-r2's method): volume
+//!   40252.7048150867, which this test now expects (the fork's 40267.709270590589 is the
+//!   jets above).
 //!
 //! Both sections run from the ball's feet (31.3137, 10) to (29.4281, 12.6667) and meet
 //! the plate and the pipe G2 (end curvatures 0 and 1/R); they differ by a tangential
@@ -62,7 +67,7 @@ const SOLIDCRAFT_C494A18: &[&str] = &[
 ];
 
 /// The volume 729f893 gives the rounded body at accuracy 1e-7.
-const FORK_VOLUME: f64 = 40_267.709_270_590_589;
+const EXPECTED_VOLUME: f64 = 40_252.704_815_086_7;
 
 /// A kernel with the fixes `names` on and the rest off. A name the kernel no longer has is a
 /// retired flag, whose fix is now the default behaviour: it is skipped, so retiring a flag
@@ -122,8 +127,8 @@ fn check_round(names: &[&str]) {
     let v = brep_volume(&k, &mut body, 1e-7, &attrs).unwrap();
     eprintln!("pipe root volume {v:.17e}");
     assert!(
-        (v - FORK_VOLUME).abs() <= 1e-7 * FORK_VOLUME,
-        "{v} want {FORK_VOLUME}"
+        (v - EXPECTED_VOLUME).abs() <= 1e-7 * EXPECTED_VOLUME,
+        "{v} want {EXPECTED_VOLUME}"
     );
 }
 

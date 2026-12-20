@@ -1915,19 +1915,22 @@ pub fn gn_top_jets<T: GnScalar>(
 /// near its foot, so the section's contact with face i, its G2 and the order of its height
 /// there are face i's as before (that height's `t^3` term is `lambda_i^3` times what it was,
 /// which is 0 on a circle). `lambda_i` is the root nearest 1 of
-/// `N_j . (c_i0 - F_j) - lambda b + lambda^2 a = 0`, `b = N_j . c_i1`, `a = N_j . c_i2`,
-/// `lambda = 2 c / (b + sign(b) sqrt(b^2 - 4 a c))`, `c = N_j . (c_i0 - F_j)`: `h_i` is 0,
-/// and face j's own terms decide its height's `t^3` term (0 on a plane). Between planes
-/// `lambda` is 1 and nothing moves.
+/// `c - lambda b + lambda^2 a = 0`, `c = N_j . (c_i0 - F_j)`, `b = N_j . c_i1`,
+/// `a = N_j . c_i2`: `h_i` is 0, and face j's own terms decide its height's `t^3` term (0 on
+/// a plane). Between planes `lambda` is 1 and nothing moves. Both roots are taken without
+/// cancellation, from `q = b + sign(b) sqrt(b^2 - 4 a c)`: `2 c / q`, and `q / (2 a)` where
+/// `a` is not 0 (their product is `c / a`); the one nearest 1 is chosen by the constant
+/// terms (in sigma).
 ///
 /// Where `N_j . c_i1` is 0 or the quadratic has no real root, face i keeps its jets as
 /// [`gn_top_jets`] left them (`lambda_i` 1, main's section), so no section that built
 /// before stops here.
 ///
 /// # Errors
-/// `SectionDegenerate` only for an enclosure whose `N_j . c_i1` or `b^2 - 4 a c` is not
-/// kept off 0 over the box, so that some of its points scale and some do not: that box is
-/// left unproved, and its parts are tried.
+/// `SectionDegenerate` only for an enclosure that leaves the choice open over its box: its
+/// `N_j . c_i1` or `b^2 - 4 a c` not kept off 0 (some points scale and some do not), or the
+/// two roots' distances from 1 not kept apart. That box is left unproved, and its parts are
+/// tried.
 fn gn_cross_term_free<T: GnScalar>(
     tr: Trunc,
     n: &[VSer<T>; 2],
@@ -2037,7 +2040,36 @@ fn gn_cross_term_free<T: GnScalar>(
         } else {
             b.sub(&r, sigma)
         };
-        let lambda = c.scale(T::of(2.0), sigma).mul(&recip(&q)?, sigma);
+        // the root nearest 1, by the constants: 2c/q, or q/(2a) (absent where a is 0)
+        let two = T::of(2.0);
+        let one_s = T::of(1.0);
+        let (a0, q0) = (a.at(0, 0), q.at(0, 0));
+        let small0 = two * c.at(0, 0) / q0;
+        let ds2 = (small0 - one_s) * (small0 - one_s);
+        // |q/(2a)| - 1 past |2c/q - 1|: (q/2)^2 > (1 + |2c/q - 1|)^2 a^2, a's sign aside
+        let reach = one_s + ds2.sqrt();
+        let half_q = q0 / two;
+        let small_nearer =
+            sign(a0) == Sign::Zero || (half_q * half_q - reach * reach * a0 * a0).is_positive();
+        let big = if small_nearer {
+            false
+        } else {
+            if sign(a0) == Sign::Unknown {
+                return Err(vanishes());
+            }
+            let big0 = half_q / a0;
+            let d = ds2 - (big0 - one_s) * (big0 - one_s);
+            match sign(d) {
+                Sign::Positive => true,
+                Sign::Negative | Sign::Zero => false,
+                Sign::Unknown => return Err(vanishes()),
+            }
+        };
+        let lambda = if big {
+            q.mul(&recip(&a.scale(two, sigma))?, sigma)
+        } else {
+            c.scale(two, sigma).mul(&recip(&q)?, sigma)
+        };
         scales.push((i, lambda));
     }
     for (i, lambda) in scales {
@@ -4818,5 +4850,45 @@ mod tests {
         gn_cross_term_free(tr, &n64, &mut scaled).unwrap();
         let z1 = scaled.get(1).and_then(|v| v.a.get(2)).map(|s| s.at(0, 1));
         assert_eq!(z1, Some(1.0));
+
+        // the root nearest 1, not the one of least size: face 1 with c = 1, b = 3, a = 2,
+        // the roots 1/2 and 1; lambda is 1 and its jets stay as they were (both kinds)
+        let both = [
+            no_root[0],
+            [[0.0, 0.0, 1.0], [0.0, 0.0, 3.0], [0.0, 0.0, 2.0]],
+        ];
+        let mut f = cross_term_jets::<f64>(both);
+        let want = f;
+        gn_cross_term_free(tr, &n64, &mut f).unwrap();
+        assert_eq!(f, want);
+        let mut fi = cross_term_jets::<Ivl>(both);
+        gn_cross_term_free(tr, &nivl, &mut fi).unwrap();
+        for (k, want) in [(1, 3.0), (2, 2.0)] {
+            let got = fi.get(1).and_then(|v| v.a.get(2)).map(|s| s.at(0, k));
+            assert!(
+                got.is_some_and(|g| g.lo <= want && want <= g.hi),
+                "{k}: {got:?}"
+            );
+        }
+        // c = 1, b = 5/2, a = 1: the roots 1/2 and 2, the nearer 1/2 is the smaller,
+        // so c11's z goes 5/2 -> 5/4
+        let mut near_small = cross_term_jets::<f64>([
+            no_root[0],
+            [[0.0, 0.0, 1.0], [0.0, 0.0, 2.5], [0.0, 0.0, 1.0]],
+        ]);
+        gn_cross_term_free(tr, &n64, &mut near_small).unwrap();
+        let z1 = near_small
+            .get(1)
+            .and_then(|v| v.a.get(2))
+            .map(|s| s.at(0, 1));
+        assert_eq!(z1, Some(1.25));
+        // c = 1, b = 6, a = 5: the roots 1/5 and 1, the nearer the larger: jets unchanged
+        let mut near_big = cross_term_jets::<f64>([
+            no_root[0],
+            [[0.0, 0.0, 1.0], [0.0, 0.0, 6.0], [0.0, 0.0, 5.0]],
+        ]);
+        let want = near_big;
+        gn_cross_term_free(tr, &n64, &mut near_big).unwrap();
+        assert_eq!(near_big, want);
     }
 }

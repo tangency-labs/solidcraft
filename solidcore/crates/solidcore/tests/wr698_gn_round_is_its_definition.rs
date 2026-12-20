@@ -224,7 +224,12 @@ fn a_gn_round_is_its_definition() {
 }
 
 /// The fork's pipe on a plate: a plane and a cylinder, the round r 2 at the equal area
-/// default, its definition's points on the cylinder.
+/// default, its definition's points on the cylinder. Since the G2 section's jets are each
+/// taken at the root nearest 1 that leaves the other face no t^3 term (the pipe's at
+/// 1.266873708, the plate's at 1), the points across (0.25 and 0.7) and the volume are the
+/// closed form's (the corpus case pipe-on-plate-r2's method, the section S(1 - t) at
+/// w = -0.8544103493, which with the normal-part jets gives the fork's points to 2e-9):
+/// the ends on the faces are the fork's still.
 #[test]
 fn a_pipe_root_round_is_its_definition() {
     use solidcore::boolean::api_brep::boolean_union;
@@ -232,27 +237,31 @@ fn a_pipe_root_round_is_its_definition() {
     use solidcore::math::Vec3;
     use solidcore::primitive::api_primitives::create_cylinder;
     const FORK: Fork = Fork {
-        volume: 40307.88563787835,
+        volume: 40295.881350874_9,
         faces: &[&[
             [0.0, 29.428090415820638, 12.666666666666668],
-            [4.733382275710106e-19, 29.31171126155042, 12.247007081058515],
+            [
+                4.733382275710106e-19,
+                29.277358486510472,
+                12.161128297971253,
+            ],
             [
                 2.6124984748312377e-17,
-                30.646012679999725,
-                10.106338480640954,
+                30.633898127750086,
+                10.083494447132253,
             ],
             [3.4694469519536167e-17, 31.313708498984766, 10.0],
             [18.0, 29.428090415820638, 12.66666666666667],
-            [18.0, 29.31171126155042, 12.247007081058516],
-            [18.0, 30.64601267999972, 10.106338480640954],
+            [18.0, 29.277358486510472, 12.161128297971253],
+            [18.0, 30.633898127750086, 10.083494447132253],
             [18.0, 31.313708498984763, 10.0],
             [30.0, 29.428090415820627, 12.666666666666664],
-            [30.0, 29.311711261550418, 12.247007081058515],
-            [30.0, 30.64601267999972, 10.106338480640956],
+            [30.0, 29.277358486510472, 12.161128297971253],
+            [30.0, 30.633898127750086, 10.083494447132253],
             [30.0, 31.313708498984756, 9.999999999999998],
             [60.0, 29.428090415820634, 12.66666666666667],
-            [60.0, 29.311711261550418, 12.247007081058516],
-            [60.0, 30.646012679999718, 10.106338480640954],
+            [60.0, 29.277358486510472, 12.161128297971253],
+            [60.0, 30.633898127750086, 10.083494447132253],
             [60.0, 31.31370849898476, 10.0],
         ]],
     };

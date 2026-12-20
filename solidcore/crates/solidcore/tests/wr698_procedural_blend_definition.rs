@@ -140,7 +140,7 @@ fn definitions_evaluate_as_the_fork_s() {
     let k = kernel();
     let ea = GN_THUMBWEIGHT_EQUAL_AREA;
     #[allow(clippy::type_complexity)]
-    let cases: [(&str, bool, u32, f64, bool, [[f64; 3]; 3]); 7] = [
+    let cases: [(&str, bool, u32, f64, bool, [[f64; 3]; 3]); 6] = [
         (
             "plane n 2 w 0",
             false,
@@ -177,22 +177,12 @@ fn definitions_evaluate_as_the_fork_s() {
                 [0.0; 3],
             ],
         ),
-        (
-            "bump n 2 equal area",
-            true,
-            2,
-            ea,
-            false,
-            [
-                [3.7076153013462654, 1.1247965039773156, 0.29932533840732245],
-                [
-                    -0.3431805027283312,
-                    0.15952786530177496,
-                    0.04843807232410644,
-                ],
-                [0.18400915253383338, 7.530381731203525, -3.6365459706073375],
-            ],
-        ),
+        // (no "bump n 2": the G2 section's jets are each taken at the root nearest 1 that
+        // leaves the other face no t^3 term, which the fork's are not; on the bump that
+        // moves the point, and there is no closed form for it. The plane's G2 case above is
+        // the fork's still (lambda is 1 between planes); the curved G2 section is checked
+        // against its closed form in fork_ea59e9c_section_orders.rs and
+        // wr698_gn_round_is_its_definition.rs)
         (
             "bump n 3 w 0",
             true,
