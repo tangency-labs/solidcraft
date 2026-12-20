@@ -15,10 +15,23 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
-/// This process's folder for what the binary keeps: nothing outside it is written.
+/// This process's folder for what the binary keeps: nothing outside it is written. It is made
+/// here, new: a folder an earlier run left under the same process id (the system reuses ids) is
+/// not taken over, so what that run kept cannot change what a test sees.
 fn kept_here() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
-    ROOT.get_or_init(|| std::env::temp_dir().join(format!("solidcraft-cli-test-kept-{}", std::process::id())))
+    ROOT.get_or_init(|| {
+        let base = std::env::temp_dir();
+        for attempt in 0_u32.. {
+            let folder = base.join(format!("solidcraft-cli-test-kept-{}-{attempt}", std::process::id()));
+            match std::fs::create_dir(&folder) {
+                Ok(()) => return folder,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => panic!("cannot make {}: {e}", folder.display()),
+            }
+        }
+        unreachable!("an unsigned counter does not end")
+    })
 }
 
 /// `solidcraft-cli`, with its import cache and its per-user cache and data folders (where plugins
