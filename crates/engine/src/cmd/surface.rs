@@ -8949,14 +8949,15 @@ mod tests {
     /// through (0, 0), (5, -1.5), (10, 0) and (10, 0), (11.5, 5), (10, 10), and closed by lines,
     /// is patched as `Sheet`. Law strips run off the two spline spans that meet at the crease:
     /// 30°, 5 long and 15°, 4 long. The 15° strip's end edge at the crease is extended 2 by
-    /// tangent, past the crease, and the grown strip is sewn back to the sheet: Surface Extend's
+    /// natural, past the crease, and the grown strip is sewn back to the sheet: Surface Extend's
     /// sewing, whose cuts at vertices on spline edges this build makes with the stitch's knot
     /// rule (the offset family's pending result version,
-    /// `offset-ring-patch-any-edge-count.txt`). The sheet is 181.93944640758812 mm² in 0.67.0
-    /// and here. Opened, it rebuilds with no came-out-differently note.
+    /// `offset-ring-patch-any-edge-count.txt`). Natural, not tangent: a tangent extension now
+    /// runs off flat and is rebuilt differently anyway. The sheet is 181.94713292036383 mm² in
+    /// 0.67.0 and here. Opened, it rebuilds with no came-out-differently note.
     #[test]
     fn a_strip_extended_free_past_a_spline_corner_saved_by_0_67_0_reopens_unchanged() {
-        let sewn = 181.939_446_407_588_12;
+        let sewn = 181.947_132_920_363_83;
         let mut fresh = Session::default();
         run(&mut fresh, "sketch.create", json!({"plane": "XY", "name": "F"}));
         run(&mut fresh, "sketch.spline.fit_point", json!({"sketch": "F", "points": [[0, 0], [5, -1.5], [10, 0]], "ids": ["s1"]}));
@@ -8966,7 +8967,7 @@ mod tests {
         run(&mut fresh, "surface.patch", json!({"sketch": "F", "body_name": "Sheet"}));
         run(&mut fresh, "surface.extend", json!({"body": "Sheet", "edges": [[7.5713, -1.007, 0]], "distance": 5, "mode": "law", "angle": "30 deg"}));
         run(&mut fresh, "surface.extend", json!({"body": "Sheet", "edges": [[11.007, 2.4287, 0]], "distance": 4, "mode": "law", "angle": "15 deg"}));
-        run(&mut fresh, "surface.extend", json!({"body": "Sheet", "edges": [[11.7617, -0.7928, 0.5176]], "distance": 2, "mode": "tangent"}));
+        run(&mut fresh, "surface.extend", json!({"body": "Sheet", "edges": [[11.7617, -0.7928, 0.5176]], "distance": 2, "mode": "natural"}));
         assert!((area(&fresh, "Sheet") - sewn).abs() < 1e-6, "built here: {}", area(&fresh, "Sheet"));
 
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-strip-free-past-a-spline-corner-0.67.0.sc");
