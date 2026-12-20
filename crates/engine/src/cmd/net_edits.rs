@@ -61,7 +61,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("surface.rebuild", "Reb
          free|seam|inner|followed|held, moved_at_most_mm, angle_after_deg (largest normal angle after across its two \
          uses, a closed face's seam included; null for a free edge)}]",
     ),
-    CommandSpec::new("surface.insert_knot", "Insert Knot", crate::checked!("surface.insert_knot", insert_knot))
+    CommandSpec::new("surface.insert_knot", "Insert Knot", crate::checked!("surface.insert_knot", insert_knot_edit))
         .begins_edit()
         .icon("surface_fair")
         .contract(&INSERT_KNOT_CONTRACT)
@@ -75,7 +75,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("surface.rebuild", "Reb
              for a value at or past the ends, past the degree (argument), a rational face (rational), trimmed or no spline. ",
             edit_reply_words!()
         )),
-    CommandSpec::new("surface.remove_knots", "Remove Knots", crate::checked!("surface.remove_knots", remove_knots))
+    CommandSpec::new("surface.remove_knots", "Remove Knots", crate::checked!("surface.remove_knots", remove_knots_edit))
         .begins_edit()
         .icon("surface_fair")
         .contract(&REMOVE_KNOTS_CONTRACT)
@@ -316,7 +316,7 @@ fn add_knot_edit(s: &mut Session, cmd: &str, p: &Value, model_name: String, kind
 }
 
 /// `surface.insert_knot`: a knot inserted into one face's net.
-fn insert_knot(s: &mut Session, p: &Value) -> Result<Value> {
+fn insert_knot_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.insert_knot";
     // Every parameter is read, and refused with its own message, before the model is.
     let direction = knot_along(p.get("direction")).ok_or_else(|| bad(cmd, DIRECTION))?;
@@ -328,7 +328,7 @@ fn insert_knot(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `surface.remove_knots`: knots removed from one face's net within a tolerance.
-fn remove_knots(s: &mut Session, p: &Value) -> Result<Value> {
+fn remove_knots_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.remove_knots";
     let knots = net_knots(p.get("knots")).ok_or_else(|| bad(cmd, KNOTS))?;
     let continuity = net_continuity(p.get("continuity")).ok_or_else(|| bad(cmd, CONTINUITY))?;
