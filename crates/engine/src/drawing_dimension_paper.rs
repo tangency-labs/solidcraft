@@ -17,7 +17,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, ModelPoint, Resolved, ResolvedTolerance, TextPlace};
+use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, DimensionRole, LabelKind, ModelPoint, Resolved, ResolvedTolerance, TextPlace};
 use solidcraft_doc::drawing::flat_ref::FlatRef;
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, side_of, spread_along};
 use solidcraft_doc::drawing::measure::LinearDirection;
@@ -115,6 +115,10 @@ pub(crate) fn stack_mm_for(text_height_mm: f64) -> f64 {
 const JOG_MM: f64 = 2.0;
 /// What an ordinate set's origin reads.
 pub(crate) const ORIGIN_TEXT: &str = "0";
+
+/// The room each way between an exact (basic) dimension's text and the box drawn round it, at
+/// [`TEXT_MM`]; it grows with the text.
+const BOX_PAD_MM: f64 = 1.0;
 /// The nearest an ordinate set's line ever stands to its view's outline, whatever its offset: a gap
 /// off the outline where its leaders start, room for a moved number's [`JOG_MM`], and a gap's length
 /// of leader before it, so no leader ends where it starts or runs back towards its point.
@@ -316,6 +320,10 @@ struct Drawn {
     why: Option<String>,
     pending: bool,
     laid: Layout,
+    /// Whether each text it sets has a box drawn round it, an exact dimension's.
+    framed: bool,
+    /// The boxes drawn round its texts, each by its corners.
+    frames: Vec<[Vec2; 4]>,
 }
 
 impl Drawn {
@@ -337,7 +345,11 @@ impl Drawn {
     fn text(&mut self, text: Text, centre: Vec2, dir: Vec2) {
         let (centre, dir) = (self.turn.on(centre), self.turn.reading(dir));
         if !text.runs.is_empty() {
-            self.laid.text_boxes.push(text_box(centre, dir, text.half));
+            let text_box = text_box(centre, dir, text.half);
+            self.laid.text_boxes.push(text_box);
+            if self.framed {
+                self.frames.push(text_box);
+            }
         }
         self.texts.extend(placed(text.runs, text.half, self.text_mm, centre, dir));
         self.fonts.extend(text.fonts);
@@ -403,7 +415,7 @@ pub fn paper_group(
     text_height_mm: f64,
 ) -> Option<OnPaper> {
     let set = |text: Option<&str>| Text::set(text, text_height_mm, lettering, &TextStyle::default());
-    let text = || set_dimension_text(resolved, lettering, text_height_mm);
+    let text = || set_dimension_text(resolved, dimension.role, lettering, text_height_mm);
     laid_out(dimension, resolved, frame, rotation, breaks, group, ends, text_direction, shape, text_height_mm, &set, &text)
 }
 
@@ -445,7 +457,12 @@ pub(crate) fn laid_out(
     // pieces are rotated onto paper axes before laying out the line break around the horizontal box.
     let in_paper = !sizes.above && !matches!(dimension.kind, DimensionKind::Ordinate { .. });
     let mut round_stroke = None;
-    let mut drawn = Drawn { turn: if in_paper { Turn::default() } else { turn }, text_mm: text_height_mm, ..Drawn::default() };
+    let mut drawn = Drawn {
+        turn: if in_paper { Turn::default() } else { turn },
+        text_mm: text_height_mm,
+        framed: dimension.role == DimensionRole::Exact,
+        ..Drawn::default()
+    };
     if let DimensionKind::Ordinate { direction, .. } = &dimension.kind {
         let outline = Outline::of(shape, turn);
         ordinate(&on, *direction, dimension.offset_mm, resolved, &outline, &set, stack_mm_for(text_height_mm), &mut drawn)?;
@@ -471,7 +488,7 @@ pub(crate) fn laid_out(
             drawn.arrows(layout.arrows, swapped);
         }
     }
-    let Drawn { turn, mut lines, arrows, texts, fonts, why, pending, mut laid, .. } = drawn;
+    let Drawn { turn, mut lines, arrows, texts, fonts, why, pending, mut laid, frames, .. } = drawn;
     laid.arrows.clone_from(&arrows);
     let mut marks = Vec::new();
     for ((tip, dir), end) in arrows.iter().zip(&laid.arrow_ends) {
@@ -511,6 +528,10 @@ pub(crate) fn laid_out(
         }
     }
     items.extend(marks);
+    for corners in &frames {
+        let path = corners.iter().zip(corners.iter().cycle().skip(1)).map(|(a, b)| Seg2::Line { a: *a, b: *b }).collect();
+        items.push(Item::Stroke { path, closed: true, width_mm: line_mm, pattern: None });
+    }
     items.extend(texts.into_iter().map(|mut item| {
         if let Item::Text(run) = &mut item {
             run.compact_clusters();
@@ -582,10 +603,25 @@ pub(crate) fn placed(runs: Vec<TextRun>, half: Vec2, cap_mm: f64, centre: Vec2, 
 }
 
 /// Sets a dimension's text at `cap_mm` (the drawing's or the dimension's text height), laying out
-/// stacked ISO 129-1 deviations or limits when present.
-pub(crate) fn set_dimension_text(resolved: &Resolved, lettering: &PaperFonts, cap_mm: f64) -> Text {
+/// stacked ISO 129-1 deviations or limits when present; an exact one's with room each way for the
+/// box round it, so its arrows, its text box and a drag fit round the box as they fit round a text.
+pub(crate) fn set_dimension_text(resolved: &Resolved, role: DimensionRole, lettering: &PaperFonts, cap_mm: f64) -> Text {
     #[cfg(test)]
     dimension_texts::count();
+    let mut text = set_toleranced_text(resolved, lettering, cap_mm);
+    if role == DimensionRole::Exact && !text.runs.is_empty() {
+        let pad = BOX_PAD_MM * cap_mm / TEXT_MM;
+        for run in &mut text.runs {
+            run.origin.x += pad;
+            run.origin.y -= pad;
+        }
+        text.half += Vec2::new(pad, pad);
+    }
+    text
+}
+
+/// [`set_dimension_text`] before an exact dimension's room for its box.
+fn set_toleranced_text(resolved: &Resolved, lettering: &PaperFonts, cap_mm: f64) -> Text {
     if resolved.text.is_none() {
         return Text::set(None, cap_mm, lettering, &TextStyle::default());
     }
@@ -855,7 +891,7 @@ pub(crate) fn dragged(
     text_height_mm: f64,
 ) -> Result<(f64, TextPlace), NotDragged> {
     // The text's half size, which a linear one's lift above its line depends on: set only when asked.
-    let half = || half_of(&set_dimension_text(resolved, lettering, text_height_mm));
+    let half = || half_of(&set_dimension_text(resolved, dimension.role, lettering, text_height_mm));
     dragged_with(dimension, resolved, frame, rotation, breaks, text_direction, shape, drag, &half)
 }
 

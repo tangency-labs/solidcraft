@@ -384,7 +384,7 @@ impl Form {
         }
         parameters.validate().map_err(error)?;
         if let Some(s) = &symmetry {
-            s.validate(&cage).map_err(error)?;
+            s.validate_record(&cage).map_err(error)?;
         }
         if let Some(h) = &hierarchy
             && h.evaluate().map_err(error)? != cage
@@ -1351,6 +1351,7 @@ impl Form {
             "edge_creases":self.cage.edge_creases,"vertex_creases":self.cage.vertex_creases,
             "symmetry":self.symmetry.as_ref().and_then(|s|s.own_plane()),"frozen":self.frozen,
             "symmetry_plane":self.symmetry_plane().map(|(origin,normal)|json!({"origin":[origin.x,origin.y,origin.z],"normal":[normal.x,normal.y,normal.z]})),
+            "symmetry_axis":self.symmetry_axis().map(|(origin,dir,sectors)|json!({"origin":[origin.x,origin.y,origin.z],"dir":[dir.x,dir.y,dir.z],"sectors":sectors})),
             "levels":self.levels,"triangles":self.surface.mesh.triangles.len(),"undo":self.undo.len(),"redo":self.redo.len(),"revision":self.revision})
     }
     pub fn set_symmetry(&mut self, axis: Option<usize>) -> Result<()> {
