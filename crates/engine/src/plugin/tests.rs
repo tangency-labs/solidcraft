@@ -1856,10 +1856,11 @@ mod native {
         let message = run(&mut s, "mak").unwrap_err().to_string();
         assert!(message.contains("Sample") && message.contains("no entry `mak`; the plugin has make"), "{message}");
         // With a form guard the same refusal is still a bad parameter of `plugin.run`, as it was.
+        let (document_id, revision) = (s.document_id.clone(), s.design_revision());
         let guarded = s.execute(
             "plugin.run",
             &json!({"path": fixture.path(), "approval": approval, "entry": "mak", "params": {},
-                "form_guard": {"document_id": s.document_id, "revision": s.design_revision()}}),
+                "form_guard": {"document_id": document_id, "revision": revision}}),
         );
         assert!(
             matches!(&guarded, Err(EngineError::BadParams { cmd, msg }) if cmd == "plugin.run" && msg.contains("no entry `mak`; the plugin has make")),
