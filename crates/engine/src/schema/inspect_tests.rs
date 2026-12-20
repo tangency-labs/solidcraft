@@ -1208,6 +1208,27 @@ fn classify_points_reads_material_and_outward_normals_without_editing() {
     assert_eq!(s.design_token(), revision);
 }
 
+/// A flat face's outward normal has plain zeros in its other two slots: the reply never
+/// reads `-0.0`, which prints as a signed zero a client has to special-case.
+#[test]
+fn classify_points_normals_of_flat_faces_have_no_negative_zero() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10, "width":10, "height":10, "body_name":"Block"}));
+    let id = "inspect.classify_points";
+    let points = [[0, 5, 5], [10, 5, 5], [5, 0, 5], [5, 10, 5], [5, 5, 0], [5, 5, 10]];
+    let r = run(&mut s, id, json!({"body":"Block", "points":points}));
+    let mut seen = 0;
+    for (i, row) in r["results"].as_array().unwrap().iter().enumerate() {
+        assert_eq!(row["class"], "on", "{r}");
+        for c in row["normal"].as_array().unwrap() {
+            let x = c.as_f64().unwrap();
+            assert!(!(x == 0.0 && x.is_sign_negative()), "point {i} has a -0.0 in its normal: {row}");
+            seen += 1;
+        }
+    }
+    assert_eq!(seen, 18);
+}
+
 #[cfg(feature = "solidcore")]
 /// The body's tolerance defines `on`; a face's trim excludes its hole, and an edge's
 /// two normals can be requested by selecting either adjacent face.

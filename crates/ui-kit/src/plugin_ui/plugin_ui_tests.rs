@@ -120,3 +120,25 @@ fn a_refused_tree_draws_nothing_and_sends_nothing() {
     assert_eq!(result, Some(Err(Refusal::UnknownControl { control: "iframe".into() })));
     assert!(solidcraft_ui_registry::rect_of("plugin-panel:x:y:a").is_none());
 }
+
+#[test]
+fn toolbar_flags_resolve_with_disabled_missing_data() {
+    let data = |path: &str| match path {
+        "/yes" => Some(serde_json::json!(true)),
+        "/no" => Some(serde_json::json!(false)),
+        "/text" => Some(serde_json::json!("true")),
+        _ => None,
+    };
+    for (value, expected) in [
+        (serde_json::json!({"bind": "/yes"}), true),
+        (serde_json::json!({"bind": "/no"}), false),
+        (serde_json::json!({"bind": "/missing"}), false),
+        (serde_json::json!({"bind": "/text"}), false),
+        (serde_json::json!({"bind": "bad"}), false),
+        (serde_json::json!(false), false),
+        (serde_json::json!(true), true),
+    ] {
+        assert_eq!(super::resolve_flag(Some(&value), &data, true, false), expected, "{value}");
+    }
+    assert!(super::resolve_flag(None, &data, true, false));
+}
