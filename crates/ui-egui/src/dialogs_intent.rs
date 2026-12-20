@@ -249,7 +249,7 @@ pub(crate) fn overlay(app: &SolveApp, painter: &Painter, proj: &Proj) {
                 OverlayShape::Label { at: p, text } => {
                     if let Some(pos) = at(*p) {
                         let colour = if item.active { t.intent_floor_edge } else { t.warning };
-                        painter.text(pos, egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(12.0), colour);
+                        painter.text(pos, egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(t.font_body), colour);
                     }
                 }
                 _ => {}

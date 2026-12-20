@@ -140,6 +140,8 @@ pub const DOCUMENTED: &[&str] = &[
     "inspect.thickness",
     "inspect.zebra",
     "intent.set",
+    "intent.setups",
+    "intent.show",
     "joint.as_built",
     "joint.cam",
     "joint.create",

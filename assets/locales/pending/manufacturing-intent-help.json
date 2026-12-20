@@ -1,0 +1,29 @@
+{
+  "ar": {
+    "help.intent.setups": "يحرّر إعدادات التصنيع ويختار الإعداد النشط. استخدمه لاختيار طريقة التصنيع وملف الإعدادات قبل تجهيز التصدير.",
+    "help.intent.show": "يُظهر نية التصنيع للإعداد النشط فوق النموذج أو يخفيها. استخدمه لفحص جسور الطباعة قبل التصدير."
+  },
+  "en": {
+    "help.intent.setups": "Edits manufacturing setups and selects the active setup. Use it to choose a process and profile before preparing an export.",
+    "help.intent.show": "Shows or hides the active setup’s manufacturing intent over the model. Use it to inspect printing bridges before exporting."
+  },
+  "en-GB": {
+    "error.intent_layer": "The layer height, line width and minimum wall must be numbers of millimetres, such as 0.2 mm."
+  },
+  "he": {
+    "help.intent.setups": "עורך את הגדרות הייצור ובוחר את ההגדרה הפעילה. השתמשו בו כדי לבחור תהליך ופרופיל לפני הכנת ייצוא.",
+    "help.intent.show": "מציג או מסתיר את כוונת הייצור של ההגדרה הפעילה מעל המודל. השתמשו בו כדי לבדוק גשרי הדפסה לפני ייצוא."
+  },
+  "ja": {
+    "help.intent.setups": "製造設定を編集し、有効な設定を選びます。書き出しを準備する前に工程とプロファイルを選ぶときに使います。",
+    "help.intent.show": "有効な設定の製造意図をモデル上に表示、または非表示にします。書き出す前にプリントブリッジを確認するときに使います。"
+  },
+  "vi": {
+    "help.intent.setups": "Chỉnh sửa các thiết lập sản xuất và chọn thiết lập đang dùng. Dùng nó để chọn quy trình và hồ sơ trước khi chuẩn bị xuất tệp.",
+    "help.intent.show": "Hiện hoặc ẩn ý định sản xuất của thiết lập đang dùng trên mô hình. Dùng nó để kiểm tra cầu in trước khi xuất tệp."
+  },
+  "zh": {
+    "help.intent.setups": "编辑制造设置并选择启用的设置。在准备导出前选择工艺和配置时使用。",
+    "help.intent.show": "在模型上显示或隐藏启用设置的制造意图。在导出前检查打印桥时使用。"
+  }
+}

@@ -154,6 +154,7 @@ fn command_dialogs_shrink_to_their_content_within_limits() {
         h.app.dialog = None;
         h.app.params = None;
         h.app.design_properties = None;
+        h.app.manufacturing_settings = None;
         h.app.sketch_report = None;
         h.app.design_report = None;
         h.app.bom = None;
