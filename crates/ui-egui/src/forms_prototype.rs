@@ -2720,6 +2720,42 @@ mod tests {
         form.symmetry.as_ref().unwrap().validate_reflection(&form.cage).unwrap();
     }
     #[test]
+    fn soft_circular_targets_have_one_driver_per_group_and_engine_preserves_the_repeat() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session
+            .execute("form.prototype.create", &json!({"primitive":"tube","dimensions":[40,40,30],"radii":[20,12],"segments":[2,2,1],"levels":1}))
+            .unwrap();
+        app.session.execute("form.prototype.make_circular", &json!({"axis":2,"sectors":8})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let id = form.surface.vertices.iter().position(|p| p.x > 15.0 && p.y.abs() < 1e-6 && p.z > 1.0).unwrap();
+        app.forms_prototype.selected.insert(id);
+        app.forms_prototype.soft.enabled = true;
+        app.forms_prototype.soft.radius = "100 mm".into();
+        let targets = soft_selection::targets(&app, false).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let symmetry = form.symmetry.as_ref().unwrap();
+        let ids: BTreeSet<_> = targets.indices.iter().copied().collect();
+        for &i in &ids {
+            let orbit = symmetry.orbit(i).unwrap();
+            // One driver per group of eight turned copies, all with the same influence.
+            assert_eq!(orbit.iter().filter(|v| ids.contains(v)).count(), 1);
+            assert!(orbit.iter().all(|v| targets.influence.get(v) == targets.influence.get(&i)));
+        }
+        assert!(ids.contains(&id));
+        let positions: Vec<_> = targets
+            .points
+            .iter()
+            .zip(&targets.weights)
+            .map(|(&p, &w)| {
+                let q = solidcraft_kernel::form_maths::translate(p, Vec3::Z * 0.1, w);
+                [q.x, q.y, q.z]
+            })
+            .collect();
+        app.session.execute("form.prototype.set_surface_vertices", &json!({"vertices":targets.indices,"positions":positions})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        form.symmetry.as_ref().unwrap().validate_reflection(&form.cage).unwrap();
+    }
+    #[test]
     fn sharp_selection_default_and_soft_extrusion_targets_are_unchanged() {
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.session.execute("form.prototype.create", &json!({})).unwrap();
