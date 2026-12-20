@@ -974,6 +974,8 @@ fn body_pattern_rect(doc: &mut Document, body: &str, count1: usize, spacing1: f6
             spacing_list1: Vec::new(),
             spacing_list2: Vec::new(),
         },
+        faces: Vec::new(),
+        faces_body: None,
         bodies: vec![body.into()],
         placements: Vec::new(),
         components: Vec::new(),
