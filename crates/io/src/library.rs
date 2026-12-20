@@ -1023,7 +1023,7 @@ fn curated_entry(file: &str, json: &str, built_in: &[Listed], provenance: Proven
         let definition = Definition::Material(LibraryMaterial { name, density_g_cm3: density, appearance, physical_card: Some(curated.card) });
         Entry::with_id(BUILT_IN_ID, &curated.id, definition, provenance).map_err(|e| Reason::Invalid(e.to_string()))
     });
-    Listed { label: file.to_string(), kind: Kind::Material, state }
+    Listed { label: file.to_string(), kind: Kind::Material, named: state.as_ref().ok().map(|e| e.id.clone()), state }
 }
 
 /// The built-in appearance `local` (its id within the built-in library).

@@ -193,7 +193,9 @@ fn library_copy_commands_reply_with_their_schemas() {
     let row = PlaceRow { place: Place::Library(folder.clone()), read_only: false };
     let scans = [std::sync::Arc::new(scan(&row.place))];
     let libraries = Libraries::new(std::sync::Arc::new(scan(&Place::BuiltIn)), None, vec![row], &scans, &[]);
-    let mut s = Session { param_check: ParamCheck::Warn, libraries: std::sync::Arc::new(libraries), ..Session::default() };
+    let mut s = Session::default();
+    s.param_check = ParamCheck::Warn;
+    s.libraries = std::sync::Arc::new(libraries);
     let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
     run(&mut s, "library.create", json!({"place": folder, "name": "Shop"}));
     let steel = json!({"kind": "material", "value": {"name": "Shop steel", "density_g_cm3": 7.85}});

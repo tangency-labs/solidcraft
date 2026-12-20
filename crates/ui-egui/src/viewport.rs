@@ -2742,7 +2742,7 @@ fn surface_types_looks(body: &solidcraft_kernel::Body) -> std::collections::Hash
         .filter_map(|(f, kind)| {
             let at = solidcraft_kernel::FaceKind::ALL.iter().position(|k| *k == kind)?;
             let color = colors.of(at)?;
-            Some((f, solidcraft_engine::doc::appearance::Look { name: kind.id().to_string(), color, opacity: 1.0, pbr: None }))
+            Some((f, solidcraft_engine::doc::appearance::Look { name: kind.id().to_string(), color, opacity: 1.0, pbr: None, origin: None }))
         })
         .collect()
 }

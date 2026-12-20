@@ -1170,7 +1170,7 @@ mod tests {
         let (mut doc, mut state) = chain_fixture();
         doc.materials.insert("B".into(), "Brass".into());
         doc.file_materials.insert("B".into(), "Brass".into());
-        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None };
+        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None, origin: None };
         // No colour of its own: the material's look.
         assert_eq!(doc.model_body_look(&state.bodies[0]), Some(brass.clone()));
         assert_eq!(doc.model_display_look(&state.bodies[0]), Some(brass.clone()));
@@ -1213,7 +1213,7 @@ mod tests {
     #[test]
     fn a_material_assigned_after_import_shows_over_the_file_colour() {
         let (mut doc, mut state) = chain_fixture();
-        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None };
+        let brass = Look { name: "Brass".into(), color: [208, 172, 88], opacity: 1.0, pbr: None, origin: None };
         let carried = Look::imported([51, 102, 153], 1.0, None);
         state.bodies[0].imported = Some(std::sync::Arc::new(ImportedLook { color: Some([0.2, 0.4, 0.6]), ..Default::default() }));
         let shown = |doc: &Document, state: &crate::ModelState| doc.model_display_look(&state.bodies[0]);

@@ -6846,6 +6846,7 @@ impl Session {
             generators_dir: self.generators_dir.clone(),
             plugin_forms_interactive: self.plugin_forms_interactive,
             libraries: std::sync::Arc::clone(&self.libraries),
+            library_picks: std::sync::Arc::clone(&self.library_picks),
             param_check: self.param_check,
             declared_overlaps: self.declared_overlaps.clone(),
             easyprint_upload: None,
