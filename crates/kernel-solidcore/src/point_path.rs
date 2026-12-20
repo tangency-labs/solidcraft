@@ -281,7 +281,7 @@ pub fn curve_path(c: &brep::Curve, [t0, t1]: [f64; 2]) -> Result<Vec<PathSeg>> {
             spline_spans(knots, &ctrl, t0, t1)?
         }
         brep::Curve::RationalSpline { knots, homogeneous } => {
-            if let Some((a, center, axis, angle)) = solidcore::eval::circle::spline_circle(knots, homogeneous, t0, t1) {
+            if let Some((a, center, axis, angle)) = solidcore_ops::eval_curve::spline_circle(knots, homogeneous, t0, t1) {
                 return Ok(vec![PathSeg::Arc { a: a.into(), center: center.into(), axis: axis.into(), angle }]);
             }
             let ctrl: Vec<HPoint> = homogeneous.iter().map(|q| HPoint { x: q[0], y: q[1], z: q[2], w: q[3] }).collect();
