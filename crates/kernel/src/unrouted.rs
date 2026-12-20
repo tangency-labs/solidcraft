@@ -317,12 +317,6 @@ pub fn offset_tool(b: &Body, faces: Option<&[Vec3]>, distance: f64, round: Optio
     crate::held_kernel::reran(OpKind::OffsetFaces.name(), || solidcraft_kernel_solidcore::offset_tool(b, faces, distance, round))
 }
 
-/// [`solidcraft_kernel_solidcore::shell_outward`], marking the Shell operation's family used.
-pub fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
-    let _ = which(OpKind::Shell);
-    solidcraft_kernel_solidcore::shell_outward(b, open, thickness)
-}
-
 /// [`solidcraft_kernel_solidcore::offset_loop`], marking the OffsetFaces operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn offset_loop(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {

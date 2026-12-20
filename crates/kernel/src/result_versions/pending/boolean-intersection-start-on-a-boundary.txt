@@ -1,1 +1,0 @@
-boolean: a surface intersection that starts on a face's boundary takes the boundary's own point where it lies nearer the other surface, so a start met by two kinds of solution is one point and its section is not found twice (#20595)

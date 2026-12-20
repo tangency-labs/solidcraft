@@ -819,41 +819,6 @@ fn shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall() {
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
 }
 
-/// #20595: outside shells of the same loft. The offset of the faces that grows an outside wall
-/// refuses this body at every wall; the kernel's shell grown outward builds them. Their volumes
-/// are checked against the inside shells of the same walls by Steiner's formula for parallel
-/// bodies: a layer of thickness t on a surface of area A holds t A + t^2 Hi + t^3 Ki / 3 outside
-/// and t A - t^2 Hi + t^3 Ki / 3 inside, where Hi and Ki are the integrals of the mean and the
-/// Gauss curvature over the surface. So (out - in) / 2t^2 is Hi whatever the wall, and
-/// (out + in) / 2t is the lined area plus t^2 Ki / 3. For 1, 3 and 5 mm, Hi must agree within
-/// 0.5 % and the area lie within 1 % of the outside the walls line. An outward shell built
-/// inward (Hi = 0), or one missing a wall (the area short by that wall's), fails both.
-#[test]
-fn outside_shells_of_a_loft_with_nearly_tangent_sides_agree_with_its_inside_shells() {
-    const FILE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/shell_ruled_loft_circle_to_slot.step");
-    let shell = |t: f64, direction: &str| -> (f64, f64) {
-        let mut s = crate::session();
-        run(&mut s, "file.insert_step", json!({"path": FILE}));
-        let outside = volume_and_area(&s).1;
-        let p = json!({"body": "ruled loft", "faces": [[0, 0, 30]], "thickness": format!("{t} mm"), "direction": direction});
-        run(&mut s, "solid.shell", p);
-        sound(&s);
-        (volume(&s), outside)
-    };
-    let mut curvature = Vec::new();
-    for t in [1.0, 3.0, 5.0] {
-        let (out, outside) = shell(t, "outside");
-        let (inn, _) = shell(t, "inside");
-        // the open face is the circle at y = 0; the walls line the rest of the outside
-        let lined = outside - std::f64::consts::PI * 25.0 * 25.0;
-        let area = (out + inn) / (2.0 * t);
-        assert!((area - lined).abs() < 0.01 * lined, "{t} mm: (out + in) / 2t = {area}, the lined area {lined}");
-        curvature.push((out - inn) / (2.0 * t * t));
-    }
-    let (lo, hi) = curvature.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), h| (lo.min(*h), hi.max(*h)));
-    assert!(lo > 0.0 && hi - lo < 0.005 * hi, "the mean curvature's integral by wall: {curvature:?}");
-}
-
 /// The volume and outside area of the one body.
 fn volume_and_area(s: &Session) -> (f64, f64) {
     let st = s.model.state();

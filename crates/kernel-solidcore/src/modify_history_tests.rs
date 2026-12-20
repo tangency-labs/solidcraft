@@ -296,30 +296,6 @@ fn shell_of_a_painted_body() {
     assert!(with(h, &[FaceOrigin::Offset { operand: 0, face: top }]).is_empty());
 }
 
-/// An outward shell of the block open at its top: the walls grow out of the five other faces
-/// and the block's own volume is the cavity. The moved faces are extended until they meet, so
-/// the result is the block grown by the wall on those five sides less the block:
-/// (40 + 2t)(30 + 2t)(20 + t) - 40 x 30 x 20 (an inward shell of the same wall holds
-/// 24000 - 36 x 26 x 18, so the two cannot be told apart by mistake). Each outer wall is an
-/// offset of the face it covers, and that face stays, once, as a wall of the cavity; the rim
-/// lies in the open face's plane within the wall of that face.
-#[test]
-fn shell_outward_grows_the_walls_out_of_the_faces() {
-    let b = cube();
-    let top = Vec3::new(20.0, 15.0, 20.0);
-    let t = 2.0;
-    let r = crate::shell_outward(&b, &[top], t).unwrap();
-    let want = (40.0 + 2.0 * t) * (30.0 + 2.0 * t) * (20.0 + t) - 24000.0;
-    assert!((volume(&r) - want).abs() < 1e-3, "{} against {want}", volume(&r));
-    // a corner of the outer walls lies t sqrt(3) from each face it covers
-    let h = checked(&r, &[&b], Reach { made: 2.0 * t, moved: t }, &|_| false);
-    let top = face_at(&b, top);
-    for f in (0..6).filter(|f| *f != top) {
-        assert_eq!(with(h, &[FaceOrigin::Offset { operand: 0, face: f }]).len(), 1, "the outer wall over face {f}: {h:?}");
-        assert_eq!(with(h, &[face(f)]).len(), 1, "face {f} as the cavity's wall: {h:?}");
-    }
-}
-
 #[test]
 fn draft_tilts_faces() {
     let b = cube();

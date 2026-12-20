@@ -206,17 +206,6 @@ pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     crate::offset_backend::shell(b, open, thickness)?.inherit_split_lines(&[b]).with_shell_planar_sources(b, thickness, open)
 }
 
-/// Hollow a body outward: walls of `thickness` grown out of its faces, its own volume left as
-/// the cavity, open at the faces under `open` (SMLib's shell, offset the other way). The
-/// result's history is over `[b]`: the outer walls are offsets of the faces they cover, and the
-/// faces they cover stay as the cavity's walls. The body keeps the lines its faces were split
-/// along on purpose; the planar faces carry no shell roles (those name an inner lining, which
-/// an outward wall does not have).
-pub fn shell_outward(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
-    let _span = solidcraft_profile::span("kernel", "shell_outward");
-    Ok(crate::offset_backend::shell_toward(b, open, thickness, true)?.inherit_split_lines(&[b]))
-}
-
 /// Grow the closed solid `b` by `distance` along its faces' outward normals (negative: shrink it),
 /// SMLib's offset of the whole body: the convex edges are extended until the moved faces meet, or
 /// with `round` rounded with `distance` as the radius, so every point of the result's surface is

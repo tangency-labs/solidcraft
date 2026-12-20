@@ -337,17 +337,6 @@ fn in_smlib_order(op: &str, faces: &[usize], order: &Order) -> Result<Vec<usize>
 
 /// [`crate::shell`] through SMLib: walls of `thickness` inside, open at the selected faces.
 pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
-    shell_toward(b, open, thickness, false)
-}
-
-/// [`crate::shell`] (`outward` false) or [`crate::shell_outward`] (`outward` true) through
-/// SMLib: walls of `thickness` inside the faces, or grown out of them with the body's own
-/// volume left as the cavity, open at the selected faces. SMLib's shell offsets the walls by a
-/// signed distance, negative inward; everything else (the second try with mated tangent edges,
-/// the cusp heal, the history) is the same either way. An outward wall that is refused names no
-/// thinner wall: its only caller keeps the refusal of the outside shell it stands in for, so
-/// trying thinner walls (a whole shell each) would cost time for words never shown.
-pub(crate) fn shell_toward(b: &Body, open: &[Vec3], thickness: f64, outward: bool) -> Result<Body> {
     if !(thickness.is_finite() && thickness > 1e-6) {
         return Err(KernelError::Invalid("shell thickness must be positive".into()));
     }
@@ -366,7 +355,7 @@ pub(crate) fn shell_toward(b: &Body, open: &[Vec3], thickness: f64, outward: boo
         // said, as the refusal's words read it)
         *own.borrow_mut() = None;
         crate::validation::validating(crate::Validation::EachStep, || {
-            let result = tagged.shell_faces(&opened, if outward { t } else { -t }).map_err(|e| {
+            let result = tagged.shell_faces(&opened, -t).map_err(|e| {
                 *own.borrow_mut() = Some(e.clone());
                 *seen.borrow_mut() = Some(e.clone());
                 refused("shell", Some(t), e)
@@ -405,9 +394,6 @@ pub(crate) fn shell_toward(b: &Body, open: &[Vec3], thickness: f64, outward: boo
         Err(stop @ (crate::KernelError::Stopped(_) | crate::KernelError::Internal(_))) => return Err(stop),
         Err(first) => {
             let code = crate::failure::code_for(&first);
-            if outward {
-                return Err(crate::failure::remember(first, code));
-            }
             let failure = seen.borrow().clone();
             // A fast run's refusal that the evaluation drops for a certified run of the same
             // shell needs no hint: each wall tried is a whole shell, and the certified run's
