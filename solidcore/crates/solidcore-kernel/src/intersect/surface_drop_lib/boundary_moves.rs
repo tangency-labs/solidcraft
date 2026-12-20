@@ -134,6 +134,16 @@ pub(in crate::intersect) fn refused_move(error: &SolidError) -> bool {
     )
 }
 
+/// A failed projection proof is different from finding no curve. Neither
+/// the base tracer nor a coincident-face merge can use a partial boundary.
+pub(crate) fn refused_projection(e: &SolidError) -> bool {
+    refused_move(e)
+        || matches!(
+            e.intersect_failure(),
+            Some(IntersectFailure::UvPolygonNotInDomain | IntersectFailure::BoundaryFixRefused)
+        )
+}
+
 /// The largest Bernstein basis value of an interior control point of a cubic Bezier span
 /// (`B_1(1/3) = B_2(2/3) = 4/9`), rounded up.
 fn interior_basis_max() -> f64 {
