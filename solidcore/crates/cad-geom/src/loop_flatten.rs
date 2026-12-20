@@ -291,4 +291,30 @@ mod tests {
         assert!(deviation(&a[..4]) < 1e-6 && deviation(&b[..4]) < 1e-6);
         assert_eq!(a.get(1), b.first(), "the shared corner is one point");
     }
+
+    #[test]
+    fn shared_and_closing_corners_with_negative_zero_stay_joined() {
+        let mut a = vec![
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 0.0),
+            Vec3::new(10.0, 10.0, 0.0),
+            Vec3::new(0.0, 10.0, 0.1),
+            // Closing point differs only in signed zero.
+            Vec3::new(-0.0, -0.0, -0.0),
+        ];
+        let mut b = closed(&[
+            // Shared corners differ only in signed zero.
+            (10.0, -0.0, -0.0),
+            (10.0, 10.0, -0.0),
+            (10.0, 10.0, 5.0),
+            (10.0, -0.0, 5.0),
+        ]);
+        assert_eq!(flatten_closed_loops(&mut [&mut a, &mut b], 0.5), (2, 0));
+        assert_eq!(a.first(), a.last(), "flattened loop must remain closed");
+        assert_eq!(
+            a.get(1),
+            b.first(),
+            "shared corner with -0.0 must stay joined"
+        );
+    }
 }
