@@ -3131,6 +3131,56 @@ fn a_loft_of_three_or_more_sections_closes_at_a_point() {
     assert_ne!(before, before_rail, "the rail sketch was added between");
 }
 
+/// #34991 review: a loft of three or more sections to a point makes each drawn curve of its
+/// sections one wall, as a loft between two sections does (#17014). A closed fit spline through
+/// five points (five spans) and a circle on to a point has the walls of the spline-to-circle
+/// loft and one cap, its base, where each span made a wall of its own before (six faces). And
+/// the base may face the point or away from it: the 20 mm square, the 10 mm square and the point
+/// at z = 20 drawn on planes facing down are the pyramid 400 · 20 / 3, as on planes facing up.
+#[test]
+fn a_loft_to_a_point_through_sections_makes_one_wall_per_drawn_curve() {
+    let mut s = Session::default();
+    let plane = |z: f64, y: f64| json!({"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, y, 0]});
+    run(&mut s, "sketch.create", json!({"plane": plane(0.0, 1.0), "name": "Spline"}));
+    run(
+        &mut s,
+        "sketch.spline.fit_point",
+        json!({"points": [[0, 12], [-11.41, 3.71], [-7.05, -9.71], [7.05, -9.71], [11.41, 3.71]], "periodic": true}),
+    );
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": plane(10.0, 1.0), "name": "Circle"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 6}));
+    run(&mut s, "sketch.finish", json!({}));
+    for (name, z, y) in [("Tip", 30.0, 1.0), ("Down20", 20.0, -1.0)] {
+        run(&mut s, "sketch.create", json!({"plane": plane(z, y), "name": name}));
+        run(&mut s, "sketch.point", json!({"point": [0, 0], "id": "apex"}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    for (name, z, h) in [("Down0", 0.0, 10.0), ("Down10", 10.0, 5.0)] {
+        run(&mut s, "sketch.create", json!({"plane": plane(z, -1.0), "name": name}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-h, -h], "p1": [h, h]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sec = |sketch: &str| json!({"sketch": sketch});
+    let apex = |sketch: &str| json!({"sketch": sketch, "point": "apex"});
+    let loft = |sections: Value, name: &str| json!({"sections": sections, "operation": "new", "body_name": name});
+    run(&mut s, "solid.loft", loft(json!([sec("Spline"), sec("Circle")]), "Between"));
+    run(&mut s, "solid.loft", loft(json!([sec("Spline"), sec("Circle"), apex("Tip")]), "ToPoint"));
+    run(&mut s, "solid.loft", loft(json!([sec("Down0"), sec("Down10"), apex("Down20")]), "PyramidDown"));
+    let st = s.model.state();
+    let faces = |name: &str| st.body(name).unwrap().body.face_count();
+    let to_point = &st.body("ToPoint").unwrap().body;
+    assert!(to_point.validity().is_empty(), "{:?}", to_point.validity());
+    // the plain loft's walls and its two caps; the loft to the point's walls and its base
+    let (walls, plain) = (faces("ToPoint") - 1, faces("Between") - 2);
+    assert_eq!(walls, plain, "walls of the loft to the point against the plain loft's");
+    assert!(walls < 5, "each of the spline's five spans made a wall of its own: {walls}");
+    let pyramid = &st.body("PyramidDown").unwrap().body;
+    assert!(pyramid.validity().is_empty(), "{:?}", pyramid.validity());
+    let got = solidcraft_kernel::measure(pyramid).unwrap().volume;
+    assert!(rel(got, 400.0 * 20.0 / 3.0) < 1e-6, "{got}");
+}
+
 /// #21216: a flat face of a body is a loft section, as it is Extrude's profile. The 20 mm square
 /// top of `Low` (z = 10) to the 10 mm square bottom of `High` (z = 30): a frustum of square
 /// sections, h/3 · (A₁ + A₂ + √(A₁A₂)) = 20/3 · (400 + 100 + 200). The section follows its face:

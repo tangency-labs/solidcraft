@@ -260,9 +260,12 @@ pub(crate) fn loft_to_point_plan(plane: &Plane, lp: &Loop2, apex: Vec3) -> Resul
 
 /// (#15860) A loft through the closed planar `sections`, in order, closing at `apex` past the
 /// last (a point section after them): the sections are matched as a plain loft matches them,
-/// and each wall runs through its piece of every section to the apex. The first section is the
-/// base, wound so its normal points away from the apex; the walls are named after its pieces.
-pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], apex: Vec3) -> Result<Body> {
+/// `joins` (as a joined loft's, empty for none) saying which segments go on with the drawn curve
+/// of the one before, so each drawn curve is one wall, as in a plain loft (#17014); each wall
+/// runs through its piece of every section to the apex. The first section is the base, kept as
+/// it is wound: the solid is oriented whichever side of it the apex lies on, and its walls are
+/// named after the base's segments.
+pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex: Vec3) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "loft_sections_to_point");
     let Some((plane, _)) = sections.first() else {
         return Err(KernelError::Invalid("loft to a point: no section".into()));
@@ -270,8 +273,11 @@ pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], apex: Vec3) -> Result
     if !apex.is_finite() || sections.iter().any(|(_, lp)| lp.segs.is_empty() || lp.segs.len() > 10_000) {
         return Err(KernelError::Invalid("loft to a point: bad section or apex".into()));
     }
+    // an apex in the base's plane is refused here, with its reason; the side it lies on is
+    // no matter, as solidcore orients the stitched solid
     apex_above(plane, apex)?;
-    let (mut pieces, first) = crate::build::loft_plan(sections)?;
+    let joins = joins.contains(&true).then_some(joins);
+    let (mut pieces, first) = crate::build::loft_plan_joined(sections, joins)?;
     if first != 0 {
         // the plan runs from the section given last: back to the order given
         pieces.reverse();

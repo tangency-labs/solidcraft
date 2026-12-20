@@ -3132,15 +3132,21 @@ mod imp {
     }
 
     /// (#15860) A loft through the planar `sections` (matched to one piece count, the first its
-    /// base) closing at `apex` past the last: each wall skinned through its piece of every section
-    /// and shrunk onto the apex ([`Brep::loft_to_point_through`]), the rows placed along the loft
+    /// base) closing at `apex` past the last: each wall skinned through its piece of every section,
+    /// or its run of pieces of one drawn curve ([`Piece::joins_previous`], as [`loft_joined`] skins
+    /// it), and shrunk onto the apex ([`Brep::loft_to_point_through`]), the rows placed along the loft
     /// in proportion to the distance from each section's centre to the next and from the last to
     /// the apex. Named as [`loft_to_point`], after the base's pieces.
     pub(crate) fn loft_sections_to_point(sections: &[(Plane, Vec<Piece>)], apex: Vec3) -> Result<Body> {
         let Some((plane, base)) = sections.first() else {
             return Err(KernelError::Invalid("a loft to a point needs a section".into()));
         };
-        let rows = sections.iter().map(|(pl, pieces)| curves(pl, pieces)).collect::<Result<Vec<_>>>()?;
+        // each run of one drawn curve one curve of its row, as a joined loft skins it (#17014)
+        let rows = if base.iter().any(|x| x.joins_previous) {
+            loft_section_curves(sections, true)?
+        } else {
+            sections.iter().map(|(pl, pieces)| curves(pl, pieces)).collect::<Result<Vec<_>>>()?
+        };
         // each row given by its pieces' starts; solidcore places the rows along the loft
         let starts: Vec<Vec<[f64; 3]>> = sections.iter().map(|(pl, pieces)| pieces.iter().map(|x| p(pl.to_world(x.seg.start()))).collect()).collect();
         let along = solidcore_ops::sweep::loft_row_params(&starts, p(apex))

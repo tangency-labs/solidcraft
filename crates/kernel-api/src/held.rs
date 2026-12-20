@@ -1482,6 +1482,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
     fn loft_sections_to_point(
         &self,
         _sections: &[(crate::Plane, crate::Loop2)],
+        _joins: &[bool],
         _apex: crate::Vec3,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None

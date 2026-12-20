@@ -13889,6 +13889,9 @@ fn loft_sections_to_point(
         return Err(DocError::Invalid("not supported yet: a tangent tip on a loft of three or more sections".into()));
     }
     let mut secs = Vec::new();
+    // which segments go on with the drawn curve of the one before, section after section, as a
+    // loft between sections takes them (#17014)
+    let mut joins: Vec<bool> = Vec::new();
     let mut base = None;
     for sec in profiles {
         let ss = require_sketch(doc, st, sec.sketch.0, "sketch")?;
@@ -13896,6 +13899,7 @@ fn loft_sections_to_point(
         let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, &sec.profiles)?);
         let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
         refuse_loft_holes(r)?;
+        joins.extend(surface::section_joins(&ss, &r.outer.segs));
         secs.push((ss.plane, r.outer.clone()));
         if base.is_none() {
             base = Some((ss.clone(), r.clone()));
@@ -13906,7 +13910,7 @@ fn loft_sections_to_point(
     let id = pt.point.as_deref().unwrap_or_default();
     let q = ps.sketch.point_by_ref(id).ok_or_else(|| DocError::Unknown(format!("point `{id}` in {}", ps.name)))?;
     let apex = ps.plane.to_world(q.pos);
-    let body = kernel::loft_sections_to_point(&secs, apex)?;
+    let body = kernel::loft_sections_to_point(&secs, &joins, apex)?;
     let Some((ss, r)) = base else { return Err(DocError::Invalid("a loft to a point needs a profile".into())) };
     Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(&r)).tool(body, None)])
 }

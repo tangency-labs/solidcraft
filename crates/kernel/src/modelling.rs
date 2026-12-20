@@ -1057,20 +1057,21 @@ pub fn loft_to_point(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
 
 /// A loft through two or more closed planar `sections`, in order, closing at `apex` past the
 /// last (#15860): the sections matched as [`loft`] matches them, each wall through its piece of
-/// every section on to the apex.
+/// every section on to the apex; `joins` (empty for none) say which segments go on with the drawn
+/// curve of the one before, as a joined loft's, so each drawn curve is one wall.
 ///
 /// # Errors
 /// As [`loft`] and [`loft_to_point`]: sections it cannot pair, an apex on the first section's
 /// plane, sections and the apex not apart from one another.
-pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], apex: Vec3) -> Result<Body> {
+pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex: Vec3) -> Result<Body> {
     let op = OpKind::Loft;
     // the route's kernel is asked first, as for every loft, so a strict route refuses solidcore's
     // answer and a fallback is counted (#34991 review)
-    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.loft_sections_to_point(sections, apex)) {
+    if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.loft_sections_to_point(sections, joins, apex)) {
         return made.and_then(adopt::made_from_nothing);
     }
     match which(op) {
-        Which::Solidcore => crate::held_kernel::reran(op.name(), || solidcraft_kernel_solidcore::loft_sections_to_point(sections, apex)),
+        Which::Solidcore => crate::held_kernel::reran(op.name(), || solidcraft_kernel_solidcore::loft_sections_to_point(sections, joins, apex)),
     }
 }
 
