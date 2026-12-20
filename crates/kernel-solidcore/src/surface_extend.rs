@@ -441,7 +441,8 @@ fn continued(
     }
     if !along.is_empty() && !free.is_empty() {
         return Err(KernelError::Invalid(
-            "not supported yet: one side running on along an edge of the face next to it and another running on free past a corner (extend them one at a time)".into(),
+            "not supported yet: one side running on along an edge of the face next to it and another running on free past a corner (extend them one at a time)"
+                .into(),
         ));
     }
     let distances = if has_corner(r, &grow)? { corner_distances(body, r, &grow, distance, mode)? } else { BTreeMap::new() };
@@ -1186,20 +1187,34 @@ fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
             Err(_) => refused = true,
         }
     }
-    if refused {
+    // Where the split refuses too (its trims fail SMLib's check, as they do on a sheet that runs
+    // back through itself across the face's whole height), the meeting is read on a grid
+    // instead ([`sampled_meetings`]) below.
+    let mut split_refused = None;
+    let split = if refused {
         let tool = SplitTool::Face { body, face: 0 };
-        if let Some((split, _, _)) = crate::splitface::split_counted_if_crossed(piece, &[0], &tool)? {
-            let h = split.history().ok_or_else(|| failed("crossing", "the split has no history"))?;
-            let made: Vec<usize> = h
-                .edges
-                .iter()
-                .enumerate()
-                .filter(|(_, prov)| !prov.origins.iter().any(|o| matches!(o, crate::history::EdgeOrigin::Edge { .. })))
-                .map(|(i, _)| i)
-                .collect();
-            curve_points(&split, made.clone(), &mut points)?;
-            on_piece.push((split, made));
+        match crate::splitface::split_counted_if_crossed(piece, &[0], &tool) {
+            Ok(split) => split,
+            Err(e) if stopping(&e) => return Err(e),
+            Err(e) => {
+                split_refused = Some(e);
+                None
+            }
         }
+    } else {
+        None
+    };
+    if let Some((split, _, _)) = split {
+        let h = split.history().ok_or_else(|| failed("crossing", "the split has no history"))?;
+        let made: Vec<usize> = h
+            .edges
+            .iter()
+            .enumerate()
+            .filter(|(_, prov)| !prov.origins.iter().any(|o| matches!(o, crate::history::EdgeOrigin::Edge { .. })))
+            .map(|(i, _)| i)
+            .collect();
+        curve_points(&split, made.clone(), &mut points)?;
+        on_piece.push((split, made));
     }
     let tol = on_tolerance(piece, body);
     let mesh = || KernelError::Invalid("a mesh body has no faces to cross".into());
@@ -1215,6 +1230,9 @@ fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
     let mut crossings = Vec::new();
     for p in points {
         crossings.extend(solidcore_ops::Body::faces_cross_at(face, other, [p.x, p.y, p.z], tol, CROSSING_COS).map_err(ops_failed)?);
+    }
+    if split_refused.is_some() {
+        crossings.extend(sampled_meetings(piece, other, face, &all_edges, clear, tol)?);
     }
     // A point of a meeting curve is dropped onto the piece's surface above; where that surface
     // passes through the point twice (its part on the face as it was, which a continuation on
@@ -1247,7 +1265,31 @@ fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
             return Ok(true);
         }
     }
-    Ok(false)
+    // A grid read that found no crossing proves none: the split's refusal still stands.
+    split_refused.map_or(Ok(false), Err)
+}
+
+/// Grid lines across [`sampled_meetings`]' piece each way.
+const MEETING_GRID: usize = 17;
+
+/// Where one-face `piece` (its face `other`) crosses face `face`, read on the piece's own
+/// surface with no imprint and no split, for where SMLib refuses both: solidcore's grid read
+/// ([`solidcore_ops::Body::crossings_on_grid`], on a [`MEETING_GRID`] grid of the piece's
+/// parameter box), clear of the face's body's edges `edges` by `clear`, normals apart by more
+/// than 1° ([`CROSSING_COS`]). The piece's normal there comes from its own parameters, not from
+/// a point dropped onto its surface, which a piece of a surface that curls back through the face
+/// carries twice ([`solidcore_ops::Body::edge_crosses_face_at_middle`]).
+fn sampled_meetings(
+    piece: &Body,
+    other: solidcore_ops::FaceIn<'_>,
+    face: solidcore_ops::FaceIn<'_>,
+    edges: &[usize],
+    clear: f64,
+    tolerance: f64,
+) -> Result<Vec<[f64; 3]>> {
+    let Some(f) = piece.record().faces.first() else { return Ok(Vec::new()) };
+    solidcore_ops::Body::crossings_on_grid(other, f.parameters(), f.domain, face, edges, clear, tolerance, CROSSING_COS, MEETING_GRID)
+        .map_err(|e| crate::body::ops_failure("reading where the extension meets the face", e))
 }
 
 /// The first face of `b` whose loops use record edge `e`.
@@ -2947,10 +2989,12 @@ mod tests {
     /// 45t(1 − t)² + 12t²(1 − t) + 4t³ = 4 at t ≈ 0.101, where y(t) = 36t²(1 − t) + 6t³ ≈ 0.34.
     /// So the run-off meets the face across the line (4, 0.34, z), about 5.66 below the edge.
     /// 3 mm on, it stops at y = 3, short of that line: checked, it builds as one face and says
-    /// nothing. 10 mm on, it reaches y = −4, through the face. The kernel cannot split the plane
-    /// piece along the spline face it crosses there (SMLib's split refuses its trims), so the
-    /// check cannot be made. The extension is built as asked and says that it was not checked:
-    /// never a silent pass. A crossing the check does read is refused ([`crossing_verdict`]).
+    /// nothing. 10 mm on, it reaches y = −4, through the face. SMLib neither imprints the plane
+    /// piece on the spline face there nor splits it along it (its trims fail the check), so the
+    /// crossing is read on the piece's own grid ([`sampled_meetings`]) and refused. Natural
+    /// continues the cubic past t = 1, which turns back too: 10 mm of arc on it reaches t ≈ 1.27
+    /// at (7.15, −3.42), past the span's own point (5.30, 0.80) at t ≈ 0.16, so it is refused at
+    /// 10, 15 and 20 mm as well.
     #[test]
     fn a_hooked_sheet_run_back_through_itself_is_never_passed_in_silence() {
         let v = Vec2::new;
@@ -2962,9 +3006,12 @@ mod tests {
         assert_eq!(short.face_count(), 1);
         assert!(notes.is_empty(), "{notes:?}");
         assert!((measure(&short).unwrap().bbox.min.y - 0.0).abs() < 1e-6, "{:?}", measure(&short).unwrap().bbox);
-        let (long, notes) = extend_surface_noted(&sheet, &[end], &tangent(10.0)).unwrap();
-        assert!((measure(&long).unwrap().bbox.min.y + 4.0).abs() < 1e-6, "{:?}", measure(&long).unwrap().bbox);
-        assert!(matches!(notes.as_slice(), [ExtendNote::SelfCrossingUnchecked { .. }]), "{notes:?}");
+        for mode in [ExtendMode::Tangent, ExtendMode::Natural] {
+            for d in [10.0, 15.0, 20.0] {
+                let e = extend_surface_noted(&sheet, &[end], &with(mode, ExtendLimit::Distance(d), true)).unwrap_err().to_string();
+                assert!(e.contains("run back through the face it extends"), "{mode:?} {d}: {e}");
+            }
+        }
     }
 
     /// The verdict on #34464's self-crossing read: a crossing is the typed refusal, none passes

@@ -387,14 +387,14 @@ pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: Kerne
     if let Some(w) = walls.into_iter().find(|w| builds(*w)) {
         let w = crate::blend::trimmed_mm(w);
         let why = shell_refusal_cause(failure);
-        return KernelError::Invalid(format!("shell: a wall of {t} mm does not fit: {why}; a wall of {w} mm builds"));
+        return KernelError::Invalid(format!("shell: the kernel refused a wall of {t} mm: {why}; a wall of {w} mm builds"));
     }
     match first {
         KernelError::Invalid(_) | KernelError::Failed(_) | KernelError::Wrapper { .. } | KernelError::WallFolds { .. }
             if matches!(failure, SmError::WallFolds { .. }) =>
         {
             KernelError::Invalid(format!(
-                "shell: a wall of {t} mm does not fit, and no thinner wall builds either, so the wall is not the obstacle: \
+                "shell: the kernel refused a wall of {t} mm, and no thinner wall builds either, so the wall is not the obstacle: \
              a face of the body curves too tightly to offset inwards, or the body has faces too small or too many to offset into a solid \
              (a curve cut as many tiny flat pieces, for example); round the tight bend or rebuild the body with smoother faces"
             ))
@@ -426,7 +426,9 @@ fn shell_refusal_cause(failure: &SmError) -> String {
             Why::EdgeVanishes => "an edge of the wall closes to nothing, where the wall is as thick as the part is there \
                                   (a thin crest or ridge, for example)"
                 .into(),
-            Why::LoopGapUncertified => "a gap in the outline of a face's offset cannot be bridged within tolerance".into(),
+            Why::LoopGapUncertified => {
+                "a bridge across a gap in the outline of a face's offset is not certified within tolerance; no largest wall is certified".into()
+            }
             Why::TangentGapUncertified => "where an open face is tangent to a round, an end of the step between them falls off its edge \
                                            (a hole or a boss that crosses the round's edge on the open face, for example)"
                 .into(),
