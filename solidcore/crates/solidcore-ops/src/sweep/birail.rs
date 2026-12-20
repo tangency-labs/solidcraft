@@ -1,6 +1,6 @@
 //! One profile swept along two rails: the kernel's
 //! [`solidcore::sweep::loft_rails::sweep_two_rails`] behind ops. An open profile, its ends on the
-//! rails' starts, placed at stations of the rails' common parameter with its ends on the rails,
+//! rails' ends, placed at stations of the rails' common parameter with its ends on the rails,
 //! skinned and certified within the caller's tolerance. Ops converts and checks shapes and maps
 //! the kernel's refusals as the railed loft's ([`super::railed`]); it computes no geometry.
 
@@ -22,7 +22,7 @@ use crate::{Error, Result};
 /// # Errors
 /// [`Error::Argument`] for a curve list refused; [`Error::RailPastTolerance`] where the
 /// certificate is not met within the kernel's default wires; the kernel's other refusals by
-/// their status (a closed profile, ends not on the rails' starts, rails starting the opposite
+/// their status (a closed profile, ends not on the rails' ends, rails leaving the profile the opposite
 /// ways or meeting, a tolerance not finite and positive); [`Error::Empty`].
 pub fn sweep_two_rails(
     profile: &[Curve],

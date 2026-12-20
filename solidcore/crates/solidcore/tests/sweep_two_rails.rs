@@ -179,6 +179,90 @@ fn a_curved_pair_keeps_the_profile_on_the_rails_within_the_bound() {
     edge_between(b, p(0.0, 20.0, 0.0), p(12.0, 20.0, 0.0));
 }
 
+/// How far `q` is from edge `e`'s curve.
+fn off(k: &Kernel, b: &Brep, e: EdgeId, q: Point3) -> f64 {
+    let c = b.edge(e).expect("edge").curve.as_ref().expect("curve");
+    curve_closest_point(k, c, q)
+        .expect("closest")
+        .closest
+        .distance
+}
+
+/// The cubic on `points` drawn the other way.
+fn backwards(points: [Point3; 4]) -> Curve {
+    let [a, b, c, d] = points;
+    cubic([d, c, b, a])
+}
+
+#[test]
+fn a_rail_drawn_towards_the_profile_sweeps_as_the_same_rail_drawn_away_from_it() {
+    // #35708: a rail is a curve between two points, and which of them is its start is how it
+    // was drawn. A rail ending on the profile is the same rail, so the sweep is the same sweep.
+    let mut k = Kernel::default();
+    // the exact strip, its second rail drawn from the far end back to the profile
+    let profile = line(p(0.0, 0.0, 0.0), p(10.0, 0.0, 0.0));
+    let r1 = line(p(0.0, 0.0, 0.0), p(0.0, 20.0, 0.0));
+    let r2 = line(p(10.0, 20.0, 0.0), p(10.0, 0.0, 0.0));
+    let made = sweep_two_rails(&mut k, &[&profile], [&r1, &r2], &opts(1e-6, RailFit::Scale))
+        .expect("swept with the second rail drawn backwards");
+    assert_eq!(made.bounds.len(), 2);
+    for b in &made.bounds {
+        assert!(*b <= 1e-9, "the strip is exact: {b}");
+    }
+    let b = &made.skin.brep;
+    let far = edge_between(b, p(0.0, 20.0, 0.0), p(10.0, 20.0, 0.0));
+    on_edge(&k, b, far, &[p(2.5, 20.0, 0.0), p(7.5, 20.0, 0.0)], 1e-9);
+
+    // the curved pair: a cubic drawn backwards has the mirrored parameter, so the stations are
+    // the same stations and the sweep takes as many wires, whichever rails are drawn backwards
+    let profile = bump();
+    let c1 = [
+        p(0.0, 0.0, 0.0),
+        p(0.0, 7.0, 1.0),
+        p(-1.0, 14.0, -1.0),
+        p(0.0, 20.0, 0.0),
+    ];
+    let c2 = [
+        p(10.0, 0.0, 0.0),
+        p(12.0, 7.0, 0.0),
+        p(13.0, 14.0, 1.0),
+        p(12.0, 20.0, 0.0),
+    ];
+    let tol = 1e-3;
+    let o = opts(tol, RailFit::Scale);
+    let forwards =
+        sweep_two_rails(&mut k, &[&profile], [&cubic(c1), &cubic(c2)], &o).expect("swept forwards");
+    let probes = [p(3.0, 20.0, 1.0), p(6.0, 20.0, 1.8), p(9.0, 21.0, 2.0)];
+    let far_forwards = edge_between(&forwards.skin.brep, p(0.0, 20.0, 0.0), p(12.0, 20.0, 0.0));
+    let from_forwards = probes.map(|q| off(&k, &forwards.skin.brep, far_forwards, q));
+    for (name, rails) in [
+        ("the first", [backwards(c1), cubic(c2)]),
+        ("the second", [cubic(c1), backwards(c2)]),
+        ("both", [backwards(c1), backwards(c2)]),
+        // and given in the other order
+        ("both, swapped", [backwards(c2), backwards(c1)]),
+    ] {
+        let [ra, rb] = &rails;
+        let made = sweep_two_rails(&mut k, &[&profile], [ra, rb], &o)
+            .unwrap_or_else(|e| panic!("{name} drawn backwards: {e:?}"));
+        assert_eq!(made.bounds.len(), 2, "{name}");
+        for b in &made.bounds {
+            assert!(*b <= tol, "{name}: {b}");
+        }
+        assert_eq!(made.wires, forwards.wires, "{name}");
+        let b = &made.skin.brep;
+        let far = edge_between(b, p(0.0, 20.0, 0.0), p(12.0, 20.0, 0.0));
+        // the far section is the forward sweep's: as far from each probe
+        for (probe, want) in probes.iter().zip(&from_forwards) {
+            let d = off(&k, b, far, *probe);
+            assert!(
+                (d - want).abs() <= 1e-9,
+                "{name}: {d} from {probe:?}, forwards {want}"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_closed_profile_is_refused() {
     let mut k = Kernel::default();
