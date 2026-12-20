@@ -4580,13 +4580,11 @@ pub fn raised_trim_bound(
     let reach = if within { tol } else { 0.0 };
     let over = [reach, f64::INFINITY];
     let CurveKind::Line(l) = trim.kind() else {
-        if !k.uncertified() && tol.is_finite() && tol >= 0.0 {
+        if within && !k.uncertified() && tol.is_finite() && tol >= 0.0 {
             if let Some(bound) = plane_affine_trim_bound_ref(b, eu, trim, tol)? {
                 if bound <= tol {
                     k.check_cancelled(OP)?;
-                    if within {
-                        k.work_counters.add_trim_deviation_bound();
-                    }
+                    k.work_counters.add_trim_deviation_bound();
                     return Ok(Some(bound));
                 }
             }
@@ -4613,7 +4611,7 @@ pub fn raised_trim_bound(
         // `tol` is alike to it, so the bisection may leap, [`trim_deviation_bound_with`])
         return trim_deviation_bound_with(k, b, eu, trim, tol, over, None, true, true);
     };
-    if tol.is_finite() && tol >= 0.0 {
+    if within && tol.is_finite() && tol >= 0.0 {
         if let Some(bound) = plane_affine_line_bound_ref(b, eu, l, tol)? {
             if bound <= tol {
                 k.check_cancelled(OP)?;
@@ -4645,7 +4643,7 @@ fn line_trim_bound(
     fit: f64,
     [enough, over]: [f64; 2],
 ) -> Result<Option<f64>> {
-    if fit.is_finite() && fit >= 0.0 && enough.is_finite() && enough >= 0.0 {
+    if fit.is_finite() && fit >= 0.0 && enough.is_finite() && enough > 0.0 {
         if let Some(bound) = plane_affine_line_bound_ref(b, eu, l, enough.min(over))? {
             if bound <= enough && bound <= over {
                 k.check_cancelled(OP)?;
@@ -5176,7 +5174,7 @@ fn trim_deviation_bound_with(
     any_within_enough: bool,
     leap: bool,
 ) -> Result<Option<f64>> {
-    if fit.is_finite() && fit >= 0.0 && enough.is_finite() && enough >= 0.0 {
+    if any_within_enough && fit.is_finite() && fit >= 0.0 && enough.is_finite() && enough >= 0.0 {
         if let Some(bound) = plane_affine_trim_bound_ref(b, eu, trim, enough.min(over))? {
             if bound <= enough && bound <= over {
                 k.check_cancelled(OP)?;

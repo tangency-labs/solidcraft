@@ -8770,7 +8770,8 @@ fn trim_gap_bound_with(
     if !(floor.is_finite() && floor >= 0.0) {
         return Ok(None);
     }
-    if enough.is_finite()
+    if any_within_enough
+        && enough.is_finite()
         && enough >= 0.0
         && matches!(uv.kind(), crate::curve::curve::CurveKind::BSpline(_))
     {
