@@ -1503,7 +1503,8 @@ pub struct MeasuredBody {
     /// The material's density; only for a body with a volume.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub density_g_cm3: Option<f64>,
-    /// Its mass (g); only for a body with a volume.
+    /// Its mass (g); only for a body with a volume, and 0 for one left out of the mass
+    /// (`body.mass`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mass_g: Option<f64>,
     /// True for a sheet metal body, whose counts are its own, with round holes as the design

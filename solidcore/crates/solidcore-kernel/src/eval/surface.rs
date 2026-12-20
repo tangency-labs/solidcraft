@@ -489,6 +489,23 @@ impl SurfaceEval {
         self.project_with(&uv::Starts::default(), p, near, accept)
     }
 
+    /// Whether the point at `uv` is the foot of `p` on the surface: `p` lies off it along the
+    /// normal there, the part of `p − S(uv)` in the tangent plane no longer than `reach`. A
+    /// projection onto a bounded surface ([`Self::project`]) of a point beyond its parameter box
+    /// lands on the box's boundary with `p` off to the side, which is no foot. `None` where the
+    /// point cannot be evaluated or the partials are parallel (no tangent plane).
+    pub fn is_foot(&self, uv: [f64; 2], p: Vec3, reach: f64) -> Option<bool> {
+        let (q, su, sv) = self.derivs(uv[0], uv[1])?;
+        let n = su.cross(sv);
+        let nn = n.dot(n);
+        if !(nn > 0.0) || !nn.is_finite() {
+            return None;
+        }
+        let d = p - q;
+        let sideways = d - n * (d.dot(n) / nn);
+        Some(sideways.length() <= reach)
+    }
+
     /// [`SurfaceEval::project`] with the search grid of a spline or revolution kept in `starts`
     /// ([`uv::project_with`]), which must serve this surface only.
     pub fn project_with(

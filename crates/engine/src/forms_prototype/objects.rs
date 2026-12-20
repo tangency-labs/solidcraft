@@ -96,6 +96,11 @@ impl Form {
     /// otherwise `definition` brings its own: none for a new Form, the current ones when the whole
     /// Form or its support moves.
     pub(super) fn adopt_definition(&mut self, mut definition: crate::doc::forms::Definition, checkpoint: bool, check: bool) -> Result<()> {
+        // Edit Face reads the face's net back from the cage by point number: a step that keeps
+        // the points (a whole-cage move or scale) keeps the session; one that changes them can't.
+        if self.edit_face.is_some() && definition.cage.points.len() != self.cage.points.len() {
+            return Err(error("Edit Face keeps the face's control net: move its points (drag, Smooth, Freeze), or Cancel"));
+        }
         let levels = definition.cage.preview_level(self.levels).map_err(error)?;
         definition.frozen = self.frozen_for(&definition, check)?;
         let mut candidate = Self::from_definition(definition, levels, self.editing_feature)?;
@@ -116,6 +121,7 @@ impl Form {
         candidate.finish_options = self.finish_options.clone();
         candidate.finish_revision = self.finish_revision;
         candidate.tool_original = self.tool_original.clone();
+        candidate.edit_face = self.edit_face.clone();
         candidate.revision = self.revision.wrapping_add(1);
         *self = candidate;
         Ok(())
