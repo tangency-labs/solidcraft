@@ -5467,7 +5467,10 @@ pub(super) fn export(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`options` applies to formats an exporter plugin writes"));
     }
     let format = match Format::from_name(named.unwrap_or(path)) {
-        Err(_) if named.is_none() && std::path::Path::new(path).extension().is_none_or(|e| e.is_empty()) => return Err(bad(cmd, no_extension(path))),
+        // A trailing separator names a folder: `Path::extension` skips it and reads `my.dir/` as `dir`.
+        Err(_) if named.is_none() && (path.ends_with(['/', '\\']) || std::path::Path::new(path).extension().is_none_or(|e| e.is_empty())) => {
+            return Err(bad(cmd, no_extension(path)));
+        }
         format => format?,
     };
     // The path's extension picks the OpenUSD encoding; a `format` naming another one is refused
@@ -6954,7 +6957,7 @@ mod tests {
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
         let mut wrong = Vec::new();
-        for path in ["part", "out/my.dir/part", "part.", "/"] {
+        for path in ["part", "out/my.dir/part", "out/my.dir/", "out\\my.dir\\", "part.", "/"] {
             let err = s.execute("file.export", &json!({"path": path})).unwrap_err().to_string();
             if !err.contains(&format!("`{path}` has no file extension")) || err.contains("unsupported format") {
                 wrong.push(format!("{path}: {err}"));
