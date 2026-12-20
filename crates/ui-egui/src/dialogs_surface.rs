@@ -1819,6 +1819,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 .filter_map(|x| if let Sel::Face { body, point, .. } = x { Some(json!({"body": body, "point": pt(*point)})) } else { None })
                 .collect();
             // One face as `face`, as before; several as `faces` (#34052).
+            let multi = faces.len() > 1;
             let mut p = match faces.as_slice() {
                 [] => return Err("pick the face to untrim".into()),
                 [face] => json!({"face": face}),
@@ -1826,6 +1827,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             };
             match holes {
                 0 => p["holes"] = json!("all"),
+                1 if multi => return Err("picked holes take one face: with several faces, take away every hole or none".into()),
                 1 => {
                     let picked: Vec<Value> = items(inputs, 1).edge_points().into_iter().map(pt).collect();
                     if picked.is_empty() {

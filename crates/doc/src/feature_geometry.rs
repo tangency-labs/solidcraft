@@ -184,7 +184,8 @@ impl FeatureKind {
     /// Chamfer, and an Untrim's faces. The point is named, and found again, on that body only.
     pub fn face_slot_body(&self, slot: usize) -> Option<&str> {
         match self {
-            FeatureKind::SurfaceUntrim { face, additional_faces, .. } => match slot.checked_sub(1) {
+            // Only with several faces: a one-face Untrim finds its face again as before.
+            FeatureKind::SurfaceUntrim { face, additional_faces, .. } if !additional_faces.is_empty() => match slot.checked_sub(1) {
                 None => Some(face.body.as_ref()),
                 Some(k) => additional_faces.get(k).map(|f| f.body.as_ref()),
             },

@@ -1446,15 +1446,18 @@ struct UntrimAsk {
 /// nothing of it is kept.
 fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&FaceAt], ask: &UntrimAsk, warning: &mut Option<String>) -> Result<()> {
     let several = picks.len() > 1;
-    // A face's failure, with several faces, says which face; a stop passes on as it is.
+    // A face's failure, with several faces, says which face, keeping its kind (a refusal stays a
+    // refusal, a failure a failure); a stop, a panic and any other error pass on as they are.
     let named = |pick: &FaceAt, e: DocError| -> DocError {
+        if !several {
+            return e;
+        }
+        let at = format!("Untrim: the face of `{}` at {}", pick.body, pick.point.0);
         match e {
-            e @ DocError::Kernel(kernel::KernelError::Stopped(_)) => e,
-            e if !several => e,
-            e => {
-                let why = e.to_string();
-                DocError::Invalid(format!("Untrim: the face of `{}` at {}: {}", pick.body, pick.point.0, why.trim_start_matches("Untrim: ")))
-            }
+            DocError::Kernel(kernel::KernelError::Invalid(why)) => DocError::Kernel(kernel::KernelError::Invalid(format!("{at}: {why}"))),
+            DocError::Kernel(kernel::KernelError::Failed(why)) => DocError::Kernel(kernel::KernelError::Failed(format!("{at}: {why}"))),
+            DocError::Invalid(why) => DocError::Invalid(format!("{at}: {}", why.trim_start_matches("Untrim: "))),
+            e => e,
         }
     };
     let find = |mb: &ModelBody, pick: &FaceAt| -> Result<usize> {
@@ -1515,22 +1518,46 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
                 }
             }
         }
+        // Each face is found again by the name it had before any was untrimmed (Untrim keeps a
+        // face's name), so a face grown over a later pick's point never takes that pick; by its
+        // point where the name doesn't name one face.
+        let names: Vec<String> = if kept.len() > 1 {
+            let all = crate::naming::face_names(mb);
+            kept.iter().map(|pick| find(mb, pick).ok().and_then(|fi| all.get(fi).cloned()).unwrap_or_default()).collect()
+        } else {
+            vec![String::new(); kept.len()]
+        };
         let mut current = mb.clone();
-        for pick in kept {
-            let fi = find(&current, pick).map_err(|e| named(pick, e))?;
+        for (pick, name) in kept.into_iter().zip(names) {
+            let by_name = if name.is_empty() {
+                None
+            } else {
+                let all = crate::naming::face_names(&current);
+                let mut on = all.iter().enumerate().filter(|(_, n)| **n == name).map(|(fi, _)| fi);
+                match (on.next(), on.next()) {
+                    (Some(fi), None) => Some(fi),
+                    _ => None,
+                }
+            };
+            let fi = match by_name {
+                Some(fi) => fi,
+                None => find(&current, pick).map_err(|e| named(pick, e))?,
+            };
             let made = one(&current, fi, pick, true).map_err(|e| named(pick, e))?;
             current = current.remade(made);
         }
         remade.push((*i, current));
     }
     // Copied out: new sheets made in this feature's frame, in pick order.
-    let made: Vec<Traced> = if copied.is_empty() {
+    let made: Vec<(usize, Traced)> = if copied.is_empty() {
         Vec::new()
     } else {
         from_shown(doc, st, f, ask.shown_pick, |st| {
             let mut seen: Vec<(&str, usize)> = Vec::new();
             let mut made = Vec::new();
-            for &pick in &copied {
+            // Each copy takes the name of its pick's place among the copies, so a repeat pick
+            // leaves the names after it where they were.
+            for (k, &pick) in copied.iter().enumerate() {
                 let mb = st.body(&pick.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", pick.body)))?;
                 let fi = find(mb, pick).map_err(|e| named(pick, e))?;
                 if seen.contains(&(pick.body.as_ref(), fi)) {
@@ -1538,7 +1565,7 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
                     continue;
                 }
                 seen.push((pick.body.as_ref(), fi));
-                made.push(one(mb, fi, pick, false).map_err(|e| named(pick, e))?);
+                made.push((k, one(mb, fi, pick, false).map_err(|e| named(pick, e))?));
             }
             Ok(made)
         })?
@@ -1548,7 +1575,7 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
             *slot = body;
         }
     }
-    for (k, made) in made.into_iter().enumerate() {
+    for (k, made) in made {
         let name = new_name(st, f, k);
         st.bodies.push(ModelBody::traced_new(name, made, f.id));
     }

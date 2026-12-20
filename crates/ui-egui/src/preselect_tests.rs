@@ -4597,6 +4597,12 @@ fn untrim_dialog_takes_several_faces_and_keeps_them_through_an_edit() {
     let (id, p) = apply_commands(&app, &d).unwrap().remove(0);
     assert!(p.get("face").is_none(), "{p}");
     assert_eq!(p["faces"], json!([{"body": "A", "point": [2.0, 2.0, 0.0]}, {"body": "B", "point": [2.0, 2.0, 30.0]}]), "{p}");
+    // Picked holes take one face.
+    if let Kind::Surface(crate::dialogs_surface::Surf::Untrim { holes, .. }) = &mut d.kind {
+        *holes = 1;
+    }
+    d.inputs[1].items = vec![Sel::Edge { body: "A".into(), index: 0, point: Vec3::new(0.0, 10.0, 0.0) }];
+    assert!(apply_commands(&app, &d).is_err(), "picked holes with two faces");
     app.session.execute(&id, &p).unwrap();
     let fid = app.session.doc.features.last().unwrap().id;
     let back = crate::dialogs::for_feature(&app, fid, None).unwrap();

@@ -6336,6 +6336,10 @@ mod tests {
             assert!((area(&s, name) - holed).abs() < holed * 1e-3, "{name}: {}", area(&s, name)); // (measured on meshes)
         }
         let before = s.doc.features.len();
+        let name_at = |s: &Session, body: &str, z: f64| {
+            solidcraft_doc::naming::face_name_at_body(s.model.state().body(body).unwrap(), cad_values::Vec3::new(2.0, 2.0, z)).unwrap()
+        };
+        let names = vec![name_at(&s, "A", 0.0), name_at(&s, "B", 30.0)];
         let faces = json!([{"body": "A", "point": [2, 2, 0]}, {"body": "B", "point": [2, 2, 30]}]);
         let reply = run(&mut s, "surface.untrim", json!({"faces": faces, "in_place": true}));
         assert!(reply["warning"].is_null(), "{reply}");
@@ -6349,7 +6353,8 @@ mod tests {
         let FeatureKind::SurfaceUntrim { face, additional_faces, .. } = &f.kind else { panic!("{:?}", f.kind) };
         assert_eq!((face.body.as_ref(), additional_faces.len()), ("A", 1));
         assert_eq!(additional_faces.first().map(|f| f.body.as_ref()), Some("B"));
-        assert!(f.face_names.len() == 2 && f.face_names.iter().all(|n| !n.is_empty()), "{:?}", f.face_names);
+        assert_eq!(f.face_names, names, "each face named on its own body");
+        assert_eq!(vec![name_at(&s, "A", 0.0), name_at(&s, "B", 30.0)], names, "the faces keep their names");
         let saved = serde_json::to_value(&f.kind).unwrap();
         assert_eq!((saved["face"]["body"].as_str(), saved["additional_faces"][0]["body"].as_str()), (Some("A"), Some("B")), "{saved}");
         run(&mut s, "edit.undo", json!({}));
@@ -6391,6 +6396,44 @@ mod tests {
         assert!((area(&s, "A") - holed).abs() < holed * 1e-3, "A stays: {}", area(&s, "A"));
         assert!((area(&s, "A copy") - 400.0).abs() < 1e-6, "{}", area(&s, "A copy"));
         assert!((area(&s, "Top") - 800.0).abs() < 1e-6, "{}", area(&s, "Top"));
+    }
+
+    /// Two faces of one sheet untrimmed where they are, one after the other: sheets A (x 0…20) and
+    /// B (x 20…40, the same square 20 along x), each 400 − 25π with its hole, stitched
+    /// into A along x = 20, untrimmed by one feature in place: A one body of the whole 40 · 20 =
+    /// 800, both faces keeping their names. Picked the other way round, the same.
+    #[test]
+    fn untrim_two_faces_of_one_sheet_in_place() {
+        for flip in [false, true] {
+            let mut s = Session::default();
+            square_sheet(&mut s, "A", 0.0, true);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SB"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [40, 20]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "SB", "body_name": "B"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "HB"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [30, 10], "diameter": 10}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.trim", json!({"body": "B", "curves": {"sketch": "HB"}, "keep": [22, 2, 0]}));
+            run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true}));
+            let st = s.world_state().unwrap();
+            assert_eq!((st.bodies.len(), st.body("A").unwrap().body.face_count()), (1, 2));
+            let holed = 2.0 * holed_square();
+            assert!((area(&s, "A") - holed).abs() < holed * 1e-3, "{}", area(&s, "A")); // (measured on meshes)
+            let name_at = |s: &Session, x: f64| {
+                solidcraft_doc::naming::face_name_at_body(s.model.state().body("A").unwrap(), cad_values::Vec3::new(x, 2.0, 0.0)).unwrap()
+            };
+            let names = [name_at(&s, 2.0), name_at(&s, 22.0)];
+            let mut faces = vec![json!({"body": "A", "point": [2, 2, 0]}), json!({"body": "A", "point": [22, 2, 0]})];
+            if flip {
+                faces.reverse();
+            }
+            run(&mut s, "surface.untrim", json!({"faces": faces, "in_place": true}));
+            let st = s.world_state().unwrap();
+            assert_eq!((st.bodies.len(), st.body("A").unwrap().body.face_count()), (1, 2), "flip {flip}");
+            assert!((area(&s, "A") - 800.0).abs() < 1e-6, "flip {flip}: {}", area(&s, "A"));
+            assert_eq!([name_at(&s, 2.0), name_at(&s, 22.0)], names, "flip {flip}");
+        }
     }
 
     /// Two picks on one face untrim it once and say so: two points on sheet A's face, in place,
