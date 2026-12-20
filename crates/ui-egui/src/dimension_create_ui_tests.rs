@@ -3025,6 +3025,23 @@ fn edit_dimensions_shows_an_extrudes_distance_to_drag_or_type() {
     assert_eq!(h.app.viewport.edit_feature, None);
 }
 
+/// A click on a value shown on the model opens its box with the value selected: typing replaces
+/// it rather than adding to it (T-7754).
+#[test]
+fn a_value_box_opened_on_the_model_selects_its_value() {
+    let (mut h, distance) = plate_values_shown();
+    for typed in ["8", "6"] {
+        let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+        h.step(&json!({"click": [text.x, text.y]})).unwrap();
+        h.frames(2);
+        assert!(crate::feature_dims::editing(), "a click on the value opens the box");
+        h.step(&json!({"text": typed})).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert_eq!(plate_height(&h), typed.parse::<f64>().unwrap(), "typing {typed} replaced the value, each time the box opens");
+    }
+}
+
 /// The Selection mode menu's "Show dimensions on click" row, ticked or not.
 fn dimensions_on_click_row(h: &Harness) -> crate::ui_kit::Item {
     crate::context_menu::items(&h.app, &crate::context_menu::Target::SelectionMode)
