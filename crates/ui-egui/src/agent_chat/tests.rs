@@ -12934,3 +12934,141 @@ fn persistence_unsaved_bucket_survives_autosaver_drop_and_close_suppresses_recre
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn resume_fallback_seeds_first_turn_with_plan_and_transcript_and_shows_notice() {
+    let (mut app, script, ctx) = app_with_script();
+    app.agent_chat.running_id = "antigravity".into();
+    app.agent_chat.push(Item::User {
+        text: "Build an ergonomic water bottle opener".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    app.agent_chat.push(Item::Plan(vec![("Sketch handle".into(), "completed".into()), ("Fillet grip".into(), "in_progress".into())]));
+    app.agent_chat.push(Item::Agent { thought: false, text: "Handle sketched with 28mm width.".into() });
+
+    // Backend reports native resume fell back to a fresh session.
+    app.agent_chat.on_event(Event::Resumed(backend::ResumeOutcome::Fallback("session expired".into())));
+    assert!(app.agent_chat.pending_resume_seed);
+    assert!(
+        app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: false } if text == tr!("ui.agent_chat_resumed_transcript"))),
+        "fallback should show a subtle non-error notice"
+    );
+
+    // First prompt carries hidden saved plan + recent transcript context.
+    send(&mut app, &ctx, "Now add 3mm fillets".into());
+    let prompts = script.prompts();
+    assert_eq!(prompts.len(), 1);
+    let first = match &prompts[0][0] {
+        PromptPart::Text(t) => t.as_str(),
+        other => panic!("expected text prompt, got {other:?}"),
+    };
+    assert!(first.contains("Saved plan:"), "{first}");
+    assert!(first.contains("Fillet grip"), "{first}");
+    assert!(first.contains("Build an ergonomic water bottle opener"), "{first}");
+    assert!(first.contains("Handle sketched with 28mm width."), "{first}");
+    assert!(first.contains("Now add 3mm fillets"), "{first}");
+    assert!(!app.agent_chat.pending_resume_seed, "seed note is injected once only");
+
+    // Second prompt after turn finishes must NOT repeat the seed block.
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    send(&mut app, &ctx, "Export STL".into());
+    let prompts = script.prompts();
+    assert_eq!(prompts.len(), 2);
+    let second = match &prompts[1][0] {
+        PromptPart::Text(t) => t.as_str(),
+        other => panic!("expected text prompt, got {other:?}"),
+    };
+    assert!(!second.contains("Saved plan:"), "must not repeat resume seed: {second}");
+    assert!(second.contains("Export STL"), "{second}");
+}
+
+#[test]
+fn resume_stale_design_guard_only_injects_note_when_design_changed() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-resume-fp-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let design_path = dir.join("bracket.sc").to_string_lossy().into_owned();
+
+    // 1. Save a conversation alongside a design's fingerprint and ACP session id.
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.store_root = Some(dir.join("store"));
+    app.session.path = Some(design_path.clone());
+    app.agent_chat.running_id = "antigravity".into();
+    app.agent_chat.on_event(Event::SessionId { id: "sess-neon-1".into(), cwd: "/work".into() });
+    app.agent_chat.push(Item::User {
+        text: "Check dimensions".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    app.agent_chat.saved_fingerprint = Some(design_fingerprint(&app.session.doc));
+    persist_active_now(&mut app);
+
+    // 2. Reopen with UNCHANGED design -> no stale-design note injected.
+    let mut unchanged = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    unchanged.agent_chat.store_root = Some(dir.join("store"));
+    unchanged.session.path = Some(design_path.clone());
+    restore_for_path(&mut unchanged, &design_path);
+    assert_eq!(unchanged.agent_chat.saved_session_id.as_deref(), Some("sess-neon-1"));
+    assert!(unchanged.agent_chat.check_stale_design);
+    let (script_same, ctx) = attach_script(&mut unchanged);
+    send(&mut unchanged, &ctx, "Looks good?".into());
+    let first_same = match &script_same.prompts()[0][0] {
+        PromptPart::Text(t) => t.clone(),
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert!(!first_same.contains("modified outside this conversation"), "unchanged design must not inject stale note: {first_same}");
+
+    // 3. Reopen with MODIFIED design (parameter added) -> stale-design note IS injected once.
+    let mut modified = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    modified.agent_chat.store_root = Some(dir.join("store"));
+    modified.session.path = Some(design_path.clone());
+    modified.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    restore_for_path(&mut modified, &design_path);
+    assert!(modified.agent_chat.check_stale_design);
+    let (script_mod, ctx) = attach_script(&mut modified);
+    send(&mut modified, &ctx, "Fillet the top edge".into());
+    let first_mod = match &script_mod.prompts()[0][0] {
+        PromptPart::Text(t) => t.clone(),
+        other => panic!("expected text, got {other:?}"),
+    };
+    assert!(first_mod.contains("modified outside this conversation"), "modified design must inject stale-CAD note: {first_mod}");
+    assert!(!modified.agent_chat.check_stale_design);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resume_api_history_extracts_user_assistant_and_change_summaries() {
+    let items = vec![
+        Item::User {
+            text: "Create a cylinder".into(),
+            image: false,
+            pictures: Vec::new(),
+            context: Context::default(),
+            files: vec!["dims.csv".into()],
+            quotes: Vec::new(),
+        },
+        Item::Agent { thought: true, text: "private reasoning".into() },
+        Item::Agent { thought: false, text: "Created the 20mm cylinder.".into() },
+        Item::Changes {
+            steps: 1,
+            summary: vec!["Added Extrude 1".into()],
+            features: vec![1],
+            revision: Revision::of(&Arc::new(())),
+            history: Revision::of(&Arc::new(())),
+            undone: false,
+        },
+    ];
+    let turns = api_resume_history(&items, None);
+    assert_eq!(turns.len(), 3);
+    assert!(turns[0].user && turns[0].text.contains("Create a cylinder") && turns[0].text.contains("dims.csv"));
+    assert!(!turns[1].user && turns[1].text == "Created the 20mm cylinder.");
+    assert!(!turns[2].user && turns[2].text.contains("Added Extrude 1"));
+}

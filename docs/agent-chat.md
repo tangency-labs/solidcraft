@@ -247,7 +247,14 @@ design's path; unsaved designs under `agent-chat/unsaved/<recovery-id>/`; and th
 under `agent-chat/shared/`). Nothing is written beside your `.sc` file or inside it, so sharing a
 design never shares its chat. Reopening a design (or restarting after an app update) restores its
 conversation and draft automatically, with file-read permissions cleared until you attach paths
-again. **Save As** copies the active conversation to the new file while keeping the original file's
+again. The agent stays disconnected until you send a message, press **Connect**, or enable
+**Connect the last-used agent when SolidCraft starts**. When it reconnects, an ACP agent that
+advertises `session/load` reloads the saved session directly; if the agent does not support
+`session/load`, the session expired, or you switched agents, SolidCraft starts a fresh session
+seeded with the saved plan and recent conversation and shows a notice. API endpoints reload the
+saved conversation history directly. If the design changed outside the chat since the last turn,
+SolidCraft reminds the resumed agent to inspect the current design before referencing entity IDs.
+**Save As** copies the active conversation to the new file while keeping the original file's
 chat and archived history intact. Starting a **New chat** archives the current conversation; open
 **Chat history** in the Assistant header to reopen or delete previous chats for that design.
 
