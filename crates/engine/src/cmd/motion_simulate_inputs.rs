@@ -485,3 +485,49 @@ pub(super) fn limit_warnings(map: &Mapping, inputs: &Inputs, samples: &[dyn_::Sa
     }
     out
 }
+
+/// Joints that come apart by more than this (mm, or rad on an angle) in a run are reported.
+const TORN_TOLERANCE: f64 = 1e-2;
+
+/// The joints' names whose values a drive imposes, as "`A`, `B`"; empty without drives.
+fn drive_names(map: &Mapping, inputs: &Inputs) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for t in &inputs.drives {
+        let name = format!("`{}`", name_of(map, t.id));
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    names.join(", ")
+}
+
+/// What to add to a failed run's message when drives were in it: a drive that asks a closed loop
+/// for more than it can reach makes the equations unsolvable. Empty without drives.
+pub(super) fn drive_hint(map: &Mapping, inputs: &Inputs) -> String {
+    if inputs.drives.is_empty() {
+        return String::new();
+    }
+    format!(
+        " (a drive on {} may ask a closed loop for more than it can reach: joint.drive to the value it reaches names the joint that cannot follow)",
+        drive_names(map, inputs)
+    )
+}
+
+/// A warning when the joints came apart in the run, so its later poses are no real motion: the
+/// time it began, how far they came apart, and the drives that were in the run.
+pub(super) fn torn_warning(map: &Mapping, inputs: &Inputs, samples: &[dyn_::Sample]) -> Option<String> {
+    let first = samples.iter().find(|s| s.constraint_error > TORN_TOLERANCE)?;
+    let worst = samples.iter().map(|s| s.constraint_error).fold(0.0, f64::max);
+    let by = if inputs.drives.is_empty() {
+        String::new()
+    } else {
+        format!(
+            ": a drive on {} may ask a closed loop for more than it can reach (joint.drive to the value it reaches names the joint that cannot follow)",
+            drive_names(map, inputs)
+        )
+    };
+    Some(format!(
+        "the joints came apart from t = {:.4} s, by up to {worst:.3} mm or rad, so the poses after that are not a real motion{by}",
+        first.time
+    ))
+}
