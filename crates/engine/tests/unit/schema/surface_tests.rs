@@ -130,9 +130,9 @@ fn the_contracts_refuse_null_and_empty_where_the_handlers_do() {
         ("surface.thicken", json!({"bodies": [], "thickness": 1}), "`bodies` must list bodies"),
         ("surface.offset", json!({"faces": null, "distance": 1}), "`faces` must list points on the faces to offset"),
         ("surface.untrim", json!({"face": null}), "`face.body` must name a body"),
-        ("surface.untrim", json!({"faces": null}), crate::schema::surface::UNTRIM_FACES_FORM),
-        ("surface.untrim", json!({"faces": []}), crate::schema::surface::UNTRIM_FACES_FORM),
-        ("surface.untrim", json!({"face": [plate_top()]}), crate::schema::surface::UNTRIM_FACE_LIST),
+        ("surface.untrim", json!({"faces": null}), "`faces` must list 1 to 1000 faces, each {body, point}: a body's name and [x, y, z] on the face"),
+        ("surface.untrim", json!({"faces": []}), "`faces` must list 1 to 1000 faces, each {body, point}: a body's name and [x, y, z] on the face"),
+        ("surface.untrim", json!({"face": [plate_top()]}), "`face` takes one {body, point}: give several faces as `faces`"),
     ] {
         let messages: Vec<String> = crate::schema::issues(id, &p).into_iter().map(|i| i.message).collect();
         assert_eq!(messages, [message], "{id} {p}");
