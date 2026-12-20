@@ -3642,13 +3642,14 @@ fn check_corner_curves(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
     if str_(p, "point").is_some() {
         return Ok(());
     }
+    // 3D and linked curves have their own refusals, whichever side they are on: both ids are
+    // looked at before either is called missing.
+    if ["a", "b"].into_iter().filter_map(|key| str_(p, key)).any(|id| sk.is_spatial_corner_curve(id)) {
+        return Ok(());
+    }
     let mut found = Vec::new();
     for key in ["a", "b"] {
         if let Some(id) = str_(p, key) {
-            // 3D and linked curves have their own refusals.
-            if sk.is_spatial_corner_curve(id) {
-                return Ok(());
-            }
             found.push(sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?);
         }
     }
@@ -4599,7 +4600,9 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
     let corners = corner_list(p, cmd)?;
     let on_sheet = s.sheet_sketching();
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
+        // As a fillet does: a curve that is not there is named before a group refuses the corner.
         for q in &corners {
+            check_corner_curves(sk, q, cmd)?;
             refuse_group_corner(sk, q, cmd)?;
         }
         // A corner symmetric to another is cut with it (#18075).

@@ -1965,3 +1965,29 @@ fn a_corner_given_by_a_missing_or_repeated_curve_says_so() {
     }
     run(&mut s, "sketch.fillet", json!({"a": c[0], "b": c[1], "radius": 2}));
 }
+
+/// The refusal for a curve that is not there does not depend on which side it is given as, nor on
+/// the other side being a curve of a group (a group's corner refusal came first for a chamfer).
+#[test]
+fn an_unknown_curve_is_named_on_either_side_and_before_a_groups_refusal() {
+    let mut s = new_sketch();
+    run(
+        &mut s,
+        "sketch.insert_svg",
+        json!({"text": r#"<svg xmlns="http://www.w3.org/2000/svg" width="40mm" height="40mm" viewBox="0 0 40 40"><path d="M5 5 H35 V35 H5 Z"/></svg>"#, "group": true}),
+    );
+    let ids: Vec<String> = sk(&s).curves.iter().map(|c| c.id.clone()).collect();
+    assert!(ids.len() >= 2, "{ids:?}");
+    let before = s.doc.to_json();
+    for command in ["sketch.fillet", "sketch.chamfer.equal_distance"] {
+        let size = if command == "sketch.fillet" { json!({"radius": 2}) } else { json!({"distance": 2}) };
+        for (a, b) in [(ids[0].as_str(), "l99"), ("l99", ids[1].as_str())] {
+            let mut p = size.clone();
+            p["a"] = json!(a);
+            p["b"] = json!(b);
+            let e = s.execute(command, &p).unwrap_err().to_string();
+            assert!(e.contains("unknown curve `l99`"), "{command} {a} {b}: {e}");
+        }
+        assert_eq!(s.doc.to_json(), before, "{command}: a refusal changes nothing");
+    }
+}
