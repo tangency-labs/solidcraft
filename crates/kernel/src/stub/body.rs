@@ -2122,6 +2122,37 @@ pub fn encode_native_body(_body: &Body) -> Result<Vec<u8>> {
     refused("encoding a body")
 }
 
+/// What a body's encoding is written from, as the solidcore build's `EncodedIdentity`: in the
+/// stub build, which encodes no body, the body held.
+#[derive(Clone, Debug)]
+pub struct EncodedIdentity(WeakBodyIdentity, usize);
+
+impl EncodedIdentity {
+    /// Whether `body` is the body this identity came from.
+    #[must_use]
+    pub fn matches(&self, body: &Body) -> bool {
+        self.0.matches(body)
+    }
+
+    /// Whether the body this identity came from is still alive anywhere.
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.0.is_alive()
+    }
+
+    /// The body's [`Body::solid_id`] when the identity was taken.
+    #[must_use]
+    pub fn bucket(&self) -> usize {
+        self.1
+    }
+}
+
+/// The [`EncodedIdentity`] of `body`.
+#[must_use]
+pub fn encoded_identity(body: &Body) -> EncodedIdentity {
+    EncodedIdentity(body.weak_identity(), body.solid_id())
+}
+
 /// A coarse mesh of `body` (finer with `detail`, 1-8) charged to `remaining` triangles.
 ///
 /// # Errors

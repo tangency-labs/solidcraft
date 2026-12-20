@@ -398,13 +398,16 @@ mod surface_ops;
 #[cfg(feature = "solidcore")]
 pub use surface_ops::{
     blend_between, copy_faces, extend, extend_surface, extend_surface_growing_target, extend_surface_noted, morph_surface, patch_edges,
-    patch_edges_on_face, remove_faces, reverse_faces, stitch, unstitch,
+    patch_edges_on_face, remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance, unstitch,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;
 pub mod tessellate;
 pub mod threads;
 pub mod topology;
+/// T-splines: cages built, read, split and merged, and their sheets, by the kernel that runs the
+/// call.
+pub mod tspline;
 pub mod validity;
 
 pub use axes::{

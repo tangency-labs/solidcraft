@@ -409,6 +409,7 @@ pub const DOCUMENTED: &[&str] = &[
     "surface.sweep",
     "surface.thicken",
     "surface.trim",
+    "surface.tspline",
     "surface.unstitch",
     "surface.untrim",
     "timeline.compute_all",
