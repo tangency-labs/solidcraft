@@ -116,16 +116,25 @@ fn a_form_opens_form_mode_and_finish_makes_a_solid() {
         "Form mode keeps the other tabs, as a sketch does: {tabs:?}"
     );
     assert!(h.app.shell.browser.is_some() && h.app.shell.history.is_some(), "the browser and timeline stay shown");
-    let view = h.app.viewport.rect.unwrap();
-    let panel = h.app.shell.workspace_panels.get("forms:panel").copied().unwrap();
-    assert!(
-        panel.left() >= view.right() - 1.0 && panel.top() > view.top(),
-        "the Form panel is beside the view, below the ribbon: {panel:?} {view:?}"
-    );
+    // Form's rows are in the same options card a sketch's are, titled with the Form, with Cancel
+    // and Finish at its foot.
+    let card = crate::scenario::rect_of("sketch_palette:outer").expect("the options card is shown");
+    let ribbon = crate::scenario::rect_of("ribbon:card").unwrap();
     let history = h.app.shell.history.unwrap();
-    assert!(panel.bottom() <= history.top() + 1.0, "the Form panel ends above the timeline: {panel:?} {history:?}");
+    assert!(card.top() >= ribbon.bottom() - 1.0 && card.bottom() <= history.top() + 1.0, "{card:?} {ribbon:?} {history:?}");
+    for handle in ["forms_pick_vertex", "forms_finish", "forms_cancel"] {
+        assert!(card.contains(crate::scenario::handle_at(handle).unwrap()), "{handle} is in the card");
+    }
     assert!(crate::toolbar::contextual_tab(&h.app, FORM_TAB));
-    for id in ["form.prototype.insert_edge", "form.prototype.weld", "form.prototype.commit", "form.prototype.close"] {
+    for id in [
+        "form.surface",
+        "form.pipe",
+        "form.prototype.insert_edge",
+        "form.prototype.weld",
+        "form.prototype.validate",
+        "form.prototype.commit",
+        "form.prototype.close",
+    ] {
         assert!(crate::scenario::handle_at(&format!("button:{id}")).is_some(), "{id} is in the header");
     }
 
@@ -191,6 +200,10 @@ fn open_from_far_face(h: &mut Harness, body: &str, form: u64) -> serde_json::Val
     assert!(h.app.edit_feature_of_face(body, face, point), "the face opens an editor");
     h.frames(3);
     assert_eq!(h.app.session.forms_prototype.as_ref().and_then(|f| f.editing_feature), Some(form), "the original Form is open");
+    assert!(
+        h.app.session.selection.contains(&solidcraft_engine::Sel::Feature { id: form }),
+        "the Form being edited is picked out in the browser and timeline, as an open sketch is"
+    );
     assert_eq!(open(&h.app).map(|env| env.tab()), Some(FORM_TAB));
     for _ in 0..600 {
         let context = &crate::forms_prototype::inspect(&h.app)["context"];
@@ -248,5 +261,48 @@ fn a_form_combined_as_a_tool_into_another_body_is_ghosted() {
     assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
     let context = open_from_far_face(&mut h, "Tab", form);
     assert_ghost_is_the_finished_part(&context);
+    crate::test_support::click(&mut h, "button:form.prototype.close");
+}
+
+/// Form mode's panel is the compact, sketch-like one by default: Finish and Cancel, the
+/// selection filter and the active tool's options. Making the Form and checking its CAD are on
+/// the FORM tab, not in the panel.
+#[test]
+fn form_mode_panel_is_slim_like_a_sketch() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":0})).unwrap();
+    crate::forms_prototype::opened(&mut h.app);
+    h.frames(3);
+    let shown = crate::scenario::handle_at;
+    assert!(shown("forms_finish").is_some() && shown("forms_cancel").is_some() && shown("forms_pick_vertex").is_some());
+    assert!(shown("forms_create_primitive").is_none() && shown("forms_create_surface").is_none() && shown("forms_create_pipe").is_none());
+    assert!(shown("forms_check_cad").is_none(), "Check Form CAD is on the FORM tab");
+    assert!(shown("button:form.prototype.validate").is_some() && shown("button:form.surface").is_some());
+    crate::test_support::click(&mut h, "button:form.prototype.close");
+}
+
+/// The FORM tab's Check runs the same CAD check the card's old Check button ran, on the
+/// background worker, and its report reaches `ui.inspect` (the browser smoke test clicks it).
+#[test]
+fn form_tab_check_runs_the_cad_check() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("form.prototype.create", json!({"primitive":"face","segments":[1,1,1],"levels":0})).unwrap();
+    crate::forms_prototype::opened(&mut h.app);
+    h.frames(3);
+    crate::test_support::click(&mut h, "button:form.prototype.validate");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let diagnostics = loop {
+        h.frames(1);
+        let diagnostics = crate::forms_prototype::inspect(&h.app)["diagnostics"].clone();
+        if !diagnostics["pending"].as_bool().unwrap() && (!diagnostics["report"].is_null() || !diagnostics["error"].is_null()) {
+            break diagnostics;
+        }
+        assert!(std::time::Instant::now() < deadline, "the CAD check did not settle: {diagnostics}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    assert!(diagnostics["error"].is_null(), "{diagnostics}");
+    assert_eq!(diagnostics["report"]["stage"], "complete", "{diagnostics}");
     crate::test_support::click(&mut h, "button:form.prototype.close");
 }

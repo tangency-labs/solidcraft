@@ -231,8 +231,8 @@ pub struct EdgeWeld {
 /// Something about an edge weld the user should know, though it builds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EdgeNotice {
-    /// The path turns a corner (the seam's notice).
-    Path(SeamNotice),
+    /// The path turns a corner (the seam's notice), and how the cap was built round it.
+    Path(SeamNotice, EdgeCorner),
     /// The plates' ends lie `by` apart; the cap stands on the lowest and fills the step. `outside`
     /// names the standard whose limit the step passes.
     Step { by: f64, outside: Option<&'static str> },
@@ -384,7 +384,7 @@ pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], corner: EdgeCorne
         1 => bodies.remove(0),
         _ => solidcraft_kernel::union_all(&bodies.iter().collect::<Vec<_>>())?,
     };
-    Ok(Edge { body, notices: turns.into_iter().map(EdgeNotice::Path).collect() })
+    Ok(Edge { body, notices: turns.into_iter().map(|t| EdgeNotice::Path(t, corner)).collect() })
 }
 
 /// Edge welds on `legs` that run on from one to the next over a fold of the parts (an edge's end
