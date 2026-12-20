@@ -201,8 +201,11 @@ fn cylinder_trims(k: &Kernel, b: &Brep) -> Vec<TrimFit> {
             let Some(trim) = eu1::uv_trim_curve_pointer(b, eu).unwrap() else {
                 continue;
             };
-            let CurveKind::BSpline(bs) = trim.kind() else {
-                panic!("{e:?}: the trim is not a B-spline");
+            // a natural side of the cylinder's rectangle keeps its exact UV line
+            let (degree, rational) = match trim.kind() {
+                CurveKind::BSpline(bs) => (bs.degree().unwrap(), bs.is_rational().unwrap()),
+                CurveKind::Line(_) => (1, false),
+                _ => panic!("{e:?}: the trim is neither a B-spline nor a line"),
             };
             let tiv = trim.natural_interval();
             let mut same_param = 0.0_f64;
@@ -216,8 +219,8 @@ fn cylinder_trims(k: &Kernel, b: &Brep) -> Vec<TrimFit> {
             }
             fits.push(TrimFit {
                 edge: e,
-                degree: bs.degree().unwrap(),
-                rational: bs.is_rational().unwrap(),
+                degree,
+                rational,
                 same_param,
             });
         }
