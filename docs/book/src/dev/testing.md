@@ -71,8 +71,12 @@ area instead of one binary per file:
 - **A new test source file in `tests/`** is not a new Cargo test target: register it with a sorted
   `#[path = "..."] mod <name>;` declaration in the existing area binary (`tests/integration.rs`,
   `solidcore/crates/solidcore/tests/<area>/main.rs`, or `solidcore/crates/solidcore-ops/tests/ops/main.rs`).
-  Because `autotests = false` skips unregistered files, `every_test_file_is_built` fails until each
-  `tests/*.rs` file is mounted in an area binary or listed as a `[[test]]` target.
+  Because `autotests = false` skips unregistered files, each of those five crates defines an
+  `every_test_file_is_built` test (`crates/engine/tests/integration.rs`,
+  `crates/ui-egui/tests/integration.rs`, `apps/solidcraft-cli/tests/integration.rs`,
+  `solidcore/crates/solidcore/tests/topology/main.rs`, and
+  `solidcore/crates/solidcore-ops/tests/ops/main.rs`) that fails until each `tests/*.rs` file is
+  mounted in an area binary or listed as a `[[test]]` target.
 - **A new `[[test]]` target in `Cargo.toml`** creates a separate compiled and linked test binary.
   Reserve it for tests that need process-level isolation (such as a process-wide panic hook in
   `panic_fuzz` or process-wide `session::set_fixes` in `solidcore-ops`, checked by

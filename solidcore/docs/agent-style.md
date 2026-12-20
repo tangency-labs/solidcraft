@@ -137,12 +137,14 @@ cargo test -p solidcore-failure --lib -- --list
 cargo test -p solidcore-failure --lib remedy::tests::
 cargo test -p solidcore-failure --lib
 
-# 3. Area binary discovery, focused module run, and full area + registration check:
+# 3. Area binary discovery, focused module run, full area run, and registration check:
 #    each `#[path]` file prefixes its test names with `<file>::`.
 cargo test -p solidcore --test blend -- --list
 cargo test -p solidcore --test blend fillet_session::
+cargo test -p solidcore --test blend
 cargo test -p solidcore --test topology every_test_file_is_built
 cargo test -p solidcore-ops --test ops blend::
+cargo test -p solidcore-ops --test ops
 ```
 
 ### File header

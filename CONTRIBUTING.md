@@ -271,8 +271,11 @@ once per file. Put a small regression test in its area's existing test file rath
 per-bug file. When a focused test suite merits its own source file under `tests/`, register it with
 a sorted `#[path = "..."] mod <name>;` line in the existing area binary (`tests/integration.rs`,
 `solidcore/crates/solidcore/tests/<area>/main.rs`, or `solidcore/crates/solidcore-ops/tests/ops/main.rs`)
-instead of adding a new `[[test]]` Cargo target (`every_test_file_is_built` fails if a `tests/*.rs`
-file is left unregistered). Reserve new `[[test]]` targets for process-isolated tests (such as
+instead of adding a new `[[test]]` Cargo target (each of those five crates runs an
+`every_test_file_is_built` test — in `tests/integration.rs`,
+`solidcore/crates/solidcore/tests/topology/main.rs`, and
+`solidcore/crates/solidcore-ops/tests/ops/main.rs` — that fails if a `tests/*.rs` file is left
+unregistered). Reserve new `[[test]]` targets for process-isolated tests (such as
 `panic_fuzz` or `session::set_fixes` tests) or dedicated runners (`kernel_cases`), and filter a
 module with `--test <area> <module>::` (libtest matches substrings; confirm with `-- --list`).
 For splitting SolidCore implementation and unit-test modules within their layer, see
