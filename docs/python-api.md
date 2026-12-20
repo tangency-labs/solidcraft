@@ -66,7 +66,10 @@ arguments it prints the CLI's help. An MCP client takes it as command `uvx`, arg
 The package carries no binary. The client (the `solidcraft` command and `sc.session()` alike) runs,
 in this order:
 
-1. `SOLIDCRAFT_CLI`, when it is set;
+1. `SOLIDCRAFT_CLI`, when it is set. Setting `SOLIDCRAFT_CLI=package` (or `SOLIDCRAFT_CLI=pinned`)
+   skips `PATH` and installed apps and uses only this package's own bundled, cached, or downloaded
+   `solidcraft-cli` (pass a path with a separator such as `./package` to point to a file with that
+   name);
 2. the `solidcraft-cli` it downloaded earlier for its own version;
 3. a `solidcraft-cli` on `PATH` (an installed SolidCraft), when it is the same minor version or newer;
 4. the installed app's `solidcraft-cli`, the launcher that runs the app itself as the CLI
@@ -123,7 +126,12 @@ d.call("myplugin.entry", width=3)                   # any command by its id
   `export`, ...). `d.tool(name, **args)` reaches plugin tools, which are only known at run time.
 - `d.changes()` and `d.mark()`: new, changed and removed bodies with volume, bounding box and faces.
 - `sc.headless(design=...)`, `sc.connect("127.0.0.1:PORT")` (the running app, so a person can
-  watch), and `sc.session()`.
+  watch), and `sc.session()`. Pass `cli="pinned"` (or `cli="package"`) to `sc.headless()` or
+  `sc.connect()` to always run this package's own `solidcraft-cli` version, ignoring `PATH`,
+  installed apps, and `SOLIDCRAFT_CLI`.
+- `sc.find_cli(pinned=False)`: returns the path to the `solidcraft-cli` binary using the lookup
+  order above (downloading it once if needed). Pass `pinned=True` to always return this package's
+  own version so external tools can run the same binary.
 - `solidcraft-session serve` keeps one design across scripts. An agent runs each script as its own
   process, so without it every script would start empty. A script attached to it prints the change
   report when it ends.
@@ -143,7 +151,7 @@ later.
 python/
   pyproject.toml, README.md
   src/solidcraft/
-    __init__.py      sc.session(), headless(), connect(), find(), Session, errors
+    __init__.py      sc.session(), headless(), connect(), find(), find_cli(), Session, errors
     __main__.py      solidcraft-session serve | stop | status
     _mcp.py          a minimal MCP client over stdio to `solidcraft-cli mcp --structured`
     _daemon.py       the session daemon: one MCP server shared by scripts over loopback, with a token
