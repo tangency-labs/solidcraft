@@ -1104,7 +1104,9 @@ pub(crate) fn cancel_drag(app: &mut SolveApp) -> bool {
     let Some(mut panel) = app.tree.canvas_panel.clone() else { return false };
     let Some(drag) = panel.edit_drag.take() else { return false };
     // The drag folds its edits into one step, which holds the design from before the press:
-    // undoing it puts that back. The redo steps from before the press come back too.
+    // undoing it puts that back. The redo steps from before the press come back too. A step that
+    // is no longer on top (an Undo during the drag took it back) is left alone, and so is
+    // whatever is under it.
     if drag_step_on_top(&app.session.undo, &drag) && app.run("edit.undo", json!({})).is_ok() {
         app.session.redo = drag.redo;
     }
@@ -1196,7 +1198,7 @@ pub(crate) fn drag(app: &mut SolveApp, proj: &Proj, screen: Option<Pos2>, presse
                 panel.edit_drag = Some(crate::browser::CanvasEditDrag {
                     kind,
                     start: app.session.doc.clone(),
-                    stepped: false,
+                    step: None,
                     redo: app.session.redo.clone(),
                     pointer: [local.x, local.y],
                     center: [c.center.x, c.center.y],
@@ -1212,7 +1214,7 @@ pub(crate) fn drag(app: &mut SolveApp, proj: &Proj, screen: Option<Pos2>, presse
             panel.edit_drag = Some(crate::browser::CanvasEditDrag {
                 kind,
                 start: app.session.doc.clone(),
-                stepped: false,
+                step: None,
                 redo: app.session.redo.clone(),
                 pointer: [local.x, local.y],
                 center: [c.center.x, c.center.y],
@@ -1223,6 +1225,14 @@ pub(crate) fn drag(app: &mut SolveApp, proj: &Proj, screen: Option<Pos2>, presse
         }
     }
     let Some(drag) = panel.edit_drag.as_ref() else { return false };
+    if drag.step.is_some() && !drag_step_on_top(&app.session.undo, drag) {
+        // The drag's step is gone from the top (an Undo during the drag took it back): the drag
+        // ends, so the rest of it never edits inside the step of the edit made before it.
+        panel.edit_drag = None;
+        panel.depth = app.session.undo.len();
+        app.tree.canvas_panel = Some(panel);
+        return true;
+    }
     let start = Vec2::new(drag.pointer[0], drag.pointer[1]);
     let centre = Vec2::new(drag.center[0], drag.center[1]);
     let mut params = json!({"canvas": c.id});
@@ -1307,17 +1317,18 @@ fn newest_step_holds(undo: &[solidcraft_engine::Snapshot], doc: &Arc<solidcraft_
 }
 
 /// Whether the drag's one undo step is the newest one, so undoing it puts back the design from
-/// before the press.
+/// before the press. Found by the history's length as well as the design: an earlier edit that
+/// left the design as it was holds the same design.
 fn drag_step_on_top(undo: &[solidcraft_engine::Snapshot], drag: &crate::browser::CanvasEditDrag) -> bool {
-    drag.stepped && newest_step_holds(undo, &drag.start)
+    drag.step == Some(undo.len()) && newest_step_holds(undo, &drag.start)
 }
 
 /// After a drag's edit (`ok` when it ran): the drag has its undo step once an edit changed the
 /// design and saved the design from before the press as the newest step.
 fn mark_stepped(app: &mut SolveApp, ok: bool) {
     let Some(drag) = app.tree.canvas_panel.as_mut().and_then(|p| p.edit_drag.as_mut()) else { return };
-    if ok && !drag.stepped && !Arc::ptr_eq(&app.session.doc, &drag.start) && newest_step_holds(&app.session.undo, &drag.start) {
-        drag.stepped = true;
+    if ok && drag.step.is_none() && !Arc::ptr_eq(&app.session.doc, &drag.start) && newest_step_holds(&app.session.undo, &drag.start) {
+        drag.step = Some(app.session.undo.len());
     }
 }
 
@@ -2937,6 +2948,47 @@ mod tests {
         h.app.run("edit.redo", json!({})).unwrap();
         let opacity = h.app.session.doc.canvases.iter().find(|c| c.id == id).unwrap().opacity;
         assert!((opacity - 0.3).abs() < 1e-9, "redo still brings back the opacity: {opacity}");
+    }
+
+    /// Undo during an image drag takes the drag back and ends it. The edit before the drag hides
+    /// a body, which leaves the design as it was, so its undo step holds the same design as the
+    /// drag's: the rest of the drag (more moves and the release, or Esc) must not take that step
+    /// for its own. No step is added, and the next undo only shows the body again.
+    #[test]
+    fn undo_during_a_canvas_drag_leaves_the_edit_before_it_alone() {
+        for esc in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 200, 0]})).unwrap();
+            let id = canvas(&mut h);
+            let (design, shown_before) = (h.app.session.doc.clone(), h.app.session.visibility.clone());
+            h.app.run("browser.visibility", json!({"items": ["Body1"], "visible": false})).unwrap();
+            assert!(std::sync::Arc::ptr_eq(&design, &h.app.session.doc), "hiding leaves the design as it was");
+            assert_ne!(h.app.session.visibility, shown_before, "the body is hidden");
+            let (_, _, a, b) = open_edit(&mut h, id);
+            let (before, undo) = (center(&h, id), h.app.session.undo.len());
+
+            hold_and_move(&mut h, a, b, 2);
+            assert!((center(&h, id) - before).length() > 1.0, "the drag moved the image");
+            assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!((center(&h, id) - before).length() < 1e-9, "the undo took the drag back");
+            // The pointer goes on moving with the button held, then Esc or the release.
+            for k in 1..=4 {
+                h.frame_with(vec![egui::Event::PointerMoved(b.lerp(a, k as f32 / 8.0))]);
+            }
+            if esc {
+                h.frame_with(escape());
+            }
+            h.frame_with(vec![button(b.lerp(a, 0.5), false)]);
+            h.frames(2);
+
+            assert!((center(&h, id) - before).length() < 1e-9, "esc {esc}: nothing moved the image after the undo");
+            assert_eq!(h.app.session.undo.len(), undo, "esc {esc}: no undo step was added after the undo");
+            assert!(h.app.tree.canvas_panel.as_ref().is_some_and(|p| p.edit_drag.is_none()), "esc {esc}: the drag ended, card open");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(h.app.session.visibility, shown_before, "esc {esc}: the next undo shows the body again");
+            assert!((center(&h, id) - before).length() < 1e-9, "esc {esc}: and only that: the image stays");
+        }
     }
 
     /// A move and the release in the same frame: the image ends where the button was let go, in
