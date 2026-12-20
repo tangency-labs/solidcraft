@@ -6511,10 +6511,16 @@ fn fit_chain_with_arcs(raw: &[Vec2], loose: Option<f64>, out: &mut Vec<LinkGeom>
     fit_piece(&p, tol, exact, mode, out);
 }
 
-/// An endpoint and an interior point can each stray by the fit tolerance.
-/// Require a bend that this much noise on a straight wall cannot explain.
-fn scan_bend(run: &[Vec2], sweep: f64, tol: f64) -> bool {
-    sweep.abs() >= 20f64.to_radians() && !fits_line(run, 2.0 * tol)
+/// Require a bend that noise on a straight wall cannot explain. A long
+/// straight side can have both ends on a circle while its middle cuts
+/// far inside. Keep the whole segment within the circle fit's tolerance.
+fn scan_bend(run: &[Vec2], c: Vec2, r: f64, sweep: f64, tol: f64) -> bool {
+    sweep.abs() >= 20f64.to_radians()
+        && !fits_line(run, 2.0 * tol)
+        && run.windows(2).all(|w| {
+            let [a, b] = w else { return false };
+            plain_distance(&LinkGeom::Line(*a, *b), c).is_some_and(|d| d >= r - tol)
+        })
 }
 
 /// A greedy run on a scan can swallow the first few samples of the next
@@ -6533,7 +6539,7 @@ fn scan_joint(p: &[Vec2], split: usize, line_first: bool, tol: f64) -> Option<(u
             continue;
         }
         let Some((c, r, sweep)) = fits_circle(round, tol, false, false) else { continue };
-        if !scan_bend(round, sweep, tol) {
+        if !scan_bend(round, c, r, sweep, tol) {
             continue;
         }
         let line = LinkGeom::Line(*wall.first()?, *wall.last()?);
@@ -6618,7 +6624,7 @@ fn fit_piece(p: &[Vec2], tol: f64, exact: bool, mode: ChainFit, out: &mut Vec<Li
             && jc - i >= 3
             && let Some((c, r, sw)) = arc.filter(|(_, _, sw)| curved(*sw))
             && let Some(run) = p.get(i..=jc)
-            && (mode != ChainFit::Scan || scan_bend(run, sw, tol))
+            && (mode != ChainFit::Scan || scan_bend(run, c, r, sw, tol))
             && let Some(g) = arc_geom(run, c, r, sw, tol)
         {
             out.push(g);
