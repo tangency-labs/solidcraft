@@ -1043,20 +1043,66 @@ fn an_intermittent_fillet_s_lengths_start_at_the_end_its_saved_start_touches() {
     }
 }
 
-/// T345: intermittent lengths on a fillet along two edges (both sides of the web) are refused for
-/// now, naming the fix: weld each edge on its own.
+/// T345, #24180 W22: intermittent lengths on a fillet along two edges (both sides of the web) are
+/// refused unless the weld is on both sides, naming the fix. On both sides each joint gets its own
+/// row of 2 lengths of 10 at a pitch of 25 along the 40 foot, from the same end: chain, the
+/// lengths opposite each other (20 of each triangle of 12.5); staggered, the second side's half a
+/// pitch on, its second length cut at the joint's end (12.5 of it), with that side's notice.
 #[test]
-fn an_intermittent_fillet_along_two_edges_is_refused_for_now() {
+fn an_intermittent_fillet_on_both_sides_of_a_web_builds_chain_or_staggered() {
     let [web, base] = web_on_base(false);
     let (w1, w2, b1, b2) = ([-4.0, 0.0, 20.0], [4.0, 0.0, 20.0], [-15.0, 0.0, 8.0], [15.0, 0.0, 8.0]);
     let x = [1.0, 0.0, 0.0];
     let top = face_at(&base, UP, b1);
     let line = vec![face("web", face_at(&web, x, w1), w1), face("base", top, b1), face("web", face_at(&web, x, w2), w2), face("base", top, b2)];
-    let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| {
-        (s.face, s.spans) = ("flat".into(), Some(WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 }));
-    });
-    let got = build_weld(&s, &[("web", &web), ("base", &base)]).map(|_| ());
+    let settings = |both: bool, staggered: bool| {
+        saved("fillet", &[("z", 5.0)], vec![("line", line.clone())], |s| {
+            (s.face, s.spans) = ("flat".into(), Some(WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 25.0 }));
+            (s.both_sides, s.staggered) = (both, staggered);
+        })
+    };
+    let got = build_weld(&settings(false, false), &[("web", &web), ("base", &base)]).map(|_| ());
     assert!(matches!(got, Err(WeldBuildRefusal::Fillet(crate::weld_fillet::FilletRefusal::RowOnSeveralEdges { edges: 2 }))), "{got:?}");
+    // each side's volume and the y its lengths reach from and to
+    let sides = |staggered: bool| {
+        let built =
+            build_weld(&settings(true, staggered), &[("web", &web), ("base", &base)]).unwrap_or_else(|e| panic!("staggered {staggered}: {e}"));
+        let reach: Vec<[f64; 3]> = built
+            .bodies
+            .iter()
+            .map(|b| {
+                let bounds = b.exact_bounds().unwrap();
+                [b.volume_at(1e-9).unwrap(), bounds.min.y, bounds.max.y]
+            })
+            .collect();
+        (reach, built.notices)
+    };
+    let (chain, notices) = sides(false);
+    assert!(notices.is_empty(), "{notices:?}");
+    let [one, two] = chain.as_slice() else { panic!("a body on each side: {chain:?}") };
+    for side in [one, two] {
+        assert!((side[0] - 12.5 * 20.0).abs() < 1e-6, "chain: {chain:?}");
+    }
+    assert!((one[1] - two[1]).abs() < 1e-6 && (one[2] - two[2]).abs() < 1e-6, "chain lengths opposite each other: {chain:?}");
+    assert!((one[2] - one[1] - 35.0).abs() < 1e-6, "chain from one end: {chain:?}");
+
+    let (staggered, notices) = sides(true);
+    let [one, two] = staggered.as_slice() else { panic!("a body on each side: {staggered:?}") };
+    assert!((one[0] - 12.5 * 20.0).abs() < 1e-6 && (two[0] - 12.5 * 12.5).abs() < 1e-6, "staggered: {staggered:?}");
+    // the second side runs from half a pitch past the first's start to the joint's far end
+    assert!((two[2] - two[1] - 27.5).abs() < 1e-6, "staggered half a pitch on: {staggered:?}");
+    assert!(
+        matches!(notices.as_slice(), [WeldNotice::Fillet(crate::weld_fillet::FilletNotice::RowPastJoint { joint: 2, built: 2, saved: 2, .. })]),
+        "{notices:?}"
+    );
+    // a pitch of 100 on the 40 foot: the staggered side's half pitch, 50, is past the joint's end;
+    // refused, never welded whole
+    let far = saved("fillet", &[("z", 5.0)], vec![("line", line.clone())], |s| {
+        (s.face, s.spans) = ("flat".into(), Some(WeldSpans { count: 2, length_mm: 10.0, pitch_mm: 100.0 }));
+        (s.both_sides, s.staggered) = (true, true);
+    });
+    let got = build_weld(&far, &[("web", &web), ("base", &base)]).map(|b| b.bodies.len());
+    assert!(got.as_ref().is_err_and(|e| e.to_string().contains("past the joint's end")), "{got:?}");
 }
 
 /// The settings of a fillet with legs of 5 between the left face of `web` (x = -4) and the top of
@@ -1199,6 +1245,161 @@ fn a_resistance_seam_is_marked_on_both_outer_faces() {
         let hit = bodies.iter().any(|b| b.classify_point(p.into()).unwrap() == PointClass::Inside);
         assert!(hit, "no seam mark {what} at {p:?}");
     }
+}
+
+/// W83: the builder's words — [`WeldNotice`]'s Display is the one source of what a weld's builder
+/// had to say: `weld.status` reports them, the Weld panel's notices section shows them. Every
+/// family's wording is pinned here: sizes in mm to two decimals, angles in degrees, a seam's corner
+/// turned from radians.
+#[test]
+fn notices_say_what_they_build_with_in_the_builders_words() {
+    let said = |n: &WeldNotice| n.to_string();
+    // a fillet outside its standard's band: the real faces, the band, the source
+    let want = "the faces of joint 2 meet at 120.0°, outside the 60 to 100° ISO 5817 gives for a fillet weld: the bead builds on the real faces all the same";
+    assert_eq!(
+        said(&WeldNotice::Fillet(crate::weld_fillet::FilletNotice::AngleOutsideStandard {
+            joint: 2,
+            degrees: 120.0,
+            band: [60.0, 100.0],
+            source: "ISO 5817",
+            zone: None
+        })),
+        want
+    );
+    // round a tube on a tube: the zone the angle lies in, and where the bead stops
+    use crate::weld_fillet::{FilletNotice, TubeZone};
+    assert_eq!(
+        said(&WeldNotice::Fillet(FilletNotice::AngleOutsideStandard {
+            joint: 2,
+            degrees: 130.0,
+            band: [60.0, 120.0],
+            source: "ISO 5817",
+            zone: Some(TubeZone::Toe)
+        })),
+        "the faces of joint 2 meet at 130.0° (the tube joint's toe), outside the 60 to 120° ISO 5817 gives for a fillet weld: the bead builds on the real faces all the same"
+    );
+    assert_eq!(
+        said(&WeldNotice::Fillet(FilletNotice::BranchPastPrequalified { joint: 3, beta: 0.9, limit: 0.8, source: "AWS D1.1" })),
+        "joint 3 is a branch tube on a main tube with a diameter ratio of 0.90, past the 0.80 AWS D1.1 prequalifies a fillet weld for: the weld builds all the same"
+    );
+    assert_eq!(
+        said(&WeldNotice::Fillet(FilletNotice::StopsPastFilletAngle { joint: 1, degrees: 135.0, zone: TubeZone::Toe, source: "AWS D1.1" })),
+        "the bead on joint 1 stops where the tubes' faces open past 135.0° (the tube joint's toe): beyond it a groove weld is needed (AWS D1.1)"
+    );
+    assert_eq!(
+        said(&WeldNotice::Fillet(FilletNotice::StopsWhereLegLeavesFace { joint: 1, degrees: 40.0, zone: TubeZone::Heel })),
+        "the bead on joint 1 stops where a leg runs off its face, the faces meeting at 40.0° (the tube joint's heel)"
+    );
+    // a fillet past the standard's face width: the one arc's, and each half's (W23)
+    assert_eq!(
+        said(&WeldNotice::Fillet(crate::weld_fillet::FilletNotice::ConvexityPastStandard {
+            joint: 1,
+            height: 2.5,
+            limit: 2.12,
+            source: "ISO 5817",
+            half: None
+        })),
+        "joint 1: the convex face's height 2.50 mm passes ISO 5817's limit of 2.12 mm for this weld's face width"
+    );
+    assert_eq!(
+        said(&WeldNotice::Fillet(crate::weld_fillet::FilletNotice::ConvexityPastStandard {
+            joint: 1,
+            height: 2.5,
+            limit: 2.12,
+            source: "ISO 5817",
+            half: Some(1)
+        })),
+        "joint 1: the first half's convex face's height 2.50 mm passes ISO 5817's limit of 2.12 mm for this weld's face width"
+    );
+    // a fillet across a gap: thiserror's words, through as they are
+    assert_eq!(
+        said(&WeldNotice::FilletApart(crate::weld_fillet_apart::FilletNotice::Gap {
+            smallest: 1.0,
+            largest: 3.5,
+            band: 2.0,
+            standard: "ISO 5817",
+            asked: 4.0,
+            legs: 5.2
+        })),
+        "the parts stand up to 3.50 mm apart, past the 2.00 mm ISO 5817 allows: the legs grow from 4.00 to 5.20 mm"
+    );
+    // a groove's note: its text as it is
+    assert_eq!(
+        said(&WeldNotice::Groove(crate::weld_groove::WeldNote { text: "the root is filled through".into(), warning: false })),
+        "the root is filled through"
+    );
+    // a seam's sharp corner: radians said in degrees
+    assert_eq!(
+        said(&WeldNotice::Seam(crate::weld_seam::SeamNotice::Corner { joint: 1, angle: 0.5 })),
+        "the path turns a sharp corner at joint 1 by 28.6°: a seam wheel cannot follow it, the band is rounded there"
+    );
+    // an edge weld's corner says how its cap was built there: mitred by default, rounded when the
+    // weld wraps its corners
+    use crate::weld_edge::{EdgeCorner, EdgeNotice};
+    use crate::weld_seam::SeamNotice;
+    assert_eq!(
+        said(&WeldNotice::Edge(EdgeNotice::Path(SeamNotice::Corner { joint: 1, angle: 0.5 }, EdgeCorner::Material))),
+        "the path turns a corner at joint 1 by 28.6°: the cap is mitred there, covering the plates' corner"
+    );
+    assert_eq!(
+        said(&WeldNotice::Edge(EdgeNotice::Path(SeamNotice::Corner { joint: 1, angle: 0.5 }, EdgeCorner::Wrap))),
+        "the path turns a corner at joint 1 by 28.6°: the cap rounds the corner on its outer side, leaving the plates' corner bare"
+    );
+    // a stake's gap: the zone bridges it
+    assert_eq!(
+        said(&WeldNotice::Stake(crate::weld_stake::StakeNotice::Gap { gap: 0.3 })),
+        "the web stands 0.30 mm under the top sheet at the start: the zone bridges it"
+    );
+    // an edge weld's step: with and without the standard it passes
+    assert_eq!(
+        said(&WeldNotice::Edge(crate::weld_edge::EdgeNotice::Step { by: 1.2, outside: Some("ISO 5817") })),
+        "the plates' ends lie 1.20 mm apart: the cap stands on the lowest and fills the step, past ISO 5817's limit"
+    );
+    assert_eq!(
+        said(&WeldNotice::Edge(crate::weld_edge::EdgeNotice::Step { by: 1.2, outside: None })),
+        "the plates' ends lie 1.20 mm apart: the cap stands on the lowest and fills the step"
+    );
+    // a stud's foot above the face: the collar bridges the gap
+    assert_eq!(
+        said(&WeldNotice::Stud(crate::weld_stud::StudNotice::Gap { by: 0.4 })),
+        "the stud's foot stands 0.40 mm above the face: the collar bridges the gap"
+    );
+    // a surfacing region snapped onto the faces
+    assert_eq!(
+        said(&WeldNotice::Surfacing(crate::weld_surfacing::SurfacingNotice::RegionSnapped { within: 0.8 })),
+        "the region came within 0.80 mm of the picked faces' edges all round: the whole faces were laid"
+    );
+    // a tack cut at the joint's end
+    assert_eq!(
+        said(&WeldNotice::Tack(crate::weld_tack::TackNotice::Cut { tack: 3, length: 6.5 })),
+        "tack 3 ran past an end of the joint and was cut there to 6.50 mm"
+    );
+    // the gap under a plug's hole: not filled
+    assert_eq!(said(&WeldNotice::PlugGap { gap: 1.5 }), "the part below the plug weld lies 1.50 mm under the hole: the gap is not filled");
+    // passes and spans asked for but not shown
+    assert_eq!(said(&WeldNotice::PassesNotShown), "the weld's passes are drawn on straight grooves only for now");
+    assert_eq!(said(&WeldNotice::SpansNotShown), "the weld saves intermittent lengths, which only a fillet builds for now: it is built whole");
+    // a sheet as found: the part by its name, the projection by its number, an unnamed sheet by its place
+    assert_eq!(
+        said(&WeldNotice::FitUp { part: "lower".into(), projection: None, notice: crate::weld_spot::SpotNotice::Gap { sheet: 1, gap: 0.5 } }),
+        "lower: stands 0.50 mm off the sheet before it"
+    );
+    assert_eq!(
+        said(&WeldNotice::FitUp {
+            part: String::new(),
+            projection: Some(2),
+            notice: crate::weld_spot::SpotNotice::Tilted { sheet: 1, face: 0, angle: 5f64.to_radians() }
+        }),
+        "sheet 1 (projection 2): has a face tilted 5.0° off square to the line"
+    );
+    assert_eq!(
+        said(&WeldNotice::FitUp {
+            part: "upper".into(),
+            projection: None,
+            notice: crate::weld_spot::SpotNotice::Overlap { sheet: 1, overlap: 0.25 }
+        }),
+        "upper: is pressed 0.25 mm into the sheet before it"
+    );
 }
 
 /// W23: the web standing on the base of [`web_on_base`], a convex fillet (legs `z`, height 1 by
