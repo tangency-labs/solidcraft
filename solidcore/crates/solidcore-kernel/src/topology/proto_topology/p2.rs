@@ -8301,7 +8301,10 @@ mod tests {
     #[test]
     fn update_edges_trims_lower_child_sibling_after_split_adds_calling_pv_incidence() {
         let k = Kernel::default();
-        let mut geo = Geo::default();
+        let mut geo = Geo {
+            entity_brep: Some(Brep::new()),
+            ..Geo::default()
+        };
         geo.curves.push(line([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]));
         geo.curves.push(line([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]));
         let c0 = H(0, ClassObjectKind::Curve);
@@ -8376,6 +8379,14 @@ mod tests {
             .unwrap();
         m.add_proto_vertex(pv);
         m.add_vertex_definition(pv, calling).unwrap();
+
+        let initial = m
+            .edge_defs_for_update_edges(&geo, 1, e_old, Some(pv))
+            .unwrap();
+        assert!(
+            !initial.contains(&sib),
+            "initial indexed candidates must omit sib before split adds calling_pv incidence"
+        );
 
         m.update_edges(&k, &mut geo, 1, Some(e_old), &[e_old, e_new], Some(calling))
             .unwrap();
