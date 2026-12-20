@@ -622,6 +622,33 @@ fn csv_and_json_round_trip() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Export writes a `favorite` column and field; import reads it back, so a favourite stays one.
+#[test]
+fn favorites_survive_export_and_import() {
+    let mut s = Session::default();
+    block(&mut s);
+    run(&mut s, "parameters.favorite", json!({"name": "len", "favorite": false}));
+    run(&mut s, "parameters.add", json!({"name": "note", "expression": "len / 4", "favorite": true}));
+    let csv = run(&mut s, "parameters.export", json!({"format": "csv"}))["text"].as_str().unwrap_or_default().to_string();
+    let json_text = run(&mut s, "parameters.export", json!({"format": "json"}))["text"].as_str().unwrap_or_default().to_string();
+    for (format, text) in [("csv", csv.clone()), ("json", json_text)] {
+        let mut t = Session::default();
+        run(&mut t, "parameters.import", json!({"text": text}));
+        let marked: Vec<_> = t.doc.param_rows().into_iter().filter(|r| r.favorite).map(|r| r.name).collect();
+        assert_eq!(marked, ["note"], "{format}");
+    }
+    // A column that says `false` clears a mark; a table without the column leaves marks alone.
+    run(&mut s, "parameters.import", json!({"text": "name,expression,favorite\nnote,len / 4,false\n"}));
+    assert!(!s.doc.param_rows().iter().any(|r| r.favorite));
+    run(&mut s, "parameters.favorite", json!({"name": "note"}));
+    run(&mut s, "parameters.import", json!({"text": "name,expression\nnote,len / 5\n"}));
+    assert!(s.doc.param_rows().iter().any(|r| r.name == "note" && r.favorite));
+    // A mark that is neither true nor false is refused, and nothing changes.
+    let refused = err(&mut s, "parameters.import", json!({"text": "name,expression,favorite\nnote,len / 6,maybe\n"}));
+    assert!(refused.contains("favorite"), "{refused}");
+    assert_eq!(s.doc.param("note").map(|p| p.expr.as_str()), Some("len / 5"));
+}
+
 /// A design whose only parameters are its dimensions (a sketch's dimensions, an extrude's
 /// distance) exports an empty table, since export writes user parameters only. The reply says
 /// so: how many dimension parameters were left out, and a note on what to do (#28815). With
@@ -842,6 +869,24 @@ fn csv_import_with_an_unclosed_quote_leaves_parameters_alone() {
     let csv = "name,expression,comment\nL,30,updated\nW,5,\"unfinished\n";
     assert!(s.execute("parameters.import", &json!({"text": csv})).is_err());
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// A spreadsheet set to German, French or Spanish saves a CSV with `;` between columns and a decimal
+/// comma inside numbers. It is read, and a `;` or `,` inside a quoted comment stays in the comment.
+#[test]
+fn a_semicolon_separated_csv_is_imported_with_its_decimal_commas() {
+    let mut s = Session::default();
+    let csv = "name;expression;comment\nlen;2,5 mm;\"a; b, c\"\nwide;len * 2;\n";
+    run(&mut s, "parameters.import", json!({"text": csv}));
+    assert_eq!(expr_of(&mut s, "len"), "2,5 mm");
+    assert_eq!(expr_of(&mut s, "wide"), "len * 2");
+    assert_eq!(s.doc.param("len").map(|p| p.comment.as_str()), Some("a; b, c"));
+    let (values, errors) = s.doc.param_values();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        values.get("wide").and_then(|v| v.to_kind(solidcraft_doc::expr::Kind::Length).ok()).is_some_and(|mm| (mm - 5.0).abs() < 1e-9),
+        "{values:?}"
+    );
 }
 
 /// #8960: the text marker accepts ASCII case variants without changing numeric units.
@@ -2724,7 +2769,7 @@ fn a_parameter_change_that_leaves_a_mate_in_conflict_says_which_and_by_how_much(
     second_mate(&mut s, "10 mm - G");
     // D1 wants the block 8 mm off the plate, D2 wants 2: they disagree by 6 mm.
     let changed = run(&mut s, "parameters.change", json!({"name": "G", "expression": "8 mm"}));
-    let warnings = changed["warnings"].as_array().unwrap_or_else(|| panic!("no warnings in {changed}"));
+    let warnings = changed["mate_warnings"].as_array().unwrap_or_else(|| panic!("no mate_warnings in {changed}"));
     assert_eq!(warnings.len(), 1, "{changed}");
     let line = warnings[0].as_str().unwrap_or_default();
     for part in ["D2", "Plate", "Block", "6.0000 mm"] {
@@ -2734,10 +2779,10 @@ fn a_parameter_change_that_leaves_a_mate_in_conflict_says_which_and_by_how_much(
     assert_eq!(expr_of(&mut s, "G"), "8 mm");
     // Setting it back puts the mates right, and the reply is silent again.
     let back = run(&mut s, "parameters.change", json!({"name": "G", "expression": "5 mm"}));
-    assert!(back.get("warnings").is_none(), "{back}");
+    assert!(back.get("mate_warnings").is_none(), "{back}");
     // The same through `changes`.
     let many = run(&mut s, "parameters.change", json!({"changes": {"G": "8 mm"}}));
-    assert_eq!(many["warnings"].as_array().map(Vec::len), Some(1), "{many}");
+    assert_eq!(many["mate_warnings"].as_array().map(Vec::len), Some(1), "{many}");
 }
 
 #[test]
@@ -2746,11 +2791,11 @@ fn a_parameter_change_that_keeps_every_mate_is_silent() {
     plate_and_block(&mut s, "5 mm");
     for expression in ["7 mm", "3 mm"] {
         let changed = run(&mut s, "parameters.change", json!({"name": "G", "expression": expression}));
-        assert!(changed.get("warnings").is_none(), "{changed}");
+        assert!(changed.get("mate_warnings").is_none(), "{changed}");
     }
     run(&mut s, "parameters.add", json!({"name": "unused", "expression": "1 mm"}));
     let changed = run(&mut s, "parameters.change", json!({"name": "unused", "expression": "2 mm"}));
-    assert!(changed.get("warnings").is_none(), "{changed}");
+    assert!(changed.get("mate_warnings").is_none(), "{changed}");
 }
 
 #[test]
@@ -2763,12 +2808,12 @@ fn a_mate_conflict_warning_gives_the_gap_in_the_designs_unit_and_undo_is_unchang
     let before = s.doc.occurrences.iter().map(|o| o.transform).collect::<Vec<_>>();
     // 0.3 in against 0.1 in: 0.2 in apart.
     let changed = run(&mut s, "parameters.change", json!({"name": "G", "expression": "0.3 in"}));
-    let line = changed["warnings"][0].as_str().unwrap_or_default().to_string();
+    let line = changed["mate_warnings"][0].as_str().unwrap_or_default().to_string();
     assert!(line.contains("D2") && line.contains("0.2000 in"), "{changed}");
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(expr_of(&mut s, "G"), "0.2 in");
     assert_eq!(s.doc.occurrences.iter().map(|o| o.transform).collect::<Vec<_>>(), before);
     let redone = run(&mut s, "edit.redo", json!({}));
-    assert!(redone.get("warnings").is_none(), "{redone}");
+    assert!(redone.get("mate_warnings").is_none(), "{redone}");
     assert_eq!(expr_of(&mut s, "G"), "0.3 in");
 }

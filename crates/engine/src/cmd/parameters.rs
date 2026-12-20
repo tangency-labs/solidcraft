@@ -18,7 +18,7 @@ use crate::schema::parameters::{
     ParamGraphParams, ParamGraphResult, ParamGroupAssign, ParamGroupAssigned, ParamGroupCreate, ParamGroupDelete, ParamGroupDeleted,
     ParamGroupRename, ParamGroupSaved, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved,
     ParamNameDrivenParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterGroup,
-    ParameterRow, ParameterUser, SwitchedFeature,
+    ParameterRow, ParameterUser, SwitchedFeature, WarnedFeature,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -53,9 +53,10 @@ pub static COMMANDS: &[CommandSpec] = &[
              favorite?: bool, new_name?: rename (references follow; an expression `new = value` renames to `new` and sets value, \
          or sets `new` when the expression is just `new`); or delete: name; or changes: {name: expression, …} (existing \
          parameters, checked together and rebuilt once, all or nothing) → changed?: {name: value} (with changes), recomputed: features rebuilt, \
-         restored: features whose earlier result for the same inputs was reused (e.g. a value set back), switched?: [{feature, name, suppressed}] \
+         restored: features whose earlier result for the same inputs was reused (e.g. a value set back), warnings?: [{feature, warning}] (the \
+         features whose warning the change gave, changed or ended: the warning now, null when it ended), switched?: [{feature, name, suppressed}] \
          (the configuration rules that switch a feature's suppression and read a parameter whose value changed run in their order, as on \
-         activation; driven parameters and restrictions wait for a configuration edit or activation), warnings?: [one line for each assembly joint that held before and no longer does after the value changed: its name, the occurrences it joins and how far off it is, in the design's length unit; the change is kept; left out when every joint holds]",
+         activation; driven parameters and restrictions wait for a configuration edit or activation), mate_warnings?: [one line for each assembly joint that held before and no longer does after the value changed: its name, the occurrences it joins and how far off it is, in the design's length unit; the change is kept; left out when every joint holds]",
     ),
     CommandSpec::new("parameters.list", "List Parameters", crate::checked!("parameters.list", list))
         .icon("list")
@@ -323,10 +324,11 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         check_pending_move_delete(s, n.trim(), cmd)?;
         s.doc_mut().remove_param(n.trim())?;
         s.settle_value_edit(&solved)?;
-        let warnings = mate_warnings(s, &issues_before);
-        return reply(cmd, ParamChanged { body: ParamChangedBody::Deleted { deleted: n.trim().to_string() }, param_warnings: Vec::new(), warnings });
+        let mate_warnings = broken_mates(s, &issues_before);
+        return reply(cmd, ParamChanged { body: ParamChangedBody::Deleted { deleted: n.trim().to_string() }, param_warnings: Vec::new(), mate_warnings });
     }
     let mut name = param_name(cmd, p)?.to_string();
+    let warned = WarnedFeature::before(&s.model.results);
     let mut renamed: Option<ParamRename> = None;
     let mut changed_through: Option<String> = None;
     if let Some(new) = str_(p, "new_name") {
@@ -424,11 +426,12 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         recomputed: s.model.last_recomputed,
         restored: s.model.last_restored,
         errors: failing(s),
+        warnings: WarnedFeature::changed(&warned, &s.model.results),
         name,
         expression: e,
     };
-    let warnings = mate_warnings(s, &issues_before);
-    reply(cmd, ParamChanged { body: ParamChangedBody::One(Box::new(one)), param_warnings: Vec::new(), warnings })
+    let mate_warnings = broken_mates(s, &issues_before);
+    reply(cmd, ParamChanged { body: ParamChangedBody::One(Box::new(one)), param_warnings: Vec::new(), mate_warnings })
 }
 
 /// A negative value on a sided distance dimension flips the free side to the opposite side of its
@@ -640,6 +643,7 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
     }
     let names: Vec<&str> = list.iter().map(|(n, _)| n.as_str()).collect();
     super::sketch_group::refuse_held_parameters(&s.doc, &names, cmd)?;
+    let warned = WarnedFeature::before(&s.model.results);
     let live_before = s.model.state().driven_params();
     let before = s.doc.param_values_with(Some(&live_before)).0;
     s.doc_mut().change_params_atomic(&list)?;
@@ -653,9 +657,17 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();
-    let body = ParamChangedBody::Many { changed, recomputed: s.model.last_recomputed, restored: s.model.last_restored, errors: failing(s), switched };
-    let warnings = mate_warnings(s, issues_before);
-    reply(cmd, ParamChanged { body, param_warnings: Vec::new(), warnings })
+    let warnings = WarnedFeature::changed(&warned, &s.model.results);
+    let body = ParamChangedBody::Many {
+        changed,
+        recomputed: s.model.last_recomputed,
+        restored: s.model.last_restored,
+        errors: failing(s),
+        warnings,
+        switched,
+    };
+    let mate_warnings = broken_mates(s, issues_before);
+    reply(cmd, ParamChanged { body, param_warnings: Vec::new(), mate_warnings })
 }
 
 /// A line for each joint that holds no longer after the value edit: one the solve now finds in
@@ -663,7 +675,7 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues, i
 /// is what was asked for); the line names the joint, the occurrences it joins and how far off it
 /// is, in the design's length unit. Nothing for a joint that still holds, or that was already
 /// off by the same amount.
-fn mate_warnings(s: &Session, before: &crate::JointIssues) -> Vec<String> {
+fn broken_mates(s: &Session, before: &crate::JointIssues) -> Vec<String> {
     let name_of = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone());
     let mut out = Vec::new();
     for (id, why) in &s.joint_issues().conflicts {

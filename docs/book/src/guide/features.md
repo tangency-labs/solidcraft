@@ -447,7 +447,8 @@ round the edge between two spline faces of a loft, or the closed rim of an extru
 periodic spline. A closed rim has no end faces. To check the joins, run
 `inspect.continuity` on the body and look for the two seams along the fillet.
 
-**Equivalent Radius** sets the same contact setback as a circular fillet. Where two
+At **Curvature (G2)**, **Radius** sets the same contact setback as a circular fillet of that radius,
+and it keeps the value typed when you switch Continuity. Where two
 planes meet at a right angle, the setback equals the entered value. On a curved
 face, the setback can differ even at a right angle. Curvature varies across the round.
 Reduce and Taper to Fit are unavailable for this type.
@@ -815,6 +816,13 @@ A hole placed by length expressions keeps them in `at`, and one placed at a sing
 follows that point; its `position` stays the point it was given when it was made. For such a hole
 `timeline.inspect` also returns `position_now`: where the expressions or the point place it now,
 after a parameter or the sketch changed.
+
+`timeline.inspect {features}` reads several features in one call: a list of feature ids, or
+`"all"` for every feature in timeline order. It replies with `document_id` and `revision`, as
+`document.revision` gives them, and with `features`, one item per feature. Each item is what
+`timeline.inspect {feature}` gives, plus `component`: the feature's component, 0 for the root.
+`missing` lists the ids that name no feature. The list takes ids only, not names, because a name
+is looked up in the active component.
 
 Where a command takes a face as a point (`face.delete`, `solid.shell`, `solid.draft`,
 `solid.offset_face`, `solid.transform_face`, `solid.split_face`, the `faces` of `solid.replace_face`, and the `face` of
