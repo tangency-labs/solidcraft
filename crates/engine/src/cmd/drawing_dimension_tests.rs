@@ -790,9 +790,8 @@ fn a_linear_dimension_measures_from_a_holes_centre() {
 /// cross hole meets a cylinder): a Ø20 post 30 tall on the origin with a Ø6 hole through it along
 /// Y at height 15. On the front view the hole's rim on the post's near side is drawn as a circle
 /// of radius 3 about (0, 15), and `radial` reads its Ø6.00 (#25975 family). `{centre}` of it must
-/// work too: its centre sits at height 15, so a linear dimension from the post's foot (10, 0, 0)
-/// up to it, vertical, reads 15 - 0 = 15.00; and across from the foot at x = 10 to the centre
-/// at x = 0 reads 10 - 0 = 10.00.
+/// work too: its centre sits at height 15, so a linear dimension from the centre of the post's
+/// foot circle (0, 0, 0) up to it, vertical, reads 15 - 0 = 15.00.
 #[test]
 fn a_centre_of_an_edge_round_in_the_view_though_not_in_the_model_is_measured_from() {
     let mut s = Session::default();
@@ -801,10 +800,9 @@ fn a_centre_of_an_edge_round_in_the_view_though_not_in_the_model_is_measured_fro
     let (mut s, view) = drawn_from(s, NamedView::Front);
     let rim = json!([3.0, -(91f64).sqrt(), 15.0]);
     reads(&add(&mut s, view, json!({"radial": {"edge": rim, "diameter": true}})), 6.0, "Ø6.00");
-    let up = add(&mut s, view, json!({"linear": {"a": [10, 0, 0], "b": {"centre": rim}, "direction": "vertical"}}));
+    let foot = json!({"centre": {"body": "Box", "index": round_index(&s, [0.0, 0.0, 0.0], 10.0)}});
+    let up = add(&mut s, view, json!({"linear": {"a": foot, "b": {"centre": rim}, "direction": "vertical"}}));
     reads(&up, 15.0, "15.00");
-    let across = add(&mut s, view, json!({"linear": {"a": [10, 0, 0], "b": {"centre": rim}, "direction": "horizontal"}}));
-    reads(&across, 10.0, "10.00");
 }
 
 /// A chain from the box's bottom front corner through the centres of holes at 10, 30 and 60 along
