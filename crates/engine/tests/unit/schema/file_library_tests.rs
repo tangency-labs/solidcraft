@@ -8,12 +8,14 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<FileTransferParams>(), &["destination", "path"]);
+    assert_keys(input_schema_for::<FileTransferParams>(), &["create_folders", "destination", "path"]);
     assert_keys(input_schema_for::<FileTrashParams>(), &["path"]);
+    assert_keys(input_schema_for::<super::FileListParams>(), &["limit", "path", "pattern"]);
     // Both commands need their paths, so the schema says so even though the type leaves them to
     // the handler, whose message a caller then hears.
     assert_eq!(input_schema_for::<FileTransferParams>().as_value()["required"], json!(["path", "destination"]));
     assert_eq!(input_schema_for::<FileTrashParams>().as_value()["required"], json!(["path"]));
+    assert_eq!(input_schema_for::<super::FileListParams>().as_value()["required"], json!(["path"]));
 }
 
 /// A path the contract takes is one `cmd::file_library::arg` takes: text with something in it,
@@ -97,6 +99,10 @@ fn replies_match_the_output_schema() {
     let schema = schema.as_value();
     assert!(conforms(schema, schema, &reply), "{reply} doesn't match {schema}");
     assert_eq!(reply, json!({"path": at("Gone.sc"), "trashed": true}));
+    let list_reply = run(&mut s, "file.list", json!({"path": dir, "pattern": "*.sc", "limit": 5}));
+    let list_schema = output_schema_for::<super::FileListResult>();
+    let list_schema = list_schema.as_value();
+    assert!(conforms(list_schema, list_schema, &list_reply), "{list_reply} doesn't match {list_schema}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -121,6 +127,11 @@ fn strict_keeps_todays_errors() {
         ("file.trash", json!({"path": ""})),
         ("file.trash", json!({"path": []})),
         ("file.trash", json!({"path": "Part.txt"})),
+        ("file.list", json!({})),
+        ("file.list", json!({"path": ""})),
+        ("file.list", json!({"path": "a", "limit": 0})),
+        ("file.list", json!({"path": "a", "limit": 1001})),
+        ("file.list", json!({"path": "a", "pattern": ""})),
     ]);
 }
 
