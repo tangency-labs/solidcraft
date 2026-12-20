@@ -447,6 +447,19 @@ pub(crate) fn check_tangential_edgeuse_at_vertex(
         } else {
             ivl.max()
         };
+        check_tangential_edgeuse_at_parameter(k, target, eu, t, ang_tol_deg)
+    })())
+}
+
+/// Whether the faces of the side edge meet tangentially at the actual rail crossing.
+pub(crate) fn check_tangential_edgeuse_at_parameter(
+    k: &Kernel,
+    target: &mut Brep,
+    eu: EdgeuseId,
+    t: f64,
+    ang_tol_deg: f64,
+) -> Result<bool> {
+    or_false((|| {
         let opts = eu3::BinormalOptions::default();
         let n1 = eu3::evaluate_binormal(k, target, eu, t, false, &opts)?.face_normal;
         let rad = radial(target, eu)?;
