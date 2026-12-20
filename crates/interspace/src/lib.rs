@@ -102,18 +102,26 @@ impl Frame {
     /// A point given in this frame, expressed in the `to` frame. Both frames must be
     /// orthonormal within the angular budget; `None` when either is not, so a skewed frame
     /// is reported rather than quietly misconverted.
+    ///
+    /// The rows of `basis` are this frame's axes in the reference frame, so a point in
+    /// this frame is a linear combination of those rows: `origin + x * row_0 + y * row_1 +
+    /// z * row_2`. Going the other way is a projection: the dot product with the
+    /// destination's axis rows.
     pub fn convert_point(self, point: [f64; 3], to: Frame, angular_budget_deg: f64) -> Option<[f64; 3]> {
         if !self.is_orthonormal(angular_budget_deg) || !to.is_orthonormal(angular_budget_deg) {
             return None;
         }
-        // World first: the point in the reference frame, then into `to`'s local axes.
-        let world =
-            [self.origin[0] + dot(self.basis[0], point), self.origin[1] + dot(self.basis[1], point), self.origin[2] + dot(self.basis[2], point)];
+        let world = [
+            self.origin[0] + point[0] * self.basis[0][0] + point[1] * self.basis[1][0] + point[2] * self.basis[2][0],
+            self.origin[1] + point[0] * self.basis[0][1] + point[1] * self.basis[1][1] + point[2] * self.basis[2][1],
+            self.origin[2] + point[0] * self.basis[0][2] + point[1] * self.basis[1][2] + point[2] * self.basis[2][2],
+        ];
         let offset = [world[0] - to.origin[0], world[1] - to.origin[1], world[2] - to.origin[2]];
         Some([dot(to.basis[0], offset), dot(to.basis[1], offset), dot(to.basis[2], offset)])
     }
 
-    fn is_orthonormal(self, angular_budget_deg: f64) -> bool {
+    /// Whether the frame's basis is orthonormal within the angular budget.
+    pub(crate) fn is_orthonormal(self, angular_budget_deg: f64) -> bool {
         let rows = self.basis;
         for r in rows {
             let len = dot(r, r).sqrt();
@@ -337,6 +345,16 @@ mod tests {
         let moved = Frame { origin: [10.0, 0.0, 0.0], ..Frame::IDENTITY };
         let point = moved.convert_point([0.0, 0.0, 0.0], Frame::IDENTITY, 0.5);
         assert_eq!(point, Some([10.0, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn a_rotation_maps_the_local_axis_to_its_row() {
+        // The frame's x axis is the reference y axis, and its y axis is the reference -x axis.
+        let turned = Frame { origin: [0.0; 3], basis: [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]] };
+        assert_eq!(turned.convert_point([1.0, 0.0, 0.0], Frame::IDENTITY, 0.5), Some([0.0, 1.0, 0.0]));
+        assert_eq!(turned.convert_point([0.0, 1.0, 0.0], Frame::IDENTITY, 0.5), Some([-1.0, 0.0, 0.0]));
+        // And back again: the identity frame's rows project onto the turned axes.
+        assert_eq!(Frame::IDENTITY.convert_point([0.0, 1.0, 0.0], turned, 0.5), Some([1.0, 0.0, 0.0]));
     }
 
     #[test]
