@@ -8171,10 +8171,10 @@ impl Document {
             .chain(self.user_parameter_groups.groups().iter().map(|g| g.id))
             .chain(self.canvases.iter().filter_map(|c| c.id.number()))
             .chain(self.point_clouds.iter().filter_map(|c| c.id.number()))
-            .chain(self.notes.iter().map(|n| n.id))
+            .chain(self.notes.iter().filter_map(|n| n.id.number()))
             .chain(self.annotations.ids())
             .chain(self.welds.iter().map(|w| w.id))
-            .chain(self.bend_notes.iter().map(|n| n.id))
+            .chain(self.bend_notes.iter().filter_map(|n| n.id.number()))
             .chain(a.joints.iter().map(|j| j.id))
             .chain(a.contact_sets.iter().map(|c| c.id))
             .chain(a.studies.iter().map(|s| s.id))
@@ -8205,10 +8205,10 @@ impl Document {
             .chain(self.user_parameter_groups.groups().iter().map(|g| g.id))
             .chain(self.canvases.iter().filter_map(|c| c.id.number()))
             .chain(self.point_clouds.iter().filter_map(|c| c.id.number()))
-            .chain(self.notes.iter().map(|n| n.id))
+            .chain(self.notes.iter().filter_map(|n| n.id.number()))
             .chain(self.annotations.ids())
             .chain(self.welds.iter().map(|w| w.id))
-            .chain(self.bend_notes.iter().map(|n| n.id))
+            .chain(self.bend_notes.iter().filter_map(|n| n.id.number()))
             .chain(a.joints.iter().map(|j| j.id))
             .chain(a.contact_sets.iter().map(|c| c.id))
             .chain(a.studies.iter().map(|s| s.id))
@@ -8447,6 +8447,12 @@ impl Document {
                 {
                     *name = placed;
                 }
+            }
+        }
+        // A plugin's screen follows its body, so a body given the old name is not drawn on in its place.
+        for screen in self.plugin_screens.values_mut() {
+            if let Some(&new) = renames.get(screen.body.as_str()) {
+                screen.body = new.to_string();
             }
         }
         for column in &mut self.configs.columns {

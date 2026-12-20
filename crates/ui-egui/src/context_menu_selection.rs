@@ -6,6 +6,7 @@ use crate::ui_kit::Item;
 use egui::Pos2;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::geom::MeshGeom;
 
 pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String], at: Pos2) -> bool {
@@ -17,17 +18,17 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, _bodies: &[String]
             }
         }
         "ui.editNote" => {
-            if let Some(note) = id_of(p, "note") {
+            if let Some(note) = p.get("note").and_then(ObjectId::from_json) {
                 crate::model_notes::edit(app, note);
             }
         }
         "ui.hideNote" => {
-            if let Some(note) = id_of(p, "note") {
+            if let Some(note) = p.get("note").and_then(ObjectId::from_json) {
                 crate::model_notes::hide(app, note);
             }
         }
         "ui.deleteNote" => {
-            if let Some(note) = id_of(p, "note") {
+            if let Some(note) = p.get("note").and_then(ObjectId::from_json) {
                 crate::model_notes::delete(app, note);
             }
         }
