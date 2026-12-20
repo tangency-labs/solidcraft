@@ -4728,7 +4728,7 @@ fn move_bodies(s: &mut Session, p: &Value) -> Result<Value> {
 /// `p` (a `solid.move` or `solid.align`) with the bodies welded to its `bodies` added, and the
 /// note that says so (`done`: what happened to them); none when it copies or nothing is welded
 /// to them. Only bodies of the model as shown are added: a weld's lost part is not.
-pub(super) fn with_welded(s: &Session, p: &Value, done: &str) -> Option<(Value, String)> {
+pub(crate) fn with_welded(s: &Session, p: &Value, done: &str) -> Option<(Value, String)> {
     if s.doc.welds.is_empty() || p.get("copy").and_then(Value::as_bool) == Some(true) {
         return None;
     }

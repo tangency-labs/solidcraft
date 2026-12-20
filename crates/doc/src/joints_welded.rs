@@ -25,7 +25,11 @@ pub type WeldTouches = Arc<Mutex<BTreeMap<u64, BTreeSet<String>>>>;
 
 impl Document {
     /// The parts weld `record` ties, by body name: those its picks name and those its beads touch.
+    /// A suppressed weld builds nothing and ties nothing.
     fn weld_parts(&self, record: &WeldRecord) -> BTreeSet<String> {
+        if record.suppressed {
+            return BTreeSet::new();
+        }
         let mut parts: BTreeSet<String> = record.settings.picks.values().flatten().filter_map(|p| p.body.clone()).collect();
         if let Ok(touched) = self.weld_touches.lock()
             && let Some(more) = touched.get(&record.id)
@@ -67,29 +71,43 @@ impl Document {
         }
     }
 
-    /// One rigid joint per weld whose parts lie in two or more occurrences (`st` is the model,
-    /// its bodies named in the world as the weld's picks name them): from the first occurrence
-    /// to each other, holding it where it stands now. Ids count down from `u64::MAX` past the
+    /// One rigid joint per weld whose parts lie in two or more placements (`st` is the model, its
+    /// bodies named in the world as the weld's picks name them): from the first placement to each
+    /// other, holding it where it stands now. A placement is its whole path, so two copies of one
+    /// sub-assembly are two (their parts share the inner occurrence); each side is anchored as a
+    /// picked joint origin is ([`super::origin_anchor`]). Ids count down from `u64::MAX` past the
     /// design's joints and `held`'s.
     pub fn weld_joints(&self, st: &ModelState, held: &[Joint]) -> Vec<Joint> {
         if self.welds.is_empty() || self.occurrences.is_empty() {
             return Vec::new();
         }
-        let placed: BTreeMap<String, u64> =
-            self.body_frames_with_source(st).into_iter().map(|(world, _, _, path, _)| (world, path.last().copied().unwrap_or(0))).collect();
+        let placed: BTreeMap<String, Vec<u64>> = self.body_frames_with_source(st).into_iter().map(|(world, _, _, path, _)| (world, path)).collect();
+        let worlds: BTreeMap<Vec<u64>, crate::Mat> = self.placements().into_iter().map(|(_, path, m)| (path, m)).collect();
+        // a side's anchor, what it is inside, and the world of the part it holds: the copy's own
+        // placement where it is inside another copy than the first
+        let side = |path: &Vec<u64>| {
+            let (anchor, inside) = super::origin_anchor(self, path);
+            let world = match worlds.get(path) {
+                Some(m) if !inside.is_empty() => *m,
+                _ => occurrence_world(self, anchor),
+            };
+            (anchor, inside, world)
+        };
         let taken: BTreeSet<u64> = self.assembly.joints.iter().chain(held).map(|j| j.id).collect();
         let mut next = u64::MAX;
         let mut out = Vec::new();
         for weld in &self.welds {
-            let occurrences: BTreeSet<u64> = self.weld_parts(weld).iter().filter_map(|b| placed.get(b).copied()).collect();
-            let mut each = occurrences.into_iter();
-            let Some(a) = each.next() else { continue };
-            let Some(from_a) = mat_inverse(&occurrence_world(self, a)) else { continue };
-            for b in each {
+            let paths: BTreeSet<&Vec<u64>> = self.weld_parts(weld).iter().filter_map(|b| placed.get(b)).collect();
+            let mut each = paths.into_iter().map(&side);
+            let Some((a, a_inside, a_world)) = each.next() else { continue };
+            let Some(from_a) = mat_inverse(&a_world) else { continue };
+            for (b, b_inside, b_world) in each {
                 while taken.contains(&next) {
                     next = next.saturating_sub(1);
                 }
-                out.push(rigid_joint(next, weld_joint_name(weld), a, &mat_mul(&from_a, &occurrence_world(self, b)), b));
+                let mut joint = rigid_joint(next, weld_joint_name(weld), a, &mat_mul(&from_a, &b_world), b);
+                (joint.a.inside, joint.b.inside) = (a_inside.clone(), b_inside);
+                out.push(joint);
                 next = next.saturating_sub(1);
             }
         }

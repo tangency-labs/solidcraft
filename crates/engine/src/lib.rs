@@ -4295,10 +4295,6 @@ impl Session {
         self.model.set_background_checks(self.background_checks && !self.is_copy);
         let evaluated = self.model.evaluate_shared(&self.doc);
         self.model.set_background_checks(false);
-        // A weld change alone does not evaluate the timeline: its beads are laid here.
-        if !evaluated {
-            self.model.lay_weld_beads(&self.doc);
-        }
         if evaluated {
             self.evaluations = self.evaluations.saturating_add(1);
         }
@@ -5675,14 +5671,15 @@ impl Session {
             self.flush_deferred_edits();
             self.deferred_edits.clear();
         }
-        // welded parts move as one: the parts each weld's beads touch are known before a command
-        // moves or solves parts, also with no view to build the beads (the CLI)
-        // shortcut: by command name; a solve another command starts (a parameter edit) uses the
-        // ties the last of these left
-        if ["joint.", "occurrence.", "assembly.", "motion."].iter().any(|p| spec.id.starts_with(p))
-            || ["solid.move", "solid.align"].contains(&spec.id)
+        // welded parts move as one: the parts each weld's beads touch are those of the model as it
+        // is before a command moves or solves parts, also with no view to build the beads (the
+        // CLI): the moves, and in an assembly any edit, since an edit solves its joints again
+        if !self.doc.welds.is_empty()
+            && (["joint.", "occurrence.", "assembly.", "motion."].iter().any(|p| spec.id.starts_with(p))
+                || ["solid.move", "solid.align"].contains(&spec.id)
+                || (spec.undoable && !self.doc.occurrences.is_empty()))
         {
-            self.tie_unbuilt_welds();
+            self.tie_welds_to_model();
         }
         // Before an open edit is finished for it: a refused sheet sketch leaves the model's open.
         cmd::refuse_outside_drawing(self, spec)?;

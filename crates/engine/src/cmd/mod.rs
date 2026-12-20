@@ -94,6 +94,7 @@ mod face;
 mod face_dxf;
 mod fastener_rationalize;
 mod features;
+pub(crate) use features::with_welded;
 mod features_more;
 mod help_text;
 mod hole_stacks;
