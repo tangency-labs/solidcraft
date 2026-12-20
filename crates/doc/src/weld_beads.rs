@@ -82,6 +82,22 @@ impl Beads {
         self.laid.as_ref().filter(|l| Arc::ptr_eq(&l.base, base)).map(|l| l.drawn.clone())
     }
 
+    /// Takes the kernel forms of the beads and of the parts each weld was built from, for a
+    /// design in a background tab ([`crate::Model::release_background_forms`]): the beads are not
+    /// in the model's state, so its release does not reach them. They are built again when used.
+    pub(crate) fn take_kernel_forms(&self, out: &mut Vec<solidcraft_kernel::LetGoForm>) {
+        for built in self.built.values() {
+            for body in built.beads.iter().chain(&built.parts) {
+                body.take_kernel_form(out);
+            }
+        }
+        if let Some(laid) = &self.laid {
+            for bead in laid.beads.iter() {
+                bead.body.take_kernel_form(out);
+            }
+        }
+    }
+
     /// The beads of the welds on `base`, when they were built on it.
     pub(crate) fn on(&self, base: &Arc<ModelState>) -> Option<Arc<[ModelBody]>> {
         self.laid.as_ref().filter(|l| Arc::ptr_eq(&l.base, base)).map(|l| l.beads.clone())
