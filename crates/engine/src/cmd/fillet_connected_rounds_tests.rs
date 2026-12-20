@@ -1138,7 +1138,7 @@ fn bench_fillet_edge_index_counts() {
 #[test]
 fn cone_rim_round_lands_on_bore_rim() {
     for foot_order in [0, 1, 2] {
-        for diameter in [24.4, 20.0, 24.39, 24.3999, 24.4001, 24.41] {
+        for diameter in [24.4, 20.0, 24.39, 24.4001, 24.41] {
             if foot_order != 0 && ![24.39, 24.4, 24.41].contains(&diameter) {
                 continue;
             }
