@@ -1276,15 +1276,20 @@ fn a_flanged_turned_plate_saved_by_0_62_0_says_it_came_out_differently() {
 fn a_drilled_square_bar_recognizes_the_drilled_face_and_keeps_its_holes() {
     use std::f64::consts::PI;
 
-    let check_square_bar = |plane: &str, name: &str| {
+    let check_square_bar = |rot: Option<([i32; 3], &str)>, name: &str| {
         let mut s = Session::default();
         run(&mut s, "sheet.manage_rules", json!({"name": "T20", "thickness": "20 mm", "k_factor": 0.504, "bend_radius": "31.25 mm", "active": true}));
         run(&mut s, "solid.box", json!({"length": 160, "width": 20, "height": 20}));
-        run(&mut s, "sketch.create", json!({"plane": plane, "name": "Holes"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Holes"}));
         run(&mut s, "sketch.circle.center", json!({"center": [20, 10], "radius": 3.3}));
         run(&mut s, "sketch.circle.center", json!({"center": [140, 10], "radius": 3.3}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "Holes", "distance": "20 mm", "operation": "cut"}));
+        if let Some((axis, angle)) = rot {
+            run(&mut s, "solid.move", json!({"bodies": ["Body1"], "axis": axis, "angle": angle}));
+        }
+        let want_area = 160.0 * 20.0 - 2.0 * PI * 3.3 * 3.3;
+        assert!((body_volume(&s, "Body1") - want_area * 20.0).abs() < 1.0, "{name}: holes must be cut before recognize");
         run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "T20"}));
         let fp = run(&mut s, "sheet.flat_pattern", json!({"body": "Body1"}));
         let blank = fp["blank_size_mm"].as_array().unwrap();
@@ -1294,12 +1299,12 @@ fn a_drilled_square_bar_recognizes_the_drilled_face_and_keeps_its_holes() {
         assert!((hi - 160.0).abs() < 1e-3 && (lo - 20.0).abs() < 1e-3, "{name}: blank={blank:?}");
         let cutouts = fp["cutouts"].as_array().map_or(0, Vec::len);
         assert_eq!(cutouts, 2, "{name}: expected 2 circular cutouts, got {fp}");
-        let got_area = area(&recognize(&s, "Body1", ConvertRule { thickness: 20.0, k_factor: 0.504, bend_radius: 31.25 }, &[], &[]).unwrap());
-        let want_area = 160.0 * 20.0 - 2.0 * PI * 3.3 * 3.3;
+        let got_area = area(&recognize(&s, "Body1", ConvertRule { thickness: 20.0, k_factor: 0.504, bend_radius: 31.25, ..TEST }, &[], &[]).unwrap());
         assert!((got_area - want_area).abs() < 0.1, "{name}: area={got_area} vs want={want_area}");
     };
-    check_square_bar("XY", "square bar holes along Z");
-    check_square_bar("XZ", "square bar holes along Y");
+    check_square_bar(None, "square bar holes along Z");
+    check_square_bar(Some(([1, 0, 0], "90 deg")), "square bar holes along Y");
+    check_square_bar(Some(([0, 1, 0], "90 deg")), "square bar holes along X");
 
     // Perforated plate 160 x 22 x 20 whose 6 x R=4.5 holes cut its net area (3138.3 mm^2)
     // below its un-drilled 160 x 20 side face (3200 mm^2), while its outer outline area
