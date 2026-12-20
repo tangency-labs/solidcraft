@@ -7048,8 +7048,7 @@ impl SolveApp {
         }
         let drain_started = web_time::Instant::now();
         let rx = self.control_rx.take();
-        let mut rx_processed = 0usize;
-        for _ in 0..PER_FRAME {
+        for (rx_processed, _) in (0..PER_FRAME).enumerate() {
             if rx_processed > 0 && drain_started.elapsed() >= budget {
                 ctx.request_repaint();
                 break;
@@ -7060,7 +7059,6 @@ impl SolveApp {
                 break;
             }
             let Some(mut req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) else { break };
-            rx_processed += 1;
             if req.refuse_cancelled_chat() || agent_chat::refuse_stale_review(&mut self.session, &req) {
                 continue;
             }
