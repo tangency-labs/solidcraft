@@ -9217,6 +9217,32 @@ fn a_hole_saved_while_its_run_on_read_every_body_says_it_came_out_differently() 
     opens_a_hole_saved_while_its_run_on_read_every_body("hole-run-on-every-body-before-31891.sc");
 }
 
+/// #34710: `scale-about-cap-face-before-34710.sc`, saved with its model by a build of main from
+/// before the change (d04502470bd). `Stock` is read from STEP (no make-family result before the
+/// Scale): a cylinder of radius 10 from z = 0 to 5 with a through bore of radius 2 at x = 3,
+/// scaled by 10 about a pick on its top cap. That build took the cap's centre from its mesh; the
+/// cap's area centroid is x = -(4 pi * 3) / (96 pi) = -0.125, z = 5, so the scaled body runs from
+/// x = -0.125 + 10 * (-10 + 0.125) = -98.875 to 101.125 and from z = -45 to 5. Only the salt in the
+/// Scale's fingerprint has it evaluated again: the design is shown as saved at first, the rebuild
+/// beside the window says `Stock` came out differently, and Undo shows it rebuilt there.
+#[test]
+fn a_scale_about_a_flat_face_saved_with_its_mesh_centre_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/scale-about-cap-face-before-34710.sc");
+    let bounds = |s: &Session| s.world_state().unwrap().body("Stock").unwrap().body.exact_bounds().unwrap();
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = bounds(&opened);
+    assert!((saved.min.x + 98.875).abs() > 1e-3, "shown as saved at first, scaled about the mesh's centre: {saved:?}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Stock came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((bounds(&opened).min.x - saved.min.x).abs() < 1e-9, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = bounds(&opened);
+    for (got, want) in [(rebuilt.min.x, -98.875), (rebuilt.max.x, 101.125), (rebuilt.min.z, -45.0), (rebuilt.max.z, 5.0)] {
+        assert!((got - want).abs() < 1e-6, "rebuilt about the cap's area centroid: {rebuilt:?}");
+    }
+}
+
 /// Opens `fixture`, saved with its model by a build of main from just before #32517, where a face
 /// standing in a closed cavity of `Base` was read as facing into the material: the design is shown
 /// as saved at first (`Base` of volume `saved`), the rebuild beside the window says `Base` came out
