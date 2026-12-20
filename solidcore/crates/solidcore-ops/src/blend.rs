@@ -3482,7 +3482,8 @@ fn blend_impl_in(
     // (not upstream) a lone chamfer wider than a face beside its edge whose far edge is concave
     // (a low step's top edge), asked to keep edges: it runs from its distance on the wider face
     // to that far edge, before the executives carry the narrow face on under it (#27668's
-    // shelf, which a chamfer rolled past keeps)
+    // shelf, which a chamfer rolled past keeps); a straight edge's only: a rim's chamfer is the
+    // executives' where they build it, and planned past its narrow side only once they refuse
     if kind == Blend::Chamfer
         && edges.len() == 1
         && options.edge_overflow == EdgeOverflow::KeepEdges
@@ -3499,7 +3500,10 @@ fn blend_impl_in(
                 &each,
                 options.contract,
                 options.judge,
-                RunOutPlan::PastNarrowSide { keep_edges: true },
+                RunOutPlan::PastNarrowSide {
+                    keep_edges: true,
+                    rims: false,
+                },
             )
         }) {
             Ok(Some(made)) => {
@@ -3914,7 +3918,10 @@ fn blend_impl_in(
                         &each,
                         options.contract,
                         options.judge,
-                        RunOutPlan::PastNarrowSide { keep_edges },
+                        RunOutPlan::PastNarrowSide {
+                            keep_edges,
+                            rims: true,
+                        },
                     )
                 }) {
                     Ok(Some(made)) => {
@@ -7182,8 +7189,8 @@ fn blend_running_out(
                 RunOutKind::Chamfer => plan_chamfer_cut(k, b, &picked, each)?,
                 RunOutKind::Round => None,
             },
-            RunOutPlan::PastNarrowSide { keep_edges } => {
-                plan_past_narrow_side(k, b, &picked, kind, each, keep_edges)?
+            RunOutPlan::PastNarrowSide { keep_edges, rims } => {
+                plan_past_narrow_side(k, b, &picked, kind, each, keep_edges, rims)?
             }
         };
         let Some(plans) = planned else {
@@ -7284,6 +7291,10 @@ enum RunOutPlan {
     PastNarrowSide {
         /// The round keeps the far edge ([`EdgeOverflow::KeepEdges`]).
         keep_edges: bool,
+        /// A whole circular rim gets its turned plan too: only after the executives refused it,
+        /// so a rim chamfer they build (before them, this plan is tried for straight edges
+        /// alone) stays theirs.
+        rims: bool,
     },
     /// After the executives refused: equal chamfers between flat faces whose ends are flat, cut
     /// as the half-space they take ([`solidcore::blend::run_out::plan_chamfer_cut`]).

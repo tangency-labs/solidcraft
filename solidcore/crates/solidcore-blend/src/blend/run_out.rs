@@ -853,6 +853,12 @@ fn chains(wedges: &[StraightWedge]) -> Vec<usize> {
 /// edge leaves the narrow face only there (`keep_edges`), or the arc meets the floor's plane
 /// before the narrow face's line; and no two edges' sections come near each other.
 ///
+/// With `rims`, a lone whole circular edge (a rim) is planned by
+/// [`crate::blend::rim_run_out::plan_past_narrow_side`] instead; without it a rim gets no
+/// plan. A caller that tries this plan before the executives passes `false`: the executives'
+/// own result for a rim (a chamfer carried on as #27668's shelf, say) stands, and the rim's
+/// plan is made only once they have refused it.
+///
 /// # Errors
 /// The kernel's errors from the wedges, the topology walks and the bounding box.
 pub fn plan_past_narrow_side(
@@ -862,6 +868,7 @@ pub fn plan_past_narrow_side(
     kind: RunOutKind,
     each: &[f64],
     keep_edges: bool,
+    rims: bool,
 ) -> Result<Option<Vec<RunOut>>> {
     if edges.is_empty() || edges.len() != each.len() {
         return Ok(None);
@@ -879,7 +886,7 @@ pub fn plan_past_narrow_side(
         let Some(w) = straight_wedge(k, b, e, tolerance)? else {
             // a whole circular rim: its run-out turned about its axis
             return Ok(match edges {
-                [rim] => crate::blend::rim_run_out::plan_past_narrow_side(
+                [rim] if rims => crate::blend::rim_run_out::plan_past_narrow_side(
                     k,
                     b,
                     &[*rim],

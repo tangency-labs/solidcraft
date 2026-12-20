@@ -2216,3 +2216,84 @@ fn a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_e
         }
     }
 }
+
+/// A rim's chamfer either side of the height of the short face beside it, keeping edges (the
+/// default) or rolled past: the executives' chamfer where it fits on that face, the rim's plan
+/// only where they refuse it. The rim's plan is tried for a lone chamfer keeping edges only
+/// after the executives (before them it is a straight edge's alone), so a chamfer of `d` at 0.99
+/// of the boss's height or the counterbore's depth `h` is the executives' ordinary one: the
+/// triangle `d^2 / 2` turned about the axis at its centroid's radius, `5 -+ d / 3` (Pappus), a
+/// new face for the chamfer beside the short face (9 faces, 17 edges, 11 vertices). At 1.01 `h`
+/// the executives refuse it, and the rim's plan takes off [`rim_taken`] (8 faces), as in
+/// [`a_rim_blended_wider_than_a_short_face_beside_it_keeps_or_rolls_past_its_far_edge`].
+#[test]
+fn a_rim_chamfer_near_the_short_face_s_height_is_the_executives_until_they_refuse_it() {
+    all_fixes();
+    let tau = 2.0 * std::f64::consts::PI;
+    for h in [0.2, 1.0] {
+        for (f, executives) in [(0.99, true), (1.01, false)] {
+            let d = f * h;
+            for overflow in [EdgeOverflow::KeepEdges, EdgeOverflow::RollPast] {
+                let options = BlendOptions {
+                    edge_overflow: overflow,
+                    ..BlendOptions::default()
+                };
+                let keep = overflow == EdgeOverflow::KeepEdges;
+                for out in [false, true] {
+                    let block = make_box([-10.0, -10.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
+                    let (b, pick) = if out {
+                        let bore = make_cylinder([0.0, 0.0, 10.0 - h], 5.0, h + 1.0).unwrap();
+                        let b = boolean::boolean(block, bore, BooleanOp::Subtract)
+                            .unwrap()
+                            .unwrap();
+                        (b, [0.0, 5.0, 10.0])
+                    } else {
+                        let boss = make_cylinder([0.0, 0.0, 10.0], 5.0, h).unwrap();
+                        let b = boolean::boolean(block, boss, BooleanOp::Union)
+                            .unwrap()
+                            .unwrap();
+                        (b, [0.0, 5.0, 10.0 + h])
+                    };
+                    let before = b.volume(1e-12).unwrap();
+                    let e = edge_at(&b, pick);
+                    let label = format!(
+                        "chamfer {d} h {h} {overflow:?} {}",
+                        if out { "counterbore" } else { "boss" }
+                    );
+                    blend_with(
+                        &b,
+                        Blend::Chamfer,
+                        &[e],
+                        &[d],
+                        &[],
+                        Corners::Filled,
+                        options,
+                    )
+                    .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+                    let report = b.check(CheckLevel::All).unwrap();
+                    assert!(report.is_valid(), "{label}: {report}");
+                    let sign = if out { 1.0 } else { -1.0 };
+                    let (want, counts) = if executives {
+                        (
+                            before - tau * (5.0 + sign * d / 3.0) * d * d / 2.0,
+                            [9, 17, 11],
+                        )
+                    } else if keep {
+                        (before - rim_taken(5.0, h, d, false, true, out), [8, 16, 11])
+                    } else {
+                        (
+                            before - rim_taken(5.0, h, d, false, false, out),
+                            [8, 15, 10],
+                        )
+                    };
+                    let got = b.volume(1e-12).unwrap();
+                    assert_eq!(b.counts().unwrap(), counts, "{label}");
+                    assert!(
+                        (got - want).abs() < 1e-9 * want,
+                        "{label}: volume {got} vs {want}"
+                    );
+                }
+            }
+        }
+    }
+}
