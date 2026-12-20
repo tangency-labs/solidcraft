@@ -818,9 +818,12 @@ fn radius_text(radius: f64, digits: usize) -> String {
     if text != "0" || !radius.is_finite() || radius <= 0.0 {
         return text;
     }
-    // 0.0004 has its first figure at the fourth decimal; two figures need five.
-    let decimals = (1.0 - radius.log10().floor()).clamp(0.0, 20.0) as usize;
-    compact_number(radius, decimals)
+    // 0.0004 shows its first figure at the fourth decimal; a second needs the fifth.
+    let mut decimals = digits;
+    while decimals < 20 && compact_number(radius, decimals) == "0" {
+        decimals += 1;
+    }
+    compact_number(radius, (decimals + 1).min(20))
 }
 
 /// A number as a note shows it: at most `digits` decimals, none when they are zeros (`90`, `2.5`).
