@@ -1737,6 +1737,29 @@ fn bodies_of_one_component_get_components_first() {
     assert!(near(place(&s, "Body2", Vec3::new(25.0, 5.0, 0.0)), Vec3::new(5.0, 5.0, 10.0)));
 }
 
+/// A joint refused as it is made says which command was called: `joint.as_built` and
+/// `assembly.constraint.create` make theirs the way `joint.create` does, and their refusals read
+/// "invalid parameters for `joint.create`".
+#[test]
+fn a_joint_refused_as_it_is_made_names_the_command_that_made_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]}));
+    let faces = json!({"type": "mate", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}});
+    let e = s.execute("assembly.constraint.create", &faces).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("`assembly.constraint.create`") && !e.contains("joint.create"), "{e}");
+    run(&mut s, "component.from_bodies", json!({"bodies": ["Body1", "Body2"]}));
+    let one = occ(&s, "Body1");
+    let e = s.execute("joint.as_built", &json!({"type": "rigid", "a": one, "b": one})).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("`joint.as_built`") && e.contains("two different occurrences") && !e.contains("joint.create"), "{e}");
+    let e = s.execute(
+        "joint.create",
+        &json!({"type": "rigid", "a": {"occurrence": one, "point": [0, 0, 0]}, "b": {"occurrence": one, "point": [1, 0, 0]}}),
+    );
+    let e = e.map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("`joint.create`") && e.contains("two different occurrences"), "{e}");
+}
+
 /// #26373: a joint between two parts nothing fixed reaches still places them when another,
 /// anchored, joint exists: each joined group no fixed part reaches keeps its own first joint's
 /// A side, so the joint is enforced instead of silently holding nothing while looking solved.
@@ -2779,6 +2802,32 @@ fn a_loop_through_a_ball_joint_at_rest_drives() {
         );
         assert!(near(place(&s, "Rod", ankle), foot) && near(place(&s, "Cross", ankle), foot), "{v}°: {:?} vs {foot:?}", place(&s, "Rod", ankle));
     }
+}
+
+/// `joint.list` and `joint.inspect` give what they report for reading as the joints' values are
+/// given (#10747): a tilt of 30 degrees, and a link's offset of 30 degrees, read 30 and not
+/// 29.999999999999996.
+#[test]
+fn a_tilt_and_a_links_offset_are_read_back_as_they_were_typed() {
+    let mut s = Session::default();
+    part(&mut s, "Ground", [-1.0, -1.0, 0.0]);
+    let g = occ(&s, "Ground");
+    run(&mut s, "occurrence.ground", json!({"occurrence": g, "grounded": true}));
+    for (name, x) in [("Dial", 10.0), ("Rocker", 20.0), ("Lean", 30.0)] {
+        part(&mut s, name, [x - 1.0, -1.0, 0.0]);
+    }
+    pin(&mut s, "revolute", "Dial", "Ground", "Dial", Vec3::new(10.0, 0.0, 0.0), Vec3::Z);
+    pin(&mut s, "revolute", "Rocker", "Ground", "Rocker", Vec3::new(20.0, 0.0, 0.0), Vec3::Z);
+    run(&mut s, "joint.motion_link", json!({"a": "Dial", "b": "Rocker", "ratio": 0.3, "offset": 30}));
+    let at = |o: &str| json!({"occurrence": o, "point": [30, 0, 0], "z": [0, 0, 1], "x": [1, 0, 0]});
+    run(&mut s, "joint.create", json!({"type": "angle", "name": "Tilt", "a": at("Ground"), "b": at("Lean"), "angle": 30, "flip": true}));
+    let list = run(&mut s, "joint.list", json!({}));
+    assert_eq!(list["links"][0]["offset"], json!(30.0), "{list}");
+    assert_eq!(list["links"][0]["ratio"], json!(0.3), "{list}");
+    let r = run(&mut s, "joint.inspect", json!({"joint": "Tilt"}));
+    assert_eq!(r["joints"][0]["angle"], json!(30.0), "{r}");
+    let r = run(&mut s, "joint.inspect", json!({"joint": "Rocker"}));
+    assert_eq!(r["joints"][0]["links"][0]["offset"], json!(30.0), "{r}");
 }
 
 /// A link that turns the rocker 100 times as far as its dial: a small turn of the dial is a full
@@ -8711,4 +8760,21 @@ fn joint_origin_body_picks_its_placement_and_refuses_a_body_not_there() {
     let why = s.execute("joint.origin", &elsewhere).unwrap_err().to_string();
     assert!(why.contains("not on that occurrence"), "{why}");
     assert!(on(&s, "BadMissing").is_none() && on(&s, "BadElsewhere").is_none());
+}
+
+/// A number of 1e9 or more for a joint's value index or a motion link's number names nothing: it
+/// is refused as no such value or link, not read as left out (index 0, or a delete naming no link).
+#[test]
+fn a_huge_joint_index_or_link_number_names_nothing_and_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Part", "name": "Joint", "limits": [[-90, 90]]}));
+    let before = s.doc.to_json();
+    for huge in [serde_json::json!(1e9), serde_json::json!(1e12), serde_json::json!(1e300)] {
+        let e = s.execute("joint.limits", &serde_json::json!({"joint": "Joint", "index": huge, "min": -10, "max": 10})).unwrap_err().to_string();
+        assert!(e.contains("no such value"), "index {huge}: {e}");
+        let e = s.execute("joint.delete", &serde_json::json!({"link": huge})).unwrap_err().to_string();
+        assert!(e.contains("no such motion link"), "link {huge}: {e}");
+    }
+    assert_eq!(s.doc.to_json(), before, "nothing changed");
 }
