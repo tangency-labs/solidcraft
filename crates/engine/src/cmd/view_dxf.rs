@@ -164,7 +164,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         shared_meshes: meshes.meshes.len(),
         triangles: meshes.triangle_count(),
         mesh_bytes: meshes.bytes,
-        worker_limit: mesh_lines::WORKERS,
+        worker_limit: mesh_lines::every_core(),
         segments: drawing.segments,
         occlusion_work: drawing.work,
         prepare_ms,
