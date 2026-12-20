@@ -173,6 +173,12 @@ pub(crate) const OPEN_DOMAIN_SPAN: f64 = 1e-3;
 /// Most faces a refusal of failed pcurves names (`face #origin` each), so a reader can leave
 /// them out of one read again together; the rest are named by the next read's refusal.
 pub(crate) const MAX_NAMED_FAILURES: usize = 64;
+/// Most reads [`Assembly::finish`] gives a body with slivers, the first included, each after
+/// leaving out the slivers the one before was refused on. The record check names one face a read,
+/// so a part with a sliver on each of two rounds takes three. Past this many the body is refused as
+/// the last read refused it, as when no sliver is named, so a file of many such parts costs no more
+/// than this many reads of each.
+pub(crate) const MAX_SLIVER_READS: usize = 16;
 /// An edge's pcurve allowance over the largest gap measured between its pcurves and its curve,
 /// as the record check measures it, where the edge's tolerance already holds that gap: with
 /// margin, as a vertex's.
@@ -1224,7 +1230,8 @@ impl<'t> Assembly<'t> {
     /// The record check names only the first face it disagrees on, so a body with two slivers
     /// (one on each of two rounds) is refused again on the second: each further read refused
     /// on a sliver leaves that one out too, and is read again, until a read is taken or refused
-    /// on no sliver. A sliver no refusal names reads, and is kept; a first refusal that names none
+    /// on no sliver, at most [`MAX_SLIVER_READS`] reads in all (or until the import is cancelled).
+    /// A sliver no refusal names reads, and is kept; a first refusal that names none
     /// stands. So does the first refusal where the last read is refused and a face of no area was
     /// left out (its edges not one pair, or none long): the body is refused as it was.
     pub fn finish(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
@@ -1240,14 +1247,20 @@ impl<'t> Assembly<'t> {
         if dropped.is_empty() {
             return Err(refusal);
         }
-        // Each pass leaves out at least one face, so there are no more passes than faces.
+        // Each read leaves out at least one face, and there are at most `MAX_SLIVER_READS`.
+        let mut reads = 1;
         let mut solid = loop {
+            reads += 1;
             let (mut named, mut empty) = (Vec::new(), Vec::new());
             let why = match self.clone().finish_as_given(item, name.clone(), shells.clone(), kind, &mut named, &mut empty) {
                 Ok(solid) => break solid,
                 Err(why) => why,
             };
-            let (next, more) = self.collapse_slivers(shells, &named, &empty)?;
+            let (next, more) = if reads < MAX_SLIVER_READS && !solidcore_ops::cancel::is_cancelled() {
+                self.collapse_slivers(shells, &named, &empty)?
+            } else {
+                (shells, Vec::new())
+            };
             if more.is_empty() {
                 // A face of the shapes the collapse was not first made for (a dot, several pairs of
                 // edges) that leaves the body refused stays as the first read refused it: the body
