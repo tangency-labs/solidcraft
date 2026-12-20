@@ -10,8 +10,8 @@ use std::sync::Condvar;
 use std::sync::{Arc, Mutex};
 
 use egui::Color32;
-use solidcraft_engine::doc::point_cloud::{Filter, PALETTE, PLAIN, PointCloud, byte, height_ramp};
-use solidcraft_engine::doc::point_cloud_distribution::{Colour, Geometry, histogram, label_changes};
+use solidcraft_engine::doc::point_cloud::{Filter, PALETTE, PLAIN, PointCloud, TrimBox, byte, height_ramp};
+use solidcraft_engine::doc::point_cloud_distribution::{Colour, Geometry, Hist, histogram_in, label_changes};
 
 use super::range_track::Bars;
 use crate::theme::model_color;
@@ -31,7 +31,7 @@ pub(crate) enum Paint {
 }
 
 /// What a track asks for: its property's bars over the whole span and over the loupe, in `bins`
-/// bins each, over what `filters` keep; and the values where `changes_of` changes along it.
+/// bins each, over what `filters` and `trim` keep; and the values where `changes_of` changes along it.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Ask {
     pub property: String,
@@ -40,6 +40,8 @@ pub(crate) struct Ask {
     pub bins: usize,
     pub paint: Paint,
     pub filters: Vec<Filter>,
+    /// The trim box as drawn: the cloud's own, or one being dragged.
+    pub trim: Option<TrimBox>,
     pub changes_of: Option<String>,
 }
 
@@ -97,7 +99,7 @@ impl Prepared {
             Paint::One => (Colour::One, vec![plain()], None),
         };
         let bars = |axis: [f64; 2]| {
-            let h = histogram(c, &geometry, &ask.property, axis, ask.bins, &colour, &ask.filters);
+            let h = histogram_in(c, &geometry, &ask.property, axis, ask.bins, &Hist { colour: &colour, filters: &ask.filters, trim: ask.trim });
             let extent = h.as_ref().and_then(|h| h.extent);
             (Bars { axis, slots: h.map(|h| h.slots).unwrap_or_default(), colours: colours.clone(), ramp }, extent)
         };

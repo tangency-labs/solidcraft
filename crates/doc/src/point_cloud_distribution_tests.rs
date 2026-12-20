@@ -27,6 +27,7 @@ fn cloud(points: &[[f32; 3]], segments: &[u32], triangles: &[u32], columns: Vec<
         filters: Vec::new(),
         source: String::new(),
         max_points: None,
+        trim: None,
     }
 }
 
@@ -162,4 +163,21 @@ fn the_automatic_range_is_what_every_filter_keeps() {
     assert_eq!(color_range(&c, &g, &x), Some([1.0, 2.0]));
     let h = histogram(&c, &g, "t", [0.0, 1.0], 4, &Colour::One, &x).unwrap();
     assert_eq!(h.extent, Some([2.0, 4.0]), "the extent reaches past the axis");
+}
+
+#[test]
+fn a_trim_box_cuts_an_element_where_it_leaves_the_box_in_the_clouds_own_frame() {
+    // t runs 0 to 10 along a segment 10 long, placed 100 mm along X in the design: the box is in
+    // the cloud's placement, so one from x = 0 to 4 keeps t from 0 to 4 all the same.
+    let mut c = cloud(&[[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]], &[0, 1], &[], vec![column("t", On::Point, false, &[0.0, 10.0])]);
+    c.transform[3][0] = 100.0;
+    c.trim = Some(TrimBox { min: [0.0, -1.0, -1.0], max: [4.0, 1.0, 1.0] });
+    let g = Geometry::of(&c);
+    let h = histogram(&c, &g, "t", [0.0, 10.0], 5, &Colour::One, &[]).unwrap();
+    assert!(close(&h.slots[0], &[0.2, 0.2, 0.0, 0.0, 0.0]), "{:?}", h.slots);
+    assert!(h.extent.is_some_and(|e| close(&e, &[0.0, 4.0])), "{:?}", h.extent);
+    // A box being dragged counts instead of the cloud's own.
+    let dragged = TrimBox { min: [6.0, -1.0, -1.0], max: [10.0, 1.0, 1.0] };
+    let h = histogram_in(&c, &g, "t", [0.0, 10.0], 5, &Hist { colour: &Colour::One, filters: &[], trim: Some(dragged) }).unwrap();
+    assert!(close(&h.slots[0], &[0.0, 0.0, 0.0, 0.2, 0.2]), "{:?}", h.slots);
 }

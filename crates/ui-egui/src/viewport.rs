@@ -6736,6 +6736,8 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
             }
         }
         c.point_size.to_bits().hash(&mut h);
+        // The trim box as drawn: a drag moves what can be picked.
+        crate::cloud_trim::live(c.id).or(c.trim).map(|t| [t.min, t.max].map(|p| p.map(f64::to_bits))).hash(&mut h);
         c.filters.len().hash(&mut h);
         for (k, f) in c.filters.iter().enumerate() {
             f.property.hash(&mut h);
@@ -13155,8 +13157,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else {
                 let annotation = sketch_constraint_at(app, p, cand.as_ref().map(|c| &c.0));
                 let group_glyph = sketch_group_glyph_at(app, p, cand.as_ref().map(|c| &c.0));
-                if crate::sketch_text_handles::over(app, &proj, p) || crate::plane_resize::over(app, &proj, p) {
-                    // A text's resize or rotation handle, or a plane's: it stays selected.
+                if crate::sketch_text_handles::over(app, &proj, p)
+                    || crate::plane_resize::over(app, &proj, p)
+                    || crate::cloud_trim::over(app, &proj, p)
+                {
+                    // A text's resize or rotation handle, a plane's or a trim box's: the selection stays.
                 } else if !crate::sketch3d::click(app, &proj, p) {
                     match annotation {
                         Some(sel) => select(app, Some(sel), add || pen_select, allow_toggle || pen_select),
@@ -13749,6 +13754,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !crate::joint_handles::start_drag(app, &proj, a)
             && !crate::feature_dims::drag_start(app, &proj, a)
             && !crate::plane_resize::drag_start(app, &proj, a)
+            && !crate::cloud_trim::drag_start(app, &proj, a)
             && !crate::occurrence_drag::start(app, &proj, a)
             && !crate::joint_drag::start(app, &proj, a)
             && !crate::occurrence_drag::refuse(app, &proj, a)
@@ -13764,6 +13770,12 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && let Some(p) = drag_at
         {
             crate::plane_resize::drag_to(&proj, p, mods.shift);
+        }
+        if crate::cloud_trim::dragging()
+            && resp.dragged_by(egui::PointerButton::Primary)
+            && let Some(p) = drag_at
+        {
+            crate::cloud_trim::drag_to(&proj, p, mods.shift);
         }
         if crate::feature_dims::dragging()
             && resp.dragged_by(egui::PointerButton::Primary)
@@ -13838,6 +13850,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         crate::plane_resize::drag_end(app);
     }
+    if crate::cloud_trim::dragging() && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
+        // As for a plane's handle: a release in the frame of the last move lands where it was let go.
+        let released = ui.input(|i| {
+            i.events.iter().rev().find_map(|e| match e {
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, pos, .. } => Some(*pos),
+                _ => None,
+            })
+        });
+        if let Some(p) = released.filter(|p| p.is_finite()) {
+            crate::cloud_trim::drag_to(&proj, p, ui.input(|i| i.modifiers.shift));
+        }
+        crate::cloud_trim::drag_end(app);
+    }
     if crate::feature_dims::dragging() && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         // As for a plane's handle: a release in the frame of the last move lands where it was let go.
         let released = ui.input(|i| {
@@ -13871,6 +13896,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::sketch3d::dragging()
         && !crate::sketch_text_handles::dragging(app)
         && !crate::plane_resize::dragging()
+        && !crate::cloud_trim::dragging()
         && !crate::feature_dims::dragging()
     {
         // The release frame (#26394) moves a running box to where the button went up, from the
@@ -13939,6 +13965,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::dim_view::show(app, ui, &painter, &proj);
     crate::sketch_text_handles::show(app, ui, &painter, &proj, hover);
     crate::plane_resize::show(app, ui, &painter, &proj, hover);
+    crate::cloud_trim::show(app, ui, &painter, &proj, hover);
     crate::feature_dims::show(app, ui, &painter, &proj, hover);
     crate::sketch3d::show(app, &painter, &proj);
     let tracking_cursor = hover.filter(|_| inside && !navigating && !app.esc_handled && !ui.input(|i| i.key_pressed(egui::Key::Escape)));

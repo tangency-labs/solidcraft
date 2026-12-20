@@ -14,7 +14,7 @@
 //! values make. The values the parts kept take, from the least to the greatest, are the ramp's
 //! automatic range: the colours span exactly what is shown.
 
-use crate::point_cloud::{ColorBy, Filter, Keep, On, PALETTE, PointCloud, Source};
+use crate::point_cloud::{ColorBy, Filter, Keep, On, PALETTE, PointCloud, Source, TrimBox};
 
 /// Most bins of one histogram.
 pub const MAX_BINS: usize = 8192;
@@ -432,7 +432,8 @@ fn kinds<'a>(c: &'a PointCloud, g: &'a Geometry) -> [(On, Box<dyn Iterator<Item 
 }
 
 /// How much of the cloud lies in each of `bins` bins over `axis` of `property`, by `colour`,
-/// within every one of `filters`; `None` for an axis or a number of bins it can't have.
+/// within every one of `filters` and the cloud's trim box; `None` for an axis or a number of
+/// bins it can't have.
 pub fn histogram(
     c: &PointCloud,
     g: &Geometry,
@@ -442,6 +443,20 @@ pub fn histogram(
     colour: &Colour,
     filters: &[Filter],
 ) -> Option<Histogram> {
+    histogram_in(c, g, property, axis, bins, &Hist { colour, filters, trim: c.trim })
+}
+
+/// What a [`histogram_in`] counts: by which colour, and within which filters and trim box.
+pub struct Hist<'a> {
+    pub colour: &'a Colour<'a>,
+    pub filters: &'a [Filter],
+    /// The trim box, which may be one being dragged rather than the cloud's own.
+    pub trim: Option<TrimBox>,
+}
+
+/// [`histogram`] within the filters and trim box `within` gives.
+pub fn histogram_in(c: &PointCloud, g: &Geometry, property: &str, axis: [f64; 2], bins: usize, within: &Hist) -> Option<Histogram> {
+    let (colour, filters) = (within.colour, within.filters);
     if !(axis[0].is_finite() && axis[1].is_finite() && axis[1] > axis[0]) || bins == 0 || bins > MAX_BINS {
         return None;
     }
@@ -453,6 +468,7 @@ pub fn histogram(
     let slots = colour.slots();
     let mut out = Bins::new(axis, bins, slots);
     let kept: Vec<Kept> = filters.iter().map(Kept::of).collect();
+    let trim: Option<[[f64; 2]; 3]> = within.trim.map(|t| std::array::from_fn(|k| [t.min[k], t.max[k]]));
     let (colour_cut, plain) = (colour.cut(), slots - 1);
     let (mut parts, mut next) = (Vec::new(), Vec::new());
     let mut extent = None;
@@ -479,6 +495,19 @@ pub fn histogram(
                 for part in &parts {
                     split(part, f, k.cut, |band, q| {
                         if k.keeps(band) {
+                            next.push(q);
+                        }
+                    });
+                }
+                std::mem::swap(&mut parts, &mut next);
+            }
+            // The trim box keeps what lies within its range of each of the cloud's own coordinates.
+            for (k, range) in trim.iter().flatten().enumerate() {
+                let f = ids.map(|i| c.local_point(i as usize).map_or(f64::NAN, |q| q[k]));
+                next.clear();
+                for part in &parts {
+                    split(part, f, Cut::Range(*range), |band, q| {
+                        if band == 1 {
                             next.push(q);
                         }
                     });

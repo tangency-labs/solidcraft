@@ -48,6 +48,7 @@ fn cloud_of(points: &[[f32; 3]], visible: bool) -> PointCloud {
         filters: Vec::new(),
         source: String::new(),
         max_points: None,
+        trim: None,
     }
 }
 
@@ -213,6 +214,25 @@ fn a_filtered_sample_takes_no_snap() {
     let (p, _) = crate::viewport::sketch_point_at(&h.app, &proj, at).unwrap();
     assert!(!near(p, PROJECTED), "{p:?}");
     assert_eq!(crate::sketch_tools::cloud_snap(), None);
+}
+
+/// A sample outside its cloud's trim box can't take the snap (#8809); inside it, it does.
+#[test]
+fn a_sample_outside_the_trim_box_takes_no_snap() {
+    use solidcraft_engine::doc::point_cloud::TrimBox;
+    let around = |z: [f64; 2]| {
+        let mut c = cloud(true);
+        c.trim = Some(TrimBox { min: [-100.0, -100.0, z[0]], max: [100.0, 100.0, z[1]] });
+        c
+    };
+    // The sample lies at z = 12: a box up to z = 10 leaves it out.
+    let (h, proj, at) = fixture_with(true, around([0.0, 10.0]));
+    let (p, _) = crate::viewport::sketch_point_at(&h.app, &proj, at).unwrap();
+    assert!(!near(p, PROJECTED), "{p:?}");
+    assert_eq!(crate::sketch_tools::cloud_snap(), None);
+    let (h, proj, at) = fixture_with(true, around([10.0, 14.0]));
+    let (p, _) = crate::viewport::sketch_point_at(&h.app, &proj, at).unwrap();
+    assert!(near(p, PROJECTED), "{p:?}");
 }
 
 /// A sample a section cuts away can't take the snap (#14352).

@@ -7,9 +7,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use egui::{Painter, Shape};
+use solidcraft_engine::doc::Mat;
 use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::point_cloud::Keep;
-use solidcraft_engine::doc::point_cloud::{ColorBy, On, PLAIN, PointCloud, Source, byte};
+use solidcraft_engine::doc::point_cloud::{ColorBy, On, PLAIN, PointCloud, Source, TrimBox, byte};
 use solidcraft_engine::doc::point_cloud_distribution::color_range_by;
 use solidcraft_viewport_gpu::view::{Cell, CloudFilter, CloudStyle, ColorMode, FILTERS, GpuCloud, cloud_cell};
 
@@ -80,6 +81,7 @@ pub(crate) fn color_range(ctx: &egui::Context, c: &PointCloud) -> Option<[f64; 2
             bins: 1,
             paint: Paint::One,
             filters: c.filters.iter().take(FILTERS).cloned().collect(),
+            trim: c.trim,
             changes_of: None,
         };
         EXTENTS.with(|e| e.borrow_mut().entry(c.id).or_default().answer(ctx, c, "extent", ask)).and_then(|a| a.extent)
@@ -190,9 +192,15 @@ fn fill(cell: &mut Cell, values: [Option<[f32; 3]>; 1 + FILTERS]) {
 }
 
 /// The cloud as it is drawn now: a filter `playing` in the Edit Point Cloud card at its range
-/// now, so that what follows from the filters (the ramp's automatic range) follows it too.
+/// now, and its trim box where a drag has it, so that what follows from them (the ramp's
+/// automatic range) follows them too.
 pub(crate) fn as_drawn(c: &PointCloud, playing: impl Fn(usize) -> Option<[f64; 2]>) -> std::borrow::Cow<'_, PointCloud> {
     let mut c = std::borrow::Cow::Borrowed(c);
+    if let Some(t) = crate::cloud_trim::live(c.id)
+        && c.trim != Some(t)
+    {
+        c.to_mut().trim = Some(t);
+    }
     for k in 0..c.filters.len() {
         if let Some(range) = playing(k)
             && let Some(f) = c.to_mut().filters.get_mut(k)
@@ -230,7 +238,23 @@ fn style(ctx: &egui::Context, c: &PointCloud, playing: impl Fn(usize) -> Option<
         };
     }
     let range = color_range(ctx, &c).unwrap_or([0.0, 1.0]).map(|v| v as f32);
-    CloudStyle { mode, range, filters, point_size: c.point_size as f32 }
+    let trim = c.trim.map(|t| trim_rows(&t, &c.transform));
+    CloudStyle { mode, range, filters, point_size: c.point_size as f32, trim }
+}
+
+/// The rows of the map from the design to the box `t`'s own coordinates, which run from -1 to 1
+/// across it, for a cloud placed by the rigid move `m` (the box is in the cloud's placement).
+fn trim_rows(t: &TrimBox, m: &Mat) -> [[f32; 4]; 3] {
+    std::array::from_fn(|k| {
+        let middle = (t.min[k] + t.max[k]) * 0.5;
+        // A box no thicker than a point keeps what lies in it, to within single precision.
+        let half = ((t.max[k] - t.min[k]) * 0.5).max(1e-6);
+        // Placement axis `k` in the design: placement coordinate `k` of a design point `w` is
+        // `axis · (w - m[3])`, the move undone.
+        let axis = [m[k][0], m[k][1], m[k][2]];
+        let shift = axis[0] * m[3][0] + axis[1] * m[3][1] + axis[2] * m[3][2];
+        [axis[0] / half, axis[1] / half, axis[2] / half, -(shift + middle) / half].map(|v| v as f32)
+    })
 }
 
 /// Let go of every cloud's records and extents: the design they are of is not shown any more.
@@ -292,10 +316,14 @@ pub fn show(app: &SolveApp, painter: &Painter, proj: &Proj) {
             c.transform = next;
             c
         });
-        let c = previewed.as_ref().unwrap_or(raw_c);
+        let drawn = as_drawn(previewed.as_ref().unwrap_or(raw_c), |_| None);
+        let c: &PointCloud = &drawn;
         let r = (c.point_size as f32 / painter.ctx().pixels_per_point() * 0.5).max(0.5);
         let shade = c.shade(color_range(painter.ctx(), c));
         for i in (0..c.len()).step_by(stride) {
+            if c.trimmed_away(i) {
+                continue;
+            }
             let Some(p) = c.world_point(i) else { continue };
             let Some(q) = proj.to_screen(p) else { continue };
             shapes.push(Shape::rect_filled(egui::Rect::from_center_size(q, egui::vec2(r * 2.0, r * 2.0)), 0.0, crate::theme::model_color(shade(i))));

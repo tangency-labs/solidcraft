@@ -156,6 +156,71 @@ pub struct PointCloudEditParams {
     #[serde(default, deserialize_with = "filters_or_default")]
     #[schemars(with = "CloudFilters")]
     pub filters: Option<Option<CloudFilters>>,
+    /// The box the cloud is trimmed to. Only what lies inside it is shown, and the points are kept.
+    #[serde(default)]
+    pub trim: Option<CloudTrim>,
+}
+
+/// A cloud's trim box: `[[x, y, z], [x, y, z]]`, its least and greatest corners in mm, in the
+/// cloud's placement (its own frame, before `matrix`), so the box moves with the cloud; `true`
+/// for the box round its points; `false` or `null` for none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CloudTrim {
+    /// The box round the cloud's points.
+    Bounds,
+    /// This box.
+    Box([[f64; 3]; 2]),
+    /// No box: the whole cloud is shown.
+    Off,
+}
+
+impl<'de> Deserialize<'de> for CloudTrim {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let refuse = || D::Error::custom("`trim` must be [[x, y, z], [x, y, z]], least corner first, each within 1e9; true; false; or null");
+        match Value::deserialize(d)? {
+            Value::Bool(true) => Ok(CloudTrim::Bounds),
+            Value::Bool(false) | Value::Null => Ok(CloudTrim::Off),
+            v => trim_corners(&v).map(CloudTrim::Box).ok_or_else(refuse),
+        }
+    }
+}
+
+/// `[[x, y, z], [x, y, z]]` as a trim box's corners: finite, within 1e9, the least first.
+pub fn trim_corners(v: &Value) -> Option<[[f64; 3]; 2]> {
+    let corner = |c: &Value| -> Option<[f64; 3]> {
+        match c.as_array()?.iter().map(Value::as_f64).collect::<Option<Vec<f64>>>()?.as_slice() {
+            &[x, y, z] if [x, y, z].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD) => Some([x, y, z]),
+            _ => None,
+        }
+    };
+    match v.as_array()?.as_slice() {
+        [a, b] => {
+            let (min, max) = (corner(a)?, corner(b)?);
+            (0..3).all(|k| min[k] <= max[k]).then_some([min, max])
+        }
+        _ => None,
+    }
+}
+
+impl JsonSchema for CloudTrim {
+    fn schema_name() -> Cow<'static, str> {
+        "CloudTrim".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "The box the cloud is trimmed to: [[x, y, z], [x, y, z]], its least and greatest corners in mm in the cloud's placement (its own frame, before `matrix`, so the box moves with the cloud). Only what lies inside is shown; the points are kept. `true` trims to the box round the points; `false` or `null` removes the box.",
+            "anyOf": [
+                {
+                    "type": "array",
+                    "items": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                    "minItems": 2,
+                    "maxItems": 2
+                },
+                {"type": "boolean"},
+                {"type": "null"}
+            ]
+        })
+    }
 }
 
 /// What `pointcloud.edit` returns.
@@ -471,6 +536,9 @@ pub struct PointCloudInfo {
     pub bounds: Option<[[f64; 3]; 2]>,
     /// Where the cloud sits: a rigid row-major 3×4 matrix, 12 numbers, row by row.
     pub matrix: Vec<f64>,
+    /// The box the cloud is trimmed to, `[[x, y, z], [x, y, z]]` in mm in its placement (before
+    /// `matrix`); null when it has none.
+    pub trim: Option<[[f64; 3]; 2]>,
 }
 
 /// One property a point cloud's file carries.

@@ -1660,6 +1660,7 @@ fn fs_ink_no_depth(i: InkOut) -> @location(0) vec4<f32> {
 struct Cloud {
     style: vec4<f32>,               // x: colour (0 own, 1 ramp, 2 palette), y: dot size (px), z, w: ramp range
     filters: array<vec4<f32>, 4>,   // x: kind (0 off, 1 range y…z, 2 whole values y + i for the bits i of w)
+    trim: array<vec4<f32>, 3>,      // the trim box: rows mapping a design point to the box's -1…1 (all zero: none)
 };
 @group(1) @binding(3) var<uniform> cloud: Cloud;
 
@@ -1869,9 +1870,18 @@ fn cloud_palette(v: f32) -> vec3<f32> {
 }
 
 
+/// Whether the design point `p` lies outside the cloud's trim box.
+fn cloud_trimmed(p: vec3<f32>) -> bool {
+    if (dot(cloud.trim[0].xyz, cloud.trim[0].xyz) == 0.0) { return false; }
+    for (var k = 0u; k < 3u; k++) {
+        if (abs(dot(cloud.trim[k].xyz, p) + cloud.trim[k].w) > 1.0) { return true; }
+    }
+    return false;
+}
+
 @fragment
 fn fs_cloud(o: COut) -> @location(0) vec4<f32> {
-    var out = clipped(o.wp) || dot(o.at, o.at) > 1.0;
+    var out = clipped(o.wp) || dot(o.at, o.at) > 1.0 || cloud_trimmed(o.wp);
     for (var k = 0u; k < 4u; k++) {
         out = out || (((o.has >> k) & 1u) != 0u && !cloud_keeps(cloud.filters[k], o.f[k]));
     }
