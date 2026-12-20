@@ -31,7 +31,9 @@ use crate::topology::brep::p4::{delete_edge, delete_vertex, DeleteEnv};
 use crate::topology::face::p2 as fp2;
 use crate::topology::face::p3 as fp3;
 use crate::topology::loopuse as lu1;
-use crate::topology::{edge, vertex, vertexuse, Brep, EdgeId, FaceId, LoopId, VertexId};
+use crate::topology::{
+    edge, vertex, vertexuse, Brep, EdgeId, FaceId, LoopId, VertexId, VertexuseId,
+};
 
 const OP: &str = "heal::face_loops";
 
@@ -129,7 +131,7 @@ fn ends(b: &Brep, edges: &[EdgeId]) -> Result<BTreeSet<VertexId>> {
 
 /// Whether every use of `v` is on face `f`: no wire use in the shell, no use on another
 /// face. Only such a vertex goes when a slit of `f` leaves it with no edges; a vertex loop of
-/// another face on it keeps it.
+/// another face on it keeps it, and so does one of `f` that was there before the slit went.
 fn only_on(b: &Brep, v: VertexId, f: FaceId) -> Result<bool> {
     for vu in vertex::vertexuses(b, v)? {
         if vertexuse::is_shell_vertexuse(b, vu)? {
@@ -215,8 +217,18 @@ pub fn heal_face_loops(k: &mut Kernel, b: &mut Brep) -> Result<FaceLoopsHealed> 
             let mut env = DeleteEnv::from_notify(scope.env);
             for (f, needs) in &failing {
                 let Needs::Slits(slits) = needs else { continue };
+                k.check_cancelled(OP)?;
                 for edges in slits {
                     let vertices = ends(b, edges)?;
+                    // vertex loops already on the ends: not the slit's, they keep their vertex
+                    let mut held: Vec<VertexuseId> = Vec::new();
+                    for &v in &vertices {
+                        for vu in vertex::vertexuses(b, v)? {
+                            if vertexuse::is_loop_vertexuse(b, vu)? {
+                                held.push(vu);
+                            }
+                        }
+                    }
                     for &e in edges {
                         delete_edge(k, b, &mut env, e, None)?;
                     }
@@ -225,6 +237,7 @@ pub fn heal_face_loops(k: &mut Kernel, b: &mut Brep) -> Result<FaceLoopsHealed> 
                         if b.vertex(v).is_ok()
                             && vertex::edges(b, v, None)?.is_empty()
                             && only_on(b, v, *f)?
+                            && !vertex::vertexuses(b, v)?.iter().any(|vu| held.contains(vu))
                         {
                             delete_vertex(k, b, &mut env, v)?;
                         }
@@ -276,8 +289,9 @@ pub fn heal_face_loops(k: &mut Kernel, b: &mut Brep) -> Result<FaceLoopsHealed> 
         }
     }
     if !reorders.is_empty() {
-        edit_brep(k, b, |_, b, _| {
+        edit_brep(k, b, |k, b, _| {
             for (_, outer, loops) in &reorders {
+                k.check_cancelled(OP)?;
                 crate::topology::trimming_tools::put_loop_first(b, *outer)?;
                 for &(l, o) in loops {
                     let (x, y) = lu1::loop_loopuses(b, l)?;

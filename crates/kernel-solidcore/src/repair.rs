@@ -2210,6 +2210,56 @@ mod tests {
         assert_eq!(repair(&fixed, &opts).unwrap_err(), KernelError::Repair(RepairRefusal::NothingToRepair));
     }
 
+    /// #34348: a vertex loop the face already had at a slit's end is not the slit's: removing
+    /// the slit keeps it and its vertex, so the face is left failing the check, not emptied.
+    #[test]
+    fn a_slit_removed_keeps_a_vertex_loop_already_at_its_end() {
+        let good = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let mut r = good.record().clone();
+        let top = face_at_height(&r, 10.0);
+        let b::Surface::Plane { origin, u_axis, v_axis } = r.faces[top].surface.clone() else { panic!("a box's top is a plane") };
+        let uv = |p: [f64; 3]| {
+            let d = [p[0] - origin[0], p[1] - origin[1], p[2] - origin[2]];
+            let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+            [dot(d, u_axis) / dot(u_axis, u_axis), dot(d, v_axis) / dot(v_axis, v_axis)]
+        };
+        let tolerance = r.vertices[0].tolerance;
+        let (a, c) = ([3.0, 5.0, 10.0], [7.0, 5.0, 10.0]);
+        let first = u32::try_from(r.vertices.len()).unwrap();
+        r.vertices.push(b::Vertex { point: a, tolerance });
+        r.vertices.push(b::Vertex { point: c, tolerance });
+        let edge = u32::try_from(r.edges.len()).unwrap();
+        let slit = u32::try_from(r.faces[top].loops.len()).unwrap();
+        let face = u32::try_from(top).unwrap();
+        r.edges.push(b::Edge {
+            curve: b::Curve::Line { start: a, end: c },
+            nurbs: None,
+            interval: [0.0, 1.0],
+            vertices: [first, first + 1],
+            tolerance: r.edges[0].tolerance,
+            uses: vec![
+                b::EdgeUseRef { face, r#loop: slit, position: 0, upper: false },
+                b::EdgeUseRef { face, r#loop: slit, position: 1, upper: true },
+            ],
+        });
+        let pcurve = b::Curve2::Spline { knots: vec![0.0, 0.0, 1.0, 1.0], points: vec![uv(a), uv(c)] };
+        r.faces[top].loops.push(b::Loop::Edges {
+            edges: vec![b::OrientedEdge { edge, forward: true, pcurve: pcurve.clone() }, b::OrientedEdge { edge, forward: false, pcurve }],
+        });
+        r.faces[top].loops.push(b::Loop::Vertex { vertex: first });
+        let bad = Body::from_record(r.canonical().unwrap().brep).unwrap();
+        let before = crate::validation::failing_check(&bad).unwrap().into_failure().expect("the check fails the slit");
+
+        // The vertex loop is not the slit's: it stays, and the check still refuses it (a loop of no
+        // area that is no slit is left as it was). Deleting it with the slit's ends passed the check.
+        let left = repair(&bad, &RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap_err();
+        let KernelError::Repair(RepairRefusal::LoopsLeft(after)) = left else { panic!("{left:?} {before}") };
+        assert!(
+            after.tests.iter().all(|t| t.name.starts_with("SmTrimmingTools::Test #3") || t.name.starts_with("SmTrimmingTools::Test #4")),
+            "{after}"
+        );
+    }
+
     /// #34348: a face whose hole is listed before its outer loop fails SMLib's check (the first
     /// loop must be the outer one). The repair lists the outer loop first and changes nothing else.
     #[test]
