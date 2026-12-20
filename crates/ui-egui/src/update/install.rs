@@ -133,15 +133,22 @@ pub fn relaunch_after(installer: &Path, args: &[String], exe: &Path) -> (PathBuf
     )
 }
 
+/// The quarantine mark a browser puts on a download (`com.apple.quarantine`), set on the disk
+/// image before Finder opens it. macOS carries it to the app dragged out of the image, so
+/// Gatekeeper checks that app's signature and notarization on its first launch, as it does for the
+/// same image downloaded from the website. `$2` is the image.
+const DMG_QUARANTINE: &str = "/usr/bin/xattr -w com.apple.quarantine \"0081;$(printf %x \"$(date +%s)\");SolidCraft;\" \"$2\" || exit 1";
+
 /// Start Finder only after the running process has fully exited. The native host spawns
 /// this detached helper during App::drop, while its own process may still hold the old app
-/// bundle open. Passing the path as an argument avoids interpreting it as shell source.
+/// bundle open. Passing the path as an argument avoids interpreting it as shell source. The
+/// image is marked as downloaded ([`DMG_QUARANTINE`]) first; if it can't be, it is not opened.
 pub fn open_dmg_after_exit(dmg: &Path, parent_pid: u32) -> (PathBuf, Vec<String>) {
     (
         PathBuf::from("/bin/sh"),
         vec![
             "-c".into(),
-            "while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; exec /usr/bin/open \"$2\"".into(),
+            format!("while kill -0 \"$1\" 2>/dev/null; do sleep 0.2; done; {DMG_QUARANTINE}; exec /usr/bin/open \"$2\""),
             "solidcraft-dmg-update".into(),
             parent_pid.to_string(),
             dmg.to_string_lossy().to_string(),

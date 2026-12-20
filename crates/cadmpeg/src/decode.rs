@@ -68,8 +68,22 @@ pub(crate) fn contents_format(bytes: &[u8]) -> Option<Format> {
 
 /// Decode `bytes` (a file called `name`, extension `ext`) with the codec cadmpeg detects from the
 /// bytes, else the one the extension names, if it is one of `accepted` (cadmpeg codec ids), under
-/// the caps for `limit`. Returns the codec id and the decoded model, the whole of it.
+/// the caps for `limit`. Returns the codec id and the decoded model.
 pub(crate) fn decode(name: &str, ext: &str, bytes: &[u8], accepted: &[&str], limit: u64) -> Result<(String, DecodeResult), ExchangeError> {
+    // Both the records and STEP routes validate the model they receive. A FreeCAD
+    // file's saved solids must stand on their own if its history cannot rebuild
+    // (for example a hole whose profile is a face rather than a sketch).
+    decode_with_fcstd_depth(name, ext, bytes, accepted, limit, DecodeDepth::Geometry)
+}
+
+pub(crate) fn decode_with_fcstd_depth(
+    name: &str,
+    ext: &str,
+    bytes: &[u8],
+    accepted: &[&str],
+    limit: u64,
+    fcstd_depth: DecodeDepth,
+) -> Result<(String, DecodeResult), ExchangeError> {
     let policy = policy(limit);
     let catalog = InputCatalog::with_builtins();
     let codec = detect(&catalog, &policy, ext, bytes)
@@ -80,10 +94,8 @@ pub(crate) fn decode(name: &str, ext: &str, bytes: &[u8], accepted: &[&str], lim
         return Err(ExchangeError::WrongFormat(format!("{name}: {id} files are not supported here")));
     }
 
-    // Decode in memory under the caps, the whole model: the records read the bodies, and a
-    // FreeCAD history rebuild reads the design too. No loss refuses the decode: what was lost is
-    // reported, and the import says so.
-    let options = DecodeOptions { demand: DecodeDepth::Design.into(), policy, strictness: Default::default() };
+    let depth = if id == "fcstd" { fcstd_depth } else { DecodeDepth::Design };
+    let options = DecodeOptions { demand: depth.into(), policy, strictness: Default::default() };
     let decoded = codec.decode(&mut Cursor::new(bytes), &options).map_err(|e| {
         ExchangeError::Unreadable(match e {
             DecodeFailure::Codec(e) => format!("{name}: could not read this {id} file: {e}"),
