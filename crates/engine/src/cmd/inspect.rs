@@ -101,7 +101,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo().read_only()
         .contract(&MEASURE_CONTRACT)
         .output(output_schema_for::<MeasureResult>)
-        .params("bodies?: [names] (default all); within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies; area, bbox and counts for all; total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
+        .params("bodies?: [names] (default all); within?: {min:[x,y,z], max:[x,y,z]} (world mm); mode?: intersects|inside (default intersects, includes touching); names_only?: bool (each world body's name and its definition's, nothing measured); count_only?: bool (only body_count of matching bodies, nothing listed or measured); limit?: integer (>=1, page the bodies list, adding offset and truncated while body_count keeps the total matching count and total sums the page); offset?: integer (>=0, skip this many matching bodies first) → closed per body; volume_mm3, center_of_mass, density_g_cm3 and mass_g only for closed, consistently oriented bodies (mass_g 0 for a body left out of the mass, body.mass); area, bbox and counts for all; total.open_bodies_skipped counts bodies excluded from volume/mass totals; unmeasured_bodies?: [{body, reason}] and warnings? name bodies that could not be measured at all (left out of every total); warnings? also says when an assembly deeper than 64 levels or with more than 100000 placements leaves bodies out of body_count and the totals; or items: [1-2 selections, or 3-64 round edges or cylinder faces with parallel axes] (face/edge: type, body, and point on it or index from model.faces/model.edges, or both) → length/area/volume; a face's perimeter_mm, with outer_perimeter_mm and inner_perimeter_mm on a flat face with holes; diameter, radius, circumference or arc_length/angle_deg of circles, arcs and cylinders; slot sizes; min (distance_mm, from, to), max, center_distance (centre to centre, or from an axis) and angle; three or more round items (a row of holes, a bolt circle): spacing {pattern: line|circle|none, order, gaps (centre to centre, in order along the row or round the circle), span, even, pitch, odd_gaps, and for a circle pcd, pcd_center, angle_deg}"),
     CommandSpec::new("document.inspect", "Inspect Design", crate::checked!("document.inspect", inspect))
         .icon("inspect")
         .noundo().read_only()
@@ -209,7 +209,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "bodies/faces/components: appearance.assign targets, and no look keys: the look is the one appearance.copy put in the clipboard. \
              Applies it atomically in one undo step; no dialogs.",
         ),
-    CommandSpec::new("appearance.favorite", "Favorite Look", crate::checked!("appearance.favorite", appearance_gestures::favorite)).icon("star").noundo().doc_only()
+    CommandSpec::new("appearance.favorite", "Favorite Look", crate::checked!("appearance.favorite", appearance_gestures::favorite)).icon("favorite_look").noundo().doc_only()
         .contract(&FAVORITE_CONTRACT).output(crate::schema::output_schema_for::<AppearanceFavoriteResult>)
         .params("look: appearance.assign look keys (appearance, or color/name/opacity/pbr); favorite: true to mark, false to unmark → the validated look and the preference; UI library preference only, no document change or dialogs."),
     CommandSpec::new("appearance.chain", "Appearance Chain", crate::checked!("appearance.chain", appearance_chain::chain)).icon("inspect").noundo()
@@ -256,6 +256,13 @@ pub static COMMANDS: &[CommandSpec] = &[
              then the runtime entries of the installed plugins. params is the command's description as prose; enabled says whether it can run now, \
              and disabled_reason why not (null when it can). engine.describe gives one command's schemas",
         ),
+    CommandSpec::new("engine.script_types", "Script Types", crate::checked!("engine.script_types", script_types)).any_part()
+        .icon("list")
+        .noundo()
+        .doc_only()
+        .contract(&SCRIPT_TYPES_CONTRACT)
+        .output(crate::schema::output_schema_for::<crate::schema::inspect::ScriptTypesResult>)
+        .params("commands?: [ids or families, e.g. \"solid.box\", \"sketch\"]. Returns {declarations, commands}: the TypeScript declarations (.d.ts) of what a run_script script can call, generated from the command registry: each command as a function taking its parameters as one object (its input schema as the type) and returning its result (its output schema), plus check, expect and cmd. Left out, every command (over a megabyte); give the families you use. Read-only."),
     CommandSpec::new("engine.describe", "Describe Command", crate::checked!("engine.describe", describe)).any_part()
         .icon("list")
         .noundo()
@@ -350,7 +357,7 @@ impl BodyMeasurement {
 }
 
 /// Parse the region before any measurement; a malformed box must never become an unfiltered query.
-fn measure_region(p: &Value, cmd: &str) -> Result<Option<(solidcraft_geom::Aabb3, bool)>> {
+pub(super) fn measure_region(p: &Value, cmd: &str) -> Result<Option<(solidcraft_geom::Aabb3, bool)>> {
     let Some(region) = p.get("within") else {
         if p.get("mode").is_some() {
             return Err(bad(cmd, "`mode` requires `within`"));
@@ -387,6 +394,11 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let limit = read_limit(p.get("limit")).map_err(|e| bad(cmd, e))?;
     let offset = read_offset(p.get("offset")).map_err(|e| bad(cmd, e))?;
     let want = string_list(cmd, p, "bodies")?;
+    // The world has the bodies of the placements the walk reaches: in a design placing more than
+    // it walks (#34440), all of them, or all within a box, are not every body the design has.
+    // Said, so that the count and totals are not taken for the whole design's. Bodies named one
+    // by one are all there or refused below.
+    let walk_warnings = if want.is_empty() && !s.doc.placements_complete() { vec![placements_left_out()] } else { Vec::new() };
     let definitions = s.model.state();
     let st = s.world_state()?;
     let mut selected: Vec<_> = st.bodies.iter().filter(|b| want.is_empty() || want.contains(&b.name)).collect();
@@ -430,7 +442,13 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         selected = matches;
     }
     if bool_(p, "count_only").unwrap_or(false) {
-        return typed_reply(cmd, MeasureResult { measured: Measured::Count(BodyCount { body_count: selected.len() }), param_warnings: Vec::new() });
+        return typed_reply(
+            cmd,
+            MeasureResult {
+                measured: Measured::Count(BodyCount { body_count: selected.len(), warnings: walk_warnings }),
+                param_warnings: Vec::new(),
+            },
+        );
     }
     let total_bodies = selected.len();
     let paged = limit.is_some() || offset.is_some();
@@ -445,7 +463,7 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let truncated = paged.then_some(end < total_bodies);
     if bool_(p, "names_only").unwrap_or(false) {
         let bodies: Vec<_> = page.iter().map(|b| BodyName { name: b.name.clone(), definition: b.definition_name().to_string() }).collect();
-        let measured = Measured::Names(BodyNames { body_count: total_bodies, bodies, offset: page_offset, truncated });
+        let measured = Measured::Names(BodyNames { body_count: total_bodies, bodies, offset: page_offset, truncated, warnings: walk_warnings });
         return typed_reply(cmd, MeasureResult { measured, param_warnings: Vec::new() });
     }
     // Each body is measured on its own: on all cores, in body order.
@@ -463,7 +481,8 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(v) = b.measurement.volume() {
             let rho = s.doc.density(source);
             b.density_g_cm3 = Some(rho);
-            b.mass_g = Some(v * rho / 1000.0);
+            // A body left out of the mass (`body.mass`) keeps its material and weighs nothing.
+            b.mass_g = Some(if s.doc.adds_mass(source) { v * rho / 1000.0 } else { 0.0 });
         }
         // A sheet made from surfaces (#6748) is sheet metal: its perforation fields' holes are
         // taken off its volume, area and centre where each body is measured (`measure_body`);
@@ -495,7 +514,8 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // A body with no figures is in none of the totals above, and is not an open body either:
     // say which it is and why, rather than leave it out unseen.
-    let (unmeasured_bodies, warnings) = unmeasured_report(&bodies);
+    let (unmeasured_bodies, unmeasured_warnings) = unmeasured_report(&bodies);
+    let warnings = walk_warnings.into_iter().chain(unmeasured_warnings).collect();
     typed_reply(
         cmd,
         MeasureResult {
@@ -510,6 +530,16 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
             }),
             param_warnings: Vec::new(),
         },
+    )
+}
+
+/// What `inspect.measure` says of a design whose placement walk stops before every placement
+/// (#34440): the bodies it never placed are in no count or total.
+fn placements_left_out() -> String {
+    format!(
+        "the assembly is deeper than {} levels or has more than {} placements: the bodies of the placements past that are left out of body_count and the totals",
+        solidcraft_doc::MAX_PLACEMENT_DEPTH,
+        solidcraft_doc::MAX_PLACEMENTS
     )
 }
 
@@ -1102,7 +1132,8 @@ fn classify_points(s: &mut Session, p: &Value) -> Result<Value> {
             KernelPoint::Outside => Ok(ClassifiedPoint::Outside),
             KernelPoint::On { face: index, normal } => {
                 let face = names.get(index).filter(|n| !n.is_empty()).cloned().ok_or_else(|| bad(cmd, "the boundary face has no persistent name"))?;
-                Ok(ClassifiedPoint::On { face, normal: normal.value })
+                // `+ 0.0` turns a negative zero (the exact surface normal of a flat face) into a plain zero.
+                Ok(ClassifiedPoint::On { face, normal: normal.value.map(|c| c + 0.0) })
             }
         })
         .collect::<Result<Vec<_>>>()?;
@@ -1132,7 +1163,8 @@ pub(super) fn face_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelFace>>
                 Some(x) => x.surface,
                 None => solidcraft_kernel::face_surface(&b.body, f.index),
             };
-            let SurfaceFields { surface_type, cylinder, cone, sphere, torus } = surface_fields(FaceSurfaceKind::of_found(&b.body, f.index, found));
+            let SurfaceFields { surface_type, cylinder, cone, sphere, torus } =
+                surface_fields(solidcraft_kernel::face_surface_kind_of_found(&b.body, f.index, found));
             ModelFace {
                 index: f.index,
                 name: names.get(f.index).cloned(),
@@ -1193,6 +1225,24 @@ fn surface_fields(kind: FaceSurfaceKind) -> SurfaceFields {
         FaceSurfaceKind::Spline => only(SurfaceType::Spline),
         FaceSurfaceKind::Other => only(SurfaceType::Other),
     }
+}
+
+const SCRIPT_TYPES_CONTRACT: crate::schema::TypedContract<crate::schema::inspect::ScriptTypesParams> = crate::schema::TypedContract::new();
+
+/// The `.d.ts` of a code-mode script's globals (`crate::script_api::declarations`).
+fn script_types(_s: &mut Session, p: &Value) -> Result<Value> {
+    let p: crate::schema::inspect::ScriptTypesParams = serde_json::from_value(p.clone()).map_err(|e| bad("engine.script_types", e.to_string()))?;
+    let only: Vec<String> = p.commands.unwrap_or_default();
+    for o in &only {
+        if crate::script_api::selected(&[o.as_str()]).is_empty() {
+            let o = o.trim_end_matches('.');
+            return Err(bad("engine.script_types", format!("`{o}` is no command or command family a script can call{}", super::did_you_mean(o))));
+        }
+    }
+    let only: Vec<&str> = only.iter().map(String::as_str).collect();
+    let declarations = crate::script_api::declarations(&only);
+    let commands = crate::script_api::selected(&only).len();
+    typed_reply("engine.script_types", crate::schema::inspect::ScriptTypesResult { declarations, commands })
 }
 
 const DESCRIBE_CONTRACT: crate::schema::TypedContract<crate::schema::inspect::DescribeParams> = crate::schema::TypedContract::new();
@@ -1542,6 +1592,15 @@ fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Opti
     };
     if copied_name.is_some() && (p.get("color").is_none_or(Value::is_null) || p.get("appearance").is_some_and(|value| !value.is_null())) {
         return Err(bad(cmd, "`name` requires an explicit color and cannot be combined with `appearance`"));
+    }
+    if let Some(value) = p.get("appearance")
+        && !value.is_null()
+        && !value.is_string()
+    {
+        return Err(bad(
+            cmd,
+            "`appearance` must be a preset name string, not an object; pass `color`, `opacity`, and `pbr` (`{\"metallic\": ..., \"roughness\": ..., \"dielectric_ior\": 1.5}`) as top-level keys",
+        ));
     }
     // Both the stable ID and a registered display name explicitly select a recipe.
     // Copied labels use `name`, so color overrides cannot bypass unsupported optics.
@@ -1908,7 +1967,7 @@ fn face_kernel_info(s: &mut Session, p: &Value) -> Result<Value> {
         .ok_or_else(|| bad(CMD, format!("`{}` has {} faces; there is no face {face}", b.name, b.body.face_count())))?;
     let name = solidcraft_doc::naming::face_names(b).get(face).cloned().filter(|n| !n.is_empty());
     let found = if b.body.is_mesh() { None } else { solidcraft_kernel::face_surface(&b.body, face) };
-    let SurfaceFields { cylinder, cone, sphere, torus, .. } = surface_fields(FaceSurfaceKind::of_found(&b.body, face, found));
+    let SurfaceFields { cylinder, cone, sphere, torus, .. } = surface_fields(solidcraft_kernel::face_surface_kind_of_found(&b.body, face, found));
     let feature_time = |id: u64| {
         let name = s.doc.feature(id)?.name.clone();
         Some(KernelFeatureTime { id, name, ms: s.model.result(id).map(|r| r.ms) })
@@ -2115,5 +2174,45 @@ mod appearance_pick_tests {
         let tested = face_tests() - before;
         let every = (points.len() * st.bodies.len()) as u64;
         assert!(tested * 3 < every, "{tested} face tests against {every} for every body");
+    }
+}
+
+#[cfg(test)]
+mod body_pattern_measure_tests {
+    use super::*;
+
+    fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
+        s.execute(cmd, &p).unwrap()
+    }
+
+    #[test]
+    fn inspect_measure_on_body_pattern_preserves_per_copy_material_mass_and_bbox() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[30, 0, 5]], "radius": 2, "body": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 14, "base": [10, 10, -2], "operation": "cut"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": ["Plate"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 50, "dir2": [0, 1, 0], "count2": 2, "spacing2": 40}),
+        );
+        run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Plate (2)"], "material": "Aluminum"}));
+
+        let reply = run(&mut s, "inspect.measure", json!({}));
+        let bodies = reply["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 6);
+
+        let plate = &bodies[0];
+        let copy2 = bodies.iter().find(|b| b["name"] == "Plate (2)").unwrap();
+        let vol = plate["volume_mm3"].as_f64().unwrap();
+        assert!((copy2["volume_mm3"].as_f64().unwrap() - vol).abs() <= 1e-9 * vol);
+        assert_eq!(plate["material"], "Steel");
+        assert_eq!(copy2["material"], "Aluminum");
+        assert_ne!(plate["density_g_cm3"], copy2["density_g_cm3"]);
+        assert_ne!(plate["mass_g"], copy2["mass_g"]);
+        assert_ne!(plate["bbox"]["min"], copy2["bbox"]["min"]);
+        // The second copy is the next one along `dir2`.
+        assert!((copy2["bbox"]["min"][1].as_f64().unwrap() - 40.0).abs() < 1e-6, "{copy2}");
     }
 }
