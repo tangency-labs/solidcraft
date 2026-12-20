@@ -2062,3 +2062,99 @@ fn a_face_with_a_hole_extrudes_as_a_ring_picked_beside_the_hole() {
         assert!((got - want).abs() < 1e-6, "{key}: {got} vs {want}");
     }
 }
+
+/// #35553: a sketch authored in an assembly component on a face of one of its own child or nested
+/// descendant parts keeps its live placement relative to that assembly, so an earlier
+/// `CapturePosition` move of the part or its intermediate subassembly moves the sketch plane and
+/// its projected edges with the face (while moving the assembly itself still moves the sketch
+/// rigidly with it).
+#[test]
+fn sketch_on_nested_part_face_follows_earlier_capture_position_of_parent_component() {
+    let inspect_origin_and_circle = |s: &mut Session, sk: u64| -> ([f64; 3], [f64; 3]) {
+        let info = run(s, "sketch.inspect", json!({"sketch": sk}));
+        let o = info["plane"]["origin"].as_array().unwrap();
+        let origin = [o[0].as_f64().unwrap(), o[1].as_f64().unwrap(), o[2].as_f64().unwrap()];
+        let world = s.world_state().unwrap();
+        let ss = world.sketch(sk).unwrap();
+        let p = ss.plane;
+        let c2 = ss
+            .sketch
+            .curves
+            .iter()
+            .find_map(|c| match c.kind {
+                solidcraft_sketch::CurveKind::Circle { c, .. } => ss.sketch.point(c),
+                _ => None,
+            })
+            .expect("projected circle");
+        let w = p.origin + p.x * c2.x + p.y * c2.y;
+        (origin, [w.x, w.y, w.z])
+    };
+    let assert_pt = |got: [f64; 3], want: [f64; 3], label: &str| {
+        for i in 0..3 {
+            assert!((got[i] - want[i]).abs() < 1e-5, "{label}: got {got:?}, want {want:?}");
+        }
+    };
+
+    // 1. Exact #35553 two-level hierarchy: Asm -> Sub -> Pin.
+    let mut s = Session::default();
+    let asm = run(&mut s, "component.create", json!({"name": "Asm", "parent": 0, "grounded": false}));
+    let sub = run(&mut s, "component.create", json!({"name": "Sub", "grounded": false}));
+    let pin = run(&mut s, "component.create", json!({"name": "Pin", "grounded": false}));
+    let asm_occ = asm["occurrence"].as_u64().unwrap();
+    let sub_occ = sub["occurrence"].as_u64().unwrap();
+    let pin_occ = pin["occurrence"].as_u64().unwrap();
+    let cyl = run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10}))["feature"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": asm["component"], "occurrence": asm_occ}));
+    let sk = run(
+        &mut s,
+        "sketch.create",
+        json!({"plane": {"face": [0, 0, 10], "path": [asm_occ, sub_occ, pin_occ]}, "project_edges": true}),
+    )["sketch"]
+        .as_u64()
+        .unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    let (o0, c0) = inspect_origin_and_circle(&mut s, sk);
+    assert_pt(o0, [0.0, 0.0, 10.0], "initial origin");
+    assert_pt(c0, [0.0, 0.0, 10.0], "initial circle");
+
+    // Roll back before the sketch, rotate Sub by pi around (3, 0, 0), capture position, roll forward.
+    run(&mut s, "timeline.roll_to", json!({"feature": cyl}));
+    run(
+        &mut s,
+        "occurrence.drag",
+        json!({"path": [asm_occ, sub_occ], "rotate": {"origin": [3, 0, 0], "axis": [0, 0, 1], "angle": PI}}),
+    );
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "timeline.roll_to_end", json!({}));
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+    let (o1, c1) = inspect_origin_and_circle(&mut s, sk);
+    assert_pt(o1, [6.0, 0.0, 10.0], "nested sketch origin follows earlier CapturePosition of Sub");
+    assert_pt(c1, [6.0, 0.0, 10.0], "nested projected circle follows earlier CapturePosition of Sub");
+    assert!(s.model.state().sketch(sk).unwrap().sketch.links.iter().all(|l| !l.lost), "projected link stays live");
+
+    // Moving Asm itself after the sketch must move the sketch rigidly with Asm (world origin shifts by +20 in X).
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.move", json!({"occurrence": asm_occ, "translate": [20, 0, 0], "capture": true}));
+    let (o2, c2) = inspect_origin_and_circle(&mut s, sk);
+    assert_pt(o2, [26.0, 0.0, 10.0], "moving Asm moves sketch rigidly with Asm");
+    assert_pt(c2, [26.0, 0.0, 10.0], "moving Asm moves projected circle rigidly with Asm");
+
+    // 2. One-level hierarchy (Asm -> Pin) + sketch.redefine onto Pin's face.
+    let mut s = Session::default();
+    let asm = run(&mut s, "component.create", json!({"name": "Asm", "parent": 0, "grounded": false}));
+    let pin = run(&mut s, "component.create", json!({"name": "Pin", "grounded": false}));
+    let asm_occ = asm["occurrence"].as_u64().unwrap();
+    let pin_occ = pin["occurrence"].as_u64().unwrap();
+    let cyl = run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10}))["feature"].as_u64().unwrap();
+    run(&mut s, "component.activate", json!({"component": asm["component"], "occurrence": asm_occ}));
+    let sk = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.redefine", json!({"sketch": sk, "plane": {"face": [0, 0, 10], "path": [asm_occ, pin_occ]}}));
+    run(&mut s, "timeline.roll_to", json!({"feature": cyl}));
+    run(&mut s, "occurrence.drag", json!({"path": [asm_occ, pin_occ], "translate": [12, -4, 0]}));
+    run(&mut s, "component.capture_position", json!({}));
+    run(&mut s, "timeline.roll_to_end", json!({}));
+    let info = run(&mut s, "sketch.inspect", json!({"sketch": sk}));
+    let o = info["plane"]["origin"].as_array().unwrap();
+    assert_pt([o[0].as_f64().unwrap(), o[1].as_f64().unwrap(), o[2].as_f64().unwrap()], [12.0, -4.0, 10.0], "redefined 1-level sketch follows Pin");
+}
