@@ -1023,7 +1023,7 @@ pub fn best_fit_plane_to_points(points: &[Point3], tol3d: f64) -> Result<BestFit
 
     let mut max_gap = 0.0;
     for &p in points {
-        let dist = fit.normal.dot(p - fit.point);
+        let dist = fit.normal.dot(p - fit.point).abs();
         if max_gap < dist {
             max_gap = dist;
         }
@@ -1783,5 +1783,71 @@ mod tests {
         let s_fit = best_fit_plane_to_points(&tetra, 1e-6).unwrap();
         assert_eq!(s_fit.set_type, PointSetType::Scattered);
         assert!(s_fit.max_plane_gap > 0.1);
+    }
+
+    /// solidcraft#33608: `best_fit_plane_to_points` must take absolute signed distance from the
+    /// fitted plane so outliers on the negative-normal side are not ignored.
+    ///
+    /// On a symmetric 5x5 grid `{(i, j, 0) : 0 <= i, j < 5}` plus one bump at `(2, 2, ±1)`,
+    /// symmetry about `(2, 2)` makes the scatter matrix diagonal with smallest-eigenvalue
+    /// eigenvector `±z` and centroid `(2, 2, ±1/26)`, so the exact largest orthogonal distance
+    /// is `|±1 - (±1/26)| = 25/26 = 0.9615384615384616`.
+    #[test]
+    fn issue_33608_best_fit_plane_counts_points_below_plane() {
+        let mut grid = Vec::with_capacity(26);
+        for i in 0..5 {
+            for j in 0..5 {
+                grid.push(v(f64::from(i), f64::from(j), 0.0));
+            }
+        }
+        let want_gap = 25.0 / 26.0;
+        for bump_z in [-1.0_f64, 1.0] {
+            let mut pts = grid.clone();
+            pts.push(v(2.0, 2.0, bump_z));
+
+            let fit = best_fit_plane_to_points(&pts, 0.5).unwrap();
+            assert_eq!(fit.set_type, PointSetType::Scattered, "bump_z={bump_z}");
+            assert!(
+                (fit.max_plane_gap - want_gap).abs() < 1e-12,
+                "bump_z={bump_z}: got {}, expected {want_gap}",
+                fit.max_plane_gap
+            );
+
+            // Above the exact gap (tol = 1.0 > 25/26), both sides classify as Planar with the
+            // same exact gap.
+            let loose = best_fit_plane_to_points(&pts, 1.0).unwrap();
+            assert_eq!(
+                loose.set_type,
+                PointSetType::Planar,
+                "loose bump_z={bump_z}"
+            );
+            assert!(
+                (loose.max_plane_gap - want_gap).abs() < 1e-12,
+                "loose bump_z={bump_z}: got {}, expected {want_gap}",
+                loose.max_plane_gap
+            );
+        }
+
+        // Tilted frame: 5x5 grid in plane with normal (2, -1, 2)/3 plus bump along ±n.
+        let n = v(2.0 / 3.0, -1.0 / 3.0, 2.0 / 3.0);
+        let u1 = v(2.0 / 3.0, 2.0 / 3.0, -1.0 / 3.0);
+        let u2 = n.cross(u1);
+        let origin = v(10.0, -5.0, 3.0);
+        for sign in [-1.0_f64, 1.0] {
+            let mut pts = Vec::with_capacity(26);
+            for i in -2..=2 {
+                for j in -2..=2 {
+                    pts.push(origin + f64::from(i) * u1 + f64::from(j) * u2);
+                }
+            }
+            pts.push(origin + sign * n);
+            let fit = best_fit_plane_to_points(&pts, 0.5).unwrap();
+            assert_eq!(fit.set_type, PointSetType::Scattered, "tilted sign={sign}");
+            assert!(
+                (fit.max_plane_gap - want_gap).abs() < 1e-12,
+                "tilted sign={sign}: got {}, expected {want_gap}",
+                fit.max_plane_gap
+            );
+        }
     }
 }

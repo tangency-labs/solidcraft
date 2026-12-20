@@ -282,6 +282,23 @@ impl<'a> Query<'a> {
         self.inner.point_near_edges(edges, vec3(p), margin)
     }
 
+    /// Cylinder frame, radius, boundary extent, and side from exact geometry.
+    #[must_use]
+    pub fn cylinder_face(
+        &self,
+        f: usize,
+        tolerance: f64,
+    ) -> Option<(Vec3, Vec3, f64, [f64; 2], bool)> {
+        let (origin, axis, radius, range, internal) = self.inner.cylinder_face(f, tolerance)?;
+        Some((
+            record_vec3(origin),
+            record_vec3(axis),
+            radius,
+            range,
+            internal,
+        ))
+    }
+
     /// Whether cylinder face `f`'s parameterisation puts the angle round its axis in `v` and the
     /// height in `u` ([`k::Query::cylinder_angle_in_v`]).
     #[must_use]

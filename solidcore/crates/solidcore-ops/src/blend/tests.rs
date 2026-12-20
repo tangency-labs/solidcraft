@@ -294,3 +294,99 @@ fn a_roll_over_result_is_held_to_the_check_where_its_input_is_not_proved_outward
     let made = boxed(&mut k);
     assert!(finish(&mut k, made, proved).unwrap().is_ok());
 }
+
+/// A blend's input whose level-2 check its caller passed (`BlendOptions::input_checked`) is
+/// taken as checked once, for that body as it came in: the expectation is the one its own
+/// check gives (held to validity). The pass serves one check; a body written to since, and
+/// any other body (a nested blend's), runs its own level-2 check.
+#[test]
+fn an_input_checked_by_the_caller_is_taken_once_and_only_as_it_came_in() {
+    use crate::body::INPUT_CHECKS;
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::topology::brep::SolidTest;
+    let boxed = |k: &mut Kernel| create_box(k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+    let moved = |k: &mut Kernel| {
+        let mut b = boxed(k);
+        let v = b.vertex_list()[0];
+        b.vertex_mut(v).unwrap().point += Vec3::new(0.1, 0.1, 0.1);
+        b
+    };
+    let checks = || INPUT_CHECKS.with(std::cell::Cell::get);
+    let mut k = Kernel::default();
+    let mut input = boxed(&mut k);
+    let own = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
+
+    // taken as checked: no check, the same expectation, and a result failing the check refused
+    let mut input = boxed(&mut k);
+    let entry = EntryChecked::of(Some(input.write_stamps()));
+    let before = checks();
+    let expect = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
+    assert_eq!(checks(), before, "the caller's pass stands for the check");
+    assert_eq!(expect, own);
+    let mut made = moved(&mut k);
+    assert_eq!(
+        done(&mut k, &mut made, expect, Contract::Closed).unwrap(),
+        Err(Error::NotSolidBecause(SolidTest::PointersInvalid))
+    );
+    // once: the same body again is checked
+    blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
+    assert_eq!(checks(), before + 1, "the pass serves one check");
+    drop(entry);
+
+    // a body written to since (a nested blend's, on a body a first pass changed) is checked
+    let mut input = boxed(&mut k);
+    let entry = EntryChecked::of(Some(input.write_stamps()));
+    let v = input.vertex_list()[0];
+    input.vertex_mut(v).unwrap().point += Vec3::new(0.1, 0.1, 0.1);
+    let before = checks();
+    let expect = blend_expect(&mut k, &mut input, Contract::Closed).unwrap();
+    assert_eq!(checks(), before + 1, "a changed body runs its own check");
+    drop(entry);
+    let mut same = moved(&mut k);
+    let unchecked = blend_expect(&mut k, &mut same, Contract::Closed).unwrap();
+    assert_eq!(expect, unchecked);
+
+    // another body, the same shape, is checked
+    let first = boxed(&mut k);
+    let _entry = EntryChecked::of(Some(first.write_stamps()));
+    let mut other = boxed(&mut k);
+    let before = checks();
+    blend_expect(&mut k, &mut other, Contract::Closed).unwrap();
+    assert_eq!(checks(), before + 1, "another body runs its own check");
+}
+
+/// A blend told its input passed its caller's check (`BlendOptions::input_checked`) builds
+/// the same result without checking that input again; told nothing, it checks it.
+#[test]
+fn a_blend_of_an_input_its_caller_checked_builds_the_same_without_checking_it() {
+    use crate::body::INPUT_CHECKS;
+    let checks = || INPUT_CHECKS.with(std::cell::Cell::get);
+    let round = |input_checked: bool| {
+        let b = crate::make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
+        let options = BlendOptions {
+            input_checked,
+            ..BlendOptions::default()
+        };
+        let before = checks();
+        blend_with_turns(
+            &b,
+            Blend::Round,
+            &[0],
+            &[2.0],
+            &[],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .unwrap();
+        (checks() - before, b.to_record().unwrap().0)
+    };
+    let (checked_here, made) = round(false);
+    let (checked_again, taken) = round(true);
+    assert_eq!(checked_here, 1, "told nothing, the blend checks its input");
+    assert_eq!(
+        checked_again, 0,
+        "told its input passed, the blend does not check it again"
+    );
+    assert_eq!(taken, made, "the same result");
+}
