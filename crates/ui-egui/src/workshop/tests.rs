@@ -641,7 +641,10 @@ mod links {
     #[test]
     fn the_handler_command_names_its_program_quoted_or_not() {
         let p = |c| register::program(c);
-        assert_eq!(p(r#""C:\Program Files\SolidCraft\solidcraft.exe" --open-url "%1""#), Some(PathBuf::from(r"C:\Program Files\SolidCraft\solidcraft.exe")));
+        assert_eq!(
+            p(r#""C:\Program Files\SolidCraft\solidcraft.exe" --open-url "%1""#),
+            Some(PathBuf::from(r"C:\Program Files\SolidCraft\solidcraft.exe"))
+        );
         assert_eq!(p(r#"  "C:\a b\s.exe""#), Some(PathBuf::from(r"C:\a b\s.exe")));
         assert_eq!(p(r#"C:\Tools\solidcraft.exe --open-url "%1""#), Some(PathBuf::from(r"C:\Tools\solidcraft.exe")));
         assert_eq!(register::open_command(Path::new(r"\\?\UNC\srv\share\s.exe")), r#""\\srv\share\s.exe" --open-url "%1""#);
@@ -681,7 +684,8 @@ mod links {
 
     #[test]
     fn the_users_handler_wins_over_the_machines() {
-        let fake = FakeRegistry { machine: Some(register::open_command(Path::new(r"C:\Program Files\SolidCraft\solidcraft.exe"))), ..Default::default() };
+        let fake =
+            FakeRegistry { machine: Some(register::open_command(Path::new(r"C:\Program Files\SolidCraft\solidcraft.exe"))), ..Default::default() };
         let mut l = links(&fake);
         assert_eq!(l.state(), Some(&LinkState::Elsewhere(PathBuf::from(r"C:\Program Files\SolidCraft\solidcraft.exe"))));
         *fake.user.lock().unwrap() = Some(register::open_command(Path::new(EXE)));
@@ -734,7 +738,8 @@ mod links {
         h.app.workshop.links = Links::new(Box::new(fake.clone()), Some(PathBuf::from(EXE)));
         let ctx = egui::Context::default();
         let draw = |h: &mut crate::scenario::Harness| {
-            ctx.run_ui(egui::RawInput::default(), |ui| crate::ui_kit::scope(ui, |ui| register::prefs_section(&mut h.app, ui))).drop_without_applying_deltas();
+            ctx.run_ui(egui::RawInput::default(), |ui| crate::ui_kit::scope(ui, |ui| register::prefs_section(&mut h.app, ui)))
+                .drop_without_applying_deltas();
         };
         draw(&mut h);
         assert_eq!(h.app.workshop.links.state(), Some(&LinkState::Nothing));
