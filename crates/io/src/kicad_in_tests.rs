@@ -58,13 +58,19 @@ fn pads_drawn_as_plain_rectangles_are_counted_in_the_warnings() {
 /// names the value and the replacement; a thickness in range, or none, says nothing.
 #[test]
 fn a_board_thickness_that_is_replaced_is_named_in_the_warnings() {
+    // A caller who gives a thickness replaces the board's anyway: no word about 1.6 mm.
+    for source in ["(kicad_pcb (general (thickness 5000)))", "(kicad_pcb (general (thickness 0.001)))", "(kicad_pcb (general (thickness thick)))"] {
+        let options = KicadOptions { thickness: Some(0.8), ..KicadOptions::default() };
+        let board = parse_kicad_board_with(source.as_bytes(), "given.kicad_pcb", options).unwrap();
+        assert!(board.warnings.is_empty(), "{source}: {:?}", board.warnings);
+    }
     let thin = parse_kicad_board(b"(kicad_pcb (general (thickness 0.001)))", "thin.kicad_pcb").unwrap();
     assert_eq!(thin.thickness, 1.6);
-    assert_eq!(thin.warnings, ["the board's thickness 0.001 mm is outside 0.01 to 1000 mm, so 1.6 mm is the fallback, unless the caller gives a thickness"]);
+    assert_eq!(thin.warnings, ["the board's thickness 0.001 mm is outside 0.01 to 1000 mm, so 1.6 mm is used"]);
     let thick = parse_kicad_board(b"(kicad_pcb (general (thickness 5000)))", "thick.kicad_pcb").unwrap();
-    assert_eq!(thick.warnings, ["the board's thickness 5000 mm is outside 0.01 to 1000 mm, so 1.6 mm is the fallback, unless the caller gives a thickness"]);
+    assert_eq!(thick.warnings, ["the board's thickness 5000 mm is outside 0.01 to 1000 mm, so 1.6 mm is used"]);
     let text = parse_kicad_board(b"(kicad_pcb (general (thickness thick)))", "text.kicad_pcb").unwrap();
-    assert_eq!(text.warnings, ["the board's thickness could not be read, so 1.6 mm is the fallback, unless the caller gives a thickness"]);
+    assert_eq!(text.warnings, ["the board's thickness could not be read, so 1.6 mm is used"]);
     for source in ["(kicad_pcb (general (thickness 0.8)))", "(kicad_pcb (general))", "(kicad_pcb)"] {
         let board = parse_kicad_board(source.as_bytes(), "ok.kicad_pcb").unwrap();
         assert!(board.warnings.is_empty(), "{source}: {:?}", board.warnings);

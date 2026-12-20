@@ -536,7 +536,8 @@ pub fn parse_kicad_board(bytes: &[u8], file: &str) -> Result<KicadBoard> {
     parse_kicad_board_with(bytes, file, KicadOptions::default())
 }
 
-/// Parse a KiCad PCB board with the importer's options (only the colour affects parsing).
+/// Parse a KiCad PCB board with the importer's options (the colour, and whether a thickness is given
+/// to replace the board's, affect parsing).
 pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -> Result<KicadBoard> {
     if bytes.len() > MAX_KICAD_BYTES {
         return Err(IoError::Invalid(format!("KiCad PCB file too large (limit {} MB)", MAX_KICAD_BYTES >> 20)));
@@ -558,12 +559,14 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
     let stated_thickness = general.and_then(|g| field(g, "thickness"));
     let read_thickness = stated_thickness.and_then(|e| numbers(e, 1).ok()).and_then(|n| n.first().copied());
     let thickness = read_thickness.filter(|v| (BOARD_THICKNESS_MIN_MM..=BOARD_THICKNESS_MAX_MM).contains(v)).unwrap_or(1.6);
-    // A thickness the board states but the import does not believe is replaced, and says so.
-    let thickness_note = match (stated_thickness, read_thickness) {
-        (Some(_), Some(v)) if thickness != v => {
-            Some(format!("the board's thickness {v} mm is outside {BOARD_THICKNESS_MIN_MM} to {BOARD_THICKNESS_MAX_MM} mm, so 1.6 mm is the fallback, unless the caller gives a thickness"))
+    // A thickness the board states but the import does not believe is replaced by 1.6 mm, and says
+    // so; a caller who gives a thickness replaces it anyway, so there is nothing to say then.
+    let thickness_note = match (stated_thickness, read_thickness, options.thickness) {
+        (_, _, Some(_)) => None,
+        (Some(_), Some(v), None) if thickness != v => {
+            Some(format!("the board's thickness {v} mm is outside {BOARD_THICKNESS_MIN_MM} to {BOARD_THICKNESS_MAX_MM} mm, so 1.6 mm is used"))
         }
-        (Some(_), None) => Some("the board's thickness could not be read, so 1.6 mm is the fallback, unless the caller gives a thickness".to_string()),
+        (Some(_), None, None) => Some("the board's thickness could not be read, so 1.6 mm is used".to_string()),
         _ => None,
     };
 
