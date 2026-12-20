@@ -433,6 +433,25 @@ fn what_no_step_makes_is_listed_as_left_out() {
     s.doc_mut().named_selections.push(solidcraft_doc::NamedSelection { name: "Top".into(), items: Vec::new(), generated: false });
     s.doc_mut().plane_extents.insert(1, [0.0, 0.0, 10.0, 10.0]);
     s.doc_mut().plugin_data.insert("acme.tool/state.json".into(), Vec::from(*b"{}").into());
+    s.doc_mut().bend_notes.push(solidcraft_doc::bend_notes::BendNote {
+        id: solidcraft_doc::ids::ObjectId::numbered(90),
+        component: 0,
+        face: solidcraft_doc::model_ref::ModelFace { body: "Body1".into(), origin_feature: 1, name: "F1:+z".into(), path: Vec::new() },
+        plane: None,
+        at: None,
+        hidden: false,
+    });
+    s.doc_mut().plugin_screens.insert(
+        "acme.screen".into(),
+        solidcraft_doc::config::ConfigFaceTarget {
+            body: "Body1".into(),
+            origin_feature: 1,
+            name: "F1:+z".into(),
+            point: cad_values::Vec3::new(0.0, 0.0, 10.0),
+            certificate: None,
+        },
+    );
+    s.doc_mut().file_materials.insert("Body1".into(), "Steel".into());
     let r = run(&mut s, "timeline.export_script", json!({}));
     let omitted = r["omitted"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>();
     for what in [
@@ -447,6 +466,9 @@ fn what_no_step_makes_is_listed_as_left_out() {
         "construction plane sizes",
         "the design's Front and Top",
         "plugin data",
+        "bend notes (sheet.bend_notes.add)",
+        "live-canvas plugin screens (plugin.screen)",
+        "materials the imported files gave their bodies",
     ] {
         assert!(omitted.contains(&what), "`{what}` is not listed: {r}");
     }

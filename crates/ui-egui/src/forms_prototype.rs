@@ -3049,6 +3049,30 @@ mod tests {
         }
     }
     #[test]
+    fn create_primitive_replaces_only_a_form_without_edits() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"box","segments":[2,2,2]})).unwrap();
+        assert!(panel::primitive_replaceable(&app), "a new Form can still start from another primitive");
+        app.run("form.prototype.set_vertices", json!({"vertices":[0],"positions":[[-25,-25,25]]})).unwrap();
+        assert!(!panel::primitive_replaceable(&app), "a sculpted Form is not replaced by one click");
+        app.run("form.prototype.undo", json!({})).unwrap();
+        assert!(panel::primitive_replaceable(&app), "undoing every edit offers it again");
+        let id = app.run("form.prototype.commit", json!({"tolerance":0.05})).unwrap()["feature"].as_u64().unwrap();
+        app.run("form.edit", json!({"feature":id})).unwrap();
+        assert!(!panel::primitive_replaceable(&app), "a saved Form reopened for editing keeps its shape");
+    }
+    #[test]
+    fn insert_edge_from_the_ribbon_shows_its_options_in_a_small_window() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        h.app.run("form.prototype.create", json!({"primitive":"box","segments":[2,2,2]})).unwrap();
+        h.frames(3);
+        assert!(start_from_header(&mut h.app, "form.prototype.insert_edge"));
+        h.frames(3);
+        let whole_loop = crate::scenario::handle_at("forms_insert_whole_loop").expect("Whole edge loop is drawn");
+        assert!(whole_loop.y < 720.0, "Whole edge loop at {whole_loop:?} is below the window");
+    }
+    #[test]
     fn form_card_keeps_insertion_controls_focused() {
         let mut h = crate::scenario::Harness::new();
         h.app.run("form.prototype.create", json!({"primitive":"face","segments":[1,1,1],"levels":0})).unwrap();
