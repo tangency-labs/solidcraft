@@ -1737,6 +1737,29 @@ fn bodies_of_one_component_get_components_first() {
     assert!(near(place(&s, "Body2", Vec3::new(25.0, 5.0, 0.0)), Vec3::new(5.0, 5.0, 10.0)));
 }
 
+/// A joint refused as it is made says which command was called: `joint.as_built` and
+/// `assembly.constraint.create` make theirs the way `joint.create` does, and their refusals read
+/// "invalid parameters for `joint.create`".
+#[test]
+fn a_joint_refused_as_it_is_made_names_the_command_that_made_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0]}));
+    let faces = json!({"type": "mate", "a": {"face": [5, 5, 10]}, "b": {"face": [25, 5, 0]}});
+    let e = s.execute("assembly.constraint.create", &faces).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("`assembly.constraint.create`") && !e.contains("joint.create"), "{e}");
+    run(&mut s, "component.from_bodies", json!({"bodies": ["Body1", "Body2"]}));
+    let one = occ(&s, "Body1");
+    let e = s.execute("joint.as_built", &json!({"type": "rigid", "a": one, "b": one})).map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("`joint.as_built`") && e.contains("two different occurrences") && !e.contains("joint.create"), "{e}");
+    let e = s.execute(
+        "joint.create",
+        &json!({"type": "rigid", "a": {"occurrence": one, "point": [0, 0, 0]}, "b": {"occurrence": one, "point": [1, 0, 0]}}),
+    );
+    let e = e.map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("`joint.create`") && e.contains("two different occurrences"), "{e}");
+}
+
 /// #26373: a joint between two parts nothing fixed reaches still places them when another,
 /// anchored, joint exists: each joined group no fixed part reaches keeps its own first joint's
 /// A side, so the joint is enforced instead of silently holding nothing while looking solved.
