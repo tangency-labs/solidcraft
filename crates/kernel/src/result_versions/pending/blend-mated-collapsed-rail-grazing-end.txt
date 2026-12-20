@@ -1,1 +1,0 @@
-blend: a Fillet run-out fill through the offset local operation trims grazing offset edges across collapsed faces to the mated rail corner, as the offset does (coupled with offset-mated-collapsed-rail-grazing-end, #34111)

@@ -2278,6 +2278,10 @@ pub enum FeatureKind {
         /// the tool's body (#13303). Each cuts the pieces it crosses.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_bodies: Vec<BodyName>,
+        /// With `tool_sheet` `body`: upstream features whose live surface bodies cut alongside
+        /// `tool` and `tool_bodies`, each whole and as it is.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tool_body_features: Vec<FeatureId>,
         /// Curves of this sketch as the tool (#1552), which follow the sketch: one straight line
         /// splits as the plane through it along the sketch's normal; any other curve, or the
         /// chain `line` and `curves` join into, is swept along the normal through the body, its
@@ -2972,6 +2976,9 @@ pub enum FeatureKind {
         /// The plate, as resolved when the feature was made.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
+        /// Upstream features whose live created bodies are targeted dynamically alongside `targets`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_features: Vec<FeatureId>,
     },
     /// Tab and Slot (#17422): tabs on the tab plates' edges where they meet the slot plates, and
     /// matching slots cut through the slot plates, planned by solidcore
@@ -3451,6 +3458,12 @@ pub enum FeatureKind {
         /// design saved before it was kept is opened.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stays: Option<FoldSide>,
+        /// A fold saved before folds kept their side, with no fixed point: until the design
+        /// opens and settles `stays`, its side is decided as the builds that saved it decided
+        /// it (on the base, the larger side of the base itself; see
+        /// `SurfaceSheet::fold_side`), not by how much of the sheet is joined to either side.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        side_as_before: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
     },
@@ -4063,6 +4076,12 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// How picked faces that turn sharply across an edge they share move (#32027): as one
+        /// sheet, each extended or trimmed to meet its neighbour, or each on its own, coming apart
+        /// there. New features save it; `None`, a design saved before it, builds apart, as it
+        /// always did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        corners: Option<solidcraft_kernel::OffsetCorners>,
         /// The picks are where the source sheet, in another, moved component, is shown
         /// from this feature's component. Features saved before pick it where it is modelled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -4170,6 +4189,12 @@ pub enum FeatureKind {
         /// (#31077). Saved only when set; designs saved before it leave the target as it is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend_target: bool,
+        /// Where its points are kept (#32918): set, each in the frame of the body it lies on (the
+        /// edges and a plane in the sheet's, a face's point in the target's); unset, as designs
+        /// saved before it keep them, all in the frame of the feature's component, from where the
+        /// extension reads them into those frames.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     /// A blend surface bridging two picked edge chains of two bodies (`surface.blend`): each end
     /// repeats the surface it leaves up to its requested continuity, with the fullness `bulge`.
@@ -4722,7 +4747,8 @@ pub enum ExtendMode {
     /// The surface itself, continued.
     #[default]
     Natural,
-    /// A ruled run-off in the surface's tangent plane (G1).
+    /// A flat ruled run-off in the surface's tangent plane (G1): straight along the surface's
+    /// tangent across the edge, never bending.
     Tangent,
     /// A run-off that keeps the surface's curvature across the edge (G2).
     ///
@@ -6417,6 +6443,7 @@ impl FeatureKind {
     pub fn has_feature_body_inputs(&self) -> bool {
         match self {
             FeatureKind::Combine { tool_features, .. } | FeatureKind::BoundaryFill { tool_features, .. } => !tool_features.is_empty(),
+            FeatureKind::Split { tool_body_features, .. } => !tool_body_features.is_empty(),
             FeatureKind::Move { body_features, .. }
             | FeatureKind::Scale { body_features, .. }
             | FeatureKind::Remove { body_features, .. }
@@ -6431,7 +6458,8 @@ impl FeatureKind {
             | FeatureKind::Pipe { target_features, .. }
             | FeatureKind::Emboss { target_features, .. }
             | FeatureKind::Coil { target_features, .. }
-            | FeatureKind::CellGrid { target_features, .. } => !target_features.is_empty(),
+            | FeatureKind::CellGrid { target_features, .. }
+            | FeatureKind::LivingHinge { target_features, .. } => !target_features.is_empty(),
             _ => false,
         }
     }
@@ -6448,6 +6476,7 @@ impl FeatureKind {
             | FeatureKind::Emboss { target_features, .. }
             | FeatureKind::Coil { target_features, .. }
             | FeatureKind::CellGrid { target_features, .. }
+            | FeatureKind::LivingHinge { target_features, .. }
             | FeatureKind::Thicken { target_features, .. } => target_features,
             _ => &[],
         }
@@ -6458,6 +6487,7 @@ impl FeatureKind {
     pub fn feature_body_ids(&self) -> Vec<FeatureId> {
         match self {
             FeatureKind::Combine { tool_features, .. } | FeatureKind::BoundaryFill { tool_features, .. } => tool_features.clone(),
+            FeatureKind::Split { tool_body_features, .. } => tool_body_features.clone(),
             FeatureKind::Move { body_features, .. }
             | FeatureKind::Scale { body_features, .. }
             | FeatureKind::Remove { body_features, .. }
@@ -6480,7 +6510,8 @@ impl FeatureKind {
             | FeatureKind::Pipe { target_features, .. }
             | FeatureKind::Emboss { target_features, .. }
             | FeatureKind::Coil { target_features, .. }
-            | FeatureKind::CellGrid { target_features, .. } => target_features.clone(),
+            | FeatureKind::CellGrid { target_features, .. }
+            | FeatureKind::LivingHinge { target_features, .. } => target_features.clone(),
             _ => Vec::new(),
         }
     }
@@ -7650,6 +7681,13 @@ pub struct Visibility {
     /// Assembly joints by id: their glyphs are not drawn (they still constrain and move).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_joints: Vec<u64>,
+    /// Weld symbols by weld graphic id: their symbols are not drawn in the 3D view (the welds and
+    /// their beads still are).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_weld_symbols: Vec<u64>,
+    /// Named joint origins whose triads are hidden. Their names are independent of joint and construction names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_joint_origins: Vec<String>,
     /// The browser's Origin folder is hidden (`None`: the app's preference decides).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_hidden: Option<bool>,
@@ -7724,6 +7762,8 @@ impl Visibility {
             && self.hidden_sketches.is_empty()
             && self.shown_sketches.is_empty()
             && self.hidden_joints.is_empty()
+            && self.hidden_weld_symbols.is_empty()
+            && self.hidden_joint_origins.is_empty()
             && self.origin_hidden.is_none()
             && self.shown_component_origins.is_empty()
             && self.hidden_profiles.is_empty()

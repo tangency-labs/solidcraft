@@ -508,6 +508,62 @@ pub(crate) fn resume_document(app: &mut SolveApp) {
 pub(crate) fn source_curves_busy(app: &SolveApp) -> bool {
     curves::busy(app)
 }
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Tests: block until the Form worker behind `done` has answered (two minutes at most) and keep the
+/// answer for the next poll.
+fn wait_for_answer<T>(done: &mut std::sync::mpsc::Receiver<T>) {
+    let (keep, answered) = std::sync::mpsc::channel();
+    let answer = done.recv_timeout(std::time::Duration::from_secs(120));
+    assert!(!matches!(answer, Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "a Form worker did not answer in two minutes");
+    // A stopped worker stays stopped: `keep` is dropped, so the next poll reads it as before.
+    if let Ok(answer) = answer {
+        let _ = keep.send(answer);
+    }
+    *done = answered;
+}
+/// Tests: wait for every Form worker now running (the context, CAD preview, source curves, tool and
+/// loop previews, combined preview, a command or a repair), as [`crate::scenario::Harness::frames_after_preview`]
+/// does for a dialog: the frame drawn next shows their answers however fast they ran.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn wait_for_workers(app: &mut SolveApp) {
+    context::wait_for_worker(app);
+    live_cad::wait_for_worker(app);
+    curves::wait_for_worker(app);
+    tool_panel::wait_for_worker(app);
+    tools::wait_for_worker(app);
+    combine_preview::wait_for_worker(app);
+    finish::wait_for_worker(app);
+    if let Some(entry) = app.forms_prototype.repair_entry.as_mut() {
+        wait_for_answer(&mut entry.done);
+    }
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+fn workers_in_flight(app: &SolveApp) -> bool {
+    context::in_flight(app)
+        || live_cad::busy(app)
+        || curves::busy(app)
+        || tool_panel::in_flight(app)
+        || tools::in_flight(app)
+        || combine_preview::in_flight(app)
+        || app.forms_prototype.pending.is_some()
+        || app.forms_prototype.repair_entry.is_some()
+}
+/// Tests: frames, each drawn once the Form workers have answered, until three in a row start none.
+/// Then the panel's rows and the view hold still, and a click lands where the last frame drew its
+/// target, however loaded the machine is.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(crate) fn settle(h: &mut crate::scenario::Harness) {
+    let mut quiet = 0;
+    for _ in 0..600 {
+        wait_for_workers(&mut h.app);
+        h.frame();
+        quiet = if workers_in_flight(&h.app) { 0 } else { quiet + 1 };
+        if quiet == 3 {
+            break;
+        }
+    }
+    assert_eq!(quiet, 3, "the Form workers kept starting for 600 frames");
+}
 pub(crate) fn background_tick(app: &mut SolveApp, ctx: &egui::Context) {
     app.forms_prototype.history = app.shell.history;
     selection::drain_region(app);
@@ -2675,6 +2731,42 @@ mod tests {
         form.symmetry.as_ref().unwrap().validate_reflection(&form.cage).unwrap();
     }
     #[test]
+    fn soft_circular_targets_have_one_driver_per_group_and_engine_preserves_the_repeat() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session
+            .execute("form.prototype.create", &json!({"primitive":"tube","dimensions":[40,40,30],"radii":[20,12],"segments":[2,2,1],"levels":1}))
+            .unwrap();
+        app.session.execute("form.prototype.make_circular", &json!({"axis":2,"sectors":8})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let id = form.surface.vertices.iter().position(|p| p.x > 15.0 && p.y.abs() < 1e-6 && p.z > 1.0).unwrap();
+        app.forms_prototype.selected.insert(id);
+        app.forms_prototype.soft.enabled = true;
+        app.forms_prototype.soft.radius = "100 mm".into();
+        let targets = soft_selection::targets(&app, false).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        let symmetry = form.symmetry.as_ref().unwrap();
+        let ids: BTreeSet<_> = targets.indices.iter().copied().collect();
+        for &i in &ids {
+            let orbit = symmetry.orbit(i).unwrap();
+            // One driver per group of eight turned copies, all with the same influence.
+            assert_eq!(orbit.iter().filter(|v| ids.contains(v)).count(), 1);
+            assert!(orbit.iter().all(|v| targets.influence.get(v) == targets.influence.get(&i)));
+        }
+        assert!(ids.contains(&id));
+        let positions: Vec<_> = targets
+            .points
+            .iter()
+            .zip(&targets.weights)
+            .map(|(&p, &w)| {
+                let q = solidcraft_kernel::form_maths::translate(p, Vec3::Z * 0.1, w);
+                [q.x, q.y, q.z]
+            })
+            .collect();
+        app.session.execute("form.prototype.set_surface_vertices", &json!({"vertices":targets.indices,"positions":positions})).unwrap();
+        let form = app.session.forms_prototype.as_ref().unwrap();
+        form.symmetry.as_ref().unwrap().validate_reflection(&form.cage).unwrap();
+    }
+    #[test]
     fn sharp_selection_default_and_soft_extrusion_targets_are_unchanged() {
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.session.execute("form.prototype.create", &json!({})).unwrap();
@@ -2786,6 +2878,7 @@ mod tests {
         crate::test_support::click(&mut h, "forms_repair_reattach");
         h.frames(3);
         assert_eq!(tool_panel::inspect(&h.app)["desired"], serde_json::Value::Null, "an explicit mapping is required before preview");
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_tool_cancel");
         assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().definition(), retained);
         assert!(h.app.session.forms_prototype.as_ref().unwrap().repair.is_some());
@@ -2962,11 +3055,13 @@ mod tests {
         h.frames(2);
         assert_eq!(handle("forms_insert_edge"), Some(edge_button), "fit feedback must never move the insertion tabs");
         assert_eq!(handle("forms_cancel_insertion"), Some(cancel_button), "fit feedback must never move Cancel");
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_insert_edge");
         h.frames(2);
         assert!(handle("forms_insert_whole_loop").is_some());
         assert!(handle("forms_commit_chain").is_none());
         assert!(handle("forms_refine_selected").is_none());
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_cancel_insertion");
         h.frames(2);
         assert!(!tools::active(&h.app));
@@ -2983,6 +3078,7 @@ mod tests {
         h.app.preferences.forms_compact_editor = false;
         h.frames(3);
         assert!(handle("forms_create_primitive").is_some(), "the legacy layout retains its open primitive settings");
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_insert_points");
         h.frames(2);
         assert!(handle("forms_refine_selected").is_some());
@@ -3003,6 +3099,7 @@ mod tests {
         curves::install_for_test(&mut h.app, Ok(descriptors));
         h.frames(3);
         let source = h.app.session.forms_prototype.as_ref().unwrap().inspect();
+        settle(&mut h);
         // Insert Point from the FORM tab: in this 1000 px window the panel's own switch lies
         // below the part of the panel that is scrolled into view, where a click finds nothing.
         h.step(&json!({"start":"form.prototype.insert_points"})).unwrap();
@@ -3618,6 +3715,7 @@ mod tests {
         h.app.cam.fov = 0.0;
         live_cad::install_for_test(&mut h.app);
         h.frames(3);
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_pick_face");
         let at_face = |h: &crate::scenario::Harness, id: usize| {
             let form = h.app.session.forms_prototype.as_ref().unwrap();
@@ -3752,6 +3850,7 @@ mod tests {
         h.app.forms_prototype.elements = BTreeSet::from([Element::Vertex(face[0]), Element::Vertex(face[1])]);
         selection::sync(&mut h.app);
         h.frames(3);
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_freeze");
         let frozen = h.app.session.forms_prototype.as_ref().unwrap().frozen.clone();
         assert_eq!(frozen, BTreeSet::from([face[0], face[1]]));
@@ -3767,6 +3866,7 @@ mod tests {
         assert!(frozen.iter().all(|id| targets.influence.get(id).is_none_or(|w| *w == 0.0)));
         h.app.forms_prototype.soft.enabled = false;
         h.frames(2);
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_unfreeze_all");
         assert!(h.app.session.forms_prototype.as_ref().unwrap().frozen.is_empty());
     }
@@ -4447,6 +4547,8 @@ mod tests {
     #[test]
     fn new_form_tolerance_is_a_preference_and_saved_forms_keep_theirs() {
         let mut app = SolveApp::new(Default::default(), Default::default());
+        // A Form a script or an agent finishes without a tolerance fits as the Finish button does.
+        assert_eq!(app.preferences.forms_cad_tolerance, solidcraft_engine::forms_prototype::DEFAULT_FINISH_TOLERANCE_MM);
         for invalid in [0.0, -0.01, 1.01] {
             assert!(crate::prefs::control(&mut app, &json!({"forms_cad_tolerance":invalid})).is_err());
             assert_eq!(app.preferences.forms_cad_tolerance, 0.05);
