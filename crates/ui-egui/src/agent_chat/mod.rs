@@ -1504,19 +1504,18 @@ impl AgentChat {
             }
             Event::Resumed(outcome) => {
                 #[cfg(not(target_arch = "wasm32"))]
-                {
-                    self.pending_fallback_on_ready = false;
-                    match outcome {
-                        backend::ResumeOutcome::Native => {
-                            self.restored_from_store = false;
-                            self.pending_resume_seed = false;
-                        }
-                        backend::ResumeOutcome::Fallback(reason) => {
-                            log::info!("agent_chat: native resume fell back to transcript seeding: {reason}");
-                            self.restored_from_store = false;
-                            self.pending_resume_seed = !self.items.is_empty();
-                            self.notice(tr!("ui.agent_chat_resumed_transcript"), false);
-                        }
+                match outcome {
+                    backend::ResumeOutcome::Native => {
+                        self.pending_fallback_on_ready = false;
+                        self.restored_from_store = false;
+                        self.pending_resume_seed = false;
+                    }
+                    backend::ResumeOutcome::Fallback(reason) => {
+                        log::info!("agent_chat: native resume fell back to transcript seeding: {reason}");
+                        // Defer clearing `restored_from_store` and emitting the notice until
+                        // `Event::Ready` confirms the replacement `session/new` succeeded, so an
+                        // exit before `Ready` still retains restoration state for retries.
+                        self.pending_fallback_on_ready = true;
                     }
                 }
                 #[cfg(target_arch = "wasm32")]
@@ -3664,6 +3663,7 @@ fn start_turn_with_on(
     #[cfg(not(target_arch = "wasm32"))]
     let resume_note: Option<String> = if std::mem::take(&mut chat.pending_resume_seed) {
         chat.check_stale_design = false;
+        chat.persist_dirty = true;
         build_resume_context_note(&chat.items, at)
     } else if std::mem::take(&mut chat.check_stale_design) {
         let current_fp = design_fingerprint(&session.doc);
@@ -6213,6 +6213,10 @@ fn snapshot_chat(chat: &AgentChat) -> store::ConversationSnapshot {
         pending_texts: Vec::new(),
         pending_messages,
     };
+    // Do not persist a fresh fallback session's `session_id` until the transcript/plan handoff has
+    // actually been sent to it; otherwise closing before the first prompt would reload an empty
+    // session natively on the next launch without seeding context.
+    let session_seeded = !chat.pending_resume_seed && !chat.pending_fallback_on_ready;
     store::ConversationSnapshot {
         id,
         created_at,
@@ -6221,9 +6225,9 @@ fn snapshot_chat(chat: &AgentChat) -> store::ConversationSnapshot {
         model: chat.model.clone(),
         mode: chat.mode.clone(),
         config_choices,
-        session_id: chat.saved_session_id.clone(),
-        session_cwd: chat.saved_session_cwd.clone(),
-        session_agent_id: chat.saved_session_agent_id.clone(),
+        session_id: if session_seeded { chat.saved_session_id.clone() } else { None },
+        session_cwd: if session_seeded { chat.saved_session_cwd.clone() } else { None },
+        session_agent_id: if session_seeded { chat.saved_session_agent_id.clone() } else { None },
         design_fingerprint: chat.saved_fingerprint.clone(),
         items: chat.items.clone(),
         times: chat.times.clone(),
@@ -6628,10 +6632,8 @@ pub(crate) fn on_design_saved(app: &mut SolveApp, document_id: &str, new_path: O
     if app.session.document_id == document_id {
         if is_save_as && let Some(old_key) = previous_path.and_then(store::StoreKey::design) {
             let _ = persist_chat(&store, &old_key, &mut app.agent_chat);
-            if let Err(e) = store.copy_active_to(&old_key, &new_key) {
+            if let Err(e) = store.copy_active_detaching_source_session(&old_key, &new_key) {
                 log::warn!("agent_chat store: Save As copy failed: {e}");
-            } else if let Err(e) = store.clear_session_id(&old_key) {
-                log::warn!("agent_chat store: detach original Save As session id failed: {e}");
             }
         } else if previous_path.is_none() {
             let unsaved_id =
@@ -6655,10 +6657,8 @@ pub(crate) fn on_design_saved(app: &mut SolveApp, document_id: &str, new_path: O
         if slot.session.document_id == document_id {
             if is_save_as && let Some(old_key) = previous_path.and_then(store::StoreKey::design) {
                 let _ = persist_chat(&store, &old_key, &mut slot.agent_chat);
-                if let Err(e) = store.copy_active_to(&old_key, &new_key) {
+                if let Err(e) = store.copy_active_detaching_source_session(&old_key, &new_key) {
                     log::warn!("agent_chat store: background Save As copy failed: {e}");
-                } else if let Err(e) = store.clear_session_id(&old_key) {
-                    log::warn!("agent_chat store: detach background Save As session id failed: {e}");
                 }
             } else if previous_path.is_none() {
                 let unsaved_id = slot.autosave.as_ref().map(|s| s.id.clone()).or_else(|| slot.agent_chat.fallback_unsaved_id.take());

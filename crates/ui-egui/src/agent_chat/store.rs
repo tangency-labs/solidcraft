@@ -806,9 +806,22 @@ impl Store {
     }
 
     /// Save As (`v1.sc` -> `v2.sc`): copy only the active conversation to `to`, keeping `from`'s
-    /// active conversation and archived past chats untouched. If `to` already had a saved active
+    /// active conversation and archived past chats intact. If `to` already had a saved active
     /// conversation, archive it under `to/archive/` before replacing it so prior history is never lost.
+    #[cfg(test)]
     pub(crate) fn copy_active_to(&self, from: &StoreKey, to: &StoreKey) -> Result<(), String> {
+        self.copy_active_inner(from, to, false)
+    }
+
+    /// Save As (`v1.sc` -> `v2.sc`) for live ACP sessions: stage the copy (including the live
+    /// `session_id`) for `to`, detach `from`'s `session_id` BEFORE publishing `to/active/`, and
+    /// then commit `to/active/` so an interrupted Save As can never leave both designs pointing at
+    /// the same live ACP session on disk.
+    pub(crate) fn copy_active_detaching_source_session(&self, from: &StoreKey, to: &StoreKey) -> Result<(), String> {
+        self.copy_active_inner(from, to, true)
+    }
+
+    fn copy_active_inner(&self, from: &StoreKey, to: &StoreKey, detach_source_session: bool) -> Result<(), String> {
         if from == to {
             return Ok(());
         }
@@ -824,6 +837,10 @@ impl Store {
             let _ = fs::remove_dir_all(&staged);
         }
         copy_dir_recursive(&src_active, &staged)?;
+        if detach_source_session && let Err(e) = self.clear_session_id(from) {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(e);
+        }
         replace_dir_staged(&staged, &dst_active)?;
         let active_id = read_meta_id(&dst_active);
         self.write_context(&dst_dir, to, active_id.as_deref(), unix_ms_now())?;

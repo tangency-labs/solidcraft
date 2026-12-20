@@ -12950,8 +12950,9 @@ fn resume_fallback_seeds_first_turn_with_plan_and_transcript_and_shows_notice() 
     app.agent_chat.push(Item::Plan(vec![("Sketch handle".into(), "completed".into()), ("Fillet grip".into(), "in_progress".into())]));
     app.agent_chat.push(Item::Agent { thought: false, text: "Handle sketched with 28mm width.".into() });
 
-    // Backend reports native resume fell back to a fresh session.
+    // Backend reports native resume fell back to a fresh session, then reaches Ready.
     app.agent_chat.on_event(Event::Resumed(backend::ResumeOutcome::Fallback("session expired".into())));
+    app.agent_chat.on_event(Event::Ready { agent: "Antigravity".into(), images: false });
     assert!(app.agent_chat.pending_resume_seed);
     assert!(
         app.agent_chat.items.iter().any(|i| matches!(i, Item::Notice { text, error: false } if text == tr!("ui.agent_chat_resumed_transcript"))),
@@ -13127,18 +13128,29 @@ fn resume_preserves_restored_state_across_startup_exit_and_tracks_session_owner(
     assert_eq!(reopened.agent_chat.saved_session_agent_id.as_deref(), Some("antigravity"));
     assert!(reopened.agent_chat.restored_from_store);
 
-    // 3. Startup failure (`Event::Exited` while `State::Starting`) must preserve `restored_from_store`.
+    // 3. Startup failure (`Event::Resumed(Fallback)` followed by `Event::Exited` before `Ready`)
+    //    must preserve `restored_from_store` for the next retry without emitting the notice yet.
     reopened.agent_chat.state = Some(State::Starting);
-    reopened.agent_chat.pending_fallback_on_ready = true;
+    reopened.agent_chat.on_event(Event::Resumed(backend::ResumeOutcome::Fallback("expired".into())));
+    assert!(reopened.agent_chat.restored_from_store, "Fallback before Ready must keep restored_from_store");
+    assert!(!reopened.agent_chat.pending_resume_seed, "Fallback before Ready must defer seeding until Ready");
     reopened.agent_chat.on_event(Event::Exited { tail: vec!["boom".into()] });
-    assert!(reopened.agent_chat.restored_from_store, "startup crash must keep restored_from_store for retry");
+    assert!(reopened.agent_chat.restored_from_store, "startup crash after Fallback must keep restored_from_store for retry");
     assert!(!reopened.agent_chat.pending_fallback_on_ready);
 
-    // 4. Subsequent Ready with `pending_fallback_on_ready` resolves restoration and activates seeding.
-    reopened.agent_chat.pending_fallback_on_ready = true;
+    // 4. Subsequent Fallback + SessionId + Ready resolves restoration and activates seeding;
+    //    persisting BEFORE the first prompt must withhold the empty replacement `session_id`.
+    reopened.agent_chat.on_event(Event::Resumed(backend::ResumeOutcome::Fallback("expired".into())));
+    reopened.agent_chat.running_id = "claude".into();
+    reopened.agent_chat.on_event(Event::SessionId { id: "sess-empty-replacement".into(), cwd: "/work".into() });
     reopened.agent_chat.on_event(Event::Ready { agent: "Claude".into(), images: false });
     assert!(!reopened.agent_chat.restored_from_store);
     assert!(reopened.agent_chat.pending_resume_seed);
+    persist_active_now(&mut reopened);
+
+    let store = store::Store::new(dir.join("store"));
+    let saved_before_prompt = store.load_active(&store::StoreKey::design(&design_path).unwrap()).unwrap().expect("saved");
+    assert!(saved_before_prompt.session_id.is_none(), "empty replacement session_id must not be saved until the handoff prompt reaches it");
 
     let _ = std::fs::remove_dir_all(&dir);
 }
