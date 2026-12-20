@@ -5631,7 +5631,8 @@ mod tests {
             }
         }
 
-        // Refusals still preserved: edge section + rails, non-G0 + rails, closed 3D section + rails.
+        // The rail misses the box edge. A G1 end needs a support face, and a closed
+        // 3D section still cannot take rails.
         let err = |s: &mut Session, p: Value| s.execute("surface.loft", &p).unwrap_err().to_string();
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
         let with_edge = err(
@@ -5641,7 +5642,7 @@ mod tests {
                 "rails": [{"sketch": "Space", "curves": [r_right]}],
             }),
         );
-        assert!(with_edge.contains("not supported yet") && with_edge.contains("edge sections or end continuity"), "{with_edge}");
+        assert!(with_edge.contains("a guide rail does not reach section 2"), "{with_edge}");
         let with_g1 = err(
             &mut s,
             json!({
@@ -5650,7 +5651,7 @@ mod tests {
                 "rails": [{"sketch": "Space", "curves": [r_right]}],
             }),
         );
-        assert!(with_g1.contains("not supported yet") && with_g1.contains("edge sections or end continuity"), "{with_g1}");
+        assert!(with_g1.contains("Section 1: G1 and G2 need an open edge of a surface"), "{with_g1}");
         let closed_railed = err(
             &mut s,
             json!({

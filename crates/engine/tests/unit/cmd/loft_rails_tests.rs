@@ -260,7 +260,7 @@ fn hostile_rails_are_refused() {
     let g1 =
         json!({"sections": [{"sketch": "Low", "curves": ["l"]}, {"sketch": "High", "curves": ["l"]}], "rails": rail, "continuity": ["g1", "g0"]});
     let refused = s.execute("surface.loft", &g1).unwrap_err().to_string();
-    assert!(refused.contains("not supported yet"), "{refused}");
+    assert!(refused.contains("Section 1: G1 and G2 need an open edge of a surface"), "{refused}");
     assert_eq!(s.doc.features.len(), before, "nothing was added");
 }
 

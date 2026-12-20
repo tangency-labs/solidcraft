@@ -2648,7 +2648,9 @@ fn an_older_designs_fold_keeps_the_side_the_build_that_saved_it_kept() {
     // The file such a build saved: no side on the fold, and a format before this change's.
     let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     strip_stays(&mut file);
-    file["format_pending"].as_array_mut().unwrap().retain(|n| n != "fold-side-as-before");
+    // Format 97 introduced the migration. Removing a pending name no longer selects it.
+    file["format"] = json!(solidcraft_doc::format::format_string(96));
+    file.as_object_mut().unwrap().remove("format_pending");
     let older = solidcraft_doc::Document::from_json(&file.to_string()).unwrap();
     assert!(as_before(&older));
     let mut s = Session::new(older);
