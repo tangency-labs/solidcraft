@@ -1112,6 +1112,7 @@ pub(crate) mod tests {
                 assert!(find_span(knots, p, n, u).is_some(), "expected {u} inside find_span slack for {knots:?}");
                 assert!(insert_knot(p, knots, ctrl, u).is_err(), "insert_knot must reject {u} for {knots:?}");
                 assert!(insert_to_multiplicity(p, knots, ctrl, &[u], 2).is_err(), "insert_to_multiplicity must reject {u} for {knots:?}");
+                assert!(insert_to_multiplicity(p, knots, ctrl, &[u], 0).is_err(), "insert_to_multiplicity(times=0) must reject {u} for {knots:?}");
             }
             for u in [lo, hi] {
                 let (nk, nq) = insert_knot(p, knots, ctrl, u).unwrap();
@@ -1122,6 +1123,7 @@ pub(crate) mod tests {
         let unclamped = [-1.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
         assert!(insert_to_multiplicity(p, &unclamped, &ctrl5, &[0.0], 1).is_err());
         assert!(insert_to_multiplicity(p, &unclamped, &ctrl5, &[5.0], 1).is_err());
+        assert!(insert_to_multiplicity(p, &unclamped, &ctrl5, &[0.0], 0).is_err());
         let s = random_surface(7, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], [2, 2]);
         assert!(s.insert_knot(Dir::S, -f64::EPSILON).is_err());
         assert!(s.insert_knot(Dir::T, 1.0 + f64::EPSILON).is_err());
