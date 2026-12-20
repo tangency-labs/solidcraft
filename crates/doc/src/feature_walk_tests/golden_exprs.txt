@@ -93,6 +93,21 @@ frame_gusset
     Outer Tip Clip = gusset.clip (Length)
     Joint Offset = gusset.offset (Length)
   expressions: gusset1.angle, gusset1.offset, gusset2.angle, gusset2.offset, gusset.leg1, gusset.leg2, gusset.thickness, gusset.relief, gusset.clip, gusset.offset, 0, 0, 0, 0, 0, 0
+frame_joint_plate
+  inputs:
+    Angle = jp1.angle (Angle)
+    Offset = jp1.offset (Length)
+    Reach = jp.member_reach (Length)
+    Reach = jp.reach (Length)
+    Thickness = jp.thickness (Length)
+    Corner Cut-back = jp.cutback (Length)
+    Edge Set-back = jp.setback (Length)
+    Hole Diameter = jp.hole_diameter (Length)
+    Edge Distance = jp.edge_distance (Length)
+    Pitch = jp.pitch (Length)
+    Gauge = jp.gauge (Length)
+    End Clearance = jp.end_clearance (Length)
+  expressions: jp1.angle, jp1.offset, jp.member_reach, jp.reach, jp.thickness, jp.cutback, jp.setback, jp.hole_diameter, jp.edge_distance, jp.pitch, jp.gauge, jp.end_clearance, 0, 0, 0
 body_transfer
 sketch
   inputs:
@@ -350,6 +365,12 @@ draft
     Angle = draft_neutral.angle (Angle)
     Offset = draft_neutral.offset (Length)
   expressions: draft.angle, draft_neutral.angle, draft_neutral.offset, 0, 0, 0
+parting_draft
+  inputs:
+    Angle = parting_plane.angle (Angle)
+    Offset = parting_plane.offset (Length)
+    Angle = parting_draft.angle (Angle)
+  expressions: parting_plane.angle, parting_plane.offset, parting_draft.angle, 0, 0, 0
 construction_plane
   inputs:
     Angle = cplane.angle (Angle)
@@ -686,6 +707,7 @@ surface_rebuild
   inputs:
     Tolerance = srebuild.tolerance (Length)
   expressions: srebuild.tolerance
+edit_face
 surface_morph
   inputs:
     Scale factor = smorph.scale (Unitless)
