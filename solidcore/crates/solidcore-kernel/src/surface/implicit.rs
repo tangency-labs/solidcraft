@@ -4688,6 +4688,83 @@ pub fn found_cone_on_form(
     Ok(evaluates_as(k, &kept, form)?.then_some(kept))
 }
 
+/// How far, in units of the form's largest coordinate times the unit roundoff, a cylinder found
+/// in a form may sit from the cylinder its label names and still be that one
+/// ([`found_cylinder_with_label_radius`]). A cylinder worked back out of a quarter circle's
+/// form 2.2e5 from the origin came back 1.5e-11 and 5.8e-11 (about `u` times the coordinates)
+/// off the radius it was made with (#35336); 1024 leaves room for arcs a few times shorter and
+/// is still 5e-8 there, and 1e-12 at the origin: no modelling size.
+const LABEL_REFIT_ULPS: f64 = 1024.0;
+
+/// Not upstream (#35336): the cylinder `found` that a reader recognised in `form`, with its own
+/// frame (its axis and seam) and sides, but the radius `label_radius` of the cylinder the face's
+/// label names, its sweep and heights read off the form at that radius (`label_placement`'s z axis), carrying `form` as its NURB, where the label is the found
+/// cylinder to the recogniser's rounding and the form proves it ([`AnalyticSupport::build`]:
+/// [`lies_on`] and [`evaluates_as`], both to the rounding of checking them, so a label of
+/// another radius or off the axis never passes).
+///
+/// The recogniser fits circles through three points of each iso curve in world coordinates, so
+/// far from the origin its radius is off by a few units in the last place of those coordinates
+/// (4.99999999998545 for a round of 5 at 2.2e5), and a blend meeting that cylinder in a ball of
+/// the label's radius saw its rail as a tiny arc, or past the axis, and refused it.
+///
+/// The label is that cylinder where its radius, its origin's distance from the found axis and
+/// its axis's tilt over the form's reach from the found origin are each within
+/// [`LABEL_REFIT_ULPS`] `u` times the form's largest coordinate (at least 1). `None` where it is
+/// not, where the radii are already equal, where `found` is not a cylinder, and where the
+/// surface built does not keep `found`'s frame and sides.
+///
+/// # Errors
+///
+/// Those of the form's net. From the proof only an unported path or a cancellation.
+pub fn found_cylinder_with_label_radius(
+    k: &Kernel,
+    found: &Surface,
+    form: &BSplineSurface,
+    label_placement: &Axis2Placement,
+    label_radius: f64,
+) -> Result<Option<Surface>> {
+    let SurfaceKind::Cone(c) = found.kind() else {
+        return Ok(None);
+    };
+    if !c.cylinder || !label_radius.is_finite() || label_radius.to_bits() == c.base_radius.to_bits()
+    {
+        return Ok(None);
+    }
+    let (net, _, _) = euclidean_net(form)?;
+    let points = || net.iter().flatten();
+    let size = points().fold(c.base_radius.abs().max(1.0), |m, p| {
+        m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+    });
+    let tol = LABEL_REFIT_ULPS * f64::EPSILON * size;
+    let at = &c.rev.position;
+    let (origin, axis) = (at.origin(), at.z_axis());
+    let reach = points().fold(0.0_f64, |m, p| m.max((*p - origin).length()));
+    let off_axis = (label_placement.origin() - origin).cross(axis).length();
+    let tilt = label_placement.z_axis().cross(axis).length() * reach;
+    if !((label_radius - c.base_radius).abs() <= tol && off_axis <= tol && tilt <= tol) {
+        return Ok(None);
+    }
+    let support = AnalyticSupport::Cylinder {
+        placement: *at,
+        radius: label_radius,
+    };
+    let built = match support.build(k, form.copy()) {
+        Ok(built) => built,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(None),
+    };
+    let SurfaceKind::Cone(b) = built.kind() else {
+        return Ok(None);
+    };
+    let same_but_radius = b.cylinder
+        && b.rev.position == c.rev.position
+        && b.rev.swap_uv == c.rev.swap_uv
+        && b.inside_out == c.inside_out
+        && b.base_radius.to_bits() == label_radius.to_bits();
+    Ok(same_but_radius.then_some(built))
+}
+
 /// [`evaluates_as`]'s ratio of distance to bound between the analytic surface's STEP point
 /// at `step_uv` and the point `f` a caller says the form `form` has there (infinite for a
 /// distance that is not a number): at most 1 where the two agree within the rounding

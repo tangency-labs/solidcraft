@@ -508,6 +508,29 @@ pub fn found_cone_on_form(
     solidcore::surface::implicit::found_cone_on_form(k, found, form)
 }
 
+/// The cylinder `found` a reader recognised in a face's NURBS `form`, with its own frame, sweep
+/// and generator but the radius of the cylinder the face's label names, carrying `form` as its
+/// NURB, where the label is that cylinder to the recogniser's rounding and the form proves it
+/// (#35336): the kernel's `found_cylinder_with_label_radius`. `None` otherwise.
+///
+/// # Errors
+/// The kernel's: those of the form's net, an unported path or a cancellation.
+pub fn found_cylinder_with_label_radius(
+    k: &Kernel,
+    found: &solidcore::surface::surface::Surface,
+    form: &solidcore::nurbs::b_spline_surface::BSplineSurface,
+    label_placement: &solidcore::geom::axis2_placement::Axis2Placement,
+    label_radius: f64,
+) -> solidcore::Result<Option<solidcore::surface::surface::Surface>> {
+    solidcore::surface::implicit::found_cylinder_with_label_radius(
+        k,
+        found,
+        form,
+        label_placement,
+        label_radius,
+    )
+}
+
 /// A sphere, cone, torus, cylinder or plane given by its numbers, as a reader's label names it.
 pub use solidcore::surface::implicit::AnalyticSupport;
 

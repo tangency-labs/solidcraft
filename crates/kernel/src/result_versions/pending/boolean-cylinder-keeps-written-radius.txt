@@ -1,0 +1,1 @@
+boolean: a cylinder read back from a body's record keeps the radius it was written with where the written cylinder is the one its NURBS form gives and the form proves it, so equal rounds meeting at a corner far from the origin build (#35336)

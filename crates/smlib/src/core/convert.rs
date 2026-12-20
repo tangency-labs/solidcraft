@@ -2273,6 +2273,22 @@ fn cylinder_on_written_form(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurf
     }
 }
 
+/// The cylinder SMLib's test found in a face's form, with the radius its label names where the
+/// label is that cylinder and the form proves it (#35336,
+/// `solidcore_ops::face_surface::found_cylinder_with_label_radius`): the found frame, seam and
+/// ranges, which the form's trims are in, and the written radius. The test fits circles through
+/// points of the form in world coordinates, so 1e5 from the origin a round of 5 came back
+/// 4.99999999998545, and a second round of 5 meeting it in a corner ball refused the corner.
+/// Otherwise `found` as it is.
+fn cylinder_of_label_radius(k: &Kernel, f: &In<'_>, j: usize, form: &BSplineSurface, found: Surface) -> Result<Surface> {
+    let Ok((placement, radius)) = cylinder_parameters(f, j) else { return Ok(found) };
+    match solidcore_ops::face_surface::found_cylinder_with_label_radius(k, &found, form, &placement, radius) {
+        Ok(Some(kept)) => Ok(kept),
+        Err(e) if e.is_unported_or_cancelled() => Err(sc("found_cylinder_with_label_radius")(e)),
+        Ok(None) | Err(_) => Ok(found),
+    }
+}
+
 /// `Placement`: X the reference direction, Y the axis cross it (`SetCanonical`).
 fn placement(origin: Point3, z: Vec3, x: Vec3) -> Result<Axis2Placement> {
     let mut p = Axis2Placement::default();
@@ -2575,6 +2591,9 @@ fn flat_to_brep_data(k: &Kernel, f: &In<'_>, s: &Shape) -> Result<BrepData> {
                 if ty == SURFACE_CYLINDER_I && f.0.preserve_thread_cylinders { cylinder_on_written_form(k, f, j_cyl, &nurbs)? } else { None };
             let found = match written {
                 Some(cylinder) => Some(cylinder),
+                None if ty == SURFACE_CYLINDER_I => {
+                    analytic_of_nurbs(k, &nurbs, ty, xsect)?.map(|c| cylinder_of_label_radius(k, f, j_cyl, &nurbs, c)).transpose()?
+                }
                 None => analytic_of_nurbs(k, &nurbs, ty, xsect)?,
             };
             // a sphere, torus or cone the form does not prove, or a sphere or torus that was not
