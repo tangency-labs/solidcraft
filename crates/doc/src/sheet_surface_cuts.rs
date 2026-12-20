@@ -1842,6 +1842,7 @@ pub(crate) enum Absorbed {
 }
 
 pub(crate) fn absorb(
+    doc: &crate::Document,
     before: &ModelState,
     after: &ModelState,
     f: &Feature,
@@ -1882,7 +1883,20 @@ pub(crate) fn absorb(
         if sk.altered_by.is_some() {
             continue;
         }
-        match cut(sk, &was.body, &now.body, weigh, drawn, named) {
+        // The chart used for naming is in the sheet body's component frame. The
+        // profile's planar coordinates stay unchanged when its plane is placed there.
+        let mapped = named
+            .map(|named| {
+                let sketch = crate::eval::sketch_in_feature_frame(doc, &named.sketch, now.component)?;
+                Ok::<_, crate::DocError>(CutSketch {
+                    feature: named.feature,
+                    plane: sketch.plane,
+                    sketch,
+                    regions: named.regions.clone(),
+                })
+            })
+            .transpose()?;
+        match cut(sk, &was.body, &now.body, weigh, drawn, mapped.as_ref()) {
             Ok((cut, built)) => {
                 let drilled_tip = matches!(
                     &f.kind,
