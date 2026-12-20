@@ -14,14 +14,14 @@ use solidcraft_kernel::api::topology::TopoLoop;
 use super::CommandSpec;
 use crate::params::{bad, bool_, name_or_id_values, num, str_};
 use crate::schema::edit::{
-    BrokenFeature, FeatureInfo, FeatureInput, INSPECT_FEATURES_ALONE, InspectFeatures, Inspected, ListedFeature, OmittedField, PickNames,
-    SelectModeParams, SelectModeResult, SuppressChanged, TimelineComputeAllParams, TimelineComputeAllResult, TimelineDeleteParams,
-    TimelineDeleteResult, TimelineDependentsParams, TimelineDependentsResult, TimelineEditParams, TimelineEditResult, TimelineGroupMade,
-    TimelineGroupParams, TimelineGroupRenamed, TimelineInspectParams, TimelineInspectResult, TimelineMarkerResult, TimelineMoveManyParams,
-    TimelineMoveToGroupParams, TimelineMoved, TimelineMovedToGroup, TimelineRedefineParams, TimelineRedefined, TimelineRenameGroupParams,
-    TimelineRenameParams, TimelineRenameResult, TimelineReorderManyParams, TimelineReorderParams, TimelineReordered, TimelineReorderedMany,
-    TimelineRollToParams, TimelineRollbackParams, TimelineStepParams, TimelineSuppressParams, TimelineSuppressResult, TimelineUngroupParams,
-    TimelineUngrouped,
+    BlendTarget, BrokenFeature, ConvertBlendParams, ConvertBlendResult, FeatureInfo, FeatureInput, INSPECT_FEATURES_ALONE, InspectFeatures,
+    Inspected, ListedFeature, OmittedField, PickNames, SelectModeParams, SelectModeResult, SuppressChanged, TimelineComputeAllParams,
+    TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams, TimelineDependentsResult, TimelineEditParams,
+    TimelineEditResult, TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed, TimelineInspectParams, TimelineInspectResult,
+    TimelineMarkerResult, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved, TimelineMovedToGroup, TimelineRedefineParams,
+    TimelineRedefined, TimelineRenameGroupParams, TimelineRenameParams, TimelineRenameResult, TimelineReorderManyParams, TimelineReorderParams,
+    TimelineReordered, TimelineReorderedMany, TimelineRollToParams, TimelineRollbackParams, TimelineStepParams, TimelineSuppressParams,
+    TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
 };
 use crate::schema::edit::{DimensionsOnClick, DimensionsOnClickParams};
 use crate::schema::select::{
@@ -186,7 +186,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&MOVE_MANY_CONTRACT)
         .output(output_schema_for::<TimelineMoved>)
         .params(
-        "features?: [id|name], groups?: [folder ids], group?: folder id, position: insertion slot, active?: bool (true = the moved contents end up before the history marker, false = behind it; other features keep their state); atomically changes folder membership and moves all selected contents as one block; refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke",
+        "features?: [id|name], groups?: [folder ids], group?: folder id, position: insertion slot | after: id|name | before: id|name (exactly one; a feature that does not move, found in the timeline as it is when the command runs), active?: bool (true = the moved contents end up before the history marker, false = behind it; other features keep their state); atomically changes folder membership and moves all selected contents as one block; refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke",
     ),
     CommandSpec::new("timeline.rollback", "Move Timeline Marker", crate::checked!("timeline.rollback", rollback))
         .icon("rollback")
@@ -222,13 +222,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("reorder")
         .contract(&REORDER_CONTRACT)
         .output(output_schema_for::<TimelineReordered>)
-        .params("feature: id|name, position: its new index, active?: bool (true = it ends up before the history marker, false = behind it; other features keep their state); refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke → feature, position: its index now, from: its index before, moved: bool, note?: why nothing moved, or that a position past the end meant the last slot"),
+        .params("feature: id|name, position: its new index | after: id|name | before: id|name (exactly one; another feature, found in the timeline as it is when the command runs), active?: bool (true = it ends up before the history marker, false = behind it; other features keep their state); refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke → feature, position: its index now, from: its index before, moved: bool, note?: why nothing moved, or that a position past the end meant the last slot"),
     CommandSpec::new("timeline.reorder_many", "Reorder Features", crate::checked!("timeline.reorder_many", reorder_many))
         .icon("reorder")
         .contract(&REORDER_MANY_CONTRACT)
         .output(output_schema_for::<TimelineReorderedMany>)
         .params(
-        "features: [id|name], position: insertion slot in the current history; selected features keep their relative order; active?: bool (as timeline.reorder's); refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke",
+        "features: [id|name], position: insertion slot in the current history | after: id|name | before: id|name (exactly one; a feature not in `features`, found in the timeline as it is when the command runs); selected features keep their relative order; active?: bool (as timeline.reorder's); refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke",
     ),
     CommandSpec::new("timeline.redefine", "Edit Feature", crate::checked!("timeline.redefine", redefine))
         .icon("edit")
@@ -262,6 +262,15 @@ pub static COMMANDS: &[CommandSpec] = &[
          expressions are text, or a number in mm or degrees; a hole's `direction: null` clears its direction: it drills along the normal of the face its position lies on again, as a hole made without `direction`; a change to `name`, `suppressed` or `component` is refused: timeline.rename, timeline.suppress and component.move_features make it} → recomputed: features rebuilt, restored: features whose earlier result for the same inputs was reused, \
          failing?: [{feature, error}] lists features that worked before the change and now fail",
     ),
+    CommandSpec::new("solid.convert_blend", "Convert Fillet / Chamfer", crate::checked!("solid.convert_blend", convert_blend))
+        .icon("fillet")
+        .contract(&CONVERT_BLEND_CONTRACT)
+        .output(crate::schema::output_schema_for::<ConvertBlendResult>)
+        .params(
+            "feature: id|name, target?: fillet|chamfer (default: the opposite blend type) → feature, name, from, to, recomputed, restored, \
+             failing?: converts a Fillet to a Chamfer or a Chamfer to a Fillet in place on the timeline, keeping its position, id, name, edges, \
+             body, tangent_chain and size expression(s); refuses features that do not map one-to-one",
+        ),
     CommandSpec::new("timeline.inspect", "Inspect Feature", crate::checked!("timeline.inspect", inspect_feature))
         .icon("inspect")
         .noundo().read_only()
@@ -391,6 +400,7 @@ const ROLL_TO_END_CONTRACT: TypedContract<TimelineStepParams> = TypedContract::n
 const DEPENDENTS_CONTRACT: TypedContract<TimelineDependentsParams> = TypedContract::new();
 const SUPPRESS_CONTRACT: TypedContract<TimelineSuppressParams> = TypedContract::new();
 const EDIT_CONTRACT: TypedContract<TimelineEditParams> = TypedContract::new();
+const CONVERT_BLEND_CONTRACT: TypedContract<ConvertBlendParams> = TypedContract::new();
 const INSPECT_CONTRACT: TypedContract<TimelineInspectParams> = TypedContract::new();
 const GROUP_CONTRACT: TypedContract<TimelineGroupParams> = TypedContract::new();
 const UNGROUP_CONTRACT: TypedContract<TimelineUngroupParams> = TypedContract::new();
@@ -556,15 +566,22 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     // And the step's own, offered to the evaluation that takes the session there (`execute`
     // takes the offer back once it has run).
     let offered = if snap.part.is_none() { snap.evaluated.take() } else { None };
+    let is_model_step = snap.part.is_none();
+    let old_s_doc = s.doc.clone();
+    let explicit_renames = match snap.part {
+        Some(_) => snap.doc.body_renames_to(&s.doc),
+        None => s.doc.body_renames_to(&snap.doc),
+    };
+    let explicit_refs: Vec<(&str, &str)> = explicit_renames.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let mut snap = match snap.part {
         Some(id) => Snapshot {
-            doc: drawing_from(&s.doc, &snap.doc, id),
+            doc: drawing_from(&s.doc, &snap.doc, id, &explicit_refs),
             active_sheet_sketch: snap.active_sheet_sketch.clone(),
             section: snap.section.clone(),
             ..was.clone()
         },
         // A sheet sketch being edited stays as it is: the model's steps never end or start one.
-        None => Snapshot { doc: drawings_from(snap.doc, &s.doc), active_sheet_sketch: s.active_sheet_sketch.clone(), ..snap },
+        None => Snapshot { doc: drawings_from(snap.doc, &s.doc, &explicit_refs), active_sheet_sketch: s.active_sheet_sketch.clone(), ..snap },
     };
     snap.sketching_view = s.historical_sketch_owner(snap.active_sketch, snap.sketching_view);
     if s.checked_sheet_sketch_owner(&s.view_context, snap.active_sheet_sketch.as_deref(), &snap.doc).is_err() {
@@ -599,6 +616,10 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
         s.set_section_state(section);
     }
     s.doc = snap.doc;
+    if is_model_step {
+        let before_model = s.model.state();
+        s.remap_control_nets(&old_s_doc, &before_model, &explicit_renames);
+    }
     s.active_sketch = snap.active_sketch;
     s.sketching_view = snap.sketching_view;
     // Keep the current edit's boundary while Undo stays in that sketch. An
@@ -633,11 +654,11 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
 }
 
 /// `doc` with its drawing `id` as `step` has it.
-fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64) -> Arc<Document> {
+fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64, explicit: &[(&str, &str)]) -> Arc<Document> {
     let mut doc = doc.clone();
     if let Some(then) = step.drawing(id) {
         // Bodies renamed since the step keep their references.
-        let then = step.drawing_as_named_in(then, &doc).map_or_else(|| then.clone(), Arc::new);
+        let then = step.drawing_as_named_in_with(then, &doc, explicit).map_or_else(|| then.clone(), Arc::new);
         if !doc.drawing(id).is_some_and(|now| Arc::ptr_eq(&then, now)) {
             Arc::make_mut(&mut doc).put_drawing(then);
         }
@@ -647,10 +668,10 @@ fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64) -> Arc<Document> 
 
 /// The model's step `step` with each of its drawings as `now` has it, naming the bodies as the
 /// step does.
-fn drawings_from(mut step: Arc<Document>, now: &Document) -> Arc<Document> {
+fn drawings_from(mut step: Arc<Document>, now: &Document, explicit: &[(&str, &str)]) -> Arc<Document> {
     let current = |d: &Arc<Drawing>| {
         let n = now.drawing(d.id).filter(|n| !Arc::ptr_eq(d, n))?;
-        match now.drawing_as_named_in(n, &step) {
+        match now.drawing_as_named_in_with(n, &step, explicit) {
             // The step's own `Arc` when only the rename differs, so the step's design is reused.
             Some(renamed) => (renamed != **d).then(|| Arc::new(renamed)),
             None => Some(n.clone()),
@@ -866,8 +887,15 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     // A name belongs to the component that holds the feature (#11258): the name another
     // component holds is free here, and the name this component holds is refused.
     let component = s.doc.feature(id).map(|f| f.component).unwrap_or(0);
-    if s.doc.features.iter().any(|f| f.name == name && f.id != id && f.component == component) {
-        return Err(bad(cmd, format!("another feature is called `{name}`")));
+    // Two sketches clash in any letter case, as when one is made (`Document::name_clash`).
+    let is_sketch = s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. }));
+    let clash = s.doc.features.iter().find(|f| {
+        f.id != id
+            && f.component == component
+            && (f.name == name || (is_sketch && matches!(f.kind, FeatureKind::Sketch { .. }) && solidcraft_doc::same_feature_name(&f.name, name)))
+    });
+    if let Some(other) = clash {
+        return Err(bad(cmd, format!("another feature is called `{}`", other.name)));
     }
     if s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::ConstructionPlane { .. })) {
         super::features::check_plane_name(name, cmd)?;
@@ -1272,14 +1300,14 @@ fn move_many(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, "a folder cannot be moved into itself or one of its descendants"));
     }
-    let slot = num(p, "position").map(|x| x.max(0.0) as usize).ok_or_else(|| bad(cmd, "`position` must be a number"))?;
-    let active = active_param(p, cmd)?;
-    let allow = allow_errors(p, cmd)?;
-    s.pin_timeline_body_names();
     let nested = group_feature_ids(&s.doc, &groups);
     features.retain(|feature| !nested.contains(feature));
     let moving: Vec<u64> =
         s.doc.features.iter().filter(|feature| nested.contains(&feature.id) || features.contains(&feature.id)).map(|feature| feature.id).collect();
+    let (slot, _) = move_slot(s, p, &moving, cmd)?;
+    let active = active_param(p, cmd)?;
+    let allow = allow_errors(p, cmd)?;
+    s.pin_timeline_body_names();
     let mut next = (*s.doc).clone();
     for group in &mut next.timeline_groups {
         group.features.retain(|feature| !features.contains(feature));
@@ -1453,6 +1481,64 @@ fn counted_names_from(s: &Session, ids: &[u64]) -> Vec<BodyNamePins> {
         .collect()
 }
 
+/// The sheet metal changes a later feature drops, as (feature that made the change, feature that
+/// drops it) over the results in history order: a sheet's mark (`SurfaceSheet::altered_by`) turns
+/// on at the feature that made the change and off at the one that rebuilds the body from its sheet.
+fn dropped_sheet_changes(results: &[solidcraft_doc::FeatureResult]) -> Vec<(u64, String)> {
+    let mut marks: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut dropped = Vec::new();
+    for r in results {
+        for sheet in &r.state.surface_sheets {
+            match (sheet.altered_by.is_some(), marks.contains_key(&sheet.body)) {
+                (true, false) => {
+                    marks.insert(sheet.body.clone(), r.id);
+                }
+                (false, true) => {
+                    if let Some(made) = marks.remove(&sheet.body) {
+                        dropped.push((made, r.name.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    dropped
+}
+
+/// Whether a feature that is coming back (`back`) has a change a later sheet metal feature would
+/// drop (#34081): its name and the dropping feature's. The whole history is built without the
+/// timeline marker, so a marker rolled back before the later feature does not hide it. A sheet
+/// records only the first change it cannot hold, so a change already lost by the design
+/// (`back` aside) is taken out of the copy in turn, to show the next one.
+fn unsuppressed_but_lost(s: &Session, back: &[u64]) -> Option<(String, String)> {
+    if back.is_empty() || !s.doc.features.iter().any(|f| !f.suppressed && f.kind.is_sheet()) {
+        return None;
+    }
+    let mut doc = (*s.doc).clone();
+    doc.marker = None;
+    let mut model = s.model.clone();
+    model.keep(s.model.kept());
+    for _ in 0..=doc.features.len() {
+        model.evaluate(&doc);
+        let dropped = dropped_sheet_changes(&model.results);
+        if let Some((made, later)) = dropped.iter().find(|(made, _)| back.contains(made)) {
+            let name = doc.feature(*made).map(|f| f.name.clone()).unwrap_or_default();
+            return Some((name, later.clone()));
+        }
+        let mut more = false;
+        for (made, _) in &dropped {
+            if let Some(f) = doc.feature_mut(*made).filter(|f| !f.suppressed) {
+                f.suppressed = true;
+                more = true;
+            }
+        }
+        if !more {
+            return None;
+        }
+    }
+    None
+}
+
 fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.suppress";
     let groups = group_ids(s, p, false, cmd)?;
@@ -1485,11 +1571,24 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
             f.pin_body_names(made, left_out, layout.as_ref());
         }
     }
+    let was_suppressed: Vec<u64> = ids.iter().copied().filter(|id| doc.feature(*id).is_some_and(|f| f.suppressed)).collect();
     for id in &ids {
         let f = doc.feature_mut(*id).ok_or_else(|| bad(cmd, format!("no feature {id}")))?;
         f.suppressed = want;
     }
     super::joints::suppress_joints(s.doc_mut(), &joints, want);
+    if !want {
+        let back: Vec<u64> = ids.iter().copied().filter(|id| was_suppressed.contains(id)).collect();
+        if let Some((name, later)) = unsuppressed_but_lost(s, &back) {
+            return Err(bad(
+                cmd,
+                format!(
+                    "{later} rebuilds its body from the sheet metal features, which would lose what {name} changed (not supported yet): \
+                     keep {name} suppressed, or suppress {later} too"
+                ),
+            ));
+        }
+    }
     let changed = match ids.as_slice() {
         [id] if groups.is_empty() && p.get("features").is_none_or(Value::is_null) => SuppressChanged::One { feature: *id, suppressed: want },
         _ if groups.is_empty() => SuppressChanged::Features { features: ids, suppressed: want },
@@ -1918,6 +2017,8 @@ fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
             ("components", "the imported product tree"),
             ("body_index", "the selected STEP body (choose it when importing)"),
             ("records", "the imported B-rep records (a linked design's bodies)"),
+            ("link_faces", "the names a linked design gives its bodies' faces, by body (Update Links keeps them)"),
+            ("link_threads", "the cosmetic threads carried with a linked design's bodies"),
         ],
         FeatureKind::MeshImport { .. } => &[("meshes", "the imported meshes")],
         _ => &[],
@@ -2029,7 +2130,17 @@ fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureIn
     // meshes) it does not copy.
     let light = (!heavy_fields(&f.kind).is_empty()).then(|| {
         let mut light = f.clone();
-        let emptied = empty_payloads(&mut light.kind);
+        let mut emptied = empty_payloads(&mut light.kind);
+        // A linked design's face names and threads grow with its faces: tens of thousands of
+        // names for a few bodies.
+        if matches!(f.kind, FeatureKind::Import { .. }) {
+            if !std::mem::take(&mut light.link_faces).is_empty() {
+                emptied.push("link_faces");
+            }
+            if !std::mem::take(&mut light.link_threads).is_empty() {
+                emptied.push("link_threads");
+            }
+        }
         (light, emptied)
     });
     let emptied = light.as_ref().map_or(&[][..], |(_, emptied)| emptied.as_slice());
@@ -2827,6 +2938,165 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             recomputed: s.model.last_recomputed,
             restored: s.model.last_restored,
             failing: super::newly_failing_features(s, &worked),
+            param_warnings: Vec::new(),
+        },
+    )
+}
+
+type ConvertedBlend = (BlendTarget, BlendTarget, FeatureKind, Vec<String>);
+
+/// Convert a Fillet or Chamfer `FeatureKind` into the requested (or opposite) blend kind, or
+/// return the plain-English reason why the conversion is refused. Also returns any non-fatal
+/// notices for fillet-only settings dropped when converting to a chamfer.
+fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::result::Result<ConvertedBlend, String> {
+    use solidcraft_doc::{FilletCorner, FilletFit, FilletOverflow, FilletStyle, FilletTurn};
+    match kind {
+        FeatureKind::Fillet { faces, edges, radius, body, style, fit, corner, setbacks, turn, tangent_chain, edge_radii, overflow } => {
+            let to = target.unwrap_or(BlendTarget::Chamfer);
+            if to == BlendTarget::Fillet {
+                return Err("feature is already a fillet".into());
+            }
+            if !faces.is_empty() {
+                return Err("cannot convert a fillet picked by faces to a chamfer".into());
+            }
+            if !edge_radii.is_empty() {
+                return Err("cannot convert a fillet with per-edge radii to a chamfer".into());
+            }
+            if !setbacks.is_empty() {
+                return Err("cannot convert a fillet with corner setbacks to a chamfer".into());
+            }
+            if !fit.is_exact() {
+                return Err("cannot convert a reduced or tapered fillet to a chamfer".into());
+            }
+            if !corner.is_rolling() {
+                return Err("cannot convert a fillet with G2 corners to a chamfer".into());
+            }
+            let (distance2, flip) = match style {
+                FilletStyle::Constant => (None, false),
+                FilletStyle::TwoDistance { distance2, flip } => (Some(distance2.clone()), *flip),
+                FilletStyle::Chord => return Err("cannot convert a chord-length fillet to a chamfer".into()),
+                FilletStyle::Curvature => return Err("cannot convert a curvature (G2) fillet to a chamfer".into()),
+                FilletStyle::Variable { .. } => return Err("cannot convert a variable-radius fillet to a chamfer".into()),
+                FilletStyle::Spline { .. } => return Err("cannot convert a spline-radius fillet to a chamfer".into()),
+            };
+            let mut warnings = Vec::new();
+            match turn {
+                FilletTurn::Auto => {}
+                FilletTurn::Mitre => warnings.push("dropped fillet turn setting (`mitre`), which chamfer does not support".into()),
+                FilletTurn::Swept => warnings.push("dropped fillet turn setting (`swept`), which chamfer does not support".into()),
+            }
+            if *overflow != FilletOverflow::NEW {
+                warnings.push("dropped fillet overflow setting (`roll_past`), which chamfer does not support".into());
+            }
+            Ok((
+                BlendTarget::Fillet,
+                BlendTarget::Chamfer,
+                FeatureKind::Chamfer {
+                    edges: edges.clone(),
+                    distance: radius.clone(),
+                    distance2,
+                    angle: None,
+                    flip,
+                    body: body.clone(),
+                    tangent_chain: *tangent_chain,
+                    // Made now, so measured as a new chamfer is.
+                    measure: solidcraft_doc::ChamferMeasure::NEW,
+                },
+                warnings,
+            ))
+        }
+        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _ } => {
+            let to = target.unwrap_or(BlendTarget::Fillet);
+            if to == BlendTarget::Chamfer {
+                return Err("feature is already a chamfer".into());
+            }
+            if angle.is_some() {
+                return Err("cannot convert a distance-and-angle chamfer to a fillet".into());
+            }
+            let style = match distance2 {
+                Some(d2) => FilletStyle::TwoDistance { distance2: d2.clone(), flip: *flip },
+                None => FilletStyle::Constant,
+            };
+            Ok((
+                BlendTarget::Chamfer,
+                BlendTarget::Fillet,
+                FeatureKind::Fillet {
+                    faces: Vec::new(),
+                    edges: edges.clone(),
+                    radius: distance.clone(),
+                    body: body.clone(),
+                    style,
+                    fit: FilletFit::Exact,
+                    corner: FilletCorner::Rolling,
+                    setbacks: Vec::new(),
+                    turn: FilletTurn::Auto,
+                    tangent_chain: *tangent_chain,
+                    edge_radii: Vec::new(),
+                    overflow: FilletOverflow::NEW,
+                },
+                Vec::new(),
+            ))
+        }
+        _ => Err("only Fillet and Chamfer features can be converted".into()),
+    }
+}
+
+/// If `kind` is a Fillet or Chamfer that cannot be converted in place to the opposite blend type,
+/// returns the user-facing refusal reason (shared by `solid.convert_blend` and UI context menus).
+pub fn convert_blend_refusal(kind: &FeatureKind) -> Option<String> {
+    match kind {
+        FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } => convert_blend_kind(kind, None).err(),
+        _ => None,
+    }
+}
+
+fn convert_blend(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "solid.convert_blend";
+    let id = feature_id(s, p.get("feature"), cmd)?;
+    let target = match p.get("target") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(text)) => match text.to_ascii_lowercase().as_str() {
+            "fillet" => Some(BlendTarget::Fillet),
+            "chamfer" => Some(BlendTarget::Chamfer),
+            _ => return Err(bad(cmd, format!("`target` must be `fillet` or `chamfer`, not `{text}`"))),
+        },
+        Some(_) => return Err(bad(cmd, "`target` must be `fillet` or `chamfer`")),
+    };
+    let pos = s.doc.features.iter().position(|feat| feat.id == id).ok_or_else(|| bad(cmd, format!("no feature {id}")))?;
+    let f = s.doc.features[pos].clone();
+    let (from, to, new_kind, warnings) = convert_blend_kind(&f.kind, target).map_err(|why| bad(cmd, why))?;
+    s.flush_deferred_edits();
+    let worked = super::working_features(s);
+    let prev_marker = s.doc.marker;
+    let behind_marker = prev_marker.is_some_and(|m| m <= pos);
+    let mut nf = f.clone();
+    nf.kind = new_kind;
+    if behind_marker {
+        s.doc_mut().marker = Some(pos + 1);
+    }
+    if let Some(slot) = s.doc_mut().feature_mut(id) {
+        *slot = nf;
+    }
+    s.refresh();
+    let eval_err = s.model.result(id).and_then(|r| r.error.clone());
+    if behind_marker {
+        s.doc_mut().marker = prev_marker;
+        s.refresh();
+    }
+    if let Some(e) = eval_err {
+        return Err(EngineError::Other(e));
+    }
+    reply(
+        cmd,
+        ConvertBlendResult {
+            feature: id,
+            name: f.name,
+            from,
+            to,
+            recomputed: s.model.last_recomputed,
+            restored: s.model.last_restored,
+            failing: super::newly_failing_features(s, &worked),
+            warnings,
             param_warnings: Vec::new(),
         },
     )
@@ -3714,11 +3984,14 @@ pub(super) fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.reorder";
     let id = feature_id(s, p.get("feature"), cmd)?;
     let n = s.doc.features.len();
-    let asked = num(p, "position").map(|x| x.max(0.0) as usize).ok_or_else(|| bad(cmd, "`position` must be a number"))?;
+    let from = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
+    let (slot, named) = move_slot(s, p, &[id], cmd)?;
+    // `position` is the feature's new index; a slot next to a named feature is counted with the
+    // moved feature still in place, so one ahead of the slot ends up one index lower.
+    let asked = if named && from < slot { slot - 1 } else { slot };
     // A position past the end means the last slot; the reply says so (#12140).
     let to = asked.min(n.saturating_sub(1));
     let capped = (asked != to).then(|| format!("position {asked} is past the end, so the last slot, {to}, was used"));
-    let from = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let active = active_param(p, cmd)?;
     if from == to && active.is_none() {
         let why = capped.map_or_else(|| format!("it is already at position {to}"), |c| format!("{c}, where it already is"));
@@ -3820,6 +4093,34 @@ fn active_param(p: &Value, cmd: &str) -> Result<Option<bool>> {
     }
 }
 
+/// Where a move goes: the insertion slot, counted before the `moving` features are taken out, and
+/// whether `after` or `before` named it (#34381). `position` gives the slot as a number, which
+/// means a place only in the order the caller read. `after` and `before` name a feature, by id or
+/// name, found in the timeline as it is now, so the move lands next to that feature even when
+/// the timeline changed since that read. A call gives exactly one of the three keys, and a
+/// feature that moves can't be the place it goes.
+fn move_slot(s: &Session, p: &Value, moving: &[u64], cmd: &str) -> Result<(usize, bool)> {
+    let given: Vec<&str> = ["position", "after", "before"].into_iter().filter(|key| p.get(*key).is_some()).collect();
+    let key = match given[..] {
+        ["position"] => {
+            let slot = num(p, "position").map(|x| x.max(0.0) as usize).ok_or_else(|| bad(cmd, "`position` must be a number"))?;
+            return Ok((slot, false));
+        }
+        [key] => key,
+        _ => return Err(bad(cmd, "give one of `position`, `after` or `before`")),
+    };
+    let anchor = match p.get(key) {
+        Some(v @ (Value::Number(_) | Value::String(_))) => feature_id(s, Some(v), cmd)?,
+        _ => return Err(bad(cmd, format!("`{key}` must be an id or name"))),
+    };
+    let index = s.doc.feature_index(anchor).ok_or_else(|| bad(cmd, format!("`{key}` names no feature in this timeline")))?;
+    if moving.contains(&anchor) {
+        let name = s.doc.features.get(index).map_or("it", |feature| feature.name.as_str());
+        return Err(bad(cmd, format!("`{key}` names {name}, which this call moves: name a feature that stays in place")));
+    }
+    Ok((if key == "after" { index + 1 } else { index }, true))
+}
+
 /// With `active` given, put the history marker of the reordered `next` so the `moving` features
 /// are active (before it) or rolled back (behind it) while every other feature keeps its state, in
 /// the same step as the move. Refused when `position` puts them on the other side of it.
@@ -3840,7 +4141,7 @@ fn place_marker(s: &Session, next: &mut solidcraft_doc::Document, moving: &[u64]
 fn reorder_many(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.reorder_many";
     let ids = group_features(s, p, true, cmd)?;
-    let slot = num(p, "position").map(|x| x.max(0.0) as usize).ok_or_else(|| bad(cmd, "`position` must be a number"))?;
+    let (slot, _) = move_slot(s, p, &ids, cmd)?;
     let active = active_param(p, cmd)?;
     let allow = allow_errors(p, cmd)?;
     s.pin_timeline_body_names();

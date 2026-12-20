@@ -3172,7 +3172,8 @@ const WINDOWS_SMOOTH_WINDOW_DRAG_UNAVAILABLE: &str =
 /// so a script or MCP client written for an older version keeps working and the other settings in
 /// the same request still apply. A saved file's removed keys are read past like any unknown one.
 /// - `cosmetic_threads`: cosmetic thread markings are always shown (owner, 2026-12-14).
-pub(crate) const RETIRED_PREFERENCES: &[&str] = &["cosmetic_threads"];
+/// - `forms_compact_editor`: Form mode has one layout, the shared environment card (owner, 2026-12-15).
+pub(crate) const RETIRED_PREFERENCES: &[&str] = &["cosmetic_threads", "forms_compact_editor"];
 
 fn refuse_unavailable_preferences(p: &serde_json::Value, available: bool) -> Result<(), String> {
     if !available && p.get("windows_smooth_window_drag").is_some() {
@@ -6002,15 +6003,6 @@ mod tests {
     }
 
     #[test]
-    fn compact_form_editor_is_opt_in_and_resets_with_design() {
-        assert!(!super::Prefs::default().forms_compact_editor);
-        let mut prefs = serde_json::from_value::<super::Prefs>(serde_json::json!({"forms_compact_editor":true})).unwrap();
-        assert!(prefs.forms_compact_editor);
-        assert_eq!(serde_json::to_value(&prefs).unwrap()["forms_compact_editor"], true);
-        super::reset_preferences(&mut prefs, super::PAGE_DESIGN);
-        assert!(!prefs.forms_compact_editor);
-    }
-    #[test]
     fn form_drag_feedback_defaults_on_preserves_legacy_and_resets_with_design() {
         assert!(super::Prefs::default().forms_drag_feedback);
         let mut prefs = serde_json::from_value::<super::Prefs>(serde_json::json!({"forms_drag_feedback":false})).unwrap();
@@ -6067,6 +6059,8 @@ mod tests {
             ("surface_extrude_symmetric_per_side", json!(true)),
             ("cosmetic_threads", json!(false)),
             ("cosmetic_threads", json!(true)),
+            ("forms_compact_editor", json!(false)),
+            ("forms_compact_editor", json!(true)),
         ] {
             let saved = json!({"length_decimals": 4, removed: value});
             let p = serde_json::from_value::<super::Prefs>(saved.clone()).unwrap();
@@ -6543,6 +6537,8 @@ mod tests {
             ("browser_rows_start_closed", "prefs.browser_rows_start_closed"),
             ("browser_eye_left", "prefs.browser_eye_left"),
             ("browser_body_features", "prefs.browser_body_features"),
+            ("browser_indent_guides", "prefs.browser_indent_guides"),
+            ("browser_color_tabs", "prefs.browser_color_tabs"),
             ("history_folder_kind_icon", "prefs.history_folder_kind_icon"),
             ("history_steps_component", "prefs.history_steps_component"),
             ("history_last_stops_at_component", "prefs.history_last_stops_at_component"),
@@ -6627,7 +6623,14 @@ mod tests {
                 "history_last_stops_at_component",
                 "feature_menus_act_on_selection",
             ],
-            &["browser_components_open", "browser_rows_start_closed", "browser_eye_left", "browser_body_features"],
+            &[
+                "browser_components_open",
+                "browser_rows_start_closed",
+                "browser_eye_left",
+                "browser_body_features",
+                "browser_indent_guides",
+                "browser_color_tabs",
+            ],
             &[
                 "sketch_tab_always",
                 "persistent_ribbon_pressed",
@@ -8771,6 +8774,8 @@ mod tests {
             ("browser_hide_features_folder", json!(true), PAGE_LAYOUT),
             ("browser_hide_sketches_folder", json!(true), PAGE_LAYOUT),
             ("browser_history_without_folder", json!(true), PAGE_LAYOUT),
+            ("browser_indent_guides", json!(true), PAGE_LAYOUT),
+            ("browser_color_tabs", json!(true), PAGE_LAYOUT),
             ("quick_measure", json!(true), PAGE_GRAPHICS),
             ("origin_plane_names", json!("top_front_right"), PAGE_DESIGN),
             ("origin_plane_scale", json!(2.0), PAGE_DESIGN),
@@ -14672,6 +14677,23 @@ mod tests {
     // pinned the removed setting's default-off value, its checkbox and its Cancel/Apply/Defaults
     // round-trip. That the markings show with no setting is pinned in viewport.rs
     // (`cosmetic_threads_mark_internal_and_external_threads_with_no_setting_…`).
+    /// Form mode has one layout, the shared environment card (owner, 2026-12-15): the Compact Form
+    /// editor setting is gone. A request still sending it is accepted, the key ignored and the
+    /// rest of the request applied; a saved file with it loads.
+    #[test]
+    fn forms_compact_editor_setting_is_gone_and_old_requests_still_work() {
+        assert!(serde_json::to_value(Prefs::default()).unwrap().get("forms_compact_editor").is_none());
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.load_prefs(&json!({"preferences": {"forms_compact_editor": false, "theme": "light"}}).to_string());
+        assert_eq!(app.preferences.theme, "light", "a saved file with the old key loads");
+        let written: serde_json::Value = serde_json::from_str(&app.prefs()).unwrap();
+        assert!(written["preferences"].get("forms_compact_editor").is_none(), "it is not written back");
+        let mut h = crate::scenario::Harness::new();
+        let reply = h.call("ui.prefs", json!({"forms_compact_editor":true, "sketch_tab_always":true}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(h.app.preferences.sketch_tab_always, "the other settings in the request still apply");
+        assert_eq!(reply["result"]["ignored"], json!(["forms_compact_editor"]), "{reply}");
+    }
     #[test]
     fn cosmetic_threads_setting_is_gone_and_old_files_and_requests_still_work() {
         assert!(serde_json::to_value(Prefs::default()).unwrap().get("cosmetic_threads").is_none());

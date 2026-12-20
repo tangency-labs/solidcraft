@@ -26526,7 +26526,8 @@ fn a_round_where_a_plane_all_but_parallel_to_a_cones_generator_cuts_it_builds() 
 /// corners are already rounded to the same radius must build far from the origin just as at
 /// the origin (both solid at `r = 5` and shelled to wall 5 with bottom removed at `r = 4`),
 /// matching `V0 - 100*(1 - pi/4)*r^2 - (1 - pi/4)*r^2*(200 - 8*r) - pi*r^3/3`, while a top
-/// loop wider than the corner rounds (`r = 5.5` on `r = 5`) is still refused as too large.
+/// loop wider than the corner rounds (`r = 5.5` on `r = 5`) is still refused as too large. A
+/// round 0.00001 short of the corner rounds was refused too, until #31946; it builds.
 #[test]
 fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
     rig_fixes();
@@ -26607,8 +26608,9 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
         build_and_check(label, origin, true, 4.0);
     }
 
-    // Controls at 229m. A round just short of the corner radius (r = 4.99999 on r = 5 corners)
-    // leaves an arc rail shorter than the part's resolution and is still refused as TooLarge.
+    // Controls at 229m. A chamfer just short of the corner radius (d = 4.99999 on r = 5 corners)
+    // leaves an arc rail shorter than the part's resolution and is still refused as TooLarge. A
+    // round of that size closes to the corner's axis and builds, there and at the origin (#31946).
     // A chamfer wider than the corner radius (d = 5.5 on r = 5 corners) puts the rail past the
     // arc's axis; it builds with sharp inner corners there (tangency-labs/solidcraft#12127,
     // PR #28698), and at 229m it builds the same valid solid as at the origin.
@@ -26650,7 +26652,26 @@ fn equal_radius_top_loop_crossing_corner_rounds_far_from_origin_builds() {
         Ok(b.volume(1e-9).unwrap())
     };
     let far = [100000.0, -200000.0, 50000.0];
-    let err = top_loop("below-resolution", far, Blend::Round, 4.99999).unwrap_err();
+    // the round's section (1 - pi/4) r^2 along the straight edges, and round each corner, R - r
+    // from the axis to the section's near side (Pappus)
+    let (big, r) = (5.0, 4.99999);
+    let section = (1.0 - PI / 4.0) * r * r;
+    let want = 60000.0
+        - 100.0 * (1.0 - PI / 4.0) * big * big
+        - section * (200.0 - 8.0 * big)
+        - 2.0 * PI * ((big - r) * section + r * r * r / 6.0);
+    for (label, origin) in [
+        ("rail-a-point, origin", [0.0; 3]),
+        ("rail-a-point, 229m", far),
+    ] {
+        let vol =
+            top_loop(label, origin, Blend::Round, r).unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        assert!(
+            (vol - want).abs() <= 1e-8 * want,
+            "{label}: volume {vol:.12} != expected {want:.12}"
+        );
+    }
+    let err = top_loop("below-resolution", far, Blend::Chamfer, 4.99999).unwrap_err();
     assert!(
         matches!(err, Error::TooLarge { .. }),
         "below-resolution: expected TooLarge at 229m, got {err:?}"
