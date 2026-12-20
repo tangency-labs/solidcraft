@@ -208,7 +208,9 @@ fn section_is_meridional_or_straight(
         return Ok(true);
     };
     let normal = axis.cross(radial) * (1.0 / radial.length());
-    Ok(points.iter().all(|&p| (p - origin).dot(normal).abs() <= tol))
+    Ok(points
+        .iter()
+        .all(|&p| (p - origin).dot(normal).abs() <= tol))
 }
 
 /// Whether the screw section `profile` is a line or an arc of one circle, read from its control
@@ -366,8 +368,8 @@ fn lies_on(k: &Kernel, wall: &Surface, partner: &Surface, tolerance: f64) -> Res
 #[cfg(test)]
 mod tests {
     use super::{section_is_meridional_or_straight, section_is_straight_or_circular};
-    use crate::math::{Point3, Vec3};
     use crate::geom::axis2_placement::Axis2Placement;
+    use crate::math::{Point3, Vec3};
     use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
     use crate::nurbs::math::{CPoint, NOW};
 
