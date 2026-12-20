@@ -3099,7 +3099,8 @@ fn collapse_point_sections(sections: &mut [BSplineCurve], params: &[f64]) -> Res
 /// their homogeneous control points along the rails can kink that join as
 /// the section shrinks to a point. Make the join C1 in homogeneous space.
 ///
-/// Scale the first arc's homogeneous points by (1, w, w²), the second's
+/// For sections with equal arc weights and a unit join weight, scale the
+/// first arc's homogeneous points by (1, w, w²), the second's
 /// by (w², w, 1). Each geometric progression just reparameterises its arc
 /// (scales t/(1-t)), leaving both rails fixed. The three inner weights
 /// are now all w². The join bisects its neighbours in all four coordinates,
@@ -3110,6 +3111,12 @@ fn smooth_two_arc_sections(k: &Kernel, sections: &mut [BSplineCurve]) -> Result<
     for section in sections.iter() {
         k.check_cancelled(OP)?;
         if ArcCounts::arcs_of(section)? != Some(2) || section.number_control_points()? != 5 {
+            return Ok(());
+        }
+        let (_, first_weight) = section.control_point(form, 1)?;
+        let (_, join_weight) = section.control_point(form, 2)?;
+        let (_, second_weight) = section.control_point(form, 3)?;
+        if first_weight != second_weight || join_weight != 1.0 {
             return Ok(());
         }
     }
