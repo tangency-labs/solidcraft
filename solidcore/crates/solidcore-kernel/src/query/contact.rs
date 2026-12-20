@@ -839,6 +839,16 @@ fn point_in(
     Ok(Some(false))
 }
 
+/// The radial proof is optional. A failed proof or a bound above the witness's
+/// upper bound leaves the bracket undecided. A caller's stop still propagates.
+fn usable_radial_gap(clearance: Result<Option<f64>>, upper: f64) -> Result<Option<f64>> {
+    match clearance {
+        Ok(Some(gap)) if gap <= upper => Ok(Some(gap)),
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Ok(None),
+    }
+}
+
 /// Whether `a` and `b` meet at `tol` (module docs), `a` prepared once for several `b`s.
 ///
 /// # Errors
@@ -865,7 +875,8 @@ pub fn meets_prepared(
     let verdict = if upper <= tol {
         Verdict::Yes
     } else if !done {
-        if let Some(gap) = radial_clearance(k, a, pa, b, &pb, tol)?.filter(|&gap| gap <= upper) {
+        let clearance = radial_clearance(k, a, pa, b, &pb, tol);
+        if let Some(gap) = usable_radial_gap(clearance, upper)? {
             lower = lower.max(gap);
             Verdict::No
         } else {
@@ -2367,6 +2378,25 @@ fn analytic_separating_cylinder_certifies_disjoint(
 mod tests {
     use super::*;
     use crate::primitive::api_primitives::create_box;
+
+    #[test]
+    fn radial_proof_failure_leaves_contact_undecided_but_preserves_cancellation() {
+        let failure = SolidError::invalid_input(OP, "cylinder unavailable");
+        assert_eq!(usable_radial_gap(Err(failure), 0.25), Ok(None));
+        assert_eq!(usable_radial_gap(Ok(None), 0.25), Ok(None));
+        assert_eq!(usable_radial_gap(Ok(Some(0.26)), 0.25), Ok(None));
+        assert_eq!(usable_radial_gap(Ok(Some(0.25)), 0.25), Ok(Some(0.25)));
+        for stop in [
+            SolidError::cancelled(OP),
+            SolidError::OutOfFuel {
+                operation: OP,
+                spent: 1,
+                limit: 1,
+            },
+        ] {
+            assert_eq!(usable_radial_gap(Err(stop.clone()), 0.25), Err(stop));
+        }
+    }
 
     #[test]
     fn depth_at_a_point_stops_projecting_at_the_work_limit() {
