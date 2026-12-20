@@ -3838,18 +3838,6 @@ fn refused_boundary_fit() -> SolidError {
     SolidError::intersect(OP_FBSP, IntersectFailure::BoundaryFixRefused)
 }
 
-// The normal and transverse maxima may occur at different points.
-// Their norm covers both even when the intervals already agree.
-fn projection_gap(normal: f64, lateral: f64) -> Result<f64> {
-    if !normal.is_finite() || !lateral.is_finite() {
-        return Err(refused_boundary_fit());
-    }
-    if normal == 0. || lateral == 0. {
-        return Ok(normal.abs().max(lateral.abs()));
-    }
-    crate::nurbs::crv_deviation::norm_up(normal, lateral, 0.).ok_or_else(refused_boundary_fit)
-}
-
 /// Return the deviation after trimming all three curves to the same range.
 /// Snapping can leave different end parameters even when a trim reports
 /// success. Keep the 3D parameterization and account for moving either UV.
@@ -3948,27 +3936,24 @@ fn boundary_projection<O: Copy + PartialEq>(
     side: usize,
     tol: f64,
 ) -> Result<Option<(Curve, f64)>> {
-    let project = |domain: &Extent2d, interval: &Extent1d, budget, on_surface| {
-        let mut trace_cache = match cache {
-            Some(c) if c.surface_handle().is_some() => {
-                let object = SolveObject::Surface(surface.natural_uv_domain_with_nurb(k)?);
-                Some(c.map_handles(|_| Ok(object))?)
-            }
-            _ => None,
-        };
-        surface.drop_and_trim_curve_in::<ObjectHandle, SolveObject>(
-            k,
-            trace_cache.as_mut(),
-            domain,
-            curve,
-            interval,
-            budget,
-            true,
-            on_surface,
-            None,
-        )
+    use crate::intersect::surface_drop_lib::p3::{projection_gap, trace_gap};
+    let mut trace_cache = match cache {
+        Some(c) if c.surface_handle().is_some() => {
+            let object = SolveObject::Surface(surface.natural_uv_domain_with_nurb(k)?);
+            Some(c.map_handles(|_| Ok(object))?)
+        }
+        _ => None,
     };
-    let r = project(domain, &curve.natural_interval(), tol, true)?;
+    let mut drop = super::super::surface_drop_curve::SurfaceDropCurve::new(
+        k,
+        surface,
+        domain,
+        curve,
+        &curve.natural_interval(),
+    )?;
+    drop.set_curve_is_on_surface(true);
+    drop.combined_error = true;
+    let r = drop.trim_trace(k, trace_cache.as_mut(), tol, true, None)?;
     if r.max_drop_to_surf > tol {
         return Ok(None);
     }
@@ -3980,50 +3965,10 @@ fn boundary_projection<O: Copy + PartialEq>(
     let Some(uv) = r.uv_curves.into_iter().nth(index) else {
         return Ok(None);
     };
-    let gap = projection_gap(r.max_drop_to_surf, r.max_approx_dev)?;
-    if gap <= tol {
-        return Ok(Some((uv, gap)));
-    }
-    // Refit the selected interval once. The curve is close to the surface
-    // under tol, but assuming it lies on it under the smaller fitting
-    // budget can clip a valid end. Check both components again under tol.
-    let budget = tol - r.max_drop_to_surf;
-    if budget <= 0. {
-        return Err(refused_boundary_fit());
-    }
-    let span = uv.natural_interval();
-    // On a closed surface the retry may find a second image of the
-    // same edge. Stay within half a turn of the original UV range so
-    // neither the seam side nor the error comes from that other image.
-    let mut search = *domain;
-    if let Some(bounds) = uv.certified_bounding_box(k, &span)? {
-        let hull = Extent2d::from_extent3d(&bounds);
-        let window = |axis, full: Extent1d, mut used: Extent1d| -> Result<Extent1d> {
-            if !surface.is_closed(k, domain, axis, None, false)?.0 {
-                return Ok(full);
-            }
-            used.expand_absolute(full.length() / 2.);
-            full.intersect(&used)
-        };
-        search.set_u_interval(&window(
-            SurfParamType::U,
-            domain.u_interval(),
-            hull.u_interval(),
-        )?);
-        search.set_v_interval(&window(
-            SurfParamType::V,
-            domain.v_interval(),
-            hull.v_interval(),
-        )?);
-    }
-    let fit = project(&search, &span, budget, false)?;
-    let gap = projection_gap(fit.max_drop_to_surf, fit.max_approx_dev)?;
-    let [uv]: [Curve; 1] = fit
-        .uv_curves
-        .try_into()
-        .map_err(|_| refused_boundary_fit())?;
-    if uv.natural_interval() != span || gap > tol {
-        return Err(refused_boundary_fit());
+    let mut gap =
+        projection_gap(r.max_drop_to_surf, r.max_approx_dev).ok_or_else(refused_boundary_fit)?;
+    if gap > tol {
+        gap = trace_gap(k, surface, curve, domain, &uv, tol)?.ok_or_else(refused_boundary_fit)?;
     }
     Ok(Some((uv, gap)))
 }
@@ -4830,7 +4775,7 @@ mod tests {
 
     // At zero lift the wall meets the arch z = 2x(1-x) along y = x.
     // The arch has y = v(1+v)/2, so the drop needs a non-linear UV curve.
-    fn arch_and_wall(lift: f64) -> [Surface; 2] {
+    fn arch_and_wall([left, middle, right]: [f64; 3], reverse: bool) -> [Surface; 2] {
         use crate::nurbs::b_spline_surface::BSplineSurface;
         let knots = &[0., 0., 0., 1., 1., 1.];
         let patch = |net: &[Vec<CPoint>]| {
@@ -4840,19 +4785,27 @@ mod tests {
         let arch = patch(&[row(0., 0.), row(0.5, 1.), row(1., 0.)]);
         let row = |x: f64, z: f64| {
             [0., 0.25, 0.5]
-                .map(|height| CPoint::new(x, x, z + lift + height, 1.))
+                .map(|height| CPoint::new(x, x, z + height, 1.))
                 .to_vec()
         };
-        let wall = patch(&[row(0.25, 0.375), row(0.5, 0.625), row(0.75, 0.375)]);
+        let mut net = [
+            row(0.25, 0.375 + left),
+            row(0.5, 0.625 + middle),
+            row(0.75, 0.375 + right),
+        ];
+        if reverse {
+            net.reverse();
+        }
+        let wall = patch(&net);
         [arch, wall]
     }
 
     #[test]
-    fn refitting_a_seam_keeps_the_original_side() {
+    fn refining_a_seam_keeps_the_original_side() {
         use crate::nurbs::b_spline_surface::BSplineSurface;
         let k = &Kernel::default();
-        // Closed triangular tube with height v(1+v)/2. The first
-        // projection is on u=3. Refitting also finds a root near u=0.
+        // Closed triangular tube with height v(1+v)/2. The projection
+        // stays on the selected side even when two roots share the edge.
         let mut net = [(1., 0.), (-0.5, 1.), (1., -1.), (1., 0.)]
             .map(|(x, y)| [0., 0.25, 1.].map(|z| CPoint::new(x, y, z, NOW)).to_vec());
         for expected in [3., 0.] {
@@ -4895,11 +4848,21 @@ mod tests {
         // A binary fraction makes the final lift consume the entire
         // budget exactly at the arch apex, leaving none for the UV fit.
         let exact = 1. / f64::from(1 << 20);
-        for (lift, tol) in [(0., 1e-6), (0.95e-6, 1e-6), (exact, exact)] {
-            let [arch, wall] = arch_and_wall(lift);
+        // With the lift concentrated at the apex, the lateral peak
+        // occurs on another span. The direction of the wall used to
+        // decide whether the two maxima made the fit fail.
+        let apex = [0., 1.9e-6, 0.];
+        for (lift, reverse, tol) in [
+            ([0.; 3], false, 1e-6),
+            ([0.95e-6; 3], false, 1e-6),
+            (apex, false, 1e-6),
+            (apex, true, 1e-6),
+            ([exact; 3], false, exact),
+        ] {
+            let [arch, wall] = arch_and_wall(lift, reverse);
             for (a, b, side) in [(&arch, &wall, 0), (&wall, &arch, 1)] {
                 let found = do_intersection(k, a, &domain, b, &domain, [true; 2], Some(tol), None);
-                if lift == tol {
+                if lift == [tol; 3] {
                     assert_eq!(
                         found.unwrap_err().intersect_failure(),
                         Some(&IntersectFailure::BoundaryFixRefused)
@@ -4913,7 +4876,7 @@ mod tests {
                     Extent1d::from_min_max(0., 1.)
                 );
                 // With a 0.95 nm lift the first fit missed by 1.085 nm here.
-                let t = 3. / 16.;
+                let t = if reverse { 13. / 16. } else { 3. / 16. };
                 let uv = [&found.surface1_uv_curves, &found.surface2_uv_curves][side][0]
                     .as_ref()
                     .unwrap()
@@ -4937,7 +4900,7 @@ mod tests {
     fn a_refused_projection_leaves_the_boundary_curve_for_a_retry() {
         use crate::intersect::surface_drop_lib::p2::REFUSE_AFTER_PIECE;
         let k = &Kernel::default();
-        let [arch, wall] = arch_and_wall(0.);
+        let [arch, wall] = arch_and_wall([0.; 3], false);
         let domain = Extent2d::from_bounds(0., 0., 1., 1.);
         let mut cache = surface_cache::<()>(k, &wall, Some(())).unwrap();
         let edges = cache.iso_boundary_curves(k, &domain, 1e-6).unwrap();

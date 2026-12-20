@@ -103,7 +103,7 @@ use crate::geom::solution_array::{ObjectKind, Solution, SolutionObject, Solution
 use crate::geom::tol::is_zero;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{Point3, Vec3};
-use crate::intersect::surface_drop_lib::p3::DropSolveContext;
+use crate::intersect::surface_drop_lib::p3::{DropSolveContext, TraceOptions};
 use crate::intersect::surface_tracer::{
     flush_curve_in, trace_curve_base, NextPoint, SurfaceTrace, SurfaceTracer, TraceOutput,
     TracePoint, TracePointId, TracePointType,
@@ -405,94 +405,12 @@ fn create_iso_parametric_curve(
     }
 }
 
-/// What `DropIsoCurve` found.
-#[derive(Debug, Clone)]
-struct IsoDrop {
-    /// `rbSuccessfulIsoDrop`.
-    success: bool,
-    /// `rdMaxDropToSurf`.
-    max_dist: f64,
-    /// `rpIsoUVCurve`.
-    iso_curve: Option<Curve>,
-    /// `pdMaxApproxDev`.
-    deviation: f64,
-}
-
-/// `DropIsoCurve(ctx, domain, curve, interval, start_uv, tol, ..)`.
-fn drop_iso_curve(
-    k: &Kernel,
-    surface: &Surface,
-    uv_domain: &Extent2d,
-    curve: &Curve,
-    interval: &Extent1d,
-    start_uv: Point2,
-    approx_tol: f64,
-) -> Result<IsoDrop> {
-    let r = surface.drop_iso_curve(k, uv_domain, curve, interval, start_uv, approx_tol)?;
-    Ok(IsoDrop {
-        success: r.successful,
-        max_dist: r.max_drop_to_surf,
-        iso_curve: r.iso_uv_curve.map(Curve::from),
-        deviation: r.max_approx_dev,
-    })
-}
-
 /// A shorter-lived copy of the face solve context, for one drop.
 fn reborrow<'b, O: SolutionObject>(c: &'b mut DropSolveContext<'_, O>) -> DropSolveContext<'b, O> {
     DropSolveContext {
         solver: &mut *c.solver,
         handle: c.handle,
     }
-}
-
-/// `DropCurve(ctx, domain, curve, interval, tol, maxDist, maxDev, uvCurves,
-/// bKeepAllDropCurves, NULL, bCreatingUVTrimCurve)` (virtual): the plane override;
-/// other kinds run `SmSurface::DropCurve`. Returns the largest drop distance, the
-/// deviation and the UV curves. With the caller's face solve `context` the drop runs
-/// under it; without one, as for [`surface_global_point_solve`] (`DoTrace` runs with
-/// the surface cache's point testing off), the start point drop's `GlobalPointSolve`
-/// keeps its fast-drop solutions unclassified (no face test).
-#[allow(clippy::too_many_arguments)] // upstream's argument list
-fn surface_drop_curve<O: SolutionObject>(
-    k: &Kernel,
-    surface: &Surface,
-    uv_domain: &Extent2d,
-    curve: &Curve,
-    interval: &Extent1d,
-    approx_tol: f64,
-    keep_all: bool,
-    creating_uv_trim_curve: bool,
-    context: Option<DropSolveContext<'_, O>>,
-) -> Result<(f64, f64, Vec<Curve>)> {
-    // `smsurf_GetSurfaceCache` inside the drop hands back the face's cache of a
-    // face-owned surface: the caller's solve context builds it
-    let r = match context {
-        Some(context) => surface.drop_curve_with_context::<O>(
-            k,
-            uv_domain,
-            curve,
-            interval,
-            approx_tol,
-            keep_all,
-            None,
-            creating_uv_trim_curve,
-            context,
-        )?,
-        // (without one, the start drop keeps its fast-drop solutions unclassified:
-        // `DoTrace` leaves the cache's point testing off)
-        None => surface.drop_curve_face_tested::<O>(
-            k,
-            uv_domain,
-            curve,
-            interval,
-            approx_tol,
-            keep_all,
-            None,
-            creating_uv_trim_curve,
-            None,
-        )?,
-    };
-    Ok((r.max_drop_to_surf, r.max_approx_dev, r.uv_curves))
 }
 
 /// `IsClosed(domain, param)` (default arguments); a failure answers `false`.
@@ -633,6 +551,8 @@ pub struct SurfaceDropCurve<'s> {
     /// `m_bCurveIsOnSurface`: the curve lies on the surface (tighter drop
     /// tolerances), else only near it.
     pub curve_is_on_surface: bool,
+    /// Only a boundary intersection must fit both residuals in one distance.
+    pub(super) combined_error: bool,
     /// `m_pCurveKnotVector`: the curve's unique knots (`None`: not made yet).
     pub curve_knot_vector: Option<Vec<f64>>,
     /// `m_pCurveBreaks`: the sorted curve break parameters (`None`: not made yet).
@@ -661,6 +581,7 @@ impl<'s> SurfaceDropCurve<'s> {
             working_uv_domain: Extent2d::new(),
             max_distance_to_surface: 0.0,
             curve_is_on_surface: false,
+            combined_error: false,
             curve_knot_vector: None,
             curve_breaks: None,
         })
@@ -971,7 +892,7 @@ impl<'s> SurfaceDropCurve<'s> {
         out.max_drop_dists.clear();
         out.deviations.clear();
 
-        let dropped = self.base.surface.drop_curve_splitting_seams(
+        let dropped = self.base.surface.drop_trace_interval(
             k,
             &self.base.uv_domain,
             self.curve,
@@ -979,6 +900,10 @@ impl<'s> SurfaceDropCurve<'s> {
             self.base.approx_tol_3d,
             true,
             context,
+            TraceOptions {
+                split_at_seams: true,
+                combined_error: self.combined_error,
+            },
         )?;
 
         for c in dropped.uv_curves {
@@ -1477,7 +1402,7 @@ impl<'s> SurfaceDropCurve<'s> {
 
                 // see if working curve interval drops to Surface isoParameterCurve with the same parameterization
                 uv = surface.snap_to_knots(k, uv, EFF_ZERO_SQRT / 100.0)?;
-                let drop = match drop_iso_curve(k, surface, &uv_domain, curve, &ivl, uv, approx_tol)
+                let drop = match surface.drop_iso_curve(k, &uv_domain, curve, &ivl, uv, approx_tol)
                 {
                     Ok(d) => d,
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -1488,10 +1413,10 @@ impl<'s> SurfaceDropCurve<'s> {
                 };
 
                 // when interval drops to Surface isoParameterCurve
-                if drop.success {
-                    let mut iso_curve = drop.iso_curve;
-                    let mut max_dist = drop.max_dist;
-                    let mut deviation = drop.deviation;
+                if drop.fits(self.combined_error, approx_tol) {
+                    let mut iso_curve = drop.iso_uv_curve.map(Curve::from);
+                    let mut max_dist = drop.max_drop_to_surf;
+                    let mut deviation = drop.max_approx_dev;
                     let mut kk = ii + 1;
 
                     // extend isoLine through as many breakPoints as possible
@@ -1502,12 +1427,12 @@ impl<'s> SurfaceDropCurve<'s> {
 
                         // see if extended interval drops to Surface isoParameterCurve
                         let drop2 =
-                            drop_iso_curve(k, surface, &uv_domain, curve, &ivl2, uv, approx_tol)?;
+                            surface.drop_iso_curve(k, &uv_domain, curve, &ivl2, uv, approx_tol)?;
                         // if it does replace old line with new and continue
-                        if drop2.success {
-                            iso_curve = drop2.iso_curve;
-                            max_dist = drop2.max_dist;
-                            deviation = drop2.deviation;
+                        if drop2.fits(self.combined_error, approx_tol) {
+                            iso_curve = drop2.iso_uv_curve.map(Curve::from);
+                            max_dist = drop2.max_drop_to_surf;
+                            deviation = drop2.max_approx_dev;
 
                             // gwc:change need to increase breakPoint counter
                             ii += 1;
@@ -1888,18 +1813,20 @@ impl<'s> SurfaceDropCurve<'s> {
             self.working_interval = Extent1d::from_min_max(min_t, max_t);
 
             // Drop Curve WorkingInterval to Surface WorkingUVDomain to AppoxTol
-            let dropped = match surface_drop_curve(
+            let dropped = match surface.drop_trace_interval(
                 k,
-                surface,
                 &self.working_uv_domain,
                 self.curve,
                 &self.working_interval,
                 self.base.approx_tol_3d,
                 !self.curve_is_on_surface, // Maybe reject off-surface curves.
-                true,
                 context.as_mut().map(reborrow),
+                TraceOptions {
+                    split_at_seams: false,
+                    combined_error: self.combined_error,
+                },
             ) {
-                Ok(d) => Some(d),
+                Ok(d) => Some((d.max_drop_to_surf, d.max_approx_dev, d.uv_curves)),
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
                 // A failed containment or movement proof applies to the
                 // entire interval. The base tracer stops at the first
