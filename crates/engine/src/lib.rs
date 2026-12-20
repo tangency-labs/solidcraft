@@ -4506,7 +4506,10 @@ impl Session {
     fn hold_joint_values(&mut self, id: &str, params: &Value) {
         let frame = matches!(id, "joint.drive" | "joint.reach") && params.get("continuous").and_then(Value::as_bool) == Some(true);
         if !frame {
-            self.joint_value_hold = None;
+            // Whatever ends the drag builds what reads the values it came to, once.
+            if self.joint_value_hold.take().is_some() {
+                self.refresh();
+            }
         } else if self.joint_value_hold.is_none() && self.doc.has_joint_value_params() {
             self.joint_value_hold = Some(Arc::new(self.doc.joint_value_params().into_iter().map(|p| ((p.joint, p.index), p.value.v)).collect()));
         }
