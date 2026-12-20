@@ -2709,7 +2709,10 @@ impl SolveApp {
                 self.plugins.inspection_versions.insert((self.session.uid, id.to_owned()), control_job::next_plugin_inspection());
             }
             forms_prototype::command_completed(self, id);
-            if matches!(id, "form.prototype.create" | "form.edit" | "form.repair" | "form.surface" | "form.pipe" | "form.blend.import") {
+            if matches!(
+                id,
+                "form.prototype.create" | "form.edit" | "form.repair" | "form.surface" | "form.pipe" | "form.blend.import" | "form.edit_face"
+            ) {
                 forms_prototype::opened(self);
             }
             if v.get("form_restored").and_then(Value::as_bool) == Some(true)
@@ -4300,6 +4303,25 @@ impl SolveApp {
         }
         if matches!(id, "form.pipe" | "form.surface") {
             forms_prototype::start_source(self, id == "form.pipe");
+            return;
+        }
+        if id == "form.edit_face" {
+            // Convert to Freeform: the selected face's net opens in Form mode. The button is the
+            // user's explicit choice, so an analytic face goes onto its exact NURBS form.
+            let face = match self.session.selection.as_slice() {
+                [solidcraft_engine::Sel::Face { body, point, .. }] => {
+                    Some(json!({"body": body, "face": [point.x, point.y, point.z], "freeform": true}))
+                }
+                _ => None,
+            };
+            match face {
+                Some(params) => {
+                    if let Err(error) = self.run(id, params) {
+                        self.set_status(error, true);
+                    }
+                }
+                None => self.set_status(self.tr(msg!("forms.edit_face.pick_face")).to_owned(), false),
+            }
             return;
         }
         if id == "form.prototype.create" {
