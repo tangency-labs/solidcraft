@@ -2306,6 +2306,7 @@ impl FilletBrep {
             // (`tangent_end_rib`), never intersected into it.
             let start_tangent = self.fillet_vertex(start_fv)?.is_tangent_end();
             let end_tangent = self.fillet_vertex(end_fv)?.is_tangent_end();
+            let mut split_turn_rib = false;
             let intersection = if start_tangent || end_tangent {
                 if start_tangent && end_tangent {
                     // an end rib between two tangent ends
@@ -2365,6 +2366,7 @@ impl FilletBrep {
                         self.fillet_vertex(other_fv)?.point_class_object(),
                         Some(EntityRef::Face(_))
                     );
+                split_turn_rib = bevel_split;
                 let (other_end, stop) = match the_corner.seam_cap {
                     Some(cap) if cap.split_vertex == other_fv => (
                         self.vertex_point(cap.rail_vertex)?,
@@ -2470,43 +2472,37 @@ impl FilletBrep {
             } {
                 Ok(section)
             } else {
-                match &surface {
-                    Some(surface) => {
-                        // the original face's own surface (`pFace->GetSurface()`): its
-                        // trimmed surface cache is the face's, made with its boundary
-                        let mut services;
-                        let face_context = match surface2_id {
-                            Some(ExecutiveErrorObject::TargetFaceSurface {
-                                face,
-                                extended: false,
-                            }) => {
-                                services = BrepFaceServices::new(target);
-                                Some((
-                                    &mut services as &mut dyn SurfaceSolveContext<CacheObject>,
-                                    [None, Some(CacheObject::Surface(face))],
-                                ))
-                            }
-                            _ => None,
-                        };
-                        srf_srf_intersection_with_context(
-                            k,
-                            self,
-                            Some(start_fv),
-                            Some(end_fv),
-                            Some(&mut dir),
-                            None,
-                            &fillet_surface1,
-                            surface,
-                            approx_tol,
-                            ang_tol,
-                            false,
-                            None,
-                            face_context,
-                        )
+                self.side_face_intersection(
+                    k,
+                    [start_fv, end_fv],
+                    &mut dir,
+                    &fillet_surface1,
+                    surface.as_ref(),
+                    surface2_id,
+                    target,
+                    [approx_tol, ang_tol],
+                )
+            };
+            // Not upstream (#14073): where the split Turn's rib from a tangent seam is
+            // refused, the side cut is the fillet's intersection with the side face, as
+            // before the Turn's kept end was made a tangent end
+            let intersection = match intersection {
+                Err(err) if split_turn_rib && !err.is_unported_or_cancelled() => {
+                    for fv in [start_fv, end_fv] {
+                        self.fillet_vertex_mut(fv)?.set_tangent_end(false);
                     }
-                    // NER(pSurf2)
-                    None => Err(broken_link(OP_SIDE, END_FACE_NO_SURFACE)),
+                    self.side_face_intersection(
+                        k,
+                        [start_fv, end_fv],
+                        &mut dir,
+                        &fillet_surface1,
+                        surface.as_ref(),
+                        surface2_id,
+                        target,
+                        [approx_tol, ang_tol],
+                    )
                 }
+                other => other,
             };
             match intersection {
                 Err(err) if err.is_unported_or_cancelled() => return Err(err),
@@ -2545,6 +2541,60 @@ impl FilletBrep {
         // connect the sideFilletEdge to the FilletSurfaceFace
         self.geom_mut(g1)?.add_side_fillet_edgeuse(prim);
         Ok(())
+    }
+
+    /// The side cut of fillet edge `ends` as the fillet surface's intersection with the
+    /// side face's surface `surface` (`sm_SrfSrfIntersection`), leaving the start along
+    /// `dir`; an original face's own surface with its trimmed surface cache.
+    #[allow(clippy::too_many_arguments)]
+    fn side_face_intersection(
+        &mut self,
+        k: &Kernel,
+        [start_fv, end_fv]: [VertexId; 2],
+        dir: &mut Vec3,
+        fillet_surface: &Surface,
+        surface: Option<&Surface>,
+        surface2_id: Option<ExecutiveErrorObject>,
+        target: &mut Brep,
+        [approx_tol, ang_tol]: [f64; 2],
+    ) -> Result<SrfSrfCurves> {
+        match surface {
+            Some(surface) => {
+                // the original face's own surface (`pFace->GetSurface()`): its
+                // trimmed surface cache is the face's, made with its boundary
+                let mut services;
+                let face_context = match surface2_id {
+                    Some(ExecutiveErrorObject::TargetFaceSurface {
+                        face,
+                        extended: false,
+                    }) => {
+                        services = BrepFaceServices::new(target);
+                        Some((
+                            &mut services as &mut dyn SurfaceSolveContext<CacheObject>,
+                            [None, Some(CacheObject::Surface(face))],
+                        ))
+                    }
+                    _ => None,
+                };
+                srf_srf_intersection_with_context(
+                    k,
+                    self,
+                    Some(start_fv),
+                    Some(end_fv),
+                    Some(dir),
+                    None,
+                    fillet_surface,
+                    surface,
+                    approx_tol,
+                    ang_tol,
+                    false,
+                    None,
+                    face_context,
+                )
+            }
+            // NER(pSurf2)
+            None => Err(broken_link(OP_SIDE, END_FACE_NO_SURFACE)),
+        }
     }
 
     /// `SmFilletEdge::CalcEdgeOnExtendedEdge(crContext, pOptCorner)`: the curve of
