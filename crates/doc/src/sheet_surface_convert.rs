@@ -1685,9 +1685,7 @@ fn read_surfaces(
     // (#35293). Without a rule, only a distance small against the face reads as a thickness.
     let named = if recognizing { rule.and_then(|r| r(None).ok()).map(|r| r.thickness) } else { None };
     let thin = |f: usize| {
-        behind(f)
-            .filter(|(d, _, back)| *back && *d > 0.0 && (d * 6.0 <= extent(f) || named.is_some_and(|n| (d - n).abs() <= tol)))
-            .map(|(d, ..)| d)
+        behind(f).filter(|(d, _, back)| *back && *d > 0.0 && (d * 6.0 <= extent(f) || named.is_some_and(|n| (d - n).abs() <= tol))).map(|(d, ..)| d)
     };
     // A face's area, exactly from its chart: a plane's chart is the plane, a cylinder's runs along
     // its axis and round it in radians. A cone's is no constant times its chart's: none.
