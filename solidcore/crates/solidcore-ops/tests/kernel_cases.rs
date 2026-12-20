@@ -6,7 +6,8 @@
 //! - **pass**: every operation refused or ran as the rig's trace says, and the final bodies'
 //!   count is the rig's, their face, edge and vertex counts are the records' (`outcome.raw_counts`:
 //!   the rig's own merge faces across analytic surfaces), and their volume is within the case's
-//!   tolerance (`expected.tolerance`, else the rig's relative 1e-3);
+//!   tolerance (`expected.tolerance`, else the rig's relative 1e-3) and, where
+//!   `expected.volume_mm3` is an interval `[lo, hi]`, inside it, ends included and unwidened;
 //! - **fail**: otherwise, with what differs;
 //! - **unsupported**: the kernel alone does not account for the result (`operation_expressible`
 //!   false), the rig itself rated it unsupported, or the conversion does not carry a record yet;
@@ -43,7 +44,9 @@
 //! - `KERNEL_CASES_REPORT`: a file to write the per-area table and the lists to;
 //! - `KERNEL_CASES_REPORT_ONLY`: set, the test reports without failing;
 //! - `KERNEL_CASES_SMB`: a directory to write each run case's bodies to as `<case>.smb`, for
-//!   its render (`solidcore-diag`): the final bodies, or the inputs of the refusal that ends it.
+//!   its render (`solidcore-diag`): the final bodies, or the inputs of the refusal that ends it;
+//! - `KERNEL_CASES_ATTEMPTS`: with the feature `attempts`, a directory to write the paths each
+//!   case's blends tried to, as `<area>__<case>.jsonl` (`solidcore_ops::attempts`).
 //!
 //! One entry from outside the corpus (a reported failure's case, `docs/failure-codes-and-reproduction.md`
 //! 3.4) replays with `KERNEL_CASES_ENTRY=<path to its .json>` (its records beside it) through
@@ -78,7 +81,7 @@ use solidcore_ops::blend::{
     BlendOptions, ChamferSecond, Corners, SetBack, Turn,
 };
 use solidcore_ops::boolean::{boolean, union_all, BooleanOp};
-use solidcore_ops::extend::{extend_sheet, Continuation};
+use solidcore_ops::extend::{extend_sheet_measured, Continuation, Measure};
 use solidcore_ops::split::{split_faces, Tool};
 use solidcore_ops::stitch::{merge_faces, stitch};
 use solidcore_ops::sweep::{
@@ -102,6 +105,8 @@ const PORTED: &[&str] = &[
     "make_sphere",
     "shell",
     "offset_faces",
+    "offset_sheet",
+    "offset_sheet_joined",
     "transform_face",
     "split_faces",
     "extend_sheet",
@@ -658,7 +663,19 @@ fn call_with_copy(
                     )));
                 }
             };
-            made(extend_sheet(&s.body, order, edge, distance, how))
+            // a face of a sheet grown one by one and sewn is measured at the side's middle
+            let measure = match p["measure"].as_str() {
+                None => Measure::AllAlong,
+                Some("middle") => Measure::AtMiddle,
+                Some(m) => {
+                    return Err(Stop::Unsupported(format!(
+                        "extend_sheet: measure {m} not ported"
+                    )));
+                }
+            };
+            made(
+                extend_sheet_measured(&s.body, order, edge, distance, how, measure).map(|(b, _)| b),
+            )
         }
         "split_faces" => {
             if ins.len() != 1 {
@@ -696,6 +713,20 @@ fn call_with_copy(
             let (picked, order) = faces(&mut s, &p["faces"])?;
             let d = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
             let r = offset::offset_faces(&s.body, &order, &picked, d);
+            in_place(Slot { order: None, ..s }, r)
+        }
+        // A sheet's faces moved together, under the contract SolidCraft's adapter gives them
+        // (`crates/smlib/src/core/offset.rs`): each face on its own, or (#32027) joined across
+        // the sharp edges they share.
+        "offset_sheet" | "offset_sheet_joined" => {
+            let s = copy_for_edit(&first()?)?;
+            let d = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
+            let closed = solidcore_ops::Contract::Closed;
+            let r = if op == "offset_sheet" {
+                offset::offset_sheet_with(&s.body, d, closed)
+            } else {
+                offset::offset_sheet_joined(&s.body, d, closed)
+            };
             in_place(Slot { order: None, ..s }, r)
         }
         "transform_face" => {
@@ -1265,6 +1296,38 @@ fn within(got: f64, want: f64, tol: &Value) -> bool {
     d <= tol["rel"].as_f64().unwrap_or(DEFAULT_REL) * want.abs()
 }
 
+/// The case's volume interval, `expected.volume_mm3` given as `[lo, hi]`: `None` for a value
+/// (graded by [`within`]) or no volume, an error for anything else, an interval included.
+fn volume_interval(want: &Value) -> Result<Option<(f64, f64)>, String> {
+    let bounds = match want {
+        Value::Null | Value::Number(_) => return Ok(None),
+        Value::Array(bounds) => bounds,
+        _ => return Err(format!("volume_mm3 {want} is no value or volume interval")),
+    };
+    match bounds.as_slice() {
+        [lo, hi] => match (lo.as_f64(), hi.as_f64()) {
+            (Some(lo), Some(hi)) if lo.is_finite() && hi.is_finite() && lo <= hi => {
+                Ok(Some((lo, hi)))
+            }
+            _ => Err(format!(
+                "volume interval {want} needs two finite bounds, the lower first"
+            )),
+        },
+        _ => Err(format!("volume interval {want} needs two bounds")),
+    }
+}
+
+/// `got` against the volume interval `[lo, hi]`: inclusive at both ends and not widened by
+/// the case's tolerance (the corpus README, "Analytic volume expectations"); a volume not
+/// measured is not in it. The difference, if any.
+fn outside_volume_interval(got: Option<f64>, (lo, hi): (f64, f64)) -> Option<String> {
+    match got {
+        Some(g) if lo <= g && g <= hi => None,
+        Some(g) => Some(format!("volume {g} outside [{lo}, {hi}]")),
+        None => Some(format!("volume not measured (interval [{lo}, {hi}])")),
+    }
+}
+
 /// One geometric seam expectation, independent of result entity numbering.
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1429,7 +1492,31 @@ fn write_smb_to(dir: &Path, e: &Value, bodies: &[Slot]) -> Result<(), String> {
 /// Runs a case's calls and grades the result against `rig` (or, for a hand-written case
 /// without one, `expected`): `Ok(deviation)` for a match.
 fn run_case(entry: &Path, e: &Value) -> Result<Option<f64>, Stop> {
-    run_case_with_records(e, || records(entry, e))
+    let _ = solidcore_ops::attempts::take_jsonl();
+    let graded = run_case_with_records(e, || records(entry, e));
+    write_attempts(e);
+    graded
+}
+
+/// With `KERNEL_CASES_ATTEMPTS` set (and the feature `attempts` on), writes the paths the
+/// case's blends tried there as `<area>__<case>.jsonl` ([`solidcore_ops::attempts`]); a failed
+/// write is printed, not graded.
+fn write_attempts(e: &Value) {
+    let tried = solidcore_ops::attempts::take_jsonl();
+    let (Some(dir), Some(case)) = (
+        std::env::var_os("KERNEL_CASES_ATTEMPTS"),
+        e["case"].as_str(),
+    ) else {
+        return;
+    };
+    if tried.is_empty() {
+        return;
+    }
+    let area = e["area"].as_str().unwrap_or("").replace('/', "-");
+    let path = Path::new(&dir).join(format!("{area}__{case}.jsonl"));
+    if let Err(x) = std::fs::write(&path, tried) {
+        println!("KERNEL_CASES_ATTEMPTS: {}: {x}", path.display());
+    }
 }
 
 /// Loads named operand records, binds each call's outputs in order, and grades the selected
@@ -1650,7 +1737,11 @@ fn run_case_with_records(
             None => diffs.push(format!("volume not measured (rig {v})")),
         }
     }
+    // a closed-form interval holds the volume too, with or without the rig's (#33796)
     let expected = &e["expected"];
+    if let Some(interval) = volume_interval(&expected["volume_mm3"]).map_err(Stop::Fail)? {
+        diffs.extend(outside_volume_interval(got.volume, interval));
+    }
     match (
         expected.get("volume_increase_over"),
         expected.get("volume_increase_upper_mm3"),
@@ -2270,6 +2361,79 @@ fn a_handled_refusal_does_not_hide_a_later_unexpected_refusal() {
     assert!(
         matches!(run_case(Path::new("unused.json"), &e), Err(Stop::Fail(why)) if why.contains("call 1 (make_sphere) refused"))
     );
+}
+
+/// A hand-written case's volume given as an interval `[lo, hi]` (the corpus README, "Analytic
+/// volume expectations") is graded: inclusive at both ends, never widened by the tolerance, and
+/// anything but two ordered finite bounds is malformed (#33796).
+#[test]
+fn a_volume_interval_is_graded_inclusively_and_unwidened() {
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    // the unit ball, 4π/3 = 4.18879 mm³
+    let case = |interval: Value| {
+        serde_json::json!({
+            "bodies": {},
+            "calls": [{"op": "make_sphere", "inputs": [],
+                       "params": {"center": [0, 0, 0], "radius": 1}, "outputs": ["b1"]}],
+            "result": [{"made": "b1"}],
+            "expected": {"body_count": 1, "volume_mm3": interval, "tolerance": {"rel": 0.5}}
+        })
+    };
+    let grade = |interval: Value| run_case(Path::new("unused.json"), &case(interval));
+    let ball = Slot {
+        body: Arc::new(make_sphere([0.0; 3], 1.0).unwrap()),
+        order: None,
+    };
+    let v = measure(&[ball], false, None).unwrap().volume.unwrap();
+    assert!((v - 4.0 * std::f64::consts::PI / 3.0).abs() < 1e-6, "{v}");
+
+    // inside, and at either end
+    for (lo, hi) in [(4.18, 4.2), (v, 4.2), (4.18, v), (v, v)] {
+        assert!(
+            grade(serde_json::json!([lo, hi])).is_ok(),
+            "[{lo}, {hi}] holds {v}"
+        );
+    }
+    // outside on either side, however near, although the relative tolerance 0.5 would take it
+    for (lo, hi) in [(4.0, 4.1), (4.3, 4.4), (v + 1e-9, 4.2), (4.18, v - 1e-9)] {
+        assert!(
+            matches!(grade(serde_json::json!([lo, hi])), Err(Stop::Fail(why)) if why.contains("outside")),
+            "[{lo}, {hi}] must not hold {v}"
+        );
+    }
+    // malformed intervals fail the case rather than skip its volume
+    for bad in [
+        serde_json::json!([]),
+        serde_json::json!([4.18]),
+        serde_json::json!([4.18, 4.19, 4.2]),
+        serde_json::json!([4.2, 4.18]),
+        serde_json::json!([4.18, "4.2"]),
+    ] {
+        assert!(
+            matches!(grade(bad.clone()), Err(Stop::Fail(why)) if why.contains("volume interval")),
+            "{bad}"
+        );
+    }
+}
+
+/// A body whose volume could not be measured, or measured as no number, is in no interval.
+#[test]
+fn an_unmeasured_volume_is_outside_every_interval() {
+    let interval = volume_interval(&serde_json::json!([1.0, 2.0]))
+        .unwrap()
+        .unwrap();
+    assert_eq!(outside_volume_interval(Some(1.0), interval), None);
+    assert_eq!(outside_volume_interval(Some(2.0), interval), None);
+    assert!(outside_volume_interval(None, interval).is_some_and(|d| d.contains("not measured")));
+    assert!(
+        outside_volume_interval(Some(f64::NAN), interval).is_some_and(|d| d.contains("outside"))
+    );
+    // a value, or no volume, is no interval: the rig's or the case's value grades it
+    assert_eq!(volume_interval(&serde_json::json!(1.5)), Ok(None));
+    assert_eq!(volume_interval(&Value::Null), Ok(None));
+    assert!(volume_interval(&serde_json::json!("1.5")).is_err());
+    // JSON has no infinity: serde_json writes it as null, no bound
+    assert!(volume_interval(&serde_json::json!([1.0, f64::INFINITY])).is_err());
 }
 
 #[test]
@@ -5659,6 +5823,57 @@ fn tangent_cliff_and_a_separate_concave_blend_build_together() {
     assert!(
         (both - alone).abs() <= 1e-9 * before,
         "together {both}, alone {alone}"
+    );
+}
+
+/// A bounded cliff on the same plate still refuses a separate concave chamfer that has no room
+/// on its own (here d = 7.0 on the inset R = 1 cylinder at x = -6 runs past x = -9, y = +/-6,
+/// and across the R = 3 cylinder wall).
+#[test]
+fn tangent_cliff_still_refuses_a_separate_concave_chamfer_without_room() {
+    use solidcore_ops::blend::blend_with;
+    use solidcore_ops::{make_box, make_cylinder, pick, Error};
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let plate = make_box([-9.0, -6.0, -9.0], [12.0, 12.0, 9.0]).unwrap();
+    let tangent = make_cylinder([0.0, 0.0, -1.0], 3.0, 18.0).unwrap();
+    let inset = make_cylinder([-6.0, 0.0, -1.0], 1.0, 18.0).unwrap();
+    let plate = boolean(plate, tangent, BooleanOp::Union).unwrap().unwrap();
+    let body = boolean(plate, inset, BooleanOp::Union).unwrap().unwrap();
+    let inset_point = [-6.0, 1.0, 0.0];
+    let points = [[0.0, 3.0, 0.0], inset_point];
+    let inset_only = body.copy().unwrap();
+    let inset_pick = pick::edges(&inset_only, &[inset_point], 1e-4)
+        .unwrap()
+        .unwrap();
+    let inset_d = 7.0;
+    let err_alone = blend_with(
+        &inset_only,
+        Blend::Chamfer,
+        &inset_pick,
+        &[inset_d],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_alone, Error::NoRoom | Error::TooLarge { .. }),
+        "inset chamfer at d={inset_d} should refuse alone as too large / no room, got {err_alone:?}"
+    );
+    let picks = pick::edges(&body, &points, 1e-4).unwrap().unwrap();
+    let err_both = blend_with(
+        &body,
+        Blend::Chamfer,
+        &picks,
+        &[0.75, inset_d],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_both, Error::NoRoom | Error::TooLarge { .. }),
+        "tangent cliff + oversized inset chamfer should refuse as too large / no room, got {err_both:?}"
     );
 }
 
