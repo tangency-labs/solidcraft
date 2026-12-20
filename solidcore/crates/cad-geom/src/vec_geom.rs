@@ -251,6 +251,20 @@ pub fn line_point_distance(line_point: Vec3, line_dir: Vec3, point: Vec3) -> f64
     foot.distance(point)
 }
 
+/// The key of the point of `points` nearest `to` (each given with its key): of points equally
+/// near, the first; points whose distance is not finite are passed over. None when none is left.
+#[must_use]
+pub fn nearest_point<K>(points: impl IntoIterator<Item = (K, Vec3)>, to: Vec3) -> Option<K> {
+    let mut best: Option<(f64, K)> = None;
+    for (key, p) in points {
+        let away = p.dist(to);
+        if away.is_finite() && best.as_ref().is_none_or(|(least, _)| away < *least) {
+            best = Some((away, key));
+        }
+    }
+    best.map(|(_, key)| key)
+}
+
 /// The point of the runs of points `lines` nearest `to`: each run is a line through its points
 /// in order, and the nearest point of its nearest piece is the answer. Pieces whose squared length
 /// is below `1e-24` have no direction and are passed over. None when no run has a piece with
@@ -676,6 +690,18 @@ mod tests {
             reach_from_middle(&points, p(0., 10.), p(0., 30.), p(0., 0.)),
             None
         );
+    }
+
+    #[test]
+    fn nearest_point_takes_the_first_of_the_nearest_and_skips_what_is_not_finite() {
+        let pts = [
+            (0, Vec3::new(3.0, 0.0, 0.0)),
+            (1, Vec3::new(f64::NAN, 0.0, 0.0)),
+            (2, Vec3::new(0.0, 1.0, 0.0)),
+            (3, Vec3::new(0.0, -1.0, 0.0)),
+        ];
+        assert_eq!(nearest_point(pts, Vec3::ZERO), Some(2));
+        assert_eq!(nearest_point(Vec::<(usize, Vec3)>::new(), Vec3::ZERO), None);
     }
 }
 
