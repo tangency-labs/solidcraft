@@ -337,9 +337,8 @@ fn a_drawing_item_is_saved_only_when_its_object_is_in_the_open_drawing() {
     let front = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]}))["view"].clone();
     let drawing = s.open_drawing.unwrap();
     let front = solidcraft_doc::ids::decode(front.as_str().unwrap()).unwrap();
-    let item = |object: u64| {
-        json!({"type": "drawing", "drawing": solidcraft_doc::ids::encode(drawing), "object": solidcraft_doc::ids::encode(object)})
-    };
+    let item =
+        |object: u64| json!({"type": "drawing", "drawing": solidcraft_doc::ids::encode(drawing), "object": solidcraft_doc::ids::encode(object)});
     run(&mut s, "named_selection.save", json!({"name": "Sheet", "items": [item(front)]}));
     let refused = s.execute("named_selection.save", &json!({"name": "Other", "items": [item(front + 100_000)]}));
     assert!(refused.is_err(), "saved an object the drawing has not got: {refused:?}");
