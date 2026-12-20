@@ -435,6 +435,11 @@ impl BooleanFailure {
     pub const FACE_LOOPS_TOUCH: &'static str = "the bodies meet where a face of the result would \
         have two loops touching within the tolerance (an exact tangency of the operands), which \
         no valid body holds";
+    /// Not upstream (#33616): the message of [`Self::IntersectionNotImprinted`], shared with
+    /// `solidcore-ops`, which refuses by it.
+    pub const INTERSECTION_NOT_IMPRINTED: &'static str = "the solids meet, but every piece of \
+        the curve where they meet ends on two corners farther apart than the tolerance, so none \
+        of it could be imprinted";
     /// Not upstream: the message of [`Self::ScrewWallEdgeRun`], shared with `solidcore-ops`,
     /// which refuses by it.
     pub const SCREW_WALL_EDGE_RUN: &'static str = "the two bodies meet along an edge of a \
@@ -730,10 +735,7 @@ impl core::fmt::Display for BooleanFailure {
             Self::IntervalEdgeNotMade => f.write_str(
                 "making the edge of an interval of a face pair's intersection failed",
             ),
-            Self::IntersectionNotImprinted => f.write_str(
-                "the solids meet, but every piece of the curve where they meet ends on two corners \
-                 farther apart than the tolerance, so none of it could be imprinted",
-            ),
+            Self::IntersectionNotImprinted => f.write_str(Self::INTERSECTION_NOT_IMPRINTED),
             Self::FaceLoopsTouch => f.write_str(Self::FACE_LOOPS_TOUCH),
             Self::ScrewWallEdgeRun { turn } => write!(
                 f,

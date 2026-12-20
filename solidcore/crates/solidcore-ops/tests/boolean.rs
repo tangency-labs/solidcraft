@@ -15962,7 +15962,15 @@ fn balls_a_hair_apart_never_give_an_operand_back() {
             let b = make_sphere([0.0, d, 5.0], r).unwrap();
             let (x, y) = if first_a { (a, b) } else { (b, a) };
             match boolean(x, y, op) {
-                Err(_) => {}
+                // the one refusal this case may give: the intersection, found but not imprinted
+                Err(e) => assert!(
+                    matches!(
+                        e,
+                        Error::Refused { reason, .. }
+                            if reason == solidcore::error::boolean::BooleanFailure::INTERSECTION_NOT_IMPRINTED
+                    ),
+                    "{op:?} (A first {first_a}): {e:?}"
+                ),
                 Ok(None) => panic!("{op:?} (A first {first_a}): empty, the answer is {want}"),
                 Ok(Some(body)) => {
                     let v = body.volume(1e-10).unwrap();
