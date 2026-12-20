@@ -6644,7 +6644,7 @@ fn a_section_line_lines_up_level_upright_or_through_its_parents_centre() {
         _ => Vec::new(),
     };
     let near = |got: Vec<Vec2>, want: [[f64; 2]; 2]| got.len() == 2 && got.iter().zip(want).all(|(p, [x, y])| (*p - Vec2::new(x, y)).len() < 1e-9);
-    let half = (120.0f64.hypot(20.0)) / 2.0;
+    let half = cad_geom::det::hypot(120.0, 20.0) / 2.0;
     let steps = s.undo.len();
     let level = edit_view(&mut s, cut, json!({"line_align": "horizontal"}));
     assert_eq!(level["changed"], json!(["line"]), "{level}");

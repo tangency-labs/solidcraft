@@ -1077,7 +1077,7 @@ mod tests {
         set_rotated(&mut app, "30");
         let (direction, value) = measured(&app);
         let way = (direction["along"][0].as_f64().unwrap(), direction["along"][1].as_f64().unwrap());
-        let (cos, sin) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let (sin, cos) = cad_geom::det::sin_cos(30f64.to_radians());
         assert!(near(way.0, cos) && near(way.1, sin), "Rotated 30: along {direction}");
         assert!(near(value, 30.0 * cos + 20.0 * sin), "Rotated 30: {value}");
         set_rotated(&mut app, "thirty");
