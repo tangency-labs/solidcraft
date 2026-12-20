@@ -8184,9 +8184,13 @@ fn intersect_freeform_hull_by_face_and_body_reaches_its_source_profiles() {
             run(&mut s, "sketch.finish", json!({}));
             profiles.push(id);
         }
-        run(&mut s, "surface.loft", json!({"sections":[
+        run(
+            &mut s,
+            "surface.loft",
+            json!({"sections":[
             {"sketch":"S0","curves":["s1"]}, {"sketch":"S1","curves":["s1"]}, {"sketch":"S2","curves":["s1"]}
-        ], "name":"Hull", "body_name":"Hull"}));
+        ], "name":"Hull", "body_name":"Hull"}),
+        );
         let id = run(&mut s, "sketch.create", json!({"plane":"XY", "name":"WL", "offset":15}))["sketch"].as_u64().unwrap();
         let reference = if face_pick { json!({"face":[60,27.2,15], "body":"Hull"}) } else { json!({"body":"Hull"}) };
         run(&mut s, "sketch.intersect", json!({"refs":[reference]}));
@@ -8200,14 +8204,23 @@ fn intersect_freeform_hull_by_face_and_body_reaches_its_source_profiles() {
             // Linear interpolation on the source's display polyline bounds this independent
             // endpoint check to its chord accuracy; no measured section values are fixtures.
             let polyline = source.sketch.polyline(0);
-            let crossings: Vec<_> = polyline.windows(2).filter_map(|w| {
-                let (a, b) = (w[0], w[1]);
-                if (a.y - 15.) * (b.y - 15.) > 0. || a.y == b.y { return None; }
-                Some(a.x + (b.x - a.x) * (15. - a.y) / (b.y - a.y))
-            }).collect();
+            let crossings: Vec<_> = polyline
+                .windows(2)
+                .filter_map(|w| {
+                    let (a, b) = (w[0], w[1]);
+                    if (a.y - 15.) * (b.y - 15.) > 0. || a.y == b.y {
+                        return None;
+                    }
+                    Some(a.x + (b.x - a.x) * (15. - a.y) / (b.y - a.y))
+                })
+                .collect();
             assert_eq!(crossings.len(), 2);
             for y in crossings {
-                let found = section.curves.iter().filter_map(|c| c.kind.ends()).flat_map(|(a,b)| [section.points[a].pos, section.points[b].pos])
+                let found = section
+                    .curves
+                    .iter()
+                    .filter_map(|c| c.kind.ends())
+                    .flat_map(|(a, b)| [section.points[a].pos, section.points[b].pos])
                     .any(|p| (p.x - x).abs() < 1e-5 && (p.y - y).abs() < 0.02);
                 assert!(found, "missing endpoint at x={x}, y={y}");
             }
