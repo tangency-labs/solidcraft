@@ -459,3 +459,25 @@ fn read_only_request_skips_settle_earlier_when_outstanding() {
     assert_eq!((&settled["done"], &settled["reply"]["result"]["method"]), (&json!(true), &json!("slow")), "{settled}");
     assert!(!c.has_outstanding());
 }
+
+#[test]
+fn only_an_address_on_this_machine_is_a_control_address() {
+    for addr in ["127.0.0.1:7878", "127.0.0.2:7878", "[::1]:7878", "localhost:7878", "LocalHost:7878"] {
+        assert_eq!(not_loopback(addr), None, "{addr}");
+    }
+    for addr in ["example.com:7878", "192.168.1.10:7878", "[2001:db8::1]:7878", "0.0.0.0:7878", "localhost.example.com:7878", "7878"] {
+        let why = not_loopback(addr).unwrap_or_else(|| panic!("{addr} accepted"));
+        assert!(why.contains(addr) && why.contains("not on this machine"), "{addr}: {why}");
+    }
+}
+
+#[test]
+fn a_remote_address_is_never_connected_to() {
+    // Refused before any socket opens, so no request (and no token) is ever written.
+    let mut c = Connection::new(APP, "192.0.2.1:7878", Some(TOKEN));
+    let err = c.connect().unwrap_err();
+    assert_eq!(err.kind(), std::io::ErrorKind::NotConnected, "{err}");
+    assert!(err.to_string().contains("not on this machine"), "{err}");
+    assert!(!c.is_connected());
+    assert_eq!(c.serial(), 0);
+}

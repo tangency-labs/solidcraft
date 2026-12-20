@@ -36,6 +36,20 @@ const CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long connecting to the app may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
 
+/// Why `addr` (`host:port`) is not an address on this machine, or `None` when it is: a loopback
+/// IP (`127.0.0.1`, `[::1]`) or `localhost`. An app's control channel listens on loopback only,
+/// and a client sends the app's token with its first request, so a client never connects anywhere
+/// else.
+pub fn not_loopback(addr: &str) -> Option<String> {
+    let loopback = match addr.parse::<std::net::SocketAddr>() {
+        Ok(sa) => sa.ip().is_loopback(),
+        Err(_) => addr.rsplit_once(':').is_some_and(|(host, _)| host.eq_ignore_ascii_case("localhost")),
+    };
+    (!loopback).then(|| {
+        format!("`{addr}` is not on this machine: the app listens on 127.0.0.1 only, so connect to 127.0.0.1:PORT (or [::1]:PORT, localhost:PORT)")
+    })
+}
+
 /// How often a long wait is reported ([`Connection::with_progress`]).
 const PROGRESS_EVERY: Duration = Duration::from_secs(30);
 
@@ -359,8 +373,16 @@ impl Connection {
     pub fn connect(&mut self) -> std::io::Result<()> {
         self.disconnect();
         let not_connected = |e: std::io::Error| std::io::Error::new(std::io::ErrorKind::NotConnected, e);
+        if let Some(why) = not_loopback(&self.addr) {
+            return Err(not_connected(std::io::Error::new(std::io::ErrorKind::InvalidInput, why)));
+        }
         let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot resolve {}", self.addr));
         for sa in self.addr.to_socket_addrs().map_err(not_connected)? {
+            // `localhost` may resolve elsewhere through a hosts file: only loopback gets the token.
+            if !sa.ip().is_loopback() {
+                last = std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} resolves to {sa}, not this machine", self.addr));
+                continue;
+            }
             match TcpStream::connect_timeout(&sa, CONNECT_TIMEOUT) {
                 Ok(s) => {
                     s.set_nodelay(true).ok();

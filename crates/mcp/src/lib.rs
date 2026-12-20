@@ -38,6 +38,7 @@ pub use backend::DesignStructure;
 pub use backend::Headless;
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::Remote;
+pub use solidcraft_control::client::not_loopback;
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::SubscribeOutcome;
 pub use options::ALL_TOOLS_ENV;
