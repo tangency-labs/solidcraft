@@ -723,7 +723,9 @@ fn call_with_copy(
             let d = p["distance"].as_f64();
             // a joined offset of faces at distances of their own (#34044) records `distances`,
             // one per face in the body's face order
-            let each: Option<Vec<f64>> = p["distances"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect());
+            let each: Option<Vec<f64>> = p["distances"]
+                .as_array()
+                .map(|a| a.iter().filter_map(Value::as_f64).collect());
             let closed = solidcore_ops::Contract::Closed;
             let r = if op == "offset_sheet" {
                 offset::offset_sheet_with(&s.body, d.ok_or_else(|| bad("distance"))?, closed)

@@ -1341,7 +1341,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         }
                         picked
                             .iter()
-                            .map(|fi| of.get(fi).copied().ok_or_else(|| DocError::Invalid(format!("Offset: no distance for face {fi} of {}", mb.name))))
+                            .map(|fi| {
+                                of.get(fi).copied().ok_or_else(|| DocError::Invalid(format!("Offset: no distance for face {fi} of {}", mb.name)))
+                            })
                             .collect::<Result<_>>()?
                     }
                 };

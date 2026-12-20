@@ -1548,7 +1548,9 @@ fn sheet_distances_ok(distances: &[f64]) -> bool {
     let Some(&first) = distances.first() else {
         return false;
     };
-    distances.iter().all(|&d| distance_ok(d) && (d > 0.0) == (first > 0.0))
+    distances
+        .iter()
+        .all(|&d| distance_ok(d) && (d > 0.0) == (first > 0.0))
 }
 
 /// Whether `distances` fit the faces of `b`: one for every face, or one per face.

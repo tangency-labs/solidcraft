@@ -751,7 +751,8 @@ mod tests {
     fn each_face_moves_by_its_own_distance_and_the_corner_is_where_the_offsets_meet() {
         use solidcore_record::{Plane, Seg2, Vec2};
         let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
-        let segs = vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }, Seg2::Line { a: Vec2::new(20.0, 0.0), b: Vec2::new(20.0, 20.0) }];
+        let segs =
+            vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }, Seg2::Line { a: Vec2::new(20.0, 0.0), b: Vec2::new(20.0, 20.0) }];
         let l = crate::surfaces::extrude_sheet(&plane, &[segs], 0.0, 10.0).unwrap();
         let faces = [face_at(&l, Vec3::new(10.0, 0.0, 5.0)), face_at(&l, Vec3::new(20.0, 10.0, 5.0))];
         for (d1, d2) in [(2.0, 4.0), (4.0, 2.0), (-2.0, -4.0)] {

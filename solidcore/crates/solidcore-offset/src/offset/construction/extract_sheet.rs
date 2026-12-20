@@ -67,8 +67,8 @@ use super::extract::{
 use super::labels::{label_arrangement, LabelledArrangement};
 use super::mitres::{
     assemble_raw_offset_surface, ClosednessDefect, MitreEdgeId, MitreVertexId, RawOffsetSurface,
-    SheetDistances, SheetId, SheetRole, SheetSide, VertexGraphCorner,
-    VertexProvenance, OP as MITRES_OP,
+    SheetDistances, SheetId, SheetRole, SheetSide, VertexGraphCorner, VertexProvenance,
+    OP as MITRES_OP,
 };
 
 const OP: &str = "offset::construction::extract_sheet";
@@ -1250,7 +1250,10 @@ mod tests {
                 "by {d}"
             );
             let listed = SheetDistances::of(&block, &vec![d; faces.len()]).unwrap();
-            assert_eq!(listed, one, "by {d}: a list of one distance is that distance");
+            assert_eq!(
+                listed, one,
+                "by {d}: a list of one distance is that distance"
+            );
         }
         // each face its own, all out: face i by i + 1
         let mut own: Vec<f64> = Vec::new();
@@ -1267,7 +1270,11 @@ mod tests {
                 .filter(|(of, _, _)| of == f)
                 .map(|(_, _, d)| *d)
                 .collect();
-            assert_eq!(moved, vec![own[i], 0.0], "face {i}: forward at its own, reversed at 0");
+            assert_eq!(
+                moved,
+                vec![own[i], 0.0],
+                "face {i}: forward at its own, reversed at 0"
+            );
         }
         let defect = |r: Result<SheetDistances>| {
             matches!(

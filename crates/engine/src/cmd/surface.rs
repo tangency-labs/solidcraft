@@ -741,7 +741,11 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
             if list.len() != faces.len() {
                 return Err(bad(
                     cmd,
-                    format!("`distance` lists {} distances for {} picked faces: give one per point of `faces`, in its order, or one for all", list.len(), faces.len()),
+                    format!(
+                        "`distance` lists {} distances for {} picked faces: give one per point of `faces`, in its order, or one for all",
+                        list.len(),
+                        faces.len()
+                    ),
                 ));
             }
             let mut each = Vec::with_capacity(list.len());
@@ -6004,12 +6008,13 @@ mod tests {
         run(&mut t, "sketch.finish", json!({}));
         run(&mut t, "surface.extrude", json!({"sketch": "T", "curves": [a, b], "distance": 10, "body_name": "Tan"}));
         let on_arc = [10.0 / 2f64.sqrt(), 10.0 - 10.0 / 2f64.sqrt(), 5.0];
-        let err = t
-            .execute("surface.offset", &json!({"body": "Tan", "faces": [[-10, 0, 5], on_arc], "distance": [2, 4]}))
-            .unwrap_err()
-            .to_string();
+        let err = t.execute("surface.offset", &json!({"body": "Tan", "faces": [[-10, 0, 5], on_arc], "distance": [2, 4]})).unwrap_err().to_string();
         assert!(err.contains("meet smoothly") && err.contains("never meet"), "{err}");
-        run(&mut t, "surface.offset", json!({"body": "Tan", "faces": [[-10, 0, 5], on_arc], "distance": [2, 4], "corners": "apart", "body_name": "Apart"}));
+        run(
+            &mut t,
+            "surface.offset",
+            json!({"body": "Tan", "faces": [[-10, 0, 5], on_arc], "distance": [2, 4], "corners": "apart", "body_name": "Apart"}),
+        );
         assert_eq!(shells(&t, "Apart"), 2);
 
         // a redefine with the window's one distance, the first, keeps the list; a new one is for all

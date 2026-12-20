@@ -259,11 +259,12 @@ fn spec_failure_distance(spec: &OffsetSpec) -> f64 {
         OffsetSpec::Shell { thickness, .. } => *thickness,
         OffsetSpec::Thicken { d1, d2 } => (*d2 - *d1).abs(),
         OffsetSpec::SolidOffset { distance } => *distance,
-        OffsetSpec::ThickenEach { to: displacements }
-        | OffsetSpec::PerFace { displacements } => displacements
-            .values()
-            .copied()
-            .fold(0.0_f64, |acc, d| acc.max(d.abs())),
+        OffsetSpec::ThickenEach { to: displacements } | OffsetSpec::PerFace { displacements } => {
+            displacements
+                .values()
+                .copied()
+                .fold(0.0_f64, |acc, d| acc.max(d.abs()))
+        }
     }
 }
 
