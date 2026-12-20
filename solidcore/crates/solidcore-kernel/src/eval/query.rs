@@ -361,7 +361,7 @@ impl Query {
     /// ([`crate::query::api_queries::normals_cross`]). `Some(false)` where either pair lies
     /// outside its face's loops, or the normals are nearer parallel than that. `None` where it
     /// cannot be decided: a surface's point farther than `accept` from `p` (those are not its
-    /// parameters for `p`), a face with no edge loops, a loop that refuses (`p` on it within
+    /// parameters for `p`) or not finite (a record whose surface cannot be evaluated there), a face with no edge loops, a loop that refuses (`p` on it within
     /// rounding) or cannot be read, a normal that is not defined, an `accept` that is not finite
     /// and positive or a `max_cos` outside 0 to 1.
     #[must_use]
@@ -383,7 +383,9 @@ impl Query {
             if !finite(&uv) || !face.loops.iter().any(|l| matches!(l, Loop::Edges(_))) {
                 return None;
             }
-            if q.face_point(f, uv)?.dist(p) > accept {
+            // Written to accept: a point that cannot be evaluated (a NaN distance) is not held.
+            let away = q.face_point(f, uv)?.dist(p);
+            if !(away.is_finite() && away <= accept) {
                 return None;
             }
             q.inside(f, uv)

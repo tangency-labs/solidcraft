@@ -567,7 +567,9 @@ fn queries_read_a_tube_side_on_its_form() {
 /// holds (1/4, 1/5, 0) too, its normal parallel to the floor's: no crossing. The floor's
 /// parameters of another point, (1/4, 1/2, 0), are not its parameters for (1/4, 1/5, 0): that
 /// cannot be decided, nor can an acceptance that is not a number. On the floor's edge y = 0 its
-/// loop holds the point only within rounding: a crossing is never proved there.
+/// loop holds the point only within rounding: a crossing is never proved there. A wall whose plane
+/// has lost its origin gives no point to compare (NaN): that cannot be decided either, whichever
+/// of the two faces it is.
 #[test]
 fn faces_crossing_are_read_at_their_own_parameters() {
     const ONE_DEGREE: f64 = 0.999_847_695_156_391;
@@ -600,6 +602,27 @@ fn faces_crossing_are_read_at_their_own_parameters() {
     assert_eq!(cross(&qf, &qw, inside, inside, f64::NAN), None);
     let edge = Vec3::new(0.25, 0., 0.);
     assert_ne!(cross(&qf, &qw, edge, edge, 1e-9), Some(true));
+    // A wall whose plane has no origin: its point at the wall's own parameters is NaN while its
+    // normal and its loops still read, so only the distance can refuse it.
+    let mut lost = wall.clone();
+    let Surface::Plane { origin, .. } = &mut lost.faces[0].surface else {
+        panic!("the wall is a plane");
+    };
+    *origin = [f64::NAN; 3];
+    let qn = Query::new(&lost);
+    let (on_floor, on_wall) = (uv(&qf, inside), uv(&qw, inside));
+    assert_eq!(
+        qf.faces_cross_at_parameters(on_floor, &qw, on_wall, inside, 1e-9, ONE_DEGREE),
+        Some(true)
+    );
+    assert_eq!(
+        qf.faces_cross_at_parameters(on_floor, &qn, on_wall, inside, 1e-9, ONE_DEGREE),
+        None
+    );
+    assert_eq!(
+        qn.faces_cross_at_parameters(on_wall, &qf, on_floor, inside, 1e-9, ONE_DEGREE),
+        None
+    );
 }
 
 /// A face's trims are read on their pcurves, not on polygons drawn through them. A disc of radius
