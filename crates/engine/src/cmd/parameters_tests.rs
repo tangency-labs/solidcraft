@@ -2778,6 +2778,11 @@ fn lengthen_chamfered_profile(label: &str, by_param: bool, by_angle: bool, step:
     if warning.is_some() {
         failed.push(format!("{label}: the sketch warns: {warning:?}"));
     }
+    if let Some(notes) = reply.as_ref().ok().and_then(|v| v.get("sketch_notes"))
+        && !notes.as_array().is_some_and(Vec::is_empty)
+    {
+        failed.push(format!("{label}: the change reported sketch_notes: {notes}"));
+    }
     if before.len() != 5 || after.len() != 5 {
         failed.push(format!("{label}: the profile's corners were not found ({before:?}, {after:?})"));
         return failed;
@@ -2838,6 +2843,42 @@ fn a_corner_a_value_turns_over_on_purpose_is_told_neutrally() {
     // The chamfer's end is above the top line now, as the new value gives it.
     let points = profile_points(&s, feature, &corners);
     assert!(points.get(3).is_some_and(|p| (p[1] - 13.0).abs() < 1e-6), "{points:?}");
+}
+
+/// When a sketch also rebuilds a text whose expression gives it different words in the same
+/// evaluation that turns a corner of two lines over, `eval_sketch` pairs the stored sketch with
+/// the rebuilt text entities so the warning still names the sketch, dimension and corner.
+#[test]
+fn a_turned_corner_is_still_told_when_a_text_rebuilds_in_the_same_change() {
+    let (r, l, c) = (12.5, 100.0, 0.5);
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "face_len", "expression": format!("{} mm", r - c)}));
+    run(&mut s, "parameters.add", json!({"name": "Label", "expression": "I", "unit": "text"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+    let drawn = run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, r], [l, r], [l + c, r - c], [l + c, 0]], "closed": true}));
+    let lines: Vec<String> = drawn["created"]["curves"].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect();
+    assert_eq!(lines.len(), 5, "{drawn}");
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{}.start", lines[0]), "b": "origin"}));
+    for (line, mode) in [(0, "vertical"), (1, "horizontal"), (3, "vertical"), (4, "horizontal")] {
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": lines[line].as_str(), "mode": mode}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[0].as_str()], "value": r}));
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[1].as_str()], "value": l}));
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[2].as_str()], "value": c * 2f64.sqrt()}));
+    let face = run(&mut s, "sketch.dimension", json!({"entities": [lines[3].as_str()], "value": "face_len"}));
+    let face_param = face["param"].as_str().expect("the end face's dimension parameter").to_string();
+    run(&mut s, "sketch.text", json!({"text_expression": "Label", "at": [20, 20], "height": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    let feature = s.doc.find_feature("Profile").expect("Profile").id;
+    let reply = run(&mut s, "parameters.change", json!({"changes": {"Label": "WWM", "face_len": "13 mm"}}));
+    let warning = s.model.result(feature).and_then(|res| res.warning.clone()).unwrap_or_default();
+    assert!(
+        warning.contains("Profile")
+            && warning.contains("turned")
+            && warning.contains(&format!("`{face_param}`"))
+            && warning.contains("check that this is intended"),
+        "reply {reply} / warning {warning}"
+    );
 }
 
 /// A contour that is not anchored: an L of (0,0) (40,0) (40,20) (20,20) (20,10) (0,10) with every
