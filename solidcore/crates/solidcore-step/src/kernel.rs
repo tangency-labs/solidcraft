@@ -879,9 +879,11 @@ pub(crate) mod form {
     }
     /// The parameter box of a face on `label` over its boundary ([`k::form::extent`] through
     /// [`solidcore_ops::eval_surface::extent`]), a boundary point on a pole where the label is
-    /// collapsed there within `reach` mm (the face's tolerance).
-    pub(crate) fn extent(label: &Surface, loops: &[Vec<(&Curve, [f64; 2], bool)>], reach: f64) -> Option<[[f64; 2]; 2]> {
-        solidcore_ops::eval_surface::extent(label, loops, reach).ok().flatten()
+    /// collapsed there within `reach` mm (the face's tolerance). With `sided`, of a face whose
+    /// loops are known to run the right way round ([`k::form::extent_by_side`]).
+    pub(crate) fn extent(label: &Surface, loops: &[Vec<(&Curve, [f64; 2], bool)>], reach: f64, sided: bool) -> Option<[[f64; 2]; 2]> {
+        let of = if sided { solidcore_ops::eval_surface::extent_by_side } else { solidcore_ops::eval_surface::extent };
+        of(label, loops, reach).ok().flatten()
     }
 }
 

@@ -69,8 +69,16 @@ SolidCraft reads the policy when it starts. A change applies the next time Solid
 SolidCraft keeps each person's own choice for a setting under policy, and saves it: when the
 policy is removed, that choice is back.
 
-The same value names under `Software\Policies\SolidCraft\Recommended` are reserved for defaults
-that people may change. SolidCraft reads them and does not apply them yet.
+The same value names and types under `Software\Policies\SolidCraft\Recommended` set defaults
+that people may change. Precedence is mandatory policy, the person's own choice, Recommended,
+then the built-in default. Existing saved preference keys count as personal choices, including
+choices equal to the built-in default. Untouched defaults are omitted when saving so later
+recommendations can apply. Recommended never locks a control.
+
+Interface, units, startup, theme, export, compression, and slicer preferences can be recommended.
+AI, agent permissions and connections, update controls, telemetry, reports, EasyPrint restrictions,
+log location, organization identity, and settings profiles remain mandatory-only. Recommended
+values for those keys have no effect.
 
 ## The templates
 
@@ -112,7 +120,7 @@ name as `string`. `packaging/macos/policies/solidcraft.mobileconfig` in the sour
 profile; remove the keys you don't set and give it your own identifiers before you deploy it with
 your MDM (or install it by opening it). A profile for the computer (`/Library/Managed
 Preferences/io.tangencylabs.solidcraft.plist`) wins over one for the user, value by value.
-Values under a `Recommended` dictionary are reserved, as on Windows.
+Values under a `Recommended` dictionary set changeable defaults, as on Windows.
 
 ## Linux and FreeBSD
 
@@ -122,6 +130,9 @@ names (`packaging/linux/policies/policy.json` in the source is a sample):
 ```json
 { "CheckForUpdates": 0, "UsageStatistics": 0, "OrganizationName": "Example Corp" }
 ```
+
+A `recommended` object (also accepted as `Recommended`) carries the same names and types
+for changeable defaults, for example `{"recommended": {"DefaultUnits": "mm"}}`.
 
 Make it owned by root and not writable by others (`chmod 644`): a file anyone may write is
 ignored. A Flatpak or Snap sees its own `/etc`, not the computer's, so use the distribution's
