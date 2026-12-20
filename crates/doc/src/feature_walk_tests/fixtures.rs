@@ -400,6 +400,13 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "tolerance": "srebuild.tolerance"}),
         ),
         (
+            "edit_face",
+            json!({"type": "edit_face", "body": "B", "face": o,
+                "field": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]},
+                    "vectors": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]},
+                "made_on": {"degree": {"u": 3, "v": 3}, "count": {"u": 4, "v": 4}, "same_sense": true}}),
+        ),
+        (
             "surface_morph",
             json!({"type": "surface_morph", "body": "B", "faces": [o], "base": "B", "base_face": o,
                 "control": "B", "control_face": o, "projection": {"kind": "direction", "dir": [1.0, 0.0, 0.0]},

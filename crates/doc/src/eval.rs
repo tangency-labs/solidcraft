@@ -5885,7 +5885,9 @@ fn chain_fingerprint(
     // A mirror reflects its sources through `transform_matrix`, which no result number covers.
     // One whose source bodies hold a torus face now keeps that face a torus (#26246), so a saved
     // one rebuilds once. A mirror of bodies without a torus keeps the key it had.
-    if !rolled_back && !f.suppressed && st.is_some_and(|st| mirror_source_holds_torus(doc, f, st)) { fp ^ mirror_torus_salt() } else { fp }
+    let fp = if !rolled_back && !f.suppressed && st.is_some_and(|st| mirror_source_holds_torus(doc, f, st)) { fp ^ mirror_torus_salt() } else { fp };
+    // An edge flange on a sheet with a cut across a joint rebuilds once (#25042).
+    if !rolled_back && !f.suppressed && st.is_some_and(|st| more::edge_flange_on_cut_sheet(f, st)) { fp ^ edge_flange_cut_salt() } else { fp }
 }
 
 /// The salt a mirror of a torus face adds to its fingerprint (a saved model's old fingerprint is
@@ -10981,6 +10983,12 @@ impl Model {
     /// them out. Empty until [`Model::lay_weld_beads`] has laid them on the current state.
     pub fn weld_beads(&self) -> Arc<[ModelBody]> {
         self.beads.on(&self.state()).unwrap_or_else(|| Arc::from([]))
+    }
+
+    /// Whether the weld `id` does not build now and its beads are its last good shape (#24180 W67),
+    /// to be drawn in the theme's error colour rather than as a built bead.
+    pub fn weld_shows_last_good(&self, id: u64) -> bool {
+        self.beads.shows_last_good(id)
     }
 
     /// The state after the last feature evaluated, without a failed sketch held for its editor.
@@ -16916,20 +16924,23 @@ type NearFace = (f64, usize, u32, Vec3);
 
 /// One face of [`faces_near`] as [`faces_through`] gives it: the distance, the outward normal
 /// (the surface's own normal for planes, cylinders, spheres, cones and tori, turned the way the
-/// face looks out of its body; the nearest mesh facet's otherwise) and, for a plane, how far `p`
-/// is from the plane itself. Classifying the surface is the costly part, so callers that stop at
-/// the first face that answers them ask for no more than that.
-fn face_through(st: &ModelState, p: Vec3, (d, body, f, facet): NearFace) -> (f64, Vec3, Option<f64>) {
+/// face looks out of its body; the nearest mesh facet's otherwise), how far `p` is from the
+/// surface itself (planes, cylinders, spheres and tori) and whether that surface is curved.
+/// Classifying the surface is the costly part, so callers that stop at the first face that answers
+/// them ask for no more than that.
+fn face_through(st: &ModelState, p: Vec3, (d, body, f, facet): NearFace) -> (f64, Vec3, Option<f64>, bool) {
     #[cfg(test)]
     cost_tests::count(|c| c.surfaces += 1);
     let exact = st.bodies.get(body).and_then(|b| kernel::face_surface(&b.body, f as usize));
+    let curved = !matches!(exact, Some(kernel::FaceSurface::Plane { .. }));
     let (exact, off) = match exact {
         Some(kernel::FaceSurface::Plane { normal, point }) => (Some(*normal), Some((p - point).dot(normal).abs())),
-        Some(kernel::FaceSurface::Cylinder { origin, axis, .. }) => {
+        Some(kernel::FaceSurface::Cylinder { origin, axis, radius }) => {
             let v = p - origin;
-            ((v - axis * v.dot(axis)).normalized(), None)
+            let radial = v - axis * v.dot(axis);
+            (radial.normalized(), Some((radial.len() - radius).abs()))
         }
-        Some(kernel::FaceSurface::Sphere { center, .. }) => ((p - center).normalized(), None),
+        Some(kernel::FaceSurface::Sphere { center, radius }) => ((p - center).normalized(), Some(((p - center).len() - radius).abs())),
         // Square to the line through the apex, not the nearest facet's normal (#10698).
         Some(kernel::FaceSurface::Cone { apex, axis, half_angle }) => {
             let v = p - apex;
@@ -16937,10 +16948,10 @@ fn face_through(st: &ModelState, p: Vec3, (d, body, f, facet): NearFace) -> (f64
             (out.and_then(|u| (u * half_angle.det_cos() - axis * half_angle.det_sin()).normalized()), None)
         }
         // Away from the nearest point of the ring the tube goes round.
-        Some(kernel::FaceSurface::Torus { center, axis, major, .. }) => {
+        Some(kernel::FaceSurface::Torus { center, axis, major, minor }) => {
             let v = p - center;
             let ring = (v - axis * v.dot(axis)).normalized().map(|u| center + u * major);
-            (ring.and_then(|q| (p - q).normalized()), None)
+            (ring.and_then(|q| (p - q).normalized()), ring.map(|q| ((p - q).len() - minor).abs()))
         }
         _ => (None, None),
     };
@@ -16949,7 +16960,7 @@ fn face_through(st: &ModelState, p: Vec3, (d, body, f, facet): NearFace) -> (f64
         Some(n) => n,
         None => facet,
     };
-    (d, n, off)
+    (d, n, off, curved)
 }
 
 /// The faces near `p` a hole placed there goes by (as [`faces_near`]): those of the bodies in
@@ -16980,16 +16991,22 @@ pub fn hole_direction_at(st: &ModelState, p: Vec3, scope: &[String]) -> Option<V
     let near = hole_faces_near(st, p, f64::INFINITY, size * 1e-4, scope);
     let mut faces = near.iter().map(|c| face_through(st, p, *c));
     let first = faces.next();
-    if let Some((d, n, _)) = first
+    if let Some((d, n, _, _)) = first
         && d <= size * 1e-4
     {
         return Some(-n);
     }
-    if let Some((_, n, _)) = first.into_iter().chain(faces).find(|(_, _, off)| off.is_some_and(|o| o <= size * 1e-4)) {
+    // A point on a plane's surface counts wherever it is on it. One on a curved surface counts
+    // where it is near that face's mesh: the mesh passes inside the surface, so a point on a
+    // round wall is a chord's depth from it, not on it, and must not give way to the plane of
+    // a face it happens to lie in (the end of a partial revolve at the wall's middle).
+    let reach = st.bodies.iter().map(crate::appearance::pick_tolerance).fold(CURVED_FACE_BAND, f64::max);
+    if let Some((_, n, _, _)) =
+        first.into_iter().chain(faces).find(|(d, _, off, curved)| off.is_some_and(|o| o <= size * 1e-4) && (!*curved || *d <= reach))
+    {
         return Some(-n);
     }
-    let reach = st.bodies.iter().map(crate::appearance::pick_tolerance).fold(CURVED_FACE_BAND, f64::max);
-    first.filter(|(d, _, _)| *d <= reach).map(|(_, n, _)| -n)
+    first.filter(|(d, _, _, _)| *d <= reach).map(|(_, n, _, _)| -n)
 }
 
 /// Whether a hole mirrors a direction that leaves its face: only a design saved before an
@@ -24769,6 +24786,30 @@ fn stay_surfaces(st: &mut ModelState, src: &Feature, op: Operation, before: usiz
 
 /// Move a copy using the same record checks as any other transform, with advice for the pattern
 /// whose copy fails the coordinate ceiling.
+/// A copied fillet or chamfer whose edge has no counterpart where the Mirror or Pattern puts it
+/// (the kernel finds no edge near the moved pick): the refusal names the feature, says the point
+/// is its copy's position, and says what to add (#33764). The edge it rounds was made by a
+/// feature that is not copied with it, so the copy has nothing to round. Other errors are
+/// returned as they are.
+fn copied_edge_missing(e: DocError, src: &Feature, f: &Feature) -> DocError {
+    match e {
+        DocError::Kernel(solidcraft_kernel::KernelError::Invalid(m)) if m.starts_with("no edge near the pick") => {
+            let (copy, verb) = match f.kind {
+                FeatureKind::Mirror { .. } => ("mirrored", "mirrored"),
+                _ => ("patterned", "patterned"),
+            };
+            let point = m.strip_prefix("no edge near the pick").unwrap_or_default().trim();
+            let blend = if matches!(src.kind, FeatureKind::Chamfer { .. }) { "chamfer" } else { "round" };
+            // Still the kernel's refusal, with its retry and cache handling: only the words change.
+            DocError::Kernel(solidcraft_kernel::KernelError::Invalid(format!(
+                "{} has no edge {point} to {blend}, the {copy} position of its edge: select the feature that makes that edge with it, so it is {verb} too",
+                src.name
+            )))
+        }
+        other => other,
+    }
+}
+
 fn transform_pattern_copy(kind: &FeatureKind, body: &Body, matrix: Mat) -> Result<Body> {
     kernel::transform_matrix(body, matrix).map_err(|e| match (e, kind) {
         (kernel::KernelError::CoordinateCeiling, FeatureKind::Pattern { pattern, .. }) => {
@@ -30353,7 +30394,8 @@ fn replay_planned(
                         fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
                             let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
                             Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
-                        })?
+                        })
+                        .map_err(|e| copied_edge_missing(e, src, f))?
                     }
                     (FeatureKind::Fillet { turn, .. }, None) if each_r.as_ref().is_some_and(|all| all.len() == edges.len()) => {
                         let all = each_r.as_deref().unwrap_or(&[]);
@@ -30361,7 +30403,8 @@ fn replay_planned(
                         fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
                             let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
                             Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
-                        })?
+                        })
+                        .map_err(|e| copied_edge_missing(e, src, f))?
                     }
                     // The same blend at every copy's edges: only where the copy reads nothing from its
                     // place (no radius law start, no corner setbacks), and it must keep the radius and
@@ -30370,7 +30413,8 @@ fn replay_planned(
                         fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
                             let (nb, from, used, tapered) = blend_raw(vals, src, mb, pts, r, &mut None)?;
                             Ok((used.is_none() && tapered.is_empty()).then(|| from.then(nb)))
-                        })?
+                        })
+                        .map_err(|e| copied_edge_missing(e, src, f))?
                     }
                     _ => false,
                 };
@@ -30432,7 +30476,8 @@ fn replay_planned(
                         // A copy is congruent to the original: the radius it was reduced to first.
                         (FeatureKind::Fillet { turn, .. }, Some(used)) => {
                             let used: Vec<f64> = idx.iter().map(|i| used.get(*i).copied().unwrap_or(r)).collect();
-                            mb.traced().then(kernel::fillet_each(&mb.body, &moved, &used, turn.kernel())?)
+                            mb.traced()
+                                .then(kernel::fillet_each(&mb.body, &moved, &used, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
                         }
                         // A copy of a fillet with per-edge radii pairs each copied edge with its radius.
                         (FeatureKind::Fillet { turn, .. }, None) if each_r.is_some() => {
@@ -30447,13 +30492,15 @@ fn replay_planned(
                                 )));
                             }
                             let used: Vec<f64> = idx.iter().map(|i| all.get(*i).copied().unwrap_or(r)).collect();
-                            mb.traced().then(kernel::fillet_each(&mb.body, &moved, &used, turn.kernel())?)
+                            mb.traced()
+                                .then(kernel::fillet_each(&mb.body, &moved, &used, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
                         }
                         // Otherwise the copy is the same blend, with its type, fit, corners and
                         // setbacks, at the copied edges (#16912): a curvature or spline fillet's
                         // copy was a constant-radius round. Its notes are the original's.
                         _ => {
-                            let (nb, from, _, _) = blend_raw(vals, &moved_blend(src, m), &mb, &moved, r, &mut None)?;
+                            let (nb, from, _, _) =
+                                blend_raw(vals, &moved_blend(src, m), &mb, &moved, r, &mut None).map_err(|e| copied_edge_missing(e, src, f))?;
                             // A copy blends edges the pattern's own copies made: named after the
                             // body so far.
                             from.then(nb)
@@ -31377,11 +31424,13 @@ mod model_cache;
 mod more;
 pub use cable_body::{installation_now, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
-pub use more::align_motion;
+pub use more::{align_motion, edge_flange_cut_salt};
 #[path = "eval_ancestry.rs"]
 mod ancestry;
 #[path = "eval_cell_grid.rs"]
 pub mod cell_grid;
+#[path = "eval_edit_face.rs"]
+mod edit_face;
 #[path = "eval_form_offset.rs"]
 mod form_offset;
 #[path = "eval_frame.rs"]
@@ -34047,6 +34096,7 @@ fn eval_feature_kind(
         | FeatureKind::SurfaceRuled { .. }
         | FeatureKind::SurfaceUntrim { .. } => surface::eval(doc, vals, f, st, warning),
         FeatureKind::SurfaceRebuild { .. } => net_edit::eval(vals, f, st, warning),
+        FeatureKind::EditFace { .. } => edit_face::eval(f, st, warning),
         FeatureKind::Emboss { .. }
         | FeatureKind::Rib { .. }
         | FeatureKind::ReplaceFace { .. }

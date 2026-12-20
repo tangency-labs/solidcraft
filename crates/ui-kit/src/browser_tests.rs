@@ -1159,6 +1159,31 @@ fn a_badge_after_a_cut_off_name_stays_clear_of_the_count() {
     }
 }
 
+/// A short name beside a longer secondary text ("Mount   Bracket left:1 – Bracket right:1") shows it
+/// whole when the row has room for both; a long name still keeps most of the row, and the
+/// secondary text is then cut to its share.
+#[test]
+fn a_short_name_leaves_its_room_to_the_secondary_text() {
+    let ctx = egui::Context::default();
+    let secondary = "Bracket left:1 – Bracket right:1";
+    for (label, whole) in [("Mount", true), ("A very long joint name that needs the row", false)] {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 100.0))), ..Default::default() };
+        let out = crate::test_support::raw_frame(&ctx, input, |ui| {
+            ui.set_width(300.0);
+            tree_row(ui, ui.scope_id().with(label), &Row { label, name: true, secondary, eye: Some(true), ..Default::default() });
+        });
+        let elided = out
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with("Bracket") => Some(text.galley.elided),
+                _ => None,
+            })
+            .expect("the secondary text is drawn");
+        assert_eq!(!elided, whole, "{label}: the secondary text is whole only when the name leaves room for it");
+    }
+}
+
 /// #31170: a row with both a warning and a hidden folder says both in its tooltip.
 #[test]
 fn a_rows_status_tooltip_keeps_the_note_about_its_hidden_folder() {
