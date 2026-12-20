@@ -2325,6 +2325,26 @@ pub fn join_profile_pieces(pieces: &[Curve]) -> Result<Curve> {
     })
 }
 
+/// Rational Bézier pieces of any degrees (each its homogeneous control points), end to end, as
+/// the one B-spline they are, exactly (the kernel's
+/// `sweep::loft_sections::runs::joined_any_degree`): each raised to the highest degree, then
+/// joined as [`join_profile_pieces`] joins pieces of one degree. A loft section's matched piece
+/// that runs across several drawn spans so becomes one curve.
+///
+/// # Errors
+/// [`Error::Argument`] for no pieces, a piece of no degree or too high a degree, a weight that
+/// is not positive and finite, a joint whose weights do not meet at a positive finite ratio, or
+/// a piece left with no knot span of its own (a short piece after a very long one).
+pub fn join_loft_piece_parts(pieces: &[Vec<[f64; 4]>]) -> Result<Curve> {
+    let c = solidcore::sweep::loft_sections::runs::joined_any_degree(pieces)
+        .map_err(argument_or_status)?;
+    Ok(Curve::Nurbs {
+        degree: c.degree,
+        points: c.points,
+        knots: c.knots,
+    })
+}
+
 /// Every column of loft section curves (`columns[k][s]`, curve `k` of section `s`) on one degree
 /// and one knot vector over `[0, 1]`, each curve the same curve; knots of different sections
 /// that nearly agree are shared (the kernel's `sweep::loft_sections::runs::unify_curves`).
