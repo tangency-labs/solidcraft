@@ -792,10 +792,13 @@ pub struct Brep {
 }
 
 /// Verified face-cache sync stamps for [`Brep`]; `Debug` hides internal stamp state just like
-/// [`GeometryWriteLog`].
+/// [`GeometryWriteLog`]. Boxed so `Brep` grows by one pointer, not by the stamp array.
 #[derive(Default, Clone, PartialEq, Eq)]
-struct FaceCacheSyncTracker {
-    stamps: Option<[Stamp; 5]>,
+struct FaceCacheSyncTracker(Option<Box<FaceCacheSync>>);
+
+#[derive(Clone, PartialEq, Eq)]
+struct FaceCacheSync {
+    stamps: [Stamp; 5],
     faces: [Option<FaceId>; 2],
 }
 
@@ -1014,8 +1017,9 @@ impl Brep {
     /// synchronized with the current authoritative use arenas.
     #[must_use]
     pub(crate) fn is_face_cache_synced(&self, face: FaceId) -> bool {
-        self.synced_face_caches.stamps == Some(self.face_cache_sync_stamps())
-            && self.synced_face_caches.faces.contains(&Some(face))
+        self.synced_face_caches.0.as_deref().is_some_and(|sync| {
+            sync.stamps == self.face_cache_sync_stamps() && sync.faces.contains(&Some(face))
+        })
     }
 
     /// Records that `primary` (and optional `secondary`, e.g. a split face) have completely
@@ -1023,10 +1027,16 @@ impl Brep {
     /// authoritative arena write stamps.
     pub(crate) fn mark_faces_cache_synced(&mut self, primary: FaceId, secondary: Option<FaceId>) {
         let stamps = self.face_cache_sync_stamps();
-        *self.synced_face_caches = FaceCacheSyncTracker {
-            stamps: Some(stamps),
-            faces: [Some(primary), secondary],
-        };
+        let faces = [Some(primary), secondary];
+        match self.synced_face_caches.0.as_deref_mut() {
+            Some(sync) => {
+                sync.stamps = stamps;
+                sync.faces = faces;
+            }
+            None => {
+                self.synced_face_caches.0 = Some(Box::new(FaceCacheSync { stamps, faces }));
+            }
+        }
     }
 
     /// (not upstream) The stamps of every field (see [`stamped`]). Two readings are

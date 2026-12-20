@@ -8272,7 +8272,7 @@ fn coplanar_pocket_with_narrow_gap_cuts_cleanly_across_record_roundtrip() {
     let (rec2, _) = b2.to_record().unwrap();
     let (b1_rt, _) = Body::from_record(&rec1, true).unwrap();
     let (b2_rt, _) = Body::from_record(&rec2, true).unwrap();
-    for (name, a, b) in vec![
+    for (name, a, b) in [
         ("native_native", b1.copy().unwrap(), b2.copy().unwrap()),
         ("rt_native", b1_rt.copy().unwrap(), b2.copy().unwrap()),
         ("native_rt", b1.copy().unwrap(), b2_rt.copy().unwrap()),
