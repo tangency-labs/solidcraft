@@ -10982,45 +10982,75 @@ fn a_chamfer_pattern_placed_before_its_chamfer_still_skips_copies_whose_edges_do
     }
 }
 
-/// A Pattern placed before a chamfer whose pick lies on no edge (2 mm inside the first slot, off
-/// its top edge: the chamfer itself takes the nearest edge and warns) cannot check its copies
-/// against anything. Even at the slots' own 16 mm pitch the copies are skipped and named, not cut
-/// on the edges nearest their picks: only the chamfer's own cut is made.
-#[test]
-fn a_chamfer_pattern_placed_before_a_chamfer_picked_off_its_edges_skips_the_copies() {
+/// The plate of [`slotted_plate_with_a_chamfered_slot`] with `Off`, a 1 mm chamfer picked 2 mm
+/// inside the first slot, off its top edge (it takes the nearest edge and warns), and `copy`
+/// (a Pattern or Mirror of `Off`) put ahead of it in the timeline. Returns the session, the plate's
+/// volume without the chamfer and the copying feature's result warning.
+fn copies_ahead_of_an_off_edge_chamfer(other_slot: bool, copy: (&str, Value)) -> (Session, f64, String) {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length":120,"width":80,"height":4,"corner":[0,0,0]}));
-    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Slot"}));
-    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[8,10],"p1":[16,18]}));
-    run(&mut s, "sketch.finish", json!({}));
-    run(&mut s, "solid.extrude", json!({"sketch":"Slot","profiles":[0],"distance":4,"operation":"cut","name":"Cut"}));
-    run(
-        &mut s,
-        "solid.pattern.rectangular",
-        json!({"features":["Cut"],"dir1":[1,0,0],"count1":6,"spacing1":16,"dir2":[0,1,0],"count2":3,"spacing2":22}),
-    );
+    let slots: &[(&str, [[i32; 2]; 2])] =
+        if other_slot { &[("Slot", [[8, 10], [16, 18]]), ("Other", [[104, 10], [112, 18]])] } else { &[("Slot", [[8, 10], [16, 18]])] };
+    for (name, [p0, p1]) in slots {
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":name}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0":p0,"p1":p1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch":name,"profiles":[0],"distance":4,"operation":"cut","name":format!("{name} cut")}));
+    }
+    if !other_slot {
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"features":["Slot cut"],"dir1":[1,0,0],"count1":6,"spacing1":16,"dir2":[0,1,0],"count2":3,"spacing2":22}),
+        );
+    } else {
+        run(&mut s, "construct.plane.offset", json!({"base":"YZ","offset":60,"name":"Mid"}));
+    }
     let plate = volume(&mut s);
     let off = run(&mut s, "solid.chamfer", json!({"edges":[[12,12,4]],"distance":1,"name":"Off"}));
     assert!(off["warning"].as_str().is_some_and(|w| w.contains("a pick is not on an edge")), "{off}");
-    let chamfered = volume(&mut s);
-    assert!((plate - chamfered - 4.0).abs() < 1e-8, "one 1 mm chamfer along an 8 mm edge");
+    assert!((plate - volume(&mut s) - 4.0).abs() < 1e-8, "one 1 mm chamfer along an 8 mm edge");
     let at = s.doc.features.iter().position(|f| f.name == "Off").unwrap();
     run(&mut s, "timeline.rollback", json!({"position": at}));
-    run(&mut s, "solid.pattern.rectangular", json!({"features":["Off"],"dir1":[1,0,0],"count1":3,"spacing1":16,"name":"Copies"}));
+    run(&mut s, copy.0, copy.1);
     run(&mut s, "timeline.rollback", json!({}));
     let copies = s.doc.find_feature("Copies").unwrap().id;
     let off = s.doc.find_feature("Off").unwrap().id;
     assert!(
         s.doc.features.iter().position(|f| f.id == copies) < s.doc.features.iter().position(|f| f.id == off),
-        "the pattern is ahead of its chamfer"
+        "the copies are ahead of their chamfer"
     );
     let result = s.model.result(copies).unwrap();
     assert!(result.error.is_none(), "{:?}", result.error);
     let warning = result.warning.clone().unwrap_or_default();
+    (s, plate, warning)
+}
+
+/// A Pattern placed before a chamfer whose pick lies on no edge cannot check its copies against
+/// anything. At the slots' own 16 mm pitch its copies are cut on the edges nearest their picks, as
+/// before, so no geometry is lost, and the Pattern's row names each copy that could not be checked.
+#[test]
+fn a_chamfer_pattern_placed_before_a_chamfer_picked_off_its_edges_warns_its_copies_were_not_checked() {
+    let (mut s, plate, warning) = copies_ahead_of_an_off_edge_chamfer(
+        false,
+        ("solid.pattern.rectangular", json!({"features":["Off"],"dir1":[1,0,0],"count1":3,"spacing1":16,"name":"Copies"})),
+    );
     for copy in [2, 3] {
-        assert!(warning.contains(&format!("Off copy {copy} skipped: its edges could not be checked")), "{warning}");
+        assert!(warning.contains(&format!("Off copy {copy}: its edges could not be checked")), "{warning}");
     }
-    assert!((volume(&mut s) - chamfered).abs() < 1e-8, "only the chamfer's own cut is made");
+    assert!(!warning.contains("skipped"), "{warning}");
+    assert!((volume(&mut s) - (plate - 3.0 * 4.0)).abs() < 1e-8, "three congruent chamfers");
+}
+
+/// A Mirror placed before such a chamfer builds its mirrored chamfer on the nearest edges, as
+/// before, with the same warning, and is never refused as a mirror whose edges are missing.
+#[test]
+fn a_mirror_placed_before_a_chamfer_picked_off_its_edges_warns_its_copy_was_not_checked() {
+    let (mut s, plate, warning) =
+        copies_ahead_of_an_off_edge_chamfer(true, ("solid.mirror", json!({"features":["Off"],"plane":"Mid","name":"Copies"})));
+    assert!(warning.contains("Off copy ") && warning.contains(": its edges could not be checked"), "{warning}");
+    assert!(!warning.contains("skipped"), "{warning}");
+    assert!((volume(&mut s) - (plate - 2.0 * 4.0)).abs() < 1e-8, "two congruent chamfers");
 }
 
 /// A Mirror of a chamfer has no original of its own to keep: when its mirrored picks land on a slot

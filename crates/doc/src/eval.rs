@@ -30511,8 +30511,8 @@ fn replay_planned(
                     // or failed) is checked against the model before it in the timeline, else
                     // against the copies' own inputs: a pick that lies on an edge there (within
                     // the copied-edge tolerance) is checked as a seed's is. A copy with a pick that
-                    // does not lie on an edge there cannot be checked: it is skipped with a warning,
-                    // never blended on whatever edges are nearest.
+                    // does not lie on an edge there cannot be checked: it is blended on the nearest
+                    // edges, as main blends it, and named in a warning.
                     let (seed_state, exact) = match inputs.history.seed_inputs(vals, src) {
                         Some((_, before, _)) => (before, true),
                         None => (inputs.before(sources, src).unwrap_or(&*st), false),
@@ -30550,8 +30550,8 @@ fn replay_planned(
                         for i in idx {
                             let copy_pick = *moved_all.get(*i).ok_or_else(|| DocError::Invalid("missing blend copy pick".into()))?;
                             let Some(Some((source, se, sd, sg))) = seed_picks.get(*i) else {
-                                // A pick that could not be checked: the copy is skipped, not
-                                // blended on the nearest edges.
+                                // A pick that could not be checked: with a seed the copy is
+                                // skipped; without one it is blended as before, with a warning.
                                 if seed_exact {
                                     missing = true;
                                 } else {
@@ -30608,13 +30608,15 @@ fn replay_planned(
                         }
                     }
                 }
-                if missing || unchecked {
+                if missing {
                     if first_missing.is_none() {
                         first_missing = moved_all.first().copied();
                     }
-                    let why = if missing { "copied edges do not match" } else { "its edges could not be checked" };
-                    append_warning(warning, format!("{} copy {} skipped: {why}", src.name, placement.slot.number));
+                    append_warning(warning, format!("{} copy {} skipped: copied edges do not match", src.name, placement.slot.number));
                     continue;
+                }
+                if unchecked {
+                    append_warning(warning, format!("{} copy {}: its edges could not be checked", src.name, placement.slot.number));
                 }
                 approved.push((placement, each, moved_all, groups));
             }
