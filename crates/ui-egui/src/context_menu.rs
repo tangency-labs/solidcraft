@@ -358,6 +358,9 @@ pub struct MenuState {
     /// The model line under the cursor when the sheet's menu opened: its view and the body that
     /// drew it, which Hide in This View leaves out of that view (#22107).
     pub drawing_line: Option<(u64, solidcraft_engine::drawing_view::Shown)>,
+    /// The parts list under the cursor when the sheet's menu opened. A table is not one of the
+    /// selection's objects, so the menu is the list's, and Renumber numbers that list (#22861).
+    pub(crate) parts_list: Option<u64>,
     /// The title block text cell under the cursor when the sheet's menu opened: its sheet, its name
     /// and whether it shows a logo, for Logo... and Remove Logo (#19031).
     pub(crate) title_cell: Option<(u64, String, bool)>,
@@ -1276,7 +1279,13 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
     use solidcraft_engine::doc::ids::encode;
     let mut v = Vec::new();
     let drawing = app.session.drawing("drawing.inspect").ok();
-    let chosen = crate::drawing_workspace::selected_objects(app);
+    // On a parts list the menu is the list's: Renumber numbers it, and the selection's rows stay out.
+    let list = app.menu.parts_list.filter(|_| drawing.is_some());
+    if let Some(table) = list {
+        v.push(cmd(app, "drawing.parts_list.renumber", "Renumber").with(json!({"table": encode(table)})));
+        v.push(Item::sep());
+    }
+    let chosen = if list.is_some() { Vec::new() } else { crate::drawing_workspace::selected_objects(app) };
     if let ([one], Some(drawing)) = (&chosen[..], drawing) {
         let object = json!({"object": encode(*one)});
         if drawing.view(*one).is_some() {
@@ -1543,6 +1552,11 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         }
         if matches!(sel, [Sel::Face { .. }]) {
             v.push(cmd(app, "solid.transform_face", "Transform Face"));
+        }
+        // Convert to freeform, asked for: the face's control net opens in Form mode (Edit Face),
+        // an analytic face on its exact NURBS form. Never done without this pick.
+        if matches!(sel, [Sel::Face { .. }]) {
+            v.push(cmd(app, "form.edit_face", "Convert to Freeform").on(app.session.forms_prototype.is_none()));
         }
         v.push(cmd(app, "solid.shell", "Shell"));
         v.push(cmd(app, "solid.dome", "Dome"));
@@ -3659,9 +3673,11 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             _ => false,
         };
         let line = if over_view { crate::drawing_sheet_page::line_under(app, at) } else { None };
+        let list = crate::drawing_sheet_page::parts_list_under(app);
         let cell = title_cell_under(app, at);
         open_on_sheet(app, at, held, under);
         app.menu.drawing_line = line;
+        app.menu.parts_list = list;
         app.menu.title_cell = cell;
         return;
     }
@@ -3782,6 +3798,7 @@ pub(crate) fn open_on_sheet(app: &mut SolveApp, at: Pos2, held: crate::tool_modi
     app.menu.profile_sketch = None;
     app.menu.plane = None;
     app.menu.drawing_line = None;
+    app.menu.parts_list = None;
     app.menu.title_cell = None;
     crate::select_other::close(app);
     if let Some(sel) = under {

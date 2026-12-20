@@ -1,0 +1,1 @@
+offset: preserve transverse spline-wall crossings and certify shared rows through cap continuation
