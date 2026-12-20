@@ -76,7 +76,13 @@ pub(crate) fn skinned_surface_closed(
             .collect()
     });
     // (the open parameters are not used: the closed chain has its own)
-    prepared(&mut curves, None, maps.as_deref_mut(), &mut Vec::new(), true)?;
+    prepared(
+        &mut curves,
+        None,
+        maps.as_deref_mut(),
+        &mut Vec::new(),
+        true,
+    )?;
     let skin = closed_skin(&curves)?;
     Ok((BSplineSurface::from_gw_nurb(&skin), maps))
 }
@@ -86,7 +92,10 @@ fn closed_skin(curves: &[Curve]) -> Result<Surface> {
     let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
     let first = curves.first().ok_or_else(|| bad("no sections"))?;
     let (nc, pc, uc) = (first.n(), first.degree(), first.knots().to_vec());
-    if curves.iter().any(|c| c.n() != nc || c.cpts().len() != nc + 1) {
+    if curves
+        .iter()
+        .any(|c| c.n() != nc || c.cpts().len() != nc + 1)
+    {
         return Err(bad("the sections are not compatible"));
     }
     let rational = first.is_rational();
@@ -95,8 +104,7 @@ fn closed_skin(curves: &[Curve]) -> Result<Surface> {
     let mut chain: Vec<Vec<CPoint>> = curves.iter().map(|c| c.cpts().to_vec()).collect();
     chain.push(first.cpts().to_vec());
     let breaks = interp_params(&chain, ParamMethod::ChordLength, DataDir::U)?;
-    if breaks.len() != curves.len() + 1
-        || breaks.windows(2).any(|w| !matches!(w, [a, b] if b > a))
+    if breaks.len() != curves.len() + 1 || breaks.windows(2).any(|w| !matches!(w, [a, b] if b > a))
     {
         return Err(bad(
             "two neighbouring sections of the closed loft coincide: no parameter step between them",
@@ -120,7 +128,8 @@ fn closed_skin(curves: &[Curve]) -> Result<Surface> {
             .ok_or_else(|| bad("the sections are not compatible"))?;
         let mut fitted = operator.fit(&column)?;
         // The clamped form's end rows are the seam's value, equal to rounding: made equal.
-        if let (Some(&seam), Some(last)) = (fitted.first(), fitted.last_mut()) {
+        let seam = fitted.first().copied();
+        if let (Some(seam), Some(last)) = (seam, fitted.last_mut()) {
             *last = seam;
         }
         if fitted.len() != rows {
