@@ -1706,6 +1706,8 @@ fn a_cut_that_takes_a_whole_body_away_says_so() {
                 bodies: Vec::new(),
                 combine: false,
                 placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
             },
             Some("Mirrored"),
         )
@@ -1746,6 +1748,7 @@ fn a_cut_that_takes_a_whole_body_away_says_so() {
                 occurrences: Vec::new(),
                 seeds: Vec::new(),
                 join: false,
+                assembly: false,
                 blend_copies_together: false,
             },
             Some("Patterned"),
@@ -3199,6 +3202,7 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
                 occurrences: Vec::new(),
                 seeds: Vec::new(),
                 join: false,
+                assembly: false,
                 blend_copies_together: false,
             },
             None,
@@ -3213,6 +3217,8 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
                 bodies: vec!["Seed (2)".into()],
                 combine: false,
                 placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
             },
             None,
         )
@@ -3286,6 +3292,7 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
                 occurrences: Vec::new(),
                 seeds: Vec::new(),
                 join: true,
+                assembly: false,
                 blend_copies_together: false,
             },
             None,
@@ -3313,6 +3320,8 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
                 bodies: vec!["A".into()],
                 combine: true,
                 placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
             },
             None,
         )
@@ -3329,6 +3338,8 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
                 bodies: vec!["A".into(), "B".into()],
                 combine: true,
                 placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
             },
             None,
         )
@@ -3388,6 +3399,7 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
                 blend_copies_together: false,
                 body_name_template: None,
                 body_name_start: None,
+                assembly: false,
             },
             None,
         )
@@ -3402,6 +3414,8 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
                 bodies: vec!["Seed (2)".into(), "Seed (3)".into()],
                 combine: false,
                 placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
             },
             None,
         )
@@ -3467,6 +3481,8 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
                 bodies: vec!["A".into(), "B".into()],
                 combine: true,
                 placements: Vec::new(),
+                components: Vec::new(),
+                occurrences: Vec::new(),
             },
             None,
         )
@@ -3620,6 +3636,8 @@ fn copies_of_a_join_that_lands_apart_say_the_body_is_in_pieces() {
         bodies: Vec::new(),
         combine: false,
         placements: Vec::new(),
+        components: Vec::new(),
+        occurrences: Vec::new(),
     };
     let pattern = |tab: u64, along: Vec3, spacing: f64| FeatureKind::Pattern {
         body_name_template: None,
@@ -3656,6 +3674,7 @@ fn copies_of_a_join_that_lands_apart_say_the_body_is_in_pieces() {
         seeds: Vec::new(),
         join: false,
         blend_copies_together: false,
+        assembly: false,
     };
     let apart = "the joined piece doesn't touch `Body1`, so `Body1` is now in 2 separate pieces";
     let hint = " (New Body makes it a body of its own)";
@@ -5862,6 +5881,8 @@ fn transform_face_mirror_replays_the_resolved_pick_and_reflects_the_pivot_and_tu
             bodies: vec![],
             combine: false,
             placements: vec![],
+            components: Vec::new(),
+            occurrences: Vec::new(),
         },
         None,
     )
@@ -7676,6 +7697,8 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                 bodies: vec!["BodyB".into()],
                 combine: false,
                 placements: vec![vec![occ_b]],
+                components: Vec::new(),
+                occurrences: Vec::new(),
             },
             Some("MirrorPre"),
         )
@@ -7718,6 +7741,7 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
                 occurrences: Vec::new(),
                 seeds: Vec::new(),
                 join: false,
+                assembly: false,
                 blend_copies_together: false,
             },
             Some("PatternPre"),
@@ -9288,11 +9312,20 @@ pub(crate) mod copy_lineage {
             seeds: Vec::new(),
             join,
             blend_copies_together: false,
+            assembly: false,
         }
     }
 
     fn mirror(bodies: Vec<BodyName>, combine: bool) -> FeatureKind {
-        FeatureKind::Mirror { features: Vec::new(), plane: PlaneRef::Origin { name: "YZ".into() }, bodies, combine, placements: Vec::new() }
+        FeatureKind::Mirror {
+            features: Vec::new(),
+            plane: PlaneRef::Origin { name: "YZ".into() },
+            bodies,
+            combine,
+            placements: Vec::new(),
+            components: Vec::new(),
+            occurrences: Vec::new(),
+        }
     }
 
     fn moved(bodies: Vec<BodyName>, copy: bool) -> FeatureKind {

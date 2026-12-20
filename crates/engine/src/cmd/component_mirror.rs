@@ -168,11 +168,27 @@ pub(crate) fn mirror(s: &mut Session, p: &Value, cmd: &str, frame: u64) -> Resul
             feature,
         });
     }
+    // Copies that follow belong to a Mirror feature, as a Pattern's copies to the Pattern (#21316).
+    let feature = if follow && !mirrored.is_empty() {
+        let kind = FeatureKind::Mirror {
+            features: Vec::new(),
+            plane,
+            bodies: Vec::new(),
+            combine: false,
+            placements: Vec::new(),
+            components: mirrored.iter().map(|m| m.source).collect(),
+            occurrences: mirrored.iter().map(|m| m.occurrence).collect(),
+        };
+        super::super::features::add_feature_local(s, p, kind)?["feature"].as_u64()
+    } else {
+        None
+    };
     s.refresh();
     if let Some(e) = mirrored.iter().filter_map(|m| m.feature).find_map(|f| s.model.result(f).and_then(|r| r.error.clone())) {
         return Err(EngineError::Other(e));
     }
-    let reply = MirrorComponentsResult { occurrences: mirrored.iter().map(|m| m.occurrence).collect(), mirrored, param_warnings: Vec::new() };
+    let reply =
+        MirrorComponentsResult { occurrences: mirrored.iter().map(|m| m.occurrence).collect(), mirrored, feature, param_warnings: Vec::new() };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
 }
 
@@ -217,7 +233,15 @@ fn opposite_hand(
         name = format!("{part} (mirror {k})");
     }
     let id = s.doc_mut().add_component(Some(&name), parent)?;
-    let kind = FeatureKind::Mirror { features: Vec::new(), plane: PlaneRef::Custom { plane: mid }, bodies, combine: false, placements: Vec::new() };
+    let kind = FeatureKind::Mirror {
+        features: Vec::new(),
+        plane: PlaneRef::Custom { plane: mid },
+        bodies,
+        combine: false,
+        placements: Vec::new(),
+        components: Vec::new(),
+        occurrences: Vec::new(),
+    };
     let doc = s.doc_mut();
     let feature = doc.add_feature(kind, None)?;
     if let Some(f) = doc.feature_mut(feature) {

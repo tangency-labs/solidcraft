@@ -614,7 +614,15 @@ impl Builder {
                 let origin = apply(&self.frame, resolved_vec(p.get("plane"), Some("origin")).ok_or_else(|| format!("{name}: no mirror plane"))?);
                 let normal = rotate(&self.frame, resolved_vec(p.get("plane"), Some("normal")).ok_or_else(|| format!("{name}: no mirror plane"))?);
                 let plane = Plane::from_normal(origin, normal).ok_or_else(|| format!("{name}: a degenerate mirror plane"))?;
-                FeatureKind::Mirror { features, plane: PlaneRef::Custom { plane }, bodies: Vec::new(), combine: false, placements: Vec::new() }
+                FeatureKind::Mirror {
+                    features,
+                    plane: PlaneRef::Custom { plane },
+                    bodies: Vec::new(),
+                    combine: false,
+                    placements: Vec::new(),
+                    components: Vec::new(),
+                    occurrences: Vec::new(),
+                }
             }
             Some("linear") if p.get("second").is_none_or(Value::is_null) => {
                 let (count, spacing) = run(p.pointer("/first/run"), "spacing")?;
@@ -654,6 +662,7 @@ impl Builder {
                     occurrences: Vec::new(),
                     seeds: Vec::new(),
                     join: false,
+                    assembly: false,
                     // made now, so nothing saved before picks its faces: the copies' blends go together (#27889)
                     blend_copies_together: true,
                 }
@@ -707,6 +716,7 @@ impl Builder {
                     occurrences: Vec::new(),
                     seeds: Vec::new(),
                     join: false,
+                    assembly: false,
                     // made now, so nothing saved before picks its faces: the copies' blends go together (#27889)
                     blend_copies_together: true,
                 }

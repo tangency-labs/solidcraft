@@ -271,6 +271,7 @@ fn component_pattern(comps: usize, count: usize) -> Document {
         seeds: Vec::new(),
         join: false,
         blend_copies_together: false,
+        assembly: false,
     };
     doc.add_feature(kind, Some("Copies")).unwrap_or_else(|e| panic!("{e}"));
     doc
@@ -359,6 +360,7 @@ fn an_inactive_pattern_placement_does_not_count() {
             occurrences: vec![copy],
             seeds: Vec::new(),
             join: false,
+            assembly: false,
             blend_copies_together: false,
         };
         let pattern = doc.add_feature(kind, Some("Copies")).unwrap_or_else(|e| panic!("{e}"));
@@ -474,6 +476,7 @@ fn placed_pattern(comps: usize, count: usize) -> Document {
         seeds: Vec::new(),
         join: false,
         blend_copies_together: false,
+        assembly: false,
     };
     doc.add_feature(kind, Some("Copies")).unwrap_or_else(|e| panic!("{e}"));
     doc

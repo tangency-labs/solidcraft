@@ -6009,6 +6009,7 @@ mod tests {
                     occurrences: vec![inactive],
                     seeds: Vec::new(),
                     join: false,
+                    assembly: false,
                     blend_copies_together: false,
                 },
                 Some("Copies"),

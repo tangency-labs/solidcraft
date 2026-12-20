@@ -883,6 +883,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             occurrences: _,
             seeds: _,
             join: _,
+            assembly: _,
             blend_copies_together: _,
         } => {
             if !no_attachments(f) || !pat_components.is_empty() || doc.is_component_pattern(f.id) || !placements.is_empty() {
@@ -897,8 +898,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 local_replayed_features(doc, components, f, before, after, features)
             }
         }
-        FeatureKind::Mirror { features, plane, bodies, combine: _, placements } => {
-            if !no_attachments(f) || !placements.is_empty() || !local_plane(plane, 0) {
+        FeatureKind::Mirror { features, plane, bodies, placements, components: mirrored, .. } => {
+            if !no_attachments(f) || !placements.is_empty() || !mirrored.is_empty() || !local_plane(plane, 0) {
                 return false;
             }
             if !bodies.is_empty() {
