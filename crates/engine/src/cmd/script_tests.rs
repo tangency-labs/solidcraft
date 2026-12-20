@@ -321,6 +321,21 @@ fn a_surface_change_on_a_moved_sheet_replays_with_its_stored_points() {
     assert_eq!(area(&mut s), area(&mut t));
 }
 
+/// A Surface Offset made with corners extended (the new default, #32027) keeps them through a
+/// command script: the step says `"corners": "extended"`, and the replay joins the block's top
+/// and side by +5 into one sheet of (105 + 25) · 60 = 7800 mm², not apart's 7200.
+#[test]
+fn a_surface_offset_keeps_its_extended_corners_through_a_script() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 20, "body_name": "Block"}));
+    run(&mut s, "surface.offset", json!({"faces": [[50, 30, 20], [100, 30, 10]], "distance": 5, "body": "Block", "body_name": "Joined"}));
+    let script = script(&mut s);
+    assert!(script.to_string().contains(r#""corners":"extended""#), "{script:#}");
+    let mut t = replay(&script);
+    let area = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Joined"]}))["total"]["area_mm2"].as_f64().unwrap();
+    assert!((area(&mut t) - 7800.0).abs() < 1e-9, "{}", area(&mut t));
+}
+
 #[test]
 fn omitted_print_faces_are_reported_without_changing_the_design() {
     let mut s = Session::default();
@@ -396,6 +411,67 @@ fn a_design_that_moved_off_its_active_row_keeps_the_table_and_reports_the_row() 
     ours.3 = None;
     assert_eq!(theirs, ours);
     same(&mut s, &mut t);
+}
+
+/// What no script step makes is named in `omitted`, not dropped without a word.
+#[test]
+fn what_no_step_makes_is_listed_as_left_out() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+    run(&mut s, "drawing.create", json!({}));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "note.add", json!({"text": "deburr", "anchor": [0, 0, 10]}));
+    run(&mut s, "weld.create", json!({"weld_type": "fillet"}));
+    run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}));
+    run(&mut s, "body.collision", json!({"body": "Body1", "shape": "box"}));
+    run(&mut s, "body.edge_lines", json!({"body": "Body1", "show": false}));
+    let mut camera = solidcraft_viewport::Camera::default();
+    camera.set_view(solidcraft_viewport::StandardView::Right);
+    run(&mut s, "view.frame", json!({"set": "front", "camera": camera}));
+    run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20}));
+    // Stored data that no command here makes.
+    s.doc_mut().named_selections.push(solidcraft_doc::NamedSelection { name: "Top".into(), items: Vec::new(), generated: false });
+    s.doc_mut().plane_extents.insert(1, [0.0, 0.0, 10.0, 10.0]);
+    s.doc_mut().plugin_data.insert("acme.tool/state.json".into(), Vec::from(*b"{}").into());
+    s.doc_mut().bend_notes.push(solidcraft_doc::bend_notes::BendNote {
+        id: solidcraft_doc::ids::ObjectId::numbered(90),
+        component: 0,
+        face: solidcraft_doc::model_ref::ModelFace { body: "Body1".into(), origin_feature: 1, name: "F1:+z".into(), path: Vec::new() },
+        plane: None,
+        at: None,
+        hidden: false,
+    });
+    s.doc_mut().plugin_screens.insert(
+        "acme.screen".into(),
+        solidcraft_doc::config::ConfigFaceTarget {
+            body: "Body1".into(),
+            origin_feature: 1,
+            name: "F1:+z".into(),
+            point: cad_values::Vec3::new(0.0, 0.0, 10.0),
+            certificate: None,
+        },
+    );
+    s.doc_mut().file_materials.insert("Body1".into(), "Steel".into());
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    let omitted = r["omitted"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>();
+    for what in [
+        "drawings",
+        "notes (note.add)",
+        "model annotations",
+        "welds",
+        "named selections",
+        "spur gear settings (gear.edit)",
+        "collision shapes",
+        "edge display of bodies (body.edge_lines, body.triangle_edges)",
+        "construction plane sizes",
+        "the design's Front and Top",
+        "plugin data",
+        "bend notes (sheet.bend_notes.add)",
+        "live-canvas plugin screens (plugin.screen)",
+        "materials the imported files gave their bodies",
+    ] {
+        assert!(omitted.contains(&what), "`{what}` is not listed: {r}");
+    }
 }
 
 /// The export leaves the whole table out and says why, and the rest of the script replays

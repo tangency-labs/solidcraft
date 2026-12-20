@@ -157,6 +157,38 @@ fn round_past_a_thin_tilted_disc_side_builds() {
     }
 }
 
+/// #31988: a hole whose side runs along a pocket wall leaning 2e-6 into it over 4 mm, where the
+/// wall runs into an exact R1 round (a cylinder, as an extruded sketch arc is), cuts to a valid
+/// solid, as it does with the wall exactly parallel. The hole only shaves the 2e-6 lean off the
+/// pocket's side, so the volume is the block's less the pocket's and the hole's within it.
+#[test]
+fn a_hole_along_a_pocket_wall_leaning_a_hair_into_it_at_an_exact_round_cuts() {
+    let (r, block, height, inside) = (7.55, 30.0, 100.0, 21.5);
+    for lean in [0.0, 2e-6] {
+        let top = -r + lean;
+        let pocket = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(-r, -2.0), b: Vec2::new(top, 2.0) },
+                Seg2::Arc { center: Vec2::new(top - 1.0, 2.0), radius: 1.0, start: 0.0, sweep: PI / 2.0 },
+                Seg2::Line { a: Vec2::new(top - 1.0, 3.0), b: Vec2::new(-11.0, 3.0) },
+                Seg2::Line { a: Vec2::new(-11.0, 3.0), b: Vec2::new(-11.0, -2.0) },
+                Seg2::Line { a: Vec2::new(-11.0, -2.0), b: Vec2::new(-r, -2.0) },
+            ],
+        };
+        let h = block / 2.0;
+        let square = Loop2::polygon(&[Vec2::new(-h, -h), Vec2::new(h, -h), Vec2::new(h, h), Vec2::new(-h, h)]);
+        let section = Region2 { outer: square, holes: vec![pocket.reversed()] };
+        let body = extrude_planar_regions(&Plane::XY, &[section], -height / 2.0, height / 2.0).unwrap();
+        let hole = cylinder(Vec3::new(0.0, 16.0, 25.0), -Vec3::Y, r, 22.5).unwrap();
+        let cut = boolean(&body, &hole, BoolOp::Cut).unwrap_or_else(|e| panic!("lean {lean}: {e}")).unwrap();
+        assert!(cut.validity().is_empty(), "lean {lean}: {:?}", cut.validity());
+        let pocket_area = (11.0 - r) * 5.0 - (1.0 - PI / 4.0);
+        let want = block * block * height - pocket_area * height - PI * r * r * inside;
+        let m = measure(&cut).unwrap();
+        assert!(rel(m.volume, want) < 1e-6, "lean {lean}: {} vs {want}", m.volume);
+    }
+}
+
 #[test]
 fn box_fillet_cut_volume() {
     let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
@@ -4267,6 +4299,29 @@ fn a_stopped_job_does_not_decide_which_face_a_refusal_names() {
     assert_eq!(stopped.face, plain.face);
 }
 
+/// Points measured against a body's faces in one call stop with the job over them: stopped at
+/// the kernel's first checks the call is an error, never an answer with points left out, and
+/// with no stop it measures (5 above the top of a 10 mm box, and 3-4-5 off its far edge).
+#[test]
+fn points_measured_in_one_call_stop_with_the_job() {
+    let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let faces: Vec<usize> = (0..body.face_count()).collect();
+    let points = [[5.0, 5.0, 15.0], [13.0, 14.0, 5.0]];
+    let whole = body.closest_to_points(&faces, &points).unwrap();
+    let distances: Vec<f64> = whole.iter().map(|c| c.as_ref().unwrap().distance).collect();
+    assert!((distances[0] - 5.0).abs() < 1e-9 && (distances[1] - 5.0).abs() < 1e-9, "{distances:?}");
+    for checks in 1..=4 {
+        let (found, spent) = crate::within_polls(checks, || body.closest_to_points(&faces, &points));
+        let stopped = found.expect_err("a stopped call has no answer");
+        assert!(spent && stopped.to_string().contains("ancel"), "check {checks}: {stopped}");
+    }
+    let stop = crate::Stop::new();
+    stop.stop();
+    assert!(stop.within(|| body.closest_to_points(&faces, &points)).is_err());
+    let (found, spent) = crate::within_polls(u64::MAX, || body.closest_to_points(&faces, &points));
+    assert!(!spent && found.unwrap().iter().all(Option::is_some));
+}
+
 /// A boss R 5 standing 10 out of a 40 x 40 x 10 block (sunk 5 into it), its axis turned 0 to 3
 /// degrees off square to the block's top, its root rounded 1. Turned, the supports are a plane
 /// and a cylinder not square to it: a canal round, its spine an ellipse, whose net the
@@ -5646,6 +5701,31 @@ fn cylinder_cut_into_nearly_axial_extruded_wall_passes_decoded_check() {
     let expected_vol = slab_vol - seg_area * dy;
     let vol = body.volume_at(1e-6).unwrap();
     assert!((vol - expected_vol).abs() < 1e-3, "volume {vol} vs expected {expected_vol}");
+}
+
+/// solidcore's refusal to move faces keeps its cause, whatever its words, for a caller that
+/// advises by it (Parting Draft); another failure has none. (Crossing loops: the Parting Draft
+/// engine tests, from a real draft.)
+#[test]
+fn a_refusal_to_move_faces_keeps_its_cause() {
+    use solidcore_ops::error::{OffsetRefusal as Why, Unsoundness};
+    use solidcraft_kernel_api::OffsetCause as Cause;
+    let refused = |why| solidcraft_smlib::Error::Refused(solidcore_ops::Error::OffsetRefused { face: Some(4), why });
+    let cause = |why| call_error(&refused(why)).offset;
+    assert_eq!(cause(Why::FaceCloses { largest: 1.0 }), Some(Cause::FaceCloses));
+    assert_eq!(cause(Why::EdgeVanishes), Some(Cause::EdgeVanishes));
+    assert_eq!(cause(Why::LoopGapUncertified), Some(Cause::LoopGap));
+    assert_eq!(cause(Why::Unsound { what: Unsoundness::Check { failures: 2, first: None } }), Some(Cause::FailsCheck));
+    assert_eq!(cause(Why::Unsound { what: Unsoundness::NotManifoldSolid }), Some(Cause::NotManifold));
+    assert_eq!(cause(Why::SeamOpened), None);
+    let with_diagnostic = solidcraft_smlib::Error::RefusedWithDiagnostic {
+        refusal: solidcore_ops::Error::OffsetRefused { face: None, why: Why::EdgeVanishes },
+        diagnostic: "a diagnostic".into(),
+    };
+    assert_eq!(call_error(&with_diagnostic).offset, Some(Cause::EdgeVanishes));
+    assert_eq!(call_error(&solidcraft_smlib::Error::Refused(solidcore_ops::Error::Argument)).offset, None);
+    // The words are the library's own, as before.
+    assert_eq!(call_error(&refused(Why::EdgeVanishes)).words, refused(Why::EdgeVanishes).to_string());
 }
 
 /// #28696: a body revolved from one Bézier that leaves the axis square to it (a smooth nose)

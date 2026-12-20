@@ -166,6 +166,7 @@ impl Fixture {
             decimals: 2,
             override_text,
             tolerance: None,
+            role: Default::default(),
             last_good: None,
             from_model: None,
             text_height: None,
@@ -421,7 +422,7 @@ fn a_variable_fillets_end_arcs_read_their_radius_face_on() {
     // A centre mark on the R3 end, through the same reading.
     let mark = f.d.allocate_id(&mut f.ids).unwrap();
     let edge = f.edge([80.0, 0.0, 27.0], [80.0, 3.0, 30.0]);
-    f.d.add_centre_marks([Arc::new(CentreMark { id: mark, view: right, edge, overshoot_mm: 2.0 })]);
+    f.d.add_centre_marks([Arc::new(CentreMark { id: mark, view: right, edge, overshoot_mm: 2.0, end_overshoot_mm: None })]);
     f.d.validate().unwrap();
     let m = f.s.doc.resolve_centre_marks(&f.s.model, &f.d, &[mark]).unwrap().remove(0);
     assert_eq!(m.status, Status::Ok, "{m:?}");
