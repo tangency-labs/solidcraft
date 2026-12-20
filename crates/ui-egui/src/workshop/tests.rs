@@ -644,6 +644,7 @@ mod links {
         assert_eq!(p(r#""C:\Program Files\SolidCraft\solidcraft.exe" --open-url "%1""#), Some(PathBuf::from(r"C:\Program Files\SolidCraft\solidcraft.exe")));
         assert_eq!(p(r#"  "C:\a b\s.exe""#), Some(PathBuf::from(r"C:\a b\s.exe")));
         assert_eq!(p(r#"C:\Tools\solidcraft.exe --open-url "%1""#), Some(PathBuf::from(r"C:\Tools\solidcraft.exe")));
+        assert_eq!(register::open_command(Path::new(r"\\?\UNC\srv\share\s.exe")), r#""\\srv\share\s.exe" --open-url "%1""#);
         for junk in ["", "   ", r#""unterminated"#, r#""" --open-url"#] {
             assert_eq!(p(junk), None, "{junk:?}");
         }
@@ -732,7 +733,7 @@ mod links {
         let mut h = crate::scenario::Harness::new();
         h.app.workshop.links = Links::new(Box::new(fake.clone()), Some(PathBuf::from(EXE)));
         let ctx = egui::Context::default();
-        let mut draw = |h: &mut crate::scenario::Harness| {
+        let draw = |h: &mut crate::scenario::Harness| {
             ctx.run_ui(egui::RawInput::default(), |ui| crate::ui_kit::scope(ui, |ui| register::prefs_section(&mut h.app, ui))).drop_without_applying_deltas();
         };
         draw(&mut h);

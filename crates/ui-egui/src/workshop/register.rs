@@ -54,8 +54,11 @@ pub fn open_command(exe: &Path) -> String {
     format!("\"{}\" --open-url \"%1\"", plain(&exe.to_string_lossy()))
 }
 
-/// The path without Windows' `\\?\` long-path prefix.
+/// The path without Windows' `\\?\` long-path prefix (`\\?\UNC\server\share` is `\\server\share`).
 fn plain(path: &str) -> String {
+    if let Some(unc) = path.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}");
+    }
     path.strip_prefix(r"\\?\").unwrap_or(path).to_owned()
 }
 
@@ -139,9 +142,13 @@ impl LinkRegistry for NoRegistry {
 
 fn system() -> Box<dyn LinkRegistry> {
     #[cfg(windows)]
-    return Box::new(WindowsRegistry);
+    {
+        Box::new(WindowsRegistry)
+    }
     #[cfg(not(windows))]
-    Box::new(NoRegistry)
+    {
+        Box::new(NoRegistry)
+    }
 }
 
 /// The Preferences row's state: what the registry said when the page opened or after the last
@@ -219,6 +226,9 @@ impl Links {
 /// scheme.
 pub(crate) fn prefs_section(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !app.workshop.links.registry.supported() {
+        ui_kit::settings_section(ui, "workshop_links", tr!(app, "workshop.links_title"), |ui| {
+            ui_kit::settings_inline_note(ui, &tr!("workshop.links_package"));
+        });
         return;
     }
     let frame = ui.ctx().cumulative_frame_nr();
@@ -239,7 +249,7 @@ pub(crate) fn prefs_section(app: &mut SolveApp, ui: &mut egui::Ui) {
             ui_kit::settings_inline_note(ui, &tr!("workshop.links_ask", path = &path.display().to_string()));
             let (mut yes, mut no) = (false, false);
             ui.horizontal(|ui| {
-                yes = ui_kit::button(ui, tr!("ui.drawing_panel.yes"), ui_kit::Button::Normal).clicked();
+                yes = ui_kit::button(ui, tr!("ui.yes"), ui_kit::Button::Normal).clicked();
                 no = ui_kit::button(ui, tr!("ui.cancel"), ui_kit::Button::Normal).clicked();
             });
             if yes {

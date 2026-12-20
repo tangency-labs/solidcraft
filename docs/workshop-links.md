@@ -67,3 +67,7 @@ go to another program it asks before taking them over. Help › Open Workshop an
 Workshop open <https://workshop.solidcraft.io> in the browser. From a terminal,
 `solidcraft --open-url 'solidcraft://workshop/plugin/maker/gears'` does the same as clicking the
 button.
+
+To undo it, delete `HKCU\Software\Classes\solidcraft`; links then go to the machine-wide
+registration again, if there is one. A per-user MSI install owns that same key, so its repair or
+uninstall can replace or remove what the button wrote.
