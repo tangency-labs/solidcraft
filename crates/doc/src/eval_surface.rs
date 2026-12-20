@@ -472,7 +472,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target, picks_on_bodies } => {
+        FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, face, up_to, neighbours, stays_surface, extend_target, picks_on_bodies } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let mode = match mode {
@@ -486,7 +486,6 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 Some(a) => val(vals, a, Kind::Angle)?,
                 None => 0.0,
             };
-            let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle };
             if *extend_target && !matches!(up_to, Some(crate::ExtendTo::Body(_))) {
                 return Err(DocError::Invalid("only an extension up to a whole body grows the body it extends up to".into()));
             }
@@ -518,6 +517,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 Some(m) => edges.iter().map(|p| crate::apply_point(&m, p.0)).collect(),
                 None => crate::plain(edges),
             };
+            // A law strip's reference face is kept with its edges, in the sheet's frame.
+            let reference = face.map(|p| match into_sheet {
+                Some(m) => crate::apply_point(&m, p.0),
+                None => p.0,
+            });
+            let at = |limit| kernel::ExtendOptions { mode, limit, neighbours: *neighbours, angle, face: reference };
             let target = |name: &str| -> Result<(ModelBody, ModelBody, Option<crate::Mat>)> {
                 let own = st.body(name).cloned().ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
                 let placed = shown_from(doc, &mb, &own, false)?;
@@ -611,6 +616,21 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // Never silent: a tangent extension that bends with the surface says so.
             for said in notes.iter().filter_map(tangent_bends) {
                 append_warning(warning, said);
+            }
+            // A law strip off edges between two faces is a new body; the body it leaves is not
+            // changed (#35407). It is built in the sheet's frame, where the new body is kept only
+            // when that is the feature's own.
+            if notes.contains(&kernel::ExtendNote::StandsAlone) {
+                if from_feature(&mb)?.is_some() {
+                    return Err(DocError::Invalid(
+                        "not supported yet: a law strip off edges between two faces of a body placed apart from this feature's component".into(),
+                    ));
+                }
+                let made = Traced::step(out, &[&mb.traced()]);
+                let name = new_name(st, f, 0);
+                st.bodies.push(ModelBody::traced_new(name, made, f.id));
+                stays_a_surface(st, true);
+                return Ok(());
             }
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = ModelBody { sheet: mb.sheet || *stays_surface, ..ModelBody::new(mb.name, out, mb.feature) };

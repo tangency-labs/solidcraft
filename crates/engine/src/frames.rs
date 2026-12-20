@@ -259,8 +259,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // Its tool face and curves it reads in its own component, as the whole trim was taken.
         "surface.trim" => &[("keep", Picks), ("keep_with", Picks), ("plane", Plane), ("tool", ActiveTool), ("curves", ActiveTool)],
         // An extension grows its sheet in the sheet's own frame, as a trim cuts it (#32918): the
-        // edges go there, and what it runs up to is read from there (`K::UpTo`).
-        "surface.extend" => &[("edges", Picks), ("body", Body), ("up_to", UpTo)],
+        // edges go there, and what it runs up to is read from there (`K::UpTo`). A law strip's
+        // reference face goes with its edges.
+        "surface.extend" => &[("edges", Picks), ("face", Pick), ("body", Body), ("up_to", UpTo)],
         // A mirror keeps the placement its bodies were picked at (`cmd::features::placed_bodies`);
         // its plane is in the active component, where the copies go.
         "solid.mirror" => &[("plane", HerePlane)],

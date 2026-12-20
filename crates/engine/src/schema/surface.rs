@@ -565,6 +565,8 @@ pub struct SurfaceExtendParams {
     /// to. Default: 0 deg.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
+    #[serde(default)]
+    pub face: Option<ExtendFace>,
     // Kept as given: the handler reads its forms, with its messages.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "up_to_schema")]
@@ -584,6 +586,36 @@ pub struct SurfaceExtendParams {
     pub extend_target: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Law mode only: a point on the face beside the edges that the strip leaves (#35407). The
+/// handler says when it is given in another mode.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ExtendFace(pub solidcraft_kernel::api::record::Vec3);
+
+impl<'de> Deserialize<'de> for ExtendFace {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        params::vec3(&Value::deserialize(d)?)
+            .map(ExtendFace)
+            .ok_or_else(|| D::Error::custom(whole("`face` must be [x, y, z] on a face beside the edges")))
+    }
+}
+
+impl JsonSchema for ExtendFace {
+    fn schema_name() -> Cow<'static, str> {
+        "ExtendFace".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let mut schema = generator.subschema_for::<Point3>();
+        schema.insert(
+            "description".into(),
+            "Law mode only: a point in mm on the face beside the edges that the strip leaves, away from it, and whose surface the angle is measured from. It matters for edges between two faces (a solid's edges, a sheet's seams), whose strip is a new body. Default: the face beside the most picked edges.".into(),
+        );
+        schema
+    }
 }
 
 /// A point or a list of points, as the handler's `keep_points` reads `key`, with its message.
