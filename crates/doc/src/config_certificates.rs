@@ -537,10 +537,14 @@ impl ExactSketchCurves<'_> {
             let (Seg2::Line { a, b }, Seg2::Line { a: c, b: d }) = (*original, *generated) else { return false };
             let direction = b - a;
             let scale = direction.len().max((d - c).len()).max(1.);
-            if direction.len() <= 1e-12
-                || direction.cross(c - a).abs() > 1e-10 * scale * scale
-                || direction.cross(d - a).abs() > 1e-10 * scale * scale
-            {
+            let on_original = direction.cross(c - a).abs() <= 1e-10 * scale * scale && direction.cross(d - a).abs() <= 1e-10 * scale * scale;
+            // A profile merges lines that continue one another to within about 1e-6 rad
+            // (`solidcraft_sketch::merge_regions`), so the merged segment is a chord of lines the
+            // solver left a hair off straight: each line lies on it within that angle over its
+            // length, though the chord's far end lies off the line's own carrier (#35622).
+            let chord = d - c;
+            let on_chord = chord.cross(a - c).abs() <= 1e-6 * chord.len2() && chord.cross(b - c).abs() <= 1e-6 * chord.len2();
+            if direction.len() <= 1e-12 || !(on_original || on_chord) {
                 return false;
             }
             let (tc, td) = ((c - a).dot(direction) / direction.len2(), (d - a).dot(direction) / direction.len2());
@@ -1531,5 +1535,57 @@ mod tests {
         // output: the pick point (25, 0, 15) is about 40 units from this plane, not 5.
         let cert = doc.is_current_offset_face(body, idx, picked.origin);
         assert!(cert.is_none(), "non-offset face on same body must not get Lineage: {:?}", cert);
+    }
+
+    /// Two profiles side by side extruded together, whose bottoms are two lines the solver left
+    /// meeting a few hundredths of a micron off straight under the line between them: the merged
+    /// outline makes them one bottom segment, which is still drawn on both lines, so the bottom
+    /// keeps its exact name `side:bottom_right` (alias `side:bottom_left`) instead of a name
+    /// guessed from its midpoint, which sits on the end of all three lines and so went to
+    /// `side:middle` or `side:bottom_right` by rounding (#35622).
+    #[test]
+    fn a_bottom_merged_from_two_lines_meeting_slightly_off_straight_keeps_its_exact_name() {
+        use crate::{PlaneRef, ProfileSel, SketchId};
+        use Vec2;
+        let mut sketch = solidcraft_sketch::Sketch::new();
+        let mut point = |x: f64, y: f64| sketch.add_point(Vec2::new(x, y), None).unwrap();
+        let (br, bm, bl) = (point(45., -43.94999999955), point(-2.8e-10, -43.949999961), point(-45., -43.9499999989));
+        let (tl, tm, tr) = (point(-45., 24.5), point(0., 24.5), point(45., 24.5));
+        for (a, b, id) in [
+            (br, bm, "bottom_right"),
+            (bl, bm, "bottom_left"),
+            (tm, bm, "middle"),
+            (br, tr, "right"),
+            (tr, tm, "top_right"),
+            (tm, tl, "top_left"),
+            (tl, bl, "left"),
+        ] {
+            sketch.add_line_pts(a, b, Some(id)).unwrap();
+        }
+        let mut doc = Document::new("kinked bottom");
+        let sk = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, Some("Sketch1")).unwrap();
+        doc.add_feature(
+            FeatureKind::Extrude {
+                sketch: SketchId(sk),
+                profiles: ProfileSel::All,
+                extent: serde_json::from_value(json!({"distance": "10"})).unwrap(),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+                target_features: Vec::new(),
+                thin: None,
+            },
+            Some("Extrude1"),
+        )
+        .unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results.iter().find(|r| r.error.is_some()));
+        let st = model.state();
+        assert_eq!(st.bodies.len(), 1);
+        let b = &st.bodies[0];
+        let bottom = b.body.face_at_point(Vec3::new(20., -43.95, 5.)).unwrap().expect("a face at the bottom");
+        let names = crate::naming::face_names(b);
+        assert!(names[bottom].ends_with(":side:bottom_right"), "{}", names[bottom]);
+        assert!(crate::naming::face_name_exact(b, bottom), "{} is guessed from geometry", names[bottom]);
     }
 }
