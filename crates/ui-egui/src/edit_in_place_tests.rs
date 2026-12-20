@@ -1186,6 +1186,23 @@ fn a_second_placement_is_the_frame_and_no_copy_of_the_part_is_context() {
     assert!(world[3][1] > 50.0 && (y - -100.0).abs() < 1e-6, "the frame is the second placement's: {:?}", world[3]);
 }
 
+/// Frames the assembly once the view shows every part of it. A tab that comes back, or a link read
+/// again, has its parts meshed off the window thread, and a part not drawn yet has no flag yet: a
+/// frame shows it, with its flag, a moment later.
+fn fit_once_shown(app: &mut SolveApp) {
+    let ctx = egui::Context::default();
+    let began = std::time::Instant::now();
+    let mut now = 1e6;
+    while crate::open_meshing::active(app) {
+        assert!(began.elapsed() < std::time::Duration::from_secs(120), "the parts went on being meshed");
+        now += 1.0;
+        crate::open_meshing::refresh(app, now);
+        crate::open_meshing::tick(app, &ctx);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    app.fit_view();
+}
+
 fn painted_assembly_flag_labels(app: &SolveApp) -> Vec<String> {
     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
     let ctx = egui::Context::default();
@@ -1224,7 +1241,7 @@ fn assembly_editing_marker_follows_the_edited_placement_until_finish_or_close() 
     assert!(showing(&f.app, &f.plate_file));
     assert!(assembly_editing_markers(&f.app).next().is_none(), "the marker belongs on the assembly, not the part");
     crate::documents::switch(&mut f.app, 0);
-    f.app.fit_view();
+    fit_once_shown(&mut f.app);
     assert_eq!(assembly_editing_markers(&f.app).map(|(path, _)| path).collect::<Vec<_>>(), [second_path.as_slice()]);
     assert_eq!(painted_assembly_flag_labels(&f.app), ["Editing"]);
 
@@ -1254,7 +1271,7 @@ fn assembly_editing_marker_follows_the_edited_placement_until_finish_or_close() 
         [second_path.to_vec()],
         "the part's other placement still shows it as it was saved"
     );
-    f.app.fit_view();
+    fit_once_shown(&mut f.app);
     assert_eq!(painted_assembly_flag_labels(&f.app), ["Editing", "Unsaved changes"]);
     crate::documents::close(&mut f.app, 1, false);
     assert_eq!(f.app.docs.count(), 2, "the marker stays while the discard prompt is open");
@@ -1312,7 +1329,7 @@ fn separate_linked_source_markers_follow_unsaved_document_changes() {
         add_body(&mut f.app, x);
         crate::documents::switch(&mut f.app, 0);
         assert_eq!(markers(&f.app), expected, "both visible placements refer to the changed source");
-        f.app.fit_view();
+        fit_once_shown(&mut f.app);
         assert_eq!(painted_assembly_flag_labels(&f.app), ["Unsaved changes", "Unsaved changes"]);
         crate::documents::switch(&mut f.app, 1);
         f.app.run(command, json!({})).unwrap();
