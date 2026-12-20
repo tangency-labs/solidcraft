@@ -80,9 +80,9 @@ pub(crate) struct Draft {
 
 pub(crate) use imp::{
     body_from_record, curve, curve_tolerance, cylinder, edge_curve, extrude, extrude_drafted_with_holes, extrusion_sources, face_section, loft,
-    loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point, loft_to_point, loft_to_point_tangent,
-    loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin, revolve, screw, screw_holds_axis,
-    screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
+    loft_centerline, loft_curves, loft_joined, loft_joined_end_frames, loft_many_rails, loft_sections_to_point, loft_sections_to_point_with_rails,
+    loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, nearest_on_chain, path_curve, project_onto_face, rail_curves, railed_skin,
+    revolve, screw, screw_holds_axis, screw_radial, sheet_curves, skin_sections, sphere, sweep, sweep_controlled, torus,
 };
 #[cfg(feature = "backend-occt")]
 pub(crate) use imp::{
@@ -3214,6 +3214,33 @@ mod imp {
         let (rows, along) = crate::loft_rails::railed_to_point(&base, apex, rails, fit)?;
         let sections: Vec<Vec<Curve>> = rows.iter().map(|section| section.iter().map(rows_curve).collect()).collect();
         let brep = Brep::loft_to_point_through(&sections, p(apex), &along).map_err(|e| failed("loft to a point", e))?;
+        let body = body_of(brep, "loft to a point")?;
+        let roles = roles(&body, plane, None, &seeds(plane, pieces, |q| q), &[], false)?;
+        with_history(body, &roles, pieces)
+    }
+
+    /// [`loft_sections_to_point`] following 1…[`crate::MAX_LOFT_RAILS`] guide `rails` (#15860):
+    /// polylines through every section on to the apex, `fit` as [`loft_to_point_with_rails`]
+    /// takes it. The sections are matched already (one piece each per wall); the first is the
+    /// base, the start cap, and each wall comes from the base segment it stands on.
+    pub(crate) fn loft_sections_to_point_with_rails(
+        sections: &[(Plane, Vec<Piece>)],
+        apex: Vec3,
+        rails: &[Vec<Vec3>],
+        fit: crate::RailFit,
+    ) -> Result<Body> {
+        check_rail_count(rails.len())?;
+        let Some((plane, pieces)) = sections.first() else { return Err(KernelError::Invalid("loft to a point: no section".into())) };
+        let secs = sections
+            .iter()
+            .map(|(pl, ps)| {
+                let segs: Vec<Seg2> = ps.iter().map(|x| x.seg).collect();
+                crate::loft_rails::Section::of(pl, &segs, ps.iter().map(|x| x.numbers.clone()).collect())
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let (rows, along) = crate::loft_rails::railed_sections_to_point(&secs, apex, rails, fit)?;
+        let rows: Vec<Vec<Curve>> = rows.iter().map(|row| row.iter().map(rows_curve).collect()).collect();
+        let brep = Brep::loft_to_point_through(&rows, p(apex), &along).map_err(|e| failed("loft to a point", e))?;
         let body = body_of(brep, "loft to a point")?;
         let roles = roles(&body, plane, None, &seeds(plane, pieces, |q| q), &[], false)?;
         with_history(body, &roles, pieces)

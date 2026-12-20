@@ -14000,14 +14000,12 @@ fn loft_sections_to_point(
     f: &Feature,
     sections: &[crate::LoftSection],
     rails: &[crate::SweepRail],
+    rail_fit: crate::RailFit,
 ) -> Result<Vec<Traced>> {
     let points = sections.iter().filter(|s| s.point.is_some()).count();
     let ends = sections.first().is_some_and(|s| s.point.is_some()) || sections.last().is_some_and(|s| s.point.is_some());
     if points != 1 || !ends {
         return Err(DocError::Invalid("a loft's point section must be its first or last section, and only one".into()));
-    }
-    if !rails.is_empty() {
-        return Err(DocError::Invalid("not supported yet: guide rails on a loft of three or more sections to a point".into()));
     }
     // the profiles from the one farthest from the point on, then the point
     let ordered: Vec<&crate::LoftSection> =
@@ -14038,8 +14036,16 @@ fn loft_sections_to_point(
     let id = pt.point.as_deref().unwrap_or_default();
     let q = ps.sketch.point_by_ref(id).ok_or_else(|| DocError::Unknown(format!("point `{id}` in {}", ps.name)))?;
     let apex = ps.plane.to_world(q.pos);
-    let body = kernel::loft_sections_to_point(&secs, &joins, apex)?;
     let Some((ss, r)) = base else { return Err(DocError::Invalid("a loft to a point needs a profile".into())) };
+    // the rails run from the end at the base, through every section on to the point (the boat
+    // hull of #15860)
+    let rails = if rails.is_empty() {
+        Vec::new()
+    } else {
+        let start = r.outer.segs.first().map(|seg| ss.plane.to_world(seg.start())).unwrap_or_default();
+        rail_polylines(doc, st, rails, f.component, start)?
+    };
+    let body = kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit))?;
     Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(&r)).tool(body, None)])
 }
 
@@ -23341,7 +23347,7 @@ fn feature_tools_with_constructor(
                 ));
             }
             if sections.len() > 2 {
-                return loft_sections_to_point(doc, st, f, sections, rails);
+                return loft_sections_to_point(doc, st, f, sections, rails, *rail_fit);
             }
             // A profile lofted to a sketch point (an apex), following its guide rails if it has any.
             let [a, b] = &sections[..] else { return Err(DocError::Invalid("a loft to a point needs a profile and the point".into())) };

@@ -3163,13 +3163,27 @@ fn a_loft_of_three_or_more_sections_closes_at_a_point() {
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Rail"}));
     run(&mut s, "sketch.line", json!({"points": [[15, 0], [0, -30]], "ids": ["edge"]}));
     run(&mut s, "sketch.finish", json!({}));
-    let before_rail = s.doc.to_json();
+    // (#15860, the boat hull) guide rails through every section on to the point: a rail along
+    // the cone's own side line gives the cone; a rail bowed out past it (through r = 10 at
+    // z = 10 as the section is, but r = 7 at z = 20 against the cone's 5) a larger hull that
+    // still closes at the point
     let mut railed = loft(json!([sec("C0"), sec("C10"), apex("P30")]), "Railed");
     railed["rails"] = json!([{"sketch": "Rail", "curves": ["edge"]}]);
-    let refusal = s.execute("solid.loft", &railed).unwrap_err().to_string();
-    assert!(refusal.contains("not supported yet: guide rails"), "{refusal}");
-    assert_eq!(s.doc.to_json(), before_rail);
-    assert_ne!(before, before_rail, "the rail sketch was added between");
+    run(&mut s, "solid.loft", railed);
+    let got = body_volume(&s, "Railed");
+    assert!(rel(got, cone) < 1e-4, "a rail along the cone's side: {got}, want {cone}");
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Bowed"}));
+    run(&mut s, "sketch.line", json!({"points": [[15, 0], [10, -10], [7, -20], [0, -30]], "ids": ["k1", "k2", "k3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut bowed = loft(json!([sec("C0"), sec("C10"), apex("P30")]), "Bowed");
+    bowed["rails"] = json!([{"sketch": "Bowed", "curves": ["k1", "k2", "k3"]}]);
+    run(&mut s, "solid.loft", bowed);
+    let st = s.model.state();
+    let hull = &st.body("Bowed").unwrap().body;
+    assert!(hull.validity().is_empty(), "{:?}", hull.validity());
+    let m = solidcraft_kernel::measure(hull).unwrap();
+    assert!(m.volume > cone * 1.02 && m.volume < PI * 225.0 * 30.0, "a bowed rail: {} against the cone's {cone}", m.volume);
+    assert_ne!(before, s.doc.to_json(), "the rail sketches were added");
 }
 
 /// #34991 review: a loft of three or more sections to a point makes each drawn curve of its

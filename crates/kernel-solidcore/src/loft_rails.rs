@@ -265,20 +265,32 @@ pub(crate) type ToPoint = (Vec<Vec<CurveN<4>>>, Vec<f64>);
 /// two rails move each station as between sections ([`moved`]); three or more warp it, as
 /// solidcore's loft along three or more rails warps its own.
 pub(crate) fn railed_to_point(base: &Section, apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<ToPoint> {
+    railed_sections_to_point(std::slice::from_ref(base), apex, rails, fit)
+}
+
+/// [`railed_to_point`] through `sections` in loft order, the apex past the last (#15860): the
+/// sections and the stations between them and on to the apex, without the apex, and where each
+/// lies along the loft (0 at the first section) with the apex's 1 after them. The apex is the
+/// last section shrunk onto it, in its plane moved there; the rails run through every section
+/// and end at it. With one section, [`railed_to_point`].
+pub(crate) fn railed_sections_to_point(sections: &[Section], apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<ToPoint> {
     if rails.is_empty() || rails.len() > crate::MAX_LOFT_RAILS {
         return Err(KernelError::Invalid(format!("a loft to a point takes 1…{} guide rails", crate::MAX_LOFT_RAILS)));
     }
     if !apex.is_finite() {
         return Err(KernelError::Invalid("loft to a point: the apex".into()));
     }
+    let Some(last) = sections.last() else { return Err(KernelError::Invalid("loft to a point: no section".into())) };
     let tip = Section {
-        plane: base.plane.map(|p| Plane { origin: apex, ..p }),
-        curves: base.curves.iter().map(|c| with(c, &vec![apex; c.ctrl.len()])).collect(),
-        numbers: base.numbers.clone(),
+        plane: last.plane.map(|p| Plane { origin: apex, ..p }),
+        curves: last.curves.iter().map(|c| with(c, &vec![apex; c.ctrl.len()])).collect(),
+        numbers: last.numbers.clone(),
         segs: Vec::new(),
-        pieces: base.pieces.clone(),
+        pieces: last.pieces.clone(),
     };
-    let (mut rows, along) = railed_ending(&[base.clone(), tip], true, rails, fit, true)?;
+    let mut all = sections.to_vec();
+    all.push(tip);
+    let (mut rows, along) = railed_ending(&all, true, rails, fit, true)?;
     rows.pop();
     Ok((rows, along))
 }

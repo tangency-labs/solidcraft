@@ -264,8 +264,9 @@ pub(crate) fn loft_to_point_plan(plane: &Plane, lp: &Loop2, apex: Vec3) -> Resul
 /// of the one before, so each drawn curve is one wall, as in a plain loft (#17014); each wall
 /// runs through its piece of every section to the apex. The first section is the base, kept as
 /// it is wound: the solid is oriented whichever side of it the apex lies on, and its walls are
-/// named after the base's segments.
-pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex: Vec3) -> Result<Body> {
+/// named after the base's segments. With guide `rails` (polylines through every section on to
+/// the apex), the walls follow them, `fit` as [`loft_to_point_with_rails`] takes it.
+pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex: Vec3, rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "loft_sections_to_point");
     let Some((plane, _)) = sections.first() else {
         return Err(KernelError::Invalid("loft to a point: no section".into()));
@@ -282,7 +283,11 @@ pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex:
         // the plan runs from the section given last: back to the order given
         pieces.reverse();
     }
-    crate::smlib_sweeps::loft_sections_to_point(&pieces, apex)
+    if rails.is_empty() {
+        crate::smlib_sweeps::loft_sections_to_point(&pieces, apex)
+    } else {
+        crate::smlib_sweeps::loft_sections_to_point_with_rails(&pieces, apex, rails, fit)
+    }
 }
 
 /// [`loft_to_point`] following 1…[`crate::MAX_LOFT_RAILS`] guide `rails` (polylines from the loop
