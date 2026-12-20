@@ -18,10 +18,10 @@
     "diagnostic.drawing_dimension_reads_zero_end_on": "Die Bemaßung würde 0 anzeigen: Ein Punkt liegt in dieser Ansicht hinter dem anderen. Wählen Sie Punkte, die in dieser Ansicht auseinanderliegen, oder bemaßen Sie in einer anderen Ansicht"
   },
   "es": {
-    "diagnostic.drawing_dimension_reads_zero_horizontal": "una cota horizontal aquí mediría 0: los puntos están uno encima del otro en esta vista. Use una cota vertical o alineada en su lugar",
-    "diagnostic.drawing_dimension_reads_zero_vertical": "una cota vertical aquí mediría 0: los puntos están uno al lado del otro en esta vista. Use una cota horizontal o alineada en su lugar",
-    "diagnostic.drawing_dimension_reads_zero_along": "una cota en esta dirección mediría 0: los puntos están alineados en perpendicular a ella en esta vista. Use una cota alineada en su lugar",
-    "diagnostic.drawing_dimension_reads_zero_end_on": "la cota mediría 0: un punto está detrás del otro en esta vista. Elija puntos separados en esta vista o acote en otra vista"
+    "diagnostic.drawing_dimension_reads_zero_horizontal": "una cota horizontal aquí mediría 0: los puntos están uno encima del otro en esta vista. Usa una cota vertical o alineada en su lugar",
+    "diagnostic.drawing_dimension_reads_zero_vertical": "una cota vertical aquí mediría 0: los puntos están uno al lado del otro en esta vista. Usa una cota horizontal o alineada en su lugar",
+    "diagnostic.drawing_dimension_reads_zero_along": "una cota en esta dirección mediría 0: los puntos están alineados en perpendicular a ella en esta vista. Usa una cota alineada en su lugar",
+    "diagnostic.drawing_dimension_reads_zero_end_on": "la cota mediría 0: un punto está detrás del otro en esta vista. Elige puntos separados en esta vista o acota en otra vista"
   },
   "he": {
     "diagnostic.drawing_dimension_reads_zero_horizontal": "מידה אופקית כאן תציג 0: הנקודות נמצאות זו מעל זו במבט הזה. השתמשו במידה אנכית או מיושרת במקום",
