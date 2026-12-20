@@ -13504,7 +13504,7 @@ fn spline_fillet_follows_a_rounded_corner_chain() {
     assert!(rel(volume(&mut spline), volume(&mut constant)) < 1e-9);
 }
 
-/// #29649: replay all four refused rows, leaving tangent_chain at its default.
+/// #29649: replay the whole table, leaving tangent_chain at its default.
 #[test]
 fn variable_fillet_builds_the_cut_sphere_rim() {
     let cut_sphere = || {
@@ -13526,11 +13526,18 @@ fn variable_fillet_builds_the_cut_sphere_rim() {
         assert!(result.is_ok(), "{params}: {result:?}");
         let actual = volume(&mut s);
         assert!(actual > 0.0 && actual < before, "{params}: {actual} vs {before}");
-        if middle.is_none() {
-            // Equal variable radii must give our constant command's result.
+        let constant_volume = |r| {
             let mut constant = cut_sphere();
-            run(&mut constant, "solid.fillet", json!({"edges": edges, "radius": radius}));
-            let expected = volume(&mut constant);
+            run(&mut constant, "solid.fillet", json!({"edges": edges, "radius": r}));
+            volume(&mut constant)
+        };
+        let expected = constant_volume(radius);
+        if let Some(mid) = middle {
+            // Nested rolling balls bound the cut between the two constant laws.
+            let larger = constant_volume(mid);
+            assert!(actual > larger.min(expected) && actual < larger.max(expected), "{params}: {actual} between {expected} and {larger}");
+        } else {
+            // Partition of unity makes equal control radii a constant law.
             assert!(rel(actual, expected) < 1e-8, "{params}: {actual} vs {expected}");
         }
     }

@@ -1590,13 +1590,13 @@ fn tapered_note(tapers: &[Option<kernel::Taper>]) -> Option<String> {
 
 /// A round of `edges` with the radius `law` from the end nearest `start`, one blend at a time,
 /// each blend's lineage over the one before: the result and the lineage of what the last blend
-/// started from. With `tangent_chain`, each picked edge's open tangent chain takes the law
+/// started from. With `tangent_chain`, each picked edge's tangent chain takes the law
 /// along its whole length in one blend ([`kernel::fillet_variable_spline_chain`]), so the round
 /// runs on into the edges that continue the picked one as a constant round does; a pick on a
-/// chain an earlier pick took is that chain, rounded once. A pick whose chain closes on itself,
-/// which has no end for the law to start from, and every pick of a round without
-/// `tangent_chain` take the picked edge alone. A chain the kernel cannot round with the law
-/// (SMLib refuses some laws that vary along a chain through a curved edge) also takes the
+/// chain an earlier pick took is that chain, rounded once. On a closed chain the law starts
+/// at the vertex nearest `start`. Without `tangent_chain` the picked edge alone is rounded.
+/// An open chain the kernel cannot round with the law (SMLib refuses some laws that vary
+/// along a chain through a curved edge) also takes the
 /// picked edge alone, as before chains were followed, and `warning` says so with the reason.
 fn law_by_law(
     input: Traced,
@@ -1610,17 +1610,18 @@ fn law_by_law(
     let mut taken: Vec<usize> = Vec::new();
     for p in edges {
         if !tangent_chain {
-            picks.push((*p, false, Vec::new(), Vec::new()));
+            picks.push((*p, false, false, Vec::new(), Vec::new()));
             continue;
         }
         let chain = kernel::tangent_chain_edges(&input.body, &[*p])?;
-        let along = chain.len() > 1 && !kernel::tangent_chain_closes(&input.body, *p)?;
+        let closed = kernel::tangent_chain_closes(&input.body, *p)?;
+        let along = chain.len() > 1 || closed;
         let picked = kernel::pick_edges(&input.body, &[kernel::EdgePick::Point(*p)])?;
-        picks.push((*p, along, chain, picked));
+        picks.push((*p, along, closed, chain, picked));
     }
     let mut b = input;
     let mut from = None;
-    for (p, along, chain, picked) in picks {
+    for (p, along, closed, chain, picked) in picks {
         if picked.iter().any(|e| taken.contains(e)) {
             continue;
         }
@@ -1632,6 +1633,7 @@ fn law_by_law(
                 made
             }
             Some(Err(e @ kernel::KernelError::Internal(_))) => return Err(e.into()),
+            Some(Err(e)) if closed => return Err(e.into()),
             Some(Err(e)) => {
                 let made = kernel::fillet_variable_spline(&b.body, p, start, law)?;
                 append_warning(
