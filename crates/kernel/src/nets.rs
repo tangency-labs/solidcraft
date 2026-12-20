@@ -10,9 +10,9 @@ use solidcraft_kernel_api::ControlNets;
 use solidcraft_kernel_api::OpKind;
 
 pub use solidcraft_kernel_api::nets::{
-    BoxSide, Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceNet, GapLaw, GapOutlier, GapTrend, KnotCheck,
-    KnotSkip, MAX_NET_LINE_POINTS, MAX_NET_POINTS, NearPair, NetCheck, NetCrease, NetDirection, NetEdit, NetEditRefused, NetEdited, NetInput,
-    NetRefused, NetShape, NetSheet, NetSheetRefused, RemovedKnot, RunGap,
+    BoxSide, Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, FaceNet, FieldLock, FieldLocks, GapLaw,
+    GapOutlier, GapTrend, KnotCheck, KnotSkip, MAX_NET_LINE_POINTS, MAX_NET_POINTS, NearPair, NetCheck, NetCrease, NetDirection, NetEdit,
+    NetEditRefused, NetEdited, NetInput, NetRefused, NetShape, NetSheet, NetSheetRefused, PointMove, RemovedKnot, RunGap,
 };
 
 use crate::{Which, which};
@@ -29,6 +29,24 @@ pub fn face_net(body: &crate::Body, face: usize, max_points: usize) -> Result<Fa
     match which(OpKind::ControlNets) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.face_net(body, face, max_points),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (body, face, max_points);
+            Err(NetRefused::NoRecord)
+        }
+    }
+}
+
+/// The control net an Edit Face moves on face `face` of `body`: a B-spline face's own, or an
+/// analytic face's exact NURBS form over it, which the edit keeps
+/// ([`solidcraft_kernel_api::ControlNets::edit_net`]).
+///
+/// # Errors
+/// As [`face_net`]; an analytic face with no exact NURBS form over it, by its kind.
+pub fn edit_net(body: &crate::Body, face: usize, max_points: usize) -> Result<FaceNet, NetRefused> {
+    match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.edit_net(body, face, max_points),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => {
             let _ = (body, face, max_points);
@@ -93,6 +111,40 @@ pub fn sheet_from_net(net: &NetInput) -> Result<(crate::Body, NetSheet), NetShee
         Which::Stub => {
             let _ = net;
             Err(NetSheetRefused::Unsupported)
+        }
+    }
+}
+
+/// `body` with face `face` displaced in place by the offset field `field` (Edit Face): the same
+/// faces, edges and vertices, as [`solidcraft_kernel_api::ControlNets::field_face`] makes it.
+///
+/// # Errors
+/// As [`solidcraft_kernel_api::ControlNets::field_face`].
+pub fn field_face(body: &crate::Body, face: usize, field: &FaceField) -> Result<crate::Body, NetEditRefused> {
+    match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.field_face(body, face, field),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (body, field);
+            Err(NetEditRefused::Net { face, why: NetRefused::NoRecord })
+        }
+    }
+}
+
+/// The offset field of face `face` of `body` with the control points `moves` names moved (Edit
+/// Face), as [`solidcraft_kernel_api::ControlNets::face_field`] makes it.
+///
+/// # Errors
+/// As [`solidcraft_kernel_api::ControlNets::face_field`].
+pub fn face_field(body: &crate::Body, face: usize, moves: &[PointMove], locks: FieldLocks) -> Result<FaceField, NetEditRefused> {
+    match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.face_field(body, face, moves, locks),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (body, moves, locks);
+            Err(NetEditRefused::Net { face, why: NetRefused::NoRecord })
         }
     }
 }

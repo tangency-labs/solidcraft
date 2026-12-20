@@ -854,6 +854,53 @@ fn user_defined_material_is_edited_renamed_and_deleted() {
     close(&mass(&mut s), 1.2);
 }
 
+/// `opacity` alone makes a design material see-through and keeps the rest of its look: its
+/// colour, or its library appearance. A material without a look, or a PBR look made translucent
+/// without `pbr: null`, is refused with the fix, and the undo restores the look.
+#[test]
+fn user_defined_material_opacity_alone_keeps_its_look() {
+    let mut s = Session::default();
+    let look = |s: &Session, name: &str| s.doc.user_material(name).and_then(|m| m.appearance.clone());
+
+    // A colour: the colour stays, under the material's new name too.
+    run(&mut s, "material.create", json!({"name": "Rubber", "density_g_cm3": 1.5, "color": "#1c1c1c"}));
+    let out = run(&mut s, "material.edit", json!({"material": "Rubber", "opacity": 0.4, "name": "Foot Rubber"}));
+    assert_eq!((out["appearance"]["color"].as_str(), out["appearance"]["opacity"].as_f64()), (Some("#1c1c1c"), Some(0.4)), "{out}");
+    let edited = look(&s, "Foot Rubber").unwrap();
+    assert_eq!((edited.name.as_str(), edited.color, edited.opacity), ("Foot Rubber", [28, 28, 28], 0.4));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(look(&s, "Rubber").map(|l| (l.name, l.opacity)), Some(("Rubber".to_string(), 1.0)));
+
+    // A library appearance: still that appearance, now see-through.
+    run(&mut s, "material.create", json!({"name": "Shell", "density_g_cm3": 1.05, "appearance": "ABS - Red"}));
+    run(&mut s, "material.edit", json!({"material": "Shell", "opacity": 0.5}));
+    let red = solidcraft_doc::appearance::library("ABS - Red").unwrap();
+    assert_eq!(look(&s, "Shell"), Some(solidcraft_doc::appearance::Look { opacity: 0.5, ..red.clone() }));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(look(&s, "Shell"), Some(red));
+
+    // No look yet: the colour its bodies show depends on the theme, so the fix is named.
+    run(&mut s, "material.create", json!({"name": "Walnut", "density_g_cm3": 0.65}));
+    let before = s.doc.clone();
+    for (cmd, p) in [
+        ("material.edit", json!({"material": "Walnut", "opacity": 0.5})),
+        ("material.create", json!({"name": "Mist", "density_g_cm3": 1, "opacity": 0.5})),
+    ] {
+        let refused = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(refused.contains("give `color` too"), "{cmd}: {refused}");
+        assert!(std::sync::Arc::ptr_eq(&before, &s.doc), "{cmd} changed the design");
+    }
+
+    // An opaque PBR look: translucent only with scalar shading, as with `appearance`.
+    run(&mut s, "material.create", json!({"name": "Frame", "density_g_cm3": 7.85, "appearance": "Steel - Satin PBR"}));
+    let refused = s.execute("material.edit", &json!({"material": "Frame", "opacity": 0.5})).unwrap_err().to_string();
+    assert!(refused.contains("give `pbr: null` too"), "{refused}");
+    run(&mut s, "material.edit", json!({"material": "Frame", "opacity": 1}));
+    run(&mut s, "material.edit", json!({"material": "Frame", "opacity": 0.5, "pbr": null}));
+    let steel = solidcraft_doc::appearance::library("Steel - Satin PBR").unwrap();
+    assert_eq!(look(&s, "Frame"), Some(solidcraft_doc::appearance::Look { opacity: 0.5, pbr: None, ..steel }));
+}
+
 /// #532: names and densities are checked before anything changes.
 #[test]
 fn user_defined_material_refuses_bad_names_and_densities() {
