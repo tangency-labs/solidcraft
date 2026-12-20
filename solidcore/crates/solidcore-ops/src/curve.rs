@@ -3325,7 +3325,7 @@ pub enum OffsetMeasure {
 }
 
 impl OffsetMeasure {
-    fn kernel(self) -> solidcore::curve::geodesic_offset::Measure {
+    pub(crate) fn kernel(self) -> solidcore::curve::geodesic_offset::Measure {
         match self {
             OffsetMeasure::Surface => solidcore::curve::geodesic_offset::Measure::Surface,
             OffsetMeasure::Straight => solidcore::curve::geodesic_offset::Measure::Straight,

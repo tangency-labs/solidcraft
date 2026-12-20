@@ -148,18 +148,17 @@ pub fn geodesic_offset_across(
         }
         Ok(end)
     };
-    let region = Faces {
-        k,
-        faces,
-        joined,
-        on_face,
+    // the faces the straight measure's polish reads (none for the surface measure)
+    let region = match measure {
+        Measure::Surface => None,
+        Measure::Straight => Some(Faces::new(k, faces, joined, on_face)?),
     };
     let end_at = |t: f64| -> Result<(Point3, Vec3)> {
-        match measure {
-            Measure::Surface => shoot(t, distance).map(|(p, c, _)| (p, c)),
-            Measure::Straight => straight_end(&region, curve, t, distance, 0.1 * tolerance, |s| {
-                shoot(t, s)
-            }),
+        match &region {
+            None => shoot(t, distance).map(|(p, c, _)| (p, c)),
+            Some(region) => {
+                straight_end(region, curve, t, distance, 0.1 * tolerance, |s| shoot(t, s))
+            }
         }
     };
     let offset = fitted(

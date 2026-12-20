@@ -169,15 +169,14 @@ pub fn geodesic_offset_measured(
     let one = [(surface, *domain)];
     let none = [Vec::new()];
     let anywhere = |_: usize, _: Point3| true;
-    let faces = Faces {
-        k,
-        faces: &one,
-        joined: &none,
-        on_face: &anywhere,
+    // the faces the straight measure's polish reads (none for the surface measure)
+    let faces = match measure {
+        Measure::Surface => None,
+        Measure::Straight => Some(Faces::new(k, &one, &none, &anywhere)?),
     };
-    let end_at = |t: f64| match measure {
-        Measure::Surface => shoot.end_at(t),
-        Measure::Straight => straight_end(&faces, curve, t, distance, shoot.settle, |s| {
+    let end_at = |t: f64| match &faces {
+        None => shoot.end_at(t),
+        Some(faces) => straight_end(faces, curve, t, distance, shoot.settle, |s| {
             shoot.end_at_length(t, s).map(|(p, c)| (p, c, 0))
         }),
     };

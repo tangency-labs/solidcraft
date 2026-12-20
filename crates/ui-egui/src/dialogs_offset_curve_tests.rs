@@ -310,3 +310,43 @@ fn a_new_offset_curve_after_an_edit_adds_a_curve_and_keeps_the_edited_one() {
     let pts = wire_points(&h, &now[1].2[0]);
     assert!(pts.iter().all(|q| (q.x - 8.0).abs() < 1e-9 && q.z.abs() < 1e-9), "{pts:?}");
 }
+
+/// A distance typed as an expression of a parameter (#34047): an offset curve made with `L / 2`
+/// (L = 12 mm) in a straight line from the line x = 20, toward x = 30, is the line x = 26. Edit
+/// shows the expression, OK sends it as typed (the curve keeps following L) and no `measure`, and
+/// the link stays straight. After L = 16 mm the curve is the line x = 28.
+#[test]
+fn edit_keeps_a_distance_expression_and_the_measure() {
+    let (mut h, mark, line) = plate();
+    h.app.run("parameters.add", json!({"name": "L", "expression": "12 mm"})).unwrap();
+    let made = h
+        .app
+        .run(
+            "surface.offset_curve",
+            json!({"face": [30, 15, 0], "body": "Plate", "from": {"sketch": mark, "curve": line}, "distance": "L / 2", "measure": "straight"}),
+        )
+        .unwrap();
+    h.settle();
+    let (link, wire) = (made["link"].as_str().unwrap().to_string(), made["wires"][0].as_str().unwrap().to_string());
+    assert!(wire_points(&h, &wire).iter().all(|q| (q.x - 26.0).abs() < 1e-9));
+    let expr = match &links(&h)[0].1 {
+        LinkSource::FaceOffset { distance_expr: Some(e), .. } => e.clone(),
+        other => panic!("{other:?}"),
+    };
+    assert!(edit(&mut h.app, &link));
+    h.settle();
+    assert_eq!(opts(&h).distance, expr);
+    let (_, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!(p["distance"], json!(expr));
+    assert!(p.get("measure").is_none(), "{p}");
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.status);
+    assert!(matches!(
+        &links(&h)[0].1,
+        LinkSource::FaceOffset { distance_expr: Some(e), measure: solidcraft_engine::sketch::FaceOffsetMeasure::Straight, .. } if *e == expr
+    ));
+    h.app.run("parameters.change", json!({"name": "L", "expression": "16 mm"})).unwrap();
+    h.settle();
+    assert!(wire_points(&h, &wire).iter().all(|q| (q.x - 28.0).abs() < 1e-9), "{:?}", wire_points(&h, &wire));
+}

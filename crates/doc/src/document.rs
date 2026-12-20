@@ -10484,13 +10484,21 @@ impl Document {
     /// resolved from it.
     pub fn apply_text_values(&self, vals: &std::collections::BTreeMap<String, expr::Value>, sk: &mut Sketch) -> Result<()> {
         use crate::eval::val;
+        // An offset distance that cannot be evaluated fails the sketch, after the other links
+        // have their values (a caller that goes on without it still rebuilds the texts).
+        let mut offset_error = None;
         for link in &mut sk.links {
             if let solidcraft_sketch::LinkSource::FaceOffset { distance, distance_expr: Some(e), .. } = &mut link.source {
-                let v = val(vals, e, Kind::Length).map_err(|error| DocError::Expr(format!("offset curve distance: {error}")))?;
-                if !(v.is_finite() && v > 0.0) {
-                    return Err(DocError::Invalid(format!("offset curve distance: `{e}` comes to {v} mm; it must be more than 0")));
+                match val(vals, e, Kind::Length) {
+                    Ok(v) if v.is_finite() && v > 0.0 => *distance = v,
+                    Ok(v) => {
+                        let why = format!("offset curve distance: `{e}` comes to {v} mm; it must be more than 0");
+                        offset_error.get_or_insert(DocError::Invalid(why));
+                    }
+                    Err(error) => {
+                        offset_error.get_or_insert(DocError::Expr(format!("offset curve distance: {error}")));
+                    }
                 }
-                *distance = v;
                 continue;
             }
             let solidcraft_sketch::LinkSource::Text { text, at, height, angle, style, exprs, .. } = &mut link.source else { continue };
@@ -10537,7 +10545,7 @@ impl Document {
                 *text = words;
             }
         }
-        Ok(())
+        offset_error.map_or(Ok(()), Err)
     }
 
     /// Apply parameter values to a sketch's dimensions and solve it. `stored` are the values

@@ -15,9 +15,9 @@
 //!   first length whose chord is `d`; a secant step is tried first and that step taken instead
 //!   where the secant's shot runs off the faces or its chord falls. Once a length past it is
 //!   found, the two are closed in on by false position and halving in turn. Where the chord stops
-//!   growing before it reaches `d` (the face turns back nearer the curve than `d`: no point of
-//!   the face that far along this geodesic) the station is refused, not cut as a geodesic leaving
-//!   the face is.
+//!   growing before it reaches `d` (the face turns back nearer the curve than `d`) the station is
+//!   refused, not cut as a geodesic leaving the face is. A wavy face whose chord dips and then
+//!   grows past `d` farther on has a point there that is not looked for: refused too.
 //! - The polish: Newton's rule on the face's `(u, v)` for `|S - P|^2 = d^2` and `(S - P) . T = 0`,
 //!   its matrix `[2 (S - P) . S_u, 2 (S - P) . S_v; T . S_u, T . S_v]`, until a step moves the
 //!   point less than the settling (a tenth of the tolerance). A step out of the face's parameter
@@ -33,6 +33,7 @@
 //! Measured, not proved: as the surface measure.
 
 use super::curve::Curve;
+use super::geodesic_across::is_leaving;
 use crate::error::{Result, SolidError};
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
@@ -63,9 +64,12 @@ fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
 }
 
-/// The refusal of a station with no point of the face the distance away in a straight line.
+/// The refusal of a station whose straight distance from the curve stops growing short of the
+/// distance along the straightest path on the face leaving the curve square to it (or whose
+/// point there the tube about the curve only grazes): what is checked, not that the face has no
+/// such point farther on.
 fn no_reach() -> SolidError {
-    invalid("no point of the face is the distance away from the curve in a straight line: the face turns back nearer the curve than the distance")
+    invalid("the offset finds no point that far in a straight line: along the straightest path on the face leaving the curve, the face turns back before the straight distance reaches it")
 }
 
 /// The refusal of a polish that steps off the faces: the surface measure's word, so a caller
@@ -77,33 +81,57 @@ fn leaves() -> SolidError {
 /// The faces a station's point may lie on: each a surface and its parameter box, which faces
 /// each is joined to (indices into `faces`), and whether a point lies on a face within its trims.
 pub(crate) struct Faces<'a> {
-    pub k: &'a Kernel,
-    pub faces: &'a [(&'a Surface, Extent2d)],
-    pub joined: &'a [Vec<usize>],
-    pub on_face: &'a dyn Fn(usize, Point3) -> bool,
+    k: &'a Kernel,
+    faces: &'a [(&'a Surface, Extent2d)],
+    joined: &'a [Vec<usize>],
+    on_face: &'a dyn Fn(usize, Point3) -> bool,
+    /// Each face's periods along u and v over its box (0: not periodic), read once.
+    periods: Vec<(f64, f64)>,
+}
+
+impl<'a> Faces<'a> {
+    /// The faces, with each one's periods read.
+    ///
+    /// # Errors
+    /// Those of the periodicity checks.
+    pub(crate) fn new(
+        k: &'a Kernel,
+        faces: &'a [(&'a Surface, Extent2d)],
+        joined: &'a [Vec<usize>],
+        on_face: &'a dyn Fn(usize, Point3) -> bool,
+    ) -> Result<Self> {
+        let mut periods = Vec::new();
+        for &(surface, domain) in faces {
+            let period = |along: SurfParamType| -> Result<f64> {
+                let side = if along == SurfParamType::U {
+                    domain.u_interval()
+                } else {
+                    domain.v_interval()
+                };
+                Ok(if surface.is_periodic(k, &domain, along)? {
+                    side.length()
+                } else {
+                    0.0
+                })
+            };
+            periods.push((period(SurfParamType::U)?, period(SurfParamType::V)?));
+        }
+        Ok(Faces {
+            k,
+            faces,
+            joined,
+            on_face,
+            periods,
+        })
+    }
 }
 
 impl Faces<'_> {
     /// `uv` in face `i`'s box, wrapped across a periodic seam; `None` outside it.
-    fn inside(&self, i: usize, uv: Point2) -> Result<Option<Point2>> {
-        let Some(&(surface, domain)) = self.faces.get(i) else {
-            return Ok(None);
-        };
-        let period = |along: SurfParamType| -> Result<f64> {
-            let side = if along == SurfParamType::U {
-                domain.u_interval()
-            } else {
-                domain.v_interval()
-            };
-            Ok(if surface.is_periodic(self.k, &domain, along)? {
-                side.length()
-            } else {
-                0.0
-            })
-        };
-        let (pu, pv) = (period(SurfParamType::U)?, period(SurfParamType::V)?);
+    fn inside(&self, i: usize, uv: Point2) -> Option<Point2> {
+        let (&(_, domain), &(pu, pv)) = (self.faces.get(i)?, self.periods.get(i)?);
         let (inside, at) = domain.contains_periodic_point(uv, pu, pv, 0.0);
-        Ok(inside.then_some(at))
+        inside.then_some(at)
     }
 
     /// The foot on face `i` of `p` when its surface holds `p` within `near` and its trims hold
@@ -192,7 +220,11 @@ fn chord_root(
         // a secant step past the safe one that runs off the faces or past where the chord falls
         // is taken back: the safe step instead
         let secant = if hi.is_none() && s > safe {
-            shoot(s).ok().filter(|a| a.0.distance(p) >= lo.1)
+            match shoot(s) {
+                Ok(a) => Some(a).filter(|a| a.0.distance(p) >= lo.1),
+                Err(e) if is_leaving(&e) => None,
+                Err(e) => return Err(e),
+            }
         } else {
             None
         };
@@ -268,7 +300,7 @@ fn polish(
             return Err(no_reach());
         }
         let next = Point2::new(uv.x + du, uv.y + dv);
-        if let Some(w) = faces.inside(face, next)? {
+        if let Some(w) = faces.inside(face, next) {
             uv = w;
         } else {
             // off the box: the joined face holding the stepped point goes on

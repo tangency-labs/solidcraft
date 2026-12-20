@@ -875,3 +875,28 @@ fn offset_curve_straight_runs_on_across_a_smooth_edge() {
         assert!((p.x - (20.0 + 10.0 * 0.5f64.det_sin())).abs() < 1e-4 && (p.y - (10.0 - 10.0 * 0.5f64.det_cos())).abs() < 1e-4, "{p:?}");
     }
 }
+
+/// A parameter that leaves an offset curve's distance at 0 or less is an error of its sketch, not
+/// a crash: `L - 8 mm` with L = 10 mm is 2 (the line y = 2); with L = 5 mm it comes to −3 and the
+/// sketch reports it; back at L = 12 mm it builds again, the line y = 4.
+#[test]
+fn a_parameter_that_leaves_an_offset_curve_no_distance_is_an_error_of_its_sketch() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+    run(&mut s, "sketch.create3d", json!({"name": "C"}));
+    let id = s.active_sketch.unwrap();
+    run(&mut s, "surface.offset_curve", json!({"face": [10, 10, 0], "body": "Sheet", "from": {"edge": [10, 0, 0]}, "distance": "L - 8 mm"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let error = |s: &Session| s.model.results.iter().find(|r| r.name == "C").unwrap().error.clone();
+    assert_eq!(error(&s), None);
+    assert!(sketch_wire_points(&s, id, 4)[0].iter().all(|p| (p.y - 2.0).abs() < 1e-6));
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "5 mm"}));
+    assert!(error(&s).is_some_and(|e| e.contains("offset curve distance") && e.contains("more than 0")), "{:?}", error(&s));
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "12 mm"}));
+    assert_eq!(error(&s), None);
+    assert!(sketch_wire_points(&s, id, 4)[0].iter().all(|p| (p.y - 4.0).abs() < 1e-6));
+}
