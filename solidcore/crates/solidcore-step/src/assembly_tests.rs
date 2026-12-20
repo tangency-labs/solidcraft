@@ -2555,7 +2555,7 @@ fn parallel_face_pcurves_matches_serial_on_shared_grid() {
             asm.add_face((j * G + i) as u64, plane.clone(), vec![Bound::Edges(uses)], Some(0), true).unwrap();
         }
     }
-    // Compare optimistic parallel execution against serial execution bit-for-bit.
+    // Compare parallel execution against serial execution bit-for-bit.
     let mut serial = asm.clone();
     let serial_out: Vec<_> = (0..serial.faces.len()).map(|fi| serial.face_pcurves_with_patch_retry(fi)).collect();
     let par_out = asm.run_face_pcurves_parallel();
@@ -2610,11 +2610,38 @@ fn parallel_face_pcurves_and_cover_ends_match_serial_with_raised_tolerances() {
             asm.add_face((j * G + i) as u64, plane, vec![Bound::Edges(uses)], Some(0), true).unwrap();
         }
     }
+    let given = asm.clone();
     let mut serial = asm.clone();
     let serial_out: Vec<_> = (0..serial.faces.len()).map(|fi| serial.face_pcurves_with_patch_retry(fi)).collect();
     let par_out = asm.run_face_pcurves_parallel();
     assert_eq!(par_out, serial_out);
     assert!(!asm.raised_edges.is_empty(), "test must exercise tolerance growth on shared edges");
+    // Each face waits for the neighbours before it, so none is worked out on tolerances they
+    // then raise: every result is taken as it was first made.
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let after = given.faces_after();
+        let mut ordered = given.clone();
+        let mut specs: Vec<_> = (0..G * G).map(|_| None).collect();
+        ordered.work_out_in_order(&(0..G * G).collect::<Vec<_>>(), &after, &mut specs, 4);
+        for (fi, spec) in specs.into_iter().enumerate() {
+            let spec = spec.expect("worked out");
+            assert!(ordered.spec_is_clean(&spec), "face {fi}");
+            assert_eq!(ordered.commit_spec_face_pcurves(fi, spec), serial_out[fi]);
+        }
+        // With nothing made ahead each face is worked out in turn, and those after it afresh.
+        let mut redone = given.clone();
+        assert_eq!(redone.take_in_order(&after, (0..G * G).map(|_| None).collect(), 4), serial_out);
+        for made in [&ordered, &redone] {
+            assert_eq!(made.raised_edges, serial.raised_edges);
+            for (a, b) in made.edges.iter().zip(&serial.edges) {
+                assert_eq!((a.tolerance.to_bits(), a.pcurve_tolerance.to_bits()), (b.tolerance.to_bits(), b.pcurve_tolerance.to_bits()));
+            }
+            for (a, b) in made.vertices.iter().zip(&serial.vertices) {
+                assert_eq!(a.tolerance.to_bits(), b.tolerance.to_bits());
+            }
+        }
+    }
     assert_eq!(asm.raised_edges, serial.raised_edges);
     assert_eq!(asm.loops_left_touching, serial.loops_left_touching);
     assert_eq!(asm.patches_extended, serial.patches_extended);
@@ -2648,7 +2675,7 @@ fn parallel_face_pcurves_and_cover_ends_match_serial_with_raised_tolerances() {
 fn parallel_face_pcurves_plane_pctol_only_and_multiwave_match_serial() {
     // 6x6 grid with stated tol = 1e-3 (> pcurve_tolerance 1e-5) so shared edges raise
     // `pcurve_tolerance` without raising `tolerance` (exercises `plane_exact_ok`), plus a
-    // second row of faces whose dz exceeds tol/2.5 (exercises multi-wave re-speculation).
+    // second row of faces whose dz exceeds tol/2.5 (raises `tolerance` too).
     const G: usize = 6;
     let mut asm = Assembly::new(1e-3, None);
     let mut verts = [[0u32; G + 1]; G + 1];
