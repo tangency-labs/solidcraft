@@ -164,6 +164,7 @@ struct TabLayout {
     tab: Option<&'static str>,
     active_component: bool,
     editing: bool,
+    sketch_3d: bool,
     /// Annotate mode is open: the Annotate tab's Finish and Cancel show (#28812).
     annotating: bool,
     sheet_views: bool,
@@ -188,6 +189,7 @@ impl TabLayout {
             tab,
             active_component: toolbar::panel_shown(app, "MODEL", "ACTIVE COMPONENT"),
             editing: toolbar::panel_shown(app, "MODEL", "FINISH EDITING"),
+            sketch_3d: tab == Some("SKETCH") && crate::sketch3d::active(app),
             annotating: toolbar::panel_shown(app, "ANNOTATE", "FINISH ANNOTATE"),
             sheet_views: tab == Some("DRAWING LAYOUT") && workspace::sheet_body(app).is_some(),
             legacy_surface: p.legacy_surface_toolbar,

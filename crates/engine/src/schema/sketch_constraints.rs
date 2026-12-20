@@ -465,6 +465,9 @@ pub struct Glyph {
     pub param: Option<String>,
     /// Where to draw the glyph, [x, y] in sketch coordinates; `null` when it has no place.
     pub at: Option<[f64; 2]>,
+    /// Where to draw a 3D constraint glyph, [x, y, z] in world coordinates.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub at_3d: Option<[f64; 3]>,
     /// Whether it is one of the constraints the solver could not satisfy.
     pub failing: bool,
     /// Whether the others imply it (it removes no freedom) though it holds: shown dimmed.

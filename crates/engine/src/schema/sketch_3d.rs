@@ -712,6 +712,22 @@ pub struct AlongAxisParams {
     pub sketch: Option<SketchRef>,
 }
 
+/// Make drawn 3D lines parallel to a fixed axis (X, Y or Z).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct AlongSingleAxisParams {
+    /// A drawn 3D line's id.
+    #[serde(default)]
+    pub line: Option<String>,
+    /// Several drawn 3D lines' ids, each made parallel to the axis.
+    #[serde(default)]
+    pub lines: Option<Vec<String>>,
+    /// The sketch (default: the one being edited).
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SketchRef")]
+    pub sketch: Option<SketchRef>,
+}
+
 /// What `sketch.constraint.along_axis` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct AlongAxisResult {
