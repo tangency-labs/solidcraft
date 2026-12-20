@@ -2217,12 +2217,12 @@ impl Assembly<'_> {
     /// says which pole the face covers), a loop that runs counter-clockwise, and a slit inside a
     /// loop's patch (the loop is written the wrong way round, and turning the face over is right).
     /// Returns whether the face was completed.
-    fn complete_sphere_round_slit(&mut self, fi: usize, frame: &Frame, radius: f64, users: &HashMap<u32, Vec<usize>>) -> R<bool> {
+    fn complete_sphere_round_slit(&mut self, fi: usize, frame: &Frame, radius: f64, users: &HashMap<u32, Vec<(usize, bool)>>) -> R<bool> {
         let Some(face) = self.faces.get(fi) else { return Ok(false) };
         let (mut slits, mut loops): (Vec<(usize, Vec<(u32, bool)>)>, Vec<(usize, Vec<(u32, bool)>)>) = (Vec::new(), Vec::new());
         for (li, l) in face.loops.iter().enumerate() {
             let Bound::Edges(es) = l else { return Ok(false) };
-            let alone = |e: u32| users.get(&e).is_some_and(|f| f.len() == 2 && f.iter().all(|f| *f == fi));
+            let alone = |e: u32| users.get(&e).is_some_and(|f| f.len() == 2 && f.iter().all(|&(g, _)| g == fi));
             match slit_path(es) {
                 Some(path) if es.iter().all(|(e, _)| alone(*e)) => slits.push((li, path)),
                 _ if es.is_empty() || super::seam_only(es) => return Ok(false),
