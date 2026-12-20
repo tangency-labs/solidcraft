@@ -7441,6 +7441,9 @@ fn thread_on_cylinder_face_with_capped_rim_still_builds() {
         knots.extend([end, end]);
     }
     knots.push(2.0 * PI);
+    // The stored NURBS takes precedence over `curve` in exact queries. Clear
+    // the original flat circle so the query reads the corrugated rim below.
+    top.nurbs = None;
     top.curve = Curve::RationalSpline { knots, homogeneous };
     top.interval = [0.0, 2.0 * PI];
     let cylinder = record.faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
