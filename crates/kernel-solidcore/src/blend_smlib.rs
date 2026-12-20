@@ -1068,8 +1068,10 @@ mod tests {
     /// between two corners along one axis, so its middle has that coordinate 10 and the other two
     /// 0 or 20, and the 12 middles are the 12 such points. A body no other kernel holds samples
     /// its edges on the same curve the exact middle reads, so it gives none.
+    #[cfg(feature = "backend-loopback")]
     #[test]
     fn an_edge_without_a_curve_is_picked_by_its_kernels_points() {
+        use solidcraft_geom::prelude::*;
         let held = crate::loopback::hold(cube());
         assert!(held.held_body().is_some(), "the loopback kernel holds the cube");
         assert_eq!(held.edge_count(), 12);
