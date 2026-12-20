@@ -4427,8 +4427,13 @@ fn net_normal_at(k: &Kernel, b: &Brep, u: &Use, t: f64) -> Result<Option<Vec3>> 
         let (Some((u0, u1)), Some((v0, v1))) = (domain(&n.u, n.p), domain(&n.v, n.q)) else {
             return Ok(None);
         };
-        x = x.clamp(u0, u1);
-        y = y.clamp(v0, v1);
+        // (a domain that is not an ordered pair of numbers is no net to read: the sampler
+        // decides; `max`/`min`, not `clamp`, which panics on one)
+        if !(u0 <= u1 && v0 <= v1) {
+            return Ok(None);
+        }
+        x = x.max(u0).min(u1);
+        y = y.max(v0).min(v1);
     }
     let (su, sv) = (
         crate::eval::plan::span_of(&n.u, n.p, n.nu, x),
