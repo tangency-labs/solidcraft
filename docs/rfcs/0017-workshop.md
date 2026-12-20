@@ -15,7 +15,7 @@ People should be able to find a plugin, a part generator, a theme or a model on 
 
 Today there is a plugin runtime, an install flow from a `.zip`, a "Update to x.y.z" check against a plugin's own GitHub releases, and Preferences > Plugins to enable, disable and remove. There is no place to discover anything, no signing, no list of who is trusted, and no way to pull a bad plugin back.
 
-**One idea runs through every section: the Workshop adds discovery and trust, never power.** An installable from the Workshop runs in exactly the sandbox, with exactly the permissions and the same approval screen, as the same package installed from a file. The tier changes what we tell the user and how much friction the riskiest grants carry, not what the sandbox allows. The one exception is the reserved `net` permission, which RFC 0002 already limits to reviewed, signed plugins.
+**One idea runs through every section: the Workshop adds discovery and trust, never power.** An installable from the Workshop runs in exactly the sandbox, with exactly the permissions and the same approval screen, as the same package installed from a file. The tier changes what we tell the user and how much friction the riskiest grants carry, not what the sandbox allows. For the reserved `net` permission the tier changes how loud the approval is: RFC 0002 section 2a gives every tier the same rules and a louder warning below Community.
 
 ## Decisions
 
@@ -103,7 +103,7 @@ A part generator takes a **vendor ordering code** ("the part number you would or
 - **The result is native features.** The entry calls ordinary engine commands (sketch, extrude, hole, pattern) inside one undo step, so the part is editable, journaled and opens without the generator. A generator that cannot express its part with native features means core lacks a building block, and that goes to an issue, as RFC 0002 section 4 says.
 - **The design remembers where it came from.** The host records the generator's id, version and the code or parameters on the part's feature row, so the part can be rebuilt, updated, or reopened later without the plugin through the fallbacks RFC 0002 section 4 lists (`recorded_script` first).
 - **Agents find generators by code.** `generator.find` takes a code and returns the enabled generators whose pattern matches. Each generator is also a named tool `<plugin>.<generator>` (RFC 0002 section 6c), so an assistant can say "insert HB-M8x30-A2" under the usual approval gate.
-- **No network.** A generator cannot look a code up online, because plugins have no network. The catalog data (codes, dimensions) is in the package and is updated by a new release. This is also what keeps generators reproducible: the same code at the same version gives the same part.
+- **No network.** A generator does not look a code up online, and plugins have no network until RFC 0002 section 2a lands. The catalog data (codes, dimensions) is in the package and is updated by a new release. This is also what keeps generators reproducible: the same code at the same version gives the same part.
 - **Sources are listed.** `sources` says where the dimensions came from (a public datasheet, a standard). It is required for a Community or Unverified generator, because it is the evidence for the clean-room rules in section 12. The approval screen shows it.
 
 A catalog-only generator, which needs no code because a built-in parametric template reads its table, is attractive but depends on those templates existing in core. It is left to a later proposal and does not change this section.
@@ -142,7 +142,7 @@ Official, Community and Unverified are the same three badges on the site and in 
 | In search | Yes, ranked first | Yes, next | Yes, below Community | No (the user already knows what they want) |
 | Sandbox | The standard sandbox | The same | The same | The same |
 | Permissions on the approval screen | As requested | As requested | As requested, with the extra care in section 6 | As requested, with the extra care in section 6 |
-| `net` (RFC 0002, reserved) | Eligible later, for named `https` origins, requested by the host | Eligible later, on the same terms, after review | Never | Never |
+| `net` (RFC 0002 section 2a, reserved) | Later: named or user-entered `https` origins, requested by the host, on the normal approval screen | Later, on the same terms, after review | Later, on the same terms, behind a red "not reviewed: can send data to these addresses" warning, each origin approved on its own | The same as Unverified |
 | Updates | Offered once that release is reviewed | Offered once that release is reviewed; a diff review for trusted developers (section 8) | Offered, with the changed-permission rule | Offered, with the changed-permission rule |
 | Index signature covers its hash | Yes | Yes | Yes | Not in the index |
 | Revocable by us | Yes | Yes | Yes | Only if its hash or repository is on the revocation list |
@@ -251,7 +251,7 @@ A second step for the riskiest grants on unreviewed items is the only added fric
 
 The approval screen's wording is plain: what the item can do, in the words the screen already uses (files, designs, application settings, other plugins). The tier line is never hidden inside a tooltip.
 
-**Not changed, and worth saying again:** there is no network for plugins, a manifest asking for `net` is refused, and Custom and Unverified items can never get it. The Workshop itself talks to the network, not the plugin (section 10).
+**Network.** Until RFC 0002's network phase there is no network for plugins and a manifest asking for `net` is refused. After it, every tier may ask for `net` under RFC 0002 section 2a: Official and Community items list their origins on the normal approval screen; Unverified and Custom items show a red "Not reviewed: can send data to these addresses" warning, and the user approves each origin on its own line. The Workshop's own downloads are made by the app, not by any plugin (section 10).
 
 ## 7. Signing and provenance
 

@@ -6,7 +6,7 @@
 | Started | 2026-10-14 (when #1221 opened) |
 | Apps | SolidCraft |
 | Discussion | [#1221](https://github.com/tangency-labs/solidcraft/issues/1221) |
-| Related | [RFC 0015](0015-plugin-ui-workspaces.md) (plugin panels, workspaces and viewport content), [#8987](https://github.com/tangency-labs/solidcraft/pull/8987) (native Wasm command plugin runtime, the base for phase 1), [#15100](https://github.com/tangency-labs/solidcraft/issues/15100) (design forms, the plugin UI mechanism), [#4933](https://github.com/tangency-labs/solidcraft/pull/4933) (plugin commands in Utilities), [#5586](https://github.com/tangency-labs/solidcraft/pull/5586) (install from a GitHub link) |
+| Related | [RFC 0015](0015-plugin-ui-workspaces.md) (plugin panels, workspaces and viewport content), [#8987](https://github.com/tangency-labs/solidcraft/pull/8987) (native Wasm command plugin runtime, the base for phase 1), [#15100](https://github.com/tangency-labs/solidcraft/issues/15100) (design forms, the plugin UI mechanism), [#4933](https://github.com/tangency-labs/solidcraft/pull/4933) (plugin commands in Utilities), [#5586](https://github.com/tangency-labs/solidcraft/pull/5586) (install from a GitHub link), [#17343](https://github.com/tangency-labs/solidcraft/issues/17343) (a PDM plugin that talks to a server the user hosts), [#21771](https://github.com/tangency-labs/solidcraft/pull/21771) (host-made TLS, SSH and TCP connections for plugins), [#24799](https://github.com/tangency-labs/solidcraft/issues/24799) (what people need from data management), [#30507](https://github.com/tangency-labs/solidcraft/pull/30507) (running an installed program with approval), [#35470](https://github.com/tangency-labs/solidcraft/issues/35470) (events for a page that embeds the web app) |
 
 This RFC replaces `docs/plugins.md` and folds in what the 37 comments on #1221 settled. Only the Preferences page exists today. No plugin runs.
 
@@ -16,7 +16,7 @@ These are settled and override older text in this RFC, in #1221 and in the draft
 
 1. **One API.** The plugin API is the MCP engine command surface. There is no second surface.
 2. **WebAssembly is the plugin runtime.** No CPython, no pip, and no embedded script interpreter to start. Monty or Rhai may come later, on the same command surface.
-3. **No network to start.** The linker has no fetch, sockets or HTTP, and a manifest that asks for `net` is refused. `net` stays a reserved permission name. It can be granted later only to signed official plugins from the curated index (phase 6), with named `https` origins and requests made by the host, never by the plugin.
+3. **No network to start; later, the tier sets how loud the approval is, not whether `net` exists.** The phase 1 linker has no fetch, sockets or HTTP, and a manifest that asks for `net` is refused until the network phase. Then every tier may ask for `net`: reviewed and signed plugins on the normal approval screen, unreviewed ones behind a red warning with each origin approved on its own, and the user's own plugin in development behind a developer switch. In every tier SolidCraft makes each request, never the plugin, and only to origins the user approved. See section 2a.
 4. **Plugin UI is host-drawn, and only where the app allows it.** Forms come from declared input schemas drawn with the design-forms mechanism in [#15100](https://github.com/tangency-labs/solidcraft/issues/15100). A plugin ships no UI code.
 5. **Phase 1 sets the shape, so it gets a design review.** The phase 1 PR is reviewed on its design (WIT, manifest, permissions, limits) before phase 2 starts. See section 8.
 6. **Examples and converters live outside this repository.** The repo carries the WIT, the host and the tests, not each plugin.
@@ -46,7 +46,7 @@ World `craft:plugin@0.1.0`. The interface stays thin: a few typed functions plus
 | `run(command, args) -> result<string, string>` | The engine commands, JSON in and out, exactly as over MCP. Filtered by the plugin's permissions. |
 | `log`, `progress` | Always available. |
 | `read-file`, `write-file` | Only inside folders the user granted. |
-| `fetch` | Reserved, not in the phase 1 linker. Later, only with the `net` permission, only for signed official plugins, only to origins named in the manifest, made by the host. |
+| `fetch` | Reserved, not in the phase 1 linker. Later, only with the `net` permission, only to origins the user approved, made by the host (section 2a). |
 
 | Export | Notes |
 |---|---|
@@ -67,8 +67,35 @@ World `craft:plugin@0.1.0`. The interface stays thin: a few typed functions plus
 |---|---|
 | (none) | `run`, `log`, `progress` |
 | `files` | Named folders, read or write |
-| `net` | Reserved. A manifest that asks for it is refused until phase 6. Then: named `https` origins for signed official plugins only, requested by the host. On the web build, only through a host-approved fetch. |
+| `net` | Reserved. A manifest that asks for it is refused until phase 6. Then: `https` origins the user approved, requested by the host, with an approval as loud as the plugin's tier (section 2a). On the web build, only through a host-approved fetch. |
 | `clock` | Wall clock. Without it, it reads a fixed epoch. |
+
+## 2a. Network access
+
+This section is the proposal for `net`. It follows the plugin-network discussion in the project's developer chat and on [#24799](https://github.com/tangency-labs/solidcraft/issues/24799), and the need in [#17343](https://github.com/tangency-labs/solidcraft/issues/17343) for a PDM plugin that talks to a server the user runs. The model is the one community add-on stores for home-automation software use: anyone may publish an add-on that talks to the network, and the store's review decides how much the install screen has to warn, not whether the add-on may exist.
+
+**The tier sets how loud the approval is.** The tiers are those of [RFC 0017](0017-workshop.md).
+
+| | Official and Community (reviewed and signed in the Workshop) | Unverified and Custom (listed without review, or installed from a GitHub link) | The user's own plugin in development |
+|---|---|---|---|
+| May ask for `net` | Yes | Yes | Yes |
+| Where the origins come from | The manifest names its `https` origins | The manifest names its `https` origins | The manifest names its `https` origins |
+| Approval | On the normal install screen, with the origins listed | A red "Not reviewed: can send data to these addresses" warning, and the user approves each origin on its own line | A `--allow-plugin-net` launch flag or a Developer mode setting, for unpacked plugins only (`--plugin-dev` folders); no signature or review |
+| Headless install | `approval` from a dry run, as for any permission | The same, plus `"accept_unreviewed": true` and each origin named in the approval | Not offered: a packaged plugin never gets the developer switch |
+
+**The same rules in every tier.**
+
+1. **SolidCraft makes every request.** The plugin calls the host's `fetch`; it never opens a socket, and the linker gives it no way to.
+2. **Only to approved origins.** A request to any other origin is refused before it leaves the machine, with an error naming the origin.
+3. **A change to the origins stops the plugin.** A manifest that adds, removes or changes an origin runs only after the user approves it again, like any other change to what was approved.
+4. **A request log per plugin.** The Plugins panel lists each plugin's requests: when, the origin and path, the method, the sizes sent and received, and the result. The user can see what a plugin sent without a separate tool.
+5. **A plugin can send only what it can already read.** Network access adds no read access: the plugin sends what its folder grants and the open design already give it, and nothing else.
+
+**Origins the user types.** A plugin for a self-hosted server (a PDM or PLM system in the user's own building, as in #17343) cannot name that server in its manifest. Its manifest declares that it takes a user-entered origin, and the user types the address on the approval screen. The address is shown in the approval and the request log like a named origin, and the same rules apply to it. Changing it is a new approval.
+
+**Web build.** The same rules, through a host-approved fetch: the web app makes the request for the plugin, to approved origins only, never through the page's own fetch.
+
+**Other kinds of connection.** [#21771](https://github.com/tangency-labs/solidcraft/pull/21771) proposes TLS, SSH and plain TCP connections that the host makes for a plugin. This section only covers `https`; whether those connections use the same tiers and rules, with a host and port in place of an origin, is an open question (section 9).
 
 ## 3. Runtime and sandbox
 
@@ -114,7 +141,7 @@ Design metadata under `plugin.<id>` survives a missing, disabled or newer plugin
 
 - **Now:** a folder per plugin, `{data}/plugins/<id>/plugin.json`.
 - **Next:** Install Plugin from a file or GitHub release. An Add-on Manager lists tools, versions and permissions, with enable, disable and remove.
-- **Later:** a curated index. Anyone can sideload. Network access for a plugin is decided here and only here: it needs a signature from the index and named origins. To be listed, a plugin must be open source and signed. The comments favour GitHub Releases as the artifact source and keeping packages independent of one host.
+- **Later:** a curated index. Anyone can sideload. The index decides how loud a plugin's network approval is (section 2a), not whether it may have one. To be listed, a plugin must be open source and signed. The comments favour GitHub Releases as the artifact source and keeping packages independent of one host.
 - **Tools:** `solidcraft-cli plugin check <dir>` validates the manifest and schemas; `plugin test <dir>` runs every entry on the real host; `--plugin-dev <dir>` loads an unapproved folder, marked as dev, and reloads on change. The `plugin.json` schema is generated from the host's types.
 
 ## 6. Web build
@@ -216,6 +243,7 @@ This extends the tools in section 6c and their declarations
    returns `UnsupportedCapability { capability, reason }`; the host never silently adds a timer.
 
 7. **Background adds no grant.** The same sandbox, folder grants and no-network rule apply.
+   Whether a background plugin may use `net` once section 2a lands is an open question (section 9).
    The existing approval hash covers the component and manifest, including the role, scope,
    events, tools and budgets. A change stops the instance until the user approves again.
    Unapproved starts return `PermissionDenied { permission }`, naming the changed approval.
@@ -272,7 +300,7 @@ Phase 1 therefore builds the host as `craft-plugin` plus `craft-plugin-wasm` aga
 | 3 | `FeatureKind::Plugin`, `evaluate`, recorded fallbacks, generic timeline row | |
 | 4 | Install from file or GitHub, Add-on Manager, plugin dialogs drawn from input schemas through [#15100](https://github.com/tangency-labs/solidcraft/issues/15100) | [#5586](https://github.com/tangency-labs/solidcraft/pull/5586), [#4933](https://github.com/tangency-labs/solidcraft/pull/4933) |
 | 5 | Web host on the same WIT | |
-| 6 | Curated, signed index; `net` for signed official plugins; panels and overlays if agreed | |
+| 6 | Curated, signed index; `net` in every tier as section 2a sets out; panels and overlays if agreed | |
 
 **Phase 1 design review.** The phase 1 PR sets the shape that every later phase builds on: the WIT, the manifest fields, the permission names, the limits and the error model. Before phase 2 starts, the owner reviews that design in the PR itself, and changes that come out of it land before any importer or example depends on them. A phase is done when its tests pass and, for phase 1, that review is recorded in the PR.
 
@@ -281,10 +309,14 @@ Phase 1 therefore builds the host as `craft-plugin` plus `craft-plugin-wasm` aga
 1. **Wasmtime size and component limit.** Accept the binary growth, and raise the 16 MiB limit after measuring compile memory?
 2. **Plugin UI.** Settled for forms: host-drawn through #15100. Viewport overlays and workspaces are answered in [RFC 0015](0015-plugin-ui-workspaces.md).
 3. **Defaults.** Are newly installed plugins on or off until approved?
-4. **Local network.** Not before phase 6, and under the same rule as any network: signed official plugins only. Starting a print would also need a confirmation level above `edit`.
+4. **Local network.** Not before phase 6, and under the same rules as any network (section 2a). Starting a print would also need a confirmation level above `edit`.
 5. **Extending core commands.** Data-driven extension points, such as thread standards in the Hole dialog, later. Never overrides.
 6. **Signing and the index.** What signs, who hosts the index, and who reviews listings?
 7. **Web.** jco, or desktop only?
 8. **Result annotations.** Text a plugin adds to command results can steer a model, so it needs its own threat model.
 9. **Recorded macros.** A plugin kind or a core feature?
 10. **Version numbers.** Decided: `craft:plugin@0.1.0`.
+11. **Request and response sizes.** What limits apply to one request's body and one response, and does the plugin's memory limit already cover the response?
+12. **Background plugins and `net`.** May a background plugin (section 6d) make requests between the user's actions, or only while running an entry the user started?
+13. **Revoking network access.** How the user withdraws an approved origin, what happens to a request in flight, and how a revocation from the Workshop's list reaches a plugin that has `net`.
+14. **Connections other than `https`.** Do the TLS, SSH and TCP connections in #21771 follow section 2a's tiers and rules, with a host and port in place of an origin?
