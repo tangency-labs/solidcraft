@@ -27,7 +27,7 @@ use crate::{Result, Session};
 #[path = "sketch_pattern.rs"]
 mod pattern;
 #[path = "sketch_spatial_move.rs"]
-mod spatial_move;
+pub(super) mod spatial_move;
 #[path = "sketch_support.rs"]
 pub(super) mod support;
 

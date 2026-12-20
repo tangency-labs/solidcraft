@@ -1619,7 +1619,7 @@ pub(super) fn lift(s: &mut Session, p: &Value, cmd: &str, curves: &[String], poi
         for (n, &ci) in all.iter().enumerate() {
             let c = &sk.curves[ci];
             if n < moved && matches!(c.kind, CurveKind::Circle { .. }) {
-                let mut circle = super::sketch_spatial_move::promote_curve(sk, ci, &c.id, own_plane, false)?;
+                let mut circle = super::sketch_modify::spatial_move::promote_curve(sk, ci, &c.id, own_plane, false)?;
                 circle.map(|q| q + shift, |v| v);
                 circles.push(circle);
                 continue;
