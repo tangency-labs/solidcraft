@@ -91,7 +91,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .doc_only()
         .contract(&OPEN_CONTRACT)
-        .params("drawing: id (from drawing.list) or name (one only one drawing has); reply?: full (default, as drawing.inspect) or short ({id, name, sheets: [{id, name, views (count)}]}). The drawing commands then change it; the model's wait until drawing.close"),
+        .params("drawing: id (from drawing.list) or name (one only one drawing has); sheet?: a sheet's id (drawing.inspect) or a name only one sheet of that drawing has, which the Drawing workspace shows (default: its first sheet); reply?: full (default, as drawing.inspect) or short ({id, name, sheets: [{id, name, views (count)}]}). The drawing commands then change it; the model's wait until drawing.close"),
     CommandSpec::new("drawing.close", "Close Drawing", close)
         .any_part()
         .icon("close")
@@ -259,6 +259,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     s.open_drawing = Some(d.id);
+    s.open_sheet = d.sheets.first().map(|sheet| sheet.id);
     s.doc_mut().put_drawing(Arc::new(d));
     for request in &lists {
         // As drawing.table.add does: what is printed doesn't move when the design changes.
@@ -408,7 +409,16 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
 
 fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let request: DrawingOpenParams = crate::schema::read("drawing.open", p)?;
-    s.open_drawing = Some(named("drawing.open", s, p)?);
+    let id = named("drawing.open", s, p)?;
+    let sheet = {
+        let drawing = s.doc.drawing(id).ok_or_else(|| bad("drawing.open", "the drawing is gone"))?;
+        match request.sheet.as_deref() {
+            Some(given) => crate::drawing_scene::sheet_id(drawing, given, "drawing.open")?,
+            None => drawing.sheets.first().map(|sheet| sheet.id).ok_or_else(|| bad("drawing.open", "the drawing has no sheets"))?,
+        }
+    };
+    s.open_drawing = Some(id);
+    s.open_sheet = Some(sheet);
     drawing_reply(s, request.reply)
 }
 
@@ -439,6 +449,7 @@ fn drawing_reply(s: &mut Session, reply: DrawingReplyKind) -> Result<Value> {
 }
 
 fn close(s: &mut Session, _p: &Value) -> Result<Value> {
+    s.open_sheet = None;
     Ok(json!({"closed": s.open_drawing.take().map(ids::encode)}))
 }
 
@@ -446,6 +457,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let id = named("drawing.delete", s, p)?;
     if s.open_drawing == Some(id) {
         s.open_drawing = None;
+        s.open_sheet = None;
     }
     s.doc_mut().drawings.retain(|d| d.id != id);
     Ok(json!({"deleted": ids::encode(id)}))

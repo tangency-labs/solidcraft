@@ -1518,6 +1518,9 @@ pub struct Session {
     /// The drawing open (by id): drawing commands change it. The model's commands work with it
     /// open too ([`cmd::Part`]); the views they leave out of date wait for the drawing's Update.
     pub open_drawing: Option<u64>,
+    /// The sheet of the open drawing the Drawing workspace shows (by id), set by `drawing.open`
+    /// and kept in step by the window. None: its first sheet.
+    pub open_sheet: Option<u64>,
     /// The design's drawings kept in a drawing file (`.scdwg`) of their own, by id, each with its
     /// file, whole: saving the design writes each there and leaves it out of the design's own file
     /// (`drawing.open_file`, `drawing.save_file`). Not part of the design: opening another forgets them.
@@ -1981,6 +1984,7 @@ pub(crate) struct Checkpoint {
     /// Explicitly owned sheet edit, independent of the model sketch being edited.
     pub active_sheet_sketch: Option<Arc<SheetSketchEdit>>,
     pub open_drawing: Option<u64>,
+    pub open_sheet: Option<u64>,
     pub pending_moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     pub(crate) pending_move_records: Vec<PendingMoveRecord>,
@@ -2720,6 +2724,7 @@ impl Session {
             prepared_edit_intent: None,
             active_sheet_sketch: None,
             open_drawing: None,
+            open_sheet: None,
             drawing_files: std::collections::BTreeMap::new(),
             save_extension: None,
             model_focus: false,
@@ -6339,6 +6344,7 @@ impl Session {
             mode: self.mode.clone(),
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             open_drawing: self.open_drawing,
+            open_sheet: self.open_sheet,
             undo: self.undo.iter().map(Snapshot::clone_without_evaluated).collect(),
             pending_moves: self.pending_moves.clone(),
             exploded: self.exploded.clone(),
@@ -6414,6 +6420,7 @@ impl Session {
         self.active_sheet_sketch =
             c.active_sheet_sketch.filter(|entry| self.checked_sheet_sketch_owner(&self.view_context, Some(entry), &self.doc).is_ok());
         self.open_drawing = c.open_drawing;
+        self.open_sheet = c.open_sheet;
         self.pending_moves = c.pending_moves;
         self.exploded = c.exploded;
         self.pending_move_records = c.pending_move_records;
@@ -6493,6 +6500,7 @@ impl Session {
             prepared_edit_intent: self.prepared_edit_intent.clone(),
             active_sheet_sketch: self.active_sheet_sketch.clone(),
             open_drawing: self.open_drawing,
+            open_sheet: self.open_sheet,
             drawing_files: self.drawing_files.clone(),
             save_extension: self.save_extension,
             model_focus: self.model_focus,
@@ -6743,6 +6751,7 @@ impl Session {
             prepared_edit_intent: None,
             active_sheet_sketch: None,
             open_drawing: None,
+            open_sheet: None,
             drawing_files: std::collections::BTreeMap::new(),
             save_extension: None,
             model_focus: false,
