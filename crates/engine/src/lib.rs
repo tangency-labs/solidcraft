@@ -971,6 +971,10 @@ struct JointHold {
     values: std::collections::BTreeMap<(u64, usize), f64>,
     start: Arc<Document>,
     unsettled: bool,
+    /// The history and the ids as the first frame found them, for a release that fails.
+    undo_len: usize,
+    ids: solidcraft_doc::ids::IdSource,
+    design_revision: String,
 }
 
 /// One undo step.
@@ -4538,6 +4542,9 @@ impl Session {
                     values: self.doc.joint_value_params().into_iter().map(|p| ((p.joint, p.index), p.value.v)).collect(),
                     start: self.doc.clone(),
                     unsettled: self.joint_unsettled_now,
+                    undo_len: self.undo.len(),
+                    ids: self.ids.clone(),
+                    design_revision: self.design_revision.clone(),
                 }));
             }
             return Ok(());
@@ -4547,6 +4554,9 @@ impl Session {
         self.refresh();
         match self.joint_param_cycle.take() {
             Some(why) if !hold.unsettled => {
+                self.undo.truncate(hold.undo_len);
+                self.ids = hold.ids.clone();
+                self.design_revision = hold.design_revision.clone();
                 self.doc_generation = self.doc_generation.wrapping_add(1);
                 self.doc = hold.start.clone();
                 self.refresh();
@@ -4554,6 +4564,31 @@ impl Session {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Take `before` as the newest undo step, and end what could be redone in its part (the other
+    /// parts' redo steps still hold, as undo puts back only the part a step changed). With `keep`
+    /// the history is not trimmed yet and the redo steps dropped are returned with their places,
+    /// for a command that is then refused; without it they are gone.
+    fn push_step(&mut self, before: Snapshot, keep: bool) -> Vec<(usize, Snapshot)> {
+        let part = before.part;
+        self.undo.push(before);
+        if !keep {
+            self.trim_undo_history();
+            self.redo.retain(|step| step.part != part);
+            return Vec::new();
+        }
+        let mut dropped = Vec::new();
+        let mut kept = Vec::with_capacity(self.redo.len());
+        for (at, step) in std::mem::take(&mut self.redo).into_iter().enumerate() {
+            if step.part == part {
+                dropped.push((at, step));
+            } else {
+                kept.push(step);
+            }
+        }
+        self.redo = kept;
+        dropped
     }
 
     /// A refresh found a feature that changes a joint value it reads: the reason is kept for the
@@ -4570,6 +4605,12 @@ impl Session {
             .collect();
         self.model.mark_failed(&readers, &why);
         self.joint_param_cycle = Some(why);
+        // The model and the design agree on the values the model read: the solve that moved them
+        // again is not kept, so a design that stays unsettled does not creep with each refresh.
+        let doc = self.doc_mut();
+        doc.assembly.joints.clone_from(&read.assembly.joints);
+        doc.occurrences.clone_from(&read.occurrences);
+        self.joints_settled = None;
     }
 
     /// The reason a refresh refused to settle: `read` is the design the model was evaluated for;
@@ -6076,8 +6117,12 @@ impl Session {
         self.refreshed_doc = None;
         self.joint_param_cycle = None;
         self.joint_unsettled_start = self.joint_unsettled_now;
-        let undo_len_before = self.undo.len();
-        let redo_before = (outermost && spec.undoable && live.is_none()).then(|| self.redo.clone());
+        // This execute's own undo step, when a joint value is in play: pushed without trimming the
+        // history (trimming waits for the verdict below, as it would lose the oldest step to a
+        // command that then fails), with the redo steps it drops and where they were.
+        let mut pushed_step = false;
+        let mut deferred_trim = false;
+        let mut superseded: Vec<(usize, Snapshot)> = Vec::new();
         let track_copy_appearances = outermost
             && live.is_none()
             && spec.effect == craft_plugin::Effect::Edit
@@ -6313,10 +6358,10 @@ impl Session {
                         }
                         // A new step ends what could be redone in its part; the other parts' redo
                         // steps still hold, as undo puts back only the part a step changed.
-                        let part = before.part;
-                        self.undo.push(before);
-                        self.trim_undo_history();
-                        self.redo.retain(|step| step.part != part);
+                        let in_play = outermost && (before.doc.has_joint_value_params() || self.doc.has_joint_value_params());
+                        pushed_step = true;
+                        deferred_trim = in_play;
+                        superseded = self.push_step(before, in_play);
                         self.trim_step_evaluations();
                     }
                     let is_save = matches!(spec.id, "file.save" | "file.save_as");
@@ -6375,10 +6420,10 @@ impl Session {
                         self.note_redo_changes(&previous_doc, hidden);
                     }
                 } else if sectioned && spec.undoable {
-                    let part = before.part;
-                    self.undo.push(before);
-                    self.trim_undo_history();
-                    self.redo.retain(|step| step.part != part);
+                    let in_play = outermost && (before.doc.has_joint_value_params() || self.doc.has_joint_value_params());
+                    pushed_step = true;
+                    deferred_trim = in_play;
+                    superseded = self.push_step(before, in_play);
                 }
                 if let Some((before_doc, before)) = &rolled_back_before {
                     let failing = cmd::newly_failing_in_history(self, before_doc, before);
@@ -6395,11 +6440,9 @@ impl Session {
                 // fails, and the design, the undo step and the redo steps are as they were.
                 match self.joint_param_cycle.take() {
                     Some(why) if outermost && spec.undoable && self.replacements == replacements && !self.joint_unsettled_start => {
-                        if self.undo.len() > undo_len_before
-                            && let Some(step) = self.undo.pop()
-                        {
-                            if let Some(redo) = redo_before {
-                                self.redo = redo;
+                        if pushed_step && let Some(step) = self.undo.pop() {
+                            for (at, dropped) in std::mem::take(&mut superseded) {
+                                self.redo.insert(at.min(self.redo.len()), dropped);
                             }
                             self.ids = ids;
                             self.design_revision = design_before;
@@ -6418,7 +6461,12 @@ impl Session {
                         }
                         Err(EngineError::Other(why))
                     }
-                    _ => Ok(v),
+                    _ => {
+                        if deferred_trim {
+                            self.trim_undo_history();
+                        }
+                        Ok(v)
+                    }
                 }
             }
             Err(e) => {

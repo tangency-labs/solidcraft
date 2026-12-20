@@ -1,5 +1,7 @@
 //! Joints whose offset, angle or values are typed as expressions follow the parameters they name.
 
+use std::sync::Arc;
+
 use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
@@ -512,8 +514,27 @@ fn joint_value_refused_loop_keeps_the_undo_and_redo_steps() {
     assert_eq!((s.undo.len(), s.redo.len()), steps);
 }
 
-/// A design that is unsettled already (opened so) edits: an unrelated edit succeeds and the
-/// reader shows the reason as its error.
+/// At the undo cap a refused loop keeps the design, the oldest step and the newest.
+#[test]
+fn joint_value_refused_loop_at_the_undo_cap_keeps_the_design_and_history() {
+    let mut s = pier_on_the_rocker();
+    while s.undo.len() < crate::MAX_UNDO {
+        let step = crate::Snapshot::of(&s, "filler");
+        s.undo.push(step);
+    }
+    s.trim_undo_history();
+    assert_eq!(s.undo.len(), crate::MAX_UNDO);
+    let (oldest, newest) = (s.undo.first().map(|x| x.doc.clone()), s.undo.last().map(|x| x.doc.clone()));
+    let joints = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
+    failure(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "the design is as it was");
+    assert_eq!(s.undo.len(), crate::MAX_UNDO);
+    assert!(s.undo.first().map(|x| &x.doc).zip(oldest.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)), "the oldest step is kept");
+    assert!(s.undo.last().map(|x| &x.doc).zip(newest.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)), "and no step of the refused command");
+}
+
+/// A design that is unsettled already (opened so) edits: unrelated edits succeed, the joint
+/// values stay as the model read them, and the reader shows the reason as its error.
 #[test]
 fn joint_value_unsettled_design_still_edits_and_the_reader_shows_the_reason() {
     let mut s = pier_on_the_rocker();
@@ -525,9 +546,29 @@ fn joint_value_unsettled_design_still_edits_and_the_reader_shows_the_reason() {
         s.doc.features.iter().filter_map(|f| s.model.result(f.id)).any(|r| r.error.as_deref().is_some_and(|e| e.contains("`rk` is circular")))
     };
     assert!(circular(&s), "the reader fails with the reason");
-    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [300, 0, 0], "body_name": "Extra"}));
-    assert!(s.doc.features.iter().any(|f| f.body_names.iter().any(|n| n == "Extra")), "the unrelated edit went through");
-    // The reason shows for as long as the refresh finds the design unsettled; a later refresh that
-    // finds it settled (the values stop moving) takes it away with the failing reader.
-    assert!(s.joint_unsettled_now || !circular(&s), "a reader that fails with the reason belongs to an unsettled design");
+    let values = joint_value_of(&mut s, "Rocker");
+    for (n, x) in [("Extra", 300), ("Extra 2", 320)] {
+        run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [x, 0, 0], "body_name": n}));
+        assert!(s.doc.features.iter().any(|f| f.body_names.iter().any(|b| b == n)), "the unrelated edit went through");
+        assert!((joint_value_of(&mut s, "Rocker") - values).abs() < 1e-9, "the values do not creep with each refresh");
+        assert!(circular(&s), "the reader still shows the reason");
+    }
+}
+
+/// A release that finds the design unsettled fails, and the history, the ids and the design go
+/// back to where the drag started.
+#[test]
+fn joint_value_release_that_finds_a_cycle_restores_the_history() {
+    let mut s = pier_on_the_rocker();
+    s.joint_unsettled_now = true;
+    run(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    // The drag starts from a design not known to be unsettled.
+    s.joint_unsettled_now = false;
+    let (undo, revision) = (s.undo.len(), s.design_revision.clone());
+    let joints = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
+    run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 10, "continuous": true, "frame": true, "quiet": true}));
+    let e = failure(&mut s, "joint.drive", json!({"joint": "Crank", "value": 10, "continuous": true, "quiet": true}));
+    assert!(e.contains("`rk` is circular"), "{e}");
+    assert_eq!((s.undo.len(), &s.design_revision), (undo, &revision), "the history is as the drag found it");
+    assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "and the design");
 }

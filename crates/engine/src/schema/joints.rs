@@ -1133,6 +1133,11 @@ pub struct DriveJointParams {
     /// Default: false.
     #[serde(default)]
     pub continuous: Option<bool>,
+    /// A frame of a drag on the design: while frames come, the features that read a named joint
+    /// value (`parameters.name_joint_value`) are not rebuilt. The next command without `frame`,
+    /// the release included, builds them once for where the drag ended. Default: false.
+    #[serde(default)]
+    pub frame: Option<bool>,
     /// Where a contact check runs past its sample or work budget: false fails the drive; true
     /// stops it at the last placement checked clear (`stopped_by_budget`). Default: false.
     #[serde(default)]
@@ -3118,6 +3123,11 @@ pub struct ReachParams {
     /// Default: false.
     #[serde(default)]
     pub continuous: Option<bool>,
+    /// A frame of a drag on the design: while frames come, the features that read a named joint
+    /// value (`parameters.name_joint_value`) are not rebuilt. The next command without `frame`,
+    /// the release included, builds them once for where the drag ended. Default: false.
+    #[serde(default)]
+    pub frame: Option<bool>,
 }
 
 fn reach_required(schema: &mut Schema) {

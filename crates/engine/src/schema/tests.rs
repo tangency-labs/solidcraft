@@ -1985,3 +1985,14 @@ fn units_recipes_name_listed_fields() {
     assert!(bad.is_empty(), "tests/units/recipes:\n{}", bad.join("\n"));
     assert!(covered.len() > 400, "only {} fields have a recipe", covered.len());
 }
+
+#[test]
+fn joint_drive_and_reach_contracts_accept_frame() {
+    use super::joints::{DriveJointParams, ReachParams};
+    let drive = TypedContract::<DriveJointParams>::new().check(&json!({"joint": "Rail", "value": 3, "continuous": true, "frame": true}));
+    assert!(drive.is_empty(), "{:?}", messages(&drive));
+    let reach = TypedContract::<ReachParams>::new().check(&json!({"occurrence": "Arm", "point": [1, 2, 3], "continuous": true, "frame": true}));
+    assert!(reach.is_empty(), "{:?}", messages(&reach));
+    let bad = TypedContract::<DriveJointParams>::new().check(&json!({"joint": "Rail", "value": 3, "frames": true}));
+    assert_eq!(messages(&bad), vec!["unknown key `frames`; did you mean `frame`?"]);
+}
