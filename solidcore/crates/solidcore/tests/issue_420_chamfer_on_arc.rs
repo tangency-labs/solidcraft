@@ -473,7 +473,16 @@ fn a_chamfer_of_setbacks_is_a_record_kind_refused_when_read() {
         chamfer_record_of_db(6, [1.5, 1.0, 0.0]).is_err(),
         "a chord's second size"
     );
-    assert!(chamfer_record_of_db(7, [1.0, 2.0, 0.0]).is_err());
+    // code 7, two setbacks in the local wedge (T-7073), is a record of those offsets, as 3's;
+    // the next code is unknown
+    assert_eq!(
+        chamfer_record_of_db(7, [1.0, 2.0, 1.5]).unwrap(),
+        ChamferRecord {
+            size: ChamferSizeRecord::Distances([1.0, 2.0]),
+            ..offsets
+        }
+    );
+    assert!(chamfer_record_of_db(8, [1.0, 2.0, 0.0]).is_err());
     assert!(
         chamfer_record_of_db(4, [1.0, 0.0, 0.0]).is_err(),
         "a setback of 0"

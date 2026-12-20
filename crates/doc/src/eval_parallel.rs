@@ -612,7 +612,7 @@ fn eval_component_chain(
                 let thin = matches!(&f.kind, FeatureKind::Extrude { thin: Some(_), .. });
                 for (sketch, sel) in f.kind.profile_sels() {
                     if let (false, Some(ss)) = (thin, state.sketch(sketch)) {
-                        for note in crate::profile_fallback_notes(ss, sel) {
+                        for note in crate::profile_fallback_notes(ss, sel).into_iter().chain(crate::crossing_loop_notes(ss, sel, f)) {
                             append_warning(&mut warning, note);
                         }
                     }
@@ -901,6 +901,7 @@ mod tests {
                         flip: false,
                         body: Some(BodyName(body_name)),
                         tangent_chain: false,
+                        measure: crate::ChamferMeasure::NEW,
                     },
                     Some(&format!("Chamfer{k}")),
                 )

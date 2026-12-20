@@ -117,11 +117,7 @@ impl Document {
         if self.browser_groups == previous.browser_groups && self.browser_order == previous.browser_order {
             return false;
         }
-        let mut normalized = previous.clone();
-        normalized.browser_groups.clone_from(&self.browser_groups);
-        normalized.browser_order.clone_from(&self.browser_order);
-        normalized.next_id = self.next_id;
-        *self == normalized
+        self.same_apart_from(previous, &[crate::DesignPart::Browser])
     }
 
     /// What [`Document::browser_pruned`] depends on, cheaply: it can only find something to drop

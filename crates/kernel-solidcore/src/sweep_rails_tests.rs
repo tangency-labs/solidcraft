@@ -12,7 +12,7 @@ use std::f64::consts::PI;
 
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
-use crate::{PathSeg, RailFit, SweepControl, measure, sweep_path_with, sweep_with};
+use crate::{PathSeg, RailFit, SweepOptions, measure, sweep_path_with, sweep_with};
 
 fn circle(r: f64) -> Region2 {
     Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes: Vec::new() }
@@ -27,8 +27,8 @@ fn up() -> Vec<Vec3> {
     vec![Vec3::ZERO, Vec3::new(0.0, 0.0, 40.0)]
 }
 
-fn railed(rails: Vec<Vec<Vec3>>, fit: RailFit) -> SweepControl {
-    SweepControl { rails, rail_fit: fit, ..SweepControl::default() }
+fn railed(rails: Vec<Vec<Vec3>>, fit: RailFit) -> SweepOptions {
+    SweepOptions { rails, rail_fit: fit, ..SweepOptions::default() }
 }
 
 fn close(a: f64, b: f64, rel: f64) -> bool {
@@ -204,14 +204,14 @@ fn two_rails_carry_a_line_between_arcs() {
 #[test]
 fn rails_the_sweep_cannot_follow_are_refused() {
     let rail = vec![Vec3::new(10.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 40.0)];
-    let refuse = |ctl: SweepControl, path: &[Vec3], why: &str| {
+    let refuse = |ctl: SweepOptions, path: &[Vec3], why: &str| {
         let e = sweep_path_with(&Plane::XY, &circle(10.0), path, &ctl).map(|_| ()).unwrap_err().to_string();
         assert!(e.contains(why), "expected `{why}` in `{e}`");
     };
     refuse(railed(vec![rail.clone(); 3], RailFit::Scale), &up(), "one or two guide rails");
     refuse(railed(vec![vec![Vec3::ZERO, Vec3::new(f64::NAN, 0.0, 1.0)]], RailFit::Scale), &up(), "finite points");
-    refuse(SweepControl { twist: 1.0, ..railed(vec![rail.clone()], RailFit::Scale) }, &up(), "leave the orientation");
-    refuse(SweepControl { scale: 2.0, ..railed(vec![rail.clone()], RailFit::Scale) }, &up(), "leave the orientation");
+    refuse(SweepOptions { twist: 1.0, ..railed(vec![rail.clone()], RailFit::Scale) }, &up(), "leave the orientation");
+    refuse(SweepOptions { scale: 2.0, ..railed(vec![rail.clone()], RailFit::Scale) }, &up(), "leave the orientation");
     refuse(railed(vec![vec![Vec3::ZERO, Vec3::new(5.0, 0.0, 40.0)]], RailFit::Scale), &up(), "starts on the path");
     refuse(railed(vec![vec![Vec3::new(10.0, 0.0, 0.0), Vec3::new(8.0, 0.0, 20.0)]], RailFit::Scale), &up(), "whole length");
     refuse(railed(vec![rail.clone(), rail.clone()], RailFit::Scale), &up(), "start at the same point");
