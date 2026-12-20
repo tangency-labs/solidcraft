@@ -127,7 +127,9 @@ use crate::nurbs::math::{CPoint, NOW};
 use crate::query::distance_bound::BezierPatches;
 use crate::sweep::api_surfaces::{create_skin_primitive, SkinPrimitive};
 use crate::sweep::loft_sections::runs::SectionCurve;
-use crate::sweep::stations::{apply, rail_crossing, rail_frame, Map, RailFit};
+use crate::sweep::stations::{
+    apply, rail_crossing_in, rail_crossings_all, rail_frame, Map, RailFit,
+};
 
 const OP: &str = "sweep::loft_rails";
 
@@ -1334,14 +1336,28 @@ impl<'a> Loft<'a> {
                 let mut hits = Vec::new();
                 for source in sources {
                     let hit = if let Some((origin, normal)) = source.plane {
-                        let (t, hit) = rail_crossing(k, rail, origin, normal)?;
-                        let (_, _, distance) = closest_on_section(k, &source.curves, None, hit)?;
-                        if distance > reach {
-                            return Err(invalid(
-                            "a guide rail crosses a section's plane away from its curves: a rail has to pass through every section",
-                        ));
+                        let crossings = rail_crossings_all(k, rail, origin, normal)?;
+                        let mut matches = Vec::new();
+                        for (t, hit) in crossings {
+                            let (_, _, distance) =
+                                closest_on_section(k, &source.curves, None, hit)?;
+                            if distance <= reach {
+                                matches.push((t, hit));
+                            }
                         }
-                        Some((t, hit))
+                        match matches.as_slice() {
+                            [] => {
+                                return Err(invalid(
+                                    "a guide rail crosses a section's plane away from its curves: a rail has to pass through every section",
+                                ));
+                            }
+                            [(t, hit)] => Some((*t, *hit)),
+                            _ => {
+                                return Err(invalid(
+                                    "a guide rail that crosses a station's plane more than once",
+                                ));
+                            }
+                        }
                     } else {
                         None
                     };
@@ -1532,7 +1548,7 @@ impl<'a> Loft<'a> {
                     });
                 }
             }
-            if any_space && anchors.len() >= 2 {
+            if anchors.len() >= 2 {
                 let inc = anchors.windows(2).all(|w| match *w {
                     [a, b] => a.t < b.t,
                     _ => true,
@@ -1550,10 +1566,18 @@ impl<'a> Loft<'a> {
             out.push(anchors);
         }
         let two = out.len() == 2;
+        #[allow(clippy::cast_precision_loss)] // at most MAX_CURVES
+        let n_curves = self.sections.first().map_or(0, Vec::len) as f64;
         for (r, a) in out.iter().enumerate() {
             for b in out.iter().skip(r + 1) {
                 for (p, q) in a.iter().zip(b) {
-                    if (p.g - q.g).abs() <= 0.0 {
+                    let raw = (p.g - q.g).abs();
+                    let gap = if self.opts.closed && n_curves > 0.0 {
+                        raw.min((n_curves - raw).abs())
+                    } else {
+                        raw
+                    };
+                    if gap <= 1e-12 {
                         return Err(invalid(if two {
                             "the two guide rails meet a section at the same point"
                         } else {
@@ -1611,7 +1635,7 @@ impl<'a> Loft<'a> {
             let g = interpolate_g(a0.g, a1.g, f, n, self.opts.closed);
             let anchor = wire_point(&station, g)?;
             gs.push(g);
-            let (t, hit) = rail_crossing(k, rail, anchor, normal)?;
+            let (t, hit) = rail_crossing_in(k, rail, anchor, normal, (a0.t, a1.t))?;
             let target = hit + a0.nudge * (1.0 - f) + a1.nudge * f;
             pairs.push((anchor, target));
             hits.push((t, hit));
@@ -2537,5 +2561,122 @@ mod tests {
         assert!(arc_nurbs(Point3::new(1.0, 0.0, 0.0), Point3::ZERO, Vec3::ZERO, 1.0).is_err());
         assert!(arc_nurbs(Point3::new(1.0, 0.0, 0.0), Point3::ZERO, Vec3::X, 1.0).is_err());
         assert!(arc_nurbs(Point3::new(1.0, 0.0, 0.0), Point3::ZERO, Vec3::Z, 0.0).is_err());
+    }
+
+    fn line_curve(a: Point3, b: Point3) -> Curve {
+        Plain {
+            degree: 1,
+            knots: vec![0.0, 0.0, 1.0, 1.0],
+            points: vec![a, b],
+            weights: None,
+        }
+        .curve()
+        .unwrap()
+    }
+
+    fn arc_curve(start: Point3, center: Point3, axis: Vec3, sweep: f64) -> Curve {
+        let (knots, ctrl) = arc_nurbs(start, center, axis, sweep).unwrap();
+        let (points, weights): (Vec<Point3>, Vec<f64>) = ctrl
+            .into_iter()
+            .map(|h| (Point3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]), h[3]))
+            .unzip();
+        Plain {
+            degree: 2,
+            knots,
+            points,
+            weights: Some(weights),
+        }
+        .curve()
+        .unwrap()
+    }
+
+    #[test]
+    fn a_u_bend_railed_loft_brackets_crossings_to_each_span() {
+        let mut k = Kernel::default();
+        let l0 = line_curve(Point3::new(9.0, 0.0, 0.0), Point3::new(11.0, 0.0, 0.0));
+        let l1 = line_curve(Point3::new(0.0, 0.0, 9.0), Point3::new(0.0, 0.0, 11.0));
+        let l2 = line_curve(Point3::new(-9.0, 0.0, 0.0), Point3::new(-11.0, 0.0, 0.0));
+        let rail = arc_curve(
+            Point3::new(11.0, 0.0, 0.0),
+            Point3::ZERO,
+            Vec3::new(0.0, -1.0, 0.0),
+            std::f64::consts::PI,
+        );
+        let s0 = RailSection {
+            origin: Point3::new(10.0, 0.0, 0.0),
+            normal: Vec3::Z,
+            curves: vec![&l0],
+        };
+        let s1 = RailSection {
+            origin: Point3::new(0.0, 0.0, 10.0),
+            normal: Vec3::new(-1.0, 0.0, 0.0),
+            curves: vec![&l1],
+        };
+        let s2 = RailSection {
+            origin: Point3::new(-10.0, 0.0, 0.0),
+            normal: Vec3::new(0.0, 0.0, -1.0),
+            curves: vec![&l2],
+        };
+        let opts = RailLoftOptions::new(1e-3);
+        let loft = loft_rails(
+            &mut k,
+            &[s0.clone(), s1.clone(), s2.clone()],
+            &[&rail],
+            &opts,
+        )
+        .expect("U-bend railed loft must bracket crossings to each span");
+        assert!(loft.bounds[0] <= 1e-3, "{:?}", loft.bounds);
+
+        // Non-monotonic planar section order must be rejected.
+        assert!(loft_rails(&mut k, &[s0, s2, s1], &[&rail], &opts).is_err());
+
+        // Two rails meeting at a closed section's seam (g = 0 vs g = n) must be rejected.
+        let a0 = arc_curve(
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::ZERO,
+            Vec3::Z,
+            std::f64::consts::PI,
+        );
+        let a1 = arc_curve(
+            Point3::new(-10.0, 0.0, 0.0),
+            Point3::ZERO,
+            Vec3::Z,
+            std::f64::consts::PI,
+        );
+        let b0 = arc_curve(
+            Point3::new(10.0, 0.0, 10.0),
+            Point3::new(0.0, 0.0, 10.0),
+            Vec3::Z,
+            std::f64::consts::PI,
+        );
+        let b1 = arc_curve(
+            Point3::new(-10.0, 0.0, 10.0),
+            Point3::new(0.0, 0.0, 10.0),
+            Vec3::Z,
+            std::f64::consts::PI,
+        );
+        let r_plus = line_curve(
+            Point3::new(10.0, 1e-13, 0.0),
+            Point3::new(10.0, 1e-13, 10.0),
+        );
+        let r_minus = line_curve(
+            Point3::new(10.0, -1e-13, 0.0),
+            Point3::new(10.0, -1e-13, 10.0),
+        );
+        let c0 = RailSection {
+            origin: Point3::ZERO,
+            normal: Vec3::Z,
+            curves: vec![&a0, &a1],
+        };
+        let c1 = RailSection {
+            origin: Point3::new(0.0, 0.0, 10.0),
+            normal: Vec3::Z,
+            curves: vec![&b0, &b1],
+        };
+        let closed_opts = RailLoftOptions {
+            closed: true,
+            ..RailLoftOptions::new(1e-3)
+        };
+        assert!(loft_rails(&mut k, &[c0, c1], &[&r_plus, &r_minus], &closed_opts).is_err());
     }
 }

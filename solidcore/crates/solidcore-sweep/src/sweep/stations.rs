@@ -854,7 +854,12 @@ pub(crate) fn transpose_rotation(r: &Map) -> Map {
 /// Bernstein form.
 /// Refused unless exactly one root, at which the distance changes sign over the rail (a touch
 /// is not a crossing), and refused where the roots could not be isolated.
-pub(crate) fn rail_crossing(k: &Kernel, rail: &Curve, p: Point3, t: Vec3) -> Result<(f64, Point3)> {
+struct RailPlaneRoots {
+    roots: Vec<f64>,
+    ends: Option<(f64, f64)>,
+}
+
+fn rail_plane_roots(rail: &Curve, p: Point3, t: Vec3) -> Result<RailPlaneRoots> {
     let base = rail
         .b_spline_base()
         .ok_or_else(|| unsupported("a guide rail with no NURBS form"))?;
@@ -955,6 +960,11 @@ pub(crate) fn rail_crossing(k: &Kernel, rail: &Curve, p: Point3, t: Vec3) -> Res
             }
         }
     }
+    Ok(RailPlaneRoots { roots, ends })
+}
+
+pub(crate) fn rail_crossing(k: &Kernel, rail: &Curve, p: Point3, t: Vec3) -> Result<(f64, Point3)> {
+    let RailPlaneRoots { roots, ends } = rail_plane_roots(rail, p, t)?;
     match roots.as_slice() {
         [x] => {
             // one root, but a crossing only where the distance changes sign over the rail: a
@@ -970,6 +980,68 @@ pub(crate) fn rail_crossing(k: &Kernel, rail: &Curve, p: Point3, t: Vec3) -> Res
         [] => Err(invalid(
             "a guide rail that does not reach a station's plane: it must run the path's length",
         )),
+        _ => Err(invalid(
+            "a guide rail that crosses a station's plane more than once",
+        )),
+    }
+}
+
+/// Every crossing of `rail` with the plane through `p` square to the unit `t`.
+/// Refuses a rail that never reaches the plane, lies in it, only touches it once from one side,
+/// or runs too near it to isolate its roots.
+pub(crate) fn rail_crossings_all(
+    k: &Kernel,
+    rail: &Curve,
+    p: Point3,
+    t: Vec3,
+) -> Result<Vec<(f64, Point3)>> {
+    let RailPlaneRoots { roots, ends } = rail_plane_roots(rail, p, t)?;
+    if roots.is_empty() {
+        return Err(invalid(
+            "a guide rail that does not reach a station's plane: it must run the path's length",
+        ));
+    }
+    if roots.len() == 1 && ends.is_some_and(|(s, e)| (s > 0.0 && e > 0.0) || (s < 0.0 && e < 0.0)) {
+        return Err(invalid(
+            "a guide rail touching a station's plane without crossing it",
+        ));
+    }
+    roots
+        .into_iter()
+        .map(|x| Ok((x, rail.evaluate_point(k, x)?)))
+        .collect()
+}
+
+/// The unique crossing of `rail` with the plane through `p` square to the unit `t` inside the
+/// parameter interval `bracket` (unordered endpoints).
+pub(crate) fn rail_crossing_in(
+    k: &Kernel,
+    rail: &Curve,
+    p: Point3,
+    t: Vec3,
+    bracket: (f64, f64),
+) -> Result<(f64, Point3)> {
+    let RailPlaneRoots { roots, .. } = rail_plane_roots(rail, p, t)?;
+    let (lo, hi) = (bracket.0.min(bracket.1), bracket.0.max(bracket.1));
+    let in_span: Vec<f64> = roots.into_iter().filter(|&x| lo <= x && x <= hi).collect();
+    match in_span.as_slice() {
+        [] => Err(invalid(
+            "a guide rail that does not reach a station's plane: it must run the path's length",
+        )),
+        [x] => {
+            let p_lo = rail.evaluate_point(k, lo)?;
+            let p_hi = rail.evaluate_point(k, hi)?;
+            let d_lo = (p_lo - p).dot(t);
+            let d_hi = (p_hi - p).dot(t);
+            let tol_lo = 1e-9 * (1.0 + p_lo.length());
+            let tol_hi = 1e-9 * (1.0 + p_hi.length());
+            if (d_lo > tol_lo && d_hi > tol_hi) || (d_lo < -tol_lo && d_hi < -tol_hi) {
+                return Err(invalid(
+                    "a guide rail touching a station's plane without crossing it",
+                ));
+            }
+            Ok((*x, rail.evaluate_point(k, *x)?))
+        }
         _ => Err(invalid(
             "a guide rail that crosses a station's plane more than once",
         )),
