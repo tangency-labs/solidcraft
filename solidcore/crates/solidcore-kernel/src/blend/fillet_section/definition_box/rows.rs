@@ -59,8 +59,8 @@ use super::super::station::{knot, span, Nurbs, Partials};
 use super::super::tay::{Tay, TayN, TayScalar, TAY};
 use super::super::taylor_model::TmN;
 use super::{
-    bern_taylor_ivl_over, bern_taylor_over, box_st, def_piece_at, definition_partials_naive,
-    equal_area_w, leader_parts, partials_on, DefPiece, GnDefFace, OP,
+    bern_range_over, bern_taylor_ivl_over, bern_taylor_over, box_st, def_piece_at,
+    definition_partials_naive, equal_area_w, leader_parts, partials_on, DefPiece, GnDefFace, OP,
 };
 use crate::error::blend::BlendFailure;
 use crate::error::{Result, SolidError};
@@ -1005,7 +1005,13 @@ fn varying_quotient(
     let at =
         |m: &[Vec<Ivl>], i: usize, j: usize| m.get(i).and_then(|r| r.get(j)).copied().unwrap_or(z);
     let weights = over_t(&form.w);
+    // W over the box, its lower end kept by the hull of its Bernstein coefficients there
+    let range: Vec<Ivl> = form.w.iter().map(|c| c.at(0)).collect();
     let w00 = at(&weights, 0, 0);
+    let w00 = match bern_range_over(&range, t) {
+        Some(r) => meet(w00, r)?,
+        None => w00,
+    };
     if !w00.is_positive() {
         return None;
     }

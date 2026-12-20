@@ -666,6 +666,41 @@ pub fn bern_taylor_ivl_over(b: &[Ivl], t: Ivl, lj: usize) -> Vec<Ivl> {
     out
 }
 
+/// Not the fork's (#13644): the range of the polynomial of Bernstein coefficients `b` over
+/// every t of `t`, enclosed by the hull of its Bernstein coefficients on `[t.lo, t.hi]`, the
+/// blossom values `P(a^(n-k), c^k)` (`a`, `c` the box's ends, de Casteljau's steps at `a`
+/// then at `c`; the convex hull property, Farin, "Curves and Surfaces for CAGD", ch. 5).
+/// De Casteljau over the interval `t` itself takes `1 - t` and `t` apart, so over a box
+/// across most of `[0, 1]` a positive polynomial's lower end falls to about 0; the hull
+/// keeps it. `None` where the box is empty or not finite.
+#[must_use]
+pub fn bern_range_over(b: &[Ivl], t: Ivl) -> Option<Ivl> {
+    if !(t.lo.is_finite() && t.hi.is_finite()) || t.lo > t.hi || b.is_empty() {
+        return None;
+    }
+    let (a, c) = (Ivl::from(t.lo), Ivl::from(t.hi));
+    let n = b.len() - 1;
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for k in 0..=n {
+        let mut w = b.to_vec();
+        for r in 1..=n {
+            let u = if r <= n - k { a } else { c };
+            for q in 0..=(n - r) {
+                let (Some(&x), Some(&y)) = (w.get(q), w.get(q + 1)) else {
+                    return None;
+                };
+                if let Some(z) = w.get_mut(q) {
+                    *z = (Ivl::from(1.0) - u) * x + u * y;
+                }
+            }
+        }
+        let p = *w.first()?;
+        lo = cmin(lo, p.lo);
+        hi = cmax(hi, p.hi);
+    }
+    Some(Ivl::new(lo, hi))
+}
+
 /// Not upstream (#20432): the box `[ua, ub] x [va, vb]` cut to the net's knots in each
 /// direction where it overlaps them. The face is the net's domain mapped onto the definition, so
 /// a probe box around a point on the net's edge reaches past it (by 2e-12 on `wr698`'s chamfer)
@@ -1216,7 +1251,22 @@ fn equal_area_over(
         }
         x
     };
-    let inv_w = t2_pow(&across(&form.w), -1.0)?;
+    // W over the box, its lower end kept by the hull of its Bernstein coefficients there
+    let mut weights = across(&form.w);
+    let range: Vec<Ivl> = form.w.iter().map(|c| c.at(0)).collect();
+    if let Some(r) = bern_range_over(&range, t) {
+        let w00 = weights.at(0, 0);
+        let (lo, hi) = (cmax(w00.lo, r.lo), cmin(w00.hi, r.hi));
+        // (both hold W over the box: apart, neither is proved)
+        if lo.is_nan() || hi.is_nan() || lo > hi {
+            return Err(SolidError::blend(
+                OP,
+                BlendFailure::SectionNotProved(SectionProof::Enclosure),
+            ));
+        }
+        weights.set(0, 0, Ivl::new(lo, hi));
+    }
+    let inv_w = t2_pow(&weights, -1.0)?;
     let mut sum = Tv::zero_with_order(lk, lk, lk);
     for (ff, gf) in e.f.iter().zip(&form.g) {
         for (kk, gk) in gf.iter().enumerate().take(n + 1) {
