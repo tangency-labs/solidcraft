@@ -3971,6 +3971,48 @@ mod tests {
         assert!(locate_edge(body, &format!("{name}~1"), inside).is_err());
     }
 
+    #[test]
+    fn a_saved_point_on_a_seam_the_kernel_does_not_measure_is_on_it_by_its_display_polyline() {
+        use crate::{Document, Model, dir_expr, point_expr};
+        // A flat disc: its round side is one periodic face, closed along a straight seam.
+        let mut doc = Document::default();
+        let disc = FeatureKind::Cylinder {
+            base: point_expr(Vec3::ZERO),
+            axis: dir_expr(Vec3::Z),
+            radius: "50".into(),
+            height: "2".into(),
+            operation: Operation::NewBody,
+            references: Vec::new(),
+        };
+        doc.add_feature(disc, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        let st = model.state();
+        let body = &st.bodies[0];
+        let names = edge_name_index(body);
+        let topology = body.body.topology();
+        let m = body.mesh();
+        let [i] = (0..topology.edge_count()).filter(|&i| topology.edge_faces(i).len() == 1).collect::<Vec<_>>()[..] else {
+            panic!("the side should close along one seam: {:?}", names.names)
+        };
+        let name = names.names[i].clone();
+        assert!(!name.is_empty(), "the seam has a name: {:?}", names.names);
+        // A point on the seam's display polyline: the kernel's exact edge distance leaves a seam
+        // out, so the polyline, which runs along the straight seam, measures it.
+        let pick = edge_mid(&m, i).unwrap();
+        assert_eq!(solidcraft_kernel::edge_distance(&body.body, i, pick).unwrap(), None, "the kernel does not measure the seam `{name}`");
+        let hit = locate_edge(body, &name, pick).unwrap_or_else(|e| panic!("`{name}`: {e}"));
+        assert_eq!(hit.edge, i, "`{name}`");
+        assert!(hit.on_point, "`{name}`: the point lies on the seam's polyline");
+        assert_eq!(hit.point, pick, "`{name}`");
+        // Twice the reach out from the axis, the point is off the seam: the name finds its middle.
+        let out = Vec3::new(pick.x, pick.y, 0.).normalized().unwrap();
+        let far = pick + out * (2.0 * pick_reach(body));
+        let hit = locate_edge(body, &name, far).unwrap();
+        assert!(hit.edge == i && !hit.on_point, "`{name}`: the point is past reach of the seam");
+        assert_eq!(Some(hit.point), solidcraft_kernel::edge_middle(&body.body, i).unwrap());
+    }
+
     fn blend_named_box(old_form_on_body: bool) -> ModelBody {
         let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
         let mut body = ModelBody::new("BlendBox".into(), solid, 1);
