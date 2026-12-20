@@ -261,6 +261,8 @@ struct CachedBar {
     language: String,
     profile: String,
     bindings: BTreeMap<String, Vec<String>>,
+    /// Where the view is and the shortcut preferences the shown keys depend on (#35620).
+    keys: crate::keymap::KeyContext,
     description: Arc<Described>,
 }
 
@@ -407,6 +409,7 @@ impl Module<SolveApp> for ViewNavigation {
             && bar.language == prefs.language
             && bar.profile == prefs.keyboard_profile
             && bar.bindings == app.keymap.custom
+            && bar.keys == crate::keymap::KeyContext::read(app)
         {
             return bar.description.clone();
         }
@@ -417,6 +420,7 @@ impl Module<SolveApp> for ViewNavigation {
             language: prefs.language.clone(),
             profile: prefs.keyboard_profile.clone(),
             bindings: app.keymap.custom.clone(),
+            keys: crate::keymap::KeyContext::read(app),
             description: description.clone(),
         });
         description

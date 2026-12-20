@@ -4807,7 +4807,9 @@ fn a_component_menu_names_the_keys_the_user_bound() {
 
 /// #35620: the key a row shows is the one that runs the command where the view is. In a sketch M
 /// runs Sketch Move, so the model's Move/Copy names no M there; with Keep model keys out of
-/// sketches on, a model command's key runs nothing in a sketch and is not shown there either.
+/// sketches on, that preference keeps a model command's key from running in a sketch, so it is not
+/// shown there either. A key whose command is merely not available here still shows, as on a
+/// greyed row (Erase Stroke's Shift+W outside the 3D Brush, `sketch_shortcut_tests`).
 #[test]
 fn a_rows_key_is_the_one_that_runs_it_where_the_view_is() {
     use crate::keymap::{command_for, display_for};
@@ -4822,6 +4824,6 @@ fn a_rows_key_is_the_one_that_runs_it_where_the_view_is() {
     assert_eq!(display_for(&h.app, "solid.extrude").as_deref(), Some("E"), "E still extrudes from a sketch");
     h.app.preferences.sketch_keys_only = true;
     assert_eq!(command_for(&h.app, "E"), None);
-    assert_eq!(display_for(&h.app, "solid.extrude"), None, "a key that runs nothing here is not shown");
+    assert_eq!(display_for(&h.app, "solid.extrude"), None, "a key the preference keeps out of the sketch is not shown");
     assert_eq!(display_for(&h.app, "inspect.measure").as_deref(), Some("I"), "Measure's key works in a sketch too");
 }
