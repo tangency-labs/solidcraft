@@ -156,8 +156,7 @@ pub(crate) fn begin(app: &mut SolveApp, ctx: &egui::Context) {
         tint::answer(ctx, &answers.0, &answers.1);
     }
     if active.animated {
-        let focused = ctx.input(|i| i.focused);
-        ctx.request_repaint_after(std::time::Duration::from_millis(if focused { 33 } else { 100 }));
+        crate::plugin_shaders::request_animation_frame(ctx);
     }
 }
 

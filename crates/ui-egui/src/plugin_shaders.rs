@@ -295,6 +295,13 @@ fn mips(bytes: &[u8], limit: u32) -> Result<Vec<([u32; 2], Vec<u8>)>, String> {
     }
 }
 
+/// Asks for the next frame of an animated plugin shader (background, panel or tint).
+pub(crate) fn request_animation_frame(ctx: &egui::Context) {
+    let focused = ctx.input(|i| i.focused);
+    // Slower behind another window, where nobody is working.
+    ctx.request_repaint_after(std::time::Duration::from_millis(if focused { 33 } else { 100 }));
+}
+
 pub(crate) fn paint(app: &mut SolveApp, painter: &egui::Painter, rect: egui::Rect, tokens: &solidcraft_theme::Tokens) {
     if !allowed(app) {
         return;
@@ -370,9 +377,7 @@ pub(crate) fn paint(app: &mut SolveApp, painter: &egui::Painter, rect: egui::Rec
     let max = rs.device.limits().max_texture_dimension_2d;
     let size = [((rect.width() * ppp).round() as u32).clamp(1, max), ((rect.height() * ppp).round() as u32).clamp(1, max)];
     let time = if active.animated {
-        let focused = ctx.input(|i| i.focused);
-        // Slower behind another window, where nobody is working.
-        ctx.request_repaint_after(std::time::Duration::from_millis(if focused { 33 } else { 100 }));
+        request_animation_frame(&ctx);
         (ctx.input(|i| i.time) % 3600.0) as f32
     } else {
         0.0
@@ -875,6 +880,31 @@ fn draw(
 
 #[cfg(test)]
 mod tests {
+    /// How soon the next frame is asked for by one call of the animation request, in a frame
+    /// whose window is focused or not.
+    fn next_frame_delay(focused: bool) -> std::time::Duration {
+        let ctx = egui::Context::default();
+        let input = || egui::RawInput { focused, ..Default::default() };
+        // A new context asks for repaints by itself for its first passes: run empty ones until it
+        // asks for none, so the delay measured below is the helper's alone.
+        let settled = (0..10).any(|_| {
+            let mut out = ctx.run_ui(input(), |_| {});
+            out.textures_delta.clear();
+            out.viewport_output[&egui::ViewportId::ROOT].repaint_delay == std::time::Duration::MAX
+        });
+        assert!(settled, "an empty context stops asking for repaints");
+        let mut out = ctx.run_ui(input(), |ui| super::request_animation_frame(ui.ctx()));
+        out.textures_delta.clear();
+        out.viewport_output[&egui::ViewportId::ROOT].repaint_delay
+    }
+
+    #[test]
+    fn an_animated_shader_runs_at_full_speed_focused_or_not() {
+        let full = std::time::Duration::from_millis(4);
+        assert!(next_frame_delay(true) <= full, "focused: full speed");
+        assert!(next_frame_delay(false) <= full, "unfocused: not slower behind another window");
+    }
+
     #[test]
     fn a_picture_gets_every_mip_level_down_to_one_pixel_and_fits_the_limit() {
         let mut png = std::io::Cursor::new(Vec::new());
