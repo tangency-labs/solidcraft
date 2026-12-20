@@ -1474,6 +1474,14 @@ impl InkKey {
         }
     }
 
+    /// Whether `other` is this ink at another place within a pixel ([`InkKey::phase`]) only.
+    fn moved_from(&self, other: &InkKey) -> bool {
+        let InkKey { only, scale, colours, ppp, options, tessellated, phase, pen } = self;
+        *phase != other.phase
+            && (only, scale, colours, ppp, options, tessellated, pen)
+                == (&other.only, &other.scale, &other.colours, &other.ppp, &other.options, &other.tessellated, &other.pen)
+    }
+
     /// Whether `other` is ink of the same size and colours, whichever marks it holds. Every field
     /// is named, so a new one has to be placed here or in [`InkKey::only`].
     fn looks_like(&self, other: &InkKey) -> bool {
@@ -1534,7 +1542,15 @@ struct KeptInk {
     /// The marks drawn as one picture ([`Marks::paint_picture`]): a drag's, or the still sheet's
     /// where the window's GPU draws it.
     picture: Option<InkPicture>,
+    /// Where the sheet's origin lay on the last frame, and when it last moved, by the window's clock.
+    moved: (Pos2, f64),
 }
+
+/// How long a sheet drawn as the GPU's picture rests before its picture is drawn again at the
+/// sheet's place within a pixel ([`InkKey::phase`]), in seconds. While it pans, the picture made at
+/// another phase moves by whole pixels, up to half a pixel off, rather than being drawn again at each
+/// step (#32725).
+const PHASE_REST: f64 = 0.25;
 
 /// Kept marks drawn into a texture: its top-left pixel and its size, in physical pixels on the
 /// screen as at [`KeptInk::made_at`].
@@ -1850,8 +1866,20 @@ impl Marks {
     ) {
         let key = InkKey::new(painter, at, colours, ppp, only, kept_as);
         let options = key.options;
-        if kept.as_ref().is_none_or(|ink| ink.key != key) {
-            *kept = Some(KeptInk { runs: self.ink_runs(at, ppp, only, skip_callouts), key, made_at: *at, meshes: Vec::new(), picture: None });
+        let (origin, now) = (at.screen(Vec2::ZERO), painter.ctx().input(|i| i.time));
+        // A GPU picture moving within a pixel keeps the ink made at its last phase until it rests.
+        let resting = |ink: &mut KeptInk| {
+            if ink.moved.0 != origin {
+                ink.moved = (origin, now);
+            }
+            now - ink.moved.1 >= PHASE_REST
+        };
+        let moving = kept_as == KeptAs::Meshes && gpu.is_some() && kept.as_mut().is_some_and(|ink| !resting(ink) && ink.key.moved_from(&key));
+        if moving {
+            painter.ctx().request_repaint_after(std::time::Duration::from_secs_f64(PHASE_REST));
+        } else if kept.as_ref().is_none_or(|ink| ink.key != key) {
+            let runs = self.ink_runs(at, ppp, only, skip_callouts);
+            *kept = Some(KeptInk { runs, key, made_at: *at, meshes: Vec::new(), picture: None, moved: (origin, now) });
         }
         let Some(ink) = kept.as_mut() else { return };
         compact(ink);

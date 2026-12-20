@@ -5386,6 +5386,32 @@ mod still_sheet_on_the_gpu {
         assert_eq!(maker.asks(), 2, "and not for the small pans after it");
     }
 
+    /// A pan by parts of a pixel draws the GPU picture again only once the sheet rests, and then once,
+    /// at the sheet's place within a pixel (#32725): not at each step, as a phase change alone did.
+    #[test]
+    fn a_pan_by_parts_of_a_pixel_draws_the_picture_again_once_at_rest() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let paint = |at: &OnScreen| {
+            frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, at, visible(), [Color32::BLACK; 5], 1.0, &pictures, Some(&maker))).0
+        };
+        let mut at = at();
+        paint(&at);
+        for step in 0..30 {
+            at = panned(&at, 0.37);
+            assert!(one_gpu_picture(&paint(&at)), "step {step}");
+        }
+        assert_eq!(maker.asks(), 1, "30 pan steps of 0.37 pixels draw nothing again");
+        // Each frame is a sixtieth of a second on the context's clock: 30 frames rest half a second.
+        for _ in 0..30 {
+            paint(&at);
+        }
+        assert_eq!(maker.asks(), 2, "the rest draws it once");
+        let phase = marks.ink.lock().unwrap().as_ref().map(|ink| ink.key.phase);
+        assert_eq!(phase, Some(phase_of(at.screen(Vec2::ZERO), 1.0)), "at the sheet's place within a pixel");
+    }
+
     /// A zoom, another colour, a larger canvas or another pixel density draws the picture again, once each.
     #[test]
     fn a_zoom_a_colour_a_scale_or_a_resize_draws_the_picture_again() {
