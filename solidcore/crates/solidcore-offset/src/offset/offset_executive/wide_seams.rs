@@ -52,6 +52,10 @@ const MID_ROUNDS: usize = 3;
 /// Relative headroom on a certified bound before it is kept as a tolerance.
 const HEADROOM: f64 = 1.0 + 1.0e-6;
 
+/// A vertex's tolerance over its largest gap: an edge end it bounds lies within half the
+/// tolerance, so twice the gap, with the margin `geom::tol` gives the same rule.
+const VERTEX_COVER: f64 = 2.001;
+
 /// Lowers every edge of `b` whose tolerance is at or past the body's limit, where one curve
 /// between its two faces brings it, and its vertices, under the limit (module doc).
 ///
@@ -100,7 +104,15 @@ pub(super) fn mate_wide_seams(
                 )
             },
             |kept| matches!(kept, Ok(Some(_))),
-        )?;
+        );
+        // a seam this pass cannot mate keeps the stitch's result, which is what `main` gives:
+        // only a stop is passed on, so the optional repair never fails the offset (#34749
+        // review)
+        let mated = match mated {
+            Ok(m) => m,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => None,
+        };
         if let Some(faces) = mated {
             extended.extend(faces);
             // the ends through the edge's uses: the stitch rewires only those, so the edge's
@@ -112,10 +124,15 @@ pub(super) fn mate_wide_seams(
     }
     for v in ends {
         kernel.check_cancelled("offset::offset_executive::wide_seams")?;
-        b.with_rollback(
+        let moved = b.with_rollback(
             |b| recentre_vertex(kernel, b, v, limit, notifications),
             |kept| matches!(kept, Ok(true)),
-        )?;
+        );
+        if let Err(e) = moved {
+            if e.is_cancelled() {
+                return Err(e);
+            }
+        }
     }
     Ok(())
 }
@@ -346,7 +363,10 @@ fn recentre_vertex(
     // every gap is listed when no tolerance is given, so the list must be there
     let mut held = Vec::new();
     let gap = vertex::max_gap_3d(k, b, v, Some(&mut held), None)?.map_or(0.0, |g| g.gap.length());
-    let tolerance = (gap * HEADROOM).max(edge_tol);
+    // an edge end must lie within half the vertex's tolerance (the kernel's coverage rule, as
+    // `geom::tol` sizes a vertex from its gaps), so the gap is doubled with the same margin
+    // (#34749 review)
+    let tolerance = (VERTEX_COVER * gap).max(edge_tol);
     if !(gap.is_finite() && tolerance < limit) {
         // (#34749 review) the caller's rollback restores the B-rep only: the notification
         // stores are given the vertex's own point back here, so they hold what the body keeps

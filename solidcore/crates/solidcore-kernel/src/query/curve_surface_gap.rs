@@ -783,6 +783,28 @@ impl<'d> NetSurface<'d> {
         ))
     }
 
+    /// (#34749) `w` with each coordinate that lies within a billionth of its knot range of a knot
+    /// of the net moved onto that knot. Nearest points dropped on either side of a knot line by
+    /// rounding (1e-13 apart across the corner of two such lines on #20595's file shelled as a
+    /// tube) make the piece between them straddle both lines, which [`Self::partials_with`]
+    /// refuses, so the bound of a curve lying 1e-8 off the surface was not enclosed and the
+    /// shell was refused. Any point of the surface is a witness of the bound (`dist(C(t), S) <=
+    /// |C(t) - S(w)|`, as [`plane_face_gap_bound`] says), so the bound stays sound.
+    /// Pinned by `a_piece_across_a_corner_of_two_knot_lines_by_rounding_is_bounded`.
+    fn onto_knot_lines(&self, w: Point2) -> Point2 {
+        let n = &self.net;
+        let (du, dv) = self.domain();
+        let snap = |x: f64, knots: &[f64], d: Ivl| {
+            let near = 1e-9 * (d.hi - d.lo);
+            knots
+                .iter()
+                .copied()
+                .find(|&k| (x - k).abs() <= near && d.lo <= k && k <= d.hi)
+                .unwrap_or(x)
+        };
+        Point2::new(snap(w.x, &n.u, du), snap(w.y, &n.v, dv))
+    }
+
     /// The knot lines strictly inside `u x v` across which the surface is not C^1 (a knot of
     /// the net of multiplicity at least the degree; for an offset, which is one order less
     /// continuous than its net, at least the degree less one, and at least one): the `u`
@@ -6421,6 +6443,8 @@ fn surface_piece(
     b: f64,
     centre: bool,
 ) -> Result<Option<PieceBound>> {
+    // (ends a rounding apart across a knot line are taken onto it, [`NetSurface::onto_knot_lines`])
+    let [w0, w1] = [s.onto_knot_lines(w0), s.onto_knot_lines(w1)];
     let mut ends = 0.0_f64;
     for t in [a, b] {
         let at = Ivl::from(t);
@@ -14318,6 +14342,62 @@ mod tests {
         };
         assert!(net.partials(&[box_at(1.0 + 0.5 * e)], 1, 1).is_ok());
         assert!(net.partials(&[box_at(1.0 + 1.5 * e)], 1, 1).is_err());
+    }
+
+    /// (#34749) A piece whose ends' nearest points lie a rounding apart across a corner of two
+    /// knot lines below the continuity asked for: the base is the plane of the test above, now
+    /// degree 1 with joins at `0` and `1` in both directions, offset by `d`, and the ends
+    /// straddle the corner `(1, 1)` by `1e-13` each way (as on #20595's file shelled as a tube,
+    /// whose bridge 1e-8 off its face was then not enclosed, so the shell was refused). Such a
+    /// box is past knot lines in both directions, which the net refuses; the ends are taken
+    /// onto the lines, so the piece is bounded, by the curve's true height `lift`.
+    #[test]
+    fn a_piece_across_a_corner_of_two_knot_lines_by_rounding_is_bounded() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        use crate::surface::offset_surface::OffsetSurface;
+        let k = Kernel::default();
+        let (e, d, lift) = (0.02, -2.0, 1.0e-4);
+        let z = |x: f64, y: f64| 0.3 * x + 0.2 * y;
+        let at = [-e, 0.0, 1.0, 1.0 + e];
+        let net: Vec<Vec<CPoint>> = at
+            .iter()
+            .map(|&x| {
+                at.iter()
+                    .map(|&y| CPoint::new(x, y, z(x, y), NOW))
+                    .collect()
+            })
+            .collect();
+        let knots = vec![-e, -e, 0.0, 1.0, 1.0 + e, 1.0 + e];
+        let base = NurbSurface::new(net, 1, 1, knots.clone(), knots).unwrap();
+        let base = Surface::from(BSplineSurface::from_nurb(base, false));
+        let surface = Surface::from(OffsetSurface::new(&k, d, base, true, 0).unwrap());
+        let n = Point3::new(-0.3, -0.2, 1.0);
+        let n = n * (1.0 / n.length());
+        let (a, b) = (
+            [1.0 - 1.0e-13, 1.0 + 1.0e-13],
+            [1.0 + 1.0e-13, 1.0 - 1.0e-13],
+        );
+        let on = |f: [f64; 2]| surface.evaluate_point(&k, Point2::new(f[0], f[1])).unwrap();
+        let curve = Top::curve(
+            &[on(a) + n * lift, on(b) + n * lift],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            false,
+        );
+        let cn = NurbsCurve::of(curve.b_spline_base().unwrap()).unwrap();
+        let net = NetSurface::of_exact(&k, &surface, &[Point2::new(0.5, 0.5)])
+            .unwrap()
+            .unwrap();
+        let ends = [Point2::new(a[0], a[1]), Point2::new(b[0], b[1])];
+        let p = surface_piece(&cn, [0.0, 1.0], &net, ends, 0.0, 1.0, true)
+            .expect("a box across the corner by rounding is not refused")
+            .expect("the piece is enclosed");
+        let bound = (Ivl::from(p.ends) + Ivl::from(p.with_slack)).hi;
+        assert!(
+            bound >= lift * (1.0 - 1.0e-9) && bound <= lift * (1.0 + 1.0e-6),
+            "{bound:e} against {lift:e}"
+        );
     }
 
     /// The bound is to the image `S(W)` itself, not only to the surface's closure (#18219

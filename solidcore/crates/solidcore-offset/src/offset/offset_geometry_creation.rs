@@ -3168,7 +3168,11 @@ pub(crate) fn same_curve_within(
     breaks.dedup();
     for span in breaks.windows(2) {
         let &[lo, hi] = span else { continue };
-        cuts.extend([0.25, 0.5, 0.75, 1.0].map(|f| lo + f * (hi - lo)));
+        // three cuts inside the span, then the stored knot itself: `lo + 1.0 * (hi - lo)` can
+        // round short of `hi`, and the proof would then leave that tail of `a` unchecked
+        // (#34749 review)
+        cuts.extend([0.25, 0.5, 0.75].map(|f| lo + f * (hi - lo)));
+        cuts.push(hi);
     }
     // the matching parameters on `b`, in `a`'s direction
     let (b_start, b_end) = if reversed {
