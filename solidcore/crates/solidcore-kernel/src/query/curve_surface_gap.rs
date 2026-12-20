@@ -75,7 +75,7 @@ type KnotSamples = (Vec<(f64, f64, usize)>, f64, Option<(f64, f64, usize)>);
 const OP: &str = "query::curve_surface_gap";
 
 /// The most pieces the bisection may make before the gap is called not enclosed.
-pub(crate) const MAX_PIECES: usize = 1 << 15;
+pub const MAX_PIECES: usize = 1 << 15;
 /// The deepest bisection of one piece.
 const MAX_DEPTH: u32 = 30;
 
@@ -1940,15 +1940,7 @@ fn gap_shown_past(
     over: f64,
 ) -> Result<bool> {
     let [lo, hi] = sides.range;
-    let mut ts: Vec<f64> = (0..=SHOWN_PAST_PIECES)
-        .map(|j| {
-            if j == SHOWN_PAST_PIECES {
-                hi
-            } else {
-                lo + (hi - lo) * (j as f64) / (SHOWN_PAST_PIECES as f64)
-            }
-        })
-        .collect();
+    let mut ts = piece_ends(sides.range, SHOWN_PAST_PIECES);
     for knots in [&sides.trim.u, &sides.curve.u] {
         let mut breaks = vec![lo];
         breaks.extend(knots.iter().copied().filter(|&x| lo < x && x < hi));
@@ -1967,6 +1959,35 @@ fn gap_shown_past(
             );
         }
     }
+    gap_shown_past_at(k, sides, s, slack, over, &ts)
+}
+
+/// The ends of `pieces` equal pieces of `[lo, hi]`.
+fn piece_ends([lo, hi]: [f64; 2], pieces: usize) -> Vec<f64> {
+    (0..=pieces)
+        .map(|j| {
+            if j == pieces {
+                hi
+            } else {
+                lo + (hi - lo) * (j as f64) / (pieces as f64)
+            }
+        })
+        .collect()
+}
+
+/// [`gap_shown_past`] looking at the parameters `ts` alone.
+///
+/// # Errors
+///
+/// As [`gap_shown_past`].
+fn gap_shown_past_at(
+    k: &Kernel,
+    sides: &Sides<'_>,
+    s: &NetSurface,
+    slack: f64,
+    over: f64,
+    ts: &[f64],
+) -> Result<bool> {
     let at_least = |t: f64| -> Result<Option<f64>> {
         let Some(r) = psi_over(sides.psi, Ivl::from(t), 0, sides.range)? else {
             return Ok(None);
@@ -1981,7 +2002,7 @@ fn gap_shown_past(
         };
         Ok(norm_lower(minus(c0, s.partials(&w, 0, 0)?.0.at(0, 0))))
     };
-    for t in ts {
+    for &t in ts {
         k.check_cancelled(OP)?;
         let g = match at_least(t) {
             Ok(g) => g,
@@ -8447,7 +8468,33 @@ fn bound_trim_pair(
     // correspondence bounds the gap as sets, so the same `ψ` with [`TrimPair::on_grid`]'s
     // pointwise argument bounds this pair's. A screw sweep's turns are translated copies whose
     // flank trims the stitch fits, and each turn bisected its own: a fine thread's 21 turns.)
-    if enough.is_finite() {
+    // (The moved pair's bound is only taken within `enough`. A pair at equal parameters whose
+    // gap one parameter shows past it has none there, and would be bisected twice.)
+    let shown_past = |enough: f64| -> Result<bool> {
+        let [r0, r1] = range;
+        let psi = identity_psi(range);
+        let sides = Sides {
+            curve: cn,
+            trim: wn,
+            psi: &psi,
+            curve_kinks: kinks(cn, r0, r1),
+            trim_kinks: kinks(wn, r0, r1),
+            curve_jumps: jumps(cn, r0, r1),
+            trim_jumps: jumps(wn, r0, r1),
+            range,
+        };
+        // (the bisection's first ends only: most pairs asked are within `enough`, and looking
+        // at every span of theirs costs more than the pass it saves the others)
+        gap_shown_past_at(
+            k,
+            &sides,
+            net,
+            c_slack,
+            enough,
+            &piece_ends(range, FIRST_PIECES),
+        )
+    };
+    if enough.is_finite() && (fitted || pair.grid_residual.is_some() || !shown_past(enough)?) {
         if let Some(moved) = pair.on_grid(enough, to_surface) {
             let outcome = bound_trim_pair(
                 k,
@@ -15531,6 +15578,71 @@ mod tests {
         .unwrap();
         assert!(bound <= 1e-5, "far sphere iso trim bound {bound:e}");
     }
+
+    /// A same-parameter gap past `enough` takes no more pieces than without that cutoff: no pass over the
+    /// pair moved onto the grid, whose bound is only taken within `enough`. With a budget of
+    /// [`MAX_PIECES`] the pieces under the largest end value are not cut either: the same bound,
+    /// bit for bit, for fewer pieces. A trim that leaves a sphere's parallel by `4e-4` in its
+    /// middle, off the origin.
+    #[test]
+    fn a_gap_past_enough_is_not_bisected_on_the_grid_first() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::Vec3;
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        use crate::surface::sphere::Sphere;
+
+        let k = Kernel::default();
+        let place = Axis2Placement::new(Point3::new(30.1, -20.3, 10.7), Vec3::X, Vec3::Y);
+        let sphere = Sphere::create_canonical(&k, &place, 4.0).unwrap();
+        let curve = sphere
+            .create_iso_parametric_curve(&k, SurfParamType::V, 0.5, None, true)
+            .unwrap()
+            .curve;
+        let surface = Surface::from(sphere);
+        let points = [[0.0, 0.5], [0.5, 0.5 + 1e-4], [1.0, 0.5]];
+        let uv = Curve::from(
+            BSplineCurve::from_data(
+                2,
+                2,
+                5,
+                2,
+                &points.map(|[u, v]| CPoint::new(u, v, 0.0, NOW)),
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let run = |enough: f64, budget: Option<usize>| {
+            let k = Kernel::default();
+            let bound = trim_same_parameter_gap_bound_within(
+                &k,
+                &surface,
+                &curve,
+                &uv,
+                [0.0, 1.0],
+                1e-9,
+                [enough, f64::INFINITY],
+                budget,
+            )
+            .unwrap()
+            .unwrap();
+            (bound, k.work_counters.trim_bisection_pieces())
+        };
+        let (bound, pieces) = run(1.0e-6, None);
+        let (without, pieces_without) = run(f64::NEG_INFINITY, None);
+        assert!(bound > 1.0e-6 && bound.is_finite(), "{bound:e}");
+        assert_eq!(bound.to_bits(), without.to_bits());
+        assert!(
+            pieces <= pieces_without,
+            "{pieces} pieces, {pieces_without} without the cutoff"
+        );
+        let (budgeted, pieces_budgeted) = run(1.0e-6, Some(MAX_PIECES));
+        assert_eq!(budgeted.to_bits(), bound.to_bits());
+        assert!(
+            2 * pieces_budgeted < pieces,
+            "{pieces_budgeted} pieces, {pieces} without a budget"
+        );
+    }
+
     /// [`trim_image_gap_within`] answers as the bound does, whatever the tolerance: a trim that
     /// leaves a sphere's parallel by `4e-4` in its middle, asked about within `1e-8` to `1e-2`.
     /// Where it lies past the tolerance it bisects nothing.

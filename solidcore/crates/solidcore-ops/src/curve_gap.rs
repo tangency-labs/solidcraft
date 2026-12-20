@@ -12,7 +12,7 @@ use solidcore::curve::from_parameters::{from_parameters, uv_trim_on_edge};
 use solidcore::nurbs::b_spline_curve::BSplineCurve;
 use solidcore::nurbs::crv_basic::Curve as NurbCurve;
 use solidcore::nurbs::math::{CPoint, NOW};
-use solidcore::query::curve_surface_gap::trim_same_parameter_gap_bound_within;
+use solidcore::query::curve_surface_gap::{trim_same_parameter_gap_bound_within, MAX_PIECES};
 use solidcore::surface::face_surface::{face_surface, FaceSurface};
 use solidcore::surface::from_parameters::from_parameters as surface_from_parameters;
 use solidcore::SolidError;
@@ -248,7 +248,10 @@ impl GapFace {
                 [edge.interval.min(), edge.interval.max()],
                 floor,
                 [shift(enough, false), shift(over, true)],
-                None,
+                // (the whole piece limit as a budget: the same bound, but a piece that cannot
+                // widen it is not cut on to a thousandth of its own gap. An edge to be raised
+                // took most of its time there.)
+                Some(MAX_PIECES),
             )?;
             Ok(bound.map(|b| {
                 if slack > 0.0 {
