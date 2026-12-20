@@ -1259,7 +1259,7 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
         let pending_edit = app.edit_in_place.pending_matches(&design);
         // Asked for behind the shown design: the tab that has it stays where it is.
         if request.background {
-            behind = crate::documents::reuse_path_behind(app, &design, request_read_only)?;
+            behind = crate::documents::reuse_path_behind(app, &design, request_read_only)?.map(|reply| (reply, design));
             return Ok(None);
         }
         let reused = crate::agent_chat::with_tool_request(app, request.chat_turn.as_ref(), |app| {
@@ -1267,7 +1267,27 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
         })?;
         Ok(reused.then_some((design, pending_edit)))
     });
-    if let (Ok(None), Some(reply)) = (&reused, behind) {
+    if let (Ok(None), Some((mut reply, design))) = (&reused, behind) {
+        // A drawing file joins its design where that design is, and no tab or sheet is shown for it.
+        if solidcraft_engine::io::is_drawing_path(&request.path) {
+            let params = json!({"path": request.path});
+            let shown = crate::documents::tab_for_path(app, &design) == Some(app.docs.current_tab());
+            let joined = match crate::documents::session_at_mut(app, &design) {
+                Some(s) if !shown => s.execute("drawing.open_file", &params).map_err(|e| e.to_string()),
+                _ => app.run("drawing.open_file", params),
+            };
+            match joined {
+                Ok(joined) => {
+                    app.home.add_recent(&request.path);
+                    reply["drawing_file"] = joined;
+                }
+                Err(e) => {
+                    app.set_status(e.clone(), true);
+                    request.answer(Err(e.clone()));
+                    return Some(Err(e));
+                }
+            }
+        }
         request.answer(Ok(reply));
         return Some(Ok(()));
     }

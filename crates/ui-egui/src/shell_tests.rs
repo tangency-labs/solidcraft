@@ -1891,6 +1891,72 @@ fn a_host_opens_and_puts_back_designs_behind_the_shown_one() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #35623: the shown design, its tab and its camera, to check that a request behind left them.
+fn shown_now(h: &Harness) -> (String, usize, serde_json::Value) {
+    (h.app.session.document_id.clone(), h.app.session.doc.features.len(), json!(h.app.cam))
+}
+
+/// #35623: a design started behind the shown one takes Units of new designs, as one shown does.
+#[test]
+fn a_design_started_behind_takes_the_units_of_new_designs() {
+    let mut h = Harness::new();
+    h.app.preferences.default_units = "cm".into();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.settle();
+    let before = shown_now(&h);
+    let made = h.call_queued("engine.execute", json!({"command": "file.new", "params": {"background": true}})).0;
+    assert_eq!(made["ok"], true, "{made}");
+    let id = made["result"]["document_id"].clone();
+    let s = h.app.docs.background().find(|s| json!(s.document_id) == id).expect("opened behind");
+    assert_eq!(s.doc.units, "cm", "Units of new designs");
+    assert_eq!(shown_now(&h), before);
+}
+
+/// #35623: an open behind the shown design that fails leaves no tab, on the window's own path
+/// (the one the browser takes).
+#[test]
+fn an_open_behind_that_fails_leaves_no_tab() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-behind-fail-{}", std::process::id()));
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.settle();
+    let before = (shown_now(&h), h.app.docs.count());
+    let missing = dir.join("missing.solidcraft").to_string_lossy().into_owned();
+    assert!(h.app.run("doc.open", json!({"path": missing, "background": true})).is_err());
+    assert_eq!((shown_now(&h), h.app.docs.count()), before, "the tab opened for it is closed");
+}
+
+/// #35623: a drawing file whose design is open behind the shown one joins that design there, and
+/// nothing is shown for it.
+#[test]
+fn a_drawing_file_opened_behind_joins_its_design_there() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-behind-drawing-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let plate = dir.join("plate.sc").to_string_lossy().into_owned();
+    let drawing = dir.join("plate.scdwg").to_string_lossy().into_owned();
+    let mut drawn = solidcraft_engine_app::session();
+    drawn.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5})).unwrap();
+    drawn.execute("file.save_as", &json!({"path": plate})).unwrap();
+    drawn.execute("drawing.create", &json!({})).unwrap();
+    drawn.execute("drawing.save_file", &json!({"path": drawing})).unwrap();
+    drawn.execute("file.save", &json!({})).unwrap();
+
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.settle();
+    let before = shown_now(&h);
+    let opened = h.call_queued("engine.execute", json!({"command": "doc.open", "params": {"path": plate, "background": true}})).0;
+    assert_eq!(opened["ok"], true, "{opened}");
+    let joined = h.call_queued("engine.execute", json!({"command": "doc.open", "params": {"path": drawing, "background": true}})).0;
+    assert_eq!(joined["ok"], true, "{joined}");
+    assert_eq!((&joined["result"]["already_open"], &joined["result"]["background"]), (&json!(true), &json!(true)), "{joined}");
+    assert_eq!(joined["result"]["document_id"], opened["result"]["document_id"]);
+    assert!(joined["result"]["drawing_file"].is_object(), "the drawing file was joined: {joined}");
+    assert_eq!(h.app.docs.count(), 2);
+    assert_eq!(shown_now(&h), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Every text the last frame painted.
 fn painted_texts(h: &Harness) -> Vec<String> {
     fn walk(shape: &egui::Shape, out: &mut Vec<String>) {

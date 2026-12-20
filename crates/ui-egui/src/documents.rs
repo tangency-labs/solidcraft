@@ -101,6 +101,12 @@ impl DocWork {
     fn is_working(&self) -> bool {
         self.dialog.is_some() || self.editing_state.is_some() || self.tool.is_some()
     }
+
+    /// [`Self::is_working`], or a window kept open with what was typed in it, which replacing the
+    /// design would drop unapplied.
+    fn holds_input(&self) -> bool {
+        self.is_working() || self.params.is_some() || self.design_properties.is_some() || self.inline_sketch.is_some()
+    }
 }
 
 impl DocSlot {
@@ -3014,19 +3020,25 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value, backgr
                 return Err("background tab unavailable".into());
             };
             crate::prefs::apply_new_design_to_session(&mut slot.session, personal_materials, preferences);
-            let mut reply = slot.session.execute(id, &params).map_err(|e| e.to_string())?;
-            if id == "doc.open" {
-                home_when_shown(slot, ui.up_axis);
-            }
-            if (id == "file.new" || background)
-                && let Some(obj) = reply.as_object_mut()
-            {
-                obj.insert("document_id".into(), json!(slot.session.document_id));
-                if background {
-                    obj.insert("background".into(), Value::Bool(true));
+            // A failed command still closes the tab opened for it, below.
+            slot.session.execute(id, &params).map_err(|e| e.to_string()).map(|mut reply| {
+                // `file.new` starts a design afresh, so it takes Units of new designs after (#1205).
+                if id == "file.new" {
+                    crate::prefs::apply_new_design_to_session(&mut slot.session, personal_materials, preferences);
                 }
-            }
-            Ok((slot.tab, reply))
+                if id == "doc.open" {
+                    home_when_shown(slot, ui.up_axis);
+                }
+                if (id == "file.new" || background)
+                    && let Some(obj) = reply.as_object_mut()
+                {
+                    obj.insert("document_id".into(), json!(slot.session.document_id));
+                    if background {
+                        obj.insert("background".into(), Value::Bool(true));
+                    }
+                }
+                (slot.tab, reply)
+            })
         };
         return match result {
             Ok((tab_id, reply)) => {
@@ -3305,8 +3317,16 @@ fn imported_design(p: &Value, keep_print_faces: bool) -> Result<solidcraft_engin
 /// tab held goes as a closed tab's design goes. Refused while the tab is busy, so nothing open in
 /// it is cut short.
 pub(crate) fn import_behind(slot: &mut DocSlot, keep_print_faces: bool, p: &Value) -> Result<Value, String> {
-    if slot.session.provisional || slot.edit_in_place.is_some() || slot.kernel_rebuild_owed || !slot.is_idle_for_background_release() {
-        return Err("the design in that tab is busy (a dialog, tool, sketch, rebuild or work of its own): try again".into());
+    if slot.session.provisional
+        || slot.edit_in_place.is_some()
+        || slot.kernel_rebuild_owed
+        || slot.session.active_sheet_sketch.is_some()
+        || slot.work.holds_input()
+        || !slot.is_idle_for_background_release()
+    {
+        return Err(
+            "the design in that tab is busy (a dialog, tool, sketch, window with unapplied input, rebuild or work of its own): try again".into()
+        );
     }
     let doc = imported_design(p, keep_print_faces)?;
     let mut session = Session::opened_validating(doc, None, slot.session.validation());
@@ -6642,6 +6662,25 @@ mod tests {
 
     fn app() -> SolveApp {
         SolveApp::new(Session::default(), Services::default())
+    }
+
+    /// #35623: a design put back into a background tab never drops what is still open there
+    /// unapplied (a kept Parameters window); once that is closed, the import goes through.
+    #[test]
+    fn an_import_behind_waits_for_what_is_open_in_that_tab() {
+        let mut a = app();
+        a.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let text = export(&mut a).unwrap()["text"].clone();
+        let made = a.run("file.new", json!({"background": true})).unwrap();
+        let id = made["document_id"].clone();
+        let slot = a.docs.slots.iter_mut().flatten().find(|s| json!(s.session.document_id) == id).unwrap();
+        slot.work.params = Some(crate::params_dialog::ParamsDialog::new());
+        let refused = import_behind(slot, true, &json!({"text": text}));
+        assert!(refused.as_ref().is_err_and(|e| e.contains("busy")), "{refused:?}");
+        assert!(slot.work.params.is_some() && slot.session.doc.features.is_empty(), "the tab is as it was");
+        slot.work.params = None;
+        let back = import_behind(slot, true, &json!({"text": text})).unwrap();
+        assert_eq!((back["document_id"].clone(), back["features"].clone()), (id, json!(1)));
     }
 
     /// Each tab keeps its own design, undo, selection and camera; closing asks when there are
