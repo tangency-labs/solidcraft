@@ -217,9 +217,33 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "select the sketch curves or points to copy"));
     }
     let sk = shown(s, id)?;
-    let (clip, out) = clip_of(&s.doc, &sk, id, &ids, false, cmd)?;
+    let source = rebuilt_projection(s, id, &sk, &ids).unwrap_or(&sk);
+    let (clip, out) = clip_of(&s.doc, source, id, &ids, false, cmd)?;
     s.sketch_clipboard = Some(clip);
     reply(cmd, out)
+}
+
+/// A projection rebuilt during evaluation may show new points and curves before any edit
+/// writes them to the sketch. If the selection needs one, copy the whole selection from that
+/// evaluation so the curves and their point indices all refer to the same sketch.
+fn rebuilt_projection<'a>(s: &'a Session, id: u64, sk: &Sketch, ids: &[String]) -> Option<&'a Sketch> {
+    if !sk.links.iter().any(|link| link.kind == LinkKind::Project) {
+        return None;
+    }
+    let result = s.model.result(id).filter(|r| !r.stale && !r.skipped && r.error.is_none())?;
+    let live = &result.state.sketch(id)?.sketch;
+    let needs_live = ids.iter().any(|name| {
+        if sk.curve_index(name).is_some() || sk.resolve_point(name).is_some() {
+            return false;
+        }
+        let link = live
+            .curve_index(name)
+            .and_then(|i| live.curves.get(i))
+            .and_then(|c| c.link.as_deref())
+            .or_else(|| live.point_by_ref(name).and_then(|p| p.link.as_deref()));
+        link.and_then(|key| sk.link(key)).is_some_and(|link| link.kind == LinkKind::Project)
+    });
+    needs_live.then_some(live)
 }
 
 /// Sketch `id` with the curves it shows. A changed distance can give a rounded outline's offset

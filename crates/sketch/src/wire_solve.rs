@@ -28,7 +28,7 @@ use crate::wire::{Wire, arc_from_3_points, arc_polyline};
 
 #[path = "wire_dual.rs"]
 mod dual;
-use cad_geom::constraint::values::{arc_circle_points, circle_points, plane_normal, plane_point};
+use cad_geom::constraint::values::{arc_circle_points, circle_points, plane_abs_distance, plane_normal, plane_point, point_to_curve_distance_sq};
 use cad_geom::constraint::{self, circumcenter, circumradius, size, unit, weight};
 use dual::{Dual, Num, V};
 
@@ -318,6 +318,32 @@ pub enum WireConstraintKind {
     Tangent { line: String, arc: String, line_end: usize, arc_end: usize },
     /// A drawn 3D line parallel to a plane.
     ParallelToPlane { line: String, plane: PlaneOf },
+    /// A drawn 3D line perpendicular to a plane.
+    PerpendicularToPlane { line: String, plane: PlaneOf },
+    /// A drawn 3D curve (line, arc, or control-point spline) tangent to a target curve: a 2D
+    /// line, circle or arc, a straight or circular model edge, or a drawn 3D line or arc.
+    /// `end` is `None` for a free drawn 3D line tangent to a circle (either end may slide), or
+    /// `Some(fit_index)` for the constrained end (`0`/`1` on a line, `0`/`2` on an arc, `0`/`last`
+    /// on a control-point spline).
+    TangentCurve {
+        curve: String,
+        target: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<usize>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        curve_is_arc: bool,
+    },
+    /// A drawn 3D curve (line, arc, or control-point spline) tangent to a plane: a line lies on
+    /// the plane, while an arc or control-point spline's `end` lies on the plane with its tangent
+    /// parallel to it.
+    TangentToPlane {
+        curve: String,
+        plane: PlaneOf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        end: Option<usize>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        curve_is_arc: bool,
+    },
     /// A fit point on a plane.
     OnPlane { p: WirePoint, plane: PlaneOf },
     /// The signed distance of a fit point from a plane, along its normal (`reversed`: on the
@@ -370,7 +396,12 @@ impl WireConstraintKind {
             WireConstraintKind::Tangent { line, arc, .. } => {
                 ends(line).into_iter().chain((0..3).map(|index| WirePoint { wire: arc.clone(), index })).collect()
             }
-            WireConstraintKind::ParallelToPlane { line, .. } | WireConstraintKind::PlaneAngle { line, .. } => ends(line).to_vec(),
+            WireConstraintKind::ParallelToPlane { line, .. }
+            | WireConstraintKind::PerpendicularToPlane { line, .. }
+            | WireConstraintKind::PlaneAngle { line, .. } => ends(line).to_vec(),
+            // `TangentCurve` and `TangentToPlane` resolve their fit points in `operands` /
+            // `operand_refs` (see `tangent_curve_indices`), like `PointOnCurve` for its curve.
+            WireConstraintKind::TangentCurve { .. } | WireConstraintKind::TangentToPlane { .. } => Vec::new(),
             WireConstraintKind::OnPlane { p, .. } | WireConstraintKind::PlaneDistance { p, .. } => vec![p.clone()],
             // The curve's points are its own (see `Sketch::operands`).
             WireConstraintKind::PointOnCurve { p, .. } => vec![p.clone()],
@@ -392,7 +423,11 @@ impl WireConstraintKind {
             | WireConstraintKind::Collinear { a, b }
             | WireConstraintKind::Equal { a, b, .. } => vec![a, b],
             WireConstraintKind::Tangent { line, arc, .. } => vec![line, arc],
-            WireConstraintKind::ParallelToPlane { line, .. } | WireConstraintKind::PlaneAngle { line, .. } => vec![line],
+            WireConstraintKind::ParallelToPlane { line, .. }
+            | WireConstraintKind::PerpendicularToPlane { line, .. }
+            | WireConstraintKind::PlaneAngle { line, .. } => vec![line],
+            WireConstraintKind::TangentCurve { curve, target, .. } => vec![curve, target],
+            WireConstraintKind::TangentToPlane { curve, .. } => vec![curve],
             WireConstraintKind::OnPlane { p, .. } | WireConstraintKind::PlaneDistance { p, .. } => vec![&p.wire],
             WireConstraintKind::PointOnCurve { p, curve } => vec![&p.wire, curve],
         }
@@ -407,6 +442,8 @@ impl WireConstraintKind {
     pub fn plane(&self) -> Option<&PlaneOf> {
         match self {
             WireConstraintKind::ParallelToPlane { plane, .. }
+            | WireConstraintKind::PerpendicularToPlane { plane, .. }
+            | WireConstraintKind::TangentToPlane { plane, .. }
             | WireConstraintKind::OnPlane { plane, .. }
             | WireConstraintKind::PlaneDistance { plane, .. }
             | WireConstraintKind::PlaneAngle { plane, .. } => Some(plane),
@@ -418,6 +455,8 @@ impl WireConstraintKind {
     pub fn plane_mut(&mut self) -> Option<&mut PlaneOf> {
         match self {
             WireConstraintKind::ParallelToPlane { plane, .. }
+            | WireConstraintKind::PerpendicularToPlane { plane, .. }
+            | WireConstraintKind::TangentToPlane { plane, .. }
             | WireConstraintKind::OnPlane { plane, .. }
             | WireConstraintKind::PlaneDistance { plane, .. }
             | WireConstraintKind::PlaneAngle { plane, .. } => Some(plane),
@@ -471,9 +510,12 @@ impl WireConstraintKind {
                 | WireConstraintKind::Parallel { .. }
                 | WireConstraintKind::Perpendicular { .. }
                 | WireConstraintKind::ParallelToPlane { .. }
+                | WireConstraintKind::PerpendicularToPlane { .. }
                 // Their direction rows, weighed into mm, would let a turned line step far.
                 | WireConstraintKind::Collinear { .. }
                 | WireConstraintKind::Tangent { .. }
+                | WireConstraintKind::TangentCurve { .. }
+                | WireConstraintKind::TangentToPlane { .. }
         )
     }
 
@@ -601,6 +643,26 @@ impl WireConstraintKind {
                 let u = p(1) - p(0);
                 out.push(unit(u).dot(dual::of(plane_frame(plane).1)) * weight(u.len()));
             }
+            WireConstraintKind::PerpendicularToPlane { plane, .. } => {
+                out.extend(constraint::perpendicular_to_plane(p(0), p(1), dual::of(plane_frame(plane).1)));
+            }
+            WireConstraintKind::TangentCurve { end, curve_is_arc, .. } => match (*curve_is_arc, *end, at.len()) {
+                (false, None, 5) => out.extend(constraint::line_tangent_to_circle(p(0), p(1), p(2), p(3), p(4))),
+                (false, Some(_), 5) => out.extend(constraint::line_end_tangent_to_circle(p(0), p(1), p(2), p(3), p(4))),
+                (false, Some(_), 4) => out.extend(constraint::direction_tangent_to_line(p(0), p(1), p(2), p(3))),
+                (true, Some(arc_end), 5) => out.extend(constraint::arc_end_tangent_to_line(p(0), p(1), p(2), arc_end, p(3), p(4))),
+                (true, Some(arc_end), 6) => out.extend(constraint::arc_end_tangent_to_circle(p(0), p(1), p(2), arc_end, p(3), p(4), p(5))),
+                _ => out.push(T::num(f64::NAN)),
+            },
+            WireConstraintKind::TangentToPlane { plane, end, curve_is_arc, .. } => {
+                let (o, n) = plane_frame(plane);
+                match (*curve_is_arc, *end) {
+                    (false, None) => out.extend(constraint::line_tangent_to_plane(p(0), p(1), dual::of(o), dual::of(n))),
+                    (false, Some(_)) => out.extend(constraint::direction_tangent_to_plane(p(0), p(1), dual::of(o), dual::of(n))),
+                    (true, Some(arc_end)) => out.extend(constraint::arc_end_tangent_to_plane(p(0), p(1), p(2), arc_end, dual::of(o), dual::of(n))),
+                    _ => out.push(T::num(f64::NAN)),
+                }
+            }
             WireConstraintKind::OnPlane { plane, .. } => {
                 let (o, n) = plane_frame(plane);
                 out.push(constraint::plane_distance(p(0), dual::of(o), dual::of(n)));
@@ -645,7 +707,14 @@ impl WireConstraintKind {
             | (Collinear { a, b }, Collinear { a: c, b: d })
             | (Equal { a, b, .. }, Equal { a: c, b: d, .. }) => (a == c && b == d) || (a == d && b == c),
             (Tangent { line, arc, .. }, Tangent { line: m, arc: r, .. }) => line == m && arc == r,
-            (ParallelToPlane { line, plane }, ParallelToPlane { line: m, plane: q }) => line == m && plane.same_target(q),
+            (ParallelToPlane { line, plane }, ParallelToPlane { line: m, plane: q })
+            | (PerpendicularToPlane { line, plane }, PerpendicularToPlane { line: m, plane: q }) => line == m && plane.same_target(q),
+            (TangentCurve { curve, target, end, curve_is_arc }, TangentCurve { curve: c2, target: t2, end: e2, curve_is_arc: a2 }) => {
+                curve == c2 && target == t2 && end == e2 && curve_is_arc == a2
+            }
+            (TangentToPlane { curve, plane, end, curve_is_arc }, TangentToPlane { curve: c2, plane: q, end: e2, curve_is_arc: a2 }) => {
+                curve == c2 && end == e2 && curve_is_arc == a2 && plane.same_target(q)
+            }
             (OnPlane { p, plane }, OnPlane { p: q, plane: r }) => p == q && plane.same_target(r),
             (PointOnCurve { p, curve }, PointOnCurve { p: q, curve: c }) => p == q && curve == c,
             _ => false,
@@ -967,6 +1036,16 @@ impl Sketch {
         self.wires.iter().find(|w| w.id == id && w.link.is_some() && !w.pts.is_empty())
     }
 
+    /// Whether `id` is a drawn 3D circular arc.
+    pub fn is_drawn_arc(&self, id: &str) -> bool {
+        self.drawn_wire(id).is_some_and(|w| w.arc.is_some())
+    }
+
+    /// Whether `id` is a drawn 3D control-point spline (at least two control points).
+    pub fn is_drawn_control_spline(&self, id: &str) -> bool {
+        self.drawn_wire(id).is_some_and(|w| w.control.is_some() && w.fit.len() >= 2)
+    }
+
     /// Whether `id` names a 2D line of the sketch (without needing `self.frame` resolved).
     fn is_planar_line(&self, id: &str) -> bool {
         self.curve_index(id).and_then(|i| self.curves.get(i)).is_some_and(|c| matches!(c.kind, crate::model::CurveKind::Line { .. }))
@@ -990,10 +1069,6 @@ impl Sketch {
     /// Whether `id` names a curve a 3D point can be held on ([`WireConstraintKind::PointOnCurve`]).
     pub fn is_curve_operand(&self, id: &str) -> bool {
         self.is_planar_line(id) || self.is_planar_round(id) || self.curve_operand(&Ids::of(self), id).is_some()
-    }
-
-    fn is_drawn_arc(&self, id: &str) -> bool {
-        self.drawn_wire(id).is_some_and(|w| w.arc.is_some())
     }
 
     /// Where a point operand is, and whether the solve moves it (a drawn 3D point) or it is
@@ -1083,8 +1158,24 @@ impl Sketch {
             return None;
         }
         let mut ops: Vec<Op> = k.points().iter().map(|p| self.operand(ids, p)).collect::<Option<_>>()?;
-        if let WireConstraintKind::PointOnCurve { curve, .. } = k {
-            ops.extend(self.curve_operand(ids, curve)?);
+        match k {
+            WireConstraintKind::PointOnCurve { curve, .. } => {
+                ops.extend(self.curve_operand(ids, curve)?);
+            }
+            WireConstraintKind::TangentCurve { curve, target, end, curve_is_arc } => {
+                let w = ids.drawn(curve)?;
+                for index in tangent_curve_indices(w, *curve_is_arc, *end)? {
+                    ops.push(Op::Moving(*w.fit.get(index)?));
+                }
+                ops.extend(self.curve_operand(ids, target)?);
+            }
+            WireConstraintKind::TangentToPlane { curve, end, curve_is_arc, .. } => {
+                let w = ids.drawn(curve)?;
+                for index in tangent_curve_indices(w, *curve_is_arc, *end)? {
+                    ops.push(Op::Moving(*w.fit.get(index)?));
+                }
+            }
+            _ => {}
         }
         Some(ops)
     }
@@ -1182,10 +1273,15 @@ impl Sketch {
         Some(angle(false, false))
     }
 
-    /// A Tangent between a drawn 3D line and a drawn 3D arc that meet at an end (the ends that
-    /// are at the same place, or joined), or `None` when they do not meet.
+    /// A Tangent between a line operand (drawn 3D line, included straight model edge, or 2D
+    /// line) and a drawn 3D arc that meet at an end (the ends that are at the same place, or
+    /// joined), or `None` when they do not meet.
     pub fn tangent_kind(&self, line: &str, arc: &str) -> Option<WireConstraintKind> {
-        let l = self.drawn_wire(line).filter(|w| w.fit.len() == 2 && w.arc.is_none())?;
+        if self.is_drawn_arc(line) || self.is_drawn_control_spline(line) {
+            return None;
+        }
+        let ids = Ids::of(self);
+        let l_ops = self.curve_operand(&ids, line).filter(|ops| ops.len() == 2)?;
         let a = self.drawn_wire(arc).filter(|w| w.arc.is_some())?;
         let joined = |p: WirePoint, q: WirePoint| {
             self.wire_constraints
@@ -1193,13 +1289,148 @@ impl Sketch {
                 .any(|c| matches!(&c.kind, WireConstraintKind::Coincident { a, b } if (*a == p && *b == q) || (*a == q && *b == p)))
         };
         for line_end in [0usize, 1] {
+            let lp = l_ops.get(line_end)?.at();
             for arc_end in [0usize, 2] {
-                let meet = matches!((l.fit.get(line_end), a.fit.get(arc_end)), (Some(p), Some(q)) if p.dist(*q) < MEET)
+                let meet = a.fit.get(arc_end).is_some_and(|q| lp.dist(*q) < MEET)
                     || joined(WirePoint { wire: line.to_string(), index: line_end }, WirePoint { wire: arc.to_string(), index: arc_end });
                 if meet {
                     return Some(WireConstraintKind::Tangent { line: line.to_string(), arc: arc.to_string(), line_end, arc_end });
                 }
             }
+        }
+        None
+    }
+
+    /// Parse a curve operand or an explicit endpoint (`<wire>.start`, `.end`, `.0`, `.<last>`) for
+    /// 3D Tangent. Returns `None` if `r` names an interior point (like `.through`) or a lone
+    /// 3D point.
+    fn parse_tangent_ref(&self, r: &str) -> Option<(String, Option<usize>)> {
+        if let Some(wp) = self.wire_point(r) {
+            let w = self.drawn_wire(&wp.wire)?;
+            let last = w.fit.len().checked_sub(1)?;
+            if last == 0 {
+                return None;
+            }
+            let valid = if w.arc.is_some() {
+                wp.index == 0 || wp.index == 2
+            } else if w.fit.len() == 2 || w.control.is_some() {
+                wp.index == 0 || wp.index == last
+            } else {
+                false
+            };
+            return valid.then_some((wp.wire, Some(wp.index)));
+        }
+        if r.rsplit_once(['.', '@']).is_some_and(|(id, _)| self.drawn_wire(id).is_some()) {
+            return None;
+        }
+        Some((r.to_string(), None))
+    }
+
+    /// A 3D Tangent between two curve (or endpoint) operands, at least one drawn 3D geometry
+    /// (line, arc, or control-point spline): covers drawn 3D line + drawn 3D arc meeting at an
+    /// end, 3D curves to 2D lines/circles/arcs, 3D curves to included model edges, two 3D arcs,
+    /// and 3D control-point splines.
+    pub fn tangent_relation(&self, a: &str, b: &str) -> Option<WireConstraintKind> {
+        let (pa, ea) = self.parse_tangent_ref(a)?;
+        let (pb, eb) = self.parse_tangent_ref(b)?;
+        if pa == pb {
+            return None;
+        }
+        if ea.is_none() && eb.is_none() {
+            if let Some(k) = self.tangent_kind(&pa, &pb).or_else(|| self.tangent_kind(&pb, &pa)) {
+                return Some(k);
+            }
+            // Preserve the rule that a drawn 3D line and a drawn 3D arc picked as whole curves must
+            // meet at an end first.
+            if (self.is_drawn_line(&pa) && self.is_drawn_arc(&pb)) || (self.is_drawn_arc(&pa) && self.is_drawn_line(&pb)) {
+                return None;
+            }
+        }
+        let ids = Ids::of(self);
+        let try_order = |(curve, end): (&str, Option<usize>), target: &str| -> Option<WireConstraintKind> {
+            let w = self.drawn_wire(curve)?;
+            let target_ops = self.curve_operand(&ids, target)?;
+            let target_pts: Vec<Vec3> = target_ops.iter().map(Op::at).collect();
+            let target_is_round = target_pts.len() == 3;
+            let closer_end = |ends: [usize; 2]| -> Option<usize> {
+                let (e0, e1) = (ends[0], ends[1]);
+                let p0 = *w.fit.get(e0)?;
+                let p1 = *w.fit.get(e1)?;
+                let d0 = point_to_curve_distance_sq(p0, &target_pts);
+                let d1 = point_to_curve_distance_sq(p1, &target_pts);
+                Some(if d0 <= d1 { e0 } else { e1 })
+            };
+            if w.arc.is_some() && w.fit.len() == 3 {
+                let end = end.or_else(|| closer_end([0, 2]))?;
+                return Some(WireConstraintKind::TangentCurve {
+                    curve: curve.to_string(),
+                    target: target.to_string(),
+                    end: Some(end),
+                    curve_is_arc: true,
+                });
+            }
+            if w.control.is_some() && w.fit.len() >= 2 {
+                let last = w.fit.len() - 1;
+                let end = end.or_else(|| closer_end([0, last]))?;
+                return Some(WireConstraintKind::TangentCurve {
+                    curve: curve.to_string(),
+                    target: target.to_string(),
+                    end: Some(end),
+                    curve_is_arc: false,
+                });
+            }
+            if w.fit.len() == 2 && w.arc.is_none() && target_is_round {
+                let end = end.or_else(|| {
+                    let on_target = |idx: usize| -> bool {
+                        let wp = WirePoint { wire: curve.to_string(), index: idx };
+                        let linked = self.wire_constraints.iter().any(|c| match &c.kind {
+                            WireConstraintKind::PointOnCurve { p, curve: c } => p == &wp && c == target,
+                            WireConstraintKind::Coincident { a, b } => (a == &wp && b.wire == target) || (b == &wp && a.wire == target),
+                            _ => false,
+                        });
+                        linked || w.fit.get(idx).is_some_and(|p| point_to_curve_distance_sq(*p, &target_pts) <= ACCEPT * ACCEPT)
+                    };
+                    match (on_target(0), on_target(1)) {
+                        (true, false) => Some(0),
+                        (false, true) => Some(1),
+                        _ => None,
+                    }
+                });
+                return Some(WireConstraintKind::TangentCurve { curve: curve.to_string(), target: target.to_string(), end, curve_is_arc: false });
+            }
+            None
+        };
+        match (ea, eb) {
+            (Some(_), Some(_)) => None,
+            (Some(_), None) => try_order((&pa, ea), &pb),
+            (None, Some(_)) => try_order((&pb, eb), &pa),
+            (None, None) => try_order((&pa, None), &pb).or_else(|| try_order((&pb, None), &pa)),
+        }
+    }
+
+    /// A 3D Tangent between a drawn 3D curve (line, arc, or control-point spline) and a plane.
+    pub fn tangent_to_plane(&self, r: &str, plane: PlaneOf) -> Option<WireConstraintKind> {
+        let (curve, explicit_end) = self.parse_tangent_ref(r)?;
+        let w = self.drawn_wire(&curve)?;
+        let (origin, normal) = plane.frame()?;
+        let closer_to_plane = |ends: [usize; 2]| -> Option<usize> {
+            let p0 = *w.fit.get(ends[0])?;
+            let p1 = *w.fit.get(ends[1])?;
+            let d0 = plane_abs_distance(p0, origin, normal);
+            let d1 = plane_abs_distance(p1, origin, normal);
+            Some(if d0 <= d1 { ends[0] } else { ends[1] })
+        };
+        if w.arc.is_some() && w.fit.len() == 3 {
+            let end = explicit_end.or_else(|| closer_to_plane([0, 2]))?;
+            return Some(WireConstraintKind::TangentToPlane { curve, plane, end: Some(end), curve_is_arc: true });
+        }
+        if w.control.is_some() && w.fit.len() >= 2 {
+            let last = w.fit.len() - 1;
+            let end = explicit_end.or_else(|| closer_to_plane([0, last]))?;
+            return Some(WireConstraintKind::TangentToPlane { curve, plane, end: Some(end), curve_is_arc: false });
+        }
+        if w.fit.len() == 2 && w.arc.is_none() {
+            return Some(WireConstraintKind::TangentToPlane { curve, plane, end: explicit_end, curve_is_arc: false });
         }
         None
     }
@@ -1930,8 +2161,8 @@ impl Sketch {
                 Op::Fixed(at) => Some(Ref::At(at)),
             })
             .collect::<Option<_>>()?;
-        if let WireConstraintKind::PointOnCurve { curve, .. } = k {
-            match self.curve_operand(ids, curve)? {
+        match k {
+            WireConstraintKind::PointOnCurve { curve, .. } => match self.curve_operand(ids, curve)? {
                 // A drawn curve's own fit points move with it.
                 ops if ids.drawn(curve).is_some() => {
                     for index in 0..ops.len() {
@@ -1939,7 +2170,28 @@ impl Sketch {
                     }
                 }
                 ops => refs.extend(ops.iter().map(|o| Ref::At(o.at()))),
+            },
+            WireConstraintKind::TangentCurve { curve, target, end, curve_is_arc } => {
+                let w = ids.drawn(curve)?;
+                for index in tangent_curve_indices(w, *curve_is_arc, *end)? {
+                    refs.push(Ref::Slot(slot(&WirePoint { wire: curve.clone(), index })?));
+                }
+                match self.curve_operand(ids, target)? {
+                    ops if ids.drawn(target).is_some() => {
+                        for index in 0..ops.len() {
+                            refs.push(Ref::Slot(slot(&WirePoint { wire: target.clone(), index })?));
+                        }
+                    }
+                    ops => refs.extend(ops.iter().map(|o| Ref::At(o.at()))),
+                }
             }
+            WireConstraintKind::TangentToPlane { curve, end, curve_is_arc, .. } => {
+                let w = ids.drawn(curve)?;
+                for index in tangent_curve_indices(w, *curve_is_arc, *end)? {
+                    refs.push(Ref::Slot(slot(&WirePoint { wire: curve.clone(), index })?));
+                }
+            }
+            _ => {}
         }
         Some(refs)
     }
@@ -1992,8 +2244,14 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
     {
         return bad(format!("`{}` is not a drawn 3D point (only those can be fixed)", p.wire));
     }
-    let moving =
-        k.points().iter().any(|p| drawn(&p.wire).is_some()) || matches!(k, WireConstraintKind::PointOnCurve { curve, .. } if drawn(curve).is_some());
+    let moving = k.points().iter().any(|p| drawn(&p.wire).is_some())
+        || matches!(
+            k,
+            WireConstraintKind::PointOnCurve { curve, .. }
+                | WireConstraintKind::TangentCurve { curve, .. }
+                | WireConstraintKind::TangentToPlane { curve, .. }
+                if drawn(curve).is_some()
+        );
     if !moving {
         return bad("this holds nothing the 3D sketch can move: name a drawn 3D point or curve".into());
     }
@@ -2054,8 +2312,39 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
         {
             return bad("Tangent needs a drawn 3D line and a drawn 3D arc that meet at an end".into());
         }
-        WireConstraintKind::ParallelToPlane { line: l, .. } | WireConstraintKind::PlaneAngle { line: l, .. } if !line(l) => {
+        WireConstraintKind::ParallelToPlane { line: l, .. }
+        | WireConstraintKind::PerpendicularToPlane { line: l, .. }
+        | WireConstraintKind::PlaneAngle { line: l, .. }
+            if !line(l) =>
+        {
             return bad(format!("`{l}` is not a drawn 3D line"));
+        }
+        WireConstraintKind::TangentCurve { curve, target, end, curve_is_arc } => {
+            if curve == target {
+                return bad("Tangent needs two different curves".into());
+            }
+            let Some(w) = drawn(curve).filter(|w| tangent_curve_indices(w, *curve_is_arc, *end).is_some()) else {
+                return bad(format!("`{curve}` is not a drawn 3D line, arc or control-point spline for that end"));
+            };
+            let allow_line = *curve_is_arc || w.control.is_some();
+            let flat_kind = ids.curves.get(target.as_str()).and_then(|i| sk.curves.get(*i)).map(|c| &c.kind);
+            let target_ok = match flat_kind {
+                Some(crate::model::CurveKind::Line { .. }) => allow_line,
+                Some(crate::model::CurveKind::Circle { .. } | crate::model::CurveKind::Arc { .. }) => true,
+                _ => match sk.curve_operand(ids, target) {
+                    Some(ops) if ops.len() == 2 => allow_line,
+                    Some(ops) if ops.len() == 3 => true,
+                    _ => false,
+                },
+            };
+            if !target_ok {
+                return bad(format!("`{target}` cannot be made tangent to `{curve}`"));
+            }
+        }
+        WireConstraintKind::TangentToPlane { curve, end, curve_is_arc, .. }
+            if drawn(curve).is_none_or(|w| tangent_curve_indices(w, *curve_is_arc, *end).is_none()) =>
+        {
+            return bad(format!("`{curve}` is not a drawn 3D line, arc or control-point spline for that end"));
         }
         _ => {}
     }
@@ -2107,6 +2396,36 @@ fn validate_in(sk: &Sketch, ids: &Ids, k: &WireConstraintKind, driven: bool) -> 
         return bad("a 3D constraint is held to an origin or construction plane or a planar model face".into());
     }
     Ok(())
+}
+
+/// Fit-point indices of a drawn 3D curve read by [`WireConstraintKind::TangentCurve`] and
+/// [`WireConstraintKind::TangentToPlane`], in the order their residuals expect (`near` first).
+fn tangent_curve_indices(w: &Wire, curve_is_arc: bool, end: Option<usize>) -> Option<Vec<usize>> {
+    if curve_is_arc {
+        return (w.arc.is_some() && w.fit.len() == 3 && matches!(end, Some(0 | 2))).then(|| vec![0, 1, 2]);
+    }
+    if w.arc.is_some() {
+        return None;
+    }
+    if w.control.is_some() {
+        let last = w.fit.len().checked_sub(1)?;
+        if last == 0 {
+            return None;
+        }
+        return match end {
+            Some(0) => Some(vec![0, 1]),
+            Some(e) if e == last => Some(vec![last, last - 1]),
+            _ => None,
+        };
+    }
+    if w.fit.len() == 2 {
+        return match end {
+            None | Some(0) => Some(vec![0, 1]),
+            Some(1) => Some(vec![1, 0]),
+            _ => None,
+        };
+    }
+    None
 }
 
 /// How a Levenberg–Marquardt run ended.
@@ -2496,7 +2815,14 @@ fn collect_fillets<'a>(sk: &'a Sketch, cons: &[(&str, &'a WireConstraintKind, Ve
 fn collect_point_constrained(cons: &[(&str, &WireConstraintKind, Vec<Ref>)]) -> HashSet<WirePoint> {
     let mut set = HashSet::new();
     for (_, k, _) in cons {
-        if !matches!(k, WireConstraintKind::Tangent { .. } | WireConstraintKind::Radius { .. } | WireConstraintKind::Equal { arcs: true, .. }) {
+        if !matches!(
+            k,
+            WireConstraintKind::Tangent { .. }
+                | WireConstraintKind::TangentCurve { .. }
+                | WireConstraintKind::TangentToPlane { .. }
+                | WireConstraintKind::Radius { .. }
+                | WireConstraintKind::Equal { arcs: true, .. }
+        ) {
             set.extend(k.points());
         }
     }

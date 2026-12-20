@@ -690,6 +690,123 @@ fn a_flattened_step_assembly_is_one_component_of_bodies_where_the_file_places_th
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file inserted again, flattened, after the bodies of its earlier nested import were removed:
+/// bodies whose names still carry `body_components` / `body_offsets` entries from the earlier
+/// import take fresh names (`Base (2)`, `Pin (2)`), so all 6 go in the new import's own component
+/// where the file places them while the shared entries — and earlier features that depend on them,
+/// such as component envelopes of `Base` and `Pin` — stay unchanged across full rebuilds.
+#[test]
+fn a_flattened_import_keeps_its_bodies_when_an_earlier_part_had_their_names() {
+    let dir = temp_dir("flatten-again");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let earlier = body_names(&s);
+    // Earlier features that read the first import's bodies through `body_components` and
+    // `body_offsets`: envelopes of the `Base` and `Pin` subcomponents.
+    let base_env_feat = run(&mut s, "solid.bounding_solid", json!({"component": "Base", "body_name": "BaseEnvelope"}))["feature"].as_u64().unwrap();
+    let pin_env_feat = run(&mut s, "solid.bounding_solid", json!({"component": "Pin", "body_name": "PinEnvelope"}))["feature"].as_u64().unwrap();
+    let body_box = |s: &Session, name: &str| key(solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().bbox);
+    let base_env_before = body_box(&s, "BaseEnvelope");
+    let pin_env_before = body_box(&s, "PinEnvelope");
+    let old_components = s.doc.body_components.clone();
+    let old_offsets = s.doc.body_offsets.clone();
+    assert!(old_components.contains_key("Base") && old_components.contains_key("Pin"), "{old_components:?}");
+    assert!(!old_offsets.is_empty(), "nested import records offsets");
+
+    run(&mut s, "solid.remove", json!({"bodies": earlier}));
+    assert_eq!(body_names(&s), ["BaseEnvelope", "PinEnvelope"]);
+
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "flatten": true}));
+    let (top, feature) = (r["component"].as_u64().unwrap(), r["feature"].as_u64().unwrap());
+    let state = s.model.state();
+    let built: Vec<&solidcraft_doc::ModelBody> = state.bodies.iter().filter(|b| b.feature == feature).collect();
+    assert_eq!(built.len(), 6, "{r}");
+    for b in &built {
+        assert!(!old_components.contains_key(&b.name) && !old_offsets.contains_key(&b.name), "{} must not reuse a stale entry", b.name);
+        assert_eq!(s.doc.model_body_component(b), top, "{} is in the import's component", b.name);
+        assert!(s.doc.model_body_offset(b).is_none(), "{} keeps the file's frame", b.name);
+    }
+    let mut built_names: Vec<String> = built.iter().map(|b| b.name.clone()).collect();
+    built_names.sort();
+    assert_eq!(built_names, ["Arm: Beam", "Arm: Beam (2)", "Arm: Pin", "Arm: Pin (2)", "Base (2)", "Pin (2)"]);
+    // Shared ownership/offset entries for earlier timeline states are untouched.
+    assert_eq!(s.doc.body_components, old_components);
+    assert_eq!(s.doc.body_offsets, old_offsets);
+    let list = components(&mut s);
+    let own = list.iter().find(|c| c["id"] == top).unwrap()["bodies"].as_array().unwrap().len();
+    assert_eq!(own, 6, "{list:?}");
+    // Each body of the new import once, where the file puts it.
+    let mut import_boxes: Vec<[i64; 6]> = s
+        .world_state()
+        .unwrap()
+        .bodies
+        .iter()
+        .filter(|b| b.feature == feature)
+        .map(|b| key(solidcraft_kernel::measure(&b.body).unwrap().bbox))
+        .collect();
+    import_boxes.sort();
+    assert_eq!(import_boxes, file_boxes(&path));
+
+    // Rebuilding the whole timeline keeps both earlier envelopes valid and unchanged.
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!(s.model.result(base_env_feat).and_then(|r| r.error.as_deref()).is_none(), "{:?}", s.model.result(base_env_feat));
+    assert!(s.model.result(pin_env_feat).and_then(|r| r.error.as_deref()).is_none(), "{:?}", s.model.result(pin_env_feat));
+    assert_eq!(body_box(&s, "BaseEnvelope"), base_env_before);
+    assert_eq!(body_box(&s, "PinEnvelope"), pin_env_before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Inserting the same STEP assembly again (nested, not flattened) after removing the earlier
+/// import's bodies also leaves the earlier entries in `body_components` / `body_offsets` untouched
+/// by giving the new bodies fresh names, so earlier component envelopes stay unchanged.
+#[test]
+fn a_nested_reimport_keeps_earlier_component_envelopes_unchanged() {
+    let dir = temp_dir("nested-again");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let earlier = body_names(&s);
+    let base_env_feat = run(&mut s, "solid.bounding_solid", json!({"component": "Base", "body_name": "BaseEnvelope"}))["feature"].as_u64().unwrap();
+    let pin_env_feat = run(&mut s, "solid.bounding_solid", json!({"component": "Pin", "body_name": "PinEnvelope"}))["feature"].as_u64().unwrap();
+    let body_box = |s: &Session, name: &str| key(solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().bbox);
+    let base_env_before = body_box(&s, "BaseEnvelope");
+    let pin_env_before = body_box(&s, "PinEnvelope");
+    let old_components = s.doc.body_components.clone();
+    let old_offsets = s.doc.body_offsets.clone();
+
+    run(&mut s, "solid.remove", json!({"bodies": earlier}));
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    let feature = r["feature"].as_u64().unwrap();
+    let mut built_names: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
+    built_names.sort();
+    assert_eq!(built_names, ["Base (2)", "Beam (2)", "Pin (2)"]);
+    // Every earlier mapping still points to the first import's component and offset.
+    for (name, comp) in &old_components {
+        assert_eq!(s.doc.body_components.get(name), Some(comp), "{name}");
+    }
+    for (name, mat) in &old_offsets {
+        assert_eq!(s.doc.body_offsets.get(name), Some(mat), "{name}");
+    }
+    let mut import_boxes: Vec<[i64; 6]> = s
+        .world_state()
+        .unwrap()
+        .bodies
+        .iter()
+        .filter(|b| b.feature == feature)
+        .map(|b| key(solidcraft_kernel::measure(&b.body).unwrap().bbox))
+        .collect();
+    import_boxes.sort();
+    assert_eq!(import_boxes, file_boxes(&path));
+
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!(s.model.result(base_env_feat).and_then(|r| r.error.as_deref()).is_none(), "{:?}", s.model.result(base_env_feat));
+    assert!(s.model.result(pin_env_feat).and_then(|r| r.error.as_deref()).is_none(), "{:?}", s.model.result(pin_env_feat));
+    assert_eq!(body_box(&s, "BaseEnvelope"), base_env_before);
+    assert_eq!(body_box(&s, "PinEnvelope"), pin_env_before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `flatten` with `reader: "cadmpeg"`: the records route's product tree is flattened the same
 /// way, every placement a body of the import's one component where the file places it, named
 /// after its part as with SolidCraft's reader, and it rebuilds to the same bodies.
@@ -1171,7 +1288,8 @@ fn a_multi_object_step_insert_is_one_history_folder() {
     let path = rig_file(&dir);
     run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0], "operation": "new_body", "name": "Later"}));
     let all: Vec<u64> = s.doc.features.iter().map(|f| f.id).collect();
-    let outer = run(&mut s, "timeline.group", json!({"name": "Everything", "features": all}))["group"].as_u64().unwrap();
+    let outer =
+        solidcraft_doc::ids::ObjectId::from_json(&run(&mut s, "timeline.group", json!({"name": "Everything", "features": all}))["group"]).unwrap();
     run(&mut s, "timeline.roll_to", json!({"feature": "Mine"}));
     let r = run(&mut s, "file.insert_step", json!({"path": path, "folder": true}));
     let folder = s.doc.timeline_groups.iter().find(|f| json!(f.id) == r["group"]).unwrap();
@@ -1582,6 +1700,133 @@ fn deleting_a_component_of_an_imported_assembly_deletes_its_bodies() {
     run(&mut again, "doc.open", json!({"path": design}));
     assert_eq!(holding(&mut again), expected, "reopened");
     assert_eq!(shown_boxes(&again), [pin_box]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A STEP assembly `FourParts` of four parts in a row, Plate, Pin, Peg and Cap, each with a body
+/// named "Part".
+fn four_parts_file(dir: &std::path::Path) -> String {
+    // Four parts in a row, each with a body named "Part".
+    let plate = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 10.0)).unwrap();
+    let pin = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 20.0)).unwrap();
+    let peg = box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 8.0)).unwrap();
+    let cap = box_solid(Vec3::ZERO, Vec3::new(6.0, 6.0, 5.0)).unwrap();
+    let part = |name: &str, body| ExportProduct {
+        name: name.into(),
+        bodies: vec![ExportBody { name: "Part".into(), body, color: None }],
+        children: Vec::new(),
+    };
+    let products = vec![
+        ExportProduct {
+            name: "FourParts".into(),
+            bodies: Vec::new(),
+            children: vec![
+                (1, at(0.0, 0.0, 0.0), "Plate-1".into()),
+                (2, at(40.0, 0.0, 0.0), "Pin-1".into()),
+                (3, at(80.0, 0.0, 0.0), "Peg-1".into()),
+                (4, at(120.0, 0.0, 0.0), "Cap-1".into()),
+            ],
+        },
+        part("Plate", &plate),
+        part("Pin", &pin),
+        part("Peg", &peg),
+        part("Cap", &cap),
+    ];
+    let path = dir.join("four_parts.step").to_string_lossy().to_string();
+    std::fs::write(&path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+    path
+}
+
+/// Parts of an imported assembly deleted together (`selection.delete` of their components) go
+/// with one evaluation of the model, as one part does, not one each, and leave the design as
+/// deleting them one at a time does: the Import skips both, and the parts left keep their bodies'
+/// names and places, also rebuilt.
+#[test]
+fn deleting_components_of_an_imported_assembly_together_evaluates_the_model_once() {
+    let dir = temp_dir("delete-subcomponents-together");
+    let path = four_parts_file(&dir);
+    let inserted = || {
+        let mut s = Session::default();
+        run(&mut s, "file.insert_step", json!({"path": path}));
+        // The import's check of its parts runs beside the session, and settling what it found
+        // evaluates the design again: settled here, so each delete below counts its own
+        // evaluations alone, however long the check takes.
+        for (_, checks) in s.model.running_import_checks() {
+            checks.wait();
+        }
+        s.settle_import_checks();
+        s
+    };
+    let holding = |s: &mut Session| -> Vec<(String, Vec<String>)> { bodies_by_component(s).into_iter().filter(|(_, b)| !b.is_empty()).collect() };
+    let deleting = |s: &mut Session, components: Value| {
+        let before = s.evaluation_count();
+        run(s, "selection.delete", json!({"components": components}));
+        s.evaluation_count() - before
+    };
+
+    // What is left: the plate and the peg, with the names and places they had.
+    let mut all = inserted();
+    let kept = |name: &str| !matches!(name, "Pin" | "Cap");
+    let expected: Vec<(String, Vec<String>)> = holding(&mut all).into_iter().filter(|(c, _)| kept(c)).collect();
+    assert_eq!(expected.len(), 2, "{expected:?}");
+    let boxes: Vec<[i64; 6]> = shown_boxes(&all).into_iter().filter(|b| b[0] == 0 || b[0] == 80_000).collect();
+    assert_eq!(boxes.len(), 2, "{boxes:?}");
+
+    let for_one = deleting(&mut inserted(), json!(["Pin"]));
+    let mut together = inserted();
+    assert_eq!(deleting(&mut together, json!(["Pin", "Cap"])), for_one, "two parts, one evaluation");
+    let mut apart = inserted();
+    run(&mut apart, "component.delete", json!({"component": "Pin"}));
+    run(&mut apart, "component.delete", json!({"component": "Cap"}));
+    assert!(*together.doc == *apart.doc, "the same design as deleting them one at a time");
+    for s in [&mut together, &mut apart] {
+        assert_eq!(holding(s), expected);
+        assert_eq!(shown_boxes(s), boxes);
+        run(s, "timeline.compute_all", json!({}));
+        assert_eq!(holding(s), expected, "rebuilt");
+        assert_eq!(shown_boxes(s), boxes, "rebuilt");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A part deleted together with a component that holds a placement of its assembly, where that
+/// assembly stays for a placement outside it, goes as when they are deleted one at a time: the
+/// Import of the assembly left skips the part's body, though the component the Import sits in was
+/// inside the tree of the other one deleted. So too when the part was moved out of the assembly
+/// first (CodeRabbit's sequence on #27117).
+#[test]
+fn a_part_deleted_with_a_component_its_assembly_outlives_loses_its_body() {
+    let dir = temp_dir("delete-part-with-holder");
+    let path = four_parts_file(&dir);
+    for moved_out in [false, true] {
+        let made = || {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Holder"}));
+            let assembly = run(&mut s, "file.insert_step", json!({"path": path, "link": false}))["component"].as_u64().unwrap();
+            for (_, checks) in s.model.running_import_checks() {
+                checks.wait();
+            }
+            s.settle_import_checks();
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            if moved_out {
+                run(&mut s, "component.unlock", json!({"component": assembly}));
+                let pin = occurrence_named(&s, "Pin-1");
+                run(&mut s, "occurrence.reparent", json!({"occurrence": pin, "parent": "root"}));
+            }
+            run(&mut s, "occurrence.copy", json!({"component": assembly, "parent": "root", "translate": [0, 100, 0]}));
+            s
+        };
+        let mut together = made();
+        run(&mut together, "selection.delete", json!({"components": ["Holder", "Pin"]}));
+        let mut apart = made();
+        run(&mut apart, "component.delete", json!({"component": "Holder"}));
+        run(&mut apart, "component.delete", json!({"component": "Pin"}));
+        let pin_gone = |s: &mut Session| !bodies_by_component(s).iter().any(|(c, _)| c == "Pin");
+        assert!(pin_gone(&mut apart) && pin_gone(&mut together), "moved out: {moved_out}");
+        assert_eq!(apart.model.state().bodies.len(), 3, "moved out: {moved_out}: {:?}", bodies_by_component(&mut apart));
+        assert_eq!(together.model.state().bodies.len(), 3, "moved out: {moved_out}: the Pin's body goes: {:?}", bodies_by_component(&mut together));
+        assert!(*together.doc == *apart.doc, "moved out: {moved_out}: the same design as deleting them one at a time");
+    }
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -2502,4 +2747,70 @@ fn step_export_says_a_move_not_captured_yet() {
     let path = dir.path().join("moved.step");
     let out = run(&mut s, "file.export", json!({"path": path.to_string_lossy()}));
     assert!(out["warnings"].to_string().contains("capture_position"), "{out}");
+}
+
+/// #32276: a fresh insert of a 12,000-body STEP assembly imports all 12,000 placements with no
+/// warning, while a design saved under the earlier 10,000-body cap keeps a feature warning on open
+/// and re-save saying the import was cut at insert and to insert it again to bring the rest.
+#[test]
+fn old_design_cut_at_ten_thousand_step_bodies_keeps_cut_warning_on_open_and_resave() {
+    use solidcraft_kernel::{ExportBody, ExportProduct, StepHeader, box_solid, step_export_products};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cube = box_solid(Vec3::ZERO, Vec3::new(5.0, 5.0, 5.0)).unwrap();
+    let mut children = Vec::with_capacity(12_000);
+    for k in 0..12_000usize {
+        let (x, y) = ((k % 120) as f64 * 10.0, (k / 120) as f64 * 10.0);
+        let m = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, 0.0, 1.0]];
+        children.push((1, m, format!("P:{k}")));
+    }
+    let products = vec![
+        ExportProduct { name: "Assembly".into(), bodies: Vec::new(), children },
+        ExportProduct { name: "Block".into(), bodies: vec![ExportBody { name: "Block".into(), body: &cube, color: None }], children: Vec::new() },
+    ];
+    let step_path = dir.path().join("twelve-thousand.step");
+    std::fs::write(&step_path, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
+
+    // Fresh insert under the raised cap: all 12,000 placed bodies, no warning.
+    let mut fresh = Session::default();
+    let inserted = run(&mut fresh, "file.insert_step", json!({"path": step_path.to_string_lossy()}));
+    let feat_id = inserted["feature"].as_u64().unwrap();
+    assert_eq!(fresh.world_state().unwrap().bodies.len(), 12_000);
+    assert_eq!(fresh.model.result(feat_id).and_then(|r| r.warning.as_deref()), None);
+
+    // Simulate a 0.64.0 design saved when the STEP reader stopped at 10,000 bodies: only the top
+    // occurrence + the first 10,000 part occurrences were created, the feature stored 10,000 body
+    // slots, and the remaining assembly tree children had empty bodies/items.
+    let mut old_doc = (*fresh.doc).clone();
+    old_doc.occurrences.truncate(10_001);
+    let f = old_doc.feature_mut(feat_id).unwrap();
+    f.body_names.truncate(10_000);
+    if let solidcraft_doc::FeatureKind::Import { components, skip, .. } = &mut f.kind {
+        if let Some(root) = components.first_mut() {
+            for child in root.children.iter_mut().skip(10_000) {
+                child.bodies.clear();
+                child.items.clear();
+            }
+        }
+        skip.retain(|&idx| idx < 10_000);
+    }
+    let old_path = dir.path().join("cut-at-10000.sc");
+    std::fs::write(&old_path, solidcraft_io::write_design(&old_doc).unwrap()).unwrap();
+
+    // Opening the 0.64.0 design re-reads the STEP text (12,000 bodies) while placements stay at
+    // 10,000; the feature must carry an explicit warning instead of looking silently complete.
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": old_path.to_string_lossy()}));
+    assert_eq!(reopened.world_state().unwrap().bodies.len(), 10_000);
+    let warn = reopened.model.result(feat_id).and_then(|r| r.warning.clone()).expect("cut warning must remain on open");
+    assert!(warn.contains("cut at 10000 bodies") && warn.contains("insert it again"), "{warn}");
+
+    // Re-saving and reopening must keep the warning intact as well.
+    let resaved_path = dir.path().join("resaved.sc");
+    run(&mut reopened, "file.save_as", json!({"path": resaved_path.to_string_lossy()}));
+    let mut reopened_again = Session::default();
+    run(&mut reopened_again, "doc.open", json!({"path": resaved_path.to_string_lossy()}));
+    assert_eq!(reopened_again.world_state().unwrap().bodies.len(), 10_000);
+    let warn2 = reopened_again.model.result(feat_id).and_then(|r| r.warning.clone()).expect("cut warning must survive re-save");
+    assert!(warn2.contains("cut at 10000 bodies") && warn2.contains("insert it again"), "{warn2}");
 }

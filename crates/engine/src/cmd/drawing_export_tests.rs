@@ -263,6 +263,48 @@ fn a_view_with_hidden_lines_exports_dashed() {
     assert!(refused(&mut s, json!({"sheet": ids::encode(sheet), "line_colours": {"ink": [0, 0, 0]}})).contains("ink"));
 }
 
+/// A hole through a slot whose floor leans 2.5 µm over its 6.2 mm width meets it in a long, nearly
+/// straight piece of ellipse. Once the bar is turned and moved, its iso view used to take that piece
+/// for an arc of a circle far off the sheet and refuse the whole sheet ("non-finite or excessive
+/// coordinate", #33502); it is drawn with the rest.
+#[test]
+fn an_iso_view_of_a_hole_meeting_a_slightly_leaning_floor_exports() {
+    let mut s = Session::default();
+    let floor = json!([
+        [-3.10294, 8.3],
+        [3.102941171047, 8.299997522549],
+        [3.102941171047, 13],
+        [4, 13],
+        [4, 15],
+        [15, 15],
+        [15, -15],
+        [-15, -15],
+        [-15, 15],
+        [-4, 15],
+        [-4, 13],
+        [-3.10294, 13]
+    ]);
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "S1"})),
+        ("sketch.line", json!({"points": floor, "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S1", "profiles": [0], "distance": 580, "direction": "symmetric", "body_name": "B"})),
+        ("sketch.create", json!({"plane": "YZ", "name": "S2"})),
+        ("sketch.circle.center", json!({"center": [0.023, 240], "radius": 10.5})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S2", "profiles": [0], "distance": 40, "direction": "symmetric", "operation": "cut"})),
+        ("solid.move", json!({"bodies": ["B"], "matrix": [0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0]})),
+        ("solid.move", json!({"bodies": ["B"], "translate": [1350, 320, 760]})),
+        ("drawing.create", json!({})),
+        ("drawing.view.base", json!({"view": "iso", "scale": "1:5", "position_mm": [200, 150], "sheet": "Sheet 1"})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let reply = run(&mut s, CMD, json!({"sheet": "Sheet 1"}));
+    let statuses: Vec<_> = reply["views"].as_array().unwrap().iter().map(|v| v["status"].clone()).collect();
+    assert_eq!(statuses, [json!("drawn")], "{reply}");
+}
+
 /// An offset section cuts on both parallel legs. The front view's horizontal axis is model X,
 /// and its vertical axis is model Z. The first leg at Z = 5 cuts Low (Z = 0..10), and the second
 /// at Z = 25 cuts High (Z = 20..30). A cut on either plane alone would hatch only one block.
@@ -299,6 +341,37 @@ fn a_sheet_with_an_offset_section_exports_both_cuts() {
         let hatch = hatches.iter().find(|h| h["body"] == body).unwrap();
         assert!(hatch["strokes"].as_u64().is_some_and(|n| n > 0), "{hatch}");
     }
+}
+
+/// A half section exports and is drawn (#13046): the line cuts along Z = 10 to X = 20 and turns up,
+/// so the section looks down on the box's left half cut, hatched, and its right half whole.
+#[test]
+fn a_sheet_with_a_half_section_exports_its_one_cut() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({
+            "parent": front["view"],
+            "line": {"kind": "half", "points": [[-10, 10], [20, 10], [20, 30]], "arrows": "right"},
+            "place": {"at": [150, 90]},
+        }),
+    );
+    let params = json!({"sheet": ids::encode(sheet)});
+    let exported = run(&mut s, CMD, params.clone());
+    let view = exported["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    assert_eq!(view["status"], "drawn", "{view}");
+    assert_eq!(exported["svg"].as_str().unwrap().as_bytes(), scene_svg(&s, sheet).as_slice());
+
+    let scene = run(&mut s, "drawing.scene", params);
+    let view = scene["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    let hatches = view["hatches"].as_array().unwrap();
+    assert_eq!(hatches.len(), 1, "{view}");
+    assert!(hatches[0]["body"] == "Block" && hatches[0]["strokes"].as_u64().is_some_and(|n| n > 0), "{view}");
 }
 
 /// An outline edge of a section, in the model: whether it runs level on paper, its midpoint
@@ -384,6 +457,7 @@ fn a_lost_edge_is_excused_by_its_length_against_the_tolerance() {
     assert_eq!(unexcused_losses(&all, &[edge(true, 0.0, 0.0, 0.3)], tol, size), all.to_vec());
 }
 
+#[cfg(feature = "solidcore")]
 /// An offset section of a box is cut exactly, closed with the view saying so, or refused in
 /// words, at every part size and jog, and never drawn as less than it is with nothing said.
 ///
@@ -1719,7 +1793,7 @@ fn failed_sheet_sketches_are_named_before_any_file_is_written() {
     run(&mut s, "sketch.line", json!({"points": [["Inset", "30"], ["Inset + 40", "30"]], "infer": false}));
     run(&mut s, "sketch.finish", json!({}));
     // The stored sketch is admissible, but its source can later become unresolved. Exercise
-    // the exporter guard with that source failure; unsupported centerlines are refused on entry.
+    // the exporter guard with that source failure.
     s.doc_mut().params.iter_mut().find(|param| param.name == "Inset").unwrap().expr = "Missing + 1 mm".into();
     s.drawing("test").unwrap().validate().unwrap();
     let scene = run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));

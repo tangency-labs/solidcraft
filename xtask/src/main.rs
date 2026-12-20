@@ -89,6 +89,7 @@ commands:
                   and runs solidcraft-cli plugin test --require-cases on its package
   plugin-ui       write crates/ui-kit/plugin-ui/ (the plugin UI schema, author types, panel! macro
                   and reference page) from the UI kit's plugin controls
+  viewport-controls  audit viewport cases against registered commands and list coverage gaps
   features        list SolidCraft's commands by area in docs/features.md (from the registry)
   python          the Python client's generated bindings in python/src/solidcraft/_generated/ [--cli PATH] [--out DIR]
   typescript      the TypeScript client's generated bindings in typescript/src/generated/ [--cli PATH] [--out DIR]
@@ -215,8 +216,10 @@ commands:
                   app's composition roots (solidcraft, solidcraft-cli) into solidcore's side (a
                   solidcore crate but cad-values and, until its schema moves, solidcore-record;
                   solidcore's adapter crates), each with its chain; with none left, cargo check of
-                  the roots' `--no-default-features --features kernel-stub` build. Fails until
-                  that build compiles. Not run in CI
+                  the roots' `--no-default-features --features kernel-stub` build; and the same
+                  edges in the tests (dev-dependencies included) of the crates between the roots
+                  and the router, built without their defaults. Fails until that build compiles. Not
+                  run in CI
   mesh-decisions  check that model decisions in crates/doc, crates/engine and crates/kernel-solidcore use exact
                   geometry: fails on a function outside display, export, previews and mesh bodies
                   that uses a mesh and xtask/mesh-decisions/ does not list, and on a listed one
@@ -310,6 +313,7 @@ fn main() -> ExitCode {
         Some("icons") => icons::run(&root()),
         Some("app-icons") => app_icons::run(&root()),
         Some("document-icons") => document_icons::run(&root()),
+        Some("viewport-controls") => ui_modules::viewport_controls(&root()),
         Some("features") => features::run(&root()),
         Some("python") => python::run(&root(), &rest),
         Some("typescript") => typescript::run(&root(), &rest),

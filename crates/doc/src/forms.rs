@@ -79,6 +79,9 @@ pub struct Definition {
     pub symmetry: Option<solidcraft_feature_forms::symmetry::Symmetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hierarchy: Option<solidcraft_feature_forms::hierarchy::Hierarchy>,
+    /// Frozen points: logical point IDs that edits leave where they are.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub frozen: std::collections::BTreeSet<usize>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ConversionReport {
@@ -89,6 +92,20 @@ pub struct ConversionReport {
     pub root_surfaces: usize,
     pub trimmed_roots: bool,
     pub solid: bool,
+}
+impl Definition {
+    /// Turns off a saved circular symmetry that is not the cage's own: partners that are not each
+    /// other's turned copies, or faces or creases that do not follow them. Says what was turned
+    /// off, for the design's load warnings. A record no command writes. A mirror record is left
+    /// as it is, and so is a damaged one (no axis, or not a partner for every control): the Form
+    /// reports that when it is built.
+    pub(crate) fn turn_off_mismatched_symmetry(&mut self) -> Option<String> {
+        let symmetry = self.symmetry.as_ref().filter(|symmetry| symmetry.circular.is_some())?;
+        symmetry.validate(&self.cage).ok()?;
+        let why = symmetry.validate_reflection(&self.cage).err()?;
+        self.symmetry = None;
+        Some(format!("its saved circular symmetry does not match its cage ({}); symmetry was turned off", why.0))
+    }
 }
 fn validate_definition(definition: &Definition) -> Result<()> {
     if let Some(imported) = &definition.imported {
@@ -111,7 +128,10 @@ fn validate_definition(definition: &Definition) -> Result<()> {
         matching.validate(&definition.cage, definition.hierarchy.as_ref())?;
     }
     if let Some(symmetry) = &definition.symmetry {
-        symmetry.validate(&definition.cage).map_err(|e| DocError::Invalid(e.to_string()))?;
+        symmetry.validate_record(&definition.cage).map_err(|e| DocError::Invalid(e.to_string()))?;
+        if symmetry.circular.is_some() && definition.matching.is_some() {
+            return Err(DocError::Invalid("Match keeps a mirror symmetry only, not circular symmetry".into()));
+        }
     }
     if let Some(hierarchy) = &definition.hierarchy {
         if hierarchy.has_boundary_collapse() && (definition.matching.is_some() || definition.symmetry.is_some() || definition.pipe.is_some()) {
@@ -129,6 +149,61 @@ fn validate_definition(definition: &Definition) -> Result<()> {
         {
             return Err(DocError::Invalid("saved Form evaluator disagrees with its hierarchy".into()));
         }
+    }
+    validate_frozen(definition)
+}
+/// `frozen` with every copy of each point: its mirror partner, or each of its turned copies around
+/// a circular axis, so that a symmetric edit cannot pull a frozen point through a copy.
+pub fn frozen_closure(
+    mut frozen: std::collections::BTreeSet<usize>,
+    symmetry: Option<&solidcraft_feature_forms::symmetry::Symmetry>,
+) -> std::collections::BTreeSet<usize> {
+    if let Some(symmetry) = symmetry {
+        // One step fewer than the order reaches every copy. The record may not be checked yet, so
+        // its sector count is capped where a valid one ends, which bounds the walk.
+        let steps = symmetry.order().min(solidcraft_feature_forms::MAX_SECTORS).saturating_sub(1);
+        let copies: Vec<_> =
+            frozen.iter().flat_map(|&id| std::iter::successors(Some(id), |&v| symmetry.partners.get(v).copied()).skip(1).take(steps)).collect();
+        frozen.extend(copies);
+    }
+    frozen
+}
+/// Whether `id` is a control an edit can move: on a refined Form a live control, not one that
+/// Collapse retired.
+pub fn editable_control(hierarchy: Option<&solidcraft_feature_forms::hierarchy::Hierarchy>, id: usize) -> bool {
+    hierarchy.is_none_or(|h| h.controls.contains_key(&id) && !h.is_retired_collapse_control(id))
+}
+/// Frozen points name points of the cage, and with symmetry on their mirror partners or turned
+/// copies are frozen too. A pipe that follows its path regenerates its cage, so it has none.
+pub fn validate_frozen(definition: &Definition) -> Result<()> {
+    let frozen = &definition.frozen;
+    if frozen.is_empty() {
+        return Ok(());
+    }
+    if definition.pipe.as_ref().is_some_and(|pipe| pipe.follow_path) {
+        return Err(DocError::Invalid("a pipe that follows its path regenerates its points, so none of them can be frozen".into()));
+    }
+    if let Some(id) = frozen.iter().find(|&&id| id >= definition.cage.points.len()) {
+        return Err(DocError::Invalid(format!("frozen Form point {id} is not a point of the Form")));
+    }
+    let symmetry = definition.symmetry.as_ref();
+    if let Some(copy) = frozen_closure(frozen.clone(), symmetry).difference(frozen).next() {
+        let what = if symmetry.is_some_and(|symmetry| symmetry.circular.is_some()) { "a turned copy" } else { "the mirror partner" };
+        return Err(DocError::Invalid(format!("Form point {copy} is {what} of a frozen point but is not frozen")));
+    }
+    Ok(())
+}
+/// Frozen points of a Form opened for editing are controls an edit can move, never the fixed rim
+/// of a Form Surface. [`convert`] does not ask this: an edit's candidate may retire a frozen
+/// control, and the editor refuses that edit with its own message.
+pub fn validate_frozen_controls(definition: &Definition) -> Result<()> {
+    let hierarchy = definition.hierarchy.as_ref();
+    if let Some(id) = definition.frozen.iter().find(|&&id| !editable_control(hierarchy, id)) {
+        return Err(DocError::Invalid(format!("frozen Form point {id} is not a control point of the refined Form")));
+    }
+    let rim = definition.profile.as_ref().map(|profile| profile.boundary()).unwrap_or_default();
+    if let Some(id) = definition.frozen.iter().find(|id| rim.contains(id)) {
+        return Err(DocError::Invalid(format!("frozen Form point {id} is on the fixed rim of the Form Surface")));
     }
     Ok(())
 }
@@ -521,6 +596,7 @@ mod tests {
             placement: Default::default(),
             symmetry: None,
             hierarchy: None,
+            frozen: Default::default(),
         };
         let curves = edge_curves(&source, 0.01, &[edge, [edge[1], edge[0]]]).unwrap();
         for t in [0.0, 0.3, 0.65, 1.0] {
@@ -588,6 +664,14 @@ mod tests {
         }
         let q = curve.at(0.3).unwrap();
         assert!(q.dist(Vec3::new(0.7, 0.3, 0.0)) > 0.1, "the exact rational curve must not become its endpoint chord");
+        // A distance runs along the arc, over the joint of the two tiles and from either end: 30 and 60 degrees.
+        use std::f64::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_6};
+        let (near, far) = (Vec3::new(0.75f64.sqrt(), 0.5, 0.0), Vec3::new(0.5, 0.75f64.sqrt(), 0.0));
+        for (distance, from_end, point) in [(FRAC_PI_6, false, near), (FRAC_PI_3, false, far), (FRAC_PI_6, true, far), (FRAC_PI_3, true, near)] {
+            let t = curve.fraction_at_distance(distance, from_end).unwrap().unwrap();
+            assert!(curve.at(t).unwrap().dist(point) < 1e-6, "{distance} from_end={from_end}: {t}");
+        }
+        assert_eq!(curve.fraction_at_distance(FRAC_PI_2 + 0.01, false).unwrap(), None, "the arc is a quarter circle");
         let bounds = curve.bounds();
         for i in 0..=100 {
             let p = curve.at(i as f64 / 100.0).unwrap();
@@ -629,6 +713,7 @@ mod tests {
             matching: None,
             symmetry: None,
             placement: Default::default(),
+            frozen: Default::default(),
         };
         let fitted = fitted_source(&source, 0.02).unwrap();
         assert!(fitted.trimmed_roots);
@@ -666,6 +751,7 @@ mod tests {
             matching: None,
             symmetry: None,
             placement: Default::default(),
+            frozen: Default::default(),
         };
         let fitted = fitted_source(&source, 0.05).unwrap();
         assert!(fitted.fit.charts.iter().all(|chart| chart.domain == [0.0, 0.0, 1.0, 1.0]));
@@ -944,6 +1030,7 @@ mod tests {
                 parameters: Parameters { kind: "pipe".into(), dimensions: [2.0; 3], ..Default::default() },
                 symmetry: None,
                 hierarchy: None,
+                frozen: Default::default(),
             };
             let (body, report) = convert(&definition, 0.05).unwrap_or_else(|e| panic!("junction {id}: {e}"));
             assert!(!body.is_surface() && body.validity().is_empty(), "junction {id}");
@@ -967,6 +1054,7 @@ mod tests {
             parameters: Parameters { kind: "pipe".into(), dimensions: [1.0; 3], ..Default::default() },
             symmetry: None,
             hierarchy: None,
+            frozen: Default::default(),
         };
         let (body, report) = convert(&definition, 0.05).unwrap();
         assert!(!body.is_surface() && body.validity().is_empty() && report.solid);
@@ -1039,7 +1127,7 @@ mod tests {
                 .iter()
                 .map(|&edge| rim.stations(edge).unwrap().into_iter().map(|t| rim.sample(edge, t).unwrap()).collect::<Vec<_>>())
                 .collect();
-            let native_before = serde_json::to_value(fit.patch.record()).unwrap();
+            let native_before = serde_json::to_value(fit.patch.try_record().unwrap()).unwrap();
             let tolerance = crate::kernel::MeshTolerance::chord(0.01);
             let cached = fit.patch.keeping_meshes();
             let ordinary_before = cached.mesh_plan(&tolerance).unwrap();
@@ -1056,7 +1144,11 @@ mod tests {
                 ordinary_mesh_before,
                 "guided display must not replace the ordinary tolerance-only mesh memo"
             );
-            assert_eq!(serde_json::to_value(fit.patch.record()).unwrap(), native_before, "display constraints must not author CAD edges or faces");
+            assert_eq!(
+                serde_json::to_value(fit.patch.try_record().unwrap()).unwrap(),
+                native_before,
+                "display constraints must not author CAD edges or faces"
+            );
             let key = |p: Vec3| [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()];
             let side = |a: Vec3, b: Vec3| {
                 let (a, b) = (key(a), key(b));
@@ -1179,7 +1271,7 @@ mod tests {
         for segments in [[2, 2], [4, 4]] {
             let (mut profile, cage) = Profile::seed(&state.bodies[0], top, segments, 0).unwrap();
             profile.partition = false;
-            let immutable = serde_json::to_value((&profile, &cage, state.bodies[0].body.record())).unwrap();
+            let immutable = serde_json::to_value((&profile, &cage, state.bodies[0].body.try_record().unwrap())).unwrap();
             let boundary = profile.boundary();
             let centre = (0..cage.points.len())
                 .filter(|id| !boundary.contains(id))
@@ -1198,7 +1290,7 @@ mod tests {
                     .fit(&state, &edited, &Placement::default(), 0.01)
                     .unwrap_or_else(|error| panic!("{segments:?} sculpt={sculpt} fit: {error}"));
                 assert!(fit.patch.face_count() > 1, "the actual density must exercise a quilt");
-                let native = serde_json::to_value(fit.patch.record()).unwrap();
+                let native = serde_json::to_value(fit.patch.try_record().unwrap()).unwrap();
                 let rim = super::profile::QuiltRim::new(&profile, &edited, &Placement::default(), &state.bodies[0].body, top).unwrap();
                 let edges = edited.edges().unwrap();
                 let original = super::profile::quilt_guide_edges(&fit.patch, &edited, &Placement::default(), &edges, &rim).unwrap();
@@ -1237,10 +1329,10 @@ mod tests {
                         }
                     }
                 }
-                assert_eq!(serde_json::to_value(fit.patch.record()).unwrap(), native);
+                assert_eq!(serde_json::to_value(fit.patch.try_record().unwrap()).unwrap(), native);
                 assert_eq!(serde_json::to_value((&profile, &edited)).unwrap(), authored);
             }
-            assert_eq!(serde_json::to_value((&profile, &cage, state.bodies[0].body.record())).unwrap(), immutable);
+            assert_eq!(serde_json::to_value((&profile, &cage, state.bodies[0].body.try_record().unwrap())).unwrap(), immutable);
         }
     }
     #[test]
@@ -1300,15 +1392,16 @@ mod tests {
         let fit = display_profile.fit(&state, &cage, &Placement::default(), 0.01).unwrap();
         solidcraft_geom::note!("nine-corner Surface fixture: {} native patch faces", fit.patch.face_count());
         if fit.patch.face_count() > 1 {
-            let native = serde_json::to_value(fit.patch.record()).unwrap();
+            let native = serde_json::to_value(fit.patch.try_record().unwrap()).unwrap();
             let edges = cage.edges().unwrap();
             let original = super::profile::quilt_guide_edges(&fit.patch, &cage, &Placement::default(), &edges, &rim).unwrap();
             let sampled = super::profile::quilt::display(&fit.patch, &fit.open, &source.body, &edges, &rim, &original, 0.01).unwrap();
-            let (centre_id, incident_faces) = (0..fit.patch.record().vertices.len())
+            let (centre_id, incident_faces) = (0..fit.patch.try_record().unwrap().vertices.len())
                 .map(|id| {
                     let faces: std::collections::BTreeSet<_> = fit
                         .patch
-                        .record()
+                        .try_record()
+                        .unwrap()
                         .edges
                         .iter()
                         .filter(|edge| edge.vertices.contains(&(id as u32)))
@@ -1319,7 +1412,7 @@ mod tests {
                 .max_by_key(|&(_, count)| count)
                 .unwrap();
             assert!(incident_faces >= 5, "this fixture must exercise its many-sector common centre");
-            let point = fit.patch.record().vertices[centre_id].point;
+            let point = fit.patch.try_record().unwrap().vertices[centre_id].point;
             let centre = solidcraft_kernel::api::Vec3::new(point[0], point[1], point[2]);
             let mut near_misses = 0;
             for (reference, curve) in original.iter().zip(&sampled.guides) {
@@ -1369,7 +1462,7 @@ mod tests {
                     "co-discretization must retain every original polygon corner"
                 );
             }
-            assert_eq!(serde_json::to_value(fit.patch.record()).unwrap(), native);
+            assert_eq!(serde_json::to_value(fit.patch.try_record().unwrap()).unwrap(), native);
         }
         assert_eq!(serde_json::to_value((&profile, &cage)).unwrap(), before);
     }
@@ -1391,13 +1484,14 @@ mod tests {
         let mut native = NativeGuides { body: body.clone(), edges: Vec::new() };
         for edge @ [a, b] in cage.edges().unwrap() {
             let (id, parameters) = body
-                .record()
+                .try_record()
+                .unwrap()
                 .edges
                 .iter()
                 .enumerate()
                 .find_map(|(id, native)| {
                     let [first, last] = native.vertices.map(|vertex| {
-                        let [x, y, z] = body.record().vertices[vertex as usize].point;
+                        let [x, y, z] = body.try_record().unwrap().vertices[vertex as usize].point;
                         Vec3::new(x, y, z)
                     });
                     if first.dist(cage.points[a]) < 1e-10 && last.dist(cage.points[b]) < 1e-10 {
@@ -1433,6 +1527,7 @@ mod tests {
             parameters: Parameters::default(),
             symmetry: None,
             hierarchy: None,
+            frozen: Default::default(),
         };
         let guides = SelectionGuides::Native(Box::new(native.clone()));
         let frames = SelectionFrames::from_profile(&definition, &body, Some(&[0]), &guides);
@@ -1504,8 +1599,8 @@ mod tests {
             assert!(curve.last().unwrap().dist(cage.points[edge[1]]) < 0.01);
         }
         let authored = serde_json::to_value((&legacy, &cage)).unwrap();
-        let original_patch = serde_json::to_value(old.patch.record()).unwrap();
-        let original_solid = serde_json::to_value(old.solid.record()).unwrap();
+        let original_patch = serde_json::to_value(old.patch.try_record().unwrap()).unwrap();
+        let original_solid = serde_json::to_value(old.solid.try_record().unwrap()).unwrap();
         let (legacy_mesh, legacy_report) = legacy.display(&state, &cage, &Placement::default(), 0.01).unwrap();
         assert_surface_guides_are_triangle_edges(&legacy_mesh);
         assert_eq!(legacy_mesh.edges.len(), cage.edges().unwrap().len());
@@ -1514,8 +1609,8 @@ mod tests {
         assert_eq!(legacy_report.patch_roots, vec![0; old.patch.face_count()]);
         assert_eq!(serde_json::to_value((&legacy, &cage)).unwrap(), authored);
         let after_display = legacy.fit(&state, &cage, &Placement::default(), 0.01).unwrap();
-        assert_eq!(serde_json::to_value(after_display.patch.record()).unwrap(), original_patch);
-        assert_eq!(serde_json::to_value(after_display.solid.record()).unwrap(), original_solid);
+        assert_eq!(serde_json::to_value(after_display.patch.try_record().unwrap()).unwrap(), original_patch);
+        assert_eq!(serde_json::to_value(after_display.solid.try_record().unwrap()).unwrap(), original_solid);
         for (up, segments, continuity) in [(true, [2, 2], 1), (true, [3, 2], 0), (false, [2, 2], 0)] {
             let source = &state.bodies[0];
             let face = (0..source.body.face_count())
@@ -1613,6 +1708,7 @@ mod tests {
             parameters: Parameters { kind: "face".into(), ..Default::default() },
             hierarchy: None,
             symmetry: None,
+            frozen: Default::default(),
         };
         let saved = serde_json::to_vec(&definition).unwrap();
         assert!(!serde_json::to_value(&definition).unwrap()["profile"].as_object().unwrap().contains_key("partition"));
@@ -1654,6 +1750,7 @@ mod tests {
             parameters: Parameters { kind: "face".into(), ..Default::default() },
             hierarchy: None,
             symmetry: None,
+            frozen: Default::default(),
         };
         let before = definition.clone();
         let (upgraded, recovered) = profile.recompute(&definition, &state).unwrap();
@@ -1746,6 +1843,7 @@ mod tests {
             parameters: Parameters { kind: "face".into(), segments: [3, 2, 1], ..Default::default() },
             hierarchy: None,
             symmetry: None,
+            frozen: Default::default(),
         };
         let crate::FeatureKind::Cylinder { radius, height, .. } = &mut doc.feature_mut(source).unwrap().kind else { panic!("cylinder") };
         *radius = "4".into();
@@ -1758,6 +1856,7 @@ mod tests {
         doc.add_feature(
             crate::FeatureKind::Move {
                 bodies: vec!["Support".into()],
+                body_features: vec![],
                 translate: ["7".into(), "-4".into(), "9".into()],
                 rotate_axis: Some(Vec3::X.into()),
                 rotate_about: None,
@@ -1788,7 +1887,7 @@ mod tests {
             super::profile::quilt::rim_sources(&fit.patch, &fit.open, &state.bodies[0].body, patch_history, fit.open.history().unwrap())
         };
         let origins = map(fit.patch.history().unwrap()).unwrap();
-        let outer = fit.patch.record().edges.iter().position(|edge| edge.uses.len() == 1).unwrap();
+        let outer = fit.patch.try_record().unwrap().edges.iter().position(|edge| edge.uses.len() == 1).unwrap();
         let source_edge = &state.bodies[0].body.edge_exact(origins[outer].unwrap()).unwrap();
         let patch_edge = &fit.patch.edge_exact(outer).unwrap();
         assert_ne!(source_edge.parameters(), patch_edge.parameters(), "the fixture must exercise actual native coefficient roundoff");
@@ -1850,7 +1949,9 @@ mod tests {
         let rim = super::profile::QuiltRim::new(profile, &definition.cage, &definition.placement, &state.bodies[0].body, top).unwrap();
         let edges = definition.cage.edges().unwrap();
         let guides = super::profile::quilt_guide_edges(&fit.patch, &definition.cage, &definition.placement, &edges, &rim).unwrap();
-        let native_before = serde_json::to_value((fit.patch.record(), fit.open.record(), state.bodies[0].body.record())).unwrap();
+        let native_before =
+            serde_json::to_value((fit.patch.try_record().unwrap(), fit.open.try_record().unwrap(), state.bodies[0].body.try_record().unwrap()))
+                .unwrap();
         let cached = fit.patch.keeping_meshes();
         let mesh_tolerance = crate::kernel::MeshTolerance::chord(tolerance);
         let memo_before = serde_json::to_value(cached.mesh(&mesh_tolerance).unwrap()).unwrap();
@@ -1892,7 +1993,11 @@ mod tests {
             }
         }
         assert_eq!(serde_json::to_value(&definition).unwrap(), before);
-        assert_eq!(serde_json::to_value((fit.patch.record(), fit.open.record(), state.bodies[0].body.record())).unwrap(), native_before);
+        assert_eq!(
+            serde_json::to_value((fit.patch.try_record().unwrap(), fit.open.try_record().unwrap(), state.bodies[0].body.try_record().unwrap()))
+                .unwrap(),
+            native_before
+        );
         assert_eq!(serde_json::to_value(cached.mesh(&mesh_tolerance).unwrap()).unwrap(), memo_before);
         assert_eq!(cached.mesh_plan(&mesh_tolerance).unwrap(), plan_before);
     }
@@ -1932,6 +2037,7 @@ mod tests {
             parameters: Parameters { kind: "face".into(), ..Default::default() },
             hierarchy: None,
             symmetry: None,
+            frozen: Default::default(),
         };
         let (unchanged, cage) = profile.recompute(&definition, &state).unwrap();
         assert_eq!(unchanged, profile);
@@ -1945,6 +2051,7 @@ mod tests {
         doc.add_feature(
             crate::FeatureKind::Move {
                 bodies: vec!["Support".into()],
+                body_features: vec![],
                 translate: ["7".into(), "-4".into(), "9".into()],
                 rotate_axis: Some(Vec3::X.into()),
                 rotate_about: None,
@@ -2026,6 +2133,7 @@ mod tests {
                 parameters,
                 symmetry: None,
                 hierarchy: None,
+                frozen: Default::default(),
             };
             let request =
                 MatchRequest { source: reference.clone(), adjacent_faces: true, edge: [ring[0], ring[1]], order, tolerances: Default::default() };
@@ -2085,6 +2193,7 @@ mod tests {
                 parameters,
                 symmetry: None,
                 hierarchy: None,
+                frozen: Default::default(),
             };
             let ring = definition.cage.boundary_loops().unwrap().remove(0);
             let request =
@@ -2206,6 +2315,7 @@ mod tests {
                 profile: None,
                 pipe: None,
                 imported: None,
+                frozen: Default::default(),
             };
             let ring = definition.cage.boundary_loops().unwrap().remove(0);
             let request =
@@ -2367,7 +2477,7 @@ mod tests {
     fn a_nonplanar_closed_wire_refuses_tangent_and_curvature_support() {
         use solidcraft_kernel::api::Vec3;
         let body = crate::kernel::box_solid(Vec3::ZERO, Vec3::new(3.0, 2.0, 1.0)).unwrap();
-        let record = body.record();
+        let record = body.try_record().unwrap();
         let points = [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [3.0, 2.0, 0.0], [3.0, 2.0, 1.0], [0.0, 2.0, 1.0], [0.0, 0.0, 1.0]];
         let vertices: Vec<_> = points.iter().map(|p| record.vertices.iter().position(|v| &v.point == p).unwrap() as u32).collect();
         let edges: Vec<_> = vertices
@@ -2429,6 +2539,7 @@ mod tests {
                 pipe: None,
                 profile: None,
                 matching: None,
+                frozen: Default::default(),
             };
             let ring = definition.cage.boundary_loops().unwrap().remove(0);
             let config = face.initialize(&definition.cage, &placement, [ring[0], ring[1]], order, Default::default()).unwrap();
@@ -2474,6 +2585,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let (body, report) = convert(&definition, 0.01).unwrap();
         assert!(!report.solid && body.is_surface());
@@ -2493,6 +2605,65 @@ mod tests {
         invalid[0][0] = 2.0;
         assert!(Placement::from_matrix(&invalid).is_err());
     }
+    /// A cube of 20 mm is mirrored about its YZ plane and repeats twice about its Z axis: saved
+    /// with either symmetry it opens with it, and without a warning. The same records with every
+    /// control as its own partner still lead from partner to partner as they should, but they are
+    /// not the cube's symmetry: its corner at (10, 10, 10) lies 10 mm from the plane and 14 mm
+    /// from the axis. With the circular record the Form opens as it was saved, without symmetry,
+    /// and the design says so. The mirror record is read as before, by its partners alone.
+    #[test]
+    fn a_saved_circular_symmetry_that_is_not_the_cages_own_is_turned_off_when_the_design_opens() {
+        use crate::{Document, FeatureKind, Operation};
+        use cad_geom::symmetry::{CircularAxis, SymmetryMap};
+        use solidcraft_feature_forms::symmetry::Symmetry;
+        use solidcraft_kernel::api::Vec3;
+        let parameters = Parameters { dimensions: [20.0; 3], segments: [1; 3], ..Default::default() };
+        let cage = parameters.build().unwrap();
+        assert_eq!(cage.points.len(), 8);
+        let mirror = Symmetry::new(&cage, 0).unwrap();
+        let turn = SymmetryMap::Circular(CircularAxis::new(Vec3::ZERO, Vec3::Z, 2).unwrap());
+        let circular = Symmetry::of(turn, Vec::new()).rederive(&cage).unwrap();
+        let saved = |symmetry: &Symmetry| Definition { symmetry: Some(symmetry.clone()), ..plain_form(parameters.clone(), cage.clone()) };
+        let opened = |definition: &Definition| {
+            let mut document = Document::new("Symmetry");
+            let kind = FeatureKind::Form {
+                definition: Box::new(definition.clone()),
+                tolerance: "0.05 mm".into(),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+            };
+            let id = document.add_feature(kind, None).unwrap();
+            let reopened = Document::from_json(&document.to_json()).unwrap();
+            let FeatureKind::Form { definition, .. } = &reopened.feature(id).unwrap().kind else { panic!("expected saved Form") };
+            (definition.as_ref().clone(), reopened.load_warnings.clone(), reopened)
+        };
+        for symmetry in [&mirror, &circular] {
+            let (definition, warnings, _) = opened(&saved(symmetry));
+            assert_eq!((definition.symmetry.as_ref(), warnings), (Some(symmetry), Vec::new()));
+            convert(&definition, 0.05).unwrap();
+        }
+        let own = |symmetry: &Symmetry| Symmetry { partners: (0..8).collect(), ..symmetry.clone() };
+        own(&circular).validate(&cage).unwrap();
+        assert!(convert(&saved(&own(&circular)), 0.05).is_err());
+        let (definition, warnings, reopened) = opened(&saved(&own(&circular)));
+        assert_eq!(definition, Definition { symmetry: None, ..saved(&circular) });
+        assert_eq!(
+            warnings,
+            ["Form1: its saved circular symmetry does not match its cage (control positions must repeat around the axis); symmetry was turned off"]
+        );
+        convert(&definition, 0.05).unwrap();
+        // Saved again, it is a Form without symmetry: nothing is left to say.
+        assert!(Document::from_json(&reopened.to_json()).unwrap().load_warnings.is_empty());
+        let (definition, warnings, _) = opened(&saved(&own(&mirror)));
+        assert_eq!((definition.symmetry, warnings), (Some(own(&mirror)), Vec::new()));
+        convert(&saved(&own(&mirror)), 0.05).unwrap();
+        // A damaged record, with a partner short, is not turned off: the Form reports it when it
+        // is built, as it did.
+        let short = Symmetry { partners: (0..7).collect(), ..circular.clone() };
+        let (definition, warnings, _) = opened(&saved(&short));
+        assert_eq!((definition.symmetry.as_ref(), warnings), (Some(&short), Vec::new()));
+        assert!(convert(&definition, 0.05).unwrap_err().to_string().contains("invalid saved symmetry"));
+    }
     #[test]
     fn sharp_thickened_sheet_is_a_valid_cad_solid_of_the_requested_height() {
         let parameters = Parameters { kind: "face".into(), dimensions: [10.0; 3], ..Default::default() };
@@ -2507,6 +2678,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let (body, report) = convert(&definition, 0.02).unwrap();
         assert!(report.solid && !body.is_mesh() && !body.is_surface());
@@ -2533,6 +2705,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let (body, report) = convert(&definition, 0.05).unwrap();
         assert!(!report.solid && body.is_surface() && !body.is_mesh());
@@ -2562,6 +2735,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         }
     }
     #[test]
@@ -2671,7 +2845,7 @@ mod tests {
         let FeatureKind::Form { definition, .. } = &reopened.feature(id).unwrap().kind else { panic!("expected saved Form") };
         assert_eq!(definition.as_ref(), &saved);
         let (body, reopened_report) = convert(definition, 0.05).unwrap();
-        assert_eq!(native.record(), body.record());
+        assert_eq!(native.try_record().unwrap(), body.try_record().unwrap());
         assert_eq!(report.patch_roots, reopened_report.patch_roots);
         let mut forged = serde_json::to_value(&saved).unwrap();
         forged["hierarchy"]["boundary_collapse"]["site"]["retained_neighbor"] = serde_json::json!(1);
@@ -2724,6 +2898,7 @@ mod tests {
                 pipe: None,
                 profile: None,
                 matching: None,
+                frozen: Default::default(),
             }),
             tolerance: "0.05 mm".into(),
             operation: Operation::NewBody,
@@ -2878,6 +3053,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let interior = layout.faces[5][..2].try_into().unwrap();
         (definition, seed, interior)
@@ -2900,7 +3076,7 @@ mod tests {
         assert!(crate::kernel::validity(&cap.body).ok());
         let face = cap.face_owners.iter().position(|&owner| owner == cap.face).unwrap();
         let edges = crate::kernel::face_boundaries(&cap.body, face).unwrap();
-        let record = cap.body.record();
+        let record = cap.body.try_record().unwrap();
         for uv in [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]] {
             let expected = definition.placement.point(cap.surface.eval(uv[0], uv[1]).unwrap());
             assert!(edges.iter().flatten().flat_map(|edge| record.edges[edge.edge].vertices).any(|vertex| {
@@ -2965,6 +3141,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let prepared = prepare_quad_cap(&definition, 0.05, &[seed], &[]).unwrap();
         assert_eq!(prepared.face, face);
@@ -3131,6 +3308,7 @@ mod tests {
             profile: None,
             symmetry: None,
             matching: None,
+            frozen: Default::default(),
         };
         let single = author_quad_cap(&source, 0.05, &[first_edge], &[]).unwrap();
         let legacy = serde_json::to_value(&single).unwrap();
@@ -3241,6 +3419,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let single = author_quad_cap(&source, 0.05, &[a], &[]).unwrap();
         let both = author_quad_cap(&single, 0.05, &[b], &[]).unwrap();
@@ -3277,6 +3456,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let previous = fitted_source(&before, 0.05).unwrap();
         assert!(previous.trimmed_roots, "the fixture must retain the old root chart");
@@ -3296,7 +3476,7 @@ mod tests {
             }
         }
         let native = report.patch_roots.iter().position(|&owner| owner == face).unwrap();
-        let [[u0, u1], [v0, v1]] = body.record().faces[native].domain;
+        let [[u0, u1], [v0, v1]] = body.try_record().unwrap().faces[native].domain;
         let geometry = crate::kernel::face_geometry(&body, native).unwrap();
         let (point, _, _) = geometry.surface.derivs((u0 + u1) / 2.0, (v0 + v1) / 2.0).unwrap();
         assert!(point.dist(Vec3::new(original.x, original.y, point.z)) < 1e-9);
@@ -3324,6 +3504,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let started = std::time::Instant::now();
         let (body, report) = convert(&definition, 0.01).unwrap();
@@ -3347,6 +3528,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let (body, report) = convert(&definition, 0.05).unwrap();
         assert!(report.trimmed_roots);
@@ -3394,6 +3576,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let (saved, old, guides) = convert_with_guides(&definition, 0.05).unwrap();
         let (preview, new, preview_guides, _) = convert_with_selection(&definition, 0.05).unwrap();
@@ -3405,7 +3588,7 @@ mod tests {
 
         let owner_edges = |body: &crate::kernel::Body, report: &ConversionReport| {
             let mut edges = BTreeMap::new();
-            for edge in &body.record().edges {
+            for edge in &body.try_record().unwrap().edges {
                 let mut owners: BTreeSet<_> = edge.uses.iter().map(|use_| report.patch_roots[use_.face as usize]).collect();
                 let first = owners.pop_first().unwrap();
                 let second = owners.pop_first();
@@ -3445,6 +3628,7 @@ mod tests {
                 pipe: None,
                 profile: None,
                 matching: None,
+                frozen: Default::default(),
             };
             let (body, report) = convert(&definition, 0.05).unwrap();
             assert!(report.trimmed_roots);
@@ -3475,6 +3659,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let (body, report) = convert(&definition, 0.05).unwrap();
         assert!(!body.is_mesh());
@@ -3499,6 +3684,7 @@ mod tests {
                 placement: Default::default(),
                 symmetry: None,
                 hierarchy: None,
+                frozen: Default::default(),
             };
             let curves = edge_curves(&definition, 0.05, &definition.cage.edges().unwrap()).unwrap();
             let original_error = definition.cage.fit_patches(0.05).unwrap().sampled_deviation;
@@ -3551,6 +3737,7 @@ mod tests {
             placement: Default::default(),
             symmetry: None,
             hierarchy: None,
+            frozen: Default::default(),
         };
         let (body, report) = convert(&definition, 0.01).unwrap();
         assert!(report.solid && !body.is_surface() && !body.is_mesh());
@@ -3579,6 +3766,7 @@ mod tests {
                 placement: Default::default(),
                 symmetry: None,
                 hierarchy: None,
+                frozen: Default::default(),
             };
             assert!(definition.cage.faces.len() > MAX_SHELLS, "{} patches must pass the {}-shell cap", definition.cage.faces.len(), MAX_SHELLS);
             let tolerance = 0.05;
@@ -3609,6 +3797,7 @@ mod tests {
                 pipe: None,
                 profile: None,
                 matching: None,
+                frozen: Default::default(),
             };
             let (body, report) = convert(&definition, 0.05).unwrap();
             assert!(!body.is_mesh());
@@ -3636,6 +3825,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         }
     }
 
