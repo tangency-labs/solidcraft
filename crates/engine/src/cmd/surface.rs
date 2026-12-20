@@ -6794,6 +6794,65 @@ mod tests {
         }
     }
 
+    /// #35351's hook: one cubic span from (0, 0), control points (15, 0) and (4, 12), to (4, 6),
+    /// extruded 20 as `H`.
+    fn hook_sheet() -> Session {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [15, 0], [4, 12], [4, 6]], "degree": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1"], "distance": 20, "body_name": "H"}));
+        s
+    }
+
+    /// #35351's script: the hook's edge at (4, 6) extended in Tangent mode. Its end tangent points
+    /// straight down, so the run-off is the plane x = 4 going down, which meets the span again
+    /// along (4, 0.383, z), 5.617 below the edge (the kernel's
+    /// `a_hooked_sheet_run_back_through_itself_is_never_passed_in_silence` derives it). 10 mm on
+    /// reaches y = −4, through the face: refused with the reason, nothing added. 3 mm on stops at
+    /// y = 3, short of it: built, one face, with no warning, reaching from y = 0 (the span's start)
+    /// to 7.68 (its top, unchanged: y = 36t² − 30t³ is greatest at t = 0.8).
+    #[test]
+    fn a_hooked_sheet_extended_back_through_itself_is_refused() {
+        let mut s = hook_sheet();
+        let before = s.doc.features.len();
+        let e = s.execute("surface.extend", &json!({"body": "H", "edges": [[4, 6, 10]], "mode": "tangent", "distance": 10})).unwrap_err().to_string();
+        assert!(e.contains("run back through the face it extends") && e.contains("shorter distance"), "{e}");
+        assert_eq!(s.doc.features.len(), before);
+        let got = run(&mut s, "surface.extend", json!({"body": "H", "edges": [[4, 6, 10]], "mode": "tangent", "distance": 3}));
+        assert!(got.get("warning").is_none_or(|w| w.is_null()), "{got}");
+        assert_eq!(s.world_state().unwrap().body("H").unwrap().body.face_count(), 1);
+        let bb = bbox(&s, "H");
+        assert!(bb.min.y.abs() < 1e-6 && (bb.max.y - 7.68).abs() < 1e-6, "{bb:?}");
+    }
+
+    /// #35351's script, the hook extended 10 mm in Tangent mode, saved by the 0.68.0 release CLI
+    /// (`solidcraft-cli run --save`), which had no self-crossing check: it built the run-off
+    /// through the face, down to y = −4, with no warning. The offset family's result version
+    /// went up with the check reading that crossing, so it opens shown as saved, then rebuilds
+    /// once beside the window, where the extension is refused with the reason. `H` without its
+    /// extension is not the body saved, so that body is kept as saved and said (a base feature
+    /// after it, as for any result another build made). Undo shows the rebuild: the extension
+    /// refused, `H` as extruded, from y = 0 to 7.68.
+    #[test]
+    fn a_hooked_extension_saved_by_0_68_0_is_refused_when_opened() {
+        let mut s = opened_0_62_0("surface-extend-hook-tangent-10-0.68.0.sc");
+        assert!((bbox(&s, "H").min.y + 4.0).abs() < 1e-6, "shown as saved: {:?}", bbox(&s, "H"));
+        let grow = s.doc.find_feature("Extend1").unwrap().id;
+        let error = |s: &Session| s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.error.clone());
+        assert_eq!(error(&s), None, "0.68.0 built it");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(s.model.recomputed > 0, "the rebuild evaluates the design again");
+        assert!(error(&s).is_some_and(|e| e.contains("run back through the face it extends")), "{:?}", error(&s));
+        assert!(said.contains("H came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+        assert!(s.doc.find_feature("H Saved Model").is_some(), "{said}");
+        assert!((bbox(&s, "H").min.y + 4.0).abs() < 1e-6, "kept as saved: {:?}", bbox(&s, "H"));
+        run(&mut s, "edit.undo", json!({}));
+        assert!(error(&s).is_some_and(|e| e.contains("run back through the face it extends")), "{:?}", error(&s));
+        let bb = bbox(&s, "H");
+        assert!(bb.min.y.abs() < 1e-6 && (bb.max.y - 7.68).abs() < 1e-6, "rebuilt without the extension: {bb:?}");
+    }
+
     /// The trimmed top 0.62.0 refused (`surface-extend-refused-0.62.0.sc`: the half cylinder 15
     /// high with its top extended 5, then `H` made 20 and a trim at z = 15 put before the
     /// extension: "not supported yet: ... a trimmed edge"). A failed feature's saved result has

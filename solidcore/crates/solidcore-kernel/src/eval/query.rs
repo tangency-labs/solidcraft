@@ -350,6 +350,55 @@ impl Query {
             .is_some_and(|uv| self.inside(f, uv) == Some(true) || self.on_loops(f, p, accept))
     }
 
+    /// Whether face `at.0` of this record and face `other_at.0` of `other` cross at `p`, read at
+    /// their own parameters there (`at.1` and `other_at.1`: an intersection curve's parameter
+    /// curves on each), not by dropping `p` onto either surface, which, where a surface passes
+    /// through `p` twice, can land on the wrong sheet of it.
+    ///
+    /// `Some(true)` where each surface's point at its parameters lies within `accept` mm of `p`,
+    /// each parameter pair lies inside its face's loops ([`Query::inside`]) and the faces' unit
+    /// normals there are apart by more than the angle whose cosine is `max_cos`, either way round
+    /// ([`crate::query::api_queries::normals_cross`]). `Some(false)` where either pair lies
+    /// outside its face's loops, or the normals are nearer parallel than that. `None` where it
+    /// cannot be decided: a surface's point farther than `accept` from `p` (those are not its
+    /// parameters for `p`), a face with no edge loops, a loop that refuses (`p` on it within
+    /// rounding) or cannot be read, a normal that is not defined, an `accept` that is not finite
+    /// and positive or a `max_cos` outside 0 to 1.
+    #[must_use]
+    pub fn faces_cross_at_parameters(
+        &self,
+        at: (usize, [f64; 2]),
+        other: &Query,
+        other_at: (usize, [f64; 2]),
+        p: Vec3,
+        accept: f64,
+        max_cos: f64,
+    ) -> Option<bool> {
+        let finite = |v: &[f64]| v.iter().all(|c| c.is_finite());
+        if !(finite(&[p.x, p.y, p.z, accept]) && accept > 0.0 && (0.0..=1.0).contains(&max_cos)) {
+            return None;
+        }
+        let held = |q: &Query, (f, uv): (usize, [f64; 2])| -> Option<bool> {
+            let face = q.record.faces.get(f)?;
+            if !finite(&uv) || !face.loops.iter().any(|l| matches!(l, Loop::Edges(_))) {
+                return None;
+            }
+            if q.face_point(f, uv)?.dist(p) > accept {
+                return None;
+            }
+            q.inside(f, uv)
+        };
+        match (held(self, at), held(other, other_at)) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => {
+                let n = self.face_normal(at.0, at.1)?;
+                let m = other.face_normal(other_at.0, other_at.1)?;
+                Some(crate::query::api_queries::normals_cross(n, m, max_cos))
+            }
+            _ => None,
+        }
+    }
+
     /// Whether `p`, a point of face `f`'s surface, lies on the face, as [`Query::face_contains`]
     /// decides it, or `None` where that cannot be decided. When the net's search finds no point
     /// of it within `accept` of `p`, that is no proof (its starts can miss a basin): `p` is off

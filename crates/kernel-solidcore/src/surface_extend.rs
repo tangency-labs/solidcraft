@@ -1092,8 +1092,9 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
 /// face ([`crosses_the_face`]). A plane's continuation, and an analytic surface's natural one,
 /// stay on the surface, which never passes through itself: neither is split, nor is any
 /// continuation found on the face's analytic surface (a cylinder's Tangent one along its
-/// rulings): those need no check and say nothing. Where the test cannot be made (a split
-/// refused), the result stands as it did, that being no proof of a crossing, and says so
+/// rulings): those need no check and say nothing. Where the test cannot be made (the split along
+/// the picked edges refused, or a piece's meeting with the face not decided either way), the
+/// result stands as it did, that being no proof of a crossing, and says so
 /// ([`ExtendNote::SelfCrossingUnchecked`], [`crossing_verdict`]). A stop, or the kernel failing
 /// inside, still ends the work.
 fn runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)], mode: ExtendMode) -> Result<Option<ExtendNote>> {
@@ -1147,21 +1148,36 @@ const CROSSING_SAMPLES: usize = 8;
 /// edge it leaves, rather than cross.
 const CROSSING_COS: f64 = 0.999_847_695_156_391;
 
-/// Whether `piece` (one face, part of one-face `body`'s extension) crosses `body`'s face: where
-/// the two meet (SMLib's imprint each way; where an imprint refuses, as it can on a piece that
-/// crosses the face, the piece split by the face's surface, a face tool, [`crate::splitface`]),
-/// some point of a meeting curve lies on both faces (within [`on_tolerance`]) with their normals
-/// there apart by more than 1° ([`CROSSING_COS`], solidcore's
-/// [`solidcore_ops::Body::faces_cross_at`]), clear of every edge of `body` (the picked edges,
-/// along which the piece continues the face, among them) by a thousandth of the face's least
-/// extent ([`solidcore_ops::Body::face_box_least_side`]), and never less than a hundred times
-/// that tolerance. A meeting curve cut into the piece is read at its middle along its own edge
-/// too ([`solidcore_ops::Body::edge_crosses_face_at_middle`]): the piece's surface still runs
-/// through the face as it was outside the piece's trim, so a point dropped onto it can land
-/// there and miss the piece (#34464's 30 and 40 mm rows); where that read cannot be made, the edge is
-/// skipped. A kernel failure or a stop in the other reads ends the work
-/// ([`crate::body::ops_failure`]). Touching the face, lying on it, or meeting it only along or
-/// next to its edges is no crossing.
+/// Whether `piece` (one face, part of one-face `body`'s extension) crosses `body`'s face.
+///
+/// What a crossing must be proved to be, since a refusal of an extension that does not cross is
+/// the worst answer this can give: a point that lies on `body`'s face, inside its trims, and on
+/// the piece, inside the piece's trims (both within [`on_tolerance`]), where the two faces'
+/// normals are apart by more than 1° ([`CROSSING_COS`]), and that lies clear of every edge of
+/// `body` (the picked edges, along which the piece continues the face, among them) by a
+/// thousandth of the face's least extent ([`solidcore_ops::Body::face_box_least_side`]), and
+/// never less than a hundred times that tolerance. Touching the face, lying on it, or meeting it
+/// only along or next to its edges is no crossing. Two reads look for such a point:
+///
+/// 1. Where the two meet as SMLib's imprint of each by the other finds it: each point of a
+///    meeting curve is dropped onto both faces and classified against their trims
+///    ([`solidcore_ops::Body::faces_cross_at`]); a meeting curve cut into the piece is read at
+///    its middle along its own edge too ([`solidcore_ops::Body::edge_crosses_face_at_middle`]):
+///    the piece's surface still runs through the face as it was outside the piece's trim, so a
+///    point dropped onto it can land there and miss the piece (#34464's 30 and 40 mm rows);
+///    where that read cannot be made, the edge is skipped. A drop that misses only loses a
+///    crossing, never makes one. Where one imprint refuses, the points the other found are
+///    still read.
+/// 2. Where an imprint refused (as both do on a piece that really crosses the face, #35351), the
+///    surface intersector's curves where the piece's surface meets the face's ([`met_crossing`]),
+///    each point read at the intersector's own parameters on each face, not by a drop.
+///
+/// `Ok(true)` once either read proves a point. `Ok(false)` where no point is proved and the
+/// reads that ran are complete: no imprint refused, or the intersector ran and every point it
+/// found is decided. Anything else (the intersector refusing, a point it found that cannot be
+/// placed on both faces) is no proof either way and stays an error, which
+/// [`crossing_verdict`] turns into the note that the extension was not checked. A kernel failure
+/// or a stop ends the work ([`crate::body::ops_failure`]).
 fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
     let stopping = |e: &KernelError| halts(e) || matches!(e, KernelError::Stopped(_));
     let mut points = Vec::new();
@@ -1184,21 +1200,6 @@ fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
             Ok(None) => {}
             Err(e) if stopping(&e) => return Err(e),
             Err(_) => refused = true,
-        }
-    }
-    if refused {
-        let tool = SplitTool::Face { body, face: 0 };
-        if let Some((split, _, _)) = crate::splitface::split_counted_if_crossed(piece, &[0], &tool)? {
-            let h = split.history().ok_or_else(|| failed("crossing", "the split has no history"))?;
-            let made: Vec<usize> = h
-                .edges
-                .iter()
-                .enumerate()
-                .filter(|(_, prov)| !prov.origins.iter().any(|o| matches!(o, crate::history::EdgeOrigin::Edge { .. })))
-                .map(|(i, _)| i)
-                .collect();
-            curve_points(&split, made.clone(), &mut points)?;
-            on_piece.push((split, made));
         }
     }
     let tol = on_tolerance(piece, body);
@@ -1241,13 +1242,94 @@ fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
             }
         }
     }
+    let near_edge = |on: [f64; 3]| -> Result<bool> {
+        Ok(ops.closest_to_point(order, &[], &all_edges, on).map_err(ops_failed)?.is_none_or(|c| c.distance <= clear))
+    };
     for on in crossings {
-        let near_edge = ops.closest_to_point(order, &[], &all_edges, on).map_err(ops_failed)?.is_none_or(|c| c.distance <= clear);
-        if !near_edge {
+        if !near_edge(on)? {
             return Ok(true);
         }
     }
-    Ok(false)
+    if !refused {
+        return Ok(false);
+    }
+    met_crossing(piece, body, tol, &near_edge)
+}
+
+/// The second read of [`crosses_the_face`]: where the surface of `piece` (its whole surface, as
+/// the record holds it, which runs on over `body`'s face as it was) meets `body`'s face's
+/// surface, the surface intersector's curves ([`solidcraft_smlib::ssi::intersect`]). Curves along
+/// which the surfaces are tangent or lie on one another (the face as it was, the edge the piece
+/// continues it from) are no crossing and are not read; every other curve (those the intersector
+/// calls crossing or near tangent, and those it could not type) is read at [`CROSSING_SAMPLES`]
+/// points inside its interval, each at the intersector's own parameters on the piece and on the
+/// face ([`solidcore_ops::query::Query::faces_cross_at_parameters`]): its surface points there
+/// within `tol` of the point, inside the trims of each, their normals apart by more than
+/// [`CROSSING_COS`]. A point that passes, clear of `body`'s edges (`near_edge` false), proves a
+/// crossing: `Ok(true)`.
+///
+/// No crossing is said (`Ok(false)`) only where every point read is decided as no crossing. Not
+/// decided, so an error (the note that the extension was not checked): a curve without its
+/// parameter curves or that cannot be evaluated, a point whose parameters do not give it on both
+/// surfaces or whose trims refuse it (on one within rounding), a point that crosses inside both
+/// trims but next to one of `body`'s edges (a crossing there cannot be told from the piece
+/// leaving the face along its edge, so it is neither refused nor passed), and no curve at all:
+/// the piece meets the face at least along the edge it continues, so a read that finds nothing
+/// there has missed what it had to see. The intersector's own refusal is an error too; a stop
+/// stays a stop ([`failed`]).
+fn met_crossing(piece: &Body, body: &Body, tol: f64, near_edge: impl Fn([f64; 3]) -> Result<bool>) -> Result<bool> {
+    use solidcraft_smlib::ssi;
+    let (pr, br) = (piece.record(), body.record());
+    let (Some(pf), Some(bf)) = (pr.faces.first(), br.faces.first()) else {
+        return Err(failed("crossing", "the surface intersector has no face to read"));
+    };
+    let met = crate::guard("crossing", || {
+        let a = ssi::Surface::from_record(pf.parameters(), pf.domain).map_err(|e| failed("crossing: the extension's surface", e))?;
+        let b = ssi::Surface::from_record(bf.parameters(), bf.domain).map_err(|e| failed("crossing: the face's surface", e))?;
+        ssi::intersect(&a, &b, ssi::Method::Global, 0.0).map_err(|e| failed("crossing: where the surfaces meet", e))
+    })?;
+    if met.curves.is_empty() {
+        return Err(failed("crossing", "the surface intersector found no meeting with the face, not even along the edge the extension continues"));
+    }
+    let (pq, bq) = (solidcore_ops::query::Query::new(pr), solidcore_ops::query::Query::new(br));
+    let mut undecided = None;
+    for c in &met.curves {
+        if matches!(c.curve_type, ssi::CurveType::Coincident | ssi::CurveType::Tangent | ssi::CurveType::RegionBoundary | ssi::CurveType::Touching) {
+            continue;
+        }
+        let (Some(on_piece), Some(on_face), Ok(curve)) = (&c.uv_a, &c.uv_b, ExactCurve::read(&c.curve)) else {
+            undecided.get_or_insert("a curve where the surfaces meet cannot be read on both faces");
+            continue;
+        };
+        for t in inside_samples(c.interval) {
+            let at = (curve.point(t), solidcore_ops::pcurve::eval(on_piece, t), solidcore_ops::pcurve::eval(on_face, t));
+            let (Some(p), Some(uv_piece), Some(uv_face)) = at else {
+                undecided.get_or_insert("a point where the surfaces meet cannot be read on both faces");
+                continue;
+            };
+            match pq.faces_cross_at_parameters((0, uv_piece), &bq, (0, uv_face), p, tol, CROSSING_COS) {
+                Some(false) => {}
+                None => {
+                    undecided.get_or_insert("a point where the surfaces meet cannot be placed on both faces");
+                }
+                Some(true) => {
+                    if !near_edge([p.x, p.y, p.z])? {
+                        return Ok(true);
+                    }
+                    undecided.get_or_insert("the extension crosses the face next to one of its edges");
+                }
+            }
+        }
+    }
+    match undecided {
+        Some(why) => Err(failed("crossing", why)),
+        None => Ok(false),
+    }
+}
+
+/// [`CROSSING_SAMPLES`] − 1 parameters spread evenly inside `[t0, t1]`, its ends left out.
+fn inside_samples([t0, t1]: [f64; 2]) -> impl Iterator<Item = f64> {
+    (1..CROSSING_SAMPLES).map(move |k| t0 + (t1 - t0) * k as f64 / CROSSING_SAMPLES as f64)
 }
 
 /// The first face of `b` whose loops use record edge `e`.
@@ -1263,8 +1345,7 @@ fn curve_points(b: &Body, edges: Vec<usize>, out: &mut Vec<Vec3>) -> Result<()> 
     for i in edges {
         let e = b.record().edges.get(i).ok_or_else(|| failed("crossing", "a meeting edge is missing"))?;
         let c = ExactCurve::read(e.parameters()).map_err(|err| failed("crossing", err.to_string()))?;
-        let [t0, t1] = e.interval;
-        out.extend((1..CROSSING_SAMPLES).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / CROSSING_SAMPLES as f64)));
+        out.extend(inside_samples(e.interval).filter_map(|t| c.point(t)));
     }
     Ok(())
 }
@@ -2940,31 +3021,103 @@ mod tests {
         }
     }
 
-    /// A sheet that really does run back through itself: one cubic span, a hook, from (0, 0)
-    /// (control points (15, 0) and (4, 12)) to (4, 6), extruded 0…20. Its end tangent is
-    /// P3 − P2 = (0, −6), straight down, so the flat Tangent run-off past the edge at (4, 6) is
-    /// the plane x = 4 going down. The span is at x = 4 again near its start: x(t) =
-    /// 45t(1 − t)² + 12t²(1 − t) + 4t³ = 4 at t ≈ 0.101, where y(t) = 36t²(1 − t) + 6t³ ≈ 0.34.
-    /// So the run-off meets the face across the line (4, 0.34, z), about 5.66 below the edge.
-    /// 3 mm on, it stops at y = 3, short of that line: checked, it builds as one face and says
-    /// nothing. 10 mm on, it reaches y = −4, through the face. The kernel cannot split the plane
-    /// piece along the spline face it crosses there (SMLib's split refuses its trims), so the
-    /// check cannot be made. The extension is built as asked and says that it was not checked:
-    /// never a silent pass. A crossing the check does read is refused ([`crossing_verdict`]).
-    #[test]
-    fn a_hooked_sheet_run_back_through_itself_is_never_passed_in_silence() {
+    /// #34728's hook: one cubic span from (0, 0) (control points (15, 0) and (4, 12)) to (4, 6),
+    /// extruded 0…20.
+    fn hook() -> Body {
         let v = Vec2::new;
         let hook = vec![Seg2::Cubic { p0: v(0.0, 0.0), p1: v(15.0, 0.0), p2: v(4.0, 12.0), p3: v(4.0, 6.0) }];
-        let sheet = crate::extrude_sheet(&Plane::XY, &[hook], 0.0, 20.0).unwrap();
+        crate::extrude_sheet(&Plane::XY, &[hook], 0.0, 20.0).unwrap()
+    }
+
+    /// The typed refusal of an extension that runs back through the face it extends.
+    fn runs_back(got: &Result<(Body, Vec<ExtendNote>)>) -> bool {
+        matches!(got, Err(KernelError::Invalid(m)) if m.contains("run back through the face it extends"))
+    }
+
+    /// A sheet that really does run back through itself, [`hook`]. Its end tangent is
+    /// P3 − P2 = (0, −6), straight down, so the flat Tangent run-off past the edge at (4, 6) is
+    /// the plane x = 4 going down. The span is at x = 4 again near its start: x(t) =
+    /// 45t(1 − t)² + 12t²(1 − t) + 4t³, and x(t) − 4 = 37t³ − 78t² + 45t − 4 = (37t − 4)(t − 1)²,
+    /// so at t = 4/37 (and at its end, t = 1, where it only touches x = 4), where y(t) =
+    /// 36t²(1 − t) + 6t³ = 0.3828. So the run-off meets the face across the line (4, 0.383, z),
+    /// 5.617 below the edge, at an angle (the span's tangent there, x′ = 45 − 156t + 111t² = 29.4
+    /// and y′ = 72t − 90t² = 6.7, is 77° from the run-off's (0, −1)). 3 mm on, it
+    /// stops at y = 3, short of that line: checked, it builds as one face and says nothing. 10
+    /// and 20 mm on, it reaches y = −4 and −14, through the face: refused. Before #35351 the check
+    /// could not be made there (both imprints and the split refused) and it was built with the
+    /// note that it was not checked; the surfaces' intersection now reads it.
+    #[test]
+    fn a_hooked_sheet_run_back_through_itself_is_never_passed_in_silence() {
+        let sheet = hook();
         let end = Vec3::new(4.0, 6.0, 10.0);
         let tangent = |d: f64| with(ExtendMode::Tangent, ExtendLimit::Distance(d), true);
         let (short, notes) = extend_surface_noted(&sheet, &[end], &tangent(3.0)).unwrap();
         assert_eq!(short.face_count(), 1);
         assert!(notes.is_empty(), "{notes:?}");
         assert!((measure(&short).unwrap().bbox.min.y - 0.0).abs() < 1e-6, "{:?}", measure(&short).unwrap().bbox);
-        let (long, notes) = extend_surface_noted(&sheet, &[end], &tangent(10.0)).unwrap();
-        assert!((measure(&long).unwrap().bbox.min.y + 4.0).abs() < 1e-6, "{:?}", measure(&long).unwrap().bbox);
-        assert!(matches!(notes.as_slice(), [ExtendNote::SelfCrossingUnchecked { .. }]), "{notes:?}");
+        for d in [10.0, 20.0] {
+            let got = extend_surface_noted(&sheet, &[end], &tangent(d));
+            assert!(runs_back(&got), "{d}: {:?}", got.as_ref().map(|(_, n)| n));
+        }
+    }
+
+    /// [`hook`] continued in its other modes past the same edge. Natural continues the cubic
+    /// itself past t = 1: x(t) − 4 = (37t − 4)(t − 1)² stays positive while y(t) = 36t² − 30t³
+    /// falls, from 3.63 at t = 1.1 (x = 4.37, above the span, which is at y ≈ 0.5 there) to 0 at
+    /// t = 1.2 (x = 5.62, below the span, at y ≈ 1.0 there): it crosses the span's start, about
+    /// 6 mm of arc on (|y′| runs from 18 to 43 over those 0.2), so 10 and 20 mm on are through
+    /// the face. Curvature keeps the end's curvature, the hook tightening back towards the face,
+    /// and 20 mm on reaches across it too (#35351's measurements found its crossing curves on the
+    /// face, mm clear of its edges). All are refused, the typed refusal (each was built before
+    /// #35351, with the note that it was not checked). 3 mm on, in every mode, the extension
+    /// stays near the edge, short of the face (Natural reaches t ≈ 1.15, (4.87, 1.98), above the
+    /// span): built with nothing said.
+    #[test]
+    fn a_hooked_sheet_run_back_through_itself_in_any_mode_is_refused() {
+        let sheet = hook();
+        let end = Vec3::new(4.0, 6.0, 10.0);
+        for (mode, d) in [(ExtendMode::Natural, 10.0), (ExtendMode::Natural, 20.0), (ExtendMode::Curvature, 20.0)] {
+            let got = extend_surface_noted(&sheet, &[end], &with(mode, ExtendLimit::Distance(d), true));
+            assert!(runs_back(&got), "{mode:?} {d}: {:?}", got.as_ref().map(|(_, n)| n));
+        }
+        for mode in [ExtendMode::Tangent, ExtendMode::Natural, ExtendMode::Curvature] {
+            let (out, notes) = extend_surface_noted(&sheet, &[end], &with(mode, ExtendLimit::Distance(3.0), true)).unwrap();
+            assert_eq!(out.face_count(), 1, "{mode:?}");
+            assert!(notes.is_empty(), "{mode:?}: {notes:?}");
+        }
+    }
+
+    /// Curved sheets whose extensions run away from their faces: the parabola z = x²/20 past
+    /// x = 10 (Tangent and Curvature, 10 mm: it opens upward, and both continuations rise away
+    /// from it); the S-shaped cubic of
+    /// [`tangent_runs_off_flat_where_the_surface_bends_only_past_the_edge`], untrimmed, past
+    /// either end (Natural 10 and 30, Curvature 10, Tangent 10: each end bends away from the
+    /// rest of the S); and #34464's quarter cylinder past (0, 10), Tangent 15 (the plane y = 10,
+    /// tangent to it). Each is checked (where it is not a surface's own continuation) and builds
+    /// as one face with nothing said: the crossing read refuses nothing that does not cross.
+    #[test]
+    fn extensions_clear_of_their_faces_are_checked_and_say_nothing() {
+        let v = Vec2::new;
+        let s = vec![Seg2::Cubic { p0: v(-10.0, 5.0), p1: v(-10.0 / 3.0, 0.0), p2: v(10.0 / 3.0, 0.0), p3: v(10.0, -5.0) }];
+        let s_curve = crate::extrude_sheet(&Plane::XZ, &[s], 0.0, 10.0).unwrap();
+        let p = parabola();
+        let c = cylinder_strip(FRAC_PI_2);
+        let mut cases: Vec<(&str, &Body, Vec3, ExtendMode, f64)> = vec![
+            ("parabola", &p, Vec3::new(10.0, 5.0, 5.0), ExtendMode::Tangent, 10.0),
+            ("parabola", &p, Vec3::new(10.0, 5.0, 5.0), ExtendMode::Curvature, 10.0),
+        ];
+        for at in [Vec3::new(10.0, 5.0, 5.0), Vec3::new(-10.0, 5.0, -5.0)] {
+            for (mode, d) in [(ExtendMode::Natural, 10.0), (ExtendMode::Natural, 30.0), (ExtendMode::Curvature, 10.0), (ExtendMode::Tangent, 10.0)] {
+                cases.push(("S-curve", &s_curve, at, mode, d));
+            }
+        }
+        cases.push(("quarter cylinder", &c, Vec3::new(0.0, 10.0, 10.0), ExtendMode::Tangent, 15.0));
+        for (what, sheet, at, mode, d) in cases {
+            let (out, notes) = extend_surface_noted(sheet, &[at], &with(mode, ExtendLimit::Distance(d), true))
+                .unwrap_or_else(|e| panic!("{what} at {at:?}, {mode:?} {d}: {e}"));
+            assert_eq!(out.face_count(), 1, "{what} at {at:?}, {mode:?} {d}");
+            assert!(notes.is_empty(), "{what} at {at:?}, {mode:?} {d}: {notes:?}");
+        }
     }
 
     /// The verdict on #34464's self-crossing read: a crossing is the typed refusal, none passes
@@ -2991,6 +3144,46 @@ mod tests {
             crossing_verdict(Err(invalid), never),
             Ok(Some(ExtendNote::SelfCrossingUnchecked { why: "invalid input: a mesh body has no faces to extend".into() }))
         );
+    }
+
+    /// The surfaces' intersection read on real geometry ([`met_crossing`]), [`hook`]'s Tangent
+    /// run-off 10 mm on, built without the check ([`continued`]) and taken apart at the picked
+    /// edge ([`extension_pieces`]): its crossing along (4, 0.383, z) is proved (on the face and
+    /// the piece, inside both trims, the normals 77° apart) and, 5.6 mm from the face's edges,
+    /// refused. Were that line next to an edge of the face, it would be neither refused nor passed:
+    /// the read says it cannot decide, and the extension gets the note that it was not checked.
+    /// A read that finds no meeting at all (the piece against the hook moved 100 up, which it
+    /// never meets) cannot be a proof either: the piece meets its own face at least along the
+    /// edge it continues, so that read has missed what it had to see, and it is the note too.
+    #[test]
+    fn a_crossing_read_that_cannot_decide_says_so() {
+        let never = |_: &KernelError| false;
+        let sheet = hook();
+        let end = Vec3::new(4.0, 6.0, 10.0);
+        let record = crate::native::brep_record(&sheet).unwrap();
+        let picked = picked_edges(&record, sheet.size(), &[end]).unwrap();
+        let (out, ..) = continued(&sheet, &[end], &picked, 10.0, ExtendMode::Tangent, true).unwrap();
+        let edges: Vec<usize> = picked.iter().map(|(e, _)| *e).collect::<BTreeSet<_>>().into_iter().collect();
+        let pieces = extension_pieces(&sheet, &out, &edges).unwrap();
+        assert!(!pieces.is_empty());
+        let read = |piece: &Body, body: &Body, near: bool| met_crossing(piece, body, on_tolerance(piece, body), |_| Ok(near));
+        assert!(pieces.iter().any(|p| read(p, &sheet, false) == Ok(true)), "a crossing clear of the edges is proved");
+        for piece in &pieces {
+            match crossing_verdict(read(piece, &sheet, true), never) {
+                Ok(None) => {}
+                Ok(Some(ExtendNote::SelfCrossingUnchecked { why })) => assert!(why.contains("next to one of its edges"), "{why}"),
+                other => panic!("next to an edge: {other:?}"),
+            }
+        }
+        assert!(pieces.iter().any(|p| crossing_verdict(read(p, &sheet, true), never).is_ok_and(|n| n.is_some())));
+        let v = Vec2::new;
+        let up = vec![Seg2::Cubic { p0: v(0.0, 0.0), p1: v(15.0, 0.0), p2: v(4.0, 12.0), p3: v(4.0, 6.0) }];
+        let away = crate::extrude_sheet(&Plane::XY, &[up], 100.0, 120.0).unwrap();
+        assert!(measure(&away).unwrap().bbox.min.z > 99.0, "{:?}", measure(&away).unwrap().bbox);
+        match crossing_verdict(read(&pieces[0], &away, false), never) {
+            Ok(Some(ExtendNote::SelfCrossingUnchecked { why })) => assert!(why.contains("no meeting"), "{why}"),
+            other => panic!("no meeting at all: {other:?}"),
+        }
     }
 
     /// #34464's strip: the 15 mm Tangent extension, checked and clear of its face, says nothing;

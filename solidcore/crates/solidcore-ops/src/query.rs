@@ -189,6 +189,27 @@ impl<'a> Query<'a> {
         self.inner.face_contains(f, vec3(p), accept)
     }
 
+    /// Whether face `at.0` of this record and face `other_at.0` of `other` cross at `p`, read at
+    /// their own parameters there (`at.1`, `other_at.1`: an intersection curve's parameter curves
+    /// on each), not by dropping `p` onto either surface. `Some(true)`: each surface's point at
+    /// its parameters within `accept` mm of `p`, each inside its face's loops, the unit normals
+    /// apart by more than the angle whose cosine is `max_cos`, either way round; `Some(false)`:
+    /// either outside its face's loops, or the normals nearer parallel; `None`: it cannot be
+    /// decided ([`k::Query::faces_cross_at_parameters`]).
+    #[must_use]
+    pub fn faces_cross_at_parameters(
+        &self,
+        at: (usize, [f64; 2]),
+        other: &Query<'_>,
+        other_at: (usize, [f64; 2]),
+        p: Vec3,
+        accept: f64,
+        max_cos: f64,
+    ) -> Option<bool> {
+        self.inner
+            .faces_cross_at_parameters(at, &other.inner, other_at, vec3(p), accept, max_cos)
+    }
+
     /// The faces `p` lies on, nearest first, each with how far `p` is from it.
     #[must_use]
     pub fn faces_at(&self, p: Vec3, accept: f64) -> Vec<(f64, usize)> {
