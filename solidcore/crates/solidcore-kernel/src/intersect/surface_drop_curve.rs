@@ -1904,16 +1904,7 @@ impl<'s> SurfaceDropCurve<'s> {
                 // A failed containment or movement proof applies to the
                 // entire interval. The base tracer stops at the first
                 // boundary and could report just that prefix as success.
-                Err(e)
-                    if super::surface_drop_lib::boundary_moves::refused_move(&e)
-                        || matches!(
-                            e.intersect_failure(),
-                            Some(
-                                IntersectFailure::UvPolygonNotInDomain
-                                    | IntersectFailure::BoundaryFixRefused
-                            )
-                        ) =>
-                {
+                Err(e) if super::surface_drop_lib::boundary_moves::refused_projection(&e) => {
                     // The base trace consumes this list on fallback. A refused
                     // interval must not supply a point for the next one.
                     self.base.curve_points.truncate(pending);

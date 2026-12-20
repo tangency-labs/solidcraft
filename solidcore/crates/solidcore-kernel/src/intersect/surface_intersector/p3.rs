@@ -1448,10 +1448,9 @@ impl SurfaceIntersector<'_> {
             k,
             &mut result,
             [
-                (self.surface(SrfIndex::First), &mut first),
-                (self.surface(SrfIndex::Second), &mut second),
+                (self.surface(SrfIndex::First), &mut first, d1),
+                (self.surface(SrfIndex::Second), &mut second, d2),
             ],
-            max2(d1, d2),
             tol,
         )?
         else {
@@ -3835,22 +3834,32 @@ fn surface_global_curve_intersect<O: Copy + PartialEq>(
         .collect())
 }
 
+/// The two measured components of a boundary projection, in model units.
+#[derive(Clone, Copy, Default)]
+struct ProjectionGap {
+    normal: f64,
+    lateral: f64,
+}
+
 /// Return the deviation after trimming all three curves to the same range.
 /// Snapping can leave different end parameters even when a trim reports
 /// success. Keep the 3D parameterization and account for moving either UV.
 fn trim_boundary_curves(
     k: &Kernel,
     model: &mut Curve,
-    projections: [(&Surface, &mut Curve); 2],
-    deviation: f64,
+    projections: [(&Surface, &mut Curve, ProjectionGap); 2],
     tol: f64,
 ) -> Result<Option<f64>> {
     use crate::geom::certified::next_up;
     use crate::surface::surface::exact_pieces::{common_trim_interval, within_trim_snap};
-    if !deviation.is_finite() || deviation > tol {
+    let [(s1, first, d1), (s2, second, d2)] = projections;
+    if [d1, d2]
+        .iter()
+        .any(|d| !d.normal.is_finite() || d.normal > tol || !d.lateral.is_finite())
+    {
         return Ok(None);
     }
-    let [(s1, first), (s2, second)] = projections;
+    let deviation = max2(d1.normal, d2.normal);
     let (a, b, c) = (
         model.natural_interval(),
         first.natural_interval(),
@@ -3874,7 +3883,7 @@ fn trim_boundary_curves(
         return Ok(None);
     }
     let mut bound = deviation;
-    for (surface, uv) in [(s1, first), (s2, second)] {
+    for (surface, uv, gap) in [(s1, first, d1), (s2, second, d2)] {
         let mut cut = domain;
         uv.trim(k, &mut cut, TrimMode::Notify)?;
         let actual = uv.natural_interval();
@@ -3894,7 +3903,13 @@ fn trim_boundary_curves(
             .abs()
             .max((actual.max() - target.max()).abs());
         let moved = next_up(speed * next_up(shift));
-        let adjusted = next_up(deviation + moved);
+        // An interior residual across the normal can add to this motion
+        // even when both lifted ends coincide. Keep the two faces separate.
+        let Some(residual) = crate::nurbs::crv_deviation::norm_up(gap.normal, gap.lateral, 0.)
+        else {
+            return Ok(None);
+        };
+        let adjusted = next_up(residual + moved);
         if !adjusted.is_finite() || adjusted > tol {
             return Ok(None);
         }
@@ -3933,7 +3948,7 @@ fn boundary_projection<O: Copy + PartialEq>(
     curve: &Curve,
     side: usize,
     tol: f64,
-) -> Result<Option<(Curve, f64)>> {
+) -> Result<Option<(Curve, ProjectionGap)>> {
     let interval = &curve.natural_interval();
     let r = match cache {
         Some(c) if c.surface_handle().is_some() => {
@@ -3960,10 +3975,15 @@ fn boundary_projection<O: Copy + PartialEq>(
         2 => side,
         _ => return Ok(None),
     };
-    Ok(r.uv_curves
-        .into_iter()
-        .nth(index)
-        .map(|uv| (uv, r.max_drop_to_surf)))
+    Ok(r.uv_curves.into_iter().nth(index).map(|uv| {
+        (
+            uv,
+            ProjectionGap {
+                normal: r.max_drop_to_surf,
+                lateral: r.max_approx_dev,
+            },
+        )
+    }))
 }
 
 /// The Euclidean control points of a rational Bézier piece (its homogeneous points);
@@ -4680,6 +4700,29 @@ mod tests {
         };
         // Within the knot snap range, outside the full-interval shortcut.
         let delta = 5e-11;
+        let exact = ProjectionGap::default();
+        // An interior UV offset of 0.9999 nm on the second face.
+        // The shifted knot adds 0.05 nm along X at the middle, so the
+        // gap exceeds 1 nm there even though both ends pass.
+        let lateral = 9.999e-7;
+        let mut model = line(3, &[0.125, 0.25 + delta, 0.875], 0.25, 2000.);
+        let mut a = line(2, &[0.125, 0.75 - delta, 0.875], 0.25, 2000.);
+        let points =
+            [(0., 0.), (500., lateral), (1000., 0.)].map(|(x, y)| CPoint::new(x, y, 0., NOW));
+        let data = NurbCurve::new(points.to_vec(), 1, vec![0.25, 0.25, 0.5, 0.75, 0.75]).unwrap();
+        let mut b = Curve::from(BSplineCurve::from_nurb(data, 2, false));
+        let residual = ProjectionGap {
+            normal: 0.,
+            lateral,
+        };
+        let aligned = trim_boundary_curves(
+            &k,
+            &mut model,
+            [(&xy, &mut a, exact), (&xz, &mut b, residual)],
+            1e-6,
+        )
+        .unwrap();
+        assert!(aligned.is_none());
         // Orthogonal planes share the X axis, so either UV point
         // (u,0) lifts to (u,0,0). Use the same knots on a long and
         // a short parameter interval, with the same physical length.
@@ -4694,9 +4737,13 @@ mod tests {
                 if reverse {
                     core::mem::swap(&mut a, &mut b);
                 }
-                let result =
-                    trim_boundary_curves(&k, &mut model, [(&xy, &mut a), (&xz, &mut b)], 0., 1e-6)
-                        .unwrap();
+                let result = trim_boundary_curves(
+                    &k,
+                    &mut model,
+                    [(&xy, &mut a, exact), (&xz, &mut b, exact)],
+                    1e-6,
+                )
+                .unwrap();
                 if !fits {
                     assert!(result.is_none());
                     continue;
@@ -4722,11 +4769,14 @@ mod tests {
         let end = 1. - 2. * f64::EPSILON;
         let mut model = line(3, &[0., 1.], 0., 1.);
         let mut b = line(2, &[0., end], 0., 1.);
-        assert!(
-            trim_boundary_curves(&k, &mut model, [(&xy, &mut a), (&xz, &mut b)], 0., 1e-6)
-                .unwrap()
-                .is_some()
-        );
+        assert!(trim_boundary_curves(
+            &k,
+            &mut model,
+            [(&xy, &mut a, exact), (&xz, &mut b, exact)],
+            1e-6
+        )
+        .unwrap()
+        .is_some());
         assert_eq!(model.natural_interval(), a.natural_interval());
         assert_eq!(model.natural_interval(), b.natural_interval());
         assert_eq!(

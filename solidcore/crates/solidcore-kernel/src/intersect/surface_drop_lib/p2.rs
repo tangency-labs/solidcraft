@@ -1346,7 +1346,7 @@ fn prove_uv_domain(polygon: &[Point3], domain: &Extent2d) -> Result<()> {
 
 #[cfg(test)]
 thread_local! {
-    pub(in crate::intersect) static REFUSE_AFTER_PIECE: std::cell::Cell<Option<(usize,IntersectFailure)>> = const {std::cell::Cell::new(None)};
+    pub(crate) static REFUSE_AFTER_PIECE: std::cell::Cell<Option<(usize,IntersectFailure)>> = const {std::cell::Cell::new(None)};
 }
 
 /// Flush with an explicit construction policy, including an unchanged, domain-proved
