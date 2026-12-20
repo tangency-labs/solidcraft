@@ -795,15 +795,14 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     }
     let info = report.map(|rep| SketchSolve { solved: rep.keeps_orientation(), dof: rep.shown_dof() });
     // Text becomes sketch text.
-    let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch"))?;
-    let n_text = add_texts(s, id, texts, angle)?;
+    let n_text = add_texts(s, target, texts, angle)?;
     if made.is_some() && n_text > 0 {
         warnings.push(format!("the drawing's text ({n_text}) is not part of the group: groups of text are not supported yet"));
     }
     reply(
         cmd,
         DrawingInserted {
-            sketch: DxfSketchId::Model(id),
+            sketch: DxfSketchId::Model(target),
             created_sketch: created,
             curves: curves.len(),
             texts: n_text,
@@ -2615,6 +2614,34 @@ EOF
         assert_eq!(sk.groups[0].curves.len(), curves, "every curve kept is a member");
         assert_eq!(sk.curves.len(), curves + 1, "and the axis");
         assert_eq!(r["info"]["dof"], json!(3), "{r}");
+    }
+
+    #[test]
+    fn dxf_geometry_and_text_go_to_the_requested_model_sketch() {
+        let dxf = concat!(
+            "0\nSECTION\n2\nENTITIES\n",
+            "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n40\n21\n0\n",
+            "0\nTEXT\n8\n0\n10\n5\n20\n12\n40\n5\n1\nDXF\n",
+            "0\nENDSEC\n0\nEOF\n",
+        );
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "DXF target"})).unwrap();
+        let target = s.active_sketch.unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [0, -10]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "Other sketch"})).unwrap();
+        let active = s.active_sketch.unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [-10, 0]]})).unwrap();
+        let untouched = s.doc.sketch(active).unwrap().clone();
+
+        let reply = s.execute("sketch.insert_dxf", &json!({"text": dxf, "sketch": "DXF target"})).unwrap();
+        assert_eq!((reply["curves"].as_u64(), reply["texts"].as_u64()), (Some(1), Some(1)), "{reply}");
+        assert_eq!(reply["sketch"].as_u64(), Some(target), "{reply}");
+        assert_eq!(s.active_sketch, Some(active));
+        assert_eq!(s.doc.sketch(active).unwrap(), &untouched);
+        let sketch = s.doc.sketch(target).unwrap();
+        assert_eq!((0..sketch.curves.len()).filter(|&i| !sketch.is_text_curve(i)).count(), 2);
+        assert!((0..sketch.curves.len()).any(|i| sketch.is_text_curve(i)));
     }
 
     /// The drawing's text is not part of its group (groups of text are not supported yet): it
