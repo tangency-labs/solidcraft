@@ -268,6 +268,29 @@ pub fn convert_with_selection(
 fn convert_source(definition: &Definition, tolerance: f64) -> Result<(crate::kernel::Body, ConversionReport, FittedSource)> {
     convert_source_with_preview(definition, tolerance, false, StarFit::Independent)
 }
+/// Every edge of the Form's faces (its refined layout's, when it has one) is shared by two.
+fn cage_closed(definition: &Definition) -> Result<bool> {
+    let mut uses = std::collections::BTreeMap::new();
+    let logical = definition.hierarchy.as_ref().map(|h| h.layout()).transpose().map_err(|e| DocError::Invalid(e.to_string()))?;
+    let faces = logical.as_ref().map_or(&definition.cage.faces, |layout| &layout.faces);
+    for f in faces {
+        for (&a, &b) in f.iter().zip(f.iter().cycle().skip(1)).take(f.len()) {
+            *uses.entry((a.min(b), a.max(b))).or_insert(0_usize) += 1;
+        }
+    }
+    Ok(uses.values().all(|&n| n == 2))
+}
+
+/// What the Form makes, checked where it is final: Finish, and a saved Form's evaluation. A
+/// solid Form needs a closed cage. Edits in Form mode convert without this check, so a cage can
+/// be opened and closed again a step at a time.
+pub fn check_result(definition: &Definition) -> Result<()> {
+    if definition.profile.is_none() && definition.result == Some(FormResult::Solid) && !cage_closed(definition)? {
+        return Err(DocError::Invalid("a solid Form needs a closed cage: fill its openings, or set Result to Surface".into()));
+    }
+    Ok(())
+}
+
 fn convert_source_with_preview(
     definition: &Definition,
     tolerance: f64,
@@ -320,20 +343,11 @@ fn convert_source_with_preview(
     if body.is_mesh() {
         return Err(DocError::Invalid("Forms CAD conversion returned a mesh instead of a B-rep".into()));
     }
-    let mut uses = std::collections::BTreeMap::new();
-    let logical = definition.hierarchy.as_ref().map(|h| h.layout()).transpose().map_err(|e| DocError::Invalid(e.to_string()))?;
-    let faces = logical.as_ref().map_or(&definition.cage.faces, |layout| &layout.faces);
-    for f in faces {
-        for (&a, &b) in f.iter().zip(f.iter().cycle().skip(1)).take(f.len()) {
-            *uses.entry((a.min(b), a.max(b))).or_insert(0_usize) += 1;
-        }
-    }
-    let closed = uses.values().all(|&n| n == 2);
-    // A Form Surface replaces a face of its support, so the support says what it makes.
+    let closed = cage_closed(definition)?;
+    // A Form Surface replaces a face of its support, so the support says what it makes. A solid
+    // Form's openings are refused where its result is final (`check_result`), not here: an edit
+    // in Form mode may leave one open for the next to fill, and its skin is converted meanwhile.
     let result = definition.result.filter(|_| definition.profile.is_none());
-    if result == Some(FormResult::Solid) && !closed {
-        return Err(DocError::Invalid("a solid Form needs a closed cage: fill its openings, or set Result to Surface".into()));
-    }
     if !quad_caps.is_empty() {
         quad_cap::qualify(quad_caps, &body, &patch_roots, &sheet_roots, closed)?;
     }
