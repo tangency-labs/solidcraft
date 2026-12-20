@@ -17,10 +17,11 @@
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
 use cad_values::Vec2;
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::ids;
+use solidcraft_doc::{ModelState, ids};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::ViewFrame;
 use solidcraft_geom::paper::{Clip, Item, Picture, Pictures};
@@ -30,7 +31,7 @@ use solidcraft_render::job::{
 };
 use solidcraft_render::{ProductScene, VisualStyle};
 
-use crate::drawing_view::{DrawnView, ShownSet, Styles, Unmeasured};
+use crate::drawing_view::{DrawnView, Shown, ShownSet, Styles, Unmeasured};
 use crate::params::bad;
 use crate::{Result, Session};
 
@@ -76,7 +77,11 @@ pub fn pictures(display: VisualStyle, reference: VisualStyle, hides_model: bool,
 
 /// [`pictures`] for the bodies `set` holds, in its order.
 pub fn view_parts(set: &ShownSet, styles: Styles) -> Vec<Vec<Part>> {
-    let flags: Vec<bool> = set.bodies.iter().map(|b| b.reference).collect();
+    body_parts(&set.bodies, styles)
+}
+
+fn body_parts(bodies: &[Shown], styles: Styles) -> Vec<Vec<Part>> {
+    let flags: Vec<bool> = bodies.iter().map(|b| b.reference).collect();
     pictures(styles.display, styles.reference, styles.reference_hides_model, &flags)
 }
 
@@ -98,9 +103,8 @@ pub fn picture_items(view: u64, parts: &[Vec<Part>], rect: Aabb2, clip: Option<C
 
 /// The bodies one picture draws, of those `chosen` holds with their `parts`: each by its place among
 /// the bodies the design places ([`crate::drawing_view::Shown::index`]), with its role.
-fn drawn_bodies(chosen: &ShownSet, parts: Vec<Part>, styles: Styles) -> Vec<(usize, BodyRole)> {
+fn drawn_bodies(chosen: &[Shown], parts: Vec<Part>, styles: Styles) -> Vec<(usize, BodyRole)> {
     chosen
-        .bodies
         .iter()
         .zip(parts)
         .filter_map(|(body, part)| {
@@ -123,35 +127,51 @@ fn ortho(frame: &ViewFrame) -> OrthoFrame {
 }
 
 /// One picture of a view: how it is placed, and the bodies it draws.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub(crate) struct ViewPicture {
+    /// A section uses its cut state rather than the sheet's uncut product.
+    pub(crate) section: Option<Arc<ProductScene>>,
     pub(crate) view: u64,
     pub(crate) frame: OrthoFrame,
     /// The bodies it draws ([`drawn_bodies`]).
     pub(crate) bodies: Vec<(usize, BodyRole)>,
 }
 
-/// View `id`'s pictures, resolved as `view` and centred on `centre`, by source, bottom first: of the
-/// bodies it shows of `shown`, placed as its lines are ([`crate::drawing_view::measured`]), each with
-/// the bodies it draws ([`drawn_bodies`]). None when it has nothing to measure, when it is a flat
-/// pattern view or a section view (each draws only lines), or when its lines say why it isn't drawn
-/// ([`crate::drawing_view::not_drawable_apart`]).
+/// The pictures of one view, bottom first. The page keeps the cut and frame
+/// that supplied its lines. A writer measures its own view in sheet coordinates.
 pub(crate) fn view_pictures(
+    s: &Session,
     shown: &std::result::Result<ShownSet, Unmeasured>,
     id: u64,
     view: &DrawnView,
     centre: Vec2,
+    retained: Option<(&ModelState, &[Shown], &ViewFrame)>,
 ) -> Result<Vec<(u64, ViewPicture)>> {
-    if shown.is_err() || view.flat.is_some() || view.cut.is_some() || crate::drawing_view::not_drawable_apart(view).is_some() {
+    let styles = Styles::from(&view.view);
+    if !(styles.display.is_shaded() || styles.reference.is_shaded())
+        || view.flat.is_some()
+        || view.breaks.is_some()
+        || crate::drawing_view::not_cut_yet(view).is_some()
+        || crate::drawing_view::not_drawable_apart(view).is_some()
+    {
         return Ok(Vec::new());
     }
-    let Ok((chosen, extents)) = crate::drawing_view::measured(shown, view) else { return Ok(Vec::new()) };
-    let frame = ortho(&crate::drawing_view::view_frame(view, &extents.model, centre, CMD)?);
-    let styles = Styles::from(&view.view);
-    let pictures = view_parts(&chosen, styles);
+    let measured;
+    let (state, bodies, frame) = if let Some((state, bodies, frame)) = retained {
+        (state, bodies, ortho(frame))
+    } else {
+        let Ok((chosen, extents)) = crate::drawing_view::measured(shown, view) else { return Ok(Vec::new()) };
+        let frame = ortho(&crate::drawing_view::view_frame(view, &extents.model, centre, CMD)?);
+        measured = chosen;
+        (measured.state.as_ref(), measured.bodies.as_slice(), frame)
+    };
+    let pictures = body_parts(bodies, styles);
     let count = pictures.len();
-    let picture =
-        |(i, parts): (usize, Vec<Part>)| (source(id, i, count), ViewPicture { view: id, frame, bodies: drawn_bodies(&chosen, parts, styles) });
+    let section = if view.cut.is_some() && count > 0 { Some(Arc::new(crate::product_scene::extract_state(s, state, |_| true)?)) } else { None };
+    let picture = |(i, parts): (usize, Vec<Part>)| {
+        let bodies = drawn_bodies(bodies, parts, styles);
+        (source(id, i, count), ViewPicture { view: id, frame, bodies, section: section.clone() })
+    };
     Ok(pictures.into_iter().enumerate().map(picture).collect())
 }
 
@@ -253,7 +273,7 @@ impl<'a> ViewPictures<'a> {
         let (mut pictures, mut spent) = (BTreeMap::new(), BTreeMap::new());
         let shown = crate::drawing_view::shown(s);
         for (id, view, centre) in crate::drawing_scene::views_on(s, d, sheet)? {
-            for (source, picture) in view_pictures(&shown, id, &view, centre)? {
+            for (source, picture) in view_pictures(s, &shown, id, &view, centre, None)? {
                 spent.entry(id).or_default();
                 if pictures.insert(source, picture).is_some() {
                     return Err(bad(CMD, format!("view {}: its picture's number is another's", ids::encode(id))));
@@ -280,7 +300,10 @@ impl Pictures for ViewPictures<'_> {
         let picture = self.pictures.get(&source).ok_or_else(|| format!("no pixels for picture {source}"))?;
         let named = |why: String| format!("view {}: {why}", ids::encode(picture.view));
         let extract = || crate::product_scene::extract_where(self.session, |_| true).map_err(|e| e.to_string());
-        let whole = self.scene.get_or_init(extract).as_ref().map_err(|why| named(why.clone()))?;
+        let whole = match picture.section.as_deref() {
+            Some(cut) => cut,
+            None => self.scene.get_or_init(extract).as_ref().map_err(|why| named(why.clone()))?,
+        };
         let mut rows = PictureRows::new(whole, picture, grid, window).map_err(named)?;
         let spent = self.spent.get(&picture.view).ok_or_else(|| named("no count for its view".into()))?;
         spent.set(spent.get().saturating_add(rows.pixel_tests()));

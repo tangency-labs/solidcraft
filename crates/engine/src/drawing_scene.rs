@@ -1473,6 +1473,9 @@ impl Drawn {
 /// of it; nothing for a picture.
 #[derive(Debug)]
 struct Owners {
+    /// The bodies of a shaded section exactly as its lines saw them. Keep the state, not
+    /// baked colours, so an appearance edit can refresh a picture without new lines.
+    section_state: Option<Arc<ModelState>>,
     bodies: Vec<Shown>,
     items: Vec<Option<(usize, Source)>>,
 }
@@ -1836,7 +1839,8 @@ fn draw(
             if group.records() > MAX_RECORDS {
                 return none(Status::Failed(format!("its lines are more than a paper scene's {MAX_RECORDS} records: choose a smaller scale")));
             }
-            let owners = Some(Arc::new(Owners { bodies: set.into_owned().bodies, items }));
+            let section_state = (view.cut.is_some() && (styles.display.is_shaded() || styles.reference.is_shaded())).then(|| set.state.clone());
+            let owners = Some(Arc::new(Owners { section_state, bodies: set.into_owned().bodies, items }));
             Drawn {
                 group: Some(Arc::new(group)),
                 status: Status::Drawn,
@@ -5633,6 +5637,8 @@ struct PictureJob {
     ticket: PictureTicket,
     /// Its view as it resolved when drawn.
     resolved: DrawnView,
+    /// Shaded section lines and pixels must agree even when a part could not be cut.
+    section: Option<(Arc<Owners>, ViewFrame)>,
     /// Its grid on the page, or the grid it has none on and why.
     grid: std::result::Result<PixelGrid, (PixelGrid, String)>,
     scene: std::result::Result<Arc<ProductScene>, String>,
@@ -5665,15 +5671,17 @@ impl PictureJob {
     /// Sets the picture up from the frame and the parts its lines were drawn by ([`view_pictures`],
     /// centred on the view), within its view's pixel-test limit.
     fn run(self) -> PictureDone {
-        let PictureJob { copy, ticket, resolved, grid, scene, others, max_pixel_tests } = self;
+        let PictureJob { copy, ticket, resolved, section, grid, scene, others, max_pixel_tests } = self;
         let started = grid.and_then(|grid| {
             let fail = |why: String| (grid, why);
             let scene = scene.map_err(fail)?;
             let shown = crate::drawing_view::shown(&copy);
-            let pictures = view_pictures(&shown, ticket.view, &resolved, Vec2::ZERO).map_err(|e| fail(reason(e)))?;
+            let retained = section.as_ref().and_then(|(owners, frame)| Some((owners.section_state.as_deref()?, owners.bodies.as_slice(), frame)));
+            let pictures = view_pictures(&copy, &shown, ticket.view, &resolved, Vec2::ZERO, retained).map_err(|e| fail(reason(e)))?;
             let source = ticket.picture.source;
             let (_, wanted) = pictures.into_iter().find(|(s, _)| *s == source).ok_or_else(|| fail("its view no longer draws it".into()))?;
-            let mut rows = PictureRows::new(&scene, &wanted, &grid, GridWindow { x0: 0, y0: 0, x1: grid.width, y1: grid.height }).map_err(fail)?;
+            let whole = wanted.section.as_deref().unwrap_or(&scene);
+            let mut rows = PictureRows::new(whole, &wanted, &grid, GridWindow { x0: 0, y0: 0, x1: grid.width, y1: grid.height }).map_err(fail)?;
             let tests = rows.pixel_tests();
             if others.saturating_add(tests) > max_pixel_tests {
                 return Err(fail(over_budget(max_pixel_tests)));
@@ -5691,6 +5699,7 @@ fn picture_job(s: &mut Session, waiting: (u64, Picture, DrawnFrom), state: &Arc<
     let (view, picture, from) = waiting;
     let entry = s.drawing_scenes.views.get(&view)?;
     let resolved = entry.view.clone();
+    let section = entry.drawn.owners.as_ref().filter(|owners| owners.section_state.is_some()).cloned().zip(entry.drawn.frame);
     let others = entry.pixels.iter().filter(|(source, p)| **source != picture.source && p.current(&from)).map(|(_, p)| p.tests).sum();
     let max_pixel_tests = s.drawing_scenes.max_pixel_tests.unwrap_or(MAX_PICTURE_PIXEL_TESTS);
     let grid = page_grid(&picture, from.dpi).map_err(|why| (no_pixels(&picture), why));
@@ -5698,7 +5707,7 @@ fn picture_job(s: &mut Session, waiting: (u64, Picture, DrawnFrom), state: &Arc<
     let request = REQUEST.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     s.drawing_scenes.requested = Some(request);
     let ticket = PictureTicket { request, drawing: s.open_drawing?, revision: s.revision, state: state.clone(), view, picture, from };
-    Some(PictureJob { copy: designed(s), ticket, resolved, grid, scene, others, max_pixel_tests })
+    Some(PictureJob { copy: designed(s), ticket, resolved, section, grid, scene, others, max_pixel_tests })
 }
 
 /// [`finish`] for a picture's setup: nothing it was asked from has changed, the design, the model,

@@ -22,6 +22,15 @@ pub fn extract_where(s: &Session, keep: impl Fn(&ModelBody) -> bool) -> Result<P
         return Err(EngineError::Other("render scene is stale; finish the modelling gesture before previewing".into()));
     }
     let world = s.world_state()?;
+    extract_state(s, &world, keep)
+}
+
+/// A drawing section supplies its cut bodies in world order. Resolve their appearances
+/// with exactly the same document and limits as the uncut product.
+pub(crate) fn extract_state(s: &Session, world: &solidcraft_doc::ModelState, keep: impl Fn(&ModelBody) -> bool) -> Result<ProductScene> {
+    if s.model.is_stale() {
+        return Err(EngineError::Other("render scene is stale; finish the modelling gesture before previewing".into()));
+    }
     let mut scene = ProductScene { meshes: Vec::new(), bounds: Aabb3::EMPTY };
     for body in world.bodies.iter().filter(|b| keep(b)) {
         if scene.meshes.len() >= MAX_PRODUCT_BODIES {

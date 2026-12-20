@@ -4568,7 +4568,7 @@ fn section_of(
 /// A section view lists and inspects as a section of its parent, follows its parent's settings and
 /// keeps its own editable, copies alone as a section of the same parent, and its sheet draws it with
 /// its other views. A dimension on a drawn full section view inspects with its layout and drags; on
-/// a section view not drawn yet (shaded, or an aligned section), it has no layout and isn't dragged.
+/// an unsupported aligned section it has no layout and cannot be dragged.
 #[test]
 fn a_section_view_inspects_copies_and_draws() {
     let (mut s, [front, ..]) = three_views();
@@ -4625,7 +4625,7 @@ fn a_section_view_inspects_copies_and_draws() {
     let text_centre = (point(&text_box[0]) + point(&text_box[2])) * 0.5;
     assert!((text_centre - Vec2::new(150.0, 40.0)).len() < EPS, "{read}");
     assert!((point(&text_box[0]).y - 38.25).abs() < EPS && (point(&text_box[2]).y - 41.75).abs() < EPS, "{read}");
-    // On an undrawn section view (shaded, or an aligned section), it has no layout and isn't dragged.
+    // A change to shading retains the layout. An unsupported aligned section still has none.
     let aligned = section_of(
         &mut s,
         front,
@@ -4634,21 +4634,21 @@ fn a_section_view_inspects_copies_and_draws() {
         solidcraft_doc::drawing::cutting_line::ArrowSide::Right,
     );
     edit_view(&mut s, cut, json!({"visual_style": "shaded"}));
-    for undrawn in [cut, aligned] {
-        s.edit_drawing(EDIT, |d| {
-            let at = d.dimensions.iter().position(|r| r.id == id).unwrap();
-            Arc::make_mut(&mut d.dimensions[at]).view = undrawn;
-            Ok(())
-        })
-        .unwrap();
-        let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
-        assert_eq!((read.get("layout"), &read["layout_why"]), (None, &json!(crate::drawing_scene::NOT_DRAWN)), "{read}");
-        let (record, steps) = (s.drawing("test").unwrap().clone(), s.undo.len());
-        let dragged = json!({"dimension": dimension["dimension"], "set": {"text_to_mm": [150, 30]}});
-        let e = s.execute("drawing.dimension.edit", &dragged).unwrap_err().to_string();
-        assert!(e.contains(crate::drawing_scene::NOT_DRAWN), "{e}");
-        assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), (record, steps));
-    }
+    let shaded = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
+    assert_eq!(shaded["layout"], read["layout"]);
+    s.edit_drawing(EDIT, |d| {
+        let at = d.dimensions.iter().position(|r| r.id == id).unwrap();
+        Arc::make_mut(&mut d.dimensions[at]).view = aligned;
+        Ok(())
+    })
+    .unwrap();
+    let read = run(&mut s, "drawing.dimension.inspect", json!({"dimension": dimension["dimension"]}));
+    assert_eq!((read.get("layout"), &read["layout_why"]), (None, &json!(crate::drawing_scene::NOT_DRAWN)), "{read}");
+    let (record, steps) = (s.drawing("test").unwrap().clone(), s.undo.len());
+    let dragged = json!({"dimension": dimension["dimension"], "set": {"text_to_mm": [150, 30]}});
+    let e = s.execute("drawing.dimension.edit", &dragged).unwrap_err().to_string();
+    assert!(e.contains(crate::drawing_scene::NOT_DRAWN), "{e}");
+    assert_eq!((s.drawing("test").unwrap().clone(), s.undo.len()), (record, steps));
 }
 
 /// Saved view `id` as its sheet draws it: what it shows, its extents and its lines at its scale,
@@ -4778,10 +4778,9 @@ fn a_line_that_keeps_none_of_the_parts_shows_the_placeholder() {
     assert_eq!(reply["extents"]["provenance"], json!("cut_away"), "{reply}");
 }
 
-/// An aligned section and a shaded full section aren't drawn yet: they say so, and their sheet
-/// draws its other views.
+/// A saved aligned section is still refused alongside a drawable shaded full section.
 #[test]
-fn other_sections_and_shaded_ones_wait() {
+fn a_shaded_section_draws_beside_an_aligned_section() {
     use solidcraft_doc::drawing::cutting_line::{ArrowSide, SectionKind};
     let (mut s, [front, ..]) = three_views();
     let aligned = section_of(&mut s, front, SectionKind::Aligned, &[[-40.0, 10.0], [50.0, 10.0], [50.0, 30.0]], ArrowSide::Right);
@@ -4791,7 +4790,7 @@ fn other_sections_and_shaded_ones_wait() {
     let scene = run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
     let state = |id: u64| scene["views"].as_array().unwrap().iter().find(|v| v["view"] == json!(ids::encode(id))).unwrap().clone();
     assert_eq!(state(aligned)["reason"], json!("not supported yet: an aligned section"), "{scene}");
-    assert_eq!(state(full)["reason"], json!("not supported yet: a shaded section view"), "{scene}");
+    assert_eq!(state(full)["status"], json!("drawn"), "{scene}");
     assert_eq!(state(front)["status"], json!("drawn"), "{scene}");
 }
 
@@ -6540,9 +6539,8 @@ fn a_bad_cutting_line_is_refused() {
     }
 }
 
-/// A section kind that can't be cut yet (`aligned`) and a section of a shaded
-/// parent are refused by `drawing.view.section` before anything is saved, so they never leave a
-/// failed view on the sheet that stops `drawing.export` (#19879).
+/// Refusing an aligned cut must leave the sheet exportable, both before and after
+/// the parent is shaded. Its shaded full section can be exported too (#19879).
 #[test]
 fn unsupported_section_views_are_refused_and_keep_the_sheet_exportable() {
     let mut s = block_drawing();
@@ -6552,23 +6550,26 @@ fn unsupported_section_views_are_refused_and_keep_the_sheet_exportable() {
         "line": {"kind": "aligned", "points": [[-10.0, 10.0], [50.0, 10.0], [80.0, 30.0]], "arrows": "right"},
         "place": {"at": [300.0, 60.0]},
     });
-    let why = create_refused(&mut s, SECTION, params);
+    let why = create_refused(&mut s, SECTION, params.clone());
     assert!(why.contains(SECTION) && why.contains("not supported yet: an aligned section"), "{why}");
     let exported = run(&mut s, "drawing.export", json!({"sheet": "Sheet 1"}));
     assert_eq!(exported["views"].as_array().map(Vec::len), Some(1), "{exported}");
     assert_eq!(exported["views"][0]["status"], json!("drawn"), "{exported}");
 
-    // A full section of a shaded parent would inherit the shaded style, which isn't cut yet either.
     edit_view(&mut s, front, json!({"visual_style": "shaded"}));
-    let shaded = create_refused(
+    let why = create_refused(&mut s, SECTION, params);
+    assert!(why.contains("not supported yet: an aligned section"), "{why}");
+    let (_, cut) = create(
         &mut s,
         SECTION,
         json!({"parent": ids::encode(front), "line": {"kind": "full", "points": [[-10.0, 10.0], [110.0, 10.0]], "arrows": "right"}}),
     );
-    assert!(shaded.contains(SECTION) && shaded.contains("not supported yet: a shaded section view"), "{shaded}");
+    assert_eq!(scene_entry(&mut s, cut).0, json!("drawn"));
     let exported = run(&mut s, "drawing.export", json!({"sheet": "Sheet 1"}));
-    assert_eq!(exported["views"].as_array().map(Vec::len), Some(1), "{exported}");
-    assert_eq!(exported["views"][0]["status"], json!("drawn"), "{exported}");
+    let views = exported["views"].as_array().unwrap();
+    assert_eq!(views.len(), 2);
+    assert!(views.iter().all(|v| v["status"] == "drawn"));
+    assert_eq!(exported["svg"].as_str().unwrap().matches("<image").count(), 2);
 }
 
 /// A section view takes its letter as it is made, the next one free: A for the first, then B.

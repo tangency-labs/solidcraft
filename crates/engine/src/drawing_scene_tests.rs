@@ -1140,6 +1140,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
     let items = vec![stroke(line([0.0, 0.0], [10.0, 0.0])), stroke(line([0.0, 0.0], [99_990.0, 0.0]))];
     let shown = Shown { index: 0, path: Vec::new(), body: "Block".into(), reference: false };
     let owners = Owners {
+        section_state: None,
         bodies: vec![shown],
         items: vec![Some((0, Source::Edge { edge: 2, tangent: false })), Some((0, Source::Edge { edge: 5, tangent: false }))],
     };
@@ -9489,15 +9490,67 @@ fn a_shaded_views_picture_is_drawn_a_band_a_step_and_handed_on_whole() {
     assert!(!step(&mut s));
 }
 
-/// A shaded section view draws no picture while nothing cuts its bodies (#13046): the sheet page's
-/// pictures and an export's leave it out, and its parent's picture is drawn.
+/// Keep z <= 10. The underside pocket at the centre reaches z=14, so the section
+/// sees through it but the uncut top would cover it. The pocket near x=15 stops
+/// at z=5, leaving a hidden edge under the opaque top of the cut block.
+#[test]
+fn a_shaded_section_uses_cut_pixels_and_inherits_its_parent_style() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    for (x, width, height) in [(30, 40, 15), (10, 10, 6)] {
+        let p = json!({"corner": [x, 20, -1], "length": width, "width": 10, "height": height, "operation": "cut", "targets": ["Block"]});
+        run(&mut s, "solid.box", p);
+    }
+    run(&mut s, "appearance.assign", json!({"bodies": ["Block"], "color": "#2575d6"}));
+    run(&mut s, "drawing.create", json!({}));
+    let p = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [180, 200], "visual_style": "shaded_visible"});
+    let parent = run(&mut s, "drawing.view.base", p)["view"].clone();
+    let line = json!({"kind": "full", "points": [[-5, 10], [105, 10]], "arrows": "right"});
+    let section = run(&mut s, "drawing.view.section", json!({"parent": parent, "line": line, "place": {"at": [180, 80]}}));
+    let cut = ids::decode(section["view"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    for style in ["shaded_visible", "shaded_visible_hidden", "visible", "unlit_visible", "shaded"] {
+        run(&mut s, "drawing.view.edit", json!({"view": parent, "set": {"visual_style": style}}));
+        let page = settled(&mut s, sheet);
+        let group = page.scene.groups.iter().find(|g| g.object == cut && g.kind == ObjectKind::View).unwrap();
+        let dashed = group.items.iter().any(|item| matches!(item, Item::Stroke { pattern: Some(_), .. }));
+        assert_eq!(dashed, style == "shaded_visible_hidden", "{style}");
+        let d = s.drawing("test").unwrap().clone();
+        let pictures = crate::drawing_picture::ViewPictures::new(&s, &d, sheet).unwrap();
+        if style == "visible" {
+            assert!(page.pictures.is_empty() && !pictures.has(cut));
+            continue;
+        }
+        let picture = picture_of(&page, cut);
+        assert!(!picture.stale && picture.why.is_none(), "{style}");
+        let grid = picture.grid;
+        let rows = picture.rows.as_deref().unwrap();
+        let pixel = |x: usize| {
+            let i = (grid.height as usize / 2 * grid.width as usize + x) * 4;
+            &rows[i..i + 4]
+        };
+        assert_eq!(pixel(grid.width as usize / 2)[3], 0, "{style}: pocket exposed by the cut");
+        let solid = pixel(grid.width as usize / 8);
+        assert!(solid[3] == 255 && solid[2] > solid[0], "{style}: {solid:?}");
+        if style == "unlit_visible" {
+            assert_eq!(solid, &[37, 117, 214, 255]);
+        }
+        let all = GridWindow { x0: 0, y0: 0, x1: grid.width, y1: grid.height };
+        let export = solidcraft_geom::paper::Pictures::rows(&pictures, cut, &grid, all).unwrap();
+        assert!(rows == export.as_slice(), "{style}: the page and the writer differ");
+    }
+}
+
+/// A saved cut that keeps nothing still has no picture, on the page or in an export.
+/// Its parent's picture is unaffected.
 #[test]
 fn an_uncut_section_view_draws_no_picture() {
     use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine, SectionKind};
     let (mut s, sheet, front) = shaded_front([200.0, 150.0]);
     let mut d = (**s.drawing("test").unwrap()).clone();
     let cut = d.allocate_id(&mut solidcraft_doc::ids::IdSource::seeded(13046)).unwrap();
-    let ends = vec![cad_values::Vec2::new(-60.0, 0.0), cad_values::Vec2::new(60.0, 0.0)];
+    // Keep z <= -1, strictly outside the block at z=0..20.
+    let ends = vec![cad_values::Vec2::new(-60.0, -1.0), cad_values::Vec2::new(60.0, -1.0)];
     let line = CuttingLine::new(SectionKind::Full, ends, ArrowSide::Right).unwrap();
     let (kind, place) = (ViewKind::Section { parent: front, line }, ViewPlace::At([200.0, 60.0]));
     let view = View {
