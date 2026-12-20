@@ -2738,6 +2738,8 @@ mod tests {
         else {
             panic!("the inserted knot is removable")
         };
+        // the plain bicubic is 4 by 4 (one span each way); its refinement adds 0.5 once along u
+        assert_eq!(count, [4, 4]);
         let (after, report) = knot_edit(&s, Make::RemoveKnots(None), 0.05).unwrap();
         let f = report.faces[0];
         assert_eq!(

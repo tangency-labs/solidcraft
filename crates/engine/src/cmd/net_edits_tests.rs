@@ -609,7 +609,8 @@ fn knots_refused(s: &mut Session, c: &str, p: Value) -> String {
 /// u, a bound at roundoff, every edge held where it was or the seam, the volume 4880 mm³. Removing
 /// every removable knot then leaves the 7 × 2 net that holds the lens exactly (four even C2
 /// spans clamped: 4 + 3), whatever knots the extrusion wrote the wall on, with the volume and the
-/// face names as they were; a second removal has nothing left to take.
+/// face names as they were; a second removal has nothing left to take. Each edit is one undo
+/// step, and a cold reopen of the saved design evaluates both again to the same 7 × 2 wall.
 #[test]
 fn the_lens_wall_s_knots_inserted_then_removed_come_back_to_seven_by_two() {
     let mut s = Session::default();
@@ -630,6 +631,18 @@ fn the_lens_wall_s_knots_inserted_then_removed_come_back_to_seven_by_two() {
     assert_eq!(count(&mut s, "Lens", LENS_WALL), (7, 2));
     let why = knots_refused(&mut s, "surface.remove_knots", json!({"face": LENS_WALL, "tolerance": 1e-6}));
     assert!(why.contains("none_removable"), "{why}");
+    // each edit one undo step; both saved and evaluated again from the file alone
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (u + 2, v));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (u, v));
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (7, 2));
+    let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(count(&mut cold, "Lens", LENS_WALL), (7, 2));
+    assert!((volume(&cold, "Lens") - 4880.0).abs() <= 1e-6, "{}", volume(&cold, "Lens"));
+    assert_eq!(names(&mut cold, "Lens"), before);
 }
 
 /// #26034 step 4: a named knot comes out as it went in (0.5 inserted once along u and removed

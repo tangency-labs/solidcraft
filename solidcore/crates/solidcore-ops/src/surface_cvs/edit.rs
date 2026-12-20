@@ -1,5 +1,8 @@
 //! [`edit_faces`]: B-spline faces of a body refitted in place to new degrees and spans, each kept
 //! only within a certified bound of how far it moved, and the body's edges kept shut.
+//! [`edit_faces_with`] runs the same pipeline with each face's new surface made as its [`Make`]
+//! says: refitted, or its knots inserted or removed by the kernel's knot tools, made when the face
+//! is read so their knots are known before any edge is decided. Everything below holds for all.
 //!
 //! Each picked face is refitted on its own parameter box by the kernel
 //! ([`solidcore::nurbs::srf_rebuild::refit`]), so the kernel's certified bound
@@ -540,7 +543,7 @@ pub fn edit_faces_with(
         for knots in &p.knots {
             if knots_fixup_would_move(knots, EFF_ZERO_PARAM).is_some() {
                 return Err(EditRefusal::Argument(
-                    "knots closer than the kernel's zero for parameters (ask for fewer spans)",
+                    "knots closer than the kernel's zero for parameters (ask for fewer spans, or a knot farther from its neighbours)",
                 ));
             }
         }
