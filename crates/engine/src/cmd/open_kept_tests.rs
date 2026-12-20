@@ -230,3 +230,44 @@ fn a_design_saved_with_a_hole_to_a_point_near_a_face_keeps_its_saved_hole_and_sa
     assert!((volumes(&window)[0].1 - kept).abs() < 1e-6, "kept as saved");
     crate::wait_for_kept_designs();
 }
+
+/// #6307: a design saved before the double mirror kept each hole's depth holds two 12 mm holes
+/// (a hole and its earlier mirror, mirrored across the same plane, drilled each other's bore
+/// again) in its saved model. This build makes them 6 mm. The Mirrors replay a Hole, so their
+/// fingerprints carry `copy_hole_salt` and the old ones no longer match: the design is rebuilt
+/// here, shows the 6 mm holes (72000 - 48 pi), and Undo shows the same.
+#[test]
+fn a_design_saved_with_the_double_mirror_of_a_hole_shows_the_corrected_depth() {
+    let dir = tempfile::tempdir().unwrap();
+    let block = 72000.0;
+    let mut this_build = Session::default();
+    this_build.execute("solid.box", &json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20})).unwrap();
+    this_build.execute("solid.hole", &json!({"position": [10, 10, 20], "diameter": 4, "depth": 6})).unwrap();
+    this_build.execute("solid.mirror", &json!({"features": ["Hole1"], "plane": "YZ"})).unwrap();
+    this_build.execute("solid.mirror", &json!({"features": ["Hole1", "Mirror1"], "plane": "YZ"})).unwrap();
+    // The older build drilled the two holes 12 mm deep.
+    let mut older = Session::default();
+    older.execute("solid.box", &json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20})).unwrap();
+    older.execute("solid.hole", &json!({"position": [10, 10, 20], "diameter": 4, "depth": 12})).unwrap();
+    older.execute("solid.hole", &json!({"position": [-10, 10, 20], "diameter": 4, "depth": 12})).unwrap();
+    let (kept, made) = (volumes(&older)[0].1, volumes(&this_build)[0].1);
+    assert!((block - kept - 2.0 * std::f64::consts::PI * 4.0 * 12.0).abs() < 1e-6, "the saved holes are 12 mm: {kept}");
+    assert!((block - made - 2.0 * std::f64::consts::PI * 4.0 * 6.0).abs() < 1e-6, "this build's holes are 6 mm: {made}");
+
+    let mut saved = this_build.model.saved(&this_build.doc).unwrap();
+    saved.bodies = older.model.saved(&older.doc).unwrap().bodies;
+    // The fingerprints the Mirrors had before the salt.
+    let salt = format!("{:016x}", solidcraft_doc::copy_hole_salt());
+    let salt = u64::from_str_radix(&salt, 16).unwrap();
+    for feature in saved.records["features"].as_array_mut().unwrap().iter_mut().rev().take(2) {
+        let now = u64::from_str_radix(feature["fingerprint"].as_str().unwrap(), 16).unwrap();
+        feature["fingerprint"] = json!(format!("{:016x}", now ^ salt));
+    }
+    let path = with_stale_model(dir.path(), "double-mirror.sc", &this_build.doc, &saved);
+
+    let mut opened = Session::default();
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert!(opened.model.recomputed > 0, "the Mirrors are evaluated here");
+    assert!((volumes(&opened)[0].1 - made).abs() < 1e-6, "open shows the 6 mm holes: {:?}", volumes(&opened));
+    crate::wait_for_kept_designs();
+}

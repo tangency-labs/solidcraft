@@ -5870,7 +5870,34 @@ fn chain_fingerprint(
     // A mirror reflects its sources through `transform_matrix`, which no result number covers.
     // One whose source bodies hold a torus face now keeps that face a torus (#26246), so a saved
     // one rebuilds once. A mirror of bodies without a torus keeps the key it had.
-    if !rolled_back && !f.suppressed && st.is_some_and(|st| mirror_source_holds_torus(doc, f, st)) { fp ^ mirror_torus_salt() } else { fp }
+    let mut fp =
+        if !rolled_back && !f.suppressed && st.is_some_and(|st| mirror_source_holds_torus(doc, f, st)) { fp ^ mirror_torus_salt() } else { fp };
+    // A Pattern or Mirror that replays a Hole starts a copy that lands in the hole's own bore on
+    // the floor (#6307), which no result number covers: a saved one rebuilds once.
+    if !rolled_back && !f.suppressed && copy_replays_hole(doc, f) {
+        fp ^= copy_hole_salt();
+    }
+    fp
+}
+
+/// The salt a Pattern or Mirror that replays a Hole adds to its fingerprint (a saved model's old
+/// fingerprint is the new one XOR this; a test of a saved design reads it).
+#[doc(hidden)]
+pub fn copy_hole_salt() -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "copy-hole-own-bore-6307".hash(&mut h);
+    h.finish()
+}
+
+/// Whether `f` is a Pattern or Mirror of features, one of whose replayed sources (nested copies
+/// included) is a Hole.
+fn copy_replays_hole(doc: &Document, f: &Feature) -> bool {
+    let features = match &f.kind {
+        FeatureKind::Pattern { features, bodies, components, .. } if bodies.is_empty() && components.is_empty() => features,
+        FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => features,
+        _ => return false,
+    };
+    replayed_sources(doc, features).iter().any(|g| matches!(g.kind, FeatureKind::Hole { .. }))
 }
 
 /// The salt a mirror of a torus face adds to its fingerprint (a saved model's old fingerprint is
