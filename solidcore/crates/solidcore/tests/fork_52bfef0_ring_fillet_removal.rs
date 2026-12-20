@@ -161,14 +161,12 @@ fn ring_fillet_is_removed_on_a_body_its_caller_names() {
     assert_plate_and_boss(&mut k, &mut b);
 }
 
-/// T-7756: the boss's wall with its seam turned a quarter turn after the foot was rounded (as a
-/// fillet at a pipe's other end rebuilds its wall): the wall's new seam meets the round's lower
-/// rail away from the round's own seam and splits it in two, one arc from (30, 30) round to
-/// (40, 20) and one back. The removal joins the two arcs once the round has gone and gives
-/// the plate and the boss back, 24000 + 1000 pi, eight faces, check clean, as for the rail
-/// in one piece.
-#[test]
-fn ring_fillet_is_removed_when_its_rail_is_split_at_the_walls_seam() {
+/// T-7756: the boss's wall with its seam turned `quarters` quarter turns (exact axes) after the
+/// foot was rounded (as a fillet at a pipe's other end rebuilds its wall): the wall's new seam
+/// meets the round's lower rail away from the round's own seam and splits it in two arcs. The
+/// removal joins the two arcs once the round has gone and gives the plate and the boss back,
+/// 24000 + 1000 pi, eight faces, check clean, as for the rail in one piece.
+fn remove_round_with_wall_seam_turned(quarters: u32) {
     let mut k = Kernel::default();
     let mut b = boss_with_foot_round(&mut k);
     let f = round(&b);
@@ -190,7 +188,13 @@ fn ring_fillet_is_removed_when_its_rail_is_split_at_the_walls_seam() {
         panic!("the wall is a cylinder");
     };
     let from = *cone.rev().position();
-    let x = from.y_axis();
+    let (ex, ey) = (from.x_axis(), from.y_axis());
+    let x = match quarters % 4 {
+        1 => ey,
+        2 => -ex,
+        3 => -ey,
+        _ => panic!("a turn off the seam"),
+    };
     let to = Axis2Placement::new(from.origin(), x, from.z_axis().cross(x));
     let mut turned = surface.clone();
     turned
@@ -217,6 +221,24 @@ fn ring_fillet_is_removed_when_its_rail_is_split_at_the_walls_seam() {
 
     delete_fillet_face(&mut k, &mut b, f, None).unwrap();
     assert_plate_and_boss(&mut k, &mut b);
+}
+
+#[test]
+fn ring_fillet_is_removed_when_its_rail_is_split_at_the_walls_seam() {
+    remove_round_with_wall_seam_turned(1);
+}
+
+/// A half turn: the joined rail starts opposite the other rail's start, so their middles are
+/// half a turn apart and their tangents there point opposite ways though the rails run the
+/// same way round. The rails' directions are compared across from each other.
+#[test]
+fn ring_fillet_is_removed_when_its_rail_is_split_half_a_turn_round() {
+    remove_round_with_wall_seam_turned(2);
+}
+
+#[test]
+fn ring_fillet_is_removed_when_its_rail_is_split_three_quarters_round() {
+    remove_round_with_wall_seam_turned(3);
 }
 
 /// The one closed edge whose vertex lies at this radius and height.
