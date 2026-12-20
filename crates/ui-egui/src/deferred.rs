@@ -25,6 +25,16 @@ use serde_json::Value;
 
 use crate::SolveApp;
 
+/// The web app's worker that evaluates history commands ahead of the page
+/// ([`solidcraft_engine::browser_ahead`]): the browser's stand-in for the desktop's thread.
+#[cfg(target_arch = "wasm32")]
+pub trait BrowserAheadHost {
+    /// Send a [`solidcraft_engine::browser_ahead::request`]; what the worker evaluated arrives on
+    /// `done` (`None` when it could not answer: the page then evaluates the command itself).
+    /// False when it could not be sent.
+    fn submit_ahead(&self, request: Vec<u8>, done: std::sync::mpsc::Sender<Option<solidcraft_engine::Evaluated>>) -> bool;
+}
+
 /// A command computing off the window thread.
 pub struct Deferred {
     done: std::sync::mpsc::Receiver<Option<solidcraft_engine::Evaluated>>,
@@ -213,8 +223,7 @@ impl DocJobs {
 
 /// How a command asked to run off the window thread goes.
 enum Start {
-    /// It computes off the window thread (never in the browser build, which has one thread).
-    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
+    /// It computes off the window thread (in the browser, in the web app's worker).
     Later(Deferred),
     /// It runs now, with what was evaluated for it ahead (if anything).
     Now(Option<solidcraft_engine::Evaluated>, Option<std::sync::Arc<solidcraft_engine::doc::KeptResults>>),
@@ -644,8 +653,39 @@ impl SolveApp {
         })
     }
 
+    /// The browser has no threads: the web app's worker evaluates the command ahead instead
+    /// ([`BrowserAheadHost`]), from the document as it is now, or, for undo and redo, the one
+    /// their step goes back to (the worker keeps no undo history). The page draws meanwhile, then
+    /// runs the command taking what came back. Without the worker, or when the request can't be
+    /// made, it just runs.
     #[cfg(target_arch = "wasm32")]
-    fn begin_deferred(&self, _id: &str, _params: &Value, _serial: u64) -> Start {
-        Start::Now(None, None)
+    fn begin_deferred(&self, id: &str, params: &Value, serial: u64) -> Start {
+        let Some(host) = self.browser_ahead.as_ref() else { return Start::Now(None, None) };
+        if self.file_load_holds() || self.file_picker.is_some() {
+            return Start::Now(None, None);
+        }
+        let command = (id.to_string(), params.clone());
+        let (start, commands) = match id {
+            "edit.undo" => (self.session.undo.last().map(|step| step.doc.clone()), Vec::new()),
+            "edit.redo" => (self.session.redo.last().map(|step| step.doc.clone()), Vec::new()),
+            _ => (Some(self.session.doc.clone()), vec![command.clone()]),
+        };
+        let Some(request) = start.and_then(|doc| solidcraft_engine::browser_ahead::request(&doc, &commands).ok()) else {
+            return Start::Now(None, None);
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        if !host.submit_ahead(request, tx) {
+            return Start::Now(None, None);
+        }
+        Start::Later(Deferred {
+            done: rx,
+            evaluated: None,
+            started: crate::now_ms(),
+            command,
+            revision: self.session.revision,
+            progress: Default::default(),
+            serial,
+            kept: None,
+        })
     }
 }

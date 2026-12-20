@@ -466,12 +466,23 @@ fn cut_at_crossings_refusing_touch(
                 Vec::new()
             };
             for solution in solutions.as_slice() {
-                // a single touch at a shared vertex is the loop's own corner; a run along
-                // from it still goes on to the refusal below
-                if !shared.is_empty() && solution.solution_type == SolutionType::SingleValue {
-                    let e_a = edge_of(b, *at(edgeuses, aa)?)?;
-                    let p = edge_curve(b, e_a)?.evaluate_point(kernel, solution.start.param(0)?)?;
-                    if shared.iter().any(|v| p.distance(*v) <= tol_3d) {
+                // a single touch at a shared vertex is the loop's own corner, found as a
+                // point or as a run no longer than the tolerance about it; a run along from
+                // it still goes on to the refusal below
+                if !shared.is_empty() {
+                    let curve = edge_curve(b, edge_of(b, *at(edgeuses, aa)?)?)?;
+                    let mut reach = vec![curve.evaluate_point(kernel, solution.start.param(0)?)?];
+                    if solution.solution_type != SolutionType::SingleValue {
+                        // (its middle too: two closed edges that run along one another
+                        // all the way start and end at their vertex)
+                        let (t0, t1) = (solution.start.param(0)?, solution.end.param(0)?);
+                        reach.push(curve.evaluate_point(kernel, 0.5 * (t0 + t1))?);
+                        reach.push(curve.evaluate_point(kernel, t1)?);
+                    }
+                    if shared
+                        .iter()
+                        .any(|v| reach.iter().all(|p| p.distance(*v) <= tol_3d))
+                    {
                         continue;
                     }
                 }

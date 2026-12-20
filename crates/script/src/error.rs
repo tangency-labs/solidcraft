@@ -113,6 +113,8 @@ pub enum ProfileError {
     TooManyArguments { name: String, arity: usize },
     /// The same name and arity added twice.
     DuplicateFunction { name: String, arity: usize },
+    /// A TypeScript prelude that doesn't strip to JavaScript.
+    Prelude { file: String, line: usize, column: usize, message: String },
 }
 
 impl std::fmt::Display for ProfileError {
@@ -130,6 +132,9 @@ impl std::fmt::Display for ProfileError {
                 write!(f, "the host function `{name}` takes {arity} arguments; the most is {} (pass a map instead)", crate::MAX_HOST_ARITY)
             }
             ProfileError::DuplicateFunction { name, arity } => write!(f, "the host function `{name}` with {arity} arguments is added twice"),
+            ProfileError::Prelude { file, line, column, message } => {
+                write!(f, "the prelude {file} is not erasable TypeScript at line {line}, column {column}: {message}")
+            }
         }
     }
 }
