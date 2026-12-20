@@ -3587,7 +3587,7 @@ fn offload_background_chat_control(
 fn finish_background_break_link_job(
     slot: &mut crate::documents::DocSlot,
     bg: &mut crate::control::BackgroundContext<'_>,
-    mut shared_chat: Option<&mut crate::agent_chat::AgentChat>,
+    shared_chat: Option<&mut crate::agent_chat::AgentChat>,
     frame_watch: Option<&crate::frame_watch::Watch>,
     job: ControlJob,
     quality: solidcraft_engine::doc::display_quality::DisplayQuality,
@@ -5199,19 +5199,19 @@ mod tests {
         assert!(reply.try_recv().is_err());
 
         worker_done(&mut h.app);
-        let recomputed_before = h.app.session.model.recomputed;
         h.app.poll_control_jobs(&h.ctx);
+        let accepted_recomputed = h.app.session.model.recomputed;
 
         let beside = reply.try_recv().expect("answered once worker completed");
         assert_eq!(beside["ok"], true, "{beside}");
         assert_eq!(beside["result"]["history"], true, "relative linked history brought in: {beside}");
         assert!(beside["result"]["features"].as_array().is_some_and(|f| f.len() >= 2), "imported box + cylinder history: {beside}");
-        assert_eq!(h.app.session.model.recomputed, recomputed_before, "window thread recomputed zero features");
         assert!(h.app.session.doc.links.is_empty(), "link removed");
         assert!(h.app.session.is_dirty(), "session marked dirty");
         assert!(h.app.session.doc_revision() > original_gen, "doc_generation incremented");
         assert_eq!(h.app.session.undo.len(), original_undo + 1, "one undo step recorded");
         assert_eq!(h.app.session.world_state().unwrap().bodies.len(), original_bodies, "geometry body count preserved");
+        assert_eq!(h.app.session.model.recomputed, accepted_recomputed, "world_state reuses the worker's evaluated model");
         let off_thread_doc = h.app.session.doc.clone();
         let off_thread_undo_len = h.app.session.undo.len();
 
@@ -5226,10 +5226,16 @@ mod tests {
         twin.app.apply_off_thread = None;
         twin.app.run("doc.open", json!({"path": asm_path})).unwrap();
         twin.app.session.settle_feature_checks(true);
+        let twin_recomputed_before = twin.app.session.model.recomputed;
         let (req, at_once) = ControlRequest::new("engine.execute", request);
         assert!(req.ticket.take());
         let req = twin.app.offload_control_into(&twin.ctx, req, JobTarget::App).expect("runs synchronously");
         twin.app.run_control(&twin.ctx, req);
+        assert_eq!(
+            accepted_recomputed,
+            twin.app.session.model.recomputed - twin_recomputed_before,
+            "features evaluated once on the worker, never re-evaluated on the window thread"
+        );
         let here = at_once.try_recv().expect("answered synchronously");
         assert_eq!(untimed(&beside), untimed(&here));
         assert!(*off_thread_doc == *twin.app.session.doc, "off-thread doc matches synchronous run");
