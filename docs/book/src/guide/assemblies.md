@@ -224,6 +224,13 @@ with the motion axis along that edge. A revolute joint turns about the picked ed
 moves along it. Round edges use their circle's centre and normal. Existing saved joint origins
 keep their axes.
 
+The Browser lists named joint origins under **Joints**, even before you create a joint.
+Click the eye beside an origin to hide its marker. The folder eye hides all the markers
+and remembers the individual choices. To remove an origin, select its row and press **Delete**.
+Scripts hide one with `browser.visibility {"joints": [{"origin": "Hinge seat"}], "visible": false}`
+and select it with `select.set {"items": [{"type": "joint_origin", "name": "Hinge seat"}]}`. A
+plain name in `joints` means the joint of that name first, and the origin when no joint has it.
+
 A joint origin picked on a part inside a sub-assembly that is placed more than once stays on the
 copy it was picked on. A joint at it holds or moves that copy as a whole, since every copy shares
 the part inside. Scripts give the copy with `"path"`: the occurrence ids from the root down to the
@@ -311,8 +318,8 @@ two nearest points; a contact sharing less than `min_volume` is listed here at 0
 `unchecked`) and `unchecked` (pairs whose overlap could not be worked out, with the reason and
 the non-boolean minimum `distance_mm` when computable).
 `against` limits the check to pairs with one
-body in `bodies` and the other in `against` (one body in `bodies` with no `against` makes no pair,
-and the reply's `note` says so), and `skip_within` leaves out pairs inside one
+body in `bodies` and the other in `against` (a call that leaves no pair, such as one body in `bodies`
+with no `against`, checks nothing, and the reply's `note` says so; `inspect.interference` does the same), and `skip_within` leaves out pairs inside one
 occurrence (`"occurrence"`) or one placed component, its subcomponents included
 (`"component"`): the parts of a bought component that touch by design. Distances are measured on
 the exact faces and edges; the meshes only rule out pairs that are too far apart, and the pairs
