@@ -154,6 +154,7 @@ pub use point_cloud::MAX_POINT_CLOUD_BYTES;
 pub use point_cloud::is_ply_path;
 pub use point_cloud::is_point_cloud_path;
 pub use point_cloud::read_point_cloud;
+pub mod processes;
 pub mod safe_write;
 pub mod safe_zip;
 pub mod sdf;

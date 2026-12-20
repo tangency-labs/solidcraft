@@ -136,6 +136,10 @@ pub struct ExportStepParams {
     /// Per-export names by placed body and persistent face reference. Each name can appear on several faces.
     #[serde(default)]
     pub face_names: solidcraft_io::StepFaceNames,
+    /// Use the names of saved face-only selections as STEP face names in a flat export.
+    /// Default: false. A face cannot have two different names.
+    #[serde(default)]
+    pub named_selections: Option<bool>,
     /// The file to write.
     pub path: String,
     /// Name every exported face that `face_names` leaves out by its persistent name, the one
@@ -177,7 +181,8 @@ pub struct PmiWritten {
     pub tolerances: usize,
     /// Dimensions written, with their ± tolerances.
     pub dimensions: usize,
-    /// Each datum, frame or dimension not written, with why.
+    /// Each datum, frame or dimension not written, with why, and one line with how many notes
+    /// were left out (notes are not written to STEP).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_written: Vec<String>,
 }

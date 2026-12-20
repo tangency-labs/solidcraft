@@ -183,12 +183,12 @@ mod modelling;
 #[cfg(feature = "solidcore")]
 pub use modelling::{
     boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cylinder, delete_faces,
-    delete_faces_grown, draft, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet, fillet_each,
-    fillet_removing, fillet_setback, loft, loft_regions, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails,
-    mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides,
-    shell, sphere, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map,
-    sweep, sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus, transform_face,
-    trim_keep, union_all, wedge,
+    delete_faces_grown, draft, draft_faces, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet,
+    fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails,
+    loft_with_rails, mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole,
+    revolve_whole_sides, shell, sphere, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed,
+    split_faces_with_map, sweep, sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus,
+    transform_face, trim_keep, union_all, wedge,
 };
 
 /// The cosine between two directions and whether two agree within a cosine (cad-geom's), in every
@@ -231,7 +231,7 @@ pub use solidcraft_kernel_api::op_values::{
     MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge, MorphMapMode, MorphOptions,
     MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PatchReport, PatchSpec, PrismSection, RadiusSpline, RebuiltFace, RefusedFace,
     RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftSection, Straight, StraightBy,
-    SurfSpec, SurfaceKind, Taper, ToleranceHeal, UntrimHoles,
+    SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper, ToleranceHeal, UntrimHoles,
 };
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
@@ -240,7 +240,8 @@ pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
-    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, RailFit, SweepOrientation, TrimKeep,
+    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, OffsetCause, OffsetCorners,
+    OffsetKeptApart, RailFit, SweepOrientation, TrimKeep,
 };
 /// What a body's check found, kernel-api's, in every build.
 pub use solidcraft_kernel_api::{Checked, NotChecked};
@@ -404,6 +405,9 @@ pub mod surfaces;
 pub mod tessellate;
 pub mod threads;
 pub mod topology;
+/// T-splines: cages built, read, split and merged, and their sheets, by the kernel that runs the
+/// call.
+pub mod tspline;
 pub mod validity;
 
 pub use axes::{

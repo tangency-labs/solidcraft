@@ -378,6 +378,17 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Tests: wait for the combined preview (see [`super::wait_for_workers`]).
+pub(super) fn wait_for_worker(app: &mut SolveApp) {
+    if let Some(pending) = app.forms_prototype.combination.pending.as_mut() {
+        super::wait_for_answer(&mut pending.done);
+    }
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn in_flight(app: &SolveApp) -> bool {
+    app.forms_prototype.combination.pending.is_some()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
