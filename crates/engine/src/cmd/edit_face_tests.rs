@@ -348,6 +348,45 @@ fn form_mode_edits_a_face_of_a_moved_and_turned_occurrence() {
     assert!((volume(&s, "Other") - 1000.0).abs() < 1e-9, "the root body is unchanged");
 }
 
+/// Edit Face in Form mode on the second placement of a part placed twice, the copy 30 mm along X:
+/// opened at the copy's top (named, and again unnamed), the cage lies on the copy's top (x 30 to
+/// 40), not on the first placement's; its points raised 2 and Finish edits the part (1200 mm^3 in
+/// both placements).
+#[test]
+fn form_mode_places_the_cage_on_the_placement_picked() {
+    for named in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.copy", json!({"component": "Part", "translate": [30, 0, 0]}));
+        let copy = "Box (Part:2)";
+        let mut p = json!({"face": [35, 5, 10], "freeform": true});
+        if named {
+            p["body"] = json!(copy);
+        }
+        let opened = run(&mut s, "form.edit_face", p);
+        let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+        assert!(!points.is_empty());
+        assert!(
+            points.iter().all(|p| (30.0 - 1e-9..=40.0 + 1e-9).contains(&p[0]) && (p[2] - 10.0).abs() < 1e-9),
+            "named={named}: the cage is on the copy's top: {points:?}"
+        );
+        for x in [30.0, 40.0] {
+            assert!(points.iter().any(|p| (p[0] - x).abs() < 1e-9), "named={named}: a cage point at x {x}: {points:?}");
+        }
+        let ids: Vec<usize> = (0..points.len()).collect();
+        let raised: Vec<[f64; 3]> = points.iter().map(|p| [p[0], p[1], p[2] + 2.0]).collect();
+        run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": raised}));
+        run(&mut s, "form.prototype.commit", json!({}));
+        assert!(s.forms_prototype.is_none(), "Finish closes the Form");
+        for body in ["Box", copy] {
+            let v = volume(&s, body);
+            assert!((v - 1200.0).abs() <= 1e-6 * 1200.0, "named={named} {body}: {v}");
+        }
+    }
+}
+
 /// A cylinder's side in Form mode: its seam twins are one cage point each, so the cage closes
 /// round; the top row's points dragged out from the axis by half the radius make the frustum
 /// (pi h (r^2 + r R + R^2) / 3), the cap following.

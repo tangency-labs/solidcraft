@@ -152,11 +152,16 @@ fn open_in_form(s: &mut Session, p: &Value) -> Result<Value> {
     let freeform = p.get("freeform").and_then(Value::as_bool).unwrap_or(false);
     let ((model_name, at, mb, fi), shown) = picked_face(s, cmd, body, &face)?;
     needs_freeform(cmd, &mb, fi, freeform)?;
-    // The cage is the net in the body's own frame, placed where the body is shown (its
-    // occurrence's placement), so it is drawn on the shown face.
+    // The cage is the net in the body's own frame, placed where the body is shown, so it is drawn
+    // on the shown face: the frame the viewport pick was taken into (the placement picked, which
+    // for a part placed more than once is not always the first), else the placed body's frame.
+    let picked = match &face {
+        RebuildFace::Point(seen) => crate::frames::picked_frame(*seen),
+        RebuildFace::Name(_) => None,
+    };
     let frames = s.body_frames();
-    let frame = match frames.iter().find(|(w, _, _)| *w == shown) {
-        Some((_, _, m)) => crate::doc::forms::Placement::from_matrix(m)
+    let frame = match picked.or_else(|| frames.iter().find(|(w, _, _)| *w == shown).map(|(_, _, m)| *m)) {
+        Some(m) => crate::doc::forms::Placement::from_matrix(&m)
             .map_err(|_| bad(cmd, "the face's body is placed mirrored or scaled: edit it with surface.edit_face's moves instead"))?,
         None => crate::doc::forms::Placement::default(),
     };
