@@ -381,7 +381,9 @@ fn decode_csv_group_path(raw: &str, max_segments: usize) -> Result<Vec<String>> 
 
 fn parse_csv_import(text: &str) -> Result<CanonicalParameterImport> {
     let mut records = crate::params::split_csv(text, '\n');
-    let header = crate::params::csv_fields(records.next().unwrap_or_default())?;
+    let header_line = records.next().unwrap_or_default();
+    let separator = crate::csv::separator(header_line);
+    let header = crate::params::csv_fields(header_line, separator)?;
     let col = |n: &str| header.iter().position(|h| h.trim().eq_ignore_ascii_case(n));
     let (Some(ni), Some(ei)) = (col("name"), col("expression").or_else(|| col("value"))) else {
         return Err(DocError::Invalid("the CSV needs `name` and `expression` columns".into()));
@@ -391,7 +393,7 @@ fn parse_csv_import(text: &str) -> Result<CanonicalParameterImport> {
     let mut explicit_groups = Vec::new();
     let mut seen_groups = BTreeSet::<Vec<String>>::new();
     for record in records.filter(|r| !r.trim().is_empty()).take(MAX_PARAMS * 2 + 1) {
-        let c = crate::params::csv_fields(record)?;
+        let c = crate::params::csv_fields(record, separator)?;
         let get = |i: Option<usize>| i.and_then(|idx| c.get(idx)).map(|s| s.trim().to_string());
         let kind = get(ki).map(|s| s.to_ascii_lowercase()).unwrap_or_default();
         if kind == "group" {

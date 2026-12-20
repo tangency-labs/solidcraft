@@ -3093,8 +3093,8 @@ pub(crate) fn split_csv(text: &str, separator: char) -> impl Iterator<Item = &st
     })
 }
 
-pub(crate) fn csv_fields(record: &str) -> Result<Vec<String>> {
-    split_csv(record, ',')
+pub(crate) fn csv_fields(record: &str, separator: char) -> Result<Vec<String>> {
+    split_csv(record, separator)
         .map(|raw| {
             // `unguard` takes off the `'` an export put before a value a spreadsheet would run.
             let field = raw.trim();
