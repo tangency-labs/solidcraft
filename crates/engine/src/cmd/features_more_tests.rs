@@ -3175,8 +3175,9 @@ fn a_loft_to_a_point_through_sections_makes_one_wall_per_drawn_curve() {
     assert!(to_point.validity().is_empty(), "{:?}", to_point.validity());
     // the plain loft's walls and its two caps; the loft to the point's walls and its base
     let (walls, plain) = (faces("ToPoint") - 1, faces("Between") - 2);
-    assert_eq!(walls, plain, "walls of the loft to the point against the plain loft's");
-    assert!(walls < 5, "each of the spline's five spans made a wall of its own: {walls}");
+    // each section is one drawn curve, so each loft has one wall (#34991 review)
+    assert_eq!(plain, 1, "walls of the plain loft");
+    assert_eq!(walls, 1, "walls of the loft to the point; five would be one per span of the spline");
     let pyramid = &st.body("PyramidDown").unwrap().body;
     assert!(pyramid.validity().is_empty(), "{:?}", pyramid.validity());
     let got = solidcraft_kernel::measure(pyramid).unwrap().volume;
