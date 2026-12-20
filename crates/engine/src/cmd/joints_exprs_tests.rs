@@ -606,19 +606,23 @@ fn joint_value_frames_of_one_drag_are_one_undo_step() {
         run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 5 + i, "continuous": true, "frame": true, "quiet": true}));
     }
     assert_eq!(s.undo.len(), undo + 1, "one step for the whole drag");
-    run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 54, "continuous": true, "quiet": true}));
+    // Any command without `frame` is the release.
+    total_volume(&mut s);
+    assert_eq!(s.undo.len(), undo + 1, "the release adds no step");
     assert_ne!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "the drag moved the joint");
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "one undo is the design before the drag");
     assert_eq!((s.undo.len(), &s.design_revision), (undo, &revision));
 }
 
-/// A refused circular command re-evaluates once, for the restore, not again for the design it
-/// built before it was refused.
+/// A refused circular command evaluates for its own refresh and for the restore, and not again
+/// for the design it built before it was refused.
 #[test]
 fn joint_value_refused_loop_evaluates_once_for_the_restore() {
     let mut s = pier_on_the_rocker();
     let before = s.evaluations;
     failure(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
-    assert_eq!(s.evaluations, before + 1, "only the restore evaluates");
+    // The command's own refresh evaluates once, and the restore once: no third for the design
+    // the command built before it was refused.
+    assert_eq!(s.evaluations, before + 2, "the command and the restore, no more");
 }
