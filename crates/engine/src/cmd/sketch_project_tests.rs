@@ -86,25 +86,37 @@ fn sketch_on_another_parts_plane(paste: bool) {
     let profile = run(&mut s, "sketch.create", json!({"plane":"Guide", "name":"Profile", "flip":paste}))["sketch"].as_u64().unwrap();
     run(&mut s, "sketch.circle.center", json!({"center":[4,6], "radius":1}));
     run(&mut s, "sketch.finish", json!({}));
-    let root = if paste {
-        run(&mut s, "timeline.copy", json!({"features":[profile]}));
-        let copy = run(&mut s, "timeline.paste", json!({"component":"root"}))["pasted"][0]["id"].as_u64().unwrap();
-        // A deliberate translation still moves a copy off its plane and survives a further copy.
-        let shifted = run(&mut s, "timeline.paste", json!({"component":"root", "translate":[0,0,10]}))["pasted"][0]["id"].as_u64().unwrap();
-        run(&mut s, "timeline.copy", json!({"features":[shifted]}));
-        let repeated = run(&mut s, "timeline.paste", json!({"component":"root"}))["pasted"][0]["id"].as_u64().unwrap();
-        for id in [shifted, repeated] {
-            let z = s.model.state().sketch(id).unwrap().plane.origin.z;
-            assert!((z - 15.).abs() < 1e-6, "translated copy at z={z}");
-        }
-        copy
-    } else {
-        run(&mut s, "component.move_features", json!({"features":[profile], "component":"root"}));
-        profile
+    let copy = |s: &mut Session, id: u64, params: Value| {
+        run(s, "timeline.copy", json!({"features":[id]}));
+        run(s, "timeline.paste", params)["pasted"][0]["id"].as_u64().unwrap()
     };
+    let transfer = |s: &mut Session, id: u64| {
+        if paste {
+            copy(s, id, json!({"component":"root"}))
+        } else {
+            run(s, "component.move_features", json!({"features":[id], "component":"root"}));
+            id
+        }
+    };
+    // A translation requested before, during or after transfer stays separate from the capture.
+    let in_part = copy(&mut s, profile, json!({"component":"Part", "translate":[2,3,10]}));
+    let direct = copy(&mut s, profile, json!({"component":"root", "translate":[2,3,10]}));
+    s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let earlier = transfer(&mut s, in_part);
+    let root = transfer(&mut s, profile);
+    let later = copy(&mut s, root, json!({"component":"root", "translate":[2,3,10]}));
+    let repeated = copy(&mut s, direct, json!({"component":"root"}));
+    let check_copies = |s: &Session, z: f64| {
+        for id in [earlier, direct, later, repeated] {
+            let origin = s.model.state().sketch(id).unwrap().plane.origin;
+            assert!(origin.dist(cad_values::Vec3::new(2., 3., z)) < 1e-6, "translated sketch {id} at {origin:?}");
+        }
+    };
+    check_copies(&s, 15.);
     run(&mut s, "occurrence.move", json!({"occurrence":"Source", "translate":[0,0,10], "capture":true}));
     run(&mut s, "timeline.edit", json!({"feature":"Guide", "set":{"plane.distance":"8"}}));
     let check = |s: &Session| {
+        check_copies(s, 28.);
         let state = s.model.state();
         // In the root the plane moves with Source. In Part only the plane's own offset changes.
         let z = state.sketch(root).unwrap().plane.origin.z;
@@ -116,6 +128,8 @@ fn sketch_on_another_parts_plane(paste: bool) {
     };
     check(&s);
     check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+    run(&mut s, "sketch.redefine", json!({"sketch":repeated, "plane":"XY"}));
+    assert_eq!(s.model.state().sketch(repeated).unwrap().plane.origin, cad_values::Vec3::ZERO);
 }
 
 #[test]
