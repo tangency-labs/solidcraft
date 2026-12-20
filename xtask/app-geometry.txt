@@ -2506,6 +2506,7 @@ crates/ui-egui/src/tool_form/accessory.rs:show components=1
 crates/ui-egui/src/tool_form/catalog.rs:show components=1
 crates/ui-egui/src/tool_form/palette.rs:show components=2
 crates/ui-egui/src/tool_form/sketch_controls.rs:vertical_glyph components=1
+crates/ui-egui/src/tool_form/weld.rs:reference_line normalized=1
 crates/ui-egui/src/tool_form/weld.rs:size components=1
 crates/ui-egui/src/tool_form/weld.rs:spot_looks components=1
 crates/ui-egui/src/tools.rs:edge_center_outline dot=1,normalized=1
@@ -2581,7 +2582,6 @@ crates/ui-egui/src/weld_figures.rs:Drawing::mitre components=1
 crates/ui-egui/src/weld_figures.rs:arc components=2
 crates/ui-egui/src/weld_panel/symbol.rs:add_arrow components=9,sqrt=1
 crates/ui-egui/src/weld_panel/symbol.rs:paint components=1
-crates/ui-egui/src/weld_panel/symbol_form.rs:reference_line normalized=1
 crates/ui-egui/src/weld_panel_sections.rs:symbol_window components=1
 crates/ui-egui/src/weld_symbol_paint.rs:placed components=1
 crates/ui-egui/src/weld_symbol_paint.rs:shapes components=1
