@@ -16,6 +16,7 @@
 //! curvature. Open spline spans supply these derivatives directly, including at corners.
 //! Other supports and interior knots use the five-point stencils on the support.
 
+use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
@@ -29,20 +30,7 @@ pub use crate::continuity_order::Continuity;
 use crate::surfaces::Chain;
 use crate::{KernelError, Result};
 
-/// One station of a boundary: where the bridge starts, the direction it leaves in, and what the
-/// support surface does there along that direction.
-#[derive(Clone, Copy, Debug)]
-pub struct Frame {
-    /// The point on the boundary.
-    pub p: Vec3,
-    /// Unit direction the bridge leaves *towards the other boundary*, in the tangent plane of
-    /// the support surface at `p`.
-    pub leave: Vec3,
-    /// The support surface's curvature vector along `leave` (zero on a plane).
-    pub bend: Vec3,
-    /// The arclength derivative of `bend` along `leave` (zero on a plane).
-    pub bend_change: Vec3,
-}
+pub use solidcraft_kernel_api::op_values::Frame;
 
 /// The edges of `body` picked by points on them, chained: each runs on from the last, and the
 /// chain may close. Each is an edge of the body's record (its index) with whether the chain runs
@@ -630,7 +618,7 @@ fn third_derivative(d1: Vec3, d2: Vec3, target: Vec3) -> Result<Vec3> {
     let tp = d2 * (1.0 / sigma) - d1 * (d1.dot(d2) / (sigma * sigma * sigma));
     let nn = d2 - t * d2.dot(t);
     let r = tp * (-d2.dot(t)) - t * d2.dot(tp);
-    let x = (target * (sigma.powi(5)) - r * (sigma * sigma) + nn * (2.0 * d1.dot(d2))) * (1.0 / (sigma * sigma));
+    let x = (target * (sigma.det_powi(5)) - r * (sigma * sigma) + nn * (2.0 * d1.dot(d2))) * (1.0 / (sigma * sigma));
     if !x.is_finite() {
         return Err(KernelError::Failed("bridge: the curvature condition is not finite".into()));
     }

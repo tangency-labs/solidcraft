@@ -22,6 +22,7 @@
 //! Deviations: none (no upstream counterpart). No recursion.
 
 use super::{Anchor, Bend, Rigid2};
+use cad_geom::det::DetMath;
 use cad_values::Vec2;
 use cad_values::{Loop2, Seg2};
 use solidcraft_kernel::affine::loop_holds;
@@ -74,7 +75,7 @@ const MIN_HALF_SINE: f64 = 1e-3;
 /// wholly outside the panel the slit still parts the flat flanges by its gap-length end.
 #[must_use]
 pub fn inside_corner_depth(radius: f64, thickness: f64, angle: f64, offset: f64) -> f64 {
-    ((radius + thickness) * (angle / 2.0).tan() + thickness - offset).max(0.0)
+    ((radius + thickness) * (angle / 2.0).det_tan() + thickness - offset).max(0.0)
 }
 
 /// The slit that parts two flanges at an inside corner of a panel (#11903): where two straight
@@ -479,6 +480,7 @@ mod tests {
             ends: ZoneEnds { near: (0.0, length), far: (0.0, length) },
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
+            k_factor: None,
         };
         let (b10, (t, k, gap)) = (bend(10.0), (1.0, 0.44, 0.5));
         // The hole's corner at (0, 0): one wall's line along its bottom edge from it, the other's
@@ -515,6 +517,7 @@ mod tests {
             ends: ZoneEnds { near: (0.0, length), far: (0.0, length) },
             tails: (Tail::Keep, Tail::Keep),
             relief: (Relief::None, Relief::None),
+            k_factor: None,
         };
         let (b9, (t, k, gap)) = (bend(9.0), (1.0, 0.44, 0.5));
         // The 50 x 50 plate with a 9 x 9 opening at (1, 1) … (10, 10), and the walls' feet beside

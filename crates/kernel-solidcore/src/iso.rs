@@ -10,6 +10,7 @@
 //! box's side, where the outer loop's polygon closes. Every iso line of a closed surface is
 //! therefore one line across the box, cut where it crosses the loops.
 
+use cad_geom::det::DetMath;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
 use solidcore_record::brep;
@@ -19,25 +20,11 @@ use crate::body::Body;
 use crate::point_path::{MAX_CURVE_POINTS, curve_path};
 use crate::{KernelError, Result};
 
-/// Most iso curves each way [`iso_grid`] draws across one face.
-pub const MAX_ISO_COUNT: usize = 100;
+/// Most iso curves each way [`iso_grid`] draws across one face: kernel-api's, so every build
+/// names it.
+pub use solidcraft_kernel_api::op_values::MAX_ISO_COUNT;
 
-/// One piece of an isoparametric curve of a face, inside the face.
-#[derive(Clone, Debug, PartialEq)]
-pub struct IsoLine {
-    /// The curve runs along the surface's first parameter (u runs, v is held), or its second.
-    pub along_u: bool,
-    /// The parameter held: v when `along_u`, else u.
-    pub fixed: f64,
-    /// The exact record curve on `interval` of its own parameter.
-    pub curve: brep::Curve,
-    pub interval: [f64; 2],
-    /// The surface parameter that runs along the curve (u when `along_u`, else v), from the
-    /// start of `interval` to its end.
-    pub span: [f64; 2],
-    /// Its points from the start of `interval` to its end, at the chord tolerance asked for.
-    pub points: Vec<Vec3>,
-}
+pub use solidcraft_kernel_api::op_values::IsoLine;
 
 /// A face's surface and its loops in (u, v), read once for any number of iso lines.
 pub(crate) struct FaceTrims<'a> {
@@ -155,7 +142,7 @@ impl<'a> FaceTrims<'a> {
     }
 
     /// The face's own extent in (u, v), including the trims' interior turns.
-    fn extent(&self) -> [[f64; 2]; 2] {
+    pub(crate) fn extent(&self) -> [[f64; 2]; 2] {
         let mut bounds = [[f64::INFINITY, f64::NEG_INFINITY]; 2];
         for span in &self.spans {
             for q in [span.start.1, span.end.1] {
@@ -236,7 +223,7 @@ impl<'a> FaceTrims<'a> {
     }
 
     /// The ranges of the running parameter where the iso line at `fixed` is inside the face.
-    fn ranges(&self, along_u: bool, fixed: f64) -> Result<Vec<(f64, f64)>> {
+    pub(crate) fn ranges(&self, along_u: bool, fixed: f64) -> Result<Vec<(f64, f64)>> {
         let held = usize::from(along_u);
         let [lo, hi] = self.domain[1 - held];
         let along = 1 - held;
@@ -384,37 +371,37 @@ fn iso_record(surface: &brep::Surface, along_u: bool, fixed: f64, (a, b): (f64, 
             if along_u {
                 circle(o + z * fixed, x, y, *radius)
             } else {
-                let r = (x * fixed.cos() + y * fixed.sin()) * *radius;
+                let r = (x * fixed.det_cos() + y * fixed.det_sin()) * *radius;
                 line(o + r + z * a, o + r + z * b)
             }
         }
         Surface::Cone { frame: f, radius_at_origin, half_angle } => {
             let (o, x, y, z) = frame(f);
-            let r = |h: f64| radius_at_origin + h * half_angle.tan();
+            let r = |h: f64| radius_at_origin + h * half_angle.det_tan();
             if along_u {
                 circle(o + z * fixed, x, y, r(fixed))
             } else {
-                let dir = x * fixed.cos() + y * fixed.sin();
+                let dir = x * fixed.det_cos() + y * fixed.det_sin();
                 line(o + dir * r(a) + z * a, o + dir * r(b) + z * b)
             }
         }
         Surface::Sphere { frame: f, radius } => {
             let (o, x, y, z) = frame(f);
             if along_u {
-                circle(o + z * (radius * fixed.sin()), x, y, radius * fixed.cos())
+                circle(o + z * (radius * fixed.det_sin()), x, y, radius * fixed.det_cos())
             } else {
-                circle(o, x * fixed.cos() + y * fixed.sin(), z, *radius)
+                circle(o, x * fixed.det_cos() + y * fixed.det_sin(), z, *radius)
             }
         }
         Surface::Torus { frame: f, major_radius, minor_radius, tube_start } => {
             let (o, x, y, z) = frame(f);
             if along_u {
                 let w = fixed + tube_start;
-                circle(o + z * (minor_radius * w.sin()), x, y, major_radius + minor_radius * w.cos())
+                circle(o + z * (minor_radius * w.det_sin()), x, y, major_radius + minor_radius * w.det_cos())
             } else {
                 // The tube circle from its start, so its angle is v.
-                let dir = x * fixed.cos() + y * fixed.sin();
-                let (s, c) = tube_start.sin_cos();
+                let dir = x * fixed.det_cos() + y * fixed.det_sin();
+                let (s, c) = tube_start.det_sin_cos();
                 circle(o + dir * *major_radius, dir * c + z * s, z * c - dir * s, *minor_radius)
             }
         }

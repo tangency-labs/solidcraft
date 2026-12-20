@@ -54,6 +54,7 @@ fn params() -> Value {
     })
 }
 fn main() -> Result<(), Box<dyn Error>> {
+    solidcraft_engine_app::install();
     let out = std::env::args_os().nth(1).ok_or("usage: penumbra_cad_reuse NEW_DIRECTORY")?;
     fs::create_dir(&out)?;
     let out = fs::canonicalize(out)?;
@@ -99,7 +100,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         s.register_render_job_host(host)?;
         Ok((s, stats))
     };
-    let (mut reference, refstats) = cold(&*scene.doc)?;
+    let (mut reference, refstats) = cold(&scene.doc)?;
     let expected = capture(&start(&mut reference, &p)?, &out, "recolored-uncached")?;
     assert!(expected == colored, "cached result differs from the uncached result");
     assert_eq!(refstats.snapshot()?.bvh_builds, 1);
@@ -156,7 +157,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let fourth = stats.snapshot()?;
     assert_eq!(fourth.bvh_builds, 2);
     assert_eq!(fourth.layout_hits, 2);
-    let (mut control, _) = cold(&*scene.doc)?;
+    let (mut control, _) = cold(&scene.doc)?;
     let verified = capture(&start(&mut control, &p)?, &out, "chamfered-uncached")?;
     assert!(verified == updated, "new layout does not match the uncached result");
     drop(control);

@@ -39,7 +39,7 @@ fn run(s: &mut Session, id: &str, p: Value) -> Value {
 
 /// A plate 100 x 60 x 10 mm with a 2 mm chamfer on its top front edge.
 fn plate() -> Session {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "body_name": "Plate"}));
     run(&mut s, "solid.chamfer", json!({"edges": [[50, 0, 10]], "distance": 2, "body": "Plate"}));
     s

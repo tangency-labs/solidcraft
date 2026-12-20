@@ -24,6 +24,7 @@ use crate::boolean::topology_intersector::p2::IntersectorBrepP2;
 use crate::boolean::topology_intersector::p3::IntersectorBrepP3;
 use crate::curve::curve::Curve as SmCurve;
 use crate::error::boolean::BooleanFailure;
+use crate::error::geom::GeomFailure;
 use crate::geom::a_object::BREP_TYPE;
 use crate::geom::attribute::{AttributeStore, ObjectKey};
 use crate::geom::context::Context;
@@ -32,7 +33,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::extent3d::Extent3d;
 use crate::geom::object::{ObjectRef, ShapeMember};
 use crate::geom::solution_array::{ObjectKind, SolutionObject};
-use crate::geom::tol::{update_object_tolerance, TopologyToUpdate};
+use crate::geom::tol::{update_object_tolerance_within, TopologyToUpdate};
 use crate::intersect::curve_class::p1::CurveClassification;
 use crate::intersect::curve_class::p5::ClassGeometryMut;
 use crate::intersect::curve_class::p6::{MergeContext, MergeIntervalBrep};
@@ -254,6 +255,28 @@ impl<'a> Identities<'a> {
 fn invalid(reason: &'static str) -> SolidError {
     SolidError::invalid_input("boolean::merge::p4::arena_pair", reason)
 }
+
+/// The Boolean refusal for a constructed update whose measured gap is past the bound its
+/// inputs certify, keeping the geometry failure as its cause: the typed `needed`/`bound`
+/// and where it was built stay reachable through [`std::error::Error::source`].
+fn growth_past_bound(e: SolidError) -> SolidError {
+    let Some((needed, bound)) = e.geom_failure().and_then(|failure| match failure {
+        GeomFailure::ToleranceGrowthPastBound { needed, bound } => Some((*needed, *bound)),
+        _ => None,
+    }) else {
+        return e;
+    };
+    let operation = e.operation();
+    crate::error::Failure::new(
+        operation,
+        BooleanFailure::EdgeMergeOverreaches {
+            needed,
+            limit: bound,
+        },
+    )
+    .caused_by(e)
+    .into_error()
+}
 const fn vid(h: H) -> VertexId {
     VertexId::from_index(h.i)
 }
@@ -327,6 +350,32 @@ impl ArenaPair<'_> {
     fn brep_m(&mut self, h: H) -> crate::Result<&mut Brep> {
         self.brep_mut(h)
             .ok_or_else(|| invalid("handle names an absent B-rep"))
+    }
+
+    /// The shells of the faces at the face, edge or vertex `h`, read through each
+    /// face's primary face use (#34101).
+    fn topo_shells(&self, h: H) -> crate::Result<Vec<crate::topology::ShellId>> {
+        let faces = match h.kind {
+            K_FACE => vec![h],
+            K_EDGE => ProtoTopology::edge_faces(self, h)?,
+            K_VERTEX => ProtoTopology::vertex_use_faces(self, h)?
+                .into_iter()
+                .flatten()
+                .collect(),
+            _ => return Err(invalid("not a face, edge or vertex handle")),
+        };
+        let b = self.brep_r(h)?;
+        let mut shells = Vec::new();
+        for f in faces {
+            if let Some(fu) = b.face(fid(f))?.faceuse {
+                if let Some(s) = b.faceuse(fu)?.shell {
+                    if !shells.contains(&s) {
+                        shells.push(s);
+                    }
+                }
+            }
+        }
+        Ok(shells)
     }
 
     /// The edge's curve handle (`ProtoBrep::edge_curve`'s shape).
@@ -1025,6 +1074,52 @@ impl ProtoBrep<H> for ArenaPair<'_> {
         })
     }
 
+    fn source_point_3d_classify(
+        &mut self,
+        k: &Kernel,
+        topo: H,
+        found: Option<H>,
+        point: Point3,
+        tolerance: f64,
+    ) -> crate::Result<Option<PointClassification<H>>> {
+        use crate::topology::proto_topology::p1::proto::are_connected;
+        // Only an object of another shell: on the source's own shell the whole B-rep's
+        // classification is upstream's and stays.
+        let Some(found) = found else {
+            return Ok(None);
+        };
+        if found.b == topo.b {
+            let found_shells = self.topo_shells(found)?;
+            let topo_shells = self.topo_shells(topo)?;
+            if found_shells.is_empty()
+                || topo_shells.is_empty()
+                || topo_shells.iter().any(|s| found_shells.contains(s))
+            {
+                return Ok(None);
+            }
+        }
+        let faces = match topo.kind {
+            K_FACE => vec![topo],
+            K_EDGE => ProtoTopology::edge_faces(self, topo)?,
+            _ => return Err(invalid("not a face or edge handle")),
+        };
+        // An edge's point is classified on each face of the edge in turn: the first that
+        // finds the edge or one of its ends.
+        for face in faces {
+            let mut pc = PointClassification::new(tolerance);
+            self.face_point_3d_classify(k, face, point, tolerance, true, &mut pc, None)?;
+            let on = match pc.point_class() {
+                PointClassType::Vertex | PointClassType::Edge => true,
+                PointClassType::Face => topo.kind == K_FACE,
+                _ => false,
+            };
+            if on && are_connected(&*self, Some(topo), pc.object())? {
+                return Ok(Some(pc));
+            }
+        }
+        Ok(None)
+    }
+
     fn face_curve_on_classify(
         &self,
         k: &Kernel,
@@ -1492,6 +1587,7 @@ impl IntersectorBrep<H> for ArenaPair<'_> {
         this_gap: f64,
         this_tol: f64,
         check_gaps: bool,
+        neighbour_tol: f64,
     ) -> crate::Result<()> {
         let target = match topo.kind {
             K_VERTEX => TopologyToUpdate::Vertex(vid(topo)),
@@ -1500,7 +1596,16 @@ impl IntersectorBrep<H> for ArenaPair<'_> {
             _ => return Err(invalid("UpdateObjectTolerance of a non-topology object")),
         };
         let b = self.brep_m(topo)?;
-        update_object_tolerance(k, b, Some(target), this_gap, this_tol, check_gaps)
+        update_object_tolerance_within(
+            k,
+            b,
+            Some(target),
+            this_gap,
+            this_tol,
+            check_gaps,
+            neighbour_tol,
+        )
+        .map_err(growth_past_bound)
     }
     fn vertex_is_shell_vertex(&self, vertex: H) -> crate::Result<bool> {
         vx::is_shell_vertex(self.brep_r(vertex)?, vid(vertex))
@@ -2261,13 +2366,6 @@ impl ClassGeometryMut<H> for ArenaPair<'_> {
 /// identities. An edit deletes the B-rep's cache (`SmBrep::Notify` `PRE_EDIT`); the next
 /// use rebuilds it.
 impl MergeIntervalBrep<H> for ArenaPair<'_> {
-    fn boolean_result_tolerance(&self) -> Option<f64> {
-        // the result takes its operands' larger tolerance (`boolean/operand_tolerances.rs`)
-        self.breps
-            .iter()
-            .filter_map(|b| b.as_deref().map(Brep::tolerance))
-            .reduce(f64::max)
-    }
     fn merge_context(&mut self, o: H) -> Option<MergeContext<'_, H>> {
         let target = match o.kind {
             K_VERTEX => EntityRef::Vertex(vid(o)),
@@ -2569,5 +2667,47 @@ pub(super) fn deleted_edge(h: H) -> crate::Result<EdgeId> {
         Ok(eid(h))
     } else {
         Err(invalid("deleted edge is not a primary edge"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::error::Error as _;
+
+    #[test]
+    fn a_bounded_update_refusal_keeps_the_geometry_cause() {
+        let geom = SolidError::geom(
+            "geom::tol",
+            GeomFailure::ToleranceGrowthPastBound {
+                needed: 6.0,
+                bound: 5.0,
+            },
+        );
+        let refusal = growth_past_bound(geom.clone());
+        assert!(refusal.is_edge_merge_overreach(), "{refusal:?}");
+        assert_eq!(
+            refusal.boolean_failure(),
+            Some(&BooleanFailure::EdgeMergeOverreaches {
+                needed: 6.0,
+                limit: 5.0,
+            })
+        );
+        assert_eq!(
+            refusal
+                .failure()
+                .and_then(|failure| failure.source())
+                .map(ToString::to_string),
+            Some(geom.to_string()),
+            "the typed geometry failure is the cause"
+        );
+        // the class is the geometry failure's, so the hard refusal is unchanged
+        assert_eq!(refusal.kind(), geom.kind());
+        assert_eq!(refusal.is_defect(), geom.is_defect());
+        assert_eq!(refusal.is_refusal(), geom.is_refusal());
+
+        // a failure that is not the bound passes through unchanged
+        let other = invalid("not the bound");
+        assert_eq!(growth_past_bound(other.clone()), other);
     }
 }

@@ -27,6 +27,7 @@
 //! no design of its own to hold it. The board's own options (`thickness`, `components`, `copper`,
 //! `silkscreen`, `holes`, `color`, `representation`) are `doc.open`'s, and only a board reads them.
 
+use cad_geom::det::DetMath;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -228,7 +229,19 @@ fn insert_gerber(s: &mut Session, p: &Value) -> Result<Value> {
             outline_path = Some(found.name.as_str());
         }
         if drill_paths.is_empty() && drill_texts.is_empty() && p.get("drills").is_none_or(Value::is_null) {
-            drill_paths = set.files.iter().filter(|f| f.role == SetRole::Drill).take(MAX_DRILL_FILES).map(|f| f.name.clone()).collect();
+            let found: Vec<&str> = set.files.iter().filter(|f| f.role == SetRole::Drill).map(|f| f.name.as_str()).collect();
+            if found.len() > MAX_DRILL_FILES {
+                let shown: Vec<&str> = found[MAX_DRILL_FILES..].iter().take(3).copied().collect();
+                let more = found.len() - MAX_DRILL_FILES - shown.len();
+                let tail = if more > 0 { format!(" and {more} more") } else { String::new() };
+                warnings.push(format!(
+                    "{}: {} drill files were found; only the first {MAX_DRILL_FILES} were read, so the holes of {}{tail} are missing",
+                    set.source,
+                    found.len(),
+                    shown.join(", ")
+                ));
+            }
+            drill_paths = found.into_iter().take(MAX_DRILL_FILES).map(str::to_string).collect();
         }
         if layer_sources.is_empty() && p.get("layers").is_none_or(Value::is_null) && p.get("layers_text").is_none_or(Value::is_null) {
             layer_sources = board_layers::ROLES
@@ -792,7 +805,7 @@ impl Edge {
                 stops
                     .windows(2)
                     .filter(|w| {
-                        let right = (from + (w[0] + w[1]) / 2.0).cos() > 0.0;
+                        let right = (from + (w[0] + w[1]) / 2.0).det_cos() > 0.0;
                         crosses(p, point(w[0]), point(w[1]), |p| {
                             let dy = p.y - c.y;
                             let h = (r * r - dy * dy).max(0.0).sqrt();
@@ -933,7 +946,7 @@ fn on_arc(pts: &[Vec2]) -> Option<Geom2> {
         if !near(q) || !near((p + q) * 0.5) {
             return None;
         }
-        let turn = (p - c).cross(q - c).atan2((p - c).dot(q - c));
+        let turn = (p - c).cross(q - c).det_atan2((p - c).dot(q - c));
         if sweep != 0.0 && turn * sweep < 0.0 {
             return None;
         }
@@ -1037,7 +1050,7 @@ impl Outline {
             // steps lies within `TRACE` of the arc the other tool draws.
             match (edge, e) {
                 (Edge::Arc { c, r, from, sweep, .. }, Some((i, j))) => {
-                    let mid = c + Vec2::new((from + sweep / 2.0).cos(), (from + sweep / 2.0).sin()) * r;
+                    let mid = c + Vec2::new((from + sweep / 2.0).det_cos(), (from + sweep / 2.0).det_sin()) * r;
                     let kept = arcs.entry((i, j)).or_default();
                     if kept.iter().any(|m| m.dist(mid) <= TRACE) {
                         repeated += 1;

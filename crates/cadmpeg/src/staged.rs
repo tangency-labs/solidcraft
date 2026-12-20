@@ -27,13 +27,14 @@ fn decode(name: &str, ext: &str, bytes: &[u8], codecs: &[&str], max_bytes: u64) 
 
 /// A FreeCAD or Rhino file (`name`, its extension `.fcstd` or `.3dm`) restated as STEP AP214 by
 /// cadmpeg's STEP writer, with the losses and warnings cadmpeg reported. The body members FreeCAD
-/// shows only through its body are written invisible, and the swept surfaces cadmpeg's FreeCAD
+/// shows only through its body are written invisible (cadmpeg's reader hides them), and the swept surfaces cadmpeg's FreeCAD
 /// reader keeps in their source form are restated as the sweeps the writer writes exactly.
 pub fn restate_as_step(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(String, Vec<String>), String> {
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
     let (format, decoded) = decode(name, &ext, bytes, &["fcstd", "rhino"], max_bytes)?;
     let (mut ir, report, fidelity) = decoded.into_parts();
-    crate::decode::hide_body_members(&mut ir);
+    crate::decode::hide_binders(&mut ir);
+    crate::decode::fold_freecad_bodies(&mut ir);
     restate_swept_surfaces(&mut ir);
     if !report.geometry_transferred() {
         return Err(format!("{name}: no geometry could be read from this {format} file"));
@@ -44,7 +45,7 @@ pub fn restate_as_step(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(Stri
 
     // Write it as STEP AP214.
     let plan = cadmpeg_registry::build_encoder(cadmpeg_registry::Format::Step)
-        .plan(EncodeInput::new(&ir, Some(&fidelity)), TargetRequest::Explicit("ap214"))
+        .plan(EncodeInput::new(&ir, Some(&fidelity)).with_target(TargetRequest::Explicit("ap214")))
         .map_err(|e| format!("{name}: could not restate as STEP: {e}"))?;
     let losses = &plan.report().losses;
     if losses.iter().any(|l| l.code.to_string() == "step/export.no-exportable-solids") {
@@ -58,11 +59,18 @@ pub fn restate_as_step(name: &str, bytes: &[u8], max_bytes: u64) -> Result<(Stri
 }
 
 /// cadmpeg's STEP writer calls a product it has no name for `cadmpeg_model`; name it after the
-/// file instead, written as a STEP string so quotes and letters such as `ü` come through.
+/// file instead, written as a STEP string so quotes and letters such as `ü` come through. A build
+/// with no kernel to write STEP strings keeps `cadmpeg_model` rather than write a blank name.
 pub(crate) fn name_unnamed_products(step: String, file: &str) -> String {
     const PLACEHOLDER: &str = "'cadmpeg_model'";
     let stem = std::path::Path::new(file).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
-    if stem.trim().is_empty() || !step.contains(PLACEHOLDER) { step } else { step.replace(PLACEHOLDER, &solidcraft_kernel::step_string(&stem)) }
+    if stem.trim().is_empty() || !step.contains(PLACEHOLDER) {
+        return step;
+    }
+    match solidcraft_kernel::step_string(&stem) {
+        Some(name) => step.replace(PLACEHOLDER, &name),
+        None => step,
+    }
 }
 
 /// Restate in `ir` the surfaces of extrusion and of revolution cadmpeg's FreeCAD reader keeps
@@ -71,9 +79,9 @@ pub(crate) fn name_unnamed_products(step: String, file: &str) -> String {
 /// writes exactly: an extrusion whose directrix runs its own way, and a whole turn whose angle
 /// is its first parameter. Others stay as they are.
 fn restate_swept_surfaces(ir: &mut CadIr) {
-    use cadmpeg_ir::geometry::ProceduralSurfaceDefinition as D;
+    use cadmpeg_ir::geometry::procedural_surfaces::ProceduralSurfaceDefinition as D;
     use cadmpeg_ir::geometry::surface_payloads::{AxisRevolutionSurfaceConstruction, LinearSweepSurfaceConstruction};
-    for surface in &mut ir.model.procedural_surfaces {
+    for surface in &mut ir.geometry.procedural_surfaces {
         let restated = match surface.definition() {
             D::Extrusion(c) if !c.revision_form().and_then(|f| f.flags.first().copied()).unwrap_or(false) => {
                 LinearSweepSurfaceConstruction::try_new(c.directrix().clone(), c.direction().get()).ok().map(D::LinearSweep)

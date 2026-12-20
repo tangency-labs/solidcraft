@@ -30,7 +30,7 @@ fn raw_shell(path: &Path, optics: &Value) -> R<(ProductScene, f64)> {
     }
     let mut m = Mesh::default();
     let mut max = 0.0_f64;
-    for row in bytes[8..].chunks_exact(36) {
+    for row in bytes[8..].as_chunks::<36>().0 {
         let q = |j: usize| f64::from(f32::from_le_bytes(row[4 * j..4 * j + 4].try_into().unwrap()));
         let t: [Vec3; 3] = std::array::from_fn(|i| Vec3::new(q(3 * i), q(3 * i + 1), q(3 * i + 2)));
         for p in t {

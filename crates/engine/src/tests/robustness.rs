@@ -1,8 +1,9 @@
 //! Cases found by the robustness runs (`solidcraft-cli fuzz`, docs/robustness.md), cut down to
 //! the steps that matter, and a fixed set of seeds that must keep running clean.
 
+use cad_geom::det::DetMath;
+#[cfg(feature = "solidcore")]
 use solidcraft_geom::MeshGeom;
-use solidcraft_geom::tess::EvaluateMesh as _;
 use std::f64::consts::PI;
 
 use serde_json::Value;
@@ -111,6 +112,7 @@ fn hinge_barrel_joins_a_filleted_lid() {
     assert!((added - want).abs() < want * 1e-3, "the barrel added {added} mm³, not {want}");
 }
 
+#[cfg(feature = "solidcore")]
 /// #871: the fillet from the report (its feature as saved) on a plate with a block on top and
 /// a window through both. Radius 1 on the window's edges and on the block's sides overlaps in
 /// the 1.26 mm wall between them; the result had openings in its end faces and was accepted.
@@ -385,6 +387,33 @@ fn fixed_seeds_run_clean() {
 
 const FIXED_SEEDS: &[u64] = &[3, 5, 11, 16, 21, 29, 33, 35];
 
+/// #29713: a hollow cylinder (R20 × 60, closed 2.4 mm wall) with a square notch in its top rim
+/// exactly as deep as the wall, so the notch's flat side touches the hollow along a line. A small
+/// round or chamfer on an outer rim takes a few mm³ off; it came back with the hollow added, at
+/// 128888 mm³, more than the solid cylinder holds, and no error.
+#[test]
+fn a_rim_blend_beside_a_notch_touching_the_hollow_keeps_the_hollow() {
+    let base = json!([
+        {"command": "solid.cylinder", "params": {"radius": 20, "height": 60, "base": [0, 0, 0], "body_name": "Part"}},
+        {"command": "solid.shell", "params": {"faces": [], "thickness": 2.4, "body": "Part"}},
+        {"command": "solid.box", "params": {"length": 4.8, "width": 4.8, "height": 20, "corner": [-2.4, 17.6, 40], "operation": "cut", "targets": ["Part"]}}
+    ]);
+    let v0 = total_volume(&script(base.clone()));
+    // the notch reaches the hollow along a line only: the wall alone, less the notch's bite
+    assert!((21_000.0..22_000.0).contains(&v0), "{v0}");
+    // A 0.28 round on a rim of radius 20 removes (1 - π/4)·0.28²·2π·20 ≈ 2.1 mm³ at most; a
+    // 0.28 chamfer there 0.28²/2·2π·20 ≈ 4.9 mm³.
+    for (command, params, most) in [
+        ("solid.fillet", json!({"edges": [[0, -20, 60]], "radius": 0.28}), 2.2),
+        ("solid.chamfer", json!({"edges": [[0, -20, 0]], "distance": 0.28}), 5.0),
+    ] {
+        let mut steps = base.as_array().cloned().unwrap_or_default();
+        steps.push(json!({"command": command, "params": params}));
+        let v = total_volume(&script(Value::Array(steps)));
+        assert!(v < v0 && v > v0 - most, "{command}: {v} from {v0}");
+    }
+}
+
 /// A lip, a groove and an outside lip on the rim of a rounded, shelled enclosure (#29: the
 /// lip's walls continue the shell's walls, which a boolean join couldn't do).
 #[test]
@@ -433,16 +462,23 @@ fn knife_edge_part() -> Session {
     ]))
 }
 
+#[cfg(feature = "solidcore")]
 /// The volume of the session's bodies through the display plan.
 fn planned_volume(s: &Session) -> f64 {
     s.model
         .state()
         .bodies
         .iter()
-        .map(|b| b.body.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(2e-4)).unwrap().evaluate_mesh().measure().volume)
+        .map(|b| {
+            solidcraft_kernel::evaluate::plan_mesh(&b.body.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(2e-4)).unwrap())
+                .unwrap()
+                .measure()
+                .volume
+        })
         .sum()
 }
 
+#[cfg(feature = "solidcore")]
 /// #851: the arc's top edge runs out tangent to the back face at the knife edge's top. The blend
 /// is cut by that face along a curve that touches the wall's contact at the tip.
 #[test]
@@ -521,8 +557,8 @@ fn lens_volume(tube: f64, ball: f64) -> f64 {
         };
         let ring: f64 = (0..m)
             .map(|j| {
-                let rho = MAJOR + t * (std::f64::consts::TAU * f64::from(j) / f64::from(m)).cos();
-                rho * 2.0 * (1.0 + (t * t - ball * ball) / (2.0 * MAJOR * rho)).acos()
+                let rho = MAJOR + t * (std::f64::consts::TAU * f64::from(j) / f64::from(m)).det_cos();
+                rho * 2.0 * (1.0 + (t * t - ball * ball) / (2.0 * MAJOR * rho)).det_acos()
             })
             .sum::<f64>()
             * std::f64::consts::TAU

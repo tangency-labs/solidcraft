@@ -7,7 +7,7 @@ use solidcraft_geom::cell::{Content, Format, Part, Source};
 use solidcraft_geom::title_block::{CellKind, default_block};
 
 use super::*;
-use crate::drawing_scene::tests::{reopened, with_the_model};
+use crate::drawing_scene::tests::{front_and_top, reopened, with_the_model};
 use crate::schema::tests::conforms;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -591,6 +591,24 @@ fn a_lost_placement_and_its_unanswered_prompt_are_listed() {
     assert_eq!(of_kind(&checked(&mut s, json!({})), "lost"), [named("symbol", &on_edge)]);
 }
 
+/// A feature control frame the sheet leaves out, here one whose tolerance rounds to nothing at the
+/// frame's 4 decimals, is failed as a placed symbol the sheet can't draw is; the frame it draws isn't.
+#[test]
+fn a_frame_the_sheet_leaves_out_is_listed_as_failed() {
+    let (mut s, _) = plate();
+    let (_, view) = drawn(&mut s);
+    let add = |tolerance: f64| {
+        let controls = json!({"edge": [100, 30, 10]});
+        json!({"view": ids::encode(view), "controls": controls, "at": [10, 40], "characteristic": "flatness", "tolerance_mm": tolerance})
+    };
+    run(&mut s, "drawing.gdt.frame.add", add(0.05));
+    let left_out = run(&mut s, "drawing.gdt.frame.add", add(0.00001))["frame"].clone();
+    let reply = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&reply, "failed"), [named("feature_frame", &left_out)], "{reply}");
+    let finding = reply["findings"].as_array().unwrap().iter().find(|f| f["object"]["id"] == left_out).unwrap();
+    assert!(finding["why"].as_str().unwrap().contains("round to zero"), "{finding}");
+}
+
 /// A component, Bolt, of a 10 x 10 x 40 mm box called Shank, placed once; a drawing of the design,
 /// open, with a front view at 1:1 and a parts list on its sheet. The view, the list and the Bolt's
 /// occurrence.
@@ -733,7 +751,7 @@ fn what_leaves_the_sheet_is_listed_one_sheet_at_a_time() {
 }
 
 /// A dimension whose line is moved off the paper is outside the sheet, as a table is, whatever it
-/// lists: the check reads them from the sheet's objects, where images aren't.
+/// lists: the check reads their bounds from the sheet's objects.
 #[test]
 fn a_dimension_off_the_paper_is_listed() {
     let (mut s, _) = plate();
@@ -784,6 +802,98 @@ fn default_radial_and_overall_dimensions_fit_inside_the_sheet_border() {
         let reply = checked(&mut s, json!({"sheet": sheet}));
         assert_eq!(of_kind(&reply, "outside_sheet"), [named("dimension", &explicit["dimension"])], "{kind}: {reply}");
     }
+}
+
+#[test]
+fn an_automatic_view_label_crossing_the_frame_names_its_view() {
+    let (mut s, sheet, [_, top]) = front_and_top();
+    let view = json!(ids::encode(top));
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"place": {"at": [300.0, 220.0]}}}));
+    let shown = |s: &mut Session| {
+        let drawing = s.drawing(CHECK).unwrap().clone();
+        crate::drawing_scene::as_shown(s, &drawing, sheet).unwrap()
+    };
+    let label_box =
+        |scene: &SheetScene| scene.objects.iter().find(|item| item.kind == ObjectKind::ViewLabel && item.object == top).unwrap().bounds_mm;
+    let drawing = s.drawing(CHECK).unwrap();
+    let record = crate::drawing_view::sheet(drawing, sheet, CHECK).unwrap();
+    let room = Room::on(record, CHECK).unwrap();
+    let paper_top = record.sheet.size_mm().unwrap().y;
+    let centre = drawing.view_centre(top).unwrap();
+    let inside = label_box(&shown(&mut s));
+    assert!(room.holds(&inside));
+    assert!(of_kind(&checked(&mut s, json!({})), "outside_sheet").is_empty());
+
+    // Place the view so the automatic label crosses the frame but stays on the paper.
+    let y = centre.y + room.space.max.y + 1.0 - inside.max.y;
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"place": {"at": [centre.x, y]}}}));
+    let scene = shown(&mut s);
+    let outside = label_box(&scene);
+    let boundary = scene.objects.iter().find(|item| item.kind == ObjectKind::View && item.object == top).unwrap().boundary_mm.unwrap();
+    assert!(room.holds(&boundary), "{boundary:?}");
+    assert!(outside.max.y > room.space.max.y && outside.max.y < paper_top, "{outside:?}");
+    assert_eq!(of_kind(&checked(&mut s, json!({})), "outside_sheet"), [named("view_label", &view)]);
+
+    // A manual position in the margin remains legal; one off the paper is still reported.
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"label": {"offset": [0, 0]}}}));
+    let offset = room.space.max.y + 1.0 - label_box(&shown(&mut s)).max.y;
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"label": {"offset": [0.0, offset]}}}));
+    let manual = label_box(&shown(&mut s));
+    assert!(manual.max.y > room.space.max.y && manual.max.y < paper_top, "{manual:?}");
+    assert!(of_kind(&checked(&mut s, json!({})), "outside_sheet").is_empty());
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"label": {"offset": [0.0, offset + 25.0]}}}));
+    assert_eq!(of_kind(&checked(&mut s, json!({})), "outside_sheet"), [named("view_label", &view)]);
+}
+
+#[test]
+fn a_detail_outline_in_the_margin_is_not_an_automatic_view_label_finding() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let parent = ids::encode(front);
+    let detail = run(
+        &mut s,
+        "drawing.view.detail",
+        json!({"parent": parent, "boundary": {"circle": {"centre": [100.0, 20.0], "radius": 10.0}}, "place": {"at": [300.0, 100.0]}}),
+    )["view"]
+        .clone();
+    let detail_id = id(&detail);
+    let boxes = |s: &mut Session| {
+        let drawing = s.drawing(CHECK).unwrap().clone();
+        let scene = crate::drawing_scene::as_shown(s, &drawing, sheet).unwrap();
+        let mut objects = scene.objects.iter().filter(|item| item.kind == ObjectKind::ViewLabel && item.object == detail_id);
+        let outline = objects.clone().find_map(|item| item.boundary_mm).unwrap();
+        let text = objects.find(|item| item.boundary_mm.is_none()).unwrap().bounds_mm;
+        (outline, text)
+    };
+    let drawing = s.drawing(CHECK).unwrap();
+    let record = crate::drawing_view::sheet(drawing, sheet, CHECK).unwrap();
+    let room = Room::on(record, CHECK).unwrap();
+    let paper_top = record.sheet.size_mm().unwrap().y;
+    let parent_centre = drawing.view_centre(front).unwrap();
+    assert!(drawing.view(detail_id).unwrap().label.as_ref().unwrap().offset.is_none());
+    let (outline, _) = boxes(&mut s);
+    let detail_label = named("view_label", &detail);
+    let findings = |s: &mut Session| {
+        of_kind(&checked(s, json!({"sheet": ids::encode(sheet)})), "outside_sheet")
+            .into_iter()
+            .filter(|finding| finding == &detail_label)
+            .collect::<Vec<_>>()
+    };
+
+    // Move the mark with its parent. The detail and its automatic text stay where they are.
+    let into_margin = parent_centre.y + room.space.max.y + 1.0 - outline.max.y;
+    run(&mut s, "drawing.view.edit", json!({"view": parent, "set": {"place": {"at": [parent_centre.x, into_margin]}}}));
+    let (mark, label) = boxes(&mut s);
+    assert!(mark.max.y > room.space.max.y && mark.max.y < paper_top, "{mark:?}");
+    assert!(room.holds(&label), "{label:?}");
+    assert!(findings(&mut s).is_empty());
+
+    // The existing paper-edge rule still applies to the very same mark.
+    let off_paper = into_margin + paper_top + 1.0 - mark.max.y;
+    run(&mut s, "drawing.view.edit", json!({"view": parent, "set": {"place": {"at": [parent_centre.x, off_paper]}}}));
+    let (mark, label) = boxes(&mut s);
+    assert!(mark.max.y > paper_top, "{mark:?}");
+    assert!(room.holds(&label), "{label:?}");
+    assert_eq!(findings(&mut s), [detail_label]);
 }
 
 /// The check changes nothing: the design and the undo steps are as they were. Its answer is the
@@ -1099,6 +1209,51 @@ fn a_note_that_prints_nothing_is_not_outside_the_sheet() {
     run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": ids::encode(sheet)}, "at": [20, 20], "content": content}));
     let reply = checked(&mut s, json!({}));
     assert!(of_kind(&reply, "outside_sheet").is_empty(), "{reply}");
+    assert!(of_kind(&reply, "failed").is_empty(), "{reply}");
+}
+
+/// The stored field parts are small; only their expanded value crosses the paper-text limit.
+/// Trailing spaces in the sheet name keep glyph work small and are preserved by its name rule.
+#[test]
+fn a_sheet_note_refused_after_field_expansion_is_reported_when_checking_and_exporting() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let sheet_name = format!("I{}", " ".repeat(64));
+    let limit = solidcraft_sketch::MAX_PAPER_TEXT_CHARS;
+    assert_eq!(63 * sheet_name.chars().count() + 1, limit);
+    run(&mut s, "drawing.create", json!({"standard_views": false, "first_sheet_name": sheet_name, "omit_first_sheet_title_block": true}));
+    let sheet = ids::encode(s.drawing(CHECK).unwrap().sheets[0].id);
+    let content = |tail: &str| {
+        let mut parts = vec![Part::Field { source: Source::Sheet, key: "name".into(), format: Format::default() }; 63];
+        parts.push(Part::Text(tail.into()));
+        Content(parts)
+    };
+    let [drawn, refused] = [(20, "I"), (40, "II")].map(|(y, tail)| {
+        let stored = content(tail);
+        assert_eq!(stored.0.len(), solidcraft_geom::cell::MAX_PARTS);
+        stored.validate().unwrap();
+        run(&mut s, "drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [20, y], "content": stored, "cap_mm": 0.5}))["note"].clone()
+    });
+    s.drawing(CHECK).unwrap().validate().unwrap();
+    let drawing = s.open_drawing.unwrap();
+    let mut s = reopened(&mut s, drawing, "expanded-sheet-note.sc");
+    s.drawing(CHECK).unwrap().validate().unwrap();
+    for (note, tail) in [(&drawn, "I"), (&refused, "II")] {
+        let saved = run(&mut s, "drawing.note.inspect", json!({"note": note}));
+        assert_eq!(saved["record"]["content"], json!(content(tail)), "{saved}");
+        assert_eq!(saved["text"].as_str().unwrap().chars().count(), limit + tail.len() - 1, "{saved}");
+    }
+    let reply = checked(&mut s, json!({}));
+    assert_eq!(of_kind(&reply, "failed"), [named("note", &refused)], "{reply}");
+    let finding = reply["findings"].as_array().unwrap().iter().find(|f| f["kind"] == "failed").unwrap();
+    assert!(finding["why"].as_str().unwrap().contains(&format!("a text on paper is at most {limit} characters")), "{finding}");
+    let export = run(&mut s, "drawing.export", json!({"sheet": sheet, "format": "svg"}));
+    let notes = export["notes"].as_array().unwrap();
+    let state = |id: &Value| notes.iter().find(|entry| &entry["note"] == id).unwrap();
+    assert_eq!(state(&drawn)["drawn"], true);
+    assert_eq!(state(&refused)["drawn"], false);
+    assert_eq!(state(&refused)["status"], "ok");
+    assert_eq!(state(&refused)["why"], finding["why"]);
 }
 
 /// [`plate`] with a component, Bolt, a 10 mm cube above it, on revolute joint Turn about Z, and an

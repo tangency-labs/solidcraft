@@ -64,6 +64,15 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
         ButtonTone::Selected => selected_button_palette(&t),
         ButtonTone::Normal | ButtonTone::Ghost => (t.control_fill, t.form_ink),
     };
+    // A primary action keeps the theme's on-accent ink when a slightly deeper accent lets it read
+    // (white on Dark's blue rather than black on it); such a fill darkens on hover and press.
+    let deepened = match solidcraft_theme::deepened_for(ink, fill) {
+        Some(deeper) if accented && matches!(tone, ButtonTone::Primary) && deeper != fill => {
+            fill = deeper;
+            true
+        }
+        _ => false,
+    };
     if enabled {
         if accented {
             let amount = if pressed {
@@ -73,7 +82,7 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
             } else {
                 0.0
             };
-            fill = fill.lerp_to_gamma(t.form_ink, amount);
+            fill = if deepened { solidcraft_theme::darkened(fill, amount) } else { fill.lerp_to_gamma(t.form_ink, amount) };
         } else if pressed {
             (fill, ink) = (t.selected_bg, t.selected_ink);
             // Some built-in themes share their hover and selection colours.
@@ -335,6 +344,24 @@ fn footer_labels<'a>(ok: &'a str, cancel: &'a str, apply: Option<&'a str>) -> im
 
 fn action_button_space(primary: bool, tokens: &Tokens) -> (f32, f32) {
     if primary { (tokens.space_16, tokens.space_24 * 3.0) } else { (tokens.space_12, 0.0) }
+}
+
+/// The footer width a tool card's one row of translated actions needs: the buttons, the side
+/// insets and the busy spinner's slot beside them (#29323). OK is measured in its bold face, so
+/// the width does not change when the inputs become valid.
+pub(super) fn footer_row_width(ui: &Ui, ok: &str, cancel: &str, apply: Option<&str>) -> f32 {
+    let t = Tokens::get();
+    let buttons = footer_labels(ok, cancel, apply)
+        .map(|(label, action)| {
+            let primary = action == Action::Ok;
+            let (padding, min_width) = action_button_space(primary, &t);
+            let font = if primary { crate::type_face::bold(t.font_label) } else { egui::FontId::proportional(t.font_label) };
+            let size = ui.painter().layout_no_wrap(solidcraft_ui_text::tr_label(label).to_owned(), font, t.form_ink).size();
+            (size.x.ceil() + padding * 2.0).max(min_width)
+        })
+        .sum::<f32>();
+    let gaps = (footer_labels(ok, cancel, apply).count().saturating_sub(1) as f32) * t.space_6;
+    buttons + gaps + t.space_12 * 2.0 + t.space_16 + t.space_8
 }
 
 /// The height of a stacked footer when the translated labels do not fit in one row.

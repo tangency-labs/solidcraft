@@ -306,6 +306,9 @@ impl BackingTooltipExt for egui::Response {
         self
     }
     fn backing_on_disabled_hover_text(self, text: impl Into<WidgetText>) -> Self {
+        // A screen reader is told what the tip says, as for an enabled widget's tip.
+        let text = text.into();
+        describe_for_accessibility(&self, text.text());
         self.backing_on_disabled_hover_ui(|ui| {
             ui.set_max_width(ui.spacing().tooltip_width);
             ui.label(text);
@@ -759,6 +762,29 @@ impl Container {
         let parent = response.id;
         let mut tip = egui::Tooltip::for_enabled(response);
         tip.popup = tip.popup.align(egui::RectAlign::RIGHT_START).frame(Self::new(ctx, Surface::Toast).tooltip_frame(ctx));
+        let slot = tip
+            .popup
+            .is_open()
+            .then(|| BackingSlot::reserve(ctx, egui::LayerId::new(egui::Order::Tooltip, egui::Tooltip::next_tooltip_id(tip.popup.ctx(), parent))))
+            .flatten();
+        tip.show(|ui| {
+            let body = |ui: &mut egui::Ui| {
+                add(ui);
+                solidcraft_ui_registry::publish_rect("kit:tooltip", ui.min_rect());
+            };
+            match slot {
+                Some(slot) => slot.body(ui, body),
+                None => body(ui),
+            }
+        });
+    }
+
+    /// [`Self::tooltip`] holding what `add` draws (a swatch and rows, say), at the pointer.
+    pub fn pointer_tooltip_ui(response: &egui::Response, add: impl FnOnce(&mut egui::Ui)) {
+        let ctx = &response.ctx;
+        let parent = response.id;
+        let mut tip = egui::Tooltip::for_enabled(response).at_pointer();
+        tip.popup = tip.popup.frame(Self::new(ctx, Surface::Toast).tooltip_frame(ctx));
         let slot = tip
             .popup
             .is_open()

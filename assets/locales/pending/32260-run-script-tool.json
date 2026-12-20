@@ -1,0 +1,32 @@
+{
+  "en": {
+    "ui.agent_tool.run_script": "Run a script"
+  },
+  "ar": {
+    "ui.agent_tool.run_script": "تشغيل برنامج نصي"
+  },
+  "de": {
+    "ui.agent_tool.run_script": "Skript ausführen"
+  },
+  "es": {
+    "ui.agent_tool.run_script": "Ejecutar un script"
+  },
+  "fr": {
+    "ui.agent_tool.run_script": "Exécuter un script"
+  },
+  "he": {
+    "ui.agent_tool.run_script": "הרצת סקריפט"
+  },
+  "ja": {
+    "ui.agent_tool.run_script": "スクリプトを実行"
+  },
+  "ko": {
+    "ui.agent_tool.run_script": "스크립트 실행"
+  },
+  "vi": {
+    "ui.agent_tool.run_script": "Chạy tập lệnh"
+  },
+  "zh": {
+    "ui.agent_tool.run_script": "运行脚本"
+  }
+}

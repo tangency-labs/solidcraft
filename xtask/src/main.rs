@@ -2,6 +2,9 @@
 //!
 //! Rust workspace tooling. External tools (`cargo`, and Python 3.11+ for the
 //! original icon collection) are invoked through `std::process::Command`.
+// Build tooling: its maths never reaches a design, so the platform's libm is fine here (the
+// workspace bans it elsewhere, #13866).
+#![allow(clippy::disallowed_methods)]
 
 mod app_geometry;
 mod app_icons;
@@ -21,6 +24,7 @@ mod kernel_compare;
 mod kernel_corpus;
 mod kernel_coupling;
 mod kernel_ladder;
+mod kernel_modules;
 mod kernel_perf;
 mod kernel_stub;
 mod known_failing;
@@ -70,6 +74,8 @@ commands:
                   xtask/kernel-coupling.txt);
                   `layers --kernel-coupling-shrink` lowers that file's lines to today's counts,
                   `layers --kernel-coupling-print` prints today's coupling in its format
+                  and no app crate names a kernel module inside an open maths crate
+                  (solidcore_nurbs::tspline: through solidcraft_kernel::tspline; xtask/src/kernel_modules.rs)
   shared          check that each shared crate (layers' Shared class) has workspace lints, a licence,
                   a README and no includes from outside its directory, then build and test it in a
                   scratch workspace holding only it and the shared crates it uses
@@ -86,6 +92,7 @@ commands:
                   and runs solidcraft-cli plugin test --require-cases on its package
   plugin-ui       write crates/ui-kit/plugin-ui/ (the plugin UI schema, author types, panel! macro
                   and reference page) from the UI kit's plugin controls
+  viewport-controls  audit viewport cases against registered commands and list coverage gaps
   features        list SolidCraft's commands by area in docs/features.md (from the registry)
   python          the Python client's generated bindings in python/src/solidcraft/_generated/ [--cli PATH] [--out DIR]
   typescript      the TypeScript client's generated bindings in typescript/src/generated/ [--cli PATH] [--out DIR]
@@ -99,7 +106,7 @@ commands:
                   replay the reference tests (tests/oracle/*/recipe.json), compare with each
                   case's expected.json and write docs/oracle.md (--cli: a solidcraft-cli
                   already built, instead of cargo run --release)
-  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR] [--base-cli BIN [--accepted-base FILE]] [--kernel NAME [--strict]]
+  kernel-cases [--area AREA] [--cli BIN] [--timeout S] [--jobs N] [--out DIR] [--known-failing FILE] [--validation MODE] [--coverage] [--export DIR] [--base-cli BIN [--accepted-base FILE]] [--base-results FILE [--versions-only]] [--kernel NAME [--strict]]
                   the kernel regression rig: run every case in tests/kernel-cases/<area>/<id>/ on
                   solidcore (one process each, killed after --timeout, default 180 s), grade it against
                   the case's own answer and write docs/kernel-cases.md; DIR (default
@@ -130,6 +137,9 @@ commands:
                   kernel calls, an open or 2x denser mesh, 2x the faces); results in DIR/perf.json;
                   --accepted-base FILE: the base's tests/kernel-cases/SLOWDOWNS_ACCEPTED, whose
                   lines are history (only this change's new lines accept a slowdown); with --ladder too
+                  --base-results FILE --versions-only: the result-number check alone, against main's
+                  recorded results.json (pull requests and merge groups): a feature whose bodies
+                  differ from main's with the same inputs and result numbers fails; no time compared
                   --kernel NAME: every case runs with SOLIDCRAFT_KERNEL=NAME (--cli: a build with
                   that kernel, the loopback's or the probe's feature), results in DIR (default
                   target/kernel-cases-NAME) with each case's kernel and fallbacks to solidcore, and
@@ -145,11 +155,14 @@ commands:
                   one table: per area and kernel, pass / refused / failed / fell back and the median
                   seconds of the passes, then the cases whose status differs from the reference's;
                   into target/kernel-compare/table.md and table.json
-  perf [--base REF] [--cli BIN] [--base-cli BIN] [--area AREA]... [--ladder] [--all] [--jobs N]
-                  the speed and quality gate before pushing, as CI runs it: the rig areas this change
-                  reaches (CI's plan, from the files changed since REF, default upstream/main), and the
-                  ladder, on this tree's CLI and the base's (built in target/perf-base, kept for an
-                  incremental build next time); fails on a case dramatically slower or worse
+  perf [--base REF | --base-commit REF] [--cli BIN] [--base-cli BIN] [--area AREA]... [--ladder] [--all] [--jobs N]
+                  the speed and quality gate before pushing, as the nightly runs it: the rig areas this change
+                  reaches (CI's plan, from the files changed since REF's merge-base with HEAD, default
+                  upstream/main; --base-commit REF: since REF itself, as a nightly finding names it), and the
+                  ladder, on this tree's CLI and the base's (profiling builds, the base's in
+                  target/perf-base, kept for an incremental build next time); fails on a case
+                  dramatically slower or worse. Run it before you push a kernel speed change: CI
+                  compares speed only nightly, on main
   known-failing --junit PATH... [--nextest-exit CODE] [--list FILE] [--quarantine FILE]
                   grade a nextest run's junit report (a file, or every .xml under a directory)
                   against the tests known to fail today on the default kernel,
@@ -206,8 +219,10 @@ commands:
                   app's composition roots (solidcraft, solidcraft-cli) into solidcore's side (a
                   solidcore crate but cad-values and, until its schema moves, solidcore-record;
                   solidcore's adapter crates), each with its chain; with none left, cargo check of
-                  the roots' `--no-default-features --features kernel-stub` build. Fails until
-                  that build compiles. Not run in CI
+                  the roots' `--no-default-features --features kernel-stub` build; and the same
+                  edges in the tests (dev-dependencies included) of the crates between the roots
+                  and the router, built without their defaults. Fails until that build compiles. Not
+                  run in CI
   mesh-decisions  check that model decisions in crates/doc, crates/engine and crates/kernel-solidcore use exact
                   geometry: fails on a function outside display, export, previews and mesh bodies
                   that uses a mesh and xtask/mesh-decisions/ does not list, and on a listed one
@@ -277,8 +292,9 @@ commands:
                   mesh-decisions, app-geometry, maths-copies, ui-text-ids, clippy -D warnings, then the tests with the wasm
                   check alongside, then web-offline-test when Chrome is installed; and, when the
                   branch (against the merge-base with REF, default origin/main) changes their
-                  paths, i18n --check, kernel-cases --coverage, plugin-examples and the
-                  design-format pending check (xtask/src/ci.rs, PATH_GATES). Prints what it runs
+                  paths, i18n --check, kernel-cases --coverage, plugin-examples, the
+                  design-format pending check and the kernel result pending check
+                  (xtask/src/ci.rs, PATH_GATES). Prints what it runs
                   and skips and why; --all runs everything (stops at the first failing step)
 ";
 
@@ -300,6 +316,7 @@ fn main() -> ExitCode {
         Some("icons") => icons::run(&root()),
         Some("app-icons") => app_icons::run(&root()),
         Some("document-icons") => document_icons::run(&root()),
+        Some("viewport-controls") => ui_modules::viewport_controls(&root()),
         Some("features") => features::run(&root()),
         Some("python") => python::run(&root(), &rest),
         Some("typescript") => typescript::run(&root(), &rest),
@@ -535,6 +552,8 @@ fn cmd_layers(base: Option<&str>) -> Result<(), String> {
     let coupling = kernel_coupling::measure(&crates, &solidcore_paths::counts(&kernel_coupling::without_boundary(&all)));
     violations.extend(kernel_coupling_verdict(&coupling, &all, base)?);
     violations.extend(kernel_coupling::renamed(&meta, &root()));
+    // Kernel modules inside the open maths crates (the T-spline module): only through the router.
+    violations.extend(kernel_modules::check(&solidcore_paths::scan(&root(), &kernel_modules::idents(), &[])?));
     println!();
     if violations.is_empty() {
         println!("OK: {} crates, no layering or solidcore seam violations.", crates.len());

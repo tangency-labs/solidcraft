@@ -1,6 +1,7 @@
 //! A Single hole at a sketch point follows the point when the sketch changes (#2110), drilled
 //! into the face it was placed on, and keeps doing so after the design is saved and reopened.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::f64::consts::PI;
 
@@ -44,7 +45,7 @@ fn centre(s: &Session) -> (String, Vec3) {
 fn bore_at(s: &Session, at: Vec3) {
     for k in 0..8 {
         let a = PI / 4.0 * f64::from(k);
-        let p = |r: f64| at + Vec3::new(a.cos(), a.sin(), 0.0) * r - Vec3::new(0.0, 0.0, 5.0);
+        let p = |r: f64| at + Vec3::new(a.det_cos(), a.det_sin(), 0.0) * r - Vec3::new(0.0, 0.0, 5.0);
         assert!(!solid_at(s, p(0.0)) && !solid_at(s, p(2.4)), "the bore about {at:?} is empty {a} rad from +x");
         assert!(solid_at(s, p(2.6)), "the wall about {at:?} is solid {a} rad from +x");
     }
@@ -52,7 +53,7 @@ fn bore_at(s: &Session, at: Vec3) {
 
 #[test]
 fn a_single_hole_follows_its_sketch_point() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0]}));
     run(&mut s, "sketch.create", json!({"plane": {"face": [20, 15, 20]}, "name": "S"}));
     run(&mut s, "sketch.circle.center", json!({"center": [12, 9], "radius": 4, "id": "c1"}));
@@ -75,7 +76,7 @@ fn a_single_hole_follows_its_sketch_point() {
     assert!(solid_at(&s, before - Vec3::new(0.0, 0.0, 5.0)), "the old spot is filled again");
 
     // Saved and reopened, the hole is still a Single one at the point.
-    let mut t = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    let mut t = crate::session_new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     t.refresh();
     bore_at(&t, after);
     let f = t.doc.find_feature("H").unwrap();
@@ -85,7 +86,7 @@ fn a_single_hole_follows_its_sketch_point() {
 
 #[test]
 fn a_single_hole_takes_one_point_and_no_flip() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0]}));
     run(&mut s, "sketch.create", json!({"plane": {"face": [20, 15, 20]}, "name": "S"}));
     run(&mut s, "sketch.circle.center", json!({"center": [12, 9], "radius": 4, "id": "c1"}));
@@ -104,7 +105,7 @@ fn a_single_hole_takes_one_point_and_no_flip() {
 /// A lid (rounded corners) with a countersunk hole 1.5 mm from its edge, and a second body `far` away from it.
 /// Returns the lid's volume (the total less the far body's) after the hole and the bodies the hole changed.
 fn lid_with_far_body(far_size: [f64; 3]) -> (f64, Value) {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "sketch.create", json!({"plane": "XY", "offset": "7.1 mm"}));
     run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-40.2, -9.85], "p1": [40.2, 13.05]}));
     run(&mut s, "sketch.fillet", json!({"points": ["l1.start", "l2.start", "l3.start", "l4.start"], "radius": "2 mm"}));
@@ -153,7 +154,7 @@ fn a_hole_over_an_opening_in_its_body_cuts_that_body_not_one_under_it() {
     let ring = PI / 3.0 * (3.5 * 3.5 + 3.5 * 2.5 + 2.5 * 2.5) - PI * 2.5 * 2.5;
     let countersink = json!({"diameter": 3.1, "depth": 4, "type": "countersink", "cs_diameter": 7, "cs_angle": 90, "name": "H"});
     for single in [true, false] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
         run(&mut s, "component.create", json!({"name": "Lid"}));
         run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 4, "corner": [0, 0, 12], "operation": "new", "body_name": "Plate"}));
@@ -191,7 +192,7 @@ fn a_hole_over_an_opening_in_its_body_cuts_that_body_not_one_under_it() {
 /// the Block (top at z 10) under the 2 mm gap, not 8 mm from the Block's top.
 #[test]
 fn a_single_hole_on_another_components_face_starts_on_that_face() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
     run(&mut s, "component.create", json!({"name": "Lid"}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 4, "corner": [0, 0, 12], "operation": "new", "body_name": "Plate"}));
@@ -213,8 +214,8 @@ fn a_single_hole_on_another_components_face_starts_on_that_face() {
 #[test]
 fn a_hole_at_a_point_on_a_round_face_of_a_body_it_does_not_cut_starts_on_that_face() {
     for deg in [3.37f64, 7.5, 10.37] {
-        let p = Vec3::new(20.0, 20.0 + 5.0 * deg.to_radians().sin(), 17.0 + 5.0 * deg.to_radians().cos());
-        let mut s = Session::default();
+        let p = Vec3::new(20.0, 20.0 + 5.0 * deg.to_radians().det_sin(), 17.0 + 5.0 * deg.to_radians().det_cos());
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
         run(&mut s, "component.create", json!({"name": "Lid"}));
         run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 40, "base": [0, 20, 17], "axis": "X", "operation": "new", "body_name": "Rod"}));
@@ -234,7 +235,7 @@ fn a_hole_at_a_point_on_a_round_face_of_a_body_it_does_not_cut_starts_on_that_fa
 /// top, the cone and the bore.
 #[test]
 fn a_countersink_beside_a_wall_stays_below_the_face() {
-    let mut s = Session::default();
+    let mut s = crate::session();
     run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 8, "corner": [0, 0, 0]}));
     run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 30, "corner": [0, 30, 8], "operation": "join"}));
     run(
@@ -268,7 +269,7 @@ fn a_countersink_meets_its_bore_on_one_circle_edge() {
         ((50.0, 30.0, 8.0), [12.0, 7.0, 8.0], [0.0, 0.0, -1.0], 4.0, 10.0),
     ];
     for ((l, w, h), position, direction, diameter, cs_diameter) in cases {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": l, "width": w, "height": h, "body_name": "A"}));
         let before = volume(&mut s);
         run(
@@ -289,7 +290,7 @@ fn a_countersink_meets_its_bore_on_one_circle_edge() {
         assert!(body.validity().is_empty(), "{position:?}: {:?}", body.validity());
     }
     for (kind, fev) in [(json!({"type": "counterbore", "cb_diameter": 12, "cb_depth": 3.5}), (9, 18, 12)), (json!({"type": "simple"}), (7, 15, 10))] {
-        let mut s = Session::default();
+        let mut s = crate::session();
         run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "A"}));
         let mut p = json!({"position": [10, 10, 10], "diameter": 5, "targets": ["A"]});
         for (k, v) in kind.as_object().unwrap() {

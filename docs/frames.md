@@ -339,6 +339,16 @@ is fitted to the sketch tubes and the first.
 In the dialog a point-to-point tube is one **Path** row ("Tube n: a → b"). A first point waits with the
 prompt "Pick the second point" and is not a row yet.
 
+Pointing at a **Path** row lights its member in the view, and pointing at a member lights its row,
+scrolled into view while the list is open. The Endplate Connector's **Member Ends** rows and their
+plates light each other the same way. In both lists a click in the view on something already picked,
+or on its member or plate, keeps it and marks its row until the pointer is on another row or item;
+a member stands for its whole row, a tube between two points too. The row's ✕, or Ctrl+click in the
+view (Shift+click too, unless Preferences make Shift only add), takes it out. Ctrl also hides the
+preview, so a Ctrl+click lands on what the member or plate covers: the sketch line or the end face.
+A curved path lights only through its first curve's row, and a continuous path through none. Like every list of picked
+items, these show ten rows before they scroll.
+
 **Lined-up sections.** Under Auto the sections of all tubes are lined up: up is the sketch's normal
 and the outer tubes run round the outline anticlockwise, so square and rectangular sections meet wall
 to wall in any plane. A tube drawn against that direction is reversed; its face names stay the same.
@@ -672,6 +682,28 @@ terminal frames. A continuous member consisting of one straight line retains bot
 (`path` for a face in another occurrence). Give the inset as `offset` (a length) or `ratio`, not
 both. **Edit Feature** reopens the dialog with the faces and values.
 
+## A member's own turn
+
+In **Edit Frame Member**, each line of the Path list has a small angle box and a ↻ button: the box
+is that member's own turn and ↻ turns it another 90°. A turn other than 0 shows in the accent
+colour. The command takes it as `turns`, by line or pair id, in degrees, and saves it in the
+feature, so it lasts through save, undo and edits.
+
+- The row's turn is **about the centre of the profile's box**, as Rotate Member turns a member: the
+  member stays where it is, and a channel turned 180° keeps its place with its open side flipped.
+- The group's **Angle** turns the profile **about the anchor** (the point on the line). The two
+  orientations add, but the pivots differ: with an anchor off the centre, a 90° row turn moves the
+  section off its line's corner.
+- The turn is applied before corners, crossings and fits, so members that butt, mitre or are
+  fitted against the turned member meet its real faces; Trim/Extend, Fit Ends to Earlier Frames and
+  the Endplate Connector see it turned. A Rotate step's turn adds to it.
+- Straight members only, as for Rotate Member: a turn on an arc, or on a continuous member other than one straight line,
+  is refused (not supported yet), and the dialog shows no box on arc rows or a continuous member's rows.
+
+```json
+{"command": "frame.member", "params": {"sketch": "Frame", "profile": {"kind": "channel", "height": 200, "width": 90, "web": 7, "flange": 14}, "anchor": "top_right", "turns": {"l1": 180, "l3": 180}}}
+```
+
 ## Rotate Member
 
 **Rotate Member** (WELDMENTS › MODIFY, `frame.rotate_member`) turns one member about its own line
@@ -871,3 +903,32 @@ Face indices in this example are illustrative: obtain the current exact picks fr
 The entire contact strip must fit on material on both finite faces. Oversize legs/thickness, holes crossing a contact strip, parallel faces and lost or replaced supports return an error. The supporting bodies stay separate and unchanged; the gusset is not a weld or a strength calculation. The first tool requires planar faces. Curved/coped supports and fastener patterns remain separate work.
 
 Edit Feature restores both exact picks and dimensions; preview, undo/redo and save/reopen use the same command. Frame-member supports also retain the producing sketch line, so another line cannot silently take over an attachment through a reused body name.
+
+## Joint plates
+
+`frame.joint_plate` lays a flat plate over the frame members meeting at a joint, such as the node
+of a truss where braces meet a chord. Pick a planar face of one member on the side the plate goes,
+and the 2 to 6 member bodies meeting there. The plate sits on the highest member face; its outline
+runs from member to member, each corner `reach` from the joint along its member. With
+`sides: both` a second plate goes under the lowest face. A member whose face stops 0.5 mm or more
+short of a plate gets a packer filling the gap; a thinner gap gets none and is reported. Hole
+lines along each member (`lines: one|two`) are cut through the plate and the packers, and
+`fit_holes` sets each member's reach to the shortest that fits that many holes. A member's holes
+stop `edge_distance` short of its own end, where the plate reaches past it. One feature can
+plate up to 64 joints; the bodies are named `Joint plate`, `Joint plate (2)`… with each joint's
+packers, `Joint plate packer N`, after its plates.
+
+```json
+{"command":"frame.joint_plate","params":{"joints":[{"face":{"body":"Chord","index":3,"face":[-400,0,50]},"members":[{"body":"Chord"},{"body":"Brace"},{"body":"Brace (2)"}]}],"reach":"260 mm","thickness":"10 mm","sides":"one","lines":"one","pitch":"60 mm"}}
+```
+
+The other settings are `edges` (`straight` or `arc`), `cutback` (corner cut-back), `setback`
+(edge set-back), `pattern` (`opposite` or `staggered` for two lines), `hole_diameter`,
+`edge_distance`, `gauge`, `end_clearance` and a member's own `reach`. `frame.joint_plate.check`
+`{feature}` reads a joint plate's layout without changing anything: the packers it adds, gaps too
+thin to pack, an arc refused or a cut-back limited, and members that can't fit their holes.
+
+The members must be rectangular or square hollow sections, square to the plate (not turned about
+their axes), parallel to it and meeting at one point within 0.5 mm. For now a joint plate makes
+no holes in the members, no welds and follows no rule set: hole sizes and distances are what you
+enter.

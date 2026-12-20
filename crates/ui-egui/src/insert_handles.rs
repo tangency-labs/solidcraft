@@ -3,6 +3,7 @@
 //! knob above it to turn (Shift snaps to 15 degrees). They change the same X, Y, Scale and Angle
 //! the window shows.
 
+use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec2};
 use egui::{Pos2, Sense, Stroke, Vec2 as Screen, vec2};
 use solidcraft_engine::geom::prelude::*;
@@ -44,7 +45,7 @@ fn half(p: &Place) -> Option<Vec2> {
 }
 
 fn turn(v: Vec2, degrees: f64) -> Vec2 {
-    let (s, c) = degrees.to_radians().sin_cos();
+    let (s, c) = degrees.to_radians().det_sin_cos();
     Vec2::new(v.x * c - v.y * s, v.x * s + v.y * c)
 }
 
@@ -205,6 +206,8 @@ mod tests {
     fn place() -> Place {
         Place {
             command: "sketch.insert_svg".into(),
+            destination: crate::dialogs_insert_drawing::Destination::Insert,
+            three_d: false,
             path: "a.svg".into(),
             x: 10.0,
             y: 5.0,
@@ -217,6 +220,7 @@ mod tests {
             align: Align::Middle,
             simplify: 0.0,
             group: false,
+            dropped: false,
             auto: false,
             auto_value: None,
         }
