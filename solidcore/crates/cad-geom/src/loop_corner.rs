@@ -161,17 +161,33 @@ pub fn arc_between(arc: &Seg2, a: Vec2, b: Vec2) -> Option<Seg2> {
     }
     let s0 = (a.y - center.y).det_atan2(a.x - center.x);
     let s1 = (b.y - center.y).det_atan2(b.x - center.x);
-    // Measure angles along the arc's direction from the middle of the unused exterior gap
-    // (opposite the arc's midpoint) into [0, TAU). The original arc occupies
-    // [PI - |sweep|/2, PI + |sweep|/2], so any valid trim or extension that does not cross
-    // the gap's middle keeps t0 < t1, while reversing the endpoints gives t0 > t1 instead of
-    // wrapping to nearly a full circle.
+    // Unwrap each endpoint relative to the original arc [0, orig] along `sign`: points on
+    // the arc keep their position in [0, orig]; points in the exterior gap represent a
+    // backward extension of `start` (`turn - u0 < PI`) or a forward extension of `end`
+    // (`u1 - orig < PI`). Reversed trims on the arc give `p1 < p0`, over-extensions across
+    // the gap give `p1 - p0 >= turn`, and extensions that shift the gap past its original
+    // midpoint stay valid as long as `p1 - p0 < turn - 1e-9`.
     let sign = sweep.signum();
-    let gap_mid = start + sweep * 0.5 + std::f64::consts::PI;
-    let t0 = ((s0 - gap_mid) * sign).rem_euclid(turn);
-    let t1 = ((s1 - gap_mid) * sign).rem_euclid(turn);
-    let span = t1 - t0;
-    (span > 1e-9 && span < turn).then_some(Seg2::Arc {
+    let orig = sweep.abs();
+    let half = std::f64::consts::PI;
+    let u0 = ((s0 - start) * sign).rem_euclid(turn);
+    let u1 = ((s1 - start) * sign).rem_euclid(turn);
+    let p0 = if u0 <= orig {
+        u0
+    } else if turn - u0 < half {
+        u0 - turn
+    } else {
+        return None;
+    };
+    let p1 = if u1 <= orig {
+        u1
+    } else if u1 - orig < half {
+        u1
+    } else {
+        return None;
+    };
+    let span = p1 - p0;
+    (span > 1e-9 && span < turn - 1e-9).then_some(Seg2::Arc {
         center,
         radius,
         start: s0,
@@ -583,11 +599,76 @@ mod tests {
             panic!("extended arc must be kept");
         };
         assert!((s_ext - 120.0_f64.to_radians()).abs() < 1e-12, "{s_ext}");
-        assert!(arc_between(
-            &quarter,
-            pt(105.0_f64.to_radians()),
-            pt(-15.0_f64.to_radians())
+        assert!(
+            arc_between(
+                &quarter,
+                pt(105.0_f64.to_radians()),
+                pt(-15.0_f64.to_radians())
+            )
+            .is_none()
+        );
+
+        // Moving-gap extension: a 350° CCW unit arc closed through (0.4, 0) and offset by
+        // d = 0.1 extends `start` past the original 355° gap midpoint (-5.216°) while `end`
+        // extends to -5.327°, leaving a valid ~359.889° CCW arc.
+        let almost_full = Seg2::Arc {
+            center: o,
+            radius: 1.0,
+            start: 0.0,
+            sweep: 350.0_f64.to_radians(),
+        };
+        let almost_full_moved = Seg2::Arc {
+            center: o,
+            radius: 1.1,
+            start: 0.0,
+            sweep: 350.0_f64.to_radians(),
+        };
+        let apex = Vec2::new(0.4, 0.0);
+        let line_in = Seg2::Line {
+            a: apex,
+            b: almost_full.start(),
+        };
+        let line_out = Seg2::Line {
+            a: almost_full.end(),
+            b: apex,
+        };
+        let a_ext = moved_corner(
+            &line_in,
+            None,
+            &almost_full,
+            Some(&almost_full_moved),
+            almost_full.start(),
+            0.1,
         )
-        .is_none());
+        .unwrap();
+        let b_ext = moved_corner(
+            &almost_full,
+            Some(&almost_full_moved),
+            &line_out,
+            None,
+            almost_full.end(),
+            0.1,
+        )
+        .unwrap();
+        let Some(Seg2::Arc {
+            sweep: s_moving, ..
+        }) = arc_between(&almost_full_moved, a_ext, b_ext)
+        else {
+            panic!("moving-gap extension past original midpoint must be kept");
+        };
+        assert!(
+            (s_moving - 359.88877262_f64.to_radians()).abs() < 1e-6,
+            "{s_moving}"
+        );
+        assert!(arc_between(&almost_full_moved, b_ext, a_ext).is_none());
+        // Over-extending past a full turn across the gap must still be rejected.
+        assert!(
+            arc_between(
+                &almost_full_moved,
+                pt(-6.0_f64.to_radians()) * 1.1,
+                pt(-5.0_f64.to_radians()) * 1.1,
+            )
+            .is_none()
+        );
     }
 }
