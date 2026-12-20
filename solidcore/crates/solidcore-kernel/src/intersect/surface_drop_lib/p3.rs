@@ -6337,4 +6337,97 @@ mod tests {
             "the crossing was not split at: {knots:?}"
         );
     }
+
+    /// Review of #34763 (#32208): a drop tighter than the zone tolerance still takes a
+    /// start within the zone tolerance of a cone's apex for the apex. The apex of a
+    /// body's cone is a vertex placed within the zone tolerance (1e-5), and a drop's own
+    /// tolerance can be tighter (its default is half the zone tolerance). On a cone 15
+    /// round and 20 high, a point curve on the surface 2e-6 to 9e-6 from the apex drops
+    /// to the pole line `v = v max` over all of `u`, and a line from such a point down
+    /// a generator to the base circle drops to that generator, `u` constant, at drop
+    /// tolerances 1e-7, 1e-6 and 5e-6.
+    #[test]
+    fn a_drop_tighter_than_the_zone_tolerance_keeps_an_apex_start_on_the_pole() {
+        use crate::surface::cone::Cone;
+        let k = Kernel::default();
+        let mut cone = Cone::new_bounded(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            15.0,
+            0.0,
+            0.0,
+            360.0,
+            20.0,
+            false,
+            false,
+            false,
+        );
+        cone.make_nurb(&k).unwrap();
+        let surface = Surface::from(cone);
+        let d = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let apex = Vec3::new(0.0, 0.0, 20.0);
+        // the generator at 1 radian
+        let base = Vec3::new(15.0 * det::cos(1.0), 15.0 * det::sin(1.0), 0.0);
+        let up = (apex - base).unitize().unwrap();
+        for off in [2e-6, 5e-6, 9e-6] {
+            // on the surface, `off` from the apex down the generator
+            let near = apex - up * off;
+            for tol in [1e-7, 1e-6, 5e-6] {
+                let case = format!("{off:e} from the apex at {tol:e}");
+
+                let point = point_curve(near);
+                let out = surface
+                    .drop_curve_base::<NoObject>(
+                        &k,
+                        &d,
+                        &point,
+                        &point.natural_interval(),
+                        tol,
+                        true,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(out.uv_curves.len(), 1, "point {case}");
+                let uv = &out.uv_curves[0];
+                let ivl = uv.natural_interval();
+                let (a, b) = (
+                    uv.evaluate_point(ivl.min()).unwrap(),
+                    uv.evaluate_point(ivl.max()).unwrap(),
+                );
+                assert_eq!((a.y, b.y), (d.v_max(), d.v_max()), "point {case}");
+                let mut us = [a.x, b.x];
+                us.sort_by(f64::total_cmp);
+                assert_eq!(us, [d.u_min(), d.u_max()], "point {case}");
+
+                let line = Curve::from(BSplineCurve::create_line_segment(3, near, base).unwrap());
+                let out = surface
+                    .drop_curve_base::<NoObject>(
+                        &k,
+                        &d,
+                        &line,
+                        &line.natural_interval(),
+                        tol,
+                        true,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(out.uv_curves.len(), 1, "line {case}");
+                let uv = &out.uv_curves[0];
+                let ivl = uv.natural_interval();
+                let (a, b) = (
+                    uv.evaluate_point(ivl.min()).unwrap(),
+                    uv.evaluate_point(ivl.max()).unwrap(),
+                );
+                assert!((a.x - b.x).abs() <= 1e-12, "line {case}: {a:?} to {b:?}");
+                let end = surface.evaluate_point(&k, Point2::new(b.x, b.y)).unwrap();
+                assert!(end.closer_than(tol, base), "line {case}: ends at {end:?}");
+                let start = surface.evaluate_point(&k, Point2::new(a.x, a.y)).unwrap();
+                assert!(
+                    start.closer_than(tol, near),
+                    "line {case}: starts at {start:?}"
+                );
+            }
+        }
+    }
 }
