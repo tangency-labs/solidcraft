@@ -2104,4 +2104,88 @@ mod tests {
         assert!(profile_selection_indices(changed.sketch(feature).unwrap(), &selection).is_err());
         assert!(model.results.last().unwrap().error.is_some());
     }
+
+    /// #35262: a non-offset `WholeBoundaries` profile whose outer loop is edited (trimmed/split
+    /// by a new curve, or cut across by a line) falls back under `profile_selection_indices_lenient`
+    /// with a localized warning note just like `ProfileSel::Curves`, while strict
+    /// `profile_selection_indices` still requires an exact match.
+    #[test]
+    fn whole_boundaries_falls_back_through_sketch_trim_and_split_like_curves() {
+        // 1. Trimmed corner of rectangle `a, b, c, d` replaced with diagonal `e` (`a, b, c, d, e`).
+        let mut sketch = Sketch::new();
+        let p0 = sketch.add_point(Vec2::new(0., 0.), None).unwrap();
+        let p1 = sketch.add_point(Vec2::new(70., 0.), None).unwrap();
+        let p2 = sketch.add_point(Vec2::new(100., 30.), None).unwrap();
+        let p3 = sketch.add_point(Vec2::new(100., 60.), None).unwrap();
+        let p4 = sketch.add_point(Vec2::new(0., 60.), None).unwrap();
+        sketch.add_line_pts(p0, p1, Some("l1")).unwrap();
+        sketch.add_line_pts(p1, p2, Some("l5")).unwrap();
+        sketch.add_line_pts(p2, p3, Some("l2")).unwrap();
+        sketch.add_line_pts(p3, p4, Some("l3")).unwrap();
+        sketch.add_line_pts(p4, p0, Some("l4")).unwrap();
+        let report = solve(&mut sketch);
+        let profiles = find_profiles(&sketch);
+        let ss = SolvedSketch {
+            feature: 1,
+            name: "Sketch1".into(),
+            plane: Plane::XY,
+            sketch,
+            report,
+            profiles,
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+        };
+        let sel = ProfileSel::WholeBoundaries {
+            profiles: vec![WholeProfileBoundary { outer: vec!["l1".into(), "l2".into(), "l3".into(), "l4".into()], holes: Vec::new() }],
+        };
+        assert!(profile_selection_indices(&ss, &sel).is_err(), "strict lookup stays exact");
+        let (indices, notes) = profile_selection_indices_lenient(&ss, &sel).expect("lenient fallback finds trimmed profile");
+        assert_eq!(indices, vec![0]);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(notes[0].contains("shares 4 of its 4 curves"), "{notes:?}");
+        assert_eq!(profile_fallback_notes(&ss, &sel), notes);
+
+        // 2. Two-curve spline loop `["s1", "s2"]` where `s2` was trimmed/split into `s3, l1, s4`.
+        let mut sp = Sketch::new();
+        let a = sp.add_point(Vec2::new(0., 0.), None).unwrap();
+        let b = sp.add_point(Vec2::new(10., 10.), None).unwrap();
+        let c = sp.add_point(Vec2::new(20., 0.), None).unwrap();
+        let d = sp.add_point(Vec2::new(15., -8.), None).unwrap();
+        let e = sp.add_point(Vec2::new(5., -8.), None).unwrap();
+        let fit =
+            |pts: Vec<usize>| solidcraft_sketch::CurveKind::Spline { pts, control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+        sp.add_curve(fit(vec![a, b, c]), Some("s1")).unwrap();
+        sp.add_curve(fit(vec![c, d]), Some("s3")).unwrap();
+        sp.add_line_pts(d, e, Some("l1")).unwrap();
+        sp.add_curve(fit(vec![e, a]), Some("s4")).unwrap();
+        let sp_report = solve(&mut sp);
+        let sp_profiles = find_profiles(&sp);
+        let sp_ss = SolvedSketch {
+            feature: 2,
+            name: "SplineSketch".into(),
+            plane: Plane::XY,
+            sketch: sp,
+            report: sp_report,
+            profiles: sp_profiles,
+            profiles_3d: Vec::new(),
+            ends: Default::default(),
+        };
+        let sp_sel = ProfileSel::WholeBoundaries {
+            profiles: vec![WholeProfileBoundary { outer: vec!["s1".into(), "s2".into()], holes: Vec::new() }],
+        };
+        let (sp_indices, sp_notes) = profile_selection_indices_lenient(&sp_ss, &sp_sel).expect("lenient fallback finds split spline profile");
+        assert_eq!(sp_indices, vec![0]);
+        assert_eq!(sp_notes.len(), 1, "{sp_notes:?}");
+        assert!(sp_notes[0].contains("shares 1 of its 2 curves"), "{sp_notes:?}");
+
+        // 3. Outer loop cut across by a new chord line: takes both pieces inside it.
+        let split = solved_square(&[("cut", [5., 0., 5., 10.])]);
+        let cut_sel = ProfileSel::WholeBoundaries {
+            profiles: vec![WholeProfileBoundary { outer: vec!["a".into(), "b".into(), "c".into(), "d".into()], holes: Vec::new() }],
+        };
+        let (cut_indices, cut_notes) = profile_selection_indices_lenient(&split, &cut_sel).expect("lenient fallback takes split pieces");
+        assert_eq!(cut_indices.len(), 2, "{cut_indices:?}");
+        assert_eq!(cut_notes.len(), 1, "{cut_notes:?}");
+        assert!(cut_notes[0].contains("is cut by another curve now"), "{cut_notes:?}");
+    }
 }
