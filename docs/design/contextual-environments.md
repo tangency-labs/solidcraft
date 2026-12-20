@@ -35,8 +35,6 @@ engine's mode row:
 - `context_key()`, `context(app)`, `open(app)`, `entry_tab(app)`, `tab_kept(app)`: when its tab is
   up, which tab is selected on entry, and whether the tab stays shown while closed.
 - `edits(kind)`, `enter_feature(app, id)`: which features a double-click or Edit opens in it.
-- `document_shown()`: how much of the design stays drawn (`Whole` for Sketch and Assemble; `Own`
-  for an environment that draws its own view, which then shows only its own tab).
 
 `ENVIRONMENTS` lists them in precedence order. The tab row, `sync_context`, `contextual_tab`, the
 tab underline, `exit_panel` and `edit_feature_at` all read the list, so a new environment is one
@@ -46,9 +44,10 @@ trait impl plus one engine row and gets the header, the Exit group and the retur
 
 `environment::Form` makes Form an environment. Creating a Form (SURFACE › FORMS) or a double-click
 on a Form feature opens the FORM contextual tab: the cage tools (Insert Edge, Insert Points, Weld,
-Unweld, Make Symmetric) and FINISH FORM (Finish, Cancel) pinned at its right. Form draws its own
-view of the cage (`DocumentShown::Own`), so while it is open the header shows only the FORM tab,
-and the Form panel stays at the right, repeating Finish and Cancel as the sketch panel does. Finish fits the cage:
+Unweld, Make Symmetric) and FINISH FORM (Finish, Cancel) pinned at its right. Form edits in the
+main view: the design is drawn around the cage, the browser, the timeline and the other tabs stay
+as they are in a sketch, and the Form panel sits at the right below the ribbon, repeating Finish
+and Cancel as the sketch panel does. Finish fits the cage:
 a closed cage becomes a solid and an open one a surface. Cancel drops the Form and leaves the
 design as it was. Leaving goes back to the tab Form was started from.
 
@@ -61,9 +60,7 @@ An environment is a place to do one kind of work on the design, not a separate w
 in particular has to mix with ordinary modelling:
 
 1. **The design stays in view and in reach.** Form edits in the main view with the rest of the
-   model, the browser and the timeline shown and the other tabs usable, as in a sketch. The first
-   Form-mode change still draws its own view (`DocumentShown::Own`, only the FORM tab); the next
-   one moves it into the main view and retires `Own`.
+   model, the browser and the timeline shown and the other tabs usable, as in a sketch.
 2. **A Form references the design,** the way a sketch projects edges. Boundary edges of existing
    faces become constraints with G0, G1 or G2 continuity; Match Form Boundary and Form Surface
    (from a face) already do this inside a Form. The trait takes nothing away here: an environment
@@ -74,8 +71,12 @@ in particular has to mix with ordinary modelling:
    it in place, and Finish rebuilds what follows it; a later feature that fails shows its error
    at that feature, and the Form edit is kept.
 4. **Downstream faces lead back.** Double-clicking a face that came from a Form, even one trimmed
-   by a later boolean, opens Form mode on the original Form feature, with later features shown as
-   ghosts.
+   by a later boolean, opens Form mode on the original Form feature (the face is traced to the
+   feature that made it, as for any feature), with what later features made of the Form drawn as
+   ghost edges that are never picked and never hide the cage.
+5. **Form results are ordinary bodies.** An open Form is a normal surface body and a closed one a
+   normal solid: stitch, extend, trim, thicken and booleans take them like any other, with no
+   Form-only body kind or special cases.
 
 ## Editing spline faces (planned)
 
