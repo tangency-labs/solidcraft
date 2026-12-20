@@ -688,6 +688,34 @@ fn standard_parts_carry_a_part_number_that_follows_a_resize() {
     assert_eq!((m["part_number"].as_str(), m["description"].as_str()), (Some("ISO 4762 M8x25"), Some("Cap screw, A2")));
 }
 
+/// A pan head screw is listed by its standard and size, a shielded miniature bearing by its
+/// designation, as the other standard parts are.
+#[test]
+fn pan_head_screws_and_shielded_bearings_have_their_own_rows() {
+    let mut s = Session::default();
+    run(&mut s, "parts.insert", json!({"family": "pan_head_screw", "size": "M2", "length": 6}));
+    run(&mut s, "parts.insert", json!({"family": "pan_head_screw", "size": "M2", "length": 6, "point": [20, 0, 0]}));
+    run(&mut s, "parts.insert", json!({"family": "bearing", "size": "683ZZ", "point": [40, 0, 0]}));
+    run(&mut s, "parts.insert", json!({"family": "bearing", "size": "683", "point": [60, 0, 0]}));
+    let r = run(&mut s, "assembly.bom", json!({}));
+    let rows: Vec<(String, String, u64)> = r["rows"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| (r["part_number"].as_str().unwrap().into(), r["description"].as_str().unwrap().into(), r["count"].as_u64().unwrap()))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            ("683".into(), "Deep groove ball bearing (envelope) 683".into(), 1),
+            ("683ZZ".into(), "Deep groove ball bearing (envelope) 683ZZ".into(), 1),
+            ("ISO 7045 M2x6".into(), "Pan head screw, cross recess M2x6".into(), 2)
+        ]
+    );
+    let screws = r["rows"].as_array().unwrap().iter().find(|r| r["count"] == 2).cloned().unwrap();
+    assert_eq!(screws["definition"], "Pan Head M2x6");
+}
+
 #[test]
 fn hostile_part_properties_are_refused_without_a_change() {
     let mut s = assembly();
