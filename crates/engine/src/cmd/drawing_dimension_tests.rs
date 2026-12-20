@@ -786,6 +786,27 @@ fn a_linear_dimension_measures_from_a_holes_centre() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
+/// The centre of an edge the view sees as a circle, though the model's curve is not one (where a
+/// cross hole meets a cylinder): a Ø20 post 30 tall on the origin with a Ø6 hole through it along
+/// Y at height 15. On the front view the hole's rim on the post's near side is drawn as a circle
+/// of radius 3 about (0, 15), and `radial` reads its Ø6.00 (#25975 family). `{centre}` of it must
+/// work too: its centre sits at height 15, so a linear dimension from the post's foot (10, 0, 0)
+/// up to it, vertical, reads 15 - 0 = 15.00; and across from the foot at x = 10 to the centre
+/// at x = 0 reads 10 - 0 = 10.00.
+#[test]
+fn a_centre_of_an_edge_round_in_the_view_though_not_in_the_model_is_measured_from() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [0, 0, 0], "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [0, -15, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    let (mut s, view) = drawn_from(s, NamedView::Front);
+    let rim = json!([3.0, -(91f64).sqrt(), 15.0]);
+    reads(&add(&mut s, view, json!({"radial": {"edge": rim, "diameter": true}})), 6.0, "Ø6.00");
+    let up = add(&mut s, view, json!({"linear": {"a": [10, 0, 0], "b": {"centre": rim}, "direction": "vertical"}}));
+    reads(&up, 15.0, "15.00");
+    let across = add(&mut s, view, json!({"linear": {"a": [10, 0, 0], "b": {"centre": rim}, "direction": "horizontal"}}));
+    reads(&across, 10.0, "10.00");
+}
+
 /// A chain from the box's bottom front corner through the centres of holes at 10, 30 and 60 along
 /// it reads 10, 20 and 30, adding up to its overall 60 within 1e-9, and shows its members' numbers,
 /// not one of its own. Its direction is its one setting. It keeps its rules: its points in order
