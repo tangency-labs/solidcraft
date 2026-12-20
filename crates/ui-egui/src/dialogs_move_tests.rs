@@ -4459,6 +4459,18 @@ fn a_turn_about_two_axes_is_saved_at_full_precision() {
     let m = transform(&h.app, &p).unwrap();
     assert_turn(&m, &gizmo::turn_of(a, order(&d)));
 
+    // Made with a distance too, it reopens as a Free Move whose fields show the angles entered,
+    // and re-saving it unchanged saves the same angle.
+    if let Kind::Move { x, .. } = &mut d.kind {
+        *x = "10 mm".into();
+    }
+    let p = params(&h.app, &d).unwrap();
+    let saved = p["angle"].clone();
+    let id = h.app.run("solid.move", p).unwrap()["feature"].as_u64().unwrap();
+    let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+    assert!(matches!(&d.kind, Kind::Move { mode: FREE, rx, ry, rz, .. } if rx == "45 deg" && ry == "45 deg" && rz == "0 deg"), "{:?}", d.kind);
+    assert_eq!(params(&h.app, &d).unwrap()["angle"], saved, "re-saved unchanged");
+
     assert_eq!(saved_deg(std::f64::consts::FRAC_PI_2 * (1.0 + 1e-15)), "90 deg");
     assert_eq!(saved_deg(-std::f64::consts::FRAC_PI_2), "-90 deg");
 }
