@@ -612,7 +612,7 @@ pub fn draft_surfaces(
     faces: &[FaceId],
     draft: &Draft,
 ) -> Result<std::result::Result<Vec<Surface>, DraftRefusal>> {
-    let mut pending = Vec::with_capacity(faces.len());
+    let mut pending = Vec::new();
     let mut wall_faces = Vec::new();
     for &f in faces {
         k.check_cancelled(OP)?;
@@ -633,7 +633,7 @@ pub fn draft_surfaces(
         return Err(Failure::new(OP, OffsetFailure::ReachUncertified { face }).into_error());
     }
 
-    let mut surfaces = Vec::with_capacity(pending.len());
+    let mut surfaces = Vec::new();
     for item in pending {
         k.check_cancelled(OP)?;
         match finish_pending_draft_face(k, b, draft, item)? {
