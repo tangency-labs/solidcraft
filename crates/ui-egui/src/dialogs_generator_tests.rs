@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use serde_json::json;
 use solidcraft_engine::Session;
@@ -11,9 +12,20 @@ use crate::Services;
 use crate::dialogs::{Dialog, apply_commands};
 use crate::test_support::run_all;
 
+struct TestDir(PathBuf);
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
 /// A small generator package in a folder of its own: a plate whose `length` the code gives.
-fn example() -> (PathBuf, Installed) {
-    let dir = std::env::temp_dir().join(format!("solidcraft-generator-dialog-{}", std::process::id()));
+fn example() -> (TestDir, Installed) {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("solidcraft-generator-dialog-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let mut part = solidcraft_engine_app::session();
     part.execute("parameters.add", &json!({"name": "length", "expression": "40 mm"})).unwrap();
@@ -27,11 +39,11 @@ fn example() -> (PathBuf, Installed) {
     )
     .unwrap();
     let package = Arc::new(Package::load(&dir).unwrap());
-    (dir.clone(), Installed { path: dir, package })
+    (TestDir(dir.clone()), Installed { path: dir, package })
 }
 
 /// The dialog as the Insert tab opens it, with the example package installed.
-fn opened() -> (PathBuf, SolveApp, Dialog) {
+fn opened() -> (TestDir, SolveApp, Dialog) {
     let (dir, installed) = example();
     let mut app = SolveApp::new(Session::default(), Services::default());
     app.start("generator.insert");
@@ -136,5 +148,63 @@ fn changing_package_refreshes_the_resolution_in_the_selection_frame() {
         frame(click(option));
         assert_eq!(g.package, 1);
         assert!(g.reading.as_ref().unwrap().2.is_err());
+    });
+}
+
+#[test]
+fn typing_a_code_chooses_matching_generator_and_filters_multiple_matches() {
+    solidcraft_ui_registry::isolated(|| {
+        let (_dir, app, mut d) = opened();
+        let Kind::Generator(g) = &mut d.kind else { panic!("wrong dialog") };
+        let first = g.packages.as_ref().unwrap()[0].clone();
+        let mut mgn = Package::load(&first.path).unwrap();
+        mgn.id = "hiwin-mgn".into();
+        mgn.name = "HIWIN MGN".into();
+        mgn.templates[0].template = solidcraft_engine::generator::code_template::Template::parse("MGN12R{length}", &mgn.declared).unwrap();
+        g.packages.as_mut().unwrap().push(Installed { path: first.path.clone(), package: Arc::new(mgn) });
+
+        let ctx = egui::Context::default();
+        let frame = |g: &mut Gen, events| {
+            ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                rows(&app, ui, g);
+            })
+            .textures_delta
+            .clear();
+        };
+
+        // Typing a code for the second generator auto-selects it and resolves cleanly.
+        g.code = "MGN12R60".into();
+        frame(g, Vec::new());
+        assert_eq!(g.package, 1);
+        assert!(g.reading.as_ref().unwrap().2.is_ok());
+
+        // A code matching no installed generator is refused naming the code.
+        g.code = "ZZ-999".into();
+        frame(g, Vec::new());
+        let no_match = commands(&app, g).unwrap_err();
+        assert!(no_match.contains("ZZ-999"), "{no_match}");
+
+        // When several installed packages share a prefix, the picker lists only those matches.
+        let mut second_tn = Package::load(&first.path).unwrap();
+        second_tn.id = "alt-t-nut".into();
+        second_tn.name = "Alt T-nut".into();
+        g.packages.as_mut().unwrap().push(Installed { path: first.path, package: Arc::new(second_tn) });
+        g.code = "TN-40".into();
+        frame(g, Vec::new());
+        frame(g, Vec::new());
+        let label = tr!(app, "ui.generator.generator");
+        let trigger = solidcraft_ui_registry::handle_at(&format!("dialog:{label}")).unwrap();
+        let click = |pos| {
+            vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+        frame(g, click(trigger));
+        frame(g, Vec::new());
+        assert!(solidcraft_ui_registry::handle_at(&format!("dialog:{label}:Metric T-nut")).is_some());
+        assert!(solidcraft_ui_registry::handle_at(&format!("dialog:{label}:Alt T-nut")).is_some());
+        assert!(solidcraft_ui_registry::handle_at(&format!("dialog:{label}:HIWIN MGN")).is_none());
     });
 }

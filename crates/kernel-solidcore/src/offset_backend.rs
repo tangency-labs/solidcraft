@@ -22,7 +22,7 @@ use solidcraft_smlib::{Brep, CheckLevel, Error as SmError};
 
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, FaceOrigin, History};
-use crate::native::{body_from_smlib_ordered, smlib_body_ordered};
+use crate::native::{body_from_smlib_ordered, smlib_operand_ordered};
 use crate::{KernelError, Result, record};
 
 fn failed(op: &str, what: &str, e: impl crate::Cause) -> KernelError {
@@ -90,7 +90,8 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
             refusal: solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::PastSide { largest }, .. },
             ..
         } if op == "offset faces" => KernelError::Invalid(format!(
-            "{op}: the face would move past the curved face beside it; keep the distance below {largest} mm in magnitude"
+            "{op}: the face would move past the curved face beside it; keep the distance below {} mm in magnitude",
+            crate::blend::trimmed_mm(largest)
         )),
         SmError::Refused(solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::FaceCloses { largest }, .. })
         | SmError::RefusedWithDiagnostic {
@@ -137,10 +138,9 @@ pub(crate) fn refused(op: &str, wall: Option<f64>, e: SmError) -> KernelError {
 }
 
 /// The refusal of `op`'s wall of `wall` mm that leaves no cavity: how far in from the faces it
-/// is offset from a point of the body had to be shown to be (`needs`: the wall and half the
-/// kernel's resolution) and what the kernel's search found (`deepest`, not a proof; `unproved`:
-/// a point that deep found whose distance the kernel could not prove), in mm. The kernel decides
-/// which; this only words it. The heading is the same for all three: the search not showing a
+/// is offset from a point of the body had to be shown to be (`needs`) and how far the search
+/// reached (`deepest`), in mm. `unproved` means the search found a point that deep and its
+/// distance could not be certified. The heading is the same for all three: the search not showing a
 /// cavity is no proof that there is none (solidcore's own words: the room test could not certify
 /// a cavity), so the wall only may be too thick, and a thinner wall is what to try.
 fn no_room_words(op: &str, wall: f64, needs: f64, deepest: Option<f64>, unproved: bool) -> String {
@@ -152,7 +152,7 @@ fn no_room_words(op: &str, wall: f64, needs: f64, deepest: Option<f64>, unproved
     };
     format!(
         "{op}: the wall may be too thick: no room for a cavity could be shown inside the body: a wall of {} mm needs a point \
-         more than {} mm in from the faces the wall follows (the wall and half the kernel's resolution){found}; try a thinner wall",
+         more than {} mm in from the faces the wall follows{found}; try a thinner wall",
         mm(wall),
         mm(needs)
     )
@@ -192,13 +192,14 @@ pub(crate) fn run_ordered(
     op: impl FnOnce(&Brep, Option<&Order>) -> std::result::Result<Brep, SmError>,
 ) -> Result<(Body, Option<History>)> {
     b.require_brep(name)?;
-    let (sb, ob) = smlib_body_ordered(b)?;
+    let (sb, ob) = smlib_operand_ordered(b)?;
     let tagged = sb.tagged(0).map_err(|e| failed(name, "tag", e))?;
     let r = op(&tagged, ob.as_ref()).map_err(|e| refused(name, wall, e))?;
     finish_run(name, b, &sb, ob, r)
 }
 
-/// Bring a tagged operation's result back, with its checked geometry and native origins.
+/// Bring a tagged operation's result back, with its checked geometry and native origins. `sb`
+/// is the SMLib form `b` keeps ([`smlib_operand_ordered`]).
 fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Result<(Body, Option<History>)> {
     use crate::validation::Step;
     let step = crate::validation::step();
@@ -213,7 +214,8 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     if step == Step::Check
         && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.kernel_record())?
     {
-        let input = sb.check(CheckLevel::All);
+        // on a copy, as the boolean checks its operands: `sb` is the body's kept form, which later operations share
+        let input = sb.try_clone().and_then(|c| c.check(CheckLevel::All));
         // With its history, so what the step carried over untouched may keep the warnings its
         // input came with (solidcore#3653).
         let with_history = history.is_some().then(|| body.clone().with_checked_history(history.clone(), &crate::record::counts(&[b])));
@@ -237,8 +239,8 @@ struct PickedFaces {
 /// The faces of `b` picked at `at`: each point resolved once, to the face nearest it by exact
 /// distance to the trimmed faces, then handed to SMLib by index. With `whole_surface`, the faces
 /// on one surface with a picked face join it, so a round wall stored in pieces moves or opens
-/// whole, including when the pick falls on its seam. `sb` is SMLib's form of `b` and `order` its
-/// numbering ([`smlib_body_ordered`]).
+/// whole, including when the pick falls on its seam. `sb` is the SMLib form `b` keeps, only read here,
+/// and `order` its numbering ([`smlib_operand_ordered`]).
 ///
 /// SMLib is never given a point to pick again: a point inside a face that ends in a tangent tip
 /// can lie on the face's edge, which SMLib's pick refuses as equally near two faces.
@@ -289,7 +291,7 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
         return Err(KernelError::Invalid("shell thickness must be positive".into()));
     }
     b.require_brep("shell")?;
-    let (sb, order) = smlib_body_ordered(b)?;
+    let (sb, order) = smlib_operand_ordered(b)?;
     let opened = picked_faces("shell", b, &sb, order.as_ref(), open, true)?.smlib;
     let tagged = sb.tagged(0).map_err(|e| failed("shell", "tag", e))?;
     let seen = std::cell::RefCell::new(None);
@@ -455,7 +457,7 @@ fn shell_refusal_cause(failure: &SmError) -> String {
 pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body, Vec<usize>)> {
     const NAME: &str = "offset faces";
     b.require_brep(NAME)?;
-    let (sb, order) = smlib_body_ordered(b)?;
+    let (sb, order) = smlib_operand_ordered(b)?;
     let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, true)?;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     let r = tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e))?;
@@ -483,7 +485,7 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
     b.require_brep(NAME)?;
     let tolerance = exact_pick_reach(b);
     let chosen = b.face_within(at, tolerance)?.ok_or_else(|| KernelError::Invalid(format!("no face at {at}")))?;
-    let (sb, ob) = smlib_body_ordered(b)?;
+    let (sb, ob) = smlib_operand_ordered(b)?;
     let order = ob.ok_or_else(|| KernelError::Failed("transform face: cannot match the body's face order".into()))?;
     let index = if order.faces.is_empty() {
         chosen
@@ -604,7 +606,7 @@ pub(crate) fn offset_solid(b: &Body, distance: f64, round: bool) -> Result<Body>
 /// around them extended or trimmed to meet them. A tilted face is the face itself (Modified).
 /// A face SMLib can't draft (neither flat nor a cone or cylinder about the pull, or a plane not
 /// parallel to it) is "not supported yet", naming which.
-pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
+pub(crate) fn draft<'a>(b: &Body, faces: impl Into<Draft<'a>>, neutral: &solidcore_record::Plane, pull: Vec3, angle: f64) -> Result<Body> {
     // A draft of 0° tilts nothing, and SMLib refuses it only as "invalid argument for SMLib".
     if !angle.is_finite() || angle == 0.0 || angle.abs() >= std::f64::consts::FRAC_PI_2 - 1e-3 {
         return Err(KernelError::Invalid("draft angle must be between −90° and 90°, and not 0°".into()));
@@ -614,16 +616,116 @@ pub(crate) fn draft(b: &Body, at: &[Vec3], neutral: &solidcore_record::Plane, pu
     if normal.dot(pull).abs() < 1e-9 {
         return Err(KernelError::Failed("the neutral plane is parallel to the pull direction".into()));
     }
-    const NAME: &str = "draft";
-    b.require_brep(NAME)?;
-    let (sb, order) = smlib_body_ordered(b)?;
-    let picked = picked_faces(NAME, b, &sb, order.as_ref(), at, false)?;
+    b.require_brep(DRAFT)?;
+    let (sb, order) = smlib_operand_ordered(b)?;
+    let picked = match faces.into() {
+        Draft::At(at) => picked_faces(DRAFT, b, &sb, order.as_ref(), at, false)?,
+        Draft::Numbered(faces) => numbered(b, &sb, order.as_ref(), faces)?,
+    };
+    draft_picked(b, &sb, order, picked, neutral, pull, normal, angle)
+}
+
+/// Which faces [`draft`] tilts.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Draft<'a> {
+    /// The faces at these points ([`picked_faces`]).
+    At(&'a [Vec3]),
+    /// The faces with these numbers in the body's face order, as a feature that sorts the faces
+    /// itself has them (Parting Draft): handed to SMLib by index, as the faces picked at points
+    /// are, so the faces drafted are exactly these.
+    Numbered(&'a [usize]),
+}
+
+/// Faces picked at points, as a slice.
+impl<'a> From<&'a [Vec3]> for Draft<'a> {
+    fn from(at: &'a [Vec3]) -> Self {
+        Draft::At(at)
+    }
+}
+
+/// Faces picked at points, as an array.
+impl<'a, const N: usize> From<&'a [Vec3; N]> for Draft<'a> {
+    fn from(at: &'a [Vec3; N]) -> Self {
+        Draft::At(at)
+    }
+}
+
+/// The operation name of [`draft`].
+const DRAFT: &str = "draft";
+
+/// The faces `faces` of `b` (by number) as [`draft`] hands them to SMLib: each once, in SMLib's
+/// numbering (`sb` the SMLib form `b` keeps, only read here, `order` the record's numbering:
+/// [`smlib_operand_ordered`]).
+fn numbered(b: &Body, sb: &Brep, order: Option<&Order>, faces: &[usize]) -> Result<PickedFaces> {
+    if let Some(f) = faces.iter().find(|&&f| f >= b.face_count()) {
+        return Err(KernelError::Invalid(format!("{DRAFT}: the body has no face {f}")));
+    }
+    let mut input: Vec<usize> = Vec::with_capacity(faces.len());
+    for &f in faces {
+        if !input.contains(&f) {
+            input.push(f);
+        }
+    }
+    let smlib = match order {
+        Some(order) => in_smlib_order(DRAFT, &input, order)?,
+        None => numbered_apart(DRAFT, b, sb, &input)?,
+    };
+    Ok(PickedFaces { input, smlib })
+}
+
+/// The SMLib face of each face `faces` of `b`, where SMLib numbers its faces apart from `b`'s
+/// record (an import that re-shared topology): the SMLib face whose own inside point lies on it
+/// ([`one_each`]).
+fn numbered_apart(op: &str, b: &Body, sb: &Brep, faces: &[usize]) -> Result<Vec<usize>> {
+    // on a copy: the kept form is shared, and reading its face points runs the kernel on it
+    let probe = sb.try_clone().map_err(|e| failed(op, "copy for face points", e))?;
+    let inside = probe.face_points().map_err(|e| failed(op, "a point inside each face", e))?;
+    let reach = exact_pick_reach(b);
+    let mut on = Vec::new();
+    for p in &inside {
+        on.push(b.face_within(Vec3::new(p[0], p[1], p[2]), reach)?);
+    }
+    one_each(op, &on, faces)
+}
+
+/// The SMLib face of each face `faces`, from `on`, the face of `b` each SMLib face's inside point
+/// lies on (by SMLib's number). Each face must be met by exactly one SMLib face: none, or two (a
+/// point that fell on a neighbour, as one on a tip's edge can), is refused rather than guessed,
+/// so a draft never tilts a face it wasn't asked to.
+pub(crate) fn one_each(op: &str, on: &[Option<usize>], faces: &[usize]) -> Result<Vec<usize>> {
+    faces
+        .iter()
+        .map(|&f| {
+            let mut meeting = on.iter().enumerate().filter(|(_, g)| **g == Some(f)).map(|(j, _)| j);
+            match (meeting.next(), meeting.next()) {
+                (Some(j), None) => Ok(j),
+                (None, _) => Err(KernelError::Failed(format!("{op}: face {f} has no face in SMLib's numbering"))),
+                (Some(_), Some(_)) => Err(KernelError::Failed(format!("{op}: face {f} matches more than one face in SMLib's numbering"))),
+            }
+        })
+        .collect()
+}
+
+/// The draft of the faces `picked` of `b` (`sb` the SMLib form `b` keeps, `order` its numbering) about
+/// `neutral` (its unit `normal`) along the unit `pull`.
+#[allow(clippy::too_many_arguments)]
+fn draft_picked(
+    b: &Body,
+    sb: &Brep,
+    order: Option<Order>,
+    picked: PickedFaces,
+    neutral: &solidcore_record::Plane,
+    pull: Vec3,
+    normal: Vec3,
+    angle: f64,
+) -> Result<Body> {
+    const NAME: &str = DRAFT;
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     let o = neutral.origin;
     let r = tagged
         .draft_faces(&picked.smlib, [o.x, o.y, o.z], [normal.x, normal.y, normal.z], [pull.x, pull.y, pull.z], angle)
         .map_err(|e| refused(NAME, None, e))?;
-    let (r, h) = finish_run(NAME, b, &sb, order, r)?;
+    let (r, h) = finish_run(NAME, b, sb, order, r)?;
     Ok(moved_faces(r, h, b, &picked.input))
 }
 

@@ -218,7 +218,7 @@ fn curve<O: ClassObject>(g: &impl ClassGeometry<O>, handle: O) -> Result<&Curve>
     g.curve(handle)
         .ok_or_else(|| SolidError::intersect(OP, IntersectFailure::CurveHandleUnresolved))
 }
-fn lifted(k: &Kernel, uv: &Curve, surface: &Surface) -> Result<Curve> {
+pub(super) fn lifted(k: &Kernel, uv: &Curve, surface: &Surface) -> Result<Curve> {
     Ok(Curve::from(CrvOnSurf::new(
         k,
         uv.clone_for_evaluation()?,
@@ -1129,12 +1129,48 @@ impl<O: ClassObject> CurveClassification<O> {
                 // contact only inside the curve's region: the reach counts across the
                 // curve, its own tolerance along it (a curve ending just short of the seam
                 // is short of it by its own tolerance, whatever the surfaces' angle).
+                // Near a non-material seam endpoint (a pole, where `SeamEnds` has `None`),
+                // localize the crossing reach at `on_seam` to match `intersect_vertices_in`
+                // and `edge_end_vertex_snap`, so a curve that bends toward tangency
+                // elsewhere (e.g. a Viviani equator) does not widen seam contacts at an
+                // orthogonal pole while smooth interior seams keep the whole-curve reach.
                 let own = xsect_tol3d(k, source_zone);
+                let mut pole_ends = [None; 2];
+                if let Some(seam_ends) = edge.seam {
+                    for ((slot, end), param) in pole_ends
+                        .iter_mut()
+                        .zip(seam_ends)
+                        .zip([edge.interval.min(), edge.interval.max()])
+                    {
+                        if end.is_none() {
+                            *slot = Some(target.evaluate_point(k, param)?);
+                        }
+                    }
+                }
                 let mut kept = Vec::new();
                 for s in solutions {
                     let inside = s.solution_type != SolutionType::SingleValue || {
                         let on_seam = target.evaluate_point(k, s.start.param(1)?)?;
-                        in_reach_region(k, working, s.start.param(0)?, on_seam, own, tolerance)?
+                        let near_pole = pole_ends
+                            .iter()
+                            .flatten()
+                            .any(|pole| pole.distance(on_seam) <= tolerance);
+                        let across = if near_pole {
+                            let local_reach =
+                                self.source_reach_at_point(k, geometry, working, on_seam)?;
+                            let mut local_tol = local_reach.contact_tolerance(own, summed);
+                            if options.has_big_gaps {
+                                if let Some(gap) = edge.face_gap {
+                                    if gap > local_tol {
+                                        local_tol = gap * 1.1;
+                                    }
+                                }
+                            }
+                            min2(tolerance, local_tol)
+                        } else {
+                            tolerance
+                        };
+                        in_reach_region(k, working, s.start.param(0)?, on_seam, own, across)?
                     };
                     if inside {
                         kept.push(s);
@@ -1469,15 +1505,30 @@ impl<O: ClassObject> CurveClassification<O> {
     ) -> Result<()> {
         let source_zone = src_zone_tol_3d_of(k, Some(self));
         let zone = vertex.zone_tol_3d;
-        let tolerance = xsect_tol_3d_from_zones(k, source_zone, zone);
+        let summed = xsect_tol_3d_from_zones(k, source_zone, zone);
         let singular = surface
             .is_singularity(k, vertex.uv, EFF_ZERO, false)?
             .singular;
-        let lift;
+        let pole = !self.face_known_seam_free()
+            && super::p5::pole_of_face(geometry, vertex.vertex, self.face())?;
+        let mut lift = if singular || pole {
+            Some(lifted(k, source, surface)?)
+        } else {
+            None
+        };
+        // A pole vertex bounds no material: its tolerance adds nothing, so a curve meets
+        // it only within the curve's own local reach there (docs/booleans.md, "Seams and poles").
+        let tolerance = if pole {
+            let working = lift.as_ref().unwrap_or(source);
+            let reach = self.source_reach_at_point(k, geometry, working, vertex.point)?;
+            reach.contact_tolerance(xsect_tol3d(k, source_zone), summed)
+        } else {
+            summed
+        };
         let (drop_curve, point, distance_tol) = if singular {
-            lift = lifted(k, source, surface)?;
+            let drop_curve = lift.as_ref().unwrap_or(source);
             let point = ignored(surface.evaluate_point(k, vertex.uv))?.unwrap_or(Point3::UNDEF);
-            (&lift, point, tolerance)
+            (drop_curve, point, tolerance)
         } else {
             (
                 source,
@@ -1499,13 +1550,16 @@ impl<O: ClassObject> CurveClassification<O> {
         }
         let mut distance_3d = 0.0;
         if do_check_3d {
-            let lift = lifted(k, source, surface)?;
+            let lift_ref = match lift.as_ref() {
+                Some(c) => c,
+                None => lift.insert(lifted(k, source, surface)?),
+            };
             let point = vertex.point;
             // Native ignores the status, but DropPoint initializes success to false.
             // A failed checked solve must not retain the earlier UV success.
-            found = checked_vertex_drop(k, &lift, &self.interval(), point, tolerance)?;
+            found = checked_vertex_drop(k, lift_ref, &self.interval(), point, tolerance)?;
             let on_surface =
-                ignored(lift.evaluate_point(k, found.parameter))?.unwrap_or(Point3::UNDEF);
+                ignored(lift_ref.evaluate_point(k, found.parameter))?.unwrap_or(Point3::UNDEF);
             distance_3d = point.distance(on_surface);
         }
         if found.success && (!do_check_3d || distance_3d < tolerance) {
@@ -2182,5 +2236,164 @@ mod tests {
         );
         collapse_tangent_touch(&k, &circle, &shallow, &span, 4e-5, &mut s).unwrap();
         assert_eq!(s.solution_type, SolutionType::SingleValue);
+    }
+
+    /// #32800: when a curve's whole-curve reach is unbounded (e.g. a Viviani curve near-tangent
+    /// at the equator), `edge_solutions` on a sphere's seam edge must still localize the crossing
+    /// reach at `on_seam` so a curve passing `2e-5` past an orthogonal sphere pole does not
+    /// register a spurious seam-edge contact, while a curve passing within `1e-5` does.
+    #[test]
+    fn seam_edge_solutions_localize_crossing_reach_near_sphere_pole() {
+        use crate::intersect::curve_class::ClassificationInit;
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_cylinder, create_sphere};
+        use crate::topology::{Brep, EdgeId, FaceId};
+
+        #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+        enum TestObj {
+            Curve,
+            EdgeCurve,
+            SphereFace,
+            CylFace,
+            SeamEdge,
+        }
+
+        impl ClassObject for TestObj {
+            fn class_kind(&self) -> ClassObjectKind {
+                match self {
+                    Self::Curve | Self::EdgeCurve => ClassObjectKind::Curve,
+                    Self::SphereFace | Self::CylFace => ClassObjectKind::Face,
+                    Self::SeamEdge => ClassObjectKind::Edge,
+                }
+            }
+        }
+
+        struct TwoBodyGeom<'a> {
+            sphere: &'a Brep,
+            sphere_face: FaceId,
+            seam_edge: EdgeId,
+            cyl: &'a Brep,
+            cyl_face: FaceId,
+            source: &'a Curve,
+        }
+
+        impl ClassGeometry<TestObj> for TwoBodyGeom<'_> {
+            fn curve(&self, handle: TestObj) -> Option<&Curve> {
+                match handle {
+                    TestObj::Curve => Some(self.source),
+                    TestObj::EdgeCurve => self.sphere.edge(self.seam_edge).ok()?.curve.as_ref(),
+                    _ => None,
+                }
+            }
+            fn surface(&self, _handle: TestObj) -> Option<&Surface> {
+                None
+            }
+            fn volume(&self, _handle: TestObj) -> Option<&Volume> {
+                None
+            }
+            fn point(&self, _handle: TestObj) -> Option<Point3> {
+                None
+            }
+            fn topology_entity(&self, handle: TestObj) -> Option<(&Brep, EntityRef)> {
+                match handle {
+                    TestObj::SphereFace => Some((self.sphere, EntityRef::Face(self.sphere_face))),
+                    TestObj::CylFace => Some((self.cyl, EntityRef::Face(self.cyl_face))),
+                    TestObj::SeamEdge => Some((self.sphere, EntityRef::Edge(self.seam_edge))),
+                    _ => None,
+                }
+            }
+            fn topology_handle(&self, _entity: EntityRef) -> Option<TestObj> {
+                None
+            }
+        }
+
+        let mut k = Kernel::default();
+        let sphere = create_sphere(&mut k, Point3::ZERO, 10_000.0).unwrap();
+        let sphere_face = sphere.faces().ids().next().unwrap();
+        let seam_edge = sphere.edges().ids().next().unwrap();
+        let cyl = create_cylinder(
+            &mut k,
+            Point3::new(4999.99998, 0.0, -15_000.0),
+            5000.0,
+            30_000.0,
+        )
+        .unwrap();
+        let cyl_face = cyl
+            .faces()
+            .ids()
+            .find(|&f| {
+                !matches!(
+                    cyl.face(f).unwrap().surface.as_ref().map(Surface::kind),
+                    Some(crate::surface::surface::p2::SurfaceKind::Plane(_))
+                )
+            })
+            .unwrap();
+        let edge_ivl = sphere.edge(seam_edge).unwrap().interval;
+        let edge_zone = sphere.edge(seam_edge).unwrap().tolerance;
+        let boundary_edge = BoundaryEdge {
+            edge: TestObj::SeamEdge,
+            curve: TestObj::EdgeCurve,
+            interval: edge_ivl,
+            zone_tol_3d: edge_zone,
+            face_gap: None,
+            seam: Some([None, None]),
+        };
+
+        for (x_off, expect_hit) in [(-2.0e-5_f64, false), (-5.0e-6_f64, true)] {
+            let source = Curve::from(Line::from_points(
+                Point3::new(x_off, -1.0, -10_000.0),
+                Point3::new(x_off, 1.0, -10_000.0),
+                3,
+            ));
+            let geom = TwoBodyGeom {
+                sphere: &sphere,
+                sphere_face,
+                seam_edge,
+                cyl: &cyl,
+                cyl_face,
+                source: &source,
+            };
+            let init = ClassificationInit {
+                curve: Some(TestObj::Curve),
+                interval: source.natural_interval(),
+                uv_curve: None,
+                src_zone_tol_3d: 1.0e-5,
+                opt_data_size: 0,
+                is_curve_owned: false,
+                is_curve_current: true,
+                surface1: None,
+                surface2: None,
+                uv_curve2: None,
+                ti: None,
+            };
+            let mut cc = CurveClassification::with_curve(&k, &init).unwrap();
+            cc.set_face(Some(TestObj::SphereFace));
+            cc.set_tangency_partner(Some(TestObj::CylFace));
+            cc.set_source_reach(SourceReach::Unbounded);
+
+            let mut cache = None;
+            let mut support = OnceCell::new();
+            let mut hull = OnceCell::new();
+            let (sols, _) = cc
+                .edge_solutions(
+                    &k,
+                    &geom,
+                    &source,
+                    TestObj::Curve,
+                    1.0e-5,
+                    &boundary_edge,
+                    IntersectEdgesOptions::default(),
+                    &mut cache,
+                    &mut support,
+                    &mut hull,
+                )
+                .unwrap();
+            assert_eq!(
+                !sols.is_empty(),
+                expect_hit,
+                "x_off={x_off}: expected hit={expect_hit}, got {} solution(s)",
+                sols.len()
+            );
+        }
     }
 }

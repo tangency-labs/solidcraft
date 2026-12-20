@@ -13,6 +13,7 @@
 //! the dense matrices: values the constructive seed placed stay constants for LM, and the rank
 //! analysis runs only on what remains.
 
+use cad_geom::constraint::finite_difference as difference;
 use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
@@ -58,7 +59,7 @@ const SPARSE_MIN_VARS: usize = 64;
 /// its geometry left alone.
 pub const MAX_COMPONENT_VARS: usize = 4_000;
 /// Converged when every residual is below this (mm).
-const TOL: f64 = 1e-9;
+pub const TOL: f64 = 1e-9;
 /// A solution is accepted when every residual is below this (mm).
 const ACCEPT: f64 = 1e-6;
 /// A solve that only asks whether it succeeds ([`Analysis::StatusOnly`], the held solves of a
@@ -2322,17 +2323,6 @@ fn max_abs(v: &[f64]) -> f64 {
     v.iter().fold(0.0_f64, |m, x| if x.is_finite() { m.max(x.abs()) } else { f64::INFINITY })
 }
 
-fn difference(at: f64, plus: f64, minus: f64, step: f64, biarc: bool) -> f64 {
-    if !biarc {
-        return (plus - minus) / (2.0 * step);
-    }
-    match (plus.is_finite(), minus.is_finite()) {
-        (true, true) => (plus - minus) / (2.0 * step),
-        (true, false) if at.is_finite() => (plus - at) / step,
-        (false, true) if at.is_finite() => (at - minus) / step,
-        _ => 0.0,
-    }
-}
 fn norm2(v: &[f64]) -> f64 {
     v.iter().map(|x| x * x).sum()
 }

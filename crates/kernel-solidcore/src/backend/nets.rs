@@ -1,12 +1,17 @@
 //! solidcore's control nets ([`ControlNets`]): `solidcore_ops::surface_cvs::face_surface_net` on
-//! the body's record, its answer copied into the interface's types.
+//! the body's record, its answer copied into the interface's types; and the net edits
+//! (`surface_cvs::edit_faces`), the record they make taken back as a body whose faces and edges
+//! are the input's, each in its place.
 
+use solidcore_ops::continuity::ContinuityTolerances as OpsTolerances;
 use solidcore_ops::surface_cvs::{
-    CreaseRun as OpsRun, Direction, FaceNet as OpsNet, GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck,
-    NetRefusal, RemovedKnot as OpsRemoved, face_net_check, face_surface_net,
+    CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceNet as OpsNet, FaceRebuild, GapTrend as OpsTrend,
+    KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape, RemovedKnot as OpsRemoved, edit_faces,
+    face_net_check, face_surface_net,
 };
 use solidcraft_kernel_api::nets::{
-    CreaseRun, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, NearPair, NetCheck, NetDirection, RemovedKnot, RunGap,
+    Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, NearPair,
+    NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetShape, RemovedKnot, RunGap,
 };
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
 
@@ -127,7 +132,129 @@ fn net_check(c: OpsCheck) -> NetCheck {
     }
 }
 
+/// solidcore's refusal of a net edit as the interface's.
+fn edit_refused(r: EditRefusal) -> NetEditRefused {
+    let order = |o: usize| u8::try_from(o).unwrap_or(u8::MAX);
+    match r {
+        EditRefusal::Net { face, why } => NetEditRefused::Net { face, why: refused(why) },
+        EditRefusal::Rational { face } => NetEditRefused::Rational { face },
+        EditRefusal::PastTolerance { face, bound } => NetEditRefused::PastTolerance { face, bound },
+        EditRefusal::SpansDiffer { edge, faces } => NetEditRefused::SpansDiffer { edge, faces },
+        EditRefusal::HeldEdge { edge, neighbour } => NetEditRefused::HeldEdge { edge, neighbour },
+        EditRefusal::CornerHeld { edge, faces } => NetEditRefused::CornerHeld { edge, faces },
+        EditRefusal::SideSplit { face, edge } => NetEditRefused::SideSplit { face, edge },
+        // `None` after: not even G0 at a station, said so rather than read as G0
+        EditRefusal::ContinuityLost { edge, before, after, angle_before_deg, angle_after_deg } => {
+            NetEditRefused::ContinuityLost { edge, before: order(before), after: after.map(order), angle_before_deg, angle_after_deg }
+        }
+        EditRefusal::TooManySamples { samples, max } => NetEditRefused::TooManySamples { samples, max },
+        EditRefusal::Argument(why) => NetEditRefused::Argument(why),
+        // stopped work (cancelled, out of fuel) is passed on as stopped, not as a failure
+        EditRefusal::Failed(e) if crate::body::ops_stopped(&e) => NetEditRefused::Stopped(e.to_string()),
+        EditRefusal::Failed(e) => NetEditRefused::Failed(e.to_string()),
+    }
+}
+
+/// solidcore's net shape as the interface's.
+fn shape(s: OpsShape) -> NetShape {
+    NetShape { degree: s.degree, count: s.count }
+}
+
+/// solidcore's report of a net edit as the interface's.
+fn edited(r: EditReport) -> NetEdited {
+    NetEdited {
+        faces: r.faces.into_iter().map(|f| FaceEdited { face: f.face, before: shape(f.before), after: shape(f.after), bound: f.bound }).collect(),
+        edges: r
+            .edges
+            .into_iter()
+            .map(|e| EdgeEdited {
+                edge: e.edge,
+                kind: match e.kind {
+                    EdgeKind::Free => EdgeEdit::Free,
+                    EdgeKind::Seam => EdgeEdit::Seam,
+                    EdgeKind::Inner => EdgeEdit::Inner,
+                    EdgeKind::Followed => EdgeEdit::Followed,
+                    EdgeKind::Held => EdgeEdit::Held,
+                },
+                moved_at_most: e.moved_at_most,
+                angle_after_deg: e.angle_after_deg,
+            })
+            .collect(),
+    }
+}
+
+/// The interface's limits as solidcore's: [`Continuity::Keep`] judged by the interface's default
+/// continuity tolerances, as the seam check judges them.
+fn limits(l: &EditLimits) -> OpsLimits {
+    let keep = (l.continuity == Continuity::Keep).then(|| {
+        let defaults = crate::ContinuityTolerances::default();
+        OpsTolerances {
+            gap_mm: defaults.gap_mm,
+            angle_rad: defaults.angle_deg.to_radians(),
+            curvature_per_mm: defaults.curvature_per_mm,
+            curvature_change_per_mm2: defaults.curvature_change_per_mm2,
+            curvature_change_rate_per_mm3: defaults.curvature_change_rate_per_mm3,
+        }
+    });
+    OpsLimits { tolerance: l.tolerance, keep }
+}
+
+/// `body` with its faces `edits` edited: the record solidcore makes taken back as a body, its
+/// history the identity with each edited face, and each face its edges' pcurves were made again
+/// on, modified (the record's faces and edges keep their places).
+fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, NetEdited), NetEditRefused> {
+    if body.is_mesh() {
+        return Err(NetEditRefused::Net { face: edits.first().map_or(0, |e| e.face), why: NetRefused::NoRecord });
+    }
+    let mut asked = Vec::with_capacity(edits.len());
+    for e in edits {
+        match e.edit {
+            NetEdit::Rebuild { degree, spans } => asked.push(FaceRebuild { face: e.face, degree, spans }),
+            _ => return Err(NetEditRefused::Unsupported),
+        }
+    }
+    let ops_limits = limits(l);
+    // under the job's stop token, so a cancelled build stops the edit at the kernel's next check
+    let made = crate::guard("net edit", || Ok(crate::watch::under_stop(|| edit_faces(body.record(), &asked, &ops_limits))))
+        .map_err(|e| NetEditRefused::Failed(e.to_string()))?;
+    let (record, report) = made.map_err(edit_refused)?;
+    let failed = |e: crate::KernelError| match e {
+        crate::KernelError::Stopped(words) => NetEditRefused::Stopped(words),
+        e => NetEditRefused::Failed(e.to_string()),
+    };
+    let smlib = solidcraft_smlib::Brep::from_record(&record, true).map_err(|e| failed(crate::smlib_error("net edit: SMLib", e)))?;
+    let (result, order) = crate::native::body_from_smlib_ordered(&smlib).map_err(failed)?;
+    // The topology is the body's own, so the order is the body's: anything else is a failure,
+    // not a result with no history.
+    let kept = order.is_some_and(|o| o.faces.iter().enumerate().all(|(i, f)| i == *f) && o.edges.iter().enumerate().all(|(i, e)| i == *e));
+    if !kept || result.face_count() != body.face_count() || result.edge_count() != body.edge_count() {
+        return Err(NetEditRefused::Failed("the edited body's faces or edges are not the input's".into()));
+    }
+    let mut history = <crate::history::History as crate::history::BodyHistory>::identity(body);
+    // the edited faces, and every face whose pcurves the edit made again: each face using an
+    // edge that moved
+    let mut changed: Vec<usize> = report.faces.iter().map(|f| f.face).collect();
+    for e in report.edges.iter().filter(|e| e.kind != EdgeKind::Held) {
+        for u in body.record().edges.get(e.edge).map(|x| x.uses.as_slice()).unwrap_or_default() {
+            if let Ok(f) = usize::try_from(u.face) {
+                changed.push(f);
+            }
+        }
+    }
+    for &i in &changed {
+        if let Some(f) = history.faces.get_mut(i) {
+            f.change = crate::history::Change::Modified;
+        }
+    }
+    let result = result.with_history(history, &[body]).map_err(failed)?;
+    Ok((result, edited(report)))
+}
+
 impl ControlNets for Solidcore {
+    fn edit_nets(&self, body: &Body, edits: &[FaceEdit], limits: &EditLimits) -> Result<(Body, NetEdited), NetEditRefused> {
+        edit_body(body, edits, limits)
+    }
+
     fn face_net(&self, body: &Body, face: usize, max_points: usize) -> Result<FaceNet, NetRefused> {
         if body.is_mesh() {
             return Err(NetRefused::NoRecord);
@@ -170,5 +297,35 @@ mod tests {
         assert_eq!(Solidcore.check_net(&b, 0, MAX_NET_POINTS, 0.2), Err(NetRefused::NotSpline { kind: "plane" }));
         assert_eq!(Solidcore.check_net(&b, 9, MAX_NET_POINTS, f64::NAN), Err(NetRefused::NoFace { face: 9, faces: 6 }));
         assert_eq!(Solidcore.check_net(&mesh, 0, MAX_NET_POINTS, 0.2), Err(NetRefused::NoRecord));
+    }
+
+    /// solidcraft#32946's review: an edge that would not even meet (no order reached) is passed on
+    /// as such, not as G0; an order reached is passed on as it is.
+    #[test]
+    fn a_continuity_lost_past_g0_is_not_read_as_g0() {
+        use solidcore_ops::surface_cvs::EditRefusal;
+        use solidcraft_kernel_api::nets::NetEditRefused;
+        let lost = |after| EditRefusal::ContinuityLost { edge: 3, before: 1, after, angle_before_deg: 0.0, angle_after_deg: 2.0 };
+        let after = |r: NetEditRefused| match r {
+            NetEditRefused::ContinuityLost { after, .. } => after,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(after(super::edit_refused(lost(None))), None);
+        assert_eq!(after(super::edit_refused(lost(Some(0)))), Some(0));
+    }
+
+    /// solidcraft#32569's review: a cancelled or out-of-fuel edit is passed on as stopped work,
+    /// with its own code, not as a failure; another failure stays `failed`.
+    #[test]
+    fn a_stopped_edit_is_passed_on_as_stopped() {
+        use solidcore_ops::surface_cvs::EditRefusal;
+        use solidcraft_kernel_api::nets::NetEditRefused;
+        for e in [solidcore_ops::Error::Cancelled, solidcore_ops::Error::OutOfFuel { op: "edit_faces", spent: 10, limit: 5 }] {
+            let words = e.to_string();
+            let r = super::edit_refused(EditRefusal::Failed(e));
+            assert_eq!(r, NetEditRefused::Stopped(words));
+            assert_eq!(r.code(), "stopped");
+        }
+        assert!(matches!(super::edit_refused(EditRefusal::Failed(solidcore_ops::Error::Degenerate)), NetEditRefused::Failed(_)));
     }
 }

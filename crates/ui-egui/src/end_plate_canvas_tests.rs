@@ -1691,10 +1691,11 @@ fn end_plate_mating_holes_in_conflict_paint_red() {
         let kind = json!({"label": "Column flange", "ends": [1], "thickness": 11.0, "outline": [], "lines": [],
                           "holes": [{"state": state, "clearance": null}], "plate": ["flat"], "conflicts": 0});
         let ctx = egui::Context::default();
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: true, mating: Some(&kind), member: [None, None] };
             paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
         });
+        out.textures_delta.clear();
         // The hole's outline at the Mating Surface's Ø22, in the error red.
         let h = Hole { x: 0.0, y: 72.0, vertical: false };
         let centre = view.screen([h.x, h.y]);
@@ -1914,10 +1915,11 @@ fn end_plate_mating_side_draws_the_end_plate_dashed() {
     let p = params();
     let solid = |mating: Option<&Value>| {
         let ctx = egui::Context::default();
-        let out = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             let drawn = Drawn { params: &p, face: false, vals: &none(), vertical: false, marks: false, mating, member: [None, None] };
             paint(&ui.ctx().layer_painter(egui::LayerId::background()), rect, &view, &drawn, &[], &[], None, None);
         });
+        out.textures_delta.clear();
         out.shapes
             .iter()
             .any(|c| matches!(&c.shape, Shape::Path(q) if q.stroke.color == egui::epaint::ColorMode::Solid(t.accent) && q.stroke.width == 1.5))

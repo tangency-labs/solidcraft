@@ -133,7 +133,7 @@ fn worked(app: &SolveApp) -> Arc<Worked> {
     if let Some(hit) = WORKED.with(|c| c.borrow().as_ref().filter(|(d, s, _)| d.ptr_eq(&key.0) && s.ptr_eq(&key.1)).map(|(_, _, w)| w.clone())) {
         return hit;
     }
-    let vals = if doc.annotations.planes.is_empty() { Default::default() } else { doc.param_values().0 };
+    let vals = if doc.annotations.planes.is_empty() { Default::default() } else { doc.evaluation_values() };
     let mut all = Vec::new();
     let mut planes = Vec::new();
     for plane in &doc.annotations.planes {
@@ -667,7 +667,7 @@ fn note_rows(
         let row_key = format!("note:{id}");
         let r = node_row(
             rows,
-            Spec { key: &row_key, ..Default::default() },
+            Spec { key: &row_key, item: true, class: crate::browser::class::NOTE, ..Default::default() },
             Row {
                 depth,
                 eye: Some(!hidden),

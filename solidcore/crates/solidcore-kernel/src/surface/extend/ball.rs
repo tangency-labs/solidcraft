@@ -340,12 +340,12 @@ fn extend_side_world(
     let source = Local::of(net, side)?;
     let dom = knot_box(cur)?;
     let middle = side.point(&dom, 0.5);
-    let made = |e: f64| -> Result<Option<(BSplineSurface, f64)>> {
+    let made = |e: f64| -> Result<Built> {
         let Some(g) = source.extended(Continuity::Natural, e)? else {
-            return Ok(None);
+            return Ok(Built::WeightVanishes);
         };
         if !g.is_finite() {
-            return Ok(None);
+            return Ok(Built::NotExact);
         }
         let bound = g.bound();
         let out = g.surface(side)?;
@@ -355,7 +355,12 @@ fn extend_side_world(
                 "the extension moved the source's net",
             ));
         }
-        Ok(Some((BSplineSurface::from_gw_nurb(&out), bound)))
+        if !super::knot_fixup_preserves(out.u_knots())
+            || !super::knot_fixup_preserves(out.v_knots())
+        {
+            return Ok(Built::NotExact);
+        }
+        Ok(Built::Surface(BSplineSurface::from_gw_nurb(&out), bound))
     };
     // the iso across the side at its middle, from the side (0) to the extension's end (1)
     let from_end = side.at(&dom);
@@ -397,13 +402,14 @@ fn extend_side_world(
             turn: angle(t0, t1),
         })
     };
-    let value = |e: f64, turn: bool| -> Result<Option<f64>> {
+    let value = |e: f64, turn: bool| -> Result<Probe> {
         Ok(match made(e)? {
-            Some((s, _)) => {
+            Built::Surface(s, _) => {
                 let m = measure(&s)?;
-                Some(if turn { m.turn } else { m.length })
+                Probe::Value(if turn { m.turn } else { m.length })
             }
-            None => None,
+            Built::WeightVanishes => Probe::WeightVanishes,
+            Built::NotExact => Probe::NotExact,
         })
     };
     // the length across an extension whose construction bound is `bound`, with the closed
@@ -431,7 +437,7 @@ fn extend_side_world(
         Cap::Arc(arc) => distance.min(r * arc),
         Cap::Round { length, .. } => distance.min(length),
     };
-    if let Some((g, bound)) = made(least)? {
+    if let Built::Surface(g, bound) = made(least)? {
         if below_resolution(Some(&across_of(&g, bound)?), bound, asked) {
             return Ok(None);
         }
@@ -450,17 +456,17 @@ fn extend_side_world(
         Cap::Round { length, turn } => {
             // within the length cap and the turn's (none where the turn never gets there)
             let at_turn = match solve(&|e| value(e, true), turn, range, least)? {
-                Reach::At(e_turn) => Some((
-                    e_turn,
-                    value(e_turn, false)?.ok_or_else(|| {
-                        SolidError::surface(
+                Reach::At(e_turn) => {
+                    let Probe::Value(l_turn) = value(e_turn, false)? else {
+                        return Err(SolidError::surface(
                             OP,
                             SurfaceFailure::Defect {
                                 why: "the extension at the turn the solve reached could not be made, though the solve returns only an ask it made and measured, and making an ask is deterministic",
                             },
-                        )
-                    })?,
-                )),
+                        ));
+                    };
+                    Some((e_turn, l_turn))
+                }
                 Reach::Short(_) => None,
             };
             let target = distance.min(length);
@@ -474,14 +480,14 @@ fn extend_side_world(
             }
         }
     };
-    let (grown, bound) = made(e)?.ok_or_else(|| {
-        SolidError::surface(
+    let Built::Surface(grown, bound) = made(e)? else {
+        return Err(SolidError::surface(
             OP,
             SurfaceFailure::Defect {
                 why: "the extension at the distance the solve reached could not be made, though the solve returns only an ask it made and measured, and making an ask is deterministic",
             },
-        )
-    })?;
+        ));
+    };
     let across = across_of(&grown, bound)?;
     // a length solved for is met, or the extension is refused naming a length that works
     if goal.is_some_and(|goal| !solved_length_met(&across, bound, goal, e <= least)) {
@@ -615,13 +621,13 @@ fn extend_side_local(
             turn: angle(t0, t1),
         })
     };
-    let value = |e: f64, turn: bool| -> Result<Option<f64>> {
+    let value = |e: f64, turn: bool| -> Result<Probe> {
         Ok(match made(e)? {
             Some(g) => {
                 let m = probe(&g.local)?;
-                Some(if turn { m.turn } else { m.length })
+                Probe::Value(if turn { m.turn } else { m.length })
             }
-            None => None,
+            None => Probe::WeightVanishes,
         })
     };
     let across_of = |g: &super::local_iso::Made| -> Result<Across> {
@@ -653,17 +659,17 @@ fn extend_side_local(
         Cap::Round { length, turn } => {
             // within the length cap and the turn's (none where the turn never gets there)
             let at_turn = match solve(&|e| value(e, true), turn, range, least)? {
-                Reach::At(e_turn) => Some((
-                    e_turn,
-                    value(e_turn, false)?.ok_or_else(|| {
-                        SolidError::surface(
+                Reach::At(e_turn) => {
+                    let Probe::Value(l_turn) = value(e_turn, false)? else {
+                        return Err(SolidError::surface(
                             OP,
                             SurfaceFailure::Defect {
                                 why: "the extension at the turn the solve reached could not be made, though the solve returns only an ask it made and measured, and making an ask is deterministic",
                             },
-                        )
-                    })?,
-                )),
+                        ));
+                    };
+                    Some((e_turn, l_turn))
+                }
                 Reach::Short(_) => None,
             };
             let target = distance.min(length);
@@ -715,76 +721,113 @@ pub(super) fn solved_length_met(across: &Across, bound: f64, goal: f64, least_st
         }
 }
 
+/// What making one extension ask yielded (`extend_side_world`, `analytic::extend_side`).
+pub(super) enum Built {
+    /// Built surface and its construction bound.
+    Surface(BSplineSurface, f64),
+    /// A weight was not positive (or turned past a half turn).
+    WeightVanishes,
+    /// Overflowed or would merge source knots during knot fixup.
+    NotExact,
+}
+
+/// What one extension ask yielded ([`solve`]).
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Probe {
+    /// Made and measured to this value.
+    Value(f64),
+    /// A weight was not positive (or turned past a half turn): refuses with
+    /// [`ExtendRefusal::WeightVanishes`].
+    WeightVanishes,
+    /// Overflowed or would merge source knots during knot fixup: refuses with
+    /// [`ExtendRefusal::NotExact`].
+    NotExact,
+}
+
 /// Where `f` reaches its target ([`solve`]).
 pub(super) enum Reach {
     /// At this extension parameter.
     At(f64),
-    /// Never: `f` stops growing (its curve's continuation tends to a point) short of the
-    /// target, at this value.
+    /// Never: `f` stops growing (its curve's continuation tends to a point, or a longer ask
+    /// would overflow or merge source knots) short of the target, at this value.
     Short(f64),
 }
 
-/// The extension parameter where `f` (increasing from 0, `None` where a weight is not
-/// positive) reaches `target`: bracketed by doubling from `e0`, then bisected. A target past
-/// every positive ask is refused naming the longest value found. No ask is below `least`,
-/// the shortest extension the side's knot can carry ([`Local::least_step`]): a
-/// target its value is proved past is below the side's resolution and asked of no solve
-/// ([`below_resolution`], the callers' check); a shorter target is met by it.
+/// The extension parameter where `f` (increasing from 0) reaches `target`: bracketed by
+/// doubling from `e0`, then bisected. A target past every positive ask is refused naming the
+/// longest value found. No ask is below `least`, the shortest extension the side's knot can
+/// carry ([`Local::least_step`]): a target its value is proved past is below the side's
+/// resolution and asked of no solve ([`below_resolution`], the callers' check); a shorter
+/// target is met by it.
 ///
 /// [`Local::least_step`]: super::Local::least_step
 pub(super) fn solve(
-    f: &dyn Fn(f64) -> Result<Option<f64>>,
+    f: &dyn Fn(f64) -> Result<Probe>,
     target: f64,
     e0: f64,
     least: f64,
 ) -> Result<Reach> {
     let (mut lo, mut lo_v) = (0.0_f64, 0.0_f64);
     let mut hi = None;
-    let mut bad = None;
+    let mut bad: Option<(f64, bool)> = None;
     let mut e = e0.max(least);
     for _ in 0..BRACKET_TRIES {
         match f(e)? {
-            Some(v) if v >= target => {
+            Probe::Value(v) if v >= target => {
                 hi = Some(e);
                 break;
             }
             // no longer growing: the continuation tends to its limit point
-            Some(v) if lo > 0.0 && v - lo_v <= MEET * v => return Ok(Reach::Short(v)),
-            Some(v) => {
+            Probe::Value(v) if lo > 0.0 && v - lo_v <= MEET * v => return Ok(Reach::Short(v)),
+            Probe::Value(v) => {
                 lo = e;
                 lo_v = v;
                 e *= 2.0;
             }
-            None => {
-                bad = Some(e);
+            Probe::WeightVanishes => {
+                bad = Some((e, true));
+                break;
+            }
+            Probe::NotExact => {
+                bad = Some((e, false));
                 break;
             }
         }
     }
     let hi = match (hi, bad) {
         (Some(h), _) => h,
-        (None, Some(mut b)) => {
-            // the longest positive ask below the first whose weights are not
+        (None, Some((mut b, mut weight_vanishes))) => {
+            // the longest valid ask below the first that could not be made
             for _ in 0..BISECTIONS {
                 let m = (0.5 * (lo + b)).max(least);
                 if !(m > lo && m < b) {
                     break;
                 }
                 match f(m)? {
-                    Some(v) if v >= target => {
+                    Probe::Value(v) if v >= target => {
                         return Ok(Reach::At(bisect(f, target, lo, m, least)?))
                     }
-                    Some(v) => {
+                    Probe::Value(v) => {
                         lo = m;
                         lo_v = v;
                     }
-                    None => b = m,
+                    Probe::WeightVanishes => {
+                        b = m;
+                        weight_vanishes = true;
+                    }
+                    Probe::NotExact => {
+                        b = m;
+                        weight_vanishes = false;
+                    }
                 }
             }
-            return Err(refused(
-                ExtendRefusal::WeightVanishes,
-                (lo_v > 0.0).then_some(lo_v),
-            ));
+            if weight_vanishes {
+                return Err(refused(
+                    ExtendRefusal::WeightVanishes,
+                    (lo_v > 0.0).then_some(lo_v),
+                ));
+            }
+            return Ok(Reach::Short(lo_v));
         }
         (None, None) => return Ok(Reach::Short(lo_v)),
     };
@@ -794,7 +837,7 @@ pub(super) fn solve(
 /// The parameter where `f` reaches `target` (no ask below `least`, [`solve`]), or refused
 /// as not exact naming the longest value reached.
 pub(super) fn reach(
-    f: &dyn Fn(f64) -> Result<Option<f64>>,
+    f: &dyn Fn(f64) -> Result<Probe>,
     target: f64,
     e0: f64,
     least: f64,
@@ -808,7 +851,7 @@ pub(super) fn reach(
 /// Bisection of `[lo, hi]` (`f(lo) < target <= f(hi)`) until `f` is within `MEET` of the
 /// target, asking nothing below `least` (`least` itself when the target is below its value).
 fn bisect(
-    f: &dyn Fn(f64) -> Result<Option<f64>>,
+    f: &dyn Fn(f64) -> Result<Probe>,
     target: f64,
     lo: f64,
     hi: f64,
@@ -820,8 +863,12 @@ fn bisect(
         if !(m > lo && m < hi) {
             break;
         }
-        let v = f(m)?
-            .ok_or_else(|| SolidError::surface(OP, SurfaceFailure::ExtensionNotMadeInBracket))?;
+        let Probe::Value(v) = f(m)? else {
+            return Err(SolidError::surface(
+                OP,
+                SurfaceFailure::ExtensionNotMadeInBracket,
+            ));
+        };
         if (v - target).abs() <= MEET * target {
             return Ok(m);
         }

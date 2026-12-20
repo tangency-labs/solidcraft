@@ -33,6 +33,11 @@ pub(crate) mod cell_grid {
 }
 mod chamfer_smooth_pick_tests;
 #[path = "."]
+pub(crate) mod living_hinge {
+    #[path = "living_hinge_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod component {
     #[path = "."]
     pub(crate) mod drag {
@@ -254,6 +259,11 @@ pub(crate) mod sketch_divide {
 #[path = "."]
 pub(crate) mod sketch_ends {
     #[path = "sketch_ends_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod sketch_helix {
+    #[path = "sketch_helix_tests.rs"]
     mod tests;
 }
 #[path = "."]

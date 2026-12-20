@@ -108,6 +108,7 @@ fn interference_replies_with_its_schema() {
         "pairs_candidate",
         "pairs_cleared",
         "pairs_intersected",
+        "pairs_below_threshold",
         "pairs_not_checked",
         "pairs_excluded",
         "budget_s",

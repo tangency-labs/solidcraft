@@ -24,10 +24,11 @@
 //! occurrence must never refuse the file, so what is left to draw is the reader's to say.
 //!
 //! The rules, beside the record's: a view is on one of the drawing's sheets; a base view draws one
-//! of its sources, has a scale and looks from a direction that makes a view; every parent is a view
-//! of the drawing, no chain of parents loops, and a chain is at most [`MAX_VIEW_DEPTH`] views; no
-//! view is made from a pictorial or flat pattern view yet ([`Drawing::can_project_from`]); a pictorial or auxiliary
-//! view is placed at a point; an auxiliary view's side is a direction of about unit length; a view
+//! of its sources, has a scale or its sheet does, and looks from a direction that makes a view; every
+//! parent is a view of the drawing, no chain of parents loops, and a chain is at most
+//! [`MAX_VIEW_DEPTH`] views; no view is made from a pictorial or flat pattern view yet
+//! ([`Drawing::can_project_from`]); a pictorial or auxiliary view is placed at a point; an
+//! auxiliary view's side is a direction of about unit length; a view
 //! lined up with its parent is on the parent's sheet; a section view is placed at a point, and its
 //! cutting line keeps [`CuttingLine::new`]'s rules; a view's place is on paper
 //! ([`is_paper_coordinate`]); a view's occurrence paths keep [`check_occurrence_paths`], and its hidden
@@ -972,8 +973,7 @@ impl Drawing {
             }
             ViewKind::Section { parent, .. } => {
                 self.chain_of(view.id)?;
-                self.can_project_from(*parent)?;
-                self.drawn_on_unturned(*parent)?;
+                self.can_section(*parent)?;
                 require(matches!(view.place, ViewPlace::At(_)), || "a section view is placed at a point: it has no side to line up on".into())
             }
             ViewKind::Pictorial { parent, axonometry, .. } => {
@@ -1090,6 +1090,13 @@ impl Drawing {
         self.can_project_from(parent)
     }
 
+    /// Whether a section view can be made of view `parent`: one a view can be made from
+    /// ([`Self::can_project_from`]), but not a turned view yet, on whose paper its line is drawn.
+    pub fn can_section(&self, parent: u64) -> Result<()> {
+        self.can_project_from(parent)?;
+        self.drawn_on_unturned(parent)
+    }
+
     /// Whether a section, auxiliary, looking or detail view can be made from view `parent`: its cutting line,
     /// its side or its region is drawn on the parent's paper, which a turned parent turns, so not from a
     /// turned view yet.
@@ -1099,19 +1106,21 @@ impl Drawing {
     }
 
     /// The rules of a view that ends a chain, a base or flat pattern view: it draws one of the
-    /// drawing's sources, has a scale and is placed at a point.
+    /// drawing's sources, has a scale of its own or its sheet's, and is placed at a point.
     fn check_unparented(&self, view: &View, source: u64) -> Result<()> {
         let what = view.kind.unparented().unwrap_or("a view");
         let drawn = || format!("it draws source {}, which the drawing doesn't have", ids::encode(source));
         require(self.sources.iter().any(|s| s.id == source), drawn)?;
-        require(view.settings.scale.is_some(), || format!("{what} has a scale"))?;
+        require(view.settings.scale.or(self.own_scale(view.sheet)).is_some(), || format!("{what} has a scale"))?;
         require(matches!(view.place, ViewPlace::At(_)), || format!("{what} is placed at a point: it has no parent to line up with"))
     }
 
     /// View `id` as it draws: its base view's source, its basis turned down its chain of parents
     /// ([`Beside::basis`] and [`auxiliary_basis`], in the drawing's projection; [`CuttingLine::basis`]
     /// at a section view), and each setting from the nearest view of the chain that sets it, then the
-    /// default. A section view, and a detail of one, also gives its cut. One rule for every reader of a view.
+    /// default. Its scale comes after its chain's from the sheet its base view is on, so a view
+    /// projected onto another sheet keeps its parent's size. A section view, and a detail of one, also
+    /// gives its cut. One rule for every reader of a view.
     pub fn resolve_view(&self, id: u64) -> Result<ResolvedView> {
         let chain = self.chain_of(id)?;
         let (source, mut basis, flat) = match chain.last().map(|end| &end.kind) {
@@ -1147,7 +1156,9 @@ impl Drawing {
                 ViewKind::Looking { look, .. } => basis = looking_basis(&basis, *look)?,
             }
         }
-        let scale = inherited(&chain, |s| s.scale).ok_or_else(|| DocError::Invalid(format!("view {} has no scale", ids::encode(id))))?;
+        let sheet_scale = || chain.last().and_then(|base| self.own_scale(base.sheet)).map(|value| Setting { value, set_by: SetBy::Sheet });
+        let scale =
+            inherited(&chain, |s| s.scale).or_else(sheet_scale).ok_or_else(|| DocError::Invalid(format!("view {} has no scale", ids::encode(id))))?;
         let defaults = ViewSettings::default();
         let sheet = chain.first().and_then(|view| self.sheets.iter().find(|sheet| sheet.id == view.sheet));
         let line_group = inherited(&chain, |s| s.line_group).unwrap_or(match sheet.and_then(|sheet| sheet.line_group) {
@@ -1315,13 +1326,29 @@ impl Drawing {
         (!lines.is_empty()).then(|| lines.join("\n"))
     }
 
-    /// The scale sheet `sheet`'s views draw at, as its scale field reads it: ISO 5455's main scale,
-    /// the one most of its base views draw at (a view at a scale of its own carries that in its
-    /// label). With no base view, the one most of its views other than details draw at, and with
-    /// only details, the one most of them draw at: a detail enlarges its parent, and its label
-    /// always gives its scale. None when two scales are drawn by as many views, or it has no
-    /// view.
+    /// The scale set on sheet `sheet` ([`super::Sheet::scale`]).
+    pub fn own_scale(&self, sheet: u64) -> Option<Scale> {
+        self.sheets.iter().find(|s| s.id == sheet)?.scale
+    }
+
+    /// Gives each base and flat pattern view on sheet `sheet` that has no scale of its own the scale
+    /// `scale`: the one the sheet had, when the sheet stops having one, so every view keeps its size.
+    pub fn keep_scale(&mut self, sheet: u64, scale: Scale) {
+        for view in self.views.iter_mut().filter(|v| v.sheet == sheet && v.kind.unparented().is_some() && v.settings.scale.is_none()) {
+            Arc::make_mut(view).settings.scale = Some(scale);
+        }
+    }
+
+    /// The scale sheet `sheet`'s views draw at, as its scale field reads it: the sheet's own
+    /// ([`Drawing::own_scale`]), else ISO 5455's main scale, the one most of its base views draw at (a
+    /// view at a scale of its own carries that in its label). With no base view, the one most of its
+    /// views other than details draw at, and with only details, the one most of them draw at: a detail
+    /// enlarges its parent, and its label always gives its scale. None when two scales are drawn by
+    /// as many views, or it has no view.
     pub fn sheet_scale(&self, sheet: u64) -> Option<Scale> {
+        if let Some(own) = self.own_scale(sheet) {
+            return Some(own);
+        }
         let on_sheet = || self.views.iter().filter(move |v| v.sheet == sheet);
         let drawn = |v: &View| self.resolve_view(v.id).ok().map(|r| r.scale.value);
         let mut base = on_sheet().filter(|v| matches!(v.kind, ViewKind::Base { .. })).peekable();

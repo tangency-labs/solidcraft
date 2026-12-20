@@ -106,6 +106,15 @@
 //! most [`MAX_PIECES`] pieces in all. Where a piece no larger than `rho` proves no angle
 //! (the surfaces tangent there, or a kind without a closed form), nothing is proved.
 //!
+//! **A plane across a cylinder.** Every normal of a cylinder about the axis `a` is square
+//! to `a`, so a plane of normal `n` crosses it everywhere at no less than a quarter turn
+//! less the angle between `n` and `a` as lines: one bound for the whole of both surfaces,
+//! with no pieces. Where that bound is within [`FINE`] of a quarter turn (a hole drilled
+//! square to a face, the common case) it is taken as the least angle: the pieces could
+//! prove no more than a quarter turn, nor less than the exact least angle less their own
+//! cones' [`FINE`] (along a curve all round the cylinder, as a drilled hole's, that least
+//! angle is this bound).
+//!
 //! Deviations: not a port. Surfaces of other kinds (B-spline, extrusion, offset, blend,
 //! a torus without a hole, a ball patch whose net is not certified on its sphere) have no
 //! cone here, and nothing is proved for their curves, except a linear
@@ -751,10 +760,49 @@ pub fn crossing_line_in_ball(
     })
 }
 
+/// Not upstream: a lower bound (radians, rounding included) of the angle between a plane
+/// and a cylinder at every point of both (module docs, "A plane across a cylinder"), where
+/// it is within [`FINE`] of a quarter turn; `None` for any other pair of surfaces, or a
+/// plane leaning further from square to the cylinder's axis.
+fn square_plane_and_cylinder([s1, s2]: [&ConeSource<'_>; 2]) -> Option<f64> {
+    let (ConeSource::Closed(s1), ConeSource::Closed(s2)) = (s1, s2) else {
+        return None;
+    };
+    let (n, a) = match (s1.kind(), s2.kind()) {
+        (SurfaceKind::Plane(p), SurfaceKind::Cone(c))
+        | (SurfaceKind::Cone(c), SurfaceKind::Plane(p))
+            if c.tan_semi_angle() == 0.0 =>
+        {
+            (p.position().z_axis(), c.rev.position.z_axis())
+        }
+        _ => return None,
+    };
+    let lean = line_angle(n, a);
+    if !lean.is_finite() {
+        return None;
+    }
+    let theta = 0.5 * std::f64::consts::PI - (lean * (1.0 + gamma(8)) + gamma(8));
+    (theta >= 0.5 * std::f64::consts::PI - FINE).then_some(theta)
+}
+
 /// A lower bound of the sine of the angle between `s1` and `s2` wherever both have a
 /// point within `rho` of `curve` over `interval` (module docs); `None` where a piece no
 /// larger than `rho` proves no angle, or the pieces run out.
 fn least_crossing_sine(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    surfaces: [&ConeSource<'_>; 2],
+    rho: f64,
+) -> Result<Option<f64>> {
+    if let Some(theta) = square_plane_and_cylinder(surfaces) {
+        return Ok(Some(det::sin(theta) * (1.0 - gamma(4))));
+    }
+    pieces_least_crossing_sine(k, curve, interval, surfaces, rho)
+}
+
+/// [`least_crossing_sine`] read from the curve's pieces alone.
+fn pieces_least_crossing_sine(
     k: &Kernel,
     curve: &Curve,
     interval: &Extent1d,
@@ -802,6 +850,47 @@ fn least_crossing_sine(
         }
     }
     Ok((least.is_finite() && least > 0.0).then_some(least))
+}
+
+/// How far across itself the intersection of `s1` and `s2` is known at a point `centre`,
+/// each surface known to `tolerance`: `tolerance / sin theta`, `theta` an enclosed lower
+/// bound of the angle between the two surfaces across a ball of radius `rho` about `centre`
+/// widened until the proved reach lies inside the ball. `None` where either surface has no
+/// analytic cone here, the surfaces are tangent or nearly so at `centre`, or an input is
+/// not finite.
+#[must_use]
+pub(crate) fn intersection_reach_at_point(
+    s1: &Surface,
+    s2: &Surface,
+    centre: Vec3,
+    tolerance: f64,
+) -> Option<f64> {
+    if !(tolerance > 0.0
+        && tolerance.is_finite()
+        && centre.x.is_finite()
+        && centre.y.is_finite()
+        && centre.z.is_finite())
+    {
+        return None;
+    }
+    let sources = [ConeSource::of(s1, false), ConeSource::of(s2, false)];
+    if sources.iter().any(|s| matches!(s, ConeSource::Nothing)) {
+        return None;
+    }
+    let mut rho = 4.0 * tolerance;
+    for _ in 0..REACH_WINDOWS {
+        let crossing = crossing_over_ball(&sources[0], &sources[1], centre, rho)?;
+        let sine = det::sin(crossing.theta) * (1.0 - gamma(4));
+        if !(sine.is_finite() && sine > 0.0) {
+            return None;
+        }
+        let reach = tolerance / sine * (1.0 + gamma(4));
+        if reach <= rho {
+            return Some(reach);
+        }
+        rho *= 4.0;
+    }
+    None
 }
 
 /// How far across itself the intersection curve `curve` of `s1` and `s2` is known over
@@ -1376,6 +1465,86 @@ mod tests {
             .is_none());
     }
 
+    /// A plane square to a cylinder's axis (a drilled hole's floor or rim) crosses it at a
+    /// quarter turn everywhere: the hole's circle has the tolerance itself as its reach,
+    /// within rounding, read with no pieces, and no wider than the pieces prove it. A plane
+    /// leaning 30 degrees from square is read from the pieces as before: its ellipse round
+    /// the cylinder meets it at 60 degrees at the least, so the reach is the tolerance over
+    /// sin 60, enclosed from above.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the closed form's angle
+    fn a_plane_square_to_a_cylinder_has_the_tolerance_as_its_reach_with_no_pieces() {
+        let mut k = Kernel::default();
+        let r = 2.0;
+        let cylinder = of_kind(
+            &api::create_cylinder(&mut k, Point3::ZERO, r, 5.0).unwrap(),
+            |s| matches!(s, SurfaceKind::Cone(_)),
+        );
+        let block = api::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let plane = surfaces(&block)
+            .into_iter()
+            .find(|s| match s.kind() {
+                SurfaceKind::Plane(p) => p.position().z_axis().z.abs() > 0.5,
+                _ => false,
+            })
+            .expect("the block has a face across z");
+        let tol = 1e-5;
+        let c = circle(&k, Point3::new(0.0, 0.0, 1.0), Vec3::X, Vec3::Y, r);
+        let ivl = c.natural_interval();
+        let sources = [
+            ConeSource::of(&plane, false),
+            ConeSource::of(&cylinder, false),
+        ];
+        let theta = square_plane_and_cylinder([&sources[0], &sources[1]]).expect("square");
+        assert!(theta <= 0.5 * std::f64::consts::PI && theta > 0.5 * std::f64::consts::PI - 1e-12);
+        let reach = intersection_reach(&k, &c, &ivl, &plane, &cylinder, tol)
+            .unwrap()
+            .expect("a square crossing has a reach");
+        assert!(reach >= tol && reach <= tol * (1.0 + 1e-12), "{reach}");
+        let pieces =
+            pieces_least_crossing_sine(&k, &c, &ivl, [&sources[0], &sources[1]], 4.0 * tol)
+                .unwrap()
+                .expect("the pieces prove a crossing");
+        assert!(
+            pieces <= det::sin(theta),
+            "{pieces} against {}",
+            det::sin(theta)
+        );
+        // a plane leaning 30 degrees about x: its normal (0, -sin 30, cos 30)
+        let lean = 30.0_f64.to_radians();
+        let leaning = Surface::from(crate::surface::plane::Plane::new(
+            Point3::ZERO,
+            Vec3::X,
+            Vec3::new(0.0, lean.cos(), lean.sin()),
+            crate::math::Vec2::new(1.0, 1.0),
+            &crate::geom::extent2d::Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0),
+        ));
+        let ls = ConeSource::of(&leaning, false);
+        assert!(square_plane_and_cylinder([&ls, &sources[1]]).is_none());
+        let ellipse = Curve::from(
+            Ellipse::new(
+                &k,
+                Point3::ZERO,
+                Vec3::X,
+                Vec3::new(0.0, lean.cos(), lean.sin()),
+                Extent1d::from_min_max(0.0, 360.0),
+                r,
+                r / lean.cos(),
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        let ivl = ellipse.natural_interval();
+        let reach = intersection_reach(&k, &ellipse, &ivl, &leaning, &cylinder, tol)
+            .unwrap()
+            .expect("a leaning crossing has a reach");
+        let exact = tol / (0.5 * std::f64::consts::PI - lean).sin();
+        assert!(
+            reach >= exact && reach <= 1.05 * exact,
+            "{reach} against {exact}"
+        );
+    }
+
     /// #19680: the parabola `y = x^2`, `x` in `[-1, 1]` (a quadratic Bezier), extruded
     /// along `+z`: its normal at `(x, x^2, z)` runs along `(2 x, -1, 0)`. The exact normal
     /// lines at points inside a ball about a point of it lie in the ball's cone, the cone is
@@ -1482,5 +1651,33 @@ mod tests {
         };
         assert!(tube_within_band(&k, &plane, flat(1.5e-5), 0.0, 2e-5).unwrap());
         assert!(!tube_within_band(&k, &plane, flat(2.5e-5), 0.0, 2e-5).unwrap());
+    }
+
+    /// #31831: a Viviani-style cylinder shifted slightly past a sphere's pole crosses the
+    /// sphere nearly tangentially at the equator, so whole-curve reach is unbounded, yet right
+    /// at the sphere pole the two surfaces meet orthogonally (`reach ≈ tol`).
+    #[test]
+    fn intersection_reach_at_point_is_local_at_sphere_pole() {
+        let mut k = Kernel::default();
+        let sphere_brep = api::create_sphere(&mut k, Point3::ZERO, 10_000.0).unwrap();
+        let sphere = of_kind(&sphere_brep, |s| matches!(s, SurfaceKind::Sphere(_)));
+        let cyl_brep = api::create_cylinder(
+            &mut k,
+            Point3::new(5_000.0 + 2e-5, 0.0, -11_000.0),
+            5_000.0,
+            22_000.0,
+        )
+        .unwrap();
+        let cyl = of_kind(&cyl_brep, |s| matches!(s, SurfaceKind::Cone(_)));
+        let tol = 1e-5;
+        let reach = intersection_reach_at_point(&sphere, &cyl, Vec3::new(0.0, 0.0, 10_000.0), tol)
+            .expect("orthogonal at sphere pole");
+        assert!(reach >= tol && reach < 1.01 * tol, "reach={reach}");
+        // At the equator tangency point (10_000, 0, 0) the surfaces are tangent -> None.
+        let eq = intersection_reach_at_point(&sphere, &cyl, Vec3::new(10_000.0, 0.0, 0.0), tol);
+        assert!(
+            eq.is_none(),
+            "expected unbounded at equator tangency, got {eq:?}"
+        );
     }
 }

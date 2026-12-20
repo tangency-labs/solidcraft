@@ -750,12 +750,9 @@ impl Sketch {
             for (i, (node, &(index, at))) in spline.nodes.iter_mut().zip(&nodes).enumerate() {
                 // The saved magnitude had no effect on the old spline. Scale short handles
                 // with the nearer span so their tips start clear of the fit point.
-                let span = [i.checked_sub(1), Some(i + 1)]
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|i| nodes.get(i).map(|(_, next)| prism::chord(at, *next).1))
-                    .fold(f64::INFINITY, f64::min);
-                let guide = prism::lengthen_direction(node.tangent, 0.2 * span);
+                let neighbours = [i.checked_sub(1), Some(i + 1)].into_iter().flatten().filter_map(|i| nodes.get(i).map(|(_, next)| *next));
+                let min_length = cad_geom::sketch::scaled_minimum_chord_length(at, neighbours, 0.2);
+                let guide = prism::lengthen_direction(node.tangent, min_length);
                 let point = candidate.points.get_mut(index).ok_or_else(|| invalid("missing biarc node"))?;
                 point.fixed = false;
                 let (handle, _) = add_handle(&mut candidate, index, at, guide, crate::CEILING_POINTS)?;

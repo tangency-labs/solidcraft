@@ -411,6 +411,7 @@ fn angled_attachment_tracks_source_plane_and_reopens() {
         direction_only: false,
         pivot: None,
         through_axis: false,
+        auto_base: false,
     };
     s.refresh();
     let height = s.doc.find_feature("BaseFeature").unwrap().param_names[2].clone();
@@ -535,6 +536,7 @@ fn rounded_enclosure_shell_side_and_floor_attach_through_width_wall_and_reopen()
     assert!(s.model.result(floor).unwrap().error.is_some());
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn offset_rectangle_pocket_has_one_logical_outer_wall_and_closed_face_projection() {
     let mut s = Session::default();
@@ -1471,6 +1473,37 @@ fn the_top_of_a_disc_with_a_modeled_threaded_hole_takes_a_sketch() {
         assert!((after - before - 1.0).abs() < 1e-6, "{extent}: {before} -> {after}");
         assert!(timeline_errors(&s).is_empty(), "{extent}: {:?}", timeline_errors(&s));
     }
+}
+
+/// Refs #2351: after a boss splits the ring boundary, picks at other azimuths
+/// must still find the same planar annulus (the comment's #4732 construction).
+#[test]
+fn raised_ring_accepts_sketches_around_its_circumference_after_a_boss() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XZ","name":"Profile"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[65,0],[65,-15],[50,-15],[50,-5],[0,-5]],"closed":true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"axis":"Z","body_name":"Body1"}));
+    run(&mut s, "sketch.create", json!({"plane":{"face":[60,0,15]},"name":"OnRing"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[57.5,0],"radius":2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"OnRing","distance":5,"operation":"join"}));
+    for point in [[-30, 52, 15], [-30, -52, 15], [0, 60, 15], [-60, 0, 15], [0, -60, 15], [60, 0, 15]] {
+        let made = run(&mut s, "sketch.create", json!({"plane":{"face":point}}));
+        assert_eq!(made["attachment"], json!("exact_face"), "{point:?}: {made}");
+        let id = made["sketch"].as_u64().unwrap();
+        let plane = s.model.state().sketch(id).unwrap().plane;
+        assert!((plane.origin.z - 15.0).abs() < 1e-6, "{point:?}: {plane:?}");
+        assert!(plane.normal().dot(Vec3::Z) > 0.999, "{point:?}: {plane:?}");
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    // Disc r65 x 5 + annulus r50..65 x 10 + boss r2 x 5.
+    let expected = std::f64::consts::PI
+        * (cad_geom::det::powi(65.0_f64, 2) * 5.0 + (cad_geom::det::powi(65.0_f64, 2) - cad_geom::det::powi(50.0_f64, 2)) * 10.0 + 4.0 * 5.0);
+    assert!((exact_volume(&s, "Body1") - expected).abs() < 1e-6 * expected);
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["bodies"][0]["closed"], json!(true));
+    assert!(timeline_errors(&s).is_empty());
 }
 
 /// A face pick two flat faces hold names what holds it and the way out, instead of "face point is

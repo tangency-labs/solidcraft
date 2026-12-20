@@ -61,14 +61,133 @@ fn type_matches(t: &str, v: &Value) -> bool {
     }
 }
 
+/// `v` read as a quoted boolean: the text `true` or `false`, in any case, with spaces around it.
+/// Nothing else is one: not `"1"`, `"yes"` or a number.
+pub fn quoted_boolean(v: &Value) -> Option<bool> {
+    let text = v.as_str()?.trim();
+    if text.eq_ignore_ascii_case("true") {
+        Some(true)
+    } else if text.eq_ignore_ascii_case("false") {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Whether `args` holds a quoted boolean at its top level ([`quoted_boolean`]).
+pub fn has_quoted_boolean(args: &Value) -> bool {
+    args.as_object().is_some_and(|a| a.values().any(|v| quoted_boolean(v).is_some()))
+}
+
+/// Whether an argument's schema takes a boolean: its `type`, or one of its `anyOf` alternatives.
+fn takes_boolean(p: &Value) -> bool {
+    let is = |t: &Value| match t {
+        Value::String(t) => t == "boolean",
+        Value::Array(ts) => ts.iter().any(|t| t == "boolean"),
+        _ => false,
+    };
+    match p["anyOf"].as_array() {
+        Some(alts) => alts.iter().any(|alt| is(&alt["type"])),
+        None => is(&p["type"]),
+    }
+}
+
+/// Some models write a boolean as text. Every argument of tool `name` whose schema takes a
+/// boolean reads `"true"` and `"false"` ([`quoted_boolean`]) as `true` and `false`: `args` is
+/// changed in place, before [`check_arguments`] and the tool see it, so one rule covers every
+/// tool and every such argument, also one that takes a keyword too (`timeline: "summary"`).
+pub fn read_quoted_booleans(defs: &[Value], name: &str, args: &mut Value) {
+    if !has_quoted_boolean(args) {
+        return;
+    }
+    let Some(props) = defs.iter().find(|d| d["name"] == name).and_then(|d| d["inputSchema"]["properties"].as_object()) else { return };
+    let Some(a) = args.as_object_mut() else { return };
+    for (k, v) in a.iter_mut() {
+        if let Some(flag) = quoted_boolean(v)
+            && props.get(k).is_some_and(takes_boolean)
+        {
+            *v = Value::Bool(flag);
+        }
+    }
+}
+
+/// What a value is, for a refusal: its JSON type and the value itself, cut to 64 characters.
+fn got(v: &Value) -> String {
+    let kind = match v {
+        Value::Null => "null",
+        Value::Bool(_) => "boolean",
+        Value::Number(_) => "number",
+        Value::String(_) => "string",
+        Value::Array(_) => "array",
+        Value::Object(_) => "object",
+    };
+    let shown: String = v.to_string().chars().take(64).collect();
+    format!("{kind} {shown}")
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    let mut curr = vec![0; b.len() + 1];
+    for (i, ac) in a.chars().enumerate() {
+        curr[0] = i + 1;
+        for (j, &bc) in b.iter().enumerate() {
+            let cost = usize::from(ac != bc);
+            curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + cost);
+        }
+        std::mem::swap(&mut prev, &mut curr);
+    }
+    prev[b.len()]
+}
+
+fn closest_tool<'a>(defs: &'a [Value], name: &str) -> Option<&'a str> {
+    if name.len() > 64 {
+        return None;
+    }
+    defs.iter()
+        .filter_map(|d| d["name"].as_str())
+        .filter_map(|t| {
+            let d = edit_distance(name, t);
+            (d <= 2).then_some((d, t))
+        })
+        .min_by_key(|&(d, _)| d)
+        .map(|(_, t)| t)
+}
+
 /// Check `args` against tool `name`'s input schema as `defs` list it (top level): unknown tool,
 /// missing required arguments, unknown arguments, type and enum mismatches.
 pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), String> {
-    let def = defs.iter().find(|d| d["name"] == name).ok_or_else(|| format!("unknown tool `{name}`"))?;
+    let def = defs.iter().find(|d| d["name"] == name).ok_or_else(|| {
+        if !name.contains('.') && !name.contains(':')
+            && let Some(closest) = closest_tool(defs, name)
+        {
+            return format!("unknown tool `{name}` (did you mean `{closest}`?)");
+        }
+        if name.contains('.') || name.contains(':') || name.contains('_') {
+            let dotted = if name.contains('.') {
+                name.to_string()
+            } else if name.contains(':') {
+                name.replace(':', ".")
+            } else {
+                name.replacen('_', ".", 1)
+            };
+            format!(
+                "unknown tool `{name}`: engine commands are not MCP tools — call `execute` with {{\"command\": \"{dotted}\", \"params\": {{...}}}} (or `call_command` with {{\"id\": \"{dotted}\", \"params\": {{...}}}})"
+            )
+        } else {
+            format!("unknown tool `{name}`")
+        }
+    })?;
     let schema = &def["inputSchema"];
     let Some(a) = args.as_object() else { return Err(format!("{name}: arguments must be an object")) };
     for r in schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         if a.get(r).is_none_or(Value::is_null) {
+            if r == "id" && a.get("command").is_some_and(|v| !v.is_null()) {
+                return Err(format!("{name}: missing required argument `id` (pass `id`, not `command`)"));
+            }
+            if r == "command" && a.get("id").is_some_and(|v| !v.is_null()) {
+                return Err(format!("{name}: missing required argument `command` (pass `command`, not `id`)"));
+            }
             return Err(format!("{name}: missing required argument `{r}`"));
         }
     }
@@ -81,9 +200,20 @@ pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), S
                 continue;
             }
             let valid: Vec<&str> = props.map(|p| p.keys().map(String::as_str).collect()).unwrap_or_default();
+            let hint = nearest(k, &valid).map(|s| format!(" (did you mean `{s}`?)")).unwrap_or_default();
             let valid = if valid.is_empty() { "none".to_string() } else { valid.join(", ") };
-            let k: String = k.chars().take(64).collect();
-            return Err(format!("{name}: unknown argument `{k}`; its arguments are: {valid}"));
+            let k_shown: String = k.chars().take(64).collect();
+            if name == "measure" && k == "bodies" {
+                return Err(format!(
+                    "measure: unknown argument `bodies`; omit it to measure all bodies (`measure {{}}`) or pass `body: \"<name>\"` for one body; its arguments are: {valid}"
+                ));
+            }
+            if name == "inspect_design" && k == "include" {
+                return Err(format!(
+                    "inspect_design: unknown argument `include`; toggle sections with booleans (`bodies`, `timeline`, `sketches`, `joints`, `measure`); its arguments are: {valid}"
+                ));
+            }
+            return Err(format!("{name}: unknown argument `{k_shown}`{hint}; its arguments are: {valid}"));
         };
         if v.is_null() {
             continue;
@@ -99,6 +229,11 @@ pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), S
             _ => true,
         });
         if !ok {
+            // A flag says what it takes and shows a call that works: "must be of type boolean"
+            // did not tell a model that its "yes" or 1 was the trouble.
+            if types.len() == 1 && types[0] == "boolean" {
+                return Err(format!("{name}: `{k}` must be true or false (got {}); example: {{\"{k}\": false}}", got(v)));
+            }
             let expected = if types.len() == 1 { types[0].clone() } else { Value::Array(types.into_iter().cloned().collect()) };
             return Err(format!("{name}: argument `{k}` must be of type {expected}"));
         }
@@ -109,6 +244,23 @@ pub fn check_arguments(defs: &[Value], name: &str, args: &Value) -> Result<(), S
         }
     }
     Ok(())
+}
+
+/// The argument `key` was probably meant to be: the one of `names` a few letters away (`bodys`
+/// for `bodies`, `View` for `view`), when exactly one is nearest. A long key is not compared.
+fn nearest<'a>(key: &str, names: &[&'a str]) -> Option<&'a str> {
+    let key = key.to_ascii_lowercase();
+    if key.is_empty() || key.len() > 64 {
+        return None;
+    }
+    let near = (key.chars().count() / 4).max(2).min(key.chars().count() - 1);
+    let mut found: Vec<(usize, &str)> =
+        names.iter().map(|n| (edit_distance(&key, &n.to_ascii_lowercase()), *n)).filter(|(d, _)| *d <= near).collect();
+    found.sort_unstable();
+    match found.as_slice() {
+        [(d, n), rest @ ..] if rest.first().is_none_or(|(next, _)| next > d) => Some(n),
+        _ => None,
+    }
 }
 
 /// Check `args` against prompt `name` as `defs` list it (MCP `Prompt`): unknown prompt, missing

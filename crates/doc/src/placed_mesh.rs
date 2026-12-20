@@ -12,6 +12,42 @@ use solidcraft_kernel::{self as kernel, Body};
 use super::ModelBody;
 
 impl ModelBody {
+    /// The immutable definition the browser mesher receives. Its reference tolerance
+    /// is `display_tol`, independent of placement and of the viewport's display quality.
+    pub fn reference_body(&self) -> &Body {
+        self.mesh_placement.as_deref().map_or(&self.body, PlacedMesh::body)
+    }
+
+    fn reference_cell(&self) -> &OnceLock<Arc<Mesh>> {
+        self.mesh_placement.as_deref().map_or(&self.mesh, |placed| &placed.mesh)
+    }
+
+    /// Has this placement's source already been meshed? Does not make a moved copy.
+    pub fn reference_ready(&self) -> bool {
+        self.reference_cell().get().is_some()
+    }
+
+    /// Publish the reference tessellation returned by the browser's worker. Never
+    /// replace a mesh another reader has already made. Approximate levels belong
+    /// only to the viewport, never to this cell.
+    pub fn accept_reference(&self, mesh: Mesh) -> bool {
+        let body = self.reference_body();
+        if mesh.triangle_count() == 0
+            || !mesh.buffers_within(solidcraft_geom::MeshBufferLimits {
+                positions: 1_000_000,
+                triangles: 1_000_000,
+                edges: body.edge_count(),
+                stations: 1_000_000,
+                faces: body.face_count(),
+                unowned_face: None,
+            })
+        {
+            return false;
+        }
+        let _ = self.reference_cell().set(Arc::new(mesh));
+        true
+    }
+
     /// [`ModelBody::mesh`] without keeping a placement's moved copy with the body: for a one-off
     /// reader (a thumbnail), which must not leave every placed part's triangles in memory.
     pub fn mesh_uncached(&self) -> Arc<Mesh> {
@@ -446,7 +482,6 @@ mod tests {
     use cad_values::{Plane, Vec2};
 
     use super::*;
-    use solidcraft_kernel::services::tess::EvaluateMesh as _;
 
     #[test]
     fn fan_diagonals_stay_out_of_the_drawn_edges() {
@@ -585,7 +620,7 @@ mod tests {
             ..Default::default()
         };
         let counts = (solid.face_count(), solid.edge_count());
-        Body::held(Arc::new(HeldBox { record: solid.record().clone(), mesh, bounds: [[0.0; 3], p(hi)], counts }))
+        Body::held(Arc::new(HeldBox { record: solid.try_record().unwrap().clone(), mesh, bounds: [[0.0; 3], p(hi)], counts }))
     }
 
     /// A body another kernel holds is drawn and picked as a window draws and picks a body: its
@@ -750,10 +785,10 @@ mod tests {
             let plans: Vec<_> = placed.iter().map(|p| p.display_plan_at(q).unwrap()).collect();
             assert!(source.plan.get(q.index()).unwrap().get().is_some(), "placing plans the definition, in its own cell");
             let own = source.display_plan_at(q).unwrap();
-            let local = own.evaluate_mesh();
+            let local = kernel::evaluate::plan_mesh(&own).unwrap();
             for (m, plan) in [a, b].iter().zip(&plans) {
                 assert!(!Arc::ptr_eq(plan, &own));
-                let moved = plan.evaluate_mesh();
+                let moved = kernel::evaluate::plan_mesh(plan).unwrap();
                 assert_eq!(moved.triangles, local.triangles);
                 for (p, q) in local.positions.iter().zip(&moved.positions) {
                     assert!(crate::apply_point(m, *p).dist(*q) < 1e-9, "{p:?} -> {q:?}");

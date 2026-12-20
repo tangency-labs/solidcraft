@@ -94,6 +94,32 @@ fn biarc_vertex_snap_projects_and_constrains_in_one_undo_step() {
 }
 
 #[test]
+fn biarc_vertex_snaps_refuse_later_geometry_without_substituting_an_earlier_corner() {
+    let mut s = Session { param_check: ParamCheck::Strict, ..Session::default() };
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "Base"})).unwrap();
+    let sketch = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.box", &json!({"corner": [10, 0, 9], "length": 1, "width": 1, "height": 1, "operation": "new"})).unwrap();
+    s.execute("sketch.edit", &json!({"sketch": sketch, "restore_marker": false})).unwrap();
+    let before = s.doc.to_json();
+    let history = (s.undo.len(), s.redo.len());
+    let first = json!({"point": [0, 10], "tangent": [4, 0], "reference": "vertex:0,10,10"});
+    let error = s
+        .execute("sketch.spline.biarc", &json!({"nodes": [first, {"point": [11, 0], "tangent": [4, 0], "reference": "vertex:11,0,10"}]}))
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("comes after the sketch in the timeline"), "{error}");
+    assert_eq!(s.doc.to_json(), before, "the first node's projection is rolled back too");
+    assert_eq!((s.undo.len(), s.redo.len()), history);
+    assert_eq!(s.active_sketch, Some(sketch));
+    let created =
+        s.execute("sketch.spline.biarc", &json!({"nodes": [first, {"point": [10, 0], "tangent": [4, 0], "reference": "vertex:10,0,10"}]})).unwrap();
+    assert_eq!(created["sketch"]["solved"], true, "{created}");
+    assert_eq!(s.undo.len(), history.0 + 1);
+    s.doc.sketch(sketch).unwrap().validate_biarc_splines().unwrap();
+}
+
+#[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<SplineReverseParams>(), &["curve", "sketch"]);
     assert_keys(input_schema_for::<SplineRemovePointParams>(), &["curve", "point", "sketch"]);
@@ -1287,4 +1313,40 @@ fn the_case_blind_patterns_say_what_the_handlers_read() {
         super::word_pattern(&["left", "right"]),
         format!("^[{0}]*([Ll][Ee][Ff][Tt]|[Rr][Ii][Gg][Hh][Tt])[{0}]*$", crate::schema::types::whitespace_class())
     );
+}
+
+/// Missing-glyph warnings on `sketch.text` and `sketch.edit_text` (single, batch, and live) match
+/// their output schemas when present and are omitted when clean.
+#[test]
+fn text_replies_with_or_without_warnings_match_their_output_schemas() {
+    let mut s = drawing(ParamCheck::Warn);
+    let clean = run(&mut s, "sketch.text", json!({"text": "AB", "at": [0, 60]}));
+    matches(output_schema_for::<TextResult>(), &clean);
+    assert!(clean.get("warnings").is_none(), "{clean}");
+    let link_a = clean["link"].as_str().unwrap_or_default().to_string();
+
+    let missing = run(&mut s, "sketch.text", json!({"text": "A \u{2161} B", "at": [0, 80]}));
+    matches(output_schema_for::<TextResult>(), &missing);
+    assert!(missing["warnings"].as_array().is_some_and(|w| w.len() == 1), "{missing}");
+    let link_b = missing["link"].as_str().unwrap_or_default().to_string();
+
+    let edit_missing = run(&mut s, "sketch.edit_text", json!({"link": link_a, "text": "A \u{2161} B"}));
+    matches(output_schema_for::<EditTextResult>(), &edit_missing);
+    assert!(edit_missing["warnings"].as_array().is_some_and(|w| w.len() == 1), "{edit_missing}");
+
+    let edit_clean = run(&mut s, "sketch.edit_text", json!({"link": link_a, "text": "AB"}));
+    matches(output_schema_for::<EditTextResult>(), &edit_clean);
+    assert!(edit_clean.get("warnings").is_none(), "{edit_clean}");
+
+    let batch_missing = run(&mut s, "sketch.edit_text", json!({"edits": [{"link": link_a, "text": "A \u{2161} B"}, {"link": link_b, "text": "AB"}]}));
+    matches(output_schema_for::<EditTextResult>(), &batch_missing);
+    assert!(batch_missing["warnings"].as_array().is_some_and(|w| w.len() == 1), "{batch_missing}");
+
+    let batch_clean = run(&mut s, "sketch.edit_text", json!({"edits": [{"link": link_a, "text": "AB"}, {"link": link_b, "text": "CD"}]}));
+    matches(output_schema_for::<EditTextResult>(), &batch_clean);
+    assert!(batch_clean.get("warnings").is_none(), "{batch_clean}");
+
+    let live_missing = run(&mut s, "sketch.edit_text", json!({"link": link_a, "text": "A \u{2161} B", "live": true}));
+    matches(output_schema_for::<EditTextResult>(), &live_missing);
+    assert!(live_missing["warnings"].as_array().is_some_and(|w| w.len() == 1), "{live_missing}");
 }

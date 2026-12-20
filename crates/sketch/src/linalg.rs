@@ -370,18 +370,7 @@ impl Reduced {
     /// Does every remaining motion leave this linear combination of the columns unchanged?
     /// `None` is a held coordinate that contributes no motion.
     pub(crate) fn determines(&self, axes: [(Option<usize>, f64); 2]) -> bool {
-        let axes = axes.map(|(column, coefficient)| (column, column.and_then(|c| self.pivots.iter().position(|p| *p == c)), coefficient));
-        (0..self.a.cols).filter(|c| !self.pivots.contains(c)).all(|f| {
-            let change: f64 = axes
-                .iter()
-                .filter_map(|&(column, pivot, coefficient)| {
-                    let column = column?;
-                    // In the null vector for f, x_f = 1 and x_pivot(r) = -a[r, f].
-                    Some(coefficient * pivot.map_or_else(|| f64::from(column == f), |r| -self.a.get(r, f)))
-                })
-                .sum();
-            change.abs() <= self.tol
-        })
+        cad_geom::constraint::linear_combination_is_determined(self.a.cols, &self.pivots, self.tol, axes, |row, column| self.a.get(row, column))
     }
 
     /// The null space read on the columns `cols`: per free column, the entries on `cols` of the

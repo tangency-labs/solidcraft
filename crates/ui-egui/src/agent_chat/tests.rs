@@ -1618,6 +1618,101 @@ fn claude_code_reads_files_in_allowed_folders() {
     let _ = std::fs::remove_dir_all(&d);
 }
 
+/// Claude Code saves a tool result too long to return whole in its session's `tool-results` folder
+/// and tells the agent to read it from there: its own `Read` and `grep` may read that folder and
+/// the files right in it without asking, in its project folder only. Its other sessions' folders
+/// in the same project are its own too; anything next to them, deeper, in another project or
+/// reached by a link stays declined, as does a write there.
+#[test]
+fn claude_code_reads_back_its_saved_tool_results() {
+    let d = attachable("tool_results");
+    let claude = d.join("claude");
+    let cwd = std::path::Path::new("/Users/me/Library/Application Support/SolidCraft/agent-chat/work");
+    let project = acp::claude_project_dir(&claude, cwd).unwrap();
+    assert_eq!(project, claude.join("projects").join("-Users-me-Library-Application-Support-SolidCraft-agent-chat-work"));
+    assert_eq!(
+        acp::claude_project_dir(&claude, std::path::Path::new("/Users/Проєкт/w")).unwrap(),
+        claude.join("projects").join("-Users--------w"),
+        "one dash per UTF-16 unit, as Claude Code names it"
+    );
+    assert!(acp::claude_project_dir(&claude, &std::path::PathBuf::from(format!("/{}", "a".repeat(200)))).is_none(), "shortened with a hash");
+    let results = project.join("3392f191").join(acp::TOOL_RESULTS_FOLDER);
+    let other_session = project.join("24425b08").join(acp::TOOL_RESULTS_FOLDER);
+    let other_project = claude.join("projects").join("-Users-me-elsewhere").join("s").join(acp::TOOL_RESULTS_FOLDER);
+    for dir in [&results, &other_session, &other_project, &results.join("deeper")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let saved = results.join("mcp-solidcraft-app-inspect_design-17.txt");
+    for f in
+        [&saved, &other_session.join("b.txt"), &other_project.join("c.txt"), &results.join("deeper").join("d.txt"), &project.join("3392f191.jsonl")]
+    {
+        std::fs::write(f, b"{}").unwrap();
+    }
+
+    let (mut app, script, _ctx) = app_with_script();
+    with_coding_agent(&mut app);
+    app.agent_chat.running_id = "claude-test".into();
+    app.preferences.agent_permissions.insert("claude-test".into(), agents::Mode::Ask);
+    let opts = || {
+        vec![
+            PermissionOption { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() },
+            PermissionOption { id: "no".into(), name: "Reject".into(), kind: "reject_once".into() },
+        ]
+    };
+    let answer = |key: u64| script.calls().into_iter().rev().find(|c| c.starts_with(&format!("permission: {key} ")));
+    let allowed = |key: u64| answer(key).as_deref() == Some(&*format!("permission: {key} Some(\"allow\")"));
+    let declined = |key: u64| answer(key).as_deref() == Some(&*format!("permission: {key} Some(\"no\")"));
+    let read = |key: u64, path: &std::path::Path| question(key, format!("Read {}", path.display()), Some("read"), opts(), Some(path));
+
+    on_permission(&mut app, read(1, &saved));
+    assert!(declined(1), "no project folder before the agent starts");
+    app.agent_chat.results = Some(project.clone());
+    let before = app.agent_chat.items.len();
+    on_permission(&mut app, read(2, &saved));
+    assert!(allowed(2), "its saved result, under Ask: {:?}", script.calls());
+    assert_eq!(app.agent_chat.items.len(), before, "answered at once, with nothing in the chat");
+    on_permission(&mut app, question(3, "grep \"faces\"".into(), Some("search"), opts(), Some(&results)));
+    assert!(allowed(3), "grep over the folder");
+    on_permission(&mut app, read(4, &other_session.join("b.txt")));
+    assert!(allowed(4), "an earlier session in the same working folder");
+
+    let refused = [
+        other_project.join("c.txt"),
+        results.join("deeper").join("d.txt"),
+        project.join("3392f191.jsonl"),
+        project.clone(),
+        results.join("../../3392f191.jsonl"),
+        results.join("missing.txt"),
+    ];
+    for (n, path) in refused.iter().enumerate() {
+        let key = 10 + n as u64;
+        on_permission(&mut app, read(key, path));
+        assert!(declined(key), "{}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        let outside = d.join("secret.txt");
+        std::fs::write(&outside, b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, results.join("link.txt")).unwrap();
+        on_permission(&mut app, read(20, &results.join("link.txt")));
+        assert!(declined(20), "a link in the folder that leads out of it");
+    }
+    let write = Question {
+        claude_tool: Some("Write".into()),
+        writes: Some(results.join("new.txt")),
+        ..question(21, format!("Write {}", results.join("new.txt").display()), Some("edit"), opts(), None)
+    };
+    on_permission(&mut app, write);
+    assert!(declined(21), "it only reads there");
+
+    app.agent_chat.running_id = "codex".into();
+    app.preferences.agent_permissions.insert("codex".into(), agents::Mode::Ask);
+    app.agent_chat.items.clear();
+    on_permission(&mut app, read(22, &saved));
+    assert!(matches!(app.agent_chat.items.last(), Some(Item::Permission { answer: None, .. })), "another agent's read goes to the user");
+    let _ = std::fs::remove_dir_all(&d);
+}
+
 /// Claude Code's adapter started by a command that doesn't name it (a wrapper script, `node
 /// …/dist/index.js`) reads nothing unsent either, under Allow everything: a question the adapter
 /// names as one of its read tools is declined, while the same question from an agent that names
@@ -5867,6 +5962,38 @@ fn a_table_cell_with_a_link_stays_in_its_column() {
     let steel = h.widget("Steel").expect("the cell of the second column");
     assert!((steel[0] - mass[0]).abs() < 20.0, "Steel ({steel:?}) is under Mass ({mass:?}), not in a third column");
     assert!(h.widget("↗ example.com").is_some(), "the link keeps its button");
+}
+
+/// #32827: a long fenced code block keeps its Copy button inside the visible chat area at the
+/// top right while scrolling through the block, instead of placing it only below the last line.
+#[test]
+fn a_long_code_blocks_copy_button_stays_visible_while_scrolling() {
+    let mut h = crate::scenario::Harness::new();
+    h.call("ui.agent_chat", json!({"open": true}));
+    h.frames(3);
+    let body: String = (1..=120).map(|i| format!("let line_{i} = {i};")).collect::<Vec<_>>().join("\n");
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: format!("Before:\n\n```rust\n{body}\n```\n\nAfter the block.") });
+    h.frames(5);
+
+    // At the bottom of the chat, Copy is visible inside the window.
+    let at_bottom = h.widget("Copy").expect("Copy button visible at bottom of long block");
+    assert!(at_bottom[1] >= 0.0 && at_bottom[1] <= 720.0, "Copy at bottom should be on-screen: {at_bottom:?}");
+
+    // Scroll up into the middle of the long code block: Copy must follow into the visible area
+    // rather than scrolling off the bottom.
+    for _ in 0..8 {
+        h.call("ui.scroll", json!({"x": at_bottom[0], "y": 300.0, "delta": 240.0}));
+        h.frames(2);
+    }
+    let mid = h.widget("Copy").expect("Copy button visible while scrolled through the middle of the block");
+    assert!(mid[1] >= 0.0 && mid[1] <= 720.0, "Copy mid-block should stay on-screen: {mid:?}");
+    // Scroll all the way to the top of the block: Copy is still reachable near the top right.
+    for _ in 0..16 {
+        h.call("ui.scroll", json!({"x": mid[0], "y": 300.0, "delta": 300.0}));
+        h.frames(2);
+    }
+    let at_top = h.widget("Copy").expect("Copy button visible at top of long block");
+    assert!(at_top[1] >= 0.0 && at_top[1] <= 720.0, "Copy at top should stay on-screen: {at_top:?}");
 }
 
 // ---- Attach selection (#2286) ----
@@ -11562,6 +11689,152 @@ fn assistant_follow_opened_tabs_off_keeps_active_tab_on_document_activate_and_ta
     crate::documents::switch(&mut app, 1);
     assert_eq!(app.session.doc.features.len(), 2);
     assert_eq!(app.session.undo.len(), 2, "pre-turn box plus one merged Assistant turn entry");
+}
+
+/// `document.activate` that leaves the design behind (Follow tabs opened by the Assistant off) says
+/// so: a plain ok made the next `component.insert_design`'s refusal look like a contradiction.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn assistant_follow_opened_tabs_off_activate_reply_says_the_design_stays_behind() {
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-follow-off-activate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let part = dir.join("part.solidcraft");
+    save_box_design(&part, 10.0);
+
+    let (mut app, script, ctx) = app_with_script();
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.preferences.ai_permissions = agents::Mode::All;
+    app.preferences.agent_shared_session = true;
+    app.preferences.agent_follow_opened_tabs = false;
+    app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+    let doc_a = app.session.document_id.clone();
+    let mut second = solidcraft_engine::Session::default();
+    second.execute("solid.box", &boxed(50.0)["params"]).unwrap();
+    let doc_b = second.document_id.clone();
+    crate::documents::open_tab(&mut app, second).unwrap();
+    crate::documents::switch(&mut app, 0);
+
+    send(&mut app, &ctx, "insert a part into the other design".into());
+    let activated = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": doc_b}}));
+    assert_eq!(activated["ok"], true, "{activated}");
+    assert_eq!(app.session.document_id, doc_a, "the design shown stays shown");
+    assert_eq!(activated["result"]["document_id"], json!(doc_b), "{activated}");
+    assert_eq!(activated["result"]["background"], true, "the reply must say the design was not brought to the front: {activated}");
+    let note = activated["result"]["note"].as_str().unwrap_or_default();
+    assert!(
+        note.contains("Follow tabs opened by the Assistant")
+            && note.contains("component.insert_design")
+            && note.contains("turn that setting on and then send document.activate again"),
+        "{activated}"
+    );
+
+    // What the note announces: the insert needs the design on screen.
+    let inserted = chat_tool(
+        &mut app,
+        &tx,
+        &ctx,
+        "engine.execute",
+        json!({"command": "component.insert_design", "params": {"path": part}, "allow_paths": [&dir]}),
+    );
+    assert_eq!(inserted["ok"], false, "{inserted}");
+    assert!(inserted["error"].as_str().is_some_and(|e| e.contains("requires the design tab to be active")), "{inserted}");
+    assert_eq!(app.docs.slot(1).unwrap().session.doc.features.len(), 1, "nothing was inserted");
+
+    // Turning the setting on alone leaves the turn on the background tab: the insert is still
+    // refused until `document.activate` is sent again.
+    app.preferences.agent_follow_opened_tabs = true;
+    let still_refused = chat_tool(
+        &mut app,
+        &tx,
+        &ctx,
+        "engine.execute",
+        json!({"command": "component.insert_design", "params": {"path": part}, "allow_paths": [&dir]}),
+    );
+    assert_eq!(still_refused["ok"], false, "{still_refused}");
+    assert!(still_refused["error"].as_str().is_some_and(|e| e.contains("requires the design tab to be active")), "{still_refused}");
+
+    // Re-activated with the setting on: brought to the front, plain reply, and the insert succeeds.
+    let shown = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": doc_b}}));
+    assert_eq!(shown["ok"], true, "{shown}");
+    assert_eq!(app.session.document_id, doc_b);
+    assert!(shown["result"].get("background").is_none() && shown["result"].get("note").is_none(), "{shown}");
+
+    let inserted = chat_tool(
+        &mut app,
+        &tx,
+        &ctx,
+        "engine.execute",
+        json!({"command": "component.insert_design", "params": {"path": part}, "allow_paths": [&dir]}),
+    );
+    assert_eq!(inserted["ok"], true, "{inserted}");
+    assert!(inserted["result"]["component"].as_u64().is_some(), "{inserted}");
+    assert!(app.session.doc.features.len() > 1, "the part was inserted into the now-active design");
+
+    ended(&script, "");
+    frame(&mut app);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An Assistant turn working in a tab behind the shown one asks `document.list`: it names the
+/// design the turn's commands act on as active, as `document.revision` does, and the shown design
+/// as `shown_document_id`. A client at the window still gets the shown design as active.
+#[test]
+fn document_list_from_a_turn_in_a_background_tab_names_the_design_its_commands_act_on() {
+    // Follow-opened-tabs off: `document.activate` leaves the asked design behind. Else the person
+    // shows another tab while the turn runs, and the turn stays on its own.
+    for person_switches in [false, true] {
+        let (mut app, script, ctx) = app_with_script();
+        let (tx, rx) = channel();
+        app.agent_chat.tools_rx = Some(rx);
+        app.preferences.ai_permissions = agents::Mode::All;
+        app.preferences.agent_shared_session = true;
+        app.preferences.agent_follow_opened_tabs = false;
+        app.run("solid.box", boxed(0.0)["params"].clone()).unwrap();
+        let doc_a = app.session.document_id.clone();
+        let mut second = solidcraft_engine::Session::default();
+        second.execute("solid.box", &boxed(50.0)["params"]).unwrap();
+        let doc_b = second.document_id.clone();
+        crate::documents::open_tab(&mut app, second).unwrap();
+        crate::documents::switch(&mut app, 0);
+
+        send(&mut app, &ctx, "work behind the shown tab".into());
+        let (worked, shown) = if person_switches {
+            crate::documents::switch(&mut app, 1);
+            (doc_a.clone(), doc_b.clone())
+        } else {
+            let activated =
+                chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.activate", "params": {"document_id": doc_b}}));
+            assert_eq!(activated["ok"], true, "{activated}");
+            (doc_b.clone(), doc_a.clone())
+        };
+        assert_eq!(app.session.document_id, shown, "person_switches={person_switches}");
+        assert!(busy_other_tab(&app).is_some(), "person_switches={person_switches}");
+
+        let revision = chat_tool(&mut app, &tx, &ctx, "engine.execute", json!({"command": "document.revision", "params": {}}));
+        assert_eq!(revision["result"]["document_id"], json!(worked), "{revision}");
+        // Asked plainly (answered with the background tab), and with a `document` selector
+        // (answered by the window, as a command that lists every tab).
+        for request in [json!({"command": "document.list", "params": {}}), json!({"command": "document.list", "params": {}, "document": worked})] {
+            let listed = chat_tool(&mut app, &tx, &ctx, "engine.execute", request.clone());
+            assert_eq!(listed["ok"], true, "{request} {listed}");
+            let listed = &listed["result"];
+            assert_eq!(listed["active_document_id"], json!(worked), "person_switches={person_switches} {request} {listed}");
+            assert_eq!(listed["shown_document_id"], json!(shown), "{request} {listed}");
+            let active: Vec<&Value> =
+                listed["documents"].as_array().unwrap().iter().filter(|d| d["active"] == true).map(|d| &d["document_id"]).collect();
+            assert_eq!(active, vec![&json!(worked)], "{request} {listed}");
+        }
+
+        // A client at the window, outside the turn: the shown design is active, and nothing else is said.
+        let outside = app.run("document.list", json!({})).unwrap();
+        assert_eq!(outside["active_document_id"], json!(shown), "{outside}");
+        assert!(outside.get("shown_document_id").is_none(), "{outside}");
+
+        ended(&script, "");
+        frame(&mut app);
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
