@@ -615,7 +615,7 @@ crates/engine/src/cmd/parameter_sweep.rs:degrees acos=1,dot=1,normalized=2
 crates/engine/src/cmd/parts.rs:HoleWall::same_hole cross=2,dot=1
 crates/engine/src/cmd/parts.rs:head_direction normalized=1
 crates/engine/src/cmd/parts.rs:hole_wall_in dot=3
-crates/engine/src/cmd/parts.rs:insert acos=1,cross=1,dot=1,normalized=2
+crates/engine/src/cmd/parts.rs:insert normalized=1
 crates/engine/src/cmd/parts.rs:outward_normal dot=1,normalized=1
 crates/engine/src/cmd/parts.rs:picked_wall dot=2
 crates/engine/src/cmd/parts.rs:soft_washer_warnings components=3,sqrt=1

@@ -649,11 +649,13 @@ occurrence.properties .about Point3
 parts.fastener .at Point3
 parts.fastener .at[] Point3
 parts.fastener .picks[]<BorePick>.point Point3
+parts.fastener .placements[]<PartPlacement>.point Point3
 parts.fastener .point Point3
 parts.hole_size .picks[]<BorePick>.point Point3
 parts.insert .at Point3
 parts.insert .at[] Point3
 parts.insert .picks[]<BorePick>.point Point3
+parts.insert .placements[]<PartPlacement>.point Point3
 parts.insert .point Point3
 parts.seats .picks[]<BorePick>.point Point3
 plastic.boss .diameter LengthExpr
@@ -1629,6 +1631,8 @@ surface.chamfer .a<FilletFace>.point Point3
 surface.chamfer .b<FilletFace>.point Point3
 surface.chamfer .distance LengthExpr
 surface.chamfer .distance2 LengthExpr
+surface.edit_face .face<EditFacePick> Point3
+surface.edit_face .moves<EditMoves>[].by Point3
 surface.extend .distance LengthExpr
 surface.extend .edges[] Point3
 surface.extend .up_to.point Point3
