@@ -105,6 +105,7 @@ pub mod drawing_symbol;
 pub mod drawing_table;
 pub mod drawing_template_import;
 pub mod drawing_view;
+pub mod drawing_weld;
 pub mod edit;
 pub mod edit_face;
 pub mod end_cap;

@@ -184,6 +184,9 @@ impl NewerDrawing {
         })?;
         plan.read(value, "dimensions", "dimension", super::dimension::MAX_DIMENSIONS, |d: Dimension| [Some(d.view), None])?;
         plan.read(value, "balloons", "balloon", super::balloon::MAX_BALLOONS, |b: Balloon| [Some(b.view), b.parts_list])?;
+        plan.read(value, "weld_symbols", "weld symbol", super::weld_symbol::MAX_WELD_SYMBOLS, |w: super::weld_symbol::WeldSymbol| {
+            [Some(w.view), None]
+        })?;
         plan.read(value, "notes", "note", super::note::MAX_NOTES, |note: Note| [owner(&note.anchor), None])?;
         plan.read(value, "tables", "table", super::table::MAX_TABLES, |table: SheetTable| {
             let source = match table.kind {
@@ -386,6 +389,7 @@ fn editable_count(d: &Drawing, path: &str) -> usize {
         "views" => d.views.len(),
         "dimensions" => d.dimensions.len(),
         "balloons" => d.balloons.len(),
+        "weld_symbols" => d.weld_symbols.len(),
         "notes" => d.notes.len(),
         "tables" => d.tables.len(),
         "sketches" => d.sketches.len(),

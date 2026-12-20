@@ -345,7 +345,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "sheet?: with a drawing open, no sketch open and the model not focused, the sheet by its id or its one name (default: the drawing's first sheet; refused otherwise) \
              → selected: how many items are selected now. Replaces the selection: in an open sketch, its curves (construction ones too) and its points on no curve, \
-             not projected geometry or the origin; else, with a drawing open and the model not focused, the views, dimensions, balloons, notes, revision tags and tables on that sheet (not placed images); \
+             not projected geometry or the origin; else, with a drawing open and the model not focused, the views, dimensions, balloons, weld symbols, notes, revision tags and tables on that sheet (not placed images); \
              else every shown body. Refused past 10,000 sketch or drawing items; not an undo step",
         ),
     CommandSpec::new("select.mode", "Selection Mode", crate::checked!("select.mode", select_mode))
@@ -3513,6 +3513,7 @@ fn select_all(s: &mut Session, p: &Value) -> Result<Value> {
                 .iter()
                 .chain(&on.dimensions)
                 .chain(&on.balloons)
+                .chain(&on.weld_symbols)
                 .chain(&on.notes)
                 .chain(&on.tags)
                 .chain(&on.tables)

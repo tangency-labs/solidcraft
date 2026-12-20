@@ -96,6 +96,8 @@ pub enum CheckedKind {
     RevisionTag,
     FeatureFrame,
     DatumFeature,
+    /// A weld symbol on a view (W50, #24180).
+    WeldSymbol,
 }
 
 /// The record a finding names.

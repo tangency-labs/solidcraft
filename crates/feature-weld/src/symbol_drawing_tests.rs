@@ -710,3 +710,26 @@ fn single_line_and_tail_only_notes_do_not_gain_a_pattern() {
     n.tail = Some("WPS-12".into());
     unpatterned(draw(&n, a(IdentificationLine::Above)));
 }
+
+#[test]
+fn a_symbol_running_left_sits_left_of_its_elbow_as_it_would_sit_right() {
+    let n = Weld { tail: Some("135".into()), ..note() };
+    let c = a(IdentificationLine::Below);
+    let right = draw(&n, c);
+    let left = n.draw_running(Runs::Left, c, Style::default(), number, metric).unwrap();
+    let end = right.reference_length_mm;
+    assert_eq!(left.reference_length_mm, end);
+    // The reference line ends at the elbow.
+    let reference = |d: &Drawing| reference_strokes(d).into_iter().find(|(a, b)| a.y == 0.0 && b.y == 0.0).unwrap();
+    assert_eq!(reference(&left), (Vec2::new(-end, 0.0), Vec2::new(0.0, 0.0)));
+    // Each symbol line and each label moves left by the line's length, upright.
+    for role in [TextRole::Size(Side::Arrow), TextRole::Length(Side::Arrow)] {
+        let (r, l) = (label(&right, role), label(&left, role));
+        assert_eq!((l.baseline.x, l.baseline.y, &l.text), (r.baseline.x - end, r.baseline.y, &r.text));
+    }
+    // The tail opens left, its text before the fork.
+    let tail = label(&left, TextRole::Tail);
+    assert!(tail.baseline.x + tail.width_mm < -end, "{tail:?}");
+    assert!(lines(&left).iter().all(|(a, b)| a.x <= 1e-9 && b.x <= 1e-9), "nothing right of the elbow");
+    assert!(lines(&left).iter().any(|(a, b)| a.x < -end && b == &Vec2::new(-end, 0.0)), "a fork at the line's far end");
+}

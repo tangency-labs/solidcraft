@@ -81,7 +81,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cad_values::{Loop2, Region2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_doc::bom::{Tree, Unlisted};
 use solidcraft_doc::drawing::balloon::{Balloon, RowRead, balloon_rows};
 use solidcraft_doc::drawing::cutting_line::CuttingLine;
@@ -90,10 +90,12 @@ use solidcraft_doc::drawing::flat_ref::{FlatFeatures, FlatKind, FlatRef, FlatSha
 use solidcraft_doc::drawing::note::{Anchor, Note};
 use solidcraft_doc::drawing::symbol::{PlacedSymbol, Symbol};
 use solidcraft_doc::drawing::view::{Cut, FlatOf, ResolvedView, View, ViewKind, ViewPlace};
+use solidcraft_doc::drawing::weld_symbol::{Reading, WeldSymbol, convention, name_of};
 use solidcraft_doc::drawing::{Drawing, FillRegionStatus, ResolvedSketchFill, Sheet, SheetSketch, SketchFill, Updates};
 use solidcraft_doc::drawing_view::TangentEdges;
 use solidcraft_doc::{DocError, Document, ModelState, ThreadInfo, expr::ParamDef, ids};
 use solidcraft_feature_drawing::{detail_window, polyline_thin};
+use solidcraft_feature_weld::weld_symbol_place::as_seen;
 use solidcraft_geom::cell::{Part, Projection};
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_sheet::{PaperSize, SheetSize};
@@ -497,6 +499,9 @@ pub struct SheetView {
     pub balloons: Vec<BalloonState>,
     /// The balloons of views up to date that are out of date: [`step`] reads them with the dimensions.
     pub stale_balloons: Vec<u64>,
+    /// The weld symbols of views up to date that are out of date: [`step`] reads them with the
+    /// dimensions.
+    pub stale_weld_symbols: Vec<u64>,
     /// Each table on the sheet, by id, as it last was.
     pub tables: Vec<TableState>,
     /// Each revision tag on the sheet, in the drawing's order, as it last was.
@@ -754,14 +759,14 @@ pub fn sheet_id(drawing: &Drawing, named: &str, cmd: &str) -> Result<u64> {
 /// them ([`last_box`]). What a dimension laid
 /// out alone keeps clear of, as on its sheet ([`ViewShape`]). None when it can't be read.
 pub(crate) fn view_shape_now(s: &Session, d: &Drawing, id: u64) -> Option<ShapeNow> {
-    let (boundary, lines, centre_strokes) = drawn_now(s, d, id)?;
+    let (boundary, lines, frame, centre_strokes) = drawn_now(s, d, id)?;
     let sheet = d.view(id)?.sheet;
     let boxes: Vec<(u64, Vec2, Option<Aabb2>)> = resolved_on(d, sheet)
         .ok()?
         .into_iter()
         .map(|(other, _, centre)| (other, centre, if other == id { boundary } else { last_box(s, d, other) }))
         .collect();
-    Some(ShapeNow { boundary, lines, neighbours: neighbours(d, id, &boxes), centre_strokes })
+    Some(ShapeNow { boundary, lines, frame, neighbours: neighbours(d, id, &boxes), centre_strokes })
 }
 
 /// View `id` of `d`'s box as the page last drew it, whether or not it would draw it so now: another
@@ -803,8 +808,9 @@ pub(crate) fn preview_cache(s: &Session) -> Cache {
     Cache { boxes: Some((open, boxes)), ..Cache::default() }
 }
 
-/// View `id` of `d`'s box, lines and centre-mark strokes as [`view_shape_now`] reads them.
-fn drawn_now(s: &Session, d: &Drawing, id: u64) -> Option<(Option<Aabb2>, Option<Arc<Group>>, Vec<(Vec2, Vec2)>)> {
+/// View `id` of `d`'s box, lines and centre-mark strokes as [`view_shape_now`] reads them, and the
+/// frame they were drawn through.
+fn drawn_now(s: &Session, d: &Drawing, id: u64) -> Option<(Option<Aabb2>, Option<Arc<Group>>, Option<ViewFrame>, Vec<(Vec2, Vec2)>)> {
     let view = DrawnView::of(s, d, d.resolve_view(id).ok()?);
     // As the sheet: the page's lines are of the design as it places its parts, with no move pending.
     if s.pending_moves.is_empty() && s.drawing_scenes.drawing == Some(d.id) {
@@ -812,7 +818,7 @@ fn drawn_now(s: &Session, d: &Drawing, id: u64) -> Option<(Option<Aabb2>, Option
         let state = s.world_state().ok()?;
         let kept = cache.views.get(&id).filter(|entry| !entry.retold && cache.fresh(id, &state, &view));
         if let Some(entry) = kept.filter(|_| ViewSessions::new(s).choice(&view).is_placed()) {
-            return Some((entry.drawn.boundary, entry.drawn.group.clone(), centre_strokes_for_view(s, d, id, entry)));
+            return Some((entry.drawn.boundary, entry.drawn.group.clone(), entry.drawn.frame, centre_strokes_for_view(s, d, id, entry)));
         }
     }
     let copy = (!s.pending_moves.is_empty()).then(|| designed(s));
@@ -835,13 +841,15 @@ fn drawn_now(s: &Session, d: &Drawing, id: u64) -> Option<(Option<Aabb2>, Option
         let marks = marks::centre_groups(s, d, &frames, Some(&own));
         marks::centre_strokes(&marks)
     });
-    Some((drawn.boundary, drawn.group, centre_strokes))
+    Some((drawn.boundary, drawn.group, drawn.frame, centre_strokes))
 }
 
 /// A view's box, lines, centre-mark strokes and its neighbours' boxes read by [`view_shape_now`].
 pub(crate) struct ShapeNow {
     boundary: Option<Aabb2>,
     lines: Option<Arc<Group>>,
+    /// The frame its lines were drawn through.
+    frame: Option<ViewFrame>,
     neighbours: Vec<Aabb2>,
     centre_strokes: Vec<(Vec2, Vec2)>,
 }
@@ -1277,12 +1285,14 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
     extract(s, sheet)?;
     settle(s, d);
     let shown = extract(s, sheet)?;
-    // A held view's dimensions, notes and balloons are out of date with it: listed after the views,
-    // never read again here against its old lines. `stale_dimensions`, `stale_notes` and
-    // `stale_balloons` hold those of the views up to date, each list one kind, as do the sheet's
-    // `stale_sketches` and `stale_fills`.
+    // A held view's dimensions, notes, balloons and weld symbols are out of date with it: listed after
+    // the views, never read again here against its old lines. `stale_dimensions`, `stale_notes`,
+    // `stale_balloons` and `stale_weld_symbols` hold those of the views up to date, each list one
+    // kind, as do the sheet's `stale_sketches` and `stale_fills`.
     let of = |listed: Vec<u64>, kind: ObjectKind| listed.into_iter().map(move |id| (id, kind));
-    let notes_and_balloons = of(shown.stale_notes, ObjectKind::Note).chain(of(shown.stale_balloons, ObjectKind::Balloon));
+    let notes_and_balloons = of(shown.stale_notes, ObjectKind::Note)
+        .chain(of(shown.stale_balloons, ObjectKind::Balloon))
+        .chain(of(shown.stale_weld_symbols, ObjectKind::WeldSymbol));
     let up_to_date = of(shown.stale_dimensions, ObjectKind::Dimension).chain(notes_and_balloons);
     let annotations = out_of_date_annotations(d, &shown.stale, up_to_date);
     let on_the_sheet = of(shown.stale_sketches, ObjectKind::Sketch).chain(of(shown.stale_fills, ObjectKind::Fill));
@@ -1513,12 +1523,13 @@ fn dimension_lines<'a>(drawn: impl Iterator<Item = &'a DrawnDimension>) -> gdt::
 }
 
 /// What a view's dimensions path reads: a dimension, a note that moves with the view (and the view),
-/// or a balloon.
+/// a balloon, or a weld symbol.
 #[derive(Clone, Debug)]
 enum Annotation {
     Dimension(Arc<Dimension>),
     Note(Arc<Note>, u64),
     Balloon(Arc<Balloon>),
+    WeldSymbol(Arc<WeldSymbol>),
 }
 
 impl Annotation {
@@ -1527,6 +1538,7 @@ impl Annotation {
             Annotation::Dimension(record) => record.id,
             Annotation::Note(note, _) => note.id,
             Annotation::Balloon(balloon) => balloon.id,
+            Annotation::WeldSymbol(symbol) => symbol.id,
         }
     }
 
@@ -1535,6 +1547,7 @@ impl Annotation {
             Annotation::Dimension(record) => record.view,
             Annotation::Note(_, view) => *view,
             Annotation::Balloon(balloon) => balloon.view,
+            Annotation::WeldSymbol(symbol) => symbol.view,
         }
     }
 
@@ -1544,6 +1557,7 @@ impl Annotation {
             (Annotation::Dimension(a), Annotation::Dimension(b)) => Arc::ptr_eq(a, b),
             (Annotation::Note(a, _), Annotation::Note(b, _)) => Arc::ptr_eq(a, b),
             (Annotation::Balloon(a), Annotation::Balloon(b)) => Arc::ptr_eq(a, b),
+            (Annotation::WeldSymbol(a), Annotation::WeldSymbol(b)) => Arc::ptr_eq(a, b),
             _ => false,
         }
     }
@@ -1553,18 +1567,20 @@ impl Annotation {
             Annotation::Dimension(_) => ObjectKind::Dimension,
             Annotation::Note(..) => ObjectKind::Note,
             Annotation::Balloon(_) => ObjectKind::Balloon,
+            Annotation::WeldSymbol(_) => ObjectKind::WeldSymbol,
         }
     }
 
     /// Whether what it shows reads the document as well as the model, so it is read again after any
     /// change to it: a note's text with a field reads the drawing's and the design's fields, a hardware callout's its
-    /// drawing's unit and language, and a
-    /// balloon's number its parts list and the design's parts.
+    /// drawing's unit and language, a
+    /// balloon's number its parts list and the design's parts, and a weld symbol its weld and its
+    /// drawing's profile.
     fn reads_document(&self) -> bool {
         match self {
             Annotation::Dimension(_) => false,
             Annotation::Note(note, _) => note.hardware.is_some() || note.content.0.iter().any(|part| matches!(part, Part::Field { .. })),
-            Annotation::Balloon(_) => true,
+            Annotation::Balloon(_) | Annotation::WeldSymbol(_) => true,
         }
     }
 }
@@ -2241,6 +2257,13 @@ fn read_with<T>(
     }
 }
 
+/// The weld symbols `ids` of `d` read on `from`'s bodies as it places them, where `weld.create`
+/// checked the welds' picks ([`solidcraft_doc::Document::resolve_weld_symbols`]).
+pub(crate) fn read_weld_symbols(from: &Session, d: &Drawing, ids: &[u64]) -> solidcraft_doc::Result<Vec<Reading>> {
+    let state = from.world_state().map_err(|e| DocError::Invalid(e.to_string()))?;
+    from.doc.resolve_weld_symbols(&state, d, ids)
+}
+
 /// How far view `view` of `d` is turned on its sheet, in degrees anticlockwise (#13044): what is
 /// placed on it, its dimensions and its sketches, turns with it. A turn is the view's own, never its
 /// parent's; a view not in `d` has none.
@@ -2264,12 +2287,14 @@ fn draw_dimensions<'a>(
     let records: Vec<&Arc<Dimension>> = wanted.iter().filter_map(|a| if let Annotation::Dimension(r) = a { Some(r) } else { None }).collect();
     let notes: Vec<&Arc<Note>> = wanted.iter().filter_map(|a| if let Annotation::Note(n, _) = a { Some(n) } else { None }).collect();
     let balloons: Vec<&Arc<Balloon>> = wanted.iter().filter_map(|a| if let Annotation::Balloon(b) = a { Some(b) } else { None }).collect();
+    let welds: Vec<&Arc<WeldSymbol>> = wanted.iter().filter_map(|a| if let Annotation::WeldSymbol(w) = a { Some(w) } else { None }).collect();
     let on: Vec<(u64, u64)> = records.iter().map(|record| (record.id, record.view)).collect();
     let read = read_with(s, sessions.as_deref_mut(), d, &on, solidcraft_doc::Document::resolve_dimensions);
     let lettering = PaperFonts::new(&d.font, &d.language, wait);
     let text_direction = crate::drawing_dimension_paper::TextDirection::of(d);
     let mut noted = drawn_notes(s, sessions.as_deref_mut(), d, &notes, &frame, &lettering).into_iter();
-    let mut ballooned = drawn_balloons(s, sessions, d, &balloons, &frame, &lettering).into_iter();
+    let mut ballooned = drawn_balloons(s, sessions.as_deref_mut(), d, &balloons, &frame, &lettering).into_iter();
+    let mut welded = drawn_weld_symbols(s, sessions, d, &welds, &frame, &shape, &lettering).into_iter();
     let one = |at: usize, record: &Arc<Dimension>| match read.as_ref().map(|all| all.get(at)) {
         Ok(Some(resolved)) => {
             // On a view that draws none of the model's edges, only one that measures its flat has a place to draw.
@@ -2344,6 +2369,7 @@ fn draw_dimensions<'a>(
             }
             Annotation::Note(..) => lines.extend(noted.next()),
             Annotation::Balloon(_) => lines.extend(ballooned.next()),
+            Annotation::WeldSymbol(_) => lines.extend(welded.next()),
         }
     }
     lines
@@ -2486,6 +2512,189 @@ fn drawn_balloons(
         }
     };
     records.into_iter().zip(rows).enumerate().map(one).collect()
+}
+
+/// `symbols`, each on its view (`frame`, as [`draw_dimensions`] gives it), their welds read once, as
+/// dimensions are ([`read_with`]): each one's symbol as its view sees the weld (its arrow and other
+/// sides swapped when the view sees the joint from across, ISO 2553 4.7.2.1), in the convention the
+/// drawing's profile draws it in, with a leader to where its arrow lands on its joint now when the
+/// view shows the joint there (`shape`'s solid lines). One whose joint is lost or hidden keeps its
+/// symbol with no leader and says why; one whose view isn't drawn has no lines; one that can't be
+/// read says so.
+fn drawn_weld_symbols<'a>(
+    s: &Session,
+    sessions: Option<&mut ViewSessions>,
+    d: &Drawing,
+    symbols: &[&Arc<WeldSymbol>],
+    frame: &impl Fn(u64) -> Option<(ViewFrame, LineGroup)>,
+    shape: &impl Fn(u64) -> ViewShape<'a>,
+    lettering: &PaperFonts,
+) -> Vec<DrawnDimension> {
+    if symbols.is_empty() {
+        return Vec::new();
+    }
+    let on: Vec<(u64, u64)> = symbols.iter().map(|symbol| (symbol.id, symbol.view)).collect();
+    let read = match sessions {
+        Some(sessions) => sessions.read_sessions_on(d, &on, read_weld_symbols),
+        None => read_weld_symbols(s, d, &on.iter().map(|(id, _)| *id).collect::<Vec<_>>()),
+    };
+    let profile = d.drafting_profile();
+    let sizes = |value: f64| crate::drawing_weld_paper::size_text(value, profile.length_decimals, &profile.number);
+    let one = |at: usize, symbol: &Arc<WeldSymbol>| {
+        let base = DrawnDimension {
+            dimension: symbol.id,
+            view: symbol.view,
+            kind: ObjectKind::WeldSymbol,
+            row: None,
+            status: dimension::Status::Ok,
+            group: None,
+            fonts: Vec::new(),
+            why: None,
+            pending: false,
+            tip_mm: None,
+            layout: Default::default(),
+            neighbours: Vec::new(),
+        };
+        let Some(reading) = read.as_ref().ok().and_then(|all| all.get(at)) else {
+            return DrawnDimension { why: Some(format!("weld symbol {} can't be read", ids::encode(symbol.id))), ..base };
+        };
+        let (weld, standard) = match reading {
+            Reading::Found { symbol, standard, .. } | Reading::JointLost { symbol, standard, .. } => (symbol, standard),
+            Reading::NoSymbol { .. } | Reading::NoWeld => return DrawnDimension { why: reading.why(), ..base },
+        };
+        let Some((frame, group)) = frame(symbol.view) else { return base };
+        let elbow = Vec2::new(symbol.at[0], symbol.at[1]);
+        let mut why = reading.why();
+        // Where its arrow lands, and which way the view sees the joint: the symbol as drawn reads
+        // the side the arrow points at as the arrow side.
+        let (seen, arrow) = match reading {
+            Reading::Found { tie, .. } => {
+                let along = symbol.along.unwrap_or(0.5);
+                let at = tie.at(along);
+                let samples = crate::drawing_weld_paper::joint_samples(tie.run.map(|p| frame.to_paper(p.into())), along);
+                let arrow = frame.to_paper(at.into());
+                let seen = as_seen(weld, tie.seen_from_across(frame.basis().dir_to_world(elbow - arrow).into(), frame.basis().normal().into()));
+                let cut = d.resolve_view(symbol.view).ok().and_then(|view| view.cut);
+                match shape(symbol.view).lines {
+                    _ if cut.is_some_and(|cut| !section_keeps(&cut, at.into())) => {
+                        why = Some("its joint is cut away in this section".into());
+                        (seen, None)
+                    }
+                    // Without the view's lines (a label laid out alone) it can't tell, and keeps its leader.
+                    None => (seen, Some(arrow)),
+                    Some(lines) => match crate::drawing_weld_paper::seen_at(lines, &samples) {
+                        Some(true) => (seen, Some(arrow)),
+                        Some(false) | None => {
+                            why = Some("its joint is hidden in this view".into());
+                            (seen, None)
+                        }
+                    },
+                }
+            }
+            _ => (weld.clone(), None),
+        };
+        let other_side_only = seen.arrow_side.is_none() && seen.other_side.is_some();
+        let convention = convention(profile, standard, other_side_only);
+        // Centred on the view, as its frame is: the scene moves it to the view's centre.
+        let paper = crate::drawing_weld_paper::weld_symbol_group(
+            symbol.id,
+            &seen,
+            convention,
+            elbow,
+            arrow,
+            LineKind::Thin.width_mm(group),
+            d.view_terminator(symbol.view),
+            lettering,
+            sizes,
+        );
+        DrawnDimension {
+            group: Some(Arc::new(paper.group)),
+            fonts: paper.fonts,
+            why: why.or(paper.why),
+            pending: paper.pending,
+            tip_mm: arrow,
+            layout: paper.layout,
+            ..base
+        }
+    };
+    symbols.iter().enumerate().map(|(at, symbol)| one(at, symbol)).collect()
+}
+
+/// Weld symbol `id` of `d` as its sheet draws it now, read alone, its view's lines read as
+/// [`view_shape_now`] reads them: what `drawing.weld.add` refuses a hidden joint by, and
+/// `drawing.weld.inspect` answers: where its arrow lands on paper from its view's centre when the
+/// view shows its joint there, where its leader's arrowhead is drawn (none when its leader can't be
+/// drawn, as when its elbow is too near), and why it has no leader. None when `d` has no such symbol.
+pub(crate) fn weld_symbol_now(s: &Session, d: &Drawing, id: u64) -> Option<(Option<Vec2>, Option<Vec2>, Option<String>)> {
+    let symbol = d.weld_symbols.iter().find(|symbol| symbol.id == id)?;
+    let group = d.resolve_view(symbol.view).ok().map(|view| view.line_group.value);
+    let now = view_shape_now(s, d, symbol.view);
+    let frame = |_| Some((now.as_ref()?.frame?, group?));
+    let shape = |_| ShapeNow::shape(now.as_ref());
+    let lettering = PaperFonts::new(&d.font, &d.language, true);
+    let drawn = drawn_weld_symbols(s, Some(&mut ViewSessions::new(s)), d, &[symbol], &frame, &shape, &lettering).pop()?;
+    let drawn_tip = drawn.layout.arrows.first().map(|(tip, _)| *tip);
+    Some((drawn.tip_mm, drawn_tip, drawn.why))
+}
+
+/// A weld whose joint a view draws near a point: what the Weld tool's first click picks.
+pub struct WeldNear {
+    /// The weld's id in the design the view shows.
+    pub weld: u64,
+    /// Its name as that design has it: its own label, else `W<number>`.
+    pub name: String,
+    /// How far along its joint (0 to 1) the point is.
+    pub along: f64,
+    /// Why it can't have a symbol, when it says nothing a symbol can show.
+    pub why: Option<String>,
+}
+
+/// The welds of the design view `view` of the open drawing shows whose joint the view draws within
+/// `band_mm` of paper point `point` (from the view's centre), nearest first, read from that design
+/// (which need not be the open one). What the Weld tool's first click picks: `drawing.weld.add`
+/// then decides whether the view shows the joint there.
+pub fn weld_joints_near(s: &Session, view: u64, point: Vec2, band_mm: f64) -> Vec<WeldNear> {
+    let Ok(d) = s.drawing("drawing.weld") else { return Vec::new() };
+    let Some(frame) = view_shape_now(s, d, view).and_then(|now| now.frame) else { return Vec::new() };
+    let all = |from: &Session, _: &Drawing, _: &[u64]| {
+        let (doc, state) = (&from.doc, from.world_state().map_err(|e| DocError::Invalid(e.to_string()))?);
+        let joint = |weld: u64| match doc.read_weld(&state, weld) {
+            Reading::Found { tie, .. } => Some((tie, None)),
+            reading @ Reading::NoSymbol { .. } => Some((doc.weld_joint(&state, weld)?, reading.why())),
+            Reading::JointLost { .. } | Reading::NoWeld => None,
+        };
+        Ok(vec![doc.welds.iter().filter_map(|weld| Some((weld.id, name_of(weld), joint(weld.id)?))).collect::<Vec<_>>()])
+    };
+    let read = ViewSessions::new(s).read_sessions_on(d, &[(view, view)], all).ok().and_then(|mut all| all.pop()).unwrap_or_default();
+    let mut near: Vec<(f64, WeldNear)> = read
+        .into_iter()
+        .filter_map(|(weld, name, (tie, why))| {
+            let [a, b] = tie.run.map(|p| frame.to_paper(p.into()));
+            let joint = Seg2::Line { a, b };
+            let along = if a == b { 0.5 } else { joint.closest_param(point) };
+            let distance = joint.distance_to(point);
+            (distance <= band_mm).then_some((distance, WeldNear { weld, name, along, why }))
+        })
+        .collect();
+    near.sort_by(|x, y| x.0.total_cmp(&y.0));
+    near.into_iter().map(|(_, weld)| weld).collect()
+}
+
+/// Whether `d` still has the dimension, note, balloon or weld symbol `id`: what the sheet's cache of
+/// drawn annotations keeps.
+fn annotated(d: &Drawing, id: u64) -> bool {
+    d.dimension(id).is_some() || d.notes.by_id(id).is_some() || d.balloons.by_id(id).is_some() || d.weld_symbols.by_id(id).is_some()
+}
+
+/// How near its cutting line, in the design's millimetres, a point counts as on a section's cut.
+const ON_CUT_MM: f64 = 1e-6;
+
+/// Whether the section `cut` keeps the design's point `point`: on its arrows' side of its cutting
+/// line, or on the cut.
+fn section_keeps(cut: &Cut, point: Vec3) -> bool {
+    let at = cut.parent.to_local(point);
+    let around = Aabb2 { min: at - Vec2::new(1.0, 1.0), max: at + Vec2::new(1.0, 1.0) };
+    cut.line.kept(around).is_ok_and(|kept| kept.contains(at) || kept.outer.segs.iter().any(|seg| seg.distance_to(at) <= ON_CUT_MM))
 }
 
 /// Why a balloon shows no number, in a sentence: none when it has one.
@@ -2838,13 +3047,14 @@ pub(crate) fn sheet_note_line_mm(d: &Drawing, at: usize) -> f64 {
     LineKind::Thin.width_mm(d.sheets.get(at).and_then(|one| one.line_group).unwrap_or(d.line_group))
 }
 
-/// The dimensions, the notes and the balloons of `views` of `d`, by view and id.
+/// The dimensions, the notes, the balloons and the weld symbols of `views` of `d`, by view and id.
 fn dimensions_on(d: &Drawing, views: impl Iterator<Item = u64>) -> Vec<Annotation> {
     let views: BTreeSet<u64> = views.collect();
     let dimensions = d.dimensions.iter().filter(|record| views.contains(&record.view)).map(|record| Annotation::Dimension(record.clone()));
     let notes = d.notes.iter().filter_map(|note| Some(Annotation::Note(note.clone(), note.anchor.view().filter(|view| views.contains(view))?)));
     let balloons = d.balloons.iter().filter(|balloon| views.contains(&balloon.view)).map(|balloon| Annotation::Balloon(balloon.clone()));
-    let mut on: Vec<Annotation> = dimensions.chain(notes).chain(balloons).collect();
+    let welds = d.weld_symbols.iter().filter(|symbol| views.contains(&symbol.view)).map(|symbol| Annotation::WeldSymbol(symbol.clone()));
+    let mut on: Vec<Annotation> = dimensions.chain(notes).chain(balloons).chain(welds).collect();
     on.sort_by_key(|record| (record.view(), record.id()));
     on
 }
@@ -2955,6 +3165,12 @@ impl Assembly {
                     let row = one.row.clone().unwrap_or(RowRead::NoList(Vec::new()));
                     let tip_mm = placed_centre.zip(one.tip_mm).map(|(centre, tip)| centre + tip);
                     self.balloons.push(BalloonState { balloon: one.dimension, view: one.view, status, row, drawn, tip_mm, why })
+                }
+                // A weld symbol measures nothing: only why it has no leader, or isn't drawn, is listed.
+                ObjectKind::WeldSymbol => {
+                    if let Some(reason) = why {
+                        self.annotation_failures.push(AnnotationFailure { object: one.dimension, view: one.view, kind: one.kind, reason });
+                    }
                 }
                 _ => self.dimensions.push(DimensionState { dimension: one.dimension, view: one.view, status, drawn, why }),
             }
@@ -4619,6 +4835,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
     let out_of_date = cache.stale_dimensions(&d, &on, &state, &lettering, revision);
     let of = |kind: ObjectKind| out_of_date.iter().filter(|record| record.kind() == kind).map(Annotation::id).collect::<Vec<u64>>();
     let (stale_dimensions, stale_notes, stale_balloons) = (of(ObjectKind::Dimension), of(ObjectKind::Note), of(ObjectKind::Balloon));
+    let stale_weld_symbols = of(ObjectKind::WeldSymbol);
     let waiting_for_fonts = pending || handed_back || !cache.waiting_dimensions(&d, &on, &state, &lettering, revision).is_empty();
     let inputs = cache.inputs(&d, record, &on);
     let (scene, views, objects, dimensions, notes_drawn, balloons, table_states, tags, sketches, fills, annotation_failures, centres, generation) =
@@ -4662,7 +4879,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 // Views and annotations no longer in the drawing are forgotten: each holds a world state.
                 let kept: BTreeSet<u64> = d.views.iter().map(|v| v.id).collect();
                 cache.views.retain(|id, _| kept.contains(id));
-                cache.dimensions.retain(|id, _| d.dimension(*id).is_some() || d.notes.by_id(*id).is_some() || d.balloons.by_id(*id).is_some());
+                cache.dimensions.retain(|id, _| annotated(&d, *id));
                 let drawn = on.iter().filter_map(|(id, _, centre)| cache.views.get(id).map(|e| (*id, *centre, &e.drawn)));
                 let mut assembly = assemble(record, inputs.projection, inputs.symbol_line_group, &text, &inputs.images, &inputs.logos, drawn)?;
                 assembly.add_dimensions(inputs.dimensions.iter().filter_map(|(id, _)| cache.dimensions.get(id).map(|e| &e.drawn)));
@@ -4722,6 +4939,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
         stale_notes,
         balloons,
         stale_balloons,
+        stale_weld_symbols,
         tables: table_states,
         tags,
         waiting_for_fonts,
@@ -4738,7 +4956,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
     // Views, dimensions and notes no longer in the drawing are forgotten: each holds a world state.
     let kept: BTreeSet<u64> = d.views.iter().map(|v| v.id).collect();
     cache.views.retain(|id, _| kept.contains(id));
-    cache.dimensions.retain(|id, _| d.dimension(*id).is_some() || d.notes.by_id(*id).is_some() || d.balloons.by_id(*id).is_some());
+    cache.dimensions.retain(|id, _| annotated(&d, *id));
     let serial = cache.serial;
     cache.last = Some(Assembled {
         sheet,

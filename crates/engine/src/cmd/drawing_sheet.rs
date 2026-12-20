@@ -76,7 +76,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&DELETE)
         .output(output_schema_for::<SheetsResult>)
         .params(
-            "sheet: id or name (a drawing keeps at least one); contents?: delete, to delete the views on it, their dimensions, notes, centre marks, centre lines and \
+            "sheet: id or name (a drawing keeps at least one); contents?: delete, to delete the views on it, their dimensions, notes, centre marks, centre lines, weld symbols and \
              balloons, and the images and sheet sketches and fills on it, with it (without it a sheet with anything on it is refused, naming what) → the drawing's sheets. One undo step.",
         ),
 ];
@@ -111,6 +111,7 @@ fn listed(on: &OnSheet) -> String {
         kind("view", &on.views),
         kind("dimension", &on.dimensions),
         kind("balloon", &on.balloons),
+        kind("weld symbol", &on.weld_symbols),
         kind("image", &on.images),
         kind("revision tag", &on.tags),
         kind("table", &on.tables),

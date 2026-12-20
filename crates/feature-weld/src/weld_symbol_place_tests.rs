@@ -155,3 +155,40 @@ fn a_spot_s_symbol_sits_at_its_saved_point_not_at_its_sheet_pick() {
     assert_eq!(weld_tie(&spot(vec![("area", sheet)]), &[]).unwrap().unwrap().run, [[0.0; 3]; 2]);
     assert_eq!(weld_tie(&WeldSettings::default(), &[]).unwrap(), None);
 }
+
+/// A one-sided weld seen from both sides (ISO 2553:2019 4.7.2.1): a single-V butt between two
+/// plates along x, its groove open to +z. From above, and in an elevation with the leader from
+/// above, the arrow is on the weld's side and the symbol reads as saved. From below, or in the
+/// elevation with the leader from below, the arrow is on the other side: the symbol reads the
+/// weld on its other side, so the sheet still says the same weld.
+#[test]
+fn a_one_sided_weld_seen_from_both_sides_keeps_its_meaning() {
+    use crate::symbol_drawing::{Kind, Size, WeldSide};
+    let tie = Tie::new([[0.0, 0.0, 0.0], [100.0, 0.0, 0.0]], [0.0, 0.0, 1.0]).unwrap();
+    let up = [0.0, 0.0, 1.0];
+    let (top, bottom, front) = ([0.0, 0.0, 1.0], [0.0, 0.0, -1.0], [0.0, -1.0, 0.0]);
+    // Plan views look along the side: the way the view faces decides, wherever the leader comes in.
+    for leader in [[0.0, 1.0, 0.0], [0.0, -1.0, 0.0], [1.0, 1.0, 0.0]] {
+        assert!(!tie.seen_from_across(leader, top), "from above, leader {leader:?}");
+        assert!(tie.seen_from_across(leader, bottom), "from below, leader {leader:?}");
+    }
+    // An elevation sees the side across it: the leader decides.
+    assert!(!tie.seen_from_across(up, front));
+    assert!(!tie.seen_from_across([1.0, 0.0, 0.5], front));
+    assert!(tie.seen_from_across([0.0, 0.0, -1.0], front));
+    assert!(tie.seen_from_across([-1.0, 0.0, -0.5], front));
+    // A leader along the joint reaches neither side: the elevation faces across the side, so the
+    // saved reading stands.
+    assert!(!tie.seen_from_across([1.0, 0.0, 0.0], front));
+    // The leader's part along the view's own axis counts for nothing.
+    assert!(tie.seen_from_across([0.0, 5.0, -1.0], front));
+
+    let v = WeldSide { kind: Kind::SingleVButt, size: Some(Size::ButtPenetration(6.0)), length_mm: None, intermittent: None, contour: None };
+    let symbol =
+        crate::symbol_drawing::Weld { arrow_side: Some(v.clone()), other_side: None, all_round: false, field: true, tail: Some("111".into()) };
+    assert_eq!(as_seen(&symbol, false), symbol);
+    let seen = as_seen(&symbol, true);
+    assert_eq!((seen.arrow_side, seen.other_side.as_ref()), (None, Some(&v)));
+    assert_eq!((seen.field, seen.tail.as_deref()), (true, Some("111")), "marks and tail stay with the weld");
+    assert_eq!(as_seen(&as_seen(&symbol, true), true), symbol, "seen across twice is as saved");
+}

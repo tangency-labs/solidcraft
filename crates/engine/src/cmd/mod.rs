@@ -85,6 +85,7 @@ mod drawing_table;
 mod drawing_template_import;
 mod drawing_ui;
 mod drawing_view;
+mod drawing_weld;
 mod edit;
 pub use edit::convert_blend_refusal;
 mod edit_face;
@@ -1029,6 +1030,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(drawing::COMMANDS.iter());
     v.extend(split_files::COMMANDS.iter());
     v.extend(drawing_balloon::COMMANDS.iter());
+    v.extend(drawing_weld::COMMANDS.iter());
     v.extend(drawing_break::COMMANDS.iter());
     v.extend(drawing_auto_mark::COMMANDS.iter());
     v.extend(drawing_centre_circle::COMMANDS.iter());

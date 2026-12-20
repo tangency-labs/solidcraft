@@ -5,6 +5,7 @@
 //! the side the leader comes from. The elbow's offset is in the joint's own frame
 //! ([`frame`]): along the run, toward that side, across both, so it turns with the parts.
 
+use solidcraft_kernel::affine::{directed_unit, distance_along};
 use solidcraft_math::Vec3;
 use solidcraft_math::prelude::*;
 
@@ -56,6 +57,38 @@ pub fn at(run: [[f64; 3]; 2], t: f64) -> [f64; 3] {
 pub fn elbow(run: [[f64; 3]; 2], side: [f64; 3], arrow: [f64; 3], offset: [f64; 3]) -> [f64; 3] {
     let [u, s, w] = frame(run, side).map(Vec3::from);
     (Vec3::from(arrow) + u * offset[0] + s * offset[1] + w * offset[2]).into()
+}
+
+/// How much of the leader's side must lie across a view, as a part of its length, for the way the
+/// leader comes in to decide which side of the joint the arrow is on ([`across`]).
+pub const SIDE_ACROSS_VIEW: f64 = 0.2;
+
+/// How square to the leader's side a leader may come in and still decide it, as the cosine of the
+/// angle between them on the view: a leader along the joint reaches neither side.
+pub const LEADER_DECIDES: f64 = 0.05;
+
+/// Whether an arrow that reaches a joint whose leader comes from unit `side` is on the joint's
+/// other side, as a view sees it (ISO 2553:2019 4.7.2.1: the arrow side is the side of the joint
+/// the arrow is on). `leader` is the way from the arrow to the elbow, in the design's frame and in
+/// the view's plane; `toward_viewer` the way the view faces, toward whoever looks at it.
+///
+/// Where `side` lies across the view, the leader decides: from `side`'s half, the arrow side; from
+/// the other half, across. Where the view looks along `side`, or the leader comes in along the
+/// joint, the way the view faces decides: a view facing `side` is on its side.
+pub fn across(side: [f64; 3], leader: [f64; 3], toward_viewer: [f64; 3]) -> bool {
+    let Some(n) = directed_unit(toward_viewer) else { return false };
+    // A direction as the view sees it: its part along the way the view faces taken out.
+    let flat = |v: [f64; 3]| Vec3::from(v) - Vec3::from(n) * distance_along([0.0; 3], n, v);
+    let in_view = flat(side);
+    if in_view.len() > SIDE_ACROSS_VIEW
+        && let (Some(on), Some(l)) = (directed_unit(in_view.into()), directed_unit(flat(leader).into()))
+    {
+        let cos = distance_along([0.0; 3], on, l);
+        if cos.abs() > LEADER_DECIDES {
+            return cos < 0.0;
+        }
+    }
+    distance_along([0.0; 3], n, side) < 0.0
 }
 
 #[cfg(test)]

@@ -93,6 +93,7 @@ pub fn check(template: &Drawing) -> Result<()> {
         (!template.views.is_empty(), "views"),
         (!template.dimensions.is_empty(), "dimensions"),
         (!template.balloons.is_empty(), "balloons"),
+        (!template.weld_symbols.is_empty(), "weld symbols"),
         (!template.centre_marks.is_empty(), "centre marks"),
         (!template.centre_lines.is_empty(), "centre lines"),
         (!template.centre_circles.is_empty(), "centre circles"),

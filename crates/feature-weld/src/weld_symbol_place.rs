@@ -23,6 +23,7 @@
 use serde::{Deserialize, Serialize};
 use solidcraft_kernel::{Body, Result};
 
+use crate::symbol_drawing::Weld;
 use crate::symbol_place as place;
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_joints::{DEFAULT_REACH_MM, joint_group, joint_of};
@@ -108,6 +109,13 @@ impl Tie {
         place::at(self.run, t)
     }
 
+    /// Whether a view whose leader reaches this joint from `leader` (from the arrow toward the
+    /// elbow, in the design's frame) and that faces `toward_viewer` sees the arrow on the joint's
+    /// other side ([`place::across`]): its symbol reads the weld's sides swapped ([`as_seen`]).
+    pub fn seen_from_across(&self, leader: [f64; 3], toward_viewer: [f64; 3]) -> bool {
+        place::across(self.side, leader, toward_viewer)
+    }
+
     /// The arrow and elbow `placement` puts on this tie.
     pub fn resolve(&self, placement: &Placement) -> Resolved {
         let arrow = self.at(placement.along.unwrap_or(0.5));
@@ -148,6 +156,18 @@ pub fn weld_tie(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<Opti
     let across = settings.side == "other" && !settings.both_sides;
     let side = if across { joint.air.map(|v| -v) } else { joint.air };
     Ok(Tie::new(joint.path, side))
+}
+
+/// `symbol` as a view reads it: with its arrow and other sides swapped when the view's arrow is on
+/// the joint's other side ([`Tie::seen_from_across`]), so the sheet still says the same weld (ISO
+/// 2553:2019 4.7.2.1). Everything else stays: all round, field weld and tail belong to the weld,
+/// not to a side.
+pub fn as_seen(symbol: &Weld, across: bool) -> Weld {
+    let mut seen = symbol.clone();
+    if across {
+        std::mem::swap(&mut seen.arrow_side, &mut seen.other_side);
+    }
+    seen
 }
 
 /// The point a pick saved: a fixed point, or where an edge or face was picked.

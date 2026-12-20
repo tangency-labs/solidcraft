@@ -625,6 +625,17 @@ impl<'a> ViewSessions<'a> {
         records: &[(u64, u64)],
         read: impl Fn(&solidcraft_doc::Document, &solidcraft_doc::Model, &Drawing, &[u64]) -> solidcraft_doc::Result<Vec<T>>,
     ) -> solidcraft_doc::Result<Vec<T>> {
+        self.read_sessions_on(d, records, |from, d, ids| read(&from.doc, &from.model, d, ids))
+    }
+
+    /// [`ViewSessions::read_on`], `read` given each session itself: a weld symbol reads its joint on
+    /// the bodies as the session places them ([`Session::world_state`]).
+    pub fn read_sessions_on<T>(
+        &mut self,
+        d: &Drawing,
+        records: &[(u64, u64)],
+        read: impl Fn(&Session, &Drawing, &[u64]) -> solidcraft_doc::Result<Vec<T>>,
+    ) -> solidcraft_doc::Result<Vec<T>> {
         let mut states: BTreeMap<Choice, Vec<usize>> = BTreeMap::new();
         for (at, (_, view)) in records.iter().enumerate() {
             let choice = d.resolve_view(*view).map(|view| self.choice(&view)).unwrap_or_default();
@@ -635,7 +646,7 @@ impl<'a> ViewSessions<'a> {
         for (choice, ats) in states {
             let from = self.drawing(&choice).map_or(placed, |(from, _)| from);
             let ids: Vec<u64> = ats.iter().filter_map(|at| records.get(*at)).map(|(id, _)| *id).collect();
-            for (at, one) in ats.into_iter().zip(read(&from.doc, &from.model, d, &ids)?) {
+            for (at, one) in ats.into_iter().zip(read(from, d, &ids)?) {
                 if let Some(slot) = out.get_mut(at) {
                     *slot = Some(one);
                 }

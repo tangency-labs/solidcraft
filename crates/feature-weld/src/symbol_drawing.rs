@@ -275,6 +275,16 @@ impl Default for Style {
     }
 }
 
+/// Which way a symbol's reference line runs from its elbow: away from its arrow, so that it never
+/// runs back across the joint. Symbols and text read upright either way, and the tail is at the
+/// line's far end.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Runs {
+    #[default]
+    Right,
+    Left,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TextRole {
     Size(Side),
@@ -298,7 +308,7 @@ pub struct Drawing {
     pub convention: Convention,
     pub items: Vec<Item>,
     pub text: Vec<Text>,
-    /// From the elbow (0,0) to the tail junction, along +x.
+    /// From the elbow (0,0) to the tail junction, along +x (along -x when it [`Runs::Left`]).
     pub reference_length_mm: f64,
 }
 
@@ -308,8 +318,23 @@ impl Weld {
     /// operation. `format_number` supplies each positive dimension as drawing-profile text
     /// and its rounded value in mm. Its text and rounded value must describe the same number.
     /// The callback controls precision and decimal marker; values rounded to zero are rejected.
+    /// Its reference line runs right from the elbow ([`Weld::draw_running`]).
     pub fn draw(
         &self,
+        convention: Convention,
+        style: Style,
+        format_number: impl Fn(f64) -> Result<(String, f64)>,
+        measure: impl FnMut(&str, f64) -> f64,
+    ) -> Result<Drawing> {
+        self.draw_running(Runs::Right, convention, style, format_number, measure)
+    }
+
+    /// [`Weld::draw`] with its reference line running `runs` from the elbow: running left, the
+    /// line, its symbols and their text sit left of the elbow as they would sit right of it, and the
+    /// tail opens left.
+    pub fn draw_running(
+        &self,
+        runs: Runs,
         convention: Convention,
         style: Style,
         format_number: impl Fn(f64) -> Result<(String, f64)>,
@@ -346,6 +371,11 @@ impl Weld {
         let x = 3.0 * h + left;
         let end = x + symbol_width + right + 3.0 * h;
         let mut drawing = Drawing { convention, items: Vec::new(), text: Vec::new(), reference_length_mm: end };
+        // Running left, the line ends at the elbow and its content moves left by its length.
+        let (run, shift) = match runs {
+            Runs::Right => (1.0, 0.0),
+            Runs::Left => (-1.0, -end),
+        };
         let round_radius = if !self.all_round {
             0.0
         } else if aws {
@@ -353,7 +383,8 @@ impl Weld {
         } else {
             0.3 * g
         };
-        stroke(&mut drawing.items, vec![line(round_radius, 0.0, end, 0.0)], false, d);
+        let (from, to) = if runs == Runs::Left { (-end, -round_radius) } else { (round_radius, end) };
+        stroke(&mut drawing.items, vec![line(from, 0.0, to, 0.0)], false, d);
         let dashed_y = match convention {
             Convention::Iso2553_2019A { identification: IdentificationLine::Below } => -2.0 * h,
             _ => 2.0 * h,
@@ -365,7 +396,7 @@ impl Weld {
             // Equal end dashes: centre the carrier within a dash-symmetric pattern span.
             let phase = (dash - (end - round_radius)).rem_euclid(dash + gap) / 2.0;
             drawing.items.push(Item::Stroke {
-                path: vec![line(round_radius, dashed_y, end, dashed_y)],
+                path: vec![line(from, dashed_y, to, dashed_y)],
                 closed: false,
                 width_mm: d,
                 pattern: Some(Dashes { lengths_mm: vec![dash, gap], phase_mm: phase }),
@@ -388,22 +419,24 @@ impl Weld {
                 TextRole::Tail => continue,
             };
             let (y, sign) = position(side);
-            label.baseline =
-                Vec2::new(if left_label { x - h - label.width_mm } else { x + symbol_width + h }, y + if sign > 0.0 { 0.25 * h } else { -1.25 * h });
+            label.baseline = Vec2::new(
+                shift + if left_label { x - h - label.width_mm } else { x + symbol_width + h },
+                y + if sign > 0.0 { 0.25 * h } else { -1.25 * h },
+            );
         }
         drawing.text = labels;
         for (side, spec) in [(Side::Arrow, &self.arrow_side), (Side::Other, &self.other_side)] {
             if let Some(s) = spec {
                 let (y, sign) = position(side);
                 let (w, height) = elementary_size(s.kind, aws, g)?;
-                elementary(&mut drawing.items, s.kind, x, y, w, sign * height, d);
+                elementary(&mut drawing.items, s.kind, shift + x, y, w, sign * height, d);
                 if let Some(contour) = s.contour {
                     // The fillet's sloping face runs along (1, -sign) and faces (1, sign); the
                     // kernel takes each as its own direction.
                     let (face, tangent, outward) = if s.kind == Kind::Fillet {
-                        (Vec2::new(x + g / 2.0, y + sign * g / 2.0), Vec2::new(1.0, -sign), Vec2::new(1.0, sign))
+                        (Vec2::new(shift + x + g / 2.0, y + sign * g / 2.0), Vec2::new(1.0, -sign), Vec2::new(1.0, sign))
                     } else {
-                        (Vec2::new(x + w / 2.0, y + sign * height), Vec2::new(1.0, 0.0), Vec2::new(0.0, sign))
+                        (Vec2::new(shift + x + w / 2.0, y + sign * height), Vec2::new(1.0, 0.0), Vec2::new(0.0, sign))
                     };
                     let path = crate::symbol_mark::weld_contour_mark(face, tangent, outward, g, mark_contour(contour))
                         .map_err(|_| Invalid("contour mark geometry is out of range"))?;
@@ -423,7 +456,9 @@ impl Weld {
             stroke(&mut drawing.items, vec![line(0.0, round_radius, 0.0, 1.2 * g)], false, d);
             drawing.items.push(Item::Fill {
                 region: Region2 {
-                    outer: Loop2 { segs: vec![line(0.0, 1.2 * g, 0.0, 0.6 * g), line(0.0, 0.6 * g, g, 0.9 * g), line(g, 0.9 * g, 0.0, 1.2 * g)] },
+                    outer: Loop2 {
+                        segs: vec![line(0.0, 1.2 * g, 0.0, 0.6 * g), line(0.0, 0.6 * g, run * g, 0.9 * g), line(run * g, 0.9 * g, 0.0, 1.2 * g)],
+                    },
                     holes: Vec::new(),
                 },
             });
@@ -431,14 +466,10 @@ impl Weld {
         if let Some(tail) = &self.tail {
             let width = measure(tail, h);
             require(width.is_finite() && width > 0.0 && width <= 1000.0, "tail metric must be finite, positive and at most 1000 mm")?;
-            stroke(&mut drawing.items, vec![line(end + g, -g, end, 0.0), line(end, 0.0, end + g, g)], false, d);
-            drawing.text.push(Text {
-                role: TextRole::Tail,
-                text: tail.clone(),
-                baseline: Vec2::new(end + 1.5 * g, -h / 2.0),
-                height_mm: h,
-                width_mm: width,
-            });
+            let (fork, junction) = (run * (end + g), run * end);
+            stroke(&mut drawing.items, vec![line(fork, -g, junction, 0.0), line(junction, 0.0, fork, g)], false, d);
+            let start = if runs == Runs::Left { -end - 1.5 * g - width } else { end + 1.5 * g };
+            drawing.text.push(Text { role: TextRole::Tail, text: tail.clone(), baseline: Vec2::new(start, -h / 2.0), height_mm: h, width_mm: width });
         }
         Ok(drawing)
     }
