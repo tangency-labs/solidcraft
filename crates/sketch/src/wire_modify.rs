@@ -715,6 +715,11 @@ fn wire_end_is_held(sk: &Sketch, id: &str, end_idx: usize, end_pt: Vec3, space: 
             {
                 return true;
             }
+            WireConstraintKind::TangentCurve { curve, end: Some(e), .. } | WireConstraintKind::TangentToPlane { curve, end: Some(e), .. }
+                if curve == id && *e == end_idx =>
+            {
+                return true;
+            }
             _ => {}
         }
     }
@@ -1031,6 +1036,20 @@ fn remap_trim_constraints(
                         && let Some(new_id) = split_end_wire
                     {
                         *arc = new_id.to_string();
+                    }
+                }
+                true
+            }
+            WireConstraintKind::TangentCurve { curve, end: Some(e), .. } | WireConstraintKind::TangentToPlane { curve, end: Some(e), .. } => {
+                if curve == id {
+                    let keep = if *e == 0 { keep_start } else { keep_end };
+                    if !keep {
+                        return false;
+                    }
+                    if *e == last_index
+                        && let Some(new_id) = split_end_wire
+                    {
+                        *curve = new_id.to_string();
                     }
                 }
                 true

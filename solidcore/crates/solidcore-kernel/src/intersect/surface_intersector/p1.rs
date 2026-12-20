@@ -133,6 +133,7 @@ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::tol::is_zero;
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::geom::vector3d::{sqrt, Point3, Vec3};
+use crate::intersect::surface_drop_lib::knot_lines::KnotLines;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{
@@ -643,6 +644,10 @@ pub struct SpanAccuracy {
 pub struct SurfaceIntersector<'s> {
     /// `m_cpSurface`.
     surfaces: [&'s Surface; 2],
+    /// Interior C0 lines of the B-spline patches, in the trace domains.
+    pub(super) trace_knot_lines: [Option<KnotLines>; 2],
+    /// The departing side of a knot crossing, kept until the tracer accepts the arriving point.
+    pub(super) knot_departure: Option<(TsectId, TsectPnt)>,
     /// `m_vUVDomain`: the domain of each surface.
     pub uv_domains: [Extent2d; 2],
     /// `m_bClosedU`.
@@ -703,6 +708,9 @@ pub struct SurfaceIntersector<'s> {
     /// [`Self::last_through_parameter`] is not that point: upstream records it only while
     /// clipping an extension of an arc ([`Self::doing_extension_clipping`]).
     pub traced_end_parameter: Option<f64>,
+    /// Not upstream (#30537): the trace is running the extension back from its start (the
+    /// second pass of `DoPointIntersection`), for [`Self::on_extension`].
+    pub extending_back: bool,
     /// `m_bCurveIsClosed`.
     pub curve_is_closed: bool,
     /// Not upstream: the `trace_step` calls left to the start-point loop of
@@ -933,8 +941,14 @@ impl<'s> SurfaceIntersector<'s> {
             }
         };
 
+        let trace_knot_lines = [surface1, surface2].map(|surface| {
+            (from_fillet_intersector || !matches!(surface.kind(), SurfaceKind::BSpline(_)))
+                .then(KnotLines::none)
+        });
         Ok(Self {
             surfaces: [surface1, surface2],
+            trace_knot_lines,
+            knot_departure: None,
             uv_domains: [surf1_uv_domain, surf2_uv_domain],
             closed_u: [closed_u0, closed_u1],
             closed_v: [closed_v0, closed_v1],
@@ -953,6 +967,7 @@ impl<'s> SurfaceIntersector<'s> {
             extension_left_closure: false,
             extension_closed: false,
             traced_end_parameter: None,
+            extending_back: false,
             curve_is_closed: false,
             trace_steps_left: u64::MAX,
             start_loop_trace_steps: super::p4::MAX_START_LOOP_TRACE_STEPS,
@@ -1045,6 +1060,15 @@ impl<'s> SurfaceIntersector<'s> {
     #[must_use]
     pub fn through_points(&self) -> &[TsectId] {
         &self.through_points
+    }
+
+    /// Not upstream (#30537): whether the trace has no given point left to reach: it has
+    /// passed its last through point and has no end point, or it runs back from its
+    /// start. From there on it follows the surfaces' continuations past the points it was
+    /// given, until a side of their extended domains or one of the extension's limits.
+    #[must_use]
+    pub fn on_extension(&self) -> bool {
+        self.extending_back || (self.through_points.is_empty() && self.end_point.is_none())
     }
 
     /// True when `id` is linked on one of the three lists.

@@ -93,12 +93,7 @@ pub fn chart_parameters(
     near: Option<[f64; 2]>,
     tolerance: f64,
 ) -> Option<[f64; 2]> {
-    solidcore::eval::plan::uv::qualified_parameters(
-        surface,
-        solidcore_convert::vec3(point),
-        near,
-        tolerance,
-    )
+    solidcore::eval::plan::uv::qualified_parameters(surface, point, near, tolerance)
 }
 
 /// Verify that one outer trim follows all sides of the chart rectangle.
@@ -282,6 +277,20 @@ impl FaceSurface {
         })
     }
 
+    /// The two principal curvatures `[k1, k2]` (1/mm, `k1 >= k2`) at the face's (u, v), signed
+    /// positive where the surface bends towards [`Self::normal`]: the exact surface's, so a
+    /// blend's are its definition's, not its net's.
+    ///
+    /// # Errors
+    ///
+    /// The kernel's refusal at a singular point (a pole, an apex), where the fundamental forms
+    /// degenerate, or of the evaluation.
+    pub fn principal_curvatures(&self, uv: [f64; 2]) -> Result<[f64; 2]> {
+        run("face_surface::principal_curvatures", |k| {
+            fe::principal_curvatures(k, &self.face, uv)
+        })
+    }
+
     /// The point of the face's surface nearest `p`, from the guess `guess` (the face's (u, v)),
     /// within the face's parameter box: a bounded Newton iteration
     /// (`face_evaluation::MAX_NEAREST_STEPS` steps).
@@ -372,7 +381,7 @@ pub enum Analytic {
 }
 
 impl Analytic {
-    fn kernel(self) -> solidcore::query::same_surface::Analytic {
+    pub(crate) fn kernel(self) -> solidcore::query::same_surface::Analytic {
         use solidcore::query::same_surface::Analytic as K;
         let v = |p: [f64; 3]| solidcore::Vec3::new(p[0], p[1], p[2]);
         match self {
@@ -478,10 +487,44 @@ pub fn analytic_on_written_form(
     form: solidcore::nurbs::b_spline_surface::BSplineSurface,
     found: &solidcore::surface::surface::Surface,
 ) -> solidcore::Result<Option<solidcore::surface::surface::Surface>> {
-    match solidcore::surface::implicit::AnalyticSupport::of(found) {
+    match AnalyticSupport::of(found) {
         Some(support) => support.build(k, form).map(Some),
         None => Ok(None),
     }
+}
+
+/// The cone `found` a reader recognised in a face's NURBS `form`, with its own numbers and
+/// generator heights, carrying `form` as its NURB where it evaluates as that form, so the face
+/// writes the same form again and the next read finds the same cone: the kernel's
+/// `found_cone_on_form`. `None` for another surface, or where the cone does not so evaluate.
+///
+/// # Errors
+/// The kernel's: those of the form's knots and of the evaluations, a cancellation.
+pub fn found_cone_on_form(
+    k: &Kernel,
+    found: &solidcore::surface::surface::Surface,
+    form: &solidcore::nurbs::b_spline_surface::BSplineSurface,
+) -> solidcore::Result<Option<solidcore::surface::surface::Surface>> {
+    solidcore::surface::implicit::found_cone_on_form(k, found, form)
+}
+
+/// A sphere, cone, torus, cylinder or plane given by its numbers, as a reader's label names it.
+pub use solidcore::surface::implicit::AnalyticSupport;
+
+/// The surface of a reader's own numbers `label` on `form`, the face's NURBS as written, where
+/// the reader needs it: the kernel's `AnalyticSupport::build_unless_found_stands`. `found` is the
+/// surface the reader worked back out of the form; `None` is returned where the form proves it,
+/// and where the label gives no surface.
+///
+/// # Errors
+/// The kernel's, as [`analytic_on_written_form`]'s.
+pub fn label_unless_found_stands(
+    k: &Kernel,
+    label: &AnalyticSupport,
+    form: &solidcore::nurbs::b_spline_surface::BSplineSurface,
+    found: Option<&solidcore::surface::surface::Surface>,
+) -> solidcore::Result<Option<solidcore::surface::surface::Surface>> {
+    label.build_unless_found_stands(k, form, found)
 }
 
 use solidcore::query::walls_square::Wall;

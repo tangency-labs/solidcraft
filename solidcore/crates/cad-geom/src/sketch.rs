@@ -507,6 +507,227 @@ pub fn slid_along(a: Vec2, b: Vec2, p: Vec2) -> Option<Vec2> {
     Some(p + d * (0.5 * crate::vec_geom::Vec2Geom::dist(a, b)))
 }
 
+/// How far apart `a` and `b` are and the unit direction from `a` towards `b` it is measured in.
+/// Along the unit direction `dir` when one is given (a horizontal or vertical dimension): the
+/// size of their offset along it, in `dir` or its reverse, whichever faces `b` (`dir` where they
+/// are level along it). Without `dir`: the distance between them, along the line from `a` to
+/// `b` (+x where they coincide).
+pub fn apart_along(a: Vec2, b: Vec2, dir: Option<Vec2>) -> (f64, Vec2) {
+    match dir {
+        Some(d) => {
+            let offset = crate::vec_geom::Vec2Geom::dot(b - a, d);
+            (offset.abs(), if offset < 0.0 { -d } else { d })
+        }
+        None => (
+            crate::vec_geom::Vec2Geom::dist(a, b),
+            line_direction(a, b).unwrap_or(Vec2::X),
+        ),
+    }
+}
+
+/// The first of `points` that lies farthest back along the unit direction `dir`, and the first
+/// that lies farthest forward: the two ends of their reach along it. `None` for no points.
+pub fn extent_along(points: &[Vec2], dir: Vec2) -> Option<(Vec2, Vec2)> {
+    let at = |p: &Vec2| crate::vec_geom::Vec2Geom::dot(*p, dir);
+    let mut ends: Option<(Vec2, Vec2)> = None;
+    for p in points {
+        ends = Some(match ends {
+            None => (*p, *p),
+            Some((back, front)) => (
+                if at(p) < at(&back) { *p } else { back },
+                if at(p) > at(&front) { *p } else { front },
+            ),
+        });
+    }
+    ends
+}
+
+/// Where the line through `origin` along the unit direction `d` meets the circle at `centre` of
+/// radius `radius`: its two meetings, the first one back along `d`, or `None` where the line
+/// misses the circle. Worked from the centre's distance across the line, so a centre far along
+/// the line keeps the small gap between that distance and the radius, which the square of the
+/// distance along the line would round away (tangency-labs/solidcore#3598).
+pub fn line_meets_circle(origin: Vec2, d: Vec2, centre: Vec2, radius: f64) -> Option<[Vec2; 2]> {
+    let to = centre - origin;
+    let across = (d.x * to.y - d.y * to.x).abs();
+    let foot = origin + d * (d.x * to.x + d.y * to.y);
+    let gap = (radius - across) * (radius + across);
+    if !(gap >= 0.0 && gap.is_finite()) {
+        return None;
+    }
+    let half = d * gap.sqrt();
+    Some([foot - half, foot + half])
+}
+
+/// `segs`, a closed loop, with each end that the sketch solver left a hair past the line through
+/// `origin` along the unit `d` moved onto it (tangency-labs/solidcore#3598): a revolve's profile
+/// whose ellipse or arc ends just to the wrong side of its axis. Only a junction beside a curve
+/// moves (a corner between two lines is the caller's), and only one past the line: on the other
+/// side from the loop's point farthest from it, less than `reach` away. A loop that stops short
+/// of the line keeps its gap. The junction goes to the foot of the line, or, beside an arc, to
+/// where the arc's circle meets the line ([`line_meets_circle`]), so the arc keeps its circle. A
+/// junction stays as drawn between two arcs, where the circle misses the line or meets it
+/// `reach` or more away, and, with the junction at its segment's other end, where a rebuilt
+/// segment would end more than `on_line` off the line, run the other way or be no longer than
+/// `on_line` (a short arc wholly past the line).
+pub fn loop_ends_onto_line(
+    segs: &[Seg2],
+    origin: Vec2,
+    d: Vec2,
+    reach: f64,
+    on_line: f64,
+) -> Vec<Seg2> {
+    use crate::vec_geom::Vec2Geom;
+    let across = |p: Vec2| d.cross(p - origin);
+    let side = segs
+        .iter()
+        .flat_map(|s| [seg_start(s), seg_point_at(s, 0.5)])
+        .map(across)
+        .fold(0.0_f64, |far, s| if s.abs() > far.abs() { s } else { far });
+    let n = segs.len();
+    // Where each junction (the end of segment i, the start of the next) would go, worked from the
+    // loop as drawn.
+    let mut moves: Vec<Option<Vec2>> = (0..n)
+        .map(|i| {
+            let (Some(&s), Some(&t)) = (segs.get(i), segs.get((i + 1) % n)) else {
+                return None;
+            };
+            let p = seg_end(&s);
+            let past = -across(p) * side.signum();
+            if n < 2
+                || matches!((s, t), (Seg2::Line { .. }, Seg2::Line { .. }))
+                || !(past > 0.0 && past < reach)
+            {
+                return None;
+            }
+            let q = match (s, t) {
+                (Seg2::Arc { .. }, Seg2::Arc { .. }) => return None,
+                (Seg2::Arc { center, radius, .. }, _) | (_, Seg2::Arc { center, radius, .. }) => {
+                    let [q0, q1] = line_meets_circle(origin, d, center, radius)?;
+                    if q0.dist(p) <= q1.dist(p) { q0 } else { q1 }
+                }
+                _ => origin + d * d.dot(p - origin),
+            };
+            (q.dist(p) < reach && seg_start(&t).dist(q) < reach).then_some(q)
+        })
+        .collect();
+    // Each segment with the moves at both its ends, until no segment ends off the line, turns
+    // back or shrinks to nothing: a segment that would leaves both its ends as drawn.
+    loop {
+        let out: Vec<Seg2> = segs
+            .iter()
+            .enumerate()
+            .map(|(k, s)| {
+                let at_start = moves.get((k + n - 1) % n).copied().flatten();
+                let at_end = moves.get(k).copied().flatten();
+                let s = at_start.map_or(*s, |q| seg_with_end_at(s, q, true));
+                at_end.map_or(s, |q| seg_with_end_at(&s, q, false))
+            })
+            .collect();
+        let mut kept = true;
+        for (k, (s, s2)) in segs.iter().zip(&out).enumerate() {
+            let (before, after) = (k.checked_sub(1).unwrap_or(n - 1), k);
+            let off = |m: Option<&Option<Vec2>>, e: Vec2| {
+                m.is_some_and(Option::is_some) && across(e).abs() > on_line
+            };
+            if off(moves.get(before), seg_start(s2))
+                || off(moves.get(after), seg_end(s2))
+                || turns_back_or_vanishes(s, s2, on_line)
+            {
+                for m in [before, after] {
+                    if let Some(x) = moves.get_mut(m).filter(|x| x.is_some()) {
+                        *x = None;
+                        kept = false;
+                    }
+                }
+            }
+        }
+        if kept {
+            return out;
+        }
+    }
+}
+
+/// Whether `s2`, `s` with its ends moved, runs the other way or is no longer than `tol`: an arc
+/// whose sweep changed sign or is shorter than `tol`, any other segment whose chord did.
+fn turns_back_or_vanishes(s: &Seg2, s2: &Seg2, tol: f64) -> bool {
+    use crate::vec_geom::Vec2Geom;
+    if let (
+        Seg2::Arc { sweep, .. },
+        Seg2::Arc {
+            radius,
+            sweep: sweep2,
+            ..
+        },
+    ) = (*s, *s2)
+    {
+        return sweep * sweep2 <= 0.0 || (sweep2 * radius).abs() <= tol;
+    }
+    let (c, c2) = (seg_end(s) - seg_start(s), seg_end(s2) - seg_start(s2));
+    c.dot(c2) <= 0.0 || crate::det::hypot(c2.x, c2.y) <= tol
+}
+
+/// `s` with its start (`start`) or its end moved to `q`: a line's or a curve's end point, or the
+/// angle an arc starts or ends at, turned the least way (the caller puts `q` on the arc's circle).
+pub fn seg_with_end_at(s: &Seg2, q: Vec2, start: bool) -> Seg2 {
+    use std::f64::consts::{PI, TAU};
+    let turn = |x: f64| (x + PI).rem_euclid(TAU) - PI;
+    match *s {
+        Seg2::Line { a, b } => {
+            if start {
+                Seg2::Line { a: q, b }
+            } else {
+                Seg2::Line { a, b: q }
+            }
+        }
+        Seg2::Arc {
+            center,
+            radius,
+            start: s0,
+            sweep,
+        } => {
+            let at = crate::det::atan2(q.y - center.y, q.x - center.x);
+            if start {
+                let by = turn(at - s0);
+                Seg2::Arc {
+                    center,
+                    radius,
+                    start: s0 + by,
+                    sweep: sweep - by,
+                }
+            } else {
+                Seg2::Arc {
+                    center,
+                    radius,
+                    start: s0,
+                    sweep: sweep + turn(at - (s0 + sweep)),
+                }
+            }
+        }
+        Seg2::Cubic { p0, p1, p2, p3 } => {
+            if start {
+                Seg2::Cubic { p0: q, p1, p2, p3 }
+            } else {
+                Seg2::Cubic { p0, p1, p2, p3: q }
+            }
+        }
+        Seg2::Conic { a, apex, b, w } => {
+            if start {
+                Seg2::Conic { a: q, apex, b, w }
+            } else {
+                Seg2::Conic { a, apex, b: q, w }
+            }
+        }
+        Seg2::Bezier { n, mut p } => {
+            let k = if start { 0 } else { usize::from(n) };
+            if let Some(x) = p.get_mut(k) {
+                *x = q;
+            }
+            Seg2::Bezier { n, p }
+        }
+    }
+}
+
 /// The sine of how far past the side, square to the other entity, a click on a circle or arc
 /// must be to count as on its far half: about 15 degrees. A click on the side itself, rounded
 /// either way, stays on the near half.
@@ -557,9 +778,238 @@ pub fn far_half_from_circle(
     on_far_half(centre, other, at, radius.max(other_radius))
 }
 
+/// Whether two arc partitions describe the same complete circle, uniquely.
+pub fn same_closed_arc_circle(old: &[(Vec2, Vec2, Vec2)], fresh: &[(Vec2, Vec2, Vec2)]) -> bool {
+    let Some((center, radius)) = closed_arc_circle(old) else {
+        return false;
+    };
+    let Some((new_center, new_radius)) = closed_arc_circle(fresh) else {
+        return false;
+    };
+    let tol = 1e-8 * (1.0 + radius);
+    len2d(center - new_center) <= tol && (radius - new_radius).abs() <= tol
+}
+
+/// Certify that counter-clockwise arcs partition one whole circle exactly once.
+/// Endpoints must have unique successors; total sweep rules out disjoint cycles.
+/// Bounds the quadratic endpoint comparison for hostile sketch input.
+pub fn closed_arc_circle(arcs: &[(Vec2, Vec2, Vec2)]) -> Option<(Vec2, f64)> {
+    if arcs.len() < 2 || arcs.len() > 512 {
+        return None;
+    }
+    let &(center, start, _) = arcs.first()?;
+    let radius = len2d(center - start);
+    let tol = 1e-8 * (1.0 + radius);
+    if !center.is_finite() || !radius.is_finite() || radius <= tol {
+        return None;
+    }
+    let mut sweep = 0.0;
+    for &(c, a, b) in arcs {
+        if !c.is_finite()
+            || !a.is_finite()
+            || !b.is_finite()
+            || len2d(c - center) > tol
+            || (len2d(a - center) - radius).abs() > tol
+            || (len2d(b - center) - radius).abs() > tol
+            || len2d(a - b) <= tol
+            || arcs
+                .iter()
+                .filter(|(_, next, _)| len2d(b - *next) <= tol)
+                .count()
+                != 1
+            || arcs
+                .iter()
+                .filter(|(_, _, prev)| len2d(a - *prev) <= tol)
+                .count()
+                != 1
+        {
+            return None;
+        }
+        sweep += (crate::det::atan2(b.y - center.y, b.x - center.x)
+            - crate::det::atan2(a.y - center.y, a.x - center.x))
+        .rem_euclid(std::f64::consts::TAU);
+    }
+    ((sweep - std::f64::consts::TAU).abs() <= 1e-8).then_some((center, radius))
+}
+
+/// How the distance from a point to the edge of a circle changes with how far the point lies
+/// from the centre, and with the radius: to the far edge, across the centre, it grows with both
+/// (`far`); outside, to the near edge, it grows with the first only; and for a point within the
+/// near edge (`inside`) it is how far within it lies, which grows with the radius only. The
+/// distance is the two weighted by these, +1 or −1 each.
+pub fn circle_edge_gap_slopes(inside: bool, far: bool) -> (f64, f64) {
+    match (far, inside) {
+        (true, _) => (1.0, 1.0),
+        (false, true) => (-1.0, 1.0),
+        (false, false) => (1.0, -1.0),
+    }
+}
+
+/// The distance to the edge of a circle of radius `radius` from a point `apart` from its centre,
+/// as `inside` and `far` say ([`circle_edge_gap_slopes`]). Along an axis, `apart` is their offset
+/// along it. Negative for a point on the other side of the near edge than `inside` says.
+pub fn circle_edge_gap(apart: f64, radius: f64, inside: bool, far: bool) -> f64 {
+    let (by_apart, by_radius) = circle_edge_gap_slopes(inside, far);
+    by_apart * apart + by_radius * radius
+}
+
+/// How far from the centre a point lies whose distance to the circle's edge is `gap`: the
+/// inverse of [`circle_edge_gap`]. Negative when no place gives that distance.
+pub fn apart_for_circle_edge_gap(gap: f64, radius: f64, inside: bool, far: bool) -> f64 {
+    let (by_apart, by_radius) = circle_edge_gap_slopes(inside, far);
+    by_apart * (gap - by_radius * radius)
+}
+
+/// How [`circle_edge_gap`] changes where the point lies level with the centre along the unit
+/// direction `dir`, so that the offset between them has no slope of its own: its gradients by
+/// the point and by the arc's `start`, opening the point along `dir` from the centre. The
+/// gradient by the centre is the reverse of their sum, as moving all three changes nothing. A
+/// circle has no `start`: its radius is its own. An arc's radius is the distance from `centre` to
+/// `start`, so it changes as the centre moves; of the two ways to open, along `dir` or back, its
+/// gradients take the one where that change adds to the offset's instead of undoing it.
+pub fn circle_edge_gap_opening(
+    centre: Vec2,
+    start: Option<Vec2>,
+    dir: Vec2,
+    inside: bool,
+    far: bool,
+) -> (Vec2, Vec2) {
+    let (by_apart, by_radius) = circle_edge_gap_slopes(inside, far);
+    let Some(out) = start.and_then(|start| line_direction(centre, start)) else {
+        return (dir * by_apart, Vec2::ZERO);
+    };
+    let back = by_apart * by_radius * crate::vec_geom::Vec2Geom::dot(out, dir) < 0.0;
+    let dir = if back { -dir } else { dir };
+    (dir * by_apart, out * by_radius)
+}
+
+/// The point of a circle's edge a dimension from `point` runs to, and the unit direction from
+/// the centre towards the point ([`apart_along`]): on the point's side of the centre, or with
+/// `far` across it. Along a unit axis `dir` it is the circle's extreme point on that side.
+pub fn circle_edge_from_point(
+    centre: Vec2,
+    radius: f64,
+    point: Vec2,
+    far: bool,
+    dir: Option<Vec2>,
+) -> (Vec2, Vec2) {
+    let (_, toward) = apart_along(centre, point, dir);
+    (centre + toward * if far { -radius } else { radius }, toward)
+}
+
+/// Whether a click at `at` on a circle or arc (centre `centre`, radius `radius`) picks its far
+/// edge for a dimension from `point`. Along a unit axis `dir`, the edge is the extreme point on
+/// the side of the centre the click is on (the leftmost or the rightmost, the lowest or the
+/// highest), and it is the far one when that side faces away from the point, as
+/// [`apart_along`] tells it (a point level with the centre lies towards `dir`). Without `dir`,
+/// and where the click is level with the centre along it within round-off, it is the half that
+/// faces away from the point. The point may lie inside the circle: its far edge is then across
+/// the centre.
+pub fn far_edge_from_point(
+    centre: Vec2,
+    radius: f64,
+    point: Vec2,
+    at: Vec2,
+    dir: Option<Vec2>,
+) -> bool {
+    if dir.is_some() {
+        let (_, toward) = apart_along(centre, point, dir);
+        let click = crate::vec_geom::Vec2Geom::dot(at - centre, toward);
+        let roundoff = 8.0 * f64::EPSILON * (len2d(centre) + len2d(at));
+        if click.abs() > 1e-9 + roundoff {
+            return click < 0.0;
+        }
+    }
+    on_far_half(centre, point, at, radius)
+}
+
+/// For a dimension along `dir` (a unit axis) between a circle centred at `centre` and another
+/// centred at `other`: whether a click at `at` on the first picks its far edge along the axis,
+/// the extreme point on the side of its centre away from the other one (the leftmost or the
+/// rightmost, the lowest or the highest). `None` when the side cannot be told: the centres, or
+/// the click and the centre, line up across the axis within round-off.
+pub fn far_side_along(centre: Vec2, other: Vec2, at: Vec2, dir: Vec2) -> Option<bool> {
+    let toward = crate::vec_geom::Vec2Geom::dot(other - centre, dir);
+    let click = crate::vec_geom::Vec2Geom::dot(at - centre, dir);
+    let roundoff = 8.0 * f64::EPSILON * (len2d(centre) + len2d(other) + len2d(at));
+    let tiny = 1e-9 + roundoff;
+    if !(toward.is_finite() && click.is_finite()) || toward.abs() <= tiny || click.abs() <= tiny {
+        return None;
+    }
+    Some((toward < 0.0) != (click < 0.0))
+}
+
+/// The line from `a` to `b` moved `distance` to its left (negative: to its right), as an offset
+/// copies it; `None` where the two points have no direction between them.
+pub fn line_copy(a: Vec2, b: Vec2, distance: f64) -> Option<(Vec2, Vec2)> {
+    let shift = perp(unit2(b - a)?) * distance;
+    Some((a + shift, b + shift))
+}
+
+/// Whether a piece cut to run from `start` to `end` on the line from `a` to `b` still runs the
+/// way the line does, by more than `tol`: a copy its neighbours have run over comes out with
+/// its ends reversed, or meeting.
+pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
+    unit2(b - a).is_some_and(|dir| {
+        let along = end - start;
+        along.x * dir.x + along.y * dir.y > tol
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A circle of radius 1 a million along the x axis meets it where its centre is 0.99999 above
+    /// it, about 0.00447 either side, and misses it where the centre is 1.00001 above: the gap of
+    /// 1e-5 survives the million (#3598). A centre on the line meets it a radius either side.
+    #[test]
+    fn a_line_meets_a_circle_far_along_it() {
+        let (o, x) = (Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0));
+        assert_eq!(line_meets_circle(o, x, Vec2::new(1e6, 1.00001), 1.0), None);
+        let [a, b] = line_meets_circle(o, x, Vec2::new(1e6, 0.99999), 1.0).unwrap();
+        let half = (1.0_f64 - 0.99999 * 0.99999).sqrt();
+        assert!((a.x - (1e6 - half)).abs() < 1e-9 && a.y == 0.0, "{a:?}");
+        assert!((b.x - (1e6 + half)).abs() < 1e-9 && b.y == 0.0, "{b:?}");
+        let [a, b] = line_meets_circle(o, Vec2::new(0.0, 1.0), Vec2::new(0.0, 5.0), 2.0).unwrap();
+        assert_eq!((a, b), (Vec2::new(0.0, 3.0), Vec2::new(0.0, 7.0)));
+    }
+
+    /// A short arc lying wholly a hair past the line (tangency-labs/solidcore#3598): moving
+    /// either end onto the line where its circle meets it turns the arc back, and moving both
+    /// shrinks it to nothing, so both ends stay as drawn. The same loop with one end past and
+    /// the other before the line still has that end moved.
+    #[test]
+    fn a_short_arc_past_the_line_keeps_its_ends() {
+        use crate::vec_geom::Vec2Geom;
+        let (o, x) = (Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0));
+        let top = Vec2::new(0.0, 1.0);
+        let lp = |start: f64, sweep: f64| {
+            let arc = Seg2::Arc {
+                center: o,
+                radius: 1.0,
+                start,
+                sweep,
+            };
+            let line = |a, b| Seg2::Line { a, b };
+            vec![arc, line(seg_end(&arc), top), line(top, seg_start(&arc))]
+        };
+        let short = lp(-4e-5, 3e-5);
+        assert_eq!(loop_ends_onto_line(&short, o, x, 1e-4, 1e-9), short);
+        let crossing = lp(-4e-5, 0.5);
+        let moved = loop_ends_onto_line(&crossing, o, x, 1e-4, 1e-9);
+        let Some(Seg2::Arc { start, sweep, .. }) = moved.first().copied() else {
+            panic!("{moved:?}");
+        };
+        assert!(
+            start.abs() < 1e-12 && (sweep - 0.5).abs() < 1e-4,
+            "{moved:?}"
+        );
+        assert!(
+            seg_start(&moved[0]).dist(seg_end(&moved[2])) < 1e-12,
+            "{moved:?}"
+        );
+    }
 
     /// Along the 10 long segment from (0, 0) to (0, 10), a point is beside it from y = -1 to
     /// y = 11 (a tenth of its length past each end), whatever its x; past that it is past the end
@@ -633,6 +1083,147 @@ mod tests {
             10.0,
             Vec2::new(-1.0, 0.0)
         ));
+    }
+
+    /// (1, 2) and (4, 6) are 5 apart, 3 apart along x and 4 along y; measured back from (4, 6)
+    /// the direction turns to face (1, 2). Level points measure along +x, coinciding points 0.
+    #[test]
+    fn how_far_apart_two_points_are_along_an_axis() {
+        let (a, b) = (Vec2::new(1.0, 2.0), Vec2::new(4.0, 6.0));
+        let (d, u) = apart_along(a, b, None);
+        assert!((d - 5.0).abs() < 1e-12 && (u.x - 0.6).abs() < 1e-15 && (u.y - 0.8).abs() < 1e-15);
+        assert_eq!(apart_along(a, b, Some(Vec2::X)), (3.0, Vec2::X));
+        assert_eq!(apart_along(a, b, Some(Vec2::Y)), (4.0, Vec2::Y));
+        assert_eq!(apart_along(b, a, Some(Vec2::X)), (3.0, -Vec2::X));
+        assert_eq!(
+            apart_along(a, Vec2::new(1.0, 9.0), Some(Vec2::X)),
+            (0.0, Vec2::X)
+        );
+        assert_eq!(apart_along(a, a, None), (0.0, Vec2::X));
+    }
+
+    /// A circle at (0, 0), the other at (4, 20): along x the other lies to the right, so a
+    /// click right of the centre is the near (rightmost) edge, left of it the far one.
+    #[test]
+    fn the_side_of_a_click_along_an_axis_picks_the_far_edge() {
+        let (a, b) = (Vec2::new(0.0, 0.0), Vec2::new(4.0, 20.0));
+        assert_eq!(
+            far_side_along(a, b, Vec2::new(5.0, 0.0), Vec2::X),
+            Some(false)
+        );
+        assert_eq!(
+            far_side_along(a, b, Vec2::new(-5.0, 0.0), Vec2::X),
+            Some(true)
+        );
+        // Seen from the other circle, the first lies to the left: its rightmost point is far.
+        assert_eq!(
+            far_side_along(b, a, Vec2::new(7.0, 20.0), Vec2::X),
+            Some(true)
+        );
+        assert_eq!(
+            far_side_along(b, a, Vec2::new(1.0, 20.0), Vec2::X),
+            Some(false)
+        );
+        // Along y the other lies above.
+        assert_eq!(
+            far_side_along(a, b, Vec2::new(0.0, -5.0), Vec2::Y),
+            Some(true)
+        );
+        // Centres one above the other, or a click straight above the centre: no side along x.
+        assert_eq!(
+            far_side_along(a, Vec2::new(0.0, 20.0), Vec2::new(5.0, 0.0), Vec2::X),
+            None
+        );
+        assert_eq!(far_side_along(a, b, Vec2::new(0.0, 5.0), Vec2::X), None);
+    }
+
+    /// A circle of radius 5 at (3, 20) from the point (0, 0). Along the line to it, the near half
+    /// faces down. Along x the point lies to the left: a click left of the centre is the near
+    /// edge, right of it the far one, wherever up or down it is. A click straight above the
+    /// centre has no side along x: the top faces away from the point.
+    #[test]
+    fn the_side_of_a_click_picks_a_circles_edge_from_a_point() {
+        let (c, p) = (Vec2::new(3.0, 20.0), Vec2::new(0.0, 0.0));
+        let far = |x: f64, y: f64, dir| far_edge_from_point(c, 5.0, p, Vec2::new(x, y), dir);
+        assert!(!far(3.0, 15.0, None) && far(3.0, 25.0, None));
+        assert!(!far(-2.0, 20.0, Some(Vec2::X)) && far(8.0, 20.0, Some(Vec2::X)));
+        assert!(!far(-1.0, 23.0, Some(Vec2::X)) && far(7.0, 17.0, Some(Vec2::X)));
+        assert!(!far(3.0, 15.0, Some(Vec2::Y)) && far(3.0, 25.0, Some(Vec2::Y)));
+        assert!(far(3.0, 25.0, Some(Vec2::X)) && !far(3.0, 15.0, Some(Vec2::X)));
+    }
+
+    /// From 12 away, a circle of radius 5 is 7 away at its near edge and 17 at its far one; a
+    /// point 2 from the centre is 3 within the near edge and 7 from the far one. Each distance
+    /// gives back how far the point is from the centre. Between edge points: from (12, 0) to
+    /// (5, 0) and (−5, 0); along y, level with the centre, to the highest and the lowest.
+    #[test]
+    fn the_distance_from_a_point_to_either_edge_of_a_circle() {
+        for (apart, inside, far, gap) in [
+            (12.0, false, false, 7.0),
+            (12.0, false, true, 17.0),
+            (2.0, true, false, 3.0),
+            (2.0, false, true, 7.0),
+        ] {
+            assert_eq!(circle_edge_gap(apart, 5.0, inside, far), gap);
+            assert_eq!(apart_for_circle_edge_gap(gap, 5.0, inside, far), apart);
+        }
+        assert!(apart_for_circle_edge_gap(3.0, 5.0, false, true) < 0.0);
+        let (o, p) = (Vec2::new(0.0, 0.0), Vec2::new(12.0, 0.0));
+        let edge = |far, dir| circle_edge_from_point(o, 5.0, p, far, dir).0;
+        assert_eq!(edge(false, None), Vec2::new(5.0, 0.0));
+        assert_eq!(edge(true, None), Vec2::new(-5.0, 0.0));
+        assert_eq!(edge(false, Some(Vec2::Y)), Vec2::new(0.0, 5.0));
+        assert_eq!(edge(true, Some(Vec2::Y)), Vec2::new(0.0, -5.0));
+    }
+
+    /// An arc centred at the origin from (5, 0), the point straight above. Within the near edge
+    /// along x the distance is radius − offset: moving the centre right shortens the radius and
+    /// opens the offset, 2 less for each 1, so the point opens to the left. The far edge,
+    /// radius + offset, opens to the right. A circle's radius does not follow its centre.
+    #[test]
+    fn an_arcs_distance_opens_the_way_its_radius_helps() {
+        let (o, start) = (Vec2::new(0.0, 0.0), Some(Vec2::new(5.0, 0.0)));
+        let (x, none) = (Vec2::X, Vec2::new(0.0, 0.0));
+        assert_eq!(circle_edge_gap_opening(o, start, x, true, false), (x, x));
+        assert_eq!(circle_edge_gap_opening(o, start, x, false, true), (x, x));
+        assert_eq!(circle_edge_gap_opening(o, start, x, false, false), (-x, -x));
+        assert_eq!(circle_edge_gap_opening(o, None, x, true, false), (-x, none));
+        assert_eq!(circle_edge_gap_opening(o, None, x, false, true), (x, none));
+    }
+
+    /// From a point inside the circle, (2, 0) in a radius of 5 at the origin, the far edge is
+    /// across the centre. From the centre itself no half faces away. Straight below the centre,
+    /// the point counts as towards +x along x: the leftmost point is the far edge.
+    #[test]
+    fn a_circles_far_edge_from_a_point_inside_or_level_with_it() {
+        let o = Vec2::new(0.0, 0.0);
+        let far = |p: Vec2, at: Vec2, dir| far_edge_from_point(o, 5.0, p, at, dir);
+        let (left, right) = (Vec2::new(-5.0, 0.0), Vec2::new(5.0, 0.0));
+        assert!(far(Vec2::new(2.0, 0.0), left, None) && !far(Vec2::new(2.0, 0.0), right, None));
+        assert!(!far(o, left, None) && !far(o, right, None));
+        let below = Vec2::new(0.0, -20.0);
+        assert!(far(below, left, Some(Vec2::X)) && !far(below, right, Some(Vec2::X)));
+    }
+
+    /// Along x, of (3, 0), (-2, 5), (7, 1) and (-2, -4) the first farthest back is (-2, 5) and
+    /// the farthest forward (7, 1); no points have no reach.
+    #[test]
+    fn the_reach_of_points_along_a_direction() {
+        let points = [
+            Vec2::new(3.0, 0.0),
+            Vec2::new(-2.0, 5.0),
+            Vec2::new(7.0, 1.0),
+            Vec2::new(-2.0, -4.0),
+        ];
+        assert_eq!(
+            extent_along(&points, Vec2::X),
+            Some((Vec2::new(-2.0, 5.0), Vec2::new(7.0, 1.0)))
+        );
+        assert_eq!(
+            extent_along(&points, Vec2::Y),
+            Some((Vec2::new(-2.0, -4.0), Vec2::new(-2.0, 5.0)))
+        );
+        assert_eq!(extent_along(&[], Vec2::X), None);
     }
 
     /// A line from (1, 2) to (4, 6) runs along (0.6, 0.8); (5, 5) reaches 7 along it, and a
@@ -804,5 +1395,42 @@ mod tests {
         );
         assert_eq!(width_across(v(0.0, 0.0), v(10.0, 0.0), v(3.0, 4.0)), 4.0);
         assert_eq!(width_across(v(1.0, 2.0), v(1.0, 6.0), v(4.0, 2.0)), -3.0);
+    }
+
+    /// A line along +x copies 2 to its left at y = 2 and 2 to its right at y = -2; a copy cut
+    /// from x = 1 to 3 runs along it, one cut from 3 to 1 (run over) or to a point does not.
+    #[test]
+    fn a_line_copy_lies_to_the_left_and_a_run_over_copy_runs_back() {
+        let v = Vec2::new;
+        assert_eq!(
+            line_copy(v(0.0, 0.0), v(4.0, 0.0), 2.0),
+            Some((v(0.0, 2.0), v(4.0, 2.0)))
+        );
+        assert_eq!(
+            line_copy(v(0.0, 0.0), v(4.0, 0.0), -2.0),
+            Some((v(0.0, -2.0), v(4.0, -2.0)))
+        );
+        assert_eq!(line_copy(v(1.0, 1.0), v(1.0, 1.0), 2.0), None);
+        assert!(runs_along(
+            v(1.0, 2.0),
+            v(3.0, 2.0),
+            v(0.0, 0.0),
+            v(4.0, 0.0),
+            1e-7
+        ));
+        assert!(!runs_along(
+            v(3.0, 2.0),
+            v(1.0, 2.0),
+            v(0.0, 0.0),
+            v(4.0, 0.0),
+            1e-7
+        ));
+        assert!(!runs_along(
+            v(3.0, 2.0),
+            v(3.0, 2.0),
+            v(0.0, 0.0),
+            v(4.0, 0.0),
+            1e-7
+        ));
     }
 }

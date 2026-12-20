@@ -1,19 +1,19 @@
 use serde_json::{Value, json};
-use solidcraft_engine::doc::drawing::view::{SetBy, ViewKind};
+use solidcraft_engine::doc::drawing::view::{MAX_VIEW_NAME_BYTES, SetBy, ViewKind};
 use solidcraft_engine::doc::drawing::{
     Drawing, MAX_DPI, MAX_NAME_BYTES, MIN_DPI, Sheet,
     dimension::DimensionKind,
     length_format::{DEFAULT_DENOMINATOR, DENOMINATORS, LengthFormat},
     measure::{LinearDirection, Reading},
 };
-use solidcraft_engine::doc::drawing_view::{Exploded, HiddenBodies, OccurrencePaths, Shows, TangentEdges, ViewDirection};
-use solidcraft_engine::drawing_view::Filter;
+use solidcraft_engine::doc::drawing_view::{Exploded, Shows, TangentEdges, ViewDirection};
 
-use super::view_bodies::{Bodies, Row};
+use super::view_bodies::{self, Bodies, ReadFrom, Row};
 use solidcraft_engine::doc::ids;
 use solidcraft_engine::geom::{
     drawing_sheet::{DrawingBorderProfile, Orientation, PaperSize, Sheet as Paper, SheetSize},
     drawing_view::{NamedView, Scale},
+    paper::annotate::EndStyle,
     title_block::{self, TitleBlock},
 };
 use solidcraft_engine::render::VisualStyle;
@@ -36,9 +36,15 @@ pub(super) enum Tool {
     /// A datum feature: the tool, or the editor of a placed one.
     Datum(Option<u64>),
     PartsList(Option<u64>),
+    Balloon(Option<u64>),
+    RevisionTag(Option<u64>),
+    CentreMark,
+    CentreLine,
+    Image,
     Export,
     /// The Detail View tool, or the card of a placed detail view.
     Detail(Option<u64>),
+    Section,
     Break,
 }
 
@@ -46,26 +52,32 @@ impl Tool {
     /// Drawn as its own tool card ([`crate::drawing_tool_panel`]), not in the drawing's docked panel. Each
     /// tool moved to a card is listed here.
     pub(super) fn carded(self) -> bool {
-        matches!(self, Self::PartsList(_) | Self::Detail(_))
+        matches!(
+            self,
+            Self::PartsList(_) | Self::Detail(_) | Self::Balloon(_) | Self::RevisionTag(_) | Self::CentreMark | Self::CentreLine | Self::Image
+        )
     }
 
     /// The placed object whose options these are, if they are one's.
     pub(super) fn object(self) -> Option<u64> {
         match self {
-            Self::Base | Self::Projected | Self::Export | Self::Break => None,
+            Self::Base | Self::Projected | Self::CentreMark | Self::CentreLine | Self::Image | Self::Export | Self::Section | Self::Break => None,
             Self::Edit(object)
             | Self::Dimension(object)
             | Self::Note(object)
             | Self::Gdt(object)
             | Self::Datum(object)
             | Self::PartsList(object)
+            | Self::Balloon(object)
+            | Self::RevisionTag(object)
             | Self::Detail(object) => object,
         }
     }
 
     pub(super) fn for_command(id: &str) -> Option<Self> {
         match id {
-            "drawing.view.base" | "drawing.view.base.planned" => Some(Self::Base),
+            // Pictorial View is Base View's placement, looking isometric (#18995).
+            "drawing.view.base" | "drawing.view.base.planned" | "drawing.view.pictorial" => Some(Self::Base),
             "drawing.view.projected" | "drawing.view.projected.planned" => Some(Self::Projected),
             "drawing.view.edit" => Some(Self::Edit(None)),
             "drawing.dimension" => Some(Self::Dimension(None)),
@@ -73,8 +85,14 @@ impl Tool {
             "drawing.gdt" => Some(Self::Gdt(None)),
             "drawing.datum" => Some(Self::Datum(None)),
             "drawing.parts_list" => Some(Self::PartsList(None)),
+            "drawing.balloon" => Some(Self::Balloon(None)),
+            "drawing.revision.tag.add.planned" => Some(Self::RevisionTag(None)),
+            "drawing.centre_mark" => Some(Self::CentreMark),
+            "drawing.centre_line" => Some(Self::CentreLine),
+            "drawing.image" => Some(Self::Image),
             "drawing.export" => Some(Self::Export),
             "drawing.view.detail" | "drawing.view.detail.planned" => Some(Self::Detail(None)),
+            "drawing.view.section" | "drawing.view.section.planned" => Some(Self::Section),
             "drawing.view.break" => Some(Self::Break),
             _ => None,
         }
@@ -90,9 +108,15 @@ impl Tool {
             Self::Gdt(_) => tr!("ui.drawing_gdt.frame_title"),
             Self::Datum(_) => tr!("ui.drawing_gdt.datum_title"),
             Self::PartsList(_) => tr!("ui.drawing_panel.parts_list"),
+            Self::Balloon(_) => tr!("ui.drawing_panel.balloon"),
+            Self::RevisionTag(_) => tr!("ui.drawing_panel.revision_tag"),
+            Self::CentreMark => tr!("ui.drawing_panel.center_mark"),
+            Self::CentreLine => tr!("ui.drawing_panel.center_line"),
+            Self::Image => tr!("ui.drawing_panel.image"),
             Self::Export => tr!("ui.drawing_export.title"),
             Self::Detail(None) => tr!("ui.drawing_detail.title"),
             Self::Detail(Some(_)) => tr!("ui.drawing_detail.edit_title"),
+            Self::Section => tr!("ui.drawing_section.title"),
             Self::Break => tr!("cmd.drawing.view.break"),
         }
     }
@@ -163,7 +187,19 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
         Tool::Base | Tool::Projected => base_view(ui, &app.session.doc.name, tool == Tool::Projected),
         Tool::Edit(_) => {}
         Tool::Dimension(selected) => dimension(ui, drawing, sheet, selected),
-        Tool::Note(_) | Tool::Gdt(_) | Tool::Datum(_) | Tool::PartsList(_) | Tool::Export | Tool::Detail(_) | Tool::Break => {}
+        Tool::Note(_)
+        | Tool::Gdt(_)
+        | Tool::Datum(_)
+        | Tool::Balloon(_)
+        | Tool::RevisionTag(_)
+        | Tool::CentreMark
+        | Tool::CentreLine
+        | Tool::Image
+        | Tool::PartsList(_)
+        | Tool::Export
+        | Tool::Detail(_)
+        | Tool::Section
+        | Tool::Break => {}
     }
 }
 
@@ -224,6 +260,33 @@ fn visual_style(ui: &mut egui::Ui, label: &str, style: VisualStyle) {
     choice(ui, label, selected, &visual_style_labels());
 }
 
+/// A view's scale as Edit View reads it: what it draws at, whether that is its own, and the scale of
+/// its sheet a base or flat pattern view follows when it has none of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ViewScale {
+    drawn: Scale,
+    own: bool,
+    sheet: Option<Scale>,
+}
+
+impl ViewScale {
+    /// What the Scale field shows: nothing, with the sheet's scale greyed out, while the view follows it.
+    fn text(self) -> String {
+        if self.sheet.is_some() && !self.own { String::new() } else { self.drawn.to_string() }
+    }
+
+    /// The field's text as `drawing.view.edit` takes it: none when it can't be read, `Some(None)` when
+    /// it changes nothing, and null to follow the sheet.
+    fn change(self, text: &str) -> Option<Option<Value>> {
+        let follows = self.sheet.is_some() && !self.own;
+        if text.trim().is_empty() && self.sheet.is_some() {
+            return Some((!follows).then_some(Value::Null));
+        }
+        let typed = text.trim().parse::<Scale>().ok()?;
+        Some((follows || typed != self.drawn).then(|| json!(typed)))
+    }
+}
+
 pub(super) struct ViewEdit {
     view: u64,
     /// Chosen named orientation for a base view (`None` for non-base views or an unreplaced custom direction).
@@ -239,7 +302,9 @@ pub(super) struct ViewEdit {
     /// The view's scale, visual style, tangent edges, assembly state and base orientation the
     /// fields above were read from. When an Apply, an undo or another command changes them, the
     /// fields are read again, so OK never writes back a value the view no longer has.
-    read: (Scale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>),
+    read: (ViewScale, VisualStyle, TangentEdges, Option<Exploded>, Option<ViewDirection>, String),
+    /// What the person named the view, as the Name field shows it; empty: the name the app gives it.
+    name: String,
     /// The components and bodies the view's source places, each ticked when the view draws it
     /// (#22107). Read once as the panel opens, and again when what it was read from changes.
     bodies: Option<Bodies>,
@@ -252,15 +317,6 @@ pub(super) struct ViewEdit {
     /// `hide_bodies` and `shows`. Hide in This View, Undo or a model change under the open panel
     /// reads it again.
     read_from: Option<ReadFrom>,
-}
-
-#[derive(PartialEq)]
-struct ReadFrom {
-    revision: u64,
-    source: Option<OccurrencePaths>,
-    hide: Option<OccurrencePaths>,
-    hide_bodies: Option<HiddenBodies>,
-    shows: Shows,
 }
 
 /// Edit View's Shows (#22107). As shown in the design is `shows: "design"`; All bodies and Chosen
@@ -295,17 +351,8 @@ impl ShowsChoice {
 /// source keeps, ticked as its `hide` and `hide_bodies` leave them. A component is named as the
 /// Browser names its occurrence.
 fn read_bodies(app: &mut SolveApp, view: u64, from: &ReadFrom) -> Option<Bodies> {
-    let read = app.session.execute("drawing.view.inspect", &json!({"view": ids::encode(view)})).ok()?;
-    let source = Filter::new(from.source.as_deref(), &[], &[]);
-    let listed: Vec<(Vec<u64>, String)> = read["bodies"]
-        .as_array()?
-        .iter()
-        .filter_map(|body| Some((serde_json::from_value::<Vec<u64>>(body["path"].clone()).ok()?, body["body"].as_str()?.to_owned())))
-        .filter(|(path, body)| source.keeps(path, body))
-        .collect();
-    let session = &app.session;
-    let name = |path: &[u64]| session.occurrence_placement(path).map(|placement| placement.name).unwrap_or_default();
-    Some(Bodies::new(listed, from.hide.as_deref().unwrap_or_default(), from.hide_bodies.as_deref().unwrap_or_default(), name))
+    let listed = view_bodies::listed(app, view, from.source.as_deref())?;
+    Some(view_bodies::bodies(app, &listed, from.hide.as_deref().unwrap_or_default(), from.hide_bodies.as_deref().unwrap_or_default()))
 }
 
 /// Edit View's "Bodies in this view": a tick for each component and body of the view's source,
@@ -404,11 +451,18 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
                 shows: settings.shows.value,
             };
             let display = (settings.visual_style.value, settings.tangent_edges.value);
-            (view.id, settings.scale.value, display, from, inherited, settings.flat.is_some(), has_parent, exploded, base_direction)
+            let number = drawing.views.iter().filter(|other| other.sheet == view.sheet).position(|other| other.id == view.id).unwrap_or_default() + 1;
+            let names = (view.name.clone(), super::browser::given_view_name(app, drawing, view, number));
+            let scale = ViewScale {
+                drawn: settings.scale.value,
+                own: view.settings.scale.is_some(),
+                sheet: if has_parent { None } else { drawing.own_scale(view.sheet) },
+            };
+            (view.id, scale, display, from, inherited, settings.flat.is_some(), has_parent, exploded, base_direction, names)
         })
     });
     // A flat pattern view draws one body's flat, not the model's bodies: it has no list to choose from.
-    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded, base_direction)) = resolved else {
+    let Some((view, scale, (style, tangent), from, inherited, flat, has_parent, exploded, base_direction, (name, given_name))) = resolved else {
         return ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked();
     };
     // The press-in hardware holes a flat pattern view can have a callout of (#20112).
@@ -421,7 +475,7 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let mut callout = None;
     let mut orient_apply = false;
     let mut current_direction = base_direction;
-    let read = (scale, style, tangent, exploded, base_direction);
+    let read = (scale, style, tangent, exploded, base_direction, name.clone());
     let mut edit = app.drawing_workspace.view_edit.take().filter(|edit| edit.view == view && edit.read == read).unwrap_or_else(|| {
         let (orientation, angle) = match base_direction.and_then(|direction| direction.named_and_angle()) {
             Some((named, degrees)) => (Some(named), super::placement::format_angle_deg(degrees)),
@@ -429,9 +483,10 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         };
         ViewEdit {
             view,
+            name: name.clone(),
             orientation,
             angle,
-            scale: scale.to_string(),
+            scale: scale.text(),
             style,
             tangent,
             exploded,
@@ -456,6 +511,14 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     let mut index = styles.iter().position(|candidate| *candidate == edit.style).unwrap_or_default();
     let (cancel, apply, ok) = super::inset(ui, |ui| {
         let mut valid = true;
+        // Its name (#24734): empty shows, greyed out, the name the app gives it.
+        ui_kit::section_heading(ui, tr!("ui.drawing_panel.view"));
+        let (_, field) = ui_kit::row(ui, tr!("ui.drawing_panel.name"), |ui| ui_kit::text_field_reserving(ui, &mut edit.name, &given_name, 0.0));
+        crate::scenario::publish_target("drawing:edit:name", field.rect);
+        if app.drawing_workspace.rename_view.take() == Some(view) {
+            field.request_focus();
+        }
+        clip_to_bytes(&mut edit.name, MAX_VIEW_NAME_BYTES);
         if base_direction.is_some() {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.orientation"));
             let pick = super::placement::orientation_picker(ui, "drawing:edit", &mut edit.orientation, &mut edit.angle);
@@ -485,8 +548,21 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
             }
         }
         ui_kit::section_heading(ui, tr!("ui.scale"));
-        ui_kit::text_row(ui, tr!("ui.scale"), &mut edit.scale, "1:1");
-        valid &= edit.scale.trim().parse::<Scale>().is_ok();
+        // A view that can follow its sheet's scale does while the field is empty, which shows that scale.
+        let hint = scale.sheet.map_or_else(|| "1:1".to_owned(), |sheet| sheet.to_string());
+        let (_, field) = ui_kit::row(ui, tr!("ui.scale"), |ui| ui_kit::text_field_reserving(ui, &mut edit.scale, &hint, 0.0));
+        crate::scenario::publish_target("drawing:edit:scale", field.rect);
+        if scale.sheet.is_some() {
+            ui_kit::below_row_control(ui, tr!("ui.scale"), ui.available_width(), |ui| {
+                settings_note(ui, "ui.drawing_settings.view_scale_help");
+            });
+        }
+        let scale_read = scale.change(&edit.scale).is_some();
+        valid &= scale_read;
+        // Say why Apply is greyed out, as the bodies checks below do.
+        if !scale_read {
+            ui_kit::text(ui, tr!("ui.drawing_panel.scale_unread"), ui_kit::Text::Error("ui.drawing_panel.scale_unread"));
+        }
         if !flat {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.bodies_in_view"));
             let options = ["ui.drawing_panel.shows_all", "ui.drawing_panel.shows_design", "ui.drawing_panel.shows_chosen"].map(tr);
@@ -561,6 +637,9 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         return false;
     }
     let mut settings = serde_json::Map::new();
+    if edit.name.trim() != name {
+        settings.insert("name".into(), json!(edit.name.trim()));
+    }
     if let Some(original) = current_direction
         && let Some(named) = edit.orientation
         && let Some(degrees) = super::placement::parse_angle_deg(&edit.angle)
@@ -568,10 +647,8 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     {
         settings.insert("view".into(), json!(ViewDirection::rotated(named, degrees)));
     }
-    if let Ok(value) = edit.scale.trim().parse::<Scale>()
-        && value != scale
-    {
-        settings.insert("scale".into(), json!(value));
+    if let Some(Some(value)) = scale.change(&edit.scale) {
+        settings.insert("scale".into(), value);
     }
     if edit.style != style {
         settings.insert("visual_style".into(), json!(edit.style));
@@ -630,6 +707,39 @@ pub(super) struct DimensionEdit {
     /// Which of the reading choices is picked: 0 projected, 1 the true model's.
     reading: usize,
     text: String,
+    /// Its first end's style and its second's, each 0 for its sheet's, else one past its place in
+    /// `EndStyle::ALL`.
+    ends: [usize; 2],
+}
+
+/// What a list calls each way dimension lines and leaders can end, in the order of `EndStyle::ALL`.
+fn end_style_labels() -> [&'static str; 7] {
+    EndStyle::ALL.map(|style| {
+        tr(match style {
+            EndStyle::FilledArrow => "ui.drawing_panel.end_filled_arrow",
+            EndStyle::ClosedArrow => "ui.drawing_panel.end_closed_arrow",
+            EndStyle::OpenArrow => "ui.drawing_panel.end_open_arrow",
+            EndStyle::Oblique => "ui.drawing_panel.end_oblique",
+            EndStyle::Dot => "ui.drawing_panel.end_dot",
+            EndStyle::OpenCircle => "ui.drawing_panel.end_open_circle",
+            EndStyle::None => "ui.drawing_panel.none",
+        })
+    })
+}
+
+/// A dimension's own end style as the editor's list counts it: 0 for its sheet's.
+fn ends_choice(style: Option<EndStyle>) -> usize {
+    style.and_then(|style| EndStyle::ALL.iter().position(|each| *each == style)).map_or(0, |at| at + 1)
+}
+
+/// How many ends of its own a dimension's lines have: a radius ends only at its arc, and an ordinate
+/// set's leaders end in nothing.
+fn ends_shown(kind: &DimensionKind) -> usize {
+    match kind {
+        DimensionKind::Ordinate { .. } => 0,
+        DimensionKind::Radial { diameter: false, .. } => 1,
+        _ => 2,
+    }
 }
 
 /// A dimension's reading choice, where it has one: its linear and length dimensions only along
@@ -664,9 +774,11 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
             DimensionKind::Angle { .. } => 2,
             _ => 0,
         };
-        Some((kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), item.override_text.clone().unwrap_or_default()))
+        let text = item.override_text.clone().unwrap_or_default();
+        let ends = [item.first_end, item.second_end].map(ends_choice);
+        Some((kind, item.offset_mm, usize::from(item.decimals), reading_choice(&item.kind), text, ends, ends_shown(&item.kind)))
     });
-    let Some((kind, offset, decimals, reading, text)) = placed else {
+    let Some((kind, offset, decimals, reading, text, ends, ends_shown)) = placed else {
         return super::inset(ui, |ui| ui_kit::button(ui, tr!("ui.cancel"), Button::Normal).clicked());
     };
     let mut edit = app.drawing_workspace.dimension_edit.take().filter(|edit| edit.dimension == selected).unwrap_or_else(|| DimensionEdit {
@@ -675,6 +787,7 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         decimals,
         reading: reading.unwrap_or(0),
         text: text.clone(),
+        ends,
     });
     let (cancel, apply, ok) = super::inset(ui, |ui| {
         ui.add_enabled_ui(false, |ui| {
@@ -695,6 +808,16 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
         edit.decimals = edit.decimals.min(labels.len() - 1);
         ui_kit::choice_row(ui, tr!("ui.drawing_panel.decimals"), "drawing:dimension:decimals", &mut edit.decimals, &labels);
         ui_kit::text_row(ui, tr!("ui.drawing_panel.text"), &mut edit.text, solidcraft_engine::doc::drawing::dimension::VALUE_TOKEN);
+        let mut ends_labels = vec![tr!("ui.drawing_panel.as_sheet")];
+        ends_labels.extend(end_style_labels());
+        let rows = [
+            (tr!("ui.drawing_panel.first_end"), "drawing:dimension:first_end"),
+            (tr!("ui.drawing_panel.second_end"), "drawing:dimension:second_end"),
+        ];
+        for ((label, id), picked) in rows.into_iter().zip(&mut edit.ends).take(ends_shown) {
+            *picked = (*picked).min(ends_labels.len() - 1);
+            ui_kit::choice_row(ui, label, id, picked, &ends_labels);
+        }
         let valid = offset_mm(&edit.offset).is_some();
         ui.separator();
         ui.horizontal(|ui| {
@@ -723,6 +846,12 @@ pub(super) fn dimension_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: 
     let typed = edit.text.trim();
     if typed != text {
         set.insert("override_text".into(), if typed.is_empty() { Value::Null } else { json!(typed) });
+    }
+    for ((key, picked), now) in ["first_end", "second_end"].into_iter().zip(edit.ends).zip(ends) {
+        if picked != now {
+            let style = picked.checked_sub(1).and_then(|at| EndStyle::ALL.get(at));
+            set.insert(key.into(), style.map_or(Value::Null, |style| json!(style.name())));
+        }
     }
     if (!apply && !ok) || set.is_empty() {
         app.drawing_workspace.dimension_edit = Some(edit);
@@ -1296,6 +1425,33 @@ fn change_drawing(app: &mut SolveApp, key: &str, value: Value) {
     }
 }
 
+/// The scale the sheet's views follow: empty for none. An entry that can't be read is dropped.
+fn sheet_scale_field(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
+    let context = ui.ctx().clone();
+    let id = ui.make_persistent_id(("sheet_settings_scale", app.session.uid, sheet.id));
+    let saved = || sheet.scale.map(|scale| scale.to_string()).unwrap_or_default();
+    let mut text = context.data(|data| data.get_temp::<String>(id)).unwrap_or_else(saved);
+    let label = tr!("ui.scale");
+    let (enter, response) = ui_kit::row(ui, label, |ui| ui_kit::text_field_reserving(ui, &mut text, tr!("ui.drawing_panel.none"), 0.0));
+    crate::scenario::publish_target("drawing:settings:scale", response.rect);
+    ui_kit::below_row_control(ui, label, ui.available_width(), |ui| {
+        settings_note(ui, "ui.drawing_settings.sheet_scale_help");
+    });
+    if enter || response.lost_focus() {
+        let typed = text.trim();
+        if typed.is_empty() && sheet.scale.is_some() {
+            change_sheet(app, sheet.id, "scale", Value::Null);
+        } else if let Ok(scale) = typed.parse::<Scale>()
+            && sheet.scale != Some(scale)
+        {
+            change_sheet(app, sheet.id, "scale", json!(scale));
+        }
+        context.data_mut(|data| data.remove::<String>(id));
+    } else if response.changed() {
+        context.data_mut(|data| data.insert_temp(id, text));
+    }
+}
+
 fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     let context = ui.ctx().clone();
     let name_id = ui.make_persistent_id(("sheet_settings_name", app.session.uid, sheet.id));
@@ -1378,6 +1534,7 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     } else if response.changed() {
         context.data_mut(|data| data.insert_temp(dpi_id, dpi));
     }
+    sheet_scale_field(app, ui, sheet);
     next_sheet_section(ui, "ui.drawing_panel.border_title");
     paper_border(ui, Some(sheet.sheet), sheet.border.as_ref());
     let built_in = tr!("ui.drawing_panel.built_in");
@@ -1410,6 +1567,27 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     ui_kit::below_row_control(ui, template, ui.available_width(), |ui| {
         settings_note(ui, "ui.drawing_settings.template_help");
     });
+    next_sheet_section(ui, "ui.drawing_panel.annotation");
+    let labels = end_style_labels();
+    let current = sheet.terminator.unwrap_or_default();
+    let mut ends = None;
+    ui_kit::row(ui, tr!("ui.drawing_panel.line_ends"), |ui| {
+        let shown = EndStyle::ALL.iter().position(|style| *style == current).and_then(|at| labels.get(at)).copied().unwrap_or_default();
+        ui_kit::dropdown_menu(ui, "drawing_sheet_line_ends", shown, |ui| {
+            for (style, label) in EndStyle::ALL.into_iter().zip(labels) {
+                if ui_kit::list_picker(ui, &format!("drawing_sheet_line_ends_{}", style.name()), label, style == current).clicked() {
+                    if style != current {
+                        ends = Some(style);
+                    }
+                    ui.close();
+                }
+            }
+        });
+    });
+    if let Some(style) = ends {
+        // A filled arrow is what a sheet without a choice draws, so it is saved as none.
+        change_sheet(app, sheet.id, "terminator", if style == EndStyle::default() { Value::Null } else { json!(style.name()) });
+    }
     next_sheet_section(ui, "ui.drawing_panel.counting");
     let mut count = !sheet.excluded.count;
     if ui_kit::checkbox(ui, tr!("ui.drawing_panel.count_sheet"), &mut count).changed() {
@@ -1418,5 +1596,13 @@ fn sheet_fields(app: &mut SolveApp, ui: &mut egui::Ui, sheet: &Sheet) {
     let mut print = !sheet.excluded.print;
     if ui_kit::checkbox(ui, tr!("ui.drawing_panel.print_sheet"), &mut print).changed() {
         change_sheet(app, sheet.id, "excluded", json!({"print": !print}));
+    }
+}
+
+/// `text` cut to at most `most` bytes, at a character's edge, so a pasted name can't make Apply refuse.
+fn clip_to_bytes(text: &mut String, most: usize) {
+    if text.len() > most {
+        let end = (0..=most).rev().find(|&at| text.is_char_boundary(at)).unwrap_or_default();
+        text.truncate(end);
     }
 }

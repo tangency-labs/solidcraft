@@ -267,6 +267,40 @@ fn a_sphere_join_reuses_face_checks_when_vertex_face_gap_slots_change() {
 }
 
 #[test]
+fn a_sphere_seam_is_checked_again_after_a_vertex_face_gap_changes() {
+    use solidcore::topology::vertex;
+
+    let sphere = primitives::create_sphere(&mut Kernel::default(), Point3::ZERO, 5.0).unwrap();
+    let face = sphere.face_list()[0];
+    let v = sphere.vertex_list()[0];
+    let seam_use = vertex::vertexuse_of_face(&sphere, v, Some(face))
+        .unwrap()
+        .unwrap();
+    let make = || sphere.clone_standing_for_self().unwrap();
+    let mut k = Kernel::default();
+    assert!(on(&mut k, &make).is_empty());
+
+    let unchanged = k.work_counters.vertex_drops();
+    assert!(on(&mut k, &make).is_empty());
+    let reused = k.work_counters.vertex_drops() - unchanged;
+    let changed = || {
+        let mut b = make();
+        // Stay below the tolerance pass's half-vertex-tolerance limit.
+        let length = b.vertex(v).unwrap().tolerance / 4.0;
+        let gap = &mut b.vertexuse_mut(seam_use).unwrap().vertex_face_gap;
+        gap.vertexuse = Some(seam_use);
+        gap.gap_3d = length;
+        b
+    };
+    let before = k.work_counters.vertex_drops();
+    assert_eq!(on(&mut k, &changed), full(&changed));
+    assert!(
+        k.work_counters.vertex_drops() - before > reused,
+        "the seam classification was reused after its input gap changed"
+    );
+}
+
+#[test]
 fn a_missing_trim_still_clears_its_stale_vertex_face_gap() {
     use solidcore::topology::edgeuse::p1::{mate, set_uv_trim_curve, UvTrimCurveArg};
 
@@ -762,4 +796,201 @@ fn the_tolerance_update_grows_a_vertex_whose_cached_gap_is_wide() {
         "the wide cached gap grew nothing"
     );
     update_same("stale plate", &stale, &mut k);
+}
+
+/// Everything `b` holds, as its `Debug` text prints it (every `f64` so that it reads back to
+/// the same bits): its entities, their tolerances, trims and UV points and the gaps cached on
+/// their uses.
+fn whole(b: &Brep) -> String {
+    without_cache_slots(&format!("{b:?}"))
+}
+
+/// `text` without the trim caches its surfaces' cache slots hold (`cache_slot: CacheSlot(..)`):
+/// a surface's cache is built from the surface and its face as they stand, whoever builds it.
+fn without_cache_slots(text: &str) -> String {
+    const SLOT: &str = "cache_slot: CacheSlot(";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(SLOT) {
+        out.push_str(&rest[..at + SLOT.len()]);
+        let mut depth = 1;
+        let mut end = rest.len();
+        for (i, c) in rest[at + SLOT.len()..].char_indices() {
+            match c {
+                '(' | '{' | '[' => depth += 1,
+                ')' | '}' | ']' => depth -= 1,
+                _ => {}
+            }
+            if depth == 0 {
+                end = at + SLOT.len() + i;
+                break;
+            }
+        }
+        rest = &rest[end..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// A check that skips what an earlier check found clean leaves its body bit for bit as a
+/// check that runs every test leaves it: tolerances, trims, UV points and cached gaps alike.
+/// A check of a body whose trims are present runs on the body itself and fills what it
+/// measures; a later check that skipped those tests and left its body otherwise made every
+/// operation after it depend on whether, and when, another check had met the same
+/// neighbourhood (a design's checks run beside its evaluation and share one memo, so the same
+/// design came out with other last bits from one run to the next). The primitives, a boolean
+/// result, plates with holes and every vendored body.
+#[test]
+fn a_check_that_skips_leaves_its_body_as_a_check_that_runs_every_test() {
+    let o = Point3::new(0.0, 0.0, 0.0);
+    let mut makers: Vec<(String, Maker)> = vec![
+        (
+            "box".into(),
+            Box::new(move || {
+                primitives::create_box(&mut Kernel::default(), o, 2.0, 3.0, 4.0).unwrap()
+            }),
+        ),
+        (
+            "cylinder".into(),
+            Box::new(move || {
+                primitives::create_cylinder(&mut Kernel::default(), o, 1.5, 4.0).unwrap()
+            }),
+        ),
+        (
+            "sphere".into(),
+            Box::new(move || primitives::create_sphere(&mut Kernel::default(), o, 2.5).unwrap()),
+        ),
+        (
+            "torus".into(),
+            Box::new(move || {
+                primitives::create_torus(&mut Kernel::default(), o, 5.0, 1.5).unwrap()
+            }),
+        ),
+        ("box less cylinder".into(), Box::new(holed_block)),
+        ("2 by 2 holes".into(), Box::new(|| plate(2))),
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for dir in [root.join("tests/data"), root.join("../../fixtures")] {
+        for path in smb_files(&dir) {
+            let bytes = std::fs::read(&path).unwrap();
+            if read_smb(bytes.clone()).is_some() {
+                makers.push((
+                    path.display().to_string(),
+                    Box::new(move || read_smb(bytes.clone()).unwrap()),
+                ));
+            }
+        }
+    }
+    let mut skipped = 0;
+    for (label, make) in &makers {
+        // every test run: a kernel whose memo has met nothing
+        let mut ran = make();
+        let ran_lines =
+            check_brep(&mut Kernel::default(), &mut ran, CheckLevel::Level2).map(|c| c.lines());
+        // the same body after a check of another build of it filled the memo
+        let mut k = Kernel::default();
+        let _ = check_brep(&mut k, &mut make(), CheckLevel::Level2);
+        let mut skipping = make();
+        let skipping_lines =
+            check_brep(&mut k, &mut skipping, CheckLevel::Level2).map(|c| c.lines());
+        skipped += usize::from(k.check_memo.borrow().last_clean().iter().any(|&n| n > 0));
+        assert_eq!(
+            skipping_lines.is_ok(),
+            ran_lines.is_ok(),
+            "{label}: one check failed"
+        );
+        assert!(
+            whole(&skipping) == whole(&ran),
+            "{label}: the check that skipped left its body otherwise"
+        );
+    }
+    assert!(skipped >= 5, "only {skipped} checks skipped anything");
+}
+
+/// `make`'s body with editing turned on or off.
+fn editing(make: &dyn Fn() -> Brep, on: bool) -> impl Fn() -> Brep + '_ {
+    move || {
+        let mut b = make();
+        b.set_editing_enabled(on);
+        b
+    }
+}
+
+/// The check reads nothing of whether editing is enabled: every body here, primitives,
+/// plates, a boolean result and every vendored `.smb`, valid or not, gives the same lines in
+/// the full check (memo off) with editing on as with it off. This is what lets the memo keep
+/// a pass across the flag (`check_memo::body_salt`).
+#[test]
+fn every_body_checks_the_same_in_full_with_editing_on_and_off() {
+    let o = Point3::new(0.0, 0.0, 0.0);
+    let mut makers: Vec<(String, Maker)> = vec![
+        (
+            "box".into(),
+            Box::new(move || {
+                primitives::create_box(&mut Kernel::default(), o, 2.0, 3.0, 4.0).unwrap()
+            }),
+        ),
+        (
+            "torus".into(),
+            Box::new(move || {
+                primitives::create_torus(&mut Kernel::default(), o, 5.0, 1.5).unwrap()
+            }),
+        ),
+        ("box less cylinder".into(), Box::new(holed_block)),
+        ("2 by 2 holes".into(), Box::new(|| plate(2))),
+        (
+            "moved hole, tight tolerance".into(),
+            Box::new(|| {
+                let mut b = plate_with_first_hole_moved(2, 3e-4);
+                b.set_tolerance(1e-7);
+                b
+            }),
+        ),
+    ];
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    for dir in [root.join("tests/data"), root.join("../../fixtures")] {
+        for path in smb_files(&dir) {
+            let bytes = std::fs::read(&path).unwrap();
+            if read_smb(bytes.clone()).is_some() {
+                makers.push((
+                    path.display().to_string(),
+                    Box::new(move || read_smb(bytes.clone()).unwrap()),
+                ));
+            }
+        }
+    }
+    assert!(makers.len() >= 25, "only {} bodies", makers.len());
+    for (label, make) in &makers {
+        let off = full(&editing(make.as_ref(), false));
+        let on = full(&editing(make.as_ref(), true));
+        assert_eq!(on, off, "{label}");
+    }
+}
+
+/// A body checked clean with editing on is clean with editing off, and the other way round:
+/// the second check skips every face, edge and vertex and gives the full check's lines (a
+/// removal checks its result with editing on, and the blend after it checks the same body
+/// with editing off).
+#[test]
+fn a_body_clean_with_editing_on_is_clean_with_it_off_and_back() {
+    for first in [true, false] {
+        let make = || plate(2);
+        let want = full(&make);
+        assert!(want.is_empty(), "the plate is valid: {want:?}");
+        let mut k = Kernel::default();
+        assert_eq!(on(&mut k, &editing(&make, first)), want, "first check");
+        assert_eq!(on(&mut k, &editing(&make, !first)), want, "second check");
+        let b = make();
+        let all = [
+            b.face_list().len(),
+            b.edge_list().len(),
+            b.vertex_list().len(),
+        ];
+        assert_eq!(
+            k.check_memo.borrow().last_clean(),
+            all,
+            "editing {first} then {}: everything clean the second time",
+            !first
+        );
+    }
 }

@@ -13,7 +13,7 @@ pub use solidcraft_space_mouse::ButtonSet;
 
 use crate::SolveApp;
 
-pub use solidcraft_space_mouse::{AxisCalibration, Calibration};
+pub use solidcraft_space_mouse::{AxisCalibration, Calibration, Kind, Settle};
 
 /// What a 3Dconnexion device reports at full deflection, in raw units, on every axis.
 pub const FULL_SCALE: i16 = 350;
@@ -27,9 +27,15 @@ pub struct Axes {
 }
 
 impl Axes {
-    /// Some axis is past the dead zone: the cap is being moved.
+    /// The cap is pushed or turned past the dead zone of a reading read as it reports
+    /// ([`DEAD_ZONE`], see [`shares`]): it is being moved.
     pub fn moving(self) -> bool {
-        self.translation.iter().chain(&self.rotation).any(|&v| normalized(v) != 0.0)
+        self.moving_past(DEAD_ZONE)
+    }
+
+    /// The cap is pushed or turned past `dead_zone` raw units ([`shares`]).
+    pub fn moving_past(self, dead_zone: f64) -> bool {
+        shares(self, dead_zone).iter().any(|&v| v != 0.0)
     }
 }
 
@@ -639,15 +645,16 @@ impl DriverMapping {
         self
     }
 
+    /// The logical axes of a reading read as it reports, with [`DEAD_ZONE`] around rest.
     pub fn apply(self, axes: Axes) -> Motion {
-        let raw = [
-            normalized(axes.translation[0]),
-            normalized(axes.translation[1]),
-            normalized(axes.translation[2]),
-            normalized(axes.rotation[0]),
-            normalized(axes.rotation[1]),
-            normalized(axes.rotation[2]),
-        ];
+        self.apply_past(axes, DEAD_ZONE)
+    }
+
+    /// The logical axes of a reading with `dead_zone` raw units around rest ([`shares`]): 0 for a
+    /// calibrated reading, whose calibration has taken the device's own dead zone off already
+    /// ([`reading_dead_zone`]).
+    pub fn apply_past(self, axes: Axes, dead_zone: f64) -> Motion {
+        let raw = shares(axes, dead_zone);
         let mut logical = [0.0; 6];
         for (input, rule) in self.axes.iter().enumerate() {
             if rule.enabled {
@@ -686,6 +693,24 @@ pub fn calibration(app: &SolveApp) -> Option<Calibration> {
 /// and a short-range one moves as soon as it does.
 pub fn calibrated(axes: Axes, calibration: Option<Calibration>) -> Axes {
     calibration.map_or(axes, |calibration| calibration.apply(axes.into()).into())
+}
+
+/// A calibrated reading of a return-to-centre cap through `settle`, `seconds` after the last
+/// frame's: a lean held still near rest drops to 0 ([`Settle`]). Any other reading as it is.
+fn settled(axes: Axes, calibration: Option<Calibration>, settle: &mut Settle, seconds: f64) -> Axes {
+    match calibration {
+        Some(calibration) if calibration.kind == solidcraft_space_mouse::Kind::ReturnToCenter => settle.filter(axes.into(), seconds).into(),
+        _ => axes,
+    }
+}
+
+/// Whether navigation reads `axes` from `device` as moving: through its `calibration`, through
+/// `settle` as the last frame left it (a copy: the frame's own is not advanced) and past
+/// [`reading_dead_zone`]. A lean that navigation has settled is not moving, so it doesn't keep the
+/// wheel filter dropping the user's wheel or wake an idle page; a new push, however gentle, changes
+/// the reading, so it is (#32226).
+pub fn moving_as_navigated(axes: Axes, calibration: Option<Calibration>, mut settle: Settle, device: Option<&str>) -> bool {
+    settled(calibrated(axes, calibration), calibration, &mut settle, 0.0).moving_past(reading_dead_zone(calibration, device))
 }
 
 /// The device's six calibrated motions, in the order of a reading: what each axis can be driven
@@ -819,21 +844,20 @@ pub fn navigate_frame(app: &mut SolveApp, ctx: &egui::Context, mapping: DriverMa
     let axes = calibrated(axes, calibration);
     // A hand leaning on a cap, holding it just past the dead zone, doesn't creep the view. A
     // trackball's slow roll is steady and meant, and a device without a calibration is read as it reports.
-    let axes: Axes = match calibration {
-        Some(calibration) if calibration.kind == solidcraft_space_mouse::Kind::ReturnToCenter => {
-            app.space_mouse.settle.filter(axes.into(), seconds).into()
-        }
-        _ => axes,
-    };
+    let axes = settled(axes, calibration, &mut app.space_mouse.settle, seconds);
     // Then the user's choice of which motion drives which axis (invert and speed then go with the
     // axis, not the motion). After the settle: that works on the device's own calibrated axes.
     let axes = reassigned(axes, app.preferences.space_mouse_axis_source);
+    // A calibrated reading has had the device's own dead zone taken off; one read as it reports
+    // gets the usual one. Never both: a second dead zone would swallow the start of every push.
+    let dead_zone = reading_dead_zone(calibration, app.space_mouse.device.as_deref());
     // Back at rest: the next push picks what the view turns around afresh.
-    if !axes.moving() {
-        app.viewport.device_pivot = None;
+    let moving = axes.moving_past(dead_zone);
+    if !moving {
+        crate::navigation::device_at_rest(app);
     }
     // Only the window with focus: with two windows open, the cap moves the one being used, not both.
-    if !app.preferences.space_mouse_enabled || app.home.open || app.file_picker_busy() || !axes.moving() || !ctx.input(|i| i.focused) {
+    if !app.preferences.space_mouse_enabled || app.home.open || app.file_picker_busy() || !moving || !ctx.input(|i| i.focused) {
         return false;
     }
     let speed = f64::from(app.preferences.space_mouse_speed);
@@ -844,14 +868,16 @@ pub fn navigate_frame(app: &mut SolveApp, ctx: &egui::Context, mapping: DriverMa
     let step = frame_step(seconds);
     let handed = DeviceMotion {
         motion: moved_as(
-            mapping.with_user_axes(app.preferences.space_mouse_reverse, app.preferences.space_mouse_axis_speed).apply(axes),
+            mapping.with_user_axes(app.preferences.space_mouse_reverse, app.preferences.space_mouse_axis_speed).apply_past(axes, dead_zone),
             app.preferences.space_mouse_motion,
         ),
         seconds: step * speed.clamp(0.1, 5.0),
     };
     app.space_mouse.motion = Some(handed);
     app.viewport.device_motion = Some(handed);
-    ctx.request_repaint_after(Duration::from_millis(16));
+    // The next frame as soon as the display takes one, as a drag gets: a fixed 16 ms timer drew the
+    // cap's motion at about 60 frames a second whatever the display, unevenly on a faster one (#32226).
+    ctx.request_repaint();
     true
 }
 
@@ -1018,9 +1044,25 @@ pub fn cap_units(share: f64) -> i16 {
     (share.signum() * (DEAD_ZONE + share.abs() * (FULL_TRAVEL - DEAD_ZONE))).round() as i16
 }
 
-/// A device app's six `motion` shares (tx, ty, tz, rx, ry, rz) as a cap's reading.
+/// A device app's six `motion` shares (tx, ty, tz, rx, ry, rz) as a cap's reading, which
+/// [`DriverMapping::apply`] reads back as those shares: each group's push (translation, rotation)
+/// is placed past the round dead zone along its own direction ([`shares`]). A push along one axis
+/// lands where [`cap_units`] puts it. A group whose push is under half a raw unit past the dead
+/// zone (a length of about 0.0015) is rest.
 pub fn share_axes(shares: [f64; 6]) -> Axes {
-    shares.map(cap_units).into()
+    let [x, y, z, rx, ry, rz] = shares.map(|share| bridge_step(share).clamp(-1.0, 1.0));
+    Axes { translation: group_units([x, y, z]), rotation: group_units([rx, ry, rz]) }
+}
+
+/// One group of [`share_axes`]: the push `shares` (each within -1..1) in raw units.
+fn group_units(shares: [f64; 3]) -> [i16; 3] {
+    let length = shares.iter().map(|s| s * s).sum::<f64>().sqrt();
+    let past = FULL_TRAVEL - DEAD_ZONE;
+    if !(length * past >= 0.5) {
+        return [0; 3];
+    }
+    // Within ±(FULL_TRAVEL + DEAD_ZONE) on each axis, so the cast is exact.
+    shares.map(|share| (share * past + share / length * DEAD_ZONE).round() as i16)
 }
 
 /// One frame of a 3D mouse that another program reads and hands on as shares of full deflection
@@ -1050,15 +1092,42 @@ pub fn moved_as(motion: Motion, model: crate::prefs::SpaceMouseMotion) -> Motion
     }
 }
 
-/// A small dead zone avoids drift at rest. A full cap deflection takes roughly one viewport
-/// per second to pan and about two radians per second to turn, independent of frame rate.
-fn normalized(value: i16) -> f64 {
-    let v = f64::from(value);
-    if v.abs() <= DEAD_ZONE { 0.0 } else { v.signum() * ((v.abs() - DEAD_ZONE) / (FULL_TRAVEL - DEAD_ZONE)).min(1.0) }
+/// A reading as shares of full deflection (-1 to 1 on each axis), with `dead_zone` raw units
+/// around rest taken off. The dead zone is round, not square: it is taken off the length of the
+/// push (translation) and of the turn (rotation), each as a whole, and what is past it keeps the
+/// push's direction. Taken axis by axis, a push a little off one axis read as along that axis
+/// until its smaller part alone passed the dead zone, then turned with a jolt: slow, curved and
+/// combined motions came out as steps (#32226). A push along one axis reads as it always has,
+/// `(value - dead_zone) / (FULL_TRAVEL - dead_zone)`. A full cap deflection takes roughly one
+/// viewport per second to pan and about two radians per second to turn, independent of frame rate.
+pub fn shares(axes: Axes, dead_zone: f64) -> [f64; 6] {
+    let dead = if dead_zone.is_finite() { dead_zone.clamp(0.0, FULL_TRAVEL / 2.0) } else { DEAD_ZONE };
+    let group = |values: [i16; 3]| -> [f64; 3] {
+        let values = values.map(f64::from);
+        let length = values.iter().map(|v| v * v).sum::<f64>().sqrt();
+        if !(length > dead) {
+            return [0.0; 3];
+        }
+        // The part of the push past the dead zone, along its own direction. One division, so a push
+        // along one axis (whose length is its value) reads exactly as `(|v| - dead) / (full - dead)`.
+        let span = length * (FULL_TRAVEL - dead);
+        values.map(|v| (v * (length - dead) / span).clamp(-1.0, 1.0))
+    };
+    let ([x, y, z], [rx, ry, rz]) = (group(axes.translation), group(axes.rotation));
+    [x, y, z, rx, ry, rz]
 }
 
-/// The raw reading, either way of 0, that counts as rest.
-const DEAD_ZONE: f64 = 20.0;
+/// The dead zone, in raw units, of a reading of `device` that `calibration` has been through (none:
+/// read as the device reports). A calibration measured the device's own dead zone and takes it off,
+/// together with the user's, so nothing more is taken here: a second dead zone would swallow the
+/// calibration's eased start and the first part of every push (#32226). A device app's motion is
+/// placed past [`DEAD_ZONE`] ([`share_axes`]), so it keeps that one, calibrated or not.
+pub fn reading_dead_zone(calibration: Option<Calibration>, device: Option<&str>) -> f64 {
+    if calibration.is_some() && !device.is_some_and(read_by_device_app) { 0.0 } else { DEAD_ZONE }
+}
+
+/// The raw reading, either way of 0, that counts as rest for a device read as it reports.
+pub const DEAD_ZONE: f64 = 20.0;
 /// The raw reading of a full deflection ([`FULL_SCALE`]).
 const FULL_TRAVEL: f64 = 350.0;
 
@@ -1766,8 +1835,10 @@ mod tests {
         assert_eq!(app.viewport.device_pivot, None, "a pan alone turns around nothing");
         frame(&mut app, &ctx, DriverMapping::default(), Axes { translation: [300, 0, 0], rotation: [300, 0, 0] }, 0.016);
         assert!(app.viewport.device_pivot.is_some(), "a turn holds a point");
+        assert!(app.viewport.device_turning, "the cap is turning");
         frame(&mut app, &ctx, DriverMapping::default(), Axes::default(), 0.016);
         assert_eq!(app.viewport.device_pivot, None, "at rest it is let go");
+        assert!(!app.viewport.device_turning, "at rest the turn is over");
     }
 
     /// Target camera moves the camera the way the cap goes, so every axis moves the view the other
@@ -2021,6 +2092,39 @@ mod tests {
         assert!(frame(&mut app, &ctx, DriverMapping::default(), lean, 0.02), "a changed calibration is a fresh start");
     }
 
+    /// The wheel filter and the browser's idle wake judge motion with navigation's own settle: a
+    /// lean navigation has settled is not motion, so it doesn't keep dropping the user's wheel,
+    /// while a gentle new push is (#32226).
+    #[test]
+    fn a_settled_lean_is_not_moving_for_the_wheel_but_a_new_push_is() {
+        let mut app = app();
+        app.space_mouse.device = Some("hid 046d:c62b".into());
+        let ctx = window(true);
+        let axes = std::array::from_fn(|source| AxisCalibration { source, reversed: false, rest: 0, dead_zone: 0, full: [350; 2] });
+        let calibration = Calibration { dead_zone_share: 0.0, kind: solidcraft_space_mouse::Kind::ReturnToCenter, axes };
+        app.preferences.space_mouse_calibrations.insert("hid 046d:c62b".into(), calibration);
+        let device = app.space_mouse.device.clone();
+        let lean = Axes { translation: [14, 0, 0], rotation: [0; 3] };
+        let judge = |app: &SolveApp, axes| moving_as_navigated(axes, Some(calibration), app.space_mouse.settle, device.as_deref());
+        assert!(judge(&app, lean), "a fresh lean is a push until it has held still");
+        for _ in 0..30 {
+            frame(&mut app, &ctx, DriverMapping::default(), lean, 0.02);
+        }
+        assert!(!frame(&mut app, &ctx, DriverMapping::default(), lean, 0.02), "navigation settled it");
+        // Judged again and again, as each frame's wheel is: still settled, and the frame's own
+        // settle isn't advanced by the judging.
+        let settle = app.space_mouse.settle;
+        for _ in 0..3 {
+            assert!(!judge(&app, lean), "the settled lean doesn't hold the wheel");
+        }
+        assert_eq!(format!("{settle:?}"), format!("{:?}", app.space_mouse.settle));
+        assert!(judge(&app, Axes { translation: [30, 0, 0], rotation: [0; 3] }), "a gentle new push");
+        assert!(judge(&app, Axes { translation: [14, 0, 0], rotation: [0, 0, 20] }), "a turn begun while leaning");
+        // Without a calibration nothing settles: the usual dead zone decides.
+        assert!(!moving_as_navigated(lean, None, Settle::default(), None));
+        assert!(moving_as_navigated(Axes { translation: [30, 0, 0], rotation: [0; 3] }, None, Settle::default(), None));
+    }
+
     #[test]
     fn the_driver_choice_is_saved_and_an_older_file_reads_automatic() {
         use crate::prefs::SpaceMouseDriver;
@@ -2041,10 +2145,89 @@ mod tests {
         assert_eq!(SpaceMouseDriver::from_u8(200), SpaceMouseDriver::Automatic);
     }
 
+    /// A push a little off one axis keeps its direction from the moment it moves: with the dead zone
+    /// taken axis by axis, 200 on X and 25 on Z read as X alone until Z passed 20 on its own, then
+    /// turned with a jolt (#32226). Along one axis nothing changes.
+    #[test]
+    fn a_push_a_little_off_one_axis_keeps_its_direction() {
+        let read = |translation: [i16; 3]| shares(Axes { translation, rotation: [0; 3] }, DEAD_ZONE);
+        let [x, _, z, ..] = read([200, 0, 25]);
+        assert!(z > 0.0, "the small part moves too");
+        assert!((z / x - 25.0 / 200.0).abs() < 1e-12, "in the push's own direction: {x} {z}");
+        // A slow sweep from X towards Z turns smoothly: the direction read follows the push's.
+        for step in 0..=90 {
+            let angle = f64::from(step).to_radians();
+            let (sin, cos) = angle.det_sin_cos();
+            let push = [(200.0 * cos).round() as i16, 0, (200.0 * sin).round() as i16];
+            let [x, _, z, ..] = read(push);
+            let want = f64::from(push[2]).det_atan2(f64::from(push[0]));
+            assert!((z.det_atan2(x) - want).abs() < 1e-12, "{step} degrees");
+        }
+        // Along one axis, as it always read: (value - 20) / 330, exactly, and full at 350.
+        for value in [21_i16, 100, 349, 350, -350, -21] {
+            let [x, ..] = read([value, 0, 0]);
+            assert_eq!(x, f64::from(value.signum()) * (f64::from(value.abs()) - DEAD_ZONE) / (FULL_TRAVEL - DEAD_ZONE));
+        }
+        // Turning works the same way, apart from pushing.
+        let turn = shares(Axes { translation: [0; 3], rotation: [10, 200, 0] }, DEAD_ZONE);
+        assert!(turn[3] > 0.0 && (turn[3] / turn[4] - 0.05).abs() < 1e-12, "{turn:?}");
+        assert_eq!(&turn[0..3], &[0.0; 3]);
+    }
+
+    /// A calibrated reading has had the device's dead zone taken off by its calibration, which
+    /// eases the motion in from there; a second dead zone on top swallowed that start and the first
+    /// part of every push (#32226). Read as it reports, a device keeps the one dead zone.
+    #[test]
+    fn a_calibrated_reading_has_only_its_calibrations_dead_zone() {
+        let axes = std::array::from_fn(|source| AxisCalibration { source, reversed: false, rest: 0, dead_zone: 12, full: [350; 2] });
+        let calibration = Calibration { dead_zone_share: 0.0, kind: solidcraft_space_mouse::Kind::ReturnToCenter, axes };
+        assert_eq!(reading_dead_zone(Some(calibration), Some("hid 046d:c62b")), 0.0);
+        assert_eq!(reading_dead_zone(None, Some("hid 046d:c62b")), DEAD_ZONE);
+        // A device app's motion is placed past the dead zone, so its calibration keeps it.
+        assert_eq!(reading_dead_zone(Some(calibration), Some(&bridge_device("SpacePilot"))), DEAD_ZONE);
+        // Just past the measured dead zone: the calibration eases in from 1, and the view moves.
+        let eased = calibrated(Axes { translation: [14, 0, 0], rotation: [0; 3] }, Some(calibration));
+        assert!(eased.translation[0] > 0 && eased.translation[0] < 20, "{eased:?}");
+        assert!(eased.moving_past(reading_dead_zone(Some(calibration), Some("hid 046d:c62b"))));
+        assert!(!eased.moving(), "a second dead zone would have swallowed it");
+        // Through a frame: a calibrated cap pushed just past its dead zone moves the view.
+        let mut app = app();
+        app.space_mouse.device = Some("hid 046d:c62b".into());
+        app.preferences.space_mouse_calibrations.insert("hid 046d:c62b".into(), calibration);
+        let ctx = window(true);
+        assert!(frame(&mut app, &ctx, DriverMapping::default(), Axes { translation: [14, 0, 0], rotation: [0; 3] }, 0.02));
+        let handed = app.space_mouse.motion.expect("motion handed to the view");
+        assert!(handed.motion.translation[0] > 0.0 && handed.motion.translation[0] < 0.06, "{handed:?}");
+        // And without a calibration the same reading is still rest.
+        let mut app = self::app();
+        app.space_mouse.device = Some("hid 046d:c62b".into());
+        assert!(!frame(&mut app, &ctx, DriverMapping::default(), Axes { translation: [14, 0, 0], rotation: [0; 3] }, 0.02));
+    }
+
+    /// While the cap moves, the next frame is asked for at once, so the view moves at the display's
+    /// rate rather than on a 16 ms timer (#32226).
+    #[test]
+    fn a_moving_cap_asks_for_the_next_frame_at_once() {
+        let mut app = app();
+        app.space_mouse.device = Some("hid 046d:c62b".into());
+        let ctx = window(true);
+        let (send, asked) = std::sync::mpsc::channel();
+        ctx.set_repaint_observer(move |info| {
+            let _ = send.send(info.delay);
+        });
+        assert!(navigate_frame(&mut app, &ctx, DriverMapping::default(), Axes { translation: [200, 0, 0], rotation: [0; 3] }, 0.02));
+        let delays: Vec<std::time::Duration> = asked.try_iter().collect();
+        assert!(delays.contains(&std::time::Duration::ZERO), "the next frame is asked for now: {delays:?}");
+    }
+
     #[test]
     fn the_dead_zone_is_rest() {
         assert!(!Axes::default().moving());
-        assert!(!Axes { translation: [20, -20, 0], rotation: [0, 20, -20] }.moving());
+        // The dead zone is round: 14 on two axes is a push of 19.8, inside it; 15 on two is 21.2,
+        // past it, though neither axis alone is (#32226).
+        assert!(!Axes { translation: [14, -14, 0], rotation: [0, 14, -14] }.moving());
+        assert!(Axes { translation: [15, -15, 0], rotation: [0; 3] }.moving());
+        assert!(Axes { translation: [0; 3], rotation: [0, 15, -15] }.moving());
         for i in 0..6 {
             let mut values = [0_i16; 6];
             values[i] = 21;
@@ -2711,6 +2894,7 @@ mod tests {
 
     /// A device app's `motion` shares read back as the cap's: 1 is full deflection, a share is that
     /// share of the travel past the dead zone, and values past the travel or not numbers are clamped.
+    /// A group's push is placed along its own direction, past the round dead zone.
     #[test]
     fn a_device_apps_motion_shares_are_the_caps_deflection() {
         for share in [0.0, 0.25, -0.5, 1.0, -1.0, 0.003] {
@@ -2724,7 +2908,10 @@ mod tests {
         assert_eq!(cap_units(5.0), FULL_SCALE, "past full deflection is full deflection");
         assert_eq!(cap_units(f64::NAN), 0);
         assert_eq!(cap_units(-f64::INFINITY), 0);
-        assert!(!share_axes([0.001; 6]).moving(), "a share too small to see is rest");
+        // A push under half a raw unit past the dead zone is rest: 0.0008 on three axes is a push
+        // of 0.0014, under 0.5 / 330.
+        assert!(!share_axes([0.0008; 6]).moving(), "a share too small to see is rest");
+        assert!(share_axes([0.001; 6]).moving(), "a push of 0.0017 is seen");
     }
 
     /// A device app's `motion` moves the view exactly as the same values from a 3D mouse on HID,
@@ -2733,9 +2920,10 @@ mod tests {
     #[test]
     fn a_device_apps_motion_moves_the_view_as_the_same_cap_does() {
         use crate::prefs::SpaceMouseMotion;
-        // Shares whose raw units are whole, so both paths read the same numbers: (raw - 20) / 330.
+        // The raw units `share_axes` gives these shares (each group's push placed along its own
+        // direction past the round dead zone), so both paths read the same numbers.
         let shares = [0.5, -0.25, 0.1, 0.4, -0.3, 0.2];
-        let cap = Axes { translation: [185, -103, 53], rotation: [152, -119, 86] };
+        let cap = Axes { translation: [183, -91, 37], rotation: [147, -110, 73] };
         assert_eq!(share_axes(shares), cap);
         for model in [SpaceMouseMotion::Object, SpaceMouseMotion::TargetCamera] {
             for reverse in [[false; 6], [true, false, false, false, true, false]] {

@@ -205,6 +205,11 @@ pub mod ids {
     /// target's own faces) and removed when filleting ends. Its own id: the attribute carried
     /// to a replacement face is an entity's first of its id.
     pub const FILLET_TARGET_FACE: u64 = 142;
+    /// Not upstream (#32412): temporary void-side [`OrientType`] (`+1` for `Same`, `-1` for
+    /// `Opposite`) set on offset sheets before a local operation's breakthrough
+    /// `PiecewiseMerge` with `Behavior::Copy` so split fragments carry it to winding-number
+    /// region selection, and removed immediately after.
+    pub const OFFSET_VOID_ORIENT: u64 = 144;
     /// `SM_AI_METRIC_BASE`: first of the ids used by metric attributes (150-199).
     pub const METRIC_BASE: u64 = 150;
     /// `SM_AI_MASS_PROPERTIES`.
@@ -1379,6 +1384,16 @@ impl AttributeStore {
     pub fn attributes(&self, obj: ObjectKey) -> Vec<AttributeHandle> {
         // CO-PORT(geom.a_object): SmAObject::GetAttributes
         self.lists.get(&obj).cloned().unwrap_or_default()
+    }
+
+    /// Whether `h` is live and attached to `obj`'s attribute list.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `h` is not live.
+    pub fn has_attribute(&self, obj: ObjectKey, h: AttributeHandle) -> Result<bool> {
+        let _ = self.attr(h, "geom::attribute::AttributeStore::has_attribute")?;
+        Ok(self.lists.get(&obj).is_some_and(|list| list.contains(&h)))
     }
 
     /// `FindAttribute(lAttributeID)`: the first attribute in the object's list with

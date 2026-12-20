@@ -241,8 +241,15 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.groupContentsVisible" => {
-            if let (Some(group), Some(scope)) = (id_of(p, "group"), p.get("scope").and_then(Value::as_str)) {
+            if let (Some(group), Some(scope)) =
+                (p.get("group").and_then(solidcraft_engine::doc::ids::ObjectId::from_json), p.get("scope").and_then(Value::as_str))
+            {
                 crate::browser::toggle_group_contents(app, group, scope);
+            }
+        }
+        "ui.bodiesFolderVisible" => {
+            if let (Some(component), Some(scope)) = (id_of(p, "component"), p.get("scope").and_then(Value::as_str)) {
+                crate::browser::toggle_bodies_folder(app, component, scope);
             }
         }
         "ui.sketchesFolderVisible" => {

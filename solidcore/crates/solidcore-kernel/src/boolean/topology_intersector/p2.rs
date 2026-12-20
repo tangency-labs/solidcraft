@@ -171,7 +171,9 @@ use super::coincident_strip::{
     crossing_inside_coincident_pair, seam_strip_contacts, strip_contacts,
 };
 use super::curved_strip::drop_strip_crossings;
-use super::duplicate_edge_run::{drop_duplicate_edge_runs, merge_runs_read_on_neighbour_edges};
+use super::duplicate_edge_run::{
+    drop_duplicate_edge_runs, drop_grazing_edge_spurs, merge_runs_read_on_neighbour_edges,
+};
 use super::edge_along_face::merge_runs_beside_edges;
 use super::p1::{
     add_unique, brep_make_edge_in_face, can_imprint, cc_insert_topology_intersections, contains,
@@ -1991,6 +1993,11 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // `coincident_copy_run`).
         drop_runs_along_coincident_copies(k, &*brep, &mut intersections, approx_tol)?;
 
+        // Not upstream (tangency-labs/solidcraft#30355): a grazing stub along a boundary edge E
+        // whose UV piece is certified outside E's trim on the face right before E's vertex V,
+        // unsupported by E's other faces Z or any other event at its free end, is no edge.
+        drop_grazing_edge_spurs(k, brep, &mut intersections)?;
+
         // Not upstream: the contact points the strip rule proves (module docs of
         // `coincident_strip`), declared before any proto vertex of a face pair is made.
         let mut contacts = strip_contacts(k, brep, &intersections, approx_tol)?;
@@ -2128,6 +2135,9 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 .ok_or(invalid(OP_INTERSECT_TOPOLOGY, "proto edge list"))?;
             let mut jj = ii + 1;
             while jj < mgr.proto_edges().len() {
+                if mgr.proto_edge(pe1).is_none() {
+                    break;
+                }
                 let pe2 = *mgr
                     .proto_edges()
                     .get(jj)
@@ -2152,9 +2162,16 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 // (status unchecked upstream; passed on here, WR-658)
                 let d = mgr.split_intersecting_proto_edges_with_boxes(k, brep, pe1, pe2, b1, b2)?;
                 deleted.extend(d);
-                jj += 1;
+                if mgr.proto_edge(pe1).is_none() {
+                    break;
+                }
+                if mgr.proto_edge(pe2).is_some() {
+                    jj += 1;
+                }
             }
-            ii += 1;
+            if mgr.proto_edge(pe1).is_some() {
+                ii += 1;
+            }
         }
 
         // 2. for every ProtoEdge/ProtoVertex pair - remove edge-less proto vertices
@@ -2238,11 +2255,20 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         // the vertex pairs related here, with their proto vertex
         let mut related: Vec<(O, O, ProtoVertexId)> = Vec::new();
         let mut deleted_edges: Vec<O> = Vec::new();
+        let mut replaced_vertices: Vec<(O, O)> = Vec::new();
         for (pv, t1, t2) in vertex_pairs {
-            let (Some(v1), Some(v2)) = (t1, t2) else {
+            let (Some(mut v1), Some(mut v2)) = (t1, t2) else {
                 // WARN: Brep Topology not set.
                 continue;
             };
+            let resolve = |mut v: O, map: &[(O, O)]| -> O {
+                while let Some(&(_, to)) = map.iter().find(|&&(from, _)| from == v) {
+                    v = to;
+                }
+                v
+            };
+            v1 = resolve(v1, &replaced_vertices);
+            v2 = resolve(v2, &replaced_vertices);
             if let Some(pv) = pv {
                 let on_seam = straddling.contains(&pv);
                 if self.combine_images_of_one_vertex(
@@ -2255,11 +2281,12 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                     on_seam,
                     &edge_pairs,
                     &mut deleted_edges,
+                    &mut replaced_vertices,
                 )? {
                     continue;
                 }
             }
-            let r = self.relate(k, brep, t1, t2);
+            let r = self.relate(k, brep, Some(v1), Some(v2));
             if let (Ok(()), Some(pv)) = (&r, pv) {
                 related.push((v1, v2, pv));
             }
@@ -2486,40 +2513,60 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         on_seam: bool,
         edge_pairs: &[(Option<O>, Option<O>)],
         deleted_edges: &mut Vec<O>,
+        replaced_vertices: &mut Vec<(O, O)>,
     ) -> Result<bool> {
         let earlier_mate_of_v1 = related
             .iter()
             .find(|&&(a, b, p)| p == pv && a == v1 && b != v2)
-            .map(|&(_, b, _)| b);
+            .map(|&(_, b, p)| (b, p))
+            .or_else(|| {
+                related
+                    .iter()
+                    .find(|&&(a, b, _)| a == v1 && b != v2)
+                    .map(|&(_, b, p)| (b, p))
+            });
         let earlier_mate_of_v2 = related
             .iter()
             .find(|&&(a, b, p)| p == pv && b == v2 && a != v1)
-            .map(|&(a, _, _)| a);
-        // (survivor, vertex to delete, their B-rep, the vertex both are images of, its B-rep)
-        let (survivor, deleted, body, shared, shared_body) =
+            .map(|&(a, _, p)| (a, p))
+            .or_else(|| {
+                related
+                    .iter()
+                    .find(|&&(a, b, _)| b == v2 && a != v1)
+                    .map(|&(a, _, p)| (a, p))
+            });
+        // (survivor, vertex to delete, their B-rep, the vertex both are images of, its B-rep,
+        //  proto vertex of the earlier mate)
+        let (survivor, deleted, body, shared, shared_body, earlier_pv) =
             match (earlier_mate_of_v2, earlier_mate_of_v1) {
-                (None, Some(w2)) if self.brep_mate(Some(v2)).is_none() => {
+                (None, Some((w2, epv))) if self.brep_mate(Some(v2)).is_none() => {
                     let this = self.brep.ok_or(invalid(OP_SET_RELS, "no B-rep"))?;
                     let other = self.other.ok_or(invalid(OP_SET_RELS, "no other B-rep"))?;
-                    (w2, v2, other, v1, this)
+                    (w2, v2, other, v1, this, epv)
                 }
-                (Some(w1), None) if self.other_mate(Some(v1)).is_none() => {
+                (Some((w1, epv)), None) if self.other_mate(Some(v1)).is_none() => {
                     let this = self.brep.ok_or(invalid(OP_SET_RELS, "no B-rep"))?;
                     let other = self.other.ok_or(invalid(OP_SET_RELS, "no other B-rep"))?;
-                    (w1, v1, this, v2, other)
+                    (w1, v1, this, v2, other, epv)
                 }
                 _ => return Ok(false),
             };
+        let cross_pv = earlier_pv != pv;
 
-        // each relation would hold on its own (within vertex tolerances or the proto vertex's
-        // absorbed ball)
+        // Each relation must hold on its own (within existing vertex tolerances, or — for
+        // definitions of the same proto vertex — within its absorbed ball). When two distinct
+        // proto vertices collapsed onto the same final vertex `shared` on one operand, do not
+        // enlarge beyond existing vertex tolerances.
         let at = brep.vertex_point(shared)?;
         let shared_tol = tol_of(brep, shared)?;
-        let absorbed_reach = self
-            .proto_topo_mgr
-            .as_ref()
-            .and_then(|mgr| mgr.proto_vertex(pv))
-            .map_or(0.0, |v| v.absorbed_reach(at));
+        let absorbed_reach = if cross_pv {
+            0.0
+        } else {
+            self.proto_topo_mgr
+                .as_ref()
+                .and_then(|mgr| mgr.proto_vertex(pv))
+                .map_or(0.0, |v| v.absorbed_reach(at))
+        };
         let absorbed_bound = if absorbed_reach > 0.0 {
             absorbed_reach * (1.0 + gamma(8))
         } else {
@@ -2541,7 +2588,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 grew_for_absorbed = true;
             }
         }
-        if grew_for_absorbed {
+        if grew_for_absorbed || cross_pv {
             if let Some(mgr) = self.proto_topo_mgr.as_ref() {
                 let Some(target) = coincident_target_of(&*brep, survivor, deleted)? else {
                     return Ok(false);
@@ -2556,10 +2603,16 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 }
                 let survivor_before = brep.vertex_point(survivor)?;
                 let survivor_tol = tol_of(brep, survivor)?;
-                let pv_vds = mgr
+                let mut skip = mgr
                     .proto_vertex(pv)
-                    .map_or(&[][..], |v| v.vertex_definitions());
-                if mgr.growth_reaches_another(k, at, shared_tol, at, final_tol, Some(pv), pv_vds)?
+                    .map_or(&[][..], |v| v.vertex_definitions())
+                    .to_vec();
+                if cross_pv {
+                    if let Some(ep) = mgr.proto_vertex(earlier_pv) {
+                        skip.extend_from_slice(ep.vertex_definitions());
+                    }
+                }
+                if mgr.growth_reaches_another(k, at, shared_tol, at, final_tol, Some(pv), &skip)?
                     || mgr.growth_reaches_another(
                         k,
                         survivor_before,
@@ -2567,7 +2620,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         target.point,
                         final_tol,
                         Some(pv),
-                        pv_vds,
+                        &skip,
                     )?
                 {
                     return Ok(false);
@@ -2575,15 +2628,14 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             }
         }
 
-        // A common edge is squeezed away, with any relation it has, only for a proto vertex
-        // that straddles a seam or has a bounded absorbed ball, and only when the whole of
-        // the edge (and any paired closed-loop edge on `shared`) lies within that distance of
-        // the shared vertex (a bounding box of its curve over its interval): it is then a
-        // piece of the one point, as a proto edge between two combined proto vertices is a
-        // self-loop dropped within its ends' reach. A longer edge between the two, or any
-        // common edge elsewhere, keeps them two vertices.
+        // A common edge is squeezed away, with any relation it has, only when the proto vertex
+        // straddles a seam, has a bounded absorbed ball, or two proto vertices already collapsed
+        // onto `shared` on the other operand, and only when the whole of the edge (and any paired
+        // closed-loop edge on `shared`) lies within that distance of `shared` (a bounding box of
+        // its curve over its interval). A longer edge between the two, or any common edge
+        // elsewhere, keeps them two vertices.
         let common = brep.vertex_common_edges(survivor, deleted)?;
-        if !common.is_empty() && !on_seam && absorbed_bound <= 0.0 {
+        if !common.is_empty() && !on_seam && absorbed_bound <= 0.0 && !cross_pv {
             return Ok(false);
         }
         let reach = max2(
@@ -2633,6 +2685,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             }
         }
         let deleted_edge = brep.brep_combine_coincident_vertices(k, body, survivor, deleted)?;
+        replaced_vertices.push((deleted, survivor));
         if let Some(e) = deleted_edge {
             deleted_edges.push(e);
             // (the squeezed edge has no other face of its own to keep: drop its mate)

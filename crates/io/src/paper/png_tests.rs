@@ -252,11 +252,11 @@ fn bands_change_nothing_and_the_bytes_repeat() {
     for colour in [PngColour::Grey, PngColour::BlackWhite, PngColour::Rgb, PngColour::Transparent] {
         let options = PngOptions { dpi: 300.0, colour };
         let (whole, once) = (&mut Vec::new(), Provider::default());
-        write(&prepared, options, &once, &mut *whole, usize::MAX).unwrap();
+        write(&prepared, options, Lines::default(), &once, &mut *whole, usize::MAX).unwrap();
         let width = read(whole).info.width as usize;
         for band_rows in [1, 3, 7] {
             let (rows, banded) = (&mut Vec::new(), Provider::default());
-            write(&prepared, options, &banded, &mut *rows, band_rows * width * 4).unwrap();
+            write(&prepared, options, Lines::default(), &banded, &mut *rows, band_rows * width * 4).unwrap();
             // The round caps' edges, like text's, may be one AA step off where a band cuts them.
             within_one_aa_step(rows, whole, colour, &format!("{colour:?}, {band_rows} rows a band"));
             assert_eq!(rows_asked(&banded), rows_asked(&once), "{colour:?}, {band_rows} rows a band: each picture row once");
@@ -291,7 +291,8 @@ fn a_watched_sheet_png_reports_its_rows_and_stops_when_cancelled() {
     let run = |after| {
         let watch = std::sync::Arc::new(Stop { reports: Default::default(), after });
         let mut out = Vec::new();
-        let written = solidcraft_kernel::watch::watching(watch.clone(), || write(&prepared, options, &NoPictures, &mut out, 3 * 200 * 4));
+        let written =
+            solidcraft_kernel::watch::watching(watch.clone(), || write(&prepared, options, Lines::default(), &NoPictures, &mut out, 3 * 200 * 4));
         let reports = watch.reports.lock().unwrap().clone();
         (written.map(|_| out), reports)
     };
@@ -470,8 +471,8 @@ fn black_and_white_dithers_pictures_and_keeps_lines_solid() {
     let options = PngOptions { dpi: 254.0, colour: PngColour::BlackWhite };
     let prepared = sheet.prepare().unwrap();
     let (whole, rows) = (&mut Vec::new(), &mut Vec::new());
-    let report = write(&prepared, options, &Provider::default(), &mut *whole, usize::MAX).unwrap();
-    write(&prepared, options, &Provider::default(), &mut *rows, 1).unwrap();
+    let report = write(&prepared, options, Lines::default(), &Provider::default(), &mut *whole, usize::MAX).unwrap();
+    write(&prepared, options, Lines::default(), &Provider::default(), &mut *rows, 1).unwrap();
     assert_eq!(whole, rows, "bands change nothing");
     assert!(report.dithered);
     let image = read(whole);
@@ -557,6 +558,40 @@ fn a_dashed_line_has_the_svgs_dashes_to_the_pixel() {
     assert!((last.1 - last.0 - 0.25).abs() < 1e-9, "{last:?}");
 }
 
+/// At 30.48 dpi there are 1.2 pixels/mm: the nominal 0.25 mm pen is only 0.3 px,
+/// but black and white paints it 1 px wide. Compensating only the nominal pen
+/// leaves 0.2 px gaps; compensating the painted pen retains the nominal 0.9 px.
+/// The line starts at x=3.2 px and is centred on row 6. Its intended gaps are
+/// [6.8+4.5k, 7.7+4.5k] px; every one contains a pixel centre away from its ends.
+#[test]
+fn a_black_and_white_pixel_floor_keeps_the_hidden_lines_paper_gaps() {
+    let (start, y) = (8.0 / 3.0, 55.0 / 12.0);
+    let sheet = scene(
+        p(45.0, 10.0),
+        vec![Item::Stroke {
+            path: vec![line(p(start, y), p(start + 37.5, y))],
+            closed: false,
+            width_mm: 0.25,
+            pattern: Some(Dashes { lengths_mm: vec![3.0, 0.75], phase_mm: 0.0 }),
+        }],
+    );
+    for dpi in [30.48, 254.0] {
+        let pixels_per_mm = dpi / 25.4;
+        let image = image(&sheet, PngOptions { dpi, colour: PngColour::BlackWhite });
+        let row = ((10.0 - y) * pixels_per_mm).floor() as usize;
+        for period in 0..10 {
+            let from = start + f64::from(period) * 3.75;
+            let ink = ((from + 1.5) * pixels_per_mm).floor() as usize;
+            // First pixel centre at or after the nominal gap's start. At the higher
+            // resolution use its middle, far from the round cap's raster boundary.
+            let gap =
+                if dpi < 100.0 { ((from + 3.0) * pixels_per_mm - 0.5).ceil() as usize } else { ((from + 3.375) * pixels_per_mm).floor() as usize };
+            assert_eq!(image.at(ink, row), [0], "{dpi} dpi, dash {period}");
+            assert_eq!(image.at(gap, row), [255], "{dpi} dpi, gap {period}");
+        }
+    }
+}
+
 /// A closed square's pattern runs round its corners and joins at its start: 6 mm dashes and 2 mm
 /// gaps round a 10 mm square from its lower-left corner, anticlockwise.
 #[test]
@@ -613,14 +648,14 @@ fn a_line_in_a_gap_draws_nothing_and_too_many_dashes_are_refused() {
         builder.finish().unwrap()
     };
     let pattern = |lengths: &[i64], phase| GridDashes { lengths: lengths.to_vec(), phase };
-    assert!(sheet.dash(&line(1.0), &pattern(&[1, 10], 2)).unwrap().is_none());
+    assert!(sheet.dash(&line(1.0), &pattern(&[1, 10], 2), 0.0).unwrap().is_none());
     assert_eq!(sheet.points, 0);
-    assert!(sheet.dash(&line(1.0), &pattern(&[1, 10], 0)).unwrap().is_some());
+    assert!(sheet.dash(&line(1.0), &pattern(&[1, 10], 0), 0.0).unwrap().is_some());
     assert!(sheet.points > 0);
-    let refused = sheet.dash(&line(3e6), &pattern(&[1, 1], 0)).unwrap_err();
+    let refused = sheet.dash(&line(3e6), &pattern(&[1, 1], 0), 0.0).unwrap_err();
     assert!(refused.to_string().contains("too many dashes"), "{refused}");
     sheet.points = MAX_POINTS - 3;
-    assert!(sheet.dash(&line(100.0), &pattern(&[1, 1], 0)).unwrap_err().to_string().contains("points"));
+    assert!(sheet.dash(&line(100.0), &pattern(&[1, 1], 0), 0.0).unwrap_err().to_string().contains("points"));
 }
 
 /// A 20 x 10 mm sheet of `runs` set in `fonts`; at 254 dpi a millimetre is 10 pixels.
@@ -672,7 +707,7 @@ fn made_up_run(origin: Vec2, scale: f64, count: usize) -> TextRun {
 /// A sheet's PNG file, drawn `band_bytes` at a time.
 fn drawn(scene: &Scene, options: PngOptions, band_bytes: usize) -> Vec<u8> {
     let mut out = Vec::new();
-    write(&scene.prepare().unwrap(), options, &NoPictures, &mut out, band_bytes).unwrap();
+    write(&scene.prepare().unwrap(), options, Lines::default(), &NoPictures, &mut out, band_bytes).unwrap();
     out
 }
 

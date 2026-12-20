@@ -1,10 +1,11 @@
-//! Welds: saved and undoable, with no timeline feature. Each weld that builds adds its beads to
-//! the model after every feature (`solidcraft_doc::weld_beads`).
+//! Welds: saved and undoable, with no timeline feature. Each weld that builds has its beads built
+//! after every feature, display only (`solidcraft_doc::weld_beads`): they are not bodies.
 use super::CommandSpec;
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
-    WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldExecutionClass, WeldExecutionClassParams, WeldSizeMeasured, WeldSizeUpToParams,
-    WeldStatusEntry, WeldStatusKind, WeldStatusParams, WeldStatuses, WeldSymbolPlaceParams, WeldSymbolPlaced,
+    WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldEditParams, WeldEdited, WeldExecutionClass, WeldExecutionClassParams,
+    WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusNote, WeldStatusParams, WeldStatuses, WeldSymbolPlaceParams,
+    WeldSymbolPlaced, WeldSymbolVisibility, WeldSymbolVisibilityParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -14,16 +15,21 @@ use solidcraft_doc::weld::{MAX_WELDS, WeldPick, WeldRecord, WeldSettings};
 use solidcraft_doc::weld_symbol_place::Placement;
 const CREATE: TypedContract<WeldCreateParams> = TypedContract::new();
 const DELETE: TypedContract<WeldDeleteParams> = TypedContract::new();
+const EDIT: TypedContract<WeldEditParams> = TypedContract::new();
 const EXECUTION_CLASS: TypedContract<WeldExecutionClassParams> = TypedContract::new();
 const SIZE_UP_TO: TypedContract<WeldSizeUpToParams> = TypedContract::new();
 const STATUS: TypedContract<WeldStatusParams> = TypedContract::new();
 const SYMBOL_PLACE: TypedContract<WeldSymbolPlaceParams> = TypedContract::new();
+const SYMBOL_VISIBILITY: TypedContract<WeldSymbolVisibilityParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.create", "Weld", crate::checked!("weld.create", create)).begins_edit()
         .at("WELDMENTS", "CREATE").icon("weld").contract(&CREATE).output(output_schema_for::<WeldCreated>)
-        .params("weld_type: fillet|butt|edge|plug|spot|seam|stud|surfacing|tack; size?: type-specific {a,z,z1,z2,h,s,d,w,t,l,e: length expr; n: positive integer}; picks?: grouped exact references; side?: arrow|other; process?: ISO 4063 text (135, 131-D, 522+15); position?: PA..PK; quality?: e.g. ISO 5817-C; wps?, tail_text?, filler?: text; treatment?: {preheat?, pwht?: text, low_hydrogen?: bool}; ndt?: {methods: {VT|PT|MT|UT|RT: extent %}, note?}; density?, overlap?: optional expressions; spans?: {count,length_mm,pitch_mm}; symbol_standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020; groove?, penetration?, root?, tack_mode?: names; root_gap?: length; add_fillet?: bool; ends?, spot_look?, reference_plane?: names; nugget_depth?: seam nugget depth, fraction of each sheet (0..1, default 0.5); symbol?: settings symbol → id, number"),
+        .params("weld_type: fillet|butt|edge|plug|spot|seam|stud|surfacing|tack; size?: type-specific {a,z,z1,z2,h,h2,s,d,w,t,l,e: length expr; n: positive integer}; face2?: a fillet's second half's face (flat|convex|concave) with different_halves; picks?: grouped exact references; side?: arrow|other; process?: ISO 4063 text (135, 131-D, 522+15); position?: PA..PK; quality?: e.g. ISO 5817-C; wps?, tail_text?, filler?: text; treatment?: {preheat?, pwht?: text, low_hydrogen?: bool}; ndt?: {methods: {VT|PT|MT|UT|RT: extent %}, note?}; density?, overlap?: optional expressions; spans?: {count,length_mm,pitch_mm}; symbol_standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020; groove?, penetration?, root?, tack_mode?: names; root_gap?: length; add_fillet?: bool; ends?, spot_look?, reference_plane?: names; nugget_depth?: seam nugget depth, fraction of each sheet (0..1, default 0.5); symbol?: settings symbol → id, number"),
     CommandSpec::new("weld.delete", "Delete Weld", crate::checked!("weld.delete", delete))
         .icon("delete").contract(&DELETE).output(output_schema_for::<WeldDeleted>).params("id: weld graphic identity → deleted"),
+    CommandSpec::new("weld.edit", "Edit Welds", crate::checked!("weld.edit", edit))
+        .icon("weld").contract(&EDIT).output(output_schema_for::<WeldEdited>)
+        .params("ids: weld identities (1..1000); set?: {process?, position?, quality?, wps?, filler?, tail_text?, ndt?} as weld.create takes them; clear?: names of those fields to remove → edited: ids. All welds or none, one undo step; a symbol built from a weld's settings follows them, one given its own stays"),
     CommandSpec::new("weld.execution_class", "Execution Class", crate::checked!("weld.execution_class", execution_class))
         .icon("weld").contract(&EXECUTION_CLASS).output(output_schema_for::<WeldExecutionClass>)
         .params("class?: EXC1|EXC2|EXC3|EXC4, sets the design's execution class to EN 1090-2; clear?: true removes it; neither: reads it → execution_class (null when none). The class is saved as given; nothing is derived from it"),
@@ -32,10 +38,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("weld: weld.create's parameters (its line picks name the joint; its sizes are not read); size: z|a|z1|z2 (fillet); target: an edge, face or fixed point (a vertex) pick → value_mm, measured once, nothing saved"),
     CommandSpec::new("weld.status", "Weld Status", crate::checked!("weld.status", status))
         .icon("weld").noundo().read_only().contract(&STATUS).output(output_schema_for::<WeldStatuses>)
-        .params("id?: one weld's identity (else every weld) → welds: [{id, number, status: built|no_longer_fits|lost|ambiguous|failed|suppressed, why?, size?, fits_mm?, part?, faces?}], each weld found again by its picks' names on the parts as they are now; nothing saved"),
+        .params("id?: one weld's identity (else every weld) → welds: [{id, number, status: built|no_longer_fits|lost|ambiguous|failed|suppressed, why?, notices?, size?, fits_mm?, part?, faces?, last_good_shape?: true when its bead on show is its last good shape, drawn in the error colour}], each weld found again by its picks' names on the parts as they are now; notices: a built weld's builder's words about it (a gap bridged, a leg cut short); nothing saved"),
     CommandSpec::new("weld.symbol.place", "Move Weld Symbol", crate::checked!("weld.symbol.place", symbol_place))
         .icon("move").contract(&SYMBOL_PLACE).output(output_schema_for::<WeldSymbolPlaced>)
         .params("id: weld graphic identity; offset?: [x,y,z] mm, the symbol's elbow from its arrow in the weld's frame (along the run, toward the leader's side, across both), moving with the parts; along?: 0..1, where the arrow lands along the run; reset?: bool, back to the default place first → id, offset?, along?"),
+    CommandSpec::new("weld.symbol.visibility", "Show or Hide Weld Symbols", crate::checked!("weld.symbol.visibility", symbol_visibility))
+        .icon("eye").contract(&SYMBOL_VISIBILITY).output(output_schema_for::<WeldSymbolVisibility>)
+        .params("ids: [weld graphic identity], 1..10000, each once; visible: bool → changed: [ids whose symbol changed], visible; each weld's symbol in the 3D view on its own, beside the Weld Symbols kind's eye that shows or hides them all; one undo step, none when nothing changes"),
 ];
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "weld.create";
@@ -135,13 +144,29 @@ pub(crate) fn statuses_of(s: &Session, mut doc: solidcraft_doc::Document, cmd: &
                 number: format!("W{number}"),
                 status: WeldStatusKind::Built,
                 why: None,
+                notices: Vec::new(),
                 size: None,
                 fits_mm: None,
                 part: None,
                 faces: Vec::new(),
+                notes: Vec::new(),
+                last_good_shape: false,
             };
+            entry.last_good_shape = !matches!(w.status, WeldStatus::Built) && s.model.weld_shows_last_good(w.id);
             match w.status {
-                WeldStatus::Built => {}
+                WeldStatus::Built => {
+                    let notices = w.built.map(|b| b.notices).unwrap_or_default();
+                    entry.notices = notices.iter().map(ToString::to_string).collect();
+                    entry.notes = notices
+                        .iter()
+                        .filter_map(solidcraft_doc::weld_build::WeldNotice::told)
+                        .map(|t| WeldStatusNote {
+                            code: t.code.to_owned(),
+                            values: t.values.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+                            words: t.words.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+                        })
+                        .collect();
+                }
                 WeldStatus::NoLongerFits { why, size, fits } => {
                     (entry.status, entry.why, entry.size, entry.fits_mm) =
                         (WeldStatusKind::NoLongerFits, Some(why), Some(size.to_owned()), Some(fits));
@@ -266,7 +291,67 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let params: WeldDeleteParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let index = s.doc.welds.iter().position(|w| w.id == params.id).ok_or_else(|| bad(CMD, "weld graphic does not exist"))?;
     let record = s.doc_mut().welds.remove(index);
+    // The deleted weld's id leaves the hidden list, as a deleted joint's does.
+    s.visibility.hidden_weld_symbols.retain(|h| *h != record.id);
     serde_json::to_value(WeldDeleted { deleted: record.id, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
+}
+/// The manufacturing data fields [`edit`] sets or clears on several welds at once.
+const EDITABLE: &[&str] = &["process", "position", "quality", "wps", "filler", "tail_text", "ndt"];
+/// Edit the manufacturing data of several welds at once (#24180 W65): every weld or none, in one
+/// undo step. Each weld's settings are checked as weld.create checks them. A symbol that was built
+/// from the weld's settings is built again from the new ones; one the weld was given stays.
+fn edit(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "weld.edit";
+    let params: WeldEditParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    if params.ids.is_empty() || params.ids.len() > MAX_WELDS {
+        return Err(bad(CMD, "ids must name 1 to 1000 welds"));
+    }
+    let set = params.set.unwrap_or_default();
+    let unknown = set.keys().chain(params.clear.iter()).find(|k| !EDITABLE.contains(&k.as_str()));
+    if let Some(key) = unknown {
+        return Err(bad(CMD, format!("`{key}` cannot be edited here; editable: {}", EDITABLE.join(", "))));
+    }
+    if let Some(key) = params.clear.iter().find(|k| set.contains_key(k.as_str())) {
+        return Err(bad(CMD, format!("`{key}` is both set and cleared")));
+    }
+    if set.is_empty() && params.clear.is_empty() {
+        return Err(bad(CMD, "give set or clear"));
+    }
+    let mut edited: Vec<(usize, WeldSettings, Option<solidcraft_feature_weld::symbol_drawing::Weld>)> = Vec::new();
+    for (n, id) in params.ids.iter().enumerate() {
+        if params.ids[..n].contains(id) {
+            return Err(bad(CMD, format!("weld {id} is given twice")));
+        }
+        let index = s.doc.welds.iter().position(|w| w.id == *id).ok_or_else(|| bad(CMD, format!("weld {id} does not exist")))?;
+        let record = &s.doc.welds[index];
+        let mut raw = serde_json::to_value(&record.settings).map_err(|e| bad(CMD, e.to_string()))?;
+        let fields = raw.as_object_mut().ok_or_else(|| bad(CMD, "weld settings are not an object"))?;
+        for key in &params.clear {
+            fields.remove(key);
+        }
+        for (key, value) in &set {
+            if value.is_null() {
+                fields.remove(key);
+            } else {
+                fields.insert(key.clone(), value.clone());
+            }
+        }
+        let name = record.name();
+        let settings: WeldSettings = serde_json::from_value(raw).map_err(|e| bad(CMD, format!("{name}: {e}")))?;
+        settings.validate().map_err(|e| bad(CMD, format!("{name}: {e}")))?;
+        let built = record.symbol.is_some() && record.symbol == record.settings.symbol().ok();
+        let symbol = if built { settings.symbol().ok() } else { record.symbol.clone() };
+        edited.push((index, settings, symbol));
+    }
+    let changed: Vec<_> = edited.into_iter().filter(|(i, settings, _)| s.doc.welds[*i].settings != *settings).collect();
+    if !changed.is_empty() {
+        let doc = s.doc_mut();
+        for (index, settings, symbol) in changed {
+            doc.welds[index].settings = settings;
+            doc.welds[index].symbol = symbol;
+        }
+    }
+    serde_json::to_value(WeldEdited { edited: params.ids, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 /// The design's execution class to EN 1090-2 (#24180 W43): set, cleared or read. Setting the class
 /// it already has changes nothing (no undo step).
@@ -305,4 +390,52 @@ fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
     }
     serde_json::to_value(WeldSymbolPlaced { id: params.id, offset: place.offset, along: place.along, param_warnings: Vec::new() })
         .map_err(|e| bad(CMD, e.to_string()))
+}
+
+/// Most welds one call shows or hides.
+const MAX_VISIBILITY_IDS: usize = 10_000;
+fn symbol_visibility(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "weld.symbol.visibility";
+    let params: WeldSymbolVisibilityParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    if params.ids.is_empty() || params.ids.len() > MAX_VISIBILITY_IDS {
+        return Err(bad(CMD, format!("`ids` must list 1..{MAX_VISIBILITY_IDS} welds")));
+    }
+    let mut ids: Vec<u64> = Vec::with_capacity(params.ids.len());
+    // The ids and the hidden list go into sets once, so the checks stay flat for many ids (#29397).
+    let mut seen: std::collections::HashSet<u64> = std::collections::HashSet::with_capacity(params.ids.len());
+    for id in &params.ids {
+        if !s.doc.welds.iter().any(|w| w.id == *id) {
+            return Err(bad(CMD, format!("weld graphic {id} does not exist")));
+        }
+        if !seen.insert(*id) {
+            return Err(bad(CMD, format!("weld graphic {id} is listed twice")));
+        }
+        ids.push(*id);
+    }
+    // Hidden symbols live in the design's visibility list, as hidden joints do (`browser.visibility`):
+    // saved with the design, undone as a step of its own, and the welds themselves are untouched.
+    let list = &mut s.visibility.hidden_weld_symbols;
+    let mut changed = Vec::new();
+    if params.visible {
+        // Asking for the state it already has leaves the list exactly as it was: no reordering,
+        // so a redundant show is no change at all (no undo step, no unsaved changes).
+        let asked: std::collections::HashSet<u64> = seen.iter().copied().collect();
+        list.retain(|id| {
+            if asked.contains(id) {
+                changed.push(*id);
+                false
+            } else {
+                true
+            }
+        });
+    } else {
+        let mut hidden: std::collections::HashSet<u64> = list.iter().copied().collect();
+        for id in &ids {
+            if hidden.insert(*id) {
+                list.push(*id);
+                changed.push(*id);
+            }
+        }
+    }
+    serde_json::to_value(WeldSymbolVisibility { changed, visible: params.visible, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }

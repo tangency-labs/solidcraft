@@ -294,6 +294,12 @@ struct Out {
     warnings: Vec<CurveWarning>,
     /// The texts marked as fields: each one's place in `g` and its field's name.
     fields: Vec<(usize, String)>,
+    /// Whether a text marked as a field is kept with no characters, as a template's blank to fill
+    /// in: only [`read_svg_with_fields`] keeps one; any other reading draws no empty text.
+    keep_empty_fields: bool,
+    /// The `text` elements with characters after their first run, which are not read: the text is
+    /// what comes before the first element in it, or else what that element holds.
+    unread_runs: usize,
 }
 
 /// A cubic of an imported drawing that is kept as drawn although SolidCraft's curve check
@@ -390,16 +396,25 @@ impl Out {
         let (a, c, b) = (t.apply(a), t.apply(c), t.apply(b));
         if (b - a).cross(c - a).abs() < 1e-12 { self.push(Geom2::Line(a, b)) } else { self.push(Geom2::Conic { a, apex: c, b, rho: 0.5 }) }
     }
+    /// Counts `piece`, read in a `text` element whose text has already ended (`after` says so), as
+    /// a run that is not read: once for the element, and only when it has something to draw.
+    fn unread(&mut self, after: &mut Option<usize>, piece: &str) {
+        if after.is_some() && !piece.trim().is_empty() {
+            self.unread_runs = self.unread_runs.saturating_add(1);
+            *after = None;
+        }
+    }
     /// The characters of a `text` element, drawn at `at` in its font size `h`: nothing when it
     /// has none. A text marked as a field is recorded under the field's name.
     fn text(&mut self, characters: &str, (t, at, h, field): (Tf, Vec2, f64, Option<String>)) -> Result<()> {
         let text = characters.trim();
-        if text.is_empty() {
+        if text.is_empty() && !(self.keep_empty_fields && field.is_some()) {
             return Ok(());
         }
-        // Text keeps its upright height: under a stretch (`preserveAspectRatio="none"`), the
-        // scale along its up direction.
-        let k = t.uniform().unwrap_or_else(|| t.vec(Vec2::Y).len());
+        // Text keeps its upright height: under a stretch (`preserveAspectRatio="none"`) or a
+        // skew, the scale square to the baseline.
+        let k =
+            t.uniform().unwrap_or_else(|| cad_geom::sketch::width_across(Vec2::ZERO, Vec2::from_angle(t.vec(Vec2::X).angle()), t.vec(Vec2::Y)).abs());
         self.push(Geom2::Text { text: text.to_string(), at: t.apply(at), height: h * 0.7 * k, angle: t.vec(Vec2::X).angle() })?;
         if let Some(field) = field {
             self.fields.push((self.g.len() - 1, field));
@@ -890,6 +905,9 @@ impl SvgReader<'_> {
         // has ended when the reading is back at that depth.
         let mut text_run = TextRun::default();
         let mut text_depth = 0;
+        // While inside a `text` element whose text has ended before the element did: how deep the
+        // element stands. Characters read there are counted once as an unread run.
+        let mut after_text: Option<usize> = None;
         // The depth of the element whose contents are not drawn (#11039), while inside one.
         let mut skip_from: Option<usize> = None;
         // The nested `svg` elements that are open: how deep each stands, and the viewport to go
@@ -904,6 +922,9 @@ impl SvgReader<'_> {
                 Event::Empty(e) => (Some(e.clone()), true),
                 Event::End(_) => {
                     stack.pop();
+                    if after_text.is_some_and(|d| stack.len() <= d) {
+                        after_text = None;
+                    }
                     if skip_from.is_some_and(|d| stack.len() <= d) {
                         skip_from = None;
                     }
@@ -920,6 +941,9 @@ impl SvgReader<'_> {
                     {
                         self.out.text(&text_run.characters, place)?;
                         text_run = TextRun::default();
+                        if stack.len() > text_depth {
+                            after_text = Some(text_depth);
+                        }
                     }
                     buf.clear();
                     continue;
@@ -930,21 +954,26 @@ impl SvgReader<'_> {
                 Event::Text(tx) => {
                     if pending_text.is_some() && skip_from.is_none() {
                         text_run.add(&String::from_utf8_lossy(tx.as_ref()));
+                    } else if skip_from.is_none() {
+                        self.out.unread(&mut after_text, &String::from_utf8_lossy(tx.as_ref()));
                     }
                     (None, false)
                 }
                 Event::CData(tx) => {
                     if pending_text.is_some() && skip_from.is_none() {
                         text_run.add(&String::from_utf8_lossy(tx.as_ref()));
+                    } else if skip_from.is_none() {
+                        self.out.unread(&mut after_text, &String::from_utf8_lossy(tx.as_ref()));
                     }
                     (None, false)
                 }
                 Event::GeneralRef(r) => {
-                    if pending_text.is_some()
-                        && skip_from.is_none()
+                    if skip_from.is_none()
                         && let Some(ch) = reference_char(r)
                     {
-                        text_run.add(ch.encode_utf8(&mut [0; 4]));
+                        let mut bytes = [0; 4];
+                        let piece = ch.encode_utf8(&mut bytes);
+                        if pending_text.is_some() { text_run.add(piece) } else { self.out.unread(&mut after_text, piece) }
                     }
                     (None, false)
                 }
@@ -962,6 +991,7 @@ impl SvgReader<'_> {
             {
                 self.out.text(&text_run.characters, place)?;
                 text_run = TextRun::default();
+                after_text = Some(text_depth);
             }
             let a = attrs(&e);
             let parent = stack.last().copied().or(root).unwrap_or(base);
@@ -1085,11 +1115,12 @@ impl SvgReader<'_> {
                 }
                 "text" => {
                     let size = attr(&a, "font-size").and_then(|v| user_units(v, self.px_mm)).unwrap_or(16.0);
+                    // The first of these names that is not blank.
                     let field = ["data-field", "editable", "EditableText"]
                         .iter()
-                        .find_map(|key| attr(&a, key))
+                        .filter_map(|key| attr(&a, key))
                         .map(|name| name.trim().chars().take(MAX_FIELD_CHARS).collect::<String>())
-                        .filter(|name| !name.is_empty());
+                        .find(|name| !name.is_empty());
                     pending_text = Some((tf, Vec2::new(l.x("x"), l.y("y")), size, field));
                 }
                 "use" => {
@@ -1121,8 +1152,10 @@ impl SvgReader<'_> {
                 // none, and is not left waiting for the text of another element.
                 text_run = TextRun::default();
                 text_depth = stack.len();
-                if empty {
-                    pending_text = None;
+                // An element with no contents has no characters: only a template's blank field
+                // is kept from one.
+                if empty && let Some(place) = pending_text.take() {
+                    self.out.text("", place)?;
                 }
             }
             if !empty {
@@ -1186,23 +1219,25 @@ pub fn read_svg_drawing(text: &str) -> Result<SvgDrawing> {
 /// `dpi` dots per inch instead of the 96 of CSS: a file drawn at 72 dpi then comes in at the size
 /// it was drawn at (#20240). Lengths with their own unit (`mm`, `in`, `pt`…) keep it.
 pub fn read_svg_drawing_at(text: &str, dpi: f64) -> Result<SvgDrawing> {
-    let out = read_svg_out(text, dpi)?;
+    let out = read_svg_out(text, dpi, false)?;
     Ok(SvgDrawing { geometry: out.g, warnings: out.warnings })
 }
 
 /// [`read_svg`], with the texts a template marks as fields that fill in: each one's place in the
 /// geometry and its field's name, from a `data-field` attribute or FreeCAD's documented
 /// `freecad:editable` (`freecad:EditableText` in older files) on the `text` element.
-pub fn read_svg_with_fields(text: &str) -> Result<(Vec<Geom2>, Vec<(usize, String)>)> {
-    let out = read_svg_out(text, SVG_DEFAULT_DPI)?;
-    Ok((out.g, out.fields))
+/// A field with no characters is kept, as a text with none, so that it can be filled in. Also
+/// answers how many texts had characters after their first run, which are not read.
+pub fn read_svg_with_fields(text: &str) -> Result<(Vec<Geom2>, Vec<(usize, String)>, usize)> {
+    let out = read_svg_out(text, SVG_DEFAULT_DPI, true)?;
+    Ok((out.g, out.fields, out.unread_runs))
 }
 
 /// The most characters of a field's name a template's text keeps.
 const MAX_FIELD_CHARS: usize = 64;
 
 /// Read an SVG document at `dpi`: its geometry, the warnings about its curves and the texts marked as fields.
-fn read_svg_out(text: &str, dpi: f64) -> Result<Out> {
+fn read_svg_out(text: &str, dpi: f64, keep_empty_fields: bool) -> Result<Out> {
     if text.len() > MAX_DRAWING_BYTES {
         return Err(IoError::Invalid("the SVG file is too large".into()));
     }
@@ -1211,7 +1246,7 @@ fn read_svg_out(text: &str, dpi: f64) -> Result<Out> {
         px_mm: px_mm_at(dpi),
         ids: HashMap::new(),
         indexed: false,
-        out: Out { g: Vec::new(), warnings: Vec::new(), fields: Vec::new() },
+        out: Out { g: Vec::new(), warnings: Vec::new(), fields: Vec::new(), keep_empty_fields, unread_runs: 0 },
         chain: Vec::new(),
         work: 0,
         use_bytes: 0,
@@ -1754,6 +1789,21 @@ mod tests {
         assert!(matches!(&g[..], [Geom2::Text { text, at, .. }] if text == ">" && at.dist(Vec2::new(2.0, -3.0)) < 1e-9), "{g:?}");
     }
 
+    /// A template's field is named by the first of its attributes that is not blank, a blank field is
+    /// kept to fill in, and the texts with characters after their first run are counted. Any other
+    /// reading draws no empty text.
+    #[test]
+    fn a_templates_fields_keep_blanks_and_count_unread_runs() {
+        let doc = |body: &str| format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:freecad="f">{body}</svg>"#);
+        let body = r#"<text x="0" y="0" data-field=" " freecad:editable="title">T</text><text x="0" y="5" data-field="project"/><text x="0" y="9" data-field="date"></text><text x="0" y="12">ACME <tspan>LTD</tspan></text><text x="0" y="15"><tspan>A</tspan><tspan>B</tspan></text><text x="0" y="18"><tspan display="none">x</tspan>one</text><text x="0" y="21">C<tspan>&amp;</tspan></text><text x="0" y="24">D<tspan>&#x20;</tspan></text>"#;
+        let (g, fields, unread) = read_svg_with_fields(&doc(body)).unwrap();
+        let texts: Vec<&str> = g.iter().filter_map(|g| if let Geom2::Text { text, .. } = g { Some(text.as_str()) } else { None }).collect();
+        assert_eq!(texts, ["T", "", "", "ACME", "A", "one", "C", "D"]);
+        assert_eq!(fields.iter().map(|(at, name)| (*at, name.as_str())).collect::<Vec<_>>(), [(0, "title"), (1, "project"), (2, "date")]);
+        assert_eq!(unread, 3, "a reference counts as characters do, and one that stands for space does not");
+        assert!(read_svg(&doc(r#"<text x="0" y="5" data-field="project"/><text data-field="date"></text>"#)).unwrap().is_empty());
+    }
+
     /// #15538: a file that draws its shapes through a reference (a `use` element pointing at a
     /// shape in `defs`, as Silhouette Studio exports it) draws them, so they are imported, where
     /// the reference stands; a shape the file only defines is still not imported (#11039).
@@ -1982,6 +2032,24 @@ mod tests {
     /// SVG 1.1, 7.8: a nested `svg` or a `symbol` fits its `viewBox` to its box as its
     /// `preserveAspectRatio` says: `none` stretches it, `meet` fits it inside, `slice` covers the
     /// box, each aligned at the start, the middle or the end along x and y.
+    /// A skew slants a text's up direction without raising its letters: the height is measured
+    /// square to the baseline.
+    #[test]
+    fn skewed_text_keeps_its_height_above_the_baseline() {
+        // The last is a baseline far shorter than any tolerance on a length.
+        for transform in ["", "skewX(45)", "matrix(1e-10 0 0 1 0 0)"] {
+            let g = read_svg(&format!(
+                r#"<svg width="10mm" height="10mm" viewBox="0 0 10 10"><text x="1" y="5" font-size="1" transform="{transform}">A</text></svg>"#
+            ))
+            .unwrap();
+            let height = match g.as_slice() {
+                [Geom2::Text { height, .. }] => *height,
+                other => panic!("{transform}: expected one text, got {other:?}"),
+            };
+            assert!((height - 0.7).abs() < 1e-9, "{transform}: {height}");
+        }
+    }
+
     #[test]
     fn a_viewbox_is_fitted_to_its_box_as_preserve_aspect_ratio_says() {
         // A user unit of the outer drawing is a millimetre; y is flipped.
@@ -2090,7 +2158,7 @@ mod tests {
                 px_mm: PX_MM,
                 ids: ids.clone(),
                 indexed: true,
-                out: Out { g: Vec::new(), warnings: Vec::new(), fields: Vec::new() },
+                out: Out { g: Vec::new(), warnings: Vec::new(), fields: Vec::new(), keep_empty_fields: false, unread_runs: 0 },
                 chain: Vec::new(),
                 work: 0,
                 use_bytes: initial,
