@@ -2431,11 +2431,23 @@ fn intersect_saved_as_chords_redrawn_as_one_ellipse_reports_the_constraint_on_a_
     let on_chord = sk.add_point(mid, None).unwrap();
     let held = sk.add_constraint(ConstraintKind::PointOnCurve { p: on_chord, c: first }, None).unwrap();
 
+    let CurveKind::Line { a: p, b: q } = sk.curves[first].kind else { panic!("saved chord") };
+    // The dimension measures the chord between two analytically defined ellipse points,
+    // rather than taking a measurement reported by a particular tessellator.
+    let length = at(0).dist(at(1));
+    let dimension = sk.add_constraint(ConstraintKind::Distance { p, q, value: length }, None).unwrap();
+    let saved = serde_json::to_string(&sk).unwrap();
+    let mut sk: Sketch = serde_json::from_str(&saved).unwrap();
+    assert!(sk.constraints.iter().any(|k| k.id == dimension));
+
     let ellipse = [LinkGeom::Ellipse { c, major: Vec2::new(c.x + a, c.y), minor: b }];
     let update = sk.update_link_detail(&link, &ellipse).unwrap();
     assert!(update.rebuilt);
-    assert_eq!(update.dropped, vec![held.clone()], "the constraint on the chord goes and is reported");
+    assert_eq!(update.dropped.len(), 2, "both chord constraints are reported: {:?}", update.dropped);
+    assert!(update.dropped.contains(&held));
+    assert!(update.dropped.contains(&dimension));
     assert!(!sk.constraints.iter().any(|k| k.id == held));
+    assert!(!sk.constraints.iter().any(|k| k.id == dimension));
     let curves = sk.link_curves(&link);
     assert_eq!(curves.len(), 1);
     assert!(matches!(sk.curves[curves[0]].kind, CurveKind::Ellipse { .. }));

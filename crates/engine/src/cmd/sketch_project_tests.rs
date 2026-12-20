@@ -870,6 +870,47 @@ fn intersect_cuts_a_body_with_the_sketch_plane() {
     assert_eq!(si["profiles"].as_array().unwrap().len(), 1);
 }
 
+/// Four vertical R5 rounds leave four straight sides and four quarter circles at z = 5.
+/// Resolving all record faces together exercises the batched multi-face Intersect path.
+#[test]
+fn intersect_multiple_faces_of_a_filleted_box_keeps_the_exact_rounds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10}));
+    run(&mut s, "solid.fillet", json!({"edges":[[0,0,5],[40,0,5],[40,30,5],[0,30,5]],"radius":5}));
+    let state = s.model.state();
+    let body = &state.bodies[0];
+    let indices: Vec<_> = (0..body.body.face_count()).collect();
+    let plane = cad_values::Plane { origin: Vec3::new(0., 0., 5.), ..cad_values::Plane::XY };
+    let resolved = solidcraft_doc::project::resolve_face_indices(
+        &state,
+        &plane,
+        solidcraft_sketch::LinkKind::Intersect,
+        &body.name,
+        &indices,
+        &Default::default(),
+        None,
+        false,
+    )
+    .unwrap();
+    assert_eq!(resolved.section_mesh_faces, 0);
+    assert_eq!(resolved.geom.len(), 8, "{:?}", resolved.geom);
+    let mut rounds = 0;
+    for piece in resolved.geom {
+        match piece {
+            solidcraft_sketch::LinkGeom::Line(..) => {}
+            solidcraft_sketch::LinkGeom::Arc { c, a, b } => {
+                rounds += 1;
+                assert!((a.dist(c) - 5.).abs() < 1e-8);
+                assert!((b.dist(c) - 5.).abs() < 1e-8);
+                assert!([5., 35.].iter().any(|x| (c.x - x).abs() < 1e-8));
+                assert!([5., 25.].iter().any(|y| (c.y - y).abs() < 1e-8));
+            }
+            other => panic!("unexpected section {other:?}"),
+        }
+    }
+    assert_eq!(rounds, 4);
+}
+
 /// #29763: Sketch Intersect of a whole turned body through its axis must place the lines on the
 /// exact cylindrical and planar faces rather than display-mesh chords, even when the plane falls
 /// between mesh meridians, and still fall back to the mesh for faces without an exact axial
@@ -8124,4 +8165,52 @@ fn offset_curve_from_an_imported_ellipse_rim_lies_its_distance_away() {
         "OFFSET-RESULT {}",
         serde_json::json!({"found": found, "curves": r.curves, "edge_at": [e.x, e.y, e.z], "deviation": r.deviation, "clipped": r.clipped})
     );
+}
+
+/// The three fit-point sections supplied by @thocsmith. Endpoint expectations come from
+/// crossing the source profiles with z = 15, independently of the loft's section curves.
+#[test]
+fn intersect_freeform_hull_by_face_and_body_reaches_its_source_profiles() {
+    for face_pick in [false, true] {
+        let mut s = Session::default();
+        let mut profiles = Vec::new();
+        for (name, x, points) in [
+            ("S0", 0, [[-20, 30], [-15, 8], [0, 0], [15, 8], [20, 30]]),
+            ("S1", 60, [[-30, 30], [-26, 6], [0, -4], [26, 6], [30, 30]]),
+            ("S2", 120, [[-18, 30], [-12, 12], [0, 6], [12, 12], [18, 30]]),
+        ] {
+            let id = run(&mut s, "sketch.create", json!({"plane":"YZ", "name":name, "offset":x}))["sketch"].as_u64().unwrap();
+            run(&mut s, "sketch.spline.fit_point", json!({"points":points}));
+            run(&mut s, "sketch.finish", json!({}));
+            profiles.push(id);
+        }
+        run(&mut s, "surface.loft", json!({"sections":[
+            {"sketch":"S0","curves":["s1"]}, {"sketch":"S1","curves":["s1"]}, {"sketch":"S2","curves":["s1"]}
+        ], "name":"Hull", "body_name":"Hull"}));
+        let id = run(&mut s, "sketch.create", json!({"plane":"XY", "name":"WL", "offset":15}))["sketch"].as_u64().unwrap();
+        let reference = if face_pick { json!({"face":[60,27.2,15], "body":"Hull"}) } else { json!({"body":"Hull"}) };
+        run(&mut s, "sketch.intersect", json!({"refs":[reference]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let state = s.model.state();
+        let section = &state.sketch(id).unwrap().sketch;
+        assert_eq!(section.curves.len(), 2);
+        assert!(section.links.iter().all(|l| !l.lost));
+        for (profile, x) in [(profiles[0], 0.), (profiles[2], 120.)] {
+            let source = state.sketch(profile).unwrap();
+            // Linear interpolation on the source's display polyline bounds this independent
+            // endpoint check to its chord accuracy; no measured section values are fixtures.
+            let polyline = source.sketch.polyline(0);
+            let crossings: Vec<_> = polyline.windows(2).filter_map(|w| {
+                let (a, b) = (w[0], w[1]);
+                if (a.y - 15.) * (b.y - 15.) > 0. || a.y == b.y { return None; }
+                Some(a.x + (b.x - a.x) * (15. - a.y) / (b.y - a.y))
+            }).collect();
+            assert_eq!(crossings.len(), 2);
+            for y in crossings {
+                let found = section.curves.iter().filter_map(|c| c.kind.ends()).flat_map(|(a,b)| [section.points[a].pos, section.points[b].pos])
+                    .any(|p| (p.x - x).abs() < 1e-5 && (p.y - y).abs() < 0.02);
+                assert!(found, "missing endpoint at x={x}, y={y}");
+            }
+        }
+    }
 }

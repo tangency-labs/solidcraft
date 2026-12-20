@@ -5536,7 +5536,7 @@ fn exact_face_sections(body: &crate::ModelBody, plane: &Plane, faces: &[u32]) ->
     }
     let mut out = Vec::with_capacity(faces.len());
     for face in faces {
-        out.push(axial_section(body, plane, *face)?);
+        out.push(axial_section(body, plane, *face).ok().flatten());
     }
     if out.iter().all(Option::is_some) {
         return Ok(out);
@@ -5597,9 +5597,9 @@ fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> s
     let mut remaining = Vec::new();
     for index in 0..body.body.face_count() {
         let face = u32::try_from(index).map_err(|_| DocError::Invalid("face index exceeds format bounds".into()))?;
-        match revolved_section(body, plane, face)? {
+        match revolved_section(body, plane, face).ok().flatten() {
             Some(pieces) => revolved.extend(pieces),
-            None => match axial_section(body, plane, face)? {
+            None => match axial_section(body, plane, face).ok().flatten() {
                 Some(pieces) => others.extend(pieces),
                 None => remaining.push(index),
             },
