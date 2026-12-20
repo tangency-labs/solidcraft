@@ -31130,6 +31130,48 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
     assert_eq!(volume(&b), before, "cancelled, yet changed");
 }
 
+/// Asserts that `members` form a single connected closed cycle of at least two edges on `part`.
+fn assert_closed_edge_loop(part: &Body, members: &[usize], ctx: &str) {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    assert!(
+        members.len() >= 2,
+        "{ctx}: expected a closed chain of at least 2 edges, got {members:?}"
+    );
+    let (_k, brep) = kernel_copy(part);
+    let edges = brep.edge_list();
+    let mut adj: BTreeMap<u32, Vec<u32>> = BTreeMap::new();
+    for &idx in members {
+        let e = edges[idx];
+        let v0 = edge::start_vertex(&brep, e).unwrap().unwrap().index();
+        let v1 = edge::end_vertex(&brep, e).unwrap().unwrap().index();
+        assert_ne!(v0, v1, "{ctx}: edge {idx} is a self-loop");
+        adj.entry(v0).or_default().push(v1);
+        adj.entry(v1).or_default().push(v0);
+    }
+    assert!(
+        adj.values().all(|nbrs| nbrs.len() == 2),
+        "{ctx}: expected every vertex in {members:?} to have degree 2, got {adj:?}"
+    );
+    let start = *adj.keys().next().unwrap();
+    let mut visited = BTreeSet::new();
+    let mut stack = vec![start];
+    while let Some(v) = stack.pop() {
+        if visited.insert(v) {
+            for &nxt in &adj[&v] {
+                if !visited.contains(&nxt) {
+                    stack.push(nxt);
+                }
+            }
+        }
+    }
+    assert_eq!(
+        visited.len(),
+        adj.len(),
+        "{ctx}: chain {members:?} is not a single connected cycle ({adj:?})"
+    );
+}
+
 /// A concave R40 vertical wall meeting an R70 horizontal cylinder dome, rounded at R6, forms a
 /// double-curved NURBS blend tangent to the dome along x = 0, z = 30. A horizontal R13 cylinder
 /// boss along -Y whose top generatrix meets that NURBS blend within B-rep tolerance (perturbed by
@@ -31200,6 +31242,7 @@ fn a_closed_tangent_chain_pinching_on_a_nurbs_blend_builds() {
         let part = exact_base.copy().unwrap();
         let seed = nearest_edge(&part, [13.0, -14.17, 17.0]);
         let chain = tangent_chain(&part, None, &[seed], &[], 10.0_f64.to_radians()).unwrap();
+        assert_closed_edge_loop(&part, &chain.members, &format!("exact r = {r}"));
         let radii = vec![r; chain.members.len()];
         blend(
             &part,
@@ -31219,10 +31262,7 @@ fn a_closed_tangent_chain_pinching_on_a_nurbs_blend_builds() {
         let part = base.copy().unwrap();
         let seed = nearest_edge(&part, [13.0, -14.17, 17.0]);
         let chain = tangent_chain(&part, None, &[seed], &[], 10.0_f64.to_radians()).unwrap();
-        assert!(
-            chain.members.len() >= 2,
-            "r = {r}: expected closed chain, got {chain:?}"
-        );
+        assert_closed_edge_loop(&part, &chain.members, &format!("perturbed r = {r}"));
         let radii = vec![r; chain.members.len()];
         let made = blend(
             &part,
@@ -31298,6 +31338,7 @@ fn a_tangent_pinch_across_a_slightly_off_normal_smooth_edge_builds() {
         let part = exact_base.copy().unwrap();
         let seed = nearest_edge(&part, [13.0, -12.0, 17.0]);
         let chain = tangent_chain(&part, None, &[seed], &[], 10.0_f64.to_radians()).unwrap();
+        assert_closed_edge_loop(&part, &chain.members, &format!("untilted r = {r}"));
         let radii = vec![r; chain.members.len()];
         blend(
             &part,
@@ -31317,10 +31358,7 @@ fn a_tangent_pinch_across_a_slightly_off_normal_smooth_edge_builds() {
         let part = base.copy().unwrap();
         let seed = nearest_edge(&part, [13.0, -12.0, 17.0]);
         let chain = tangent_chain(&part, None, &[seed], &[], 10.0_f64.to_radians()).unwrap();
-        assert!(
-            chain.members.len() >= 2,
-            "r = {r}: expected closed chain, got {chain:?}"
-        );
+        assert_closed_edge_loop(&part, &chain.members, &format!("tilted r = {r}"));
         let radii = vec![r; chain.members.len()];
         let made = blend(
             &part,

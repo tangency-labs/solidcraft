@@ -4517,7 +4517,9 @@ fn c6_compute_point_values(
                     let mut s_try = try_step;
                     let mut cand = TsectPnt::new();
                     let mut cand_flags = StepSolveFlags::default();
-                    step_solve(
+                    // Optional probes must not abort before remaining steps or the backward solve
+                    // run; only unported/cancellation errors propagate.
+                    match step_solve(
                         ops,
                         k,
                         brep.as_deref_mut(),
@@ -4527,18 +4529,30 @@ fn c6_compute_point_values(
                         uv_domain2,
                         &mut cand_flags,
                         &mut cand,
-                    )?;
-                    if cand_flags.found_answer {
-                        let p0 = offset_evaluate_point(k, ops, 0, cand.uv_pos(SrfIndex::First))?;
-                        let p1 = offset_evaluate_point(k, ops, 1, cand.uv_pos(SrfIndex::Second))?;
-                        if on_branch(Some((p0, p1)), s_try) {
-                            step = s_try;
-                            step_forw = cand;
-                            flags = cand_flags;
-                            found_forw = true;
-                            forw_pts = Some((p0, p1));
-                            break;
+                    ) {
+                        Ok(()) if cand_flags.found_answer => {
+                            let eval_pair = (
+                                offset_evaluate_point(k, ops, 0, cand.uv_pos(SrfIndex::First)),
+                                offset_evaluate_point(k, ops, 1, cand.uv_pos(SrfIndex::Second)),
+                            );
+                            let (p0, p1) = match eval_pair {
+                                (Ok(p0), Ok(p1)) => (p0, p1),
+                                (Err(e), _) | (_, Err(e)) if e.is_unported_or_cancelled() => {
+                                    return Err(e);
+                                }
+                                _ => continue,
+                            };
+                            if on_branch(Some((p0, p1)), s_try) {
+                                step = s_try;
+                                step_forw = cand;
+                                flags = cand_flags;
+                                found_forw = true;
+                                forw_pts = Some((p0, p1));
+                                break;
+                            }
                         }
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Ok(()) | Err(_) => {}
                     }
                 }
             }
