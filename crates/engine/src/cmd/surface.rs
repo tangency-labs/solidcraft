@@ -6300,7 +6300,7 @@ mod tests {
 
     /// #34052's two sheets: a 20 × 20 square patch on z = `z` named `name`, with the Ø10 circle
     /// round (10, 10) trimmed out when `holed`: area 400 − 25π (321.460), else 400.
-    fn square_sheet(s: &mut Session, name: &str, z: f64, holed: bool) {
+    fn untrim_sheet(s: &mut Session, name: &str, z: f64, holed: bool) {
         let sketch = format!("S{name}");
         run(s, "sketch.create", json!({"plane": "XY", "offset": z, "name": sketch}));
         run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
@@ -6329,8 +6329,8 @@ mod tests {
     #[test]
     fn untrim_two_holed_sheets_in_one_feature() {
         let mut s = Session::default();
-        square_sheet(&mut s, "A", 0.0, true);
-        square_sheet(&mut s, "B", 30.0, true);
+        untrim_sheet(&mut s, "A", 0.0, true);
+        untrim_sheet(&mut s, "B", 30.0, true);
         let holed = holed_square();
         for name in ["A", "B"] {
             assert!((area(&s, name) - holed).abs() < holed * 1e-3, "{name}: {}", area(&s, name)); // (measured on meshes)
@@ -6382,7 +6382,7 @@ mod tests {
     fn untrim_faces_of_a_sheet_and_a_solid() {
         let mut s = Session::default();
         plate_with_three_holes(&mut s);
-        square_sheet(&mut s, "A", -10.0, true);
+        untrim_sheet(&mut s, "A", -10.0, true);
         let faces = json!([{"body": "A", "point": [2, 2, -10]}, {"body": "Plate", "point": [5, 5, 2]}]);
         run(&mut s, "surface.untrim", json!({"faces": faces.clone(), "in_place": true, "body_name": "Top"}));
         assert!((area(&s, "A") - 400.0).abs() < 1e-6, "{}", area(&s, "A"));
@@ -6406,7 +6406,7 @@ mod tests {
     fn untrim_two_faces_of_one_sheet_in_place() {
         for flip in [false, true] {
             let mut s = Session::default();
-            square_sheet(&mut s, "A", 0.0, true);
+            untrim_sheet(&mut s, "A", 0.0, true);
             run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SB"}));
             run(&mut s, "sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [40, 20]}));
             run(&mut s, "sketch.finish", json!({}));
@@ -6442,7 +6442,7 @@ mod tests {
     fn untrim_two_picks_on_one_face_untrim_it_once() {
         let mut s = Session::default();
         plate_with_three_holes(&mut s);
-        square_sheet(&mut s, "A", -10.0, true);
+        untrim_sheet(&mut s, "A", -10.0, true);
         let reply = run(
             &mut s,
             "surface.untrim",
@@ -6469,8 +6469,8 @@ mod tests {
     #[test]
     fn untrim_refuses_the_whole_feature_for_one_face() {
         let mut s = Session::default();
-        square_sheet(&mut s, "A", 0.0, true);
-        square_sheet(&mut s, "C", 60.0, false);
+        untrim_sheet(&mut s, "A", 0.0, true);
+        untrim_sheet(&mut s, "C", 60.0, false);
         let before = s.doc.features.len();
         let a = json!({"body": "A", "point": [2, 2, 0]});
         let c = json!({"body": "C", "point": [2, 2, 60]});
@@ -6500,7 +6500,7 @@ mod tests {
     #[test]
     fn untrim_full_goes_to_each_face() {
         let mut s = Session::default();
-        square_sheet(&mut s, "A", -10.0, true);
+        untrim_sheet(&mut s, "A", -10.0, true);
         quarter_cylinder(&mut s, "QC");
         let faces = json!([{"body": "A", "point": [2, 2, -10]}, {"body": "QC", "point": [7.0710678, 7.0710678, 10.0]}]);
         let reply = run(&mut s, "surface.untrim", json!({"faces": faces, "outer": "full", "in_place": true}));
