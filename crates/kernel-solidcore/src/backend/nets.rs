@@ -148,7 +148,7 @@ fn edit_refused(r: EditRefusal) -> NetEditRefused {
             NetEditRefused::ContinuityLost { edge, before: order(before), after: after.map(order), angle_before_deg, angle_after_deg }
         }
         EditRefusal::TooManySamples { samples, max } => NetEditRefused::TooManySamples { samples, max },
-        EditRefusal::RationalKnots { face } => NetEditRefused::RationalKnots { face },
+        EditRefusal::RationalKnots { face } => NetEditRefused::Rational { face },
         EditRefusal::NoneRemovable { face } => NetEditRefused::NoneRemovable { face },
         EditRefusal::Argument(why) => NetEditRefused::Argument(why),
         // stopped work (cancelled, out of fuel) is passed on as stopped, not as a failure

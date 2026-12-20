@@ -573,10 +573,11 @@ pub enum NetEditRefused {
     /// points, than the kernel takes, for one face or for the whole edit.
     #[error("the fit or its certificate would take {samples} points, more than the {max} it takes")]
     TooManySamples { samples: usize, max: usize },
-    /// A knot edit of a face on a rational surface: the kernel's certified bound compares a
-    /// rational surface with a polynomial one only, and a knot edit keeps the weights.
-    #[error("face {face} is on a rational surface, whose knot edits have no certified bound yet")]
-    RationalKnots { face: usize },
+    /// The face is on a rational surface, which the edit does not take yet: a knot edit (the
+    /// kernel's certified bound compares a rational surface with a polynomial one only, and a knot
+    /// edit keeps the weights), or an Edit Face field that is not on the rational net's own.
+    #[error("face {face} is on a rational surface, which this edit does not take yet")]
+    Rational { face: usize },
     /// A removal of every removable knot ([`NetEdit::RemoveKnots`] with no list) found none within
     /// the tolerance.
     #[error("no knot of face {face} can be removed within the tolerance")]
@@ -612,7 +613,7 @@ impl NetEditRefused {
             NetEditRefused::ContinuityLost { .. } => "continuity_lost",
             NetEditRefused::NetChanged { .. } => "net_changed",
             NetEditRefused::TooManySamples { .. } => "too_many_samples",
-            NetEditRefused::RationalKnots { .. } => "rational",
+            NetEditRefused::Rational { .. } => "rational",
             NetEditRefused::NoneRemovable { .. } => "none_removable",
             NetEditRefused::Argument(_) => "argument",
             NetEditRefused::Unsupported => "unsupported",
@@ -760,7 +761,7 @@ mod tests {
             NetEditRefused::SideSplit { face: 0, edge: 1 },
             NetEditRefused::ContinuityLost { edge: 1, before: 2, after: Some(0), angle_before_deg: 0.0, angle_after_deg: 3.0 },
             NetEditRefused::TooManySamples { samples: 10, max: 5 },
-            NetEditRefused::RationalKnots { face: 1 },
+            NetEditRefused::Rational { face: 1 },
             NetEditRefused::NoneRemovable { face: 1 },
             NetEditRefused::Argument("no face"),
             NetEditRefused::Unsupported,
