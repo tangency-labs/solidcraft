@@ -937,7 +937,10 @@ selections with both fields.
 To change a feature after it is made, read its definition with `execute` `timeline.inspect`
 (`{feature}`: id or name) and change fields with `timeline.edit` (`{feature, set}`; e.g.
 `{"extent": {"distance": "30"}}`). The fields per feature type are listed in the book's
-*Solid features* chapter.
+*Solid features* chapter. To read several features in one call, give `timeline.inspect`
+`{features}`: a list of feature ids, or `"all"`. The reply also gives the design's
+`document_id` and `revision`, as `document.revision` gives them, each feature's `component`,
+and the ids that name no feature in `missing`.
 
 To observe changes without reading the whole design again, `execute`
 `document.revision` answers `{document_id, revision}`. Its numeric observation revision

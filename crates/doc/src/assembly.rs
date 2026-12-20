@@ -808,6 +808,14 @@ impl FeatureKind {
             // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
             Geo::Pinned(_) | Geo::Profiles(..) => {}
         });
+        // An Edit Face's displacements are vectors in its body's frame: they turn with the
+        // frame, as its face pick moves with it, and never shift.
+        if let FeatureKind::EditFace { field, .. } = self {
+            for v in &mut field.vectors {
+                let turned = apply_vector(m, Vec3::new(v[0], v[1], v[2]));
+                *v = [turned.x, turned.y, turned.z];
+            }
+        }
         // A box has no axis to turn: its own rotation carries the turn of the frame it moves
         // to, about its moved corner.
         if let FeatureKind::Box { corner, length, centred, turn, .. } = self
