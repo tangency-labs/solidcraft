@@ -1,6 +1,6 @@
 //! Contract and reply types for `inspect.tolerance_stack` in `cmd/tolerance_stack.rs` (#24699).
 
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
 
 /// Statistical distribution assumed across a contributor's tolerance band.
@@ -31,6 +31,23 @@ pub enum CoatingEffect {
     AddToDimension,
 }
 
+/// A live measurement in one saved drawing. IDs keep the source independent of the open view.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DrawingDimensionReference {
+    /// The drawing's stable ID, as `drawing.create` or `drawing.inspect` reports it.
+    #[serde(with = "solidcraft_doc::ids")]
+    #[schemars(with = "super::drawing_dimension::DimensionIdParam")]
+    pub drawing: u64,
+    /// The dimension's stable ID, as `drawing.dimension.add` reports it.
+    #[serde(with = "solidcraft_doc::ids")]
+    #[schemars(with = "super::drawing_dimension::DimensionIdParam")]
+    pub dimension: u64,
+    /// Zero-based member of a chain, baseline or ordinate dimension; required for those kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<usize>,
+}
+
 /// One dimensional contributor in a 1D tolerance stackup chain.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -38,12 +55,16 @@ pub struct StackContributorInput {
     /// Display name for this contributor (defaults to `item_<index>`).
     #[serde(default)]
     pub name: Option<String>,
-    /// Nominal dimension in mm. Provide either `nominal` or `parameter`, not both.
+    /// Fixed nominal dimension in mm. Give exactly one of `nominal`, `parameter` or `drawing_dimension`.
     #[serde(default)]
     pub nominal: Option<f64>,
-    /// Name of a numeric design parameter (evaluated in mm) to use as the nominal value.
+    /// Name of a design length parameter, evaluated at full precision in mm. Unitless values retain their mm interpretation.
     #[serde(default)]
     pub parameter: Option<String>,
+    /// A drawing dimension resolved from its named geometry each time the stack is inspected.
+    /// Reads the current measurement in model mm, never overridden text or a historical value.
+    #[serde(default)]
+    pub drawing_dimension: Option<DrawingDimensionReference>,
     /// Symmetric bilateral tolerance `±t` in mm (non-negative). Cannot be combined with `plus` or
     /// `minus`.
     #[serde(default)]
@@ -86,8 +107,13 @@ pub struct StackContributorInput {
     /// Process sigma level spanning the tolerance half-width for `normal` contributors (e.g. `3.0`
     /// for `±3σ` / `C_p = 1.0`, `6.0` for Six Sigma; default `3.0`, range `(0, 12]`).
     #[serde(default)]
-    #[schemars(range(min = 0.0, max = 12.0))]
+    #[schemars(schema_with = "sigma_schema")]
     pub sigma_level: Option<f64>,
+}
+
+/// More than 0 and at most 12, as the command takes a sigma: `range` can only say "from 0".
+fn sigma_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"type": ["number", "null"], "exclusiveMinimum": 0, "maximum": 12})
 }
 
 /// `inspect.tolerance_stack`: 1D worst-case, RSS and Monte Carlo fit/clearance stackup analysis.
@@ -103,7 +129,7 @@ pub struct ToleranceStackParams {
     /// Sigma multiplier for the RSS interval `mean ± rss_sigma · std_dev` (default `3.0`, range
     /// `(0, 12]`).
     #[serde(default)]
-    #[schemars(range(min = 0.0, max = 12.0))]
+    #[schemars(schema_with = "sigma_schema")]
     pub rss_sigma: Option<f64>,
     /// Number of deterministic Monte Carlo trials (1 to 500000, default `10000`).
     #[serde(default)]
@@ -186,6 +212,9 @@ pub struct StackContributorReport {
     /// Linked design parameter name when resolved from the open document.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameter: Option<String>,
+    /// The drawing measurement that supplies this contributor's current nominal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drawing_dimension: Option<DrawingDimensionReference>,
     /// Nominal dimension in mm.
     pub nominal: f64,
     /// Upper tolerance deviation in mm.

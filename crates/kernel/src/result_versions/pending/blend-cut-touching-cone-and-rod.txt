@@ -1,0 +1,1 @@
+blend: a fillet or chamfer whose session runs a boolean across a contact line of a cone and a rod (the shared proto_topology/merge core) may keep both pieces where it dropped one (#34101)
