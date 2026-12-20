@@ -19,13 +19,15 @@ use crate::schema::sketch_modify::{
     BreakParams, BreakResult, ChamferDistanceAngleParams, ChamferEqualParams, ChamferResult, ChamferTwoParams, CircularPatternParams, ExtendParams,
     ExtendResult, FilletParams, FilletResult, MAX_BREAK_POINTS, MAX_COPIES, MAX_INSTANCES, MAX_PATH_POINTS, MirrorParams, MirrorResult, MoveParams,
     MoveResult, OffsetBreakParams, OffsetBreakResult, OffsetParams, OffsetResult, OffsetSide, PatternResult, RectangularPatternParams, ScaleParams,
-    ScaleResult, TransformParams, TransformResult, TrimOutcome, TrimParams, TrimPathParams, TrimPathResult, TrimResult,
+    ScaleResult, SpatialMoveParams, TransformParams, TransformResult, TrimOutcome, TrimParams, TrimPathParams, TrimPathResult, TrimResult,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
 #[path = "sketch_pattern.rs"]
 mod pattern;
+#[path = "sketch_spatial_move.rs"]
+mod spatial_move;
 #[path = "sketch_support.rs"]
 pub(super) mod support;
 
@@ -170,7 +172,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("sketch_move")
         .key("M")
         .enabled(in_sketch)
-        .params(concat!("entities: [ids], translate?: [dx,dy], angle?: deg, center?: [x,y], copy?: bool, z?: mm along the sketch's normal (3D sketches: the moved lines, arcs and fit-point splines become drawn 3D curves (arcs exact) that far off the plane, and drawn picks move that far along it); rotate_constraints?: bool (default true; false keeps constraints unchanged); a rotation turns the constraints tied to the sketch axes when all their geometry moves (horizontal and vertical relations and dimensions swap at odd quarter turns and stay at half turns, line angles turn with the line) and removes the horizontal and vertical ones that cannot hold at other angles; picking a text outline or linked point transforms its whole text source once, and copies remain editable text; copy also accepts drawn 3D curves, preserving exact arcs and height above the sketch plane; a turned rectangle keeps its shape: parallel and perpendicular relations replace the horizontal and vertical ones lost; `wire@index` (or `wire.start`, `wire.end`, `wire.through`, `wire.<n>`) picks a drawn 3D point, a drawn curve's id the whole curve: they move with the rest, along the plane and by `z` along its normal; returns `released`: the constraints tying the moved geometry to what stays that the move let go, as {id, kind}, and `added`: the relations put in their place, as {id, kind}", sketch_target_doc!(), created_doc!())),
+        .params(concat!("entities: [ids], translate?: [dx,dy], angle?: deg, center?: [x,y], copy?: bool, z?: mm along the sketch's normal (3D sketches: the moved lines, arcs and fit-point splines become drawn 3D curves (arcs exact) that far off the plane, and drawn picks move that far along it); rotate_constraints?: bool (default true; false keeps constraints unchanged); a rotation turns the constraints tied to the sketch axes when all their geometry moves (horizontal and vertical relations and dimensions swap at odd quarter turns and stay at half turns, line angles turn with the line) and removes the horizontal and vertical ones that cannot hold at other angles; picking a text outline or linked point transforms its whole text source once, and copies remain editable text; copy also accepts drawn 3D curves, preserving exact arcs and height above the sketch plane; a turned rectangle keeps its shape: parallel and perpendicular relations replace the horizontal and vertical ones lost; `wire@index` (or `wire.start`, `wire.end`, `wire.through`, `wire.<n>`) picks a drawn 3D point, a drawn curve's id the whole curve: they move with the rest, along the plane and by `z` along its normal; returns `released`: the constraints tying the moved geometry to what stays that the move let go, as {id, kind}, and `added`: the relations put in their place, as {id, kind}", sketch_target_doc!(), " Optional `spatial`: {center?: [x,y,z] world mm, rotation?: [rx,ry,rz] world degrees (X then Y then Z), translate?: [dx,dy,dz] world mm}. It excludes top-level translate, angle, center and z. Entire planar curves can become exact 3D curves; Copy leaves the originals. The reply adds promoted (newly spatial IDs) and removed_constraints.", created_doc!())),
     CommandSpec::new("sketch.mirror", "Mirror", crate::checked!("sketch.mirror", mirror))
         .in_sketch_part()
         .contract(&MIRROR_CONTRACT)
@@ -5787,6 +5789,28 @@ fn offset_ladder(
     Ok((sides, sources))
 }
 
+fn unknown_curve_error(doc: &solidcraft_doc::Document, cmd: &str, id: &str) -> crate::EngineError {
+    let mut others: Vec<&str> = doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Sketch { sketch, .. } if sketch.curve_index(id).is_some() => Some(f.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    others.truncate(3);
+    match others.as_slice() {
+        [] => bad(cmd, format!("unknown curve `{id}`")),
+        [one] => {
+            bad(cmd, format!("unknown curve `{id}` in the sketch being edited (belongs to `{one}`; edit that sketch or project the curve first)"))
+        }
+        many => {
+            let names = many.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
+            bad(cmd, format!("unknown curve `{id}` in the sketch being edited (found in {names}; edit that sketch or project the curve first)"))
+        }
+    }
+}
+
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.offset";
     let ids = string_list(cmd, p, "curves")?;
@@ -5834,6 +5858,11 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let ((sides, param, param2), info) = edit(s, p, cmd, true, |sk, doc| {
         super::sketch_group::refuse_members(sk, &ids, cmd)?;
         sk.refresh_offsets()?;
+        for id in &ids {
+            if sk.curve_index(id).is_none() {
+                return Err(unknown_curve_error(doc, cmd, id));
+            }
+        }
         let rep = solve_current(sk, doc)?;
         if !rep.keeps_orientation() {
             return Err(bad(cmd, rep.failure(|_| "solve existing constraints before offsetting".into())));
@@ -6594,6 +6623,14 @@ fn drawn_copy_selection(s: &Session, p: &Value, ids: Vec<String>) -> Result<(Vec
 
 fn move_copy(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.move";
+    if let Some(spatial) = SpatialMoveParams::read(p).map_err(|e| bad(cmd, e))? {
+        return spatial_move::run(s, p, spatial);
+    }
+    move_copy_in_plane(s, p)
+}
+
+fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "sketch.move";
     let t = if p.get("translate").is_some() { req_move2(cmd, p, "translate")? } else { Vec2::ZERO };
     let ang = if p.get("angle").is_some() { num(p, "angle").ok_or_else(|| bad(cmd, "`angle` must be finite"))? } else { 0.0 }.to_radians();
     let copy = bool_(p, "copy").unwrap_or(false);
@@ -6649,7 +6686,16 @@ fn move_copy(s: &mut Session, p: &Value) -> Result<Value> {
             let curves = moved_ids;
             return reply(
                 cmd,
-                MoveResult { curves, released: Vec::new(), added: Vec::new(), sketch: info, created: None, param_warnings: Vec::new() },
+                MoveResult {
+                    curves,
+                    released: Vec::new(),
+                    added: Vec::new(),
+                    promoted: None,
+                    removed_constraints: None,
+                    sketch: info,
+                    created: None,
+                    param_warnings: Vec::new(),
+                },
             );
         }
     }
@@ -6743,10 +6789,25 @@ fn move_copy(s: &mut Session, p: &Value) -> Result<Value> {
         let (mut wires, info) = super::sketch_3d::lift(s, p, cmd, &out, &moved_points, n * z)?;
         wires.extend(drawn_copies);
         wires.extend(moved_ids);
-        return reply(cmd, MoveResult { curves: wires, released, added, sketch: info, created: None, param_warnings: Vec::new() });
+        return reply(
+            cmd,
+            MoveResult {
+                curves: wires,
+                released,
+                added,
+                promoted: None,
+                removed_constraints: None,
+                sketch: info,
+                created: None,
+                param_warnings: Vec::new(),
+            },
+        );
     }
     let curves: Vec<String> = out.into_iter().chain(drawn_copies).chain(moved_ids).collect();
-    reply(cmd, MoveResult { curves, released, added, sketch: info, created: None, param_warnings: Vec::new() })
+    reply(
+        cmd,
+        MoveResult { curves, released, added, promoted: None, removed_constraints: None, sketch: info, created: None, param_warnings: Vec::new() },
+    )
 }
 
 /// Scale, turn and move the entities in one step: scaled about `center` (by `scale_x` and

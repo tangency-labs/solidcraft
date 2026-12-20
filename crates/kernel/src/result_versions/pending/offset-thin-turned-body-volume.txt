@@ -1,0 +1,1 @@
+offset: a pocket's and its body's volumes, where their faces' volumes cancel a hundredfold (a thin body turned off z), are measured on the body turned thin along z (#33013)
