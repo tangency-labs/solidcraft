@@ -2993,10 +2993,20 @@ fn reconciled_scale_factor(cached: f64, live: f64) -> Option<f64> {
     (live.is_finite() && live > 0.0 && live != cached).then_some(live)
 }
 
+/// SolidCraft: returns `Some(requested)` when a `ScaleFactorChanged` callback explicitly wrote
+/// a non-zero inner size different from `current`; `None` when unchanged or zero.
+fn explicit_inner_size_request(
+    current: PhysicalSize<u32>,
+    requested: PhysicalSize<u32>,
+) -> Option<PhysicalSize<u32>> {
+    (requested != current && requested.width > 0 && requested.height > 0).then_some(requested)
+}
+
 /// SolidCraft: reconcile the cached `window_state.scale_factor` against the live window DPI
 /// when Windows changes a window's effective DPI without sending `WM_DPICHANGED` (for example
 /// while minimized, across display sleep/wake, or on `WM_DISPLAYCHANGE`). Emits
-/// `ScaleFactorChanged` without forcing a `SetWindowPos` resize.
+/// `ScaleFactorChanged` without forcing a `SetWindowPos` resize unless the callback explicitly
+/// requests a new size through `inner_size_writer`.
 fn sync_scale_factor(window: HWND, userdata: &WindowData) {
     if util::is_minimized(window) {
         return;
@@ -3030,6 +3040,15 @@ fn sync_scale_factor(window: HWND, userdata: &WindowData) {
             inner_size_writer: InnerSizeWriter::new(Arc::downgrade(&new_inner_size)),
         },
     });
+    let requested_inner_size =
+        new_inner_size.lock().map(|size| *size).unwrap_or(current_inner_size);
+    drop(new_inner_size);
+    if let Some(requested) =
+        explicit_inner_size_request(current_inner_size, requested_inner_size)
+    {
+        let window_flags = userdata.window_state_lock().window_flags;
+        window_flags.set_size(window, requested);
+    }
 }
 
 fn takes_suggested_rect(win10_build: Option<u32>, allow_resize: bool) -> bool {
@@ -3125,5 +3144,17 @@ mod tests {
     #[test]
     fn hwnd_dpi_null_window_falls_back_to_base_dpi_without_panicking() {
         assert_eq!(unsafe { hwnd_dpi(0) }, crate::platform_impl::platform::dpi::BASE_DPI);
+    }
+
+    #[test]
+    fn explicit_inner_size_request_applies_only_non_zero_changes() {
+        let current = PhysicalSize::new(1280, 720);
+        assert_eq!(explicit_inner_size_request(current, current), None);
+        assert_eq!(
+            explicit_inner_size_request(current, PhysicalSize::new(1600, 900)),
+            Some(PhysicalSize::new(1600, 900))
+        );
+        assert_eq!(explicit_inner_size_request(current, PhysicalSize::new(0, 900)), None);
+        assert_eq!(explicit_inner_size_request(current, PhysicalSize::new(1600, 0)), None);
     }
 }

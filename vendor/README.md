@@ -335,9 +335,11 @@ SolidCraft changes:
   `GetDpiForMonitor` before acquiring a GDI DC, releases any DC with `ReleaseDC`, and falls back to
   `BASE_DPI` instead of panicking when `GetDC` returns null. `event_loop.rs` reconciles the cached
   `window_state.scale_factor` against live `hwnd_dpi` on `WM_DISPLAYCHANGE` and non-minimized
-  `WM_SIZE`, emitting `ScaleFactorChanged` when it changed without forcing a `SetWindowPos` resize.
-  Tests: `reconciled_scale_factor_detects_valid_changes_only` and
-  `hwnd_dpi_null_window_falls_back_to_base_dpi_without_panicking`.
+  `WM_SIZE`, emitting `ScaleFactorChanged` when it changed without forcing a `SetWindowPos` resize
+  unless the callback explicitly requests a new non-zero size through `inner_size_writer`.
+  Tests: `reconciled_scale_factor_detects_valid_changes_only`,
+  `hwnd_dpi_null_window_falls_back_to_base_dpi_without_panicking`, and
+  `explicit_inner_size_request_applies_only_non_zero_changes`.
 
 ## occt-capi (MIT OR Apache-2.0; Open CASCADE itself LGPL-2.1-only WITH OCCT-exception-1.0)
 
