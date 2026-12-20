@@ -1,13 +1,22 @@
 # A tour of the window
 
-This page names the parts of the SolidCraft window and says what each one is for. It is all you
-need to find your way around before you model your first part.
+The quickest way to learn the window is to build something in it. This page walks you through a
+first part, a plate with a hole and rounded edges, and introduces each part of the window as you
+need it. It takes about five minutes.
+
+## The window at a glance
 
 <img class="dark-ui" src="../media/ui-tour/window.png" alt="The SolidCraft window with the sample plate open, its parts numbered 1 to 8">
 <img class="light-ui" src="../media/ui-tour/window.light.png" alt="The SolidCraft window with the sample plate open, its parts numbered 1 to 8">
 
-**1** Title bar · **2** Toolbar · **3** Browser · **4** Viewport · **5** Axis view ·
-**6** Navigation bar · **7** Timeline · **8** Command search
+1. **Title bar**: the File menu, undo and redo, and a tab for each open design.
+2. **Toolbar**: the commands, grouped into tabs such as Model and Sketch.
+3. **Browser**: everything in your design as a tree; the eye on a row shows or hides it.
+4. **Viewport**: the model. Click to select; right-click for a menu.
+5. **Axis view**: which way the model faces; click an axis tip to look along it.
+6. **Navigation bar**: buttons for the view, among them Home and the View menu.
+7. **Timeline** (History): every step of the design, in order.
+8. **Command search**: press **S** and type a command's name.
 
 ## Moving around the view
 
@@ -20,85 +29,76 @@ takes you back to the Home view.
 If you are used to another CAD application, you can switch to mouse buttons that work like it in
 **Preferences › Navigation › Mouse mapping**.
 
-## 1. Title bar
+## Build your first part
 
-The bar across the top of the window. On the left are the File menu (New, Open, Save, Export…),
-undo and redo, the Home tab, which is the start page, and one tab for each open design. A dot on a
-tab means the design has changes you haven't saved. On the right are Report a bug, Help (?) and
-Preferences.
+**1. Start a design.** On the start page, click the tile for a new design in millimetres. A new tab
+opens in the **title bar** at the top of the window.
 
-## 2. Toolbar
+**2. Start a sketch.** A part starts as a flat drawing. In the **toolbar**, on the **Model** tab,
+click **New Sketch**. The three origin planes light up as the pointer passes over them; click the
+flat one (Top). The view turns to face it, and the toolbar switches to the **Sketch** tab.
 
-The toolbar, or ribbon, holds the commands. Its tabs (MODEL, SURFACE, ASSEMBLE, INSERT, INSPECT,
-MANAGE, VIEW and SHEET METAL) each group the commands for one kind of work into labelled sections.
-Click a section's name to see all of its commands. A SKETCH tab appears while you are drawing a
-sketch.
+**3. Draw the plate.** Click **Rectangle**, then click the origin (where the coloured axes meet)
+for the first corner. Type **60**, press **Tab**, type **40**, and click to place it.
 
-## 3. Browser
+**4. Draw the hole.** Click **Circle**, click a centre inside the rectangle, type **12** for the
+diameter and click. Press **Esc** to put the tool away. Each value you typed is now a dimension
+on the sketch.
 
-The panel on the left lists everything in your design as a tree: its sketches, bodies,
-construction planes, components and joints. Click the eye at the end of a row to show or hide that
-item, and right-click a row for the things you can do with it.
+<img class="dark-ui" src="../media/ui-tour/walk-draw.png" alt="A sketch with a 60 by 40 mm rectangle and a 12 mm circle inside it, the Sketch tab open in the toolbar">
+<img class="light-ui" src="../media/ui-tour/walk-draw.light.png" alt="A sketch with a 60 by 40 mm rectangle and a 12 mm circle inside it, the Sketch tab open in the toolbar">
 
-## 4. Viewport
+**5. Finish the sketch.** Click **Finish Sketch**, at the right end of the toolbar or in the panel
+on the right. Two things appear: **Sketch1** in the **browser** on the left, and its icon in the
+**timeline** along the bottom. Drag with the right mouse button to look at the sketch from an
+angle.
 
-The large area in the middle, where the model is drawn.
+**6. Extrude.** On the **Model** tab, click **Extrude**, then click inside the rectangle, away from
+the circle. The **dialog** for Extrude opens on the right, and the **viewport** shows a preview of
+the result. Type **12** for the distance and press **Enter**. The circle becomes a hole through
+the plate.
 
-- **Click** to select a face, edge, sketch or body. Hold Shift or Ctrl and click to add more.
-- **Drag** a box to select several items at once.
-- **Hold the left button still** for half a second, or right-click and choose **Select Other…**,
-  to pick something hidden behind something else.
-- **Right-click** for a menu of common commands and of what you can do with the item under the
-  pointer.
+<img class="dark-ui" src="../media/ui-tour/walk-extrude.png" alt="The Extrude dialog open on the right, with a 12 mm preview of the plate and its hole in the viewport">
+<img class="light-ui" src="../media/ui-tour/walk-extrude.light.png" alt="The Extrude dialog open on the right, with a 12 mm preview of the plate and its hole in the viewport">
 
-## 5. Axis view
+**7. Round the edges.** Click **Fillet**, then click the four edges around the top of the plate.
+Each one lights up as you pick it. Type **3** for the radius and press **Enter**.
 
-The small X, Y and Z arrows show which way the model is facing. Click an arrow's tip to look
-straight along that axis, for example straight down from the top.
+<img class="dark-ui" src="../media/ui-tour/walk-fillet.png" alt="The Fillet dialog with four top edges selected and a 3 mm radius typed">
+<img class="light-ui" src="../media/ui-tour/walk-fillet.light.png" alt="The Fillet dialog with four top edges selected and a 3 mm radius typed">
 
-## 6. Navigation bar
+That's the part. The browser now lists **Body1**, and the timeline shows the three steps that made
+it: Sketch1, Extrude1 and Fillet1.
 
-Buttons for the view, among them Home and the View menu.
+<img class="dark-ui" src="../media/ui-tour/walk-done.png" alt="The finished plate with a hole and rounded top edges; the timeline shows three steps">
+<img class="light-ui" src="../media/ui-tour/walk-done.light.png" alt="The finished plate with a hole and rounded top edges; the timeline shows three steps">
 
-## 7. Timeline
+**8. Change it.** In the timeline, double-click the second icon (Extrude1). Its dialog opens again
+with the values you gave it. Type **20** and click **OK**. The plate gets thicker, and the fillet
+is built again on the new shape. Every step in the timeline stays editable like this.
 
-Along the bottom of the window, every feature you add (a sketch, an extrude, a fillet…) appears
-in order. This is the design's history: it is what makes SolidCraft parametric.
+<img class="dark-ui" src="../media/ui-tour/walk-edit.png" alt="Edit Extrude open from the timeline, with the distance changed to 20 mm">
+<img class="light-ui" src="../media/ui-tour/walk-edit.light.png" alt="Edit Extrude open from the timeline, with the distance changed to 20 mm">
 
-- **Double-click** a feature to change it.
-- **Drag the marker** back to see the design as it was at that step.
-- **Drag a feature** to a new place to change the order.
-- Its playback buttons step through the history one feature at a time, or play it through.
+**9. Save.** Choose **File › Save** and give the design a name. Designs are saved as `.sc`
+files.
 
-[How a design is built](design-approach.md) explains the timeline in more depth.
+## A few more things worth knowing
 
-## 8. Command search
+- **Undo** is in the title bar, next to the File menu.
+- **Command search**: press **S** anywhere and type part of a command's name, such as "fillet",
+  then press Enter. It is often quicker than finding the button.
+- **To pick something hidden behind something else**, hold the left button still for half a
+  second, or right-click and choose **Select Other…**.
+- **Messages** from commands show for a few seconds at the bottom left of the view. Click there,
+  or choose **Help › Messages…**, to read them all again.
+- **File › Preferences** holds the theme, the units of new designs, the mouse preset and autosave.
+  **Help › Keyboard Shortcuts** lists every key.
 
-Press **S**, or click the search field in the toolbar, and type part of a command's name, such as
-"fillet". Press Enter to start the highlighted command. It is often quicker than finding the
-command's button.
+## Next
 
-## Dialogs
-
-When you start a command, its dialog opens on the right with the choices for that command, and
-the viewport shows a live preview of the result. Many commands also put drag handles and a value
-box on the model. Click **OK** to keep the result or **Cancel** to leave the design as it was.
-
-## Messages
-
-Command messages and errors appear for a few seconds at the bottom left of the view. Click there,
-or choose **Help › Messages…**, to read every message from this session.
-
-## Preferences and shortcuts
-
-**File › Preferences** holds the theme, workspace layout, the units of new designs, the mouse
-preset, the visual style and autosave. **Help › Keyboard Shortcuts** lists every key, and
-**File › Keyboard Shortcuts** changes them; [Keyboard shortcuts](shortcuts.md) lists them too.
-
-## More detail
-
-[Window and layout reference](window-reference.md) has the rest: every preference that changes a
-part of the window, the gestures for each mouse preset, the timeline and browser options, colour
-themes and theme files, and settings profiles.
-
-Next, [Sketching step by step](sketching.md#step-by-step) starts a part of your own.
+- [Sketching and constraints](sketching.md): pin the hole's position with dimensions, and the
+  other sketch tools.
+- [Solid features](features.md): Extrude, Shell, Fillet, Hole, Pattern and the rest.
+- [Window and layout reference](window-reference.md): every preference that changes a part of
+  the window, the gestures for each mouse preset, colour themes and settings profiles.
