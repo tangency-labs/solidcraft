@@ -2090,9 +2090,13 @@ mod tests {
 
     #[test]
     fn linked_synchronous_imports_are_clean_named_copies() {
-        let path = "/linked/a_b.stl";
-        let bytes = b"solid triangle\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid triangle\n";
-        solidcraft_engine::io::vfs::insert(path, bytes.to_vec());
+        let dir = std::env::temp_dir().join(format!("sc-linked-clean-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_buf = dir.join("a_b.stl");
+        let path = path_buf.to_str().unwrap();
+        let bytes =
+            b"solid triangle\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid triangle\n";
+        solidcraft_engine::io::vfs::write(path, bytes).unwrap();
         let mut app = solidcraft_ui_egui::SolveApp::new(solidcraft_engine_app::session(), Default::default());
         app.open_linked_path_with(path, &Default::default(), "a/b".into()).unwrap();
         assert_eq!(app.session.doc.name, "a/b");
@@ -2105,8 +2109,11 @@ mod tests {
 
     #[test]
     fn linked_synchronous_reuse_keeps_unsaved_edits() {
-        let path = "/linked/reused.sc";
-        solidcraft_engine::io::vfs::insert(path, Vec::new());
+        let dir = std::env::temp_dir().join(format!("sc-linked-reuse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path_buf = dir.join("reused.sc");
+        let path = path_buf.to_str().unwrap();
+        solidcraft_engine::io::vfs::write(path, &[]).unwrap();
         let mut app = solidcraft_ui_egui::SolveApp::new(solidcraft_engine_app::session(), Default::default());
         app.session.path = Some(path.into());
         app.session.doc_mut().name = "unsaved edits".into();
