@@ -2146,7 +2146,8 @@ fn facing_across(body: &Body, faces: &[usize], q: [f64; 3], reach: f64) -> Optio
 /// joints [`curved::chosen`] gives the curved bead builder go to it first (chosen up front from the
 /// picks); where it refuses one, the builders before it build it as they did, so a weld they built
 /// is not refused now (it takes planes and cylinders only). Where they refuse it too, its refusal
-/// is told. With `curved` (tests) only the curved builder builds what it takes.
+/// is told. With `curved` (tests) only the curved builder builds what it takes; a superseded `task`
+/// is refused as the curved builder stopped it.
 fn build_parts(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>, curved: bool) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let s = settings;
     if (curved || curved::chosen(s, parts))
@@ -2154,7 +2155,9 @@ fn build_parts(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&W
     {
         match curved::build(s, parts, &joint, task) {
             Ok(built) => return Ok((built, None)),
-            Err(refused) if curved => return Err(refused),
+            // a request a newer one superseded stops here: never built by the builders before it,
+            // or the weld editor would keep a weld for OK that its latest preview did not build
+            Err(refused) if curved || task.is_some_and(|t| !t.current()) => return Err(refused),
             Err(refused) => return build_current(s, parts).map_err(|_| refused),
         }
     }

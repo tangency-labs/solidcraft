@@ -9,7 +9,7 @@ use std::f64::consts::TAU;
 use solidcraft_kernel::profiles::{self, ProfileCurve as Curve};
 use solidcraft_kernel::{Body, BoolOp};
 
-use super::{WeldBuildRefusal, WeldNotice, build_weld};
+use super::{WeldBuildRefusal, WeldEdit, WeldNotice, build_weld};
 use crate::weld::{WeldOtherSide, WeldPick, WeldRecord, WeldSection, WeldSettings, WeldSpans};
 use crate::weld_motion_tests::{UP, at, block, dir, face_at, moved_read_back, same_moved, same_moved_within, sheet, sheets, vee_plates};
 use crate::weld_spot::SpotNotice;
@@ -6781,6 +6781,13 @@ fn the_curved_builder_is_chosen_from_the_picks_curvedchosen() {
         // and it still gets its bead (the 90° cope the builders before it built, tubepast135)
         let bead = volume_of(&built(&s, &[("rod", &rod), ("tube", &tube)]));
         assert!(bead > 0.0, "{degrees}°: no bead");
+        // a preview a newer one superseded is refused, not built by the builders before the curved
+        // one: the weld editor would keep that weld for OK (rev-big-36 on #35311)
+        let edit = WeldEdit::default();
+        let task = edit.next_task();
+        edit.next_task();
+        assert!(task.build(&s, &[("rod", &rod), ("tube", &tube)]).is_err(), "{degrees}°: a superseded preview built a weld");
+        assert!(edit.next_task().build(&s, &[("rod", &rod), ("tube", &tube)]).is_ok(), "{degrees}°: the current preview builds");
     }
     let plate = block([-20.0, -20.0, -8.0], [20.0, 20.0, 0.0]);
     let rod = solidcraft_kernel::cylinder([0.0; 3].into(), [0.0, 0.0, 1.0].into(), 6.0, 30.0).unwrap();
