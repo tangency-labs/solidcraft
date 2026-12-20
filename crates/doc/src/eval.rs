@@ -30966,13 +30966,16 @@ fn replay_planned(
         // gone now. An instance the pattern made no copy of a body for has nothing more to
         // remove: the body itself is gone already. Only the copies of each body itself go, never
         // a body a copy of it was cut from, joined to or sewn into ([`copies_of_itself`]).
-        if let FeatureKind::Remove { bodies } = &src.kind {
+        if let FeatureKind::Remove { bodies, body_features } = &src.kind {
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
             let before = inputs.before(sources, src)?;
+            // The bodies it removed, named or by the features that made them (its own warnings
+            // were given when it ran).
+            let bodies = resolve_body_inputs(doc, before, src, bodies, body_features, &mut None)?;
             let mut gone: Vec<usize> = Vec::new();
-            for n in bodies {
+            for n in &bodies {
                 let seed = before.body(n).ok_or_else(|| DocError::Unknown(format!("body `{n}`, removed by {}", src.name)))?;
                 for (instance, i) in copies_of_itself(st, f.id, seed, src)? {
                     let kept = mats.iter().any(|p| p.instance == instance && p.keeps(Some(&PatternMemberKey::Stable(PatternMemberIdentity::Single))));
