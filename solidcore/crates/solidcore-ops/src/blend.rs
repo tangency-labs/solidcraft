@@ -3488,8 +3488,14 @@ fn blend_impl_in(
             each: &each,
             edge_turns,
         };
-        if let Some(made) = step_ends_on_original(body, asked, kind, options)? {
-            return Ok(made);
+        match crate::attempts::run_opt("ops.blend.step_ends", || {
+            step_ends_on_original(body, asked, kind, options)
+        }) {
+            Ok(Some(made)) => return Ok(made),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e)
+            }
+            Ok(None) | Err(_) => {}
         }
     }
     // (#24060) chamfers whose convex and concave edges meet tangentially, folding back: the

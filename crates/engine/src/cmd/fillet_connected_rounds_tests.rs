@@ -1540,3 +1540,40 @@ fn a_round_past_a_mitred_slot_end_strip_rolls_onto_the_plane_beyond() {
         assert!((got - expected).abs() < 5e-3, "R{radius}: {got} mm^3, expected {expected}");
     }
 }
+
+/// #28674: the triangular upper prism changes the turn at each upright
+/// rail's step, so the two ten-millimetre sections remove different areas.
+#[test]
+fn step_corner_rounds_and_chamfers_on_the_reported_triangular_prism() {
+    let (width, depth, height) = (68.0_f64, 28.0_f64, 10.0_f64);
+    let slope = (depth / width).det_atan();
+    let before = width * depth * height + width * depth / 2.0 * height;
+    for (x, y, turn) in [(-33.0, -13.0, std::f64::consts::FRAC_PI_2 + slope), (35.0, 15.0, std::f64::consts::PI - slope)] {
+        for (command, size) in [("solid.fillet", "radius"), ("solid.chamfer", "distance")] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-33, -13], "p1": [35, 15]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": height, "body_name": "Block"}));
+            run(&mut s, "sketch.create", json!({"plane": "XY", "offset": height}));
+            run(&mut s, "sketch.line", json!({"points": [[-33, -13], [35, 15], [-33, 15]], "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": height, "operation": "join", "targets": ["Block"]}));
+            assert!((volume(&mut s) - before).abs() < before * 1e-9);
+            run(&mut s, command, json!({"edges": [[x, y, 5], [x, y, 15]], size: 2, "tangent_chain": true}));
+            // Exterior turns are pi/2 below the step and pi minus the
+            // triangle's interior angle above it. The zero-thickness step
+            // adds no volume: sum the two constant-section removals.
+            let area = |t: f64| {
+                if command == "solid.fillet" { 4.0 * ((t / 2.0).det_tan() - t / 2.0) } else { 4.0 * t.det_sin() / 2.0 }
+            };
+            let expected = before - height * area(std::f64::consts::FRAC_PI_2) - height * area(turn);
+            let actual = volume(&mut s);
+            assert!((actual - expected).abs() < expected * 1e-9, "{command} at ({x}, {y}): {actual} vs {expected}");
+            let measured = run(&mut s, "inspect.measure", json!({}));
+            assert_eq!(measured["body_count"], 1);
+            assert_eq!(measured["bodies"][0]["closed"], true);
+            assert_eq!(measured["bodies"][0]["kernel"]["shells"], 1);
+        }
+    }
+}
