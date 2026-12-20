@@ -21,9 +21,3 @@ cad-geom = { workspace = true }
 solidcraft-geom = { workspace = true }
 solidcraft-kernel = { workspace = true }
 solidcraft-profile = { workspace = true }
-
-# The Test_Frame probe (tests/frame_upper.rs) reads the model and the joint's roots.
-[dev-dependencies]
-solidcraft-doc = { workspace = true }
-solidcraft-io = { workspace = true }
-serde_json = { workspace = true }

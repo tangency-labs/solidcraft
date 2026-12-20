@@ -7,7 +7,7 @@
 //!
 //! A report, not a check: it passes when every root was tried. Every line starts with TIME.
 //! Run on a quiet machine:
-//! `cargo test -p solidcraft-weld-curved --features kernel-times --test frame_times -- --ignored --nocapture`
+//! `cargo test -p solidcraft-engine --test weld_curved_frame_times -- --ignored --nocapture` (the engine's tests turn the kernel's timers on)
 //! (the model from TEST_FRAME; without the feature the kernel's own table is left out).
 
 use std::f64::consts::SQRT_2;

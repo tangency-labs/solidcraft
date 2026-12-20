@@ -6940,6 +6940,7 @@ dependencies = [
  "solidcraft-ui-text",
  "solidcraft-viewport",
  "solidcraft-views",
+ "solidcraft-weld-curved",
  "tempfile",
  "thiserror 2.0.21",
  "tiny-skia",
@@ -7760,10 +7761,7 @@ name = "solidcraft-weld-curved"
 version = "0.68.0"
 dependencies = [
  "cad-geom",
- "serde_json",
- "solidcraft-doc",
  "solidcraft-geom",
- "solidcraft-io",
  "solidcraft-kernel",
  "solidcraft-profile",
 ]

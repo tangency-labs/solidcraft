@@ -4,7 +4,7 @@
 //! builder still there with it off.
 //!
 //! Every line of the Test_Frame report starts with APP. That one runs with:
-//! `cargo test -p solidcraft-weld-curved --test app_joint -- --ignored --nocapture`
+//! `cargo test -p solidcraft-engine --test weld_curved_app_joint -- --ignored --nocapture`
 //! (the model from TEST_FRAME).
 
 use std::time::Instant;

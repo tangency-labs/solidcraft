@@ -128,6 +128,7 @@ log = { workspace = true }
 web-time = { workspace = true }
 
 [dev-dependencies]
+solidcraft-weld-curved = { workspace = true }
 # CpuClock: a test that bounds how long work takes counts the thread's CPU time, which a busy
 # machine doesn't stretch.
 solidcraft-testkit = { workspace = true }
@@ -208,3 +209,17 @@ path = "tests/integration.rs"
 [[test]]
 name = "weld_timing"
 path = "tests/weld_timing.rs"
+
+# the curved weld bead builder on the app's models (moved from crates/weld-curved, which may not
+# depend on doc or io)
+[[test]]
+name = "weld_curved_app_joint"
+path = "tests/weld_curved_app_joint.rs"
+
+[[test]]
+name = "weld_curved_frame_times"
+path = "tests/weld_curved_frame_times.rs"
+
+[[test]]
+name = "weld_curved_frame_upper"
+path = "tests/weld_curved_frame_upper.rs"

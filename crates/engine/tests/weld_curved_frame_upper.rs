@@ -3,7 +3,7 @@
 //! it). One failure stops nothing: every root is tried, every solid is checked, and the report
 //! ends with one list. Every line of the report starts with CURVED.
 //!
-//! Run: `cargo test -p solidcraft-weld-curved --test frame_upper -- --ignored --nocapture`
+//! Run: `cargo test -p solidcraft-engine --test weld_curved_frame_upper -- --ignored --nocapture`
 //! (the model from TEST_FRAME).
 
 use std::f64::consts::SQRT_2;
