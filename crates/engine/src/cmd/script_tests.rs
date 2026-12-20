@@ -434,7 +434,7 @@ fn what_no_step_makes_is_listed_as_left_out() {
     s.doc_mut().plane_extents.insert(1, [0.0, 0.0, 10.0, 10.0]);
     s.doc_mut().plugin_data.insert("acme.tool/state.json".into(), Vec::from(*b"{}").into());
     s.doc_mut().bend_notes.push(solidcraft_doc::bend_notes::BendNote {
-        id: 90,
+        id: solidcraft_doc::ids::ObjectId::numbered(90),
         component: 0,
         face: solidcraft_doc::model_ref::ModelFace { body: "Body1".into(), origin_feature: 1, name: "F1:+z".into(), path: Vec::new() },
         plane: None,
