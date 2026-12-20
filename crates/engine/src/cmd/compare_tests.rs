@@ -587,3 +587,12 @@ fn faces_the_comparison_mesh_leaves_out_make_a_warning() {
     );
     assert_eq!(super::warnings([("A", a, &mesh_a), ("A (2)", b, &b_left)]).len(), 1);
 }
+
+#[test]
+fn inspect_compare_stops_when_cancelled() {
+    let mut s = moved_hole();
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let err = stop.within(|| s.execute("inspect.compare", &json!({"a": "Before", "b": "After"}))).unwrap_err();
+    assert!(matches!(err, crate::EngineError::Cancelled(_)), "{err:?}");
+}
