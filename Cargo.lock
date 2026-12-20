@@ -6773,6 +6773,7 @@ dependencies = [
  "serde",
  "serde_json",
  "signal-hook",
+ "solidcraft-design-preview",
  "solidcraft-engine",
  "solidcraft-engine-app",
  "solidcraft-exchange",
