@@ -1035,6 +1035,8 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
         }
         crate::ui_kit::checkbox(ui, tr!("prefs.plugin_remember_dialog_position"), &mut app.preferences.plugin_remember_dialog_position)
             .on_hover_text(tr!("prefs.plugin_remember_dialog_position_help"));
+        crate::ui_kit::checkbox(ui, tr!("prefs.plugin_animations_full_speed_unfocused"), &mut app.preferences.plugin_animations_full_speed_unfocused)
+            .on_hover_text(tr!("prefs.plugin_animations_full_speed_unfocused_help"));
         ui.add_space(8.0);
         if !searching {
             ui.horizontal(|ui| {

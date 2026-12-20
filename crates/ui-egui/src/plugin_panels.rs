@@ -112,7 +112,7 @@ pub(crate) fn prepare(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let Some(active) = &app.plugin_panels.active else { return };
     let time = if active.shader.animated {
-        crate::plugin_shaders::request_animation_frame(ctx);
+        crate::plugin_shaders::request_animation_frame(ctx, app.preferences.plugin_animations_full_speed_unfocused);
         (ctx.input(|i| i.time) % 3600.0) as f32
     } else {
         0.0

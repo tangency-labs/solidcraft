@@ -108,11 +108,13 @@ pub struct Shader {
     pub source: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub textures: Vec<ShaderTexture>,
-    /// Redrawn by itself, about 30 times a second, while it is shown. Off: drawn only when the
-    /// view changes, and `sc.time` stays at 0.
+    /// Redrawn by itself at full speed (the display's rate, up to about 250 frames a second) while it is shown (behind another window too, as
+    /// the Plugins preference decides). Off: drawn only when the view changes, and `sc.time`
+    /// stays at 0.
     #[serde(default)]
     pub animated: bool,
-    /// A grid stepped by `fn state` every frame; needs `animated`.
+    /// A grid stepped by `fn state` every frame (up to about 83 times a second, however fast the
+    /// display is); needs `animated`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<ShaderState>,
     /// Sliders on the plugin's card, read as `sc.settings` in order (`shaders@0.2`).
