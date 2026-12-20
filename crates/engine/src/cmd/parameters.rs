@@ -325,7 +325,10 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().remove_param(n.trim())?;
         s.settle_value_edit(&solved)?;
         let mate_warnings = broken_mates(s, &issues_before);
-        return reply(cmd, ParamChanged { body: ParamChangedBody::Deleted { deleted: n.trim().to_string() }, param_warnings: Vec::new(), mate_warnings });
+        return reply(
+            cmd,
+            ParamChanged { body: ParamChangedBody::Deleted { deleted: n.trim().to_string() }, param_warnings: Vec::new(), mate_warnings },
+        );
     }
     let mut name = param_name(cmd, p)?.to_string();
     let warned = WarnedFeature::before(&s.model.results);
