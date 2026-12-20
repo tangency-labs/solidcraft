@@ -918,6 +918,15 @@ pub fn not_sheet_metal(body: &str) -> String {
     format!("`{body}` is not a sheet metal body; a solid of even thickness becomes one with Recognize Sheet Metal (sheet.recognize)")
 }
 
+/// Why Refold is refused with no unfolded sheet to fold back: it only folds back a sheet that
+/// Unfold laid flat, and this design has none, so the refusal says what Refold is for and what
+/// bends an edge instead (#34334) — someone who wants to bend an edge can take Refold for the
+/// bending tool, the more so where the command's translated title reads as "bend again".
+pub fn no_unfolded_sheet() -> String {
+    "Refold folds back a sheet that Unfold laid flat, and this design has none: to bend an edge, start a sheet with Flange, then add an edge flange"
+        .into()
+}
+
 pub fn sheet_face_name(body: &str, face: &str) -> String {
     format!("sheet:{body}:{face}")
 }
