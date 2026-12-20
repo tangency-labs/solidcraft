@@ -1822,15 +1822,15 @@ fn screw_keeps_an_off_sample_quadratic_section_displacement() {
 
     let mut k = Kernel::default();
     let half = PI / 32.0;
-    let w = solidcore::math::det::cos(half);
+    let w = det::cos(half);
     let mut points = Vec::new();
     let mut weights = Vec::new();
     for i in 0..=64 {
         let angle = f64::from(i) * half;
         let scale = if i % 2 == 0 { 1.0 } else { 1.0 / w };
         points.push(Point3::new(
-            10.0 + scale * solidcore::math::det::cos(angle),
-            scale * solidcore::math::det::sin(angle),
+            10.0 + scale * det::cos(angle),
+            scale * det::sin(angle),
             0.0,
         ));
         weights.push(if i % 2 == 0 { 1.0 } else { w });

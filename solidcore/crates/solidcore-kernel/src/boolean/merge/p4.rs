@@ -1550,6 +1550,53 @@ fn classify_edge_faces(
             "an edge use that is not a shell edge use has no face, though only shell edge \
              uses lie outside a face",
         )?;
+        // Read every long screw-wall contact before skipping an already classified
+        // face or flooding a strip. Neither shortcut proves that the other
+        // common edges of that face have classifiable radial sectors.
+        let (partner_b, partner_edge) = if reverse {
+            (&*primary, edge_id)
+        } else {
+            (&*other, other_edge)
+        };
+        for partner_use in edge::edgeuses(partner_b, partner_edge, None, None)? {
+            if let Some(partner_face) = eu::face(partner_b, partner_use)? {
+                if reverse
+                    && p1::faces_coincide(
+                        kernels.primary,
+                        primary,
+                        partner_face,
+                        other,
+                        source_face,
+                    )?
+                {
+                    crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
+                        kernels.primary,
+                        primary,
+                        partner_face,
+                        other,
+                        source_face,
+                        intersector.approx_tol_3d(),
+                    )?;
+                } else if !reverse
+                    && p1::faces_coincide(
+                        kernels.primary,
+                        primary,
+                        source_face,
+                        other,
+                        partner_face,
+                    )?
+                {
+                    crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
+                        kernels.primary,
+                        primary,
+                        source_face,
+                        other,
+                        partner_face,
+                        intersector.approx_tol_3d(),
+                    )?;
+                }
+            }
+        }
         if source_marks.is_marked(source_k, Entity::Face(source_face), mark) {
             continue;
         }
@@ -1614,52 +1661,6 @@ fn classify_edge_faces(
                 (_, None) => {}
             }
             continue;
-        }
-        // Read the long screw-wall contact before asking for a radial sector:
-        // at tangency the sector can have no face use to return at all.
-        let (partner_b, partner_edge) = if reverse {
-            (&*primary, edge_id)
-        } else {
-            (&*other, other_edge)
-        };
-        for partner_use in edge::edgeuses(partner_b, partner_edge, None, None)? {
-            if let Some(partner_face) = eu::face(partner_b, partner_use)? {
-                if reverse
-                    && p1::faces_coincide(
-                        kernels.primary,
-                        primary,
-                        partner_face,
-                        other,
-                        source_face,
-                    )?
-                {
-                    crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
-                        kernels.primary,
-                        primary,
-                        partner_face,
-                        other,
-                        source_face,
-                        intersector.approx_tol_3d(),
-                    )?;
-                } else if !reverse
-                    && p1::faces_coincide(
-                        kernels.primary,
-                        primary,
-                        source_face,
-                        other,
-                        partner_face,
-                    )?
-                {
-                    crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
-                        kernels.primary,
-                        primary,
-                        source_face,
-                        other,
-                        partner_face,
-                        intersector.approx_tol_3d(),
-                    )?;
-                }
-            }
         }
         let sector = if reverse {
             ignored(edge::find_radial_sector_between(
