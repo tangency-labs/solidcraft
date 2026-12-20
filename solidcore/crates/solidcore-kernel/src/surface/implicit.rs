@@ -4260,6 +4260,67 @@ fn proved_with_form_knots(
     }
 }
 
+/// Whether every span of the cone `c`'s sweep converter is the circular arc of the angle the
+/// converter measured for it, as [`exact_form_converter`] needs before it changes only the
+/// polar circle's knots: a span the table set-up flags exact, or one whose end weights agree
+/// (`are_same`) and whose middle weight over them is the cosine of an angle that is half the
+/// measured span to the rounding of the circle's points ([`same_point_angles`]).
+///
+/// Not upstream. The set-up flags a span exact where the middle weight is the cosine of half
+/// the span to `are_same` (`set_up_polar_conversion`), but it measures the span from two of the
+/// circle's points, each off by the rounding of its coordinates over the radius: a cylinder of
+/// radius 0.1 about 1e4 from the origin, written to STEP and read back, has spans of
+/// 90 +- 1.2e-9 degrees under weights of exactly cos 45 degrees, a cosine off by up to 8e-12
+/// where `are_same` allows 1.7e-12. Its rebuilt polar knots, arc lengths measured from the
+/// same points, then kept a drift of up to 7e-12 that the form's knots do not have, past
+/// `Surface::assert_valid` Test #7's tolerance, in 4 of 20 placements. The half span is
+/// compared because the weight is the cosine of half the span, and each end of the span is
+/// one point to that rounding, so half their difference is within one point's.
+///
+/// # Errors
+///
+/// Those of reading the polar circle's control polygon.
+fn spans_are_arcs(c: &Cone) -> Result<bool> {
+    use crate::curve::ellipse::p2::same_point_angles;
+    use crate::geom::tol::are_same;
+    let polar = &c.rev.polar;
+    let exact = &polar.exact_conversion;
+    if exact.is_empty() {
+        return Ok(false);
+    }
+    if exact.iter().all(|&e| e) {
+        return Ok(true);
+    }
+    let Some(circle) = c.rev.polar_curve() else {
+        return Ok(false);
+    };
+    let (_, weights) = circle.base.control_polygon()?;
+    if polar.angles.len() != exact.len() + 1 || weights.len() != 2 * exact.len() + 1 {
+        return Ok(false);
+    }
+    let scale = circle.position().origin().max_dimension() + circle.radius().abs();
+    let span_weights = weights.windows(3).step_by(2);
+    let span_angles = polar.angles.windows(2);
+    for ((&flagged, w), a) in exact.iter().zip(span_weights).zip(span_angles) {
+        if flagged {
+            continue;
+        }
+        let ([w_a, w_b, w_c], [a_0, a_1]) = (w, a) else {
+            return Ok(false);
+        };
+        let cos_half = w_b / w_c;
+        if !(are_same(*w_a, *w_c) && cos_half > 0.0 && cos_half <= 1.0) {
+            return Ok(false);
+        }
+        let half_deg = det::acos(cos_half) * 180.0 / PI;
+        let measured_half_deg = (a_1 - a_0) / 2.0;
+        if !same_point_angles(circle, measured_half_deg, half_deg, scale) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Keep a cylinder or cone's exact canonical polar circle (its control points, weights, frame,
 /// angles and exact-conversion flags), updating only its knot vector (the polar circle's NURB,
 /// its own polar converter and `c.rev.polar.natural_knots`) to the retained form's clamped
@@ -4279,10 +4340,7 @@ fn exact_form_converter(c: &mut Cone, form: &BSplineSurface, rounding_too: bool)
     use crate::curve::curve::CurveKind;
     use crate::nurbs::b_spline_surface::SurfParamType;
     use crate::nurbs::crv_basic::Curve as NurbCurve;
-    if !c.rev.polar.is_polar_conversion_possible()
-        || c.rev.polar.exact_conversion.is_empty()
-        || !c.rev.polar.exact_conversion.iter().all(|&exact| exact)
-    {
+    if !c.rev.polar.is_polar_conversion_possible() || !spans_are_arcs(c)? {
         return Ok(false);
     }
     let sweep_param = if c.rev.swap_uv {
@@ -8177,6 +8235,52 @@ mod tests {
             radius: r,
         };
         assert_eq!(curve_off_bound(&arc, &sphere).unwrap(), None);
+    }
+
+    /// `spans_are_arcs` (#35560): a span the table set-up did not flag exact is still an arc
+    /// where its measured span is the one its weight gives to the rounding of the circle's points
+    /// ([`same_point_angles`]: a chord of `SM_EFF_ZERO * (1 + scale)` at each end, so half the
+    /// span within that over the radius), and is refused past it: on a cylinder of radius 0.1
+    /// about 1e4 from the origin, a span whose half is measured half that bound off its weight's
+    /// 45 degrees is an arc, one twice it off is not, nor one whose end weights differ.
+    #[test]
+    fn a_span_off_its_weight_by_its_rounding_is_an_arc_and_past_it_is_not() {
+        let k = Kernel::default();
+        let origin = Point3::new(3066.009363562935, -4778.341083578629, 8232.074044341985);
+        let (x, y) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
+        let radius = 0.1;
+        let mut cyl =
+            Cone::new_cylinder_bounded(origin, x, y, radius, 0.0, 360.0, 0.1, false, false, false);
+        cyl.make_nurb(&k).unwrap();
+        assert!(spans_are_arcs(&cyl).unwrap());
+        let circle = cyl.rev.polar_curve().unwrap();
+        let scale = circle.position().origin().max_dimension() + circle.radius().abs();
+        // the half span's bound, in degrees; the span's is twice it
+        let bound_deg = crate::math::EFF_ZERO * (1.0 + scale) / radius * 180.0 / PI;
+        let measured = cyl.rev.polar.angles.clone();
+        for (moved_by, arc) in [(0.0, true), (bound_deg, true), (4.0 * bound_deg, false)] {
+            let mut c = cyl.clone();
+            c.rev.polar.exact_conversion[1] = false;
+            c.rev.polar.angles[2] = measured[2] + moved_by;
+            assert_eq!(
+                spans_are_arcs(&c).unwrap(),
+                arc,
+                "{moved_by:e} of {bound_deg:e}"
+            );
+        }
+        // a span whose end weights differ is no arc, though its middle weight over its end one
+        // is still the cosine its measured span gives: the first point's weight 1e-6 heavier
+        // (the same point) on a span not flagged exact
+        let mut c = cyl.clone();
+        c.rev.polar.exact_conversion[0] = false;
+        let polar = c.rev.polar_curve.as_mut().and_then(|p| match p.kind_mut() {
+            crate::curve::curve::CurveKind::Ellipse(e) => e.base.nurb.as_mut(),
+            _ => None,
+        });
+        let first = &mut polar.unwrap().cpts_mut()[0];
+        let f = 1.0 + 1e-6;
+        (first.x, first.y, first.z, first.w) = (first.x * f, first.y * f, first.z * f, first.w * f);
+        assert!(!spans_are_arcs(&c).unwrap());
     }
 
     /// SolidCraft #32347: rebuilding a small-radius cylinder far from the origin via
