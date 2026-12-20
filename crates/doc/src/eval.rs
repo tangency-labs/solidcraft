@@ -4291,6 +4291,27 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Older cached member bodies do not have line provenance; rebuild them once.
         "frame-member-line".hash(&mut h);
     }
+    if matches!(
+        &f.kind,
+        FeatureKind::Hole { .. }
+            | FeatureKind::DeleteFace { .. }
+            | FeatureKind::Shell { .. }
+            | FeatureKind::Dome { .. }
+            | FeatureKind::Split { .. }
+            | FeatureKind::SplitFace { .. }
+            | FeatureKind::SurfaceTrim { .. }
+            | FeatureKind::SurfaceExtend { .. }
+            | FeatureKind::SurfaceFair { .. }
+            | FeatureKind::SurfaceMorph { .. }
+            | FeatureKind::SurfaceOffset { .. }
+            | FeatureKind::SurfaceUntrim { .. }
+    ) {
+        // Saved features that name a face of a body by a point rebuild once: the face a point is on is
+        // now found by the exact distance to the body's trimmed faces, not by its display mesh, which
+        // beside a thin curved wall can lie nearer the wall's other side (a rebuild that keeps a
+        // saved result's face says so only when it differs).
+        "face-pick-exact-34521".hash(&mut h);
+    }
     if matches!(&f.kind, FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. } if !bodies.is_empty()) {
         // Saved body copies predating cosmetic thread propagation must rebuild once.
         "body-copy-threads".hash(&mut h);
