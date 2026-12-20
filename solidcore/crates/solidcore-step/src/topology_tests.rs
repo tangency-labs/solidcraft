@@ -10236,8 +10236,8 @@ fn rational_revolution_quarter_round_crosses_zero() {
             );
             let (&id, _) = ex.entities.iter().find(|(_, e)| e.record("RATIONAL_B_SPLINE_SURFACE").is_some()).unwrap();
             let source = crate::read::Reader::new(&ex, crate::read::Units::default()).surface(id).unwrap();
-            let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new() };
-            let (mapped, _) = swept::map_surface(&source, &ext, DEFAULT_TOLERANCE).unwrap();
+            let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new(), curves: Vec::new() };
+            let (mapped, _) = swept::map_surface(&source, &ext, DEFAULT_TOLERANCE, true).unwrap();
             assert!(matches!(mapped, BSurface::PlacedRevolution { forward: false, .. }), "{mapped:?}");
             let eval = SurfaceEval::new(&mapped).unwrap();
             let start = eval.project(v3(source.point(0.5, 0.0).unwrap()), None, f64::INFINITY).unwrap();
@@ -10268,8 +10268,8 @@ fn rational_revolution_near_axis_full_circle_crosses_zero() {
             );
             let (&id, _) = ex.entities.iter().find(|(_, e)| e.record("RATIONAL_B_SPLINE_SURFACE").is_some()).unwrap();
             let source = crate::read::Reader::new(&ex, crate::read::Units::default()).surface(id).unwrap();
-            let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new() };
-            let (mapped, _) = swept::map_surface(&source, &ext, DEFAULT_TOLERANCE).unwrap();
+            let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new(), curves: Vec::new() };
+            let (mapped, _) = swept::map_surface(&source, &ext, DEFAULT_TOLERANCE, true).unwrap();
             assert!(matches!(mapped, BSurface::PlacedRevolution { forward: false, .. }), "{mapped:?}");
             let solid = one_solid(&ex);
             let (body, _) = solidcore_ops::body::Body::from_record(&solid.brep, false).unwrap();
@@ -10295,8 +10295,8 @@ fn rational_revolution_full_circle_sector_ends_on_seam() {
                 );
                 let (&id, _) = ex.entities.iter().find(|(_, e)| e.record("RATIONAL_B_SPLINE_SURFACE").is_some()).unwrap();
                 let source = crate::read::Reader::new(&ex, crate::read::Units::default()).surface(id).unwrap();
-                let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new() };
-                let (mapped, _) = swept::map_surface(&source, &ext, DEFAULT_TOLERANCE).unwrap();
+                let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new(), curves: Vec::new() };
+                let (mapped, _) = swept::map_surface(&source, &ext, DEFAULT_TOLERANCE, true).unwrap();
                 assert!(matches!(mapped, BSurface::PlacedRevolution { forward: false, .. }), "{mapped:?}");
                 let solid = one_solid(&ex);
                 let (body, _) = solidcore_ops::body::Body::from_record(&solid.brep, false).unwrap();
