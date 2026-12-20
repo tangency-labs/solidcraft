@@ -116,7 +116,7 @@ fn chamfered_hole_cones_saved_by_0_67_1_open_and_recheck_as_saved() {
 /// (10, 10), weight 1/2) to (0, 10), and straight walls back round to the start. The root edge
 /// along the first wall is rounded 2: a round wider than the short wall beside the conic one,
 /// so the round runs out past the edge's end and its fill backs onto the walls round it.
-fn root_round_on_a_conic_outline(s: &mut Session) {
+fn conic_outline_on_a_plate(s: &mut Session) {
     run(s, "solid.box", json!({"corner": [-30, -30, -4], "length": 60, "width": 60, "height": 4}));
     run(s, "sketch.create", json!({"plane": "XY", "name": "D"}));
     run(s, "sketch.line", json!({"points": [[-10, 0], [10, 0], [10, 1]]}));
@@ -124,6 +124,10 @@ fn root_round_on_a_conic_outline(s: &mut Session) {
     run(s, "sketch.line", json!({"points": [[0, 10], [-10, 10], [-10, 0]]}));
     run(s, "sketch.finish", json!({}));
     run(s, "solid.extrude", json!({"sketch": "D", "distance": 6, "operation": "join"}));
+}
+
+fn root_round_on_a_conic_outline(s: &mut Session) {
+    conic_outline_on_a_plate(s);
     run(s, "solid.fillet", json!({"edges": [[0, 0, 0]], "radius": 2}));
 }
 
@@ -141,6 +145,33 @@ fn a_root_round_run_out_beside_a_conic_outline_wall_fills_the_corner_exactly() {
     let want = 14400.0 + 6.0 * 185.0 + 20.0 * (4.0 - std::f64::consts::PI);
     let mut s = Session::default();
     root_round_on_a_conic_outline(&mut s);
+    let vol = volume(&mut s);
+    assert!((vol - want).abs() < 1e-6, "got {vol}, want {want}");
+    let state = s.model.state();
+    let b = &state.body("Body1").unwrap().body;
+    assert_eq!(b.shell_count(), 1);
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
+}
+
+/// The remote glyph shares the plate top used by the round's run-out backing face.
+/// Its four rho=1/2 conics are parabolas between the midpoints of a 20 x 20 square,
+/// with the corners as apexes. Each adds 2/3 of its chord/apex triangle (area 50)
+/// to the midpoint diamond (area 200): A = 200 + 4 * 100/3 = 1000/3.
+/// Translating its centre to (0, -17) keeps it away from the round; height 3 adds 1000.
+/// Main (release 0.68.0) builds one closed shell at 16527.168146928205 mm3, the same want.
+#[test]
+fn a_root_round_run_out_with_a_remote_tangent_conic_glyph_fills_the_corner_exactly() {
+    let mut s = Session::default();
+    conic_outline_on_a_plate(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Glyph"}));
+    let arcs = [([10, -17], [10, -7], [0, -7]), ([0, -7], [-10, -7], [-10, -17]), ([-10, -17], [-10, -27], [0, -27]), ([0, -27], [10, -27], [10, -17])];
+    for (start, apex, end) in arcs {
+        run(&mut s, "sketch.conic", json!({"start": start, "apex": apex, "end": end, "rho": 0.5, "connect": false}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Glyph", "distance": 3, "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 0]], "radius": 2}));
+    let want = 14400.0 + 6.0 * 185.0 + 20.0 * (4.0 - std::f64::consts::PI) + 3.0 * (1000.0 / 3.0);
     let vol = volume(&mut s);
     assert!((vol - want).abs() < 1e-6, "got {vol}, want {want}");
     let state = s.model.state();
