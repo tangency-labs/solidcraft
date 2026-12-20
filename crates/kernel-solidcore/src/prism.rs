@@ -589,16 +589,17 @@ mod planar_tests {
             assert!((result[0].area() - a.area() - b.area()).abs() < 1e-6);
         }
     }
-    /// #34064 (review): a rational cubic of weights 10⁻⁵, 10⁵, 10⁵, 10⁻⁵ (a ratio of 10¹⁰, within
-    /// the 10⁻⁹…10⁹ the input check takes) over (0, 0), (10, 10), (20, 10), (30, 0), closed by its
-    /// chord, extrudes 10: its sheet read back carries the weights over the largest (10⁻¹⁰ at the
-    /// ends, which the kernel refused as a non-finite profile) unless scaled back into range. The
-    /// solid's volume is 10 times the region's area.
+    /// #34064 (review): a rational cubic of weights 1/r, r, r, 1/r with r = √(2·10⁹) (a ratio of
+    /// 2·10⁹, each weight within the 10⁻⁹…10⁹ the input check takes) over (0, 0), (10, 10),
+    /// (20, 10), (30, 0), closed by its chord, extrudes 10: its sheet read back carries the weights
+    /// over the largest (5·10⁻¹⁰ at the ends, which the kernel refused as a non-finite profile)
+    /// unless scaled back into range. The solid's volume is 10 times the region's area.
     #[test]
     fn a_rational_piece_of_weights_far_apart_extrudes() {
         let (mut p, mut w) = ([Vec2::ZERO; solidcore_record::MAX_BEZIER_DEGREE + 1], [0.0; solidcore_record::MAX_BEZIER_DEGREE + 1]);
         p[..4].copy_from_slice(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(20.0, 10.0), Vec2::new(30.0, 0.0)]);
-        w[..4].copy_from_slice(&[1e-5, 1e5, 1e5, 1e-5]);
+        let r = 2e9_f64.sqrt();
+        w[..4].copy_from_slice(&[1.0 / r, r, r, 1.0 / r]);
         let region = Region2 {
             outer: Loop2 { segs: vec![Seg2::Rational { n: 3, p, w }, Seg2::Line { a: Vec2::new(30.0, 0.0), b: Vec2::ZERO }] },
             holes: vec![],
