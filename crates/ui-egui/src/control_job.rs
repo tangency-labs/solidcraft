@@ -189,6 +189,7 @@ const READ_ON_A_COPY: &[&str] = &[
     "inspect.clearance",
     "inspect.free_occurrences",
     "inspect.holes",
+    "intent.list",
     "inspect.interference",
     "inspect.socket_reach",
     // Rebuilds the design once per value, 200 at most.

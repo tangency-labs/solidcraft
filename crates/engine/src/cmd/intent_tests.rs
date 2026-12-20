@@ -240,6 +240,33 @@ fn renaming_a_body_renames_the_setup_target_that_names_it() {
     assert_eq!(s.doc.manufacturing_intent.setups[1].target, solidcraft_doc::SetupTarget::Body { body: "Slab".to_string() });
 }
 
+/// A batch rename must read every original name once, including setup targets and item ids.
+#[test]
+fn swapping_two_body_names_swaps_their_manufacturing_intent() {
+    let mut s = plate(true);
+    floor_style(&mut s, [19.0, 15.0, 4.0]);
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "body_name": "Spare"}));
+    run(&mut s, "intent.setup.add", json!({"name": "Plate only", "process": "fdm", "body": "Plate"}));
+    run(&mut s, "intent.setup.add", json!({"name": "Spare only", "process": "fdm", "body": "Spare"}));
+    let plate_item = s.doc.manufacturing_intent.items[0].clone();
+    let mut spare_item = plate_item.clone();
+    spare_item.target.body = "Spare".into();
+    spare_item.id = format!("{}:Spare:{}", spare_item.kind, spare_item.target.faces[0]);
+    spare_item.visible = false;
+    s.doc.manufacturing_intent.items.push(spare_item.clone());
+    s.doc.rename_body_keys_batch(&[("Plate".into(), "Spare".into()), ("Spare".into(), "Plate".into())]);
+    let intent = &s.doc.manufacturing_intent;
+    assert_eq!(intent.setups[0].target, solidcraft_doc::SetupTarget::Design);
+    assert_eq!(intent.setups[1].target, solidcraft_doc::SetupTarget::Body { body: "Spare".into() });
+    assert_eq!(intent.setups[2].target, solidcraft_doc::SetupTarget::Body { body: "Plate".into() });
+    let mut expected_plate = plate_item;
+    expected_plate.target.body = "Spare".into();
+    expected_plate.id = format!("{}:Spare:{}", expected_plate.kind, expected_plate.target.faces[0]);
+    spare_item.target.body = "Plate".into();
+    spare_item.id = format!("{}:Plate:{}", spare_item.kind, spare_item.target.faces[0]);
+    assert_eq!(intent.items, [expected_plate, spare_item]);
+}
+
 /// The positions of every object of a 3MF the export wrote.
 fn objects(path: &std::path::Path) -> Vec<Vec<f64>> {
     let bytes = std::fs::read(path).expect("the 3MF was written");

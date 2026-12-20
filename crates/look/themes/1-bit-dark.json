@@ -10,6 +10,8 @@
     }
   ],
   "colors": {
+    "intent_floor": "#000000",
+    "intent_floor_edge": "#ffffff",
     "accent": "#ffffff",
     "accent_soft": "#000000",
     "agent_busy": "#ffffff",

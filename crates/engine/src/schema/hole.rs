@@ -120,10 +120,6 @@ pub struct HoleParams {
     /// unless `head` sizes it.
     #[serde(default)]
     pub cb_depth: Option<LengthExpr>,
-    /// Counterbore only: two 3D-printing bridge layers this thick below its floor, a slot along X
-    /// then a square (e.g. 0.2 mm).
-    #[serde(default)]
-    pub bridge: Option<LengthExpr>,
     /// Countersink: its diameter at the face. Required with `type: countersink` unless `head`
     /// sizes it.
     #[serde(default)]
@@ -324,7 +320,7 @@ fn hole_type<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error
 
 fn hole_type_schema(_: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "simple; drilled (with a drill point, `tip_angle`); counterbore (`cb_diameter`, `cb_depth`, `bridge`); countersink (`cs_diameter`, `cs_angle`, `head_clearance`). Default: counterbore or countersink as `head` needs, else simple.",
+        "description": "simple; drilled (with a drill point, `tip_angle`); counterbore (`cb_diameter`, `cb_depth`); countersink (`cs_diameter`, `cs_angle`, `head_clearance`). Default: counterbore or countersink as `head` needs, else simple.",
         "type": ["string", "null"],
         "enum": ["simple", "drilled", "counterbore", "countersink", null]
     })

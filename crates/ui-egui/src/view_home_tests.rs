@@ -546,10 +546,13 @@ fn a_double_toggle_of_the_browser_tree_leaves_it_open() {
 fn navigation_bar_display_menu_toggles_manufacturing_intent() {
     let mut h = Harness::new();
     moved_block(&mut h);
+    h.app.preferences.navigation_bar.slots = vec!["display".into()];
+    h.settle();
     let before = serde_json::to_value(&h.app.session.doc).unwrap();
     for visible in [true, false] {
-        h.step(&json!({"click":{"handle":"nav:view"}})).unwrap();
-        h.step(&json!({"widget":"Show manufacturing intent"})).unwrap();
+        crate::test_support::click(&mut h, "nav:slot:display");
+        h.frames(2);
+        crate::test_support::click(&mut h, "view:intent_shown");
         assert_eq!(h.app.intent_shown.get(), visible);
         assert_eq!(serde_json::to_value(&h.app.session.doc).unwrap(), before, "visibility must not change the design");
     }
