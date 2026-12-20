@@ -451,8 +451,8 @@ crates/doc/src/sheet_surface_shadow.rs:Reader::lean dot=1
 crates/doc/src/sheet_surface_shadow.rs:Reader::onto cross=1,normalized=1
 crates/doc/src/sheet_surface_shadow.rs:Reader::settle dot=1
 crates/doc/src/sheet_surface_shadow.rs:Reader::slope cross=1,dot=1,normalized=1
-crates/doc/src/sheet_surface_shadow.rs:assemble components=3
 crates/doc/src/sheet_surface_shadow.rs:crossed cross=3
+crates/doc/src/sheet_surface_shadow.rs:cycle_to_segs components=3
 crates/doc/src/sheet_surface_shadow.rs:exact components=2,cross=1,dot=1
 crates/doc/src/sheet_surface_shadow.rs:shadow components=1,cross=1,dot=2,normalized=1
 crates/doc/src/sheet_surface_shadow.rs:within components=1
@@ -523,7 +523,6 @@ crates/engine/src/cmd/clearance.rs:clearance triangles=3
 crates/engine/src/cmd/clipboard_foreign.rs:onto_plane dot=2
 crates/engine/src/cmd/clipboard_foreign.rs:reframe_wires dot=1
 crates/engine/src/cmd/compare.rs:compare_bodies triangles=3
-crates/engine/src/cmd/compare.rs:enclosed_volume cross=1,dot=1,triangles=1
 crates/engine/src/cmd/compare.rs:overlap components=2
 crates/engine/src/cmd/component.rs:absolute_target normalized=1
 crates/engine/src/cmd/component.rs:move_occurrence normalized=1
@@ -538,7 +537,7 @@ crates/engine/src/cmd/contact_sweep.rs:ContactGeometry::gap triangles=1
 crates/engine/src/cmd/contact_sweep.rs:ContactGeometry::gaps triangles=1
 crates/engine/src/cmd/contact_sweep.rs:ContactGeometry::placed triangles=1
 crates/engine/src/cmd/contact_sweep.rs:ContactGeometry::samples_within components=6
-crates/engine/src/cmd/contact_sweep.rs:contact_mesh cross=1,dot=2,normalized=1,triangles=3
+crates/engine/src/cmd/contact_sweep.rs:contact_mesh cross=1,dot=2,normalized=1,triangles=2
 crates/engine/src/cmd/contact_sweep.rs:segment_closest dot=5
 crates/engine/src/cmd/contact_sweep.rs:segment_hits_triangle cross=2,dot=4
 crates/engine/src/cmd/drawing_dimension.rs:diameter_by_default dot=2
@@ -609,16 +608,13 @@ crates/engine/src/cmd/mesh.rs:facet_normals cross=1,normalized=1,triangles=1
 crates/engine/src/cmd/mesh.rs:nearest_facet triangles=1
 crates/engine/src/cmd/mesh.rs:point_triangle_dist cross=2,dot=2,normalized=1
 crates/engine/src/cmd/mesh.rs:section_stack components=8
-crates/engine/src/cmd/motion.rs:Surface::new cross=2,dot=5
 crates/engine/src/cmd/motion.rs:closest dot=6
-crates/engine/src/cmd/motion.rs:crossing dot=2
 crates/engine/src/cmd/motion.rs:ray_crosses cross=2,dot=4
-crates/engine/src/cmd/motion.rs:tris triangles=1
 crates/engine/src/cmd/parameter_sweep.rs:degrees acos=1,dot=1,normalized=2
 crates/engine/src/cmd/parts.rs:HoleWall::same_hole cross=2,dot=1
 crates/engine/src/cmd/parts.rs:head_direction normalized=1
 crates/engine/src/cmd/parts.rs:hole_wall_in dot=3
-crates/engine/src/cmd/parts.rs:insert acos=1,cross=1,dot=1,normalized=2
+crates/engine/src/cmd/parts.rs:insert normalized=1
 crates/engine/src/cmd/parts.rs:outward_normal dot=1,normalized=1
 crates/engine/src/cmd/parts.rs:picked_wall dot=2
 crates/engine/src/cmd/parts.rs:soft_washer_warnings components=3,sqrt=1
@@ -2163,10 +2159,10 @@ crates/ui-egui/src/dialogs_assembly.rs:circle_of components=1,cross=3,dot=1,norm
 crates/ui-egui/src/dialogs_assembly.rs:face_dist triangles=1
 crates/ui-egui/src/dialogs_assembly.rs:face_normal_near cross=1,normalized=1,triangles=1
 crates/ui-egui/src/dialogs_assembly.rs:joint_glyph_at distance=1
-crates/ui-egui/src/dialogs_assembly.rs:joint_glyph_plan distance=2
 crates/ui-egui/src/dialogs_assembly.rs:joint_glyphs normalized=2
 crates/ui-egui/src/dialogs_assembly.rs:nearest_pick triangles=1
 crates/ui-egui/src/dialogs_assembly.rs:overlay cross=1,dot=1,normalized=1,triangles=1
+crates/ui-egui/src/dialogs_assembly.rs:plan_joint_glyphs distance=2
 crates/ui-egui/src/dialogs_assembly.rs:plane_disc cross=1,normalized=1
 crates/ui-egui/src/dialogs_assembly.rs:snap_of dot=2,normalized=8
 crates/ui-egui/src/dialogs_assembly.rs:straight_edge_axis cross=1,normalized=1

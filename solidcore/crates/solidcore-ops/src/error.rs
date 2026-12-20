@@ -895,6 +895,11 @@ impl Error {
             Error::OffsetRefused { why, .. } => match why {
                 OffsetRefusal::Phrase { defect: true, .. } => Some(Remedy::Report),
                 OffsetRefusal::Phrase { class, .. } => class.remedy(None),
+                // a joined offset stopped on the kernel's own fault (its cause's kind a
+                // defect, as the kernel's error is through its cause chain): report it
+                OffsetRefusal::SheetNotJoined {
+                    cause: Some(kind), ..
+                } if kind.is_defect() => Some(Remedy::Report),
                 // the kernel's kind `Unsupported` (`OffsetWallsTouch`, `OffsetLoopsCross`,
                 // `OffsetEdgeVanishes` for three of them)
                 OffsetRefusal::LoopsCross { .. }
@@ -911,6 +916,9 @@ impl Error {
                 | OffsetRefusal::SideMissesFace { .. }
                 | OffsetRefusal::FeatureOverhangsOpening { .. }
                 | OffsetRefusal::SeamIncidence { .. }
+                | OffsetRefusal::SheetNonManifold { .. }
+                | OffsetRefusal::SheetClosedBesideOpen
+                | OffsetRefusal::SheetNotJoined { .. }
                 | OffsetRefusal::EdgeVanishes => Some(Remedy::Unsupported),
                 OffsetRefusal::DistanceUnresolved { resolution, .. } => {
                     resize(*resolution, Wall, Bound::AtLeast, true, None)
@@ -932,6 +940,8 @@ impl Error {
                 // build again past it); a smaller draft angle
                 OffsetRefusal::Collapses { .. }
                 | OffsetRefusal::WallsMeetAcross { .. }
+                | OffsetRefusal::SheetFaceVanishes { .. }
+                | OffsetRefusal::SheetOffsetEmpty { .. }
                 | OffsetRefusal::DraftConeCloses => SOME_SIZE,
                 // no wall size helps (the face bends nowhere the kernel's sizing looked); the
                 // extension is the kernel's, not a size the caller asks
@@ -1196,6 +1206,53 @@ pub enum OffsetRefusal {
     /// The offset moves a vertex onto or past its edge's other end, so the edge closes to
     /// nothing: as where a wall is as thick as the part is there.
     EdgeVanishes,
+    /// A sheet's faces offset as one sheet (tangency-labs/solidcraft#32027): the face's offset
+    /// by `distance` is trimmed away by its neighbours' offsets across their sharp edges, or
+    /// turned inside out between them, so nothing of it would be left (the face is the error's).
+    SheetFaceVanishes {
+        /// The offset distance asked for (signed).
+        distance: f64,
+    },
+    /// A sheet's faces offset as one sheet: every face's offset by `distance` is trimmed away by
+    /// its neighbours', so nothing is left.
+    SheetOffsetEmpty {
+        /// The offset distance asked for (signed).
+        distance: f64,
+    },
+    /// A sheet's faces offset as one sheet: three or more faces share an edge, so which offsets
+    /// meet across it is not decided. `edge` is its record index, where the call's order holds
+    /// it.
+    SheetNonManifold {
+        /// The edge, by its record index.
+        edge: Option<usize>,
+    },
+    /// A sheet's faces offset as one sheet: the face is in a closed set of the faces while others
+    /// form an open sheet apart from it, so they are offset one set at a time (the face is the
+    /// error's).
+    SheetClosedBesideOpen,
+    /// A sheet's faces offset as one sheet: the construction could not close the boundary the
+    /// joined offset is cut from, so the faces are not joined (a caller moves them apart
+    /// instead, saying so). `defect` is what it found there (a gap's kind, a failed step's
+    /// words, or the operation a kernel error came from), `stage` the step, `cause` the kernel
+    /// error's kind; `edge` the edge at the gap by its record index, where the call's order
+    /// holds it (the face beside it is the error's); `unextended` a failure found beside a gap.
+    SheetNotJoined {
+        /// What the construction found: a gap's kind (`CurveOffSheet`, `EndpointMismatch`,
+        /// ...), a failed step's words, or the operation a kernel error came from.
+        defect: &'static str,
+        /// The step of the construction ("the arrangement (S3)", ...).
+        stage: &'static str,
+        /// The kind of the kernel error the step stopped on, where it stopped on one.
+        cause: Option<solidcore::error::ErrorKind>,
+        /// The edge at the gap, by its record index.
+        edge: Option<usize>,
+        /// Beside a gap the closedness check found: the kind of the failure that left a
+        /// thicken's unmoved copy at the gap unextended. Context, not the gap's proved cause.
+        unextended: Option<solidcore::error::ErrorKind>,
+        /// The operation that failure came from, beside `unextended` (two failed extensions
+        /// of one kind told apart). Context, as `unextended` is.
+        unextended_operation: Option<&'static str>,
+    },
     /// A face's surface cannot be extended past its edges as far as the faces beside it need
     /// to meet it: the kernel's `SolidError::ExtendRefused`, not an `OffsetFailure` (a
     /// B-spline's weight would not stay positive within the distance, a sphere would run past
@@ -1231,7 +1288,10 @@ impl std::fmt::Display for OffsetRefusal {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             OffsetRefusal::NotCertified { distance } => {
-                write!(f, "its offset by {distance} is not proved regular")
+                write!(
+                    f,
+                    "its offset by {distance} is neither proved regular nor proved to fold; no largest wall is certified"
+                )
             }
             OffsetRefusal::Collapses { distance, radius } => write!(
                 f,
@@ -1314,7 +1374,7 @@ impl std::fmt::Display for OffsetRefusal {
             OffsetRefusal::LoopGapUncertified => {
                 write!(
                     f,
-                    "a gap in its offset's loops cannot be bridged within tolerance"
+                    "a bridge across a gap in its offset's loops is not certified within tolerance; no largest wall is certified"
                 )
             }
             OffsetRefusal::SideMissesFace {
@@ -1384,6 +1444,49 @@ impl std::fmt::Display for OffsetRefusal {
             OffsetRefusal::EdgeVanishes => write!(
                 f,
                 "an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end"
+            ),
+            OffsetRefusal::SheetFaceVanishes { distance } => write!(
+                f,
+                "its offset by {} is trimmed away by its neighbours' offsets across their sharp \
+                 edges, so nothing of it is left; use a smaller distance, or offset each face on \
+                 its own",
+                Length(*distance)
+            ),
+            OffsetRefusal::SheetOffsetEmpty { distance } => write!(
+                f,
+                "every face's offset by {} is trimmed away by its neighbours', so nothing is \
+                 left; use a smaller distance",
+                Length(*distance)
+            ),
+            OffsetRefusal::SheetNonManifold { edge } => write!(
+                f,
+                "{} bounds three or more of the faces, so the offsets meeting across it are \
+                 not decided; pick faces that meet two to an edge, or offset each face on its own",
+                named("edge", *edge, "an edge")
+            ),
+            OffsetRefusal::SheetClosedBesideOpen => write!(
+                f,
+                "it is in a closed set of the faces, offset with an open sheet apart from it; \
+                 offset the closed set and the open sheet one at a time"
+            ),
+            OffsetRefusal::SheetNotJoined {
+                defect,
+                stage,
+                cause,
+                edge,
+                unextended,
+                unextended_operation,
+            } => write!(
+                f,
+                "the joined offset could not be closed beside it{} in {stage} ({defect}{}{}), so \
+                 the faces are not joined; offset each face on its own instead",
+                edge.map_or_else(String::new, |e| format!(" at edge {e}")),
+                cause.map_or_else(String::new, |k| format!(", {}", k.name())),
+                unextended.map_or_else(String::new, |k| format!(
+                    "; beside it a face's unmoved copy was not extended: {}{}",
+                    k.name(),
+                    unextended_operation.map_or_else(String::new, |o| format!(" in {o}"))
+                ))
             ),
             OffsetRefusal::NotExtended { refusal, largest } => {
                 let why = match refusal {
@@ -2956,6 +3059,26 @@ mod remedy_tests {
     use super::*;
     use solidcore::error::ErrorKind;
 
+    /// #8509: failure to certify is not a proof of a geometric wall limit.
+    #[test]
+    fn an_uncertified_offset_does_not_claim_a_largest_wall() {
+        for (why, cause) in [
+            (
+                OffsetRefusal::NotCertified { distance: -0.5 },
+                "its offset by -0.5 is neither proved regular nor proved to fold",
+            ),
+            (
+                OffsetRefusal::LoopGapUncertified,
+                "a bridge across a gap in its offset's loops is not certified within tolerance",
+            ),
+        ] {
+            assert_eq!(
+                why.to_string(),
+                format!("{cause}; no largest wall is certified")
+            );
+        }
+    }
+
     /// A resize to `size`, which meets the refusing check itself.
     fn closed(size: f64, measure: FitMeasure, bound: Bound, edge: Option<usize>) -> Remedy {
         Remedy::Resize {
@@ -3495,6 +3618,57 @@ mod remedy_tests {
                 UNSUPPORTED,
             ),
             (offset(OffsetRefusal::EdgeVanishes), UNSUPPORTED),
+            // a joined sheet offset's own (#32027): a smaller distance keeps the face, an edge
+            // three faces share no size helps
+            (
+                offset(OffsetRefusal::SheetFaceVanishes { distance: -21.0 }),
+                SOME_SIZE,
+            ),
+            (
+                offset(OffsetRefusal::SheetOffsetEmpty { distance: -10.0 }),
+                SOME_SIZE,
+            ),
+            (
+                offset(OffsetRefusal::SheetNonManifold { edge: Some(2) }),
+                UNSUPPORTED,
+            ),
+            (offset(OffsetRefusal::SheetClosedBesideOpen), UNSUPPORTED),
+            (
+                offset(OffsetRefusal::SheetNotJoined {
+                    defect: "CurveOffSheet",
+                    stage: "the closedness check (S2)",
+                    cause: None,
+                    edge: Some(2),
+                    unextended: None,
+                    unextended_operation: None,
+                }),
+                UNSUPPORTED,
+            ),
+            // stopped on the kernel's own fault (a step that failed as a defect: the block
+            // 100 × 60 × 20 moved in by 10, a mitre line collapsing in S2): report it
+            (
+                offset(OffsetRefusal::SheetNotJoined {
+                    defect: "a mitre line collapsed",
+                    stage: "the raw offset surface (S2)",
+                    cause: Some(ErrorKind::StageFailed),
+                    edge: None,
+                    unextended: None,
+                    unextended_operation: None,
+                }),
+                REPORT,
+            ),
+            // stopped on a kind that is no defect (a rail missing the other face's offset)
+            (
+                offset(OffsetRefusal::SheetNotJoined {
+                    defect: "a free corner the lamina convention could not solve",
+                    stage: "the raw offset surface (S2)",
+                    cause: Some(ErrorKind::Unsupported),
+                    edge: None,
+                    unextended: None,
+                    unextended_operation: None,
+                }),
+                UNSUPPORTED,
+            ),
             // the extension is the kernel's, not a size the caller asks
             (
                 offset(OffsetRefusal::NotExtended {

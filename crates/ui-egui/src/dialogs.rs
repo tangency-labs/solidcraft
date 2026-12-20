@@ -754,6 +754,10 @@ crate::dialog_descriptor::dialog_descriptors! {
             PartSize(crate::dialogs_part_size::Resize),
             /// Insert Pulley: a timing-belt pulley (`dialogs_pulley`).
             Pulley(crate::dialogs_pulley::Pulley),
+            /// T-spline Surface: a flat grid of control points on a plane (`dialogs_tspline`).
+            Tspline(crate::dialogs_tspline::Tspline),
+            /// Edit a T-spline Surface's control net in the view (`tspline_edit`).
+            TsplineEdit(Box<crate::tspline_edit::Edit>),
             /// Insert from an ordering code: a data-only generator package (`dialogs_generator`).
             Generator(crate::dialogs_generator::Gen),
             /// Add Note: a note at a point of the model, its text typed at the callout (`model_notes`).
@@ -1196,6 +1200,8 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         let stop = (id == "joint.drive").then(|| crate::dialogs_assembly::drive_stop(&reply)).flatten();
         // Offset Curve's deviation from the true offset (#22414): what the command measured.
         let offset = (id == crate::dialogs_offset_curve::COMMAND).then(|| crate::dialogs_offset_curve::status(&reply)).flatten();
+        // The turns and pitch the helix made, which its end angle can round.
+        let offset = offset.or_else(|| (id == crate::dialogs_helix::COMMAND).then(|| crate::dialogs_helix::status(&reply)).flatten());
         app.command_completed(&id, Ok(reply))?;
         if let Some(why) = stop.or(offset) {
             app.set_status(why, false);
@@ -1993,6 +1999,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_part_size::start(app, id))
                     .or_else(|| crate::dialogs_gear::start(app, id))
                     .or_else(|| crate::dialogs_pulley::start(app, id))
+                    .or_else(|| crate::dialogs_tspline::start(app, id))
                     .or_else(|| crate::dialogs_generator::start(app, id))
                     .or_else(|| crate::model_notes::start(app, id))
                     .or_else(|| crate::model_gdt::start(app, id))
@@ -2566,6 +2573,9 @@ impl Dialog {
             Kind::Part(_) | Kind::PartSize(_) | Kind::InsertDrawing(_) | Kind::InsertAirfoil(_) => return true,
             Kind::PartingDraft { .. } => return !cfg!(target_arch = "wasm32"),
             Kind::Pulley(_) => return true,
+            // Nothing shows until the plane is picked: the grid has no place before it.
+            Kind::Tspline(_) => return self.inputs.first().is_some_and(|i| !i.items.is_empty()),
+            Kind::TsplineEdit(_) => return false,
             // Web previews run synchronously; a modelled thread can take seconds.
             Kind::Thread { .. } => return !cfg!(target_arch = "wasm32") && self.extra.get("modeled").and_then(Value::as_bool).unwrap_or(false),
             // A spline of many teeth takes seconds too: its preview is for the desktop, where it is worked out
@@ -5089,6 +5099,8 @@ fn title(k: &Kind) -> &'static str {
         Kind::Part(_) => "INSERT PART",
         Kind::PartSize(_) => "Change Part Size",
         Kind::Pulley(_) => "ui.pulley.title",
+        Kind::Tspline(_) => "ui.tspline.title",
+        Kind::TsplineEdit(_) => "ui.tspline.edit_title",
         Kind::Note(_) => "ui.note_title",
         Kind::ModelGdt(k) => k.title(),
         Kind::Generator(_) => "ui.generator.title",
@@ -7818,7 +7830,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if app.tree.redefine.is_none() {
         app.viewport.dialog_rect = None;
     }
-    let Some(mut d) = app.dialog.take() else {
+    let Some(d) = app.dialog.take() else {
         // The window a check was for closed: it stops (#6901).
         app.op_check.abandon();
         return;
@@ -7834,6 +7846,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         return;
     }
+    // The T-spline cage editor shows no card: it works on the canvas and its menu, and closes
+    // with its feature.
+    let Some(d) = crate::tspline_edit::frame(app, ctx, d, escape_pressed && !app.esc_handled && escape_routed_here, corner) else {
+        return;
+    };
+    let mut d = d;
     // Edit Text lasts as long as its text: other design changes leave it open.
     if let Kind::Text(k) = &mut d.kind
         && !crate::sketch_text::refresh(app, k)
@@ -8330,6 +8348,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             Kind::ChatContext => Some(crate::agent_chat::pick_done(app, &d)),
             Kind::InsertDrawing(p) if p.opens_design() => Some(crate::dialogs_insert_drawing::apply_open(app, p)),
             Kind::Move { .. } if nothing_to_run => Some(Ok(())),
+            // The net editor's changes ran as they were made: OK keeps them.
+            Kind::TsplineEdit(_) => Some(Ok(())),
             _ => match begin_applying(app, &d) {
                 // Computing: the dialog stays, saying so, until it is in.
                 Some(job) => {
@@ -8463,6 +8483,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && let Kind::Appearance(k) = &mut d.kind
     {
         crate::dialogs_appearance::cancelled(app, k);
+    }
+    if cancel
+        && !applied
+        && let Kind::TsplineEdit(e) = &d.kind
+    {
+        let _ = crate::tspline_edit::cancelled(app, e);
     }
     if !keep || cancel {
         app.session.feature_edit_sketch = None;
@@ -8709,6 +8735,7 @@ fn recall(app: &SolveApp, dialog: &mut Dialog) {
         // The distance, tolerance and Flip come back; the link an Edit changed belonged to that
         // curve, so a new Offset Curve adds one of its own.
         (Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(o)), _) => o.link = None,
+        (Kind::Surface(crate::dialogs_surface::Surf::Helix(o)), _) => o.link = None,
         // The Continuity row and Join come back; each curve's own continuity and strength were
         // kept on that dialog's picks, so a new one starts with its own (#24168 review).
         (
@@ -8916,6 +8943,9 @@ pub fn cancel(app: &mut SolveApp) {
         if let Kind::Appearance(k) = &mut d.kind {
             crate::dialogs_appearance::cancelled(app, k);
         }
+        if let Kind::TsplineEdit(e) = &d.kind {
+            let _ = crate::tspline_edit::cancelled(app, e);
+        }
         app.dialog = Some(d);
     }
     app.prepared_edit_starts.remove(&app.session.uid);
@@ -9027,6 +9057,27 @@ impl ModeDrafts {
             if let Some(saved) = self.picks.remove(label) {
                 inputs[*active] = saved;
             }
+        }
+    }
+
+    /// As [`ModeDrafts::pick`], but an input shown with no draft is `fresh()` (its tip, its
+    /// places), not a plain one.
+    pub(crate) fn pick_as(
+        &mut self,
+        inputs: &mut Vec<SelInput>,
+        active: &mut usize,
+        label: &'static str,
+        fresh: impl FnOnce() -> SelInput,
+        on: bool,
+    ) {
+        if on && !object_on(inputs, label) && !self.picks.contains_key(label) {
+            let input = fresh();
+            let accept = input.accept;
+            self.picks.insert(label, input);
+            self.pick(inputs, active, label, accept, on);
+        } else {
+            let accept = inputs.iter().find(|i| i.label == label).map_or(FACES, |i| i.accept);
+            self.pick(inputs, active, label, accept, on);
         }
     }
 
@@ -11382,6 +11433,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             need(0, "objects")?;
             let axis = match sels(d, 1).first() {
                 None if d.extra.contains_key("axis") => d.extra.get("axis").cloned().unwrap_or(Value::Null),
+                // A sketch line by reference, so the pattern follows the line when its sketch or
+                // parameters change (#33822).
+                Some(line @ Sel::SketchCurve { .. }) if round_axis(&app.session, line).is_none() => construct_ref(app, line)?,
                 Some(x) => kept_straight_edge_axis(app, d, x).map_or_else(|| axis_param(app, x), Ok)?,
                 None => return Err("select an axis".into()),
             };
@@ -12494,6 +12548,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::Part(k) => return crate::dialogs_parts::commands(app, k, &d.inputs),
         Kind::PartSize(k) => return crate::dialogs_part_size::commands(app, k),
         Kind::Pulley(k) => return crate::dialogs_pulley::commands(app, k),
+        Kind::Tspline(k) => return crate::dialogs_tspline::commands(app, k, &d.inputs),
+        // Its changes ran as they were made.
+        Kind::TsplineEdit(_) => return Ok(Vec::new()),
         Kind::Generator(k) => return crate::dialogs_generator::commands(app, k),
         Kind::Text(k) => return crate::sketch_text::commands(app, k),
         Kind::TextMove(k) => return crate::sketch_text_move::commands(app, k),
@@ -13151,7 +13208,9 @@ fn kept_straight_edge_axis(app: &SolveApp, d: &Dialog, sel: &Sel) -> Option<Valu
     let FeatureKind::Pattern { pattern: PatternKind::Circular { axis_ref: Some(saved), .. }, .. } = &f.kind else {
         return None;
     };
-    (is_straight_edge(&app.session, sel) && model_axis_sel(&app.session, saved).as_ref() == Some(sel)).then(|| construct_ref(app, sel).ok()).flatten()
+    (is_straight_edge(&app.session, sel) && model_axis_sel(&app.session, saved).as_ref() == Some(sel))
+        .then(|| serde_json::to_value(saved).ok())
+        .flatten()
 }
 
 const AXIS_PICK: &str =
@@ -13556,15 +13615,19 @@ pub(crate) fn construct_ref(app: &SolveApp, sel: &Sel) -> Result<Value, String> 
         Sel::SketchCurve { id, sketch: Some(sketch) } => json!({"sketch": sketch, "curve": id}),
         Sel::SketchCurve { id, .. } => {
             let st = crate::open_meshing::session_world(&app.session);
-            let sketches: Vec<u64> = st
-                .sketches
-                .iter()
-                .filter(|ss| ss.sketch.curve_index(id).is_some() || ss.sketch.wire_index(id).is_some())
-                .map(|ss| ss.feature)
-                .collect();
-            match sketches.as_slice() {
-                [sketch] => json!({"sketch": sketch, "curve": id}),
-                _ => return Err("pick a model edge, or a sketch curve in only one sketch".into()),
+            if let Some(sketch) = app.session.active_sketch.filter(|&sid| sketch_holds_curve(&st, sid, id)) {
+                json!({"sketch": sketch, "curve": id})
+            } else {
+                let sketches: Vec<u64> = st
+                    .sketches
+                    .iter()
+                    .filter(|ss| ss.sketch.curve_index(id).is_some() || ss.sketch.wire_index(id).is_some())
+                    .map(|ss| ss.feature)
+                    .collect();
+                match sketches.as_slice() {
+                    [sketch] => json!({"sketch": sketch, "curve": id}),
+                    _ => return Err("pick a model edge, or a sketch curve in only one sketch".into()),
+                }
             }
         }
         _ => return Err("this pick can't be used here".into()),
@@ -13822,6 +13885,8 @@ pub(crate) fn angle_axis(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
             match &reference {
                 GeoRef::Axis { feature } => construction_pick(&app.session, feature.0, gone_axis),
                 GeoRef::World { axis } => Some(Sel::Axis { name: axis.clone(), feature: None }),
+                GeoRef::Datum { datum } => Some(Sel::Axis { name: datum.key(), feature: None }),
+                GeoRef::SketchCurve { sketch, curve } => Some(crate::selection::curve_pick(curve, *sketch, app.session.active_sketch)),
                 _ => model_axis_sel(&app.session, &reference),
             }
         }
@@ -13865,20 +13930,13 @@ fn gone_point(name: String, feature: Option<u64>) -> Sel {
 }
 
 /// A feature's axis on an edge or round face of the model back into a dialog pick: the edge or
-/// face where it is now.
+/// face where it is now, resolved the same way evaluation resolves it (`GeoRef::model_axis_pick`).
 pub(crate) fn model_axis_sel(s: &Session, g: &solidcraft_engine::doc::construct::GeoRef) -> Option<Sel> {
-    use solidcraft_engine::doc::construct::GeoRef;
-    // The point is found in the world as it is shown (a name finds the edge or face where its
-    // body stands), so it is not a stored point to place a second time.
-    let at = g.picked_point(&crate::open_meshing::session_world(s))?;
-    POINT_SHOWN.with(|c| c.set(true));
-    let found = match g {
-        GeoRef::Edge { .. } => edge_sel(s, at),
-        GeoRef::Face { .. } => face_sel(s, at),
-        _ => None,
-    };
-    POINT_SHOWN.with(|c| c.set(false));
-    found
+    use solidcraft_engine::doc::construct::ModelAxisPick;
+    match g.model_axis_pick(&crate::open_meshing::session_world(s))? {
+        ModelAxisPick::Edge { body, index, point } => Some(Sel::Edge { body, index, point }),
+        ModelAxisPick::Face { body, index, point } => Some(Sel::Face { body, index, point }),
+    }
 }
 
 /// Refill the same axis selection for Revolve and Coil when editing a feature.
@@ -15404,7 +15462,13 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     let at_zero = origin.iter().all(|e| e.trim().parse::<f64>().is_ok_and(|v| v.abs() < 1e-9));
                     let origin: Vec<Value> =
                         origin.iter().map(|e| e.trim().parse::<f64>().map_or_else(|_| json!(e.to_string()), |v| json!(v))).collect();
+                    use solidcraft_engine::doc::construct::GeoRef;
                     let pick = match (axis_ref, axis_feature) {
+                        (Some(GeoRef::SketchCurve { sketch, curve }), _) => {
+                            sketch_holds_curve(&crate::open_meshing::session_world(s), *sketch, curve)
+                                .then(|| crate::selection::curve_pick(curve, *sketch, s.active_sketch))
+                        }
+                        (Some(GeoRef::Datum { datum }), _) => Some(Sel::Axis { name: datum.key(), feature: None }),
                         (Some(g), _) => model_axis_sel(s, g),
                         (None, Some(feature)) => construction_pick(s, feature.0, gone_axis),
                         (None, None) => world_axis(axis.0).filter(|_| at_zero).map(|name| Sel::Axis { name, feature: None }),

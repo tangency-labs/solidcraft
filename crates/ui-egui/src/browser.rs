@@ -147,11 +147,20 @@ pub(crate) fn reveal_sketch(app: &mut SolveApp, id: u64) {
 }
 
 /// Show the Browser and open the Joints folder that lists joint `id`: the design's own, or the
-/// one of the subassembly that holds both its parts, with the placements above it.
+/// one of the subassembly that holds both its parts, with the placements above it. While a
+/// subassembly is edited in place the top Joints row lists its joints, not the design's: a joint
+/// of the design is then shown in the "Joints in <design>" folder of a placement it attaches.
 pub(crate) fn reveal_joint(app: &mut SolveApp, id: u64) {
-    let path = app.session.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.owner_path(&app.session.doc)).unwrap_or_default();
+    let doc = app.session.doc.clone();
+    let (path, at_a, at_b) = doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.attaches(&doc)).unwrap_or_default();
     reveal_joints(app);
     if path.is_empty() {
+        if crate::dialogs_assembly::edited_assembly(&app.session).is_some()
+            && let Some(at) = at_a.or(at_b)
+        {
+            set_open(app, &occurrence_key(&[at]), true, true);
+            set_open(app, &format!("{}/joints", occurrence_key(&[at])), true, true);
+        }
         return;
     }
     for depth in 1..=path.len() {
@@ -928,6 +937,7 @@ pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
     let fold_params = if path.is_empty() { json!({ "group": id }) } else { json!({ "path": path, "group": id }) };
     v.push(Item::sep());
     v.push(Item::action("browser.expand_all", tr!("ui.browser_expand_below"), "folder").with(fold_params.clone()));
+    v.push(Item::action("browser.expand_visible", tr!("ui.browser_expand_visible_below"), "folder").with(fold_params.clone()));
     v.push(Item::action("browser.collapse_all", tr!("ui.browser_collapse_below"), "folder").with(fold_params));
     v
 }
@@ -993,6 +1003,7 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
             if path.is_empty() { json!({ "component": component, "folder": folder }) } else { json!({ "path": path, "folder": folder }) };
         v.push(Item::sep());
         v.push(Item::action("browser.expand_all", tr!("ui.browser_expand_below"), "folder").with(fold_params.clone()));
+        v.push(Item::action("browser.expand_visible", tr!("ui.browser_expand_visible_below"), "folder").with(fold_params.clone()));
         v.push(Item::action("browser.collapse_all", tr!("ui.browser_collapse_below"), "folder").with(fold_params));
     }
     v
@@ -1344,9 +1355,12 @@ impl Hit {
 
 /// Draw a Browser row through the panel and read its events. A renamable row asks to be renamed
 /// (the host's editor, `context_menu`), unless a dialog is open: then a second click picks again.
-pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, row: Row<'_>) -> Hit {
+pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, mut row: Row<'_>) -> Hit {
     let Spec { key, item, class, drag, drops, accept } = spec;
     let rename = if row.rename && !crate::row_rename::dialog_open(rows.ui()) { panel::Rename::Host } else { panel::Rename::Never };
+    if row.tab_color.is_none() {
+        row.tab_color = current_tab_color(rows.ui());
+    }
     let out = rows.row(panel::Node {
         id: node_id(key),
         key,
@@ -1418,7 +1432,12 @@ pub(crate) fn present(
 ) -> panel::Output {
     let owner = app.tree.content.active_owner();
     let mut state = std::mem::take(&mut app.tree.content.current_mut().browser);
-    let style = panel::Style { compact: compact_tree(ui), eye_left: eye_left(ui) };
+    let style = panel::Style {
+        compact: compact_tree(ui),
+        eye_left: eye_left(ui),
+        indent_guides: app.preferences.browser_indent_guides,
+        color_tabs: app.preferences.browser_color_tabs,
+    };
     let output = panel::Browser::new(&mut state, style, app.session.uid)
         .presentation(owner.0)
         .active(crate::semantic_content::presented(ui))
@@ -1650,14 +1669,21 @@ pub(crate) fn toggle_fold(app: &mut SolveApp, key: &str, default: bool) {
     set_open(app, key, default, !open);
 }
 
-/// Apply Expand All / Collapse All to the rows the command listed, whichever way each starts.
-/// They count as folded by hand: the next Find in Browser leaves them as they are.
-pub fn apply_fold(app: &mut SolveApp, open: bool, open_by_default: &[String], closed_by_default: &[String]) {
-    app.tree.found_rows.retain(|(row, _)| !open_by_default.contains(row) && !closed_by_default.contains(row));
+/// Apply Expand All / Expand All Visible / Collapse All to the rows the command listed, whichever
+/// way each starts. They count as folded by hand: the next Find in Browser leaves them as they
+/// are.
+pub fn apply_fold(app: &mut SolveApp, open: bool, open_by_default: &[String], closed_by_default: &[String], close: &[String]) {
+    app.tree.found_rows.retain(|(row, _)| !open_by_default.contains(row) && !closed_by_default.contains(row) && !close.contains(row));
     let searching = app.tree.search.on();
     for key in open_by_default.iter().chain(closed_by_default) {
         set_open(app, key, false, open);
         if !open && searching {
+            app.tree.search.close(key);
+        }
+    }
+    for key in close {
+        set_open(app, key, false, false);
+        if searching {
             app.tree.search.close(key);
         }
     }
@@ -1819,7 +1845,7 @@ impl Lit {
             Some(Hit::Axis { name, .. }) => Some(Thing::Axis(name.clone())),
             Some(Hit::ConstructionPoint { name, .. }) => Some(Thing::Point(name.clone())),
             Some(Hit::PointCloudPoint { .. }) => None,
-            Some(Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. }) => None,
+            Some(Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. } | Hit::TsplineMarker { .. }) => None,
             None => {
                 app.viewport
                     .hover_feature
@@ -2037,8 +2063,11 @@ pub(crate) fn menu_toggles(app: &SolveApp) -> Vec<(&'static str, &'static str, b
 }
 
 /// The ⋯ menu's rows that fold the whole tree (#26235): (action id, label id, command).
-pub(crate) const MENU_FOLDS: [(&str, &str, &str); 2] =
-    [("expand-all", "cmd.browser_expand_all", "browser.expand_all"), ("collapse-all", "cmd.browser_collapse_all", "browser.collapse_all")];
+pub(crate) const MENU_FOLDS: [(&str, &str, &str); 3] = [
+    ("expand-all", "cmd.browser_expand_all", "browser.expand_all"),
+    ("expand-visible", "cmd.browser_expand_visible", "browser.expand_visible"),
+    ("collapse-all", "cmd.browser_collapse_all", "browser.collapse_all"),
+];
 
 /// A row of the Browser panel's header or ⋯ menu: the search's magnifier, one of [`MENU_FOLDS`],
 /// or one of [`menu_toggles`], which turns its setting over.
@@ -2353,6 +2382,22 @@ fn component_name(app: &SolveApp, id: u64) -> String {
     crate::dialogs_part_size::browser_label(app, id, &name)
 }
 
+fn document_colour([r, g, b]: [u8; 3]) -> Color32 {
+    Color32::from_rgb(r, g, b)
+}
+
+fn component_colour_at(app: &SolveApp, pos: usize) -> Option<Color32> {
+    let c = app.session.doc.components.get(pos)?;
+    let rgb = match c.identification_color {
+        Some(rgb) => rgb,
+        None if app.session.colored_components.is_some() => {
+            solidcraft_engine::doc::component_color::automatic_color(c.identification_color_index.unwrap_or(pos as u64))
+        }
+        None => return None,
+    };
+    Some(document_colour(rgb))
+}
+
 /// The identification colour a component's rows are marked with (#16677): the colour it was
 /// given, or, while Component Colors is on, the automatic colour the 3D view tints its bodies
 /// with. None for the design row and for a component left on its automatic colour while the
@@ -2363,17 +2408,51 @@ fn component_colour_bar(app: &SolveApp, component: u64) -> Option<Color32> {
     if component == 0 || crate::render_workspace::active(app) {
         return None;
     }
-    let own = app.session.doc.components.iter().any(|c| c.id == component && c.identification_color.is_some());
-    if !own && app.session.colored_components.is_none() {
+    if let Some(pos) = app.session.doc.components.iter().position(|c| c.id == component) {
+        return component_colour_at(app, pos);
+    }
+    app.session.colored_components.as_ref().map(|_| document_colour(solidcraft_engine::doc::component_color::automatic_color(0)))
+}
+
+/// Theme-tuned colour for a component and its nested Browser rows' vertical colour tab (#27671):
+/// explicit component identification colours and automatic Component Colors take priority,
+/// otherwise each component cycles through the theme's `library_highlights` palette (orange,
+/// green, purple, blue, red).
+fn component_tab_color(app: &SolveApp, cache: &cache::Cache, component: u64) -> Option<Color32> {
+    if !app.preferences.browser_color_tabs || crate::render_workspace::active(app) {
         return None;
     }
-    let [r, g, b] = app.session.doc.component_identification_color(component);
-    Some(Color32::from_rgb(r, g, b))
+    let pos = (component != 0).then(|| cache.component_index(component)).flatten();
+    if let Some(pos) = pos {
+        if let Some(colour) = component_colour_at(app, pos) {
+            return Some(colour);
+        }
+    } else if component != 0 && app.session.colored_components.is_some() {
+        return Some(document_colour(solidcraft_engine::doc::component_color::automatic_color(0)));
+    }
+    let highlights = solidcraft_theme::Tokens::get().library_highlights;
+    const ORDER: [usize; 5] = [1, 2, 4, 3, 0];
+    let slot = if component == 0 { 0 } else { pos.map_or(1, |i| i + 1) };
+    Some(highlights[ORDER[slot % ORDER.len()]])
+}
+
+fn current_tab_color(ui: &egui::Ui) -> Option<Color32> {
+    ui.ctx().data(|d| d.get_temp::<Option<Color32>>(egui::Id::unique("sc_tree_tab_color")).flatten())
+}
+
+fn set_tab_color(rows: &mut Rows<'_>, colour: Option<Color32>) -> Option<Color32> {
+    let key = egui::Id::unique("sc_tree_tab_color");
+    let ctx = rows.ui().ctx().clone();
+    let prev = ctx.data(|d| d.get_temp::<Option<Color32>>(key).flatten());
+    ctx.data_mut(|d| d.insert_temp(key, colour));
+    prev
 }
 
 fn component_rows(app: &mut SolveApp, rows: &mut Rows<'_>, id: u64, depth: usize, acts: &mut Actions, cache: &mut cache::Cache) {
     let mut root = std::mem::take(&mut cache.root);
+    let prev = set_tab_color(rows, component_tab_color(app, cache, id));
     component_rows_inner(app, rows, id, depth, acts, cache, &mut root);
+    set_tab_color(rows, prev);
     cache.root = root;
 }
 
@@ -2522,10 +2601,12 @@ fn component_rows_inner(
         // one history, so the folder can't sit between them.
         acts.hover_joint = crate::dialogs_assembly::browser_joints(app, rows, d);
         if !searching {
+            let prev = set_tab_color(rows, None);
             doc_settings(app, rows, d);
             named_view_rows(app, rows, d, acts);
             named_selection_rows(app, rows, d, acts);
             exploded_view_rows(app, rows, d, acts);
+            set_tab_color(rows, prev);
             origin_rows(app, rows, d, acts);
         }
         canvas_rows(app, rows, d, acts);
@@ -2575,7 +2656,14 @@ pub(crate) fn close_placement(app: &mut SolveApp, path: &[u64]) {
 fn occurrence_rows(app: &mut SolveApp, rows: &mut Rows<'_>, path: &[u64], depth: usize, acts: &mut Actions, cache: &mut cache::Cache) {
     // Own this cached row while drawing: children can populate the cache without copying it.
     let Some((path, mut placement)) = cache.take_occurrence(app, path) else { return };
+    let prev = (app.preferences.browser_color_tabs
+        && app.tree.search.hits().is_none_or(|h| h.lists(&path))
+        && (rows.next_visible() || is_open(app, &placement.key, true)))
+    .then(|| set_tab_color(rows, component_tab_color(app, cache, placement.component)));
     occurrence_rows_inner(app, rows, &path, depth, acts, cache, &mut placement);
+    if let Some(prev) = prev {
+        set_tab_color(rows, prev);
+    }
     cache.occurrences.insert(path, placement);
 }
 
@@ -4069,6 +4157,7 @@ struct Entry {
 
 impl Entry {
     fn body(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, world: String) -> Self {
+        let form_editing = crate::forms_prototype::editing(app) == Some(b.feature);
         // A mesh body (an imported STL, 3MF, OBJ, …) has no faces to model on; an open shell is a
         // surface body, not a solid.
         let (icon, tip) = if b.body.is_mesh() {
@@ -4083,13 +4172,24 @@ impl Entry {
             key: b.name.clone(),
             row_key: format!("b:{world}"),
             patterns: None,
-            // A part the modelling kernel refuses says so (Repair Part is in its menu).
-            label: if b.body.smlib_refused().is_some() { tr!("browser.needs_repair", name = &b.name) } else { b.name.clone() },
+            // A part the modelling kernel refuses says so (Repair Part is in its menu). A body of
+            // the Form open in Form mode reads "(editing)", as an open sketch's row does.
+            label: if b.body.smlib_refused().is_some() {
+                tr!("browser.needs_repair", name = &b.name)
+            } else if form_editing {
+                tr!("browser.sketch_editing", name = &b.name)
+            } else {
+                b.name.clone()
+            },
             icon,
             tip: Some(tip),
             visible: app.body_visible(&world),
-            selected: app.session.selection.iter().any(|s| matches!(s, Sel::Body { name } if name == &world)),
-            color: b.body.smlib_refused().map(|_| Tokens::get().warning),
+            selected: form_editing || app.session.selection.iter().any(|s| matches!(s, Sel::Body { name } if name == &world)),
+            color: b
+                .body
+                .smlib_refused()
+                .map(|_| Tokens::get().warning)
+                .or_else(|| form_editing.then(|| crate::workspace::tab_accent(&Tokens::get(), "FORM").color)),
             sketch_state: None,
             locked: app.session.visibility.locked_bodies.contains(&world),
             sel: Some(Sel::Body { name: world.clone() }),

@@ -581,6 +581,14 @@ pub fn stitch(_bodies: &[&Body], _tol: f64) -> Result<Body> {
     refused("stitch")
 }
 
+/// Sew for the explicit Sew command.
+///
+/// # Errors
+/// This kernel cannot sew bodies.
+pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Body> {
+    refused("stitch")
+}
+
 /// A body's faces taken apart: each picked face its own surface body, and the faces left, if
 /// any, one surface body.
 ///
@@ -795,6 +803,17 @@ pub fn require_unfolded_screw_section(_plane: &Plane, _region: &Region2, _axis_o
 /// Always, in the stub build.
 pub fn iso_curves(_body: &Body, _face: usize, _at: Vec3, _along_u: bool) -> Result<Vec<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
     refused("iso curves")
+}
+
+/// The most turns [`helix_curve`] makes, as in the solidcore build.
+pub const HELIX_CURVE_MAX_TURNS: f64 = 124.0;
+
+/// The helix `placement` describes, as its exact record curve on its knot interval.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn helix_curve(_placement: &cad_geom::helix::HelixPlacement) -> Result<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])> {
+    refused("helix curve")
 }
 
 /// A loft through `sections` (2…50 closed loops, in order) that follows `centerline`, a chain
