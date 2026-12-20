@@ -1946,6 +1946,22 @@ impl OffsetExecutive {
                 None => &mut *original,
             };
             let mut shell = run_shell_offset(kernel, source, options, faces, notifications)?;
+            // (not upstream, solidcore#3762) a sharp inward shell that is no manifold solid
+            // where a neck narrower than two walls joins two heads (the neck's faces' insets
+            // run back over the heads' faces): the cavity is made again from the body with
+            // the neck cut out (`consumed::bridge_cut`), the wall keeping the neck solid
+            if options.offset.distance < 0.0
+                && options.offset.extend_convex_edges
+                && input_is_manifold
+                && bp1::num_faces(&shell) > 0
+                && !brep_is_manifold_solid(&shell)?
+            {
+                if let Some(again) =
+                    shell_cutting_necks(kernel, source, options, faces, notifications)?
+                {
+                    shell = again;
+                }
+            }
             // Not upstream (WR-454, #380; tangency-labs/smlib@fbe43bb): an inset of a solid
             // whose offset leaves nothing has no cavity to take away (the difference would
             // hand the input back unhollowed). Its non-empty non-manifold case is the shell
@@ -2858,6 +2874,7 @@ impl OffsetExecutive {
                 let status = super::cancel::coincident_opposites(
                     self,
                     kernel,
+                    original,
                     &mut temporary,
                     notifications,
                 );
@@ -5494,6 +5511,71 @@ pub(super) fn configured_shell_executive(
     executive.set_shell_faces(faces);
     executive.set_create_offset_solid(options.create_offset_solid);
     executive
+}
+
+/// Not upstream (solidcore#3762): the sharp inset of the solid `b` (`options` an inward
+/// offset with its convex edges extended) made from `b` with every neck narrower than two
+/// insets cut out ([`super::consumed::bridge_cut`]): each head's inset, the neck holding
+/// none. `None` where `options` is no sharp inset or `b` has no such neck. For a caller
+/// whose plain inset of `b` was refused.
+///
+/// # Errors
+///
+/// Those of the cut and of the offset of what is left.
+pub fn inset_cutting_necks(
+    kernel: &mut Kernel,
+    b: &Brep,
+    options: OffsetOptions,
+) -> Result<Option<Brep>> {
+    if !(options.distance < 0.0 && options.extend_convex_edges) {
+        return Ok(None);
+    }
+    let t = -options.distance;
+    // keeping the faces' definitions: every face the inset keeps is offset by its own
+    // definition (a round by its radius), as the plain inset offsets `b` itself
+    let mut source = b.clone_standing_for_self_keeping_definitions()?;
+    let mut cut_any = false;
+    for _ in 0..b.face_list().len() {
+        let Some(cut) = super::consumed::bridge_cut(kernel, &source, &[], t)? else {
+            break;
+        };
+        source = cut;
+        cut_any = true;
+    }
+    if !cut_any {
+        return Ok(None);
+    }
+    offset_brep_simple(kernel, &mut source, options).map(Some)
+}
+
+/// Not upstream (solidcore#3762): the cavity of the sharp inward shell of `original` made
+/// from `original` with its necks narrower than two walls cut out
+/// ([`super::consumed::regularize_with`]), the openings `faces` found again on their planes;
+/// `None` where it has no such neck or that offset fails too (the caller keeps its own).
+fn shell_cutting_necks(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<Option<Brep>> {
+    let t = -options.offset.distance;
+    let mut attributed = original.clone_standing_for_self_keeping_definitions()?;
+    attributes::write_back_attributes(
+        &mut attributed,
+        notifications.original_key_of,
+        notifications.attributes,
+    )?;
+    let Some((mut source, open)) =
+        super::consumed::regularize_with(kernel, &attributed, faces, t, true)?
+    else {
+        return Ok(None);
+    };
+    match super::isolated::shell_offset(kernel, &mut source, options, &open, false, notifications) {
+        Ok(made) if brep_is_manifold_solid(&made)? => Ok(Some(made)),
+        Err(e) if e.is_cancelled() => Err(e),
+        _ => Ok(None),
+    }
 }
 
 fn run_shell_offset(

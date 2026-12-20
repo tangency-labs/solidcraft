@@ -276,6 +276,10 @@ fn an_editor_open_when_another_builds_design_is_rebuilt_keeps_ok_and_cancel() {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         assert!(!h.app.session.rechecking(), "ok={ok}: the rebuild is taken after the editor closed");
+        // The rebuild of the edited design is the window's own (the one above was started here).
+        let quality = crate::prefs::drawn_quality(&h.app);
+        let drawn = h.app.session.model.state().bodies.iter().all(|b| b.plan_mesh_in_place_made(quality));
+        assert!(drawn || !ok, "what the window draws the rebuild from was made beside the window");
         let top = crate::open_meshing::session_world(&h.app.session).body("Main").unwrap().mesh().bounds().max.z;
         assert_eq!(top, if ok { 15.0 } else { 10.0 });
         assert!(!h.app.session.is_dirty() || ok, "Cancel leaves nothing unsaved");
