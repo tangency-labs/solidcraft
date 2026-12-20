@@ -9415,7 +9415,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
     };
     // A cable's body reads its route (anchors, lengths, diameter), which lives beside the
     // timeline, and every anchor's placement.
-    if let FeatureKind::CableBody { route } = &f.kind {
+    if let FeatureKind::CableBody { route, .. } = &f.kind {
         "cable route".hash(&mut h);
         match doc.cable_routes.iter().find(|r| r.id == *route) {
             Some(r) => {
@@ -25349,8 +25349,10 @@ fn pattern_bodies(
             copy_sheet(st, &p.mb.name, &name, &local);
             let mut mb = ModelBody::traced_new(name, copy, f.id);
             // A copy is its source moved: it is drawn from the source's triangles and display plans,
-            // moved, rather than meshed and planned again for every copy.
+            // moved, rather than meshed and planned again for every copy. Its measure is the
+            // source's one measure moved (the copy's own exact box).
             mb.mesh_placement = placed_mesh::PlacedMesh::new(&p.mb, &local).map(Arc::new);
+            mb.measure_placement = placed_mesh::PlacedMeasure::new(&p.mb, &mb.body, &local).map(Arc::new);
             if let Some(c) = p.component.filter(|c| *c != f.component) {
                 // Kept in that component as a moved body is (and through later features).
                 mb.component = c;
@@ -34109,7 +34111,9 @@ fn eval_feature_kind(
         | FeatureKind::Align { .. }
         | FeatureKind::Remove { .. } => more::eval(doc, vals, f, st, warning),
         FeatureKind::Sketch { plane, sketch } => eval_sketch(doc, vals, f, plane, sketch, st, warning, crate::project::LostNames::Fail),
-        FeatureKind::CableBody { route } => apply_traced(doc, st, f, vec![cable_body::tool(doc, f, *route)?], Operation::NewBody, &[]),
+        FeatureKind::CableBody { route, corner_radius } => {
+            apply_traced(doc, st, f, vec![cable_body::tool(doc, f, *route, *corner_radius, warning)?], Operation::NewBody, &[])
+        }
         FeatureKind::Extrude { operation, targets, target_features, .. }
         | FeatureKind::Pipe { operation, targets, target_features, .. }
         | FeatureKind::Revolve { operation, targets, target_features, .. }

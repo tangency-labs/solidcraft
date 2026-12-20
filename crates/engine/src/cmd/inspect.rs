@@ -2175,3 +2175,43 @@ mod appearance_pick_tests {
         assert!(tested * 3 < every, "{tested} face tests against {every} for every body");
     }
 }
+
+#[cfg(test)]
+mod body_pattern_measure_tests {
+    use super::*;
+
+    fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
+        s.execute(cmd, &p).unwrap()
+    }
+
+    #[test]
+    fn inspect_measure_on_body_pattern_preserves_per_copy_material_mass_and_bbox() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 30, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.fillet", json!({"edges": [[30, 0, 5]], "radius": 2, "body": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 14, "base": [10, 10, -2], "operation": "cut"}));
+        run(
+            &mut s,
+            "solid.pattern.rectangular",
+            json!({"bodies": ["Plate"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 50, "dir2": [0, 1, 0], "count2": 2, "spacing2": 40}),
+        );
+        run(&mut s, "material.assign", json!({"bodies": ["Plate"], "material": "Steel"}));
+        run(&mut s, "material.assign", json!({"bodies": ["Plate (2)"], "material": "Aluminum"}));
+
+        let reply = run(&mut s, "inspect.measure", json!({}));
+        let bodies = reply["bodies"].as_array().unwrap();
+        assert_eq!(bodies.len(), 6);
+
+        let plate = &bodies[0];
+        let copy2 = bodies.iter().find(|b| b["name"] == "Plate (2)").unwrap();
+        let vol = plate["volume_mm3"].as_f64().unwrap();
+        assert!((copy2["volume_mm3"].as_f64().unwrap() - vol).abs() <= 1e-9 * vol);
+        assert_eq!(plate["material"], "Steel");
+        assert_eq!(copy2["material"], "Aluminum");
+        assert_ne!(plate["density_g_cm3"], copy2["density_g_cm3"]);
+        assert_ne!(plate["mass_g"], copy2["mass_g"]);
+        assert_ne!(plate["bbox"]["min"], copy2["bbox"]["min"]);
+        // The second copy is the next one along `dir2`.
+        assert!((copy2["bbox"]["min"][1].as_f64().unwrap() - 40.0).abs() < 1e-6, "{copy2}");
+    }
+}
