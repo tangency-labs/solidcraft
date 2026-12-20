@@ -992,10 +992,7 @@ fn revolve_and_sweep_auto_operation_settles_without_oscillating() {
         assert_eq!(settled, expected, "{what}: expected operation {expected}, got {settled}");
         for step in 0..6 {
             h.frames(1);
-            assert!(
-                !h.app.op_check.busy(),
-                "{what} step {step}: settled dialog must not restart op_check (would oscillate operation & height)"
-            );
+            assert!(!h.app.op_check.busy(), "{what} step {step}: settled dialog must not restart op_check (would oscillate operation & height)");
             assert_eq!(op(h), settled, "{what} step {step}: operation must not oscillate");
         }
     };
@@ -1007,10 +1004,7 @@ fn revolve_and_sweep_auto_operation_settles_without_oscillating() {
     h.app.run("browser.visibility", json!({"items": ["Base"], "visible": false})).unwrap();
     h.app.run("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}})).unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [8, 8]})).unwrap();
-    let axis_line = h.app.run("sketch.line", json!({"points": [[0, 0], [0, 10]]})).unwrap()["created"]["curves"][0]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let axis_line = h.app.run("sketch.line", json!({"points": [[0, 0], [0, 10]]})).unwrap()["created"]["curves"][0].as_str().unwrap().to_string();
     let sk = h.app.session.active_sketch.unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     h.step(&json!({"start": "solid.revolve"})).unwrap();
@@ -1029,10 +1023,7 @@ fn revolve_and_sweep_auto_operation_settles_without_oscillating() {
     let prof_sk = h.app.session.active_sketch.unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}})).unwrap();
-    let path_curve = h.app.run("sketch.line", json!({"points": [[5, 0], [5, 10]]})).unwrap()["created"]["curves"][0]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let path_curve = h.app.run("sketch.line", json!({"points": [[5, 0], [5, 10]]})).unwrap()["created"]["curves"][0].as_str().unwrap().to_string();
     let path_sk = h.app.session.active_sketch.unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     h.step(&json!({"start": "solid.sweep"})).unwrap();
@@ -1042,20 +1033,20 @@ fn revolve_and_sweep_auto_operation_settles_without_oscillating() {
     }
     assert_settled(&mut h, "hidden-body sweep", NEW);
 
-    // 3. Sketch on Base's face whose Extrude touches Other (not Base) with all bodies visible:
-    // Target Bodies defaults to Base on Join, so checking All on New Body and only Base on Join
-    // would oscillate New Body <-> Join forever.
+    // 3. Sketch on Base's face whose Extrude touches Other's side face (not Base) with all bodies
+    // visible: Target Bodies defaults to Base on Join, so checking All on New Body and only Base
+    // on Join would oscillate New Body <-> Join forever.
     let mut h = cube();
-    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Other"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 20, "corner": [20, 0, 0], "body_name": "Other"})).unwrap();
     h.app.run("sketch.create", json!({"plane": {"face": [5, 5, 10]}, "project_edges": false})).unwrap();
-    h.app.run("sketch.rectangle.two_point", json!({"p0": [22, 2], "p1": [28, 8]})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [30, 2], "p1": [38, 8]})).unwrap();
     let sk = h.app.session.active_sketch.unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     h.step(&json!({"start": "solid.extrude"})).unwrap();
     if let Some(d) = h.app.dialog.as_mut() {
         d.inputs[0].items = vec![Sel::Profile { sketch: sk, index: 0 }];
         if let Kind::Extrude { distance, .. } = &mut d.kind {
-            *distance = "-5 mm".into();
+            *distance = "5 mm".into();
         }
     }
     assert_settled(&mut h, "sketch-on-face extrude touching other body", NEW);
@@ -1065,10 +1056,7 @@ fn revolve_and_sweep_auto_operation_settles_without_oscillating() {
     let mut h = cube();
     h.app.run("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}})).unwrap();
     h.app.run("sketch.rectangle.two_point", json!({"p0": [2, 2], "p1": [8, 8]})).unwrap();
-    let axis_line = h.app.run("sketch.line", json!({"points": [[0, 0], [0, 10]]})).unwrap()["created"]["curves"][0]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let axis_line = h.app.run("sketch.line", json!({"points": [[0, 0], [0, 10]]})).unwrap()["created"]["curves"][0].as_str().unwrap().to_string();
     let sk = h.app.session.active_sketch.unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     h.step(&json!({"start": "solid.revolve"})).unwrap();
