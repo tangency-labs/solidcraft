@@ -13,7 +13,7 @@ use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
 use super::features::{add_feature, axis_param, built_length, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id};
-use crate::params::{bad, bool_, direction3, expr, expr_problem, num, str_, string_list, vec3};
+use crate::params::{bad, bool_, direction3, expr, expr_problem, num_any, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
     FairParams, OffsetParams, PatchParams, PatchResult, ReverseNormalParams, StitchParams, SurfaceExtendParams, SurfaceLoftParams, SurfaceTrimParams,
@@ -1660,11 +1660,11 @@ fn fair(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(mb) = state.body(&body) else { return Err(bad(cmd, format!("no body `{body}`"))) };
         mb.body.size()
     };
-    let strength = num(p, "strength").unwrap_or(1.0);
+    let strength = num_any(p, "strength").unwrap_or(1.0);
     if !(strength.is_finite() && strength > 0.0 && strength <= 1.0) {
         return Err(bad(cmd, "`strength` must be greater than 0 and at most 1 (the whole fairing step)"));
     }
-    let steps = num(p, "iterations").unwrap_or(1.0);
+    let steps = num_any(p, "iterations").unwrap_or(1.0);
     if !(steps.is_finite() && (1.0..=1000.0).contains(&steps)) {
         return Err(bad(cmd, "`iterations` must be 1 to 1000"));
     }
@@ -1699,6 +1699,20 @@ mod tests {
 
     fn area(s: &Session, name: &str) -> f64 {
         solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().area
+    }
+
+    /// A number of 1e9 or more for the strength or the iteration count meets the range check, as
+    /// 2 and 1001 do, instead of being replaced by the default of 1.
+    #[test]
+    fn a_huge_fair_strength_or_iteration_count_is_refused_not_replaced_by_the_default() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "B"}));
+        for (key, message) in [("strength", "`strength` must be greater than 0 and at most 1"), ("iterations", "`iterations` must be 1 to 1000")] {
+            for huge in [json!(1e9), json!(1e12), json!(1e300), json!(-1e12)] {
+                let e = s.execute("surface.fair", &json!({"body": "B", "faces": [[5, 5, 10]], key: huge})).unwrap_err().to_string();
+                assert!(e.contains(message), "{key} {huge}: {e}");
+            }
+        }
     }
 
     /// Surface Fillet (#769): two crossing sheets are cut at their seam, sewn into the first
@@ -2777,6 +2791,33 @@ mod tests {
             let e = offset(&mut s, distance, "Past").unwrap_err();
             assert!(e.contains(why) && e.contains("below 4.8 mm"), "{distance}: {e}");
             assert!(!e.contains("status") && !e.contains("SMLib"), "{distance}: {e}");
+        }
+    }
+
+    /// The sibling of #32051 for a face the kernel offsets in closed form: a cylinder of radius 5
+    /// offset inwards by 4 builds, and by 5 (its axis) or 8 (past it), or a sphere of radius 5 by
+    /// 5 (its centre) or 8, the offset leaves no surface. The refusal says so and names the
+    /// distance, not "SMLib returned an empty body". Outwards both build at any distance.
+    #[test]
+    fn an_offset_of_a_cylinder_or_sphere_face_to_its_axis_or_past_says_it_leaves_no_surface() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "C", "distance": 10, "body_name": "Skin", "name": "Skin"}));
+        run(&mut s, "solid.sphere", json!({"radius": 5, "center": [100, 0, 0], "body_name": "Ball"}));
+        let offset = |s: &mut Session, body: &str, at: [f64; 3], distance: f64| {
+            s.execute("surface.offset", &json!({"faces": [at], "body": body, "distance": distance})).map(|_| ()).map_err(|e| e.to_string())
+        };
+        for (body, at) in [("Skin", [5.0, 0.0, 5.0]), ("Ball", [105.0, 0.0, 0.0])] {
+            offset(&mut s, body, at, -4.0).unwrap();
+            offset(&mut s, body, at, 8.0).unwrap();
+            for distance in [-5.0, -8.0] {
+                let e = offset(&mut s, body, at, distance).unwrap_err();
+                assert!(e.contains("leaves no surface") && e.contains("radius of curvature"), "{body} {distance}: {e}");
+                assert!(e.contains(&format!("{} mm", distance.abs())), "{body} {distance}: {e}");
+                assert!(!e.contains("SMLib") && !e.contains("empty body"), "{body} {distance}: {e}");
+            }
         }
     }
 
@@ -6694,8 +6735,35 @@ mod tests {
         }
     }
 
-    /// A design saved by SolidCraft 0.62.0 (its `solidcraft-cli run --save`), opened in a window
-    /// as the rebuild beside the window sees it.
+    /// #34464, the issue's script: the quarter cylinder r 10 about Z (0° to 90°, 20 high, an
+    /// extruded arc) extended in Tangent mode past its straight edge at (0, 10), at the issue's
+    /// four distances. The continuation used to curl back round the axis (#34307) and, from 26 mm
+    /// on, through the face. Since #31971 it runs off flat: the plane y = 10, tangent to the
+    /// cylinder there, out to x = −d, which never comes back to the face. Each one builds as one
+    /// face, of area 5π · 20 + d · 20, reaching x = −d, with no warning.
+    #[test]
+    fn a_tangent_extension_of_the_issues_strip_builds_flat_at_every_distance() {
+        for distance in [15.0, 26.0, 30.0, 40.0] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            let arc = run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}))["created"]["curves"][0]
+                .as_str()
+                .unwrap()
+                .to_string();
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": [arc], "distance": 20, "body_name": "QC"}));
+            let got = run(&mut s, "surface.extend", json!({"body": "QC", "edges": [[0, 10, 10]], "mode": "tangent", "distance": distance}));
+            assert!(got.get("warning").is_none_or(|w| w.is_null()), "{distance}: {got}");
+            assert_eq!(s.world_state().unwrap().body("QC").unwrap().body.face_count(), 1, "{distance}");
+            let want = 5.0 * std::f64::consts::PI * 20.0 + distance * 20.0;
+            assert!((area(&s, "QC") - want).abs() < want * 1e-6, "{distance}: {} vs {want}", area(&s, "QC"));
+            let bb = bbox(&s, "QC");
+            assert!((bb.min.x + distance).abs() < 1e-6 && (bb.max.y - 10.0).abs() < 1e-6, "{distance}: {bb:?}");
+        }
+    }
+
+    /// A design saved by a SolidCraft release (its `solidcraft-cli run --save`; 0.62.0's first),
+    /// opened in a window as the rebuild beside the window sees it.
     fn opened_0_62_0(name: &str) -> Session {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name);
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
@@ -6729,6 +6797,42 @@ mod tests {
         let kept = saved.up_to_first_changed(&s.doc).expect("kept");
         let reopened = solidcraft_doc::Model::adopt(&s.doc, &kept).expect("adopted");
         assert_eq!(reopened.last_recomputed, 0, "the saved extension is taken, not made again");
+    }
+
+    /// #34464's script saved by the 0.67.1 release CLI (`solidcraft-cli run --save`): the issue's
+    /// quarter cylinder r 10, 20 high, its edge at (0, 10) extended in Tangent mode. 0.67.1 built
+    /// both with no warning, one face each, curled back round the axis. 15 mm on: area
+    /// 614.15926518619 (5π · 20 + 15 · 20), its far edge at (−1.30, 1.60), inside the cylinder.
+    /// 26 mm on: area 834.1592650413028, its far edge at (9.24, 4.65), through the face.
+    /// The offset family's result version went up with the flat run-off (#31971), so each opens
+    /// shown as saved and then rebuilds once beside the window. Each now runs off flat, the plane
+    /// y = 10 out to x = −d, which is not the curled body saved. So that body is kept as saved
+    /// and said (a base feature after it, as for any result another build made), with no error
+    /// on the extension. Undo shows the flat run-off: the same area, since the curl was as long,
+    /// reaching x = −d.
+    #[test]
+    fn a_tangent_extension_saved_curled_by_0_67_1_rebuilds_flat_when_opened() {
+        let quarter = 5.0 * std::f64::consts::PI * 20.0;
+        for (name, distance) in [("surface-extend-tangent-15-0.67.1.sc", 15.0), ("surface-extend-tangent-26-0.67.1.sc", 26.0)] {
+            let saved = quarter + distance * 20.0;
+            let mut s = opened_0_62_0(name);
+            assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: shown as saved: {}", area(&s, "QC"));
+            assert!(bbox(&s, "QC").min.x > -distance + 1.0, "{name}: saved curled: {:?}", bbox(&s, "QC"));
+            let grow = s.doc.find_feature("Extend1").unwrap().id;
+            let error = |s: &Session| s.model.results.iter().find(|r| r.id == grow).and_then(|r| r.error.clone());
+            assert_eq!(error(&s), None, "{name}: 0.67.1 built it");
+            let said = s.settle_recheck(true).join(" ");
+            assert!(s.model.recomputed > 0, "{name}: the rebuild evaluates the design again");
+            assert_eq!(error(&s), None, "{name}: built flat, not refused");
+            assert!(said.contains("QC came out differently") && said.contains("The body as it was saved is kept"), "{name}: {said}");
+            assert!(s.doc.find_feature("QC Saved Model").is_some(), "{name}: {said}");
+            assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: kept as saved: {}", area(&s, "QC"));
+            run(&mut s, "edit.undo", json!({}));
+            let bb = bbox(&s, "QC");
+            assert!((bb.min.x + distance).abs() < 1e-6 && (bb.max.y - 10.0).abs() < 1e-6, "{name}: rebuilt flat: {bb:?}");
+            assert!((area(&s, "QC") - saved).abs() < saved * 1e-6, "{name}: {}", area(&s, "QC"));
+            assert_eq!(s.world_state().unwrap().body("QC").unwrap().body.face_count(), 1, "{name}");
+        }
     }
 
     /// The trimmed top 0.62.0 refused (`surface-extend-refused-0.62.0.sc`: the half cylinder 15
