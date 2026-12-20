@@ -106,25 +106,28 @@ pub(super) fn surface_assert_valid(
     level: u8,
     key: ObjectKey,
 ) -> Result<bool> {
-    // an evaluation copy (keeping its owner), so the solves can hold the B-rep
-    // mutably through the face services: upstream's solves on the face's surface reach
-    // the face through it (smsurf_GetSurfaceCache, GetFace())
-    let surface = b
-        .face(f)?
-        .surface
-        .as_ref()
-        .ok_or_else(|| {
-            crate::error::Failure::new(
-                "topology::brep::validation::assert_valid",
-                crate::error::topology::TopologyFailure::Defect {
-                    why: "the face has no surface, though the assert calls this only for a face \
+    let surface = b.face(f)?.surface.as_ref().ok_or_else(|| {
+        crate::error::Failure::new(
+            "topology::brep::validation::assert_valid",
+            crate::error::topology::TopologyFailure::Defect {
+                why: "the face has no surface, though the assert calls this only for a face \
                           with one",
-                },
-            )
-            .with_status(crate::error::SM_ERR_NULL_POINTER)
-            .into_error()
-        })?
-        .clone_for_evaluation()?;
+            },
+        )
+        .with_status(crate::error::SM_ERR_NULL_POINTER)
+        .into_error()
+    })?;
+    // Only SmOffsetSurface reads the B-rep face solve context (self-intersection);
+    // borrowing all other surface kinds directly avoids cloning the surface per face.
+    if !matches!(
+        surface.kind(),
+        crate::surface::surface::SurfaceKind::OffsetSurface(_)
+    ) {
+        return surface.assert_valid_with_keys(k, list, level, key, &mut |ordinal| {
+            Ok(ObjectKey(key.0.wrapping_add(ordinal)))
+        });
+    }
+    let surface = surface.clone_for_evaluation()?;
     let mut services = BrepFaceServices::new(&mut *b);
     surface.assert_valid_with_face_context(
         k,

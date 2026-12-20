@@ -4260,6 +4260,7 @@ mod tests {
         use crate::geom::axis2_placement::Axis2Placement;
         use crate::primitive::api_curves::create_line_segment;
         use crate::primitive::api_trim_ops::create_planar_faces;
+        use std::collections::BTreeSet;
 
         let mut k = Kernel::default();
         // Outer square [0, 100]^2 + 4x4 = 16 disjoint inner holes (> threshold 8).

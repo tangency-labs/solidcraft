@@ -765,8 +765,8 @@ fn validate_and_update_body(
     // the two as bad and never fixes them.
     let bad_vertex_gap = |gap: Option<f64>, tol: f64| gap.is_some_and(|g| g > tol / 2.0);
 
-    // the marked edge uses (an unlocked mark)
-    let mut marked: BTreeSet<EdgeuseId> = BTreeSet::new();
+    // the marked edge uses (an unlocked mark): flat arena mask + overflow set
+    let mut marked = MarkedEdgeuses::new(b);
     // the stitch scope's proofs, once per vertex and per edge
     let mut ball_reaches: BTreeMap<VertexId, bool> = BTreeMap::new();
     let mut tube_reaches: BTreeMap<EdgeId, bool> = BTreeMap::new();
@@ -789,7 +789,7 @@ fn validate_and_update_body(
             let mate = eu1::mate(b, eu)?;
 
             // skip marked edgeuses (not upstream: and those of an edge `only` leaves out)
-            if marked.contains(&eu) {
+            if marked.contains(eu) {
                 continue;
             }
             if let Some(only) = only {
@@ -1094,12 +1094,47 @@ fn validate_and_update_body(
 /// after clearing the cached gaps of the vertex's other uses on face `f`; that clearing only
 /// matters for a use whose own pair the update has still to come to (not in `marked`), which
 /// would then measure its gap instead of reading the one it cached.
+/// Flat arena-indexed `EdgeuseId` mark set with overflow `BTreeSet` for any out-of-range ids.
+struct MarkedEdgeuses {
+    bits: Vec<bool>,
+    overflow: BTreeSet<EdgeuseId>,
+}
+
+impl MarkedEdgeuses {
+    fn new(b: &Brep) -> Self {
+        let eu_slots = b
+            .edgeuses()
+            .ids()
+            .next_back()
+            .map_or(0, |id| id.index() as usize + 1);
+        Self {
+            bits: vec![false; eu_slots],
+            overflow: BTreeSet::new(),
+        }
+    }
+
+    fn contains(&self, eu: EdgeuseId) -> bool {
+        self.bits
+            .get(eu.index() as usize)
+            .copied()
+            .unwrap_or_else(|| self.overflow.contains(&eu))
+    }
+
+    fn insert(&mut self, eu: EdgeuseId) {
+        if let Some(slot) = self.bits.get_mut(eu.index() as usize) {
+            *slot = true;
+        } else {
+            self.overflow.insert(eu);
+        }
+    }
+}
+
 fn skips_alike(
     b: &Brep,
     f: crate::topology::FaceId,
     vu: VertexuseId,
     v: VertexId,
-    marked: &BTreeSet<EdgeuseId>,
+    marked: &MarkedEdgeuses,
 ) -> Result<bool> {
     if b.vertexuse(vu)?.vertex_face_gap.is_init() {
         return Ok(true);
@@ -1109,7 +1144,7 @@ fn skips_alike(
             continue;
         }
         let pending = match tvu::edgeuse(b, other)? {
-            Some(eu) => !marked.contains(&eu),
+            Some(eu) => !marked.contains(eu),
             None => true,
         };
         if pending {

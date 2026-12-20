@@ -558,6 +558,129 @@ pub(crate) fn assert_test_face34(k: &Kernel, b: &Brep, f: FaceId) -> Result<bool
     Ok(true)
 }
 
+/// Certified O(1), zero-allocation negative proof for `Line × Line` in [`partially_coincident`].
+///
+/// Returns `true` only when `GlobalCoincidenceChecker` (with `snap_to_ends = true`) followed by
+/// `is_one_point_at` is mathematically guaranteed to return `false`:
+/// - Case A: at most 1 of the 4 segment endpoints lies within `2 * limit` of the other segment,
+///   so at most 1 endpoint drop can satisfy `distance < t` and no `RangeOfValues` is emitted.
+/// - Case B: exactly 2 endpoints (one from each line, a shared corner) lie within `2 * limit`
+///   of the other segment, their mutual distance is `<= 0.2 * t`, and both opposite endpoints
+///   lie strictly `> 2 * limit` away; any dropped range between them stays within `0.4 * t`
+///   along each line (tight-box diagonal `<= 0.4 * sqrt(3) * t < t`), so `is_one_point_at`
+///   rejects it on both lines.
+fn lines_not_partially_coincident(
+    c1: &Curve,
+    i1: &Extent1d,
+    c2: &Curve,
+    i2: &Extent1d,
+    t: f64,
+) -> bool {
+    let (CurveKind::Line(l1), CurveKind::Line(l2)) = (c1.kind(), c2.kind()) else {
+        return false;
+    };
+    if !(t.is_finite()
+        && t > 0.0
+        && i1.min().is_finite()
+        && i1.max().is_finite()
+        && i1.min() <= i1.max()
+        && i2.min().is_finite()
+        && i2.max().is_finite()
+        && i2.min() <= i2.max())
+    {
+        return false;
+    }
+    if l1.is_bounded() {
+        let nat = l1.natural_interval();
+        if !(nat.min() <= i1.min() && i1.max() <= nat.max()) {
+            return false;
+        }
+    }
+    if l2.is_bounded() {
+        let nat = l2.natural_interval();
+        if !(nat.min() <= i2.min() && i2.max() <= nat.max()) {
+            return false;
+        }
+    }
+    let a0 = l1.evaluate_point(i1.min());
+    let a1 = l1.evaluate_point(i1.max());
+    let b0 = l2.evaluate_point(i2.min());
+    let b1 = l2.evaluate_point(i2.max());
+    let finite_bounded = |p: crate::math::Point3| {
+        p.x.is_finite()
+            && p.y.is_finite()
+            && p.z.is_finite()
+            && p.x.abs() < 1.0e140
+            && p.y.abs() < 1.0e140
+            && p.z.abs() < 1.0e140
+    };
+    if !(finite_bounded(a0) && finite_bounded(a1) && finite_bounded(b0) && finite_bounded(b1)) {
+        return false;
+    }
+    let max_coord = a0
+        .max_dimension()
+        .max(a1.max_dimension())
+        .max(b0.max_dimension())
+        .max(b1.max_dimension());
+    let limit = t * (1.0 + 1.0e-6) + 1.0e-12 * (1.0 + max_coord);
+    if !limit.is_finite() {
+        return false;
+    }
+    let da = a1 - a0;
+    let db = b1 - b0;
+    let la_sq = da.dot(da);
+    let lb_sq = db.dot(db);
+    let la = la_sq.sqrt();
+    let lb = lb_sq.sqrt();
+    if !(la.is_finite()
+        && lb.is_finite()
+        && la_sq > 0.0
+        && lb_sq > 0.0
+        && la > 4.0 * limit
+        && lb > 4.0 * limit)
+    {
+        return false;
+    }
+    let pt_seg_dist = |p: crate::math::Point3,
+                       s0: crate::math::Point3,
+                       ds: crate::math::Vec3,
+                       len_sq: f64|
+     -> f64 {
+        let raw = (p - s0).dot(ds) / len_sq;
+        #[allow(clippy::manual_clamp)]
+        let u = if raw < 0.0 {
+            0.0
+        } else if raw > 1.0 {
+            1.0
+        } else {
+            raw
+        };
+        p.distance(s0 + ds * u)
+    };
+    let da0 = pt_seg_dist(a0, b0, db, lb_sq);
+    let da1 = pt_seg_dist(a1, b0, db, lb_sq);
+    let db0 = pt_seg_dist(b0, a0, da, la_sq);
+    let db1 = pt_seg_dist(b1, a0, da, la_sq);
+    let thresh = 2.0 * limit;
+    let near_a0 = da0 <= thresh;
+    let near_a1 = da1 <= thresh;
+    let near_b0 = db0 <= thresh;
+    let near_b1 = db1 <= thresh;
+    let count_a = u8::from(near_a0) + u8::from(near_a1);
+    let count_b = u8::from(near_b0) + u8::from(near_b1);
+    if count_a + count_b <= 1 {
+        return true;
+    }
+    if count_a == 1 && count_b == 1 {
+        let a_hit = if near_a0 { a0 } else { a1 };
+        let b_hit = if near_b0 { b0 } else { b1 };
+        if a_hit.distance(b_hit) <= 0.2 * t {
+            return true;
+        }
+    }
+    false
+}
+
 /// Test 34's verdict for one edge pair: whether `GlobalCoincidenceChecker` (with
 /// `snap_to_ends`) finds the curves over `i1` and `i2` coincident over a range at `t`
 /// that is longer than a point at `t` on both (not upstream, #18212). A failed check
@@ -570,6 +693,9 @@ pub(super) fn partially_coincident(
     i2: &Extent1d,
     t: f64,
 ) -> Result<bool> {
+    if lines_not_partially_coincident(c1, i1, c2, i2, t) {
+        return Ok(false);
+    }
     let Some(found) = crate::error::ignored(
         c1.global_coincidence_checker::<crate::topology::ObjectHandle>(
             k,
@@ -645,4 +771,144 @@ fn assert_test_face39(b: &Brep, f: FaceId) -> Result<bool> {
 
     // arrive here when no Vertex is shared by two Face Loops
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::curve::line::Line;
+    use crate::math::{Point3, Vec3};
+
+    fn oracle_partially_coincident(
+        k: &Kernel,
+        c1: &Curve,
+        i1: &Extent1d,
+        c2: &Curve,
+        i2: &Extent1d,
+        t: f64,
+    ) -> bool {
+        let Some(found) = crate::error::ignored(
+            c1.global_coincidence_checker::<crate::topology::ObjectHandle>(
+                k,
+                i1,
+                c2,
+                i2,
+                t,
+                true,
+                [None, None],
+            ),
+        )
+        .unwrap() else {
+            return false;
+        };
+        for s in &found.solutions {
+            if s.solution_type != SolutionType::RangeOfValues {
+                continue;
+            }
+            let point = |c: &Curve, a: f64, b: f64| -> bool {
+                crate::error::ignored(is_one_point_at(k, c, a, b, t))
+                    .unwrap()
+                    .unwrap_or(false)
+            };
+            if !point(c1, s.start.param(0).unwrap(), s.end.param(0).unwrap())
+                && !point(c2, s.start.param(1).unwrap(), s.end.param(1).unwrap())
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn line_seg(a: Point3, b: Point3) -> (Curve, Extent1d) {
+        let line = Line::from_points(a, b, 3);
+        let ivl = line.natural_interval();
+        (Curve::from(line), ivl)
+    }
+
+    #[test]
+    fn line_line_fast_path_matches_global_coincidence_checker() {
+        let k = Kernel::default();
+        let tol = 1.0e-5;
+        let cases: &[(&str, Point3, Point3, Point3, Point3, bool, bool)] = &[
+            // (name, a0, a1, b0, b1, expect_fast_proof, expect_coincident)
+            (
+                "orthogonal_corner",
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.0, 10.0, 0.0),
+                true,
+                false,
+            ),
+            (
+                "disjoint_parallel",
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(0.0, 1.0, 0.0),
+                Point3::new(10.0, 1.0, 0.0),
+                true,
+                false,
+            ),
+            (
+                "disjoint_skew",
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(5.0, -5.0, 1.0),
+                Point3::new(5.0, 5.0, 1.0),
+                true,
+                false,
+            ),
+            (
+                "collinear_overlapping",
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(5.0, 0.0, 0.0),
+                Point3::new(15.0, 0.0, 0.0),
+                false,
+                true,
+            ),
+            (
+                "collinear_touch_end",
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(20.0, 0.0, 0.0),
+                true,
+                false,
+            ),
+            (
+                "shallow_near_overlap",
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 1.0e-7, 0.0),
+                false,
+                true,
+            ),
+            (
+                "short_segment_fallback",
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(1.0e-6, 0.0, 0.0),
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.0, 1.0e-6, 0.0),
+                false,
+                false,
+            ),
+        ];
+        for &(name, a0, a1, b0, b1, expect_fast, expect_coinc) in cases {
+            let (c1, i1) = line_seg(a0, a1);
+            let (c2, i2) = line_seg(b0, b1);
+            let fast = lines_not_partially_coincident(&c1, &i1, &c2, &i2, tol);
+            assert_eq!(fast, expect_fast, "{name}: fast-path expectation");
+            let actual = partially_coincident(&k, &c1, &i1, &c2, &i2, tol).unwrap();
+            let oracle = oracle_partially_coincident(&k, &c1, &i1, &c2, &i2, tol);
+            assert_eq!(
+                actual, oracle,
+                "{name}: parity with global_coincidence_checker"
+            );
+            assert_eq!(actual, expect_coinc, "{name}: expected coincidence");
+        }
+        // Ensure Vec3 import used cleanly
+        let _ = Vec3::ZERO;
+    }
 }
