@@ -33,7 +33,9 @@ use super::{Item, MAX_ITEMS, MAX_PICTURE_BYTES, Picture, QuotePill, Revision};
 const STORE_VERSION: u32 = 1;
 const MAX_TRANSCRIPT_BYTES: u64 = 32 << 20;
 const MAX_META_BYTES: u64 = 2 << 20;
-const MAX_DRAFT_BYTES: u64 = 4 << 20;
+// Sized to hold the full composer limit plus up to MAX_PENDING (20) max-length UTF-8 queued
+// messages, context chips, and quote pills without dropping queued work.
+const MAX_DRAFT_BYTES: u64 = 16 << 20;
 const MAX_TITLE_CHARS: usize = 84;
 const MAX_SAFE_ID_LEN: usize = 128;
 
@@ -1058,34 +1060,12 @@ fn bound_encoded_lines(encoded_lines: &[Vec<u8>], limit: usize) -> Vec<u8> {
 }
 
 fn encode_bounded_draft(draft: &StoredDraft, limit: usize) -> Result<Vec<u8>, String> {
-    let mut bounded = draft.clone();
+    let mut normalized = draft.clone();
     // Never duplicate pending text into both `pending_texts` and `pending_messages`.
-    if !bounded.pending_messages.is_empty() {
-        bounded.pending_texts.clear();
+    if !normalized.pending_messages.is_empty() {
+        normalized.pending_texts.clear();
     }
-    let mut bytes = serde_json::to_vec(&bounded).map_err(|e| format!("encode draft.json: {e}"))?;
-    while bytes.len() > limit && !bounded.pending_messages.is_empty() {
-        bounded.pending_messages.remove(0);
-        bytes = serde_json::to_vec(&bounded).map_err(|e| format!("encode draft.json: {e}"))?;
-    }
-    while bytes.len() > limit && !bounded.pending_texts.is_empty() {
-        bounded.pending_texts.remove(0);
-        bytes = serde_json::to_vec(&bounded).map_err(|e| format!("encode draft.json: {e}"))?;
-    }
-    while bytes.len() > limit && !bounded.quotes.is_empty() {
-        bounded.quotes.pop();
-        bytes = serde_json::to_vec(&bounded).map_err(|e| format!("encode draft.json: {e}"))?;
-    }
-    if bytes.len() > limit && !bounded.input.is_empty() {
-        let keep = bounded.input.chars().count() / 2;
-        bounded.input = bounded.input.chars().take(keep).collect();
-        bytes = serde_json::to_vec(&bounded).map_err(|e| format!("encode draft.json: {e}"))?;
-        while bytes.len() > limit && !bounded.input.is_empty() {
-            let next_keep = bounded.input.chars().count() / 2;
-            bounded.input = bounded.input.chars().take(next_keep).collect();
-            bytes = serde_json::to_vec(&bounded).map_err(|e| format!("encode draft.json: {e}"))?;
-        }
-    }
+    let bytes = serde_json::to_vec(&normalized).map_err(|e| format!("encode draft.json: {e}"))?;
     if bytes.len() > limit {
         return Err(format!("draft.json exceeds size limit ({} > {limit})", bytes.len()));
     }
@@ -1762,21 +1742,22 @@ mod tests {
             "plan.json must be restored when transcript retention removed Item::Plan"
         );
 
-        // Oversized draft is trimmed to stay within the reader's byte limit.
+        // Large Unicode queued draft fits cleanly inside `MAX_DRAFT_BYTES` without dropping messages,
+        // and any draft exceeding an explicit byte cap returns an error instead of silently dropping work.
         let mut big_draft = StoredDraft::default();
-        for i in 0..5 {
+        for i in 0..11 {
             big_draft.pending_messages.push(StoredPending {
-                text: format!("msg-{i}-{}", "x".repeat(400)),
+                text: format!("msg-{i}-{}", "🚀".repeat(10_000)),
                 image: false,
                 context: StoredContext::default(),
                 quotes: Vec::new(),
             });
         }
-        let encoded = encode_bounded_draft(&big_draft, 1_000).expect("bounded");
-        assert!(encoded.len() <= 1_000);
+        let encoded = encode_bounded_draft(&big_draft, usize::try_from(MAX_DRAFT_BYTES).unwrap()).expect("11 unicode queued msgs fit");
         let decoded: StoredDraft = serde_json::from_slice(&encoded).expect("valid json");
-        assert!(!decoded.pending_messages.is_empty());
+        assert_eq!(decoded.pending_messages.len(), 11);
         assert!(decoded.pending_texts.is_empty());
+        assert!(encode_bounded_draft(&big_draft, 1_000).is_err(), "oversized draft must return Err rather than silently dropping work");
 
         let _ = fs::remove_dir_all(&dir);
     }

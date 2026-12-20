@@ -6593,13 +6593,28 @@ pub(crate) fn on_file_renamed(app: &mut SolveApp, old_path: &str, new_path: &str
 pub(crate) fn on_tab_closing(app: &mut SolveApp, idx: usize, discard_unsaved_now: bool) {
     let Some(store) = store_for(app) else { return };
     if app.preferences.agent_shared_session {
-        finish_turn(&mut app.agent_chat, &mut app.session);
+        let closing_tab = if idx == app.docs.active { app.docs.current_tab() } else { app.docs.slot_mut(idx).map_or(0, |s| s.tab) };
+        let targets_closing = !app.agent_chat.following_document
+            && (app.agent_chat.is_busy_on_tab(closing_tab)
+                || (idx == app.docs.active && app.agent_chat.target_tab().is_none() && app.agent_chat.has_active_turn()));
+        if targets_closing {
+            if idx == app.docs.active {
+                finish_turn(&mut app.agent_chat, &mut app.session);
+            } else {
+                let SolveApp { agent_chat, docs, .. } = app;
+                if let Some(slot) = docs.slot_mut(idx) {
+                    finish_turn(agent_chat, &mut slot.session);
+                }
+            }
+        }
         let _ = persist_chat(&store, &store::StoreKey::Shared, &mut app.agent_chat);
         return;
     }
     if idx == app.docs.active {
         if let Some(key) = app.session.path.as_deref().and_then(store::StoreKey::design) {
-            finish_turn(&mut app.agent_chat, &mut app.session);
+            if app.agent_chat.target_tab().is_none_or(|t| t == app.docs.current_tab()) {
+                finish_turn(&mut app.agent_chat, &mut app.session);
+            }
             let _ = persist_chat(&store, &key, &mut app.agent_chat);
         } else if discard_unsaved_now {
             app.agent_chat.discarding_for_close = true;
@@ -6618,7 +6633,9 @@ pub(crate) fn on_tab_closing(app: &mut SolveApp, idx: usize, discard_unsaved_now
     }
     if let Some(slot) = app.docs.slot_mut(idx) {
         if let Some(key) = slot.session.path.as_deref().and_then(store::StoreKey::design) {
-            finish_turn(&mut slot.agent_chat, &mut slot.session);
+            if slot.agent_chat.target_tab().is_none_or(|t| t == slot.tab) {
+                finish_turn(&mut slot.agent_chat, &mut slot.session);
+            }
             let _ = persist_chat(&store, &key, &mut slot.agent_chat);
         } else if discard_unsaved_now {
             slot.agent_chat.discarding_for_close = true;
