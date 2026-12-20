@@ -558,4 +558,165 @@ mod tests {
         assert_eq!(project_edges(&body, &Plane::XY, &[0], 1e-6), vec![None]);
         assert!(!has_parallel_projection(&body, &Plane::XY, 0, 1e-6));
     }
+
+    fn rational_edge_body(pts: [[f64; 3]; 3], w: [f64; 3], knots: Vec<f64>) -> Brep {
+        let homogeneous = pts
+            .iter()
+            .zip(w)
+            .map(|([x, y, z], wi)| [x * wi, y * wi, z * wi, wi])
+            .collect();
+        let interval = [knots[2], knots[3]];
+        Brep {
+            version: 1,
+            tolerance: 1e-6,
+            regions: Vec::new(),
+            shells: Vec::new(),
+            faces: Vec::new(),
+            edges: vec![Edge {
+                curve: Curve::RationalSpline { knots, homogeneous },
+                nurbs: None,
+                interval,
+                vertices: [0, 1],
+                tolerance: 1e-5,
+                uses: Vec::new(),
+            }],
+            vertices: vec![
+                Vertex {
+                    point: pts[0],
+                    tolerance: 1e-6,
+                },
+                Vertex {
+                    point: pts[2],
+                    tolerance: 1e-6,
+                },
+            ],
+        }
+    }
+
+    #[test]
+    fn degenerate_cusped_near_line_nurbs_projects_as_a_line() {
+        use crate::conic_projection::Projection;
+
+        // Exact rational quadratic from #35509: P1 is 4.6e-7 mm from P0 and 1.435e-7 mm off
+        // the 1.262 mm chord P0->P2, creating a 5.3e-13 mm start cusp refused by Test #13/#14.
+        let p0_2d = [-22.205_897_827, 15.205_902_678];
+        let p1_2d = [-22.205_897_748, 15.205_902_226];
+        let p2_2d = [-21.610_643_950, 14.092_901_961];
+        let w = [1.0, 0.7071, 1.0];
+        let knots = vec![4.0, 4.0, 4.0, 5.0, 5.0, 5.0];
+
+        // 1. Non-parallel 3D edge whose XY projection is the #35509 degenerate quadratic.
+        let tilted = rational_edge_body(
+            [
+                [p0_2d[0], p0_2d[1], 0.0],
+                [p1_2d[0], p1_2d[1], 0.5],
+                [p2_2d[0], p2_2d[1], 1.0],
+            ],
+            w,
+            knots.clone(),
+        );
+        let projected = projected_edge(&tilted, &Plane::XY, 0, 1e-5, 64, 1e6)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            projected,
+            vec![Projection::Line(
+                solidcore_record::Vec2::new(p0_2d[0], p0_2d[1]),
+                solidcore_record::Vec2::new(p2_2d[0], p2_2d[1]),
+            )],
+            "tilted degenerate #35509 edge must project as its straight line"
+        );
+
+        // 2. Coplanar edge with exact coincident start control point (P1 == P0).
+        let coincident = rational_edge_body(
+            [
+                [p0_2d[0], p0_2d[1], 0.0],
+                [p0_2d[0], p0_2d[1], 0.0],
+                [p2_2d[0], p2_2d[1], 0.0],
+            ],
+            w,
+            knots.clone(),
+        );
+        let projected = projected_edge(&coincident, &Plane::XY, 0, 1e-5, 64, 1e6)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            projected,
+            vec![Projection::Line(
+                solidcore_record::Vec2::new(p0_2d[0], p0_2d[1]),
+                solidcore_record::Vec2::new(p2_2d[0], p2_2d[1]),
+            )],
+            "coplanar edge with coincident P1 == P0 must project as a line"
+        );
+
+        // 3. Coplanar edge with a tiny 4.6e-7 mm backward hook at P0.
+        let hook_p1 = [
+            2.0 * p0_2d[0] - p1_2d[0],
+            2.0 * p0_2d[1] - p1_2d[1],
+            0.0,
+        ];
+        let hooked = rational_edge_body(
+            [
+                [p0_2d[0], p0_2d[1], 0.0],
+                hook_p1,
+                [p2_2d[0], p2_2d[1], 0.0],
+            ],
+            w,
+            knots,
+        );
+        let projected = projected_edge(&hooked, &Plane::XY, 0, 1e-5, 64, 1e6)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            projected,
+            vec![Projection::Line(
+                solidcore_record::Vec2::new(p0_2d[0], p0_2d[1]),
+                solidcore_record::Vec2::new(p2_2d[0], p2_2d[1]),
+            )],
+            "coplanar edge with micro-hook at P0 must project as a line"
+        );
+
+        // 4. Control: smooth near-straight non-parallel cubic (no cusp, ~7e-7 mm off chord)
+        // must stay a spline rather than flattening to a line.
+        let smooth_cubic = Brep {
+            version: 1,
+            tolerance: 1e-6,
+            regions: Vec::new(),
+            shells: Vec::new(),
+            faces: Vec::new(),
+            edges: vec![Edge {
+                curve: Curve::Spline {
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    points: vec![
+                        [0.0, 0.0, 0.0],
+                        [0.3, 7e-7, 0.3],
+                        [0.6, 7e-7, 0.6],
+                        [0.9, 0.0, 0.9],
+                    ],
+                },
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: [0, 1],
+                tolerance: 1e-5,
+                uses: Vec::new(),
+            }],
+            vertices: vec![
+                Vertex {
+                    point: [0.0, 0.0, 0.0],
+                    tolerance: 1e-6,
+                },
+                Vertex {
+                    point: [0.9, 0.0, 0.9],
+                    tolerance: 1e-6,
+                },
+            ],
+        };
+        let smooth_proj = projected_edge(&smooth_cubic, &Plane::XY, 0, 1e-5, 64, 1e6)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(smooth_proj.as_slice(), [Projection::Spline { .. }]),
+            "smooth non-cusped cubic must stay a spline: {smooth_proj:?}"
+        );
+    }
 }
