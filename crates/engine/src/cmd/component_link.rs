@@ -8261,11 +8261,15 @@ fn masked_link_warning(s: &Session, comp: u64, feature: u64) -> Option<String> {
     let mut removes: Vec<&str> = Vec::new();
     let mut gone: Vec<String> = Vec::new();
     for (i, f) in s.doc.features.iter().enumerate().skip(at + 1) {
-        let FeatureKind::Remove { bodies } = &f.kind else { continue };
+        let FeatureKind::Remove { bodies, body_features } = &f.kind else { continue };
         if !s.model.result(f.id).is_some_and(|r| !r.skipped && r.error.is_none()) {
             continue;
         }
-        let hit: Vec<String> = bodies.iter().filter(|b| made.contains(&b.0)).map(|b| b.0.clone()).collect();
+        // A Remove names the bodies it takes, or the features whose bodies it takes.
+        let mut hit: Vec<String> = bodies.iter().filter(|b| made.contains(&b.0)).map(|b| b.0.clone()).collect();
+        if body_features.iter().any(|id| id.0 == feature) {
+            hit.extend(made.iter().filter(|n| !hit.contains(n)).cloned().collect::<Vec<_>>());
+        }
         if !hit.is_empty() {
             if first.is_none() {
                 first = Some(i);
