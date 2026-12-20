@@ -1676,7 +1676,12 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             need(0, "a body or some of its faces")?;
             let (body, faces) = body_and_faces(items(inputs, 0))?;
             let cmd = if matches!(k, Surf::Unstitch) { "surface.unstitch" } else { "surface.reverse_normal" };
-            (cmd, json!({"body": body, "faces": faces}))
+            let mut p = json!({"body": body, "faces": faces});
+            // Edges an Unstitch opens, kept from the feature (Edit Feature).
+            if let (Surf::Unstitch, Some(edges)) = (k, extra.get("edges")) {
+                p["edges"] = edges.clone();
+            }
+            (cmd, p)
         }
         Surf::Stitch { tolerance } => {
             need(0, "the surfaces to stitch")?;
@@ -2303,7 +2308,14 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::Unstitch { body, faces } | FeatureKind::ReverseNormal { body, faces } => {
+        FeatureKind::Unstitch { body, faces, .. } | FeatureKind::ReverseNormal { body, faces } => {
+            // Edges an Unstitch opens have no box: they are kept, where they are shown, and sent
+            // back unchanged.
+            if let FeatureKind::Unstitch { edges, .. } = kind
+                && !edges.is_empty()
+            {
+                kept.insert("edges".into(), Value::Array(edges.iter().map(shown).collect()));
+            }
             let sels: Vec<Sel> = if faces.is_empty() {
                 vec![Sel::Body { name: body.to_string() }]
             } else {

@@ -103,6 +103,26 @@ fn owner(offsets: &Offsets, part: usize, kind: usize) -> Option<(usize, usize)> 
     Some((k, part - offsets.get(k)?[kind]))
 }
 
+/// The root of `i` in the union-find `root` (halving the path).
+fn find(root: &mut [usize], mut i: usize) -> usize {
+    while let Some(&up) = root.get(i).filter(|up| **up != i) {
+        let grand = root.get(up).copied().unwrap_or(up);
+        if let Some(slot) = root.get_mut(i) {
+            *slot = grand;
+        }
+        i = up;
+    }
+    i
+}
+
+/// Joins the sets of `a` and `c` in the union-find `root`, under the lesser root.
+fn join(root: &mut [usize], a: usize, c: usize) {
+    let (a, c) = (find(root, a), find(root, c));
+    if let Some(slot) = root.get_mut(a.max(c)) {
+        *slot = a.min(c);
+    }
+}
+
 impl Parts {
     /// Every face of `records` in one set of parts, each record's faces, edges and vertices after
     /// the ones before it.
@@ -201,6 +221,100 @@ impl Parts {
             }
         }
         Ok(shells)
+    }
+
+    /// The parts opened along `opened` (edges here, each used two or more times): every use of
+    /// such an edge after its first gets an edge of its own, a copy of it (the use keeps its
+    /// pcurve); then each end vertex of an opened edge gets a vertex of its own for each fan of
+    /// corners the opening leaves apart. Corners still joined round the vertex through an edge,
+    /// and corners that were apart before (a vertex the faces only touched at), keep it. For each
+    /// edge here after it: the edge it is, or was copied from.
+    fn open(&mut self, opened: &[usize]) -> Result<Vec<usize>> {
+        let mut source: Vec<usize> = (0..self.edges.len()).collect();
+        let mut met = vec![false; self.edges.len()];
+        let Parts { faces, edges, vertices, .. } = self;
+        for (f, _) in faces.iter_mut() {
+            for l in &mut f.loops {
+                let b::Loop::Edges { edges: uses } = l else { continue };
+                for u in uses {
+                    let e = u.edge as usize;
+                    if !opened.contains(&e) {
+                        continue;
+                    }
+                    let first = met.get_mut(e).ok_or_else(|| invalid("an edge reference"))?;
+                    if !*first {
+                        *first = true;
+                        continue;
+                    }
+                    let copy = edges.get(e).cloned().ok_or_else(|| invalid("an edge reference"))?;
+                    u.edge = index(edges.len())?;
+                    edges.push(copy);
+                    source.push(e);
+                }
+            }
+        }
+        // Each end of each edge is a node (2 e + k: end k of edge e, at its `vertices[k]`). A corner
+        // joins the end of a use to the start of the next use round its loop. `apart` joins the
+        // corners alone, `before` also each copy's ends to its source's: the fans as they were.
+        let mut apart: Vec<usize> = (0..2 * edges.len()).collect();
+        let mut before = apart.clone();
+        for (e, &s) in source.iter().enumerate().filter(|(e, s)| e != *s) {
+            join(&mut before, 2 * e, 2 * s);
+            join(&mut before, 2 * e + 1, 2 * s + 1);
+        }
+        let mut used = vec![false; edges.len()];
+        for (f, _) in faces.iter() {
+            for l in &f.loops {
+                let b::Loop::Edges { edges: uses } = l else { continue };
+                for (u, next) in uses.iter().zip(uses.iter().cycle().skip(1)) {
+                    // A use runs from end 0 to end 1 of its edge forward, from end 1 to end 0 back.
+                    let head = 2 * u.edge as usize + usize::from(u.forward);
+                    let tail = 2 * next.edge as usize + usize::from(!next.forward);
+                    join(&mut apart, head, tail);
+                    join(&mut before, head, tail);
+                    if let Some(x) = used.get_mut(u.edge as usize) {
+                        *x = true;
+                    }
+                }
+            }
+        }
+        let mut ends: Vec<u32> = opened.iter().filter_map(|&e| edges.get(e)).flat_map(|e| e.vertices).collect();
+        ends.sort_unstable();
+        ends.dedup();
+        for v in ends {
+            // The nodes at `v`, each fan (by `apart`) in the order of its first node.
+            let mut fans: Vec<(usize, usize, Vec<usize>)> = Vec::new();
+            for (e, edge) in edges.iter().enumerate().filter(|(e, _)| used.get(*e).copied().unwrap_or(false)) {
+                for (k, w) in edge.vertices.iter().enumerate() {
+                    if *w != v {
+                        continue;
+                    }
+                    let node = 2 * e + k;
+                    let root = find(&mut apart, node);
+                    match fans.iter_mut().find(|(r, ..)| *r == root) {
+                        Some((.., nodes)) => nodes.push(node),
+                        None => fans.push((root, find(&mut before, node), vec![node])),
+                    }
+                }
+            }
+            // The first fan of each fan as it was keeps the vertex; the others take a copy each.
+            let mut kept: Vec<usize> = Vec::new();
+            for (_, was, nodes) in fans {
+                if !kept.contains(&was) {
+                    kept.push(was);
+                    continue;
+                }
+                let copy = vertices.get(v as usize).cloned().ok_or_else(|| invalid("a vertex reference"))?;
+                let w = index(vertices.len())?;
+                vertices.push(copy);
+                for node in nodes {
+                    if let Some(end) = edges.get_mut(node / 2).and_then(|e| e.vertices.get_mut(node % 2)) {
+                        *end = w;
+                    }
+                }
+            }
+        }
+        Ok(source)
     }
 
     /// The parts as one record in canonical order (docs/native-brep.md, "Canonical order"): shells
@@ -379,9 +493,18 @@ pub(crate) fn all_new(body: Body, operands: &[&Body]) -> Result<Body> {
 /// The faces `picked` of `body` (its record `r`; each with whether to turn it over) as their own
 /// body, each the body's face (Kept), every edge the body's.
 pub(crate) fn taken(body: &Body, r: &Brep, picked: &[(usize, bool)]) -> Result<Body> {
-    let c = Parts::of(r, picked)?.canonical()?;
-    let faces = c.faces.iter().map(|p| picked.get(*p).map_or(0, |(f, _)| *f)).map(|f| record::from_face(0, f, Change::Kept)).collect();
-    let h = record_history(&c.brep, 1, faces, |e, _, _| c.edges.get(e).map(|&edge| EdgeOrigin::Edge { operand: 0, edge }).into_iter().collect());
+    let faces: Vec<usize> = picked.iter().map(|(f, _)| *f).collect();
+    kept_body(body, &Parts::of(r, picked)?, &faces, Some)
+}
+
+/// `parts` as one body made from `body`: part face i is `body`'s face `faces[i]` (Kept), and each
+/// part edge the edge of `body` that `edge` gives (none: an edge with no origin).
+fn kept_body(body: &Body, parts: &Parts, faces: &[usize], edge: impl Fn(usize) -> Option<usize>) -> Result<Body> {
+    let c = parts.canonical()?;
+    let kept = c.faces.iter().map(|p| faces.get(*p).copied().unwrap_or(0)).map(|f| record::from_face(0, f, Change::Kept)).collect();
+    let h = record_history(&c.brep, 1, kept, |e, _, _| {
+        c.edges.get(e).and_then(|&p| edge(p)).map(|edge| EdgeOrigin::Edge { operand: 0, edge }).into_iter().collect()
+    });
     let (result, same) = record_body(&c.brep)?;
     with_history(result, same, h, &record::counts(&[body]))
 }
@@ -1169,6 +1292,70 @@ pub fn unstitch(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
     let rest: Vec<(usize, bool)> = (0..r.faces.len()).filter(|f| !chosen.contains(f)).map(|f| (f, false)).collect();
     let rest = if rest.is_empty() { None } else { Some(taken(body, r, &rest)?) };
     Ok((pieces, rest))
+}
+
+/// A body opened along the picked edges (by points on them, picked as blends pick edges): each
+/// picked edge, shared by two or more faces, becomes an open edge of each face, and its ends come
+/// apart where the faces round them no longer join ([`Parts::open`]). Nothing else changes: the
+/// faces, their surfaces and every curve are the body's own. A solid opened is a surface body. The
+/// faces stay one body unless the cuts separate a set of joined faces: each set cut off it (all
+/// but the one holding its first face) is a surface body of its own, in the order of its first
+/// face, and the faces left are one body. Histories are over `[body]`: each face is the body's,
+/// each edge the body's edge it is or was opened from.
+///
+/// # Errors
+/// No point, a point near no edge, an edge that bounds one face only (open already), a solid with
+/// a cavity (whose closed inner shell would read as a solid of its own), a mesh body.
+pub fn unstitch_edges(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Body>)> {
+    body.require_brep("unstitch")?;
+    if at.is_empty() {
+        return Err(invalid("pick the edges to open"));
+    }
+    if at.len() > 10_000 {
+        return Err(invalid("too many edges picked"));
+    }
+    let r = body.kernel_record();
+    if r.regions.iter().skip(1).any(|g| g.shells.len() > 1) {
+        return Err(invalid("the body is a solid with a cavity: unstitch its faces first"));
+    }
+    let (edges, _) = crate::blend_smlib::picked_edges(body, at)?;
+    let all: Vec<(usize, bool)> = (0..r.faces.len()).map(|f| (f, false)).collect();
+    let mut parts = Parts::of(r, &all)?;
+    let mut opened: Vec<usize> = Vec::new();
+    for (&e, p) in edges.iter().zip(at) {
+        let uses = parts.faces.iter().flat_map(|(f, _)| Parts::uses_of(f)).filter(|u| *u as usize == e).count();
+        if uses < 2 {
+            return Err(invalid(format!("the edge at ({:.3}, {:.3}, {:.3}) bounds one face only: it is open already", p.x, p.y, p.z)));
+        }
+        if !opened.contains(&e) {
+            opened.push(e);
+        }
+    }
+    let was = parts.shells()?;
+    let source = parts.open(&opened)?;
+    // The faces left: each set of joined faces holding the first face of a set joined before.
+    let firsts: Vec<usize> = was.iter().filter_map(|s| s.first().copied()).collect();
+    let (mut left, mut cut_off) = (Vec::new(), Vec::new());
+    for set in parts.shells()? {
+        if set.iter().any(|f| firsts.contains(f)) {
+            left.extend(set);
+        } else {
+            cut_off.push(set);
+        }
+    }
+    left.sort_unstable();
+    let edge = |e: usize| source.get(e).copied();
+    let piece = |faces: &[usize]| -> Result<Body> {
+        let set = Parts {
+            tolerance: parts.tolerance,
+            vertices: parts.vertices.clone(),
+            edges: parts.edges.clone(),
+            faces: faces.iter().map(|f| parts.faces.get(*f).cloned().ok_or_else(|| invalid("a face reference"))).collect::<Result<_>>()?,
+        };
+        kept_body(body, &set, faces, edge)
+    };
+    let pieces = cut_off.iter().map(|set| piece(set)).collect::<Result<Vec<_>>>()?;
+    Ok((pieces, Some(piece(&left)?)))
 }
 
 /// A surface body with the picked faces (by points on them; every face when none are given) turned
@@ -5017,6 +5204,127 @@ mod tests {
         let rest = rest.unwrap();
         assert!(two.len() == 2 && rest.is_surface() && rest.face_count() == 4);
         assert!(unstitch(&two[0], &[]).is_err());
+    }
+
+    /// The four walls of a 20 mm square tube (#34051): one sheet of 4 faces, 12 edges (4 between
+    /// the walls, 8 round the rims, all 8 open) and 8 vertices.
+    fn square_tube() -> Body {
+        use solidcore_record::{Seg2, Vec2};
+        let corners = [Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)];
+        let segs: Vec<Seg2> = (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect();
+        extrude_sheet(&Plane::XY, &[segs], 0.0, 20.0).unwrap()
+    }
+
+    /// Faces, edges, vertices and open edges of a body.
+    fn counts(b: &Body) -> (usize, usize, usize, usize) {
+        let r = b.record();
+        (r.faces.len(), r.edges.len(), r.vertices.len(), b.open_edge_count().unwrap())
+    }
+
+    /// The tube opened along its edge at (0, 0) (#34051): that edge becomes one open edge on each
+    /// of its two walls (12 + 1 = 13 edges, 8 + 2 = 10 open), both from (0, 0, 0) to (0, 0, 20),
+    /// so 20 long; each of its ends, where only the cut joined the two walls, becomes two vertices
+    /// (8 + 2 = 10). The walls stay one body, 4 × 20 × 20 = 1600 mm², each face the tube's own.
+    /// Opened along the opposite edge at (20, 20) too, it falls into two Ls of two walls, each
+    /// 2 × 400 = 800 mm² with 1 shared edge, 2 cut edges and 4 rim edges (7, 6 of them open) and
+    /// 6 vertices; the L holding the tube's first face keeps the tube's place.
+    #[test]
+    fn a_tube_opened_along_an_edge_stays_one_body() {
+        let tube = square_tube();
+        assert_eq!(counts(&tube), (4, 12, 8, 8));
+        let (pieces, rest) = unstitch_edges(&tube, &[Vec3::new(0.0, 0.0, 10.0)]).unwrap();
+        let open = rest.unwrap();
+        assert!(pieces.is_empty());
+        assert_eq!(counts(&open), (4, 13, 10, 10));
+        assert!(open.is_surface() && rel(measure(&open).unwrap().area, 1600.0) < 1e-9);
+        let r = open.record();
+        let at = |v: u32| v3(r.vertices[v as usize].point);
+        let cut: Vec<f64> = r
+            .edges
+            .iter()
+            .filter(|e| e.uses.len() == 1 && e.vertices.iter().all(|&v| at(v).x.abs() < 1e-9 && at(v).y.abs() < 1e-9))
+            .map(|e| at(e.vertices[0]).dist(at(e.vertices[1])))
+            .collect();
+        assert_eq!(cut.len(), 2);
+        assert!(cut.iter().all(|l| (l - 20.0).abs() < 1e-9), "{cut:?}");
+        let kept = open.history().unwrap();
+        assert!(kept.faces.iter().all(|f| f.change == Change::Kept));
+
+        let (pieces, rest) = unstitch_edges(&tube, &[Vec3::new(0.0, 0.0, 10.0), Vec3::new(20.0, 20.0, 10.0)]).unwrap();
+        let rest = rest.unwrap();
+        assert_eq!(pieces.len(), 1);
+        for l in [&rest, &pieces[0]] {
+            assert_eq!(counts(l), (2, 7, 6, 6));
+            assert!(rel(measure(l).unwrap().area, 800.0) < 1e-9);
+        }
+    }
+
+    /// An edge picked that bounds one face only is open already: refused, naming the point. The
+    /// same edge picked twice opens once. A pick near no edge is refused.
+    #[test]
+    fn an_open_edge_is_not_opened_again() {
+        let tube = square_tube();
+        let rim = unstitch_edges(&tube, &[Vec3::new(10.0, 0.0, 0.0)]).unwrap_err();
+        assert!(rim.to_string().contains("the edge at (10.000, 0.000, 0.000) bounds one face only"), "{rim}");
+        let (_, once) = unstitch_edges(&tube, &[Vec3::new(0.0, 0.0, 5.0), Vec3::new(0.0, 0.0, 15.0)]).unwrap();
+        assert_eq!(counts(&once.unwrap()), (4, 13, 10, 10));
+        let (_, open) = unstitch_edges(&tube, &[Vec3::new(0.0, 0.0, 10.0)]).unwrap();
+        assert!(unstitch_edges(&open.unwrap(), &[Vec3::new(0.0, 0.0, 10.0)]).is_err());
+        assert!(unstitch_edges(&tube, &[Vec3::new(500.0, 500.0, 500.0)]).is_err());
+        assert!(unstitch_edges(&tube, &[]).is_err());
+    }
+
+    /// A 20 mm box opened along one edge: a surface body of its 6 faces, 6 × 400 = 2400 mm², the
+    /// cut edge open on each of its two faces (12 + 1 = 13 edges, 2 open). Its ends keep their
+    /// vertices (8): the third face at each corner still joins the two walls round it.
+    #[test]
+    fn a_box_opened_along_an_edge_is_one_surface_body() {
+        let b = box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        let (pieces, rest) = unstitch_edges(&b, &[Vec3::new(0.0, 0.0, 10.0)]).unwrap();
+        let open = rest.unwrap();
+        assert!(pieces.is_empty() && open.is_surface());
+        assert_eq!(counts(&open), (6, 13, 8, 2));
+        assert!(rel(measure(&open).unwrap().area, 2400.0) < 1e-9);
+    }
+
+    /// An L of two walls (#34051), 50 and 80 long and 40 high, opened along the edge they share:
+    /// two bodies of one wall each, 50 × 40 = 2000 and 80 × 40 = 3200 mm², as Unstitch taking
+    /// either face out leaves them.
+    #[test]
+    fn an_l_opened_along_its_corner_is_two_bodies_as_unstitched_faces() {
+        use solidcore_record::{Seg2, Vec2};
+        let l = vec![Seg2::Line { a: Vec2::new(0.0, 50.0), b: Vec2::new(0.0, 0.0) }, Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(80.0, 0.0) }];
+        let l = extrude_sheet(&Plane::XY, &[l], 0.0, 40.0).unwrap();
+        let areas = |bodies: Vec<Body>| {
+            let mut a: Vec<f64> = bodies.iter().map(|b| measure(b).unwrap().area).collect();
+            a.sort_by(f64::total_cmp);
+            a
+        };
+        let (pieces, rest) = unstitch_edges(&l, &[Vec3::new(0.0, 0.0, 20.0)]).unwrap();
+        let opened = areas(pieces.into_iter().chain(rest).collect());
+        let (pieces, rest) = unstitch(&l, &[Vec3::new(40.0, 0.0, 20.0)]).unwrap();
+        let taken = areas(pieces.into_iter().chain(rest).collect());
+        assert_eq!((opened.len(), taken.len()), (2, 2));
+        for (k, want) in [2000.0, 3200.0].into_iter().enumerate() {
+            assert!(rel(opened[k], want) < 1e-9 && rel(taken[k], want) < 1e-9, "{opened:?} {taken:?}");
+        }
+    }
+
+    /// A whole turn of a 10 mm circle extruded 20 (#34051), opened along the line where it starts
+    /// and ends at (10, 0): the faces stay, the line open on each side (2 more open edges), and the
+    /// area 2π × 10 × 20 as before. The rims' ends, joined only through that line, come apart.
+    #[test]
+    fn a_whole_turn_opened_along_its_seam_stays_one_sheet() {
+        use solidcore_record::{Seg2, Vec2};
+        let circle = vec![Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: std::f64::consts::TAU }];
+        let tube = extrude_sheet(&Plane::XY, &[circle], 0.0, 20.0).unwrap();
+        let (faces, _, _, open) = counts(&tube);
+        let (pieces, rest) = unstitch_edges(&tube, &[Vec3::new(10.0, 0.0, 10.0)]).unwrap();
+        let slit = rest.unwrap();
+        assert!(pieces.is_empty());
+        let (f, _, _, o) = counts(&slit);
+        assert_eq!((f, o), (faces, open + 2));
+        assert!(rel(measure(&slit).unwrap().area, std::f64::consts::TAU * 200.0) < 1e-6);
     }
 
     /// A patch thickened along its normal grows up; turned over, the same thickness grows down.
