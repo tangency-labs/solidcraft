@@ -39,6 +39,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::{det, Point2, Point3, Vec3};
 use crate::nurbs::b_spline_surface::SurfParamType;
+use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
@@ -76,6 +77,29 @@ fn no_reach() -> SolidError {
 /// cuts the offset there as it cuts a geodesic leaving.
 fn leaves() -> SolidError {
     invalid("the offset leaves the surface: its point the distance away in a straight line lies off the faces")
+}
+
+/// The point and first partial derivatives of `surface` at `uv`, read as the geodesics read them
+/// (`Surface::evaluate` from the left, no tangent made up where one is zero): the drops' `(u, v)`
+/// and the Newton steps' then agree with the shot the guess came from.
+fn partials(k: &Kernel, surface: &Surface, uv: Point2) -> Result<(Point3, Vec3, Vec3)> {
+    let d = surface.evaluate(
+        k,
+        uv,
+        1,
+        1,
+        EvaluateFlags {
+            non_zero_tangents: false,
+            ..EvaluateFlags::default()
+        },
+    )?;
+    let at = |i: usize, j: usize| -> Result<Vec3> {
+        d.get(i)
+            .and_then(|r| r.get(j))
+            .copied()
+            .ok_or_else(|| invalid("a surface's derivatives"))
+    };
+    Ok((at(0, 0)?, at(1, 0)?, at(0, 1)?))
 }
 
 /// The faces a station's point may lie on: each a surface and its parameter box, which faces
@@ -144,7 +168,7 @@ impl Faces<'_> {
         if !f.success || f.gap > near {
             return Ok(None);
         }
-        let q = surface.evaluate_point(self.k, f.result_uv)?;
+        let (q, _, _) = partials(self.k, surface, f.result_uv)?;
         Ok((self.on_face)(i, q).then_some(f.result_uv))
     }
 }
@@ -273,7 +297,7 @@ fn polish(
     let mut uv = faces.foot(face, start, near)?.ok_or_else(leaves)?;
     for _ in 0..MAX_POLISH {
         let &(surface, _) = faces.faces.get(face).ok_or_else(leaves)?;
-        let (s, su, sv) = surface.evaluate_1st_derivatives(k, uv, false, false)?;
+        let (s, su, sv) = partials(k, surface, uv)?;
         let r = s - p;
         let f1 = r.dot(r) - distance * distance;
         let f2 = r.dot(tangent);
@@ -317,7 +341,7 @@ fn polish(
         }
         if len * cut <= settle {
             let &(surface, _) = faces.faces.get(face).ok_or_else(leaves)?;
-            let q = surface.evaluate_point(k, uv)?;
+            let (q, _, _) = partials(k, surface, uv)?;
             if !(faces.on_face)(face, q) {
                 return Err(leaves());
             }
