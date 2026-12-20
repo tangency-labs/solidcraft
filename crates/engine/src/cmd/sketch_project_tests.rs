@@ -880,7 +880,7 @@ fn intersect_multiple_faces_of_a_filleted_box_keeps_the_exact_rounds() {
     let state = s.model.state();
     let body = &state.bodies[0];
     let indices: Vec<_> = (0..body.body.face_count()).collect();
-    let plane = cad_values::Plane { origin: Vec3::new(0., 0., 5.), ..cad_values::Plane::XY };
+    let plane = cad_values::Plane { origin: cad_values::Vec3::new(0., 0., 5.), ..cad_values::Plane::XY };
     let resolved = solidcraft_doc::project::resolve_face_indices(
         &state,
         &plane,
