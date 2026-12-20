@@ -600,6 +600,8 @@ fn combine_vertices(
 
 /// Enclose the imprinted curve from its closer endpoint. Squeezing this edge
 /// keeps both preflight vertex positions, which now coincide, and their zone.
+/// The exact endpoint lies within its evaluation rounding of the evaluated one
+/// ([`Curve::ends_with_rounding`]); a kind without that bound is not squeezed.
 fn imprinted_edge_in_vertex_zone(
     k: &Kernel,
     curve: &Curve,
@@ -611,8 +613,9 @@ fn imprinted_edge_in_vertex_zone(
     use crate::nurbs::math::gamma;
 
     k.check_cancelled(OP)?;
-    let from = curve.evaluate_point(k, interval.min())?;
-    let to = curve.evaluate_point(k, interval.max())?;
+    let Some((from, to, rounding)) = curve.ends_with_rounding(k, interval)? else {
+        return Ok(false);
+    };
     let a = target.point.distance(from);
     let z = target.point.distance(to);
     let anchor = match (a <= edge_tolerance, z <= edge_tolerance) {
@@ -629,7 +632,7 @@ fn imprinted_edge_in_vertex_zone(
         Err(e) if e.is_unported_or_cancelled() => return Err(e),
         Err(_) => return Ok(false),
     };
-    let reach = next_up(length + next_up(anchor * (1.0 + gamma(8))));
+    let reach = next_up(length + next_up(next_up(anchor + rounding) * (1.0 + gamma(8))));
     Ok(reach <= zone)
 }
 
