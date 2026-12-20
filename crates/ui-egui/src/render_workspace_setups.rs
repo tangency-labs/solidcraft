@@ -564,6 +564,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         collision_shapes,
         edgeless_bodies,
         triangle_edge_bodies,
+        massless_bodies,
         user_materials,
         appearances,
         body_components,
@@ -583,6 +584,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
         weld_execution_class,
         bend_notes,
         visibility,
+        weld_sequence,
         plugin_data,
         plugin_data_omissions,
     )

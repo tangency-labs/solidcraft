@@ -49,6 +49,8 @@ impl MeshFit for Solidcore {
             crowded_edges: r.crowded_edges,
             sheets_left_open: r.sheets_left_open,
             shells_sharing_edges: r.shells_sharing_edges,
+            pinched_edges: r.pinched_edges,
+            first_pinched_edge: r.first_pinched_edge.map(|ends| ends.map(|[x, y, z]| Vec3::new(x, y, z))),
         };
         Ok(MeshRepair { positions, triangles, report })
     }
