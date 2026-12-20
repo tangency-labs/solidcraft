@@ -602,6 +602,17 @@ pub trait ControlNets: Backend {
     /// than `max_points` points, a body with no exact faces, a surface the kernel does not read.
     fn face_net(&self, body: &Self::Form, face: usize, max_points: usize) -> Result<FaceNet, NetRefused>;
 
+    /// The control net an Edit Face moves on face `face` of `body` ([`ControlNets::face_field`]):
+    /// a B-spline face's own, as [`ControlNets::face_net`] reads it, or, since Edit Face is asked
+    /// for, an analytic face's exact NURBS form over the face, which the edit then keeps
+    /// (`same_sense` `None`). A kernel that edits B-spline faces only reads their nets.
+    ///
+    /// # Errors
+    /// As [`ControlNets::face_net`]; an analytic face with no exact NURBS form over it by its kind.
+    fn edit_net(&self, body: &Self::Form, face: usize, max_points: usize) -> Result<FaceNet, NetRefused> {
+        self.face_net(body, face, max_points)
+    }
+
     /// The findings on the control net of the B-spline surface face `face` of `body` lies on:
     /// nearly coincident control points, uneven crease runs, and the knots that can be removed
     /// within `tolerance` (in the body's units) with the kernel's certified bound. Read-only.
