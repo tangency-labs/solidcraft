@@ -3,6 +3,9 @@
 //! `surface_offset.rs`, on closed forms measured on the exact B-rep.
 #![allow(
     clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
     clippy::disallowed_methods // the closed forms' oracle, not ops geometry
 )]
 
@@ -10,6 +13,10 @@ use std::f64::consts::PI;
 
 use solidcore_ops::history::{recorded_into, Change, FaceOrigin, Made};
 use solidcore_ops::{make_box, make_cylinder, make_sphere, offset_surface, session, Body, Order};
+use solidcore_record::brep::{
+    Brep as Record, Curve, Curve2, Edge, EdgeUseRef, Face, Loop, OrientedEdge, OrientedFace,
+    Region, Shell, Surface, Vertex,
+};
 
 fn all_fixes() {
     session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
@@ -579,6 +586,101 @@ fn issue_32347_shell_chamfered_cylinder_far_from_origin() {
     assert!(
         failures.is_empty(),
         "#32347 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// A wall just below the chamfer's collapse leaves a narrow conical band: its radial
+/// width is (6000 - 5999.99) / 2 = 0.005 mm. Moving the part far from the origin must keep
+/// that face (seven faces, as at the origin), a valid body, and the volume of the outer
+/// cylinder and frustum less its inset cavity.
+#[test]
+fn issue_34135_shell_thin_chamfer_far_from_origin() {
+    use solidcore_ops::{chamfer_sides_facing, pick, shell, ChamferSecond, CheckLevel};
+    all_fixes();
+
+    let pi = PI;
+    let exact_vol = |s: f64, t: f64| -> f64 {
+        let (r, h, d1, d2) = (20.0 * s, 30.0 * s, 3.0 * s, 4.0 * s);
+        let r_top_out = r - d1;
+        let v_out = pi * r * r * (h - d2)
+            + (pi * d2 / 3.0) * (r * r + r * r_top_out + r_top_out * r_top_out);
+        let (r_in, z_in) = (r - t, h - t);
+        let v_in = if t >= 6.0 * s {
+            pi * r_in * r_in * z_in
+        } else {
+            let hyp = d1.hypot(d2);
+            let r_top_in = r - d1 + (d1 - hyp) * t / d2;
+            let z_side_in = h - d2 + (d2 - hyp) * t / d1;
+            let d2_in = z_in - z_side_in;
+            pi * r_in * r_in * z_side_in
+                + (pi * d2_in / 3.0) * (r_in * r_in + r_in * r_top_in + r_top_in * r_top_in)
+        };
+        v_out - v_in
+    };
+
+    // Sanity-check the closed-form formula against the issue's exact values.
+    assert!((exact_vol(1.0, 6.0) - 7068.0 * pi).abs() < 1e-10);
+    assert!((exact_vol(1.0, 6.5) - 7489.125 * pi).abs() < 1e-10);
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    let far = [100_000.0, -200_000.0, 50_000.0];
+    let cases: &[(&str, [f64; 3], f64, &[f64])] = &[
+        ("s=1000 origin", [0.0; 3], 1000.0, &[5999.99]),
+        ("s=1000 far", far, 1000.0, &[5999.99]),
+    ];
+
+    let mut failures = Vec::new();
+    for &(label, base, s, walls) in cases {
+        let (r, h, d1, d2) = (20.0 * s, 30.0 * s, 3.0 * s, 4.0 * s);
+        for &t in walls {
+            let want = exact_vol(s, t);
+            let body = make_cylinder(base, r, h).unwrap();
+            let top_rim = [base[0], base[1] + r, base[2] + h];
+            let rim_edges = pick::edges(&body, &[top_rim], 1e-3 * r).unwrap().unwrap();
+            chamfer_sides_facing(
+                &body,
+                &rim_edges,
+                d1,
+                ChamferSecond::Distance(d2),
+                [0.0, 0.0, 1.0],
+            )
+            .unwrap_or_else(|e| panic!("{label} t={t}: chamfer failed: {e:?}"));
+            let body = rt(&body);
+            let bottom = pick::faces(&body, &[base], 1e-3 * r).unwrap().unwrap();
+            let order = body.own_order();
+            match shell(&body, &order, &bottom, -t) {
+                Ok(()) => {
+                    let body = rt(&body);
+                    let report = body.check(CheckLevel::All).unwrap();
+                    if report.is_valid() {
+                        let [got_faces, _, _] = body.counts().unwrap();
+                        // The 0.005 mm conical band is #34135's case: it must stay, so the
+                        // shell keeps all seven faces at the origin and far from it.
+                        if got_faces != 7 {
+                            failures.push(format!("{label} t={t}: unexpected faces={got_faces}"));
+                        }
+                        let got = body.volume(1e-7).unwrap();
+                        if !got.is_finite() || (got - want).abs() > 1e-6 * want {
+                            failures.push(format!("{label} t={t}: vol={got:.9} vs want={want:.9}"));
+                        }
+                    } else {
+                        failures.push(format!("{label} t={t}: invalid: {}", report.text));
+                    }
+                }
+                Err(e) => failures.push(format!("{label} t={t}: shell failed: {e:?}")),
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "thin chamfer shell failures ({}):\n{}",
         failures.len(),
         failures.join("\n")
     );
@@ -1260,5 +1362,766 @@ fn issue_32854_thicken_lofted_cone_near_tip_far_from_origin() {
         "#32854 failures ({}):\n{}",
         failures.len(),
         failures.join("\n")
+    );
+}
+
+/// #32412: growing a spherical pocket or closed cavity with Offset Face past a non-neighbour
+/// planar wall must open the wall cleanly (matching a direct boolean cut at the final radius)
+/// rather than leaving the wall closed with the sphere protruding outside the solid.
+#[test]
+fn issue_32412_offset_face_ball_pocket_and_cavity_breakthrough() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    use solidcore_ops::check::CheckLevel;
+    use solidcore_ops::offset::offset_faces;
+    use solidcore_ops::pick;
+
+    all_fixes();
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+    let cap_vol = |r: f64, h: f64| -> f64 {
+        if h <= 0.0 {
+            0.0
+        } else {
+            PI * h * h * (3.0 * r - h) / 3.0
+        }
+    };
+
+    let mut failures = Vec::new();
+
+    // Part 1: 45 x 28 x 22 block with spherical pocket centered at (9, 10, 20).
+    // Side plane y = 14 is 4 mm from the center; top plane z = 22 is 2 mm from the center.
+    let pocket_cases = [
+        ("pocket R3.8 d=-0.2", 3.8, -0.2),
+        ("pocket R3.8 d=-0.25", 3.8, -0.25),
+        ("pocket R3.8 d=-0.4", 3.8, -0.4),
+        ("pocket R3.9 d=-0.2", 3.9, -0.2),
+        ("pocket R3.8 d=-0.8", 3.8, -0.8),
+        ("pocket R3.8 d=-1.1", 3.8, -1.1),
+    ];
+    for (label, r0, d) in pocket_cases {
+        let r_final = r0 - d;
+        let box_body = make_box([-22.5, -14.0, 0.0], [45.0, 28.0, 22.0]).unwrap();
+        let sphere = make_sphere([9.0, 10.0, 20.0], r0).unwrap();
+        let body = boolean(box_body, sphere, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let body = rt(&body);
+        let pocket_faces = pick::faces(&body, &[[9.0, 10.0, 20.0 - r0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+
+        // Direct boolean at the final radius gives the exact target volume (and for
+        // non-overlapping caps R <= sqrt(20), verify against the closed form too).
+        let want = if r_final * r_final <= 20.0 {
+            45.0 * 28.0 * 22.0
+                - (4.0 / 3.0 * PI * r_final.powi(3)
+                    - cap_vol(r_final, r_final - 2.0)
+                    - cap_vol(r_final, r_final - 4.0))
+        } else {
+            let b_ref = make_box([-22.5, -14.0, 0.0], [45.0, 28.0, 22.0]).unwrap();
+            let s_ref = make_sphere([9.0, 10.0, 20.0], r_final).unwrap();
+            boolean(b_ref, s_ref, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+                .volume(1e-7)
+                .unwrap()
+        };
+
+        match offset_faces(&body, &order, &pocket_faces, d) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-4 {
+                        failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                    }
+                    // Follow-up slot cut along the side wall (y in [13.9, 14.1]) must succeed
+                    // on the broken-through pocket R3.8 d=-0.4 and remove the exact trimmed slice.
+                    if label == "pocket R3.8 d=-0.4" {
+                        let b_slot_ref = make_box([-22.5, -14.0, 0.0], [45.0, 27.9, 22.0]).unwrap();
+                        let s_slot_ref = make_sphere([9.0, 10.0, 20.0], r_final).unwrap();
+                        let want_cut = boolean(b_slot_ref, s_slot_ref, BooleanOp::Subtract)
+                            .unwrap()
+                            .unwrap()
+                            .volume(1e-7)
+                            .unwrap();
+                        let slot = make_box([-25.0, 13.9, -1.0], [50.0, 0.2, 24.0]).unwrap();
+                        match boolean(body, slot, BooleanOp::Subtract) {
+                            Ok(Some(cut)) => {
+                                let cut = rt(&cut);
+                                let cut_report = cut.check(CheckLevel::All).unwrap();
+                                if cut_report.is_valid() {
+                                    let cut_vol = cut.volume(1e-7).unwrap();
+                                    if !cut_vol.is_finite()
+                                        || (cut_vol - want_cut).abs() > 1e-4
+                                        || cut_vol >= got - 50.0
+                                    {
+                                        failures.push(format!(
+                                            "{label} slot cut vol={cut_vol:.6} vs want={want_cut:.6} (before={got:.6})"
+                                        ));
+                                    }
+                                } else {
+                                    failures.push(format!(
+                                        "{label} slot cut invalid: {}",
+                                        cut_report.text
+                                    ));
+                                }
+                            }
+                            Ok(None) => failures.push(format!("{label} slot cut returned None")),
+                            Err(e) => failures.push(format!("{label} slot cut failed: {e:?}")),
+                        }
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: offset_faces failed: {e:?}")),
+        }
+    }
+
+    // Part 2: 30 x 30 x 10 block with closed spherical cavity R = 4.8 centered at (0, 0, 5).
+    // Top (z = 10) and bottom (z = 0) are 5 mm from the center.
+    let cavity_cases = [
+        ("cavity R4.8 d=-0.1", -0.1),
+        ("cavity R4.8 d=-0.3", -0.3),
+        ("cavity R4.8 d=-1.0", -1.0),
+    ];
+    for (label, d) in cavity_cases {
+        let r0: f64 = 4.8;
+        let r_final: f64 = r0 - d;
+        let want = 30.0 * 30.0 * 10.0
+            - (4.0 / 3.0 * PI * r_final.powi(3) - 2.0 * cap_vol(r_final, r_final - 5.0));
+        let box_body = make_box([-15.0, -15.0, 0.0], [30.0, 30.0, 10.0]).unwrap();
+        let sphere = make_sphere([0.0, 0.0, 5.0], r0).unwrap();
+        let body = boolean(box_body, sphere, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let body = rt(&body);
+        let cavity_faces = pick::faces(&body, &[[0.0, 0.0, 5.0 - r0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+
+        match offset_faces(&body, &order, &cavity_faces, d) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-4 {
+                        failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: offset_faces failed: {e:?}")),
+        }
+    }
+
+    // Part 3: Additional poses and geometry:
+    // - Pocket breaking out through -Y, +X, and -X sides of the block;
+    // - Asymmetric closed cavity breaking out through only the top face (z = 10);
+    // - Simultaneous untouched closed cavity + breakthrough pocket on the same solid;
+    // - Ball pocket breaking out through a curved cylindrical wall.
+    for (label, center, r0, d) in [
+        ("pocket -Y side", [9.0, -10.0, 20.0], 3.8_f64, -0.4_f64),
+        ("pocket +X side", [18.5, 0.0, 20.0], 3.8_f64, -0.4_f64),
+        ("pocket -X side", [-18.5, 0.0, 20.0], 3.8_f64, -0.4_f64),
+    ] {
+        let r_final = r0 - d;
+        let want = 45.0 * 28.0 * 22.0
+            - (4.0 / 3.0 * PI * r_final.powi(3)
+                - cap_vol(r_final, r_final - 2.0)
+                - cap_vol(r_final, r_final - 4.0));
+        let box_body = make_box([-22.5, -14.0, 0.0], [45.0, 28.0, 22.0]).unwrap();
+        let sphere = make_sphere(center, r0).unwrap();
+        let body = boolean(box_body, sphere, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let body = rt(&body);
+        let pocket_faces = pick::faces(&body, &[[center[0], center[1], center[2] - r0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        match offset_faces(&body, &order, &pocket_faces, d) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-4 {
+                        failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: offset_faces failed: {e:?}")),
+        }
+    }
+
+    // Single-side asymmetric cavity breakthrough (top z = 10 only; center at z = 6, R 3.8 -> 4.3).
+    {
+        let label = "cavity single-side top";
+        let (r0, d) = (3.8_f64, -0.5_f64);
+        let r_final = r0 - d;
+        let want = 30.0 * 30.0 * 10.0
+            - (4.0 / 3.0 * PI * r_final.powi(3) - cap_vol(r_final, r_final - 4.0));
+        let box_body = make_box([-15.0, -15.0, 0.0], [30.0, 30.0, 10.0]).unwrap();
+        let sphere = make_sphere([0.0, 0.0, 6.0], r0).unwrap();
+        let body = boolean(box_body, sphere, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let body = rt(&body);
+        let cavity_faces = pick::faces(&body, &[[0.0, 0.0, 6.0 - r0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        match offset_faces(&body, &order, &cavity_faces, d) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-4 {
+                        failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: offset_faces failed: {e:?}")),
+        }
+    }
+
+    // Simultaneous untouched internal closed cavity + breakthrough pocket on the same block.
+    {
+        let label = "untouched cavity + breakthrough pocket";
+        let (r0, d, r_cav) = (3.8_f64, -0.4_f64, 3.0_f64);
+        let r_final = r0 - d;
+        let want = 45.0 * 28.0 * 22.0
+            - (4.0 / 3.0 * PI * r_final.powi(3)
+                - cap_vol(r_final, r_final - 2.0)
+                - cap_vol(r_final, r_final - 4.0))
+            - 4.0 / 3.0 * PI * r_cav.powi(3);
+        let box_body = make_box([-22.5, -14.0, 0.0], [45.0, 28.0, 22.0]).unwrap();
+        let pocket = make_sphere([9.0, 10.0, 20.0], r0).unwrap();
+        let body = boolean(box_body, pocket, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let cav = make_sphere([-10.0, -4.0, 10.0], r_cav).unwrap();
+        let body = boolean(body, cav, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let pocket_faces = pick::faces(&body, &[[9.0, 10.0, 20.0 - r0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        match offset_faces(&body, &order, &pocket_faces, d) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-4 {
+                        failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: offset_faces failed: {e:?}")),
+        }
+    }
+
+    // Ball pocket breaking out through a curved cylindrical wall (R_cyl = 15, H = 20).
+    {
+        let label = "pocket through curved cylinder wall";
+        let (r0, d) = (3.8_f64, -0.4_f64);
+        let r_final = r0 - d;
+        let cyl = make_cylinder([0.0, 0.0, 0.0], 15.0, 20.0).unwrap();
+        let sphere = make_sphere([11.0, 0.0, 18.0], r0).unwrap();
+        let body = boolean(cyl, sphere, BooleanOp::Subtract).unwrap().unwrap();
+        let body = rt(&body);
+        let cyl_ref = make_cylinder([0.0, 0.0, 0.0], 15.0, 20.0).unwrap();
+        let sphere_ref = make_sphere([11.0, 0.0, 18.0], r_final).unwrap();
+        let want = boolean(cyl_ref, sphere_ref, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+            .volume(1e-7)
+            .unwrap();
+        let pocket_faces = pick::faces(&body, &[[11.0, 0.0, 18.0 - r0]], 1e-2)
+            .unwrap()
+            .unwrap();
+        let order = body.own_order();
+        match offset_faces(&body, &order, &pocket_faces, d) {
+            Ok(()) => {
+                let body = rt(&body);
+                let report = body.check(CheckLevel::All).unwrap();
+                if report.is_valid() {
+                    let got = body.volume(1e-7).unwrap();
+                    if !got.is_finite() || (got - want).abs() > 1e-4 {
+                        failures.push(format!("{label}: vol={got:.6} vs want={want:.6}"));
+                    }
+                } else {
+                    failures.push(format!("{label}: invalid: {}", report.text));
+                }
+            }
+            Err(e) => failures.push(format!("{label}: offset_faces failed: {e:?}")),
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "#32412 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
+/// `n` equal rational quadratic arcs of the unit circle from angle `a0` to `a1`: the
+/// `2n + 1` homogeneous-free points `(cos, sin)` with their weights (1 at the arcs' ends,
+/// `cos(h/2)` at each middle, which sits at `1 / cos(h/2)`), and the knots, doubled between
+/// arcs. Every point of the curve lies on the circle exactly (to rounding).
+fn circle_arcs(n: usize, a0: f64, a1: f64) -> (Vec<([f64; 2], f64)>, Vec<f64>) {
+    let h = (a1 - a0) / n as f64;
+    let w = (0.5 * h).cos();
+    let mut points = Vec::with_capacity(2 * n + 1);
+    let mut knots = vec![0.0; 3];
+    for i in 0..n {
+        let a = a0 + h * i as f64;
+        points.push(([a.cos(), a.sin()], 1.0));
+        let m = a + 0.5 * h;
+        points.push(([m.cos() / w, m.sin() / w], w));
+        if i > 0 {
+            knots.extend([i as f64 / n as f64; 2]);
+        }
+    }
+    points.push(([a1.cos(), a1.sin()], 1.0));
+    knots.extend([1.0; 3]);
+    (points, knots)
+}
+
+/// One open face on the rational net `homogeneous` (`[x w, y w, z w, w]`, rows along u) over
+/// the knots `u_knots`, `v_knots`, both clamped on [0, 1]: its four sides are the net's
+/// boundary rows, each its own edge, with straight pcurves round the unit box; the face takes
+/// the net's natural normal `S_u × S_v`. A net whose weights are all 1 is kept as a polynomial
+/// spline.
+fn net_sheet(homogeneous: Vec<Vec<[f64; 4]>>, u_knots: Vec<f64>, v_knots: Vec<f64>) -> Record {
+    let rational = homogeneous.iter().flatten().any(|h| h[3] != 1.0);
+    let point = |h: [f64; 4]| [h[0] / h[3], h[1] / h[3], h[2] / h[3]];
+    let (iu, iv) = (homogeneous.len() - 1, homogeneous[0].len() - 1);
+    let corners = [
+        point(homogeneous[0][0]),
+        point(homogeneous[iu][0]),
+        point(homogeneous[iu][iv]),
+        point(homogeneous[0][iv]),
+    ];
+    let curve = |h: Vec<[f64; 4]>, knots: &[f64]| {
+        if rational {
+            Curve::RationalSpline {
+                knots: knots.to_vec(),
+                homogeneous: h,
+            }
+        } else {
+            Curve::Spline {
+                knots: knots.to_vec(),
+                points: h.into_iter().map(point).collect(),
+            }
+        }
+    };
+    let row = |i: usize| -> Vec<[f64; 4]> { homogeneous[i].clone() };
+    let column = |j: usize| -> Vec<[f64; 4]> { homogeneous.iter().map(|r| r[j]).collect() };
+    let line = |a: [f64; 2], b: [f64; 2]| Curve2::Spline {
+        knots: vec![0.0, 0.0, 1.0, 1.0],
+        points: vec![a, b],
+    };
+    // (0, 0) → (1, 0) along u, (1, 0) → (1, 1) along v, then back along each; every edge's
+    // curve and pcurve run as the net's rows do (a use's pcurve runs in its curve's direction)
+    let sides = [
+        (
+            curve(column(0), &u_knots),
+            [0, 1],
+            true,
+            line([0.0, 0.0], [1.0, 0.0]),
+        ),
+        (
+            curve(row(iu), &v_knots),
+            [1, 2],
+            true,
+            line([1.0, 0.0], [1.0, 1.0]),
+        ),
+        (
+            curve(column(iv), &u_knots),
+            [3, 2],
+            false,
+            line([0.0, 1.0], [1.0, 1.0]),
+        ),
+        (
+            curve(row(0), &v_knots),
+            [0, 3],
+            false,
+            line([0.0, 0.0], [0.0, 1.0]),
+        ),
+    ];
+    let edges = sides
+        .iter()
+        .enumerate()
+        .map(|(position, (curve, vertices, forward, _))| Edge {
+            nurbs: None,
+            curve: curve.clone(),
+            interval: [0.0, 1.0],
+            vertices: *vertices,
+            tolerance: 1e-7,
+            uses: vec![EdgeUseRef {
+                face: 0,
+                r#loop: 0,
+                position: position as u32,
+                upper: !forward,
+            }],
+        })
+        .collect();
+    let uses = sides
+        .iter()
+        .enumerate()
+        .map(|(edge, (_, _, forward, pcurve))| OrientedEdge {
+            edge: edge as u32,
+            forward: *forward,
+            pcurve: pcurve.clone(),
+        })
+        .collect();
+    let surface = if rational {
+        Surface::RationalSpline {
+            u_knots,
+            v_knots,
+            homogeneous,
+        }
+    } else {
+        Surface::Spline {
+            u_knots,
+            v_knots,
+            points: homogeneous
+                .into_iter()
+                .map(|r| r.into_iter().map(point).collect())
+                .collect(),
+        }
+    };
+    Record {
+        version: solidcore_record::brep::VERSION,
+        tolerance: 1e-7,
+        vertices: corners
+            .iter()
+            .map(|&point| Vertex {
+                point,
+                tolerance: 1e-7,
+            })
+            .collect(),
+        edges,
+        faces: vec![Face {
+            nurbs: None,
+            surface,
+            domain: [[0.0, 1.0], [0.0, 1.0]],
+            loops: vec![Loop::Edges { edges: uses }],
+        }],
+        shells: vec![Shell::Faces {
+            faces: vec![OrientedFace {
+                face: 0,
+                forward: true,
+            }],
+            wires: Vec::new(),
+        }],
+        regions: vec![Region {
+            shells: vec![0],
+            void: false,
+        }],
+    }
+}
+
+/// One open face on a patch of the sphere of `radius` about the origin, longitudes 0 to
+/// `lon` along u and latitudes `-lat` to `lat` along v, as a rational biquadratic net of
+/// `(2 nu + 1) × (2 nv + 1)` points (a meridian of `nv` arcs turned by `nu` arcs): exactly the
+/// sphere, its natural normal `S_u × S_v` pointing out.
+fn sphere_patch_sheet(radius: f64, lon: f64, lat: f64, nu: usize, nv: usize) -> Record {
+    let (turn, u_knots) = circle_arcs(nu, 0.0, lon);
+    let (meridian, v_knots) = circle_arcs(nv, -lat, lat);
+    // the meridian's (cos, sin) is (distance from the axis, height) over the radius
+    let homogeneous: Vec<Vec<[f64; 4]>> = turn
+        .iter()
+        .map(|&([c, s], a)| {
+            meridian
+                .iter()
+                .map(|&([r, z], b)| {
+                    let w = a * b;
+                    [radius * r * c * w, radius * r * s * w, radius * z * w, w]
+                })
+                .collect()
+        })
+        .collect();
+    net_sheet(homogeneous, u_knots, v_knots)
+}
+
+/// A doubly curved skin like an aircraft fuselage's, 12 m long and about 3.6 m across, as a
+/// bicubic net of `nu × nv` points on uniform clamped knots (the points at their Greville
+/// abscissae on the shape `x = 12000 u`, `y = a(u) sin θ`, `z = b(u) cos θ + c(u)`, `θ` from
+/// -1.3 to 1.3 rad, its half axes `a`, `b` swelling mid-length and its middle `c` rising and
+/// falling): its natural normal points out.
+fn fuselage_sheet(nu: usize, nv: usize) -> Record {
+    let clamped = |n: usize| {
+        let spans = n - 3;
+        let mut k = vec![0.0; 4];
+        k.extend((1..spans).map(|i| i as f64 / spans as f64));
+        k.extend([1.0; 4]);
+        k
+    };
+    let greville = |k: &[f64]| -> Vec<f64> {
+        (0..k.len() - 4)
+            .map(|i| (k[i + 1] + k[i + 2] + k[i + 3]) / 3.0)
+            .collect()
+    };
+    let (u_knots, v_knots) = (clamped(nu), clamped(nv));
+    let at = |u: f64, v: f64| {
+        let th = -1.3 + 2.6 * v;
+        let a = 1800.0 + 400.0 * (PI * u).sin();
+        let b = 1600.0 + 300.0 * (PI * u).sin();
+        let c = 200.0 * (2.0 * PI * u).sin();
+        [12000.0 * u, a * th.sin(), b * th.cos() + c, 1.0]
+    };
+    let gv = greville(&v_knots);
+    let homogeneous = greville(&u_knots)
+        .iter()
+        .map(|&u| gv.iter().map(|&v| at(u, v)).collect())
+        .collect();
+    net_sheet(homogeneous, u_knots, v_knots)
+}
+
+/// The distances from the origin of a face's surface sampled on an `n` by `n` grid of its
+/// parameter box: (least, largest, mean).
+fn radii_of_face(face: &Face, n: usize) -> (f64, f64, f64) {
+    let [[u0, u1], [v0, v1]] = face.domain;
+    let uvs: Vec<[f64; 2]> = (0..=n)
+        .flat_map(|i| {
+            (0..=n).map(move |j| {
+                let (s, t) = (i as f64 / n as f64, j as f64 / n as f64);
+                [u0 + (u1 - u0) * s, v0 + (v1 - v0) * t]
+            })
+        })
+        .collect();
+    let points = solidcore_ops::pcurve::surface_points(face.parameters(), &uvs).unwrap();
+    let radii: Vec<f64> = points
+        .iter()
+        .map(|p| (p[0] * p[0] + p[1] * p[1] + p[2] * p[2]).sqrt())
+        .collect();
+    let least = radii.iter().copied().fold(f64::INFINITY, f64::min);
+    let largest = radii.iter().copied().fold(0.0, f64::max);
+    (
+        least,
+        largest,
+        radii.iter().sum::<f64>() / radii.len() as f64,
+    )
+}
+
+/// A doubly curved skin thickened 1.2 mm inward, against a closed form: a patch of the sphere
+/// of radius 1500 (120° of longitude, ±60° of latitude) held as a rational biquadratic net of
+/// 41 × 25 points (20 and 12 arcs), exactly the sphere. Its inner skin is the sphere of
+/// radius 1498.8, so every point of that face's net, sampled on a 200 × 200 grid, lies 1.2 mm
+/// inside the sheet: its distance from the centre is 1498.8 ± 1e-3.
+#[test]
+fn a_sphere_patch_thickens_inward_by_its_exact_offset() {
+    use solidcore_ops::check::CheckLevel;
+    use solidcore_ops::offset::thicken;
+    all_fixes();
+    let (radius, t) = (1500.0, 1.2);
+    let rec = sphere_patch_sheet(radius, 2.0 * PI / 3.0, PI / 3.0, 20, 12);
+    let sheet = Body::from_record(&rec, true).unwrap().0;
+    let report = sheet.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "the sheet: {}", report.text);
+    let (least, largest, _) = radii_of_face(&sheet.to_record().unwrap().0.faces[0], 50);
+    assert!(
+        (least - radius).abs() < 1e-9 && (largest - radius).abs() < 1e-9,
+        "the sheet is the sphere: {least} to {largest}"
+    );
+    thicken(&sheet, -t, false).unwrap();
+    let report = sheet.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let (made, _) = sheet.to_record().unwrap();
+    // the skin inside: the face whose middle is nearest the centre
+    let inner = made
+        .faces
+        .iter()
+        .min_by(|a, b| radii_of_face(a, 2).2.total_cmp(&radii_of_face(b, 2).2))
+        .unwrap();
+    let (least, largest, mean) = radii_of_face(inner, 200);
+    let want = radius - t;
+    eprintln!(
+        "sphere: thickness least {:.9}, largest {:.9}, mean {:.9} mm",
+        radius - largest,
+        radius - least,
+        radius - mean
+    );
+    assert!(
+        (least - want).abs() <= 1e-3 && (largest - want).abs() <= 1e-3,
+        "the inner skin lies {least} to {largest} from the centre, not {want} ± 1e-3"
+    );
+}
+
+/// The distances from the face `base` of `record_base` of the points of the face `skin`'s
+/// surface on an `n` by `n` grid of its parameter box, each its exact distance from the
+/// base's surface (the kernel's nearest point, from the same (u, v)): (least, largest, mean).
+fn distances_from_base(base: &Record, skin: &Face, n: usize) -> (f64, f64, f64) {
+    let surface = solidcore_ops::face_surface::FaceSurface::of(base, 0).unwrap();
+    let [[u0, u1], [v0, v1]] = skin.domain;
+    let uvs: Vec<[f64; 2]> = (0..=n)
+        .flat_map(|i| {
+            (0..=n).map(move |j| {
+                let (s, t) = (i as f64 / n as f64, j as f64 / n as f64);
+                [u0 + (u1 - u0) * s, v0 + (v1 - v0) * t]
+            })
+        })
+        .collect();
+    let points = solidcore_ops::pcurve::surface_points(skin.parameters(), &uvs).unwrap();
+    let gaps: Vec<f64> = points
+        .iter()
+        .zip(&uvs)
+        .map(|(p, uv)| surface.closest_point(*p, *uv).unwrap().distance)
+        .collect();
+    let least = gaps.iter().copied().fold(f64::INFINITY, f64::min);
+    let largest = gaps.iter().copied().fold(0.0, f64::max);
+    (least, largest, gaps.iter().sum::<f64>() / gaps.len() as f64)
+}
+
+/// A fuselage skin thickened 1.2 mm inward (an aircraft structures case: a constant skin of
+/// 1.2 ± 0.05 mm inside an imported loft): the bicubic loft of [`fuselage_sheet`] at `nu × nv`
+/// points, thickened by -1.2 along its outward normal. Every
+/// point of the inner skin, sampled on a 100 × 100 grid of its net, lies 1.2 ± 1e-3 mm from
+/// the loft (its exact nearest point on it), and the body is a valid solid.
+fn fuselage_thickens_inward_by_its_exact_offset(nu: usize, nv: usize) {
+    use solidcore_ops::check::CheckLevel;
+    use solidcore_ops::offset::thicken;
+    all_fixes();
+    let t = 1.2;
+    let rec = fuselage_sheet(nu, nv);
+    let sheet = Body::from_record(&rec, true).unwrap().0;
+    let report = sheet.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "the sheet: {}", report.text);
+    let started = std::time::Instant::now();
+    thicken(&sheet, -t, false).unwrap();
+    let took = started.elapsed();
+    let report = sheet.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let (made, _) = sheet.to_record().unwrap();
+    // the inner skin: the face farthest from the loft at its corners and middle
+    let inner = made
+        .faces
+        .iter()
+        .max_by(|a, b| {
+            distances_from_base(&rec, a, 2)
+                .0
+                .total_cmp(&distances_from_base(&rec, b, 2).0)
+        })
+        .unwrap();
+    let (least, largest, mean) = distances_from_base(&rec, inner, 100);
+    eprintln!("{nu} x {nv}: thickness least {least:.9}, largest {largest:.9}, mean {mean:.9} mm, thickened in {took:?}");
+    assert!(
+        (least - t).abs() <= 1e-3 && (largest - t).abs() <= 1e-3,
+        "the inner skin lies {least} to {largest} from the loft, not {t} ± 1e-3"
+    );
+}
+
+/// [`fuselage_thickens_inward_by_its_exact_offset`] on a loft of 300 × 240 points, whose
+/// offset's net (596 × 476 points, a joint at each of the loft's knots doubled) is past the
+/// evaluator's old cap of 2^18 points: on main the inner skin's net could not be evaluated
+/// (refused as too large), so the app's Thicken failed making its pcurves ("pcurve: too large:
+/// a spline surface of 796 × 476 points" for a 400 × 240 loft, 869 × 515 for an imported
+/// aircraft loft).
+#[test]
+fn a_fuselage_loft_whose_offset_net_is_past_the_old_cap_thickens_inward_by_its_exact_offset() {
+    fuselage_thickens_inward_by_its_exact_offset(300, 240);
+}
+
+/// A loft through five elliptical sections, as an imported fuselage skin is often held: one
+/// face of degree 12 round the section and 4 along the length, on 13 × 5 points (one span each
+/// way), the half ellipse from its keel to its crown, 1.2 m long, its sections swelling and
+/// rising mid-length; its file states a tolerance of 1e-7 mm. Its natural normal points out.
+fn elliptic_loft_sheet() -> Record {
+    // (station, half width, half height, rise)
+    let stations = [
+        (-100.0, 300.0, 355.0, 0.0),
+        (250.0, 330.0, 370.0, 20.0),
+        (600.0, 360.0, 400.0, 60.0),
+        (950.0, 320.0, 360.0, 10.0),
+        (1100.0, 290.0, 330.0, 0.0),
+    ];
+    let homogeneous: Vec<Vec<[f64; 4]>> = (0..13)
+        .map(|i| {
+            let th = -PI / 2.0 + PI * f64::from(i) / 12.0;
+            stations
+                .iter()
+                .map(|&(x, a, b, c)| [x, a * th.sin(), b * th.cos() + c, 1.0])
+                .collect()
+        })
+        .collect();
+    let bezier = |p: usize| {
+        let mut k = vec![0.0; p + 1];
+        k.extend(vec![1.0; p + 1]);
+        k
+    };
+    net_sheet(homogeneous, bezier(12), bezier(4))
+}
+
+/// The elliptical loft of [`elliptic_loft_sheet`] thickened 1.2 mm inward stays compact: its
+/// offset is fitted within a ten-thousandth of the wall, up to 250 of the body's tolerances
+/// (2.5e-5 mm here), not a quarter of the file's 1e-7 mm, so the inner skin's net has under a
+/// tenth of the 157,491 points (307 × 513) the finer fit took; an imported loft of this kind
+/// took ten minutes to an 869 × 515 net its pcurves refused. Every
+/// point of the inner skin, sampled 101 × 101, is 1.2 ± 1e-3 mm from the loft (its exact nearest
+/// point), the body is a valid solid, and each face states a tolerance covering its net's bound.
+#[test]
+fn an_elliptical_loft_of_degree_12_thickens_inward_with_a_compact_offset() {
+    use solidcore_ops::check::CheckLevel;
+    use solidcore_ops::offset::thicken;
+    all_fixes();
+    let t = 1.2;
+    let rec = elliptic_loft_sheet();
+    let sheet = Body::from_record(&rec, true).unwrap().0;
+    let report = sheet.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "the sheet: {}", report.text);
+    let started = std::time::Instant::now();
+    thicken(&sheet, -t, false).unwrap();
+    let took = started.elapsed();
+    let report = sheet.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let (made, _) = sheet.to_record().unwrap();
+    let points = |f: &Face| match f.parameters() {
+        Surface::Spline { points, .. } => points.len() * points[0].len(),
+        Surface::RationalSpline { homogeneous, .. } => homogeneous.len() * homogeneous[0].len(),
+        _ => 0,
+    };
+    let inner = made
+        .faces
+        .iter()
+        .max_by(|a, b| {
+            distances_from_base(&rec, a, 2)
+                .0
+                .total_cmp(&distances_from_base(&rec, b, 2).0)
+        })
+        .unwrap();
+    assert!(
+        points(inner) <= 157_491 / 10,
+        "the inner skin's net has {} points",
+        points(inner)
+    );
+    let (least, largest, mean) = distances_from_base(&rec, inner, 100);
+    eprintln!(
+        "elliptical loft: inner net {} points, thickness least {least:.9}, largest {largest:.9}, mean {mean:.9} mm, thickened in {took:?}",
+        points(inner)
+    );
+    assert!(
+        (least - t).abs() <= 1e-3 && (largest - t).abs() <= 1e-3,
+        "the inner skin lies {least} to {largest} from the loft, not {t} ± 1e-3"
     );
 }

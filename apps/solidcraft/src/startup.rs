@@ -1185,6 +1185,22 @@ mod tests {
         }
     }
 
+    /// A launch for a `solidcraft://` link ignores every other argument, as split from a crafted
+    /// link; restarting its graphics must not then apply them.
+    #[test]
+    fn graphics_restart_of_a_link_launch_keeps_no_options() {
+        let crafted = ["--open-url", "solidcraft://workshop/model/a", "--theme-file", "theme.json", "--control", "7878", "--max-file-size=3GB"];
+        assert!(open_url_argument(crafted.iter().map(std::ffi::OsString::from)).is_some(), "a link launch");
+        assert!(crate::graphics_restart_args(crafted.into_iter().map(str::to_string)).is_empty());
+        let after = ["--theme-file", "theme.json", "--open-url", "solidcraft://workshop/model/a"];
+        assert!(crate::graphics_restart_args(after.into_iter().map(str::to_string)).is_empty(), "options before the link too");
+        assert_eq!(
+            crate::graphics_restart_args(["--theme-file", "theme.json"].map(str::to_string)),
+            ["--theme-file", "theme.json"],
+            "an ordinary launch keeps them"
+        );
+    }
+
     #[test]
     fn startup_graphics_api_is_authoritative_over_stale_ui_preferences() {
         use serde_json::json;
