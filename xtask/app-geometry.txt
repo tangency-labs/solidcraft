@@ -523,7 +523,6 @@ crates/engine/src/cmd/clearance.rs:clearance triangles=3
 crates/engine/src/cmd/clipboard_foreign.rs:onto_plane dot=2
 crates/engine/src/cmd/clipboard_foreign.rs:reframe_wires dot=1
 crates/engine/src/cmd/compare.rs:compare_bodies triangles=3
-crates/engine/src/cmd/compare.rs:enclosed_volume cross=1,dot=1,triangles=1
 crates/engine/src/cmd/compare.rs:overlap components=2
 crates/engine/src/cmd/component.rs:absolute_target normalized=1
 crates/engine/src/cmd/component.rs:move_occurrence normalized=1

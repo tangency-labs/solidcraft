@@ -455,6 +455,7 @@ face.delete .faces<FaceRefs>[]<FaceRef>.point Point3
 file.export_face_dxf .point Point3
 file.insert_step .matrix<MoveMatrixExprs> LengthExpr
 file.insert_step .origin Point3
+form.edit_face .face<EditFacePick> Point3
 form.prototype.make_circular .line<AxisLine>.edge Point3
 form.prototype.make_circular .line<AxisLine>.face Point3
 form.prototype.make_circular .line<AxisLine>.origin PointExpr3

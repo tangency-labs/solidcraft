@@ -3258,6 +3258,11 @@ fn a_click_on_a_body_nobody_named_shows_its_values_once_the_names_are_known() {
         let hole = h.app.run("solid.hole", json!({"position": [30, 20, 10], "diameter": 8, "depth": "10 mm", "name": "Drill"})).unwrap()["feature"]
             .as_u64()
             .unwrap();
+        // Exact names of the cut can already be resolved when its evaluation is cached.
+        // An in-place Move retains its naming history instead of detaching it for the cache,
+        // giving the click a genuinely unnamed body while keeping the hole as the wall's maker.
+        let body = crate::open_meshing::still_world(&h.app).bodies.first().unwrap().name.clone();
+        h.app.run("solid.move", json!({"bodies": [body], "translate": [1, 0, 0]})).unwrap();
         (h, hole)
     };
     // The hole's wall, found on a second plate, so nobody asks the first one for its names.
@@ -3272,7 +3277,8 @@ fn a_click_on_a_body_nobody_named_shows_its_values_once_the_names_are_known() {
     crate::timeline::finish_naming();
     let world = crate::open_meshing::still_world(&h.app);
     let body = world.bodies.first().unwrap();
-    let pick = solidcraft_engine::Sel::Face { body: body.name.clone(), index: wall, point: cad_values::Vec3::new(34.0, 20.0, 5.0) };
+    assert!(face_names_ready(body).is_none(), "the fixture must be unnamed before the click");
+    let pick = solidcraft_engine::Sel::Face { body: body.name.clone(), index: wall, point: cad_values::Vec3::new(35.0, 20.0, 5.0) };
     h.app.session.selection = vec![pick.clone()];
     crate::feature_dims::clicked(&mut h.app, Some(&pick), None);
     assert!(face_names_ready(body).is_none(), "the click worked the names out");
