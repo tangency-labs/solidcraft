@@ -68,6 +68,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use crate::blend::fillet_section::section::GnSectionFsg;
+use crate::blend::fillet_section::shared_profile::SharedProfile;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::surface::SurfaceFailure;
 use crate::error::{Failure, Result, SolidError};
@@ -356,10 +357,15 @@ pub struct BlendDefinition {
     /// proves it on a certifying kernel and never refuses it (docs/definitions-and-certificates.md
     /// §4.7).
     pub(crate) uncertified: bool,
+    /// Not the fork's: the height profile both supports share, read from them where the
+    /// definition is made and carried with its motions: its stations close on it
+    /// ([`crate::blend::fillet_section::shared_profile`]).
+    pub(crate) shared: Option<SharedProfile>,
 }
 
 /// As derived, but `uncertified` is written only when set: a certified definition prints as it
-/// did before the mark (its text is what tests and digests of a surface read).
+/// did before the mark (its text is what tests and digests of a surface read), and so is
+/// `shared`, which only supports of one height profile have.
 impl std::fmt::Debug for BlendDefinition {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut d = f.debug_struct("BlendDefinition");
@@ -379,6 +385,9 @@ impl std::fmt::Debug for BlendDefinition {
             .field("identity", &self.identity);
         if self.uncertified {
             d.field("uncertified", &self.uncertified);
+        }
+        if self.shared.is_some() {
+            d.field("shared", &self.shared);
         }
         d.finish()
     }
@@ -442,6 +451,8 @@ impl ProceduralBlend {
             swapped,
             identity: _,
             uncertified,
+            // (the supports and the seeds give it)
+            shared: _,
         } = def;
         d.tag(0xB1E4);
         net.content(d)?;
@@ -537,6 +548,7 @@ fn copy_curve(curve: &BSplineCurve) -> BSplineCurve {
 /// | 1 | offsets, a distance and an angle | the distance, the angle, the wedge |
 /// | 2 | offsets, a chord | the chord, 0, the wedge |
 /// | 3 | offsets, an equal setback in the local wedge at every station | `d`, 0, the wedge |
+/// | 7 | offsets, two setbacks in the local wedge at every station (T-7073) | `d_1`, `d_2`, the wedge |
 /// | 4 | setbacks held at every station, two distances | `d_1`, `d_2`, 0 |
 /// | 5 | setbacks, a distance and an angle: reserved, refused (not defined yet) | |
 /// | 6 | setbacks, a chord | the chord, 0, 0 |
@@ -556,7 +568,9 @@ fn copy_curve(curve: &BSplineCurve) -> BSplineCurve {
 pub fn chamfer_record_of_db(code: i64, sizes: [f64; 3]) -> Result<ChamferRecord> {
     let [a, b, wedge] = sizes;
     let (size, kind) = match code {
-        0 => (
+        // 7: two setbacks that differ, held at every station (T-7073); its record is a chamfer
+        // of offsets `[d_1, d_2]`, as code 3's
+        0 | 7 => (
             ChamferSizeRecord::Distances([a, b]),
             ChamferKindRecord::Offsets,
         ),
@@ -625,7 +639,7 @@ pub fn chamfer_record_to_db(c: &ChamferRecord) -> (i64, [f64; 3]) {
 /// local wedge at every station.
 fn chamfer_of_db(kind: i64, sizes: [f64; 3]) -> Result<ChamferDefinition> {
     let c = convert::chamfer_of(&chamfer_record_of_db(kind, sizes)?)?;
-    if kind == 3 {
+    if kind == 3 || kind == 7 {
         c.at_every_station()
     } else {
         Ok(c)
@@ -637,6 +651,9 @@ fn chamfer_of_db(kind: i64, sizes: [f64; 3]) -> Result<ChamferDefinition> {
 pub fn chamfer_to_db(c: &ChamferDefinition) -> (i64, [f64; 3]) {
     if let Some(d) = c.constant_setback() {
         return (3, [d, 0.0, c.wedge]);
+    }
+    if let Some([a, b]) = c.station_setbacks() {
+        return (7, [a, b, c.wedge]);
     }
     match c.size {
         ChamferSize::Distances([a, b]) => (0, [a, b, c.wedge]),
@@ -697,6 +714,29 @@ pub(crate) fn count_area_root(k: &Kernel) {
 }
 
 /// `++s_lLastSerial`: a new identity.
+/// The profile both `supports` share for a ball of one radius (`round`), the seeds' feet
+/// running at equal parameters of it within `bound`
+/// ([`crate::blend::fillet_section::shared_profile`]); `None` for any other definition.
+fn shared_profile_of(
+    k: &Kernel,
+    supports: [&Surface; 2],
+    sides: [f64; 2],
+    seeds: [&BSplineCurve; 2],
+    round: bool,
+    bound: f64,
+) -> Result<Option<SharedProfile>> {
+    if !round {
+        return Ok(None);
+    }
+    let [seed0, seed1] = seeds;
+    let mut feet = Vec::new();
+    for s in seed0.knots(None)?.0 {
+        let (w0, w1) = (seed0.evaluate_point(s)?, seed1.evaluate_point(s)?);
+        feet.push([w0.x, w0.y, w1.x, w1.y]);
+    }
+    SharedProfile::of(k, supports, sides, &feet, bound)
+}
+
 fn new_identity() -> Arc<DefinitionIdentity> {
     Arc::new(DefinitionIdentity::default())
 }
@@ -815,6 +855,14 @@ impl ProceduralBlend {
         let [s0, s1] = input.supports;
         let supports = [Box::new(s0.copy(k)?), Box::new(s1.copy(k)?)];
         let [seed0, seed1] = input.seeds;
+        let shared = shared_profile_of(
+            k,
+            input.supports,
+            input.sides,
+            input.seeds,
+            order == 1 && input.law.is_none(),
+            input.bound,
+        )?;
         let def = BlendDefinition {
             supports,
             sides: input.sides,
@@ -835,6 +883,7 @@ impl ProceduralBlend {
             swapped: false,
             identity: new_identity(),
             uncertified: false,
+            shared,
         };
         Ok(Self {
             net: net.copy(),
@@ -1956,6 +2005,7 @@ impl ProceduralBlend {
         }
         moved.def.leader.transform(&place, None)?;
         moved.net.transform(&place, None)?;
+        moved.def.shared = moved.def.shared_again(k)?;
         moved.renew();
         Ok(moved)
     }
@@ -2023,6 +2073,15 @@ impl ProceduralBlend {
         // scales, and takes in the motion's own rounding where the round now lies
         self.def.bound = self.def.bound * factor
             + crate::blend::fillet_section::recertify::transform_rounding(&self.net)?;
+        // (the old rule's plane is the unmoved supports': where deriving it again fails, as
+        // on a cancel, the moved definition keeps the general system)
+        match self.def.shared_again(k) {
+            Ok(shared) => self.def.shared = shared,
+            Err(error) => {
+                self.def.shared = None;
+                return Err(error);
+            }
+        }
         Ok(())
     }
 }
@@ -2368,6 +2427,23 @@ impl<'a> BlendRef<'a> {
 }
 
 impl BlendDefinition {
+    /// The shared profile of the definition's supports as they now stand, derived as
+    /// [`ProceduralBlend::create`] derives it, so as a read of the definition's record does: a
+    /// motion derives it again rather than move it, and the moved definition evaluates bit for
+    /// bit as its record read back (docs/definitions-and-certificates.md §7, invariant 9).
+    fn shared_again(&self, k: &Kernel) -> Result<Option<SharedProfile>> {
+        let [s0, s1] = &self.supports;
+        let [seed0, seed1] = &self.seeds;
+        shared_profile_of(
+            k,
+            [&**s0, &**s1],
+            self.sides,
+            [seed0, seed1],
+            self.order == 1 && self.law.is_none(),
+            self.bound,
+        )
+    }
+
     /// The wire formats keep a chamfer's signed normal offsets to distinguish cuts whose
     /// centres lie on opposite sides of a support but stand equally far from it.
     pub(crate) fn stored_offsets(&self) -> Result<[f64; 2]> {
@@ -2396,6 +2472,7 @@ impl BlendDefinition {
             swapped: self.swapped,
             identity: Arc::clone(&self.identity),
             uncertified: self.uncertified,
+            shared: self.shared,
         }
     }
 }
@@ -2900,12 +2977,29 @@ mod tests {
             assert_eq!(chamfer_of_db(kind, sizes).unwrap(), c);
         }
         assert_eq!(local.scaled(3.0).constant_setback(), Some(3.0 * 0.2));
-        assert!(
-            ChamferDefinition::new(ChamferSize::Distances([0.2, 0.3]), wedge)
+        // two setbacks that differ are held at every station too (T-7073): code 7, kept
+        let two = ChamferDefinition::new(ChamferSize::Distances([0.2, 0.3]), wedge)
+            .unwrap()
+            .at_every_station()
+            .unwrap();
+        assert_eq!(two.constant_setback(), None);
+        assert_eq!(two.station_setbacks(), Some([0.2, 0.3]));
+        let (kind, sizes) = chamfer_to_db(&two);
+        assert_eq!((kind, sizes), (7, [0.2, 0.3, wedge]));
+        assert_eq!(chamfer_of_db(kind, sizes).unwrap(), two);
+        // a chord or a distance and an angle is not held station by station
+        for size in [
+            ChamferSize::Chord(0.2),
+            ChamferSize::DistanceAngle {
+                distance: 0.2,
+                angle: 0.25 * crate::math::PI,
+            },
+        ] {
+            assert!(ChamferDefinition::new(size, wedge)
                 .unwrap()
                 .at_every_station()
-                .is_err()
-        );
+                .is_err());
+        }
     }
 
     #[test]
@@ -2917,8 +3011,16 @@ mod tests {
             .at_every_station()
             .unwrap();
         let blend = chord(&k, 0, local.offsets().unwrap(), Some(local)).unwrap();
+        // two setbacks that differ are a station-by-station chamfer too (T-7073): changed to
+        // them, it is still one, and taken with their offsets (refused with the old ones)
+        let mut two = *blend.chamfer().unwrap();
+        two.size = ChamferSize::Distances([0.2, 0.3]);
+        assert!(chord(&k, 0, two.offsets().unwrap(), Some(two)).is_ok());
+        assert!(matches!(
+            chord(&k, 0, local.offsets().unwrap(), Some(two)),
+            Err(SolidError::InvalidInput { .. })
+        ));
         for size in [
-            ChamferSize::Distances([0.2, 0.3]),
             ChamferSize::Chord(0.2),
             ChamferSize::DistanceAngle {
                 distance: 0.2,

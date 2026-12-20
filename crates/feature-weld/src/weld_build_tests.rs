@@ -1247,6 +1247,161 @@ fn a_resistance_seam_is_marked_on_both_outer_faces() {
     }
 }
 
+/// W83: the builder's words — [`WeldNotice`]'s Display is the one source of what a weld's builder
+/// had to say: `weld.status` reports them, the Weld panel's notices section shows them. Every
+/// family's wording is pinned here: sizes in mm to two decimals, angles in degrees, a seam's corner
+/// turned from radians.
+#[test]
+fn notices_say_what_they_build_with_in_the_builders_words() {
+    let said = |n: &WeldNotice| n.to_string();
+    // a fillet outside its standard's band: the real faces, the band, the source
+    let want = "the faces of joint 2 meet at 120.0°, outside the 60 to 100° ISO 5817 gives for a fillet weld: the bead builds on the real faces all the same";
+    assert_eq!(
+        said(&WeldNotice::Fillet(crate::weld_fillet::FilletNotice::AngleOutsideStandard {
+            joint: 2,
+            degrees: 120.0,
+            band: [60.0, 100.0],
+            source: "ISO 5817",
+            zone: None
+        })),
+        want
+    );
+    // round a tube on a tube: the zone the angle lies in, and where the bead stops
+    use crate::weld_fillet::{FilletNotice, TubeZone};
+    assert_eq!(
+        said(&WeldNotice::Fillet(FilletNotice::AngleOutsideStandard {
+            joint: 2,
+            degrees: 130.0,
+            band: [60.0, 120.0],
+            source: "ISO 5817",
+            zone: Some(TubeZone::Toe)
+        })),
+        "the faces of joint 2 meet at 130.0° (the tube joint's toe), outside the 60 to 120° ISO 5817 gives for a fillet weld: the bead builds on the real faces all the same"
+    );
+    assert_eq!(
+        said(&WeldNotice::Fillet(FilletNotice::BranchPastPrequalified { joint: 3, beta: 0.9, limit: 0.8, source: "AWS D1.1" })),
+        "joint 3 is a branch tube on a main tube with a diameter ratio of 0.90, past the 0.80 AWS D1.1 prequalifies a fillet weld for: the weld builds all the same"
+    );
+    assert_eq!(
+        said(&WeldNotice::Fillet(FilletNotice::StopsPastFilletAngle { joint: 1, degrees: 135.0, zone: TubeZone::Toe, source: "AWS D1.1" })),
+        "the bead on joint 1 stops where the tubes' faces open past 135.0° (the tube joint's toe): beyond it a groove weld is needed (AWS D1.1)"
+    );
+    assert_eq!(
+        said(&WeldNotice::Fillet(FilletNotice::StopsWhereLegLeavesFace { joint: 1, degrees: 40.0, zone: TubeZone::Heel })),
+        "the bead on joint 1 stops where a leg runs off its face, the faces meeting at 40.0° (the tube joint's heel)"
+    );
+    // a fillet past the standard's face width: the one arc's, and each half's (W23)
+    assert_eq!(
+        said(&WeldNotice::Fillet(crate::weld_fillet::FilletNotice::ConvexityPastStandard {
+            joint: 1,
+            height: 2.5,
+            limit: 2.12,
+            source: "ISO 5817",
+            half: None
+        })),
+        "joint 1: the convex face's height 2.50 mm passes ISO 5817's limit of 2.12 mm for this weld's face width"
+    );
+    assert_eq!(
+        said(&WeldNotice::Fillet(crate::weld_fillet::FilletNotice::ConvexityPastStandard {
+            joint: 1,
+            height: 2.5,
+            limit: 2.12,
+            source: "ISO 5817",
+            half: Some(1)
+        })),
+        "joint 1: the first half's convex face's height 2.50 mm passes ISO 5817's limit of 2.12 mm for this weld's face width"
+    );
+    // a fillet across a gap: thiserror's words, through as they are
+    assert_eq!(
+        said(&WeldNotice::FilletApart(crate::weld_fillet_apart::FilletNotice::Gap {
+            smallest: 1.0,
+            largest: 3.5,
+            band: 2.0,
+            standard: "ISO 5817",
+            asked: 4.0,
+            legs: 5.2
+        })),
+        "the parts stand up to 3.50 mm apart, past the 2.00 mm ISO 5817 allows: the legs grow from 4.00 to 5.20 mm"
+    );
+    // a groove's note: its text as it is
+    assert_eq!(
+        said(&WeldNotice::Groove(crate::weld_groove::WeldNote { text: "the root is filled through".into(), warning: false })),
+        "the root is filled through"
+    );
+    // a seam's sharp corner: radians said in degrees
+    assert_eq!(
+        said(&WeldNotice::Seam(crate::weld_seam::SeamNotice::Corner { joint: 1, angle: 0.5 })),
+        "the path turns a sharp corner at joint 1 by 28.6°: a seam wheel cannot follow it, the band is rounded there"
+    );
+    // an edge weld's corner says how its cap was built there: mitred by default, rounded when the
+    // weld wraps its corners
+    use crate::weld_edge::{EdgeCorner, EdgeNotice};
+    use crate::weld_seam::SeamNotice;
+    assert_eq!(
+        said(&WeldNotice::Edge(EdgeNotice::Path(SeamNotice::Corner { joint: 1, angle: 0.5 }, EdgeCorner::Material))),
+        "the path turns a corner at joint 1 by 28.6°: the cap is mitred there, covering the plates' corner"
+    );
+    assert_eq!(
+        said(&WeldNotice::Edge(EdgeNotice::Path(SeamNotice::Corner { joint: 1, angle: 0.5 }, EdgeCorner::Wrap))),
+        "the path turns a corner at joint 1 by 28.6°: the cap rounds the corner on its outer side, leaving the plates' corner bare"
+    );
+    // a stake's gap: the zone bridges it
+    assert_eq!(
+        said(&WeldNotice::Stake(crate::weld_stake::StakeNotice::Gap { gap: 0.3 })),
+        "the web stands 0.30 mm under the top sheet at the start: the zone bridges it"
+    );
+    // an edge weld's step: with and without the standard it passes
+    assert_eq!(
+        said(&WeldNotice::Edge(crate::weld_edge::EdgeNotice::Step { by: 1.2, outside: Some("ISO 5817") })),
+        "the plates' ends lie 1.20 mm apart: the cap stands on the lowest and fills the step, past ISO 5817's limit"
+    );
+    assert_eq!(
+        said(&WeldNotice::Edge(crate::weld_edge::EdgeNotice::Step { by: 1.2, outside: None })),
+        "the plates' ends lie 1.20 mm apart: the cap stands on the lowest and fills the step"
+    );
+    // a stud's foot above the face: the collar bridges the gap
+    assert_eq!(
+        said(&WeldNotice::Stud(crate::weld_stud::StudNotice::Gap { by: 0.4 })),
+        "the stud's foot stands 0.40 mm above the face: the collar bridges the gap"
+    );
+    // a surfacing region snapped onto the faces
+    assert_eq!(
+        said(&WeldNotice::Surfacing(crate::weld_surfacing::SurfacingNotice::RegionSnapped { within: 0.8 })),
+        "the region came within 0.80 mm of the picked faces' edges all round: the whole faces were laid"
+    );
+    // a tack cut at the joint's end
+    assert_eq!(
+        said(&WeldNotice::Tack(crate::weld_tack::TackNotice::Cut { tack: 3, length: 6.5 })),
+        "tack 3 ran past an end of the joint and was cut there to 6.50 mm"
+    );
+    // the gap under a plug's hole: not filled
+    assert_eq!(said(&WeldNotice::PlugGap { gap: 1.5 }), "the part below the plug weld lies 1.50 mm under the hole: the gap is not filled");
+    // passes and spans asked for but not shown
+    assert_eq!(said(&WeldNotice::PassesNotShown), "the weld's passes are drawn on straight grooves only for now");
+    assert_eq!(said(&WeldNotice::SpansNotShown), "the weld saves intermittent lengths, which only a fillet builds for now: it is built whole");
+    // a sheet as found: the part by its name, the projection by its number, an unnamed sheet by its place
+    assert_eq!(
+        said(&WeldNotice::FitUp { part: "lower".into(), projection: None, notice: crate::weld_spot::SpotNotice::Gap { sheet: 1, gap: 0.5 } }),
+        "lower: stands 0.50 mm off the sheet before it"
+    );
+    assert_eq!(
+        said(&WeldNotice::FitUp {
+            part: String::new(),
+            projection: Some(2),
+            notice: crate::weld_spot::SpotNotice::Tilted { sheet: 1, face: 0, angle: 5f64.to_radians() }
+        }),
+        "sheet 1 (projection 2): has a face tilted 5.0° off square to the line"
+    );
+    assert_eq!(
+        said(&WeldNotice::FitUp {
+            part: "upper".into(),
+            projection: None,
+            notice: crate::weld_spot::SpotNotice::Overlap { sheet: 1, overlap: 0.25 }
+        }),
+        "upper: is pressed 0.25 mm into the sheet before it"
+    );
+}
+
 /// W23: the web standing on the base of [`web_on_base`], a convex fillet (legs `z`, height 1 by
 /// default) along both sides of its foot, saved with `edit` applied: its volume and count of faces,
 /// or why it is refused.
