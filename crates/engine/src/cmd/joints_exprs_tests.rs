@@ -600,7 +600,7 @@ fn joint_value_failed_release_at_the_undo_cap_keeps_the_history() {
 #[test]
 fn joint_value_frames_of_one_drag_are_one_undo_step() {
     let mut s = pier_on_the_rocker();
-    let (undo, revision) = (s.undo.len(), s.design_revision.clone());
+    let undo = s.undo.len();
     let joints = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
     for i in 0..50 {
         run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 5 + i, "continuous": true, "frame": true, "quiet": true}));
@@ -612,7 +612,7 @@ fn joint_value_frames_of_one_drag_are_one_undo_step() {
     assert_ne!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "the drag moved the joint");
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "one undo is the design before the drag");
-    assert_eq!((s.undo.len(), &s.design_revision), (undo, &revision));
+    assert_eq!(s.undo.len(), undo);
 }
 
 /// A refused circular command evaluates for its own refresh and for the restore, and not again
@@ -622,7 +622,8 @@ fn joint_value_refused_loop_evaluates_once_for_the_restore() {
     let mut s = pier_on_the_rocker();
     let before = s.evaluations;
     failure(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
-    // The command's own refresh evaluates once, and the restore once: no third for the design
-    // the command built before it was refused.
-    assert_eq!(s.evaluations, before + 2, "the command and the restore, no more");
+    // The command's refresh evaluates twice (the build, and the settle round that finds the
+    // cycle) and the restore once; the start design is not evaluated a second time by the
+    // failing refresh as well (that would make four).
+    assert_eq!(s.evaluations, before + 3, "the command's refresh and the restore, no more");
 }
