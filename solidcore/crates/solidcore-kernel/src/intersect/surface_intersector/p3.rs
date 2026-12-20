@@ -1420,13 +1420,19 @@ impl SurfaceIntersector<'_> {
         else {
             return Ok(());
         };
-        let uv_ivl = first.natural_interval();
-        if !trim_ivl.is_contained_by(&uv_ivl, 0.0) {
-            trim_ivl = uv_ivl;
-            result.trim(k, &mut trim_ivl, TrimMode::Notify)?;
+        // Limit the second projection to the part that reached the first face.
+        let model = result.natural_interval();
+        let Ok(mut overlap) = model.intersect(&first.natural_interval()) else {
+            return Ok(());
+        };
+        if overlap.is_degenerate(0.) {
+            return Ok(());
+        }
+        if overlap != model {
+            result.trim(k, &mut overlap, TrimMode::Notify)?;
         }
 
-        let Some((second, d2)) = boundary_projection(
+        let Some((mut second, d2)) = boundary_projection(
             k,
             self.surface(SrfIndex::Second),
             caches.get(1).or_else(|| caches.first()),
@@ -1438,13 +1444,10 @@ impl SurfaceIntersector<'_> {
         else {
             return Ok(());
         };
-        let uv_ivl2 = second.natural_interval();
-        if !trim_ivl.is_contained_by(&uv_ivl2, 0.0) {
-            trim_ivl = uv_ivl2;
-            result.trim(k, &mut trim_ivl, TrimMode::Notify)?;
-            first.trim(k, &mut trim_ivl, TrimMode::Notify)?;
-        }
         if d1 > tol || d2 > tol {
+            return Ok(());
+        }
+        if !trim_boundary_curves(k, &mut result, &mut first, &mut second)? {
             return Ok(());
         }
         let curve_type = compute_curve_type(
@@ -3825,6 +3828,50 @@ fn surface_global_curve_intersect<O: Copy + PartialEq>(
         .collect())
 }
 
+/// Each curve can snap the trim to a different knot. Resolve the common
+/// interval before changing any of the three curves.
+fn trim_boundary_curves(
+    k: &Kernel,
+    model: &mut Curve,
+    first: &mut Curve,
+    second: &mut Curve,
+) -> Result<bool> {
+    use crate::surface::surface::exact_pieces::{
+        common_trim_interval, trim_unsnapped, within_trim_snap,
+    };
+    let (a, b, c) = (
+        model.natural_interval(),
+        first.natural_interval(),
+        second.natural_interval(),
+    );
+    if a == b && a == c {
+        return Ok(true);
+    }
+    let Ok(overlap) = a.intersect(&b).and_then(|ivl| ivl.intersect(&c)) else {
+        return Ok(false);
+    };
+    if overlap.is_degenerate(0.) {
+        return Ok(false);
+    }
+    let domain = common_trim_interval(k, &[model, first, second], overlap, OP_FBSP)?;
+    for curve in [model, first, second] {
+        trim_unsnapped(k, curve, domain, OP_FBSP)?;
+        // A no-op trim can report the requested interval while retaining
+        // both old end knots. Align only within the original snap range.
+        let actual = curve.natural_interval();
+        if actual != domain {
+            if !within_trim_snap(actual, domain) {
+                return Ok(false);
+            }
+            curve.edit_parameterization_exactly(k, &domain)?;
+            if curve.natural_interval() != domain {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// The projection on this side of the seam and its deviation. A single
 /// projection serves either side. Other counts than one or two are unusable.
 ///
@@ -4553,6 +4600,64 @@ mod tests {
         // a tangent curve along the boundary is no crossing
         let out = run(line(at, [0.3, 0.5, 0.5 * tol]), TsectCurveType::Tangent);
         assert_eq!(out.curve_types, [TsectCurveType::Tangent]);
+    }
+
+    #[test]
+    fn both_boundary_projections_share_the_model_interval_after_knot_snaps() {
+        let k = Kernel::default();
+        // The same straight edge. The second projection is clipped inside
+        // the first. Each of the other curves has a knot near a different end.
+        let line = |dim, params: &[f64]| {
+            let points = params
+                .iter()
+                .map(|&x| CPoint::new(x, 0., 0., NOW))
+                .collect();
+            let knots = [params[0]]
+                .into_iter()
+                .chain(params.iter().copied())
+                .chain([params[params.len() - 1]])
+                .collect();
+            Curve::from(BSplineCurve::from_nurb(
+                NurbCurve::new(points, 1, knots).unwrap(),
+                dim,
+                false,
+            ))
+        };
+        // Within the knot snap range, outside the full-interval shortcut.
+        let delta = 5e-11;
+        for reverse in [false, true] {
+            let mut model = line(3, &[0., 0.25 + delta, 1.]);
+            let mut a = line(2, &[0., 0.75 - delta, 1.]);
+            let mut b = line(2, &[0.25, 0.75]);
+            if reverse {
+                core::mem::swap(&mut a, &mut b);
+            }
+            assert!(trim_boundary_curves(&k, &mut model, &mut a, &mut b).unwrap());
+            let common = model.natural_interval();
+            assert!((common.min() - 0.25).abs() <= 2. * delta);
+            assert!((common.max() - 0.75).abs() <= 2. * delta);
+            assert_eq!([a.natural_interval(), b.natural_interval()], [common; 2]);
+            for t in [common.min(), common.max()] {
+                for c in [&model, &a, &b] {
+                    assert!((c.evaluate_point(&k, t).unwrap().x - t).abs() <= 2. * delta);
+                }
+            }
+        }
+
+        // A line trim can also leave the original interval intact.
+        let mut a = Curve::from(
+            crate::curve::line::Line::create_line_segment(2, Vec3::ZERO, Vec3::X, None).unwrap(),
+        );
+        let end = 1. - 2. * f64::EPSILON;
+        let mut model = line(3, &[0., 1.]);
+        let mut b = line(2, &[0., end]);
+        assert!(trim_boundary_curves(&k, &mut model, &mut a, &mut b).unwrap());
+        assert_eq!(model.natural_interval(), a.natural_interval());
+        assert_eq!(model.natural_interval(), b.natural_interval());
+        assert_eq!(
+            a.evaluate_point(&k, a.natural_interval().max()).unwrap(),
+            Vec3::X
+        );
     }
 
     // The lower edge of a vertical wall follows the arch z = 2x(1-x)

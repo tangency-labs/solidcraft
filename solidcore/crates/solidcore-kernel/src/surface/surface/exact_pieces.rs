@@ -260,17 +260,19 @@ pub fn trim_unsnapped(
     if trimmed == ivl {
         return Ok(());
     }
-    let near = |a: f64, b: f64| (a - b).abs() < 100.0 * b.scaled_zero();
-    if near(trimmed.min(), ivl.min())
-        && near(trimmed.max(), ivl.max())
-        && curve.reparam_bspline_to(&ivl)?
-    {
+    if within_trim_snap(trimmed, ivl) && curve.reparam_bspline_to(&ivl)? {
         return Ok(());
     }
     Err(SolidError::port_invariant(
         op,
         "a trim snapped the interval its snap left unchanged",
     ))
+}
+
+/// Whether both ends are within the knot snap range of `ivl`.
+pub(crate) fn within_trim_snap(trimmed: Extent1d, ivl: Extent1d) -> bool {
+    let near = |a: f64, b: f64| (a - b).abs() < 100.0 * b.scaled_zero();
+    near(trimmed.min(), ivl.min()) && near(trimmed.max(), ivl.max())
 }
 
 /// The two surfaces of [`SurfaceIntersection::clip_exact_curves`] over their domains.

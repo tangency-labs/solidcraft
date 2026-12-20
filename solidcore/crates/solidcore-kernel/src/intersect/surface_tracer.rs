@@ -1488,8 +1488,9 @@ pub fn flush_curve(
     flush_curve_in(k, t, out, opt_curve, false)
 }
 
-/// Only a drop must stay on the face. A reference
-/// curve by itself asks for distance measurements, not confinement.
+/// Only a drop must stay on the face. The fallback consumes the queued
+/// points even on refusal. A rejected interpolant is local to this call
+/// and leaves the accepted curves in `out` unchanged.
 pub(super) fn flush_curve_in(
     k: &Kernel,
     t: &mut SurfaceTracer<'_>,
@@ -2344,9 +2345,15 @@ mod tests {
         let d = Extent2d::from_bounds(0., 0., 10., 10.);
         let at = |x| Vec3::new(x, 1., 0.);
         let line = Curve::from(Line::create_line_segment(3, at(0.), at(1.), None).unwrap());
-        for (slope, bounded) in [(0., true), (-6., false), (-6., true)] {
-            let mut t = SurfaceTracer::new(k, &s, &d).unwrap();
-            let mut out = TraceOutput::default();
+        let mut t = SurfaceTracer::new(k, &s, &d).unwrap();
+        let mut out = TraceOutput::default();
+        // Retry after a refusal, then keep the accepted curve across a second refusal.
+        for (slope, bounded, expected) in [
+            (-6., true, 0),
+            (0., true, 1),
+            (-6., true, 1),
+            (-6., false, 2),
+        ] {
             // The ends are inside. Opposite slopes of magnitude six
             // make the midpoint fall to V = -1/2.
             for (x, dy) in [(0., slope), (1., -slope)] {
@@ -2362,18 +2369,19 @@ mod tests {
             } else {
                 flush_curve(k, &mut t, &mut out, Some(&line))
             };
+            assert!(t.curve_points.is_empty());
             if !bounded || slope == 0. {
                 result.unwrap();
-                assert_eq!(out.uv_curves.len(), 1);
-                assert_eq!(out.curves_3d.len(), 1);
             } else {
                 assert_eq!(
                     result.unwrap_err().intersect_failure(),
                     Some(&IntersectFailure::UvPolygonNotInDomain)
                 );
-                assert!(out.uv_curves.is_empty() && out.curves_3d.is_empty());
-                assert!(out.deviations.is_empty() && out.max_drop_dists.is_empty());
             }
+            assert_eq!(out.uv_curves.len(), expected);
+            assert_eq!(out.curves_3d.len(), expected);
+            assert_eq!(out.deviations.len(), expected);
+            assert_eq!(out.max_drop_dists.len(), expected);
         }
     }
 
