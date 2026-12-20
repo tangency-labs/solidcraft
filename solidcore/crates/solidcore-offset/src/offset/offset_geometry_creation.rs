@@ -2073,7 +2073,7 @@ fn reseated_b_splines(k: &Kernel, curves: &[&Curve], at: f64) -> Option<Vec<BSpl
     if at - ivl.min() <= tiny || ivl.max() - at <= tiny {
         return None;
     }
-    let mut restarted = Vec::with_capacity(curves.len());
+    let mut restarted = Vec::new();
     for curve in curves {
         let CurveKind::BSpline(curve) = curve.kind() else {
             return None;
