@@ -2368,7 +2368,9 @@ pub(crate) fn assembly_editing_markers(app: &SolveApp) -> impl Iterator<Item = (
     })
 }
 
-/// Visible placements linked to a regular source tab with unsaved changes or an active Assistant edit.
+/// Visible placements linked to a source tab with unsaved changes or an active Assistant edit. The
+/// placement an Edit in Place chose is left to [`assembly_editing_markers`]; the part's other
+/// placements are listed here, as they still show the part as it was saved.
 pub(crate) fn assembly_editing_linked_markers(app: &SolveApp) -> Vec<(Vec<u64>, &crate::deferred::DocJobs)> {
     let assembly = &app.session;
     if assembly.doc.links.is_empty() {
@@ -2381,13 +2383,13 @@ pub(crate) fn assembly_editing_linked_markers(app: &SolveApp) -> Vec<(Vec<u64>, 
         .flatten()
         .filter_map(|slot| {
             let path = slot.session.path.as_deref()?;
-            (slot.edit_in_place.is_none() && (slot.jobs.assistant_editing() || slot.session.has_unsaved_document_changes()))
-                .then_some((path, &slot.jobs))
+            (slot.jobs.assistant_editing() || slot.session.has_unsaved_document_changes()).then_some((path, &slot.jobs))
         })
         .collect();
     if changed_sources.is_empty() {
         return Vec::new();
     }
+    let edited_in_place: Vec<&[u64]> = assembly_editing_markers(app).map(|(path, _)| path).collect();
     // Links keep whole paths in memory, so the viewport can match them without touching the files.
     assembly
         .doc
@@ -2401,7 +2403,7 @@ pub(crate) fn assembly_editing_linked_markers(app: &SolveApp) -> Vec<(Vec<u64>, 
             Some(assembly.doc.component_placement_paths(component)?.into_iter().map(move |path| (path, jobs)))
         })
         .flatten()
-        .filter(|(path, _)| !path.is_empty() && assembly.occurrence_visible(path))
+        .filter(|(path, _)| !path.is_empty() && !edited_in_place.contains(&path.as_slice()) && assembly.occurrence_visible(path))
         .collect()
 }
 

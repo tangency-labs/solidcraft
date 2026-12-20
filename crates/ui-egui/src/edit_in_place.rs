@@ -1250,6 +1250,39 @@ pub(crate) fn browser_strip(app: &SolveApp, ui: &mut egui::Ui) {
     ui.add_space(t.space_3);
 }
 
+/// Where a flag of `size` goes for its `anchor`: beside it (above right, else below right, above
+/// left, below left), inside `room` and clear of the flags `placed` before it. `None` when each of
+/// those places would cover one of them, or `room` is smaller than the flag: the flag is left out,
+/// not painted over another or cut off.
+fn flag_rect(anchor: egui::Pos2, size: egui::Vec2, room: egui::Rect, placed: &[egui::Rect]) -> Option<egui::Rect> {
+    if room.width() < size.x || room.height() < size.y {
+        return None;
+    }
+    let t = Tokens::get();
+    let (right, left) = (t.space_10, -t.space_10 - size.x);
+    let (above, below) = (-t.space_8 - size.y, t.space_8);
+    let mins = egui::Rect::from_min_max(room.min, room.max - size);
+    [(right, above), (right, below), (left, above), (left, below)]
+        .into_iter()
+        .map(|(dx, dy)| egui::Rect::from_min_size(mins.clamp(anchor + egui::vec2(dx, dy)), size))
+        .find(|flag| !placed.iter().any(|other| flag.expand(t.space_2).intersects(*other)))
+}
+
+/// Where a flag points at a placement whose box is drawn with its centre at `center` and its
+/// `corners` on screen: the centre while the view shows it, else the middle of the part of the box
+/// the view shows (a large part that crosses the view's edge). `None` when the view shows none of it.
+fn flag_anchor(center: Option<egui::Pos2>, corners: impl IntoIterator<Item = egui::Pos2>, clip: egui::Rect) -> Option<egui::Pos2> {
+    if let Some(at) = center.filter(|at| clip.contains(*at)) {
+        return Some(at);
+    }
+    let mut drawn = egui::Rect::NOTHING;
+    for corner in corners {
+        drawn.extend_with(corner);
+    }
+    let shown = drawn.intersect(clip);
+    shown.is_positive().then(|| shown.center())
+}
+
 /// Mark a placed part's edit state and acknowledge changes applied by the Assistant.
 pub(crate) fn paint_assembly_editing_flags(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewport::Proj) {
     let mut in_place = crate::documents::assembly_editing_markers(app).peekable();
@@ -1265,11 +1298,12 @@ pub(crate) fn paint_assembly_editing_flags(app: &SolveApp, painter: &egui::Paint
     let room = clip.shrink(t.space_4);
     let painter = painter.with_clip_rect(clip);
     let world = crate::open_meshing::shown_world(app);
-    let bodies: HashMap<_, _> = world.bodies.iter().map(|body| (body.name.as_str(), body)).collect();
+    let bodies: HashMap<_, _> = world.bodies.iter().enumerate().map(|(i, body)| (body.name.as_str(), (i, body))).collect();
     let layout = |text: &str| painter.layout_no_wrap(text.to_owned(), egui::FontId::proportional(t.font_small), t.text);
     let now = web_time::Instant::now();
     let agent_color = t.icons.agent;
     let mut agent_galley = None;
+    let mut placed: Vec<egui::Rect> = Vec::new();
     let mut paint_flag = |path: &[u64], base_galley: &Arc<egui::Galley>, jobs: &crate::deferred::DocJobs| {
         let agent_editing = jobs.assistant_editing();
         let galley: &Arc<egui::Galley> =
@@ -1283,14 +1317,22 @@ pub(crate) fn paint_assembly_editing_flags(app: &SolveApp, painter: &egui::Paint
         let bounds = names
             .iter()
             .filter_map(|name| bodies.get(name.as_str()))
-            .filter(|body| app.body_visible(&body.name) && app.display_opacity(&body.name) > 0.0)
-            .fold(Aabb3::EMPTY, |bounds, body| bounds.union(&body.mesh_bounds()));
+            .filter(|(_, body)| app.body_visible(&body.name) && app.display_opacity(&body.name) > 0.0)
+            .fold(Aabb3::EMPTY, |bounds, &(i, body)| {
+                // A joint drag drawn by moving its bodies shows them where this frame draws them.
+                let shown = body.mesh_bounds();
+                let shown = crate::viewport::joint_motions::moved_by(app, i).map_or(shown, |delta| shown.image_bounds(|p| apply_point(&delta, p)));
+                bounds.union(&shown)
+            });
         if bounds.is_empty() {
             return;
         }
-        let Some(anchor) = proj.to_screen(bounds.center()).filter(|at| clip.contains(*at)) else { return };
-        let min = egui::Rect::from_min_max(room.min, room.max - size).clamp(anchor + egui::vec2(t.space_10, -t.space_8 - size.y));
-        let label = egui::Rect::from_min_size(min, size);
+        let (lo, hi) = (bounds.min, bounds.max);
+        let corners = [lo.x, hi.x].into_iter().flat_map(|x| [lo.y, hi.y].into_iter().flat_map(move |y| [lo.z, hi.z].map(|z| Vec3::new(x, y, z))));
+        let Some(anchor) = flag_anchor(proj.to_screen(bounds.center()), corners.filter_map(|corner| proj.to_screen(corner)), clip) else { return };
+        let Some(label) = flag_rect(anchor, size, room, &placed) else { return };
+        placed.push(label);
+        let min = label.min;
         let color = if agent_editing { agent_color } else { t.accent };
         let stroke = egui::Stroke::new(1.0, color);
         painter.line_segment([anchor, label.clamp(anchor)], stroke);

@@ -1529,8 +1529,10 @@ fn assistant_edit_step(step: &Value) -> bool {
 }
 
 fn assistant_edit_command(command: &str, params: &Value) -> bool {
-    spec_id(command)
-        .is_some_and(|id| !leaves_the_design(id, params) && !matches!(id, "browser.visibility" | "browser.opacity" | "edit.restore_checkpoint"))
+    // A command's own dry run (`sketch.trim.path`, `selection.delete`) reports and changes nothing.
+    params.get("dry_run").and_then(Value::as_bool) != Some(true)
+        && spec_id(command)
+            .is_some_and(|id| !leaves_the_design(id, params) && !matches!(id, "browser.visibility" | "browser.opacity" | "edit.restore_checkpoint"))
 }
 
 /// Whether a batch step measures the bodies (`inspect.measure`, an inspection that measures) or
@@ -3345,6 +3347,14 @@ mod tests {
         commands.truncate(1);
         assert!(!job.is_assistant_editing(), "evaluation ahead can include a read-only measure");
         let Work::Ahead { commands, .. } = &mut job.work else { panic!("the job evaluates ahead") };
+        commands.push(("sketch.trim.path".into(), json!({"dry_run": true})));
+        assert!(!job.is_assistant_editing(), "a command's own dry run changes nothing");
+        let Work::Ahead { commands, .. } = &mut job.work else { panic!("the job evaluates ahead") };
+        commands.pop();
+        commands.push(("sketch.trim.path".into(), json!({"dry_run": false})));
+        assert!(job.is_assistant_editing(), "the same command changes the design without its dry run");
+        let Work::Ahead { commands, .. } = &mut job.work else { panic!("the job evaluates ahead") };
+        commands.truncate(1);
         commands.push(("solid.box".into(), json!({})));
         job.req.ticket.stop();
         assert!(!job.is_assistant_editing());
@@ -3357,6 +3367,9 @@ mod tests {
         let (mut req, _reply) = ControlRequest::new("engine.execute", json!({"command": "solid.box"}));
         assert!(AssistantEdit::before(&session, &req).is_none());
         req.chat_turn = Some(Arc::new(std::sync::atomic::AtomicBool::new(true)));
+        let (mut dry, _dry_reply) = ControlRequest::new("engine.execute", json!({"command": "sketch.trim.path", "params": {"dry_run": true}}));
+        dry.chat_turn = req.chat_turn.clone();
+        assert!(AssistantEdit::before(&session, &dry).is_none(), "a command's own dry run is not an edit");
         let edit = AssistantEdit::before(&session, &req).unwrap();
         session.doc_mut().name.push_str(" changed");
         assert!(edit.landed(&session));

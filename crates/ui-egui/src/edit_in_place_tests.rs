@@ -1249,6 +1249,13 @@ fn assembly_editing_marker_follows_the_edited_placement_until_finish_or_close() 
     f.app.run("solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [30, 0, 0]})).unwrap();
     crate::documents::switch(&mut f.app, 0);
     assert_eq!(assembly_editing_markers(&f.app).map(|(path, _)| path).collect::<Vec<_>>(), [first_path.as_slice()]);
+    assert_eq!(
+        assembly_editing_linked_markers(&f.app).into_iter().map(|(path, _)| path).collect::<Vec<_>>(),
+        [second_path.to_vec()],
+        "the part's other placement still shows it as it was saved"
+    );
+    f.app.fit_view();
+    assert_eq!(painted_assembly_flag_labels(&f.app), ["Editing", "Unsaved changes"]);
     crate::documents::close(&mut f.app, 1, false);
     assert_eq!(f.app.docs.count(), 2, "the marker stays while the discard prompt is open");
     assert_eq!(assembly_editing_markers(&f.app).map(|(path, _)| path).collect::<Vec<_>>(), [first_path.as_slice()]);
@@ -1323,6 +1330,46 @@ fn separate_linked_source_markers_follow_unsaved_document_changes() {
     crate::documents::answer_prompt(&mut f.app, crate::documents::Answer::DontSave);
     assert_eq!(f.app.docs.count(), 2, "the unrelated file remains open");
     assert!(markers(&f.app).is_empty(), "discarding the source changes removes both markers");
+}
+
+#[test]
+fn assembly_flags_keep_clear_of_each_other_and_stay_in_the_view() {
+    let room = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0));
+    let size = egui::vec2(80.0, 20.0);
+    let anchor = room.center();
+    let mut placed: Vec<egui::Rect> = Vec::new();
+    for _ in 0..4 {
+        let flag = flag_rect(anchor, size, room, &placed).expect("four places beside one anchor");
+        assert!(room.contains_rect(flag), "{flag:?}");
+        assert!(!flag.contains(anchor), "{flag:?} covers the point it marks");
+        assert!(placed.iter().all(|other| !flag.intersects(*other)), "{flag:?} covers one of {placed:?}");
+        placed.push(flag);
+    }
+    assert!(flag_rect(anchor, size, room, &placed).is_none(), "a fifth flag there is left out, not painted over another");
+
+    let corner = flag_rect(room.max, size, room, &[]).expect("an empty view has room");
+    assert!(room.contains_rect(corner), "{corner:?}");
+
+    let narrow = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(60.0, 200.0));
+    assert!(flag_rect(narrow.center(), size, narrow, &[]).is_none(), "a view narrower than the flag shows none");
+    let low = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 12.0));
+    assert!(flag_rect(low.center(), size, low, &[]).is_none(), "a view lower than the flag shows none");
+}
+
+#[test]
+fn an_assembly_flag_points_at_the_part_of_a_placement_the_view_shows() {
+    let clip = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(300.0, 200.0));
+    let corners = |r: egui::Rect| [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom()];
+    let inside = egui::Rect::from_min_max(egui::pos2(100.0, 50.0), egui::pos2(200.0, 150.0));
+    assert_eq!(flag_anchor(Some(inside.center()), corners(inside), clip), Some(inside.center()));
+
+    let crossing = egui::Rect::from_min_max(egui::pos2(250.0, 50.0), egui::pos2(550.0, 150.0));
+    assert!(!clip.contains(crossing.center()));
+    assert_eq!(flag_anchor(Some(crossing.center()), corners(crossing), clip), Some(egui::pos2(275.0, 100.0)), "the middle of the part in view");
+
+    let outside = crossing.translate(egui::vec2(100.0, 0.0));
+    assert_eq!(flag_anchor(Some(outside.center()), corners(outside), clip), None, "nothing of it is in view");
+    assert_eq!(flag_anchor(None, corners(inside).into_iter().take(0), clip), None, "behind the camera");
 }
 
 #[test]
