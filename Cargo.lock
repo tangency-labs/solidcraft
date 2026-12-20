@@ -7758,7 +7758,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-weld-curved"
-version = "0.68.0"
+version = "0.69.0"
 dependencies = [
  "cad-geom",
  "solidcraft-geom",
