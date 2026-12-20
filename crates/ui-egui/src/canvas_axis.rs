@@ -100,6 +100,7 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
     let doc = &app.session.doc;
     let half_height = app.cam.half_height();
     let decimals = app.preferences.length_decimals;
+    let grid_ctx = super::grid_draw_context(app, proj);
     let focus = take_focus(ui.ctx(), d);
     let Kind::Construct { command, values, .. } = &mut d.kind else { return };
     // Text that does not evaluate (half typed) leaves its handle where it last was.
@@ -126,7 +127,8 @@ pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, p
             let before = v.text.clone();
             let handle = egui::Id::unique(id);
             let stem = proj.to_screen(base);
-            let tip = stem.and_then(|bs| drag_arrow(doc, ui, painter, proj, base, bs, n, l, true, handle, half_height, clear, decimals, &mut v.text));
+            let tip = stem
+                .and_then(|bs| drag_arrow(doc, ui, painter, proj, base, bs, n, l, true, handle, half_height, grid_ctx, clear, decimals, &mut v.text));
             if let (Some(bs), Some(tip)) = (stem, tip) {
                 handles.push(arrow_grab(bs, tip));
             }

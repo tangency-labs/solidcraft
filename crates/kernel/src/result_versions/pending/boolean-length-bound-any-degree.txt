@@ -1,0 +1,1 @@
+boolean: an edge piece is proved in a face's band with the faster certified length bound on cubic and rational spline edges
