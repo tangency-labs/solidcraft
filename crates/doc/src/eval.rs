@@ -153,11 +153,6 @@ pub struct ModelBody {
     /// is worked out from, guard direct replacement, and the table of a replacing body takes
     /// the old one's place.
     running_on: Arc<std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>>,
-    /// The body's edges as fine polylines ([`ModelBody::blend_edge_lines`]), worked out once:
-    /// a fillet or chamfer remembers where its picked edges sat from them, on every preview of
-    /// every pick and size (T-4536: over half a second each on a spline rim). Shared by
-    /// snapshots of this geometry; the body's shape guards direct replacement.
-    blend_edge_lines: Arc<OnceLock<(Body, Option<Arc<Vec<kernel::EdgeInfo>>>)>>,
     /// The body's exact box ([`ModelBody::exact_box`]), measured once. Shared by snapshots of this
     /// geometry; the body guards direct replacement. It holds a handle on the body (no geometry is
     /// copied) and a box: about 0.2 KB for each body. A body replaced in place keeps its old handle
@@ -538,7 +533,6 @@ impl ModelBody {
             cam_curves: Arc::new(OnceLock::new()),
             edge_lines: Arc::new(OnceLock::new()),
             running_on: Arc::new(std::sync::Mutex::new(None)),
-            blend_edge_lines: Arc::new(OnceLock::new()),
             exact: Arc::new(OnceLock::new()),
             mirrored_mesh: None,
             opposite_hand: Arc::new(OnceLock::new()),
@@ -872,18 +866,6 @@ impl ModelBody {
     pub(crate) fn exact_box(&self) -> Option<solidcraft_geom::Aabb3> {
         let (body, measured) = self.exact.get_or_init(|| (self.body.clone(), more::exact_box(&self.body)));
         if body.same(&self.body) { *measured } else { more::exact_box(&self.body) }
-    }
-
-    /// The body's edges as polylines with a chord of a thousandth of its size (at least 1 µm),
-    /// the ones [`edge_refs`] finds a blend's picked edges on; `None` when the kernel cannot draw
-    /// them. Worked out once and shared by the snapshots of this geometry.
-    pub fn blend_edge_lines(&self) -> Option<Arc<Vec<kernel::EdgeInfo>>> {
-        let work = || {
-            let size = self.body.size();
-            self.body.edges((size * 1e-3).max(1e-3)).ok().map(Arc::new)
-        };
-        let (body, lines) = self.blend_edge_lines.get_or_init(|| (self.body.clone(), work()));
-        if placed_mesh::same_triangles(body, &self.body) { lines.clone() } else { work() }
     }
 
     /// The display edges that are one edge to the user with display edge `edge`, sorted, `edge`
@@ -4125,7 +4107,7 @@ impl ModelState {
     pub fn warm_meshes(&self, go_on: impl Fn() -> bool + Sync) {
         // Only bodies without a mesh: starting threads just to find every mesh made costs more
         // than looking (most bodies are unchanged from one command to the next).
-        let cold: Vec<_> = self.bodies.iter().filter(|b| b.mesh.get().is_none()).collect();
+        let cold = one_copy_per_solid_first(self.bodies.iter().filter(|b| b.mesh.get().is_none()).collect());
         kernel::for_each_on_threads(&cold, 16, |b| {
             if go_on() {
                 let _ = b.mesh();
@@ -4137,7 +4119,7 @@ impl ModelState {
     pub fn warm_display(&self) {
         let q = crate::display_quality::current();
         let planned = |b: &ModelBody| b.plan.get(q.index()).is_none_or(|cell| cell.get().is_some());
-        let cold: Vec<_> = self.bodies.iter().filter(|b| b.mesh.get().is_none() || !planned(b)).collect();
+        let cold = one_copy_per_solid_first(self.bodies.iter().filter(|b| b.mesh.get().is_none() || !planned(b)).collect());
         kernel::for_each_on_threads(&cold, 16, |b| {
             b.warm_plan_in_place(q);
             let _ = b.mesh();
@@ -4149,7 +4131,7 @@ impl ModelState {
     /// requested quality. The first viewport frame then consumes initialized caches only.
     pub fn warm_display_at(&self, quality: crate::display_quality::DisplayQuality, go_on: impl Fn() -> bool + Sync) {
         let plan_ready = |b: &ModelBody| b.plan_mesh.get(quality.index()).is_none_or(|cell| cell.get().is_some());
-        let cold: Vec<_> = self.bodies.iter().filter(|b| b.mesh.get().is_none() || !plan_ready(b)).collect();
+        let cold = one_copy_per_solid_first(self.bodies.iter().filter(|b| b.mesh.get().is_none() || !plan_ready(b)).collect());
         kernel::for_each_on_threads(&cold, 16, |body| {
             if go_on() {
                 body.warm_plan_in_place(quality);
@@ -4175,6 +4157,21 @@ impl ModelState {
         let at = ss.plane.to_world(ss.sketch.point(ss.sketch.resolve_point(id)?)?);
         Some((crate::apply_point(&copy.delta, at), crate::apply_vector(&copy.delta, ss.plane.normal())))
     }
+}
+
+/// `cold` in the order the threads of [`ModelState::warm_display`] (and the other warm-ups) should
+/// take it: first one body per solid, then the rest, each part in body order. A solid is the
+/// display cells a body is drawn from ([`ModelBody::solid_id`]): its own, or for a placed copy its
+/// definition's, shared by every copy. The copies of one part sit side by side in a world state's
+/// bodies: in body order every thread took a copy of the same part and waited on its definition's
+/// plan and mesh while one thread made them, so the parts were planned one after another (as the
+/// bounds were before `cold_cells_first`, #28853). The order changes only who waits: every cell is
+/// filled with what it was, and each copy is its definition's, moved.
+fn one_copy_per_solid_first(cold: Vec<&ModelBody>) -> Vec<&ModelBody> {
+    let mut seen = std::collections::HashSet::with_capacity(cold.len());
+    let (mut first, mut rest): (Vec<_>, Vec<_>) = cold.into_iter().partition(|b| seen.insert(b.solid_id()));
+    first.append(&mut rest);
+    first
 }
 
 /// Evaluation result of one feature.
@@ -4413,6 +4410,9 @@ pub struct Model {
     poses: std::collections::HashMap<u64, u64>,
     /// The reached-component digest each feature was last evaluated at, by feature id.
     component_keys: std::collections::HashMap<u64, u64>,
+    /// The [`Document::body_components`] the components on the results' bodies were stamped from
+    /// ([`Stamps`]); `None` when unknown.
+    stamped_records: Option<BTreeMap<String, u64>>,
     /// `evaluate` returns without waiting for the SMLib checks of its last features still running
     /// ([`Model::set_background_checks`]).
     background_checks: bool,
@@ -8911,6 +8911,46 @@ fn with_moved(old: &Arc<ModelState>, moved: &[(u64, Vec<ModelBody>)]) -> Arc<Mod
     Arc::new(st)
 }
 
+/// The component evaluation stamps on a body that was not transferred: the one the design records
+/// for its name, else its feature's, else the root.
+fn stamped_component(records: &BTreeMap<String, u64>, features: &std::collections::HashMap<u64, u64>, b: &ModelBody) -> u64 {
+    records.get(&b.name).or_else(|| features.get(&b.feature)).copied().unwrap_or(0)
+}
+
+/// Which kept bodies may carry another component than `records` ([`Document::body_components`])
+/// now give them. A kept state's stamps decide what a later feature's default scope reaches, so a
+/// result whose state holds one that no longer holds is evaluated again, with those after it
+/// (#33535).
+struct Stamps<'a> {
+    records: &'a BTreeMap<String, u64>,
+    /// The names recorded otherwise than when the results were stamped; `None` when that is not
+    /// known (a saved model): every body is looked at.
+    changed: Option<std::collections::HashSet<String>>,
+}
+
+impl<'a> Stamps<'a> {
+    fn since(stamped: Option<&BTreeMap<String, u64>>, records: &'a BTreeMap<String, u64>) -> Self {
+        let changed = stamped.map(|was| {
+            if was == records {
+                return Default::default();
+            }
+            let new = records.iter().filter(|(name, c)| was.get(*name) != Some(*c));
+            let gone = was.iter().filter(|(name, _)| !records.contains_key(*name));
+            new.chain(gone).map(|(name, _)| name.clone()).collect()
+        });
+        Self { records, changed }
+    }
+
+    /// Whether every body of `st` carries the component an evaluation would stamp on it now.
+    fn hold(&self, st: &ModelState, features: &std::collections::HashMap<u64, u64>) -> bool {
+        let changed = self.changed.as_ref();
+        changed.is_some_and(|c| c.is_empty())
+            || st.bodies.iter().all(|b| {
+                b.transferred || changed.is_some_and(|c| !c.contains(&b.name)) || b.component == stamped_component(self.records, features, b)
+            })
+    }
+}
+
 /// Whether `f` (starting from `st`) reads none of the bodies of `moved`: it reads no bodies, or
 /// only bodies it names or would cut or join, none of them those. Anything else (a picked face,
 /// a projection, To Object, ...) is taken as reading them.
@@ -11306,11 +11346,30 @@ impl Model {
         self.kept.0.clone()
     }
 
+    /// Whether every result's bodies are in the components `doc` records for them ([`Stamps`]).
+    pub fn stamps_hold(&self, doc: &Document) -> bool {
+        let stamps = Stamps::since(self.stamped_records.as_ref(), &doc.body_components);
+        if stamps.changed.as_ref().is_some_and(|c| c.is_empty()) {
+            return true;
+        }
+        let mut features = std::collections::HashMap::with_capacity(doc.features.len());
+        for f in &doc.features {
+            features.entry(f.id).or_insert(f.component);
+        }
+        self.results.iter().filter(|r| !r.skipped).all(|r| stamps.hold(&r.state, &features))
+    }
+
     /// Whether the results are `doc`'s evaluation: one per feature, each on the inputs `doc`
     /// gives it, none stale, so [`Model::evaluate`] would keep every one of them. A document
     /// changed without an evaluation since is not.
     pub fn is_current(&self, doc: &Document) -> bool {
-        if self.shown_only || self.results.len() != doc.features.len() || self.is_stale() {
+        self.is_current_as(doc, true)
+    }
+
+    /// [`Model::is_current`], leaving the component stamps out of the question when `stamps` is
+    /// false.
+    pub(crate) fn is_current_as(&self, doc: &Document, stamps: bool) -> bool {
+        if self.shown_only || self.results.len() != doc.features.len() || self.is_stale() || (stamps && !self.stamps_hold(doc)) {
             return false;
         }
         let driven_meta = doc.driven_params();
@@ -11556,6 +11615,9 @@ impl Model {
             reuse = false;
         }
         self.certify_at = certify;
+        // Components are stamped on bodies as they are built; kept results built before the design
+        // recorded a body elsewhere do not stand.
+        let stamps = Stamps::since(self.stamped_records.as_ref(), &doc.body_components);
         let prev_import_digests = std::mem::take(&mut self.import_digests);
         self.import_digests = ImportDigests::of(doc, &prev_import_digests, heal);
         let mut import_layouts: BTreeMap<_, _> = doc
@@ -11778,6 +11840,7 @@ impl Model {
                         .filter(current)
                         .filter(|old| moved.is_empty() || old.skipped || reads_none_of(f, &state, &moved, feature_component))
                         .filter(|old| old.skipped || legacy_current(eval_doc, f, &state, &old.state))
+                        .filter(|old| old.skipped || stamps.hold(&old.state, feature_component))
                         // A failed feature's error may name the components it reaches
                         // (`empty_boolean_targets`): it stands only while they are as they were, as
                         // a cached, rolled back or primed result does.
@@ -12547,10 +12610,7 @@ impl Model {
                         for b in &mut next.bodies {
                             b.envelope = envelopes.contains(&b.feature);
                             if !b.transferred {
-                                b.component = match eval_doc.body_components.get(&b.name) {
-                                    Some(c) => *c,
-                                    None => feature_component.get(&b.feature).copied().unwrap_or(0),
-                                };
+                                b.component = stamped_component(&eval_doc.body_components, feature_component, b);
                             }
                         }
                         exact_size(&mut next);
@@ -12742,6 +12802,9 @@ impl Model {
         self.poses = poses;
         self.component_keys = component_keys;
         self.results = out;
+        if self.stamped_records.as_ref() != Some(&doc.body_components) {
+            self.stamped_records = Some(doc.body_components.clone());
+        }
         for r in &self.results {
             if let Some(layout) = import_layouts.get_mut(&r.id) {
                 layout.result = r.fingerprint;
@@ -17185,24 +17248,40 @@ fn picked_bodies(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
     }
 }
 
-/// References for edges picked at `pts` on the bodies a blend would go on (the state before it).
+/// References for edges picked at `pts` on the bodies a blend would go on (the state before it):
+/// the body's exact box ([`kernel::Body::exact_bounds`]), and the direction of the edge a blend
+/// takes at each pick ([`kernel::blend_edges`], the edge [`edge_names_for`] names) when its curve
+/// is one straight line ([`kernel::datum::edge_line`], what the references are read back with),
+/// else zero. A pick the blend finds no edge for has no direction. Nothing is read off a display
+/// mesh, so a reference does not change with the tessellation. Empty when a body's box cannot be
+/// measured.
 pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<EdgeRef> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
-    let mut seen: BTreeMap<usize, Option<(Arc<Vec<kernel::EdgeInfo>>, solidcraft_geom::Aabb3)>> = BTreeMap::new();
-    let mut out = Vec::with_capacity(pts.len());
-    for (p, ti) in pts.iter().zip(on) {
-        let found = seen.entry(ti).or_insert_with(|| {
-            let mb = st.bodies.get(ti)?;
-            Some((mb.blend_edge_lines()?, mb.mesh().bounds()))
-        });
-        let Some((edges, bb)) = found else { return Vec::new() };
-        let e = edges.iter().min_by(|x, y| {
-            let d = |e: &kernel::EdgeInfo| e.points.windows(2).map(|w| p.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
-            d(x).total_cmp(&d(y))
-        });
-        out.push(EdgeRef { dir: e.map(edge_dir).unwrap_or(Vec3::ZERO), min: bb.min, max: bb.max });
+    let mut out: Vec<Option<EdgeRef>> = vec![None; pts.len()];
+    let mut done: Vec<usize> = Vec::new();
+    for &ti in &on {
+        if done.contains(&ti) {
+            continue;
+        }
+        done.push(ti);
+        let Some(b) = st.bodies.get(ti) else { return Vec::new() };
+        let Ok(bb) = b.body.exact_bounds() else { return Vec::new() };
+        // The body's picks are resolved together, as the blend resolves them.
+        let idx: Vec<usize> = on.iter().enumerate().filter(|(_, t)| **t == ti).map(|(i, _)| i).collect();
+        let at: Vec<Vec3> = idx.iter().filter_map(|i| pts.get(*i).copied()).collect();
+        let edges: Vec<Option<usize>> = match kernel::blend_edges(&b.body, &at) {
+            Ok(edges) => edges.into_iter().map(Some).collect(),
+            // One pick with no edge refuses them all: each of the others still has its edge.
+            Err(_) => at.iter().map(|p| kernel::blend_edges(&b.body, std::slice::from_ref(p)).ok().and_then(|e| e.first().copied())).collect(),
+        };
+        for (i, e) in idx.into_iter().zip(edges) {
+            let dir = e.and_then(|e| kernel::datum::edge_line(&b.body, e).ok()).map_or(Vec3::ZERO, |(_, along)| along);
+            if let Some(slot) = out.get_mut(i) {
+                *slot = Some(EdgeRef { dir, min: bb.min, max: bb.max });
+            }
+        }
     }
-    out
+    out.into_iter().collect::<Option<Vec<_>>>().unwrap_or_default()
 }
 
 /// Persistent names of the edges picked at `pts`, each on the body it lies on (see
@@ -17887,11 +17966,11 @@ pub(crate) fn blend_edges_on(
             continue;
         };
         // The body changed since the pick: the pick may now sit at an end of the edge. `None`: no
-        // box was saved with the pick.
+        // box was saved with the pick. The box now is the exact one, as [`edge_refs`] saves it; a
+        // body whose box cannot be measured counts as moved.
         let moved_since = f.edge_refs.get(i).map(|r| {
-            let now = mb.mesh().bounds();
             let tight = (mb.body.size() * 2e-3).max(1e-3);
-            now.min.dist(r.min) > tight || now.max.dist(r.max) > tight
+            !mb.body.exact_bounds().is_ok_and(|now| now.min.dist(r.min) <= tight && now.max.dist(r.max) <= tight)
         });
         let named = trusted_edge_name(f, i, p);
         // On the body the pick was made on, a pick on an edge named alike but for its faces' tie
@@ -38349,6 +38428,186 @@ mod display_preparation_tests {
         assert!(body.plan.iter().all(|slot| slot.get().is_none()));
         assert!(body.plan_mesh.iter().all(|slot| slot.get().is_none()));
     }
+
+    /// `copies` placements of `part` side by side, as a pattern's copies or a placed component's
+    /// sit in a world state: each drawn from `part`'s display cells, moved.
+    fn copies_of(part: &ModelBody, copies: usize, row: f64) -> Vec<ModelBody> {
+        (0..copies)
+            .map(|k| {
+                let m = crate::rigid(Vec3::new(150.0 * k as f64, row, 0.0), Vec3::ZERO, Vec3::Z, 0.1 * k as f64);
+                let mut copy = ModelBody::new(format!("{} ({})", part.name, k + 1), kernel::transform_matrix(&part.body, m).unwrap(), 1);
+                copy.mesh_placement = Some(Arc::new(placed_mesh::PlacedMesh::new(part, &m).unwrap()));
+                copy
+            })
+            .collect()
+    }
+
+    /// A scene as a design opens: `parts` plates with `holes` holes cut through each (curved faces,
+    /// slow to plan), each placed `copies` times side by side, then `simple` boxes, cylinders and
+    /// spheres drawn from cells of their own. Every call makes records of its own, so no scene finds
+    /// another's meshes in the kernel's recent meshes.
+    fn open_scene(parts: usize, holes: usize, copies: usize, simple: usize) -> ModelState {
+        let mut bodies = Vec::new();
+        for p in 0..parts {
+            let rows = holes.div_ceil(5).max(1);
+            let mut plate = kernel::box_solid(Vec3::ZERO, Vec3::new(120.0, 18.0 * rows as f64 + 8.0, 10.0)).unwrap();
+            for h in 0..holes {
+                let at = Vec3::new(15.0 + 22.5 * (h % 5) as f64, 13.0 + 18.0 * (h / 5) as f64, -1.0);
+                let hole = kernel::cylinder(at, Vec3::Z, 3.0 + 0.1 * (p % 10) as f64, 12.0).unwrap();
+                plate = kernel::boolean(&plate, &hole, BoolOp::Cut).unwrap().unwrap();
+            }
+            let part = ModelBody::new(format!("Plate{}", p + 1), plate, 1);
+            bodies.extend(copies_of(&part, copies, 100.0 * p as f64));
+        }
+        for i in 0..simple {
+            let (at, size) = (Vec3::new(10.0 * i as f64, -200.0, 0.0), 2.0 + (i % 7) as f64);
+            let body = match i % 3 {
+                0 => kernel::box_solid(at, at + Vec3::new(size, size, size)),
+                1 => kernel::cylinder(at, Vec3::Z, size / 2.0, size),
+                _ => kernel::sphere(at, size / 2.0),
+            };
+            bodies.push(ModelBody::new(format!("Simple{}", i + 1), body.unwrap(), 1));
+        }
+        ModelState { bodies, ..Default::default() }
+    }
+
+    /// [`ModelState::warm_display`] before the copies were spread: the cold bodies in body order.
+    fn warm_display_in_body_order(state: &ModelState) {
+        let q = crate::display_quality::current();
+        let planned = |b: &ModelBody| b.plan.get(q.index()).is_none_or(|cell| cell.get().is_some());
+        let cold: Vec<_> = state.bodies.iter().filter(|b| b.mesh.get().is_none() || !planned(b)).collect();
+        kernel::for_each_on_threads(&cold, 16, |b| {
+            b.warm_plan_in_place(q);
+            let _ = b.mesh();
+            let _ = b.display_plan();
+        });
+    }
+
+    /// [`ModelState::warm_display_at`] (never stopped) before the copies were spread.
+    fn warm_display_at_in_body_order(state: &ModelState, quality: crate::display_quality::DisplayQuality) {
+        let plan_ready = |b: &ModelBody| b.plan_mesh.get(quality.index()).is_none_or(|cell| cell.get().is_some());
+        let cold: Vec<_> = state.bodies.iter().filter(|b| b.mesh.get().is_none() || !plan_ready(b)).collect();
+        kernel::for_each_on_threads(&cold, 16, |body| {
+            body.warm_plan_in_place(quality);
+            let _ = body.mesh();
+            let _ = body.plan_mesh_at(quality);
+        });
+    }
+
+    /// [`ModelState::warm_meshes`] (never stopped) before the copies were spread.
+    fn warm_meshes_in_body_order(state: &ModelState) {
+        let cold: Vec<_> = state.bodies.iter().filter(|b| b.mesh.get().is_none()).collect();
+        kernel::for_each_on_threads(&cold, 16, |b| {
+            let _ = b.mesh();
+        });
+    }
+
+    fn warm_display_now(state: &ModelState) {
+        state.warm_display();
+    }
+
+    /// The warm-ups give their threads one body per solid first: the first copy of each part and a
+    /// body drawn from cells of its own, before any second copy; the rest follow in body order,
+    /// a later copy of the first part among them.
+    #[test]
+    fn warm_ups_take_one_copy_of_each_part_first() {
+        let part = |name: &str, size: f64| ModelBody::new(name.into(), kernel::box_solid(Vec3::ZERO, Vec3::new(size, size, size)).unwrap(), 1);
+        let (a, b) = (part("A", 1.0), part("B", 2.0));
+        let mut bodies = copies_of(&a, 3, 0.0);
+        bodies.extend(copies_of(&b, 3, 100.0));
+        bodies.push(part("C", 3.0));
+        bodies.extend(copies_of(&a, 1, 200.0));
+        assert!(bodies[..3].iter().chain(&bodies[7..]).all(|c| c.solid_id() == bodies[0].solid_id()), "the copies of A share A's cells");
+        let order = one_copy_per_solid_first(bodies.iter().collect());
+        let at: Vec<usize> = order.iter().map(|o| bodies.iter().position(|b| std::ptr::eq(b, *o)).unwrap()).collect();
+        assert_eq!(at, [0, 3, 6, 1, 2, 4, 5, 7]);
+    }
+
+    /// Each warm-up leaves the meshes and plan meshes warming in body order left, to the bit: two
+    /// scenes made alike, one warmed each way.
+    #[test]
+    fn warm_ups_in_the_new_order_leave_the_same_meshes() {
+        use crate::display_quality::{DisplayQuality, current};
+        let fine = DisplayQuality::Fine;
+        let warm: [(fn(&ModelState), fn(&ModelState)); 3] = [
+            (warm_display_now, warm_display_in_body_order),
+            (
+                |s: &ModelState| s.warm_display_at(DisplayQuality::Fine, || true),
+                |s: &ModelState| warm_display_at_in_body_order(s, DisplayQuality::Fine),
+            ),
+            (|s: &ModelState| s.warm_meshes(|| true), warm_meshes_in_body_order),
+        ];
+        for (new, old) in warm {
+            let (now, before) = (open_scene(3, 2, 4, 6), open_scene(3, 2, 4, 6));
+            new(&now);
+            old(&before);
+            assert!(now.bodies.iter().all(|b| b.mesh.get().is_some()), "every body warmed");
+            for (a, b) in now.bodies.iter().zip(&before.bodies) {
+                let bits = cost_tests::plan_mesh_once_tests::bits;
+                assert_eq!(bits(&a.mesh()), bits(&b.mesh()), "{}", a.name);
+                for q in [current(), fine] {
+                    assert_eq!(a.plan_mesh_at(q).map(|m| bits(&m)), b.plan_mesh_at(q).map(|m| bits(&m)), "{} {q:?}", a.name);
+                }
+            }
+        }
+    }
+
+    /// The time [`ModelState::warm_display`] takes on a scene as a design opens:
+    /// `SOLIDCRAFT_SCALE_PARTS` plates with `SOLIDCRAFT_SCALE_HOLES` holes (default 10 plates, 20 holes), each placed
+    /// `SOLIDCRAFT_SCALE_COPIES` times side by side (default 30), and `SOLIDCRAFT_SCALE_SIMPLE`
+    /// simple parts (default 150). Before: the cold bodies in body order; after: one copy of each
+    /// part first. `SOLIDCRAFT_WARM_ORDER=old` or `new` times one side only, else both, alternated,
+    /// `SOLIDCRAFT_SCALE_PASSES` times each (default 5). Every pass warms a scene of its own,
+    /// built before the clock starts.
+    /// `cargo test --release -p solidcraft-doc --lib eval::display_preparation_tests::bench_warm_display_with_copies -- --ignored --nocapture`
+    #[test]
+    #[ignore = "bench: prints the time warm_display takes, before and after one copy of each part goes first"]
+    fn bench_warm_display_with_copies() {
+        let var = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+        let (parts, copies, simple) = (var("SOLIDCRAFT_SCALE_PARTS", 10), var("SOLIDCRAFT_SCALE_COPIES", 30), var("SOLIDCRAFT_SCALE_SIMPLE", 150));
+        let holes = var("SOLIDCRAFT_SCALE_HOLES", 20);
+        let passes = var("SOLIDCRAFT_SCALE_PASSES", 5).max(1);
+        let (old, new): (fn(&ModelState), fn(&ModelState)) = (warm_display_in_body_order, warm_display_now);
+        let sides = match std::env::var("SOLIDCRAFT_WARM_ORDER").unwrap_or_default().trim() {
+            "old" => vec![("before", old)],
+            "new" => vec![("after", new)],
+            _ => vec![("before", old), ("after", new)],
+        };
+        let mut times = vec![Vec::new(); sides.len()];
+        for pass in 0..passes {
+            let mut turn: Vec<usize> = (0..sides.len()).collect();
+            if pass % 2 == 1 {
+                turn.reverse();
+            }
+            for side in turn {
+                let (name, warm) = sides[side];
+                let scene = open_scene(parts, holes, copies, simple);
+                let started = std::time::Instant::now();
+                warm(&scene);
+                let ms = started.elapsed().as_secs_f64() * 1e3;
+                assert!(scene.bodies.iter().all(|b| b.mesh.get().is_some()), "every body warmed");
+                println!("pass {} {name}: warm_display {ms:.1} ms", pass + 1);
+                times[side].push(ms);
+            }
+        }
+        let median = |v: &[f64]| {
+            let mut v = v.to_vec();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let bodies = parts * copies + simple;
+        println!(
+            "| Scene: {parts} parts x {copies} copies + {simple} simple parts ({bodies} bodies), {threads} threads | warm_display, ms (median of {passes}) |"
+        );
+        println!("|---|---|");
+        for ((name, _), t) in sides.iter().zip(&times) {
+            println!("| {name} | {:.1} |", median(t));
+        }
+        if let [before, after] = times.as_slice() {
+            println!("speedup: {:.2}x", median(before) / median(after));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -40399,7 +40658,7 @@ mod blend_reference_hardening_tests {
         let mut picks = vec![Vec3::new(f64::NAN, 0.0, 0.0), Vec3::new(f64::INFINITY, 1.0, 1.0)];
         for _ in 0..300 {
             let b = &st.bodies[(rnd() * st.bodies.len() as f64) as usize];
-            let lines = b.blend_edge_lines().unwrap();
+            let lines = b.body.edges((b.body.size() * 1e-3).max(1e-3)).unwrap();
             let line = &lines[(rnd() * lines.len() as f64) as usize].points;
             let on = line[(rnd() * line.len() as f64) as usize];
             let dir = Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).normalized().unwrap_or(Vec3::X);
@@ -40440,6 +40699,58 @@ mod blend_reference_hardening_tests {
             assert!(edge_names_for(&st, &None, &picks).iter().all(|n| !n.is_empty()));
         });
         assert_eq!(counts.edge_searches, 4, "{counts:?}");
+    }
+
+    /// #34766: a pick's reference holds the body's exact box, not its display mesh's. A cylinder
+    /// tilted off the axes reaches its extremes between the mesh's vertices, so the mesh's box
+    /// is smaller than the body by up to the display chord. The curved rim has no direction; a
+    /// box's straight edge has its own.
+    #[test]
+    fn edge_refs_hold_the_exact_box_and_the_edge_direction() {
+        // Base at the origin, unit axis a = (1, 2, 2)/3, radius 10, height 40. Along axis e_i
+        // the body runs from its base to h·a_i, and each end disc (radius r, normal a) reaches
+        // r·√(1 − a_i²) past its centre either way.
+        let a = [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0];
+        let (r, h) = (10.0, 40.0);
+        let solid = kernel::cylinder(Vec3::ZERO, Vec3::new(a[0], a[1], a[2]), r, h).unwrap();
+        let tol = solid.tolerance();
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Tilted".into(), solid, 1));
+        // On the top rim: h·a + r·u with u = (−2, −1, 2)/3, a unit vector normal to a.
+        let rim = Vec3::new(40.0 / 3.0 - 20.0 / 3.0, 80.0 / 3.0 - 10.0 / 3.0, 80.0 / 3.0 + 20.0 / 3.0);
+        let refs = edge_refs(&st, &None, &[rim]);
+        assert_eq!(refs.len(), 1);
+        let reach = |ai: f64| r * (1.0 - ai * ai).sqrt();
+        let want_min = Vec3::new(-reach(a[0]), -reach(a[1]), -reach(a[2]));
+        let want_max = Vec3::new(h * a[0] + reach(a[0]), h * a[1] + reach(a[1]), h * a[2] + reach(a[2]));
+        assert!(refs[0].min.dist(want_min) <= tol && refs[0].max.dist(want_max) <= tol, "{:?} against {want_min}..{want_max}", refs[0]);
+        assert_eq!(refs[0].dir, Vec3::ZERO);
+
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Box".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap(), 1));
+        // On the edge x = 40, z = 10, which runs along y.
+        let refs = edge_refs(&st, &None, &[Vec3::new(40.0, 15.0, 10.0)]);
+        assert_eq!(refs.len(), 1);
+        assert_eq!((refs[0].min, refs[0].max), (Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)));
+        assert_eq!((refs[0].dir.x, refs[0].dir.y.abs(), refs[0].dir.z), (0.0, 1.0, 0.0));
+    }
+
+    /// #34766: a pick where an upright cylinder's seam meets its top rim takes the rim, as the
+    /// blend takes it and [`edge_names_for`] names it, so its reference has no direction; a pick
+    /// halfway up the seam takes the seam, which runs along the axis.
+    #[test]
+    fn edge_refs_take_the_edge_the_blend_takes() {
+        let solid = kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 40.0).unwrap();
+        let seams: Vec<_> = (0..solid.edge_count()).filter_map(|e| solid.edge_line(e)).collect();
+        assert_eq!(seams.len(), 1, "an upright cylinder has one straight edge, its seam");
+        let seam = &seams[0];
+        let top = if seam.start.z > seam.end.z { seam.start } else { seam.end };
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Upright".into(), solid, 1));
+        let refs = edge_refs(&st, &None, &[top, (seam.start + seam.end) * 0.5]);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].dir, Vec3::ZERO, "the rim at {top}");
+        assert_eq!((refs[1].dir.x, refs[1].dir.y, refs[1].dir.z.abs()), (0.0, 0.0, 1.0), "the seam");
     }
 }
 
