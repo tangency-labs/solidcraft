@@ -50,11 +50,12 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // step) are two more portable Pen & Touch preferences; 119 -> 121 because arcball_orbit and
     // arcball_sensitivity (the Rounded Arcball orbit and its speed) are two more portable
     // Navigation preferences; 121 -> 122 because sketch_state_marks ((-) and (+) before sketch
-    // names) is one more portable Sketch preference.
-    // 122 -> 123 because radial_tools adds one portable Navigation preference.
+    // names) is one more portable Sketch preference; 122 -> 124 because browser_indent_guides and
+    // browser_color_tabs (#27671) are two more portable Layout preferences; 124 -> 125 because
+    // radial_tools adds one portable Navigation preference.
     assert_eq!(
         keys.len(),
-        123,
+        125,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -827,7 +828,9 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "arcball_orbit",
         "arcball_sensitivity",
         "browser_bodies_folders",
+        "browser_color_tabs",
         "browser_eye_left",
+        "browser_indent_guides",
         "browser_scroll_wheel",
         "center_arc_follows_cursor",
         "color_vision",
@@ -962,8 +965,9 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Touchscreen twist and its snap step add two portable Pen & Touch preferences.
     // Test change: two more portable keys, arcball_orbit and arcball_sensitivity (Rounded Arcball orbit).
     // Test change: one more portable key, sketch_state_marks ((-) and (+) before sketch names).
+    // Test change: two more portable keys, browser_indent_guides and browser_color_tabs (#27671).
     // Test change: one more portable key, radial_tools (the radial menu tool lists).
-    assert_eq!(expected.len(), 123);
+    assert_eq!(expected.len(), 125);
     assert_eq!(actual, expected);
 }
 
