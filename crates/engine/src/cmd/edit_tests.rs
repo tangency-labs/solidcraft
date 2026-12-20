@@ -1586,6 +1586,81 @@ fn inspect_gives_the_stored_pick_names_beside_the_definition() {
     assert_eq!(inspect(&mut s, "Round")["pick_names"], round);
 }
 
+/// `timeline.inspect {features}` reads several features at one state of the design (#33000): each
+/// item is what the read of that one feature gives, plus its component (0 for the root), and the
+/// reply carries `document.revision`'s identity and revision. An id that names no feature goes
+/// to `missing`; a name in the list, and `features` beside `feature`, are refused.
+#[test]
+fn inspect_reads_several_features_at_one_revision() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "name": "Block"}));
+    let part = run(&mut s, "component.create", json!({"name": "Part"}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"corner": [100, 0, 0], "length": 10, "width": 10, "height": 10, "name": "Pin"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let id = |s: &Session, name: &str| s.doc.find_feature(name).unwrap().id;
+    let (sketch, block, pin) = (id(&s, "Sketch1"), id(&s, "Block"), id(&s, "Pin"));
+    // What the read of one feature gives, with the component the list adds.
+    let listed = |s: &mut Session, feature: u64, component: u64| {
+        let mut one = run(s, "timeline.inspect", json!({"feature": feature}));
+        one["component"] = json!(component);
+        one
+    };
+    let revision = |s: &mut Session| run(s, "document.revision", json!({}));
+
+    let r = run(&mut s, "timeline.inspect", json!({"features": [block, pin]}));
+    assert_eq!(r["features"], json!([listed(&mut s, block, 0), listed(&mut s, pin, part)]), "{r}");
+    assert_ne!(part, 0);
+    assert_eq!(r["missing"], json!([]), "{r}");
+    let now = revision(&mut s);
+    assert_eq!((&r["document_id"], &r["revision"]), (&now["document_id"], &now["revision"]), "{r}");
+
+    // Every feature, in timeline order.
+    let all = run(&mut s, "timeline.inspect", json!({"features": "all"}));
+    let order: Vec<(u64, u64)> = s.doc.features.iter().map(|f| (f.id, f.component)).collect();
+    let each: Vec<Value> = order.iter().map(|&(f, c)| listed(&mut s, f, c)).collect();
+    assert_eq!(all["features"], Value::Array(each), "{all}");
+    let order: Vec<u64> = order.into_iter().map(|(f, _)| f).collect();
+    assert_eq!(all["features"].as_array().unwrap().iter().map(|f| f["id"].as_u64().unwrap()).collect::<Vec<_>>(), order);
+    assert_eq!(all["revision"], r["revision"], "no change, the same state");
+
+    // A change to the design gives a new revision.
+    run(&mut s, "timeline.rename", json!({"feature": "Block", "name": "Slab"}));
+    let renamed = run(&mut s, "timeline.inspect", json!({"features": [block]}));
+    assert_ne!(renamed["revision"], r["revision"], "{renamed}");
+    assert_eq!(renamed["revision"], revision(&mut s)["revision"], "{renamed}");
+
+    // A deleted feature is missing, the others are read, each once.
+    run(&mut s, "timeline.delete", json!({"feature": pin}));
+    let r = run(&mut s, "timeline.inspect", json!({"features": [pin, sketch, pin, sketch]}));
+    assert_eq!((r["features"].clone(), r["missing"].clone()), (json!([listed(&mut s, sketch, 0)]), json!([pin])), "{r}");
+
+    // Ids only, and `features` alone.
+    for (p, message) in [
+        (json!({"features": [sketch, "Slab"]}), "`features` takes feature ids, not names"),
+        (json!({"features": [sketch], "feature": sketch}), "give `features` alone, without `feature` or `group`"),
+    ] {
+        let e = s.execute("timeline.inspect", &p).unwrap_err().to_string();
+        assert!(e.contains(message), "{p}: {e}");
+    }
+
+    // With the history marker at the start, every feature is read, rolled back. The read of the
+    // sketch alone is what it was before the list read existed: no points or curves.
+    run(&mut s, "timeline.rollback", json!({"position": 0}));
+    let all = run(&mut s, "timeline.inspect", json!({"features": "all"}));
+    let items = all["features"].as_array().unwrap();
+    assert!(items.len() == s.doc.features.len() && items.iter().all(|f| f["rolled_back"] == json!(true)), "{all}");
+    assert_eq!(items[0], listed(&mut s, sketch, 0));
+    assert_eq!(
+        run(&mut s, "timeline.inspect", json!({"feature": sketch})),
+        json!({"definition": {"plane": {"name": "XY", "type": "origin"}}, "error": null, "id": sketch, "inputs": [], "name": "Sketch1",
+            "omitted": [{"field": "sketch", "what": "the sketch geometry (sketch.inspect; edit it with the sketch commands)"}],
+            "rolled_back": true, "suppressed": false, "type": "sketch", "type_name": "Sketch", "warning": null})
+    );
+}
+
 /// `timeline.edit` changes a feature's definition. Its name, its suppression and the component
 /// that holds it are changed by `timeline.rename`, `timeline.suppress` and
 /// `component.move_features`, which check what they change; a change to one given in `set` is
@@ -3971,6 +4046,66 @@ fn a_hole_position_edited_with_an_expression_follows_it() {
     assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), None, "the hole rebuilds");
 }
 
+/// A hole placed by a parameter is drilled where the parameter puts it now, but its stored
+/// `position` keeps the point it was made at, so `timeline.inspect` showed only that point and a
+/// reader of it was off by the parameter's change. The reply also gives `position_now`; the same
+/// for a Single hole at a sketch point that has moved. A hole at its given point has none.
+#[test]
+fn inspecting_a_hole_placed_by_a_parameter_gives_where_it_is_now() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "Y", "expression": "40 mm"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10}));
+    run(&mut s, "solid.hole", json!({"position": ["30", "Y", "10"], "diameter": "6 mm", "depth": "5 mm", "name": "H"}));
+    run(&mut s, "parameters.change", json!({"name": "Y", "expression": "10 mm"}));
+    let id = s.doc.find_feature("H").unwrap().id;
+    assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), None, "the hole rebuilds");
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": "H"}));
+    assert_eq!(inspected["position_now"], json!([30.0, 10.0, 10.0]), "where Y = 10 mm puts the hole: {inspected}");
+    assert_eq!(inspected["definition"]["position"], json!([30.0, 40.0, 10.0]), "`position` keeps the point it was made at: {inspected}");
+    assert_eq!(inspected["definition"]["at"][1], "Y", "{inspected}");
+
+    // A Single hole at a sketch point follows the point.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 10, "name": "Spot"}));
+    run(&mut s, "sketch.point", json!({"point": [70, 20], "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"sketch": "Spot", "points": ["c"], "single": true, "diameter": 4, "depth": 3, "name": "One"}));
+    run(&mut s, "sketch.edit", json!({"sketch": "Spot"}));
+    run(&mut s, "sketch.move_point", json!({"point": "c", "to": [80, 45]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let inspected = run(&mut s, "timeline.inspect", json!({"feature": "One"}));
+    assert_eq!(inspected["position_now"], json!([80.0, 45.0, 10.0]), "where the sketch point is now: {inspected}");
+
+    // A hole at its given point, and any other feature, have no `position_now`.
+    run(&mut s, "solid.hole", json!({"position": [15, 15, 10], "diameter": 4, "depth": 3, "name": "Plain"}));
+    for feature in ["Plain", "Spot"] {
+        let inspected = run(&mut s, "timeline.inspect", json!({"feature": feature}));
+        assert!(inspected.get("position_now").is_none(), "{feature}: {inspected}");
+    }
+}
+
+#[test]
+fn inspecting_a_hole_placed_by_a_driven_dimension_drops_position_now_when_its_sketch_fails() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 30, "width": 20, "height": 10, "name": "Plate"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 30, 0], "length": 40, "width": 20, "height": 10, "operation": "new", "name": "GaugeBlock"}));
+    run(&mut s, "sketch.create", json!({"plane": {"face": [20, 40, 10]}, "project_edges": false, "name": "Guide"}));
+    run(&mut s, "sketch.line", json!({"points": [[5, 5], [25, 5]]}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "driven": true, "name": "measured"}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.hole", json!({"position": ["measured / 2", "10 mm", "10 mm"], "diameter": "4 mm", "depth": "5 mm", "name": "H"}));
+
+    let before = run(&mut s, "timeline.inspect", json!({"feature": "H"}));
+    assert_eq!(before["position_now"], json!([10.0, 10.0, 10.0]), "{before}");
+
+    // Suppressing GaugeBlock upstream fails Guide so `measured` is no longer solved.
+    run(&mut s, "timeline.suppress", json!({"feature": "GaugeBlock", "suppressed": true}));
+    let guide_id = s.doc.find_feature("Guide").unwrap().id;
+    assert!(s.model.result(guide_id).and_then(|r| r.error.as_ref()).is_some(), "Guide must fail when its support face is suppressed");
+    let after = run(&mut s, "timeline.inspect", json!({"feature": "H"}));
+    assert!(after.get("position_now").is_none(), "stale driven value must not produce position_now: {after}");
+    assert!(after.get("error").and_then(|v| v.as_str()).is_some_and(|e| !e.is_empty()), "{after}");
+}
+
 /// #11258: a feature name belongs to the component that holds it. Two components may hold
 /// features with the same name, and a name already taken inside the same component is still
 /// refused.
@@ -4248,11 +4383,13 @@ fn remove_history_folds_a_remove_whose_body_only_the_removed_features_made() {
     run(&mut s, "solid.fillet", json!({"edges": [[60, 10, 10]], "radius": 2}));
     run(&mut s, "solid.box", json!({"corner": [28, -5, -5], "length": 4, "width": 30, "height": 20, "operation": "cut", "name": "Split"}));
     let piece = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Block").expect("the cut splits off a piece");
-    run(&mut s, "solid.fillet", json!({"edges": [[14, 0, 10]], "radius": 1, "body": piece}));
+    // The block keeps its name on the larger piece (#29302): x 0 to 28, 5,600 mm³; the rounded
+    // end, x 32 to 60, is the piece the cut made.
+    run(&mut s, "solid.fillet", json!({"edges": [[45, 0, 10]], "radius": 1, "body": piece}));
     let out = run(&mut s, "body.remove_history", json!({"body": piece}));
     assert_eq!(out["kept"], json!(["Split"]), "{out}");
     let remove = out["remove"].as_str().expect("a Remove feature for the piece the cut made").to_string();
-    run(&mut s, "solid.fillet", json!({"edges": [[45, 0, 10]], "radius": 1, "body": "Block"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[14, 0, 10]], "radius": 1, "body": "Block"}));
     let (block, kept_piece) = (body_shape(&s, "Block"), body_shape(&s, &piece));
 
     let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));
@@ -5711,7 +5848,8 @@ fn roll_forward_recovers_a_numbered_inner_wall_fillet() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 8, "direction": "negative", "operation": "cut"}));
     run(&mut s, "solid.shell", json!({"faces": [[15, 15, 10]], "thickness": 0.5}));
-    let edges = run(&mut s, "model.edges", json!({"body": "Body1"}));
+    // The pocket liner is disconnected from the outer wall after opening the top.
+    let edges = run(&mut s, "model.edges", json!({"body": "Body1 (1)"}));
     assert!(edges["edges"].as_array().unwrap().iter().any(|e| e["name"] == "F5:inner(F4:bottom)|F5:inner(F4:side:c1)"), "{edges}");
     run(&mut s, "solid.fillet", json!({"edges": [[0, 3, 1.5]], "radius": 0.2, "name": "Round"}));
     let before = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();

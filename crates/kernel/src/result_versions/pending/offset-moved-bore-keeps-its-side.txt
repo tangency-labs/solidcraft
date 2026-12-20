@@ -1,1 +1,0 @@
-offset: Move Face turns a moved analytic cylinder by whether its normals point away from its axis, so a bore moved sideways by more than its radius keeps its parameter direction, and builds where its seam broke the loop and it was refused (#32076)

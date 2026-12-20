@@ -764,11 +764,11 @@ pub(crate) fn rigid_predecessor(b: &ModelBody) -> Option<&ModelBody> {
     use solidcraft_kernel::history::{EdgeOrigin, FaceOrigin};
 
     let origin = b.names.origin.as_ref()?;
-    let bodies = match &origin.feature.kind {
-        FeatureKind::Move { bodies, copy: false, .. } | FeatureKind::Align { bodies, .. } => bodies,
+    let (bodies, body_features) = match &origin.feature.kind {
+        FeatureKind::Move { bodies, body_features, copy: false, .. } | FeatureKind::Align { bodies, body_features, .. } => (bodies, body_features),
         _ => return None,
     };
-    if !bodies.iter().any(|name| *name == b.name) {
+    if !bodies.iter().any(|name| *name == b.name) && !body_features.iter().any(|id| origin.before.feature_has_body(id.0, &b.name)) {
         return None;
     }
     let lineage = b.names.lineage.as_ref()?;
@@ -1603,6 +1603,11 @@ pub(crate) fn vertex_names_of(body: &solidcraft_kernel::Body, incident: &[Vec<u3
 /// Index in `b.body.record().vertices` of the vertex at `at`, within the body's pick reach.
 /// `None` for a mesh body, an orphan vertex with no incident faces, or a non-finite point.
 pub fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
+    vertex_near(b, at).map(|(i, _)| i)
+}
+
+/// [`vertex_index_at`] with how far that vertex is from `at`, for callers that rank bodies by it.
+pub fn vertex_near(b: &ModelBody, at: Vec3) -> Option<(usize, f64)> {
     if b.body.is_mesh() || !at.is_finite() {
         return None;
     }
@@ -1613,7 +1618,7 @@ pub fn vertex_index_at(b: &ModelBody, at: Vec3) -> Option<usize> {
         .filter_map(|i| Some((b.body.vertex_point(i)?.dist(at), i)))
         .filter(|(d, _)| d.is_finite() && *d <= reach)
         .min_by(|a, b| a.0.total_cmp(&b.0))
-        .map(|(_, i)| i)
+        .map(|(d, i)| (i, d))
 }
 
 /// Names of the faces holding each point within modelling tolerance (any body; empty when none

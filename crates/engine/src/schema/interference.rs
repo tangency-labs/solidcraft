@@ -20,7 +20,7 @@ use super::motion::{PartPlace, PartRef};
 const MAX_BUDGET_S: f64 = 86_400.0;
 
 /// Find the pairs of solid bodies that share volume, in world placement, and how much. Pairs are
-/// ruled out by their boxes, then by their meshes; the pairs left are intersected exactly,
+/// ruled out by their boxes and certified contact. The solid pairs left are intersected exactly,
 /// slowest first, within `budget_s`. Mesh bodies aren't intersected: each is listed in
 /// `unchecked`.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -213,6 +213,10 @@ pub struct InterferenceResult {
     pub slowest: Vec<PairTime>,
     /// The time the whole call took, in ms.
     pub ms: f64,
+    /// Why nothing was compared, when the call's parameters make no pair of solid bodies (one body
+    /// in `bodies` and no `against`, or nothing for `against`). Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
