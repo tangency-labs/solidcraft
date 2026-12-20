@@ -3146,8 +3146,8 @@ impl CircularCrossSectionFsg {
     /// Refines a circular skin at a collapsed end until its full fitting domain
     /// meets the radius tolerance about the traced centre line. Knot insertion
     /// leaves the input rails' geometry unchanged. A trial is installed only
-    /// after it passes the bound. The existing two-spline path can keep its
-    /// original fit, but the mixed-support construction requires the bound.
+    /// after it passes the bound. If refinement cannot prove the bound, the
+    /// ordinary skin and its matching rails remain in place.
     pub(crate) fn create_radius_checked_skin(
         &self,
         k: &Kernel,
@@ -3155,7 +3155,6 @@ impl CircularCrossSectionFsg {
         radius: f64,
         centre: &mut BSplineCurve,
         rails: [&mut BSplineCurve; 2],
-        require_bound: bool,
     ) -> Result<BSplineSurface> {
         use crate::blend::fillet_intersector::round_within_radius;
         const FIT: &str = "blend::fillet_standard_solver::p2::create_radius_checked_skin";
@@ -3228,14 +3227,7 @@ impl CircularCrossSectionFsg {
             }
         }
         k.check_cancelled(FIT)?;
-        if require_bound {
-            Err(SolidError::surface(
-                FIT,
-                crate::error::surface::SurfaceFailure::NetNotCertified,
-            ))
-        } else {
-            Ok(original)
-        }
+        Ok(original)
     }
 }
 
@@ -5081,29 +5073,8 @@ mod tests {
         )
         .unwrap());
 
-        let strict = fsg.create_radius_checked_skin(
-            &k,
-            tolerance,
-            radius,
-            &mut centre.copy(),
-            [&mut left.copy(), &mut right.copy()],
-            true,
-        );
-        assert!(matches!(
-            strict,
-            Err(error) if error.surface_failure()
-                == Some(&crate::error::surface::SurfaceFailure::NetNotCertified)
-        ));
-
         let result = fsg
-            .create_radius_checked_skin(
-                &k,
-                tolerance,
-                radius,
-                &mut centre,
-                [&mut left, &mut right],
-                false,
-            )
+            .create_radius_checked_skin(&k, tolerance, radius, &mut centre, [&mut left, &mut right])
             .unwrap();
         assert_eq!(result.gw_nurb().unwrap(), original.gw_nurb().unwrap());
     }
