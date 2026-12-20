@@ -35584,6 +35584,31 @@ fn eval_feature_kind(
                     if propagated { with_propagation_hint(e) } else { e }
                 })?;
                 let mut group_notes = Vec::new();
+                #[cfg(feature = "solidcore")]
+                if let FeatureKind::Chamfer { angle: Some(angle), distance2: None, flip, .. } = &f.kind {
+                    let names = crate::naming::face_names(mb);
+                    for (face, setback, actual_angle) in kernel::chamfer_planar_dimensions(
+                        &mb.body, &edges, r, val(vals, angle, Kind::Angle)?, *flip,
+                    )? {
+                        let name = crate::name_lookup::quoted(names.get(face).map(String::as_str).unwrap_or("?"));
+                        let setback = show_mm(setback);
+                        let degrees = show_mm(actual_angle.to_degrees());
+                        let id = "warning.chamfer.shared_reference";
+                        let translated = solidcraft_ui_text::format(id, &[
+                            ("name", &name),
+                            ("setback_min", &setback),
+                            ("setback_max", &setback),
+                            ("angle_min", &degrees),
+                            ("angle_max", &degrees),
+                        ]);
+                        group_notes.push(if translated == id {
+                            format!("Shared reference section: wall `{name}` differs from the requested chamfer; actual setback {setback}–{setback} mm, angle {degrees}–{degrees}°")
+                        } else {
+                            translated
+                        });
+                    }
+                }
+
                 if let Some(n) = note {
                     group_notes.push(n);
                 }

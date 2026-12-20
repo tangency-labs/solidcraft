@@ -1419,6 +1419,63 @@ impl FilletSession<'_> {
         self.prepare_sized_offsets(k, edges, sizes, along, FilletSurfaceGenerator::Linear)
     }
 
+    /// Planar members whose shared-reference chamfer differs from the requested size.
+    /// Returns the wall, actual reference setback, and angle in radians. Between two
+    /// planes these dimensions are constant over the member.
+    ///
+    /// # Errors
+    /// As for preparation and exact wedge evaluation.
+    pub fn chamfer_planar_dimensions(
+        &mut self,
+        k: &Kernel,
+        edges: &[EdgeId],
+        distance: f64,
+        angle: f64,
+        along: &[crate::topology::FaceId],
+    ) -> Result<Vec<(crate::topology::FaceId, f64, f64)>> {
+        let offsets = self.prepare_chamfers_along(
+            k,
+            edges,
+            &[ChamferSize::DistanceAngle { distance, angle }],
+            along,
+        )?;
+        let mut supports = Vec::new();
+        for &id in edges {
+            supports.extend(edge::faces(self.objects.target, id, None)?);
+        }
+        let mut out = Vec::new();
+        for ((&id, &first), &[r0, r1]) in edges.iter().zip(along).zip(&offsets) {
+            let u0 = self.blendable_edgeuse(k, id)?;
+            let b = &mut *self.objects.target;
+            let u1 =
+                eu1::radial(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+            if !on_plane(b, u0)? || !on_plane(b, u1)? {
+                continue;
+            }
+            let f0 =
+                eu1::face(b, u0)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+            let f1 =
+                eu1::face(b, u1)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+            let t = b.edge(id)?.interval.evaluate(0.5);
+            let w = wedge_at(k, b, u0, u1, t)?;
+            let (r_first, r_other) = if first == f0 { (r0, r1) } else { (r1, r0) };
+            // Name the individual wall, rather than the common reference face,
+            // including when the user flips which support owns the first size.
+            let count = |face| supports.iter().filter(|&&f| f == face).count();
+            let wall = if count(f0) < count(f1) { f0 } else { f1 };
+            let (sin, cos) = det::sin_cos(w);
+            let d1 = (r_other + r_first * cos) / sin;
+            let d2 = (r_first + r_other * cos) / sin;
+            let a = det::atan2(d2 * sin, d1 - d2 * cos);
+            if (d1 - distance).abs() > b.tolerance()
+                || (a - angle).abs() > k.tolerances.ang_tol_deg * (crate::math::PI / 180.0)
+            {
+                out.push((wall, d1, a));
+            }
+        }
+        Ok(out)
+    }
+
     /// Prepare a tangent conic on the rails of two face setbacks.
     ///
     /// # Errors

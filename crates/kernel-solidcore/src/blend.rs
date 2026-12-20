@@ -1021,6 +1021,16 @@ fn corner_history(sewn: &Body, body: &Body, sheet: &Body, patches: &[Body]) -> O
 }
 
 /// The step of the radius search: three significant digits of the requested radius.
+/// Planar walls whose uniform distance-and-angle chamfer uses different dimensions.
+/// The returned face indices name the original body; angles are radians.
+pub fn chamfer_planar_dimensions(body: &Body, edges: &[Vec3], distance: f64, angle: f64, flip: bool) -> Result<Vec<(usize, f64, f64)>> {
+    let (picked, _) = crate::blend_smlib::picked_edges(body, edges)?;
+    let form = body.ops_body().ok_or_else(|| unsupported("chamfer dimensions need an exact body"))?;
+    let (ops, order) = &*form;
+    solidcore_ops::blend::chamfer_planar_dimensions(ops, order, &picked, distance, angle, [0.0, 0.0, if flip { -1.0 } else { 1.0 }])
+        .map_err(|e| crate::body::ops_failure("chamfer dimensions", e))
+}
+
 #[cfg(test)]
 fn radius_step(radius: f64) -> f64 {
     solidcore_ops::fit_step(radius)

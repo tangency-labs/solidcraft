@@ -8747,6 +8747,38 @@ fn fillet_variable_impl(
     })
 }
 
+/// Actual constant dimensions on planar walls of a uniform distance-and-angle chain.
+/// Face indices refer to the input order; angles are radians.
+///
+/// # Errors
+/// As for chamfer preparation, or an invalid input order.
+pub fn chamfer_planar_dimensions(
+    body: &Body,
+    order: &crate::Order,
+    edges: &[usize],
+    distance: f64,
+    angle: f64,
+    facing: [f64; 3],
+) -> Result<Vec<(usize, f64, f64)>> {
+    let (copy, mapped) = body.copy_with_order(order)?;
+    with_body("chamfer_planar_dimensions", &copy, |k, b| {
+        let picked = match each_once(&mapped.edges, edges) {
+            Ok(p) => p,
+            Err(e) => return Ok(Err(e)),
+        };
+        let mut leans = Vec::new();
+        for &e in &picked {
+            leans.push(faces_along(k, b, e, Vec3::new(facing[0], facing[1], facing[2]))?);
+        }
+        let along = sides_kept_along_chains_tied(k, b, &picked, &leans)?.0;
+        let mut session = FilletSession::new(k, b)?;
+        let dimensions = session.chamfer_planar_dimensions(k, &picked, distance, angle, &along)?;
+        Ok(dimensions.into_iter().map(|(f, d, a)| {
+            mapped.faces.iter().position(|&g| g == f).map(|i| (i, d, a)).ok_or(Error::Exception)
+        }).collect())
+    })?
+}
+
 #[cfg(test)]
 mod tests;
 

@@ -1177,12 +1177,49 @@ fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"distance": 25, "operation": "cut", "targets": ["Block"]}));
         let before = volume(&mut s);
-        run(
+        let wall_names = {
+            let state = s.model.state();
+            let mb = state.body("Block").unwrap();
+            let names = solidcraft_doc::naming::face_names(mb);
+            let y = 17.025885 + 4.019285 * 0.594823 / 0.803857;
+            let length = (0.803857_f64 * 0.803857 + 0.594823 * 0.594823).sqrt();
+            let c = 0.803857 / length;
+            let b = 0.594823 / length;
+            [-1.0, 1.0].map(|sign| {
+                let point = solidcraft_kernel::api::record::Vec3::new(0.0, y + sign * 7.5 / c + b / c, 1.0);
+                let face = mb.body.face_at_point(point).unwrap().unwrap();
+                let name = &names[face];
+                let n = name.chars().count();
+                if n <= 80 {
+                    name.clone()
+                } else {
+                    let head: String = name.chars().take(48).collect();
+                    let tail: String = name.chars().skip(n - 24).collect();
+                    format!("{head}…{tail}")
+                }
+            })
+        };
+        let reply = run(
             &mut s,
             "solid.chamfer",
             json!({"edges": [[7.5, 20, 0]],
             "distance": distance, "angle": "45 deg", "flip": flip, "body": "Block"}),
         );
+        let warning = reply["warning"].as_str().expect("actual dimensions in the command reply");
+        let formatted = |value: f64| {
+            let text = format!("{value:.6}");
+            text.trim_end_matches('0').trim_end_matches('.').to_owned()
+        };
+        for (name, factor, degrees) in [
+            (&wall_names[0], 0.504041439_f64, 26.749997_f64),
+            (&wall_names[1], 1.983963863_f64, 63.250003_f64),
+        ] {
+            let setback = formatted(distance * factor);
+            let angle = formatted(degrees);
+            let member = warning.split("; Shared reference section:").find(|part| part.contains(&format!("wall `{name}`"))).expect(warning);
+            assert!(member.contains(&format!("setback {setback}–{setback} mm")), "{warning}");
+            assert!(member.contains(&format!("angle {angle}–{angle}°")), "{warning}");
+        }
         assert_eq!(chamfer_error(&s), None, "distance {distance}, flip {flip}");
         {
             let state = s.model.state();
