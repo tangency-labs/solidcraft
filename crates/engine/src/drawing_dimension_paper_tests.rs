@@ -32,6 +32,7 @@ fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension 
         first_end: None,
         second_end: None,
         tolerance: None,
+        role: Default::default(),
         last_good: None,
         from_model: None,
     }
@@ -2389,6 +2390,39 @@ fn a_dimensions_text_and_set_spacing_follow_the_text_height() {
     assert!(close(width(&big), 2.0 * width(&small)), "{} vs {}", width(&big), width(&small));
     assert!((width(&small) - measured("40.00")).abs() < 1e-6, "{} vs {}", width(&small), measured("40.00"));
     assert!(close(stack_mm_for(2.0 * TEXT_MM), 2.0 * stack_mm_for(TEXT_MM)));
+}
+
+/// An exact (basic) dimension's number is drawn in a closed box, a little larger than its text and
+/// at the dimension's line width; a normal one has no box.
+#[test]
+fn an_exact_dimension_draws_its_number_in_a_box() {
+    let normal = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
+    let exact = Dimension { role: DimensionRole::Exact, ..normal.clone() };
+    let r = read(&[[0.0, 0.0], [40.0, 0.0]], "40.00");
+    let closed = |on: &OnPaper| -> Vec<Vec<Vec2>> {
+        on.group
+            .items
+            .iter()
+            .filter_map(|i| match i {
+                Item::Stroke { path, closed: true, .. } => {
+                    Some(path.iter().filter_map(|s| if let Seg2::Line { a, .. } = s { Some(*a) } else { None }).collect())
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let plain = laid(&normal, &r, &view_at("1:1")).unwrap();
+    assert!(closed(&plain).is_empty());
+    let on = laid(&exact, &r, &view_at("1:1")).unwrap();
+    let boxes = closed(&on);
+    assert_eq!(boxes.len(), 1, "{boxes:?}");
+    let around = &on.layout.text_boxes[0];
+    assert_eq!(boxes[0].as_slice(), around.as_slice(), "the box is the text's box");
+    let width = |corners: &[Vec2; 4]| corners[0].dist(corners[1]);
+    assert!(width(around) > width(&plain.layout.text_boxes[0]), "{around:?} wider than {:?}", plain.layout.text_boxes[0]);
+    let mut scene = Scene::new(Vec2::new(420.0, 297.0), vec![on.group]);
+    scene.add_fonts(on.fonts);
+    scene.validate().unwrap();
 }
 
 /// Linear extension lines for edge-on circular rims start `SIZES.gap` past the outer rim endpoint
