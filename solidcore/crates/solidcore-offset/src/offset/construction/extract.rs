@@ -422,7 +422,7 @@ pub fn construct_offset_solid(
     k.check_cancelled(OP)?;
     let raw = build_raw_offset_surface(k, source_brep, spec, &options.mitre)?;
     let source_opt = match spec {
-        OffsetSpec::Thicken { .. } => None,
+        OffsetSpec::Thicken { .. } | OffsetSpec::ThickenEach { .. } => None,
         OffsetSpec::Shell { .. } | OffsetSpec::SolidOffset { .. } | OffsetSpec::PerFace { .. } => {
             Some(&*source_brep)
         }

@@ -720,12 +720,20 @@ fn call_with_copy(
         // the sharp edges they share.
         "offset_sheet" | "offset_sheet_joined" => {
             let s = copy_for_edit(&first()?)?;
-            let d = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
+            let d = p["distance"].as_f64();
+            // a joined offset of faces at distances of their own (#34044) records `distances`,
+            // one per face in the body's face order
+            let each: Option<Vec<f64>> = p["distances"].as_array().map(|a| a.iter().filter_map(Value::as_f64).collect());
             let closed = solidcore_ops::Contract::Closed;
             let r = if op == "offset_sheet" {
-                offset::offset_sheet_with(&s.body, d, closed)
+                offset::offset_sheet_with(&s.body, d.ok_or_else(|| bad("distance"))?, closed)
             } else {
-                offset::offset_sheet_joined(&s.body, d, closed)
+                let distances = match (each, d) {
+                    (Some(each), _) => each,
+                    (None, Some(d)) => vec![d],
+                    (None, None) => return Err(bad("distance")),
+                };
+                offset::offset_sheet_joined(&s.body, &distances, closed)
             };
             in_place(Slot { order: None, ..s }, r)
         }

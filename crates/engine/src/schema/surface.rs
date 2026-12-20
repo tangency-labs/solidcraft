@@ -262,8 +262,9 @@ pub struct OffsetParams {
     /// The body the faces are on, by name. Default: the body at the points.
     #[serde(default)]
     pub body: Option<String>,
-    /// How far, along the faces' normals; negative: against them; 0 copies the faces.
-    pub distance: LengthExpr,
+    /// How far, along the faces' normals; negative: against them; 0 copies the faces. A list
+    /// gives each point of `faces` its own distance, in its order (#34044).
+    pub distance: OffsetDistance,
     /// True: each point picks its face's whole chain of smoothly joined faces. Default: false.
     #[serde(default)]
     pub chain: Option<bool>,
@@ -284,6 +285,52 @@ pub struct OffsetParams {
     pub corners: Option<OffsetCornersParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Surface Offset's `distance`: one length for every face, or a list of them, one per point of
+/// `faces` in its order (#34044), each read as the handler reads it. Whether the list is as long
+/// as `faces` is the handler's to check.
+#[derive(Clone, Debug, PartialEq)]
+pub enum OffsetDistance {
+    /// One distance for every face.
+    One(LengthExpr),
+    /// Each pick's own.
+    Each(Vec<LengthExpr>),
+}
+
+impl<'de> Deserialize<'de> for OffsetDistance {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            Value::Array(list) if list.is_empty() || list.len() > MAX_PICKS => {
+                Err(D::Error::custom(whole("`distance` lists one distance per point of `faces`")))
+            }
+            Value::Array(list) => list
+                .into_iter()
+                .map(|v| LengthExpr::deserialize(v).map_err(D::Error::custom))
+                .collect::<Result<Vec<_>, _>>()
+                .map(OffsetDistance::Each),
+            v => LengthExpr::deserialize(v).map(OffsetDistance::One).map_err(D::Error::custom),
+        }
+    }
+}
+
+impl JsonSchema for OffsetDistance {
+    fn schema_name() -> Cow<'static, str> {
+        "OffsetDistance".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let one = generator.subschema_for::<LengthExpr>();
+        json_schema!({
+            "description": "How far each face moves along its normal: one length for every face, or a list, one per point of `faces` in its order.",
+            "anyOf": [
+                one,
+                {"type": "array", "items": one, "minItems": 1, "maxItems": MAX_PICKS}
+            ]
+        })
+    }
 }
 
 /// Surface Offset's `corners`.

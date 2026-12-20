@@ -179,11 +179,27 @@ fn face_displacements(
                     resolution: 0.0,
                 }));
             }
-            let d_min = d1.min(*d2);
-            let d_max = d1.max(*d2);
             for &f in faces {
-                entries.push((f, SheetSide::Forward, d_max));
-                entries.push((f, SheetSide::Reversed, d_min));
+                push_thickened(&mut entries, f, *d1, *d2);
+            }
+            Ok((entries, true))
+        }
+        // Each face from `0` to its own displacement: per face, the entries
+        // `Thicken { d1: 0, d2: to[f] }` gives it (#34044).
+        OffsetSpec::ThickenEach { to } => {
+            for &f in faces {
+                let d = to.get(&f).copied().ok_or_else(|| {
+                    failed(OffsetFailure::Defect {
+                        why: "a per-face thicken lists no displacement for a face of the body",
+                    })
+                })?;
+                if !d.is_finite() {
+                    return Err(failed(OffsetFailure::DistanceUnresolved {
+                        distance: d,
+                        resolution: 0.0,
+                    }));
+                }
+                push_thickened(&mut entries, f, 0.0, d);
             }
             Ok((entries, true))
         }
@@ -213,6 +229,13 @@ fn face_displacements(
             Ok((entries, false))
         }
     }
+}
+
+/// The two sheets of face `f` thickened between `d1` and `d2`: the `max` side `Forward`, the
+/// `min` side `Reversed`.
+fn push_thickened(entries: &mut Vec<DisplacementEntry>, f: FaceId, d1: f64, d2: f64) {
+    entries.push((f, SheetSide::Forward, d1.max(d2)));
+    entries.push((f, SheetSide::Reversed, d1.min(d2)));
 }
 
 /// Refuses outward offsets of a ring torus (`r_major > tol`) whose minor radius reaches

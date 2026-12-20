@@ -424,10 +424,11 @@ fn every_entry_point_answers() {
     says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
     says("offset_sheet", sheet.offset_sheet(1.0));
-    says("offset_sheet_joined", sheet.offset_sheet_joined(1.0));
-    assert!(sheet.offset_sheet_joined(f64::NAN).is_err());
-    says("turns_sharply", sheet.turns_sharply(1.0));
-    assert!(sheet.turns_sharply(f64::NAN).is_err());
+    says("offset_sheet_joined", sheet.offset_sheet_joined(&[1.0]));
+    assert!(sheet.offset_sheet_joined(&[f64::NAN]).is_err());
+    assert!(sheet.offset_sheet_joined(&[]).is_err());
+    says("turns_sharply", sheet.turns_sharply(&[1.0]));
+    assert!(sheet.turns_sharply(&[f64::NAN]).is_err());
     says("classify_point", a.classify_point([1.0; 3]));
     says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
     says("mass_properties", a.mass_properties(1e-6));
