@@ -3879,7 +3879,7 @@ mod tests {
                 stays_surface: true,
                 whole_curves: true,
             },
-            Some("Ball".into()),
+            Some("Ball"),
         )
         .unwrap();
         let mut m = Model::new();
