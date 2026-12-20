@@ -1623,7 +1623,8 @@ fn projected_wires(
 /// followed from outside the body, as when the source is out of reach. A curve that runs on past
 /// the face's outline seen along `toward` is cut where it turns there
 /// ([`crate::kernel::projection_folds`]) and each piece judged on its own, so the half of a line
-/// across a whole cylinder that lies behind it is not kept with the half in front.
+/// across a whole cylinder that lies behind it is not kept with the half in front. A curve whose
+/// turns cannot all be found is judged whole.
 fn first_hits(
     target: &crate::ModelBody,
     face: u32,
@@ -1641,7 +1642,12 @@ fn first_hits(
     // and one behind: each piece between the turns is judged on its own.
     let mut pieces = Vec::with_capacity(curves.len());
     for (curve, interval) in curves {
-        let folds = crate::kernel::projection_folds(&curve, interval, dir)?;
+        // Turns that could not all be found leave the curve whole, judged by its middle as a
+        // curve that runs on past no outline is.
+        let folds = crate::kernel::projection_folds(&curve, interval, dir).unwrap_or_else(|why| {
+            log::debug!("Project to Surface: a projected curve is judged whole: {why}");
+            Vec::new()
+        });
         if folds.is_empty() {
             pieces.push((curve, interval));
             continue;

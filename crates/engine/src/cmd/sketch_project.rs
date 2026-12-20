@@ -1760,6 +1760,17 @@ pub(super) fn relink<T>(
     })
 }
 
+/// Whether `e`, a Project to Surface link's refusal, says the curve misses the face: the
+/// projection found no curve on it (SMLib's empty answer, `curves_error`'s `Empty` in
+/// kernel-solidcore), or every piece it found lies behind the side the projection meets first
+/// (the link's "projects to nothing"). `one_link` gives its refusals as words, so the words are
+/// read; any other refusal is not a miss.
+fn misses_the_face(e: &EngineError) -> bool {
+    const MISSES: [&str; 2] = ["no curve on the face", "projects to nothing on this sketch plane"];
+    let said = e.to_string();
+    MISSES.iter().any(|m| said.contains(m))
+}
+
 fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.project_to_surface";
     let at = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "`face` must be a point [x,y,z] on the target face"))?;
@@ -1789,17 +1800,20 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     // A curve that misses the face (it lies beside it, seen along the direction) is left out and
     // named, so the curves that do land are still projected: a logo wider than the face, or a
     // rectangle whose sides run past it. Only when none lands is the command refused, with the
-    // first curve's reason.
+    // first curve's reason. Any other failure (a lost face, a projection that failed on a curve
+    // that does land) refuses the command with its own reason: a curve is never dropped as a miss
+    // when it did not miss.
     let mut out = Vec::new();
     let mut skipped = Vec::new();
     let mut first_error = None;
     for (sketch, curve) in sources {
         match one_link(s, cmd, LinkKind::Project, LinkSource::OnSurface { sketch, curve: curve.clone(), body: body.clone(), at, direction }) {
             Ok(made) => out.push(made),
-            Err(e) => {
+            Err(e) if misses_the_face(&e) => {
                 skipped.push(SkippedCurve { sketch, curve, reason: e.to_string() });
                 first_error.get_or_insert(e);
             }
+            Err(e) => return Err(e),
         }
     }
     if out.is_empty()

@@ -113,7 +113,9 @@ pub fn folds_along(curve: &CurveEval, [a, b]: [f64; 2], direction: Vec3) -> Opti
 /// along `dirs[0]` and along `dirs[1]` ([`folds_along`]): where each changes sign, isolated on
 /// the Bernstein coefficients of the span's Bézier piece. A part whose coefficients all lie
 /// within rounding of the products they are computed from ([`ROUNDING`]) is taken as none on
-/// that piece. `None` when a piece has no Bézier form or its roots could not all be isolated.
+/// that piece. Each knot span has its own subdivision budget ([`MAX_SUBDIVISIONS`], shared by
+/// its two parts), so a long fitted curve of many spans is not refused for its length. `None`
+/// when a piece has no Bézier form or its roots could not all be isolated.
 fn spline_turn_roots(
     spline: &EvalCurve,
     [a, b]: [f64; 2],
@@ -133,12 +135,12 @@ fn spline_turn_roots(
     cuts.extend(knots.iter().copied().filter(|k| *k > a && *k < b));
     cuts.push(b);
     cuts.dedup();
-    let mut work = MAX_SUBDIVISIONS;
     for w in cuts.windows(2) {
         let &[s0, s1] = w else { continue };
         if !(s0 < s1) {
             continue;
         }
+        let mut work = MAX_SUBDIVISIONS;
         let poles = spline.bezier(s0, s1)?;
         let weights: Vec<f64> = poles.iter().map(|(p, _)| p[3]).collect();
         for e in dirs {
