@@ -1541,8 +1541,10 @@ fn power_basis(ctrl: &[f64]) -> Poly {
         .collect()
 }
 
-/// A Bézier, a conic or a rational piece as polynomials in its own parameter: its point is
-/// (x, y) / w, w being 1 but for a conic or a rational piece. None for an arc.
+/// A Bézier or a conic as polynomials in its own parameter: its point is (x, y) / w, w being 1
+/// but for a conic. None for an arc, and for a rational piece, whose crossings and nearness
+/// `cad_geom::rational_piece` reads in its Bernstein form (weights far apart in size cancel in
+/// the power basis, #34064).
 fn rational(s: &Seg2) -> Option<[Poly; 3]> {
     let (pts, weights): (Vec<Vec2>, Vec<f64>) = match *s {
         Seg2::Line { a, b } => (vec![a, b], vec![1.0; 2]),
@@ -1553,28 +1555,19 @@ fn rational(s: &Seg2) -> Option<[Poly; 3]> {
             let k = pts.len();
             (pts, vec![1.0; k])
         }
-        Seg2::Rational { n, p, w } => {
-            let k = usize::from(n) + 1;
-            (p.iter().take(k).copied().collect(), w.iter().take(k).copied().collect())
-        }
-        Seg2::Arc { .. } => return None,
+        Seg2::Rational { .. } | Seg2::Arc { .. } => return None,
     };
     let weighted = |f: fn(&Vec2) -> f64| power_basis(&pts.iter().zip(&weights).map(|(p, w)| f(p) * w).collect::<Vec<f64>>());
     Some([weighted(|p| p.x), weighted(|p| p.y), power_basis(&weights)])
 }
 
-/// The point of `curve` (see [`rational`]) at `t`, its ends exactly those of `s`. A rational
-/// piece's from its own (homogeneous de Casteljau) evaluation: its power basis loses the point
-/// where weights far apart in size cancel (#34064).
+/// The point of `curve` (see [`rational`]) at `t`, its ends exactly those of `s`.
 fn curve_at(s: &Seg2, [x, y, w]: &[Poly; 3], t: f64) -> Vec2 {
     if t <= 0.0 {
         return s.start();
     }
     if t >= 1.0 {
         return s.end();
-    }
-    if let Seg2::Rational { .. } = s {
-        return s.point_at(t);
     }
     let k = eval(w, t);
     Vec2::new(eval(x, t) / k, eval(y, t) / k)
@@ -2857,11 +2850,12 @@ mod tests {
     use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
     use solidcraft_geom::prelude::*;
 
-    use super::{Left, curve_at, holds, left, line_near, loop_box_in, pick_largest, rational, ray_crossings, reaches, seg_box};
+    use super::{Left, holds, left, line_near, loop_box_in, pick_largest, rational, ray_crossings, reaches, seg_box};
 
     /// #34064: the review's degree-9 piece, controls (i, i² mod 7) and weights 10⁶ then 10⁻⁶ for
-    /// the rest, is read at t = 0.99 where its Bernstein sum Σ B_i w_i p_i / Σ B_i w_i puts it
-    /// (8.909991, 3.737196), not where its power basis did (9.07, 3.81).
+    /// the rest, has no power basis here (which put it at (9.07, 3.81) at t = 0.99): the piece is
+    /// read at t = 0.99 where its Bernstein sum Σ B_i w_i p_i / Σ B_i w_i puts it,
+    /// (8.909991, 3.737196).
     #[test]
     fn a_rational_piece_is_read_where_its_bernstein_sum_is() {
         let (mut p, mut w) = ([Vec2::ZERO; cad_values::MAX_BEZIER_CTRL], [1e-6; cad_values::MAX_BEZIER_CTRL]);
@@ -2879,7 +2873,8 @@ mod tests {
             den += b;
         }
         let want = num * (1.0 / den);
-        let got = curve_at(&s, &rational(&s).unwrap(), t);
+        assert!(rational(&s).is_none());
+        let got = s.point_at(t);
         assert!(got.dist(want) < 1e-9 && got.dist(Vec2::new(8.909991, 3.737196)) < 1e-6, "{got:?} {want:?}");
     }
 

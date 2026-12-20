@@ -43,16 +43,21 @@ fn bezier_spans(knots: &[f64], c: &[HPoint], d: usize, (lo, hi): (f64, f64)) -> 
     Some(spans)
 }
 
-/// How far a span raised in degree may miss its lower-degree form and still be read as it,
-/// relative to the span's largest coordinate (its largest weight for the weights). Raising a
-/// degree and inserting knots round at about 1e-16 of it (4e-16 on T-4688's projected
-/// rims, conics the kernel raised to cubics); a span truly of its degree misses by far more.
+/// How far a span raised in degree may miss its lower-degree form and still be read as it, per
+/// control point: relative to that point's own weight (times the span's largest plane coordinate
+/// for x, y and z). Raising a degree and inserting knots are convex combinations of homogeneous
+/// points with positive weights, so each point's rounding is about 1e-16 of its own weight (times
+/// that size): 4e-16 on T-4688's projected rims, conics the kernel raised to cubics. A miss
+/// within this moves the point it is read as by at most twice this of the span's size, however
+/// small its weight (#34064: a miss of 2·10⁻¹² against a whole span's weight 1 moved an end
+/// of weight 2·10⁻¹² by 1); a span truly of its degree misses by far more.
 const RAISED_ROUNDOFF: f64 = 1e-12;
 
 /// The homogeneous Bézier `span` of degree `n` as the one of degree `n - 1` it was raised from
 /// (`P_i = i/n Q_(i-1) + (1 - i/n) Q_i`), when it is one to within [`RAISED_ROUNDOFF`]: the
 /// lower points solved from the first `n` and the raised curve checked against every point,
-/// the last too. `None` for a span below degree two or not raised from a lower degree.
+/// the last too. `None` for a span below degree two, a weight that is not positive, or a span
+/// not raised from a lower degree.
 fn lowered_exactly(span: &[HPoint]) -> Option<Vec<HPoint>> {
     let n = span.len().checked_sub(1)?;
     if n < 2 {
@@ -66,14 +71,19 @@ fn lowered_exactly(span: &[HPoint]) -> Option<Vec<HPoint>> {
         q.push((*span.get(i)? * nf - prev * fi) * (1.0 / (nf - fi)));
     }
     let size = |p: &HPoint| p.x.abs().max(p.y.abs()).max(p.z.abs());
-    let scale = span.iter().map(size).fold(0.0, f64::max);
-    let weights = span.iter().map(|p| p.w.abs()).fold(0.0, f64::max);
+    let mut scale = 0.0_f64;
+    for p in span {
+        if !(p.w > 0.0 && p.w.is_finite()) {
+            return None;
+        }
+        scale = scale.max(size(p) / p.w);
+    }
     for (i, p) in span.iter().enumerate() {
         let fi = i as f64;
         let left = if i == 0 { HPoint::ZERO } else { *q.get(i - 1)? * (fi / nf) };
         let right = if i == n { HPoint::ZERO } else { *q.get(i)? * (1.0 - fi / nf) };
         let miss = left + right - *p;
-        if !(size(&miss) <= RAISED_ROUNDOFF * scale && miss.w.abs() <= RAISED_ROUNDOFF * weights) {
+        if !(size(&miss) <= RAISED_ROUNDOFF * scale * p.w && miss.w.abs() <= RAISED_ROUNDOFF * p.w) {
             return None;
         }
     }
@@ -166,19 +176,25 @@ impl Nurbs {
         self.check(points.len(), degree).ok()?;
         let (lo, hi) = self.domain(points.len(), usize::from(degree))?;
         let knots = self.knots.iter().map(|t| (t - lo) / (hi - lo)).collect();
-        // the spline's weights on the scale `weight_scale` gives the homogeneous points
-        let scale = weight_scale(&self.weights) / self.weights.iter().copied().fold(0.0, f64::max);
-        if !(scale > 0.0 && scale.is_finite()) {
+        // The spline's weights on the scale `weight_scale` gives the homogeneous points: each over
+        // the largest first, then times that scale, so weights below the least normal number
+        // (10⁻³¹⁰, a ratio of 2) don't overflow the factor taking them there; as given where
+        // they need no scale.
+        let (top, scale) = (self.weights.iter().copied().fold(0.0, f64::max), weight_scale(&self.weights));
+        if !(top > 0.0 && top.is_finite() && scale > 0.0 && scale.is_finite()) {
             return None;
         }
-        let homogeneous = points
+        let homogeneous: Vec<[f64; 4]> = points
             .iter()
             .zip(&self.weights)
             .map(|(p, w)| {
-                let w = w * scale;
+                let w = if scale == top { *w } else { w / top * scale };
                 [p.x * w, p.y * w, 0.0, w]
             })
             .collect();
+        if !homogeneous.iter().flatten().all(|x| x.is_finite()) {
+            return None;
+        }
         Some(solidcraft_kernel::api::record::brep::Curve::RationalSpline { knots, homogeneous })
     }
 
@@ -279,6 +295,11 @@ impl Nurbs {
                         Some(lower) => h = lower,
                         None => return rational_piece(span, scale),
                     }
+                }
+                // The conic ends on the span's own last point: the check above holds the lowered
+                // one within rounding of it, and the next span starts on it exactly.
+                if let (Some(last), Some(end)) = (h.last_mut(), span.last()) {
+                    *last = *end;
                 }
                 let [a, apex, b] = h.as_slice() else { return None };
                 let w = apex.w / (a.w * b.w).sqrt();

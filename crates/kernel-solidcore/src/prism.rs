@@ -589,6 +589,26 @@ mod planar_tests {
             assert!((result[0].area() - a.area() - b.area()).abs() < 1e-6);
         }
     }
+    /// #34064 (review): a rational cubic of weights 10⁻⁵, 10⁵, 10⁵, 10⁻⁵ (a ratio of 10¹⁰, within
+    /// the 10⁻⁹…10⁹ the input check takes) over (0, 0), (10, 10), (20, 10), (30, 0), closed by its
+    /// chord, extrudes 10: its sheet read back carries the weights over the largest (10⁻¹⁰ at the
+    /// ends, which the kernel refused as a non-finite profile) unless scaled back into range. The
+    /// solid's volume is 10 times the region's area.
+    #[test]
+    fn a_rational_piece_of_weights_far_apart_extrudes() {
+        let (mut p, mut w) = ([Vec2::ZERO; solidcore_record::MAX_BEZIER_DEGREE + 1], [0.0; solidcore_record::MAX_BEZIER_DEGREE + 1]);
+        p[..4].copy_from_slice(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(20.0, 10.0), Vec2::new(30.0, 0.0)]);
+        w[..4].copy_from_slice(&[1e-5, 1e5, 1e5, 1e-5]);
+        let region = Region2 {
+            outer: Loop2 { segs: vec![Seg2::Rational { n: 3, p, w }, Seg2::Line { a: Vec2::new(30.0, 0.0), b: Vec2::ZERO }] },
+            holes: vec![],
+        };
+        let area = region.area().abs();
+        assert!(area > 100.0, "{area}");
+        let body = extrude_planar_regions(&Plane::XY, std::slice::from_ref(&region), 0.0, 10.0).unwrap();
+        let volume = crate::measure(&body).unwrap().volume;
+        assert!((volume - 10.0 * area).abs() < 1e-6 * area, "{volume} for {area} mm² extruded 10 mm");
+    }
     #[test]
     fn a_ledge_shorter_than_the_record_tolerance_reads_back_as_one_region() {
         // A plate with a ledge 0.0001 tall along part of its lower edge: SMLib's record holds a

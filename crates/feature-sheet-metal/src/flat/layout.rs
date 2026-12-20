@@ -393,11 +393,12 @@ fn square_to(s: &Seg2, way: Vec2) -> Vec<f64> {
             roots(&steps(pts.as_slice()), size(pts.as_slice()))
         }
         // The slope's numerator A'W - AW' of A / W, A = Σ w_i (p_i - p_0)·way B_i, W = Σ w_i B_i
-        // (measured from p_0, which leaves the slope as it was).
-        Seg2::Rational { n, p, w } => {
-            let (c, terms) = cad_geom::rational_piece::slope_along(n, &p, &w, way);
-            roots(&c, 4.0 * terms.max(size(p.get(..=usize::from(n)).unwrap_or(&p))))
-        }
+        // (measured from p_0, which leaves the slope as it was), its roots read on the signs of
+        // its coefficients alone (no rounding floor): weights far apart leave coefficients far
+        // below the size of the terms some others cancel from, and a floor set by that size took
+        // a whole bump for a constant (#34064). A root rounding adds is a point of the curve
+        // too, which can't reach past it; `roots` bounds the halvings.
+        Seg2::Rational { n, p, w } => roots(&cad_geom::rational_piece::slope_along(n, &p, &w, way).0, 0.0),
         Seg2::Conic { a, apex, b, w } => {
             // In powers of t, measured from `a` (which moves N by a constant times D, and leaves
             // N/D's rate as it was): N = 2 w q₁ t + (q₂ − 2 w q₁) t²,
@@ -2317,6 +2318,38 @@ mod tests {
     use crate::flat::{Panel, Rigid2, Sheet};
     use cad_values::Vec2;
     use cad_values::{Loop2, Region2, Seg2};
+
+    /// #34064 (review): the bump (493, 0), (497, 2), (497, 4), (493, 6) with weights 2·10⁻⁶, 10⁶,
+    /// 10⁶, 2·10⁻⁶ turns back along x half way, by its symmetry, at `x = 493 + Σ B_i w_i (x_i −
+    /// 493) / Σ B_i w_i = 493 + 3·10⁶ / (7.5·10⁵ + 5·10⁻⁷)`, within 3·10⁻¹² of 497. Over the
+    /// largest weight its slope's coefficients are 2.4·10⁻¹¹, 1.2·10⁻¹¹, 0, −1.2·10⁻¹¹,
+    /// −2.4·10⁻¹¹, all under the floor the controls' size set (about 5.6·10⁻¹¹), which read it as
+    /// constant and gave only its ends: a band holding the bump reached x = 493, not 497. On the
+    /// 493 × 60 panel with this bump on its right side, the band from −4 to 2 across (y −2..4)
+    /// holds that turn (y = 3 there by the symmetry) and reaches 0 to 497 along.
+    #[test]
+    fn a_bump_of_weights_far_apart_turns_half_way() {
+        let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+        p[..4].copy_from_slice(&[Vec2::new(493.0, 0.0), Vec2::new(497.0, 2.0), Vec2::new(497.0, 4.0), Vec2::new(493.0, 6.0)]);
+        let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+        w[..4].copy_from_slice(&[2e-6, 1e6, 1e6, 2e-6]);
+        let bump = Seg2::Rational { n: 3, p, w };
+        let ts = square_to(&bump, Vec2::new(1.0, 0.0));
+        let half = ts.iter().find(|t| (*t - 0.5).abs() < 1e-9).unwrap_or_else(|| panic!("{ts:?}"));
+        assert!(bump.point_at(*half).dist(Vec2::new(497.0, 3.0)) < 1e-9, "{:?}", bump.point_at(*half));
+        let segs = vec![
+            Seg2::Line { a: Vec2::ZERO, b: Vec2::new(493.0, 0.0) },
+            bump,
+            Seg2::Line { a: Vec2::new(493.0, 6.0), b: Vec2::new(493.0, 60.0) },
+            Seg2::Line { a: Vec2::new(493.0, 60.0), b: Vec2::new(0.0, 60.0) },
+            Seg2::Line { a: Vec2::new(0.0, 60.0), b: Vec2::ZERO },
+        ];
+        let region = Region2 { outer: Loop2 { segs }, holes: Vec::new() };
+        let sheet = Sheet { panels: vec![Panel { region, ..Panel::default() }], ..Sheet::default() };
+        let frame = JointFrame { origin: Vec2::ZERO, along: Vec2::X, toward_b: Vec2::new(0.0, -1.0) };
+        let whole = band_extent(&sheet, 0, &Rigid2::IDENTITY, &frame, -4.0, 6.0);
+        assert!(whole.as_ref().is_ok_and(|e| e.is_some_and(|(lo, hi)| lo.abs() < 1e-12 && (hi - 497.0).abs() < 1e-9)), "{whole:?}");
+    }
 
     /// #34064: a rational bump, controls (93, 0), (97, 2), (97, 4), (93, 6), turns back along x
     /// half way (t = 1/2 by its symmetry, x = 96.43) with weights 1, 2, 2, 1 at any common

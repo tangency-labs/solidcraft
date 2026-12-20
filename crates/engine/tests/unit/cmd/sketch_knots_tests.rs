@@ -276,7 +276,9 @@ fn a_weighted_cubic_extrudes_to_a_rational_face_with_its_weights() {
     assert!((du, dv) == (3, 1) || (du, dv) == (1, 3), "degrees {du}, {dv}");
     let grid = |key: &str| -> Vec<Vec<Value>> { net[key].as_array().unwrap().iter().map(|r| r.as_array().unwrap().clone()).collect() };
     let (cps, ws) = (grid("control_points"), grid("weights"));
-    // The curve's run of points and weights at each of the two ends across it.
+    // The curve's run of points and weights at each of the two ends across it, one at z = 0 and
+    // the other at z = 10.
+    let mut heights = Vec::new();
     for side in 0..2 {
         let run_of = |g: &Vec<Vec<Value>>| -> Vec<Value> { if along_u { g.iter().map(|r| r[side].clone()).collect() } else { g[side].clone() } };
         let (pts, wts) = (run_of(&cps), run_of(&ws));
@@ -292,7 +294,10 @@ fn a_weighted_cubic_extrudes_to_a_rational_face_with_its_weights() {
             assert!((q[0] - want[0]).abs() < 1e-9 && (q[1] - want[1]).abs() < 1e-9, "{xyz:?}");
             assert!((q[2] - xyz[0][2]).abs() < 1e-9 && (q[2].abs() < 1e-9 || (q[2] - 10.0).abs() < 1e-9), "{xyz:?}");
         }
+        heights.push(xyz[0][2]);
     }
+    heights.sort_by(f64::total_cmp);
+    assert!(heights[0].abs() < 1e-9 && (heights[1] - 10.0).abs() < 1e-9, "rows at z {heights:?}");
 }
 
 /// The issue's rational cubic closed by its chord along y = 0 and extruded 10 is a solid of
@@ -372,5 +377,97 @@ fn trimming_a_weighted_cubic_keeps_its_rational_and_conic_spans() {
         assert!(on_source(q) < 1e-3, "{q:?}");
         let r = pieces[1].point_at(f64::from(i) / 8.0) - c;
         assert!(((r.x / 5.0).det_powi(2) + (r.y / 2.0).det_powi(2) - 1.0).abs() < 1e-12, "{r:?}");
+    }
+}
+
+/// The spline curves of the sketch, in order: their exact pieces.
+fn spline_pieces(sk: &Sketch) -> Vec<Vec<solidcraft_kernel::api::record::Seg2>> {
+    (0..sk.curves.len()).filter(|i| matches!(sk.curves[*i].kind, CurveKind::Spline { .. })).map(|i| sk.exact_pieces(i)).collect()
+}
+
+/// #34064 (review): breaking a weighted cubic of 170 points (simple knots, so 167 spans, each a
+/// rational cubic) inside its first span keeps two splines on the source's own knots and
+/// weights. Joined span by span, at knots three times over, the longer one took 1 + 167 · 3 =
+/// 502 control points, past the 500 a spline may have, and the break was refused.
+#[test]
+fn breaking_a_long_weighted_cubic_near_its_start_keeps_both_pieces() {
+    let points: Vec<[f64; 2]> = (0..170).map(|i| [f64::from(i), if i % 2 == 0 { 0.0 } else { 3.0 }]).collect();
+    let weights: Vec<f64> = (0..170).map(|i| 1.0 + f64::from(i % 3)).collect();
+    let mut knots = vec![0.0; 4];
+    knots.extend((1..=166).map(f64::from));
+    knots.extend([167.0; 4]);
+    let mut s = new_sketch();
+    run(&mut s, KNOTS_CMD, json!({"points": points, "degree": 3, "knots": knots, "weights": weights}));
+    let before = sketch(&s);
+    let ci = spline_index(&before);
+    let id = before.curves[ci].id.clone();
+    let source = before.exact_pieces(ci);
+    assert_eq!(source.len(), 167);
+    let at = source[0].point_at(0.5);
+    run(&mut s, "sketch.break", json!({"curve": id, "points": [[at.x, at.y]]}));
+    let pieces = spline_pieces(&sketch(&s));
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    let (first, rest) = (&pieces[0], &pieces[1]);
+    let (start, end) = (source[0].start(), source[166].end());
+    let ends = |p: &[solidcraft_kernel::api::record::Seg2]| (p[0].start(), p[p.len() - 1].end());
+    let (a, b) = (ends(first), ends(rest));
+    // The break point is placed on the spline's record to its 1e-9 projection tolerance.
+    let near = |p: Vec2, q: Vec2| p.dist(q) < 1e-8;
+    assert!(
+        (near(a.0, start) && near(a.1, at) && near(b.0, at) && near(b.1, end))
+            || (near(b.0, start) && near(b.1, at) && near(a.0, at) && near(a.1, end)),
+        "{a:?} {b:?}"
+    );
+}
+
+/// #34064 (review): a weighted cubic of three spans, a rational cubic (weights 1, M, 1, 1), a
+/// conic raised to a cubic (its weights 1, 1, M raised: 1, 1, (2 + M)/3, M) and a rational cubic
+/// (M, 1, 1, 1), M = 10⁷, broken half way along its first span keeps the rest on the source's
+/// own weights, their ratio M. Joined span by span, the conic came with its end weights made 1,
+/// so the last span was scaled by 1/M, a ratio past M²/4, beyond the 10¹² a spline may have,
+/// and the break was refused.
+#[test]
+fn breaking_a_weighted_cubic_beside_a_conic_keeps_its_weight_ratio() {
+    let m = 1e7;
+    let (a, apex, b) = (Vec2::new(15.0, 0.0), Vec2::new(20.0, -8.0), Vec2::new(25.0, 0.0));
+    let h1 = (a + apex * 2.0) * (1.0 / 3.0);
+    let h2 = (apex * 2.0 + b * m) * (1.0 / (2.0 + m));
+    let points = [[0.0, 0.0], [5.0, 8.0], [10.0, 8.0], [a.x, a.y], [h1.x, h1.y], [h2.x, h2.y], [b.x, b.y], [30.0, 8.0], [35.0, 8.0], [40.0, 0.0]];
+    let weights = [1.0, m, 1.0, 1.0, 1.0, (2.0 + m) / 3.0, m, 1.0, 1.0, 1.0];
+    let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 3.0, 3.0, 3.0, 3.0];
+    let mut s = new_sketch();
+    run(&mut s, KNOTS_CMD, json!({"points": points, "degree": 3, "knots": knots, "weights": weights}));
+    let before = sketch(&s);
+    let ci = spline_index(&before);
+    let id = before.curves[ci].id.clone();
+    let source = before.exact_pieces(ci);
+    assert!(
+        matches!(
+            source[..],
+            [
+                solidcraft_kernel::api::record::Seg2::Rational { .. },
+                solidcraft_kernel::api::record::Seg2::Conic { .. },
+                solidcraft_kernel::api::record::Seg2::Rational { .. }
+            ]
+        ),
+        "{source:?}"
+    );
+    let at = source[0].point_at(0.5);
+    run(&mut s, "sketch.break", json!({"curve": id, "points": [[at.x, at.y]]}));
+    let after = sketch(&s);
+    let kept: Vec<usize> = (0..after.curves.len()).filter(|i| matches!(after.curves[*i].kind, CurveKind::Spline { .. })).collect();
+    assert_eq!(kept.len(), 2);
+    for i in kept {
+        let CurveKind::Spline { nurbs, .. } = &after.curves[i].kind else { unreachable!() };
+        let w = nurbs.as_ref().map(|n| n.weights.clone()).unwrap_or_default();
+        let (top, low) = w.iter().fold((0.0_f64, f64::INFINITY), |(t, l), x| (t.max(*x), l.min(*x)));
+        assert!(w.is_empty() || top / low <= m * (1.0 + 1e-9), "weights {w:?}");
+        // The break point is placed on the spline's record to its 1e-9 projection tolerance.
+        let pieces = after.exact_pieces(i);
+        let (start, end) = (pieces[0].start(), pieces[pieces.len() - 1].end());
+        assert!(
+            (start.dist(Vec2::ZERO) < 1e-8 && end.dist(at) < 1e-8) || (start.dist(at) < 1e-8 && end.dist(Vec2::new(40.0, 0.0)) < 1e-8),
+            "{start:?} {end:?}"
+        );
     }
 }

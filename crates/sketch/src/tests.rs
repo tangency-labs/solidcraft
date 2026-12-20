@@ -3065,6 +3065,53 @@ fn a_rational_cubic_raised_from_conics_is_its_conics() {
     }
 }
 
+/// #34064 (review): a span is read as the conic it was raised from only where each of its points
+/// is, against that point's own weight. The first span here, controls (0, 0), (10, 10),
+/// (10, 10), (1, 0) with weights 2·10⁻¹², 1, 1, 2·10⁻¹², misses the conic its first three
+/// points give by 2·10⁻¹² in x at its last point (the lowered `Q₂ = 3 P₂ − 2 Q₁` has x
+/// `30 − 2 · 15 = 0` and weight `3 − 2 · (3 − 2·10⁻¹²) / 2 = 2·10⁻¹²`, P₃ has x 2·10⁻¹²): all of
+/// that point's weight, so read as the conic it ended at (0, 0), not (1, 0). Both spans are
+/// rational cubics, meeting at (1, 0), each piece's point at t the spline's at (k + t) / 2.
+#[test]
+fn a_span_is_its_conic_only_where_each_of_its_points_is() {
+    let ctrl = [v(0.0, 0.0), v(10.0, 10.0), v(10.0, 10.0), v(1.0, 0.0), v(2.0, 2.0), v(3.0, 2.0), v(4.0, 0.0)];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let nurbs = Nurbs { knots, weights: vec![2e-12, 1.0, 1.0, 2e-12, 1.0, 0.5, 1.0] };
+    let pieces = nurbs.segs(&ctrl, 3).unwrap();
+    assert!(matches!(pieces[..], [Seg2::Rational { n: 3, .. }, Seg2::Rational { n: 3, .. }]), "{pieces:?}");
+    assert!(pieces[0].end().dist(v(1.0, 0.0)) < 1e-12 && pieces[1].start().dist(v(1.0, 0.0)) < 1e-12, "{pieces:?}");
+    for (k, piece) in pieces.iter().enumerate() {
+        for i in 0..=8 {
+            let t = f64::from(i) / 8.0;
+            let want = nurbs.point(&ctrl, 3, (k as f64 + t) / 2.0).unwrap();
+            assert!(piece.point_at(t).dist(want) < 1e-9, "{k} {t}: {:?} {want:?}", piece.point_at(t));
+        }
+    }
+}
+
+/// #34064 (review): a spline's record carries its weights as given where they lie within the
+/// kernel's 10⁻⁹…10⁹ (1, 2, 2, 1), and otherwise each over the largest times the scale making the
+/// least and largest reciprocal: for 10⁻³¹⁰, 2·10⁻³¹⁰, 2·10⁻³¹⁰, 10⁻³¹⁰ (subnormal, ratio 2, which
+/// the spline check takes) that is 0.5, 1, 1, 0.5 times √2. The factor `√2 / 2·10⁻³¹⁰` taking
+/// them there in one step overflows, which gave no record. (Subnormals keep about 44 bits, so
+/// the ratio is 2 to about 10⁻¹⁴.)
+#[test]
+fn a_record_keeps_its_weights_or_brings_tiny_ones_into_range() {
+    let ctrl = [v(0.0, 0.0), v(10.0, 10.0), v(20.0, 10.0), v(30.0, 0.0)];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    let r = std::f64::consts::SQRT_2;
+    for (given, want) in [([1.0, 2.0, 2.0, 1.0], [1.0, 2.0, 2.0, 1.0]), ([1e-310, 2e-310, 2e-310, 1e-310], [r / 2.0, r, r, r / 2.0])] {
+        let spline = Nurbs { knots: knots.clone(), weights: given.to_vec() };
+        let Some(solidcraft_kernel::api::record::brep::Curve::RationalSpline { homogeneous, .. }) = spline.rational_record(&ctrl, 3) else {
+            panic!("{given:?}: no record")
+        };
+        for ((h, p), w) in homogeneous.iter().zip(&ctrl).zip(want) {
+            assert!((h[3] - w).abs() <= 1e-12 * w, "{given:?}: {homogeneous:?}");
+            assert!((h[0] - p.x * h[3]).abs() <= 1e-12 * p.x.abs() && (h[1] - p.y * h[3]).abs() <= 1e-12 * p.y.abs(), "{homogeneous:?}");
+        }
+    }
+}
+
 /// #34064: a spline of every degree from 3 with weights 1 has exactly the pieces of the same
 /// spline without weights (the polynomial path, bit for bit); with unequal weights each span is
 /// a rational Bézier of the spline's degree, and a degree-1 weighted spline is its sides.

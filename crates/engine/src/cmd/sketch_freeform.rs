@@ -24,6 +24,14 @@ enum Geometry {
 impl Geometry {
     fn new(sk: &Sketch, ci: usize, cmd: &str) -> Result<Self> {
         if let Some(segs) = sk.exact_segs(ci) {
+            // A weighted spline with a span that is no conic is cut on its own record, as before
+            // its spans had exact rational pieces (#34064): a kept interval is then its source's
+            // knots and weights, not spans joined at triple knots, which could pass the spline
+            // point limit, or the weight ratio where a conic's end weights were made 1.
+            let rational = segs.iter().any(|s| matches!(s, Seg2::Rational { .. }));
+            if let Some(record) = rational.then(|| sketch_rational::record(sk, ci)).flatten() {
+                return Ok(Self::Rational(record));
+            }
             return Ok(Self::Spans(segs));
         }
         if sk.curves.get(ci).is_some_and(|curve| curve.kind.is_freeform()) {

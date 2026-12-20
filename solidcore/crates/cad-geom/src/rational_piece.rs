@@ -139,8 +139,12 @@ pub fn derivatives(
     if !t.is_finite() || order > MAX_ORDER {
         return None;
     }
-    // hd[j] = the j-th derivative of the homogeneous curve at t (zero past the degree).
-    let mut c = homogeneous(n, p, w);
+    // hd[j] = the j-th derivative of the homogeneous curve at t (zero past the degree), the
+    // controls taken about the first: a move leaves every derivative from the first on as it
+    // is, and coordinates far from the origin would cancel in the differences where the weights
+    // lie far apart (#34064).
+    let anchor = p.first().copied().unwrap_or(Vec2::ZERO);
+    let mut c = homogeneous(n, &p.map(|q| q - anchor), w);
     let mut hd = Vec::new();
     for _ in 0..=order {
         if c.is_empty() {
@@ -216,14 +220,14 @@ pub fn polynomial_bounds(p: &[Vec2]) -> [f64; 4] {
 /// Σ w_i B_i`, so Leibniz's rule gives `C^(k) d = N^(k) − Σ_(j=1..k) C(k, j) d^(j) C^(k−j)`;
 /// `|C − a|` is at most the farthest control from `a` (positive weights keep the curve in their
 /// hull), the polynomials' derivatives are bounded by [`polynomial_bounds`], and `d` is at least
-/// the least weight (a convex combination of them). `None` for a weight that is not positive or
-/// lengths that differ.
+/// the least weight (a convex combination of them). `None` for a weight that is not positive and
+/// finite (NaN too) or lengths that differ.
 pub fn derivative_bounds(p: &[Vec2], w: &[f64]) -> Option<[f64; 4]> {
     let a = *p.first()?;
-    let dmin = w.iter().copied().fold(f64::INFINITY, f64::min);
-    if !(dmin > 0.0 && dmin.is_finite()) || p.len() != w.len() {
+    if p.len() != w.len() || !w.iter().all(|k| *k > 0.0 && k.is_finite()) {
         return None;
     }
+    let dmin = w.iter().copied().fold(f64::INFINITY, f64::min);
     let num: Vec<Vec2> = p.iter().zip(w).map(|(q, k)| (*q - a) * *k).collect();
     let den: Vec<Vec2> = w.iter().map(|k| Vec2::new(*k, 0.0)).collect();
     let (nb, db) = (polynomial_bounds(&num), polynomial_bounds(&den));
@@ -1185,5 +1189,36 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// #34064 (review): the cubic over (x, 0), (x + 1, 0), (x, 1), (x + 2, 0) with weights 10⁶,
+    /// 10⁻⁶, 10⁻⁶, 1 leaves its start at `3 (w₁ / w₀) (p₁ − p₀) = (3·10⁻¹², 0)` for every x: a
+    /// move leaves the derivative as it is. Taken about the origin, its homogeneous differences
+    /// at x = 10⁶ cancelled to (0, 0).
+    #[test]
+    fn the_derivative_is_the_same_wherever_the_piece_lies() {
+        for x in [0.0, 1e3, 1e6] {
+            let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+            p[..4].copy_from_slice(&[
+                Vec2::new(x, 0.0),
+                Vec2::new(x + 1.0, 0.0),
+                Vec2::new(x, 1.0),
+                Vec2::new(x + 2.0, 0.0),
+            ]);
+            w[..4].copy_from_slice(&[1e6, 1e-6, 1e-6, 1.0]);
+            let d = derivatives(3, &p, &w, 0.0, 1).unwrap();
+            assert!(
+                (d[0].x - 3e-12).abs() <= 1e-9 * 3e-12 && d[0].y.abs() <= 1e-9 * 3e-12,
+                "{x}: {d:?}"
+            );
+        }
+    }
+
+    /// #34064 (review): a NaN weight gives no bounds (a minimum or maximum would pass over it).
+    #[test]
+    fn derivative_bounds_refuse_a_nan_weight() {
+        assert!(derivative_bounds(&[Vec2::ZERO, Vec2::X], &[1.0, f64::NAN]).is_none());
+        assert!(derivative_bounds(&[Vec2::ZERO, Vec2::X], &[1.0, 0.0]).is_none());
+        assert!(derivative_bounds(&[Vec2::ZERO, Vec2::X], &[1.0, 2.0]).is_some());
     }
 }

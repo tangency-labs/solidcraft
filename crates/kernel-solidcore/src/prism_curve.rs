@@ -500,17 +500,26 @@ fn free_form(spans: &[Vec<H>], a: Vec2, b: Vec2, tol: f64, bend_tol: f64) -> Opt
             }
             Seg2::Conic { a: first, apex: pts[1], b: last, w }
         }
-        // a weighted span of a higher degree: the rational piece of its points and weights (#34064)
+        // A weighted span of a higher degree: the rational piece of its points and weights
+        // (#34064). Read back they are over the largest; where the least lies at or below the
+        // kernel's 10⁻⁹, a common factor (which leaves the curve and its parameter) makes the
+        // least and largest reciprocal, `1/√least`, as a sketch's pieces are scaled: the 10¹²
+        // ratio a span can have here (see `controls`) then lies within 10⁻⁶…10⁶.
         (k, true) if (4..=solidcore_record::MAX_BEZIER_DEGREE + 1).contains(&k) => {
             let n = u8::try_from(k - 1).ok()?;
+            let (top, low) = span.iter().fold((0.0_f64, f64::INFINITY), |(t, l), h| (t.max(h[2]), l.min(h[2])));
+            if !(low > 0.0 && top.is_finite()) {
+                return None;
+            }
+            let scale = if low > 1e-9 && top < 1e9 { 1.0 } else { 1.0 / (top * low).sqrt() };
             let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_DEGREE + 1];
             let mut w = [0.0; solidcore_record::MAX_BEZIER_DEGREE + 1];
             for ((slot, weight), (q, h)) in p.iter_mut().zip(w.iter_mut()).zip(pts.iter().zip(span)) {
-                if !(h[2].is_finite() && h[2] > 0.0) {
-                    return None;
-                }
                 *slot = *q;
-                *weight = h[2];
+                *weight = h[2] * scale;
+            }
+            if !w.iter().take(k).all(|x| x.is_finite() && *x > 1e-9 && *x < 1e9) {
+                return None;
             }
             Seg2::Rational { n, p, w }
         }
@@ -659,6 +668,25 @@ mod tests {
         let [Seg2::Rational { n: 3, p, w }] = got[..] else { panic!("{got:?}") };
         let want = [Vec2::new(0., 0.), Vec2::new(10., 10.), Vec2::new(20., 10.), Vec2::new(30., 0.)];
         assert_eq!((&p[..4], &w[..4]), (&want[..], &[1., 2., 2., 1.][..]));
+    }
+    /// #34064 (review): a span of weights 10⁻⁵, 10⁵, 10⁵, 10⁻⁵ reads back over its largest, 10⁻¹⁰,
+    /// 1, 1, 10⁻¹⁰, under the kernel's 10⁻⁹; its piece carries them times `1/√10⁻¹⁰ = 10⁵`, as
+    /// given, and its points (0, 0), (10, 10), (20, 10), (30, 0). Weights in range stay as read.
+    #[test]
+    fn a_read_back_span_keeps_its_weights_in_the_kernels_range() {
+        let want = [Vec2::new(0., 0.), Vec2::new(10., 10.), Vec2::new(20., 10.), Vec2::new(30., 0.)];
+        let (a, b) = (want[0], want[3]);
+        for (read, given) in [([1e-10, 1., 1., 1e-10], [1e-5, 1e5, 1e5, 1e-5]), ([0.5, 1., 1., 0.5], [0.5, 1., 1., 0.5])] {
+            let span: Vec<H> = want.iter().zip(read).map(|(q, w)| [q.x * w, q.y * w, w]).collect();
+            let got = free_form(&[span], a, b, 1e-9, 1e-9).unwrap();
+            let [Seg2::Rational { n: 3, p, w }] = got[..] else { panic!("{got:?}") };
+            for (got, want) in w.iter().zip(given) {
+                assert!((got - want).abs() <= 1e-12 * want, "{w:?}");
+            }
+            for (got, want) in p.iter().zip(want) {
+                assert!(got.dist(want) <= 1e-9, "{p:?}");
+            }
+        }
     }
     fn bezier_knots(degree: usize) -> Vec<f64> {
         std::iter::repeat_n(0., degree + 1).chain(std::iter::repeat_n(1., degree + 1)).collect()
