@@ -22,9 +22,10 @@
 //!
 //! Plain maths on points, with no kernel.
 use super::{
-    Chain, JOIN_TOLERANCE, MAX_LAYERS, MAX_SEGMENTS, Measured, Path, ProfileCage, REPEAT, Refused,
-    Section, closed_chain, length, outlined, shares, spans, stack,
+    Chain, JOIN_TOLERANCE, MAX_LAYERS, MAX_SEGMENTS, Path, ProfileCage, REPEAT, Refused, Section,
+    closed_chain, length, outlined, shares, spans, stack,
 };
+use crate::polyline::Measured;
 use crate::prelude::*;
 use crate::ring::Ring;
 use cad_values::Vec3;
@@ -202,7 +203,7 @@ fn restarted(span: &[Vec3], start: f64) -> Vec<Vec3> {
         return span.to_vec();
     };
     // The points beyond the start, then those up to it. The last point is the first again.
-    let ahead = measured.marks.partition_point(|mark| *mark <= start);
+    let ahead = measured.marks().partition_point(|mark| *mark <= start);
     let once = span.len().saturating_sub(1);
     let beyond = span.iter().take(once).skip(ahead);
     let up_to = span.iter().take(ahead.min(once));

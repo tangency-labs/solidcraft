@@ -4,10 +4,30 @@
 use super::pipe_network::{Chain, PathEdge};
 use super::profile_cage::{self, MAX_CAGE_FACES};
 use super::{Cage, Result, bad};
-use cad_geom::cage_profile::{self, Piece, Refused, Turn};
+use cad_geom::cage_profile::{self, Piece, Refused, TipCells, Turn};
 use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+/// How the cells beside a pointed tip are laid out for a Form, which is finished to 0.01 mm
+/// and whose body is checked to 0.000005 mm. Lengths in mm.
+///
+/// `lean`: half of the 0.01 mm to which a Form is finished.
+///
+/// `coarse_depth`: the cells of 32 segments around a full turn.
+///
+/// `fine_cell`: finishing a deeper grid with longer cells left its CAD faces 0.00001 to 0.0001
+/// off their edges, and the check of the body refuses more than 0.000005; shorter cells leave
+/// less. Measured on nine cones of 3 to 63 degrees half angle, a double cone and an ogive, each
+/// two ways round and with 8, 16 and 32 segments along, finished at 0.01 mm: with the cells of
+/// `lean` none of 330 was refused with 8 to 40 segments around the axis, 17 of 64 with 48 and
+/// 15 of 42 with 64; with 0.01, 11 of 56 with 48; with 0.005, 2 of 44 with 48; with 0.0025,
+/// none of 138 with 48 to 72, which with those 330 are 468.
+///
+/// `growth`: doubling keeps the quads beside the grid near enough to square for the CAD fit:
+/// with rings that tripled, 12 of 54 of the same tips were refused with 32 segments around the
+/// axis, and the cone of 3 degrees in 8 of 12 cases with 8 and 16.
+const TIP_CELLS: TipCells = TipCells { lean: 0.005, coarse_depth: 4, fine_cell: 0.0025, growth: 2.0 };
 
 /// How a profile is turned about its axis.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -24,8 +44,8 @@ pub struct RevolveSettings {
     /// meets the axis at both ends. Closed ends raise an odd number by one.
     pub segments: usize,
     /// Segments around the axis, 1 to 256, and at least 3 for a full turn. A profile that meets
-    /// the axis takes the next multiple of 8 for a full turn, and of two for each quarter of a
-    /// partial one. The cage has at most [`MAX_CAGE_FACES`] faces.
+    /// the axis takes the next multiple of 8 for a full turn, and of two for each started quarter
+    /// of a partial one. The cage has at most [`MAX_CAGE_FACES`] faces.
     pub around: usize,
     /// The change of direction in degrees, 1 to 180, above which the profile has a sharp corner,
     /// and above which a profile that leaves the axis makes a pointed tip.
@@ -65,12 +85,8 @@ impl RevolveSettings {
             corner_angle: self.corner_angle,
             caps: self.caps,
             faces: MAX_CAGE_FACES,
+            tips: TIP_CELLS,
         }
-    }
-
-    /// Whether the turn goes once round and closes on itself.
-    pub fn full(&self) -> bool {
-        self.turn(Vec3::ZERO, Vec3::Z).full()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -109,7 +125,7 @@ impl RevolveSettings {
         };
         let paths = profile_cage::paths(edges, chain, pieces, tolerance)?;
         let built = cage_profile::revolved(&paths, toward, &self.turn(origin, direction)).map_err(refusal)?;
-        profile_cage::cage(built.cage)
+        profile_cage::cage(built)
     }
 }
 
@@ -506,7 +522,6 @@ mod tests {
         assert_eq!(serde_json::from_value::<RevolveSettings>(saved).unwrap(), settings);
         let defaults: RevolveSettings = serde_json::from_value(serde_json::json!({})).unwrap();
         assert_eq!(defaults, RevolveSettings { angle: 360.0, symmetric: false, segments: 16, around: 16, corner_angle: 30.0, caps: true });
-        assert!(defaults.full() && !settings.full());
         assert!(serde_json::from_value::<RevolveSettings>(serde_json::json!({"circular": true})).is_err());
     }
 }

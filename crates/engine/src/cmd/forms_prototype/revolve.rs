@@ -508,6 +508,31 @@ mod tests {
     }
 
     #[test]
+    fn form_revolve_in_an_inch_design_reads_a_stated_axis_as_a_revolve_does() {
+        // In a design in inches, the rectangle from 10 to 20 mm beside the vertical of the XZ
+        // plane, 20 mm down it, about the line up Z stated through [-10, 0, 0]. Points are given
+        // in millimetres whatever the design's unit, sketch points and a Revolve's axis origin
+        // alike (a Revolve reads the bare -10 as -10 mm, not -254): a ring 20 to 30 mm round
+        // x = -10, so x -40..20, y -30..30, z -20..0. The Form reads the line as the Revolve
+        // does, in its preview (its controls 15 to 35 mm off that axis, where -254 would put
+        // them 264 to 284 off) and once finished (its body in the Revolve's box).
+        let mut s = Session::default();
+        s.execute("document.units", &json!({"units":"in"})).unwrap();
+        let sketch = sketched(&mut s, "XZ", "Section", &[("sketch.rectangle.two_point", json!({"p0":[10,0],"p1":[20,20]}))]);
+        let axis = json!({"origin":[-10,0,0],"dir":[0,0,1]});
+        s.execute("solid.revolve", &json!({"sketch":sketch,"axis":axis,"body_name":"Solid"})).unwrap();
+        let solid = boxed(&mut s, "Solid", true);
+        assert!(near(solid, [[-40.0, -30.0, -20.0], [20.0, 30.0, 0.0]]), "{solid:?}");
+        s.execute("form.revolve", &json!({"sketch":sketch,"axis":axis,"segments":12})).unwrap();
+        let from_axis = |p: &Vec3| ((p.x + 10.0) * (p.x + 10.0) + p.y * p.y).sqrt();
+        let controls = s.forms_prototype.as_ref().unwrap().control_positions();
+        assert!(controls.iter().all(|p| (15.0..35.0).contains(&from_axis(p))), "{controls:?}");
+        s.execute("form.prototype.commit", &json!({"name":"Ring","tolerance":0.01})).unwrap();
+        let form = boxed(&mut s, "Solid", false);
+        assert!(near(form, solid), "{form:?} {solid:?}");
+    }
+
+    #[test]
     fn form_revolve_in_a_placed_component_takes_its_axis_in_the_world_and_keeps_it_in_the_component() {
         // A 20 mm cube at the origin, a parameter `w` of 0 mm, and the Form's component, which
         // stands 100 mm along X, a quarter turned about Z. The index of the cube's upright edge
@@ -595,6 +620,153 @@ mod tests {
         assert_eq!(saved(&s, feature)["type"], "line");
         let sleeve = boxed(&mut s, "Support", false);
         assert!(near(sleeve, want), "{sleeve:?}");
+    }
+
+    #[test]
+    fn form_revolve_follows_the_line_of_another_sketch_the_construction_axis_or_the_edge_it_turns_about() {
+        // The tube of radius 5 at 15 mm from the origin of the XY plane, about a line along Y at
+        // x = -w: the line `middle` of another sketch, which stands up that sketch's vertical, a
+        // construction axis on that line, and the edge of a block whose end is there on the XY
+        // plane. The ring's volume goes with the way of the tube's centre round the axis: 20 mm
+        // from it with w = 5 mm, and 25 mm, 25 / 20 of that, with w = 10 mm. Its widest circle,
+        // of radius w + 20, reaches out to x = 20 either way, back to x = -2w - 20, and as far to
+        // each side of the XY plane as its radius.
+        let ring = |w: f64| [[-2.0 * w - 20.0, -5.0, -w - 20.0], [20.0, 5.0, w + 20.0]];
+        for through in ["line", "construction axis", "edge"] {
+            let mut s = Session::default();
+            s.execute("parameters.change", &json!({"name":"w","expression":"5 mm"})).unwrap();
+            let tube = sketched(&mut s, "XY", "Tube", &[("sketch.circle.center", json!({"center":[15,0],"radius":5,"id":"rim"}))]);
+            let draw = [
+                ("sketch.line", json!({"points":[[-5,-5],[-5,5]],"ids":["middle"],"construction":true})),
+                ("sketch.constraint.vertical", json!({"line":"middle"})),
+                ("sketch.dimension", json!({"entities":["origin","middle.start"],"type":"horizontal","value":"w"})),
+            ];
+            let centre = sketched(&mut s, "XY", "Centre", &draw);
+            let axis = match through {
+                "line" => json!({"sketch":centre,"curve":"middle"}),
+                "construction axis" => {
+                    s.execute("construct.axis.edge", &json!({"edge":{"sketch":"Centre","curve":"middle"},"name":"Hinge"})).unwrap();
+                    json!("Hinge")
+                }
+                _ => {
+                    let block = json!({"corner":[-40,-10,0],"length":"40 mm - w","width":20,"height":10,"body_name":"Support"});
+                    s.execute("solid.box", &block).unwrap();
+                    json!({"edge":[-5,0,0]})
+                }
+            };
+            s.execute("form.revolve", &json!({"sketch":tube,"axis":axis})).unwrap();
+            let feature = s.execute("form.prototype.commit", &json!({"name":"Ring","tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
+            let volume = |s: &mut Session| {
+                let m = measured(s);
+                m["bodies"].as_array().unwrap().iter().find(|b| b["name"] != "Support").unwrap()["volume_mm3"].as_f64().unwrap()
+            };
+            let at_20 = volume(&mut s);
+            let made = boxed(&mut s, "Support", false);
+            assert!(near(made, ring(5.0)), "{through}: {made:?}");
+            s.execute("parameters.change", &json!({"name":"w","expression":"10 mm"})).unwrap();
+            assert!(s.model.result(feature).unwrap().error.is_none(), "{through}");
+            let at_25 = volume(&mut s);
+            assert!((at_25 / at_20 - 1.25).abs() < 1e-4, "{through}: {at_20} {at_25}");
+            let moved = boxed(&mut s, "Support", false);
+            assert!(near(moved, ring(10.0)), "{through}: {moved:?}");
+        }
+    }
+
+    #[test]
+    fn form_revolve_in_a_component_follows_the_axis_sketch_of_another_as_either_component_moves() {
+        // In the component Axle, the line `middle` up the vertical of a sketch, and in the
+        // component Part, the tube of radius 5 at 15 mm from the origin of Part's XY plane, turned
+        // about that line; both components are placed where the top level is. Part moved 5 mm
+        // along X carries the tube 20 mm from the line, and Axle moved 5 mm back takes the line
+        // 25 mm from it: the ring is 20 / 15 and then 25 / 15 of what it was, and reaches as far
+        // to every side of the line.
+        let mut s = Session::default();
+        let axle = s.execute("component.create", &json!({"name":"Axle","parent":"root","grounded":false})).unwrap();
+        let centre = sketched(&mut s, "XY", "Centre", &[("sketch.line", json!({"points":[[0,-5],[0,5]],"ids":["middle"],"construction":true}))]);
+        let part = s.execute("component.create", &json!({"name":"Part","parent":"root","grounded":false})).unwrap();
+        let tube = sketched(&mut s, "XY", "Tube", &[("sketch.circle.center", json!({"center":[15,0],"radius":5,"id":"rim"}))]);
+        s.execute("form.revolve", &json!({"sketch":tube,"axis":{"sketch":centre,"curve":"middle"}})).unwrap();
+        let feature = s.execute("form.prototype.commit", &json!({"name":"Ring","tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
+        let volume = |s: &mut Session| measured(s)["total"]["volume_mm3"].as_f64().unwrap();
+        let at_15 = volume(&mut s);
+        let around = |s: &mut Session| {
+            let m = measured(s);
+            let body = &m["bodies"][0];
+            ["min", "max"].map(|corner| [0, 1, 2].map(|axis| body["bbox"][corner][axis].as_f64().unwrap()))
+        };
+        assert_eq!(measured(&mut s)["bodies"].as_array().unwrap().len(), 1);
+        assert!(near(around(&mut s), [[-20.0, -5.0, -20.0], [20.0, 5.0, 20.0]]));
+        s.execute("component.activate", &json!({"component":0})).unwrap();
+        for (moved, by, way, line) in [(&part, 5, 20.0, 0.0), (&axle, -5, 25.0, -5.0)] {
+            s.execute("occurrence.move", &json!({"occurrence":moved["occurrence"],"translate":[by,0,0]})).unwrap();
+            assert!(s.model.result(feature).unwrap().error.is_none());
+            let now = volume(&mut s);
+            assert!((now / at_15 - way / 15.0).abs() < 1e-4, "{way}: {at_15} {now}");
+            let ring = around(&mut s);
+            let reach = way + 5.0;
+            assert!(near(ring, [[line - reach, -5.0, -reach], [line + reach, 5.0, reach]]), "{way}: {ring:?}");
+        }
+    }
+
+    #[test]
+    fn form_revolve_about_an_edge_of_a_jointed_component_reads_it_where_the_joint_puts_it() {
+        // The component Arm holds a 20 mm cube at its origin, on a revolute joint about Z there.
+        // The rectangle 10 mm wide about the vertical of the XZ plane, which is down Z, and 20 mm
+        // along it, turned about the cube's upright edge at x = 20, y = 0, is a ring from 15 to
+        // 25 mm round that edge. The joint turned half round takes the edge to x = -20, and the
+        // ring with it. A design evaluated afresh makes the same ring.
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name":"Arm","grounded":false})).unwrap();
+        s.execute("solid.box", &json!({"length":20,"width":20,"height":20,"body_name":"Support"})).unwrap();
+        s.execute("component.activate", &json!({"component":0})).unwrap();
+        let pivot = json!({"type":"revolute","name":"Pan","a":0,"b":"Arm","at":{"occurrence":0,"point":[0,0,0],"z":[0,0,1]}});
+        s.execute("joint.as_built", &pivot).unwrap();
+        let sketch = sketched(&mut s, "XZ", "Section", &[("sketch.rectangle.two_point", json!({"p0":[-5,0],"p1":[5,20]}))]);
+        s.execute("form.revolve", &json!({"sketch":sketch,"axis":{"edge":[20,0,10]},"segments":12})).unwrap();
+        let feature = s.execute("form.prototype.commit", &json!({"name":"Ring","tolerance":0.01})).unwrap()["feature"].as_u64().unwrap();
+        let ring = boxed(&mut s, "Support", false);
+        assert!(near(ring, [[-5.0, -25.0, -20.0], [45.0, 25.0, 0.0]]), "{ring:?}");
+        s.execute("joint.drive", &json!({"joint":"Pan","value":180,"quiet":true})).unwrap();
+        assert!(s.model.result(feature).unwrap().error.is_none(), "{:?}", s.model.result(feature));
+        let ring = boxed(&mut s, "Support", false);
+        assert!(near(ring, [[-45.0, -25.0, -20.0], [5.0, 25.0, 0.0]]), "{ring:?}");
+        let mut fresh = crate::doc::Model::new();
+        fresh.evaluate(&s.doc);
+        assert!(fresh.result(feature).unwrap().error.is_none(), "{:?}", fresh.result(feature));
+        let bounds = |model: &crate::doc::Model| model.state().bodies.iter().find(|b| b.feature == feature).unwrap().body.exact_bounds().unwrap();
+        let (now, afresh) = (bounds(&s.model), bounds(&fresh));
+        assert!(now.min.dist(afresh.min) < 1e-6 && now.max.dist(afresh.max) < 1e-6, "{now:?} {afresh:?}");
+    }
+
+    #[test]
+    fn form_revolve_takes_the_axis_of_a_round_face_and_the_origin_axis_of_a_component_and_follows_it() {
+        // The rectangle from 10 to 20 mm beside the vertical of the XZ plane, about the line up
+        // Z through x = -5: picked on the round face of a pin of radius 3 about it, and as the Z
+        // axis of the component Pivot moved 5 mm back along X. Each makes the cage the stated
+        // line makes, and is saved as a Revolve saves it.
+        let mut s = Session::default();
+        let sketch = ring_section(&mut s);
+        s.execute("solid.cylinder", &json!({"base":[-5,0,0],"radius":3,"height":20,"body_name":"Pin"})).unwrap();
+        let pivot = s.execute("component.create", &json!({"name":"Pivot","grounded":false,"activate":false})).unwrap();
+        let back = json!({"occurrence":pivot["occurrence"],"translate":[-5,0,0]});
+        s.execute("occurrence.move", &back).unwrap();
+        s.execute("form.revolve", &json!({"sketch":sketch,"axis":{"origin":[-5,0,0],"dir":[0,0,1]},"segments":12})).unwrap();
+        let stated = open_form(&s).cage;
+        for (axis, kind) in [(json!({"face":[-2,0,10]}), "face"), (json!(format!("o:{}/origin/Z", pivot["occurrence"])), "datum")] {
+            let reply = s.execute("form.revolve", &json!({"axis":axis})).unwrap();
+            let saved = &reply["pipe"]["generator"]["revolve"]["axis"];
+            assert_eq!((&saved["type"], &saved["geo"]["type"]), (&json!("model"), &json!(kind)), "{saved}");
+            let cage = open_form(&s).cage;
+            assert!(cage.points.iter().zip(&stated.points).all(|(a, b)| a.dist(*b) < 1e-9), "{axis}");
+        }
+        // Finished about Pivot's axis, the ring reaches from 15 to 25 mm from it, and from 20 to
+        // 30 mm when Pivot moves another 5 mm back.
+        s.execute("form.prototype.commit", &json!({"name":"Ring","tolerance":0.01})).unwrap();
+        let ring = boxed(&mut s, "Pin", false);
+        assert!(near(ring, [[-30.0, -25.0, -20.0], [20.0, 25.0, 0.0]]), "{ring:?}");
+        s.execute("occurrence.move", &back).unwrap();
+        let ring = boxed(&mut s, "Pin", false);
+        assert!(near(ring, [[-40.0, -30.0, -20.0], [20.0, 30.0, 0.0]]), "{ring:?}");
     }
 
     #[test]

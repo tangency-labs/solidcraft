@@ -1,10 +1,37 @@
 //! The point of a Catmull-Clark surface at a control of its cage of quads, where a closed
-//! formula gives it: on a boundary or a crease, and inside a smooth fan of quads. The Forms
+//! formula gives it: on a boundary or a crease, and inside a smooth fan of quads; and which of
+//! those rules a control takes ([`VertexRule`]). The Forms
 //! evaluator (`solidcore-forms`, `form_subdivision`) weighs a control's point with these, and so
 //! does a cage that is solved to pass through given points ([`crate::cage_profile`]): one copy,
 //! so that both have one surface. On plain numbers, a point is `[x, y, z]`.
 
 use crate::vector::add;
+
+/// Which rule weighs a control of the cage, by what meets there: the one place that decides
+/// it, for a step of the surface and for its limit point alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VertexRule {
+    /// No sharp edge, or one, where a crease ends: the rule of a smooth fan.
+    Smooth,
+    /// Two sharp edges, a boundary or a crease running through: weighed along them alone.
+    Crease,
+    /// A control marked as a corner, or three or more sharp edges: it stays where it is.
+    Corner,
+}
+
+impl VertexRule {
+    /// The rule of a control with `sharp` sharp edges (boundary edges among them), marked as a
+    /// corner or not.
+    #[must_use]
+    pub fn of(corner: bool, sharp: usize) -> Self {
+        match sharp {
+            _ if corner => Self::Corner,
+            0 | 1 => Self::Smooth,
+            2 => Self::Crease,
+            _ => Self::Corner,
+        }
+    }
+}
 
 /// The point on a boundary or a crease of the control `point`, whose two neighbours along it are
 /// `ends`: four sixths of the control and a sixth of each neighbour.
@@ -45,6 +72,17 @@ pub fn smooth_limit(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_control_takes_its_rule_from_its_sharp_edges_unless_it_is_a_corner() {
+        let rules = [0, 1, 2, 3, 4].map(|sharp| VertexRule::of(false, sharp));
+        let (smooth, crease, corner) = (VertexRule::Smooth, VertexRule::Crease, VertexRule::Corner);
+        assert_eq!(rules, [smooth, smooth, crease, corner, corner]);
+        assert_eq!(
+            [0, 2].map(|sharp| VertexRule::of(true, sharp)),
+            [corner, corner]
+        );
+    }
 
     #[test]
     fn a_crease_weighs_the_control_four_times_and_each_neighbour_once() {

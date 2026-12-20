@@ -518,6 +518,7 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
         | LinkSource::Body { body }
         | LinkSource::Vertex { body, .. }
         | LinkSource::Iso { body, .. }
+        | LinkSource::Helix { body, .. }
         | LinkSource::Spun { body, .. } => mapped_name(body, bodies),
         LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } => {
             if let Some(new) = ids.get(sketch) {
@@ -968,6 +969,15 @@ impl crate::FeatureKind {
                 };
             }
         });
+        // The CAD edges a Form pipe, extrusion, revolve or loft is made of are kept by their
+        // names beside their picks, as a copy into a new component remaps them.
+        if let Self::Form { definition, .. } = self
+            && let Some(pipe) = &mut definition.pipe
+        {
+            for source in pipe.sources_mut() {
+                source.remap_names(ids, bodies);
+            }
+        }
         result
     }
 }
