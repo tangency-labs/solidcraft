@@ -9,6 +9,7 @@ use solidcraft_geom::prelude::*;
 use solidcraft_image_orientation as image_orientation;
 
 use crate::PlaneRef;
+use crate::ids::ObjectId;
 
 /// Largest image a canvas may hold (bytes).
 pub const MAX_CANVAS_BYTES: usize = 16 << 20;
@@ -18,7 +19,8 @@ pub type CanvasCorners = [Vec3; 4];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Canvas {
-    pub id: u64,
+    #[serde(deserialize_with = "read_numbered_canvas_id")]
+    pub id: ObjectId,
     pub name: String,
     /// `png` or `jpeg`.
     pub format: String,
@@ -40,8 +42,11 @@ pub struct Canvas {
     pub plane: PlaneRef,
     /// Centre of the image on the plane (plane coordinates, mm).
     pub center: Vec2,
-    /// Width on the plane (mm); the height follows the image's aspect.
+    /// Width on the plane (mm); the height follows the image's aspect unless `height` is set.
     pub width: f64,
+    /// Optional explicit height on the plane (mm) for non-uniform stretching.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<f64>,
     /// Rotation on the plane (radians).
     #[serde(default)]
     pub angle: f64,
@@ -81,6 +86,19 @@ pub struct CanvasAnchor {
     pub top_left: Option<String>,
 }
 
+// A canvas's id loads only as a whole number, as before canvases held an ObjectId: no version
+// writes a text id yet. This refusal stays until the stage that gives canvases random ids (#1017).
+fn read_numbered_canvas_id<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<ObjectId, D::Error> {
+    u64::deserialize(d).map(ObjectId::numbered)
+}
+
+/// A design link's canvas pairs (`DesignLink::canvases`) load only as whole numbers, as canvas
+/// ids do.
+pub(crate) fn read_numbered_canvas_pairs<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Vec<(ObjectId, ObjectId)>>, D::Error> {
+    let pairs = Option::<Vec<(u64, u64)>>::deserialize(d)?;
+    Ok(pairs.map(|pairs| pairs.into_iter().map(|(there, here)| (ObjectId::numbered(there), ObjectId::numbered(here))).collect()))
+}
+
 fn is_root(c: &u64) -> bool {
     *c == 0
 }
@@ -115,6 +133,9 @@ impl Canvas {
         matches!(plane, PlaneRef::Face { .. })
     }
     pub fn height(&self) -> f64 {
+        if let Some(h) = self.height {
+            return h;
+        }
         let [w, h] = self.shown_pixels();
         if w == 0 { self.width } else { self.width * f64::from(h) / f64::from(w) }
     }
@@ -455,7 +476,7 @@ mod tests {
 
     fn canvas(pixels: [u32; 2], flip: bool) -> Canvas {
         Canvas {
-            id: 1,
+            id: ObjectId::numbered(1),
             name: "Decal1".into(),
             format: "png".into(),
             data: b"bytes".into(),
@@ -464,6 +485,7 @@ mod tests {
             plane: PlaneRef::Origin { name: "XY".into() },
             center: Vec2::new(0.0, 0.0),
             width: 10.0,
+            height: None,
             angle: 0.0,
             opacity: 1.0,
             flip,

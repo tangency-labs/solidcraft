@@ -67,6 +67,9 @@ pub struct Row<'a> {
     pub eye_note: Option<&'a str>,
     pub icon: &'a str,
     pub label: &'a str,
+    /// A name at the start of the label and its important ending (e.g. size and instance
+    /// number). Shorten the prefix first when the name itself would be cut off.
+    pub keep_name_end: Option<(&'a str, &'a str)>,
     /// A stable automation identity when several rows have the same visible label.
     pub handle: Option<&'a str>,
     /// The label is a name someone gave (a body, sketch, component, …): it is shown as typed,
@@ -89,7 +92,7 @@ pub struct Row<'a> {
     pub tip: Option<&'a str>,
     /// Component rows: is it the active one?
     pub radio: Option<bool>,
-    /// Trailing badges: "lock", "pin".
+    /// Trailing badges: "lock", "pin", "free".
     pub badges: &'a [&'a str],
     /// A button right after the name: (icon, tooltip label), e.g. a feature's profile sketch.
     pub action: Option<(&'a str, &'a str)>,
@@ -470,11 +473,16 @@ pub(crate) fn tree_row_with_badges(
         solidcraft_ui_registry::publish_handle(&format!("status:{}:{handle}", status.icon()), sr.center());
         right -= t.space_4;
     }
-    for text in [row.count, row.secondary, if row.compact { row.subtitle } else { "" }] {
+    // The secondary text may take what the whole name leaves free, so a short name beside a
+    // longer detail ("Mount   Base:1 – Arm:1") shows both; it never takes less than its share.
+    let name_width = if row.secondary.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(label_display.clone(), font.clone(), col).size().x };
+    for (i, text) in [row.count, row.secondary, if row.compact { row.subtitle } else { "" }].into_iter().enumerate() {
         if text.is_empty() {
             continue;
         }
-        let max_width = (right - x).max(0.0) * if row.compact { 0.65 } else { 0.45 };
+        let share = (right - x).max(0.0) * if row.compact { 0.65 } else { 0.45 };
+        let free = right - x - name_width - badges_width - name_action_width - t.space_8;
+        let max_width = if i == 1 { share.max(free) } else { share };
         let mut job = egui::text::LayoutJob::simple(text.to_string(), FontId::proportional(t.font_small), t.text_dim, max_width);
         job.wrap.max_rows = 1;
         job.wrap.overflow_character = Some('\u{2026}');
@@ -501,7 +509,7 @@ pub(crate) fn tree_row_with_badges(
     let emphasis = row.emphasis.clone().filter(|span| label_display == row.label && label_display.get(span.clone()).is_some());
     let mut job = match emphasis {
         Some(span) => {
-            let plain = egui::TextFormat::simple(font, col);
+            let plain = egui::TextFormat::simple(font.clone(), col);
             let strong = egui::TextFormat::simple(crate::type_face::semibold(t.font_label), col);
             let mut job = egui::text::LayoutJob::default();
             job.append(label_display.get(..span.start).unwrap_or_default(), 0.0, plain.clone());
@@ -510,14 +518,37 @@ pub(crate) fn tree_row_with_badges(
             job.wrap.max_width = room;
             job
         }
-        None => egui::text::LayoutJob::simple(label_display.to_string(), font, col, room),
+        None => egui::text::LayoutJob::simple(label_display.to_string(), font.clone(), col, room),
     };
     job.wrap.max_rows = 1;
     job.wrap.break_anywhere = true;
     job.wrap.overflow_character = Some('\u{2026}');
-    let galley = ui.painter().layout_job(job);
-    let lw = galley.size().x;
+    let mut galley = ui.painter().layout_job(job);
     let elided = galley.elided;
+    // The last glyph of a shortened row is the ellipsis. If only the extra detail was
+    // shortened, the whole name is still visible and we can keep the original layout.
+    if elided
+        && let Some((name, end)) = row.keep_name_end
+        && label_display == row.label
+        && row.emphasis.is_none()
+        && !name.contains('\n')
+        && galley.rows.first().is_some_and(|line| line.glyphs.len() <= name.chars().count())
+    {
+        let remaining = room - ui.painter().layout_no_wrap(end.to_owned(), font.clone(), col).size().x;
+        let short = if let Some(prefix) = name.strip_suffix(end)
+            && remaining >= ui.fonts_mut(|fonts| fonts.glyph_width(&font, '…'))
+        {
+            let mut head = egui::text::LayoutJob::simple(prefix.to_owned(), font.clone(), col, remaining);
+            head.wrap.max_rows = 1;
+            head.wrap.break_anywhere = true;
+            let prefix = ui.painter().layout_job(head).rows.first().map(|r| r.text()).unwrap_or_default();
+            format!("{prefix}{end}")
+        } else {
+            crate::text::ellipsize_middle(ui, name, font.clone(), room)
+        };
+        galley = ui.painter().layout_no_wrap(short, font, col);
+    }
+    let lw = galley.size().x;
     solidcraft_ui_registry::publish_rect(&format!("row_label:{handle}"), Rect::from_min_size(pos2(x, cy - galley.size().y / 2.0), galley.size()));
     ui.painter().with_clip_rect(ui.painter().clip_rect().intersect(r)).galley(pos2(x, cy - galley.size().y / 2.0), galley, col);
     if row.cut {
@@ -578,7 +609,17 @@ pub(crate) fn tree_row_with_badges(
         }
         (Some(t), _) => resp.backing_on_hover_text(t),
         // It names the feature itself, so a name cut short is said there.
-        (None, _) if let Some(status) = row.status_tip => resp.backing_on_hover_status(status),
+        (None, _) if let Some(status) = row.status_tip => match row.eye_note {
+            Some(note) => {
+                let mut status = status.clone();
+                if !status.tail.is_empty() {
+                    status.tail.push('\n');
+                }
+                status.tail.push_str(note);
+                resp.backing_on_hover_status(&status)
+            }
+            None => resp.backing_on_hover_status(status),
+        },
         (None, Some(state)) if elided => resp.backing_on_hover_text(format!("{label_display}\n{state}")),
         (None, Some(state)) => resp.backing_on_hover_text(state),
         (None, None) if !row.secondary.is_empty() || !row.count.is_empty() => {

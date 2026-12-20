@@ -661,10 +661,14 @@ fn style(w: &mut Writer, item: u64, colour: &Colour) -> u64 {
     let fasc = w.add("FILL_AREA_STYLE_COLOUR", &[s(""), r(rgb)]);
     let fas = w.add("FILL_AREA_STYLE", &[s(""), refs(&[fasc])]);
     let ssfa = w.add("SURFACE_STYLE_FILL_AREA", &[r(fas)]);
-    // See-through looks add a transparency (1 = invisible) to the side style.
+    // A see-through look states its transparency (1 = invisible) as a rendering property:
+    // `SURFACE_STYLE_TRANSPARENT` belongs to the rendering properties, and readers that follow
+    // the schema read it from `SURFACE_STYLE_RENDERING_WITH_PROPERTIES`, not from the side
+    // style directly (#33772).
     let sides = if opacity < 1.0 {
         let tr = w.add("SURFACE_STYLE_TRANSPARENT", &[Param::Real((1.0 - opacity as f64).clamp(0.0, 1.0))]);
-        vec![ssfa, tr]
+        let rendering = w.add("SURFACE_STYLE_RENDERING_WITH_PROPERTIES", &[Param::Enum("NORMAL_SHADING".into()), r(rgb), refs(&[tr])]);
+        vec![ssfa, rendering]
     } else {
         vec![ssfa]
     };
@@ -1220,6 +1224,35 @@ mod tests {
             assert_eq!(with(Some(Colour { opacity, ..ok.clone() }), vec![]), Err(ExportError::Colour { name: "B".into() }), "{opacity}");
         }
         assert_eq!(with(None, vec![(faces, ok.clone())]), Err(ExportError::Face { name: "B".into(), face: faces, faces }));
+    }
+
+    /// A see-through look states its transparency inside a rendering style, as the CAx-IF
+    /// recommended practice for colours has it (#33772): `SURFACE_STYLE_TRANSPARENT` is a
+    /// rendering-properties member, and a side style that lists it directly is dropped by readers
+    /// that follow the schema. The record reader reads transparency only under a rendering style,
+    /// so reading it back proves where the writer put it.
+    #[test]
+    fn see_through_transparency_is_written_inside_a_rendering_style() {
+        let record = box_record();
+        let glass = Colour { rgb: [0.1, 0.2, 0.6], opacity: 0.5, name: String::new() };
+        let with_colour = |colour: Colour| {
+            bodies(
+                vec![ExportBody { name: "B".into(), record: &record, color: Some(colour), faces: Vec::new(), layer: String::new(), material: None }],
+                &Header::default(),
+            )
+            .unwrap()
+        };
+        let text = with_colour(glass.clone());
+        assert_eq!(text.matches("SURFACE_STYLE_TRANSPARENT(").count(), 1, "{text}");
+        assert!(text.contains("SURFACE_STYLE_RENDERING_WITH_PROPERTIES(.NORMAL_SHADING.,"), "{text}");
+        let ex = solidcore_record::step::p21::parse(&text).unwrap();
+        let structure = solidcore_record::step::product::read(&ex).unwrap();
+        let transparencies: Vec<f64> = structure.styles.iter().flat_map(|item| item.surface.iter()).filter_map(|style| style.transparency).collect();
+        assert_eq!(transparencies, [0.5], "{:?}", structure.styles);
+        // An opaque body writes neither a transparency nor a rendering style.
+        let opaque = with_colour(Colour { opacity: 1.0, ..glass });
+        assert!(!opaque.contains("SURFACE_STYLE_TRANSPARENT"), "{opaque}");
+        assert!(!opaque.contains("SURFACE_STYLE_RENDERING_WITH_PROPERTIES"), "{opaque}");
     }
 
     /// The part is named after the file without its `.step` or `.stp`, in any case.

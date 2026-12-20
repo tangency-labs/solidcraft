@@ -247,11 +247,9 @@ solidcraft-cli mcp (tools/list)    ┴─>  cargo xtask python  ->  python/src/s
 4. **Types.** The shared `$defs` become readable aliases (`LengthExpr` becomes `Length`, `PointExpr3`
    becomes `Point3`). Enums become `Literal[...]`, and other schemas map by structure. The docstring
    is the command's documentation, each parameter's description, and the keys of its reply.
-5. **Gaps.** Commands that work today with no input schema: those in
-   `crates/engine/src/schema/unconverted.txt` (`solid.loft`), and 17
-   that the coverage test only warns about (`drawing.*`, `component.copy_bodies`,
-   `assembly.bom.*`, `file.send_to_slicer`, ...). Their methods take any keyword. Giving them
-   contracts makes their methods typed.
+5. **Gaps.** Methods for commands without an input schema accept arbitrary keyword arguments.
+   The coverage test reports missing schemas. The list of older exceptions in
+   `crates/engine/src/schema/unconverted.txt` is now empty.
 
 At 0.51.0 this gives 898 commands and 27 tools.
 

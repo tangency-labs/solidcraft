@@ -1,1 +1,0 @@
-offset: Delete Face, Offset Face and Draft keep the lines a body's faces were split along on purpose, so a pattern's later copies on that body take only their own piece of a split face (#31080)

@@ -2,7 +2,7 @@
 
 Logo files for stickers, shirts, the web and social posts. Everything in `logo/` is drawn
 from the app icon (`assets/icons/app/macos/source/SolidCraft.icon/Assets/03-solid-blue-cutout.svg`),
-which is also the last frame of the loading animation (`assets/styles/web/loading-logo.svg`).
+and `logo/solidcraft-mark.svg` is the mark the web app's loading screen shows.
 The SVGs are plain paths: no scripts, fonts, animation or external links, so any printer can use them.
 
 ## Files
@@ -37,10 +37,10 @@ Other colours, all already used in the project:
 
 | Colour | Hex | Where it comes from |
 |---|---|---|
-| Wordmark blue | `#15499e` | loading logo `--word` |
+| Wordmark blue | `#15499e` | the wordmark (`logo/solidcraft-wordmark.svg`) |
 | Interface accent | `#2678da` | light theme `accent` token (`crates/theme/src/palettes.rs`) |
-| Light background | `#e8ebf0` | web loading screen (`assets/styles/web/loading.css`) |
-| Dark background | `#1f232b` | dark theme `file_background` token |
+| Light background | `#e8ebf0` | web loading screen, light (`assets/styles/web/loading.css`) |
+| Dark background | `#1f232b` | dark theme `file_background` token; web loading screen, dark |
 | Black / white | `#000000` / `#ffffff` | one-colour versions only |
 
 If a printer can't do gradients, use the one-colour files, or fill every face with `#2678da`.

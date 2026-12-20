@@ -999,6 +999,19 @@ fn sorted_curve_ids<'a>(ids: &'a [String]) -> Vec<&'a str> {
     v
 }
 
+/// The sketch's 3D curves (a 3D sketch's lines, splines and arcs, and curves projected onto
+/// faces). The DXF and SVG exports are flat drawings of the sketch plane and leave these out; a
+/// lone 3D point is no curve.
+fn curves_3d(sk: &Sketch) -> usize {
+    sk.wires.iter().filter(|w| w.pts.len() > 1).count()
+}
+
+/// What a flat export says about the `n` 3D curves it cannot hold.
+fn flat_leaves_3d(n: usize) -> String {
+    let curves = if n == 1 { "1 3D curve" } else { &format!("{n} 3D curves") };
+    format!("the export is a flat drawing of the sketch plane, so it leaves out the sketch's {curves}")
+}
+
 /// Which profiles the joined DXF and the SVG draw, and whether each sits inside a hole. A profile
 /// that fills another's hole is that hole's inside, and the hole already draws its edge; one that
 /// fills a hole within that is a part again, with holes of its own. So every other level is drawn,
@@ -1313,6 +1326,13 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         (solidcraft_io::write_dxf_drawing_units(&layers, &entities, insunits)?, count)
     };
 
+    let left_out = curves_3d(sk);
+    // A drawing with nothing in it would pass for a sketch with nothing in it.
+    if entity_count == 0 && left_out > 0 {
+        return Err(bad(cmd, format!("{}, and there is nothing else to write", flat_leaves_3d(left_out))));
+    }
+    let warnings: Vec<String> = (left_out > 0).then(|| flat_leaves_3d(left_out)).into_iter().collect();
+
     if let Some(path) = str_(p, "path").filter(|x| !x.trim().is_empty()) {
         // An empty file looks saved and then opens as nothing (#29037).
         if entity_count == 0 {
@@ -1320,9 +1340,10 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         }
         solidcraft_io::vfs::write(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         let exported = DxfExported::Written { path: path.to_string(), entities: entity_count };
-        return reply(cmd, ExportDxfResult { exported, param_warnings: Vec::new() });
+        return reply(cmd, ExportDxfResult { exported, warnings, param_warnings: Vec::new() });
     }
-    reply(cmd, ExportDxfResult { exported: DxfExported::Text { dxf: text, entities: entity_count }, param_warnings: Vec::new() })
+    let exported = DxfExported::Text { dxf: text, entities: entity_count };
+    reply(cmd, ExportDxfResult { exported, warnings, param_warnings: Vec::new() })
 }
 
 /// One sketch curve's exact pieces as DXF shapes in `style` (the flat pattern's conversion),
@@ -1399,15 +1420,21 @@ fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
             _ => SvgShape::Curve(sk.exact_pieces(i)),
         });
     }
+    let left_out = curves_3d(sk);
+    if shapes.is_empty() && left_out > 0 {
+        return Err(bad(cmd, format!("{}, and there is nothing else to write", flat_leaves_3d(left_out))));
+    }
+    let warnings: Vec<String> = (left_out > 0).then(|| flat_leaves_3d(left_out)).into_iter().collect();
     let elements = shapes.len();
     let text = solidcraft_io::write_svg(&shapes, unit, per_mm).map_err(|e| bad(cmd, e.to_string()))?;
 
     if let Some(path) = str_(p, "path").filter(|x| !x.trim().is_empty()) {
         solidcraft_io::vfs::write(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         let exported = SvgExported::Written { path: path.to_string(), elements };
-        return reply(cmd, ExportSvgResult { exported, param_warnings: Vec::new() });
+        return reply(cmd, ExportSvgResult { exported, warnings, param_warnings: Vec::new() });
     }
-    reply(cmd, ExportSvgResult { exported: SvgExported::Text { svg: text, elements }, param_warnings: Vec::new() })
+    let exported = SvgExported::Text { svg: text, elements };
+    reply(cmd, ExportSvgResult { exported, warnings, param_warnings: Vec::new() })
 }
 
 #[cfg(test)]
@@ -2968,8 +2995,30 @@ EOF
         s
     }
 
-    /// `curves: exact` writes the spline as SPLINE and the ellipse as one ELLIPSE (the flat
-    /// pattern's exact path), and they read back as those curves.
+    /// A flat export cannot hold 3D curves: one with nothing else says so rather than writing
+    /// an empty drawing or claiming the sketch has no curves, and one with flat curves too
+    /// writes them and warns of what it left out.
+    #[test]
+    fn a_flat_export_says_it_leaves_3d_curves_out() {
+        let mut s = Session::default();
+        s.execute("sketch.create3d", &json!({})).unwrap();
+        s.execute("sketch.line3d", &json!({"points": [[0, 0, 0], [10, 0, 5]]})).unwrap();
+        let path = std::env::temp_dir().join(format!("solidcraft-3d-only-{}", std::process::id()));
+        for cmd in ["sketch.export_dxf", "sketch.export_svg"] {
+            for params in [json!({}), json!({"path": path})] {
+                let err = s.execute(cmd, &params).unwrap_err().to_string();
+                assert!(err.contains("leaves out the sketch's 1 3D curve, and there is nothing else"), "{cmd}: {err}");
+                assert!(!path.exists(), "{cmd}: no file is written");
+            }
+        }
+        s.execute("sketch.line", &json!({"points": [[0, 0], [40, 10]]})).unwrap();
+        for (cmd, count) in [("sketch.export_dxf", "entities"), ("sketch.export_svg", "elements")] {
+            let out = s.execute(cmd, &json!({})).unwrap();
+            assert_eq!(out[count], 1, "{cmd}: {out}");
+            assert!(out["warnings"][0].as_str().unwrap().contains("leaves out the sketch's 1 3D curve"), "{cmd}: {out}");
+        }
+    }
+
     #[test]
     fn export_dxf_refuses_to_write_a_file_with_no_curves() {
         let mut s = Session::default();
@@ -2985,6 +3034,8 @@ EOF
         assert_eq!(s.execute("sketch.export_dxf", &json!({})).unwrap()["entities"], 0);
     }
 
+    /// `curves: exact` writes the spline as SPLINE and the ellipse as one ELLIPSE (the flat
+    /// pattern's exact path), and they read back as those curves.
     #[test]
     fn export_dxf_curves_exact_writes_spline_and_ellipse() {
         let mut s = dxf_curves_sketch();
