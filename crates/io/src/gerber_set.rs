@@ -115,15 +115,45 @@ pub fn is_zip_path(path: &str) -> bool {
 /// folder is read).
 pub fn read_gerber_set(path: &str) -> std::io::Result<GerberSet> {
     if is_zip_path(path) {
-        return Ok(classify_set(path.to_string(), zip_files(path)?));
+        let (files, left_out) = zip_entries_within(&vfs::read(path, MAX_SET_BYTES)?)?;
+        return Ok(with_left_out(classify_set(path.to_string(), files), &left_out));
     }
     let dir = if vfs::is_file(path) {
         std::path::Path::new(path).parent().map(|d| d.to_string_lossy().into_owned()).filter(|d| !d.is_empty()).unwrap_or_else(|| ".".into())
     } else {
         path.to_string()
     };
-    let files = folder_files(&dir)?;
-    Ok(classify_set(dir, files))
+    let (files, left_out) = folder_files(&dir)?;
+    Ok(with_left_out(classify_set(dir, files), &left_out))
+}
+
+/// Board files a set could not hold, by why, so that the set can say which layers are missing.
+#[derive(Default)]
+struct LeftOut {
+    /// Larger than one file may be.
+    too_large: Vec<String>,
+    /// Would take the set past its total size.
+    over_total: Vec<String>,
+}
+
+/// `set` with a warning for each kind of file left out.
+fn with_left_out(mut set: GerberSet, left_out: &LeftOut) -> GerberSet {
+    let names = |files: &[String]| {
+        let shown: Vec<&str> = files.iter().take(3).map(String::as_str).collect();
+        let more = if files.len() > 3 { ", ..." } else { "" };
+        format!("{}{more}", shown.join(", "))
+    };
+    let line =
+        |files: &[String], what: String| (!files.is_empty()).then(|| format!("{} board file(s) {what} were left out: {}", files.len(), names(files)));
+    set.warnings.extend(line(&left_out.too_large, format!("larger than {} MB", MAX_DRAWING_BYTES >> 20)));
+    set.warnings.extend(line(&left_out.over_total, format!("that would take the set past {} MB", MAX_SET_BYTES >> 20)));
+    set
+}
+
+/// Whether a file's name has an extension a board's files are picked by.
+fn is_board_name(name: &str) -> bool {
+    let ext = ext_of(name).to_ascii_lowercase();
+    BOARD_EXTENSIONS.contains(&ext.as_str())
 }
 
 /// Work out each file's role: `files` are (name, bytes).
@@ -194,7 +224,8 @@ fn content_kind(text: &str) -> Option<Content> {
         return Some(Content::Excellon);
     }
     if let Some(f) = head.lines().find_map(|l| l.split_once("TF.FileFunction,").map(|(_, r)| r)) {
-        return Some(Content::Gerber(Some(function_role(f.trim_end_matches(['*', '%'])))));
+        // The attribute ends at its `*`: more commands may follow on the same line.
+        return Some(Content::Gerber(Some(function_role(f.split('*').next().unwrap_or(f).trim()))));
     }
     if head.contains("%FS") || head.contains("%MO") || head.contains("%ADD") {
         return Some(Content::Gerber(None));
@@ -318,8 +349,9 @@ fn is_board_file(name: &str, bytes: &[u8]) -> bool {
 /// The board files in a folder, each at most [`MAX_DRAWING_BYTES`] (larger ones are left out):
 /// at most [`MAX_SET_FILES`] of them and [`MAX_SET_BYTES`] in all. Files that are not a board's
 /// do not count, so that a board's files among many others are still found.
-fn folder_files(dir: &str) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+fn folder_files(dir: &str) -> std::io::Result<(Vec<(String, Vec<u8>)>, LeftOut)> {
     let mut out = Vec::new();
+    let mut left_out = LeftOut::default();
     let mut total = 0usize;
     for path in vfs::files_in(dir, MAX_FOLDER_FILES)? {
         if out.len() >= MAX_SET_FILES {
@@ -328,34 +360,42 @@ fn folder_files(dir: &str) -> std::io::Result<Vec<(String, Vec<u8>)>> {
         if NOT_FABRICATION.contains(&ext_of(&path).as_str()) {
             continue;
         }
-        let Ok(bytes) = vfs::read(&path, MAX_DRAWING_BYTES) else { continue };
+        let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
+        let Ok(bytes) = vfs::read(&path, MAX_DRAWING_BYTES) else {
+            // A file the set would hold, too large to read: its layer is missing from the board.
+            if is_board_name(&name) && vfs::len(&path).is_ok_and(|n| n > MAX_DRAWING_BYTES as u64) {
+                left_out.too_large.push(name);
+            }
+            continue;
+        };
         if !is_board_file(&path, &bytes) {
             continue;
         }
         if total.saturating_add(bytes.len()) > MAX_SET_BYTES {
+            left_out.over_total.push(name);
             continue;
         }
         total = total.saturating_add(bytes.len());
-        let name = std::path::Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(path);
         out.push((name, bytes));
     }
-    Ok(out)
-}
-
-/// The files in a zip, each at most [`MAX_DRAWING_BYTES`] whatever the zip says it holds.
-fn zip_files(path: &str) -> std::io::Result<Vec<(String, Vec<u8>)>> {
-    let bytes = vfs::read(path, MAX_SET_BYTES)?;
-    zip_entries(&bytes)
+    Ok((out, left_out))
 }
 
 /// The files in a zip's bytes.
 pub fn zip_entries(bytes: &[u8]) -> std::io::Result<Vec<(String, Vec<u8>)>> {
+    zip_entries_within(bytes).map(|(files, _)| files)
+}
+
+/// The files in a zip's bytes, each at most [`MAX_DRAWING_BYTES`] whatever the zip says it holds, and the
+/// board files that were larger.
+fn zip_entries_within(bytes: &[u8]) -> std::io::Result<(Vec<(String, Vec<u8>)>, LeftOut)> {
     let bad = |e: zip::result::ZipError| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("not a zip that can be read: {e}"));
     let mut zip = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(bad)?;
     if zip.len() > MAX_SET_FILES {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("the zip holds more than {MAX_SET_FILES} files")));
     }
     let mut out = Vec::new();
+    let mut left_out = LeftOut::default();
     let mut total = 0usize;
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i).map_err(bad)?;
@@ -370,6 +410,9 @@ pub fn zip_entries(bytes: &[u8]) -> std::io::Result<Vec<(String, Vec<u8>)>> {
         let mut buf = Vec::new();
         (&mut entry).take(MAX_DRAWING_BYTES as u64 + 1).read_to_end(&mut buf)?;
         if buf.len() > MAX_DRAWING_BYTES {
+            if is_board_name(&name) {
+                left_out.too_large.push(name);
+            }
             continue;
         }
         total = total.saturating_add(buf.len());
@@ -378,7 +421,7 @@ pub fn zip_entries(bytes: &[u8]) -> std::io::Result<Vec<(String, Vec<u8>)>> {
         }
         out.push((name, buf));
     }
-    Ok(out)
+    Ok((out, left_out))
 }
 
 #[cfg(test)]
