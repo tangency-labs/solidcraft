@@ -4135,8 +4135,13 @@ mod tests {
         let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
         let topology = of_record(solid.try_record().unwrap());
         let mesh = solid.mesh(&solidcraft_kernel::MeshTolerance::chord(0.01)).unwrap();
+        let point = |p: Vec3| [p.x, p.y, p.z];
         let mesh = HeldMesh {
-            edges: mesh.edges.iter().map(|edge| edge.iter().map(|p| [p.x, p.y, p.z]).collect()).collect(),
+            positions: mesh.positions.into_iter().map(point).collect(),
+            normals: mesh.normals.into_iter().map(point).collect(),
+            triangles: mesh.triangles,
+            tri_face: mesh.tri_face.into_iter().map(u64::from).collect(),
+            edges: mesh.edges.into_iter().map(|edge| edge.into_iter().map(point).collect()).collect(),
             edge_faces: mesh.edge_faces.iter().map(|faces| faces.iter().map(|&f| u64::from(f)).collect()).collect(),
             edge_ids: topology.edges.iter().map(|edge| edge.id).collect(),
             ..HeldMesh::default()
