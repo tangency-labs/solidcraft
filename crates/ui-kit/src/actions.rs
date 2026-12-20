@@ -65,13 +65,24 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
         ButtonTone::Selected => selected_button_palette(&t),
         ButtonTone::Normal | ButtonTone::Ghost => (t.control_fill, t.form_ink),
     };
-    if crate::touch::active(ui.ctx()) {
+    let touch = crate::touch::active(ui.ctx());
+    if touch {
         (fill, ink) = match tone {
             ButtonTone::Primary => (t.form_ink, t.dialog_body),
             ButtonTone::Normal => (t.form_ink.gamma_multiply(0.06), t.form_ink),
             ButtonTone::Ghost => (egui::Color32::TRANSPARENT, t.accent),
             _ => (fill, ink),
         };
+    }
+    // A primary action keeps the theme's on-accent ink when a slightly deeper accent lets it read
+    // (white on Dark's blue rather than black on it); such a fill darkens on hover and press.
+    let deeper = if !touch && accented && matches!(tone, ButtonTone::Primary) {
+        solidcraft_theme::deepened_for(ink, fill).filter(|&deeper| deeper != fill)
+    } else {
+        None
+    };
+    if let Some(deeper) = deeper {
+        fill = deeper;
     }
     if enabled {
         if accented {
@@ -82,8 +93,8 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
             } else {
                 0.0
             };
-            let shade = if crate::touch::active(ui.ctx()) && matches!(tone, ButtonTone::Primary) { t.dialog_body } else { t.form_ink };
-            fill = fill.lerp_to_gamma(shade, amount);
+            let shade = if touch && matches!(tone, ButtonTone::Primary) { t.dialog_body } else { t.form_ink };
+            fill = if deeper.is_some() { solidcraft_theme::darkened(fill, amount) } else { fill.lerp_to_gamma(shade, amount) };
         } else if pressed {
             (fill, ink) = (t.selected_bg, t.selected_ink);
             // Some built-in themes share their hover and selection colours.
@@ -98,7 +109,7 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
         } else {
             // Touch secondary actions use a translucent neutral fill. Contrast must use
             // its visible colour over the card, not the premultiplied transparent bytes.
-            let background = if crate::touch::active(ui.ctx()) { solidcraft_theme::composite(fill, t.dialog_body) } else { fill };
+            let background = if touch { solidcraft_theme::composite(fill, t.dialog_body) } else { fill };
             if solidcraft_theme::contrast_ratio(ink, background) < 4.5 {
                 // Custom themes can use a light accent with light on-accent text. Select a readable
                 // foreground from that same theme for each interaction shade.
@@ -124,7 +135,7 @@ fn button_appearance(ui: &Ui, response: Option<&Response>, tone: ButtonTone) -> 
     } else {
         t.control_border_stroke(t.control_border)
     };
-    let stroke = if crate::touch::active(ui.ctx()) && !focused { egui::Stroke::NONE } else { stroke };
+    let stroke = if touch && !focused { egui::Stroke::NONE } else { stroke };
     ButtonAppearance { fill, ink, stroke }
 }
 
