@@ -71,7 +71,12 @@ fn measured() -> (Drawing, [u64; 3]) {
             reading: Reading::Projected,
         },
         DimensionKind::Length { edge: edge("F1:front|F1:top"), direction: LinearDirection::Aligned, reading: Reading::True },
-        DimensionKind::Angle { a: edge("F1:front|F1:top"), b: edge("F2:chamfer|F1:front"), reading: Reading::Projected, other_side: true },
+        DimensionKind::Angle {
+            a: edge("F1:front|F1:top").into(),
+            b: edge("F2:chamfer|F1:front").into(),
+            reading: Reading::Projected,
+            other_side: true,
+        },
     ];
     let texts = [TextPlace::Centred, TextPlace::At([0.0, -20.0]), TextPlace::At([12.5, 30.0])];
     let mut added = [0; 3];
@@ -166,8 +171,11 @@ fn a_dimensions_length_format_is_saved_only_when_it_sets_one() {
     }
 }
 
+/// A broken view keeps its linear, length and angle dimensions (#34337: an angle on a broken view
+/// was refused whatever its edges), through a save and a read, and still refuses a kind the break
+/// can't lay out yet, a radius.
 #[test]
-fn broken_views_keep_linear_dimensions_and_refuse_unmapped_dimension_kinds() {
+fn broken_views_keep_linear_and_angle_dimensions_and_refuse_unmapped_dimension_kinds() {
     use crate::drawing::view::ViewBreaks;
     use solidcraft_geom::drawing_break::Band;
 
@@ -177,11 +185,14 @@ fn broken_views_keep_linear_dimensions_and_refuse_unmapped_dimension_kinds() {
         shortening_axis: [1.0, 0.0],
         bands: vec![Band { start: 40.0, end: 80.0, gap_mm: 6.0 }],
     });
-    assert!(drawing.validate().unwrap_err().to_string().contains("non-linear dimension"));
-    drawing.dimensions.retain(|dimension| matches!(dimension.kind, DimensionKind::Linear { .. } | DimensionKind::Length { .. }));
-    assert_eq!(drawing.dimensions.len(), 2);
     drawing.validate().unwrap();
+    assert_eq!(drawing.dimensions.len(), 3);
     assert_eq!(Drawing::from_json(&drawing.to_json().unwrap()).unwrap(), drawing);
+    let mut radial = drawing.clone();
+    let angle = radial.dimensions.iter().position(|dimension| matches!(dimension.kind, DimensionKind::Angle { .. })).unwrap();
+    Arc::make_mut(&mut radial.dimensions[angle]).kind = DimensionKind::Radial { edge: edge("F3:hole"), diameter: false };
+    let why = radial.validate().unwrap_err().to_string();
+    assert!(why.contains("a radial, sphere, cone, chain, baseline or ordinate dimension on a broken view"), "{why}");
 }
 
 /// A dimension saves what it measures by name, its offset, its text's place and its decimals, and
@@ -1608,4 +1619,26 @@ fn a_cones_apex_is_the_end_of_its_seam_alone() {
         .collect();
     assert_eq!(alone.len(), 1, "only the seam ends alone: {alone:?}");
     assert!(alone[0].1.len() == 1 && alone[0].1[0].dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "at the apex: {alone:?}");
+}
+
+/// An angle's line (#33251) is saved as an angle's edge always was, bare, or as `{"axis": face}`
+/// for a cylinder's or cone's axis, and reads back as it was saved. An axis with another field, and
+/// an edge wrapped as `{"edge": …}`, are not an angle's line; a face's name past a reference's
+/// limit is refused as an edge's is.
+#[test]
+fn an_angles_line_saves_an_edge_bare_and_an_axis_by_its_face() {
+    let edge = json!({"body": "B", "origin_feature": 1, "name": "F1:front|F1:top"});
+    let axis = json!({"axis": {"body": "B", "origin_feature": 1, "name": "F2:side"}});
+    let read: AngleArm = serde_json::from_value(edge.clone()).unwrap();
+    assert!(matches!(read, AngleArm::Edge(_)), "{read:?}");
+    assert_eq!(serde_json::to_value(&read).unwrap(), edge);
+    let read: AngleArm = serde_json::from_value(axis.clone()).unwrap();
+    assert!(matches!(&read, AngleArm::Axis(line) if line.axis.name == "F2:side"), "{read:?}");
+    assert_eq!(serde_json::to_value(&read).unwrap(), axis);
+    let mut extra = axis.clone();
+    extra["side"] = json!("near");
+    assert!(serde_json::from_value::<AngleArm>(extra).is_err());
+    assert!(serde_json::from_value::<AngleArm>(json!({"edge": edge})).is_err());
+    let long = ModelFace { body: "B".into(), origin_feature: 1, name: "F".repeat(MAX_REFERENCE_NAME_BYTES + 1), path: Vec::new() };
+    assert!(check_arm(&AngleArm::axis(long)).is_err());
 }
