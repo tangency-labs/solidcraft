@@ -1639,6 +1639,7 @@ fn classify_edge_faces(
                         partner_face,
                         other,
                         source_face,
+                        intersector.approx_tol_3d(),
                     )?;
                 } else if !reverse
                     && p1::faces_coincide(
@@ -1655,6 +1656,7 @@ fn classify_edge_faces(
                         source_face,
                         other,
                         partner_face,
+                        intersector.approx_tol_3d(),
                     )?;
                 }
             }

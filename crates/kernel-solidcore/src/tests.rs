@@ -3013,8 +3013,7 @@ fn a_cut_by_a_screwed_disc_touching_a_groove_is_refused_not_returned_unchanged()
             Err(e) => {
                 let reason = e.to_string();
                 assert!(
-                    reason.contains("screw-swept wall")
-                        || reason.contains("the intersection loop is left open across the cut"),
+                    reason.contains("screw-swept wall") || reason.contains("the intersection loop is left open across the cut"),
                     "wall {wall}: {e}"
                 );
             }
