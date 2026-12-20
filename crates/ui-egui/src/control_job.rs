@@ -3553,19 +3553,8 @@ fn offload_background_chat_control(
         };
         let job =
             ControlJob { label: label_for(&bg.preferences.language, "component.break_link"), req, work, done, started: crate::now_ms(), steps: None };
-        if within_wait_duration(apply_off_thread, &job.done).is_some() {
-            let _ = finish_background_break_link_job(
-                slot,
-                bg,
-                shared_chat,
-                None,
-                job,
-                quality,
-                #[cfg(test)]
-                apply_gate,
-            );
-            return None;
-        }
+        // Never block the active viewport for `APPLY_AT_ONCE` on a background tab; `poll_background_chat_jobs`
+        // picks up the result once the worker finishes.
         job.req.ticket.computing(false);
         slot.jobs.chat_jobs.job = Some(job);
         return None;
