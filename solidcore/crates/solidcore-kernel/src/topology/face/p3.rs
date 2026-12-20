@@ -1407,8 +1407,8 @@ pub fn compute_loop_orientation(
         if !uv_curves_ok {
             break;
         }
-        let ok = if eu1::uv_trim_curve(b, eu)?.0.is_some() {
-            true
+        let ok = if let Some(existing) = eu3::existing_uv_trim_curve(b, eu, false)? {
+            existing.status.is_ok()
         } else {
             get_or_create_uv_trim_curve(k, b, eu, false)?.0.is_ok()
         };
@@ -4474,5 +4474,81 @@ mod tests {
             certified_low_degree_orientation(&[&mixed_weight], &[true]),
             None
         );
+    }
+
+    #[test]
+    fn compute_loop_orientation_rejects_cached_trim_with_drop_failed_status() {
+        use super::{
+            compute_loop_orientation, create_uv_trim_curves, face2, lu1, OrientType, Point3,
+        };
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as RawNurbs;
+        use crate::nurbs::math::{CPoint, NOW, NOZ};
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+        use crate::surface::surface::p2::DropCurveFail;
+
+        let mut k = Kernel::default();
+        let pts = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+        ];
+        let curves: Vec<Curve> = pts
+            .windows(2)
+            .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+            .collect();
+        let mut b = create_planar_faces(&mut k, &curves).unwrap();
+        let f = b.face_list()[0];
+        let l = face2::loops(&b, f, false, None).unwrap()[0];
+        create_uv_trim_curves(&k, &mut b, f, false, None).unwrap();
+
+        // Replace every cached UV trim with a reversed (CW) 2D line segment so the UV path
+        // would return Opposite, while the 3D loop is CCW (Same). Then attach a DropFailed
+        // record to the first edgeuse: compute_loop_orientation must check
+        // existing_uv_trim_curve's status, reject the failed cached trim, and fall back to
+        // the 3D walk (Same).
+        let (lu1, _) = lu1::loop_loopuses(&b, l).unwrap();
+        let eus = lu1::edgeuses(&b, lu1, None, None).unwrap();
+        let rev_uv = [
+            (0.0, 0.0),
+            (0.0, 10.0),
+            (10.0, 10.0),
+            (10.0, 0.0),
+            (0.0, 0.0),
+        ];
+        for (&eu, w) in eus.iter().zip(rev_uv.windows(2)) {
+            let mut bs = BSplineCurve::new(2);
+            bs.nurb = Some(
+                RawNurbs::new(
+                    vec![
+                        CPoint::new(w[0].0, w[0].1, NOZ, NOW),
+                        CPoint::new(w[1].0, w[1].1, NOZ, NOW),
+                    ],
+                    1,
+                    vec![0.0, 0.0, 1.0, 1.0],
+                )
+                .unwrap(),
+            );
+            b.edgeuse_mut(eu).unwrap().uv_trim_curve = Some(Curve::from(bs));
+            b.edgeuse_mut(eu).unwrap().orientation = OrientType::Same;
+        }
+        // Without drop_curve_fail, the reversed UV trims produce Opposite.
+        let mut b_ok = b.clone_standing_for_self().unwrap();
+        assert_eq!(
+            compute_loop_orientation(&k, &mut b_ok, f, l, None, false).unwrap(),
+            OrientType::Opposite
+        );
+
+        // With drop_curve_fail present alongside the cached trim, status is DropFailed so
+        // compute_loop_orientation must reject the UV path and match the 3D walk.
+        b.edgeuse_mut(eus[0]).unwrap().drop_curve_fail = Some(Box::new(DropCurveFail::default()));
+        let mut b_3d = b.clone_standing_for_self().unwrap();
+        let orient_3d = compute_loop_orientation(&k, &mut b_3d, f, l, None, true).unwrap();
+        let orient_default = compute_loop_orientation(&k, &mut b, f, l, None, false).unwrap();
+        assert_eq!(orient_default, orient_3d);
+        assert_eq!(orient_default, OrientType::Same);
     }
 }

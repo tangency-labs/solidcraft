@@ -1086,24 +1086,51 @@ pub(crate) fn point_classify_live_cached(
     )
 }
 
+/// One immutable spatial bucket of face vertices in ascending `face_vertices` order.
+struct VertexBucket {
+    vertices: Vec<VertexId>,
+    points: Vec<Point3>,
+    search: SpatialIndex,
+}
+
+impl VertexBucket {
+    fn new(vertices: Vec<VertexId>, points: Vec<Point3>) -> Self {
+        let search = SpatialIndex::new(
+            points
+                .iter()
+                .copied()
+                .map(|p| Some(Extent3d::from_point(p))),
+        );
+        Self {
+            vertices,
+            points,
+            search,
+        }
+    }
+}
+
 /// The vertices of a face in [`face_vertices`] order (all loops) with a box search
 /// over their points, for a run of [`point_classify_indexed`] calls on a face whose
 /// topology does not change between them (the fork's `SmFaceVertexIndex`, #431).
 ///
 /// Validated by [`FaceTopologyStamps`]: while fresh, a box-search miss provably rules out
 /// every face vertex without falling back to a full linear scan. Supports incremental
-/// loop-vertex append via a bounded linear tail folded on amortized doubling.
+/// loop-vertex append via logarithmic Bentley-Saxe buckets (`O(N log N)` total work across
+/// `N` appends) while preserving exact [`face_vertices`] hit order.
 pub(crate) struct FaceVertexIndex {
     face: FaceId,
-    indexed_vertices: Vec<VertexId>,
+    buckets: Vec<VertexBucket>,
     tail_vertices: Vec<VertexId>,
-    search: SpatialIndex,
+    tail_points: Vec<Point3>,
     max_vertex_tol: f64,
     all_tols_finite: bool,
     stamps: FaceTopologyStamps,
 }
 
 impl FaceVertexIndex {
+    /// Flush threshold for the linear append tail before merging into logarithmic buckets.
+    const TAIL_FLUSH_LEN: usize = 64;
+
     /// The index of face `f`'s vertices; `None` when they cannot be listed (the
     /// classification then lists them itself, and fails as it would).
     pub(crate) fn new(b: &Brep, f: FaceId) -> Option<Self> {
@@ -1113,18 +1140,22 @@ impl FaceVertexIndex {
         let mut all_tols_finite = true;
         for &v in &vertices {
             let vertex = b.vertex(v).ok()?;
-            points.push(Some(Extent3d::from_point(vertex.point)));
+            points.push(vertex.point);
             if vertex.tolerance.is_finite() && vertex.tolerance >= 0.0 {
                 max_vertex_tol = max_vertex_tol.max(vertex.tolerance);
             } else {
                 all_tols_finite = false;
             }
         }
+        let mut buckets = Vec::new();
+        if !vertices.is_empty() {
+            buckets.push(VertexBucket::new(vertices, points));
+        }
         Some(Self {
             face: f,
-            indexed_vertices: vertices,
+            buckets,
             tail_vertices: Vec::new(),
-            search: SpatialIndex::new(points),
+            tail_points: Vec::new(),
             max_vertex_tol,
             all_tols_finite,
             stamps: b.face_topology_stamps(),
@@ -1145,8 +1176,9 @@ impl FaceVertexIndex {
     }
 
     /// Appends the vertices of newly added loop use `lu` (in `loopuse::vertices` order,
-    /// matching `face_vertices`), folding the tail into the spatial index on amortized
-    /// doubling.
+    /// matching `face_vertices`), flushing the bounded linear tail into binary-merged
+    /// logarithmic buckets so `N` appends take `O(N log N)` total work without re-fetching
+    /// earlier vertices.
     pub(crate) fn append_loopuse_vertices(&mut self, b: &Brep, lu: LoopuseId) -> Option<()> {
         let new_verts = loopuse::vertices(b, lu, None).ok()?;
         for v in new_verts {
@@ -1158,18 +1190,35 @@ impl FaceVertexIndex {
                 self.all_tols_finite = false;
             }
             self.tail_vertices.push(v);
+            self.tail_points.push(vertex.point);
         }
-        if self.tail_vertices.len() >= 128
-            || (self.tail_vertices.len() >= 64
-                && self.tail_vertices.len().saturating_mul(2) >= self.indexed_vertices.len())
-        {
-            self.indexed_vertices.append(&mut self.tail_vertices);
-            let mut points = Vec::new();
-            for &v in &self.indexed_vertices {
-                let vertex = b.vertex(v).ok()?;
-                points.push(Some(Extent3d::from_point(vertex.point)));
+        if self.tail_vertices.len() >= Self::TAIL_FLUSH_LEN {
+            let verts = core::mem::take(&mut self.tail_vertices);
+            let pts = core::mem::take(&mut self.tail_points);
+            self.buckets.push(VertexBucket::new(verts, pts));
+            while self.buckets.len() >= 2 {
+                let should_merge = match (
+                    self.buckets
+                        .len()
+                        .checked_sub(2)
+                        .and_then(|i| self.buckets.get(i)),
+                    self.buckets.last(),
+                ) {
+                    (Some(prev), Some(last)) => {
+                        prev.vertices.len() < last.vertices.len().saturating_mul(2)
+                    }
+                    _ => false,
+                };
+                if !should_merge {
+                    break;
+                }
+                if let (Some(mut last), Some(mut prev)) = (self.buckets.pop(), self.buckets.pop()) {
+                    prev.vertices.append(&mut last.vertices);
+                    prev.points.append(&mut last.points);
+                    let merged = VertexBucket::new(prev.vertices, prev.points);
+                    self.buckets.push(merged);
+                }
             }
-            self.search = SpatialIndex::new(points);
         }
         self.stamps = b.face_topology_stamps();
         Some(())
@@ -1178,12 +1227,16 @@ impl FaceVertexIndex {
     /// The vertices a box search finds within `pad` of `p`, plus any unindexed tail
     /// vertices, in [`face_vertices`] order (all of them when `p` or `pad` is not finite).
     fn near(&self, p: Point3, pad: f64) -> Vec<VertexId> {
-        let mut out: Vec<VertexId> = self
-            .search
-            .near_point(p, pad)
-            .into_iter()
-            .filter_map(|i| self.indexed_vertices.get(i).copied())
-            .collect();
+        let mut out = Vec::new();
+        for bucket in &self.buckets {
+            out.extend(
+                bucket
+                    .search
+                    .near_point(p, pad)
+                    .into_iter()
+                    .filter_map(|i| bucket.vertices.get(i).copied()),
+            );
+        }
         out.extend_from_slice(&self.tail_vertices);
         out
     }
@@ -1609,7 +1662,7 @@ fn point_classify_with_topology(
             vertex_index.filter(|index| !tgt_loops_only && index.face == f && index.is_fresh(b));
         let verts = match index {
             Some(index) => {
-                if index.indexed_vertices.is_empty() && index.tail_vertices.is_empty() {
+                if index.buckets.is_empty() && index.tail_vertices.is_empty() {
                     Vec::new()
                 } else {
                     let pad = if index.all_tols_finite
@@ -3280,6 +3333,46 @@ pub fn curve_on_classify<O: ClassObject>(
     )
 }
 
+/// Whether at least one of the [`FaceBoundaryIndex`] queries (vertex reach-box via
+/// `drop_reach_box` on `cc.curve()`, or edge hull-box via `interval_hull_box` on the
+/// working intersection curve) supports the curve kind of `cc`, so building both boundary
+/// trees is not wasted on unsupported kinds such as a healer bisector's `CrvOnSurf` or
+/// on 2D UV classifications.
+fn source_curve_supports_boundary_index<O: ClassObject>(
+    objects: &impl CurveOnClassifyObjects<O>,
+    cc: &CurveClassification<O>,
+) -> bool {
+    let Some(handle) = cc.curve() else {
+        return false;
+    };
+    let vertex_eligible = objects.curve(handle).is_some_and(|c| {
+        c.dim() == 3
+            && match c.kind() {
+                CurveKind::Line(_)
+                | CurveKind::Ellipse(_)
+                | CurveKind::Hyperbola(_)
+                | CurveKind::Parabola(_) => true,
+                CurveKind::BSpline(bs) => {
+                    !(bs.degree().ok() == Some(2) && bs.is_rational().ok() == Some(true))
+                }
+                _ => false,
+            }
+    });
+    if vertex_eligible {
+        return true;
+    }
+    objects
+        .intersect_curve(handle)
+        .or_else(|| objects.curve(handle))
+        .is_some_and(|c| {
+            c.dim() == 3
+                && matches!(
+                    c.kind(),
+                    CurveKind::Line(_) | CurveKind::BSpline(_) | CurveKind::Ellipse(_)
+                )
+        })
+}
+
 /// The same classification with explicit query state (the private copy of `b` it runs
 /// on), shared by the healer's seam directions and retained even when the
 /// classification returns an error.
@@ -3310,6 +3403,7 @@ pub fn curve_on_classify_cached<O: ClassObject>(
         && seam_free
         && objects.direct_brep_boundary()
         && (!cc.tgt_loops_only() || !cc.tgt_loops().is_empty())
+        && source_curve_supports_boundary_index(objects, cc)
     {
         get_or_build_face_boundary(boundaries, k, snap, f, *eager_boundary, has_big_gaps)?
     } else {
@@ -5727,5 +5821,95 @@ pub(crate) mod tests {
         let v0 = b.vertex_list()[0];
         b.vertex_mut(v0).unwrap().tolerance = 1e-3;
         assert!(!idx.is_fresh(&b));
+    }
+
+    #[test]
+    fn incremental_vertex_and_loop_buckets_preserve_exact_order_and_logarithmic_count() {
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        // Outer square plus 70 disjoint square holes (284 vertices total): crosses both
+        // `FaceVertexIndex::TAIL_FLUSH_LEN` (64) and `FaceLoopIndex::TAIL_FLUSH_LEN` (32)
+        // multiple times, triggering binary bucket merges.
+        let mut curves = Vec::new();
+        let outer = [
+            Point3::new(-10.0, -10.0, 0.0),
+            Point3::new(200.0, -10.0, 0.0),
+            Point3::new(200.0, 200.0, 0.0),
+            Point3::new(-10.0, 200.0, 0.0),
+            Point3::new(-10.0, -10.0, 0.0),
+        ];
+        for w in outer.windows(2) {
+            curves.push(Curve::from(create_line_segment(w[0], w[1]).unwrap()));
+        }
+        for i in 0..70usize {
+            let gx = (i % 10) as f64 * 15.0 + 5.0;
+            let gy = (i / 10) as f64 * 15.0 + 5.0;
+            let hole = [
+                Point3::new(gx, gy, 0.0),
+                Point3::new(gx + 4.0, gy, 0.0),
+                Point3::new(gx + 4.0, gy + 4.0, 0.0),
+                Point3::new(gx, gy + 4.0, 0.0),
+                Point3::new(gx, gy, 0.0),
+            ];
+            for w in hole.windows(2) {
+                curves.push(Curve::from(create_line_segment(w[0], w[1]).unwrap()));
+            }
+        }
+        let mut b = create_planar_faces(&mut k, &curves).unwrap();
+        let f = b.face_list()[0];
+        crate::topology::face::p3::create_uv_trim_curves(&k, &mut b, f, false, None).unwrap();
+        let up_fu = fp2::upward_faceuse(&b, f).unwrap().unwrap();
+        let all_lus = b.faceuse(up_fu).unwrap().loopuses.clone();
+        assert_eq!(all_lus.len(), 71);
+
+        // Seed indices with only the outer loop, then append all 70 holes one by one.
+        b.faceuse_mut(up_fu).unwrap().loopuses.truncate(1);
+        let mut vtx_idx = FaceVertexIndex::new(&b, f).unwrap();
+        let mut loop_idx = FaceLoopIndex::new(&k, &b, f).unwrap();
+        for &lu in &all_lus[1..] {
+            b.faceuse_mut(up_fu).unwrap().loopuses.push(lu);
+            vtx_idx.append_loopuse_vertices(&b, lu).unwrap();
+            loop_idx.append_inner_loopuse(&k, &b, lu).unwrap();
+        }
+
+        // Logarithmic bucket count: strictly fewer than 6 buckets for 284 vertices / 70 loops.
+        assert!(vtx_idx.buckets.len() <= 5);
+        assert!(loop_idx.bucket_count() <= 4);
+
+        // Exact face_vertices order preserved on both global and local queries.
+        let full_verts = face_vertices(&b, f, false, None).unwrap();
+        assert_eq!(vtx_idx.near(Point3::ZERO, f64::NAN), full_verts);
+        let local_hits = vtx_idx.near(Point3::new(50.0, 50.0, 0.0), 10.0);
+        let full_pos = |v: VertexId| full_verts.iter().position(|&x| x == v).unwrap();
+        assert!(local_hits
+            .windows(2)
+            .all(|w| full_pos(w[0]) < full_pos(w[1])));
+
+        // Exact ascending loop order preserved on inner-loop candidate queries across every
+        // bucket and the tail, matching a freshly built index.
+        let fresh_loop_idx = FaceLoopIndex::new(&k, &b, f).unwrap();
+        let full_loops = fp2::loops(&b, f, false, None).unwrap();
+        let full_loop_pos = |l: LoopId| full_loops.iter().position(|&x| x == l).unwrap();
+        for &lu_idx in &[1usize, 35, 70] {
+            let lu = all_lus[lu_idx];
+            let eu = loopuse::edgeuses(&b, lu, None, None).unwrap()[0];
+            let trim_pt = crate::topology::edgeuse::p3::normalized_evaluate(
+                &k, &mut b, eu, 0.5, true, false, false,
+            )
+            .unwrap()
+            .point;
+            let surface = b.face(f).unwrap().surface.as_ref().unwrap();
+            let excl =
+                WalkExclusion::at(&k, &b, f, surface, Point2::new(trim_pt.x, trim_pt.y)).unwrap();
+            let cands = loop_idx.candidate_inner_loops(&b, &excl);
+            let fresh_cands = fresh_loop_idx.candidate_inner_loops(&b, &excl);
+            assert!(!cands.is_empty());
+            assert_eq!(cands, fresh_cands);
+            assert!(cands
+                .windows(2)
+                .all(|w| full_loop_pos(w[0]) < full_loop_pos(w[1])));
+        }
     }
 }

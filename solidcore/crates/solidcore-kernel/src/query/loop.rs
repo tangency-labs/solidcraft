@@ -1754,27 +1754,60 @@ impl IndexedInnerLoop {
     }
 }
 
+/// One immutable spatial bucket of inner loops in ascending `face::p2::loops` order.
+struct LoopBucket {
+    entries: Vec<IndexedInnerLoop>,
+    uv_index: SpatialIndex,
+    edge3d_index: SpatialIndex,
+    max_pad_3d: f64,
+}
+
+impl LoopBucket {
+    fn new(entries: Vec<IndexedInnerLoop>) -> Self {
+        let mut uv_boxes = Vec::new();
+        let mut edge_boxes = Vec::new();
+        let mut max_pad_3d = 0.0_f64;
+        for entry in &entries {
+            uv_boxes.push(entry.padded_uv_box());
+            if let Some((bbox, pad)) = entry.padded_edge_box_3d() {
+                edge_boxes.push(Some(bbox));
+                max_pad_3d = max_pad_3d.max(pad);
+            } else {
+                edge_boxes.push(None);
+            }
+        }
+        Self {
+            entries,
+            uv_index: SpatialIndex::new(uv_boxes),
+            edge3d_index: SpatialIndex::new(edge_boxes),
+            max_pad_3d,
+        }
+    }
+}
+
 /// Dual 2D UV + 3D edge-drop spatial index over a face's inner loops (not upstream).
 ///
 /// By De Morgan's law, an inner loop is excluded iff BOTH its 2D UV [`WindingHull`] AND
 /// every one of its 3D edges' drop boxes exclude the test point. Querying the sorted union
 /// of `uv_index` and `edge3d_index` guarantees zero false exclusions on periodic, seamed,
 /// folded, or tolerant surfaces while visiting O(log M) inner loops on perforated plates.
+/// Incremental appends are held in logarithmic Bentley-Saxe buckets so `N` appends take
+/// `O(N log N)` total work while preserving exact ascending `face::p2::loops` order.
 pub(crate) struct FaceLoopIndex {
     face: FaceId,
     outer_loop: Option<LoopId>,
     outer_is_first: bool,
     loopuses: Vec<LoopuseId>,
-    indexed: Vec<IndexedInnerLoop>,
+    buckets: Vec<LoopBucket>,
     tail: Vec<IndexedInnerLoop>,
-    uv_index: SpatialIndex,
-    edge3d_index: SpatialIndex,
-    max_pad_3d: f64,
     all_have_trims: bool,
     stamps: FaceTopologyStamps,
 }
 
 impl FaceLoopIndex {
+    /// Flush threshold for the linear append tail before merging into logarithmic buckets.
+    const TAIL_FLUSH_LEN: usize = 32;
+
     /// Builds an index over all inner loops of `face`; `None` if the face lacks a surface
     /// or upward face use or its loops cannot be listed.
     pub(crate) fn new(k: &Kernel, b: &Brep, face: FaceId) -> Option<Self> {
@@ -1802,40 +1835,20 @@ impl FaceLoopIndex {
             }
         }
         let outer_is_first = outer_loop.is_some() && outer_pos == Some(0);
-        let (uv_index, edge3d_index, max_pad_3d) = Self::build_spatial_indices(&indexed);
+        let mut buckets = Vec::new();
+        if !indexed.is_empty() {
+            buckets.push(LoopBucket::new(indexed));
+        }
         Some(Self {
             face,
             outer_loop,
             outer_is_first,
             loopuses,
-            indexed,
+            buckets,
             tail: Vec::new(),
-            uv_index,
-            edge3d_index,
-            max_pad_3d,
             all_have_trims,
             stamps: b.face_topology_stamps(),
         })
-    }
-
-    fn build_spatial_indices(indexed: &[IndexedInnerLoop]) -> (SpatialIndex, SpatialIndex, f64) {
-        let mut uv_boxes = Vec::new();
-        let mut edge_boxes = Vec::new();
-        let mut max_pad_3d = 0.0_f64;
-        for entry in indexed {
-            uv_boxes.push(entry.padded_uv_box());
-            if let Some((bbox, pad)) = entry.padded_edge_box_3d() {
-                edge_boxes.push(Some(bbox));
-                max_pad_3d = max_pad_3d.max(pad);
-            } else {
-                edge_boxes.push(None);
-            }
-        }
-        (
-            SpatialIndex::new(uv_boxes),
-            SpatialIndex::new(edge_boxes),
-            max_pad_3d,
-        )
     }
 
     #[must_use]
@@ -1868,6 +1881,12 @@ impl FaceLoopIndex {
         self.stamps.matches_all(b)
     }
 
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn bucket_count(&self) -> usize {
+        self.buckets.len()
+    }
+
     /// Advances the cached write stamps after caller-verified edits that left this face's
     /// loops, edges, vertices, trims, and tolerances untouched.
     pub(crate) fn advance_stamps(&mut self, b: &Brep) {
@@ -1875,8 +1894,8 @@ impl FaceLoopIndex {
     }
 
     /// Incrementally appends one newly added inner loop use (after caller verified existing
-    /// loop uses, trims, and tolerances are unchanged), folding the linear tail into the
-    /// spatial indices on amortized doubling so `N` appends take `O(N log N)` total.
+    /// loop uses, trims, and tolerances are unchanged), flushing the linear tail into
+    /// binary-merged logarithmic buckets so `N` appends take `O(N log N)` total work.
     pub(crate) fn append_inner_loopuse(
         &mut self,
         k: &Kernel,
@@ -1891,14 +1910,30 @@ impl FaceLoopIndex {
         self.all_have_trims &= entry.has_all_trims;
         self.loopuses.push(lu);
         self.tail.push(entry);
-        if self.tail.len() >= 64
-            || (self.tail.len() >= 32 && self.tail.len().saturating_mul(2) >= self.indexed.len())
-        {
-            self.indexed.append(&mut self.tail);
-            let (uv_index, edge3d_index, max_pad_3d) = Self::build_spatial_indices(&self.indexed);
-            self.uv_index = uv_index;
-            self.edge3d_index = edge3d_index;
-            self.max_pad_3d = max_pad_3d;
+        if self.tail.len() >= Self::TAIL_FLUSH_LEN {
+            let batch = core::mem::take(&mut self.tail);
+            self.buckets.push(LoopBucket::new(batch));
+            while self.buckets.len() >= 2 {
+                let should_merge = match (
+                    self.buckets
+                        .len()
+                        .checked_sub(2)
+                        .and_then(|i| self.buckets.get(i)),
+                    self.buckets.last(),
+                ) {
+                    (Some(prev), Some(last)) => {
+                        prev.entries.len() < last.entries.len().saturating_mul(2)
+                    }
+                    _ => false,
+                };
+                if !should_merge {
+                    break;
+                }
+                if let (Some(mut last), Some(mut prev)) = (self.buckets.pop(), self.buckets.pop()) {
+                    prev.entries.append(&mut last.entries);
+                    self.buckets.push(LoopBucket::new(prev.entries));
+                }
+            }
         }
         self.stamps = b.face_topology_stamps();
         Some(())
@@ -1910,25 +1945,27 @@ impl FaceLoopIndex {
         let q_uv_pad = excl.tol_uv + 1.01e-6 * excl.uv.x.abs().max(excl.uv.y.abs()) + 1e-12;
         let q_uv_pt = Point3::new(excl.uv.x, excl.uv.y, 0.0);
         let q_3d_pad = (gamma(32) + 1.01e-6) * excl.point.max_dimension() + 1e-12;
-        let q_3d_tol = if q_3d_pad.is_finite()
-            && self.max_pad_3d.is_finite()
-            && excl.point.distance(Vec3::UNDEF) > self.max_pad_3d + q_3d_pad
-        {
-            q_3d_pad
-        } else {
-            f64::NAN
-        };
-
-        let mut ordinals = self.uv_index.near_point(q_uv_pt, q_uv_pad);
-        ordinals.extend(self.edge3d_index.near_point(excl.point, q_3d_tol));
-        ordinals.sort_unstable();
-        ordinals.dedup();
+        let dist_undef = excl.point.distance(Vec3::UNDEF);
 
         let mut out = Vec::new();
-        for ord in ordinals {
-            if let Some(entry) = self.indexed.get(ord) {
-                if !entry.is_excluded(b, excl) {
-                    out.push(entry.loop_id);
+        for bucket in &self.buckets {
+            let q_3d_tol = if q_3d_pad.is_finite()
+                && bucket.max_pad_3d.is_finite()
+                && dist_undef > bucket.max_pad_3d + q_3d_pad
+            {
+                q_3d_pad
+            } else {
+                f64::NAN
+            };
+            let mut ordinals = bucket.uv_index.near_point(q_uv_pt, q_uv_pad);
+            ordinals.extend(bucket.edge3d_index.near_point(excl.point, q_3d_tol));
+            ordinals.sort_unstable();
+            ordinals.dedup();
+            for ord in ordinals {
+                if let Some(entry) = bucket.entries.get(ord) {
+                    if !entry.is_excluded(b, excl) {
+                        out.push(entry.loop_id);
+                    }
                 }
             }
         }

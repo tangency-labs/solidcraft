@@ -277,6 +277,12 @@ pub(crate) fn append_loopuse_edges(
     out: &mut Vec<EdgeId>,
     seen_overflow: &mut BTreeSet<EdgeId>,
 ) -> Result<()> {
+    if attribute.is_some() {
+        for e in loopuse::edges(b, lu, attribute)? {
+            out.push(e.ok_or_else(|| null("GetEdges: edge use without edge"))?);
+        }
+        return Ok(());
+    }
     let LoopuseStart::Edgeuse(Some(start)) = b.loopuse(lu)?.start else {
         return Ok(());
     };
@@ -296,31 +302,29 @@ pub(crate) fn append_loopuse_edges(
         let rec = b.edgeuse(cur)?;
         let Some(e) = rec.edge else {
             out.truncate(loop_start);
-            for e in loopuse::edges(b, lu, attribute)? {
+            for e in loopuse::edges(b, lu, None)? {
                 out.push(e.ok_or_else(|| null("GetEdges: edge use without edge"))?);
             }
             return Ok(());
         };
-        if attribute.is_none_or(|f| f(EntityRef::Edge(e))) {
-            let is_new = if use_set {
-                seen_overflow.insert(e)
+        let is_new = if use_set {
+            seen_overflow.insert(e)
+        } else {
+            let slice = out.get(loop_start..).unwrap_or_default();
+            if slice.contains(&e) {
+                false
             } else {
-                let slice = out.get(loop_start..).unwrap_or_default();
-                if slice.contains(&e) {
-                    false
-                } else {
-                    if slice.len() >= 16 {
-                        seen_overflow.clear();
-                        seen_overflow.extend(slice.iter().copied());
-                        seen_overflow.insert(e);
-                        use_set = true;
-                    }
-                    true
+                if slice.len() >= 16 {
+                    seen_overflow.clear();
+                    seen_overflow.extend(slice.iter().copied());
+                    seen_overflow.insert(e);
+                    use_set = true;
                 }
-            };
-            if is_new {
-                out.push(e);
+                true
             }
+        };
+        if is_new {
+            out.push(e);
         }
         eu = rec.ccw;
         if eu == Some(start) {
@@ -340,21 +344,25 @@ pub(crate) fn append_loopuse_vertices(
     out: &mut Vec<VertexId>,
     seen_overflow: &mut BTreeSet<VertexId>,
 ) -> Result<()> {
+    if attribute.is_some() {
+        for v in loopuse::vertices(b, lu, attribute)? {
+            out.push(v.ok_or_else(|| null("GetVertices: vertex use without vertex"))?);
+        }
+        return Ok(());
+    }
     match b.loopuse(lu)?.start {
         LoopuseStart::Vertexuse(Some(vu)) => {
             let Some(v) = b.vertexuse(vu)?.vertex else {
-                for v in loopuse::vertices(b, lu, attribute)? {
+                for v in loopuse::vertices(b, lu, None)? {
                     out.push(v.ok_or_else(|| null("GetVertices: vertex use without vertex"))?);
                 }
                 return Ok(());
             };
-            if attribute.is_none_or(|f| f(EntityRef::Vertex(v))) {
-                out.push(v);
-            }
+            out.push(v);
             return Ok(());
         }
         LoopuseStart::Vertexuse(None) => {
-            for v in loopuse::vertices(b, lu, attribute)? {
+            for v in loopuse::vertices(b, lu, None)? {
                 out.push(v.ok_or_else(|| null("GetVertices: vertex use without vertex"))?);
             }
             return Ok(());
@@ -377,38 +385,36 @@ pub(crate) fn append_loopuse_vertices(
                 let rec = b.edgeuse(cur)?;
                 let Some(vu) = rec.vertexuse else {
                     out.truncate(loop_start);
-                    for v in loopuse::vertices(b, lu, attribute)? {
+                    for v in loopuse::vertices(b, lu, None)? {
                         out.push(v.ok_or_else(|| null("GetVertices: vertex use without vertex"))?);
                     }
                     return Ok(());
                 };
                 let Some(v) = b.vertexuse(vu)?.vertex else {
                     out.truncate(loop_start);
-                    for v in loopuse::vertices(b, lu, attribute)? {
+                    for v in loopuse::vertices(b, lu, None)? {
                         out.push(v.ok_or_else(|| null("GetVertices: vertex use without vertex"))?);
                     }
                     return Ok(());
                 };
-                if attribute.is_none_or(|f| f(EntityRef::Vertex(v))) {
-                    let is_new = if use_set {
-                        seen_overflow.insert(v)
+                let is_new = if use_set {
+                    seen_overflow.insert(v)
+                } else {
+                    let slice = out.get(loop_start..).unwrap_or_default();
+                    if slice.contains(&v) {
+                        false
                     } else {
-                        let slice = out.get(loop_start..).unwrap_or_default();
-                        if slice.contains(&v) {
-                            false
-                        } else {
-                            if slice.len() >= 16 {
-                                seen_overflow.clear();
-                                seen_overflow.extend(slice.iter().copied());
-                                seen_overflow.insert(v);
-                                use_set = true;
-                            }
-                            true
+                        if slice.len() >= 16 {
+                            seen_overflow.clear();
+                            seen_overflow.extend(slice.iter().copied());
+                            seen_overflow.insert(v);
+                            use_set = true;
                         }
-                    };
-                    if is_new {
-                        out.push(v);
+                        true
                     }
+                };
+                if is_new {
+                    out.push(v);
                 }
                 eu = rec.ccw;
                 if eu == Some(start) {
@@ -1712,8 +1718,9 @@ pub fn find_vertex_sector(
             }
 
             // look for broken Brep condition - sector includes a missing Seam; defer when
-            // side-effect-free so non-seam/in-tolerance sectors avoid `compute_uv_sector`.
-            if !can_defer_missing_seam(b, eu1, e1, uv_space_okay) {
+            // provably side-effect- and error-free so non-seam/in-tolerance sectors avoid
+            // `compute_uv_sector`.
+            if !can_defer_missing_seam(k, b, f, v, eu1, e1, eu1_param, uv_space_okay) {
                 missing_seam = Some(vertexuse::is_sector_missing_seam(k, b, vu, uv_space_okay)?);
             }
         } else {
@@ -1909,24 +1916,81 @@ pub fn find_vertex_sector(
     Ok(out)
 }
 
+/// Whether `curve.evaluate(k, t, 1, true, true)` is proven to succeed without returning an
+/// error (such as a missing NURB, degenerate knot vector, or cancellation).
+fn curve_tangent_evaluable(k: &Kernel, curve: &Curve, t: f64) -> bool {
+    match curve.kind() {
+        crate::curve::curve::CurveKind::Line(_) => k.check_cancelled(OP).is_ok(),
+        crate::curve::curve::CurveKind::BSpline(_) | crate::curve::curve::CurveKind::Ellipse(_) => {
+            let mut out = [Vec3::UNDEF; 2];
+            curve.evaluate_into(k, t, true, true, &mut out).is_ok()
+        }
+        _ => false,
+    }
+}
+
 /// Whether `vertexuse::is_sector_missing_seam` in [`find_vertex_sector`] can be deferred
 /// until its result is actually read at the boundary-skip guard without omitting any error
-/// or lazy UV trim creation.
-fn can_defer_missing_seam(b: &Brep, eu1: EdgeuseId, e1: EdgeId, uv_space_okay: bool) -> bool {
+/// (such as a missing NURB during 3D tangent evaluation before a strut return) or lazy UV
+/// trim / surface-cache creation.
+#[allow(clippy::too_many_arguments)]
+fn can_defer_missing_seam(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    v: VertexId,
+    eu1: EdgeuseId,
+    e1: EdgeId,
+    eu1_param: f64,
+    uv_space_okay: bool,
+) -> bool {
     let Ok(eu1_rec) = b.edgeuse(eu1) else {
         return false;
     };
+    if !matches!(
+        eu1_rec.owner,
+        crate::topology::EdgeuseOwner::Loopuse(Some(_))
+    ) {
+        return false;
+    }
     let Some(eu_cw) = eu1_rec.cw else {
         return false;
     };
+    // Never defer at a strut corner, which returns before the deferred seam check runs.
+    if eu1::radial(b, eu1).ok().flatten() == Some(eu_cw) {
+        return false;
+    }
+    if eu1::corner_mate_edgeuse(b, eu1, Some(v)).ok().flatten() != Some(eu_cw) {
+        return false;
+    }
+    // Restrict deferral to planar faces: planes have no seams, poles, or flat corners and
+    // project points in closed form without mutating a surface cache.
+    if !b
+        .face(f)
+        .ok()
+        .and_then(|fr| fr.surface.as_ref())
+        .is_some_and(|s| matches!(s.kind(), crate::surface::surface::SurfaceKind::Plane(_)))
+    {
+        return false;
+    }
     let Ok(cw_rec) = b.edgeuse(eu_cw) else {
         return false;
     };
     let Some(e_cw) = cw_rec.edge else {
         return false;
     };
-    if b.edge(e1).ok().and_then(|e| e.curve.as_ref()).is_none()
-        || b.edge(e_cw).ok().and_then(|e| e.curve.as_ref()).is_none()
+    let (Ok(e1_rec), Ok(e_cw_rec)) = (b.edge(e1), b.edge(e_cw)) else {
+        return false;
+    };
+    let (Some(c1), Some(c_cw)) = (e1_rec.curve.as_ref(), e_cw_rec.curve.as_ref()) else {
+        return false;
+    };
+    let eu_cw_param = if cw_rec.orientation == OrientType::Same {
+        e_cw_rec.interval.max()
+    } else {
+        e_cw_rec.interval.min()
+    };
+    if !curve_tangent_evaluable(k, c1, eu1_param) || !curve_tangent_evaluable(k, c_cw, eu_cw_param)
     {
         return false;
     }
@@ -1942,11 +2006,13 @@ fn can_defer_missing_seam(b: &Brep, eu1: EdgeuseId, e1: EdgeId, uv_space_okay: b
     if !uv_space_okay {
         return true;
     }
-    let cw_has_trim = eu1::uv_trim_curve(b, eu_cw).is_ok_and(|(c, _)| c.is_some());
-    let mate_cw_has_trim = cw_mate_rec
-        .cw
-        .is_some_and(|m_cw| eu1::uv_trim_curve(b, m_cw).is_ok_and(|(c, _)| c.is_some()));
-    cw_has_trim && mate_cw_has_trim
+    let trim_ok = |eu: EdgeuseId| {
+        eu3::existing_uv_trim_curve(b, eu, false)
+            .ok()
+            .flatten()
+            .is_some_and(|f| f.status.is_ok())
+    };
+    trim_ok(eu1) && trim_ok(eu_cw) && cw_mate_rec.cw.is_some_and(trim_ok)
 }
 
 // ---- seam check ------------------------------------------------------------------------
@@ -4493,5 +4559,136 @@ mod tests {
         assert_eq!(vertices(&b, f, None, false, None).unwrap(), expected_verts);
         assert_eq!(upward_edgeuses(&b, f, false, None).unwrap(), expected_eus);
         assert_eq!(upward_vertexuses(&b, f, false, None).unwrap(), expected_vus);
+    }
+
+    #[test]
+    fn filtered_getters_match_loopuse_filter_calls_on_corrupt_loops() {
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+        use core::cell::Cell;
+
+        let mut k = Kernel::default();
+        let pts = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+        ];
+        let curves: Vec<Curve> = pts
+            .windows(2)
+            .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+            .collect();
+        let b = create_planar_faces(&mut k, &curves).unwrap();
+        let f = b.face_list()[0];
+        let lu = upward_loopuses(&b, f, false, None).unwrap()[0];
+        let eus = loopuse::edgeuses(&b, lu, None, None).unwrap();
+
+        // Missing edge on the 2nd edgeuse: filter must only run once per valid edge, never
+        // twice via a fallback restart.
+        let mut b_missing_edge = b.clone_standing_for_self().unwrap();
+        b_missing_edge.edgeuse_mut(eus[1]).unwrap().edge = None;
+        let face_calls = Cell::new(0usize);
+        let lu_calls = Cell::new(0usize);
+        let _ = edges(
+            &b_missing_edge,
+            f,
+            Some(&|_| {
+                face_calls.set(face_calls.get() + 1);
+                true
+            }),
+            false,
+            None,
+        );
+        let _ = loopuse::edges(
+            &b_missing_edge,
+            lu,
+            Some(&|_| {
+                lu_calls.set(lu_calls.get() + 1);
+                true
+            }),
+        );
+        assert_eq!(face_calls.get(), lu_calls.get());
+
+        // Broken CCW chain: filter must never be invoked before chain validation fails.
+        let mut b_open = b.clone_standing_for_self().unwrap();
+        b_open.edgeuse_mut(eus[1]).unwrap().ccw = Some(eus[1]);
+        let face_v_calls = Cell::new(0usize);
+        let lu_v_calls = Cell::new(0usize);
+        assert!(vertices(
+            &b_open,
+            f,
+            Some(&|_| {
+                face_v_calls.set(face_v_calls.get() + 1);
+                true
+            }),
+            false,
+            None,
+        )
+        .is_err());
+        assert!(loopuse::vertices(
+            &b_open,
+            lu,
+            Some(&|_| {
+                lu_v_calls.set(lu_v_calls.get() + 1);
+                true
+            }),
+        )
+        .is_err());
+        assert_eq!(face_v_calls.get(), 0);
+        assert_eq!(face_v_calls.get(), lu_v_calls.get());
+    }
+
+    #[test]
+    fn can_defer_missing_seam_rejects_missing_nurb_bspline_and_struts() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        let pts = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(10.0, 0.0, 0.0),
+            Point3::new(10.0, 10.0, 0.0),
+            Point3::new(0.0, 10.0, 0.0),
+            Point3::new(0.0, 0.0, 0.0),
+        ];
+        let curves: Vec<Curve> = pts
+            .windows(2)
+            .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+            .collect();
+        let mut b = create_planar_faces(&mut k, &curves).unwrap();
+        let f = b.face_list()[0];
+        crate::topology::face::p3::create_uv_trim_curves(&k, &mut b, f, false, None).unwrap();
+        let lu = upward_loopuses(&b, f, false, None).unwrap()[0];
+        let eus = loopuse::edgeuses(&b, lu, None, None).unwrap();
+        let eu1 = eus[0];
+        let e1 = b.edgeuse(eu1).unwrap().edge.unwrap();
+        let vu = b.edgeuse(eu1).unwrap().vertexuse.unwrap();
+        let v = b.vertexuse(vu).unwrap().vertex.unwrap();
+        let eu1_param = b.edge(e1).unwrap().interval.min();
+
+        // Clean planar corner with linear edges and cached trims can defer.
+        assert!(can_defer_missing_seam(
+            &k, &b, f, v, eu1, e1, eu1_param, true
+        ));
+
+        // Replacing edge 1's 3D curve with a NURB-less B-spline must disable deferral so the
+        // eager seam check propagates the missing-NURB tangent evaluation error.
+        let mut b_no_nurb = b.clone_standing_for_self().unwrap();
+        b_no_nurb.edge_mut(e1).unwrap().curve = Some(Curve::from(BSplineCurve::new(3)));
+        assert!(!can_defer_missing_seam(
+            &k, &b_no_nurb, f, v, eu1, e1, eu1_param, true
+        ));
+
+        // Strut corner (`radial(eu1) == Some(eu_cw)`) must also disable deferral.
+        let mut b_strut = b.clone_standing_for_self().unwrap();
+        let eu_cw = b_strut.edgeuse(eu1).unwrap().cw.unwrap();
+        b_strut.edgeuse_mut(eu_cw).unwrap().edge = Some(e1);
+        b_strut.edge_mut(e1).unwrap().edgeuses = vec![eu1, eu_cw];
+        assert_eq!(eu1::radial(&b_strut, eu1).unwrap(), Some(eu_cw));
+        assert!(!can_defer_missing_seam(
+            &k, &b_strut, f, v, eu1, e1, eu1_param, true
+        ));
     }
 }
