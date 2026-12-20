@@ -5,6 +5,35 @@ fn raw_input() -> egui::RawInput {
     egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(320.0, 400.0))), focused: true, ..Default::default() }
 }
 
+/// A secondary window drawn in the main window's pass before the main window's modal card ("Save
+/// changes?") is held by the card that pass's predecessor showed, as one drawn after it is by
+/// this pass's: the order of the two in the main window's pass does not free the keyboard
+/// (#34244 review).
+#[test]
+fn a_window_drawn_before_the_main_windows_modal_card_is_held_by_it() {
+    egui::Context::set_immediate_viewport_renderer(|ctx, viewport| {
+        let mut raw = raw_input();
+        raw.viewport_id = viewport.ids.this;
+        raw.viewports.insert(viewport.ids.this, egui::ViewportInfo::default());
+        let mut draw = viewport.viewport_ui_cb;
+        let _ = ctx.run_ui(raw, |ui| draw(ui));
+    });
+    let ctx = crate::test_support::context();
+    ctx.set_embed_viewports(false);
+    let window = egui::ViewportId::from_hash_of("dialog window");
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let _ = ctx.run_ui(raw_input(), |ui| {
+            let ctx = ui.ctx().clone();
+            ctx.show_viewport_immediate(window, egui::ViewportBuilder::default(), |ui, _| {
+                held.push(Container::modal_input_blocked_here_or_root(ui.ctx()));
+            });
+            Container::new(&ctx, Surface::Window).modal(Id::unique("save changes")).show(&ctx, |ui| ui.label("Save changes?"));
+        });
+    }
+    assert_eq!(held, [false, true, true], "no card before the first pass; the card holds the window after it");
+}
+
 /// A caller converted from egui's `on_hover_text` keeps what that gave screen readers: the
 /// tip is the widget's description, and its name when it had none. A label is named by its
 /// text (its accesskit value), so it only gains the description.
