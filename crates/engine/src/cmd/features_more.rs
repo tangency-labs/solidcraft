@@ -238,15 +238,22 @@ fn coil_body(s: &mut Session, p: &Value) -> Result<Value> {
 /// A coil whose revolutions come from its height and pitch is refused when they work out to none:
 /// the cause is the height (or its sign against the pitch), not a count the user never gave.
 fn coil_height_refusal(s: &Session, p: &Value, cmd: &str, turns: &Expr, height: &Expr, pitch: &Expr) -> Result<()> {
-    let (Ok(n), Ok(h), Ok(pt)) = (s.doc.eval(turns, Kind::Unitless), built_length(s, height), built_length(s, pitch)) else { return Ok(()) };
+    // The lengths as the coil reads them: a bare number is in the design's units, as in the turns above.
+    let unit = typed_length_unit(s);
+    let [height, pitch] = length_operands(s, [(height, &unit), (pitch, &unit)]);
+    let (Ok(n), Ok(h), Ok(pt)) = (s.doc.eval(turns, Kind::Unitless), built_length(s, &height), built_length(s, &pitch)) else { return Ok(()) };
     if n > 0.0 {
         return Ok(());
     }
     let overall = str_(p, "height_measure").is_some_and(|m| m.eq_ignore_ascii_case("overall"));
+    let square = str_(p, "end_cut").is_some_and(|c| c.eq_ignore_ascii_case("square"));
     Err(bad(
         cmd,
         match (h > 0.0, overall) {
             (false, false) => format!("the coil's height must be more than 0 mm (`height` is {h} mm)"),
+            (false, true) if square => format!(
+                "the coil's overall height must be more than the section's extent along the axis, which square ends and the pitch decide (the overall height less that extent, the height its turns climb, is {h} mm)"
+            ),
             (false, true) => format!(
                 "the coil's overall height must be more than its section size (the overall height less the section size, the height its turns climb, is {h} mm)"
             ),

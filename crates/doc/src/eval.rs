@@ -10552,7 +10552,11 @@ fn now() -> web_time::Instant {
 fn proofs_cannot_change(kind: &FeatureKind, error: &DocError) -> bool {
     use kernel::KernelError as K;
     let import_decode = matches!(kind, FeatureKind::Import { .. }) && matches!(error, DocError::Invalid(_) | DocError::Kernel(K::CoordinateCeiling));
+    // A coil's refusal of its own numbers (the revolutions it makes at most, the sweep's spans) is the
+    // same on a certified run: those said `KernelError::Invalid`, which is settled below.
+    let coil_refusal = matches!(kind, FeatureKind::Coil { .. }) && matches!(error, DocError::Invalid(_));
     import_decode
+        || coil_refusal
         || matches!(
             error,
             DocError::Kernel(K::Invalid(_) | K::TooLarge(_) | K::WallFolds { .. })
