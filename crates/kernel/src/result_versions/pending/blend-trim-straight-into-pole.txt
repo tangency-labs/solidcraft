@@ -1,0 +1,1 @@
+blend: a trim made for an edge use whose end lies on a singular (collapsed) side of its surface runs straight into the pole where that is proved within the edge's tolerance, instead of the pole's projected parameter (Forms QA's join: no coincident control points or cusp at a collapsed corner)
