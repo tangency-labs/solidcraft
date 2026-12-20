@@ -191,20 +191,23 @@ impl Up {
 #[derive(Clone, Debug)]
 pub struct PointFilter<'a> {
     entries: Vec<(Source<'a>, &'a Keep)>,
-    /// The cloud, for its trim box.
+    /// The cloud, for its points in its placement, and its trim box with room for rounding.
     cloud: &'a PointCloud,
+    trim: Option<TrimBox>,
 }
 
 impl PointFilter<'_> {
     /// Whether this cloud has no point-level filters active and no trim box.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty() && self.cloud.trim.is_none()
+        self.entries.is_empty() && self.trim.is_none()
     }
 
     /// Whether point `index` at design-space position `world` passes every active point filter
     /// and lies in the cloud's trim box.
     pub fn keeps(&self, index: usize, world: Vec3) -> bool {
-        if self.cloud.trimmed_away(index) {
+        if let Some(t) = self.trim
+            && self.cloud.local_point(index).is_none_or(|p| !t.contains(p))
+        {
             return false;
         }
         for (source, keep) in &self.entries {
@@ -366,7 +369,19 @@ impl PointCloud {
     }
     /// Whether the `i`th point lies outside the cloud's trim box (never, without one).
     pub fn trimmed_away(&self, i: usize) -> bool {
-        self.trim.is_some_and(|t| self.local_point(i).is_none_or(|p| !t.contains(p)))
+        self.trim.is_some_and(|t| {
+            let t = self.trim_room(t);
+            self.local_point(i).is_none_or(|p| !t.contains(p))
+        })
+    }
+    /// The box `t` as the cloud is trimmed to it: grown on each side by what single precision
+    /// rounds a point near that side by. The points are kept in single precision from the
+    /// cloud's origin, and changing their units rounds them again, so a point on a side would
+    /// otherwise fall just outside.
+    pub fn trim_room(&self, t: TrimBox) -> TrimBox {
+        let o = [self.origin.x, self.origin.y, self.origin.z];
+        let room = |k: usize| f64::from(f32::EPSILON) * (t.min[k].abs().max(t.max[k].abs()) + o[k].abs());
+        TrimBox { min: std::array::from_fn(|k| t.min[k] - room(k)), max: std::array::from_fn(|k| t.max[k] + room(k)) }
     }
     /// The `i`th point in the design (mm).
     pub fn world_point(&self, i: usize) -> Option<Vec3> {
@@ -391,7 +406,7 @@ impl PointCloud {
     /// filter semantics on `On::Point` properties and design coordinates (`x`, `y`, `z`).
     pub fn point_filter(&self) -> PointFilter<'_> {
         let entries = self.filters.iter().filter_map(|f| self.source(&f.property, On::Point).map(|source| (source, &f.keep))).collect();
-        PointFilter { entries, cloud: self }
+        PointFilter { entries, cloud: self, trim: self.trim.map(|t| self.trim_room(t)) }
     }
     /// The corners of the box around the points, in the cloud's placement (mm), or `None` for
     /// an empty cloud.

@@ -238,17 +238,22 @@ fn style(ctx: &egui::Context, c: &PointCloud, playing: impl Fn(usize) -> Option<
         };
     }
     let range = color_range(ctx, &c).unwrap_or([0.0, 1.0]).map(|v| v as f32);
-    let trim = c.trim.map(|t| trim_rows(&t, &c.transform));
+    let trim = c.trim.map(|t| trim_rows(&c.trim_room(t), &c.transform));
     CloudStyle { mode, range, filters, point_size: c.point_size as f32, trim }
 }
 
 /// The rows of the map from the design to the box `t`'s own coordinates, which run from -1 to 1
 /// across it, for a cloud placed by the rigid move `m` (the box is in the cloud's placement).
 fn trim_rows(t: &TrimBox, m: &Mat) -> [[f32; 4]; 3] {
+    // The view works the map out in single precision from the design point, itself rounded so:
+    // each side has room for that rounding, so a point on it is drawn as the CPU keeps it.
+    let norm = |v: [f64; 3]| v.iter().map(|x| x * x).sum::<f64>().sqrt();
+    let reach = norm(std::array::from_fn(|k| t.min[k].abs().max(t.max[k].abs()))) + norm([m[3][0], m[3][1], m[3][2]]);
+    let room = 4.0 * f64::from(f32::EPSILON) * reach;
     std::array::from_fn(|k| {
         let middle = (t.min[k] + t.max[k]) * 0.5;
         // A box no thicker than a point keeps what lies in it, to within single precision.
-        let half = ((t.max[k] - t.min[k]) * 0.5).max(1e-6);
+        let half = ((t.max[k] - t.min[k]) * 0.5 + room).max(1e-6);
         // Placement axis `k` in the design: placement coordinate `k` of a design point `w` is
         // `axis · (w - m[3])`, the move undone.
         let axis = [m[k][0], m[k][1], m[k][2]];

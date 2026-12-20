@@ -13741,6 +13741,19 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         {
             app.viewport.refused_press = true;
         }
+        // Shift on a trim box's handle moves both faces, so a Shift-drag may start there; elsewhere
+        // it stays a selection box.
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && mods.shift
+            && !(mods.command || mods.ctrl || mods.alt)
+            && !crate::dim_view::dragging()
+            && let Some(a) = ui.input(|i| i.pointer.press_origin())
+            && rect.contains(a)
+            && !crate::shell::covered(app, a)
+            && !axes.contains(a)
+        {
+            let _ = crate::cloud_trim::drag_start(app, &proj, a);
+        }
         if resp.drag_started_by(egui::PointerButton::Primary)
             // Physical Ctrl on macOS is not the primary click-selection modifier, but must
             // still keep a modified drag from moving a part.

@@ -415,7 +415,7 @@ fn reload_limit(c: &PointCloud) -> usize {
 }
 
 /// Read the cloud's file again where it was read from, keeping its name, placement, units, up
-/// axis and how it is shown.
+/// axis, trim box and how it is shown.
 /// The path comes from the design, which may be someone else's, so it is a design path: one on
 /// another computer is refused from its text until the user allows that server.
 fn reload(s: &mut Session, p: &Value) -> Result<Value> {
@@ -436,8 +436,9 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
         EngineError::Other(format!("{path}: {e}"))
     })?;
     let read = solidcraft_io::read_point_cloud(&bytes, &path, scale, max_points).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    // The file is read as it has its points, then stood up as the cloud was.
-    let up = c.up;
+    // The file is read as it has its points, then stood up as the cloud was. The trim box
+    // already stands so: it stays out of the turn.
+    let (up, trim) = (c.up, c.trim.take());
     c.up = Up::Z;
     c.origin = read.origin;
     c.points = Points::new(read.points.into());
@@ -445,6 +446,7 @@ fn reload(s: &mut Session, p: &Value) -> Result<Value> {
     c.source_points = read.source_points;
     c.complex = read.complex;
     c.set_up(up);
+    c.trim = trim;
     // What the file no longer has is no longer coloured or filtered by.
     let names: Vec<String> = c.property_names().map(str::to_string).collect();
     c.filters.retain(|f| names.contains(&f.property) && !picks_from_no_names(&c.complex, f));
@@ -647,6 +649,10 @@ mod tests {
         s.execute("pointcloud.edit", &json!({"cloud": id, "up": "y"})).unwrap();
         assert_eq!(trim(&mut s), json!([[5.0, -50.0, -10.0], [25.0, 10.0, 50.0]]));
         assert_eq!(kept(&s), [1, 2]);
+        // Read again from the same file, the cloud stands Y up as before, and its box stays put.
+        s.execute("pointcloud.reload", &json!({"cloud": id})).unwrap();
+        assert_eq!(trim(&mut s), json!([[5.0, -50.0, -10.0], [25.0, 10.0, 50.0]]));
+        assert_eq!(kept(&s), [1, 2]);
         // Moved and turned in the design, the box moves with the cloud.
         s.execute("pointcloud.edit", &json!({"cloud": id, "matrix": [0, -1, 0, 100, 1, 0, 0, -40, 0, 0, 1, 7]})).unwrap();
         assert_eq!(kept(&s), [1, 2]);
@@ -665,6 +671,23 @@ mod tests {
         assert_eq!(kept(&s), [1, 2]);
         s.execute("pointcloud.edit", &json!({"cloud": id, "trim": null})).unwrap();
         assert_eq!(kept(&s), [0, 1, 2, 3]);
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn a_point_on_a_side_of_the_trim_box_stays_inside_when_the_units_change() {
+        // 0.7 is not a single-precision number: scaled to centimetres the point rounds to 7.0,
+        // past the box's side scaled exactly (6.99999988...), and must still be kept.
+        let d = dir("trim-units");
+        let path = ply(&d, "two.ply", &[[0.0, 0.0, 0.0], [0.7, 0.0, 0.0]], false);
+        let mut s = Session::default();
+        let id = s.execute("pointcloud.insert", &json!({"path": path})).unwrap()["cloud"].as_u64().unwrap();
+        s.execute("pointcloud.edit", &json!({"cloud": id, "trim": true})).unwrap();
+        assert_eq!(kept(&s), [0, 1]);
+        for units in ["cm", "m", "in", "mm"] {
+            s.execute("pointcloud.edit", &json!({"cloud": id, "units": units})).unwrap();
+            assert_eq!(kept(&s), [0, 1], "in {units}");
+        }
         let _ = std::fs::remove_dir_all(d);
     }
 

@@ -26,6 +26,7 @@ fn schemas_and_the_key_check_agree() {
             "name",
             "point_size",
             "tolerance",
+            "trim",
             "units",
             "up",
             "visible",

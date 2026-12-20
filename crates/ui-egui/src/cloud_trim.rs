@@ -32,6 +32,8 @@ const FACES: [Face; 6] = [(0, -1), (0, 1), (1, -1), (1, 1), (2, -1), (2, 1)];
 
 #[derive(Clone, Debug)]
 struct Drag {
+    /// The design the drag is in (its session's uid): cloud ids repeat across designs.
+    doc: u64,
     cloud: ObjectId,
     face: Face,
     start: TrimBox,
@@ -114,7 +116,7 @@ pub(crate) fn drag_start(app: &SolveApp, proj: &Proj, press: Pos2) -> bool {
     let (from, axis) = (apply_point(&m, face_middle(&t, face)), axis_of(&m, face.0));
     // Taken looking straight along its axis, the handle can't be moved, but it holds the press.
     let offset = along(proj, press, from, axis).unwrap_or(0.0);
-    DRAG.with(|d| *d.borrow_mut() = Some(Drag { cloud, face, start: t, from, axis, offset, live: t }));
+    DRAG.with(|d| *d.borrow_mut() = Some(Drag { doc: app.session.uid, cloud, face, start: t, from, axis, offset, live: t }));
     true
 }
 
@@ -151,24 +153,23 @@ pub(crate) fn drag_to(proj: &Proj, pos: Pos2, symmetric: bool) {
     });
 }
 
-/// The drag is over: the cloud keeps the box it was dragged to, in the card's one undo step.
+/// The drag is over: the cloud keeps the box it was dragged to, in the card's one undo step. A
+/// drag whose card closed, or whose design is no longer the one shown, is given up instead.
 pub(crate) fn drag_end(app: &mut SolveApp) {
     let Some(d) = DRAG.with(|d| d.borrow_mut().take()) else { return };
-    if d.live == d.start {
+    if d.live == d.start || d.doc != app.session.uid {
         return;
     }
-    let depth = app.tree.cloud_panel.as_ref().filter(|m| m.cloud == d.cloud).map(|m| m.depth);
-    if app.run("pointcloud.edit", json!({"cloud": d.cloud, "trim": [d.live.min, d.live.max]})).is_ok()
-        && let Some(depth) = depth
-        && app.session.undo.len() > depth + 1
-    {
+    let Some(depth) = app.tree.cloud_panel.as_ref().filter(|m| m.cloud == d.cloud).map(|m| m.depth) else { return };
+    if app.run("pointcloud.edit", json!({"cloud": d.cloud, "trim": [d.live.min, d.live.max]})).is_ok() && app.session.undo.len() > depth + 1 {
         let keep = app.session.undo.get(depth).cloned();
         app.session.undo.truncate(depth);
         app.session.undo.extend(keep);
     }
 }
 
-/// A drag given up (the card closed or the mode changed under it): the box goes back.
+/// A drag given up (the card closed, the mode changed under it or another design came in): the
+/// box goes back.
 pub(crate) fn cancel() {
     DRAG.with(|d| *d.borrow_mut() = None);
 }
@@ -265,6 +266,22 @@ mod tests {
         let t = h.app.session.doc.point_clouds[0].trim.expect("the box is kept");
         assert!(t.max[0] > 22.0, "the +X face moved out, about half the box again: {t:?}");
         assert_eq!((t.min, [t.max[1], t.max[2]]), ([0.0; 3], [20.0, 20.0]), "only the +X face moved: {t:?}");
+        // A drag taken with Shift held moves the opposite face too, keeping the middle: inward
+        // from the +Y face by a fifth of the box, both Y faces come in by about 4 mm.
+        let shift = egui::Modifiers::SHIFT;
+        let at = h.at(&json!({"handle": "cloud_trim_1_1"})).expect("the +Y face's handle is drawn");
+        let back = h.at(&json!({"handle": "cloud_trim_1_-1"})).expect("the -Y face's handle is drawn");
+        let (dx, dy) = (at[0] - back[0], at[1] - back[1]);
+        let pos = |k: f64| egui::pos2((at[0] + dx * k) as f32, (at[1] + dy * k) as f32);
+        let button = |p: Pos2, pressed: bool| egui::Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: shift };
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(pos(0.0))], shift);
+        h.frame_with_modifiers(vec![button(pos(0.0), true)], shift);
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(pos(-0.1))], shift);
+        h.frame_with_modifiers(vec![egui::Event::PointerMoved(pos(-0.2))], shift);
+        h.frame_with_modifiers(vec![button(pos(-0.2), false)], shift);
+        h.frames(2);
+        let t = h.app.session.doc.point_clouds[0].trim.expect("the box is kept");
+        assert!(t.max[1] < 18.0 && (t.min[1] + t.max[1] - 20.0).abs() < 1e-9, "both Y faces came in about the middle: {t:?}");
         // Turning the box on and dragging it were one opening of the card: one undo takes both back.
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.point_clouds[0].trim, None);
