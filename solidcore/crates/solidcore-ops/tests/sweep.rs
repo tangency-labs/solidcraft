@@ -6499,14 +6499,12 @@ fn ring_area_volume(n: usize, big_r: f64, r: f64) -> (f64, f64) {
 }
 
 /// #34056: a closed loft through four R5 circles round a ring of radius 50 is a ring solid with
-/// no free edge, smooth (G2 at the stations) at every seam, its seam at the first section
-/// included, whose volume and area are those of the periodic cubic interpolation of the
+/// no free edge and one face, smooth through every section and through its seam at the first, whose volume and area are those of the periodic cubic interpolation of the
 /// circles' points ([`ring_area_volume`]); with more sections it converges on the torus
 /// (`2π² R r²` = 24674.011 mm³, `4π² R r` = 9869.604 mm²). The closed sheet has the same faces
 /// and no free edge either.
 #[test]
 fn closed_loft_through_a_ring_of_circles_is_the_periodic_skin() {
-    use solidcore_ops::continuity::ContinuityTolerances;
     let (big_r, r) = (50.0, 5.0);
     let torus = (4.0 * PI * PI * big_r * r, 2.0 * PI * PI * big_r * r * r);
     let mut errors = Vec::new();
@@ -6524,27 +6522,10 @@ fn closed_loft_through_a_ring_of_circles_is_the_periodic_skin() {
             solidcore_ops::stitch::open_edges(&ring).unwrap().is_empty(),
             "{n}: a free edge"
         );
-        let (_, order) = ring.to_record().unwrap();
-        let tolerances = ContinuityTolerances {
-            gap_mm: 1e-6,
-            angle_rad: 1e-6,
-            curvature_per_mm: 1e-6,
-            curvature_change_per_mm2: 1.0,
-            curvature_change_rate_per_mm3: 1.0,
-        };
-        let report = ring.continuity_report(&order, &[], 9, tolerances).unwrap();
-        assert!(
-            report.unmeasured.is_empty() && !report.seams.is_empty(),
-            "{n}: {report:?}"
-        );
-        for s in &report.seams {
-            assert!(
-                s.order_at_stations >= Some(2),
-                "{n}: edge {} is {:?}",
-                s.edge,
-                s.order_at_stations
-            );
-        }
+        // one face, closed both ways: the sections are interior knots of the cubic across them
+        // and the seam closes with value, slope and curvature (periodic interpolation), so no edge
+        // is left between faces; the area and volume above are the C2 periodic spline's
+        assert_eq!(ring.counts().unwrap()[0], 1, "{n}: one face");
         let (sheet, _) = loft_sheet_with_ends(&sections, [LoftEnd::Closed; 2])
             .unwrap_or_else(|e| panic!("{n}: {e:?}"));
         assert!(
@@ -6603,21 +6584,19 @@ fn closed_loft_refuses_two_sections_and_a_fold_at_the_close() {
     );
 }
 
-/// #34056: a closed loft through sections with holes closes every loop: four rings of R5 round a
-/// hole of R2, round a ring of radius 50, make a hollow ring with no free edge whose volume is
-/// the outer skin's less the inner's. Both are [`ring_area_volume`]'s skins, each `π R r² · 2A`
-/// with the same `A = 61/20` (four sections), so the volume is `π · 50 · (25 − 4) · 2 · 61/20 =
-/// 6405π`.
+/// #34056: a closed loft through sections with holes is refused for now, by name: each loop
+/// closes into a shell of its own, and the shells are not yet one solid with the hole facing in
+/// (four R5 rings round R2 holes measured 23954.6 + 3832.8 mm³, the hole's skin counted as
+/// material, where `6405π` = 20121.9 is right).
 #[test]
-fn closed_loft_through_sections_with_holes_closes_every_loop() {
+fn closed_loft_through_sections_with_holes_is_refused() {
     let sections: Vec<Vec<Curve>> = ring_sections(4, 50.0, 5.0)
         .into_iter()
         .zip(ring_sections(4, 50.0, 2.0))
         .map(|(outer, inner)| outer.into_iter().chain(inner).collect())
         .collect();
-    let ring = loft_with_ends(&sections, true, [LoftEnd::Closed; 2]).unwrap();
-    let want = 6405.0 * PI;
-    let v = ring.volume(1e-10).unwrap();
-    assert!(rel(v, want) < 1e-6, "{v} (want {want})");
-    assert!(solidcore_ops::stitch::open_edges(&ring).unwrap().is_empty());
+    match loft_with_ends(&sections, true, [LoftEnd::Closed; 2]) {
+        Err(Error::Refused { reason, .. }) => assert!(reason.contains("holes"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
 }

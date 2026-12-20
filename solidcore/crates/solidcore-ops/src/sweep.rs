@@ -2474,6 +2474,7 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
         SweepFailure::LoftClosedFacesBack => {
             "the closed loft's last section faces back from its first, so the loft would fold where it closes"
         }
+        SweepFailure::LoftClosedHoles => "not supported yet: a closed loft through sections with holes",
         SweepFailure::LoftClosedWeights => {
             "the closed loft's weights through the sections are not all above 0"
         }

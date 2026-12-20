@@ -1195,6 +1195,11 @@ impl PrimitiveCreation {
             previous_loops = current_loops;
             previous_circles = current_circles;
         }
+        // Not upstream (#34056): each loop of a closed skin closes into a shell of its own; the
+        // shells are not yet made one solid, so sections with holes are refused.
+        if closed && layer_count > 1 {
+            return Err(SolidError::sweep(OP, SweepFailure::LoftClosedHoles));
+        }
         // Not upstream (#34056): the closing step, from the last section back to the first, is
         // judged as each step was: a section facing back from the one before is turned round,
         // but the first section is paired with the second as given, so a last section that

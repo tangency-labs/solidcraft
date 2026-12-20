@@ -384,6 +384,9 @@ pub enum SweepFailure {
     /// A closed loft of rational sections whose interpolated weights are not all above 0, so
     /// the skin has no rational form there. [`ErrorKind::InvalidInput`].
     LoftClosedWeights,
+    /// A closed loft through sections with holes: each loop closes into a shell of its own, and
+    /// the shells are not yet made one solid with the hole's facing in. [`ErrorKind::InvalidInput`].
+    LoftClosedHoles,
     /// Loft sections whose match ([`crate::sweep::loft_sections`]) would give a section
     /// `segments` segments, more than the caller's bound `most`.
     LoftMatchTooLarge {
@@ -572,6 +575,7 @@ impl SweepFailure {
             | Self::LoftClosedWithEnds
             | Self::LoftClosedFacesBack
             | Self::LoftClosedWeights
+            | Self::LoftClosedHoles
             | Self::LoftMatchTooLarge { .. }
             | Self::LoftSectionsTooLarge { .. }
             | Self::MergeOfTwoSweptEntities { .. }
@@ -647,6 +651,7 @@ impl SweepFailure {
             | Self::LoftClosedWithEnds
             | Self::LoftClosedFacesBack
             | Self::LoftClosedWeights
+            | Self::LoftClosedHoles
             | Self::UntaggedEdge { .. }
             | Self::UntaggedFace { .. } => ErrorKind::InvalidInput,
             Self::AxisSideUndecided { .. }
@@ -706,6 +711,7 @@ impl SweepFailure {
                 | Self::LoftClosedWithEnds
                 | Self::LoftClosedFacesBack
                 | Self::LoftClosedWeights
+                | Self::LoftClosedHoles
                 | Self::LoftMatchTooLarge { .. }
                 | Self::EdgeSweptOntoBody { .. }
                 | Self::FaceSweptIntoBody { .. }
@@ -1028,6 +1034,9 @@ impl core::fmt::Display for SweepFailure {
             ),
             Self::LoftClosedFacesBack => f.write_str(
                 "the closed loft's last section faces back from its first, so the loft would fold where it closes"
+            ),
+            Self::LoftClosedHoles => f.write_str(
+                "not supported yet: a closed loft through sections with holes"
             ),
             Self::LoftClosedWeights => f.write_str(
                 "the closed loft's weights through the sections are not all above 0"
