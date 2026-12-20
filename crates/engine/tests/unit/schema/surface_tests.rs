@@ -223,27 +223,31 @@ fn the_contracts_refuse_what_the_handlers_ignore() {
         }
         p
     };
-    let cases: Vec<(fn(ParamCheck) -> Session, &str, Value, &str)> = vec![
-        (cube, "surface.unstitch", json!({"body": "Box", "faces": [[5, 5, 10], "top"]}), "faces"),
-        (cube, "surface.unstitch", json!({"body": "Box", "faces": 5}), "faces"),
-        (sheet, "surface.reverse_normal", json!({"body": "Sheet", "faces": "all"}), "faces"),
-        (sheet, "surface.stitch", json!({"bodies": ["Sheet"], "tolerance": true}), "tolerance"),
-        (sheet, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 1, "symmetric": "yes"}), "symmetric"),
-        (sheet, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 1, "operation": 5}), "operation"),
-        (cube, "surface.offset", json!({"faces": [[5, 5, 10], "top"], "distance": 1}), "faces"),
-        (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "body": 5}), "body"),
-        (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "chain": "yes"}), "chain"),
-        (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "tolerance": true}), "tolerance"),
-        (plate, "surface.untrim", json!({"face": plate_top(), "outer": "yes"}), "outer"),
-        (plate, "surface.untrim", json!({"face": plate_top(), "in_place": 1}), "in_place"),
-        (shell, "surface.fair", fair(json!({"strength": "0.5"})), "strength"),
-        (shell, "surface.fair", fair(json!({"iterations": "3"})), "iterations"),
-        (shell, "surface.fair", fair(json!({"keep_edges": "no"})), "keep_edges"),
+    let cases: Vec<(fn(ParamCheck) -> Session, &str, Value, &str, bool)> = vec![
+        (cube, "surface.unstitch", json!({"body": "Box", "faces": [[5, 5, 10], "top"]}), "faces", false),
+        (cube, "surface.unstitch", json!({"body": "Box", "faces": 5}), "faces", false),
+        (sheet, "surface.reverse_normal", json!({"body": "Sheet", "faces": "all"}), "faces", false),
+        (sheet, "surface.stitch", json!({"bodies": ["Sheet"], "tolerance": true}), "tolerance", true),
+        (sheet, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 1, "symmetric": "yes"}), "symmetric", true),
+        (sheet, "surface.thicken", json!({"bodies": ["Sheet"], "thickness": 1, "operation": 5}), "operation", false),
+        (cube, "surface.offset", json!({"faces": [[5, 5, 10], "top"], "distance": 1}), "faces", false),
+        (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "body": 5}), "body", false),
+        (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "chain": "yes"}), "chain", true),
+        (cube, "surface.offset", json!({"faces": [[5, 5, 10]], "distance": 1, "tolerance": true}), "tolerance", false),
+        (plate, "surface.untrim", json!({"face": plate_top(), "outer": "yes"}), "outer", true),
+        (plate, "surface.untrim", json!({"face": plate_top(), "in_place": 1}), "in_place", true),
+        (shell, "surface.fair", fair(json!({"strength": "0.5"})), "strength", false),
+        (shell, "surface.fair", fair(json!({"iterations": "3"})), "iterations", false),
+        (shell, "surface.fair", fair(json!({"keep_edges": "no"})), "keep_edges", false),
     ];
-    for (fixture, id, p, key) in cases {
-        assert!(fixture(ParamCheck::Off).execute(id, &p).is_ok(), "{id} {p} works today");
-        let warned = fixture(ParamCheck::Warn).execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
-        assert!(warned["param_warnings"].to_string().contains(key), "{warned}");
+    for (fixture, id, p, key, refused) in cases {
+        // The rows marked `true` are refused by the handlers themselves now; the rest are still
+        // ignored by them and only the contract speaks up.
+        assert_eq!(fixture(ParamCheck::Off).execute(id, &p).is_ok(), !refused, "{id} {p}");
+        if !refused {
+            let warned = fixture(ParamCheck::Warn).execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+            assert!(warned["param_warnings"].to_string().contains(key), "{warned}");
+        }
         let error = fixture(ParamCheck::Strict).execute(id, &p).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(error.contains(&format!("`{key}`")), "{id} {p}: {error}");
     }
