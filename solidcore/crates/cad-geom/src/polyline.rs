@@ -88,4 +88,36 @@ mod tests {
         assert_eq!(polyline_point_at(&still, 0.5), None);
         assert_eq!(polyline_point_at(&line, f64::NAN), None);
     }
+
+    #[test]
+    fn polyline_rejects_non_finite_queries_or_total_and_handles_large_segments() {
+        let unit = [Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0)];
+        // NaN or infinite query point must return None, never Some(NaN).
+        assert_eq!(
+            polyline_fraction_at(&unit, Vec3::new(f64::NAN, 0.0, 0.0)),
+            None
+        );
+        assert_eq!(
+            polyline_fraction_at(&unit, Vec3::new(f64::INFINITY, 0.0, 0.0)),
+            None
+        );
+
+        // Large finite segment (> 1.34e154) must not overflow l * l into Some(NaN).
+        let huge_seg = [Vec3::ZERO, Vec3::new(1e200, 0.0, 0.0)];
+        let f = polyline_fraction_at(&huge_seg, Vec3::new(0.5e200, 0.0, 0.0)).unwrap();
+        assert!((f - 0.5).abs() < 1e-12, "{f}");
+        let p = polyline_point_at(&huge_seg, 0.5).unwrap();
+        assert!((p.x - 0.5e200).abs() <= 1e188 && p.y == 0.0 && p.z == 0.0, "{p:?}");
+
+        // Infinite total length must be rejected by both functions instead of returning
+        // Some(line.last()) or Some(NaN).
+        let inf_line = [
+            Vec3::ZERO,
+            Vec3::new(f64::MAX, 0.0, 0.0),
+            Vec3::new(f64::MAX, f64::MAX, 0.0),
+        ];
+        assert_eq!(polyline_point_at(&inf_line, 0.0), None);
+        assert_eq!(polyline_point_at(&inf_line, 0.5), None);
+        assert_eq!(polyline_fraction_at(&inf_line, Vec3::ZERO), None);
+    }
 }
