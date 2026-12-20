@@ -3267,6 +3267,31 @@ fn motion_study_easings_and_step_t_curve_formulas_drive_and_round_trip() {
 }
 
 #[test]
+fn shortening_a_study_below_its_configuration_or_parameter_keys_is_refused() {
+    let mut s = slider_and_hinge_with_params();
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "parameters.add", json!({"name": "len", "expression": "10 mm"}));
+    run(&mut s, "config.configure", json!({"params": ["stroke", "len"]}));
+    run(&mut s, "config.row", json!({"name": "Compact", "values": {"param:stroke": "12 mm", "param:len": "10 mm"}}));
+    run(&mut s, "config.row", json!({"name": "Extended", "values": {"param:stroke": "40 mm", "param:len": "20 mm"}}));
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "Modes", "steps": 10, "configs": [{"step": 0, "config": "Compact"}, {"step": 6, "config": "Extended"}],
+            "params": [{"step": 8, "name": "len", "value": "30 mm"}]}),
+    );
+    // A new study may not key a step past its end; neither may a shorter one keep such a key.
+    let e = s.execute("motion.study", &json!({"study": "Modes", "steps": 7})).unwrap_err().to_string();
+    assert!(e.contains("parameter key step 8 exceeds study steps (7)"), "{e}");
+    let e = s.execute("motion.study", &json!({"study": "Modes", "steps": 4})).unwrap_err().to_string();
+    assert!(e.contains("exceeds study steps (4)"), "{e}");
+    assert_eq!(s.doc.assembly.studies[0].steps, 10);
+    // Dropping the keys together with the new length is fine.
+    run(&mut s, "motion.study", json!({"study": "Modes", "steps": 4, "configs": [{"step": 0, "config": "Compact"}], "params": []}));
+    assert_eq!(s.doc.assembly.studies[0].steps, 4);
+}
+
+#[test]
 fn motion_study_config_and_param_keys_drive_models_export_and_preserve_doc() {
     let mut s = slider_and_hinge_with_params();
     run(&mut s, "component.activate", json!({"component": "root"}));
@@ -3670,6 +3695,83 @@ fn arm() -> Session {
         json!({"type": "revolute", "flip": true, "name": "Turn", "a": {"occurrence": "A", "face": [0, 0, 10], "x": [1, 0, 0]}, "b": {"occurrence": "B", "face": [0, 0, 10], "x": [1, 0, 0]}}),
     );
     s
+}
+
+#[test]
+fn route_check_current_pose_measures_a_saved_cable_without_a_joint() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 60)] {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name}));
+    }
+    run(&mut s, "component.from_bodies", json!({"bodies": ["A", "B"]}));
+    let anchors = json!([{"occurrence": "A", "point": [10, 5, 5]}, {"occurrence": "B", "point": [60, 5, 5]}]);
+    run(&mut s, "route.create", json!({"name": "Cable", "od": 2, "anchors": anchors}));
+    run(&mut s, "route.body", json!({"route": "Cable", "body_name": "Wire"}));
+    let (doc, undo, redo) = (s.doc.clone(), s.undo.len(), s.redo.len());
+    let checked = run(&mut s, "route.check", json!({"route": "Cable", "current_pose": true}));
+    assert_eq!(checked["samples"], 1);
+    assert_eq!(checked["lengths_mm"], json!([50.0]));
+    assert_eq!(checked["routed_mm"], json!([50.0]));
+    assert_eq!(checked["length"], json!({"min_mm": 50.0, "max_mm": 50.0, "swing_mm": 0.0}));
+    assert_eq!(checked["worst"]["sample"], 0);
+    assert_eq!(checked["shortest"]["sample"], 0);
+    assert!(checked["stopped_at"].is_null());
+    assert!(checked.get("clearance").is_none() && checked.get("solved_interference").is_none());
+    assert_eq!((&*s.doc, s.undo.len(), s.redo.len()), (&*doc, undo, redo));
+}
+
+#[test]
+fn route_check_current_pose_rounds_an_ad_hoc_bend_and_refuses_motion_inputs() {
+    let mut s = Session::default();
+    let anchors = json!([
+        {"occurrence": "root", "point": [0, 0, 0]},
+        {"occurrence": "root", "point": [10, 0, 0], "round": true, "radius": 5},
+        {"occurrence": "root", "point": [10, 10, 0]}
+    ]);
+    let call = json!({"anchors": anchors, "current_pose": true});
+    let checked = run(&mut s, "route.check", call.clone());
+    assert_eq!(checked["lengths_mm"], json!([20.0]));
+    assert_eq!(checked["turns"][0]["at_sample"], 0);
+    assert_eq!(checked["rounded"]["samples"][0]["result"], "fits");
+    // A quarter circle replaces 5 mm of each leg.
+    let length = 10.0 + 5.0 * std::f64::consts::FRAC_PI_2;
+    assert!((checked["routed_mm"][0].as_f64().unwrap() - length).abs() < 1e-9, "{checked}");
+    for (key, value) in
+        [("study", json!("Scan")), ("joint", json!("Turn")), ("from", json!(0)), ("to", json!(90)), ("index", json!(0)), ("samples", json!(2))]
+    {
+        let mut mixed = call.clone();
+        mixed[key] = value;
+        let error = s.execute("route.check", &mixed).unwrap_err().to_string();
+        assert!(error.contains("current_pose") && error.contains(key), "{error}");
+    }
+    assert!(s.execute("route.check", &json!({"anchors": anchors, "current_pose": false})).is_err());
+    assert!(s.execute("route.check", &json!({"anchors": anchors, "current_pose": "true"})).is_err());
+}
+
+#[test]
+fn route_check_current_pose_reports_solved_overlap_and_unreachable_cable() {
+    let mut s = r20_hinge(0.0);
+    let call = json!({"route": "Hinge cable", "current_pose": true, "solved_against": ["Reserved block:1"]});
+    let checked = run(&mut s, "route.check", call.clone());
+    // At rest the R20 quarter circle runs through the block.
+    assert!((checked["routed_mm"][0].as_f64().unwrap() - 10.0 * std::f64::consts::PI).abs() < 1e-6, "{checked}");
+    assert_eq!(checked["shape"]["tightest"]["sample"], 0);
+    assert_eq!(checked["shape"].get("self_contact"), Some(&Value::Null));
+    let sample = &checked["solved_interference"]["samples"][0];
+    assert_eq!(sample["requested"], json!([]));
+    assert_eq!(sample["reached"], json!([]));
+    assert_eq!(sample["parts"][0]["result"], "overlap");
+    // At -15 degrees the anchors are farther apart than the cable can reach.
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -15}));
+    let turned = s.doc.clone();
+    let short = run(&mut s, "route.check", call);
+    assert_eq!(short["routed_mm"], json!([null]));
+    assert_eq!(short["shape"]["samples"][0]["result"], "too_short");
+    let overlap = &short["solved_interference"];
+    assert_eq!(overlap["undecided"], 1);
+    assert!(overlap["samples"][0]["unbuilt"].as_str().is_some_and(|why| why.contains("too short")));
+    assert_eq!(overlap["samples"][0]["parts"], json!([]));
+    assert_eq!(*s.doc, *turned);
 }
 
 #[test]
@@ -5632,6 +5734,42 @@ fn solved_interference_reports_the_pose_the_motion_actually_reached() {
     let samples = clear["solved_interference"]["samples"].as_array().unwrap();
     assert_eq!(clear["solved_interference"]["decided"].as_u64(), Some(2), "{clear}");
     assert!(samples.iter().all(|s| s["parts"][0]["result"] == "no_overlap" && s["parts"][0].get("volume_mm3").is_none()), "{clear}");
+}
+
+/// A part that gains small bodies is still checked whole. The reserved block shares its part
+/// with 42 screw-sized cubes inside the quarter circle, where the cable's box covers them but
+/// the cable itself stays more than 4 mm off: 43 bodies at 13 poses, past the 32 bodies the
+/// check once refused and past the 512 kernel queries it once stopped at (each cube needs its
+/// own, since no box clears it). Every pair is decided, and the block still overlaps.
+#[test]
+fn solved_interference_checks_a_part_that_gained_many_small_bodies() {
+    let mut s = r20_hinge(0.0);
+    run(&mut s, "component.activate", json!({"component": "Reserved block"}));
+    for i in 0..7 {
+        for j in 0..6 {
+            let center = [-9.0 + 1.2 * f64::from(i), 22.0 + 1.2 * f64::from(j), 12.0];
+            run(&mut s, "solid.box", json!({"center": center, "length": 0.5, "width": 0.5, "height": 0.5, "body_name": format!("Screw {i}-{j}")}));
+        }
+    }
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let checked = run(
+        &mut s,
+        "route.check",
+        json!({"route": "Hinge cable", "od": 2, "solved_against": ["Reserved block:1"], "joint": "Turn", "from": 0, "to": -12, "samples": 13}),
+    );
+    let si = &checked["solved_interference"];
+    let samples = si["samples"].as_array().unwrap();
+    assert_eq!(samples.len(), 13, "{checked}");
+    assert_eq!(si["decided"].as_u64(), Some(13 * 43), "{checked}");
+    assert_eq!(si["undecided"].as_u64(), Some(0), "{checked}");
+    for sample in samples {
+        let parts = sample["parts"].as_array().unwrap();
+        assert_eq!(parts.len(), 43, "{checked}");
+        for part in parts {
+            let expected = if part["body"] == "Reserved block" { "overlap" } else { "no_overlap" };
+            assert_eq!(part["result"], expected, "{part}");
+        }
+    }
 }
 
 /// A budget that runs out leaves the pairs it did not reach unchecked, with the reason: the

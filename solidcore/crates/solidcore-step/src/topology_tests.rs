@@ -10078,6 +10078,165 @@ fn a_trimmed_torus_sector_across_its_seam_imports_closed() {
     assert!((area - expected).abs() < 1e-6 * expected, "{area} versus {expected}");
 }
 
+/// #32903: a shelled 270-degree revolve with a sphere cut exported to STEP and imported back
+/// through the kernel trim dropper must keep every edge's pcurve within the edge's tolerance
+/// on every face it bounds (edge 23 on the spherical face used to drift 8.4e-5 mm off its
+/// 3D curve at t ~= 0.478 while its tolerance was 3.9e-5 mm).
+#[test]
+fn shelled_revolve_with_sphere_cut_step_round_trip_pcurves_stay_within_edge_tolerance() {
+    use solidcore::kernel::Kernel;
+    use solidcore_ops::Body;
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_ops::offset::shell;
+    use solidcore_ops::pcurve::{TrimFace, Trims};
+    use solidcore_ops::pick;
+    use solidcore_ops::sweep::{Curve, revolve};
+    use solidcore_record::brep::{self as b, EdgeUseRef, Loop, OrientedEdge, OrientedFace, Region, Shell, Vertex};
+
+    struct KernelTrims;
+    impl Trims for KernelTrims {
+        fn trims(&self, face: &TrimFace<'_>) -> Result<Vec<Vec<Curve2>>, String> {
+            let mut edges: Vec<b::Edge> = face
+                .edges
+                .iter()
+                .map(|e| b::Edge {
+                    curve: e.curve.clone(),
+                    nurbs: e.nurbs.cloned(),
+                    interval: e.interval,
+                    vertices: e.vertices,
+                    tolerance: e.tolerance,
+                    uses: Vec::new(),
+                })
+                .collect();
+            let mut bare = Vec::new();
+            let mut loops = Vec::new();
+            for (li, l) in face.loops.iter().enumerate() {
+                let mut uses = Vec::new();
+                for (p, u) in l.iter().enumerate() {
+                    edges[u.edge as usize].uses.push(EdgeUseRef { face: 0, r#loop: li as u32, position: p as u32, upper: !u.forward });
+                    let pcurve = match &u.pcurve {
+                        Some(pc) => pc.clone(),
+                        None => {
+                            bare.push((0u32, li as u32, p as u32));
+                            Curve2::Spline {
+                                knots: vec![edges[u.edge as usize].interval[0]; 2]
+                                    .into_iter()
+                                    .chain(vec![edges[u.edge as usize].interval[1]; 2])
+                                    .collect(),
+                                points: vec![[0.0; 2]; 2],
+                            }
+                        }
+                    };
+                    uses.push(OrientedEdge { edge: u.edge, forward: u.forward, pcurve });
+                }
+                loops.push(Loop::Edges { edges: uses });
+            }
+            let vertices = face.vertices.iter().map(|&point| Vertex { point, tolerance: face.tolerance }).collect();
+            let record = b::Brep {
+                version: b::VERSION,
+                tolerance: face.tolerance,
+                regions: vec![Region { shells: vec![0], void: false }],
+                shells: vec![Shell::Faces { faces: vec![OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
+                faces: vec![b::Face { surface: face.surface.clone(), nurbs: face.nurbs.cloned(), domain: face.domain, loops }],
+                edges,
+                vertices,
+            };
+            let mut k = Kernel::default();
+            let (mut brep, order_in) =
+                solidcore_convert::brep::to_kernel_with_bare_uses(&mut k, &record, true, &bare).map_err(|e| format!("{e:?}"))?;
+            let (out, order_out) = k.with_sampled_trim_raise(|k| solidcore_convert::brep::to_record(k, &mut brep)).map_err(|e| format!("{e:?}"))?;
+            let made = &out.faces[0];
+            let made_uses: Vec<&OrientedEdge> = made
+                .loops
+                .iter()
+                .flat_map(|l| match l {
+                    Loop::Edges { edges } => edges.as_slice(),
+                    Loop::Vertex { .. } => &[],
+                })
+                .collect();
+            let edge_of = |u: u32| order_out.edges.iter().position(|&id| id == order_in.edges[u as usize]).unwrap();
+            let ours = face.loops.iter().flatten();
+            let once = ours.clone().find(|u| ours.clone().filter(|v| v.edge == u.edge).count() == 1).unwrap();
+            let at = edge_of(once.edge);
+            let reversed = made_uses.iter().find(|m| m.edge as usize == at).unwrap().forward != once.forward;
+            let mut result = Vec::new();
+            for l in &face.loops {
+                let mut pcs = Vec::new();
+                for u in l {
+                    let e = edge_of(u.edge);
+                    let found = made_uses.iter().find(|m| m.edge as usize == e && m.forward == (u.forward != reversed)).unwrap();
+                    pcs.push(found.pcurve.clone());
+                }
+                result.push(pcs);
+            }
+            Ok(result)
+        }
+    }
+
+    let pts = [[5.0, 0.0, 0.0], [25.0, 0.0, 0.0], [25.0, 0.0, -5.0], [5.0, 0.0, -5.0]];
+    let loop_curves: Vec<Curve> = (0..4).map(|i| Curve::Line { start: pts[i], end: pts[(i + 1) % 4] }).collect();
+    let rev = revolve(&loop_curves, [0.0; 3], [0.0, 0.0, 1.0], 1.5 * PI, true).unwrap();
+    let (rev_rec, _) = rev.to_record().unwrap();
+    let (rev, _) = Body::from_record(&rev_rec, true).unwrap();
+    let sphere = solidcore_ops::make_sphere([-2.5, 5.0, -2.5], 10.0).unwrap();
+    let (sph_rec, _) = sphere.to_record().unwrap();
+    let (sphere, _) = Body::from_record(&sph_rec, true).unwrap();
+    let cut = boolean(rev, sphere, BooleanOp::Subtract).unwrap().unwrap();
+    let (cut_rec, _) = cut.to_record().unwrap();
+    let (cut, _) = Body::from_record(&cut_rec, true).unwrap();
+    let open = pick::faces(&cut, &[[0.0, -15.0, -2.5]], 1e-2).unwrap().unwrap();
+    let order = cut.own_order();
+    shell(&cut, &order, &open, -1.0).unwrap();
+    let (rec, _) = cut.to_record().unwrap();
+
+    let body = crate::write::product::ExportBody {
+        name: "shelled".into(),
+        record: &rec,
+        color: None,
+        faces: Vec::new(),
+        layer: String::new(),
+        material: None,
+    };
+    let text = crate::write::product::bodies(vec![body], &crate::write::product::Header::default()).unwrap();
+    let ex = p21::parse(&text).unwrap();
+    let imported = read_solids_with(&ex, &KernelTrims);
+    assert!(imported.failures.is_empty(), "{:?}", imported.failures);
+    assert_eq!(imported.solids.len(), 1);
+    let back = &imported.solids[0].brep;
+
+    for (ei, e) in back.edges.iter().enumerate() {
+        let curve = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).unwrap();
+        let [t0, t1] = e.interval;
+        for u in &e.uses {
+            let f = &back.faces[u.face as usize];
+            let surf = SurfaceEval::new(f.nurbs.as_ref().unwrap_or(&f.surface)).unwrap();
+            let Loop::Edges { edges } = &f.loops[u.r#loop as usize] else { continue };
+            let used = &edges[u.position as usize];
+            let mut smax = 0.0_f64;
+            let mut worst_frac = 0.0_f64;
+            for i in 0..=2000 {
+                let frac = i as f64 / 2000.0;
+                let t = t0 + (t1 - t0) * frac;
+                if let (Some(p), Some(uv)) = (curve.point(t), solidcore_ops::pcurve::eval(&used.pcurve, t))
+                    && let Some(ps) = surf.point(uv)
+                {
+                    let d = p.dist(ps);
+                    if d > smax {
+                        smax = d;
+                        worst_frac = frac;
+                    }
+                }
+            }
+            assert!(
+                smax <= e.tolerance,
+                "edge {ei} on face {}: pcurve gap {smax:.4e} at frac {worst_frac:.3} exceeds edge tolerance {:.4e}",
+                u.face,
+                e.tolerance,
+            );
+        }
+    }
+}
+
 /// STEP `RECTANGULAR_TRIMMED_SURFACE` flips its basis normal iff `usense != vsense`
 /// (ISO 10303-42 §4.4.129). Covers surface mapping, `Surface::normal`, nested
 /// `OFFSET_SURFACE` / `SURFACE_OF_LINEAR_EXTRUSION` / nested trims, an open cylinder band
