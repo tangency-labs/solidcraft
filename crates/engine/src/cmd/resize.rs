@@ -266,6 +266,13 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("the {field} must be more than zero")));
     }
     let new = stored_length(s, &value);
+    // The size the face has already, both read as the feature reads them (`new` as stored, a
+    // bare number in mm): nothing to edit, and no undo step.
+    let values = s.doc.evaluation_values();
+    let read = |e: &Expr| solidcraft_doc::Document::eval_as_features(&values, e, Kind::Length).ok();
+    if read(&own.old).is_some_and(|old| Some(old) == read(&Expr::new(new.clone()))) {
+        return Ok(unchanged(f, field, &own.old.to_string(), &new));
+    }
     let mut set = json!({});
     match (&f.kind, own.edge) {
         (FeatureKind::Fillet { edge_radii, .. }, Some(i)) => {
@@ -294,6 +301,20 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+/// The reply to a Resize to the size `feature` has already: the design is not edited, so
+/// nothing is evaluated again and no undo step is recorded.
+fn unchanged(feature: &Feature, field: &str, old: &str, new: &str) -> Value {
+    json!({
+        "feature": feature.id,
+        "edited": feature.name,
+        "field": field,
+        "old": old,
+        "new": new,
+        "recomputed": 0,
+        "restored": 0,
+    })
+}
+
 /// Set the count `what` of `pattern` to `value`, a whole number of at least 1.
 fn set_count(s: &mut Session, cmd: &str, pattern: &Feature, what: &str, value: &Expr) -> Result<Value> {
     let FeatureKind::Pattern { pattern: kind, .. } = &pattern.kind else {
@@ -312,6 +333,10 @@ fn set_count(s: &mut Session, cmd: &str, pattern: &Feature, what: &str, value: &
         solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), value, Kind::Unitless).map_err(|e| bad(cmd, format!("value: {e}")))?;
     if !(n >= 1.0 && n.fract() == 0.0) {
         return Err(bad(cmd, format!("the count must be a whole number of at least 1, not {n}")));
+    }
+    // The count the pattern has already: nothing to edit, and no undo step.
+    if solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), old, Kind::Unitless).is_ok_and(|old| old == n) {
+        return Ok(unchanged(pattern, field, &old.to_string(), &value.to_string()));
     }
     let old = old.to_string();
     let edit = super::find_command("timeline.edit").ok_or_else(|| bad(cmd, "timeline.edit"))?;

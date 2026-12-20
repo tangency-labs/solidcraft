@@ -5123,6 +5123,38 @@ fn resize_without_what_on_a_patterned_fillet_resizes_the_fillet() {
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
 }
 
+/// A size that is not finite is refused, and the design stays as it was: 1e308 * 10 is past the
+/// largest float, and the expression's evaluation refuses it before Resize's own check of the size.
+#[test]
+fn resize_refuses_a_size_that_is_not_finite() {
+    let mut s = rounded_box();
+    let before = s.doc.to_json();
+    let error = s.execute("solid.resize", &json!({"face": on_front_round(1.0), "value": "1e308 * 10"})).unwrap_err().to_string();
+    assert!(error.contains("finite"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// OK on the size the face already has changes nothing and records no step: the radius typed
+/// as `1 mm` where it is `1`, and the row's count of 3 typed again. The design stays as it was,
+/// and the next undo takes back the step before (the round, the row), not an empty edit.
+#[test]
+fn resize_to_the_size_it_has_records_no_edit() {
+    let mut s = rounded_box();
+    let with_round = s.doc.to_json();
+    let out = run(&mut s, "solid.resize", json!({"face": on_front_round(1.0), "value": "1 mm"}));
+    assert_eq!(out["recomputed"], json!(0), "{out}");
+    assert_eq!(s.doc.to_json(), with_round);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_ne!(s.doc.to_json(), with_round, "the undo took back an empty edit, not the round");
+    let mut s = row_of_holes();
+    let with_row = s.doc.to_json();
+    let out = run(&mut s, "solid.resize", json!({"face": [32, 15, 10], "what": "count1", "value": "3"}));
+    assert_eq!(out["recomputed"], json!(0), "{out}");
+    assert_eq!(s.doc.to_json(), with_row);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_ne!(s.doc.to_json(), with_row, "the undo took back an empty edit, not the row");
+}
+
 /// A count is a whole number of at least 1: 2.5 and 0 are refused, and the design stays as it was.
 #[test]
 fn resize_refuses_a_count_that_is_not_a_whole_number_of_at_least_1() {
