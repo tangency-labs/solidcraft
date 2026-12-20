@@ -58,9 +58,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&INSERT_CONTRACT)
         .output(output_schema_for::<InsertedPart>)
         .params(
-            "family (socket_head_cap_screw | button_head_cap_screw | countersunk_socket_screw | pan_head_screw | hex_bolt | hex_nut | washer | set_screw | dowel_pin | bearing | \
+            "family (socket_head_cap_screw | button_head_cap_screw | countersunk_socket_screw | pan_head_screw | hex_bolt | hex_nut | hex_nut_thin | washer | set_screw | dowel_pin | \
+         parallel_pin_unhardened | bearing | \
          shoulder_screw | hex_bolt_gost | socket_head_cap_screw_gost | set_screw_gost | set_screw_cone | set_screw_dog | hex_nut_gost | hex_nut_thin_gost | washer_gost | washer_large_gost | \
-         dowel_pin_gost | hex_cap_screw_inch | hex_nut_inch | washer_sae | washer_uss | washer_narrow, also iso_7092, din_433, narrow_washer); size? (\"M6\", \"608\" or \"683ZZ\" for bearings, \"1/2-13 UNC\" for inch screws and nuts, \
+         dowel_pin_gost | hex_cap_screw_inch | hex_nut_inch | washer_sae | washer_uss | washer_narrow, also iso_7092, din_433, narrow_washer, iso_4035, iso_2338); size? (\"M6\", \"608\" or \"683ZZ\" for bearings, \"1/2-13 UNC\" for inch screws and nuts, \
          \"1/2\" for inch washers; left out with at or picks: the size the first picked hole was made for — the screw the hole is tapped for, else the largest that fits it, \"parts.hole_size\" asks the same); length? (mm, inch parts too; screws, bolts, set screws, pins; default a standard length near 2.5 d); \
          at?: [x,y,z] on a hole's rim or wall (the part seats on the hole's face with a rigid joint, head on the picked face and \
          shank into the hole, whichever way the face points; a countersunk screw picked anywhere on a countersink, its rim or its cone, \
@@ -115,6 +116,7 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("pan_head_screw", "Pan head screw, cross recess", "ISO 7045"),
     ("hex_bolt", "Hex head bolt / screw", "ISO 4014 / ISO 4017"),
     ("hex_nut", "Hex nut", "ISO 4032"),
+    ("hex_nut_thin", "Thin hex nut", "ISO 4035"),
     ("washer", "Plain washer", "ISO 7089"),
     ("washer_narrow", "Plain washer, narrow series", "ISO 7092 / DIN 433"),
     ("spring_washer", "Spring washer", "DIN 127"),
@@ -123,6 +125,7 @@ const FAMILIES: &[(&str, &str, &str)] = &[
     ("set_screw_dog", "Hex socket set screw, dog point", "ISO 4028"),
     ("shoulder_screw", "Shoulder screw", "ISO 7379 (similar to)"),
     ("dowel_pin", "Parallel pin (dowel)", "ISO 8734"),
+    ("parallel_pin_unhardened", "Parallel pin, unhardened", "ISO 2338"),
     ("bearing", "Deep groove ball bearing (envelope)", "ISO 15 (600/6000/6200/68 series)"),
     ("hex_bolt_gost", "Hex head bolt", "GOST 7798-70"),
     ("socket_head_cap_screw_gost", "Socket head cap screw", "GOST 11738-84"),
@@ -140,8 +143,14 @@ const FAMILIES: &[(&str, &str, &str)] = &[
 
 /// The ids other than a family's own that `parts.insert` and `parts.library` take for it: the
 /// standards' names and a common one, as (alias, family).
-const FAMILY_ALIASES: &[(&str, &str)] =
-    &[("din_433", "washer_narrow"), ("iso_7092", "washer_narrow"), ("narrow_washer", "washer_narrow"), ("din_127", "spring_washer")];
+const FAMILY_ALIASES: &[(&str, &str)] = &[
+    ("din_433", "washer_narrow"),
+    ("iso_7092", "washer_narrow"),
+    ("narrow_washer", "washer_narrow"),
+    ("din_127", "spring_washer"),
+    ("iso_4035", "hex_nut_thin"),
+    ("iso_2338", "parallel_pin_unhardened"),
+];
 
 /// A family's id, from the id or the alias it was asked for by (any case).
 fn canonical_family(id: &str) -> String {
@@ -176,7 +185,7 @@ const PIN_MATERIALS: &[&str] = &["Steel", "A1", "A4"];
 /// of hardened races and has none.
 fn materials(family: &str) -> &'static [&'static str] {
     match family {
-        "dowel_pin" | "dowel_pin_gost" => PIN_MATERIALS,
+        "dowel_pin" | "dowel_pin_gost" | "parallel_pin_unhardened" => PIN_MATERIALS,
         "bearing" => &[],
         _ => MATERIALS,
     }
@@ -323,6 +332,29 @@ const HEX_NUT: [(&str, f64, f64); 14] = [
     ("M30", 46.0, 25.6),
 ];
 
+/// ISO 4035 thin hex nuts (jam nuts), chamfered, with the coarse thread ([`metric`]): (size, across
+/// flats s, height m). M14, M18, M22, M27 and M33 are the standard's non-preferred sizes. Only
+/// M3 to M36 are here.
+const ISO_THIN_NUT: &[(&str, f64, f64)] = &[
+    ("M3", 5.5, 1.8),
+    ("M4", 7.0, 2.2),
+    ("M5", 8.0, 2.7),
+    ("M6", 10.0, 3.2),
+    ("M8", 13.0, 4.0),
+    ("M10", 16.0, 5.0),
+    ("M12", 18.0, 6.0),
+    ("M14", 21.0, 7.0),
+    ("M16", 24.0, 8.0),
+    ("M18", 27.0, 9.0),
+    ("M20", 30.0, 10.0),
+    ("M22", 34.0, 11.0),
+    ("M24", 36.0, 12.0),
+    ("M27", 41.0, 13.5),
+    ("M30", 46.0, 15.0),
+    ("M33", 50.0, 16.5),
+    ("M36", 55.0, 18.0),
+];
+
 /// ISO 7089: (size, inner d1, outer d2, thickness h).
 const WASHER: [(&str, f64, f64, f64); 14] = [
     ("M2", 2.2, 5.0, 0.3),
@@ -361,8 +393,10 @@ const NARROW_WASHER: &[(&str, f64, f64, f64)] = &[
     ("M36", 37.0, 60.0, 5.0),
 ];
 
-/// ISO 4026: (size, socket s, socket depth t). The standard starts at M1.6.
-const SET_SCREW: [(&str, f64, f64); 9] = [
+/// ISO 4026: (size, socket s, socket depth t). The standard runs M1.6 to M24, with the same sockets as
+/// ISO 4027 and ISO 4028 at each size.
+const SET_SCREW: &[(&str, f64, f64)] = &[
+    ("M1.6", 0.7, 0.7),
     ("M2", 0.9, 0.8),
     ("M2.5", 1.3, 1.2),
     ("M3", 1.5, 1.2),
@@ -372,6 +406,9 @@ const SET_SCREW: [(&str, f64, f64); 9] = [
     ("M8", 4.0, 3.0),
     ("M10", 5.0, 4.0),
     ("M12", 6.0, 4.8),
+    ("M16", 8.0, 6.4),
+    ("M20", 10.0, 8.0),
+    ("M24", 12.0, 10.0),
 ];
 
 /// DIN 127 spring washers: (size, inner diameter, outer diameter, section width, section
@@ -593,6 +630,37 @@ const SET_SCREW_DOG: &[(&str, f64, f64, f64, f64)] = &[
 /// ISO 8734: the diameters, and each size's `max_round_length` — how far the rim of a rounded end
 /// sits back from the tip.
 const DOWEL: [(f64, f64); 9] = [(2.0, 0.27), (3.0, 0.4), (4.0, 0.54), (5.0, 0.67), (6.0, 0.8), (8.0, 1.07), (10.0, 1.34), (12.0, 1.61), (16.0, 2.14)];
+
+/// ISO 2338 unhardened parallel pins: the diameters, and each size's end length c (the standard's
+/// approximate chamfer). The end is drawn rounded over c, as the GOST pins' are.
+const ISO_PIN: &[(f64, f64)] = &[
+    (0.6, 0.12),
+    (0.8, 0.16),
+    (1.0, 0.2),
+    (1.2, 0.25),
+    (1.5, 0.3),
+    (2.0, 0.35),
+    (2.5, 0.4),
+    (3.0, 0.5),
+    (4.0, 0.63),
+    (5.0, 0.8),
+    (6.0, 1.2),
+    (8.0, 1.6),
+    (10.0, 2.0),
+    (12.0, 2.5),
+    (16.0, 3.0),
+    (20.0, 3.5),
+    (25.0, 4.0),
+    (30.0, 5.0),
+    (40.0, 6.3),
+    (50.0, 8.0),
+];
+
+/// ISO 2338 pin lengths (mm): 2 to 6, then every 2 to 32, every 5 to 100 and every 20 to 200.
+const ISO_PIN_LENGTHS: [f64; 37] = [
+    2.0, 3.0, 4.0, 5.0, 6.0, 8.0, 10.0, 12.0, 14.0, 16.0, 18.0, 20.0, 22.0, 24.0, 26.0, 28.0, 30.0, 32.0, 35.0, 40.0, 45.0, 50.0, 55.0, 60.0, 65.0,
+    70.0, 75.0, 80.0, 85.0, 90.0, 95.0, 100.0, 120.0, 140.0, 160.0, 180.0, 200.0,
+];
 
 /// How deep the recess between a bearing's land and its shoulder is, in mm.
 const BEARING_RECESS: f64 = 0.2;
@@ -1070,6 +1138,13 @@ fn metric_listed(size: &str) -> Option<String> {
 fn canonical_size(family: &str, size: &str) -> String {
     let listed = match family {
         "hex_cap_screw_inch" | "hex_nut_inch" => unified(size).and_then(|_| kernel_threads::find(size.trim()).ok()).map(|t| t.designation),
+        "parallel_pin_unhardened" => size
+            .trim()
+            .trim_start_matches(['d', 'D', 'Ø'])
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .and_then(|d| ISO_PIN.iter().find(|r| r.0 == d).map(|r| format!("{}", r.0))),
         "bearing" => BEARINGS.iter().find(|r| r.0.eq_ignore_ascii_case(size.trim())).map(|r| r.0.to_string()),
         _ => metric_listed(size),
     };
@@ -1323,6 +1398,11 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             let (_, s, m) = HEX_NUT.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 4032"))?;
             Shape::Nut { d, pitch: Some(pitch), s, m, chamfer: nut_face_chamfer(s) }
         }
+        "hex_nut_thin" => {
+            let (d, pitch) = metric(size).ok_or_else(|| need("metric"))?;
+            let (_, s, m) = ISO_THIN_NUT.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied().ok_or_else(|| need("ISO 4035"))?;
+            Shape::Nut { d, pitch: Some(pitch), s, m, chamfer: nut_face_chamfer(s) }
+        }
         "hex_bolt_gost" => {
             let row = GOST_HEX.iter().find(|r| r.0.eq_ignore_ascii_case(size)).copied();
             let Some((_, s, Some(k), _)) = row else { return Err(need("GOST 7798-70")) };
@@ -1474,6 +1554,19 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
                 return Err(need("ISO 8734"));
             };
             Shape::Rod { d, pitch: None, len: len(d * 1.6), socket: None, foot: Foot::Crowned { crown } }
+        }
+        "parallel_pin_unhardened" => {
+            let d: f64 = size.trim_start_matches(['d', 'D', 'Ø']).trim().parse().map_err(|_| need("parallel pin"))?;
+            let Some((_, crown)) = ISO_PIN.iter().find(|r| r.0 == d).copied() else {
+                return Err(need("ISO 2338"));
+            };
+            Shape::Rod {
+                d,
+                pitch: None,
+                len: length.unwrap_or_else(|| first_length(&ISO_PIN_LENGTHS, 4.0 * d)),
+                socket: None,
+                foot: Foot::Crowned { crown },
+            }
         }
         "bearing" => {
             let (_, bore, outer, width, co, ci, land) =
@@ -1733,6 +1826,7 @@ fn threaded(family: &str) -> bool {
             | "pan_head_screw"
             | "hex_bolt"
             | "hex_nut"
+            | "hex_nut_thin"
             | "set_screw"
             | "set_screw_cone"
             | "set_screw_dog"
@@ -2139,6 +2233,7 @@ fn family_lengths(id: &str) -> Option<Vec<f64>> {
         "socket_head_cap_screw_gost" => Some(GOST_SCREW_LENGTHS.to_vec()),
         "set_screw_gost" => Some(GOST_SET_SCREW_LENGTHS.to_vec()),
         "dowel_pin_gost" => Some(GOST_PIN_LENGTHS.to_vec()),
+        "parallel_pin_unhardened" => Some(ISO_PIN_LENGTHS.to_vec()),
         "hex_cap_screw_inch" => Some(inch_lengths()),
         _ => None,
     }
@@ -2168,10 +2263,15 @@ fn family_sizes(id: &str) -> Vec<Value> {
             .collect(),
         "hex_bolt" => HEX_BOLT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "head_height": r.2})).collect(),
         "hex_nut" => HEX_NUT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "height": r.2})).collect(),
+        "hex_nut_thin" => ISO_THIN_NUT.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "across_flats": r.1, "height": r.2})).collect(),
         "washer" => WASHER.iter().map(|r| json!({"size": r.0, "inner": r.1, "outer": r.2, "thickness": r.3})).collect(),
         "washer_narrow" => NARROW_WASHER.iter().map(|r| json!({"size": r.0, "inner": r.1, "outer": r.2, "thickness": r.3})).collect(),
         "set_screw" => SET_SCREW.iter().map(|r| json!({"size": r.0, "d": metric(r.0).map(|m| m.0), "pitch": metric(r.0).map(|m| m.1), "socket": r.1, "socket_depth": r.2})).collect(),
         "dowel_pin" => DOWEL
+            .iter()
+            .map(|(d, crown)| json!({"size": format!("{d}"), "d": d, "max_round_length": crown}))
+            .collect(),
+        "parallel_pin_unhardened" => ISO_PIN
             .iter()
             .map(|(d, crown)| json!({"size": format!("{d}"), "d": d, "max_round_length": crown}))
             .collect(),
@@ -2305,10 +2405,12 @@ fn identity(family: &str, size: &str, sh: &Shape, mode: ThreadMode) -> (String, 
         "pan_head_screw" => "ISO 7045",
         "hex_bolt" => "ISO 4017",
         "hex_nut" => "ISO 4032",
+        "hex_nut_thin" => "ISO 4035",
         "washer" => "ISO 7089",
         "washer_narrow" => "ISO 7092",
         "set_screw" => "ISO 4026",
         "dowel_pin" => "ISO 8734",
+        "parallel_pin_unhardened" => "ISO 2338",
         "hex_bolt_gost" => "GOST 7798-70",
         "socket_head_cap_screw_gost" => "GOST 11738-84",
         "set_screw_gost" => "GOST 11074-93",
@@ -2367,8 +2469,8 @@ fn label(family: &str) -> &'static str {
         "shoulder_screw" => "Shoulder Screw",
         "spring_washer" => "Spring Washer",
         "set_screw" | "set_screw_gost" | "set_screw_cone" | "set_screw_dog" => "Set Screw",
-        "dowel_pin" | "dowel_pin_gost" => "Dowel Pin",
-        "hex_nut_thin_gost" => "Thin Hex Nut",
+        "dowel_pin" | "dowel_pin_gost" | "parallel_pin_unhardened" => "Dowel Pin",
+        "hex_nut_thin" | "hex_nut_thin_gost" => "Thin Hex Nut",
         "washer_large_gost" => "Large Washer",
         "washer_narrow" => "Narrow Washer",
         "hex_cap_screw_inch" => "Hex Cap Screw",
@@ -5066,6 +5168,35 @@ mod tests {
             run(&mut s, "parts.insert", json!({"family": family, "size": size, "length": len}));
             let got = volume(&mut s);
             assert!((got - expected).abs() < 1e-2, "{family}: {got} against {expected}");
+        }
+    }
+
+    /// ISO 4026's flat point set screw comes in every size ISO 4027 and ISO 4028 do (M1.6 to M24),
+    /// with the same socket at each: it stopped at M12, so an M16 to M24 flat point screw was refused
+    /// beside cone and dog point ones.
+    #[test]
+    fn the_flat_point_set_screw_comes_in_every_size_its_siblings_do() {
+        let rows = |family: &str| -> Vec<(String, f64, f64)> {
+            super::family_sizes(family)
+                .iter()
+                .map(|r| {
+                    (
+                        r["size"].as_str().unwrap_or_default().to_string(),
+                        r["socket"].as_f64().unwrap_or(0.0),
+                        r["socket_depth"].as_f64().unwrap_or(0.0),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(rows("set_screw"), rows("set_screw_cone"));
+        assert_eq!(rows("set_screw"), rows("set_screw_dog"));
+        // The ends of the range build at the thread's own diameter, standing on the seating plane.
+        for (size, d) in [("M1.6", 1.6), ("M24", 24.0)] {
+            let mut s = Session::default();
+            run(&mut s, "parts.insert", json!({"family": "set_screw", "size": size}));
+            let name = s.doc.components.last().map(|c| c.name.clone()).unwrap_or_default();
+            let (lo, hi) = bbox(&s, &name);
+            assert!((hi.x - d / 2.0).abs() < 1e-6 && hi.z.abs() < 1e-6 && lo.z < 0.0, "{size}: {lo:?} {hi:?}");
         }
     }
 
