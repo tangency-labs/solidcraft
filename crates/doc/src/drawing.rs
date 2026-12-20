@@ -1611,8 +1611,8 @@ impl Drawing {
                 }
                 K::Length { edge, .. } | K::Radial { edge, .. } => name(&mut edge.body, old, new),
                 K::Angle { a, b, .. } => {
-                    name(&mut a.body, old, new);
-                    name(&mut b.body, old, new);
+                    name(a.body_mut(), old, new);
+                    name(b.body_mut(), old, new);
                 }
                 K::Chain { points, .. } => {
                     for p in points {
@@ -1642,6 +1642,11 @@ impl Drawing {
         }
         for m in self.centre_marks.iter_mut() {
             name(&mut Arc::make_mut(m).edge.body, old, new);
+        }
+        for c in self.centre_circles.iter_mut() {
+            for hole in &mut Arc::make_mut(c).holes {
+                name(&mut hole.body, old, new);
+            }
         }
         for l in self.centre_lines.iter_mut() {
             let l = Arc::make_mut(l);
