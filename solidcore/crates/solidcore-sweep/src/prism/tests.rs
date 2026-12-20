@@ -5895,3 +5895,22 @@ fn an_elliptical_quarter_is_an_exact_ellipse_edge() {
     let curve = curve_on_frame(&k, &xy(), 0.0, &seg).unwrap();
     assert!(matches!(curve.kind(), CurveKind::Ellipse(_)));
 }
+
+#[test]
+fn large_coordinate_near_parabolic_conic_keeps_rational_edge() {
+    let k = Kernel::default();
+    // The rational midpoint is exactly (1e8*w/(1+w), 0). In this symmetric
+    // case extraction gives centre.x = -13107125000047.68359375 and
+    // radius.x = 13107174999952.31640625: their sum exceeds that midpoint
+    // by > 4.26e-4, above the default 1e-5 tolerance. The final support
+    // therefore cannot be certified; keep the exact rational quadratic.
+    let seg = Seg2::Conic {
+        a: p(0.0, -1e6),
+        apex: p(1e8, 0.0),
+        b: p(0.0, 1e6),
+        // 1 - 2^-18, exactly representable.
+        w: 1.0 - 3.814_697_265_625e-6,
+    };
+    let curve = curve_on_frame(&k, &xy(), 0.0, &seg).unwrap();
+    assert!(!matches!(curve.kind(), CurveKind::Ellipse(_)));
+}

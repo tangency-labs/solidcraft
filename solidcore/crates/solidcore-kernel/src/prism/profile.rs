@@ -2037,7 +2037,19 @@ pub fn curve_on_frame(k: &Kernel, frame: &Frame, level: f64, seg: &Seg2) -> Resu
                 Some(&interval),
                 None,
             ) {
-                Ok(ellipse) => return Ok(Curve::from(ellipse)),
+                Ok(ellipse) => {
+                    if super::recognition::conic_promotion_bound(
+                        &ellipse,
+                        frame,
+                        level,
+                        [a, apex, b],
+                        w,
+                    )
+                    .is_some_and(|bound| bound <= k.tolerances.zone_tol_3d)
+                    {
+                        return Ok(Curve::from(ellipse));
+                    }
+                }
                 Err(error) if error.is_unported_or_cancelled() => return Err(error),
                 Err(_) => {} // Keep the original rational conic on construction failure.
             }

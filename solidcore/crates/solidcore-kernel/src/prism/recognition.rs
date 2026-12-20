@@ -107,6 +107,114 @@ pub fn conic_ellipse(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<EllipseArc>
     })
 }
 
+// Taylor enclosures, without relying on a libm error estimate. For |x| <= 16,
+// 80 terms leave at most 16^160/160! < 1e-80 in either series (Taylor's
+// theorem, all derivatives bounded by one). Every arithmetic step is enclosed.
+fn promotion_sin_cos(x: EllipseScalar) -> Option<(EllipseScalar, EllipseScalar)> {
+    if x.magnitude_bound() > 16.0 {
+        return None;
+    }
+    let negative_square = x.times(x)?.negated();
+    let (mut sin_term, mut cos_term) = (x, EllipseScalar::ONE);
+    let (mut sin, mut cos) = (sin_term, cos_term);
+    for n in 1..80 {
+        let n = f64::from(n);
+        sin_term = sin_term
+            .times(negative_square)?
+            .divided_by(EllipseScalar::exact(2.0 * n * (2.0 * n + 1.0))?)?;
+        cos_term = cos_term
+            .times(negative_square)?
+            .divided_by(EllipseScalar::exact((2.0 * n - 1.0) * 2.0 * n)?)?;
+        sin = sin.plus(sin_term)?;
+        cos = cos.plus(cos_term)?;
+    }
+    sin.radius = ellipse_bound_add(sin.radius, 1e-80);
+    cos.radius = ellipse_bound_add(cos.radius, 1e-80);
+    Some((sin, cos))
+}
+
+/// Certify the final analytic ellipse, including its stored placement and trim,
+/// against the source rational quadratic in world coordinates.
+///
+/// For angles s,e, the ellipse has rational controls E(s),
+/// C + (X cos(m) + Y sin(m))/q, E(e), with m=(s+e)/2 and q=cos((e-s)/2).
+/// These describe the entire directed minor arc, not just three samples.
+/// If control errors are <= d and the middle weights differ by h, then at
+/// every rational parameter the distance is <= d + 2 M h/min(1,w,q),
+/// where M bounds the source controls' norms: subtract the two normalised
+/// positive Bernstein sums, using |D-D'| <= h and D,D' >= min(1,w,q).
+/// L1 bounds dominate Euclidean distance. All operations are outward enclosed.
+/// Consequently this also counts factor rounding and all constructor inputs:
+/// the certificate uses only the FINAL ellipse, never the extraction's factor.
+/// Unresolved enclosures decline promotion and preserve the original conic.
+pub(super) fn conic_promotion_bound(
+    ellipse: &crate::curve::ellipse::Ellipse,
+    frame: &crate::eval::Frame,
+    level: f64,
+    source: [Vec2; 3],
+    w: f64,
+) -> Option<f64> {
+    let exact = EllipseScalar::exact;
+    // Enclose true pi as well as the degree-to-radian arithmetic.
+    let pi = EllipseScalar::checked(PI, 0.0, rounding_radius(PI))?;
+    let radians = |d| -> Option<EllipseScalar> { exact(d)?.times(pi)?.divided_by(exact(180.0)?) };
+    let start = radians(ellipse.anal_domain.min())?;
+    let end = radians(ellipse.anal_domain.max())?;
+    let mid = start.plus(end)?.times(exact(0.5)?)?;
+    let half = end.minus(start)?.times(exact(0.5)?)?;
+    if half.lower() <= 0.0 || half.magnitude_bound() > 1.0 {
+        return None;
+    }
+    let (_, q) = promotion_sin_cos(half)?;
+    let denominator = w.min(q.lower()).min(1.0);
+    if denominator <= 0.0 {
+        return None;
+    }
+    let origin = ellipse.position.origin();
+    let x = ellipse.position.x_axis();
+    let y = ellipse.position.y_axis();
+    let (o, sx, sy, normal) = super::profile::axes(frame);
+    let mut error: f64 = 0.0;
+    let mut reach: f64 = 0.0;
+    for ((angle, divisor), point) in [
+        (start, EllipseScalar::ONE),
+        (mid, q),
+        (end, EllipseScalar::ONE),
+    ]
+    .into_iter()
+    .zip(source)
+    {
+        let (sin, cos) = promotion_sin_cos(angle)?;
+        let mut distance = 0.0;
+        let mut norm = 0.0;
+        for (o, x, y, so, sx, sy, sn) in [
+            (origin.x, x.x, y.x, o.x, sx.x, sy.x, normal.x),
+            (origin.y, x.y, y.y, o.y, sx.y, sy.y, normal.y),
+            (origin.z, x.z, y.z, o.z, sx.z, sy.z, normal.z),
+        ] {
+            let p = exact(so)?
+                .plus(exact(sx)?.times(exact(point.x)?)?)?
+                .plus(exact(sy)?.times(exact(point.y)?)?)?
+                .plus(exact(sn)?.times(exact(level)?)?)?;
+            let offset = exact(x)?
+                .times(exact(ellipse.radius_x)?)?
+                .times(cos)?
+                .plus(exact(y)?.times(exact(ellipse.radius_y)?)?.times(sin)?)?
+                .divided_by(divisor)?;
+            let residual = exact(o)?.plus(offset)?.minus(p)?;
+            distance = ellipse_bound_add(distance, residual.magnitude_bound());
+            norm = ellipse_bound_add(norm, p.magnitude_bound());
+        }
+        error = error.max(distance);
+        reach = reach.max(norm);
+    }
+    let weight_error = q.minus(exact(w)?)?.magnitude_bound();
+    let weight_bound =
+        next_up(ellipse_bound_mul(ellipse_bound_mul(2.0, reach), weight_error) / denominator);
+    let bound = ellipse_bound_add(error, weight_bound);
+    bound.is_finite().then_some(bound)
+}
+
 // The construction in the apex-relative frame: the centre's offset from the apex, and the
 // displacements `left = m - centre` and `right = b - m` (`m` the chord's midpoint). Each
 // operation's rounding is bounded by its own result's cell, and the computed displacements are
