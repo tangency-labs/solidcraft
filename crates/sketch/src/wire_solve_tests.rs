@@ -1715,3 +1715,17 @@ fn move_towards_accepts_a_small_translation_and_rejects_fixed_motion() {
     assert!(sk.move_drawn_points_towards(&[(a.clone(), 0, v(0.0, 6.0, 0.0)), (a, 1, v(10.0, 6.0, 0.0))]).is_err());
     assert_eq!(sk, before, "a rejected candidate must leave the whole sketch intact");
 }
+
+/// A line with a fixed start turns a quarter about it: the targets are the line turned 90 degrees
+/// about Z through the start, so the end goes from (10, 0, 0) to (0, 10, 0) and the 10 mm stays.
+#[test]
+fn move_towards_turns_a_line_about_its_fixed_start_and_keeps_its_length() {
+    let mut sk = Sketch::new();
+    let a = line(&mut sk, Vec3::ZERO, v(10.0, 0.0, 0.0));
+    sk.add_wire_constraint(WireConstraintKind::Fix { p: WirePoint { wire: a.clone(), index: 0 }, at: Vec3::ZERO, exprs: None }).unwrap();
+    sk.move_drawn_points_towards(&[(a.clone(), 0, Vec3::ZERO), (a.clone(), 1, v(0.0, 10.0, 0.0))]).unwrap();
+    let (start, end) = (at(&sk, &format!("{a}.start")), at(&sk, &format!("{a}.end")));
+    assert!(start.len() < 1e-6, "{start:?}");
+    assert!((end.dist(start) - 10.0).abs() < 1e-6, "{end:?}");
+    assert!(end.dist(v(0.0, 10.0, 0.0)) < 1e-4, "{end:?}");
+}
