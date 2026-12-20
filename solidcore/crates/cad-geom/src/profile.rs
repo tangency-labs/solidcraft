@@ -479,7 +479,11 @@ pub trait Seg2Geom {
     fn uncovered_by(&self, covers: &[Seg2], tol: f64) -> Vec<Seg2> {
         let mut covered: Vec<(f64, f64)> = covers
             .iter()
-            .filter(|c| [c.start(), c.mid(), c.end()].iter().all(|p| self.distance_to(*p) <= tol))
+            .filter(|c| {
+                [c.start(), c.mid(), c.end()]
+                    .iter()
+                    .all(|p| self.distance_to(*p) <= tol)
+            })
             .map(|c| {
                 let (a, b) = (self.closest_param(c.start()), self.closest_param(c.end()));
                 (a.min(b), a.max(b))
@@ -1859,16 +1863,29 @@ mod tests {
         assert_eq!(middle.len(), 1);
         assert!((total(&middle) - 4.0).abs() < 1e-9, "{middle:?}");
         // Covered all along, however it is cut up: nothing is left.
-        assert!(base.uncovered_by(&[line((0.0, 0.0), (6.0, 0.0)), line((6.0, 0.0), (10.0, 0.0))], tol).is_empty());
+        assert!(
+            base.uncovered_by(
+                &[line((0.0, 0.0), (6.0, 0.0)), line((6.0, 0.0), (10.0, 0.0))],
+                tol
+            )
+            .is_empty()
+        );
         // A cover that crosses it, or touches it with an end, covers nothing; no cover, nothing
         // covered: the whole segment comes back.
-        for covers in [vec![], vec![line((5.0, -3.0), (5.0, 3.0))], vec![line((5.0, 0.0), (5.0, 3.0))]] {
+        for covers in [
+            vec![],
+            vec![line((5.0, -3.0), (5.0, 3.0))],
+            vec![line((5.0, 0.0), (5.0, 3.0))],
+        ] {
             let whole = base.uncovered_by(&covers, tol);
             assert_eq!(whole.len(), 1, "{covers:?}");
             assert!((total(&whole) - 10.0).abs() < 1e-9);
         }
         // A part no longer than the tolerance is not a piece.
-        assert!(base.uncovered_by(&[line((0.0, 0.0), (9.9995, 0.0))], tol).is_empty());
+        assert!(
+            base.uncovered_by(&[line((0.0, 0.0), (9.9995, 0.0))], tol)
+                .is_empty()
+        );
         // An arc covered at both ends: a three-quarter circle, covered for its first and last
         // quarter turns of 90 degrees, leaves the 90 degrees in the middle.
         let arc = Seg2::Arc {
@@ -1880,8 +1897,14 @@ mod tests {
         let covers = [arc.part(0.0, 1.0 / 3.0), arc.part(2.0 / 3.0, 1.0)];
         let middle = arc.uncovered_by(&covers, tol);
         assert_eq!(middle.len(), 1);
-        assert!((total(&middle) - 10.0 * FRAC_PI_2).abs() < 1e-6, "{middle:?}");
-        assert!(arc.uncovered_by(&[arc.part(0.0, 0.5), arc.part(0.5, 1.0)], tol).is_empty());
+        assert!(
+            (total(&middle) - 10.0 * FRAC_PI_2).abs() < 1e-6,
+            "{middle:?}"
+        );
+        assert!(
+            arc.uncovered_by(&[arc.part(0.0, 0.5), arc.part(0.5, 1.0)], tol)
+                .is_empty()
+        );
     }
 
     /// A point's distance from a segment is from the segment as drawn: past a line's end or an
