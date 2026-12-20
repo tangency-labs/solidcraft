@@ -3215,6 +3215,52 @@ mod tests {
             Some(SurfaceAnalysis::Thickness { min: 3.5, max: Some(4.2), method: crate::ThicknessMethod::Ball, focus: false, edge_margin: 2.5 })
         );
     }
+
+    /// #35350: `edge_margin > 0` must still sample planar face interiors on bodies whose display
+    /// mesh already exceeds `MAX_BALL_SUBDIV_VERTS` (and on thin fins smaller than `max_edge`), so
+    /// thin walls are found in both ray and ball modes instead of reporting `below_min: 0`.
+    #[test]
+    fn edge_margin_still_finds_thin_wall_on_large_body_and_small_fin() {
+        // 1. Exact #35350 repro: 0.2 mm plate + 8 mm block + Ø20×80 cylinder (>1200 mesh vertices).
+        {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"corner": [0, 2, -0.1], "length": 14, "width": 6, "height": 0.2, "body_name": "P"})).unwrap();
+            s.execute("solid.box", &json!({"corner": [-4, 0, -4], "length": 8, "width": 10, "height": 8, "body_name": "Q1"})).unwrap();
+            s.execute("solid.cylinder", &json!({"diameter": 20, "height": 80, "base": [-12, -35, 0], "axis": "Y", "body_name": "Z1"})).unwrap();
+            s.execute("solid.combine", &json!({"target": "P", "tools": ["Q1", "Z1"]})).unwrap();
+            let orig_verts = s.model.state().bodies[0].mesh().positions.len();
+            assert!(
+                orig_verts > super::MAX_BALL_SUBDIV_VERTS,
+                "precondition: body mesh has >{} verts ({orig_verts})",
+                super::MAX_BALL_SUBDIV_VERTS
+            );
+
+            for method in ["ray", "ball"] {
+                let out = s.execute("inspect.thickness", &json!({"min": "0.3", "method": method, "edge_margin": 0.05})).unwrap();
+                let body = &out["bodies"][0];
+                let below_min = body["below_min"].as_u64().unwrap();
+                let thinnest = body["thinnest"]["thickness"].as_f64().unwrap();
+                assert!(below_min > 0, "{method}: 0.2 mm plate must have below_min > 0: {out}");
+                assert!((thinnest - 0.2).abs() < 1e-3, "{method}: thinnest must be ~0.2 mm, got {thinnest}: {out}");
+            }
+        }
+
+        // 2. Small thin fin (2 × 2 × 0.2 mm) on a 100 × 100 × 10 mm block: its face diagonal
+        // (2.83 mm) is shorter than the body's `max_edge` (3.0 mm), yet its planar interior must
+        // still be sampled when `edge_margin > 0`.
+        {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"corner": [0, 0, 0], "length": 100, "width": 100, "height": 10, "body_name": "Part"})).unwrap();
+            s.execute("solid.box", &json!({"corner": [99, 49, 5], "length": 3, "width": 2, "height": 0.2, "body_name": "Fin"})).unwrap();
+            s.execute("solid.combine", &json!({"target": "Part", "tools": ["Fin"]})).unwrap();
+            let out = s.execute("inspect.thickness", &json!({"min": "0.3", "method": "ray", "edge_margin": 0.05})).unwrap();
+            let body = &out["bodies"][0];
+            let below_min = body["below_min"].as_u64().unwrap();
+            let thinnest = body["thinnest"]["thickness"].as_f64().unwrap();
+            assert!(below_min > 0, "small 2×2×0.2 mm fin must have below_min > 0: {out}");
+            assert!((thinnest - 0.2).abs() < 1e-3, "small fin thinnest must be ~0.2 mm, got {thinnest}: {out}");
+        }
+    }
 }
 
 #[cfg(test)]
