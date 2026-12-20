@@ -1750,7 +1750,9 @@ fn joint_and_drive_preview_on_the_placed_model() {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
-        wireframe: false,
+        style: 0,
+        wire_edge: [0, 0, 0, 255],
+        hidden_edge: [0, 0, 0, 255],
     };
     let cmds = preview_commands(&app, &d).unwrap();
     let b = world_preview(&app.session, &cmds, colors).unwrap().unwrap();
@@ -1965,6 +1967,83 @@ fn edit_joint_shows_both_sides_and_a_repick_sends_only_that_side() {
     assert_eq!(after.a, before.a);
     assert_eq!(after.b.occurrence, b);
     assert_ne!(after.b, before.b);
+}
+
+/// A joint whose side can't be found any more says so in Edit Joint: that the joint is in error,
+/// why, and which side to pick again (#32614). The line goes once that side is picked again, and
+/// a joint that holds shows none.
+#[test]
+fn edit_joint_names_the_side_of_a_joint_in_error_until_it_is_picked_again() {
+    for lost in ["A", "B"] {
+        let mut h = crate::scenario::Harness::new();
+        *h.app = two_boxes();
+        h.app.home.open = false;
+        // Each part gets a pad of its own, and the hinge stands on the pads.
+        for (part, corner) in [("A", [2, 2, 9]), ("B", [32, 2, -2])] {
+            h.app.run("component.activate", json!({"component": part})).unwrap();
+            let pad = json!({"length": 6, "width": 6, "height": 3, "corner": corner, "operation": "join", "name": format!("Pad {part}")});
+            h.app.run("solid.box", pad).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let (a, b) = (occ(&h.app, "A"), occ(&h.app, "B"));
+        let hinge = json!({"type": "revolute", "name": "Hinge",
+            "a": {"occurrence": a, "face": [5, 5, 12]}, "b": {"occurrence": b, "face": [35, 5, -2]}});
+        h.app.run("joint.create", hinge).unwrap();
+        let id = h.app.session.doc.assembly.joints[0].id;
+        let errors = |h: &crate::scenario::Harness| -> Vec<String> {
+            harness_text(h).into_iter().filter(|t| t.starts_with("Hinge is in error") || t.starts_with("Hinge doesn't hold")).collect()
+        };
+        h.app.dialog = edit_joint(&h.app, id);
+        h.settle();
+        assert_eq!(errors(&h), [""; 0], "the joint holds");
+
+        h.app.dialog = None;
+        h.app.run("timeline.suppress", json!({"feature": format!("Pad {lost}")})).unwrap();
+        h.app.dialog = edit_joint(&h.app, id);
+        h.settle();
+        let shown = errors(&h);
+        let (side, other) = if lost == "A" { ("Component 1", "Component 2") } else { ("Component 2", "Component 1") };
+        let [line] = shown.as_slice() else { panic!("one line for the lost side on {lost}: {shown:?}") };
+        assert!(line.contains(&format!("Pick {side} again")) && !line.contains(other), "{line}");
+        assert!(line.contains("no longer exists"), "it says why: {line}");
+
+        // The face that is there now, picked where the dialog shows the side.
+        let z = if lost == "A" { 10.0 } else { 14.0 };
+        let face = face_sel(&h.app.session, Vec3::new(5.0, 5.0, z)).unwrap();
+        let Sel::Face { body, .. } = &face else { panic!("{face:?}") };
+        assert_eq!(occurrence_of_body(&h.app.session, body), Some(occ(&h.app, lost)), "{face:?}");
+        let mut d = h.app.dialog.take().unwrap();
+        d.active = usize::from(lost == "B");
+        d.pick(&h.app.session, face);
+        h.app.dialog = Some(d);
+        h.settle();
+        assert_eq!(errors(&h), [""; 0], "{side} is picked again");
+        for (id, p) in apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap() {
+            h.app.run(&id, p).unwrap();
+        }
+        assert!(h.app.session.joint_issues().is_empty(), "{:?}", h.app.session.joint_issues());
+    }
+}
+
+/// A joint in error over something other than a side (here an offset whose parameter is gone)
+/// gives the solver's reason and asks for no pick (#32614).
+#[test]
+fn edit_joint_says_why_a_joint_is_in_error_when_both_sides_are_found() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    let (a, b) = (occ(&h.app, "A"), occ(&h.app, "B"));
+    let glue = json!({"type": "rigid", "name": "Glue", "a": {"occurrence": a, "face": [10, 10, 10]}, "b": {"occurrence": b, "face": [40, 10, 0]}});
+    h.app.run("joint.create", glue).unwrap();
+    h.app.session.doc_mut().assembly.joints[0].exprs.offset = Some("gone * 2".into());
+    h.app.session.refresh();
+    let id = h.app.session.doc.assembly.joints[0].id;
+    let why = h.app.session.joint_issues().errors.get(&id).cloned().expect("the solve leaves the joint out");
+    h.app.dialog = edit_joint(&h.app, id);
+    h.settle();
+    let text = harness_text(&h);
+    assert!(text.contains(&format!("Glue doesn't hold: {why}")), "{text:?}");
+    assert!(!text.iter().any(|t| t.starts_with("Glue is in error")), "{text:?}");
 }
 
 /// Point and frame origins have no face pick, but Edit Joint must still identify their
@@ -3986,7 +4065,9 @@ fn drive_says_where_a_loop_stopped_it() {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
-        wireframe: false,
+        style: 0,
+        wire_edge: [0, 0, 0, 255],
+        hidden_edge: [0, 0, 0, 255],
     };
     let rocker = app.session.doc.assembly.joints.iter().position(|j| j.name == "Rocker").unwrap();
     let mut d = drive_joint(&app, app.session.doc.assembly.joints[rocker].id).unwrap();
@@ -4054,7 +4135,9 @@ fn drive_says_when_its_joint_is_joined_to_nothing_grounded() {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
-        wireframe: false,
+        style: 0,
+        wire_edge: [0, 0, 0, 255],
+        hidden_edge: [0, 0, 0, 255],
     };
     let b = world_preview(&app.session, &apply_commands(&app, &d).unwrap(), colors).unwrap().unwrap();
     let why = b.stopped.as_ref().and_then(drive_stop).unwrap();
@@ -6033,17 +6116,40 @@ fn joint_kind_changes_keep_limits_for_each_type() {
     let mut form = JointForm::new(false, doc);
     let rotary = TYPES.iter().position(|name| *name == "revolute").unwrap();
     let linear = TYPES.iter().position(|name| *name == "slider").unwrap();
-    form.select_kind(rotary);
+    form.select_kind(rotary, doc);
     form.fit_limits(doc);
     form.limits[0] = (true, "25 deg".into(), "64 deg".into());
-    form.select_kind(linear);
+    form.select_kind(linear, doc);
     form.fit_limits(doc);
-    assert_ne!(form.limits[0].1, "25 deg");
+    assert_ne!(form.limits[0].1, "25 deg", "an angle limit is not a length limit");
     form.limits[0] = (true, "7 mm".into(), "45 mm".into());
-    form.select_kind(rotary);
+    form.select_kind(rotary, doc);
     assert_eq!(form.limits[0], (true, "25 deg".into(), "64 deg".into()));
-    form.select_kind(linear);
+    form.select_kind(linear, doc);
     assert_eq!(form.limits[0], (true, "7 mm".into(), "45 mm".into()));
+}
+
+/// Owner, 2026-12-17: changing a tool's mode keeps the value typed. A Cylindrical joint has a
+/// Revolute's angle and a Slider's distance: the limits typed for those stay when the type
+/// changes to Cylindrical; a value of another kind (an angle and a length) never crosses.
+#[test]
+fn joint_kind_changes_keep_the_limits_of_a_value_both_types_have() {
+    let app = two_boxes();
+    let doc = &app.session.doc;
+    let mut form = JointForm::new(false, doc);
+    let at = |name: &str| TYPES.iter().position(|t| *t == name).unwrap();
+    form.select_kind(at("revolute"), doc);
+    form.fit_limits(doc);
+    form.limits[0] = (true, "25 deg".into(), "64 deg".into());
+    form.select_kind(at("cylindrical"), doc);
+    assert_eq!(form.limits[0], (true, "25 deg".into(), "64 deg".into()), "Cylindrical's angle");
+    assert!(!form.limits[1].0, "its distance was never limited");
+    form.select_kind(at("slider"), doc);
+    form.fit_limits(doc);
+    assert!(!form.limits[0].0 && form.limits[0].1 != "25 deg", "no angle on a slider's distance");
+    form.limits[0] = (true, "7 mm".into(), "45 mm".into());
+    form.select_kind(at("cylindrical"), doc);
+    assert_eq!(form.limits, [(true, "25 deg".into(), "64 deg".into()), (true, "7 mm".into(), "45 mm".into())]);
 }
 
 #[test]
@@ -6551,6 +6657,39 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     assert!(failed.is_empty(), "after an unchanged OK:\n{}", failed.join("\n"));
 }
 
+/// Edit Feature of a surface change made with the root active on a sheet of a moved part: OK on an
+/// unchanged form keeps the saved points, which the command takes where the sheet is shown.
+#[test]
+fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
+    let cases = [
+        ("surface.extend", json!({"body": "Sheet", "edges": [[120, 5, 0]], "distance": 5})),
+        ("surface.untrim", json!({"face": {"body": "Sheet", "point": [102, 2, 0]}, "holes": [[112, 5, 0]], "in_place": true})),
+        ("surface.match", json!({"body": "Next", "faces": [[140, 5, 0]], "target": "Sheet", "edges": [[120, 5, 0]], "order": "g1"})),
+    ];
+    for (command, params) in cases {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        for (name, x) in [("Sheet", 0), ("Next", 30)] {
+            h.app.run("sketch.create", json!({"plane": "XY", "name": name})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 20, 10]})).unwrap();
+            if name == "Sheet" {
+                h.app.run("sketch.circle.center", json!({"center": [10, 5], "diameter": 4})).unwrap();
+            }
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("surface.patch", json!({"sketch": name, "profiles": [0], "body_name": name})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": occ(&h.app, "Part"), "space": "world", "translate": [100, 0, 0]})).unwrap();
+        let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+        let saved = |app: &SolveApp| serde_json::to_value(&app.session.doc.feature(id).unwrap().kind).unwrap();
+        let before = saved(&h.app);
+        h.app.edit_feature(id);
+        let d = h.app.dialog.take().unwrap_or_else(|| panic!("{command}: no dialog"));
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{command}: {e}"));
+        assert_eq!(saved(&h.app), before, "{command}");
+    }
+}
+
 /// Edit Feature of a pattern or a mirror of bodies made before its part was placed: OK on an
 /// unchanged form pinned the feature to the first placement the shown body name resolves to, so
 /// the part's other placements lost their copies.
@@ -6819,4 +6958,139 @@ mod motion_trace_preview {
         o.settle();
         assert!(matches!(&o.f.shown, Some((_, Err(_)))), "{:?}", o.f.shown);
     }
+}
+
+/// #32248: an overlap Compute found is marked intended in the window, with why. The design saves
+/// the pair, the check runs again and lists it under Intended instead of as a clash, and Unmark
+/// takes it back.
+#[test]
+fn interference_window_marks_an_overlap_intended_and_unmarks_it() {
+    let mut h = crate::scenario::Harness::new();
+    for name in ["One", "Two"] {
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new","body_name":name})).unwrap();
+    }
+    let shown = |app: &SolveApp| match app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Assembly(Asm::Interference { result: Some(r), check: None, .. })) => r.clone(),
+        _ => Value::Null,
+    };
+    h.app.start("inspect.interference");
+    h.settle();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    assert_eq!(shown(&h.app)["overlaps"].as_array().map(Vec::len), Some(1), "{}", shown(&h.app));
+    h.step(&json!({"click": {"handle": "dialog:Why it is meant"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"text": "pressed together"})).unwrap();
+    h.settle();
+    h.step(&json!({"widget": "Mark intended"})).unwrap();
+    h.settle();
+    let saved = &h.app.session.doc.assembly.intended_contacts;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].reason, "pressed together");
+    let r = shown(&h.app);
+    assert_eq!((r["overlaps"].as_array().map(Vec::len), r["intended"][0]["reason"].as_str()), (Some(0), Some("pressed together")), "{r}");
+
+    h.step(&json!({"widget": "Unmark"})).unwrap();
+    h.settle();
+    assert!(h.app.session.doc.assembly.intended_contacts.is_empty());
+    assert_eq!(shown(&h.app)["overlaps"].as_array().map(Vec::len), Some(1), "a clash again: {}", shown(&h.app));
+}
+
+/// #32248 review: Unmark removes a saved contact by its sides as saved, also an occurrence side
+/// the check expanded into body pairs; a pair declared for the session only has no Unmark.
+#[test]
+fn interference_window_unmarks_a_saved_occurrence_pair_and_not_a_session_one() {
+    let mut h = crate::scenario::Harness::new();
+    for (name, corner) in [("Board", [0, 0, 0]), ("Wire", [5, 0, 0])] {
+        h.app.run("component.create", json!({"name": name, "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"corner": corner, "length": 10, "width": 10, "height": 10, "body_name": format!("{name}Body")})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+    }
+    h.app.run("assembly.intended_contact.add", json!({"a": "Wire:1", "b": "BoardBody", "reason": "soldered"})).unwrap();
+    h.app.start("inspect.interference");
+    h.settle();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    // The window lists the body pair, and says Unmark removes the whole occurrence's contact.
+    let scope = "Unmark removes the saved contact Wire:1 · BoardBody, with every pair of bodies under its occurrence";
+    assert!(h.widget(scope).is_some(), "the contact Unmark removes is named");
+    h.step(&json!({"widget": "Unmark"})).unwrap();
+    h.settle();
+    assert!(h.app.session.doc.assembly.intended_contacts.is_empty(), "the occurrence-side contact is removed");
+
+    h.app.run("inspect.interference", json!({"exclude_pairs": [["WireBody", "BoardBody", "for now"]]})).unwrap();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    assert!(h.widget("Unmark").is_none(), "nothing saved to unmark");
+    assert!(h.widget("Mark intended").is_none(), "it is intended already");
+}
+
+/// #32248 review: a pair both saved and declared for the session keeps its Unmark (the saved
+/// contact is there to remove), and the window says the session declaration keeps it intended
+/// after that. A body pair saved by name has no note about an occurrence.
+#[test]
+fn interference_window_unmarks_a_pair_saved_and_declared_for_the_session() {
+    let mut h = crate::scenario::Harness::new();
+    for (name, corner) in [("One", [0, 0, 0]), ("Two", [5, 0, 0])] {
+        h.app.run("solid.box", json!({"corner": corner, "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": name})).unwrap();
+    }
+    h.app.run("assembly.intended_contact.add", json!({"a": "One", "b": "Two", "reason": "pressed"})).unwrap();
+    h.app.run("inspect.interference", json!({"exclude_pairs": [["One", "Two", "for now"]]})).unwrap();
+    h.app.start("inspect.interference");
+    h.settle();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    let too = "Also declared intended for this session (inspect.interference exclude_pairs): after Unmark it stays intended until the session ends";
+    assert!(h.widget(too).is_some(), "the session declaration is named");
+    assert!(h.widget("Declared intended for this session only (inspect.interference exclude_pairs); not saved in the design").is_none());
+    assert!(h.widget("Unmark").is_some(), "the saved contact can be unmarked");
+    h.step(&json!({"widget": "Unmark"})).unwrap();
+    h.settle();
+    assert!(h.app.session.doc.assembly.intended_contacts.is_empty(), "the saved contact is removed");
+}
+
+/// #32248 review: after Undo takes back a Mark intended, the result the window showed is for a
+/// design that is gone: it is dropped, with its Intended row and Unmark, and Compute runs again.
+#[test]
+fn interference_window_drops_its_result_after_undo() {
+    let mut h = crate::scenario::Harness::new();
+    for name in ["One", "Two"] {
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new","body_name":name})).unwrap();
+    }
+    h.app.start("inspect.interference");
+    h.settle();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    h.step(&json!({"click": {"handle": "dialog:Why it is meant"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"text": "pressed together"})).unwrap();
+    h.settle();
+    h.step(&json!({"widget": "Mark intended"})).unwrap();
+    h.settle();
+    assert!(h.widget("Unmark").is_some(), "marked: the pair can be unmarked");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert!(h.app.session.doc.assembly.intended_contacts.is_empty(), "undo took the mark back");
+    assert!(h.widget("Unmark").is_none(), "no Unmark for a contact the design no longer has");
+    let result = match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Assembly(Asm::Interference { result, .. })) => result.clone(),
+        _ => None,
+    };
+    assert!(result.is_none(), "the stale result is dropped: {result:?}");
+    assert!(h.widget("Compute").is_some(), "Compute runs the check again");
+}
+
+/// #32248 review: a check with more clashes than the Pair choice offers still offers its
+/// intended pairs, so each can be unmarked.
+#[test]
+fn intended_pairs_stay_in_the_pair_choice_beside_many_clashes() {
+    let overlaps: Vec<Value> = (0..super::MAX_PAIR_CHOICES + 50).map(|i| json!({"a": format!("A{i}"), "b": "B"})).collect();
+    let r =
+        json!({"overlaps": overlaps, "intended": [{"a": "W", "b": "B", "reason": "soldered", "saved": {"a": {"body": "W"}, "b": {"body": "B"}}}]});
+    let pairs = super::listed_pairs(&r);
+    assert_eq!(pairs.iter().filter(|(_, _, l)| matches!(l, super::Listed::Clash)).count(), super::MAX_PAIR_CHOICES);
+    assert!(
+        pairs.iter().any(|(a, b, l)| (a, b) == (&"W".to_string(), &"B".to_string()) && matches!(l, super::Listed::Intended { .. })),
+        "the intended pair is offered"
+    );
 }
