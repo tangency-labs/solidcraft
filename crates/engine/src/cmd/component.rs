@@ -885,10 +885,11 @@ pub(super) fn rename_placements(d: &mut Document, id: u64, old: &str, new: &str)
     };
     let mut taken: std::collections::HashSet<String> =
         d.occurrences.iter().filter(|o| o.component != id || number(&o.name).is_none()).map(|o| o.name.clone()).collect();
+    // `taken` only grows, so every number below `free` stays taken: the search carries on from it.
+    let mut free = 0usize;
     for o in d.occurrences.iter_mut().filter(|o| o.component == id) {
         let Some(k) = number(&o.name) else { continue };
         let mut name = format!("{new}:{k}");
-        let mut free = 0usize;
         while taken.contains(&name) {
             free += 1;
             name = format!("{new}:{free}");
