@@ -1415,63 +1415,161 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, shown_pick } => {
-            let i = st.bodies.iter().position(|b| b.name == face.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", face.body)))?;
-            let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let hole_points = holes.as_ref().map(|points| crate::plain(points));
-            // A surface body's face is untrimmed where it is when asked; a solid's is copied out.
-            let replace = *in_place && mb.body.is_surface();
-            // Full on a face that isn't held as a cylinder, cone, sphere or torus restores its span:
-            // said so (#34053).
-            let span_only = std::cell::Cell::new(false);
-            let build = |mb: &ModelBody| -> Result<Traced> {
-                let fi = crate::appearance::face_index_at(mb, face.point.0)
-                    .ok_or_else(|| DocError::Invalid(format!("Untrim: no face of {} at {}", mb.name, face.point.0)))?;
-                if *outer && *full {
-                    // as the kernel decides: a face held as its analytic cylinder, cone, sphere or
-                    // torus, not a spline found to be one
-                    use kernel::FaceSurface as S;
-                    let analytic =
-                        matches!(kernel::face_surface(&mb.body, fi), Some(S::Cylinder { .. } | S::Cone { .. } | S::Sphere { .. } | S::Torus { .. }));
-                    span_only.set(!analytic || kernel::face_label(&mb.body, fi) == kernel::FaceLabel::Spline);
-                }
-                let which = match &hole_points {
-                    None => kernel::UntrimHoles::All,
-                    Some(points) => kernel::UntrimHoles::At(points),
-                };
-                let outer = match (*outer, *full) {
-                    (true, true) => kernel::UntrimOuter::Full,
-                    (o, _) => o.into(),
-                };
-                Ok(mb.traced().then(kernel::untrim(&mb.body, fi, which, outer, replace)?))
+        FeatureKind::SurfaceUntrim { face, holes, additional_faces, outer, full, in_place, shown_pick } => {
+            let picks: Vec<&FaceAt> = std::iter::once(face).chain(additional_faces).collect();
+            let outer = match (*outer, *full) {
+                (true, true) => kernel::UntrimOuter::Full,
+                (o, _) => o.into(),
             };
-            // The body kept stays in its own frame; a new one is made in this feature's.
-            let made = if replace {
-                build(&mb)?
-            } else {
-                from_shown(doc, st, f, *shown_pick, |st| {
-                    build(st.body(&face.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", face.body)))?)
-                })?
-            };
-            if replace {
-                if let Some(slot) = st.bodies.get_mut(i) {
-                    *slot = mb.remade(made);
-                }
-            } else {
-                let name = new_name(st, f, 0);
-                st.bodies.push(ModelBody::traced_new(name, made, f.id));
-            }
-            if span_only.get() {
-                append_warning(
-                    warning,
-                    "Untrim: the face isn't held as a cylinder, cone, sphere or torus, so a full outer boundary is restored to the face's span."
-                        .to_string(),
-                );
-            }
-            Ok(())
+            let ask = UntrimAsk { holes: holes.as_ref().map(|points| crate::plain(points)), outer, in_place: *in_place, shown_pick: *shown_pick };
+            untrim_faces(doc, st, f, &picks, &ask, warning)
         }
         _ => Err(DocError::Invalid("not a surface feature".into())),
     }
+}
+
+/// What an Untrim asks of each of its faces.
+struct UntrimAsk {
+    /// Points on the holes to take away; `None`: every hole.
+    holes: Option<Vec<Vec3>>,
+    outer: kernel::UntrimOuter,
+    in_place: bool,
+    shown_pick: bool,
+}
+
+/// Untrim's faces `picks` (its `face`, then its `additional_faces`, #34052), each untrimmed as
+/// [`UntrimAsk`] says. A surface body's faces are untrimmed where they are when asked, one after
+/// another on the body (each found again by its point on the body as untrimmed so far), and the
+/// body replaced once; any other face is copied out as a new surface body of its own, named in
+/// pick order. A pick on a face already picked untrims it once, said so. Every result is made
+/// before the model changes: a face that can't be untrimmed fails the feature, named, and
+/// nothing of it is kept.
+fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&FaceAt], ask: &UntrimAsk, warning: &mut Option<String>) -> Result<()> {
+    let several = picks.len() > 1;
+    // A face's failure, with several faces, says which face; a stop passes on as it is.
+    let named = |pick: &FaceAt, e: DocError| -> DocError {
+        match e {
+            e @ DocError::Kernel(kernel::KernelError::Stopped(_)) => e,
+            e if !several => e,
+            e => {
+                let why = e.to_string();
+                DocError::Invalid(format!("Untrim: the face of `{}` at {}: {}", pick.body, pick.point.0, why.trim_start_matches("Untrim: ")))
+            }
+        }
+    };
+    let find = |mb: &ModelBody, pick: &FaceAt| -> Result<usize> {
+        crate::appearance::face_index_at(mb, pick.point.0)
+            .ok_or_else(|| DocError::Invalid(format!("Untrim: no face of {} at {}", mb.name, pick.point.0)))
+    };
+    // Full on a face that isn't held as a cylinder, cone, sphere or torus restores its span:
+    // said so (#34053).
+    let mut span_only: Vec<FaceAt> = Vec::new();
+    let mut again: Vec<&FaceAt> = Vec::new();
+    let mut one = |mb: &ModelBody, fi: usize, pick: &FaceAt, replace: bool| -> Result<Traced> {
+        if ask.outer == kernel::UntrimOuter::Full {
+            // as the kernel decides: a face held as its analytic cylinder, cone, sphere or
+            // torus, not a spline found to be one
+            use kernel::FaceSurface as S;
+            let analytic =
+                matches!(kernel::face_surface(&mb.body, fi), Some(S::Cylinder { .. } | S::Cone { .. } | S::Sphere { .. } | S::Torus { .. }));
+            if !analytic || kernel::face_label(&mb.body, fi) == kernel::FaceLabel::Spline {
+                span_only.push(pick.clone());
+            }
+        }
+        let which = match &ask.holes {
+            None => kernel::UntrimHoles::All,
+            Some(points) => kernel::UntrimHoles::At(points),
+        };
+        Ok(mb.traced().then(kernel::untrim(&mb.body, fi, which, ask.outer, replace)?))
+    };
+    // The surface bodies untrimmed where they are, in the order first picked, each with its
+    // picks; every other pick is copied out.
+    let mut in_place: Vec<(usize, Vec<&FaceAt>)> = Vec::new();
+    let mut copied: Vec<&FaceAt> = Vec::new();
+    for &pick in picks {
+        let i = st.bodies.iter().position(|b| b.name == pick.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", pick.body)))?;
+        if !(ask.in_place && st.bodies.get(i).is_some_and(|b| b.body.is_surface())) {
+            copied.push(pick);
+        } else if let Some((_, on)) = in_place.iter_mut().find(|(at, _)| *at == i) {
+            on.push(pick);
+        } else {
+            in_place.push((i, vec![pick]));
+        }
+    }
+    // Untrimmed where they are: each body kept stays in its own frame.
+    let mut remade: Vec<(usize, ModelBody)> = Vec::new();
+    for (i, on) in &in_place {
+        let Some(mb) = st.bodies.get(*i) else { return Err(DocError::Invalid("body".into())) };
+        // Which picks are on one face is told on the body before any is untrimmed.
+        let mut kept = on.clone();
+        if on.len() > 1 {
+            let mut seen = Vec::new();
+            kept.clear();
+            for &pick in on {
+                let fi = find(mb, pick).map_err(|e| named(pick, e))?;
+                if seen.contains(&fi) {
+                    again.push(pick);
+                } else {
+                    seen.push(fi);
+                    kept.push(pick);
+                }
+            }
+        }
+        let mut current = mb.clone();
+        for pick in kept {
+            let fi = find(&current, pick).map_err(|e| named(pick, e))?;
+            let made = one(&current, fi, pick, true).map_err(|e| named(pick, e))?;
+            current = current.remade(made);
+        }
+        remade.push((*i, current));
+    }
+    // Copied out: new sheets made in this feature's frame, in pick order.
+    let made: Vec<Traced> = if copied.is_empty() {
+        Vec::new()
+    } else {
+        from_shown(doc, st, f, ask.shown_pick, |st| {
+            let mut seen: Vec<(&str, usize)> = Vec::new();
+            let mut made = Vec::new();
+            for &pick in &copied {
+                let mb = st.body(&pick.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", pick.body)))?;
+                let fi = find(mb, pick).map_err(|e| named(pick, e))?;
+                if seen.contains(&(pick.body.as_ref(), fi)) {
+                    again.push(pick);
+                    continue;
+                }
+                seen.push((pick.body.as_ref(), fi));
+                made.push(one(mb, fi, pick, false).map_err(|e| named(pick, e))?);
+            }
+            Ok(made)
+        })?
+    };
+    for (i, body) in remade {
+        if let Some(slot) = st.bodies.get_mut(i) {
+            *slot = body;
+        }
+    }
+    for (k, made) in made.into_iter().enumerate() {
+        let name = new_name(st, f, k);
+        st.bodies.push(ModelBody::traced_new(name, made, f.id));
+    }
+    for pick in again {
+        append_warning(warning, format!("Untrim: `{}` at {} picks a face already picked: it is untrimmed once.", pick.body, pick.point.0));
+    }
+    for pick in span_only {
+        append_warning(
+            warning,
+            if several {
+                format!(
+                    "Untrim: the face of `{}` at {} isn't held as a cylinder, cone, sphere or torus, so its full outer boundary is restored to the face's span.",
+                    pick.body, pick.point.0
+                )
+            } else {
+                "Untrim: the face isn't held as a cylinder, cone, sphere or torus, so a full outer boundary is restored to the face's span."
+                    .to_string()
+            },
+        );
+    }
+    Ok(())
 }
 
 /// A surface extrude to a curved or slanted face runs its walls out further, each time

@@ -608,7 +608,8 @@ fn inputs(k: &Surf) -> Vec<SelInput> {
             SelInput::new("Other surface (mutual trim)", BODIES, false),
             SelInput::new("Keep of the other surface", FACES, true).places(),
         ],
-        Surf::Untrim { .. } => vec![SelInput::new("Face", FACES, false), SelInput::new("Holes (edges on them)", EDGES, true)],
+        // Several faces untrim alike in one feature (#34052).
+        Surf::Untrim { .. } => vec![SelInput::new("Face", FACES, true), SelInput::new("Holes (edges on them)", EDGES, true)],
         Surf::SplitFace { .. } => vec![
             SelInput::new("Faces to split", FACES, true),
             // A sketch's curves divide the faces, as the command does (#17555), and so do 3D
@@ -1813,11 +1814,16 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         }
         Surf::Untrim { holes, outer, in_place, full } => {
             need(0, "the face to untrim")?;
-            let (body, point) = items(inputs, 0)
-                .first()
-                .and_then(|x| if let Sel::Face { body, point, .. } = x { Some((body.clone(), pt(*point))) } else { None })
-                .ok_or("pick the face to untrim")?;
-            let mut p = json!({"face": {"body": body, "point": point}});
+            let faces: Vec<Value> = items(inputs, 0)
+                .iter()
+                .filter_map(|x| if let Sel::Face { body, point, .. } = x { Some(json!({"body": body, "point": pt(*point)})) } else { None })
+                .collect();
+            // One face as `face`, as before; several as `faces` (#34052).
+            let mut p = match faces.as_slice() {
+                [] => return Err("pick the face to untrim".into()),
+                [face] => json!({"face": face}),
+                _ => json!({"faces": faces}),
+            };
             match holes {
                 0 => p["holes"] = json!("all"),
                 1 => {
@@ -2454,7 +2460,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 ],
             )
         }
-        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, .. } => {
+        FeatureKind::SurfaceUntrim { face, holes, additional_faces, outer, full, in_place, .. } => {
             let (index, picked) = match holes {
                 None => (0, Vec::new()),
                 Some(points) if points.is_empty() => (2, Vec::new()),
@@ -2462,7 +2468,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             };
             (
                 Surf::Untrim { holes: index, outer: *outer, in_place: *in_place, full: *full },
-                vec![crate::dialogs::saved_face_sel(s, Some(face.body.as_ref()), face.point.0).into_iter().collect(), picked],
+                vec![
+                    std::iter::once(face)
+                        .chain(additional_faces)
+                        .filter_map(|face| crate::dialogs::saved_face_sel(s, Some(face.body.as_ref()), face.point.0))
+                        .collect(),
+                    picked,
+                ],
             )
         }
         FeatureKind::SplitFace { faces, body, face_bodies, plane, tool, sketch, loops, wires, direction, .. } => {
