@@ -715,9 +715,9 @@ pub fn pivot_displacement(matrix: &Matrix, pivot: [f64; 3]) -> Result<[f64; 3]> 
     Ok(d)
 }
 
-/// Cosine of the angle between two directions, computed by the kernel.
+/// Cosine of the angle between two directions ([`cad_geom::affine::direction_cosine`]).
 pub fn direction_cosine(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
-    vec3(a).direction_cosine(vec3(b), 1e-9)
+    cad_geom::affine::direction_cosine(a, b)
 }
 
 /// `direction`, reversed when it points more than a right angle away from `like`, through

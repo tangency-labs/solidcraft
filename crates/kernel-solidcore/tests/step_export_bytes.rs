@@ -209,6 +209,7 @@ const DIGESTS: &[(&str, &str)] = &[
     ("tests/step-conformance/tiny_pin.step", "e86130e9cc19deff"),
     ("tests/step-conformance/torus_ring_nurbs.step", "c25cd0c7ff01c91b"),
     ("tests/step-conformance/washer.step", "490ba83889e1002f"),
+    ("tests/step-regressions/bar_stepped_end_sloped.step", "a1a26d28168d9b8c"),
     ("tests/step-regressions/bent_strip_micrometre_cuts.step", "7455340237d821cc"),
     ("tests/step-regressions/block_bore_rim_edge_without_curve.step", "10205667d1003636"),
     ("tests/step-regressions/block_edge_off_its_face.step", "8e25cc9a701de87d"),
@@ -364,13 +365,23 @@ fn step_export_keeps_its_bytes_and_reads_back() {
     let shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 5.0, 1.0]];
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Root Ä".into(),
             bodies: vec![ExportBody { name: "Base".into(), body: &bx, color: Some([1.0, 0.0, 0.0]) }],
             children: vec![(1, shift, "Pin:1".into()), (1, rot90, String::new())],
         },
-        ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Shaft".into(), body: &pin, color: None }], children: vec![] },
+        ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
+            name: "Pin".into(),
+            bodies: vec![ExportBody { name: "Shaft".into(), body: &pin, color: None }],
+            children: vec![],
+        },
     ];
     let header = StepHeader {
+        part_number: String::new(),
+        revision: String::new(),
         file_name: "assembly.step".into(),
         time_stamp: "2026-11-12T00:00:00".into(),
         author: "a".into(),

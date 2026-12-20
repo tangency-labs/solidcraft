@@ -283,6 +283,20 @@ pub enum BooleanFailure {
     /// nor its replacement, so no result built from it bounds the operands' overlap. The
     /// failed step's error is the cause. Class `failed`.
     OverlapGroupNotReplaced,
+    /// A face of the result has two loops that touch or cross in its UV space within the
+    /// tolerance (`SmFace::Test #38`): the operands meet there in a contact no manifold body
+    /// holds (two pins exactly tangent beside each other, a box a hair off a pin, each cut into
+    /// one face), so the result would be returned invalid; it is refused. Class `unsupported`.
+    FaceLoopsTouch,
+    /// The radial sector at a common edge reads a screw-swept wall that turns more than half a
+    /// turn about the screw's axis there as coincident with a face on a plane or a quadric (a
+    /// joined wall hugging a cylinder beside its helix): the merge was measured to classify
+    /// such a case wrong, a result off its closed form that the check passes, so the Boolean is
+    /// refused (`boolean::screw_edge_run`). Class `unsupported`.
+    ScrewWallEdgeRun {
+        /// The angle the edge turns about the screw's axis, radians.
+        turn: f64,
+    },
     /// The intersector was asked to relate `entity`, of `side`, to `asked`, but `entity` is
     /// already related to `mate` (upstream `SmTopologyIntersector::Relate`'s `SM_ERR`; the
     /// mates are one to one). The stage before asked for one entity to have two mates: the
@@ -410,6 +424,18 @@ impl BooleanFailure {
         cut: the curves where the two bodies meet do not close within a tolerance the result \
         can carry, so the faces on either side of the gap cannot take one class";
 
+    /// Not upstream (#33627): the message of [`Self::FaceLoopsTouch`], shared with
+    /// `solidcore-ops`, which refuses by it.
+    pub const FACE_LOOPS_TOUCH: &'static str = "the bodies meet where a face of the result would \
+        have two loops touching within the tolerance (an exact tangency of the operands), which \
+        no valid body holds";
+    /// Not upstream: the message of [`Self::ScrewWallEdgeRun`], shared with `solidcore-ops`,
+    /// which refuses by it.
+    pub const SCREW_WALL_EDGE_RUN: &'static str = "the two bodies meet along an edge of a \
+        screw-swept wall that turns more than half a turn about its axis, the wall lying within \
+        the tolerance of the other body's face beside it, which the Boolean does not support \
+        (lay the sweep's walls out in half turns)";
+
     /// Not upstream (#31708): the message of [`Self::ResultBoundsNoMaterial`], shared with
     /// `solidcore-ops` so the kernel and its callers report the same named cause.
     pub const RESULT_BOUNDS_NO_MATERIAL: &'static str = "the result of two solids keeps faces \
@@ -463,7 +489,9 @@ impl BooleanFailure {
             | Self::EdgeListLimit { .. }
             | Self::CoincidentFacesNotSettled { .. }
             | Self::IntervalEdgeNotMade
-            | Self::OverlapGroupNotReplaced => None,
+            | Self::OverlapGroupNotReplaced
+            | Self::FaceLoopsTouch
+            | Self::ScrewWallEdgeRun { .. } => None,
         }
     }
 
@@ -498,6 +526,8 @@ impl BooleanFailure {
             | Self::OverlapGroupNotReplaced
             | Self::RelateConflict { .. }
             | Self::ResultBoundsNoMaterial
+            | Self::FaceLoopsTouch
+            | Self::ScrewWallEdgeRun { .. }
             | Self::SelfLoopLeavesReach { .. }
             | Self::SelfLoopSplitReachesVertex { .. }
             | Self::SliceNeedsSheet
@@ -557,7 +587,9 @@ impl BooleanFailure {
             Self::DegenerateCurveOnEdges
             | Self::EdgeListLimit { .. }
             | Self::FaceListLimit { .. }
-            | Self::IntersectionCurveNotCopyable => ErrorKind::Unsupported,
+            | Self::IntersectionCurveNotCopyable
+            | Self::FaceLoopsTouch
+            | Self::ScrewWallEdgeRun { .. } => ErrorKind::Unsupported,
             Self::EdgeWithoutCurve
             | Self::FaceWithoutSurface
             | Self::MergeWithoutOperands
@@ -688,6 +720,13 @@ impl core::fmt::Display for BooleanFailure {
             ),
             Self::IntervalEdgeNotMade => f.write_str(
                 "making the edge of an interval of a face pair's intersection failed",
+            ),
+            Self::FaceLoopsTouch => f.write_str(Self::FACE_LOOPS_TOUCH),
+            Self::ScrewWallEdgeRun { turn } => write!(
+                f,
+                "{} (it turns {:.3} half turns)",
+                Self::SCREW_WALL_EDGE_RUN,
+                turn / core::f64::consts::PI
             ),
             Self::OverlapGroupNotReplaced => f.write_str(
                 "replacing a group of overlapping intersection curves failed after the group was taken out of the intersection",

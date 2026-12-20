@@ -44,6 +44,7 @@ mod numbers;
 mod quantity;
 
 pub use numbers::{ItemNumber, ItemNumbers, MAX_ITEM, Numbering, Order, number, record};
+pub(crate) use quantity::amount_in as amount_with;
 pub use quantity::{Amount, Quantity, Uncounted, amount};
 
 /// A bill of materials view, saved by the word commands use for it.
@@ -642,6 +643,19 @@ fn copied_parts<'a>(
     copies
 }
 
+/// The component of each suppressed feature before the marker, including those in linked designs.
+/// A link brings in its parts without their timelines, so it records these ids when it reads the
+/// design. As with local parts, only a leaf without bodies is switched off in the bill of materials.
+pub fn suppressing_components(doc: &Document) -> impl Iterator<Item = u64> + '_ {
+    let own = doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)).filter(|f| f.suppressed).map(|f| f.component);
+    let linked = doc
+        .links
+        .values()
+        .filter_map(|link| link.tree.as_ref())
+        .flat_map(|tree| tree.suppressing.iter().flatten().filter_map(move |id| tree.components.get(id).copied()));
+    own.chain(linked)
+}
+
 impl<'a> Tree<'a> {
     /// The structure of `doc` with the bodies of `state`, its evaluated model.
     pub fn new(doc: &'a Document, state: &'a ModelState) -> Tree<'a> {
@@ -662,7 +676,7 @@ impl<'a> Tree<'a> {
             bodies.entry(owner).or_default().push(body);
         }
         let copies = copied_parts(doc, &children, &mut bodies, &state.surface_sheets);
-        let suppressing = doc.features.iter().take(doc.marker.unwrap_or(usize::MAX)).filter(|f| f.suppressed).map(|f| f.component).collect();
+        let suppressing = suppressing_components(doc).collect();
         let values = std::cell::OnceCell::new();
         let amounts = components.values().filter_map(|c| Some((c.id, quantity::amount_in(doc, &values, c.metadata.bom_quantity()?).ok()))).collect();
         Tree {

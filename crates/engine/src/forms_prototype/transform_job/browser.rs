@@ -179,8 +179,10 @@ fn structure(definition: &doc::forms::Definition, turned: bool) -> Result<Value>
     if let Some(symmetry) = object.get_mut("symmetry").and_then(Value::as_object_mut) {
         symmetry.remove("origin");
         // A scale also turns a plane that stands on no coordinate axis, and may bring it to stand
-        // on one.
-        if turned {
+        // on one. It moves a circular axis as well, which keeps only its number of sectors.
+        let circular = symmetry.get_mut("circular").and_then(Value::as_object_mut);
+        let circular = circular.map(|circular| circular.retain(|key, _| key == "sectors")).is_some();
+        if turned || circular {
             symmetry.remove("normal");
             symmetry.remove("axis");
         }
@@ -327,6 +329,9 @@ impl FormTransformJob {
                 || data.definition.cage.points.len() != form.cage.points.len()
                 || data.levels != form.levels
                 || structure(&data.definition, turned)? != structure(&form.definition(), turned)?
+                // The plane or axis left out of that comparison is still one a saved Form may hold, and
+                // an axis is still one the reply's points repeat around.
+                || data.definition.symmetry.as_ref().is_some_and(|symmetry| symmetry.validate_record(&data.definition.cage).is_err())
                 || !bounded_display(&data.surface, &data.logical, form.profile.as_ref().filter(|profile| !profile.partition).map(|_| u32::MAX))
                 || data.surface.vertices.len() != form.surface.vertices.len()
                 || data.surface.boundaries.iter().map(|(edge, _)| edge).ne(form.surface.boundaries.iter().map(|(edge, _)| edge))
@@ -343,7 +348,9 @@ impl FormTransformJob {
             if params.checkpoint {
                 form.checkpoint();
             }
-            let doc::forms::Definition { imported, pipe, profile, matching, placement, cage, parameters, symmetry, hierarchy } = data.definition;
+            // `structure` compared the frozen points: a transform keeps them.
+            let doc::forms::Definition { imported, pipe, profile, matching, placement, cage, parameters, symmetry, hierarchy, frozen: _ } =
+                data.definition;
             form.imported = imported;
             form.pipe = pipe;
             form.profile = profile;
@@ -384,7 +391,7 @@ impl FormTransformJob {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::geom::PlaneGeom;
+    use crate::geom::{PlaneGeom, Vec3Geom};
     use serde_json::json;
 
     fn capped() -> (Session, Vec<usize>) {
@@ -633,5 +640,89 @@ mod tests {
         assert_eq!(*axis, json!(0));
         *axis = json!(1);
         assert!(job.with_browser_reply(&serde_json::to_vec(&reply).unwrap()).is_err());
+    }
+
+    /// A box made to repeat twice about the line x = 5 parallel to its Z axis is centred on that
+    /// line. Scaled to twice its size from the origin, the line is x = 10: the same symmetry
+    /// about the moved axis, so the reply is taken.
+    #[test]
+    fn browser_scale_may_move_a_circular_axis() {
+        let scaled = || {
+            let mut session = Session::default();
+            session.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[20,20,20],"segments":[2,1,1],"levels":1})).unwrap();
+            session.execute("form.prototype.make_circular", &json!({"line":{"origin":[5,0,0],"dir":[0,0,1]},"sectors":2})).unwrap();
+            let form = session.forms_prototype.as_ref().unwrap();
+            let ids: Vec<usize> = (0..form.cage.points.len()).collect();
+            let positions: Vec<_> = form.control_positions().iter().map(|p| [2.0 * p.x, 2.0 * p.y, 2.0 * p.z]).collect();
+            (session, json!({"vertices":ids,"positions":positions,"checkpoint":true}))
+        };
+        let (mut session, given) = scaled();
+        let circular = |session: &Session| session.forms_prototype.as_ref().unwrap().symmetry.as_ref().unwrap().circular.unwrap();
+        assert_eq!((circular(&session).point, circular(&session).direction, circular(&session).sectors), (Vec3::new(5.0, 0.0, 0.0), Vec3::Z, 2));
+        let job = session.prepare_form_transform(FormTargetSpace::Control, given).unwrap();
+        let response = BrowserTransform::run(&job.browser_request().unwrap()).unwrap();
+        let ready = job.with_browser_reply(&response).unwrap();
+        assert!(session.accept_form_transform(ready).unwrap().0);
+        assert!(circular(&session).point.dist(Vec3::new(10.0, 0.0, 0.0)) < 1e-9, "{:?}", circular(&session));
+        assert_eq!((circular(&session).direction, circular(&session).sectors), (Vec3::Z, 2));
+        // The box of 20 mm, moved 5 mm onto the axis and doubled: x from -10 to 30, y from -20 to 20.
+        let form = session.forms_prototype.as_ref().unwrap();
+        let at = |value: f64, places: &[f64]| places.iter().any(|place| (value - place).abs() < 1e-9);
+        assert!(form.control_positions().iter().all(|p| at(p.x, &[-10.0, 10.0, 30.0]) && at(p.y, &[-20.0, 20.0])));
+        // A reply with another number of sectors is not the source's symmetry.
+        let (session, given) = scaled();
+        let job = session.prepare_form_transform(FormTargetSpace::Control, given).unwrap();
+        let response = BrowserTransform::run(&job.browser_request().unwrap()).unwrap();
+        let mut reply: Value = serde_json::from_slice(&response).unwrap();
+        let sectors = &mut reply["outcome"]["Ok"]["materialized"]["definition"]["symmetry"]["circular"]["sectors"];
+        assert_eq!(*sectors, json!(2));
+        *sectors = json!(4);
+        assert!(job.with_browser_reply(&serde_json::to_vec(&reply).unwrap()).is_err());
+        // Nor is a reply whose axis has no direction: no saved Form may hold that symmetry.
+        let (session, given) = scaled();
+        let job = session.prepare_form_transform(FormTargetSpace::Control, given).unwrap();
+        let mut reply: Value = serde_json::from_slice(&response).unwrap();
+        let direction = &mut reply["outcome"]["Ok"]["materialized"]["definition"]["symmetry"]["circular"]["direction"];
+        assert_eq!(*direction, json!([0.0, 0.0, 1.0]));
+        *direction = json!([0.0, 0.0, 0.0]);
+        assert!(job.with_browser_reply(&serde_json::to_vec(&reply).unwrap()).is_err());
+    }
+
+    /// A reply's axis and its points are left out of the comparison with the source, so that a
+    /// scale may move them; a circular reply's still have to be a symmetry of its own cage. A box
+    /// of 20 mm in two segments along X, made to repeat twice about the line x = 5 and doubled
+    /// from the origin: its points lie at x = -10, 10 and 30, around x = 10 and not around x = 9,
+    /// where the half turn of the point at x = -10 lands at x = 28. Nor is a point moved by 1 mm
+    /// without its partner anyone's turned copy. A mirrored reply is read as before.
+    #[test]
+    fn circular_browser_replies_keep_the_symmetry_of_their_cage() {
+        let reply = |symmetry: (&str, Value), change: &dyn Fn(&mut Value)| {
+            let mut session = Session::default();
+            session.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[20,20,20],"segments":[2,1,1],"levels":1})).unwrap();
+            session.execute(symmetry.0, &symmetry.1).unwrap();
+            let form = session.forms_prototype.as_ref().unwrap();
+            let ids: Vec<usize> = (0..form.cage.points.len()).collect();
+            let positions: Vec<_> = form.control_positions().iter().map(|p| [2.0 * p.x, 2.0 * p.y, 2.0 * p.z]).collect();
+            let given = json!({"vertices":ids,"positions":positions,"checkpoint":true});
+            let job = session.prepare_form_transform(FormTargetSpace::Control, given).unwrap();
+            let mut reply: Value = serde_json::from_slice(&BrowserTransform::run(&job.browser_request().unwrap()).unwrap()).unwrap();
+            change(&mut reply["outcome"]["Ok"]["materialized"]["definition"]);
+            job.with_browser_reply(&serde_json::to_vec(&reply).unwrap()).map(|_| ())
+        };
+        let mirror = || ("form.prototype.symmetry", json!({"axis":0}));
+        let circular = || ("form.prototype.make_circular", json!({"line":{"origin":[5,0,0],"dir":[0,0,1]},"sectors":2}));
+        let moved = |definition: &mut Value| {
+            let x = &mut definition["cage"]["points"][0][0];
+            *x = json!(x.as_f64().unwrap() + 1.0);
+        };
+        reply(mirror(), &|_| ()).unwrap();
+        reply(circular(), &|_| ()).unwrap();
+        assert!(reply(circular(), &moved).is_err());
+        let axis = |definition: &mut Value| {
+            let x = &mut definition["symmetry"]["circular"]["point"][0];
+            assert!((x.as_f64().unwrap() - 10.0).abs() < 1e-9);
+            *x = json!(9.0);
+        };
+        assert!(reply(circular(), &axis).is_err());
     }
 }

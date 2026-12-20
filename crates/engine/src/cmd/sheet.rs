@@ -159,7 +159,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<FeatureResult>)
         .params(
         "line: sketch + curve (a sketch line on a flat face of the sheet; followed when the sketch changes) or points: [[x,y,z], [x,y,z]]; \
-         angle? (default 90 deg); radius? (default: rule); position?: centerline|start|end|mould (where the line sits in the bend, default centerline); \
+         angle? (default 90 deg; at most 180 deg); radius? (default: rule); position?: centerline|start|end|mould (where the line sits in the bend, default centerline; a fold of 180 deg has no mould line); \
          stays?: left|right (the side of the line as drawn that stays, seen from the sheet's surface) or fixed?: [x,y,z] on the sheet, on that side \
          (default: the side with more of the sheet joined to it; decided once, as the fold is made, and kept); flip? (fold the other way); body?",
     ),
@@ -1293,6 +1293,7 @@ fn fold(s: &mut Session, p: &Value) -> Result<Value> {
         flip: bool_(p, "flip").unwrap_or(false),
         fixed: fixed.map(Position),
         stays,
+        side_as_before: false,
         body: body.map(BodyName),
     };
     settle_side(s, &mut kind, cmd)?;
@@ -1795,6 +1796,9 @@ fn rules(s: &mut Session, p: &Value) -> Result<Value> {
     for ((k, slot), kind) in rule.fields_mut().into_iter().zip(kinds) {
         if let Some(e) = expr(p, k) {
             *slot = s.doc.with_design_unit(&e, kind);
+        } else if let Some(given) = p.get(k).filter(|v| !v.is_null() && !v.as_str().is_some_and(|t| t.trim().is_empty())) {
+            // No number or expression (past 1e9, `true`, a list): refused naming it, never left as it was.
+            return Err(bad(cmd, format!("`{k}` {}", expr_problem(Some(given)))));
         }
     }
     let unfold_given = p.get("unfold_method").filter(|v| !v.is_null());
@@ -2057,7 +2061,7 @@ fn pocket_json(p: &solidcraft_doc::sheet::SheetPocket, t: f64, summary: bool) ->
 /// A converted body's flat as `sheet.flat_pattern` reports a sheet's, with how many of its panels are rolls
 /// and the largest stretch any panel's flat leaves.
 fn surface_flat_json(sk: &solidcraft_doc::SurfaceSheet) -> Result<Value> {
-    surface_flat_json_with_summary(sk, false)
+    surface_flat_json_with_summary(&sk.shown(), false)
 }
 
 #[cfg(test)]
@@ -2072,10 +2076,11 @@ pub(crate) fn flats_worked_out() -> u64 {
     FLATS_WORKED_OUT.with(std::cell::Cell::get)
 }
 
-fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bool) -> Result<Value> {
+/// The flat reply from a validated sheet already mirrored by `SurfaceSheet::shown`. A drawing
+/// creation shares that exact surface between its alignment and reply, transforming it only once.
+pub(crate) fn surface_flat_json_with_summary(sk: &solidcraft_doc::SurfaceSheet, summary: bool) -> Result<Value> {
     #[cfg(test)]
     FLATS_WORKED_OUT.with(|n| n.set(n.get() + 1));
-    let sk = &sk.shown();
     let loops: Vec<Ring<Vec2>> = sk.regions.iter().map(|r| r.outer.polyline(1e-3)).collect();
     let size = loops.iter().fold(Aabb2::EMPTY, |b, l| b.union(&l.bounds())).size();
     let pt = |v: &Vec2| json!([v.x, v.y]);
@@ -2267,7 +2272,7 @@ fn flat_pattern(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let sk = surfaces_named(s, str_(p, "body"), cmd)?;
     sk.flat_matches_body()?;
-    at_design_rigor(s, || surface_flat_json_with_summary(&sk, summary))
+    at_design_rigor(s, || surface_flat_json_with_summary(&sk.shown(), summary))
 }
 
 /// `sheet.flat_pattern`'s reply for the sheet metal body `body` (else the last one): what the
@@ -2276,6 +2281,13 @@ pub(crate) fn flat_reply(s: &Session, body: Option<&str>, cmd: &str) -> Result<V
     let sk = surfaces_named(s, body, cmd)?;
     sk.flat_matches_body()?;
     at_design_rigor(s, || surface_flat_json(&sk))
+}
+
+/// The validated, shown exact sheet behind the flat reply, before display-only outline sampling.
+pub(crate) fn flat_sheet(s: &Session, body: Option<&str>, cmd: &str) -> Result<solidcraft_doc::SurfaceSheet> {
+    let sk = surfaces_named(s, body, cmd)?;
+    sk.flat_matches_body()?;
+    Ok(at_design_rigor(s, || sk.shown()))
 }
 
 /// The press-in hardware holes (#20112) [`flat_reply`] lists for the sheet metal body `body` (else the last
@@ -2296,7 +2308,7 @@ pub(crate) fn flat_hardware(s: &Session, body: Option<&str>, cmd: &str) -> Resul
 
 /// Runs `f` at the rigor of `s`'s design ("Certify geometry", as the application follows it): the
 /// flat outline's and the DXF's arc fits are proved when it is on and sampled when it is off.
-fn at_design_rigor<R>(s: &Session, f: impl FnOnce() -> R) -> R {
+pub(crate) fn at_design_rigor<R>(s: &Session, f: impl FnOnce() -> R) -> R {
     solidcraft_kernel::with_rigor(solidcraft_kernel::rigor::for_design(s.doc.certify_geometry), f)
 }
 
@@ -2887,7 +2899,12 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         let mut files = Vec::new();
         for (i, (body, text, bends)) in made.iter().enumerate() {
             if let Some(file) = paths.as_ref().and_then(|paths| paths.get(i)) {
-                solidcraft_io::vfs::write(file, text.as_bytes()).map_err(|e| EngineError::Other(format!("{file}: {e}")))?;
+                if let Err(e) = solidcraft_io::vfs::write(file, text.as_bytes()) {
+                    // Files before this one are new, those after it are as they were: say which.
+                    let before = files.iter().filter_map(|f: &DxfFile| f.path.clone()).collect::<Vec<_>>();
+                    let before = if before.is_empty() { "none".to_string() } else { before.join(", ") };
+                    return Err(EngineError::Other(format!("{file}: {e} (the later bodies' files are not written; written before it: {before})")));
+                }
                 files.push(DxfFile { body: body.clone(), path: Some(file.clone()), dxf: None, bends: *bends });
             } else {
                 files.push(DxfFile { body: body.clone(), path: None, dxf: Some(text.clone()), bends: *bends });

@@ -1,1 +1,0 @@
-exchange: scale surface-of-revolution NURBS compatibility tolerances by the generator's extent and radius (#32211)

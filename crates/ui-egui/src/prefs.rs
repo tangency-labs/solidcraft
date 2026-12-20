@@ -1557,6 +1557,33 @@ pub fn perspective_fov(p: &Prefs) -> f64 {
     if accepted::perspective_fov(p) { p.perspective_fov } else { PERSPECTIVE_FOV }
 }
 
+/// Length unit for the viewport grid anchor at level `0` (one unit of that measure).
+pub fn grid_length_unit(p: &Prefs, doc_units: &str) -> &'static str {
+    let pick = |units: &str| {
+        let (_, name) = unit_scale(units);
+        UNITS.iter().copied().find(|u| *u == name).unwrap_or("mm")
+    };
+    if p.grid_match_design_unit { pick(doc_units) } else { pick(&p.grid_units) }
+}
+
+/// Level-`0` grid spacing in millimetres from Design grid preferences and the open design's units.
+pub fn grid_base_unit_mm(p: &Prefs, doc_units: &str) -> f64 {
+    let (per_mm, _) = unit_scale(grid_length_unit(p, doc_units));
+    if per_mm > 0.0 { 1.0 / per_mm } else { 1.0 }
+}
+
+/// The nested viewport grid ladder from Design preferences, with hostile values clamped.
+pub fn grid_ladder(p: &Prefs, doc_units: &str) -> solidcraft_viewport::grid::GridLadder {
+    let base = grid_base_unit_mm(p, doc_units);
+    let radix = if accepted::grid_subdivisions(p) { p.grid_subdivisions } else { 10 };
+    solidcraft_viewport::grid::GridLadder::sanitized(base, radix)
+}
+
+/// Draw and snap the viewport grid with the user's Design grid settings.
+pub fn grid_draw_context(p: &Prefs, doc_units: &str, viewport_height_px: f64) -> solidcraft_engine::view::GridDrawContext {
+    solidcraft_engine::view::GridDrawContext { ladder: grid_ladder(p, doc_units), viewport_height_px }
+}
+
 /// The factor a sketch dimension's text is scaled by: the preference, or 1 when a saved value is
 /// outside the accepted range (a hand edit). Applies in the open sketch and to Show Dimensions.
 pub fn dimension_text_scale(p: &Prefs) -> f32 {
@@ -1694,6 +1721,9 @@ macro_rules! preference_settings {
     (@control $app:ident, $ui:ident, $field:ident, check($label:literal $(, $help:literal)?)) => {
         ui_kit::checkbox($ui, solidcraft_ui_text::tr_label($label), &mut $app.preferences.$field)
             $(.backing_on_hover_text(solidcraft_ui_text::tr_label($help)))?
+    };
+    (@control $app:ident, $ui:ident, $field:ident, check_label_help($label:literal, $help:literal)) => {
+        ui_kit::checkbox($ui, solidcraft_ui_text::tr_label($label), &mut $app.preferences.$field).backing_on_hover_text(tr!($app, $help))
     };
     (@control $app:ident, $ui:ident, $field:ident, check_tr($label:literal)) => {
         ui_kit::checkbox($ui, tr!($label), &mut $app.preferences.$field)
@@ -1840,6 +1870,10 @@ pub struct PrefsWindow {
     applied_profile: Option<bool>,
     /// The Kernel preference the router last switched to ([`apply_kernel`]).
     applied_kernel: Option<String>,
+    /// The shown design still owes its rebuild on the kernel switched to: it could not start yet
+    /// (a file being opened or picked, or the command refused), and is started on a later frame
+    /// ([`rebuild_open_designs_shown`]).
+    kernel_rebuild_owed: bool,
     /// The display quality this window's frame set up its views with ([`apply`]), so a result
     /// waiting for it is adopted by what this window set, not by what the process-wide level
     /// reads (another window in the process may have set it since).
@@ -2025,7 +2059,9 @@ pub(crate) fn committed_agent_instructions(app: &SolveApp) -> Option<&str> {
 /// Every setting the dialog changes, for Cancel and Restore Defaults.
 #[derive(Clone)]
 pub struct Snapshot {
-    prefs: Prefs,
+    pub(crate) prefs: Prefs,
+    pub(crate) policy_chosen: std::collections::BTreeSet<&'static str>,
+    pub(crate) policy_untouched: std::collections::BTreeMap<&'static str, crate::policy::Setting>,
     panel_layout: Option<serde_json::Value>,
     panel_layout_state: crate::panel_runtime::PanelLayoutSnapshot,
     panel_visibility: crate::panel_runtime::PanelVisibilitySnapshot,
@@ -2057,6 +2093,8 @@ impl Snapshot {
         let panel_layout_deferred = panel_layout.is_none().then(|| app.panel_layout_preferences.clone());
         Snapshot {
             prefs: app.preferences.clone(),
+            policy_chosen: app.policy.chosen.clone(),
+            policy_untouched: app.policy.untouched.clone(),
             panel_layout,
             panel_layout_state: crate::panel_runtime::panel_layout_snapshot(app),
             panel_visibility: crate::panel_runtime::PanelVisibilitySnapshot::capture(app),
@@ -2101,6 +2139,8 @@ impl Snapshot {
         let library_places = std::mem::take(&mut app.preferences.library_places);
         let my_library_folder = std::mem::take(&mut app.preferences.my_library_folder);
         app.preferences = self.prefs;
+        app.policy.chosen = self.policy_chosen;
+        app.policy.untouched = self.policy_untouched;
         app.preferences.plugin_grants = plugin_grants;
         app.preferences.plugin_importer_options = plugin_importer_options;
         app.preferences.view_window_setups = view_window_setups;
@@ -2150,6 +2190,8 @@ impl Snapshot {
     fn matches(&self, app: &SolveApp) -> bool {
         let Snapshot {
             prefs,
+            policy_chosen,
+            policy_untouched,
             panel_layout: _,
             panel_layout_state,
             panel_visibility: _,
@@ -2186,6 +2228,8 @@ impl Snapshot {
             held == app.preferences
         };
         same_prefs
+            && *policy_chosen == app.policy.chosen
+            && *policy_untouched == app.policy.untouched
             && crate::panel_runtime::panel_layout_matches(app, panel_layout_state)
             && panel_layout_deferred.as_ref().is_none_or(|deferred| *deferred == app.panel_layout_preferences)
             && *dark == app.ui.dark
@@ -2321,7 +2365,7 @@ fn follow_row(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(FOLLOW_AVAILABLE, |ui| {
             let mut on = !path.is_empty();
-            let check = ui_kit::checkbox(ui, tr!(app, "prefs.theme_follow"), &mut on);
+            let check = ui_kit::checkbox(ui, tr!(app, "prefs.theme_follow"), &mut on).backing_on_hover_text(tr!(app, "prefs.theme_follow_note"));
             crate::scenario::publish_target("prefs:theme_follow_toggle", check.rect);
             if check.changed() {
                 if on {
@@ -2496,10 +2540,18 @@ pub fn desktop_prefers_dark(appearance: Option<u32>, gnome: Option<&str>, gtk_th
     (appearance.is_some() || gnome.is_some() || theme.is_some()).then_some(false)
 }
 
-/// The display quality this window's views are drawn at this frame: what its last [`apply`] set
-/// (the process-wide level before the first).
+/// The display quality this window's views are drawn at this frame: what its last [`apply`] set,
+/// or this window's own preference before the first [`apply`] (never the process-wide level, which
+/// another window in the process may have set).
 pub(crate) fn drawn_quality(app: &SolveApp) -> solidcraft_engine::doc::display_quality::DisplayQuality {
-    app.prefs_window.drawn_quality.unwrap_or_else(solidcraft_engine::doc::display_quality::current)
+    // Reuse the ready reference buffers during the progressive preview. A
+    // separate quality plan would tessellate each part again on the UI thread.
+    if crate::file_load::browser_preview(app) {
+        return solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
+    }
+    app.prefs_window
+        .drawn_quality
+        .unwrap_or_else(|| solidcraft_engine::doc::display_quality::DisplayQuality::parse(&app.preferences.display_quality).unwrap_or_default())
 }
 
 /// Settings that follow the preferences every frame: the theme when it follows the system, and
@@ -2598,6 +2650,9 @@ pub(crate) fn kernel_shown<'a>(pref: &str, offered: &[&'a str]) -> Option<&'a st
 pub(crate) fn apply_kernel(app: &mut SolveApp) {
     let pref = app.preferences.kernel.trim().to_owned();
     if app.prefs_window.applied_kernel.as_deref() == Some(pref.as_str()) {
+        if app.prefs_window.kernel_rebuild_owed {
+            rebuild_open_designs_shown(app);
+        }
         return;
     }
     app.prefs_window.applied_kernel = Some(pref.clone());
@@ -2629,11 +2684,37 @@ pub(crate) fn apply_kernel(app: &mut SolveApp) {
     rebuild_open_designs(app);
 }
 
-/// Every open design built again on the kernel the program switched to.
-fn rebuild_open_designs(app: &mut SolveApp) {
-    app.session.rebuild_on_kernel();
+/// Every open design built again on the kernel the program switched to, off the window thread:
+/// the shown one at once, as Compute All runs (its progress shows, and Cancel stops it), the
+/// others when they are next shown ([`crate::documents::DocSlot::kernel_rebuild_owed`]). Built on
+/// the window thread, a kernel that never answered froze the app (ticket 7072). A rebuild beside
+/// the window (an open's recheck) stops: its model would be the old kernel's, and the design is
+/// built from nothing on the new one anyway.
+pub(crate) fn rebuild_open_designs(app: &mut SolveApp) {
+    rebuild_open_designs_shown(app);
     for slot in app.docs.background_mut() {
-        slot.session.rebuild_on_kernel();
+        slot.session.drop_recheck();
+        slot.kernel_rebuild_owed = true;
+    }
+}
+
+/// The shown design built from nothing on the kernel the program switched to, off the window
+/// thread ([`rebuild_open_designs`]).
+/// One that cannot start now (a file being opened or picked would run it on the window thread;
+/// a command may be refused) stays owed and starts on a later frame: the design is never left
+/// built on the kernel it was switched from without the switch's rebuild pending.
+pub(crate) fn rebuild_open_designs_shown(app: &mut SolveApp) {
+    app.session.drop_recheck();
+    if app.file_load_holds() || app.file_picker.is_some() {
+        app.prefs_window.kernel_rebuild_owed = true;
+        return;
+    }
+    let was_owed = std::mem::replace(&mut app.prefs_window.kernel_rebuild_owed, false);
+    if let Err(e) = app.run_heavy("timeline.compute_all", serde_json::json!({})) {
+        if !was_owed {
+            log::warn!("the design is not built again on the new kernel yet: {e}; it will be once it can");
+        }
+        app.prefs_window.kernel_rebuild_owed = true;
     }
 }
 
@@ -2677,11 +2758,15 @@ pub fn new_drawing_params(app: &SolveApp, params: Value) -> Value {
     new_drawing_params_for(&app.session.doc, &app.preferences, params)
 }
 
+/// The saved template preference that applies to this design, without reading a template file.
+pub(crate) fn new_drawing_template<'a>(doc: &solidcraft_engine::doc::Document, prefs: &'a Prefs) -> &'a str {
+    if template::is_assembly(doc) { &prefs.assembly_drawing_template } else { &prefs.part_drawing_template }
+}
+
 pub(crate) fn new_drawing_params_for(doc: &solidcraft_engine::doc::Document, p: &Prefs, mut params: Value) -> Value {
     let Some(given) = params.as_object_mut() else { return params };
     if !given.contains_key("template") {
-        let chosen = if template::is_assembly(doc) { &p.assembly_drawing_template } else { &p.part_drawing_template };
-        given.insert("template".into(), json!(chosen));
+        given.insert("template".into(), json!(new_drawing_template(doc, p)));
         given.entry("projection").or_insert_with(|| json!(p.default_projection));
         let font = p.ui_font.trim();
         if solidcraft_engine::sketch::check_family(font).is_ok() {
@@ -2859,15 +2944,17 @@ pub fn show_mm(app: &SolveApp, v: f64, power: i32) -> String {
     format!("{:.*} {u}{sup}", length_precision(value, &app.session.doc.units, app.preferences.length_decimals), value)
 }
 
-/// Measure's optional second unit. Metric designs add inches; inch/foot designs add mm.
-/// Conversion uses the original value, including the appropriate power for area and volume.
-pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> String {
-    let primary = show_mm(app, v, power);
-    if !dual {
-        return primary;
-    }
+/// The unit symbol paired with the design's primary unit when Dual units is on:
+/// metric designs add inches; inch/foot designs add mm.
+pub(crate) fn dual_measure_unit(app: &SolveApp) -> &'static str {
     let (_, unit) = unit_scale(&app.session.doc.units);
-    let secondary = if matches!(unit, "in" | "inch" | "ft" | "foot") { "mm" } else { "in" };
+    if matches!(unit, "in" | "inch" | "ft" | "foot") { "mm" } else { "in" }
+}
+
+/// Measure's optional second unit value alone, without brackets or the primary value.
+/// Conversion uses the original value, including the appropriate power for area and volume.
+pub(crate) fn show_measure_secondary(app: &SolveApp, v: f64, power: i32) -> String {
+    let secondary = dual_measure_unit(app);
     let (scale, suffix) = unit_scale(secondary);
     let value = v * scale.det_powi(power);
     let precision = length_precision(value, secondary, app.preferences.length_decimals);
@@ -2876,7 +2963,17 @@ pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> St
         3 => "³",
         _ => "",
     };
-    format!("{primary} [{value:.precision$} {suffix}{sup}]")
+    format!("{value:.precision$} {suffix}{sup}")
+}
+
+/// Measure's optional second unit. Metric designs add inches; inch/foot designs add mm.
+/// Conversion uses the original value, including the appropriate power for area and volume.
+pub(crate) fn show_measure(app: &SolveApp, v: f64, power: i32, dual: bool) -> String {
+    let primary = show_mm(app, v, power);
+    if !dual {
+        return primary;
+    }
+    format!("{primary} [{}]", show_measure_secondary(app, v, power))
 }
 
 /// Numbers in millimetres, in the design's units without the unit name.
@@ -3075,7 +3172,8 @@ const WINDOWS_SMOOTH_WINDOW_DRAG_UNAVAILABLE: &str =
 /// so a script or MCP client written for an older version keeps working and the other settings in
 /// the same request still apply. A saved file's removed keys are read past like any unknown one.
 /// - `cosmetic_threads`: cosmetic thread markings are always shown (owner, 2026-12-14).
-pub(crate) const RETIRED_PREFERENCES: &[&str] = &["cosmetic_threads"];
+/// - `forms_compact_editor`: Form mode has one layout, the shared environment card (owner, 2026-12-15).
+pub(crate) const RETIRED_PREFERENCES: &[&str] = &["cosmetic_threads", "forms_compact_editor"];
 
 fn refuse_unavailable_preferences(p: &serde_json::Value, available: bool) -> Result<(), String> {
     if !available && p.get("windows_smooth_window_drag").is_some() {
@@ -4931,6 +5029,9 @@ pub fn migrate(mut p: Prefs) -> Prefs {
         }
         usable
     });
+    if !UNITS.contains(&p.grid_units.as_str()) {
+        p.grid_units = Prefs::default().grid_units;
+    }
     p
 }
 
@@ -5314,6 +5415,14 @@ fn prepare_preferences(
     if p.get("mass_unit").is_some() && !mass_units().contains(&new.mass_unit.as_str()) {
         return Err(format!("`mass_unit` must be one of {}", mass_units().join(", ")));
     }
+    // `migrate` rewrites an unknown saved grid unit, and drawing falls back when the step is
+    // outside 2…1000. A unit or step asked for is refused before that rewrite.
+    if p.get("grid_units").is_some() && !UNITS.contains(&new.grid_units.as_str()) {
+        return Err(format!("`grid_units` must be one of {}", UNITS.join(", ")));
+    }
+    if p.get("grid_subdivisions").is_some() && !accepted::grid_subdivisions(&new) {
+        return Err("`grid_subdivisions` must be 2…1000".into());
+    }
     let new = migrate(new);
     crate::plugins::host_limits(&new)
         .validate()
@@ -5553,7 +5662,14 @@ fn apply_preferences(app: &mut SolveApp, new: Prefs, p: &serde_json::Value) -> R
         up_axis_changed(app);
     }
     follow_view_fov(app);
-    preferences_reply(&app.preferences)
+    let result = preferences_reply(&app.preferences)?;
+    for lock in crate::policy::LOCKS {
+        if p.get(lock.pref).is_some() && !app.policy.locks(lock.pref) {
+            app.policy.chosen.insert(lock.pref);
+            app.policy.untouched.remove(lock.pref);
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -5594,6 +5710,21 @@ pub(crate) fn reveal_preference(h: &mut crate::scenario::Harness, handle: &str) 
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_requested_grid_unit_or_subdivision_is_refused() {
+        let app = crate::SolveApp::new(Default::default(), Default::default());
+        let base = super::Prefs::default();
+        let units = super::prepare_preferences(&app, &base, None, &json!({"grid_units": "bogus"}));
+        assert!(units.as_ref().is_err_and(|e| e.contains("`grid_units` must be one of")), "{units:?}");
+        let fine = super::prepare_preferences(&app, &base, None, &json!({"grid_subdivisions": 1}));
+        assert!(fine.as_ref().is_err_and(|e| e.contains("`grid_subdivisions` must be 2…1000")), "{fine:?}");
+        let coarse = super::prepare_preferences(&app, &base, None, &json!({"grid_subdivisions": 1001}));
+        assert!(coarse.as_ref().is_err_and(|e| e.contains("`grid_subdivisions` must be 2…1000")), "{coarse:?}");
+        let ok = super::prepare_preferences(&app, &base, None, &json!({"grid_units": "cm", "grid_subdivisions": 2})).unwrap();
+        assert_eq!(ok.grid_units, "cm");
+        assert_eq!(ok.grid_subdivisions, 2);
+    }
+
     fn host_page(page: &prefs_window::Page<SolveApp>) -> &prefs_window::HostPage<SolveApp> {
         match page {
             prefs_window::Page::Host(page) => page,
@@ -5872,15 +6003,6 @@ mod tests {
     }
 
     #[test]
-    fn compact_form_editor_is_opt_in_and_resets_with_design() {
-        assert!(!super::Prefs::default().forms_compact_editor);
-        let mut prefs = serde_json::from_value::<super::Prefs>(serde_json::json!({"forms_compact_editor":true})).unwrap();
-        assert!(prefs.forms_compact_editor);
-        assert_eq!(serde_json::to_value(&prefs).unwrap()["forms_compact_editor"], true);
-        super::reset_preferences(&mut prefs, super::PAGE_DESIGN);
-        assert!(!prefs.forms_compact_editor);
-    }
-    #[test]
     fn form_drag_feedback_defaults_on_preserves_legacy_and_resets_with_design() {
         assert!(super::Prefs::default().forms_drag_feedback);
         let mut prefs = serde_json::from_value::<super::Prefs>(serde_json::json!({"forms_drag_feedback":false})).unwrap();
@@ -5937,6 +6059,8 @@ mod tests {
             ("surface_extrude_symmetric_per_side", json!(true)),
             ("cosmetic_threads", json!(false)),
             ("cosmetic_threads", json!(true)),
+            ("forms_compact_editor", json!(false)),
+            ("forms_compact_editor", json!(true)),
         ] {
             let saved = json!({"length_decimals": 4, removed: value});
             let p = serde_json::from_value::<super::Prefs>(saved.clone()).unwrap();
@@ -6413,6 +6537,8 @@ mod tests {
             ("browser_rows_start_closed", "prefs.browser_rows_start_closed"),
             ("browser_eye_left", "prefs.browser_eye_left"),
             ("browser_body_features", "prefs.browser_body_features"),
+            ("browser_indent_guides", "prefs.browser_indent_guides"),
+            ("browser_color_tabs", "prefs.browser_color_tabs"),
             ("history_folder_kind_icon", "prefs.history_folder_kind_icon"),
             ("history_steps_component", "prefs.history_steps_component"),
             ("history_last_stops_at_component", "prefs.history_last_stops_at_component"),
@@ -6497,7 +6623,14 @@ mod tests {
                 "history_last_stops_at_component",
                 "feature_menus_act_on_selection",
             ],
-            &["browser_components_open", "browser_rows_start_closed", "browser_eye_left", "browser_body_features"],
+            &[
+                "browser_components_open",
+                "browser_rows_start_closed",
+                "browser_eye_left",
+                "browser_body_features",
+                "browser_indent_guides",
+                "browser_color_tabs",
+            ],
             &[
                 "sketch_tab_always",
                 "persistent_ribbon_pressed",
@@ -8641,6 +8774,8 @@ mod tests {
             ("browser_hide_features_folder", json!(true), PAGE_LAYOUT),
             ("browser_hide_sketches_folder", json!(true), PAGE_LAYOUT),
             ("browser_history_without_folder", json!(true), PAGE_LAYOUT),
+            ("browser_indent_guides", json!(true), PAGE_LAYOUT),
+            ("browser_color_tabs", json!(true), PAGE_LAYOUT),
             ("quick_measure", json!(true), PAGE_GRAPHICS),
             ("origin_plane_names", json!("top_front_right"), PAGE_DESIGN),
             ("origin_plane_scale", json!(2.0), PAGE_DESIGN),
@@ -8817,14 +8952,19 @@ mod tests {
     }
 
     #[test]
-    fn pen_card_says_the_desktop_reads_no_pens_until_one_is_heard() {
+    fn pen_card_asks_for_a_pen_until_one_is_heard() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.call("ui.prefs", json!({"language": "en"}));
         open_at(&mut h.app, PAGE_PEN);
         h.frames(4);
+        // A desktop build with no pen reader says so.
         assert!(h.widget("This build doesn't read pens yet. The web app does.").is_some());
-        assert!(h.widget("Touch the view with a pen to see what it can do.").is_none());
+        h.app.desktop_pen_reader = true;
+        h.frames(4);
+        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_none());
+        let asks = "Touch the view with a pen to see what it can do. Some systems report a pen as a finger, and then it doesn't show up here.";
+        assert!(h.widget(asks).is_some());
         let mut frame = crate::input_sources::PointerFrame::default();
         frame.push(crate::input_sources::PointerEvent {
             buttons: 1,
@@ -8840,7 +8980,7 @@ mod tests {
         });
         h.app.pointers.begin_frame(frame, &[]);
         h.frames(4);
-        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_none());
+        assert!(h.widget(asks).is_none());
         assert!(h.widget("In use").is_some());
     }
 
@@ -10152,6 +10292,32 @@ mod tests {
         h.frames(5);
         assert!(shows(&far), "clearing a search shows the theme in use: {far}");
         assert_eq!(h.app.preferences.theme, far, "showing a theme never chooses one");
+        h.call("ui.prefs", json!({"button":"cancel"}));
+    }
+
+    /// #33482: the gradient's colours and its Middle color option stood against each other, with
+    /// no space between them. Each part keeps a gap to the next, on one line.
+    #[test]
+    fn the_gradient_colours_and_the_middle_option_stand_apart() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1100}));
+        h.call("ui.prefs", json!({"language":"en"}));
+        h.call(
+            "ui.prefs",
+            json!({"viewport_background": [250, 200, 120], "viewport_background_middle": [90, 160, 60], "viewport_background_bottom": [20, 40, 90]}),
+        );
+        h.call("ui.prefs", json!({"open":"Interface"}));
+        h.frames(3);
+        super::reveal_preference(&mut h, "prefs:viewport_gradient:bottom");
+        h.frames(2);
+        let gap = solidcraft_theme::Tokens::get().space_6;
+        let parts =
+            ["top", "middle_option", "middle", "bottom"].map(|name| crate::scenario::rect_of(&format!("prefs:viewport_gradient:{name}")).unwrap());
+        for pair in parts.windows(2) {
+            assert!((pair[0].center().y - pair[1].center().y).abs() < pair[0].height() / 2.0, "one line: {parts:?}");
+            assert!(pair[1].left() - pair[0].right() >= gap - 0.5, "a gap of {gap} between the parts: {parts:?}");
+        }
         h.call("ui.prefs", json!({"button":"cancel"}));
     }
 
@@ -11768,6 +11934,20 @@ mod tests {
         assert_eq!(serde_json::to_value(super::lenient(&saved)).unwrap()["sketch_halo"], true);
         super::defaults(&mut app, super::PAGE_GRAPHICS);
         assert_eq!(serde_json::to_value(&app.preferences).unwrap()["sketch_halo"], false);
+    }
+
+    #[test]
+    fn adaptive_mesh_detail_round_trips_independently_of_supersampling() {
+        use serde_json::json;
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        assert!(app.preferences.adaptive_mesh_detail);
+        assert!(super::lenient(&json!({"supersampling_adaptive": false})).adaptive_mesh_detail);
+        let saved = super::set(&mut app, &json!({"adaptive_mesh_detail": false})).unwrap();
+        assert_eq!(saved["adaptive_mesh_detail"], false);
+        assert!(!super::lenient(&saved).adaptive_mesh_detail);
+        assert!(app.preferences.supersampling_adaptive);
+        super::defaults(&mut app, super::PAGE_GRAPHICS);
+        assert!(app.preferences.adaptive_mesh_detail);
     }
 
     /// Supersampling (#1288): off by default, adaptive, set by factor and checked.
@@ -13520,6 +13700,59 @@ mod tests {
         assert_eq!(h.app.preferences.history_sketches, HistorySketches::UnderFeature);
     }
 
+    /// Only a vertical History lists sketches under their features. Picking Under their feature
+    /// while the History is only at the bottom also shows the History in the Browser, so the
+    /// choice has a visible result; Cancel takes both back. A History already at the left stays.
+    #[test]
+    fn under_their_feature_with_the_history_at_the_bottom_shows_the_history_in_the_browser() {
+        let mut h = crate::scenario::Harness::new();
+        assert!(!crate::panel_runtime::history_at_side(&h.app) && !h.app.preferences.history_in_browser, "the History starts at the bottom");
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        let row = h.app.tr_by_id("prefs.history_sketches").to_string();
+        let under = h.app.tr_by_id("prefs.history_sketches_under_feature").to_string();
+        let handle = format!("dialog:{row}:{under}");
+        super::reveal_preference(&mut h, &handle);
+        let at = crate::scenario::handle_at(&handle).unwrap();
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert_eq!(h.app.preferences.history_sketches, HistorySketches::UnderFeature);
+        assert!(h.app.preferences.history_in_browser, "the History moves into the Browser, where sketches nest");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.history_sketches, HistorySketches::InOrder);
+        assert!(!h.app.preferences.history_in_browser, "Cancel takes both choices back");
+
+        let reply = h.call("ui.prefs", json!({"history_sketches": "under_feature"}));
+        assert_eq!(reply["result"]["history_sketches"], "under_feature");
+        assert!(!h.app.preferences.history_in_browser, "a programmatic call sets only the setting it names");
+        h.call("ui.prefs", json!({"history_sketches": "in_order"}));
+
+        h.app.run("view.browser", json!({"visible": false})).unwrap();
+        h.frames(2);
+        assert!(!crate::browser::panel_open(&h.app));
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        super::reveal_preference(&mut h, &handle);
+        let at = crate::scenario::handle_at(&handle).unwrap();
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert!(h.app.preferences.history_in_browser);
+        assert!(crate::browser::panel_open(&h.app), "a closed Browser opens, so the History stays in view");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert!(!h.app.preferences.history_in_browser);
+        assert!(!crate::browser::panel_open(&h.app), "Cancel closes the Browser again");
+        h.app.run("view.browser", json!({"visible": true})).unwrap();
+        h.frames(2);
+
+        h.app.run("view.history_layout", json!({"dock": "left"})).unwrap();
+        h.frames(2);
+        assert!(crate::panel_runtime::history_at_side(&h.app));
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        super::reveal_preference(&mut h, &handle);
+        let at = crate::scenario::handle_at(&handle).unwrap();
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert_eq!(h.app.preferences.history_sketches, HistorySketches::UnderFeature);
+        assert!(!h.app.preferences.history_in_browser, "a History at the left already nests sketches");
+        assert!(crate::panel_runtime::history_at_side(&h.app));
+        h.call("ui.prefs", json!({"button": "cancel"}));
+    }
+
     #[test]
     fn dialog_buttons_default_bottom_and_follow_preferences_transactions() {
         use crate::ui_kit::DialogButtons;
@@ -14444,6 +14677,23 @@ mod tests {
     // pinned the removed setting's default-off value, its checkbox and its Cancel/Apply/Defaults
     // round-trip. That the markings show with no setting is pinned in viewport.rs
     // (`cosmetic_threads_mark_internal_and_external_threads_with_no_setting_…`).
+    /// Form mode has one layout, the shared environment card (owner, 2026-12-15): the Compact Form
+    /// editor setting is gone. A request still sending it is accepted, the key ignored and the
+    /// rest of the request applied; a saved file with it loads.
+    #[test]
+    fn forms_compact_editor_setting_is_gone_and_old_requests_still_work() {
+        assert!(serde_json::to_value(Prefs::default()).unwrap().get("forms_compact_editor").is_none());
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.load_prefs(&json!({"preferences": {"forms_compact_editor": false, "theme": "light"}}).to_string());
+        assert_eq!(app.preferences.theme, "light", "a saved file with the old key loads");
+        let written: serde_json::Value = serde_json::from_str(&app.prefs()).unwrap();
+        assert!(written["preferences"].get("forms_compact_editor").is_none(), "it is not written back");
+        let mut h = crate::scenario::Harness::new();
+        let reply = h.call("ui.prefs", json!({"forms_compact_editor":true, "sketch_tab_always":true}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(h.app.preferences.sketch_tab_always, "the other settings in the request still apply");
+        assert_eq!(reply["result"]["ignored"], json!(["forms_compact_editor"]), "{reply}");
+    }
     #[test]
     fn cosmetic_threads_setting_is_gone_and_old_files_and_requests_still_work() {
         assert!(serde_json::to_value(Prefs::default()).unwrap().get("cosmetic_threads").is_none());
@@ -16148,6 +16398,8 @@ mod graphics_preset_tests {
             let active_samples = h.app.viewport.gpu.as_ref().map(|gpu| gpu.samples);
             h.call("ui.prefs", json!({"theme":theme,"language":"en","frame_rate_details":true}));
             h.call("ui.prefs", json!({"open":"Graphics"}));
+            click_graphics(&mut h, "Adaptive mesh detail", "prefs:adaptive_mesh_detail");
+            assert!(!h.app.preferences.adaptive_mesh_detail);
             click_graphics(&mut h, "Anti-aliasing", "prefs:msaa:8");
             assert_eq!(h.app.preferences.msaa, 4, "an unavailable card cannot coerce MSAA");
             assert!(h.widget("Restart needed").is_some());
@@ -16176,6 +16428,7 @@ mod graphics_preset_tests {
             assert!(!h.app.preferences.frame_rate_details, "enabling Frame rate enables its details checkbox");
             h.call("ui.prefs", json!({"button":"cancel"}));
             assert_eq!(h.app.preferences.msaa, 4);
+            assert!(h.app.preferences.adaptive_mesh_detail, "Cancel restores adaptive mesh detail");
             assert!(h.app.preferences.frame_rate_details);
             let saved: serde_json::Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             assert_eq!(saved["msaa"], 4, "Cancel restores startup persistence too");
@@ -16623,6 +16876,139 @@ mod settings_search_tests {
                 let target = crate::scenario::rect_of(handle).unwrap();
                 assert!(page.contains_rect(target), "{query} reveals the real control: page={page:?}, target={target:?}");
             }
+        }
+    }
+
+    /// The settings of each Preferences page that have no help yet: `(page, row or control name)`.
+    /// A checkbox is never listed. The list only shrinks: give a row its help (`settings_row_help`,
+    /// or a tooltip on its control) and take it out (#32429).
+    const ROWS_WITHOUT_HELP: &[(usize, &str)] = &[
+        (0, "Interface language"),
+        (0, "On startup"),
+        (0, "Profile name"),
+        (1, "(no name)"),
+        (1, "Accent"),
+        (1, "Click to edit color"),
+        (1, "Font"),
+        (1, "Hover edge width"),
+        (1, "Interface scale"),
+        (3, "Field of view"),
+        (3, "Ground shadow style"),
+        (3, "Joint symbols"),
+        (3, "Visual style"),
+        (4, "Angle decimals"),
+        (4, "Length decimals"),
+        (4, "Mass decimals"),
+        (4, "Origin plane size"),
+        (4, "Sheet color"),
+        (4, "Sheets section"),
+        (4, "Template for new assembly drawings"),
+        (4, "Template for new part drawings"),
+        (4, "True size calibration"),
+        (4, "Weld symbol standard"),
+        (6, "Constraint glyph size"),
+        (6, "Dimension color"),
+        (6, "Dimension text size"),
+        (6, "Largest sketch"),
+        (7, "(no name)"),
+        (7, "Far-axis step"),
+        (8, "Animation speed"),
+        (8, "Arcball sensitivity"),
+        (8, "Home and Fit size"),
+        (8, "Left drag"),
+        (8, "Middle drag"),
+        (8, "Mouse wheel zoom speed"),
+        (8, "Right drag"),
+        (8, "Side button (back) drag"),
+        (8, "Side button (forward) drag"),
+        (9, "Axis 1"),
+        (9, "Axis 2"),
+        (9, "Axis 3"),
+        (9, "Axis 4"),
+        (9, "Axis 5"),
+        (9, "Axis 6"),
+        (9, "Overall speed"),
+        (9, "Port"),
+        (9, "Position"),
+        (10, "Slot 1"),
+        (10, "Slot 2"),
+        (10, "Slot 3"),
+        (10, "Slot 4"),
+        (10, "Slot 5"),
+        (10, "Slot 6"),
+        (10, "Slot 7"),
+        (11, "Ctrl + modifiers"),
+        (11, "Filter commands or keys"),
+        (11, "SolidCraft (default)"),
+        (12, "Changes per message"),
+        (12, "Speed"),
+        (13, "Max plugin fuel"),
+        (13, "Max plugin guest time (ms)"),
+        (13, "Max plugin host calls"),
+        (13, "Max plugin memory (MiB)"),
+        (13, "Search plugins"),
+    ];
+
+    /// Every setting on every Preferences page has help: a tooltip on its control, or the help
+    /// icon beside its row's label. Two Design checkboxes had none in v0.64.0, and a new setting
+    /// could be added without one (#32429).
+    #[test]
+    fn every_preferences_setting_has_a_tooltip() {
+        use egui::accesskit::Role;
+        let mut missing = std::collections::BTreeSet::new();
+        for page in crate::prefs::PAGE_GENERAL..=crate::prefs::PAGE_PRIVACY {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", serde_json::json!({"width":1600,"height":9000}));
+            h.app.preferences.language = "en".into();
+            // The plugin limits are folded away by default: unfolded, their fields are read too.
+            h.app.preferences.plugin_limits_expanded = true;
+            crate::prefs::open_at(&mut h.app, page);
+            h.frames(6);
+            let body = crate::scenario::rect_of("prefs:page_body").unwrap();
+            let helped: Vec<String> =
+                solidcraft_ui_registry::rects("dialog:row_help:").into_iter().map(|(name, _)| name["dialog:row_help:".len()..].to_owned()).collect();
+            let rows = solidcraft_ui_registry::rects("dialog:row:");
+            let tree = h.output.accesskit_update.as_ref().unwrap();
+            let mut settings = 0;
+            for (_, node) in &tree.nodes {
+                let role = node.role();
+                if !matches!(
+                    role,
+                    Role::CheckBox | Role::Slider | Role::ComboBox | Role::SpinButton | Role::TextInput | Role::RadioButton | Role::ColorWell
+                ) {
+                    continue;
+                }
+                let Some(bounds) = node.bounds() else { continue };
+                let centre = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+                // The page's own controls: below the search field, inside the page's column.
+                if centre.y < body.top() || !body.x_range().contains(centre.x) {
+                    continue;
+                }
+                settings += 1;
+                let row =
+                    rows.iter().find(|(_, rect)| rect.contains(centre)).map(|(name, _)| &name["dialog:row:".len()..]).filter(|name| !name.is_empty());
+                if node.description().is_some() || row.is_some_and(|row| helped.iter().any(|name| name == row)) {
+                    continue;
+                }
+                let name = match (role, row) {
+                    (Role::CheckBox, _) | (_, None) => node.label().unwrap_or("(no name)"),
+                    (_, Some(row)) => row,
+                };
+                assert!(role != Role::CheckBox || node.label().is_none(), "page {page}: the checkbox \"{name}\" has no tooltip");
+                missing.insert((page, name.to_owned()));
+            }
+            // A build without usage statistics has only a note on the Privacy page.
+            let none_expected = page == crate::prefs::PAGE_PRIVACY && !cfg!(feature = "usage-stats");
+            assert!(settings > 0 || none_expected, "page {page} drew no settings");
+        }
+        let listed: std::collections::BTreeSet<(usize, String)> = ROWS_WITHOUT_HELP.iter().map(|(page, name)| (*page, (*name).to_owned())).collect();
+        let new: Vec<_> = missing.difference(&listed).collect();
+        assert!(new.is_empty(), "these settings have no tooltip and no help icon (page, name): {new:?}");
+        // What a page shows can differ between systems, so the list is held to the truth on one.
+        if cfg!(target_os = "linux") {
+            let stale: Vec<_> = listed.difference(&missing).collect();
+            assert!(stale.is_empty(), "these have help now; take them out of ROWS_WITHOUT_HELP: {stale:?}");
         }
     }
 
