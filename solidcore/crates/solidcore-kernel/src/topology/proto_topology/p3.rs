@@ -1550,8 +1550,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 // taken against the edge as on main, which refuses one across a split
                 // (`OverlapBelowSplitResolution`) rather than leave two coincident pieces
                 // uncombined.
-                let pe1 = self.piece_holding(&pieces1, t11, t12, EFF_ZERO).unwrap_or(pe1);
-                let pe2 = self.piece_holding(&pieces2, t21, t22, EFF_ZERO).unwrap_or(pe2);
+                let pe1 = self
+                    .piece_holding(&pieces1, t11, t12, EFF_ZERO)
+                    .unwrap_or(pe1);
+                let pe2 = self
+                    .piece_holding(&pieces2, t21, t22, EFF_ZERO)
+                    .unwrap_or(pe2);
 
                 let collapses = self.overlap_collapses_to_an_end(k, &*geometry, pe1, t11, t12)?
                     || self.overlap_collapses_to_an_end(k, &*geometry, pe2, t21, t22)?;
