@@ -3904,8 +3904,8 @@ fn vertex_edges_between(
 }
 
 /// A kept spline and quadric with a common rail. Lift the net's own UV trim to its
-/// boundary row and prove that row on the quadric to rounding. Bound a crossing of
-/// the moved plane inside the trim.
+/// full boundary row and prove that row on the quadric to rounding. Bound the crossing of
+/// the moved plane nearest `p` anywhere along that boundary row.
 fn kept_rail_corner(
     k: &Kernel,
     b: &Brep,
@@ -3945,13 +3945,225 @@ fn kept_rail_corner(
             let Some(pieces) = curve_pieces(nurb, interval, Some((k, p)))? else {
                 continue;
             };
-            for piece in pieces {
+            for piece in &pieces {
                 k.check_cancelled(LOCAL_OP)?;
-                if let Some(reach) = rail_piece_crossing(piece, plane, p, support) {
+                if let Some(reach) =
+                    rail_piece_nearest_crossing(k, piece.clone(), plane, p, support)?
+                {
                     nearest = Some(nearest.map_or(reach, |old: f64| old.min(reach)));
                 }
             }
+            // A crossing can also land within rounding of a shared knot breakpoint between
+            // consecutive Bézier spans (for example `x = 0` at 90 degrees on a circular rail).
+            for pair in pieces.windows(2) {
+                k.check_cancelled(LOCAL_OP)?;
+                if let [prev, next] = pair {
+                    if let Some(reach) = rail_knot_crossing(prev, next, plane, p, support) {
+                        nearest = Some(nearest.map_or(reach, |old: f64| old.min(reach)));
+                    }
+                }
+            }
+            if pieces.len() >= 2 {
+                if let (Some(last), Some(first)) = (pieces.last(), pieces.first()) {
+                    if pieces_join(last, first) {
+                        if let Some(reach) = rail_knot_crossing(last, first, plane, p, support) {
+                            nearest = Some(nearest.map_or(reach, |old: f64| old.min(reach)));
+                        }
+                    }
+                }
+            }
         }
+    }
+    Ok(nearest)
+}
+
+/// Maximum subdivision depth and total split count when isolating a plane crossing inside a
+/// single Bézier piece whose endpoints share a sign while its control polygon straddles the
+/// plane (for instance, an oblique plane crossing a 90-degree circular arc twice).
+const MAX_RAIL_ISOLATION_DEPTH: usize = 8;
+const MAX_RAIL_ISOLATION_SPLITS: usize = 128;
+
+/// Classify a control point with error bound against `plane` in the vertex frame shifted by `p`.
+fn rail_point_side(
+    point: Vec3,
+    error: f64,
+    origin: Dv,
+    normal: Dv,
+    normal_length: Ivl,
+) -> Option<bool> {
+    let h = Dv::constant(point).sub(origin).dot(normal).v;
+    let slack = (Ivl::from(error) * normal_length).hi;
+    if h.lo > slack {
+        Some(true)
+    } else if h.hi < -slack {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// Whether `prev`'s end control point and `next`'s start control point coincide within their
+/// certified extraction bounds (used to detect closed-rail seam joins).
+fn pieces_join(prev: &Piece, next: &Piece) -> bool {
+    let (Some(a), Some(b)) = (euclidean(prev), euclidean(next)) else {
+        return false;
+    };
+    let (Some(&(pa, ea)), Some(&(pb, eb))) = (a.last(), b.first()) else {
+        return false;
+    };
+    let tol = round_up(ea + eb);
+    (pa - pb).length() <= tol
+}
+
+/// Certify a crossing that lands within rounding of the shared knot between `prev` and `next`:
+/// shrink `prev` toward its end while keeping strict sign `a` on its left, and `next` toward its
+/// start while keeping strict sign `b` on its right; when `a != b`, the union of the two tiny
+/// end brackets encloses a sign change across the continuous rail.
+fn rail_knot_crossing(
+    prev: &Piece,
+    next: &Piece,
+    plane: Tangent,
+    p: Vec3,
+    support: &Implicit,
+) -> Option<f64> {
+    let normal = Dv::constant(plane.raw);
+    let normal_length = normal.dot(normal).v.sqrt();
+    let origin = Dv::constant(plane.point).sub(Dv::constant(p));
+    let side = |&(point, error): &(Vec3, f64)| {
+        rail_point_side(point, error, origin, normal, normal_length)
+    };
+    let prev_pts = euclidean(prev)?;
+    let next_pts = euclidean(next)?;
+    // Only needed when the shared knot endpoint itself has indeterminate sign (`None`).
+    if side(prev_pts.last()?).is_some() && side(next_pts.first()?).is_some() {
+        return None;
+    }
+    let a = side(prev_pts.first()?)?;
+    let b = side(next_pts.last()?)?;
+    if a == b {
+        return None;
+    }
+    let shrink_to_end = |mut cur: Piece, keep_right: bool, expected: bool| -> Option<Piece> {
+        let size = cur.cp.iter().flatten().map(|x| x.abs()).fold(0.0, f64::max);
+        let split_rounding = certified::gamma(cur.cp.len().saturating_mul(3)) * size;
+        for _ in 0..MAX_HALVINGS {
+            let (left, right) = split_at(&cur.cp, 0.5);
+            let err = round_up(cur.err + split_rounding);
+            let left_piece = Piece {
+                cp: left,
+                err,
+                depth: cur.depth + 1,
+            };
+            let middle = euclidean(&left_piece).and_then(|pts| side(pts.last()?));
+            if middle == Some(expected) {
+                cur = if keep_right {
+                    Piece {
+                        cp: right,
+                        ..left_piece
+                    }
+                } else {
+                    left_piece
+                };
+            } else {
+                break;
+            }
+        }
+        Some(cur)
+    };
+    let tail = shrink_to_end(prev.clone(), true, a)?;
+    let head = shrink_to_end(next.clone(), false, b)?;
+    let tail_pts = euclidean(&tail)?;
+    let head_pts = euclidean(&head)?;
+    let bounds = tail_pts
+        .iter()
+        .chain(head_pts.iter())
+        .map(|&(v, error)| {
+            let slack = Ivl::checked(-error, error);
+            [v.x, v.y, v.z].map(|x| Ivl::from(x) + slack)
+        })
+        .reduce(|[x0, y0, z0], [x1, y1, z1]| [x0.hull(x1), y0.hull(y1), z0.hull(z1)])?;
+    let [x, y, z] = bounds;
+    let bounds = [x + Ivl::from(p.x), y + Ivl::from(p.y), z + Ivl::from(p.z)];
+    if !quadric::on_nappe(support, bounds) {
+        return None;
+    }
+    let reach = tail_pts
+        .into_iter()
+        .chain(head_pts)
+        .map(|(point, error)| {
+            round_up(net::length_bound([point.x, point.y, point.z].map(Ivl::from)) + error)
+        })
+        .reduce(f64::max)?;
+    reach.is_finite().then_some(reach)
+}
+
+/// Isolate every sign-change crossing of `plane` inside `piece` (splitting pieces whose
+/// control hull straddles `plane` even when their endpoints lie on the same side) and return
+/// the certified distance bound of the crossing nearest `p`.
+fn rail_piece_nearest_crossing(
+    k: &Kernel,
+    piece: Piece,
+    plane: Tangent,
+    p: Vec3,
+    support: &Implicit,
+) -> Result<Option<f64>> {
+    let normal = Dv::constant(plane.raw);
+    let normal_length = normal.dot(normal).v.sqrt();
+    let origin = Dv::constant(plane.point).sub(Dv::constant(p));
+    let side = |&(point, error): &(Vec3, f64)| {
+        rail_point_side(point, error, origin, normal, normal_length)
+    };
+    let mut stack = vec![piece];
+    let mut nearest: Option<f64> = None;
+    let mut splits: usize = 0;
+    while let Some(current) = stack.pop() {
+        k.check_cancelled(LOCAL_OP)?;
+        let Some(points) = euclidean(&current) else {
+            continue;
+        };
+        let (Some(first_pt), Some(last_pt)) = (points.first(), points.last()) else {
+            continue;
+        };
+        let first_side = side(first_pt);
+        let last_side = side(last_pt);
+        if let (Some(a), Some(b)) = (first_side, last_side) {
+            if a != b {
+                if let Some(reach) = rail_piece_crossing(current, plane, p, support) {
+                    nearest = Some(nearest.map_or(reach, |old| old.min(reach)));
+                }
+                continue;
+            }
+            // By the convex hull property of positive-weight rational Bézier curves, a piece
+            // whose control points all lie strictly on the same side of the plane cannot
+            // cross it.
+            if points.iter().all(|pt| side(pt) == Some(a)) {
+                continue;
+            }
+        }
+        if current.depth >= MAX_RAIL_ISOLATION_DEPTH || splits >= MAX_RAIL_ISOLATION_SPLITS {
+            continue;
+        }
+        splits += 1;
+        let size = current
+            .cp
+            .iter()
+            .flatten()
+            .map(|x| x.abs())
+            .fold(0.0, f64::max);
+        let split_rounding = certified::gamma(current.cp.len().saturating_mul(3)) * size;
+        let (left, right) = split_at(&current.cp, 0.5);
+        let err = round_up(current.err + split_rounding);
+        let depth = current.depth + 1;
+        stack.push(Piece {
+            cp: right,
+            err,
+            depth,
+        });
+        stack.push(Piece {
+            cp: left,
+            err,
+            depth,
+        });
     }
     Ok(nearest)
 }
@@ -3968,15 +4180,7 @@ fn rail_piece_crossing(
     let normal_length = normal.dot(normal).v.sqrt();
     let origin = Dv::constant(plane.point).sub(Dv::constant(p));
     let side = |&(point, error): &(Vec3, f64)| {
-        let h = Dv::constant(point).sub(origin).dot(normal).v;
-        let slack = (Ivl::from(error) * normal_length).hi;
-        if h.lo > slack {
-            Some(true)
-        } else if h.hi < -slack {
-            Some(false)
-        } else {
-            None
-        }
+        rail_point_side(point, error, origin, normal, normal_length)
     };
     let points = euclidean(&piece)?;
     let first = side(points.first()?)?;
