@@ -164,9 +164,9 @@ fn curved_refusal(rec: &Brep, del: &BTreeSet<usize>, by: usize, f: usize) -> Ker
     } else if round_chain(rec, del) {
         // Several curved faces are already picked: asking for "all the round faces" would be a
         // guess (they may be all there are), so say what is known: nothing could be removed.
-        format!(
-            "no round or chamfer could be taken off with this selection. Face {f} is only worth adding if it is a round or chamfer too; otherwise take off the feature that made the selected faces in the timeline"
-        )
+        // Face `f` is not named: it is only the face the walk stopped at (a tube's bore wall or
+        // outer wall), which is not a round the user could add (#31702).
+        "no round or chamfer could be taken off with this selection; take off the feature that made the selected faces in the timeline".to_owned()
     } else {
         format!(
             "to remove a tangent chain of rounds, select all the round faces. Include face {f} if it should go too, or take off the feature that made it in the timeline"
@@ -2916,6 +2916,17 @@ mod tests {
         let e = delete_faces(&chamfered, &cones).unwrap_err().to_string();
         assert!(!e.contains("select all the round faces"), "{e}");
         assert!(e.contains("no round or chamfer could be taken off"), "{e}");
+        // The issue's second row: both chamfers and the bore wall (radius 14). Neither wall is a
+        // round, so no face is offered as one worth adding.
+        let record = crate::brep_record(&chamfered).unwrap();
+        let bore = (0..record.faces.len())
+            .find(|i| matches!(crate::offset::surf_of(&record, *i), Some(crate::offset::Surf::Cylinder { r, .. }) if (r - 14.0).abs() < 1e-6))
+            .expect("the bore wall");
+        let picked: Vec<usize> = cones.iter().copied().chain([bore]).collect();
+        let e = delete_faces(&chamfered, &picked).unwrap_err().to_string();
+        assert!(e.contains("no round or chamfer could be taken off"), "{e}");
+        assert!(!e.contains("worth adding") && !e.contains("select all the round faces"), "{e}");
+        assert!(!e.contains("is only") && !e.contains("Include face"), "no face is offered as a round: {e}");
     }
 
     /// The body of the profile `(r, z)` turned about the z axis.
