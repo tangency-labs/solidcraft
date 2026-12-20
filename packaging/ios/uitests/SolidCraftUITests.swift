@@ -518,11 +518,11 @@ final class SolidCraftUITests: XCTestCase {
         let extrude = try revealTool("Extrude")
         assertTouchTarget(extrude)
         extrude.tap()
-        _ = try nativeElement("Distance")
+        let cancel = try extrudeCancelButtonWithoutProfile()
         try waitForState("Starting a real tool automatically tucks the tool rail") {
             !self.app.buttons.matching(NSPredicate(format: "label == %@", "Hide tools")).firstMatch.exists
         }
-        try nativeButton("Cancel").tap()
+        cancel.tap()
         _ = try nativeButton("Hide tools")
         try nativeButton("Hide tools").tap()
         try waitForState("The explicit Hide tools action removes the expanded rail") {
@@ -589,8 +589,7 @@ final class SolidCraftUITests: XCTestCase {
         let result = try nativeButton("Extrude", region: resultRegion)
         assertTouchTarget(result)
         result.tap()
-        _ = try nativeElement("Distance")
-        try nativeButton("Cancel").tap()
+        try extrudeCancelButtonWithoutProfile().tap()
         try waitForKeyboard(visible: false)
         XCTAssertTrue(try documentButton().label.contains("Sample Plate"))
         attachScreenshot("A real command-search result opens Extrude and Cancel preserves the sample")
@@ -606,17 +605,17 @@ final class SolidCraftUITests: XCTestCase {
         assertTouchTarget(try nativeButton("Hide tools"))
         try setMenuCheck("Automatically hide tools", enabled: false)
         try revealTool("Extrude").tap()
-        _ = try nativeElement("Distance")
+        let cancelWithToolsVisible = try extrudeCancelButtonWithoutProfile()
         XCTAssertTrue(app.buttons.matching(NSPredicate(format: "label == %@", "Hide tools")).firstMatch.exists,
                       "Disabling auto-hide retains the expanded rail during a real tool")
-        try nativeButton("Cancel").tap()
+        cancelWithToolsVisible.tap()
         try setMenuCheck("Automatically hide tools", enabled: true)
         try revealTool("Extrude").tap()
-        _ = try nativeElement("Distance")
+        let cancelWithToolsHidden = try extrudeCancelButtonWithoutProfile()
         try waitForState("Re-enabling auto-hide tucks the rail during a real tool") {
             !self.app.buttons.matching(NSPredicate(format: "label == %@", "Hide tools")).firstMatch.exists
         }
-        try nativeButton("Cancel").tap()
+        cancelWithToolsHidden.tap()
         try setMenuCheck("Tools on right", enabled: false)
         XCTAssertLessThan(try railSelector().frame.midX, screenFrame.midX)
         attachScreenshot("Menu options change side and automatic tool visibility without changing the model")
@@ -798,12 +797,27 @@ final class SolidCraftUITests: XCTestCase {
     }
 
     private func dimensionEditorValueRegion() throws -> CGRect {
-        // The mini can place the floating editor to the left of the Browser's
-        // normal canvas boundary. Anchor its value to the actual native label.
-        let editor = try nativeElement("Dimension: d1")
-        let bottom = softwareKeyboardVisible() ? keyboard.frame.minY : screenFrame.maxY
-        return CGRect(x: editor.frame.minX, y: editor.frame.maxY, width: 240, height: 50)
-            .intersection(CGRect(x: 0, y: 0, width: screenFrame.width, height: bottom))
+        // The mini can place the editor outside the usual canvas bounds. The
+        // drag handle over an existing dimension's title takes the hit, so
+        // anchor the field to the visible static text.
+        let title = "Dimension: d1"
+        let labels = app.staticTexts.matching(NSPredicate(format: "label == %@", title))
+        let screen = screenFrame
+        var region: CGRect?
+        try waitForState("Visible native dimension title: \(title)") {
+            let bottom = self.softwareKeyboardVisible() ? min(self.keyboard.frame.minY, screen.maxY) : screen.maxY
+            let visible = CGRect(x: screen.minX, y: screen.minY, width: screen.width,
+                                 height: max(0, bottom - screen.minY))
+            for label in labels.allElementsBoundByIndex where label.exists {
+                let frame = label.frame
+                guard !frame.isEmpty && visible.contains(frame) else { continue }
+                region = CGRect(x: frame.minX, y: frame.maxY, width: 240, height: 50).intersection(visible)
+                return true
+            }
+            return false
+        }
+        guard let region else { throw TestFailure.visibleState(title) }
+        return region
     }
 
     private func nativeDimensionValue(_ value: String) throws -> XCUIElement {
@@ -812,10 +826,10 @@ final class SolidCraftUITests: XCTestCase {
         // Inspect the native editable value rather than OCR's transcription of
         // the blinking caret (which may turn "31" into "31|").
         try waitForState("Visible native dimension value: \(value)") {
-            found = self.app.descendants(matching: .any)
+            found = self.app.textFields
                 .matching(NSPredicate(format: "value == %@", value)).allElementsBoundByIndex.first { element in
                     let frame = element.frame
-                    return frame.width > 0 && frame.height > 0 && element.isHittable
+                    return !frame.isEmpty && element.isHittable
                         && region.contains(CGPoint(x: frame.midX, y: frame.midY))
                 }
             return found != nil
@@ -1097,6 +1111,28 @@ final class SolidCraftUITests: XCTestCase {
         }
         guard let confirm else { throw TestFailure.visibleState("Extrusion confirmation") }
         confirm.tap()
+    }
+
+    private func extrudeCancelButtonWithoutProfile() throws -> XCUIElement {
+        // The docked form exposes its native panel as a single element. Check
+        // the rendered Distance row within that panel and use the native corner actions.
+        let panel = app.otherElements.matching(NSPredicate(format: "label == %@", "EXTRUDE")).firstMatch
+        let screen = screenFrame
+        try waitForState("The native Extrude panel is visible") {
+            guard panel.exists else { return false }
+            let frame = panel.frame
+            return !frame.isEmpty && screen.contains(frame)
+        }
+        _ = try waitForText("Distance", region: panel.frame)
+
+        let headerRegion = header
+        let ok = app.buttons.matching(NSPredicate(format: "label == %@", "OK")).firstMatch
+        try waitForState("Extrude cannot be confirmed before a profile is selected") {
+            ok.exists && !ok.frame.isEmpty && headerRegion.contains(ok.frame) && !ok.isEnabled
+        }
+        let cancel = try nativeButton("Cancel", region: headerRegion)
+        assertTouchTarget(cancel)
+        return cancel
     }
 
     private func openRectangleDimension(systemKeyboard: Bool = true) throws {
