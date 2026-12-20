@@ -272,7 +272,17 @@ pub(crate) fn rail_crossings(
     surface: &Surface,
     tol: f64,
 ) -> Result<Vec<(f64, Point3)>> {
-    let interval = rail.natural_interval();
+    rail_crossings_in(k, rail, surface, &rail.natural_interval(), tol)
+}
+
+/// Rail crossings on a specified part of the rail.
+pub(crate) fn rail_crossings_in(
+    k: &Kernel,
+    rail: &Curve,
+    surface: &Surface,
+    interval: &Extent1d,
+    tol: f64,
+) -> Result<Vec<(f64, Point3)>> {
     let solutions = surface.global_curve_intersect(
         k,
         [
@@ -281,13 +291,14 @@ pub(crate) fn rail_crossings(
         ],
         &surface.natural_uv_domain_with_nurb(k)?,
         rail,
-        &interval,
+        interval,
         tol,
     )?;
     solutions
         .as_slice()
         .iter()
         .map(|sol| {
+            k.check_cancelled("blend::fillet_geom::p4::rail_crossings")?;
             let t = sol.start.param(0)?;
             Ok((t, rail.evaluate_point(k, t)?))
         })

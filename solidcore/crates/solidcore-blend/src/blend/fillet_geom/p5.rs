@@ -201,10 +201,10 @@ fn defect(op: &'static str, why: &'static str) -> SolidError {
 }
 
 /// At a smooth seam the rail can stay within the modelling tolerance
-/// of the other round for longer than the entire side cut. Start one
-/// rail separation into the retained side, away from the near touch,
-/// and solve there to the intersection solver's scaled arithmetic zero.
-fn tangent_rail_crossing(
+/// of the other round for longer than the entire side cut. Refine the
+/// crossings reported on the retained side and seed the small crossing
+/// from the separation of the two rails at the seam.
+fn tangent_rail_crossings(
     k: &Kernel,
     rail: &Curve,
     surface: &Surface,
@@ -212,49 +212,67 @@ fn tangent_rail_crossing(
     span: f64,
     forward: bool,
     tol: f64,
-) -> Result<Option<(f64, Point3)>> {
+) -> Result<Vec<(f64, Point3)>> {
+    use crate::surface::procedural_blend::NetScope;
+
+    k.check_cancelled(OP_INT_FILLET)?;
+    if !(span.is_finite() && span > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP_INT_FILLET,
+            "non-finite or empty separation of the two rails at the seam",
+        ));
+    }
+    let _scope = NetScope::exact(k);
     let full = rail.natural_interval();
     let seam = rail.drop_point(k, &full, at, None, tol, None, SolverOperation::Minimize)?;
-    if !seam.success || seam.distance > tol {
-        return Ok(None);
+    if !(seam.success && seam.distance <= tol) {
+        return Ok(Vec::new());
     }
     let t = seam.parameter;
     let derivs = rail.evaluate(k, t, 1, true, true)?;
-    let Some(speed) = derivs.get(1).map(|d| d.length()).filter(|s| *s > 0.0) else {
-        return Ok(None);
-    };
-    let (interval, guess) = if forward {
-        (Extent1d::from_min_max(t, full.max()), t + span / speed)
+    let interval = if forward {
+        Extent1d::from_min_max(t, full.max())
     } else {
-        (Extent1d::from_min_max(full.min(), t), t - span / speed)
+        Extent1d::from_min_max(full.min(), t)
     };
-    if !(interval.min()..=interval.max()).contains(&guess) {
-        return Ok(None);
+    if interval.length() <= 0.0 {
+        return Ok(Vec::new());
     }
+    let step = derivs
+        .get(1)
+        .map(|d| d.length())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map_or(f64::INFINITY, |speed| span / speed)
+        .min(interval.length() * 0.5);
+    let near_seam = if forward { t + step } else { t - step };
     let domain = surface.natural_uv_domain_with_nurb(k)?;
-    let foot = surface.drop_point::<crate::surface::surface::p4::NoObject>(
-        k,
-        rail.evaluate_point(k, guess)?,
-        &domain,
-        &crate::surface::surface::p5::DropPointOptions::default(),
-    )?;
-    if !foot.success {
-        return Ok(None);
+    let zero = EFF_ZERO * (1.0 + span);
+    let seeds = super::p4::rail_crossings_in(k, rail, surface, &interval, tol)?;
+    let mut crossings = Vec::new();
+    for guess in std::iter::once(near_seam).chain(seeds.into_iter().map(|(t, _)| t)) {
+        k.check_cancelled(OP_INT_FILLET)?;
+        let foot = surface.drop_point::<crate::surface::surface::p4::NoObject>(
+            k,
+            rail.evaluate_point(k, guess)?,
+            &domain,
+            &crate::surface::surface::p5::DropPointOptions::default(),
+        )?;
+        if !foot.success {
+            continue;
+        }
+        if let Some(hit) = surface.local_curve_intersect(
+            k,
+            &domain,
+            rail,
+            &interval,
+            tol.min(zero),
+            foot.result_uv,
+            guess,
+        )? {
+            crossings.push((hit.t, rail.evaluate_point(k, hit.t)?));
+        }
     }
-    let zero = EFF_ZERO * (1.0 + at.max_dimension());
-    let Some(hit) = surface.local_curve_intersect(
-        k,
-        &domain,
-        rail,
-        &interval,
-        tol.min(zero),
-        foot.result_uv,
-        guess,
-    )?
-    else {
-        return Ok(None);
-    };
-    Ok(Some((hit.t, rail.evaluate_point(k, hit.t)?)))
+    Ok(crossings)
 }
 
 /// The drop of a processed end vertex onto its rail that found no point: the last
@@ -1072,8 +1090,10 @@ impl FilletBrep {
 
     /// If this side cut starts at a smooth seam, its other end gives the
     /// distance between the two rails at the seam.
-    fn tangent_seam_span(&self, v: VertexId) -> Result<Option<f64>> {
+    fn tangent_seam_span(&self, k: &Kernel, v: VertexId) -> Result<Option<f64>> {
+        k.check_cancelled(OP_INT_FILLET)?;
         for side in vertex::edges(self.brep(), v, None)? {
+            k.check_cancelled(OP_INT_FILLET)?;
             if self.fillet_edge(side)?.fillet_edge_type() == FilletEdgeType::FilletXSideFace {
                 let (a, b) = self.edge_ends(side, OP_INT_FILLET)?;
                 let far = if a == v { b } else { a };
@@ -1195,17 +1215,16 @@ impl FilletBrep {
             };
             // an empty search: the rail may not reach the opposite fillet surface on its face
             let mut nearest: Option<(f64, Point3)> = None;
-            let crossings = if let Some(span) = self.tangent_seam_span(v)? {
+            let crossings = if let Some(span) = self.tangent_seam_span(k, v)? {
                 // Use the sections of the round cut by the face across the seam.
                 section_on_second = Some(own == g1);
                 let forward = edge::start_vertex(self.brep(), rail)? == Some(v);
-                tangent_rail_crossing(k, curve, opposite, *point, span, forward, tol)?
-                    .into_iter()
-                    .collect()
+                tangent_rail_crossings(k, curve, opposite, *point, span, forward, tol)?
             } else {
                 super::p4::rail_crossings(k, curve, opposite, tol)?
             };
             for (_, crossing) in crossings {
+                k.check_cancelled(OP_INT_FILLET)?;
                 let gap = crossing.distance(*point);
                 if nearest.is_some_and(|(best, _)| best <= gap)
                     || crate::query::face::p1::point_on_face(k, target, face, crossing, tol)?
