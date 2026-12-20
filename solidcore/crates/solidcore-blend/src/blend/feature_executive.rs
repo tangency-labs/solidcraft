@@ -56,7 +56,10 @@
 //!   blocks, `NSidedPatchRebuild` (upstream "does not work"; its only call is commented
 //!   out) and `RebuildBrepAll` (`#if 0`).
 //! - **Statuses.** Upstream logs and ignores many statuses (`SE`, ignored calls): those
-//!   stay ignored, through `ignore_status`. A status upstream returns becomes the
+//!   stay ignored except for cancellations, unported calls and refused projections.
+//!   Patch construction also stops on a failed Boolean or merge. Its operands
+//!   may be partly edited and their attributes may not have been restored.
+//!   A status upstream returns becomes the
 //!   `Err` of the Rust call; `SM_ERR_ASSERT_FAILURE` (`AERN`) is
 //!   [`SolidError::Upstream`] with that code. `AddFeature` returning `NULL` is `None`.
 //! - **Marks.** The executive locks and releases a mark in its constructor, as
@@ -107,6 +110,7 @@ use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::tol::{self, SmallTopoType};
 use crate::intersect::point_class::{PointClassType, PointClassification};
+use crate::intersect::surface_drop_lib::boundary_moves::refused_projection;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::topology::brep::p1 as bp1;
@@ -1145,6 +1149,16 @@ fn keep_unported(r: Result<()>) -> Result<()> {
     }
 }
 
+/// A projection refusal can leave the Boolean operands partly edited. Stop
+/// the merge before using either body. A discarded local patch can still go
+/// through the usual kept-feature path; a join has consumed shared patches.
+fn check_patch_status(status: Result<()>) -> Result<()> {
+    match status {
+        Err(e) if refused_projection(&e) => Err(e),
+        other => keep_unported(other),
+    }
+}
+
 /// Not upstream (WR-656): a feature [`FeatureExecutive::do_defeature`] kept on the base
 /// because its base patch could not be built.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1395,6 +1409,20 @@ fn build_patches(
     // intersection. Only old patch-building statuses are handled as upstream.
     let crossing = feature.base_rebuilt && closed_patches_cross(k, &feature.loops, patches)?;
     match finish_patches(k, base, feature, patches, crossing) {
+        Err(e) if refused_projection(&e) => {
+            feature.feat_rebuilt = false;
+            if feature.use_b_patch_for_f {
+                feature.base_rebuilt = false;
+            }
+            if !feature.base_rebuilt {
+                feature.trimmed_crossing_base_patches = false;
+                if let Some(l) = feature.loops.first_mut() {
+                    // Preserve the cause of an earlier loop limit.
+                    l.cause.get_or_insert(e);
+                }
+            }
+            Ok(())
+        }
         Err(e) if crossing => {
             let Some(limit) = limit_of(&e) else {
                 return Err(e);
@@ -1468,8 +1496,12 @@ fn finish_patches(
         feature.base_rebuilt = false;
         join_patches(k, base, feature, patches, Side::Base, true)?;
         feature.trimmed_crossing_base_patches = true;
-    } else if !feature.base_rebuilt && n_loops > 1 {
-        keep_unported(join_patches(k, base, feature, patches, Side::Base, false))?;
+    } else if !feature.base_rebuilt {
+        // Joining surviving patches cannot close a missing end of a bore.
+        if n_loops < 2 || feature.loops.iter().any(|l| l.base_patch.is_none()) {
+            return Ok(());
+        }
+        join_patches(k, base, feature, patches, Side::Base, false)?;
     }
 
     // Check if we are using the base patch for the feature
@@ -1514,9 +1546,8 @@ fn finish_patches(
                     first.feat_patch = first.base_patch;
                 }
             }
-            Err(e) if crossing || e.is_unported_or_cancelled() => return Err(e),
-            // SE_MSG(SM_ERR, "Patch does not fill Feature void manifold-ly")
-            Err(_) => {}
+            Err(e) if crossing => return Err(e),
+            Err(e) => check_patch_status(Err(e))?,
         }
     } else {
         // Rebuild for the feature
@@ -1532,7 +1563,7 @@ fn finish_patches(
             } else {
                 build_patch(k, base, feature, patches, false, ii)
             };
-            keep_unported(stat.clone().map(drop))?;
+            check_patch_status(stat.clone().map(drop))?;
             let ok = matches!(stat, Ok(true));
             let l = feature
                 .loops
@@ -1545,8 +1576,11 @@ fn finish_patches(
                 l.use_f_patch = false;
             }
         }
-        if !feature.feat_rebuilt && n_loops > 1 {
-            keep_unported(join_patches(
+        if !feature.feat_rebuilt
+            && n_loops > 1
+            && feature.loops.iter().all(|l| l.feat_patch.is_some())
+        {
+            check_patch_status(join_patches(
                 k,
                 base,
                 feature,
@@ -1768,7 +1802,7 @@ fn build_patch(
             ok => ok,
         }
     };
-    keep_unported(stat.clone())?;
+    check_patch_status(stat.clone())?;
 
     // Save patch
     let l = feature
@@ -2231,34 +2265,29 @@ fn join_patches(
     let mut faces: Vec<FaceId> = Vec::new();
     let mut patch = new_brep(k)?;
 
+    // A feature join can borrow the base's patches. While any slot may
+    // be empty, no error exit may let the base apply a partial set.
+    let base_rebuilt = feature.base_rebuilt;
+    if !base_loops && feature.use_b_patch_for_f {
+        feature.base_rebuilt = false;
+    }
     for l in &mut feature.loops {
-        let this_patch = if base_loops {
+        let tid = if base_loops {
+            l.use_b_patch = false;
             l.base_patch
         } else {
-            l.feat_patch
-        };
-        if base_loops {
-            l.use_b_patch = false;
-        } else {
             l.use_f_patch = false;
+            l.feat_patch
         }
-        // Skip missing patches
-        let Some(tid) = this_patch else {
-            continue;
-        };
+        .ok_or_else(|| defect(PATCH_GONE))?;
         let this = take_patch(patches, tid)?;
         let tol = tol::brep_zone_tol_3d(k, &this, SmallTopoType::default());
 
         // Merge the invalid patches together
         let (merged, this, stat) = piecewise_merge(k, patch, this, tol)?;
+        stat?;
         patch = merged;
         put_patch(patches, tid, this)?;
-        if let Err(e) = stat {
-            if crossing {
-                return Err(e);
-            }
-            continue;
-        }
         // Save edges
         let edges = if base_loops {
             &l.base_edges
@@ -2273,6 +2302,7 @@ fn join_patches(
         }
     }
 
+    feature.base_rebuilt = base_rebuilt;
     let curves = edge_curves(side_brep(base, feature, target)?, &loop_edges)?;
     {
         let tgt = side_brep_mut(base, feature, target)?;
@@ -2791,8 +2821,8 @@ fn ext_surface_rebuild(
     if test_merge_at_end {
         let taken = std::mem::replace(patch, Brep::new());
         let (merged, _temp, stat) = piecewise_merge(k, taken, temp_patch, tol)?;
+        stat?;
         *patch = merged;
-        keep_unported(stat)?;
     }
 
     // Delete the faces we don't want in the patch
@@ -3199,6 +3229,8 @@ fn piecewise_merge(k: &mut Kernel, a: Brep, b: Brep, tol: f64) -> Result<(Brep, 
         0.0,
     )?;
     let merged = model.piecewise_merge(merge, false, true);
+    #[cfg(test)]
+    let merged = tests::REFUSE_PATCH.take().map_or(merged, Err);
     model.delete_merge(merge);
     let stat = match merged {
         Ok(id) if id == PrimitiveModel::MAIN => Ok(()),
@@ -3216,8 +3248,8 @@ fn piecewise_merge(k: &mut Kernel, a: Brep, b: Brep, tol: f64) -> Result<(Brep, 
     Ok((result, other, stat))
 }
 
-/// `SmMerge(ctx, a, b).ManifoldBoolean(SM_BO_EXCLUSIVE_OR, a)` (status ignored): `a`
-/// after the boolean.
+/// `SmMerge(ctx, a, b).ManifoldBoolean(SM_BO_EXCLUSIVE_OR, a)`: recover
+/// the primary operand only when the status permits it.
 fn manifold_xor(k: &mut Kernel, a: Brep, b: Brep) -> Result<Brep> {
     let mut driver = crate::boolean::merge::p3::DependencyMerge::carrying_attributes();
     let mut primary = Some(a);
@@ -3234,21 +3266,89 @@ fn manifold_xor(k: &mut Kernel, a: Brep, b: Brep) -> Result<Brep> {
         BooleanOperation::ExclusiveOr,
         None,
     );
-    let result = match r {
-        Ok(Some(b)) => b,
-        Ok(None) => primary.take().ok_or_else(|| broken_link(PRIMARY_GONE))?,
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => primary.take().ok_or_else(|| broken_link(PRIMARY_GONE))?,
-    };
-    let mut result = result;
+    let mut result = xor_body(r, primary)?;
     result.refresh_cached_topology();
     Ok(result)
+}
+
+fn xor_body(status: Result<Option<Brep>>, primary: Option<Brep>) -> Result<Brep> {
+    // Ok(None) stores the result in place. Err leaves no valid result.
+    status?.or(primary).ok_or_else(|| broken_link(PRIMARY_GONE))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::primitive::api_primitives::{create_box, create_cylinder};
+
+    thread_local! {
+        pub(super) static REFUSE_PATCH: std::cell::Cell<Option<SolidError>> = const { std::cell::Cell::new(None) };
+    }
+
+    #[test]
+    fn refusing_one_cap_keeps_its_whole_hole_and_closes_the_other() {
+        use crate::error::intersect::IntersectFailure::UvPolygonNotInDomain;
+        use crate::surface::surface::SurfaceKind;
+        let mut k = Kernel::default();
+        let mut plate = create_box(&mut k, Point3::ZERO, 60., 30., 5.).unwrap();
+        for (x, radius) in [(15., 4.), (45., 6.)] {
+            let drill = create_cylinder(&mut k, Point3::new(x, 15., -1.), radius, 7.).unwrap();
+            plate = crate::boolean::api_brep::boolean_difference(&mut k, plate, drill).unwrap();
+        }
+        let walls = |b: &Brep| {
+            bp1::faces(b, None)
+                .unwrap()
+                .into_iter()
+                .filter_map(
+                    |f| match b.face(f).unwrap().surface.as_ref().unwrap().kind() {
+                        SurfaceKind::Cone(c) => Some((f, c.radius(0.).to_bits())),
+                        _ => None,
+                    },
+                )
+                .collect::<Vec<_>>()
+        };
+        let holes = walls(&plate);
+        assert_eq!(holes.len(), 2);
+        let mut ex = FeatureExecutive::new(&mut k, &mut plate).unwrap();
+        for &(wall, _) in &holes {
+            ex.add_feature(
+                &mut k,
+                &[wall],
+                RebuildBrepType::ExtendSurface,
+                RebuildBrepType::FromOtherBrep,
+            )
+            .unwrap()
+            .unwrap();
+        }
+        // Fail one loop after the merge has edited its operands.
+        REFUSE_PATCH.set(Some(SolidError::intersect(OP, UvPolygonNotInDomain)));
+        let kept = ex.do_defeature(&mut k).unwrap();
+        assert_eq!(kept.len(), 1);
+        assert_eq!(kept[0].feature, 0);
+        drop(ex);
+        plate.refresh_cached_topology();
+        crate::topology::integrity::check(&plate).unwrap();
+        assert!(crate::topology::brep::p2::is_closed_manifold(&plate).unwrap());
+        let left = walls(&plate);
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].1, holes[0].1);
+    }
+
+    #[test]
+    fn a_refused_projection_never_supplies_an_unfinished_xor_patch() {
+        use crate::error::intersect::IntersectFailure::{
+            MoveNotProved, NotSetUp, UvPolygonNotInDomain,
+        };
+        for reason in [UvPolygonNotInDomain, MoveNotProved { budget: 0. }] {
+            let error = SolidError::intersect(OP, reason);
+            let result = xor_body(Err(error), Some(Brep::new()));
+            let error = result.expect_err("surviving operand reused after a refused projection");
+            assert_eq!(error.intersect_failure(), Some(&reason));
+        }
+        let miss = SolidError::intersect(OP, NotSetUp);
+        assert!(xor_body(Err(miss), Some(Brep::new())).is_err());
+        assert!(xor_body(Ok(None), Some(Brep::new())).is_ok());
+    }
 
     #[test]
     fn a_failed_crossing_patch_copy_names_its_face_and_preserves_the_merge_error() {
