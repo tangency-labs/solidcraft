@@ -152,8 +152,10 @@ pub fn keep_caret(ctx: &egui::Context, id: egui::Id) {
 /// Whether the keyboard just handed to `id` should select its text: a form or cell box drawn
 /// this pass that opened at most a few passes before the keyboard `arrived`, not pressed (a press puts the caret where it lands), not kept by [`keep_caret`] in
 /// the last few passes, and with no caret of the code's own. Its caret is the code's own when it
-/// differs from the one the box had when it last let the keyboard go (`seen`); a box that never
-/// had the keyboard has egui's caret at its end, or none.
+/// differs from the one the box had when it last let the keyboard go (`seen`), or from that one
+/// collapsed to its primary end (egui collapses an unfocused box's selection so: a box closed
+/// with Escape while its text was selected reopens so); a box that never had the keyboard has
+/// egui's caret at its end, or none.
 fn handed_to(ctx: &egui::Context, id: egui::Id, chars: usize, seen: Option<CCursorRange>, arrived: u64) -> bool {
     let pass = ctx.cumulative_pass_nr();
     let eligible = ctx
@@ -163,7 +165,7 @@ fn handed_to(ctx: &egui::Context, id: egui::Id, chars: usize, seen: Option<CCurs
     let pressed = ctx.read_response(id).is_some_and(|r| r.is_pointer_button_down_on() || r.clicked() || r.drag_started() || r.double_clicked());
     let range = egui::text_edit::TextEditState::load(ctx, id).and_then(|state| state.cursor.char_range());
     let own_caret = match (range, seen) {
-        (Some(now), Some(seen)) => !same_range(now, seen),
+        (Some(now), Some(seen)) => !same_range(now, seen) && !same_range(now, CCursorRange::one(seen.primary)),
         (Some(now), None) => now.primary.index != now.secondary.index || now.primary.index.0 != chars,
         (None, _) => false,
     };

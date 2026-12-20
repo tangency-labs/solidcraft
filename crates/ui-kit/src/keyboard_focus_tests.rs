@@ -353,3 +353,45 @@ fn a_box_given_the_keyboard_selects_its_text_unless_its_caret_was_placed() {
         assert_eq!(text, "120", "cell {cell}: a click keeps the caret where it lands");
     }
 }
+
+/// A value box opened, closed with Escape before anything is typed, and opened again selects its
+/// text again: egui collapsing the old selection while the box was away is not a caret the code
+/// placed, so typing replaces the value ("8", not "12mm8").
+#[test]
+fn a_box_reopened_after_escape_selects_its_text_again() {
+    for cell in [false, true] {
+        let ctx = context();
+        install_keyboard_focus(&ctx);
+        let id = egui::Id::unique("reopened box");
+        let mut text = "12mm".to_owned();
+        let draw = |text: &mut String, events: Vec<egui::Event>, give: bool| {
+            raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                ui.set_width(280.0);
+                let response = if cell { cell_editor(ui, id, text, "", false) } else { crate::fields::buffered_field(ui, id, text, true) };
+                if give {
+                    response.request_focus();
+                }
+            });
+        };
+        let closed = || {
+            for _ in 0..6 {
+                raw_frame(&ctx, egui::RawInput::default(), |_| {});
+            }
+        };
+        for round in 0..2 {
+            draw(&mut text, Vec::new(), false);
+            draw(&mut text, Vec::new(), true);
+            for _ in 0..3 {
+                draw(&mut text, Vec::new(), false);
+            }
+            if round == 0 {
+                // Escape without typing: the box closes with the value as it was.
+                draw(&mut text, key(egui::Key::Escape, false), false);
+                assert!(ctx.memory(|m| m.focused()) != Some(id), "cell {cell}: Escape lets the keyboard go");
+                closed();
+            }
+        }
+        draw(&mut text, typed("8"), false);
+        assert_eq!(text, "8", "cell {cell}: typing into the reopened box replaced the value");
+    }
+}
