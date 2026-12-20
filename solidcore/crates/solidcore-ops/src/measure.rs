@@ -640,6 +640,17 @@ pub struct FaceCentroid {
     pub centroid: [f64; 3],
 }
 
+/// A record face of a body: one side of [`Body::faces_cross_at`].
+#[derive(Clone, Copy, Debug)]
+pub struct FaceIn<'a> {
+    /// The body.
+    pub body: &'a Body,
+    /// The order numbering the body's record.
+    pub order: &'a Order,
+    /// The record face.
+    pub face: usize,
+}
+
 /// A unit normal with its proved bound: the exact unit normal is within `bound` of `value`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Normal {
@@ -2563,6 +2574,97 @@ impl Body {
         })?
     }
 
+    /// Where faces `a` and `b` cross at `p` (a point where they meet, as an imprint of one by the
+    /// other finds it): `p` lies on both faces within `tolerance` ([`Body::point_on_face`]) and
+    /// their unit normals there ([`Body::face_normal_at_point`]) are apart by more than the angle
+    /// whose cosine is `max_cos`, either way round (|n · m| < `max_cos`), so the faces pass
+    /// through each other there rather than touch or lie on one another. The point of `a` nearest
+    /// `p` where they cross; `None` where `p` is off either face, where the normals are nearer
+    /// parallel than that, and where either face has no normal there (a pole, an apex, no side
+    /// that faces out).
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past either body's faces, a coordinate that is not
+    /// finite, a tolerance that is not finite and positive or a cosine outside 0 to 1; the
+    /// kernel's error, a stop among them.
+    pub fn faces_cross_at(
+        a: FaceIn<'_>,
+        b: FaceIn<'_>,
+        p: [f64; 3],
+        tolerance: f64,
+        max_cos: f64,
+    ) -> Result<Option<[f64; 3]>> {
+        if !(max_cos.is_finite() && (0.0..=1.0).contains(&max_cos)) {
+            return Err(Error::Argument);
+        }
+        let Some(on_a) = a.body.point_on_face(a.order, a.face, p, tolerance)? else {
+            return Ok(None);
+        };
+        let Some(on_b) = b.body.point_on_face(b.order, b.face, p, tolerance)? else {
+            return Ok(None);
+        };
+        let (Some(n), Some(m)) = (normal_or_none(a, on_a)?, normal_or_none(b, on_b)?) else {
+            return Ok(None);
+        };
+        let crossing = q::normals_cross(Vec3::from_array(n), Vec3::from_array(m), max_cos);
+        Ok(crossing.then_some(on_a))
+    }
+
+    /// [`Body::faces_cross_at`] at the middle of record edge `edge` of `a`'s body, an edge that
+    /// bounds face `a` (a curve where `a` was cut along face `b`, by an imprint or a split): `a`'s
+    /// normal there is read along the edge's own trim curve on `a`
+    /// ([`Body::face_normal_at_edge`]), not by dropping the point onto `a`'s surface. Where that
+    /// surface passes through the point more than once (a continuation that curls back through
+    /// the face it continues, both on one surface), the drop can land outside `a` and find the
+    /// point off it although the edge lies on it. The point of `b` nearest the edge's middle
+    /// ([`Body::edge_middle`]) where they cross; `None` where it is off `b`, where the normals are
+    /// nearer parallel than `max_cos` says, and where either face has no normal there.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the edges or either body's faces, an edge that does
+    /// not bound `a`, a tolerance that is not finite and positive or a cosine outside 0 to 1; the
+    /// kernel's error, a stop among them.
+    pub fn edge_crosses_face_at_middle(
+        a: FaceIn<'_>,
+        edge: usize,
+        b: FaceIn<'_>,
+        tolerance: f64,
+        max_cos: f64,
+    ) -> Result<Option<[f64; 3]>> {
+        if !(max_cos.is_finite() && (0.0..=1.0).contains(&max_cos)) {
+            return Err(Error::Argument);
+        }
+        // The normal first: it refuses an edge that does not bound `a`, wherever its middle lies.
+        let n = match a.body.face_normal_at_edge(a.order, edge, a.face) {
+            Ok(n) => n.value,
+            Err(Error::Degenerate | Error::Unsupported(_)) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let p = a.body.edge_middle(a.order, edge)?;
+        let Some(on_b) = b.body.point_on_face(b.order, b.face, p, tolerance)? else {
+            return Ok(None);
+        };
+        let Some(m) = normal_or_none(b, on_b)? else {
+            return Ok(None);
+        };
+        let crossing = q::normals_cross(Vec3::from_array(n), Vec3::from_array(m), max_cos);
+        Ok(crossing.then_some(on_b))
+    }
+
+    /// The least side of record face `face`'s box, the one [`Body::face_boxes`] gives it
+    /// ([`solidcore::query::api_queries::face_reach_box_least_side`]): a measure of the face that
+    /// a long side does not raise (a tall narrow face's width, not its height).
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces; the kernel's error for a face it cannot
+    /// box.
+    pub fn face_box_least_side(&self, order: &Order, face: usize) -> Result<f64> {
+        let f = order::face(order, face)?;
+        read_body("face_box_least_side", self, |k, b| {
+            Ok(q::face_reach_box_least_side(k, b, f).map_err(status))
+        })?
+    }
+
     /// Where each of record edges `edges` has its crease turn over, from convex to concave, its
     /// faces parting by more than `smooth` radians on either side (the kernel's
     /// [`solidcore::query::tangent_edge::crease_turns`]): two tubes mitred, tangent at two points
@@ -4189,6 +4291,16 @@ fn first_places<T: Copy + Eq + std::hash::Hash>(list: &[T]) -> std::collections:
     at
 }
 
+/// The unit normal of face `f` at `p` ([`Body::face_normal_at_point`]), `None` off the face and
+/// where the face has none there (a pole, an apex, no side that faces out).
+fn normal_or_none(f: FaceIn<'_>, p: [f64; 3]) -> Result<Option<[f64; 3]>> {
+    match f.body.face_normal_at_point(f.order, f.face, p) {
+        Ok(n) => Ok(n.map(|n| n.value)),
+        Err(Error::Degenerate | Error::Unsupported(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -4757,6 +4869,138 @@ pub(crate) mod tests {
                 .face_normal_at_point(&order, 0, [f64::NAN, 0., 0.])
                 .is_err());
         }
+    }
+
+    /// [`Body::faces_cross_at`]: the top of the cube [0, 10]^3 (z = 10, normal +Z) and the side
+    /// x = 5 of the box [5, 15] x [0, 10] x [5, 15] (normal -X) meet along x = 5, z = 10 at a
+    /// right angle: at (5, 5, 10) they cross, the cube's point being that one. The bottom of the
+    /// box [0, 10] x [0, 10] x [10, 20] (z = 10, normal -Z) lies on the cube's top: there they
+    /// touch, no crossing. A point off either face is no crossing, a cosine past 1 a refused
+    /// argument. A flat face's box has a least side of about nothing.
+    #[test]
+    fn faces_cross_where_they_meet_at_an_angle_not_where_they_touch() {
+        all_fixes();
+        let face_with = |b: &Body, o: &Order, p: [f64; 3], want: [f64; 3]| {
+            (0..o.faces.len())
+                .find(|f| {
+                    b.face_normal_at_point(o, *f, p)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|n| {
+                            n.value.iter().zip(want).all(|(v, w)| (v - w).abs() < 1e-9)
+                        })
+                })
+                .unwrap()
+        };
+        let cube = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let wall = make_box([5.0, 0.0, 5.0], [10.0, 10.0, 10.0]).unwrap();
+        let lid = make_box([0.0, 0.0, 10.0], [10.0, 10.0, 10.0]).unwrap();
+        let (co, wo, lo) = (kernel_order(&cube), kernel_order(&wall), kernel_order(&lid));
+        let p = [5.0, 5.0, 10.0];
+        let top = FaceIn {
+            body: &cube,
+            order: &co,
+            face: face_with(&cube, &co, p, [0.0, 0.0, 1.0]),
+        };
+        let side = FaceIn {
+            body: &wall,
+            order: &wo,
+            face: face_with(&wall, &wo, p, [-1.0, 0.0, 0.0]),
+        };
+        let under = FaceIn {
+            body: &lid,
+            order: &lo,
+            face: face_with(&lid, &lo, p, [0.0, 0.0, -1.0]),
+        };
+        let cos = 0.999_847_695_156_391;
+        let at = Body::faces_cross_at(top, side, p, 1e-6, cos)
+            .unwrap()
+            .unwrap();
+        assert!(
+            at.iter().zip(p).all(|(a, b)| (a - b).abs() < 1e-9),
+            "{at:?}"
+        );
+        assert_eq!(
+            Body::faces_cross_at(top, under, p, 1e-6, cos).unwrap(),
+            None
+        );
+        assert_eq!(
+            Body::faces_cross_at(top, side, [5.0, 5.0, 12.0], 1e-6, cos).unwrap(),
+            None
+        );
+        assert!(Body::faces_cross_at(top, side, p, 1e-6, 1.5).is_err());
+        // The top's loose box is flat but for the tolerance it is grown by; the side's is 10 x 10.
+        let least = cube.face_box_least_side(&co, top.face).unwrap();
+        assert!(
+            (0.0..1e-3).contains(&least),
+            "a flat face's least side: {least}"
+        );
+        let least = wall.face_box_least_side(&wo, side.face).unwrap();
+        assert!(least < 1e-3, "the side x = 5 is flat in x: {least}");
+        assert!(cube.face_box_least_side(&co, usize::MAX).is_err());
+    }
+
+    /// [`Body::edge_crosses_face_at_middle`]: the cube [0, 10]^3's top (normal +Z) along its
+    /// edge x = 10, z = 10 (middle (10, 5, 10)). The side x = 10 of the box [10, 20] x [0, 10] x
+    /// [5, 15] (normal -X) passes through that middle at a right angle: a crossing, at the
+    /// middle. The bottom of the box [0, 10] x [0, 10] x [10, 20] lies on the top there: no
+    /// crossing. An edge that does not bound the top, and a cosine past 1, are refused arguments.
+    #[test]
+    fn an_edge_crosses_a_face_at_its_middle_read_along_the_edge() {
+        all_fixes();
+        let face_with = |b: &Body, o: &Order, p: [f64; 3], want: [f64; 3]| {
+            (0..o.faces.len())
+                .find(|f| {
+                    b.face_normal_at_point(o, *f, p)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|n| {
+                            n.value.iter().zip(want).all(|(v, w)| (v - w).abs() < 1e-9)
+                        })
+                })
+                .unwrap()
+        };
+        let near = |a: [f64; 3], b: [f64; 3]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-9);
+        let cube = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let wall = make_box([10.0, 0.0, 5.0], [10.0, 10.0, 10.0]).unwrap();
+        let lid = make_box([0.0, 0.0, 10.0], [10.0, 10.0, 10.0]).unwrap();
+        let (co, wo, lo) = (kernel_order(&cube), kernel_order(&wall), kernel_order(&lid));
+        let p = [10.0, 5.0, 10.0];
+        let top = FaceIn {
+            body: &cube,
+            order: &co,
+            face: face_with(&cube, &co, [5.0, 5.0, 10.0], [0.0, 0.0, 1.0]),
+        };
+        let side = FaceIn {
+            body: &wall,
+            order: &wo,
+            face: face_with(&wall, &wo, p, [-1.0, 0.0, 0.0]),
+        };
+        let under = FaceIn {
+            body: &lid,
+            order: &lo,
+            face: face_with(&lid, &lo, [5.0, 5.0, 10.0], [0.0, 0.0, -1.0]),
+        };
+        let edge = (0..co.edges.len())
+            .find(|e| cube.edge_middle(&co, *e).is_ok_and(|m| near(m, p)))
+            .unwrap();
+        let other = (0..co.edges.len())
+            .find(|e| {
+                cube.edge_middle(&co, *e)
+                    .is_ok_and(|m| near(m, [10.0, 5.0, 0.0]))
+            })
+            .unwrap();
+        let cos = 0.999_847_695_156_391;
+        let at = Body::edge_crosses_face_at_middle(top, edge, side, 1e-6, cos)
+            .unwrap()
+            .unwrap();
+        assert!(near(at, p), "{at:?}");
+        assert_eq!(
+            Body::edge_crosses_face_at_middle(top, edge, under, 1e-6, cos).unwrap(),
+            None
+        );
+        assert!(Body::edge_crosses_face_at_middle(top, other, side, 1e-6, cos).is_err());
+        assert!(Body::edge_crosses_face_at_middle(top, edge, side, 1e-6, 1.5).is_err());
     }
 
     /// Principal curvatures are signed convex positive against the outward normal: a
