@@ -23431,7 +23431,8 @@ fn feature_tools_with_constructor(
                 let shaped: Vec<loft_shape::ShapeSection> =
                     secs.iter().zip(&sketches).map(|((_, r), ss)| loft_shape::ShapeSection { ss, segs: r.outer.segs.as_slice() }).collect();
                 // How smoothly it meets each end section's extrusion (#20545).
-                let shape = kernel::LoftShape { continuity: *continuity, draft, closed: *closed, ..loft_shape::kernel_shape(connectors, leave, &shaped)? };
+                let shape =
+                    kernel::LoftShape { continuity: *continuity, draft, closed: *closed, ..loft_shape::kernel_shape(connectors, leave, &shaped)? };
                 if rails.is_empty() {
                     kernel::loft_regions_shaped(&secs, &joins, &shape)?
                 } else {
