@@ -236,6 +236,27 @@ impl<I: ArenaId, T> Arena<I, T> {
     }
 }
 
+/// Removes `id` from one of the B-rep's owning lists (`face_list`, `edge_list`,
+/// `vertex_list`), leaving the list `retain(|&x| x != id)` leaves. Each list holds every id
+/// at most once: [`Arena`] ids are never reused, the lists are appended only with the fresh
+/// id of a new record and replaced only by an order holding every record exactly once
+/// (`Brep::set_*_list`). So the one occurrence is removed. It is found by a binary search
+/// (the lists ascend unless an importer reordered them; the search's index is used only when
+/// it names `id`), else by a scan from the end (the stitch and glue edits delete records
+/// made last), and taken out with one move of the list's tail, not a pass over the whole
+/// list per removal.
+pub(crate) fn remove_listed<I: Copy + Ord>(list: &mut Vec<I>, id: I) {
+    let at = match list.binary_search(&id) {
+        Ok(at) if list.get(at) == Some(&id) => Some(at),
+        _ => list.iter().rposition(|&x| x == id),
+    };
+    if let Some(at) = at {
+        if at < list.len() {
+            list.remove(at);
+        }
+    }
+}
+
 /// The iterator behind [`Arena::iter`]: `(id, item)` in insertion order, skipping
 /// removed items.
 #[derive(Debug, Clone)]
@@ -2303,7 +2324,7 @@ impl Brep {
     /// face leaves the B-rep's face list; no other unlinking.
     pub fn remove_face_record(&mut self, id: FaceId) -> Result<Face> {
         let face = self.remove_face_record_unlisted(id)?;
-        self.face_list.retain(|&x| x != id);
+        remove_listed(&mut self.face_list, id);
         Ok(face)
     }
 
@@ -2339,7 +2360,7 @@ impl Brep {
     /// edge leaves the B-rep's edge list; no other unlinking.
     pub fn remove_edge_record(&mut self, id: EdgeId) -> Result<Edge> {
         let edge = self.remove_edge_record_unlisted(id)?;
-        self.edge_list.retain(|&x| x != id);
+        remove_listed(&mut self.edge_list, id);
         Ok(edge)
     }
 
@@ -2370,7 +2391,7 @@ impl Brep {
     /// the vertex leaves the B-rep's vertex list; no other unlinking.
     pub fn remove_vertex_record(&mut self, id: VertexId) -> Result<Vertex> {
         let vertex = self.remove_vertex_record_unlisted(id)?;
-        self.vertex_list.retain(|&x| x != id);
+        remove_listed(&mut self.vertex_list, id);
         Ok(vertex)
     }
 
@@ -2988,5 +3009,57 @@ mod tests {
             )
             .unwrap();
         assert_eq!(again, surface_key);
+    }
+
+    /// `remove_listed` leaves an owning list as `retain(|&x| x != id)` does, whatever the
+    /// list's order (ascending, as the records were made, or an importer's) and wherever the
+    /// id is (head, middle, tail, absent), and the B-rep's removals leave the lists, and
+    /// their write stamps, as before.
+    #[test]
+    fn remove_listed_matches_retain() {
+        let ascending: Vec<VertexId> = (0..40).map(VertexId::from_index).collect();
+        let mut shuffled = ascending.clone();
+        shuffled.reverse();
+        shuffled.swap(3, 17);
+        shuffled.swap(0, 39);
+        let mut sparse: Vec<VertexId> = (0..40).step_by(3).map(VertexId::from_index).collect();
+        sparse.rotate_left(5);
+        for list in [ascending, shuffled, sparse, Vec::new()] {
+            for id in (0..42).map(VertexId::from_index) {
+                let mut got = list.clone();
+                remove_listed(&mut got, id);
+                let mut want = list.clone();
+                want.retain(|&x| x != id);
+                assert_eq!(got, want, "{id:?} from {list:?}");
+            }
+        }
+
+        // through the B-rep: records removed from the head, middle and tail, after an
+        // importer's reorder too; each removal bumps the list's write stamp
+        let mut b = Brep::new();
+        let vs: Vec<VertexId> = (0..12)
+            .map(|i| b.add_vertex(Point3::new(f64::from(i), 0.0, 0.0)).unwrap())
+            .collect();
+        let mut order = vs.clone();
+        order.reverse();
+        b.set_vertex_list(order.clone()).unwrap();
+        for &v in &[vs[0], vs[11], vs[5]] {
+            let before = b.vertex_list.stamp();
+            b.remove_vertex_record(v).unwrap();
+            order.retain(|&x| x != v);
+            assert_eq!(b.vertex_list(), order.as_slice());
+            assert_ne!(b.vertex_list.stamp(), before);
+        }
+        let v = vs[7];
+        let before = b.vertex_list.stamp();
+        b.remove_from_vertex_list(v);
+        order.retain(|&x| x != v);
+        assert_eq!(b.vertex_list(), order.as_slice());
+        assert_ne!(b.vertex_list.stamp(), before);
+        // an id no longer listed: nothing removed, still one write (as `retain`)
+        let before = b.vertex_list.stamp();
+        b.remove_from_vertex_list(v);
+        assert_eq!(b.vertex_list(), order.as_slice());
+        assert_ne!(b.vertex_list.stamp(), before);
     }
 }

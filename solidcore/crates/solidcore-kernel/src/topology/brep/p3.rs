@@ -238,17 +238,17 @@ impl Brep {
     /// Removes `f` from the face list (`m_pFaceListHead->Remove`, also what deleting
     /// the face does through `~SmTopology`).
     pub(crate) fn remove_from_face_list(&mut self, f: FaceId) {
-        self.face_list.retain(|&x| x != f);
+        crate::topology::remove_listed(&mut self.face_list, f);
     }
 
     /// Removes `e` from the edge list (`~SmTopology` of a deleted edge).
     pub(crate) fn remove_from_edge_list(&mut self, e: EdgeId) {
-        self.edge_list.retain(|&x| x != e);
+        crate::topology::remove_listed(&mut self.edge_list, e);
     }
 
     /// Removes `v` from the vertex list (`~SmTopology` of a deleted vertex).
     pub(crate) fn remove_from_vertex_list(&mut self, v: VertexId) {
-        self.vertex_list.retain(|&x| x != v);
+        crate::topology::remove_listed(&mut self.vertex_list, v);
     }
 
     /// `PreInsert(pRegion)` on the B-rep's region list: the region joins the list as

@@ -1033,6 +1033,24 @@ impl<O: Copy + PartialEq> Tree<O> {
         Ok(out)
     }
 
+    /// Counts items in the list starting at `head` without allocating, with the same cycle
+    /// bound as [`Self::walk_list`].
+    fn count_list(&self, head: Option<ListId>, operation: &'static str) -> Result<u64> {
+        let mut count = 0usize;
+        let mut cur = head;
+        while let Some(id) = cur {
+            if count >= self.lists.len() {
+                return Err(SolidError::InvalidInput {
+                    operation,
+                    reason: "object list is cyclic",
+                });
+            }
+            count += 1;
+            cur = self.list(id)?.next;
+        }
+        Ok(count as u64)
+    }
+
     /// Searches the list starting at `head` for `object`
     /// (`SmObjectList::FindObject`). Returns whether it was found and the item
     /// before the last one visited: when found, the item before the match
@@ -1162,7 +1180,7 @@ impl<O: Copy + PartialEq> Tree<O> {
         });
         self.node_mut(found)?.data = NodeData::ObjectList(Some(new_id));
 
-        let count = self.walk_list(Some(new_id), OP)?.len() as u64;
+        let count = self.count_list(Some(new_id), OP)?;
 
         let found_node = *self.node(found)?;
         let split = if found_node.child1.is_some() || count < self.max_elements_per_node {
@@ -1219,12 +1237,24 @@ impl<O: Copy + PartialEq> Tree<O> {
                 .bbox
                 .set_min_max(new_min, curr_ext.max());
 
-            // move the old leaf's objects to the smallest containing nodes
-            let items = self.node_object_list(found)?;
+            // move the old leaf's objects to the smallest containing nodes (detach head and
+            // walk links in place; `count_list` already verified the chain is acyclic)
+            let mut cur = self.node(found)?.list_head();
             self.node_mut(found)?.data = NodeData::ObjectList(None);
-            for id in items {
-                self.list_mut(id)?.next = None;
-                let bbox = self.list(id)?.bbox;
+            let mut steps = 0usize;
+            while let Some(id) = cur {
+                if steps >= self.lists.len() {
+                    return Err(SolidError::InvalidInput {
+                        operation: OP,
+                        reason: "object list is cyclic",
+                    });
+                }
+                steps += 1;
+                let (next, bbox) = {
+                    let item = self.list_mut(id)?;
+                    let next = item.next.take();
+                    (next, item.bbox)
+                };
                 let fnd = self.find_node(&bbox)?.ok_or(SolidError::InvalidInput {
                     operation: OP,
                     reason: "no node contains the object box",
@@ -1232,6 +1262,7 @@ impl<O: Copy + PartialEq> Tree<O> {
                 let fnd_head = self.node(fnd)?.list_head();
                 self.list_mut(id)?.next = fnd_head;
                 self.node_mut(fnd)?.data = NodeData::ObjectList(Some(id));
+                cur = next;
             }
         }
         Ok(())
@@ -1360,11 +1391,21 @@ impl<O: Copy + PartialEq> Tree<O> {
         while let Some(id) = stack.pop() {
             let node = self.node(id)?;
             if !node.bbox.are_disjoint(bbox, 0.0) {
-                for item in self.walk_list(node.list_head(), OP)? {
-                    let item = self.list(item)?;
+                let mut cur = node.list_head();
+                let mut steps = 0usize;
+                while let Some(item_id) = cur {
+                    if steps >= self.lists.len() {
+                        return Err(SolidError::InvalidInput {
+                            operation: OP,
+                            reason: "object list is cyclic",
+                        });
+                    }
+                    steps += 1;
+                    let item = self.list(item_id)?;
                     if !item.bbox.are_disjoint(bbox, 0.0) {
                         out.push(item.object);
                     }
+                    cur = item.next;
                 }
                 if let Some(c1) = node.child1 {
                     stack.push(c1);
@@ -2194,5 +2235,38 @@ mod tests {
             ));
             assert!(short.is_disabled());
         }
+    }
+
+    #[test]
+    fn spatial_tree_insert_split_and_objects_in_box_preserve_all_items() {
+        let root_box = ext([0.0; 3], [64.0; 3]);
+        let mut tree: Tree<usize> = Tree::new_spatial(&root_box);
+        let mut boxes = Vec::new();
+        for i in 0..64usize {
+            let x = (i % 8) as f64 * 8.0;
+            let y = ((i / 8) % 8) as f64 * 8.0;
+            let b = ext([x + 0.5, y + 0.5, 0.5], [x + 7.5, y + 7.5, 7.5]);
+            boxes.push(b);
+            tree.add_to_spatial_tree(&b, Some(i), NodeGeomType::Default)
+                .unwrap();
+        }
+        assert!(tree.all_tree_nodes().len() > 1, "expected spatial splits");
+        assert_eq!(tree.object_list().unwrap().len(), 64);
+
+        let query = ext([10.0, 10.0, 0.0], [35.0, 45.0, 10.0]);
+        let mut got: Vec<usize> = tree
+            .objects_in_box(&query)
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .collect();
+        got.sort_unstable();
+        let expected: Vec<usize> = boxes
+            .iter()
+            .enumerate()
+            .filter(|(_, b)| !b.are_disjoint(&query, 0.0))
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(got, expected);
     }
 }
