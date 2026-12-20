@@ -1068,4 +1068,15 @@ fn revolve_and_sweep_auto_operation_settles_without_oscillating() {
     assert_settled(&mut h, "visible-body revolve with body_name", JOIN);
     let cmds = h.app.dialog.as_ref().and_then(|d| crate::dialogs::apply_commands(&h.app, d).ok()).unwrap_or_default();
     assert!(h.app.op_check.joined_for(&cmds, h.app.session.revision).is_some(), "revolve Join should be cached for OK");
+
+    // 5. A by-hand Target Bodies edit on Revolve stops automatic choice (same as Extrude).
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Other"})).unwrap();
+    if let Some(d) = h.app.dialog.as_mut()
+        && let Some(targets) = d.inputs.iter_mut().find(|i| i.label == crate::dialogs::targets::TARGETS)
+    {
+        targets.items = vec![Sel::Body { name: "Other".into() }];
+    }
+    checked(&mut h);
+    assert!(h.app.dialog.as_ref().is_some_and(|d| d.op_auto.manual), "by-hand Target Bodies edit must set op_auto.manual");
+    assert_eq!(op(&mut h), JOIN, "by-hand Target Bodies edit must keep Join instead of auto-switching to New Body");
 }

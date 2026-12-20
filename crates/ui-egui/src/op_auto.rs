@@ -389,7 +389,7 @@ pub fn update(app: &mut SolveApp, d: &mut Dialog) {
         return;
     }
     let changed = if rule.extrude { !matches!(d.kind, Kind::Extrude { auto_op: true, .. }) } else { d.op_auto.set.is_some_and(|set| set != op) };
-    if picked || changed {
+    if picked || changed || crate::dialogs::targets::picked_by_hand(&d.inputs, &d.auto_targets) {
         d.op_auto.manual = true;
         // Extrude's own choice stops too.
         if let Kind::Extrude { auto_op, .. } = &mut d.kind {
