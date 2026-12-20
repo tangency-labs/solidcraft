@@ -83,8 +83,14 @@ fn add_imported_part(doc: &mut Document, part_name: &str, body_name: &str, origi
     let solid = kernel::box_solid(Vec3::new(origin_x, 0.0, 0.0), Vec3::new(origin_x + size, size, size)).unwrap();
     let step: Arc<str> = kernel::step_export(&[&solid], part_name).unwrap().into();
     let comp = doc.add_component(Some(part_name), 0).unwrap();
-    let kind =
-        FeatureKind::Import { file: format!("{part_name}.step"), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+    let kind = FeatureKind::Import {
+        file: format!("{part_name}.step"),
+        step,
+        components: Arc::default(),
+        skip: Vec::new(),
+        records: None,
+        body_index: None,
+    };
     let id = doc.add_feature(kind, Some(part_name)).unwrap();
     let f = doc.feature_mut(id).unwrap();
     f.component = comp;
@@ -141,7 +147,9 @@ fn linked_import(faces: usize) -> Feature {
     f.id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     f.link_faces = vec![(0..faces).map(|k| format!("F{}:link:face{k}", f.id)).collect()];
     if let FeatureKind::Import { components, .. } = &mut f.kind {
-        components.push(step_node("Link"));
+        let mut nodes = components.to_vec();
+        nodes.push(step_node("Link"));
+        *components = Arc::from(nodes);
     }
     f
 }
@@ -161,7 +169,9 @@ fn set_records(f: &mut Feature, to: Option<&kernel::SharedRecords>) {
 
 fn set_components(f: &mut Feature, edit: impl FnOnce(&mut Vec<kernel::StepNode>)) {
     if let FeatureKind::Import { components, .. } = &mut f.kind {
-        edit(components);
+        let mut nodes = components.to_vec();
+        edit(&mut nodes);
+        *components = Arc::from(nodes);
     }
 }
 

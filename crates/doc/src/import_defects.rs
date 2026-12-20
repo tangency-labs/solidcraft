@@ -217,7 +217,7 @@ mod tests {
         let kind = crate::FeatureKind::Import {
             file: "subasm.sc".into(),
             step: Arc::from(""),
-            components: Vec::new(),
+            components: Arc::default(),
             skip: Vec::new(),
             records: Some(records),
             body_index: None,

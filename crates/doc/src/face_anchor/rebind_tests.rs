@@ -305,7 +305,7 @@ fn design_in(links: usize, anchored: &[usize], printed: Option<usize>, in_part: 
         let kind = FeatureKind::Import {
             file: format!("link{i}.step"),
             step: step_box(40.0 * i as f64, 10.0),
-            components: Vec::new(),
+            components: std::sync::Arc::default(),
             skip: Vec::new(),
             records: None,
             body_index: None,

@@ -841,7 +841,7 @@ pub fn step_import_feature_selection(
         kind: solidcraft_doc::FeatureKind::Import {
             file: file_name,
             step: text.into(),
-            components: imp.tree.clone(),
+            components: std::sync::Arc::from(imp.tree.as_slice()),
             skip,
             records: None,
             body_index,
@@ -932,7 +932,7 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
         kind: solidcraft_doc::FeatureKind::Import {
             file: file_name,
             step: "".into(),
-            components: imp.tree.clone(),
+            components: std::sync::Arc::from(imp.tree.as_slice()),
             skip,
             records: Some(solidcraft_kernel::SharedRecords::new(records)),
             body_index: None,
@@ -972,7 +972,7 @@ pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_ker
         kind: solidcraft_doc::FeatureKind::Import {
             file: file_name,
             step: "".into(),
-            components: imp.tree.clone(),
+            components: std::sync::Arc::from(imp.tree.as_slice()),
             skip: Vec::new(),
             records: Some(records),
             body_index: None,
