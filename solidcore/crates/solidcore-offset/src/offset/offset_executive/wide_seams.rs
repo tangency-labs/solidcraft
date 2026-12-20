@@ -27,7 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::p2::OffsetNotifications;
 use crate::curve::curve::Curve;
-use crate::error::{EntityRef, Result};
+use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::context::Context;
 use crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
 use crate::kernel::Kernel;
@@ -137,9 +137,9 @@ pub(super) fn mate_wide_seams(
             Err(_) => None,
         };
         if let Some(faces) = mated {
-            for f in faces {
+            for (f, reach) in faces {
                 let installed = extended.entry(f).or_insert(0.0);
-                *installed = installed.max(margin);
+                *installed = installed.max(reach);
             }
             // the ends through the edge's uses: the stitch rewires only those, so the edge's
             // cached pair can name a vertex it merged away (#34749 review)
@@ -178,11 +178,13 @@ pub(super) fn mate_wide_seams(
     Ok(())
 }
 
-/// [`mate_wide_seams`] on one edge: its two faces, now holding their extensions, when the
-/// edge's new tolerance is under `limit` (the caller keeps the edit and then recentres the
-/// vertices at its ends), `None` when the edge is not a seam of two faces or the mid curve does
-/// not bring it under (the caller rolls back). A face in `extended` holds its extension by the
-/// reach given there, kept when it is at least `margin`; any other is extended here.
+/// [`mate_wide_seams`] on one edge: its two faces, now holding their extensions, each with how
+/// far its extension reaches past it, when the edge's new tolerance is under `limit` (the caller
+/// keeps the edit and then recentres the vertices at its ends), `None` when the edge is not a
+/// seam of two faces or the mid curve does not bring it under (the caller rolls back). A face in
+/// `extended` holds its extension by the reach given there, kept when it is at least `margin`;
+/// any other is extended here, by `margin`, or by the shorter distance its extension names where
+/// a side cannot be measured that far.
 fn mate_seam(
     k: &mut Kernel,
     b: &mut Brep,
@@ -191,7 +193,7 @@ fn mate_seam(
     extended: &BTreeMap<FaceId, f64>,
     exact_offset: bool,
     notifications: &mut OffsetNotifications<'_>,
-) -> Result<Option<[FaceId; 2]>> {
+) -> Result<Option<[(FaceId, f64); 2]>> {
     let Some(((f0, f1), (s0, s1))) = seam_faces(b, e)? else {
         return Ok(None);
     };
@@ -203,21 +205,40 @@ fn mate_seam(
             return Ok(None);
         }
     }
-    let extend = |f: FaceId, s: Surface| -> Result<Surface> {
-        if extended.get(&f).is_some_and(|&reach| reach >= margin) {
-            Ok(s)
-        } else {
-            // (#34749 probe) the boundary span's polynomial continued, smooth in the parameters
+    // each face's extended surface, with how far it reaches past the face
+    let extend = |f: FaceId, s: Surface| -> Result<(Surface, f64)> {
+        if let Some(&reach) = extended.get(&f).filter(|&&reach| reach >= margin) {
+            return Ok((s, reach));
+        }
+        // (#34749 probe) the boundary span's polynomial continued, smooth in the parameters
+        let grown = |distance: f64| {
             s.extended_sides_keeping_parameters(
                 k,
                 &crate::surface::side::BoxSide::ALL,
                 crate::surface::extend::Continuity::Natural,
-                margin,
+                distance,
             )
             .map(|m| m.surface)
+        };
+        match grown(margin) {
+            Ok(surface) => Ok((surface, margin)),
+            // (#34749, the #20595 loft at 5 mm) a side whose length across cannot be measured at
+            // the full reach names the longest distance found that can be: that one serves while
+            // it still reaches past the mid curve, half the gap (about half the seam's tolerance)
+            // beyond the face's edge, which the certified gap bound below then proves; the mitre
+            // sheets take a refusal's distance the same way
+            Err(SolidError::ExtendRefused {
+                refusal: crate::surface::extend::ExtendRefusal::NotExact,
+                distance: Some(room),
+                ..
+            }) if room.is_finite() && room > margin / (2.0 * REACH) && room < margin => {
+                Ok((grown(room)?, room))
+            }
+            Err(e) => Err(e),
         }
     };
-    let surfaces = (extend(f0, s0)?, extend(f1, s1)?);
+    let ((g0, reach0), (g1, reach1)) = (extend(f0, s0)?, extend(f1, s1)?);
+    let surfaces = (g0, g1);
     let (curve, interval) = {
         let data = b.edge(e)?;
         (data.curve.clone(), data.interval)
@@ -282,11 +303,10 @@ fn mate_seam(
         }
         width = width.max(bound * HEADROOM);
     }
-    let key_of = notifications.result_key_of;
     let held = [(f0, surfaces.0.clone()), (f1, surfaces.1.clone())];
     for (f, surface) in [(f0, surfaces.0), (f1, surfaces.1)] {
         if !extended.get(&f).is_some_and(|&reach| reach >= margin) {
-            take_extension(k, b, f, key_of(EntityRef::Face(f)), surface)?;
+            take_extension(k, b, f, surface, notifications)?;
         }
     }
     let space = Curve::from(mid);
@@ -328,7 +348,7 @@ fn mate_seam(
             return Ok(None);
         }
     }
-    Ok(Some([f0, f1]))
+    Ok(Some([(f0, reach0), (f1, reach1)]))
 }
 
 /// Whether edge use `u`'s UV trim on `surface` has its image within `tol` of `space` over
@@ -369,17 +389,19 @@ fn trim_fits(
 
 /// Gives face `f` the extension `surface` of its surface, which keeps its parameters, so each
 /// of its edge uses keeps the UV trim it holds (taken off across the change of surface and
-/// given back, as a procedural blend's net replaces its surface).
+/// given back, as a procedural blend's net replaces its surface). The change is published
+/// through `notifications` and the kernel's context, inside the caller's conditional scope, so
+/// observers hear of a kept extension only (#34749 review).
 ///
 /// # Errors
 ///
 /// Those of the topology reads and of the surface change.
 fn take_extension(
-    k: &Kernel,
+    k: &mut Kernel,
     b: &mut Brep,
     f: FaceId,
-    this: crate::geom::object::ObjectRef,
     surface: Surface,
+    notifications: &mut OffsetNotifications<'_>,
 ) -> Result<()> {
     let mut held = Vec::new();
     for u in crate::topology::face::p4::upward_edgeuses(b, f, false, None)? {
@@ -391,7 +413,26 @@ fn take_extension(
             }
         }
     }
-    crate::topology::face::p1::set_surface(k, b, f, this, surface, true)?;
+    let key_of = notifications.result_key_of;
+    let this = key_of(EntityRef::Face(f));
+    let mut stores = edge::NotificationStores {
+        records: &mut *notifications.records,
+        attributes: &mut *notifications.attributes,
+        key_of,
+    };
+    let mut state = edge::NotifyState::from_kernel_stores(&mut stores);
+    state.with_kernel_env(k, |k, env| {
+        crate::topology::face::p1::set_surface_notified(
+            k,
+            b,
+            env,
+            f,
+            this,
+            surface,
+            true,
+            [None, None],
+        )
+    })?;
     for (x, c, fail) in held {
         let r = b.edgeuse_mut(x)?;
         r.uv_trim_curve = Some(c);
@@ -466,20 +507,19 @@ fn recentre_vertex(
         return Ok(false);
     };
     let centre = midpoint(lo, hi);
+    // published with the kernel's context, inside the caller's conditional scope, so the
+    // observers hear of a kept move only (#34749 review)
     let key_of = notifications.result_key_of;
-    let mut place = |b: &mut Brep, p: Point3| {
-        vertex::set_point(
-            b,
-            v,
-            p,
-            &mut *notifications.records,
-            &mut *notifications.attributes,
-            None,
-            key_of(EntityRef::Vertex(v)),
-            &|vu| key_of(EntityRef::Vertexuse(vu)),
-        )
-    };
-    place(b, centre)?;
+    vertex::set_point(
+        b,
+        v,
+        centre,
+        &mut *notifications.records,
+        &mut *notifications.attributes,
+        Some(&mut k.context),
+        key_of(EntityRef::Vertex(v)),
+        &|vu| key_of(EntityRef::Vertexuse(vu)),
+    )?;
     for vu in vertex::vertexuses(b, v)? {
         let u = b.vertexuse_mut(vu)?;
         u.vertex_edge_gap.reset();
@@ -579,5 +619,109 @@ mod tests {
             "two uses a face, as the doc says"
         );
         assert_eq!(got, faces);
+    }
+
+    /// A kept extension and a kept vertex move reach the observers (#34749 review): the pass's
+    /// edits are published only when kept ([`Context::with_notifications_kept_if`]), so each
+    /// setter must notify through the kernel's context. `take_extension` on a box's top face and
+    /// `recentre_vertex` on one of its corners each deliver a `ChangeGeometry` call naming that
+    /// face or vertex. Before, the surface was set with an empty environment and the vertex with
+    /// no context, so the observer heard neither, while the same pass's new edge curves reached
+    /// it.
+    #[test]
+    fn a_kept_extension_and_vertex_move_reach_the_observers() {
+        use std::sync::{Arc, Mutex};
+
+        use crate::geom::attribute::{AttributeStore, ObjectKey};
+        use crate::geom::context::NotifyCallback;
+        use crate::geom::object::{NotifyOperation, ObjectRef};
+        use crate::primitive::api_primitives::create_box;
+        use crate::topology::RegionId;
+
+        type Log = Arc<Mutex<Vec<(NotifyOperation, ObjectRef)>>>;
+        #[derive(Debug)]
+        struct Heard(Log);
+        impl NotifyCallback for Heard {
+            fn execute(
+                &mut self,
+                operation: NotifyOperation,
+                caller: ObjectRef,
+                _: Option<ObjectRef>,
+                _: Option<ObjectRef>,
+                _: Option<ObjectRef>,
+            ) -> Result<()> {
+                if let Ok(mut l) = self.0.lock() {
+                    l.push((operation, caller));
+                }
+                Ok(())
+            }
+        }
+
+        let mut kernel = Kernel::default();
+        let log: Log = Arc::default();
+        kernel
+            .context
+            .set_user_notify_callback(Some(Box::new(Heard(log.clone()))));
+        let mut b = create_box(&mut kernel, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        // each face and vertex its own identity, so a call names what it is about
+        let named = |e: EntityRef| ObjectRef {
+            key: ObjectKey(match e {
+                EntityRef::Face(f) => 1_000 + u64::from(f.index()),
+                EntityRef::Vertex(v) => 2_000 + u64::from(v.index()),
+                _ => 1,
+            }),
+            type_code: 0,
+        };
+        let dummy = ObjectRef {
+            key: ObjectKey(1),
+            type_code: 0,
+        };
+        let curve_ref = |_: EdgeId, _: i64| dummy;
+        let source_lists = |_: bool, _: RegionId| [dummy, dummy];
+        let mut records = crate::topology::topology::NotifyRecords::new();
+        let mut attributes = AttributeStore::default();
+        let mut notifications = OffsetNotifications {
+            records: &mut records,
+            attributes: &mut attributes,
+            original_key_of: &named,
+            result_key_of: &named,
+            original_curve_ref: &curve_ref,
+            result_curve_ref: &curve_ref,
+            boolean_source_lists: &source_lists,
+            result_brep: dummy,
+            merge_identities: None,
+        };
+        let heard = |about: ObjectRef| {
+            log.lock()
+                .unwrap()
+                .iter()
+                .any(|&(op, caller)| op == NotifyOperation::ChangeGeometry && caller == about)
+        };
+
+        let top = bp1::faces(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&f| {
+                let s = b.face(f).unwrap().surface.clone().unwrap();
+                let p = surface_closest_point(&kernel, &s, Point3::new(5.0, 5.0, 10.0)).unwrap();
+                p.closest.point.distance(Point3::new(5.0, 5.0, 10.0)) < 1e-9
+            })
+            .expect("the top face");
+        let surface = b.face(top).unwrap().surface.clone().unwrap();
+        take_extension(&mut kernel, &mut b, top, surface, &mut notifications).unwrap();
+        assert!(
+            heard(named(EntityRef::Face(top))),
+            "a kept extension reaches the observers: {:?}",
+            log.lock().unwrap()
+        );
+
+        let corner = bp1::vertices(&b, None).unwrap()[0];
+        let moved = recentre_vertex(&mut kernel, &mut b, corner, 1.0, &mut notifications).unwrap();
+        assert!(moved, "a box corner is under the limit once centred");
+        assert!(
+            heard(named(EntityRef::Vertex(corner))),
+            "a kept vertex move reaches the observers: {:?}",
+            log.lock().unwrap()
+        );
     }
 }
