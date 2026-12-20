@@ -6830,13 +6830,8 @@ mod joint_frame_tests {
     fn joint_corner_frame_follows_the_trimmed_piece_at_both_kinks() {
         use solidcore_ops::eval_curve::ExactCurve;
         // The retained middle piece runs +X; the continuation at either end runs +Y.
-        let curve = ExactCurve::new(&Curve::Polyline {
-            points: vec![[0.0, -1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]],
-        })
-        .unwrap();
-        for (interval, end, sign) in
-            [([1.0, 2.0], false, 1.0), ([1.0, 2.0], true, -1.0), ([2.0, 1.0], false, -1.0), ([2.0, 1.0], true, 1.0)]
-        {
+        let curve = ExactCurve::new(&Curve::Polyline { points: vec![[0.0, -1.0, 0.0], [0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [1.0, 1.0, 0.0]] }).unwrap();
+        for (interval, end, sign) in [([1.0, 2.0], false, 1.0), ([1.0, 2.0], true, -1.0), ([2.0, 1.0], false, -1.0), ([2.0, 1.0], true, 1.0)] {
             let t = cad_geom::frame::inside_end(interval, end).unwrap();
             let leaving = curve.jet(t).unwrap().tangent * sign;
             let x = cad_geom::frame::planar_corner_x(Vec3::Z, leaving, Vec3::Y * sign).unwrap();

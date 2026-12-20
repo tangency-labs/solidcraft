@@ -13,7 +13,11 @@ pub fn inside_end([a, b]: [f64; 2], end: bool) -> Option<f64> {
     if !at.is_finite() || !toward.is_finite() || at == toward {
         return None;
     }
-    let t = if toward > at { at.next_up() } else { at.next_down() };
+    let t = if toward > at {
+        at.next_up()
+    } else {
+        at.next_down()
+    };
     ((t > a.min(b)) && (t < a.max(b))).then_some(t)
 }
 
