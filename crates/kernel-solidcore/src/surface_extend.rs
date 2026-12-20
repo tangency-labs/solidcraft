@@ -2940,6 +2940,51 @@ mod tests {
         }
     }
 
+    /// The same strip run off a short way (#35351). Its one face is then a single spline: the
+    /// arc's knot span (5π wide) and the run-off's straight one. The check for running back
+    /// through the face splits that face along the old edge; the arc's piece keeps the whole
+    /// spline, its trims over the arc's span alone. Where the arc's span is the wider (5, 8, 10
+    /// and 12 mm), SMLib's import took that piece for the cylinder its trims lie on but compared
+    /// the two over the whole spline, run-off and all, and refused the piece ("a surface its
+    /// analytic form does not match"): the check could not be made, and the extension came with
+    /// a note saying so. At 15 mm the run-off's span is the wider, no cylinder is read and the
+    /// piece stays a spline, so it was checked. Nothing crosses the face at any distance (the
+    /// run-off is tangent to the circle), so each builds as one face, of area 5π · 20 + d · 20,
+    /// with nothing said.
+    #[test]
+    fn a_short_tangent_run_off_of_the_issues_strip_is_checked_without_a_note() {
+        let c = cylinder_strip(FRAC_PI_2);
+        let side = Vec3::new(0.0, 10.0, 10.0);
+        for d in [5.0, 8.0, 10.0, 12.0, 15.0] {
+            let (out, notes) = extend_surface_noted(&c, &[side], &with(ExtendMode::Tangent, ExtendLimit::Distance(d), true)).unwrap();
+            assert_eq!(out.face_count(), 1, "{d}");
+            assert!(notes.is_empty(), "{d}: {notes:?}");
+            let want = 5.0 * PI * 20.0 + d * 20.0;
+            let got = measure(&out).unwrap().area;
+            assert!((got - want).abs() < want * 1e-6, "{d}: {got} vs {want}");
+        }
+    }
+
+    /// The strip run off 5 mm, then split by the plane x = 0, which runs along the old edge: the
+    /// arc's piece keeps the whole spline with trims over the arc alone (as in
+    /// [`a_short_tangent_run_off_of_the_issues_strip_is_checked_without_a_note`]). SMLib's import
+    /// refused that piece, so every operation that goes through SMLib failed on the split sheet.
+    /// Thickened 1 mm it is what the unsplit sheet thickens to: the quarter annulus from radius
+    /// 10 to 11 and the 5 × 1 slab off the run-off, 20 tall: 20 · (π/4 · (11² − 10²) + 5).
+    #[test]
+    fn a_short_run_off_split_along_the_old_edge_still_thickens() {
+        let c = cylinder_strip(FRAC_PI_2);
+        let (out, _) = extend_surface_noted(&c, &[Vec3::new(0.0, 10.0, 10.0)], &with(ExtendMode::Tangent, ExtendLimit::Distance(5.0), true)).unwrap();
+        let along = SplitTool::Plane(Plane::from_normal(Vec3::ZERO, Vec3::X).unwrap());
+        let split = crate::split_faces(&out, &[0], &along).unwrap();
+        assert_eq!(split.face_count(), 2);
+        split.smlib().unwrap();
+        let thick = crate::thicken(&split, 1.0, false).unwrap();
+        let want = 20.0 * (FRAC_PI_4 * (121.0 - 100.0) + 5.0);
+        let got = measure(&thick).unwrap().volume;
+        assert!((got - want).abs() < want * 1e-6, "{got} vs {want}");
+    }
+
     /// A sheet that really does run back through itself: one cubic span, a hook, from (0, 0)
     /// (control points (15, 0) and (4, 12)) to (4, 6), extruded 0…20. Its end tangent is
     /// P3 − P2 = (0, −6), straight down, so the flat Tangent run-off past the edge at (4, 6) is
