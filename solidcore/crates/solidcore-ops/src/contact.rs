@@ -443,12 +443,71 @@ mod tests {
     #[test]
     fn bodies_touch_along_line_distinguishes_line_from_point_and_gap() {
         let cyl_a = crate::make_cylinder([26.0, 0.0, -30.0], 5.0, 60.0).unwrap();
-        // #34911: overlapping by one tolerance (0.00001 mm) over full or partial height.
+        // #34911: overlapping by one tolerance (0.00001 mm) over full or partial height,
+        // both at x = 26 and at the origin.
         let cyl_one_tol = crate::make_cylinder([35.99999, 0.0, -30.0], 5.0, 60.0).unwrap();
         assert!(bodies_touch_along_line(&cyl_a, &cyl_one_tol, 1e-5).unwrap());
 
+        let cyl_origin = crate::make_cylinder([0.0, 0.0, -30.0], 5.0, 60.0).unwrap();
+        let cyl_origin_one_tol = crate::make_cylinder([9.99999, 0.0, -30.0], 5.0, 60.0).unwrap();
+        assert!(bodies_touch_along_line(&cyl_origin, &cyl_origin_one_tol, 1e-5).unwrap());
+
         let cyl_short_tangent = crate::make_cylinder([36.0, 0.0, -10.0], 5.0, 20.0).unwrap();
         assert!(bodies_touch_along_line(&cyl_a, &cyl_short_tangent, 1e-5).unwrap());
+
+        // Tilted short Ø10 discs (2 mm thick, height < radius) with axes along (1, 0, 1)/sqrt(2):
+        // world-box span along the axis is [-5, 7], while the true common generator is [0, 2].
+        let tilt = crate::affine::rotation(
+            [0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            std::f64::consts::FRAC_PI_4,
+        )
+        .unwrap();
+        let disc_a = crate::make_cylinder([0.0, 0.0, 0.0], 5.0, 2.0).unwrap();
+        disc_a.transform(&tilt).unwrap();
+        let disc_b = crate::make_cylinder([0.0, 10.0, 0.0], 5.0, 2.0).unwrap();
+        disc_b.transform(&tilt).unwrap();
+        assert!(
+            bodies_touch_along_line(&disc_a, &disc_b, 1e-5).unwrap(),
+            "tilted short tangent discs must report line contact"
+        );
+
+        let tilted_wall = make_box([-10.0, 5.0, -1.0], [20.0, 5.0, 4.0]).unwrap();
+        tilted_wall.transform(&tilt).unwrap();
+        assert!(
+            bodies_touch_along_line(&disc_a, &tilted_wall, 1e-5).unwrap(),
+            "tilted short disc resting on a tilted plane must report line contact"
+        );
+
+        // Two separate point contacts along the same generator line must NOT read as a line:
+        // a planar face on x = 5 with two pointed 45-degree teeth touching the generator (5, 0, z)
+        // only at z = 2 and z = 10 (with a recess everywhere in between).
+        let cyl_z = crate::make_cylinder([0.0, 0.0, -2.0], 5.0, 16.0).unwrap();
+        let make_tooth = |z_tip: f64| {
+            let b = make_box([5.0, 0.0, 0.0], [5.0, 2.0, 2.0]).unwrap();
+            let rot_x = crate::affine::rotation(
+                [5.0, 0.0, 0.0],
+                [1.0, 0.0, 0.0],
+                -std::f64::consts::FRAC_PI_4,
+            )
+            .unwrap();
+            b.transform(&rot_x).unwrap();
+            let shift = crate::affine::translation([0.0, 0.0, z_tip]).unwrap();
+            b.transform(&shift).unwrap();
+            b
+        };
+        let backing = make_box([5.0, 1.0, 0.0], [5.0, 3.0, 12.0]).unwrap();
+        let with_first = crate::boolean::boolean(backing, make_tooth(2.0), crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let two_teeth =
+            crate::boolean::boolean(with_first, make_tooth(10.0), crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+        assert!(
+            !bodies_touch_along_line(&cyl_z, &two_teeth, 1e-5).unwrap(),
+            "two isolated vertex touches on a generator must not report line contact"
+        );
 
         // End-to-end cylinders touching only at one point z = 30.
         let cyl_end_point = crate::make_cylinder([36.0, 0.0, 30.0], 5.0, 20.0).unwrap();

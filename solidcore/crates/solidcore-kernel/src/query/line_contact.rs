@@ -4,24 +4,25 @@
 //! Not upstream. Applications must not compute this themselves (solidcore/docs/layers.md
 //! §4); they call [`bodies_touch_along_line`].
 
+use crate::curve::curve::{p8::CurveIntersectOptions, Curve};
+use crate::curve::line::Line;
 use crate::geom::extent3d::Extent3d;
+use crate::geom::solution_array::SolutionType;
 use crate::geom::tol::within_contact_tol;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::det;
+use crate::nurbs::math::gamma;
 use crate::query::api_queries::{brep_bounding_box, face_bounding_box, get_faces};
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::surface::implicit::AnalyticSupport;
+use crate::surface::surface::p4::NoObject;
+use crate::topology::edge;
 use crate::topology::face;
 use crate::topology::{Brep, FaceId};
 use crate::{Point3, Result, SolidError, Vec3};
 
 const OP: &str = "query::line_contact::bodies_touch_along_line";
-
-/// Interior fractions along the projected overlap interval checked on both trimmed faces.
-/// Requiring at least two hits separated by more than the tolerance confirms a positive-length
-/// contact segment rather than an isolated point, while tolerating a notch or hole on one face.
-const LINE_SAMPLES: [f64; 5] = [1.0 / 6.0, 2.0 / 6.0, 3.0 / 6.0, 4.0 / 6.0, 5.0 / 6.0];
 
 /// A face whose surface can meet another along a straight generator line.
 enum FaceKind {
@@ -131,6 +132,220 @@ fn overlap_span(a: &Extent3d, b: &Extent3d, origin: Point3, axis: Vec3) -> [f64;
     [a_lo.max(b_lo), a_hi.min(b_hi)]
 }
 
+/// Exact parameter values `t ∈ [t_min, t_max]` where the straight generator segment
+/// `start -> end` (parameterized linearly by `t ∈ [t_min, t_max]`) meets any boundary edge
+/// (or boundary edge endpoint) of face `f` within tolerance.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "exact line-boundary crossing collector takes face, generator segment endpoints, and parameter span"
+)]
+fn collect_line_face_breaks(
+    k: &Kernel,
+    body: &Brep,
+    f: FaceId,
+    start: Point3,
+    end: Point3,
+    t_min: f64,
+    t_max: f64,
+    tol: f64,
+    breaks: &mut Vec<f64>,
+) -> Result<()> {
+    let seg_vec = end - start;
+    let seg_len = seg_vec.length();
+    if !(seg_len.is_finite() && seg_len > 0.0) {
+        return Ok(());
+    }
+    let Ok(seg_dir) = seg_vec.unitize() else {
+        return Ok(());
+    };
+    let line = Line::create_line_segment(3, start, end, None)?;
+    let seg_curve = Curve::from(line);
+    let seg_ivl = seg_curve.natural_interval();
+    let u0 = seg_ivl.min();
+    let u_span = seg_ivl.max() - u0;
+    if !(u_span.is_finite() && u_span > 0.0) {
+        return Ok(());
+    }
+    let t_span = t_max - t_min;
+    let seg_box = seg_curve.calculate_tight_bounding_box(k, &seg_ivl)?;
+    let opts = CurveIntersectOptions::<NoObject>::default();
+    let push_if_in_span = |t: f64, out: &mut Vec<f64>| {
+        if t.is_finite() && t >= t_min && t <= t_max {
+            out.push(t);
+        }
+    };
+
+    for e in face::edges(body, f, None, false, None)? {
+        k.check_cancelled(OP)?;
+        let Some(edge_curve) = edge::curve(body, e)? else {
+            continue;
+        };
+        let edge_ivl = edge::interval(body, e)?;
+        let edge_tol = edge::tolerance(body, e)?.max(tol);
+        let edge_box = edge_curve.calculate_tight_bounding_box(k, &edge_ivl)?;
+        if !edge_box.is_defined() {
+            continue;
+        }
+        let pair_size = seg_box
+            .max_dimension()
+            .max(edge_box.max_dimension())
+            .max(1.0);
+        if !within_contact_tol(seg_box.min_distance(&edge_box), edge_tol, pair_size) {
+            continue;
+        }
+
+        // Also record edge endpoints that lie within tolerance of the generator segment, so a
+        // vertex touching the generator tangentially or at a cusp is never missed.
+        for ep_t in [edge_ivl.min(), edge_ivl.max()] {
+            let p = edge_curve.evaluate_point(k, ep_t)?;
+            if !finite_point(p) {
+                continue;
+            }
+            let rel = p - start;
+            let s = rel.dot(seg_dir);
+            if s < -edge_tol || s > seg_len + edge_tol {
+                continue;
+            }
+            let s_clamped = s.max(0.0).min(seg_len);
+            let foot = start + seg_dir * s_clamped;
+            let psize = p.max_dimension().max(pair_size);
+            if within_contact_tol((p - foot).length(), edge_tol, psize) {
+                let t = t_min + (s_clamped / seg_len) * t_span;
+                push_if_in_span(t, breaks);
+            }
+        }
+
+        let roots = seg_curve.global_curve_intersect::<NoObject>(
+            k, &seg_ivl, edge_curve, &edge_ivl, edge_tol, &opts,
+        )?;
+        for sol in roots.as_slice() {
+            if let Some(&u) = sol.start.parameters.first() {
+                if u.is_finite() {
+                    let t = t_min + ((u - u0) / u_span) * t_span;
+                    push_if_in_span(t, breaks);
+                }
+            }
+            if sol.solution_type == SolutionType::RangeOfValues {
+                if let Some(&u) = sol.end.parameters.first() {
+                    if u.is_finite() {
+                        let t = t_min + ((u - u0) / u_span) * t_span;
+                        push_if_in_span(t, breaks);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Sort and merge nearly-identical break parameters so consecutive entries bound non-degenerate
+/// elementary intervals along the generator.
+fn dedup_breaks(breaks: &mut Vec<f64>, span: f64) {
+    breaks.sort_by(f64::total_cmp);
+    let eps = 1e-9 * span.max(1.0);
+    let mut unique: Vec<f64> = Vec::new();
+    for &t in breaks.iter() {
+        if unique.last().is_none_or(|&prev| t - prev > eps) {
+            unique.push(t);
+        }
+    }
+    *breaks = unique;
+}
+
+/// Clip `[a, b]` to the exact sub-interval where the linear function `|d0 + t * d1| <= limit`.
+fn clip_linear_band(a: f64, b: f64, d0: f64, d1: f64, limit: f64) -> Option<(f64, f64)> {
+    if d1 == 0.0 {
+        return (d0.abs() <= limit).then_some((a, b));
+    }
+    let t1 = (-limit - d0) / d1;
+    let t2 = (limit - d0) / d1;
+    let (band_lo, band_hi) = if t1 <= t2 { (t1, t2) } else { (t2, t1) };
+    let lo = a.max(band_lo);
+    let hi = b.min(band_hi);
+    (lo < hi).then_some((lo, hi))
+}
+
+/// Clip `[a, b]` to the exact sub-intervals (at most two) where
+/// `|w0 + t * w1|` lies in `[r - limit, r + limit]`.
+fn clip_cylinder_radial_band(
+    a: f64,
+    b: f64,
+    w0: Vec3,
+    w1: Vec3,
+    r: f64,
+    limit: f64,
+) -> [Option<(f64, f64)>; 2] {
+    let qa = w1.dot(w1);
+    if qa == 0.0 {
+        let gap = (w0.length() - r).abs();
+        return if gap <= limit {
+            [Some((a, b)), None]
+        } else {
+            [None, None]
+        };
+    }
+    let qb = 2.0 * w0.dot(w1);
+    let w0_sq = w0.dot(w0);
+
+    // Outer bound: |w(t)|^2 <= (r + limit)^2 -> a single closed interval.
+    let outer_r = r + limit;
+    let c_outer = w0_sq - outer_r * outer_r;
+    let disc_outer = qb * qb - 4.0 * qa * c_outer;
+    if !(disc_outer.is_finite() && disc_outer >= 0.0) {
+        return [None, None];
+    }
+    let sqrt_outer = det::sqrt(disc_outer);
+    let lo = a.max((-qb - sqrt_outer) / (2.0 * qa));
+    let hi = b.min((-qb + sqrt_outer) / (2.0 * qa));
+    if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+        return [None, None];
+    }
+
+    // Inner exclusion: |w(t)|^2 < (r - limit)^2 (only when r > limit).
+    let inner_r = r - limit;
+    if inner_r <= 0.0 {
+        return [Some((lo, hi)), None];
+    }
+    let c_inner = w0_sq - inner_r * inner_r;
+    let disc_inner = qb * qb - 4.0 * qa * c_inner;
+    if !(disc_inner.is_finite() && disc_inner > 0.0) {
+        return [Some((lo, hi)), None];
+    }
+    let sqrt_inner = det::sqrt(disc_inner);
+    let excl_lo = (-qb - sqrt_inner) / (2.0 * qa);
+    let excl_hi = (-qb + sqrt_inner) / (2.0 * qa);
+    let left = (lo < excl_lo.min(hi)).then_some((lo, excl_lo.min(hi)));
+    let right = (excl_hi.max(lo) < hi).then_some((excl_hi.max(lo), hi));
+    [left, right]
+}
+
+/// Update the running contiguous active segment `[run_lo, run_hi]` with a newly confirmed active
+/// sub-interval `(sub_lo, sub_hi)`, returning `true` as soon as the contiguous run exceeds `tol`.
+/// Contiguous pieces that meet at a shared break parameter merge; an inactive gap starts a new
+/// run so two separate point contacts never combine into a line.
+fn record_active_interval(
+    run: &mut Option<(f64, f64)>,
+    sub_lo: f64,
+    sub_hi: f64,
+    tol: f64,
+    join_eps: f64,
+) -> bool {
+    if !(sub_lo.is_finite() && sub_hi.is_finite() && sub_hi > sub_lo) {
+        return false;
+    }
+    match *run {
+        Some((lo, hi)) if sub_lo - hi <= join_eps => {
+            let new_hi = hi.max(sub_hi);
+            *run = Some((lo, new_hi));
+            new_hi - lo > tol
+        }
+        _ => {
+            *run = Some((sub_lo, sub_hi));
+            sub_hi - sub_lo > tol
+        }
+    }
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "exact cylinder-cylinder generator contact check passes both cylinders and their trimmed face ids"
@@ -180,23 +395,79 @@ fn cylinders_touch_along_line(
     };
     let p_b_base = p_b0 - ua * (p_b0 - p_a0).dot(ua);
     let [lo, hi] = overlap_span(&fa.bbox, &fb.bbox, p_a0, ua);
-    if !(lo.is_finite() && hi.is_finite() && hi - lo > 2.0 * tol) {
+    if !(lo.is_finite() && hi.is_finite() && hi - lo > tol) {
         return Ok(false);
     }
-    let mut first_hit: Option<f64> = None;
-    for frac in LINE_SAMPLES {
+
+    // Pad the conservative box span so crossings right on the box boundary stay strictly interior
+    // to the search segment, then find every exact crossing with both faces' boundary edges.
+    let pad = tol.max(1e-3);
+    let t_min = lo - pad;
+    let t_max = hi + pad;
+    let mut breaks = Vec::new();
+    collect_line_face_breaks(
+        k,
+        body_a,
+        fa.face,
+        p_a0 + ua * t_min,
+        p_a0 + ua * t_max,
+        t_min,
+        t_max,
+        tol,
+        &mut breaks,
+    )?;
+    let ub_dir = if ua.dot(ub) >= 0.0 { ub } else { -ub };
+    collect_line_face_breaks(
+        k,
+        body_b,
+        fb.face,
+        p_b_base + ub_dir * t_min,
+        p_b_base + ub_dir * t_max,
+        t_min,
+        t_max,
+        tol,
+        &mut breaks,
+    )?;
+    dedup_breaks(&mut breaks, t_max - t_min);
+    if breaks.len() < 2 {
+        return Ok(false);
+    }
+
+    // Radial offset of generator point `p_a0 + t * ua` from cylinder B's axis is linear in `t`:
+    // `w(t) = w0 + t * w1`.
+    let w0 = (p_a0 - pb) - ub * (p_a0 - pb).dot(ub);
+    let w1 = ua - ub * ua.dot(ub);
+    let join_eps = 1e-8 * (t_max - t_min).max(1.0);
+    let mut run: Option<(f64, f64)> = None;
+
+    for (&a, &b) in breaks.iter().zip(breaks.iter().skip(1)) {
         k.check_cancelled(OP)?;
-        let t = lo + (hi - lo) * frac;
-        let qa = p_a0 + ua * t;
-        let qb = p_b_base + ua * t;
+        let mid_t = 0.5 * (a + b);
+        let qa = p_a0 + ua * mid_t;
+        let qsize = qa.max_dimension().max(size);
+        let limit = tol + gamma(32) * qsize.abs();
+        let [p0, p1] = clip_cylinder_radial_band(a, b, w0, w1, rb, limit);
+        if p0.is_none() && p1.is_none() {
+            run = None;
+            continue;
+        }
+        let v = qa - pb;
+        let axial = v.dot(ub);
+        let v_perp = v - ub * axial;
+        let qb = match v_perp.unitize() {
+            Ok(u_perp) => pb + ub * axial + u_perp * rb,
+            Err(_) => p_b_base + ub_dir * mid_t,
+        };
         if point_on_face(k, body_a, fa.face, qa, tol)?
             && point_on_face(k, body_b, fb.face, qb, tol)?
         {
-            match first_hit {
-                Some(t0) if t - t0 > tol => return Ok(true),
-                None => first_hit = Some(t),
-                _ => {}
+            for piece in [p0, p1].into_iter().flatten() {
+                if record_active_interval(&mut run, piece.0, piece.1, tol, join_eps) {
+                    return Ok(true);
+                }
             }
+        } else {
+            run = None;
         }
     }
     Ok(false)
@@ -231,28 +502,71 @@ fn cylinder_and_plane_touch_along_line(
     let toward = if signed >= 0.0 { -np } else { np };
     let p_c0 = pc + toward * rc;
     let [lo, hi] = overlap_span(&fc.bbox, &fp.bbox, p_c0, uc);
-    if !(lo.is_finite() && hi.is_finite() && hi - lo > 2.0 * tol) {
+    if !(lo.is_finite() && hi.is_finite() && hi - lo > tol) {
         return Ok(false);
     }
-    let mut first_hit: Option<f64> = None;
-    for frac in LINE_SAMPLES {
+
+    let pad = tol.max(1e-3);
+    let t_min = lo - pad;
+    let t_max = hi + pad;
+    let c_start = p_c0 + uc * t_min;
+    let c_end = p_c0 + uc * t_max;
+    let p_start = c_start - np * (c_start - pp).dot(np);
+    let p_end = c_end - np * (c_end - pp).dot(np);
+
+    let mut breaks = Vec::new();
+    collect_line_face_breaks(
+        k,
+        body_c,
+        fc.face,
+        c_start,
+        c_end,
+        t_min,
+        t_max,
+        tol,
+        &mut breaks,
+    )?;
+    collect_line_face_breaks(
+        k,
+        body_p,
+        fp.face,
+        p_start,
+        p_end,
+        t_min,
+        t_max,
+        tol,
+        &mut breaks,
+    )?;
+    dedup_breaks(&mut breaks, t_max - t_min);
+    if breaks.len() < 2 {
+        return Ok(false);
+    }
+
+    let d0 = (p_c0 - pp).dot(np);
+    let d1 = uc.dot(np);
+    let join_eps = 1e-8 * (t_max - t_min).max(1.0);
+    let mut run: Option<(f64, f64)> = None;
+
+    for (&a, &b) in breaks.iter().zip(breaks.iter().skip(1)) {
         k.check_cancelled(OP)?;
-        let t = lo + (hi - lo) * frac;
-        let qc = p_c0 + uc * t;
-        let dist_to_plane = (qc - pp).dot(np);
+        let mid_t = 0.5 * (a + b);
+        let qc = p_c0 + uc * mid_t;
         let qsize = qc.max_dimension().max(size);
-        if !within_contact_tol(dist_to_plane.abs(), tol, qsize) {
+        let limit = tol + gamma(32) * qsize.abs();
+        let Some((sub_lo, sub_hi)) = clip_linear_band(a, b, d0, d1, limit) else {
+            run = None;
             continue;
-        }
+        };
+        let dist_to_plane = (qc - pp).dot(np);
         let qp = qc - np * dist_to_plane;
         if point_on_face(k, body_c, fc.face, qc, tol)?
             && point_on_face(k, body_p, fp.face, qp, tol)?
         {
-            match first_hit {
-                Some(t0) if t - t0 > tol => return Ok(true),
-                None => first_hit = Some(t),
-                _ => {}
+            if record_active_interval(&mut run, sub_lo, sub_hi, tol, join_eps) {
+                return Ok(true);
             }
+        } else {
+            run = None;
         }
     }
     Ok(false)
