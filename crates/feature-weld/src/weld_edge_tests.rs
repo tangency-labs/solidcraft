@@ -96,7 +96,7 @@ fn a_cap_wraps_round_a_corner_with_a_notice() {
     };
     let e = edge_weld(&weld).unwrap();
     check(&e.body, "corner");
-    assert!(matches!(e.notices[..], [EdgeNotice::Path(SeamNotice::Corner { joint: 1, .. })]), "{:?}", e.notices);
+    assert!(matches!(e.notices[..], [EdgeNotice::Path(SeamNotice::Corner { joint: 1, .. }, _)]), "{:?}", e.notices);
     // two straight caps share at most their overlap at the corner, a w x w x h box; the wrap adds
     // at most a quarter of the segment turned at w / 2
     let two = 2.0 * segment(6.0, 1.5) * 30.0;
@@ -140,7 +140,17 @@ fn a_sharp_corner_runs_the_cap_on_to_its_mitre() {
             let sharp = edge_weld_cornered(&weld, [EdgeEnd::Square; 2], EdgeCorner::Material).unwrap();
             check(&sharp.body, "sharp corner");
             assert_eq!(sharp.body.lumps().unwrap().len(), 1);
-            assert_eq!(sharp.notices, wrap.notices);
+            // the same corners, each saying how its cap was built: a mitre here, a wrap in `edge_weld`
+            let turns = |e: &Edge, corner: EdgeCorner| -> Vec<SeamNotice> {
+                e.notices
+                    .iter()
+                    .map(|n| match *n {
+                        EdgeNotice::Path(t, c) if c == corner => t,
+                        other => panic!("{other:?} is not a corner built {corner:?}"),
+                    })
+                    .collect()
+            };
+            assert_eq!(turns(&sharp, EdgeCorner::Material), turns(&wrap, EdgeCorner::Wrap));
             let more = (2.0 * (turn / 2.0).det_tan() - turn) * outer_moment(face);
             close(volume(&sharp.body) - volume(&wrap.body), more, 1e-6, "sharp against wrap");
             if square {
