@@ -10,12 +10,7 @@ hole_presets.rs::name_prompt 3
 personal_sheet_rules.rs::name_prompt 3
 # The weld symbol is a pinned interactive diagram.
 weld_panel/chrome.rs::symbol_band 1
-# The weld symbol editor's notice is a painted corner box of what cannot be built (#35311).
-weld_panel/symbol_form.rs::notice 1
-# The weld symbol editor's reference line is a drawn diagram between its two sides (#35311).
-weld_panel/symbol_form.rs::reference_line 1
 # The standalone weld specimen hosts a header, scroll area and footer for layout verification.
 weld_panel_sections.rs::show_contents_measured 4
-# The weld symbol editor lays its form out as the symbol: three columns, the drawn symbol large
-# beside the section, and a corner to size the window by (#35311).
+# The weld symbol editor is a floating window: its header, the symbol drawn large and its resize grip.
 weld_panel_sections.rs::symbol_window 3

@@ -343,7 +343,7 @@ pub(super) fn show(host: &mut impl ToolBody, state: &mut WeldPanelState, event: 
                     expanded: None,
                     chain: None,
                     listed: None,
-                    colour: Some(crate::weld_panel::pick_colour(2).to_array()),
+                    colour: Some(crate::weld_panel::pick_ink(2)),
                 };
                 let mut outcome = solidcraft_ui_intent::form::PickOutcome::default();
                 render(

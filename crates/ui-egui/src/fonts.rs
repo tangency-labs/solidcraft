@@ -62,8 +62,8 @@ pub fn ui_font(name: &str) -> Option<egui::FontData> {
 /// it, and it is added again.
 pub(crate) fn installed_family(ctx: &egui::Context, name: &str) -> Option<FontFamily> {
     type Read = Arc<std::sync::OnceLock<Option<egui::FontData>>>;
-    let entry = format!("installed:{name}");
-    let family = FontFamily::Name(entry.as_str().into());
+    let entry = crate::ui_kit::type_face::installed_entry(name);
+    let family = crate::ui_kit::type_face::installed_family(name);
     if ctx.fonts(|f| f.definitions().families.contains_key(&family)) {
         return Some(family);
     }

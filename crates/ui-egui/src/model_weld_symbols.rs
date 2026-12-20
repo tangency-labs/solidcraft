@@ -26,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Weak};
 
 use cad_values::Vec3;
-use egui::{Color32, FontFamily, FontId, Pos2, Shape, Stroke, vec2};
+use egui::{FontFamily, FontId, Pos2, Shape, Stroke, vec2};
 use solidcraft_engine::doc::weld::{WeldRecord, WeldSettings};
 use solidcraft_engine::doc::weld_path::float_tie;
 use solidcraft_engine::doc::weld_symbol_place::{Font, Look, Resolved, Tie, spot_ties, weld_tie};
@@ -437,7 +437,7 @@ pub(crate) fn draw(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
         let width = look.line_width.map_or(base / 10.0, |d| d / scale).clamp(0.01, base / 4.0);
         let style = weld::Style { height_mm: base, width_mm: width };
         let pixels_per_mm = PIXELS_PER_UNIT * scale as f32;
-        let ink = look.colour.map_or(t.text, |[r, g, b]| Color32::from_rgb(r, g, b));
+        let ink = look.colour.map_or(t.text, crate::theme::model_color);
         let family = match &look.font {
             Some(Font::Monospace) => FontFamily::Monospace,
             // an installed font, the view's own until it is read or where this computer has none

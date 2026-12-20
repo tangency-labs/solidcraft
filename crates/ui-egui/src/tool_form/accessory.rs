@@ -234,16 +234,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         Accessory::Swatches { items, chosen, dragged } => {
             use kit::BackingTooltipExt as _;
             kit::swatch_grid(ui, &items, |ui, item| {
-                let [r, g, b, a] = item.rgba;
                 ui.add_enabled_ui(item.enabled, |ui| {
-                    let response = kit::color_swatch(
-                        ui,
-                        ui.make_persistent_id(&item.key),
-                        egui::Color32::from_rgba_unmultiplied(r, g, b, a),
-                        item.selected,
-                        &item.tip,
-                        item.key.clone(),
-                    );
+                    let response =
+                        kit::color_swatch(ui, ui.make_persistent_id(&item.key), swatch_colour(item.rgba), item.selected, &item.tip, item.key.clone());
                     if let Some(target) = &item.target {
                         crate::scenario::publish_target(target, response.rect);
                     }
@@ -264,9 +257,8 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
                     kit::color_field_swatch(ui, own, own_selected, own_tip);
                     return;
                 };
-                let [r, g, b, a] = item.rgba;
-                let color = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
-                let response = kit::color_swatch(ui, ui.make_persistent_id(&item.key), color, item.selected, &item.tip, item.key.clone());
+                let response =
+                    kit::color_swatch(ui, ui.make_persistent_id(&item.key), swatch_colour(item.rgba), item.selected, &item.tip, item.key.clone());
                 if let Some(target) = &item.target {
                     crate::scenario::publish_target(target, response.rect);
                 }
@@ -279,6 +271,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         Accessory::WeldSize(section) => super::weld::size(ui, section),
         Accessory::WeldTexture { label, pattern, note } => super::weld::texture_row(ui, label, pattern, note),
         Accessory::SpotLooks { labels, selected } => super::weld::spot_looks(ui, labels, selected),
+        Accessory::WeldReferenceLine { dashed_below } => super::weld::reference_line(ui, dashed_below),
         Accessory::GroupHeading(label) => {
             kit::section_heading(ui, label);
         }
@@ -354,4 +347,9 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
         }
     }
     false
+}
+
+/// A swatch's colour: the design's or the library's own RGBA, drawn as it is.
+fn swatch_colour([r, g, b, a]: [u8; 4]) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(r, g, b, a)
 }

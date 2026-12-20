@@ -306,7 +306,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                     lit: None,
                     turn: None,
                 }),
-                colour: Some(crate::weld_panel::pick_colour(role).to_array()),
+                colour: Some(crate::weld_panel::pick_ink(role)),
             };
             let mut outcome = solidcraft_ui_intent::form::PickOutcome::default();
             let (id, target) = if role == 0 {
@@ -773,8 +773,8 @@ fn section_rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
                     "section_step",
                     Control::Actions {
                         buttons: vec![
-                            ("weld:section previous", "Previous", before.is_some(), &mut previous),
-                            ("weld:section next", "Next", after.is_some(), &mut next),
+                            ("weld:section previous", tr!("ui.weld.section_previous"), before.is_some(), &mut previous),
+                            ("weld:section next", tr!("ui.weld.section_next"), after.is_some(), &mut next),
                         ],
                     },
                 ),
@@ -1089,10 +1089,12 @@ pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState, fou
             let height = if size.y > 0.0 { size.y.clamp(160.0, tallest) } else { (screen.height() * 0.8).max(160.0) };
             ui.set_width(size.x);
             kit::panel::header(ui, "weld", "Define weld", || close = true);
-            // what the parts or the weld type cannot build, said in the corner: the editor hides
+            // what the parts or the weld type cannot build, said above the editor: the editor hides
             // nothing for it
             let said: Vec<String> = symbol_form::not_built(state).into_iter().chain(found.iter().cloned()).collect();
-            symbol_form::notice(ui, &said, col, &t);
+            if !said.is_empty() {
+                desktop_fields(ui, |host| symbol_form::notice(host, &said));
+            }
             let body =
                 egui::ScrollArea::vertical().id_salt("weld_symbol_body").max_height(height).auto_shrink([false, size.y <= 0.0]).show(ui, |ui| {
                     crate::tool_form::groups::stack(ui, |ui| {
@@ -1105,7 +1107,7 @@ pub(super) fn symbol_window(ctx: &egui::Context, state: &mut WeldPanelState, fou
                             ui.add_space(between);
                             column(ui, col, |ui| {
                                 desktop_fields(ui, |host| symbol_form::arrow_side(host, state));
-                                symbol_form::reference_line(ui, state, &t);
+                                desktop_fields(ui, |host| symbol_form::reference_line(host, state));
                                 desktop_fields(ui, |host| symbol_form::other_side(host, state));
                             });
                             ui.add_space(between);

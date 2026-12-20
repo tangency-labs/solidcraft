@@ -3424,11 +3424,12 @@ fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
     }
     if p.skipping {
         for &(key, a, b, skip) in &lines {
-            // the kit's checkbox at the length's centre: checked, the length is left out
-            let label = if key.0 { format!("Skip section {} (other side)", key.1) } else { format!("Skip section {}", key.1) };
-            let mut skipped = skip;
-            if crate::ui_kit::checkbox_at(ui, section_checkbox(a, b), &label, &mut skipped).changed() {
-                p.section_mut(key.0, key.1).skip = skipped;
+            let rect = section_checkbox(a, b);
+            let label = tr!("ui.weld.skip_instance", number = &key.1.to_string());
+            let mut ticked = skip;
+            ui.push_id(("sc_weld_section_skip", key), |ui| crate::ui_kit::checkbox_at(ui, rect, &label, &mut ticked));
+            if ticked != skip {
+                p.section_mut(key.0, key.1).skip = ticked;
             }
         }
     }

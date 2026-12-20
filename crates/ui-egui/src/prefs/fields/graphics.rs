@@ -16,8 +16,6 @@ macro_rules! graphics_preferences {
             /// the ghost is fully transparent and only its outline is drawn (`preview::Colors::cut_tint`).
             /// A Combine's preview always shows its ghosts.
             cut_preview_tint: bool = true, PAGE_GRAPHICS => check_id("prefs.cut_preview_tint");
-            /// Weld beads show their process's texture (W73, Q95): ripples and colour, never a shape.
-            process_textures: bool = true, PAGE_GRAPHICS => check_id_help("prefs.process_textures", "prefs.process_textures_help");
             /// Shade the viewport in linear light with a sky fill, so dark parts keep their shape
             /// (#7974). Off by default: the viewport shades as it always has.
             dark_parts_shading: bool = false, PAGE_GRAPHICS => check_id("prefs.dark_parts_shading");
@@ -66,6 +64,8 @@ macro_rules! graphics_preferences {
             /// colour, working out face by face which surface that is. Off: the body is drawn as itself
             /// and nothing is worked out (`preview::Colors::tint_new`).
             preview_tint_new_faces: bool = true, PAGE_GRAPHICS => check_id("prefs.preview_tint_new_faces");
+            /// Weld beads show their process's texture (W73, Q95): ripples and colour, never a shape.
+            process_textures: bool = true, PAGE_GRAPHICS => check_id_help("prefs.process_textures", "prefs.process_textures_help");
             /// Record where the time goes (SMLib's calls, kernel operations, features, commands, imports)
             /// for `diagnostics.profile` (docs/perf.md). Off by default: nothing is recorded.
             profile_operations: bool = false, PAGE_GRAPHICS => check_tr("prefs.profile_operations");
