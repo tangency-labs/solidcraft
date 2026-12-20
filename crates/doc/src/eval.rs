@@ -5870,14 +5870,28 @@ fn chain_fingerprint(
     // A mirror reflects its sources through `transform_matrix`, which no result number covers.
     // One whose source bodies hold a torus face now keeps that face a torus (#26246), so a saved
     // one rebuilds once. A mirror of bodies without a torus keeps the key it had.
-    if !rolled_back && !f.suppressed && st.is_some_and(|st| mirror_source_holds_torus(doc, f, st)) { fp ^ mirror_torus_salt() } else { fp }
+    if !rolled_back && !f.suppressed && st.is_some_and(|st| mirror_source_holds_torus(doc, f, st)) {
+        return fp ^ mirror_torus_salt();
+    }
+    // A thread with chamfered ends cut by their cone (`cone_tip`) no longer leaves a ring ledge
+    // where an end opens into a countersink (#33713), so one saved before rebuilds once. A thread
+    // without chamfered ends or without `cone_tip` keeps the key it had.
+    if !rolled_back && !f.suppressed && thread_has_cone_tips(f) { fp ^ thread_cone_tip_salt() } else { fp }
+}
+
+/// Whether `f` is a Thread whose chamfered ends are cut by their cone: the only threads the
+/// countersink rule of #33713 reaches.
+fn thread_has_cone_tips(f: &Feature) -> bool {
+    matches!(&f.kind, FeatureKind::Thread { cone_tip: true, tip, .. } if *tip != crate::thread_forms::ThreadTip::None)
 }
 
 /// The salt a Thread with `cone_tip` and chamfered ends adds to its fingerprint (a saved model's
 /// old fingerprint is the new one XOR this; a test of a saved design reads it).
 #[doc(hidden)]
 pub fn thread_cone_tip_salt() -> u64 {
-    0
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    "thread-cone-tip-countersink-33713".hash(&mut h);
+    h.finish()
 }
 
 /// The salt a mirror of a torus face adds to its fingerprint (a saved model's old fingerprint is
