@@ -2858,6 +2858,63 @@ fn arc_past_chord(a: [f64; 2], b: [f64; 2], c: [f64; 2], half: f64) -> (Curve, f
     (arc, radius)
 }
 
+/// Half a disc of radius 10 extruded 10, its top's arc and straight edge rounded
+/// curvature-continuously in one call: the two rounds turn round each other at the ends of
+/// the straight edge, where the arc meets it square, on the top face they share. Their walls
+/// (the flat face and the cylinder) stand square to the top, so across each round the
+/// section is the one G2 profile of a square wedge between flat faces, at each height the
+/// same parameter across on both: the mitre is built section by section, as two circular
+/// rounds' is, where its trace stopped 2e-3 short of the rails' crossing and the result was
+/// open. Each section takes off the circular round's area (the equal-area thumbweight), so
+/// the volume taken off is the circular rounds' within their sections' centroids' shift.
+#[test]
+fn curvature_rounds_of_an_arc_and_a_line_mitre_section_by_section() {
+    all_fixes();
+    for r in [1.0, 2.0, 3.0] {
+        let taken = |kind: Blend| {
+            let profile = vec![
+                Curve::Arc {
+                    center: [0.0; 3],
+                    axis: [0.0, 0.0, 1.0],
+                    reference: [1.0, 0.0, 0.0],
+                    radius: 10.0,
+                    start: 0.0,
+                    end: PI,
+                },
+                Curve::Line {
+                    start: [-10.0, 0.0, 0.0],
+                    end: [10.0, 0.0, 0.0],
+                },
+            ];
+            let b = extrude(
+                &profile,
+                [0.0, 0.0, 1.0],
+                10.0,
+                0.0,
+                DraftCorner::default(),
+                true,
+            )
+            .unwrap();
+            let before = volume(&b);
+            let c = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+            let edges = [edge_at(&b, [c, c, 10.0]), edge_at(&b, [0.0, 0.0, 10.0])];
+            blend(&b, kind, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("r {r} {kind:?}: {e:?}"));
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "r {r} {kind:?}"
+            );
+            assert_eq!(b.solid_count().unwrap(), 1, "r {r} {kind:?}");
+            before - volume(&b)
+        };
+        let (g2, round) = (taken(Blend::Curvature), taken(Blend::Round));
+        assert!(
+            (g2 - round).abs() <= 5e-3 * round,
+            "r {r}: {g2} against {round}"
+        );
+    }
+}
+
 /// #30357: a U-channel, its walls 20 thick, its outline lines and quarter arcs (R 40 inside,
 /// R 60 outside), the inner arcs drawn through three points so that each meets its two lines
 /// `kink` degrees off tangent: past it (`kink` > 0) or short of it. The inner

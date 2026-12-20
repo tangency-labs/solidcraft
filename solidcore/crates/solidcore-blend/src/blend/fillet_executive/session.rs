@@ -4496,7 +4496,13 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 if !exact {
                     use crate::blend::blend_corner::section_mitre;
                     if let Some(pair) = section_mitre::section_pair(k, pseudo, e)? {
-                        section_mitre::section_mitre_curve(k, target, pseudo, corner, e, pair)?;
+                        // a G2 pair keeps its trace where the section mitre is not proved
+                        let g2 = pair.order() == 2;
+                        match section_mitre::section_mitre_curve(k, target, pseudo, corner, e, pair)
+                        {
+                            Err(SolidError::Unsupported { .. }) if g2 => {}
+                            made => made?,
+                        }
                     }
                 }
             }
