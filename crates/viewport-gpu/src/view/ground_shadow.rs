@@ -7,8 +7,7 @@ use solidcraft_viewport::{Camera, UpAxis};
 use wgpu::util::DeviceExt;
 
 use super::{
-    Batch, Batches, IMG_SIZE, LevelDraw, Tally, TriClass, buffer_init, color_layout, instance_layout, planned_layout, scene_bind, shared_layout,
-    tri_layout, upload,
+    Batch, Batches, IMG_SIZE, LevelDraw, Tally, TriClass, color_layout, instance_layout, planned_layout, scene_bind, shared_layout, tri_layout,
 };
 
 const SIZE: u32 = 256;
@@ -101,6 +100,22 @@ pub(super) struct Resources {
     instanced_pipeline: wgpu::RenderPipeline,
     blur: wgpu::RenderPipeline,
     pub quad: Option<Batch>,
+    /// The quad's corners, then the placements of each instanced draw in draw order: kept from
+    /// one `prepare` to the next and written again, a buffer made only when there is none or it
+    /// is too small. Made anew each time, they ran a software WebGPU adapter out of buffer
+    /// memory (#32073).
+    pub(super) kept: Kept,
+}
+
+/// GPU buffers kept from one shadow `prepare` to the next, by slot: the quad at 0, each
+/// instanced draw's placements at 1 and on. A slot holds only what was kept at that slot, in
+/// whatever order the slots are kept (#32530).
+#[derive(Default)]
+pub(super) struct Kept {
+    buffers: Vec<Option<wgpu::Buffer>>,
+    /// Buffers made, for the tests.
+    #[cfg(test)]
+    pub(super) made: u64,
 }
 
 impl Resources {
@@ -241,6 +256,7 @@ impl Resources {
             instanced_pipeline,
             blur,
             quad: None,
+            kept: Kept::default(),
         })
     }
 
@@ -286,27 +302,25 @@ impl Resources {
             .collect();
         // Shadow coverage uses every placement, independent of the viewing camera's culling
         // and LOD. Only the small placement records are copied; triangle buffers stay shared.
-        let placements: Vec<Vec<LevelDraw>> = batches
-            .iter()
-            .map(|(batch, _, _)| {
-                batch
-                    .instanced
-                    .iter()
-                    .filter_map(|draw| {
-                        let level = draw.levels.first()?;
-                        let instances = buffer_init(device, "sc_shadow_instances", &draw.placements, wgpu::BufferUsages::VERTEX)?;
-                        Some(LevelDraw {
-                            tris: level.tris.clone(),
-                            src: level.src.clone(),
-                            flat: level.flat,
-                            error: 0.0,
-                            instances,
-                            count: u32::try_from(draw.placements.len() / super::INSTANCE_SIZE).unwrap_or(u32::MAX),
-                        })
-                    })
-                    .collect()
-            })
-            .collect();
+        let mut used = 0;
+        let mut placements: Vec<Vec<LevelDraw>> = Vec::with_capacity(batches.len());
+        for (batch, _, _) in &batches {
+            let mut draws = Vec::new();
+            for draw in &batch.instanced {
+                let Some(level) = draw.levels.first() else { continue };
+                let Some(instances) = self.kept.keep(device, queue, 1 + used, "sc_shadow_instances", &draw.placements) else { continue };
+                used += 1;
+                draws.push(LevelDraw {
+                    tris: level.tris.clone(),
+                    src: level.src.clone(),
+                    flat: level.flat,
+                    error: 0.0,
+                    instances,
+                    count: u32::try_from(draw.placements.len() / super::INSTANCE_SIZE).unwrap_or(u32::MAX),
+                });
+            }
+            placements.push(draws);
+        }
         {
             let mut pass = pass(encoder, &self.mask);
             for ((batch, mask_bind, casts_ghost), placements) in batches.into_iter().zip(&placements) {
@@ -358,7 +372,48 @@ impl Resources {
                 quad.extend_from_slice(&value.to_le_bytes());
             }
         }
-        self.quad = upload(device, "sc_shadow_quad", &quad, IMG_SIZE);
+        self.quad = self
+            .kept
+            .keep(device, queue, 0, "sc_shadow_quad", &quad)
+            .map(|buffer| Batch { parts: vec![(buffer, u32::try_from(quad.len() / IMG_SIZE).unwrap_or(0))], chunk: quad.len() });
+        // A buffer no draw took this time is let go, not kept for a later frame.
+        self.kept.buffers.truncate(used + 1);
+    }
+}
+
+impl Kept {
+    /// `bytes` in kept buffer `i`: written into the one there when it is large enough, else a
+    /// buffer made for it (not mapped, so writable later) in its place.
+    fn keep(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, i: usize, label: &str, bytes: &[u8]) -> Option<wgpu::Buffer> {
+        if bytes.is_empty() {
+            return None;
+        }
+        let align = wgpu::COPY_BUFFER_ALIGNMENT as usize;
+        let mut padded = bytes.to_vec();
+        padded.resize(bytes.len().div_ceil(align) * align, 0);
+        if let Some(buffer) = self.buffers.get(i).and_then(Option::as_ref).filter(|b| b.size() >= padded.len() as u64) {
+            queue.write_buffer(buffer, 0, &padded);
+            return Some(buffer.clone());
+        }
+        let buffer = super::buffer_write(device, queue, label, &padded, wgpu::BufferUsages::VERTEX)?;
+        #[cfg(test)]
+        {
+            self.made += 1;
+        }
+        if self.buffers.len() <= i {
+            self.buffers.resize(i + 1, None);
+        }
+        if let Some(slot) = self.buffers.get_mut(i) {
+            *slot = Some(buffer.clone());
+        }
+        Some(buffer)
+    }
+
+    /// Whether the buffer kept at slot 0 (the quad) is also kept at another slot, for the tests.
+    #[cfg(test)]
+    pub(super) fn first_is_shared(&self) -> bool {
+        let Some(Some(first)) = self.buffers.first() else { return false };
+        self.buffers.iter().skip(1).flatten().any(|b| b == first)
     }
 }
 
