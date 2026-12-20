@@ -225,11 +225,13 @@ pub fn body_from_smlib(brep: &solidcraft_smlib::Brep) -> Result<Body> {
 /// edge order ([`crate::history`]).
 pub(crate) fn body_from_smlib_ordered(brep: &solidcraft_smlib::Brep) -> Result<(Body, Option<solidcraft_smlib::history::Order>)> {
     let _span = solidcraft_profile::span("kernel", "body_from_smlib_ordered");
-    let (record, order) = brep.to_native_ordered().map_err(|e| KernelError::Failed(e.to_string()))?;
+    let (record, order) = solidcraft_profile::scope("kernel", "smlib_to_native_ordered", || brep.to_native_ordered())
+        .map_err(|e| KernelError::Failed(e.to_string()))?;
     // The faces built fast, or carried from an operand built fast, as the kernel reports them.
     let fast =
         if crate::rigor::results_may_be_unchecked() { brep.unchecked_faces(&order).map_err(|e| crate::smlib_error("SMLib", e))? } else { Vec::new() };
-    Ok((Body::from_smlib_record_unchecked(record, fast)?, Some(order)))
+    let body = solidcraft_profile::scope("kernel", "body_from_smlib_record", || Body::from_smlib_record_unchecked(record, fast))?;
+    Ok((body, Some(order)))
 }
 
 /// With healing off, a complete trusted import (or its copy) keeps the record's
@@ -243,6 +245,9 @@ fn complete_record_import(record: &solidcore_record::brep::Brep, brep: &solidcra
 /// that order with the healer off, and SmApiBrepCopy walks and appends those same lists.
 /// A complete copy therefore has identity numbering, including when a canonical *export*
 /// would visit edges in another order. Exporting just to number it builds missing UV trims.
+/// For a caller that may edit what it reads. An operation that only tags the body
+/// ([`solidcraft_smlib::Brep::tagged`], itself a copy) tags its kept form
+/// ([`smlib_operand_ordered`]) rather than copying it twice.
 pub(crate) fn smlib_body_ordered(body: &Body) -> Result<(solidcraft_smlib::Brep, Option<solidcraft_smlib::history::Order>)> {
     number_smlib_copy(body, smlib_body(body)?)
 }
@@ -263,8 +268,9 @@ fn number_smlib_copy(body: &Body, brep: solidcraft_smlib::Brep) -> Result<(solid
     Ok((brep.try_clone().map_err(|e| crate::smlib_error("SMLib", e))?, numbering(record, &brep)))
 }
 
-/// The shared trusted import for an ordinary boolean, with its record numbering.
-/// [`solidcraft_smlib::Brep::boolean_tagged`] reads the operand to make the tagged copy it
+/// The shared trusted import for an ordinary boolean, or any operation run on a tagged copy,
+/// with its record numbering. [`solidcraft_smlib::Brep::boolean_tagged`] and
+/// [`solidcraft_smlib::Brep::tagged`] read the operand to make the tagged copy the operation
 /// consumes (solidcore#3359). An export or a failed-boolean check can edit its argument:
 /// run either on a disposable copy, including the numbering fallback for an incomplete import.
 pub(crate) fn smlib_operand_ordered(body: &Body) -> Result<(std::sync::Arc<solidcraft_smlib::Brep>, Option<solidcraft_smlib::history::Order>)> {

@@ -12,7 +12,9 @@ use serde::Deserialize;
 use serde_json::Value as Json;
 
 use super::GeneratorError;
-use super::code_template::{CharSet, Decl, Declared, FieldKind, MAX_CODE_CHARS, Params, Template, TemplateError, is_name, is_separator, match_any};
+use super::code_template::{
+    CharSet, Decl, Declared, FieldKind, MAX_CODE_CHARS, Params, Template, TemplateError, is_name, is_separator, match_any, normalize_code_prefix,
+};
 use super::csv_table::{MAX_TABLE_BYTES, Table};
 use super::script::{RefusalKind, Script, ScriptError};
 
@@ -461,6 +463,37 @@ impl Package {
 
     pub fn tables(&self) -> &BTreeMap<String, Table> {
         &self.tables
+    }
+
+    /// What every code of this package's templates starts with, for prefix lookup.
+    pub fn prefixes(&self) -> Vec<String> {
+        self.templates.iter().flat_map(|t| t.template.prefixes()).collect()
+    }
+
+    /// Whether `code` starts with any of this package's template prefixes (case- and
+    /// separator-insensitive). A template with no fixed prefix only matches codes it accepts.
+    pub fn matches_code_prefix(&self, code: &str) -> bool {
+        let trimmed = code.trim();
+        if trimmed.is_empty() || trimmed.chars().count() > MAX_CODE_CHARS {
+            return false;
+        }
+        let norm = normalize_code_prefix(trimmed);
+        if norm.is_empty() {
+            return false;
+        }
+        for t in &self.templates {
+            for prefix in t.template.all_prefixes() {
+                let p = normalize_code_prefix(&prefix);
+                if p.is_empty() {
+                    if t.template.match_code(trimmed).ok().flatten().is_some() {
+                        return true;
+                    }
+                } else if norm.starts_with(&p) {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     /// Read a code against the templates: which one fit, and its fields.

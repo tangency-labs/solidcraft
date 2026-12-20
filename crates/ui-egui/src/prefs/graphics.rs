@@ -79,6 +79,8 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 }
             });
+            let response = setting::adaptive_mesh_detail(app, ui).backing_on_hover_text(tr!(app, "prefs.graphics_page.adaptive_mesh_detail_help"));
+            crate::scenario::publish_target("prefs:adaptive_mesh_detail", response.rect);
         });
         ui_kit::settings_section(ui, "edges", tr!(app, "prefs.edges"), |ui| {
             ui.horizontal_wrapped(|ui| {
@@ -344,9 +346,6 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             });
         });
         ui_kit::settings_section(ui, "surfaces_edges", tr!(app, "prefs.graphics_page.surfaces_edges"), |ui| {
-            let response = ui_kit::checkbox(ui, tr!(app, "ui.cosmetic_thread_markings"), &mut app.preferences.cosmetic_threads)
-                .backing_on_hover_text(tr!(app, "ui.cosmetic_thread_markings_help"));
-            crate::scenario::publish_target("prefs:cosmetic_threads", response.rect);
             setting::sketch_halo(app, ui);
             let fade = setting::fade_other_component_sketches(app, ui).backing_on_hover_text(tr!(app, "prefs.fade_other_component_sketches_help"));
             crate::scenario::publish_target("prefs:fade_other_component_sketches", fade.rect);

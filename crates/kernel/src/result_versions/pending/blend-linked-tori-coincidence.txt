@@ -1,1 +1,0 @@
-blend: distinct analytic tori with matching second-order contact are not treated as coincident, and distinct proto vertices collapsed onto one operand vertex combine within existing tolerances (#32155)

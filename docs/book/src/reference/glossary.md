@@ -254,6 +254,23 @@ millimetres, so changing the view scale does not change that extension.
 - **Elsewhere:** center mark, centermark.
 - **For translators:** a mark printed on the drawing, not the mouse pointer.
 
+### circular symmetry
+
+A Form's repetition of equal sectors around an axis, so that an edit to one sector is copied
+turned to all the others.
+
+Each control's partner is the control one sector further around; a control on the axis is its own
+partner and moves only along the axis.
+
+- **In SolidCraft:** `form.prototype.make_circular` (`axis` or `line`, `sectors`, `keep`,
+  `sector_point`, `tolerance`) sets it up; `form.prototype.inspect` reports `symmetry_axis`; a
+  Form's saved `symmetry` carries `circular`.
+- **Don't use:** rotational pattern, circular pattern (Circular Pattern copies features),
+  radial mirror.
+- **Elsewhere:** radial symmetry, rotational symmetry.
+- **For translators:** not Circular Pattern, which makes copies; this keeps one Form's sectors
+  alike.
+
 ### component
 
 A named container of bodies, sketches, construction geometry and other components that can be
@@ -511,6 +528,23 @@ makes is a *group*.
 - **Elsewhere:** folder, node.
 - **For translators:** not a group and not a folder on disk.
 
+### frozen point
+
+A Form control point that edits of the Form's shape leave where it is.
+
+Freeze marks points, Unfreeze releases them. A drag, a soft selection or a projection holds them;
+an edit that would move or remove one is refused. Moving or scaling the whole Form takes them
+along, and so does a support that Match or a Form Surface follows.
+
+- **In SolidCraft:** `form.prototype.freeze` with `vertices`, `edges`, `faces`, `all` and
+  `freeze`; **Freeze**, **Unfreeze** and **Unfreeze all** in the Forms panel;
+  `form.prototype.inspect` and a Form's saved definition report the points as `frozen`.
+- **Don't use:** locked point, pinned point, fixed point (a Form Surface's rim is fixed by its
+  support).
+- **Elsewhere:** freeze, pin.
+- **For translators:** not a frozen (suppressed) feature or a frozen view; the point stays editable
+  by Unfreeze.
+
 ### gather radius
 
 Radius of the surface neighbourhood used to estimate illumination from nearby photon hits.
@@ -671,6 +705,36 @@ Each occurrence of a linked subassembly is a *rigid occurrence* or a *flexible o
 - **Elsewhere:** sub-assembly, nested assembly.
 - **For translators:** see *subassembly*; this entry is the linked kind.
 
+### Make circular
+
+A Form edit that pairs the control points through the cage layout, from one sector to the next
+around an axis, and makes every sector a turned copy of the kept one, then keeps the Form's
+*circular symmetry* about that axis.
+
+- **In SolidCraft:** `form.prototype.make_circular` with `axis` or `line`, `sectors`, `keep`,
+  `sector_point` and `tolerance`; `form.prototype.inspect` reports the axis as `symmetry_axis`;
+  a Form's saved `symmetry` carries `circular`.
+- **Don't use:** Circular Pattern (it copies bodies or features), revolve, radial mirror.
+- **Elsewhere:** radial symmetry, circular symmetry.
+- **For translators:** not Circular Pattern, which makes copies; this changes one Form so that
+  its sectors match.
+
+### manipulator
+
+The on-screen arrows and rings for moving and rotating selected geometry.
+
+- **In SolidCraft:** the **3D manipulator** option in **Move/Copy Sketch Entities**
+  (`sketch.move`) uses world axes.
+- **For translators:** a control for geometry.
+
+### manipulator anchor
+
+The point where the move arrows start and the rotation rings meet. **Move anchor**
+changes this point without changing the selected geometry or its preview.
+
+- **In SolidCraft:** `spatial.center` is the rotation centre in world coordinates
+  before applying the translation.
+- **For translators:** a control location. It does not add a sketch constraint.
 ### Make symmetric
 
 A Form edit that pairs the control points through the cage layout and mirrors one side onto the
@@ -693,6 +757,7 @@ One tooth left out, or one space filled, in a shaft spline, so that the hub goes
 - **Don't use:** key, keyway (for the odd tooth).
 - **Elsewhere:** master spline, indexing spline.
 - **For translators:** not a sketch spline, which is a curve through points.
+
 ### material
 
 The physical substance of a body, which sets its density and mechanical properties.
@@ -873,6 +938,17 @@ angle from vertical before 3D printing.
 - **For translators:** the tilt of a surface relative to the direction in which the printed part
   grows. A vertical wall is at 0° and a horizontal underside is at 90°.
 
+### parameter namespace
+
+A user parameter group whose name becomes a dot-separated prefix of its members' expression names.
+
+An ordinary parameter group only organizes rows in the Parameters table without changing how expressions refer to them; a parameter namespace opts in so its members are named by full dot path (for example `servo.width` or `servo.mounting.hole`), and child groups inherit the setting.
+
+- **In SolidCraft:** `parameters.group.create` (`namespace: true`), `parameters.group.rename`, `parameters.group.delete`, `parameters.group.assign`; the `user_parameter_groups` design-file key; **Use group name in expressions** in the Parameters dialog.
+- **Don't use:** parameter prefix group, dot folder, scoped parameter folder.
+- **Elsewhere:** parameter namespace, hierarchical parameters, scoped parameters.
+- **For translators:** a parameter group whose name is part of each member's formula identifier, distinct from an ordinary parameter group that only folds rows visually.
+
 ### part number
 
 A design property that holds the identifier an organisation gives a design.
@@ -957,6 +1033,20 @@ at Z = 0, with the centre of mass over the origin; the design itself does not mo
 - **Don't use:** bottom face, base face (both say where a face is now, not where it is printed).
 - **Elsewhere:** place on face, lay flat, bed face.
 - **For translators:** the face the part stands on while it prints, not the printer's bed.
+
+### Pull
+
+A Form edit that moves points of a Form onto a body, or to a set distance from it, and tells
+whether the Form between the points keeps that distance.
+
+- **In SolidCraft:** `form.prototype.pull` with `body`, `faces`, `vertices`, `points`, `offset`,
+  `direction`, `max_distance` and `clearance`; the `pull` of its reply and of a
+  `form.prototype.tool.preview` reply, whose `clearance` gives the `verdict`.
+- **Don't use:** snap, wrap, project (Flatten and Straighten project points onto a plane or a
+  line).
+- **Elsewhere:** pull, conform, shrink wrap, snap to surface.
+- **For translators:** not Press Pull, which moves faces of a body; this moves the points of one
+  Form onto another body.
 
 ### quantity
 
@@ -1074,6 +1164,17 @@ sketch. The sketches and slabs are ordinary features in one timeline folder.
   a section plane of Section Analysis, which only changes the view; "slabs" are the solid layers
   extruded between the planes.
 
+### sector
+
+One of the equal turns of a Form with circular symmetry: the part between one partner and the
+next around the axis.
+
+- **In SolidCraft:** `form.prototype.make_circular` `sectors` (2 to 64), keep `sector` with
+  `sector_point`; the symmetry row's **Circular** choice shows the sector count.
+- **Don't use:** segment (a Form's spans), slice, wedge.
+- **Elsewhere:** circular sector, repeat.
+- **For translators:** a geometric sector of a turn, not a business sector.
+
 ### settings profile
 
 A named set of input and interface preferences that can be switched, exported and imported as
@@ -1163,6 +1264,18 @@ buttons.
 - **For translators:** not the Toolbar › Icons only setting, which hides the labels of the large
   buttons, not Menus › Large icons (`ribbon_icon_grid`), which lays out a panel's drop-down,
   and not the interface scale.
+
+### Smooth, Even out
+
+Two Form edits that step points toward the average of their neighbours along the cage edges:
+Smooth takes the whole step, Even out only the part of it that lies along the cage.
+
+- **In SolidCraft:** `form.prototype.smooth` with `mode` (`smooth`, `even_out`), `strength`,
+  `iterations`, `weights` and `points`.
+- **Don't use:** relax; fair (Fair Surface smooths a CAD surface).
+- **Elsewhere:** relax, Laplacian smoothing; tangential smoothing, slide (Even out).
+- **For translators:** Smooth is the action here, not the soft selection falloff of the same
+  name; Even out spreads the points evenly and is not "flatten".
 
 ### standard part
 

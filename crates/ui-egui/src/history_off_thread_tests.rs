@@ -1548,6 +1548,148 @@ fn a_checkpoint_restored_by_an_agent_is_computed_ahead() {
     }
 }
 
+/// What an agent's `engine.batch` came to on the design [`len_driven`] makes, after a checkpoint
+/// the agent took earlier (`request` is given its id): the reply, without its times and the counts
+/// of features recomputed or taken from the cache, the volume, the design and the history, and
+/// how many features the window thread evaluated running it. `ahead`: the batch is computed ahead
+/// beside the window, and the window thread runs it once the evaluation cache has dropped all of
+/// that; otherwise it runs at once on the window thread.
+fn agent_batch(
+    ahead: bool,
+    request: impl Fn(u64) -> serde_json::Value,
+) -> (serde_json::Value, f64, std::sync::Arc<solidcraft_engine::doc::Document>, usize, usize) {
+    fn comparable(v: &mut serde_json::Value) {
+        match v {
+            serde_json::Value::Object(o) => {
+                o.retain(|k, v| k != "ms" && !k.ends_with("_ms") && !(matches!(k.as_str(), "recomputed" | "restored") && v.is_u64()));
+                o.values_mut().for_each(comparable);
+            }
+            serde_json::Value::Array(list) => list.iter_mut().for_each(comparable),
+            _ => {}
+        }
+    }
+    let (mut h, _tx) = len_driven();
+    h.app.preferences.agent_off_thread = ahead;
+    let checkpoint = h.app.run("edit.checkpoint", json!({})).unwrap()["checkpoint"].as_u64().unwrap();
+    let (req, reply) = crate::ControlRequest::new("engine.batch", request(checkpoint));
+    assert!(req.ticket.take());
+    let doc = h.app.session.doc.clone();
+    let left = h.app.offload_control_into(&h.ctx, req, crate::control_job::JobTarget::App);
+    let recomputed = if ahead {
+        assert!(left.is_none(), "the batch leaves the window thread");
+        assert!(std::sync::Arc::ptr_eq(&doc, &h.app.session.doc), "nothing applied while it computes");
+        h.app.wait_control_job_for_test();
+        // The evaluation cache dropped all the copy computed and the design before the batch: the
+        // window thread finds only what the copy kept.
+        *h.app.session.model.cache.lock().unwrap() = Default::default();
+        let recomputed = h.app.session.model.recomputed;
+        h.app.poll_control_jobs(&h.ctx);
+        h.app.session.model.recomputed - recomputed
+    } else {
+        h.app.run_control(&h.ctx, left.expect("runs at once"));
+        0
+    };
+    let mut r = reply.try_recv().expect("answered");
+    comparable(&mut r);
+    let v = volume(&mut h);
+    (r, v, h.app.session.doc.clone(), h.app.session.undo.len(), recomputed)
+}
+
+/// The volume of the design [`len_driven`] makes with `len` at `len` mm.
+fn len_driven_volume(len: f64) -> f64 {
+    len * 200.0 + 500.0 - std::f64::consts::PI * 4.0 * 15.0
+}
+
+/// #32460: a batch with `rollback` (the default) whose last step fails goes back to the checkpoint
+/// it took before its first step. That restore is computed ahead with the rest: the copy takes the
+/// same checkpoint and goes back to it when the step fails there, so the window thread finds the
+/// design before the batch evaluated and evaluates no feature. It evaluated the whole design again
+/// there, and froze for seconds on a large one. The reply, the design and the history are those of
+/// the batch run at once on the window thread.
+#[test]
+fn a_batch_rolled_back_after_a_failing_step_is_computed_ahead() {
+    let request = |_: u64| {
+        json!({"commands": [
+            {"command": "parameters.change", "params": {"name": "len", "expression": "80 mm"}},
+            {"command": "inspect.measure", "params": {}},
+            {"command": "solid.fillet", "params": {"edges": ["no-such-edge"], "radius": 2}},
+        ]})
+    };
+    let (beside, volume, doc, history, recomputed) = agent_batch(true, request);
+    assert_eq!(beside["ok"], true, "{beside}");
+    assert_eq!(beside["result"]["failed"]["index"], 2, "{beside}");
+    assert_eq!(beside["result"]["rolled_back"], true, "{beside}");
+    assert!((volume - len_driven_volume(60.0)).abs() < 1.0, "the design before the batch: {volume}");
+    assert_eq!(recomputed, 0, "the window thread evaluated no feature");
+    let (here, _, twin, twin_history, _) = agent_batch(false, request);
+    assert_eq!(beside, here, "the same reply");
+    assert!(*doc == *twin, "the same design");
+    assert_eq!(history, twin_history, "the same history");
+}
+
+/// #32460: a batch that takes a checkpoint in a step and goes back to it in a later step has that
+/// restore, and every step after it, computed ahead: the copy takes the batch's own checkpoint
+/// first, then the step's, so the step's gets the id it gets on the window, and the restore finds
+/// it there. The restore failed on the copy, which ended what it computed ahead, and the window
+/// thread evaluated the whole design again for the restore and for each step after it. The reply,
+/// the design and the history are those of the batch run at once on the window thread.
+#[test]
+fn a_checkpoint_taken_and_restored_in_one_batch_is_computed_ahead() {
+    // The batch's own checkpoint (`rollback`) comes after the agent's, then its step's.
+    let request = |earlier: u64| {
+        let len = |expression: &str| json!({"command": "parameters.change", "params": {"name": "len", "expression": expression}});
+        json!({"commands": [
+            {"command": "edit.checkpoint", "params": {}},
+            len("80 mm"),
+            {"command": "inspect.measure", "params": {}},
+            {"command": "edit.restore_checkpoint", "params": {"checkpoint": earlier + 2}},
+            len("70 mm"),
+        ]})
+    };
+    let (beside, volume, doc, history, recomputed) = agent_batch(true, request);
+    assert_eq!(beside["ok"], true, "{beside}");
+    assert_eq!(beside["result"]["completed"], 5, "{beside}");
+    assert_eq!(beside["result"]["results"][3]["restored"], true, "{beside}");
+    assert!((volume - len_driven_volume(70.0)).abs() < 1.0, "the last change on the design at the checkpoint: {volume}");
+    assert_eq!(recomputed, 0, "the window thread evaluated no feature");
+    let (here, _, twin, twin_history, _) = agent_batch(false, request);
+    assert_eq!(beside, here, "the same reply");
+    assert!(*doc == *twin, "the same design");
+    assert_eq!(history, twin_history, "the same history");
+}
+
+/// #32460: a batch that starts with readings answered on a copy of their own, a checkpoint taken
+/// among them, then goes back to that checkpoint in a later step has the restore computed ahead
+/// too: the copy that computes the steps after the readings takes a checkpoint for each one they
+/// took, so the restore finds it there. That copy only moved its next checkpoint id past them: the
+/// restore failed on it, which ended what it computed ahead, and the window thread evaluated the
+/// steps after it. The reply, the design and the history are those of the batch run at once on the
+/// window thread.
+#[test]
+fn a_checkpoint_taken_among_the_first_readings_and_restored_is_computed_ahead() {
+    // The batch's own checkpoint (`rollback`) comes after the agent's, then its step's.
+    let request = |earlier: u64| {
+        let len = |expression: &str| json!({"command": "parameters.change", "params": {"name": "len", "expression": expression}});
+        json!({"commands": [
+            {"command": "inspect.clearance", "params": {}},
+            {"command": "edit.checkpoint", "params": {}},
+            len("80 mm"),
+            {"command": "edit.restore_checkpoint", "params": {"checkpoint": earlier + 2}},
+            len("70 mm"),
+        ]})
+    };
+    let (beside, volume, doc, history, recomputed) = agent_batch(true, request);
+    assert_eq!(beside["ok"], true, "{beside}");
+    assert_eq!(beside["result"]["completed"], 5, "{beside}");
+    assert_eq!(beside["result"]["results"][3]["restored"], true, "{beside}");
+    assert!((volume - len_driven_volume(70.0)).abs() < 1.0, "the last change on the design at the checkpoint: {volume}");
+    assert_eq!(recomputed, 0, "the window thread evaluated no feature");
+    let (here, _, twin, twin_history, _) = agent_batch(false, request);
+    assert_eq!(beside, here, "the same reply");
+    assert!(*doc == *twin, "the same design");
+    assert_eq!(history, twin_history, "the same history");
+}
+
 fn feature_ids(h: &Harness) -> Vec<u64> {
     h.app.session.doc.features.iter().map(|f| f.id).collect()
 }
@@ -1946,6 +2088,33 @@ fn design_notifications_retry_a_failed_worker_spawn_after_the_interval() {
     assert!(app.plugins.events.take_due(0.209).is_none());
     assert_eq!(app.plugins.events.take_due(0.211), Some(Some(token)));
     assert!(app.plugins.events.take_due(1.0).is_none(), "the failed spawn retains one invalidation");
+}
+
+/// The web has no worker threads: the notification runs on the window's frame and is delivered,
+/// rather than failing to spawn and retrying every tenth of a second, which kept the window
+/// repainting at rest.
+#[test]
+fn design_notifications_without_threads_are_delivered_and_come_to_rest() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let ctx = egui::Context::default();
+    crate::plugin_events::observe(&mut app);
+    let token = app.session.design_token();
+    app.now = 0.11;
+    crate::plugin_events::tick_on(&mut app, &ctx, false);
+    assert!(app.plugins.events.take_due(0.11).is_none(), "the notification left the queue");
+    app.now = 0.12;
+    crate::plugin_events::tick_on(&mut app, &ctx, false);
+    assert!(app.plugins.events.take_due(10.0).is_none(), "the answer was taken, nothing to retry");
+    for step in 1..=20 {
+        app.now = 0.12 + f64::from(step) * 0.05;
+        crate::plugin_events::tick_on(&mut app, &ctx, false);
+        assert!(app.plugins.events.take_due(10.0).is_none(), "nothing comes due again at rest ({step})");
+    }
+    assert_eq!(app.session.design_token(), token);
+    app.run("document.metadata.set", json!({"key":"description","value":"An edit"})).unwrap();
+    app.now = 2.0;
+    crate::plugin_events::observe(&mut app);
+    assert_eq!(app.plugins.events.take_due(2.11), Some(Some(app.session.design_token())), "a later edit still notifies");
 }
 
 #[test]
@@ -3395,4 +3564,24 @@ fn listener_panel_adoption_budgets_the_panels_still_open_at_completion() {
     result.panels = before.clone();
     let candidate = crate::plugin_events::panel_candidate(&h.app, &result, &remaining).unwrap();
     assert_eq!(candidate.plugin_state.panels, before);
+}
+
+/// An agent's `timeline.compute_all` builds the design again from nothing beside the window, and
+/// the run on the window thread takes what that rebuild made: it builds nothing again (the whole
+/// rebuild ran on the window, frozen for seconds, minutes on a large assembly).
+#[test]
+fn compute_all_is_built_beside_the_window_and_not_again_on_it() {
+    let mut direct = block_boss_hole();
+    let want = direct.app.run("timeline.compute_all", json!({})).unwrap();
+    let (mut h, tx) = agent_harness();
+    h.frames(2);
+    let rebuild = ask(&tx, "engine.execute", json!({"command": "timeline.compute_all", "params": {}}));
+    let r = reply_to(&mut h, &rebuild);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(h.app.session.model.recomputed, 0, "nothing built again on the window thread");
+    for key in ["features", "errors"] {
+        assert_eq!(r["result"][key], want[key], "{key}: {r}");
+    }
+    assert_eq!(want["features"], 3, "{want}");
+    assert!((volume(&mut h) - volume(&mut direct)).abs() < 1e-6, "the same design");
 }

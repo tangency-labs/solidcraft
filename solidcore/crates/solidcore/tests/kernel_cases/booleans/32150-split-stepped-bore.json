@@ -1,0 +1,61 @@
+{
+  "area": "booleans",
+  "bodies": {
+    "b0": {
+      "keeping_splines": false,
+      "trusted": true
+    },
+    "b1": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b0",
+        "b1"
+      ],
+      "op": "split_body_by_sheet",
+      "outputs": [
+        "b2",
+        "b3"
+      ],
+      "params": {
+        "face": 0
+      }
+    }
+  ],
+  "case": "32150-split-stepped-bore",
+  "expected": {
+    "body_count": 2,
+    "edges": 22,
+    "faces": 12,
+    "method": "The ring has three faces (annulus, cone, cylinder), three circles and two seams. The block has six outer faces, three bore faces, twelve outer edges, three circles and two seams. Each circle contributes one vertex besides the eight box corners. A 60 mm cube less bores of radii 16 and 7 and depths 20 and 30 has volume 216000 − 6590π mm³. The piece inside the cone has volume 10π(16² + 16 × 7 + 7²) − 30π × 7² = 2700π mm³. The remaining piece has volume 216000 − 9290π mm³.",
+    "source": "analytic",
+    "tolerance": {
+      "rel": 1e-09
+    },
+    "vertices": 14,
+    "volume_mm3": 195296.90441284326
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "32150-split-stepped-bore.bodies.json.gz",
+  "result": [
+    {
+      "body": "Back",
+      "made": "b2"
+    },
+    {
+      "body": "Front",
+      "made": "b3"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#32150"
+  ],
+  "ungraded": [],
+  "what": "Split a stepped bore with a conical sheet joining its two inside rims. A 60 mm cube less bores of radii 16 and 7 and depths 20 and 30 has volume 216000 − 6590π mm³. The piece inside the cone has volume 10π(16² + 16 × 7 + 7²) − 30π × 7² = 2700π mm³. The remaining piece has volume 216000 − 9290π mm³.",
+  "why_not": []
+}

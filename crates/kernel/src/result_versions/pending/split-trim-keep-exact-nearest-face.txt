@@ -1,1 +1,0 @@
-split: a trim keeping the piece a point picks finds the face nearest the point by its exact distance to every face, however far the point, not by the corners of the nearest display triangles (#31078)

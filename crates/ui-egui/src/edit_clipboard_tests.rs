@@ -2,6 +2,7 @@
 
 use cad_values::Vec2;
 use serde_json::{Value, json};
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{
     Sel,
@@ -58,6 +59,38 @@ fn clipboard_frame(h: &mut Harness, ctx: &egui::Context, events: Vec<egui::Event
     })
     .textures_delta
     .clear();
+}
+
+/// Text highlighted in a menu or panel label is copied as text; the model is not copied (#32953).
+#[test]
+fn ctrl_c_with_label_text_highlighted_copies_the_text_not_the_sketch_selection() {
+    let (mut h, _) = rectangle();
+    let ctx = egui::Context::default();
+    let at = |x: f32| egui::pos2(x, 5.0);
+    let button = |x: f32, pressed: bool| egui::Event::PointerButton {
+        pos: at(x),
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: egui::Modifiers::NONE,
+    };
+    let frame = |ctx: &egui::Context, h: &mut Harness, events: Vec<egui::Event>| {
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            ui.add(egui::Label::new("Highlighted text").selectable(true));
+            let _ = super::handle(&mut h.app, ui.ctx());
+        });
+        output.textures_delta.clear();
+        output.platform_output.commands
+    };
+    frame(&ctx, &mut h, vec![]);
+    frame(&ctx, &mut h, vec![egui::Event::PointerMoved(at(1.0)), button(1.0, true)]);
+    frame(&ctx, &mut h, vec![egui::Event::PointerMoved(at(80.0))]);
+    frame(&ctx, &mut h, vec![button(80.0, false)]);
+    assert!(ctx.plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection(), "the label text is highlighted");
+    let commands = frame(&ctx, &mut h, vec![egui::Event::Copy]);
+    assert!(h.app.session.sketch_clipboard.is_none(), "copying highlighted text must not copy the sketch selection");
+    let copied: Vec<&str> =
+        commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(text) = c { Some(text.as_str()) } else { None }).collect();
+    assert!(copied.iter().any(|text| !text.is_empty()), "egui copies the highlighted text: {commands:?}");
 }
 
 fn middle_button(pressed: bool) -> egui::Event {
@@ -302,7 +335,7 @@ fn copied_sketch_survives_source_close_and_pastes_from_a_sketch_group_menu() {
     crate::documents::close(&mut h.app, 0, true);
     assert!(super::can_paste(&h.app) && super::pasting_features(&h.app));
     assert!(!super::pasting_bodies(&h.app) && !super::pasting_components(&h.app));
-    let group = h.app.run("browser.group", json!({"folder":"sketches","name":"Copied"})).unwrap()["group"].as_u64().unwrap();
+    let group = ObjectId::from_json(&h.app.run("browser.group", json!({"folder":"sketches","name":"Copied"})).unwrap()["group"]).unwrap();
     let item = items(&h.app, &Target::Group { id: group, scope: "c0".into() }).into_iter().find(|i| i.id == "ui.paste").unwrap();
     assert!(item.enabled);
     run_item(&mut h.app, &item, egui::Pos2::ZERO);
@@ -953,14 +986,14 @@ fn pasting_on_a_group_puts_the_copy_in_it() {
     app.run("sketch.create", json!({"plane": "XY", "name": "S"})).unwrap();
     app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
     app.run("sketch.finish", json!({})).unwrap();
-    let bodies = app.run("browser.group", json!({"folder": "bodies", "name": "Kept"})).unwrap()["group"].as_u64().unwrap();
-    let sketches = app.run("browser.group", json!({"folder": "sketches", "name": "Drawn"})).unwrap()["group"].as_u64().unwrap();
-    let paste_on = |app: &mut crate::SolveApp, group: u64| {
+    let bodies = ObjectId::from_json(&app.run("browser.group", json!({"folder": "bodies", "name": "Kept"})).unwrap()["group"]).unwrap();
+    let sketches = ObjectId::from_json(&app.run("browser.group", json!({"folder": "sketches", "name": "Drawn"})).unwrap()["group"]).unwrap();
+    let paste_on = |app: &mut crate::SolveApp, group: ObjectId| {
         let item = items(app, &Target::Group { id: group, scope: "c0".into() }).into_iter().find(|i| i.id == "ui.paste").unwrap();
         assert!(item.enabled);
         run_item(app, &item, egui::Pos2::ZERO);
     };
-    let holds = |app: &crate::SolveApp, group: u64, key: &str| app.session.doc.browser_groups.iter().any(|g| g.id == group && g.has_item(key));
+    let holds = |app: &crate::SolveApp, group: ObjectId, key: &str| app.session.doc.browser_groups.iter().any(|g| g.id == group && g.has_item(key));
     select(&mut app, json!({"type": "body", "name": "Cube"}));
     assert!(super::copy(&mut app));
     paste_on(&mut app, bodies);

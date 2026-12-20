@@ -83,6 +83,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::geom_utility::p2::ContinuityType;
 use crate::geom::global_solver::SolverOperation;
 use crate::geom::object::ObjectRef;
+use crate::geom::point_set::{PointContainment, PointSequence};
 use crate::geom::solution_array::{SolutionArray, SolutionType, SortKey};
 use crate::geom::tol::{self, SmallTopoType};
 use crate::intersect::point_class::{PointClassType, PointClassification};
@@ -93,6 +94,7 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::face::p1 as qf1;
+use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p3::{self, DeleteFaceOptions};
@@ -106,7 +108,7 @@ use crate::topology::topology_traverser::Marks;
 use crate::topology::trimming_tools::curve_loops::{
     CurveIntersections, CurveKey, CurveLoops, IsoXSectSegment, LoopObject, StoreDomains,
 };
-use crate::topology::trimming_tools::find_outer_loops;
+use crate::topology::trimming_tools::{find_outer_loops, loop_polygon};
 use crate::topology::vertex;
 use crate::topology::{Brep, EdgeId, FaceId, LoopId, RegionId, ShellId, VertexId};
 
@@ -416,13 +418,41 @@ pub fn create_faces_from_surface(
     continuity: ContinuityType,
     fenv: &mut FaceBuildEnv<'_, '_>,
 ) -> Result<Vec<FaceId>> {
+    create_faces_from_surface_within(k, b, surface, uv_domain, continuity, None, &[], fenv)
+}
+
+/// Not upstream: [`create_faces_from_surface`] with, for `Some(angle_deg)`, the surface's
+/// tangent directions at the given section `vertices` in V taken as one only where they
+/// differ by no more than `angle_deg` degrees. Other knots retain the ordinary continuity
+/// rule, including every knot in U (across sections).
+///
+/// # Errors
+///
+/// Those of [`create_faces_from_surface`].
+pub fn create_faces_from_surface_within(
+    k: &mut Kernel,
+    b: &mut Brep,
+    surface: Option<Surface>,
+    uv_domain: &Extent2d,
+    continuity: ContinuityType,
+    angle_deg: Option<f64>,
+    vertices: &[f64],
+    fenv: &mut FaceBuildEnv<'_, '_>,
+) -> Result<Vec<FaceId>> {
     let _ = uv_domain; // SM_REF1(crUVDomain)
     let surface = surface.ok_or_else(|| failure(TopologyFailure::NoSurfaceGiven))?;
     let mut new_faces = Vec::new();
 
     with_editing(b, |b| {
         // find surface knots where continuity is less than or equal to the given one
-        let (u_knots, v_knots) = surface.find_knots_by_max_continuity(k, continuity, false)?;
+        let (u_knots, mut v_knots) = surface.find_knots_by_max_continuity(k, continuity, false)?;
+        if !vertices.is_empty() {
+            let (_, corners) =
+                surface.find_knots_by_max_continuity_within(k, continuity, false, angle_deg)?;
+            v_knots.extend(corners.into_iter().filter(|v| vertices.contains(v)));
+            v_knots.sort_by(f64::total_cmp);
+            v_knots.dedup();
+        }
 
         let mut splitted: Vec<Surface> = Vec::new();
         if u_knots.is_empty() {
@@ -964,12 +994,15 @@ pub fn create_faces_with_curves(
 /// where the crease iso curves cross them and the crossing iso curve segments are
 /// inserted into the loops, each loop is assigned to the sub-patch containing it, and
 /// one face is made per outer loop group of each sub-patch (failures skipped). With
-/// UV curves the loops are in UV and the iso curves are UV lines.
+/// UV curves the loops are in UV and the iso curves are UV lines. In the split case each
+/// vertex loop point goes to the first face made on the piece it lies on
+/// ([`loop_points_by_piece`]; upstream: to the first face made, solidcraft#31818).
 ///
 /// # Errors
 ///
 /// Those of `FindKnotsByMaxContinuity`; in the split case `SM_ERR_INVALID_INPUT`
-/// without curves, those of `SplitAt`; else those of `MakeFaceWithCurves`;
+/// without curves, those of `SplitAt`, [`TopologyFailure::LoopPointOffSurface`] for a
+/// vertex loop point on no piece with a loop; else those of `MakeFaceWithCurves`;
 /// [`SolidError::InvalidInput`] (see the module docs); [`SolidError::Unported`].
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)] // one upstream routine
 pub fn make_faces_with_curves(
@@ -1401,8 +1434,14 @@ pub fn make_faces_with_curves(
     // For each sub-patch: collect its loops, find its outer loop groups and make a face
     // per group.
     let mut surface_uses: Vec<usize> = vec![0; num_sub_patches];
-    let mut loop_points = loop_points; // passed in on the first call only
+    let mut points_of =
+        loop_points_by_piece(k, &sub_patches, &which_sub_patch, &loop_points, zone_tol)?;
     for (ii, sub_patch) in sub_patches.iter().enumerate() {
+        // this piece's vertex loop points
+        let piece_points = points_of
+            .get_mut(ii)
+            .map(std::mem::take)
+            .unwrap_or_default();
         let mut patch_loops = CurveLoops::new();
         for (jj, &w) in which_sub_patch.iter().enumerate() {
             if w == ii {
@@ -1433,12 +1472,23 @@ pub fn make_faces_with_curves(
             &mut norm,
             zone_tol,
         )?;
+        let points_by_group = loop_points_by_group(
+            k,
+            &store,
+            &ordered,
+            &patch_loops,
+            &outer_loop_counts,
+            piece_points,
+            norm,
+            curve_dim == 2,
+            zone_tol,
+        )?;
         patch_loops.curves = ordered.into_iter().map(CurveKey).collect();
 
         // Create a Face for each outer loop group.
         let mut group = CurveLoops::new();
         let mut group_start = 0usize;
-        for &num_in_group in &outer_loop_counts {
+        for (&num_in_group, loop_points) in outer_loop_counts.iter().zip(points_by_group) {
             group.reset();
             for kk in 0..num_in_group {
                 group.append_loop(&patch_loops, group_start + kk)?;
@@ -1540,15 +1590,242 @@ pub fn make_faces_with_curves(
                     }
                 }
                 Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                // a face that was to hold a vertex loop's point is not left out, which would
+                // lose the point with no word of it (#31818)
+                Err(e) if !loop_points.is_empty() => return Err(e),
                 Err(_) => {}
             }
-
-            // sLoopPoints only used on the 1st pass
-            loop_points.clear();
         }
     }
     let _ = surface_uses; // (unused sub-patches are dropped)
     Ok(out)
+}
+
+/// A vertex loop's point and its parameters on the piece of the surface it lies on.
+#[derive(Debug, Clone, Copy)]
+struct LoopPoint {
+    at: Point3,
+    uv: Point2,
+}
+
+/// (not upstream, solidcraft#31818) The vertex loop points `points` of a creased surface split
+/// into `pieces`, each given to the first piece it lies on (dropped onto it within `zone_tol`)
+/// among those a loop was assigned to (`which_piece`, a loop's piece by index), so it becomes
+/// a vertex loop of a face on that piece. Upstream gives them all to the first face made,
+/// whichever piece they lie on, and a point on a later piece becomes a vertex loop of a face
+/// whose surface does not reach it. A point on the crease lies on both pieces and goes to the
+/// first.
+///
+/// # Errors
+///
+/// [`TopologyFailure::LoopPointOffSurface`] for a point on none of those pieces; those of
+/// the pieces' domains and of the drops.
+fn loop_points_by_piece(
+    k: &Kernel,
+    pieces: &[Surface],
+    which_piece: &[usize],
+    points: &[Point3],
+    zone_tol: f64,
+) -> Result<Vec<Vec<LoopPoint>>> {
+    let mut by_piece: Vec<Vec<LoopPoint>> = vec![Vec::new(); pieces.len()];
+    for &p in points {
+        let mut nearest = f64::INFINITY;
+        let mut on = None;
+        for (ii, piece) in pieces.iter().enumerate() {
+            // a piece no loop was given makes no face to hold the point
+            if !which_piece.contains(&ii) {
+                continue;
+            }
+            let domain = piece.natural_uv_domain_with_nurb(k)?;
+            let dropped =
+                piece.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
+            if dropped.gap <= zone_tol {
+                on = Some((ii, dropped.result_uv));
+                break;
+            }
+            nearest = nearest.min(dropped.gap);
+        }
+        let Some((held, uv)) = on.and_then(|(ii, uv)| Some((by_piece.get_mut(ii)?, uv))) else {
+            return Err(failure(TopologyFailure::LoopPointOffSurface {
+                at: [p.x, p.y, p.z],
+                gap: nearest,
+            }));
+        };
+        held.push(LoopPoint { at: p, uv });
+    }
+    Ok(by_piece)
+}
+
+/// (not upstream, solidcraft#31818) The vertex loop points `points` of one piece, each given
+/// to the group whose outer loop it lies in ([`loop_polygon_about`] the point). `curves` and
+/// `loops` are [`find_outer_loops`]'s output, `group_counts` the loops in each group, `norm`
+/// the plane's normal and `in_uv` whether the curves are parameter curves. With one group,
+/// and for a point in no outer loop, the first group takes it, as upstream's first face does.
+///
+/// # Errors
+///
+/// Those of the polygons and the containment tests.
+#[allow(clippy::too_many_arguments)]
+fn loop_points_by_group(
+    k: &Kernel,
+    store: &[Curve],
+    curves: &[usize],
+    loops: &CurveLoops,
+    group_counts: &[usize],
+    points: Vec<LoopPoint>,
+    norm: Vec3,
+    in_uv: bool,
+    tol: f64,
+) -> Result<Vec<Vec<Point3>>> {
+    let mut by_group: Vec<Vec<Point3>> = vec![Vec::new(); group_counts.len()];
+    if points.is_empty() {
+        return Ok(by_group);
+    }
+    if group_counts.len() < 2 {
+        if let Some(first) = by_group.first_mut() {
+            first.extend(points.iter().map(|p| p.at));
+        }
+        return Ok(by_group);
+    }
+    // each group's outer loop, the first of its loops
+    let mut outer_loops: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut counts = loops.loop_counts.iter();
+    let mut start = 0usize;
+    for &n in group_counts {
+        let outer = start;
+        let mut outer_end = start;
+        for (ll, &count) in counts.by_ref().take(n).enumerate() {
+            start += count;
+            if ll == 0 {
+                outer_end = start;
+            }
+        }
+        outer_loops.push(outer..outer_end);
+    }
+    for p in points {
+        let at = if in_uv {
+            Point3::new(p.uv.x, p.uv.y, 0.0)
+        } else {
+            p.at
+        };
+        let mut holder = 0usize;
+        for (ii, outer) in outer_loops.iter().enumerate() {
+            // the loop seen along the normal, in the plane through the point: a curved
+            // piece's point may stand outside its loop's box
+            let flat = loop_polygon_about(
+                k,
+                store,
+                curves,
+                &loops.orients,
+                outer.clone(),
+                (at, norm),
+                in_uv,
+                tol,
+            )?
+            .into_iter()
+            .map(|q| q - norm * (q - at).dot(norm))
+            .collect();
+            let mut polygon = PointSequence::new(flat, tol, true, Some(&mut norm.clone()));
+            if polygon.point_containment(at)? != PointContainment::Outside {
+                holder = ii;
+                break;
+            }
+        }
+        if let Some(held) = by_group.get_mut(holder) {
+            held.push(p.at);
+        }
+    }
+    Ok(by_group)
+}
+
+/// (not upstream, solidcraft#31818) The closed polygon of a loop (as [`loop_polygon`] takes
+/// it) that stands on the same side of the point `at`, seen along `norm`, as the loop itself:
+/// a chord stands for a piece of a curve only where the box of the piece's hull does not hold
+/// the point, so curve and chord pass it alike. A piece whose box holds it is halved, until
+/// the box is within `tol`: the point is on the loop then, as its polygon finds. (The chords
+/// of [`loop_polygon`] turn by up to 15 degrees; a point between one and its arc was taken to
+/// be on the other side of the loop.) A curve whose hull is not certain keeps those chords.
+///
+/// # Errors
+///
+/// Those of [`loop_polygon`] and of a parameter curve's copy.
+#[allow(clippy::too_many_arguments)]
+fn loop_polygon_about(
+    k: &Kernel,
+    store: &[Curve],
+    curves: &[usize],
+    orients: &[OrientType],
+    span: std::ops::Range<usize>,
+    (at, norm): (Point3, Vec3),
+    in_uv: bool,
+    tol: f64,
+) -> Result<Vec<Point3>> {
+    // two directions across the normal
+    let across = if norm.x.abs() < 0.5 { Vec3::X } else { Vec3::Y };
+    let e1 = norm.cross(across).unitize_or_z();
+    let e2 = norm.cross(e1).unitize_or_z();
+    let mut polygon = Vec::new();
+    for jj in span {
+        let curve = store
+            .get(*self::at(curves, jj)?)
+            .ok_or_else(|| invalid("curve store"))?;
+        let copy = if in_uv {
+            // (a 2D curve has no hull points)
+            p1::uv_copy_3d(curve)?
+        } else {
+            Some(curve.clone())
+        };
+        let Some(mut points) = copy.and_then(|c| chords_about(&c, at, [e1, e2], tol)) else {
+            polygon.extend(loop_polygon(k, store, curves, orients, jj..jj + 1)?);
+            continue;
+        };
+        if *self::at(orients, jj)? == OrientType::Opposite {
+            points.reverse();
+        }
+        polygon.extend(points);
+    }
+    Ok(polygon)
+}
+
+/// The ends of the chords of [`loop_polygon_about`] for one 3D curve, along its parameter;
+/// `axes` are two unit vectors across the direction the point is seen along. `None` where a
+/// piece's hull is not certain.
+fn chords_about(curve: &Curve, at: Point3, axes: [Vec3; 2], tol: f64) -> Option<Vec<Point3>> {
+    let whole = curve.natural_interval();
+    let mut ends = Vec::new();
+    // the pieces still to read, the next one last
+    let mut pending = vec![(whole.min(), whole.max())];
+    while let Some((p, q)) = pending.pop() {
+        let hull = curve.piece_hull_points(&Extent1d::from_min_max(p, q))?;
+        let mut holds = true;
+        let mut size = 0.0_f64;
+        for axis in axes {
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for &(point, error) in &hull {
+                let x = (point - at).dot(axis);
+                // (a unit axis takes at most sqrt 3 times the error of each coordinate)
+                lo = lo.min(x - 2.0 * error);
+                hi = hi.max(x + 2.0 * error);
+            }
+            if !(lo.is_finite() && hi.is_finite()) {
+                return None;
+            }
+            holds &= lo <= 0.0 && hi >= 0.0;
+            size = size.max(hi - lo);
+        }
+        let m = 0.5 * (p + q);
+        // (a box of sides `tol / 2` round the point has its piece's ends within `tol` of it)
+        if holds && size > 0.5 * tol && p < m && m < q {
+            pending.push((m, q));
+            pending.push((p, m));
+            continue;
+        }
+        if ends.is_empty() {
+            ends.push(hull.first()?.0);
+        }
+        ends.push(hull.last()?.0);
+    }
+    Some(ends)
 }
 
 /// Each curve of `input` its loop runs reversed ([`OrientType::Opposite`]) turned into a
@@ -1921,6 +2198,332 @@ mod tests {
             }
             let sound = crate::topology::brep::validation::soundness(&mut k, &mut b).unwrap();
             assert!(sound.check.is_valid(), "{name}: {:?}", sound.check);
+        }
+    }
+
+    /// A biquadratic patch over the unit square with these knots.
+    fn creased_surface(u_knots: &[f64], v_knots: &[f64]) -> Surface {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as NlSurface;
+        let (nu, nv) = (u_knots.len() - 3, v_knots.len() - 3);
+        let net: Vec<Vec<CPoint>> = (0..nu)
+            .map(|i| {
+                (0..nv)
+                    .map(|j| {
+                        let h = 0.1 * ((i * 7 + j * 3) % 5) as f64 - 0.2;
+                        let (u, v) = (i as f64 / (nu - 1) as f64, j as f64 / (nv - 1) as f64);
+                        CPoint::new(u, v, h, NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let nl = NlSurface::new(net, 2, 2, u_knots.to_vec(), v_knots.to_vec()).unwrap();
+        Surface::from(BSplineSurface::from_nurb(nl, false))
+    }
+
+    /// The four sides of the box from `lo` to `hi` in UV, counterclockwise.
+    fn box_sides(lo: [f64; 2], hi: [f64; 2]) -> Vec<Curve> {
+        let corners = [lo, [hi[0], lo[1]], hi, [lo[0], hi[1]]];
+        (0..4)
+            .map(|i| {
+                let (a, b) = (corners[i], corners[(i + 1) % 4]);
+                Curve::from(Line::from_points(
+                    Point3::new(a[0], a[1], 0.0),
+                    Point3::new(b[0], b[1], 0.0),
+                    2,
+                ))
+            })
+            .collect()
+    }
+
+    /// solidcraft#31818: a vertex loop point between a curved side and the chords that side is
+    /// classified by. Two loops on one piece of a surface creased in U, the point in the second
+    /// loop and on the first one's side of a chord, and a point as near its arc on the other
+    /// side.
+    ///
+    /// The round loop is four quarter arcs about (0.25, 0.75), radius 0.1, beside a box: chords
+    /// of 15 degrees or less leave the point outside, in neither loop, and the first loop's face
+    /// took it. The bitten loop is a box with a half circle of radius 0.1 about (0.25, 0.3) taken
+    /// out of its top side, the second loop the half disk of radius 0.0998 in the bite: the
+    /// bite's chords cut across the half disk, whose point the first loop took.
+    #[test]
+    fn a_vertex_loop_point_beside_an_arc_goes_to_the_loop_it_lies_in() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        let k = Kernel::default();
+        let arc = |center: [f64; 2], radius: f64, from: f64, to: f64| {
+            let mut c = Curve::from(
+                Ellipse::new_circle(
+                    &k,
+                    Point3::new(center[0], center[1], 0.0),
+                    Vec3::X,
+                    Vec3::Y,
+                    Extent1d::from_min_max(from, to),
+                    radius,
+                    &EllipseOptions::default(),
+                )
+                .unwrap(),
+            );
+            c.convert_to_2d(&k).unwrap();
+            c
+        };
+        let side = |a: [f64; 2], b: [f64; 2]| {
+            let at = |p: [f64; 2]| Point3::new(p[0], p[1], 0.0);
+            Curve::from(Line::from_points(at(a), at(b), 2))
+        };
+        let round: Vec<Curve> = [0.0, 90.0, 180.0, 270.0]
+            .map(|d| arc([0.25, 0.75], 0.1, d, d + 90.0))
+            .into();
+        // (the bite is run clockwise: its arcs reversed)
+        let bite = [0.25, 0.3];
+        let bitten = vec![
+            side([0.1, 0.1], [0.4, 0.1]),
+            side([0.4, 0.1], [0.4, 0.3]),
+            side([0.4, 0.3], [0.35, 0.3]),
+            arc(bite, 0.1, 270.0, 360.0),
+            arc(bite, 0.1, 180.0, 270.0),
+            side([0.15, 0.3], [0.1, 0.3]),
+            side([0.1, 0.3], [0.1, 0.1]),
+        ];
+        let mut bitten_ways = vec![OrientType::Same; 7];
+        bitten_ways[3] = OrientType::Opposite;
+        bitten_ways[4] = OrientType::Opposite;
+        let r = 0.0998;
+        // (as many curves as the bitten loop: a piece's later faces are counted with its first
+        // loops' counts, the upstream bug of the module docs)
+        let half_disk = vec![
+            arc(bite, r, 180.0, 225.0),
+            arc(bite, r, 225.0, 270.0),
+            arc(bite, r, 270.0, 315.0),
+            arc(bite, r, 315.0, 360.0),
+            side([0.25 + r, 0.3], [0.3, 0.3]),
+            side([0.3, 0.3], [0.2, 0.3]),
+            side([0.2, 0.3], [0.25 - r, 0.3]),
+        ];
+        let boxed = box_sides([0.1, 0.1], [0.4, 0.4]);
+        let same = |n: usize| vec![OrientType::Same; n];
+        // (the loops, their curves and ways, the arcs' centre, a corner of the second loop)
+        let cases = [
+            (
+                "round",
+                vec![4, 4],
+                [boxed, round].concat(),
+                same(8),
+                [0.25, 0.75],
+                [0.35, 0.75],
+            ),
+            (
+                "bitten",
+                vec![7, 7],
+                [bitten, half_disk].concat(),
+                [bitten_ways, same(7)].concat(),
+                bite,
+                [0.25 + r, 0.3],
+            ),
+        ];
+        let plain = [0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0];
+        let creased = [0.0, 0.0, 0.0, 0.25, 0.5, 0.5, 0.75, 1.0, 1.0, 1.0];
+        let mut wrong = Vec::new();
+        for (name, loops, uv_curves, orientations, centre, corner) in cases {
+            // directions from the centre in steps of 1/48 turn over the lower right quarter,
+            // so on and between the chords' ends, the point 0.0003 inside the second loop
+            for step in 1..12 {
+                let turn = -f64::from(step) * std::f64::consts::FRAC_PI_2 / 12.0;
+                let reach = if name == "round" { 0.1 } else { r } - 3e-4;
+                let uv = Point2::new(
+                    centre[0] + reach * det::cos(turn),
+                    centre[1] + reach * det::sin(turn),
+                );
+                let s = creased_surface(&creased, &plain);
+                let p = s.evaluate_point(&k, uv).unwrap();
+                let corner = s
+                    .evaluate_point(&k, Point2::new(corner[0], corner[1]))
+                    .unwrap();
+                let input = FaceCurvesInput {
+                    loops: loops.clone(),
+                    curves_3d: None,
+                    uv_curves: Some(uv_curves.clone()),
+                    orientations: orientations.clone(),
+                    loop_points: vec![p],
+                };
+                let at = format!("{name}, step {step}");
+                let (made, mut b) = with_brep(|k, b, fenv| {
+                    make_faces_with_curves(
+                        k,
+                        b,
+                        None,
+                        input,
+                        s,
+                        &unit_box(),
+                        OrientType::Same,
+                        fenv,
+                    )
+                });
+                let made = made.unwrap_or_else(|e| panic!("{at}: {e}"));
+                assert_eq!(made.faces.len(), 2, "{at}");
+                let has = |f: FaceId, q: Point3| {
+                    crate::topology::face::p4::vertices(&b, f, None, false, None)
+                        .unwrap()
+                        .iter()
+                        .any(|&w| (b.vertex(w).unwrap().point - q).length() <= 1e-9)
+                };
+                let holders: Vec<FaceId> =
+                    made.faces.iter().copied().filter(|&f| has(f, p)).collect();
+                assert_eq!(holders.len(), 1, "{at}: one face has the point");
+                if !has(holders[0], corner) {
+                    wrong.push(at);
+                    continue;
+                }
+                let mut k = Kernel::default();
+                let sound = crate::topology::brep::validation::soundness(&mut k, &mut b).unwrap();
+                assert!(sound.check.is_valid(), "{at}: {:?}", sound.check);
+            }
+        }
+        assert!(wrong.is_empty(), "on the other loop's face: {wrong:?}");
+    }
+
+    /// solidcraft#31818: a vertex loop's point goes to the face on the piece of the creased
+    /// surface it lies on. Biquadratic patches over the unit square, creased (the middle knot
+    /// doubled) at 0.5 in U, in V or in both, the full square as the loop and one point of the
+    /// surface as a vertex loop. Upstream gave the point to the first face made, the piece
+    /// below 0.5, so a point past the crease became a vertex of a face whose surface does not
+    /// reach it, and the check's `Bad Vertex Gap` refused the B-rep (`crease_u` and `crease_uv`
+    /// at uv (0.8, 0.5), `crease_v` at (0.5, 0.8)). Now every point is a vertex of the B-rep and it
+    /// passes the check, wherever the point lies. A point off the surface is refused, the
+    /// sentence naming it.
+    ///
+    /// Two loops on one piece, the second loop's face holding the point: with every point of a
+    /// piece given to its first face, the point lay outside that face's loop, and on the
+    /// surface creased both ways the first loop's own split refused it.
+    #[test]
+    fn a_vertex_loop_point_goes_to_the_piece_it_lies_on() {
+        // degree 2, 4 spans: C1 throughout, or the middle knot doubled, a crease at 0.5
+        let plain = vec![0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0];
+        let creased = vec![0.0, 0.0, 0.0, 0.25, 0.5, 0.5, 0.75, 1.0, 1.0, 1.0];
+        let input = |point: Point3, (lo, hi): (f64, f64)| FaceCurvesInput {
+            loops: vec![4],
+            curves_3d: None,
+            uv_curves: Some(box_sides([lo, lo], [hi, hi])),
+            orientations: vec![OrientType::Same; 4],
+            loop_points: vec![point],
+        };
+        let make = |s: Surface, point: Point3, across: (f64, f64)| {
+            with_brep(|k, b, fenv| {
+                make_faces_with_curves(
+                    k,
+                    b,
+                    None,
+                    input(point, across),
+                    s,
+                    &unit_box(),
+                    OrientType::Same,
+                    fenv,
+                )
+            })
+        };
+        let surfaces = [
+            ("crease_u", (&creased, &plain)),
+            ("crease_v", (&plain, &creased)),
+            ("crease_uv", (&creased, &creased)),
+        ];
+        for (name, (u_knots, v_knots)) in surfaces {
+            for uv in [[0.2, 0.5], [0.8, 0.5], [0.5, 0.2], [0.5, 0.8]] {
+                let k = Kernel::default();
+                let s = creased_surface(u_knots, v_knots);
+                let p = s.evaluate_point(&k, Point2::new(uv[0], uv[1])).unwrap();
+                let (made, mut b) = make(s, p, (0.0, 1.0));
+                let made = made.unwrap_or_else(|e| panic!("{name} at {uv:?}: {e}"));
+                assert!(!made.faces.is_empty(), "{name} at {uv:?}: no face");
+                let nearest = b
+                    .vertices()
+                    .ids()
+                    .map(|v| {
+                        let q = b.vertex(v).unwrap().point;
+                        det::hypot(det::hypot(q.x - p.x, q.y - p.y), q.z - p.z)
+                    })
+                    .fold(f64::INFINITY, f64::min);
+                assert!(
+                    nearest <= 1e-12,
+                    "{name} at {uv:?}: the point's vertex is {nearest} off"
+                );
+                let mut k = Kernel::default();
+                let sound = crate::topology::brep::validation::soundness(&mut k, &mut b).unwrap();
+                assert!(
+                    sound.check.is_valid(),
+                    "{name} at {uv:?}: {:?}",
+                    sound.check
+                );
+            }
+        }
+
+        // a point 1 above the surface's point at uv (0.8, 0.5): on no piece
+        let k = Kernel::default();
+        let s = creased_surface(&creased, &plain);
+        let on = s.evaluate_point(&k, Point2::new(0.8, 0.5)).unwrap();
+        let p = Point3::new(on.x, on.y, on.z + 1.0);
+        let (made, _) = make(s, p, (0.0, 1.0));
+        let e = made.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
+        let text = e.to_string();
+        assert!(
+            text.contains("lies on no piece of the creased surface that bounds a face"),
+            "{text}"
+        );
+        assert!(
+            text.contains(&format!("({}, {}, {})", p.x, p.y, p.z)),
+            "{text}"
+        );
+
+        // the loop on one quarter of the surface creased both ways, the point on the quarter
+        // beside it across the V crease, which no loop is on: refused, not a face left out
+        let s = creased_surface(&creased, &creased);
+        let p = s.evaluate_point(&k, Point2::new(0.2, 0.8)).unwrap();
+        let (made, _) = make(s, p, (0.1, 0.4));
+        let e = made.unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::InvalidInput, "{e}");
+
+        // two loops on the piece below the U crease, one each side of v = 0.5, the point in
+        // either: its face is the one whose corners it lies between
+        for (name, (u_knots, v_knots)) in surfaces {
+            for v in [0.25, 0.75] {
+                let s = creased_surface(u_knots, v_knots);
+                let p = s.evaluate_point(&k, Point2::new(0.25, v)).unwrap();
+                let corner = s.evaluate_point(&k, Point2::new(0.1, v - 0.15)).unwrap();
+                let two = FaceCurvesInput {
+                    loops: vec![4, 4],
+                    curves_3d: None,
+                    uv_curves: Some(
+                        [
+                            box_sides([0.1, 0.1], [0.4, 0.4]),
+                            box_sides([0.1, 0.6], [0.4, 0.9]),
+                        ]
+                        .concat(),
+                    ),
+                    orientations: vec![OrientType::Same; 8],
+                    loop_points: vec![p],
+                };
+                let (made, mut b) = with_brep(|k, b, fenv| {
+                    make_faces_with_curves(k, b, None, two, s, &unit_box(), OrientType::Same, fenv)
+                });
+                let made = made.unwrap_or_else(|e| panic!("{name} at v {v}: {e}"));
+                assert_eq!(made.faces.len(), 2, "{name} at v {v}");
+                let has = |f: FaceId, at: Point3| {
+                    crate::topology::face::p4::vertices(&b, f, None, false, None)
+                        .unwrap()
+                        .iter()
+                        .any(|&w| (b.vertex(w).unwrap().point - at).length() <= 1e-12)
+                };
+                let holders: Vec<FaceId> =
+                    made.faces.iter().copied().filter(|&f| has(f, p)).collect();
+                assert_eq!(holders.len(), 1, "{name} at v {v}: one face has the point");
+                assert!(
+                    has(holders[0], corner),
+                    "{name} at v {v}: the point is on the other loop's face"
+                );
+                let mut k = Kernel::default();
+                let sound = crate::topology::brep::validation::soundness(&mut k, &mut b).unwrap();
+                assert!(sound.check.is_valid(), "{name} at v {v}: {:?}", sound.check);
+            }
         }
     }
 

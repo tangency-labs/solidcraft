@@ -15,7 +15,7 @@ use solidcraft_smlib::trim::Holes;
 
 use crate::body::Body;
 use crate::history::{Change, FaceOrigin};
-use crate::native::{body_from_smlib_ordered, smlib_body_ordered};
+use crate::native::{body_from_smlib_ordered, smlib_body_ordered, smlib_operand_ordered};
 use crate::{KernelError, Result};
 
 /// Most hole picks.
@@ -68,7 +68,7 @@ pub fn untrim(body: &Body, face: usize, holes: UntrimHoles, outer: bool, in_plac
         UntrimHoles::At(_) => Holes::At(&picks),
     };
     let in_place = in_place && body.is_surface();
-    let (sb, ob) = smlib_body_ordered(body)?;
+    let (sb, ob) = smlib_operand_ordered(body)?;
     let tagged = sb.tagged(0).map_err(|e| failed("tag", e))?;
     // A hole is picked within a twentieth of the body's size of its edges, the face by a point
     // inside it.

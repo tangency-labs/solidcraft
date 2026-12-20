@@ -999,6 +999,19 @@ fn sorted_curve_ids<'a>(ids: &'a [String]) -> Vec<&'a str> {
     v
 }
 
+/// The sketch's 3D curves (a 3D sketch's lines, splines and arcs, and curves projected onto
+/// faces). The DXF and SVG exports are flat drawings of the sketch plane and leave these out; a
+/// lone 3D point is no curve.
+fn curves_3d(sk: &Sketch) -> usize {
+    sk.wires.iter().filter(|w| w.pts.len() > 1).count()
+}
+
+/// What a flat export says about the `n` 3D curves it cannot hold.
+fn flat_leaves_3d(n: usize) -> String {
+    let curves = if n == 1 { "1 3D curve" } else { &format!("{n} 3D curves") };
+    format!("the export is a flat drawing of the sketch plane, so it leaves out the sketch's {curves}")
+}
+
 /// Which profiles the joined DXF and the SVG draw, and whether each sits inside a hole. A profile
 /// that fills another's hole is that hole's inside, and the hole already draws its edge; one that
 /// fills a hole within that is a part again, with holes of its own. So every other level is drawn,
@@ -1313,6 +1326,13 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         (solidcraft_io::write_dxf_drawing_units(&layers, &entities, insunits)?, count)
     };
 
+    let left_out = curves_3d(sk);
+    // A drawing with nothing in it would pass for a sketch with nothing in it.
+    if entity_count == 0 && left_out > 0 {
+        return Err(bad(cmd, format!("{}, and there is nothing else to write", flat_leaves_3d(left_out))));
+    }
+    let warnings: Vec<String> = (left_out > 0).then(|| flat_leaves_3d(left_out)).into_iter().collect();
+
     if let Some(path) = str_(p, "path").filter(|x| !x.trim().is_empty()) {
         // An empty file looks saved and then opens as nothing (#29037).
         if entity_count == 0 {
@@ -1320,9 +1340,10 @@ fn export_dxf(s: &mut Session, p: &Value) -> Result<Value> {
         }
         solidcraft_io::vfs::write(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         let exported = DxfExported::Written { path: path.to_string(), entities: entity_count };
-        return reply(cmd, ExportDxfResult { exported, param_warnings: Vec::new() });
+        return reply(cmd, ExportDxfResult { exported, warnings, param_warnings: Vec::new() });
     }
-    reply(cmd, ExportDxfResult { exported: DxfExported::Text { dxf: text, entities: entity_count }, param_warnings: Vec::new() })
+    let exported = DxfExported::Text { dxf: text, entities: entity_count };
+    reply(cmd, ExportDxfResult { exported, warnings, param_warnings: Vec::new() })
 }
 
 /// One sketch curve's exact pieces as DXF shapes in `style` (the flat pattern's conversion),
@@ -1399,15 +1420,21 @@ fn export_svg(s: &mut Session, p: &Value) -> Result<Value> {
             _ => SvgShape::Curve(sk.exact_pieces(i)),
         });
     }
+    let left_out = curves_3d(sk);
+    if shapes.is_empty() && left_out > 0 {
+        return Err(bad(cmd, format!("{}, and there is nothing else to write", flat_leaves_3d(left_out))));
+    }
+    let warnings: Vec<String> = (left_out > 0).then(|| flat_leaves_3d(left_out)).into_iter().collect();
     let elements = shapes.len();
     let text = solidcraft_io::write_svg(&shapes, unit, per_mm).map_err(|e| bad(cmd, e.to_string()))?;
 
     if let Some(path) = str_(p, "path").filter(|x| !x.trim().is_empty()) {
         solidcraft_io::vfs::write(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         let exported = SvgExported::Written { path: path.to_string(), elements };
-        return reply(cmd, ExportSvgResult { exported, param_warnings: Vec::new() });
+        return reply(cmd, ExportSvgResult { exported, warnings, param_warnings: Vec::new() });
     }
-    reply(cmd, ExportSvgResult { exported: SvgExported::Text { svg: text, elements }, param_warnings: Vec::new() })
+    let exported = SvgExported::Text { svg: text, elements };
+    reply(cmd, ExportSvgResult { exported, warnings, param_warnings: Vec::new() })
 }
 
 #[cfg(test)]
@@ -1432,20 +1459,99 @@ mod tests {
         let id = r["sketch"].as_u64().unwrap();
         assert!(super::sketch_store::read(&s.doc, id).unwrap().view.three_d);
         // What a 3D import leaves out is counted by type in the reply.
-        let with_extras = dxf.replace(
-            "0\nPOINT",
-            "0\nARC\n10\n0\n20\n0\n40\n1\n50\n0\n51\n90\n0\nCIRCLE\n10\n0\n20\n0\n40\n1\n0\nCIRCLE\n10\n5\n20\n0\n40\n1\n0\nPOINT",
-        );
+        let with_extras = dxf.replace("0\nPOINT", "0\nSPLINE\n10\n0\n20\n0\n0\nTEXT\n10\n0\n20\n0\n1\nA\n0\nTEXT\n10\n5\n20\n0\n1\nB\n0\nPOINT");
         let r = Session::default().execute("sketch.insert_dxf", &json!({"text": with_extras, "three_d": true})).unwrap();
         assert_eq!(r["curves"], 3, "{r}");
         let words: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-        assert!(words.iter().any(|w| w.contains("1 ARC and 2 CIRCLE entities are not read in 3D")), "{words:?}");
+        assert!(words.iter().any(|w| w.contains("1 SPLINE and 2 TEXT entities are not read in 3D")), "{words:?}");
         // Without it the drawing is flattened onto the plane as before, and the reply says so.
         let mut s = Session::default();
         let r = s.execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap();
         let id = r["sketch"].as_u64().unwrap();
         assert!(!super::sketch_store::read(&s.doc, id).unwrap().view.three_d);
         assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("three_d")), "{r}");
+    }
+
+    /// Arcs, circles and the curved segments of polylines come in as true 3D arcs.
+    #[test]
+    fn arcs_circles_and_bulges_come_in_as_3d_arcs() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n\
+            0\nARC\n8\nA\n10\n0\n20\n0\n30\n2\n40\n5\n50\n0\n51\n90\n\
+            0\nCIRCLE\n8\nA\n10\n20\n20\n0\n30\n2\n40\n3\n\
+            0\nLWPOLYLINE\n8\nA\n90\n3\n70\n0\n38\n2\n10\n40\n20\n0\n10\n42\n20\n0\n42\n1\n10\n44\n20\n2\n\
+            0\nENDSEC\n0\nEOF\n";
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "three_d": true, "by_layer": false})).unwrap();
+        // The arc, the circle's two halves, the polyline's straight piece and its curved segment.
+        assert_eq!(r["curves"], 5, "{r}");
+        assert!(r.get("warnings").and_then(|w| w.as_array()).is_none_or(|w| w.iter().all(|w| !w.as_str().unwrap().contains("not read"))), "{r}");
+        let id = r["sketch"].as_u64().unwrap();
+        let sk = super::sketch_store::read(&s.doc, id).unwrap();
+        assert_eq!(sk.wires.iter().filter(|w| w.arc.is_some()).count(), 4, "the arc, two circle halves and the bulge are true arcs");
+    }
+
+    /// Where the arcs land: the stored arc's centre, radius and normal, for an ARC at an elevation
+    /// and for one drawn in a flipped coordinate system (extrusion 0, 0, -1: a mirrored drawing).
+    #[test]
+    fn arcs_land_on_their_centre_radius_and_plane() {
+        let arcs_of = |entities: &str| {
+            let dxf = format!("0\nSECTION\n2\nENTITIES\n{entities}0\nENDSEC\n0\nEOF\n");
+            let mut s = Session::default();
+            let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "three_d": true, "by_layer": false})).unwrap();
+            let sk = super::sketch_store::read(&s.doc, r["sketch"].as_u64().unwrap()).unwrap();
+            sk.wires.iter().filter_map(|w| w.arc).collect::<Vec<_>>()
+        };
+        let near = |v: cad_values::Vec3, want: [f64; 3]| {
+            assert!((v.x - want[0]).abs() < 1e-9 && (v.y - want[1]).abs() < 1e-9 && (v.z - want[2]).abs() < 1e-9, "{v:?} != {want:?}");
+        };
+        // ARC at elevation 2: centre (10, 0, 2), radius 5, 0 to 90 degrees, counter-clockwise about +Z.
+        let arcs = arcs_of("0\nARC\n10\n10\n20\n0\n30\n2\n40\n5\n50\n0\n51\n90\n");
+        assert_eq!(arcs.len(), 1);
+        near(arcs[0].center, [10.0, 0.0, 2.0]);
+        near(arcs[0].normal, [0.0, 0.0, 1.0]);
+        near(arcs[0].start, [15.0, 0.0, 2.0]);
+        near(arcs[0].end, [10.0, 5.0, 2.0]);
+        assert!((arcs[0].radius - 5.0).abs() < 1e-9);
+        // The same ARC with extrusion (0, 0, -1): the object system is mirrored (x to -x, z to -z), so
+        // the centre is (-10, 0, -2), the arc runs about -Z, and it still spans a quarter turn.
+        let arcs = arcs_of("0\nARC\n10\n10\n20\n0\n30\n2\n40\n5\n50\n0\n51\n90\n210\n0\n220\n0\n230\n-1\n");
+        assert_eq!(arcs.len(), 1);
+        near(arcs[0].center, [-10.0, 0.0, -2.0]);
+        near(arcs[0].normal, [0.0, 0.0, -1.0]);
+        near(arcs[0].start, [-15.0, 0.0, -2.0]);
+        near(arcs[0].end, [-10.0, 5.0, -2.0]);
+        assert!((arcs[0].radius - 5.0).abs() < 1e-9);
+        // An ARC that turns a full circle is two half arcs, not lost.
+        let arcs = arcs_of("0\nARC\n10\n0\n20\n0\n30\n0\n40\n3\n50\n0\n51\n360\n");
+        assert_eq!(arcs.len(), 2);
+        let arcs = arcs_of("0\nARC\n10\n0\n20\n0\n30\n0\n40\n3\n50\n40\n51\n40\n");
+        assert_eq!(arcs.len(), 2);
+    }
+
+    /// A file that imported as chords before still imports: a bulge so small the arc's radius is
+    /// out of range is a line, and arcs past the sketch's size budget are left out and counted while
+    /// the lines still come in.
+    #[test]
+    fn arcs_never_fail_an_import_that_lines_alone_would_finish() {
+        let tiny = "0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n8\nA\n90\n2\n70\n0\n38\n0\n10\n0\n20\n0\n42\n1e-8\n10\n100\n20\n0\n0\nENDSEC\n0\nEOF\n";
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": tiny, "three_d": true, "by_layer": false})).unwrap();
+        assert_eq!(r["curves"], 1, "{r}");
+        let sk = super::sketch_store::read(&s.doc, r["sketch"].as_u64().unwrap()).unwrap();
+        assert!(sk.wires.iter().all(|w| w.arc.is_none()), "the nearly straight segment is a chord");
+        // Large circles, each two sampled wires: more than the sketch stores.
+        let mut dxf = String::from("0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nA\n10\n0\n20\n0\n30\n0\n11\n10\n21\n0\n31\n0\n");
+        for i in 0..700 {
+            dxf.push_str(&format!("0\nCIRCLE\n8\nA\n10\n{}\n20\n0\n30\n0\n40\n1000\n", 5000 + 3000 * i));
+        }
+        dxf.push_str("0\nENDSEC\n0\nEOF\n");
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "three_d": true, "by_layer": false})).unwrap();
+        let sk = super::sketch_store::read(&s.doc, r["sketch"].as_u64().unwrap()).unwrap();
+        assert!(sk.wires.iter().any(|w| w.arc.is_none()), "the line came in: {r}");
+        let words: Vec<&str> = r["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
+        assert!(words.iter().any(|w| w.contains("arcs were left out")), "{words:?}");
+        assert!(sk.wires.iter().filter(|w| w.arc.is_some()).count() < 1400);
     }
 
     /// Options the 3D import cannot honour are refused, not ignored: a grouped or simplified 3D
@@ -2889,8 +2995,30 @@ EOF
         s
     }
 
-    /// `curves: exact` writes the spline as SPLINE and the ellipse as one ELLIPSE (the flat
-    /// pattern's exact path), and they read back as those curves.
+    /// A flat export cannot hold 3D curves: one with nothing else says so rather than writing
+    /// an empty drawing or claiming the sketch has no curves, and one with flat curves too
+    /// writes them and warns of what it left out.
+    #[test]
+    fn a_flat_export_says_it_leaves_3d_curves_out() {
+        let mut s = Session::default();
+        s.execute("sketch.create3d", &json!({})).unwrap();
+        s.execute("sketch.line3d", &json!({"points": [[0, 0, 0], [10, 0, 5]]})).unwrap();
+        let path = std::env::temp_dir().join(format!("solidcraft-3d-only-{}", std::process::id()));
+        for cmd in ["sketch.export_dxf", "sketch.export_svg"] {
+            for params in [json!({}), json!({"path": path})] {
+                let err = s.execute(cmd, &params).unwrap_err().to_string();
+                assert!(err.contains("leaves out the sketch's 1 3D curve, and there is nothing else"), "{cmd}: {err}");
+                assert!(!path.exists(), "{cmd}: no file is written");
+            }
+        }
+        s.execute("sketch.line", &json!({"points": [[0, 0], [40, 10]]})).unwrap();
+        for (cmd, count) in [("sketch.export_dxf", "entities"), ("sketch.export_svg", "elements")] {
+            let out = s.execute(cmd, &json!({})).unwrap();
+            assert_eq!(out[count], 1, "{cmd}: {out}");
+            assert!(out["warnings"][0].as_str().unwrap().contains("leaves out the sketch's 1 3D curve"), "{cmd}: {out}");
+        }
+    }
+
     #[test]
     fn export_dxf_refuses_to_write_a_file_with_no_curves() {
         let mut s = Session::default();
@@ -2906,6 +3034,8 @@ EOF
         assert_eq!(s.execute("sketch.export_dxf", &json!({})).unwrap()["entities"], 0);
     }
 
+    /// `curves: exact` writes the spline as SPLINE and the ellipse as one ELLIPSE (the flat
+    /// pattern's exact path), and they read back as those curves.
     #[test]
     fn export_dxf_curves_exact_writes_spline_and_ellipse() {
         let mut s = dxf_curves_sketch();
