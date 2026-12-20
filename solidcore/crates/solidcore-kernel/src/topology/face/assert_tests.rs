@@ -574,6 +574,19 @@ fn do_loops_intersect_in_uv(
             continue; // inconclusive - nothing to intersect
         };
 
+        // Once loop2 has been read with a finite bbox, a trim of loop1 whose bbox is
+        // disjoint from all of loop2 cannot meet any trim of loop2: skip loop2 in O(1)
+        // so outer-vs-small-hole pairs stay linear in trims without building an index.
+        if loop2.read
+            && t1
+                .bbox
+                .zip(loop2.bbox)
+                .zip(margin)
+                .is_some_and(|((tb1, lb2), m)| tb1.are_disjoint(&lb2, m))
+        {
+            continue;
+        }
+
         // the first time: every Loop2 UVTrimCurve in order, as upstream reads them;
         // later (for large loops) only those whose boxes come near this one, in order
         // (a trim without box, or one that did not build, is always visited)
