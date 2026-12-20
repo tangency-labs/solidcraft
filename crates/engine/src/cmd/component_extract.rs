@@ -225,6 +225,7 @@ fn prune_params(doc: &mut Document) {
         }
         used.extend(doc.assembly.exprs().into_iter().flat_map(|(_, _, e)| references(e)));
         used.extend(doc.occurrences.iter().flat_map(|o| &o.expressed_moves).flat_map(|m| m.exprs()).flat_map(|(_, e)| references(e)));
+        used.extend(doc.sheet.rules.iter().flat_map(|r| r.fields()).flat_map(|(f, e, _)| solidcraft_doc::sheet::rule_references(f, e)));
         used.extend(doc.params.iter().flat_map(|p| references(&p.expr)));
         used.extend(doc.text_params.iter().filter(|p| p.built).flat_map(|p| solidcraft_doc::text_params::references(&p.text)));
         let before = doc.params.len();
@@ -4550,5 +4551,90 @@ mod tests {
         let bom = run(&mut other, "assembly.bom", json!({}));
         let row = &bom["rows"][0];
         assert_eq!((&row["part_number"], &row["description"], &row["properties"]["vendor"]), (&json!("UNIT-7"), &json!(""), &json!("Acme")), "{bom}");
+    }
+
+    /// Sheet metal rules stay in the extracted or saved part, so every parameter their expression
+    /// fields reference (and any parameter those expressions read) must stay too (#35428).
+    #[test]
+    fn extract_and_save_part_keep_parameters_referenced_by_sheet_metal_rules() {
+        let dir = folder("sheet-rule-params");
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "sheet_t", "expression": "2 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "base_r", "expression": "1 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "relief_d", "expression": "base_r * 2"}));
+        run(&mut s, "parameters.add", json!({"name": "bend_r", "expression": "2 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "relief_w", "expression": "1.5 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "relief_h", "expression": "1 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "hem_g", "expression": "0.02 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "corner_g", "expression": "0.5 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "sheet_k", "expression": "0.44", "unit": ""}));
+        run(&mut s, "parameters.add", json!({"name": "unfold_v", "expression": "4.5 mm"}));
+        run(&mut s, "parameters.add", json!({"name": "unused_p", "expression": "9 mm"}));
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({
+                "name": "CustomSheet",
+                "thickness": "sheet_t",
+                "k_factor": "sheet_k",
+                "bend_radius": "bend_r",
+                "relief_width": "relief_w",
+                "relief_depth": "relief_h",
+                "corner_relief": "relief_d",
+                "corner_relief_shape": "round",
+                "hem_gap": "hem_g",
+                "gap": "corner_g",
+                "active": true
+            }),
+        );
+        // Outside a rule's own `thickness`, `Thickness` names that thickness rather than a design
+        // parameter; `unfold_value` is kept when `unfold_method` is `allowance` or `deduction`.
+        run(&mut s, "parameters.add", json!({"name": "Thickness", "expression": "5 mm"}));
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({
+                "name": "AllowanceSheet",
+                "thickness": "3 mm",
+                "bend_radius": "2 mm",
+                "corner_relief": "Thickness * 2",
+                "unfold_method": "allowance",
+                "unfold_value": "unfold_v"
+            }),
+        );
+
+        let part_a = run(&mut s, "component.create", json!({"name": "PartA"}))["component"].as_u64().unwrap();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BaseA"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "BaseA", "rule": "CustomSheet"}));
+
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let part_b = run(&mut s, "component.create", json!({"name": "PartB"}))["component"].as_u64().unwrap();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BaseB"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [60, 0], "p1": [110, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "BaseB", "rule": "CustomSheet"}));
+        run(&mut s, "component.activate", json!({"component": 0}));
+
+        run(&mut s, "file.save", json!({"path": dir.join("asm.sc")}));
+        let (vol, cen) = (volumes(&s), centroids(&s));
+        let extracted = dir.join("PartA.scprt");
+        run(&mut s, "component.extract", json!({"component": part_a, "path": extracted}));
+        run(&mut s, "component.save_part", json!({"component": part_b}));
+
+        assert_eq!((volumes(&s), centroids(&s)), (vol, cen));
+        for path in [extracted, dir.join("PartB.scprt")] {
+            let mut part = Session::default();
+            run(&mut part, "doc.open", json!({"path": path}));
+            for name in ["sheet_t", "base_r", "relief_d", "bend_r", "relief_w", "relief_h", "hem_g", "corner_g", "sheet_k", "unfold_v"] {
+                assert!(part.doc.param(name).is_some(), "{}: missing {name}", path.display());
+            }
+            assert!(part.doc.param("unused_p").is_none(), "{}: kept unused_p", path.display());
+            assert!(part.doc.param("Thickness").is_none(), "{}: kept unrelated Thickness", path.display());
+            assert!(part.model.results.iter().all(|r| r.error.is_none()), "{}: {:?}", path.display(), part.model.results);
+            assert_eq!(part.model.state().bodies.len(), 1, "{}", path.display());
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
