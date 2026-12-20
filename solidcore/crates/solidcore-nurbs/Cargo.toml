@@ -14,12 +14,14 @@ categories = ["mathematics"]
 # `cad-values`. `solidcore-numerics` gives the one-ulp steps (`next_up`/`next_down`) its rim gap
 # bound rounds outward with; `cad-geom`, the other open maths crate below it, gives `det` (the
 # transcendental functions with the same bits on every platform) and the cross product the
-# evaluator uses.
+# evaluator uses. `thiserror` derives the spline types' error (`spline::SplineError`, moved from
+# solidcraft-geom).
 [dependencies]
 solidcore-numerics = { version = "0.1.0", path = "../solidcore-numerics" }
 cad-values = { version = "0.1.0", path = "../cad-values" }
 cad-geom = { version = "0.1.0", path = "../cad-geom" }
 solidcore-par = { version = "0.1.0", path = "../solidcore-par" }
+thiserror.workspace = true
 
 [lints]
 workspace = true
