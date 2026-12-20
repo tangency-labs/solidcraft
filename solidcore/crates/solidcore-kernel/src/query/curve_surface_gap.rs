@@ -6339,11 +6339,11 @@ pub(crate) enum PieceTarget<'a> {
     Curve(&'a Curve, [f64; 2]),
 }
 
-/// The degree-1, two-point NURBS of `l` over `[lo, hi]`, together with each computed end's
-/// per-coordinate rounding bound from [`Line::segment_over`].
-fn line_segment_nurbs(l: &Line, [lo, hi]: [f64; 2]) -> Option<(NurbsCurve, [f64; 2])> {
-    let [(p0, e0), (p1, e1)] =
-        l.segment_over(&crate::geom::extent1d::Extent1d::from_min_max(lo, hi))?;
+/// The degree-1, two-point NURBS of `l` over `[lo, hi]`, with the bound of
+/// [`Line::segment_gap_over`] on its distance from the line at equal parameters.
+fn line_segment_nurbs(l: &Line, [lo, hi]: [f64; 2]) -> Option<(NurbsCurve, f64)> {
+    let ([p0, p1], gap) =
+        l.segment_gap_over(&crate::geom::extent1d::Extent1d::from_min_max(lo, hi))?;
     Some((
         NurbsCurve {
             p: 1,
@@ -6351,24 +6351,20 @@ fn line_segment_nurbs(l: &Line, [lo, hi]: [f64; 2]) -> Option<(NurbsCurve, [f64;
             u: vec![lo, lo, hi, hi],
             pw: vec![p0.x, p0.y, p0.z, 1.0, p1.x, p1.y, p1.z, 1.0],
         },
-        [e0, e1],
+        gap,
     ))
 }
 
 /// The NURBS data a curve evaluates over `[lo, hi]`, with the error bound of its points
 /// against the curve's own: the B-spline a B-spline, ellipse, circle, hyperbola or parabola
 /// evaluates (no error: it is that B-spline), and for a line the segment between its two
-/// computed end points, each within `e` per coordinate of the line's (so every point of the
-/// line over `[lo, hi]`, a convex combination of the exact ends, is within `sqrt(3) e <= 2 e`
-/// of the segment's point at that parameter). `None` for other kinds, a NURB that is not
+/// computed end points, within the bound of [`Line::segment_gap_over`] of the line at equal
+/// parameters. `None` for other kinds, a NURB that is not
 /// well formed, and a range outside the curve's domain.
 fn piece_nurbs(curve: &Curve, [lo, hi]: [f64; 2]) -> Option<(NurbsCurve, f64)> {
     use crate::curve::curve::p2::CurveKind;
     let (cn, err) = match curve.kind() {
-        CurveKind::Line(l) => {
-            let (cn, [e0, e1]) = line_segment_nurbs(l, [lo, hi])?;
-            (cn, 2.0 * e0.max(e1))
-        }
+        CurveKind::Line(l) => line_segment_nurbs(l, [lo, hi])?,
         CurveKind::BSpline(_)
         | CurveKind::Ellipse(_)
         | CurveKind::Hyperbola(_)

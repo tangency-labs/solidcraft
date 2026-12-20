@@ -342,7 +342,7 @@ constrain and dimension the sketch's own geometry to it. The constraint tools an
 take a model edge or vertex directly, and another sketch's curve too: the click projects it
 into the sketch first (the status line says so) and uses the projection. Projected points
 carry their projection or lost colours, Break Link sits with the projection's actions, and
-projections are listed under their sketch in the browser and history.
+projections are listed under their sketch in the browser; the history lists them too with "Show sketch contents" in its ⋯ menu.
 A consistent constraint only between projections is kept and reported as redundant, as on
 other fixed geometry. Commands can request `if_redundant: "refuse"` to refuse it instead.
 A conflicting constraint is always refused. A dimension on projected geometry alone can

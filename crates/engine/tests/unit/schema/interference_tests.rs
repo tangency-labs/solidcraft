@@ -11,7 +11,7 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<InterferenceParams>(),
-        &["against", "bodies", "budget_s", "envelopes", "exclude_pairs", "ignore_thread_engagement", "skip_within"],
+        &["against", "bodies", "budget_s", "envelopes", "exclude_pairs", "ignore_thread_engagement", "limit", "skip_within"],
     );
 }
 
@@ -119,12 +119,18 @@ fn interference_replies_with_its_schema() {
         "slowest",
         "ms",
     ]);
-    for p in [json!({}), json!({"bodies": "C1"}), json!({"bodies": ["C1", "C2"], "budget_s": 60}), json!({"bodies": ["C1", "Far"]})] {
+    for p in [json!({}), json!({"bodies": ["C1", "C2"], "budget_s": 60}), json!({"bodies": ["C1", "Far"]})] {
         let r = s.execute("inspect.interference", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
         assert!(conforms(schema, schema, &r), "{p}: {r} doesn't match {schema}");
         assert!(r.get("param_warnings").is_none(), "{p}: {r}");
         assert_eq!(keys(&r), reply_keys, "{p}: {r}");
     }
+    // One body and no `against` makes no pair: the reply says so, and still conforms to its schema.
+    let alone = s.execute("inspect.interference", &json!({"bodies": "C1"})).unwrap_or_default();
+    assert!(conforms(schema, schema, &alone), "{alone} doesn't match {schema}");
+    let mut with_note = reply_keys.clone();
+    with_note.insert("note");
+    assert_eq!(keys(&alone), with_note, "{alone}");
     // With `against` and `skip_within`: the same reply, with the same keys.
     for p in [json!({"bodies": ["C1"], "against": ["C2"]}), json!({"against": "C2", "skip_within": "component"})] {
         let r = s.execute("inspect.interference", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
@@ -142,4 +148,43 @@ fn interference_replies_with_its_schema() {
     assert!(hit["volume_mm3"].as_f64().is_some_and(|v| v > 0.0) && keys(&hit["bbox"]) == BTreeSet::from(["min", "max"]), "{r}");
     let slowest = &r["slowest"][0];
     assert_eq!(keys(slowest), BTreeSet::from(["a", "b", "ms", "boolean_ms", "tessellate_ms"]), "{r}");
+}
+
+/// `limit` lists only the largest overlaps, and says what it leaves out: three cylinders in a row
+/// overlap in two pairs, a big one and a small one. Without `limit` the reply is as it was.
+#[test]
+fn limit_lists_the_largest_overlaps_and_counts_the_rest() {
+    let mut s = crate::session();
+    for (name, x) in [("C1", 0), ("C2", 7), ("C3", 16)] {
+        let p = json!({"radius": 5, "height": 10, "base": [x, 0, 0], "operation": "new", "body_name": name});
+        s.execute("solid.cylinder", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+    }
+    s.param_check = ParamCheck::Warn;
+    let all = s.execute("inspect.interference", &json!({})).unwrap();
+    assert_eq!(all["count"], 2, "{all}");
+    assert!(all.get("omitted").is_none() && all.get("total_volume_mm3").is_none(), "{all}");
+    let volume = |r: &Value, i: usize| r["interferences"][i]["volume_mm3"].as_f64().unwrap();
+    let (big, small) = if volume(&all, 0) >= volume(&all, 1) { (volume(&all, 0), volume(&all, 1)) } else { (volume(&all, 1), volume(&all, 0)) };
+    assert!(big > small * 2.0, "{all}");
+    // `null` is no limit.
+    assert_eq!(s.execute("inspect.interference", &json!({"limit": null})).unwrap()["interferences"], all["interferences"]);
+
+    let one = s.execute("inspect.interference", &json!({"limit": 1})).unwrap();
+    assert_eq!(one["interferences"].as_array().map(Vec::len), Some(1), "{one}");
+    assert!((volume(&one, 0) - big).abs() < 1e-9, "the largest is the one listed: {one}");
+    assert_eq!((&one["count"], &one["omitted"]), (&json!(2), &json!(1)), "{one}");
+    assert!((one["total_volume_mm3"].as_f64().unwrap() - (big + small)).abs() < 1e-6, "{one}");
+
+    let none = s.execute("inspect.interference", &json!({"limit": 0})).unwrap();
+    assert_eq!(none["interferences"], json!([]), "{none}");
+    assert_eq!((&none["count"], &none["omitted"]), (&json!(2), &json!(2)), "{none}");
+
+    let many = s.execute("inspect.interference", &json!({"limit": 50})).unwrap();
+    assert_eq!(many["interferences"].as_array().map(Vec::len), Some(2), "{many}");
+    assert_eq!(many["omitted"], 0, "{many}");
+    assert!(volume(&many, 0) >= volume(&many, 1), "largest first: {many}");
+
+    for bad in [json!({"limit": -1}), json!({"limit": 1.5}), json!({"limit": "2"}), json!({"limit": true})] {
+        assert!(s.execute("inspect.interference", &bad).is_err(), "{bad}");
+    }
 }

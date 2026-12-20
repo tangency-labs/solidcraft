@@ -203,6 +203,20 @@ Evaluation solves one station per point (Newton from the seeds, then derivatives
 the implicit function theorem) and the section in closed form along it. The Jacobian is singular
 exactly at the events of §3, so a definition never evaluates through an event silently.
 
+One such event is reached by the definition itself: the point where the two contacts merge, for a
+ball of one radius with no law on two supports that are not blends and share one height profile over
+a plane: two tubes, tori or cylinders, whose centre lines lie in one plane and whose circles run on
+one parameter, such as the rounds of one radius along two edges of a planar face's rim, whose mitre
+is rounded in turn. There the normals agree and
+`V1 = V2` is singular: the offset points' height is stationary in the tube's parameter. On such a
+pair the height of `V` is one function of that parameter on both supports, so the station takes the
+equality of the two parameters in place of the equality of the heights. It has the same roots on the
+mitre's branch and stays regular up to and at the point, where the section's arc closes to nothing,
+so the last span is enclosed and certified as any other
+(`fillet_section/shared_profile.rs`). The pair is proved from the supports' forms: each lies on its
+tube, with one plane and one radius for both, the profiles' weights and heights agree within
+rounding, and the ball is inside both tubes or outside both. On any other pair a round whose rails meet at an end is not yet built as its definition.
+
 The net B is a certified approximation of the definition S, kept beside it. B serves bounding boxes,
 the surface cache, tessellation and display; final intersection points, projections, the model check
 and continuity grading are solved on S. B is never an operand, so error does not stack under later
@@ -666,6 +680,17 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   such a pair (`FilletSession::bands_crossing_past_ends`) where it is all that refuses, and ops
   builds the rounds in turns, so the later one runs on into the earlier one's face and the two are
   trimmed on their crossing, a mitre that ends on the face beyond (SolidCraft #22798).
+  Along a chain of mitred blends a short edge between two others can be swallowed: on a face it
+  shares with both, the line its band ends on crosses the line from its start neighbour past
+  where it crosses the line from its end neighbour, so the neighbours' bands meet each other
+  across it, in a crease above its own, which ends in a three-sided face under the point where
+  the three blends meet. What each blend of a mitre takes off is its wedge's prism, and the corner
+  is where the prisms overlap, so the chain is still their union: where every edge of the chain is
+  straight between flat faces and convex, only convex edges meet its ends, each band lies on its
+  own faces, and no vertex or face has all its edges blended, the swallow is decided from those
+  lines before anything is built, and each edge's prism, carried along its line, is cut from the
+  part as it was (`blend::run_out::plan_past_swallowed_edges`). Tests: `blend_room.rs`
+  `a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands`.
   Where the rounded edges meet G1 at a vertex of three edges and the side edge leaves the
   vertex along one of them (a chamfer's top edge running tangent into a cone's rim, the cone
   cutting into the chamfer), the face between that edge and the side edge closes to a point
@@ -1104,7 +1129,17 @@ given.
   with the radius that would pass. A crease by default with a rounded turn as an option matches the
   documented practice of most systems.
 - **Three or more rounds of unequal radii at a vertex: Setback with a certified convex fill by
-  default.** Common practice offers setback corners as an option the user sets up.
+  default.** Common practice offers setback corners as an option the user sets up. The corners
+  the two-pass planner takes (`blend_corner/mixed_saddle.rs`) are built in two passes instead.
+  One more is built in two passes only where the single pass and every other route refuse the
+  selection for a corner they do not build, as where a neighbouring mitre of the same rim cuts
+  the Setback's setback off: a smaller round on an edge between two cylinders square to a plane
+  whose whole rim is rounded with the larger radius, the three edges of one convexity. A
+  selection that builds otherwise keeps its corners. In the two passes the rim
+  goes first; its mitre above the wall leaves along the walls' common ruling and ends where the
+  rails cross on the plane, and the smaller round runs on along it to that point, by its
+  definition where the two rim rounds share one profile (§2.3; where their nets do not, it is
+  skinned as before). That corner needs no setback. A swept turn asked for keeps the Setback.
 - **Default setback: max(1.5 r, contact-line minimum + 0.25 r)**, grown automatically to the
   smallest scale that certifies; an explicit setback that does not fit is refused, naming the size.
   Common practice has the user enter it.
