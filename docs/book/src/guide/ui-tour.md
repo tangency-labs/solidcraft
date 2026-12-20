@@ -54,15 +54,19 @@ view.
   including Sheet Metal and Weldments, stays visible by default. Tabs you hide stay hidden in every
   design until you show them again. Hidden tabs keep
   their customised buttons, commands in search and shortcuts; with all tabs hidden, **+** remains.
+  A settings file or settings profile can also rename tabs and change their order: the toolbar
+  settings' `tab_names` (a tab's id, such as `MODEL`, to the name shown, up to 40 characters, in
+  every language) and `tab_order` (tab ids, listed tabs first; the rest follow in their usual
+  order, and Sketch stays right after Model). **Reset All** puts the names and the order back.
 - **Browser** (left). The design as a tree: document settings and units, named views, the
   origin, bodies, sketches, construction planes, canvases, joints and components. The eye at the
   row's right end shows or hides an item (**Preferences › Interface › Eye next to the fold arrow**
-  puts it back beside the fold arrow; press an eye and drag up or down over other eyes to show or hide them all at once, as one undo step). Alt-click a group's eye (Option-click on macOS) to show everything in the group, the groups inside it included. When all of it already shows, the same click hides it all. **Show Group Contents** and **Hide Group Contents** in the group's menu do the same. Alt-click the eye of a Sketches folder to show every sketch in it, or to hide them all when all of them show; **Show All Sketches** and **Hide All Sketches** in the folder's menu do the same. A component's radio button makes it the active component,
+  puts it back beside the fold arrow; press an eye and drag up or down over other eyes to show or hide them all at once, as one undo step). An item in a hidden folder or group stays hidden while its own eye is on: its row is faded, and the eye's tooltip names the folder to show. Alt-click a group's eye (Option-click on macOS) to show everything in the group, the groups inside it included. When all of it already shows, the same click hides it all. **Show Group Contents** and **Hide Group Contents** in the group's menu do the same. Alt-click the eye of a Bodies or Sketches folder to show every body or sketch in it, or to hide them all when all of them show; **Show All Bodies** / **Hide All Bodies** and **Show All Sketches** / **Hide All Sketches** in the folder's menu do the same. A component's radio button makes it the active component,
   and right-clicking any row gives that item's menu. Right-click the design or a component and choose
   **Organize → Collapse All** to close every component, folder and group in the whole tree, at
   every level (the design row stays open, so its first level stays listed). On the design,
-  **Organize → Expand All** opens everything; on a component, folder or group, **Expand Below** and **Collapse
-  Below** open or close only the rows under it. **Expand All** (`Alt+Shift+E`) and **Collapse All** (`Alt+Shift+C`) for the whole
+  **Organize → Expand All** opens everything, and **Organize → Expand All Visible** opens only visible branches while collapsing hidden rows and folders such as Document Settings, Named Views, Origin (when hidden) and Features; on a component, folder or group, **Expand Below**, **Expand Visible Below** and **Collapse
+  Below** open or close only the rows under it. **Expand All** (`Alt+Shift+E`), **Expand All Visible** and **Collapse All** (`Alt+Shift+C`) for the whole
   tree are also in the Browser panel's **⋯** menu and can be rebound in **Preferences › Keyboard Shortcuts**. Browser search (`Ctrl+F`) matches group names too. Components start closed, so a large assembly opens as a
   short list; open one with its fold arrow, or use **Find in Browser** on a body to open the rows
   down to it (**Preferences › Interface › Components start open** opens every component from the
@@ -222,7 +226,8 @@ view.
   feature takes its sketch along. A later feature built from the same sketch gets a row that
   selects it, and while the marker sits between a sketch and its feature, or the two are in
   different folders, the sketch keeps a row of its own. The timeline along the bottom always lists
-  features in creation order.
+  features in creation order, so picking **Under their feature** while the History is only at the
+  bottom also turns on **Show History in the Browser**.
   Feature Folders can contain joints as well as features; closing a folder hides both behind one tile.
   Click the view button in the History's header, with History placed at the **Bottom**, for a multi-track
   component matrix view that maps features across their owning components, visualizes cross-component actions

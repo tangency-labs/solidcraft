@@ -47,6 +47,7 @@ fn add(d: &mut Drawing, id_source: &mut IdSource, kind: ViewKind, place: ViewPla
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     id
 }
@@ -628,6 +629,8 @@ fn the_views_rules_are_kept_on_reading() {
         documents: None,
         excluded: Excluded::default(),
         line_group: None,
+        terminator: None,
+        scale: None,
     }));
     let other_id = ids::encode(other);
     assert_eq!(
@@ -763,6 +766,48 @@ fn a_views_own_line_group_beats_its_sheets_and_its_children_follow() {
     let saved = v["views"].as_array().unwrap().iter().find(|v| v["id"] == json!(ids::encode(right))).unwrap();
     assert_eq!(saved["settings"]["line_group"], json!("0.7"));
     assert_eq!(Drawing::from_json(&v.to_string()).unwrap().resolve_view(top).unwrap().line_group.value, LineGroup::Mm0_7);
+}
+
+/// A base view with no scale of its own, and the views projected from it, draw at its sheet's; its
+/// own beats the sheet's. With neither, the drawing is refused.
+#[test]
+fn a_base_view_with_no_scale_follows_its_sheets() {
+    let (mut d, _, [front, right, top]) = three();
+    assert!(file(&d)["sheets"][0].get("scale").is_none(), "a sheet with no scale saves none");
+    Arc::make_mut(&mut d.sheets[0]).scale = Some("1:5".parse().unwrap());
+    let scale = |d: &Drawing, view: u64| d.resolve_view(view).unwrap().scale;
+    assert_eq!(scale(&d, front), Setting { value: "1:2".parse().unwrap(), set_by: SetBy::This });
+    assert_eq!(scale(&d, top), Setting { value: "1:2".parse().unwrap(), set_by: SetBy::Parent(front) });
+    assert_eq!(d.sheet_scale(d.sheets[0].id), Some("1:5".parse().unwrap()), "the sheet's own, whatever its views draw at");
+    view_mut(&mut d, front).settings.scale = None;
+    d.validate().unwrap();
+    for view in [front, right, top] {
+        assert_eq!(scale(&d, view), Setting { value: "1:5".parse().unwrap(), set_by: SetBy::Sheet });
+    }
+    // Saved with the sheet, not the view, and read back.
+    let v = file(&d);
+    assert_eq!(v["sheets"][0]["scale"], json!("1:5"));
+    assert!(v["views"].as_array().unwrap().iter().all(|view| view["settings"].get("scale").is_none()), "{v}");
+    assert_eq!(scale(&Drawing::from_json(&v.to_string()).unwrap(), top).value, "1:5".parse().unwrap());
+    let why = refused(&d, |v| {
+        v["sheets"][0].as_object_mut().unwrap().remove("scale");
+    });
+    assert!(why.contains("has a scale"), "{why}");
+}
+
+/// When a sheet stops having a scale, the base views that followed it keep it as their own; a view
+/// with its own and the projected views, which follow their parents, are left as they are.
+#[test]
+fn views_keep_the_scale_their_sheet_had() {
+    let (mut d, mut id_source, [front, right, top]) = three();
+    let source = d.sources[0].id;
+    let base = ViewKind::Base { source, view: ViewDirection::Named(NamedView::Top) };
+    let own = add(&mut d, &mut id_source, base, ViewPlace::At([80.0, 80.0]), scaled("2:1"));
+    view_mut(&mut d, front).settings.scale = None;
+    d.keep_scale(d.sheets[0].id, "1:5".parse().unwrap());
+    let set = |id: u64| d.view(id).unwrap().settings.scale.map(|scale| scale.to_string());
+    assert_eq!([front, right, top, own].map(set), [Some("1:5".into()), None, None, Some("2:1".into())]);
+    d.validate().unwrap();
 }
 
 /// A view placed at a point is there; one lined up with its parent takes its own place along the
@@ -989,6 +1034,20 @@ fn a_views_label_reads_its_shown_parts() {
     view_mut(&mut d, top).label.as_mut().unwrap().shown = true;
     view_mut(&mut d, top).place = ViewPlace::Aligned(320.0);
     assert_eq!((d.label_text(top), letter(&d, top).as_deref()), (None, Some("A")), "back in its projection place");
+}
+
+/// A view's own name (#24734) prints as its label's name line while the label has none of its
+/// own; the label's wins when it has one, and a view without a label prints it nowhere.
+#[test]
+fn a_views_label_prints_its_name_unless_it_has_its_own() {
+    let (mut d, _, [front, _, top]) = three();
+    d.give_letter(top).unwrap();
+    view_mut(&mut d, top).name = "Lug end".into();
+    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A\nLug end"));
+    view_mut(&mut d, top).label.as_mut().unwrap().name = "BRACKET END".into();
+    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A\nBRACKET END"), "the label's own name line wins");
+    view_mut(&mut d, front).name = "Side".into();
+    assert_eq!(d.label_text(front), None, "no label, nothing printed");
 }
 
 /// A label's letter is one to three capitals, its words one line each, and its offset a point on
@@ -1291,6 +1350,25 @@ fn a_detail_views_border_is_saved_when_it_has_one() {
     assert_eq!(reopened.to_json().unwrap(), d.to_json().unwrap());
     for bad in [json!(1), json!("yes"), json!(null)] {
         assert_ne!(refused(&d, |v| v["views"][at]["kind"]["detail"]["border"] = bad.clone()), "read", "{bad}");
+    }
+}
+
+/// A view saves its name only when it has one (#24734), reads back as saved, the same bytes, and a
+/// name of more than one line, with a space at either end or longer than its limit is refused.
+#[test]
+fn a_views_name_is_saved_when_it_has_one() {
+    let (mut d, _, front) = front();
+    let at = d.views.iter().position(|v| v.id == front).unwrap();
+    assert_eq!(file(&d)["views"][at].get("name"), None, "no name, none written");
+    view_mut(&mut d, front).name = "Lifting beam side".into();
+    assert_eq!(file(&d)["views"][at]["name"], json!("Lifting beam side"));
+    let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.to_json().unwrap(), d.to_json().unwrap());
+    let longest = "é".repeat(MAX_VIEW_NAME_BYTES / 2);
+    assert_eq!(refused(&d, |v| v["views"][at]["name"] = json!(longest)), "read", "at most its limit in bytes");
+    for bad in [json!("two\nlines"), json!("a\ttab"), json!(" spaced"), json!("spaced "), json!("x".repeat(MAX_VIEW_NAME_BYTES + 1)), json!(1)] {
+        assert_ne!(refused(&d, |v| v["views"][at]["name"] = bad.clone()), "read", "{bad}");
     }
 }
 
@@ -1710,6 +1788,8 @@ fn a_turned_views_rules_are_kept() {
 
     view_mut(&mut d, top).rotation = 45.0;
     let refusal = "not supported yet: a section, auxiliary, looking or detail view of a turned view";
+    assert_eq!(d.can_section(top).unwrap_err().to_string(), refusal);
+    assert!(d.can_section(front).is_ok());
     for kind in [section(top), auxiliary(top, [1.0, 0.0])] {
         let mut made = d.clone();
         let child = add(&mut made, &mut id_source, kind, ViewPlace::At([60.0, 60.0]), ViewOverrides::default());
@@ -1963,6 +2043,7 @@ fn broken_views_allow_sheet_notes_but_refuse_unmapped_view_anchors() {
         at: [10.0, 10.0],
         content: Content(vec![Part::Text("Inspect before finishing".into())]),
         cap_mm: None,
+        wrap_mm: None,
         align: None,
         branches: Vec::new(),
         hardware: None,

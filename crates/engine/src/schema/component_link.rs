@@ -275,8 +275,8 @@ pub struct InsertDesignKeys {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Direction3")]
     pub axis: Option<Direction3>,
-    /// The turn about `axis`: radians (a number) or an angle expression such as "90 deg". Default: 0.
-    /// Not with `matrix` or `to_matrix`.
+    /// The turn about `axis`: radians (a number; the reply adds `angle_note` saying so) or an
+    /// angle expression such as "90 deg". Default: 0. Not with `matrix` or `to_matrix`.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "MoveAngle")]
     pub angle: Option<MoveAngle>,
@@ -368,6 +368,10 @@ impl JsonSchema for InsertDesignParams {
 pub struct InsertDesignResult {
     #[serde(flatten)]
     pub inserted: DesignInserted,
+    /// When `angle` was a plain number: that it was read as radians, the turn in degrees, and
+    /// how to give degrees instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub angle_note: Option<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -473,6 +477,11 @@ pub struct UpdateLinksKeys {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ComponentList")]
     pub components: Option<ComponentList>,
+    /// Allow linked designs that currently have failing features to update using their surviving
+    /// solid bodies instead of refusing them, reporting those failing features in `warnings`.
+    /// Default `false`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_failing_features: Option<bool>,
     /// For a linked design that was itself saved without the bodies of its linked designs: which
     /// of those files are read for them. `all` (the default): every file the caller may read.
     /// `folder`: only files in this design's folder or the linked design's own; a linked design
@@ -688,9 +697,31 @@ pub struct RelinkResult {
     pub joint_deviations: Vec<JointDeviation>,
     /// Occurrences whose solved world pose moved after the relink.
     pub moved_occurrences: Vec<MovedOccurrence>,
+    /// Joints the relink removed (their part is gone, or the linked design no longer has them),
+    /// with why.
+    pub removed_joints: Vec<JointDiagnostic>,
+    /// Motion links (couplings between two joints) the relink removed, with why.
+    pub removed_motion_links: Vec<RemovedMotionLink>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A motion link a relink removed: the two joints it coupled, by id and name, and the value of
+/// each it tied (two links between the same joints tie different values).
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RemovedMotionLink {
+    /// The driving joint, by id.
+    pub a: u64,
+    /// The driving value's index, as `joint.list` gives it for the link.
+    pub ia: usize,
+    pub a_name: String,
+    /// The driven joint, by id.
+    pub b: u64,
+    /// The driven value's index, as `joint.list` gives it for the link.
+    pub ib: usize,
+    pub b_name: String,
+    pub why: String,
 }
 
 /// A joint the solver reports after a relink.

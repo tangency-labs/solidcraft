@@ -13,12 +13,14 @@ pub enum BlendCornerEvent {
     /// `SM_BCE_JOIN`: two blends whose edges continue each other (G1) at the vertex.
     Join,
     /// The section continues across a tangent rim. The two pieces of the rim
-    /// and their common cliff bound the material added by this chamfer.
+    /// and their cliff bound the material added by this blend.
     CliffJoin {
-        /// The two pieces of the original rim that meet at this contact.
+        /// The two pieces of the original rim that meet at this contact (one closed
+        /// rim edge twice).
         rim: [EdgeId; 2],
-        /// The common cliff face bounded by both pieces.
-        cliff: FaceId,
+        /// The cliff face beside each piece of the rim, in `rim`'s order: one face, or
+        /// two faces of one surface split at the contact.
+        cliff: [FaceId; 2],
     },
     /// `SM_BCE_BALL` (the fork's 79d4763): three rounds of one radius and convexity, the
     /// common ball's sphere between them ([`ball`]).
@@ -42,7 +44,8 @@ pub enum BlendCornerEvent {
     SupportBall,
     /// Not the fork's (#17346 / solidcore#2546): a Join flanking a tighter same-convexity
     /// vertical corner cylinder (`r < R`) between two planar walls square to the base plane,
-    /// bridged by an exact `TightCorner` rational biquadratic patch ([`tight_corner`]).
+    /// bridged by an exact `TightCorner` rational biquadratic patch ([`tight_corner`]), or for a
+    /// chamfer (#12127) by that patch's chord surface, the exact cone from the arc to `P`.
     TightCornerJoin,
 }
 
@@ -68,6 +71,10 @@ pub enum BlendEnd {
     /// the part through the end face). Cut square to its edge at the vertex, with the cap
     /// of `AtSmooth` ([`end::cap_end_whose_rail_misses_side_edge`]).
     Capped,
+    /// Not the fork's (#32020): as `Capped`, but the End of the same blend at the side edge's
+    /// other end misses that edge too, and the two blends meet where the cap would be: no cap,
+    /// each blend ends on the other ([`end::cap_end_whose_rail_misses_side_edge`]).
+    Met,
 }
 
 /// `SmBlendTurn`: a Turn's two modes.
@@ -138,6 +145,12 @@ impl BlendCorner {
     pub fn has_end_cap(self) -> bool {
         self.event == BlendCornerEvent::End
             && matches!(self.end, BlendEnd::AtSmooth | BlendEnd::Capped)
+    }
+
+    /// An End that ends on the blend facing it ([`BlendEnd::Met`]): it has no patch.
+    #[must_use]
+    pub fn is_met_end(self) -> bool {
+        self.event == BlendCornerEvent::End && self.end == BlendEnd::Met
     }
 
     /// `IsClosedJoin` (the fork's 543d25a): a Join of one closed blended edge meeting

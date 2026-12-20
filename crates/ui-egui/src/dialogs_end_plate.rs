@@ -20,6 +20,10 @@ pub struct EndPlate {
     pub params: Value,
     /// Editing the face plate (else the end plate).
     pub face: bool,
+    /// Editing the Mating Surface (else the end plate). Never with `face`.
+    pub mating: bool,
+    /// The kind of mating face shown: its place in the inspect reply's `mating`.
+    pub mating_kind: usize,
     /// The last preview's `frame.end_plate.inspect` reply.
     pub inspect: Option<Value>,
     /// Why the last preview left picked ends out.
@@ -45,6 +49,8 @@ impl Default for EndPlate {
             feature: None,
             params: json!({}),
             face: false,
+            mating: false,
+            mating_kind: 0,
             inspect: None,
             left_out: Vec::new(),
             unresolved: Vec::new(),
@@ -132,6 +138,11 @@ fn field(params: &Value, face: bool, field: &str) -> String {
         f if CHAMFERS.contains(&f) => params.get(plate).and_then(|p| p.get("chamfer")).and_then(|c| c.get(f)),
         f => params.get(plate).and_then(|p| p.get(f)),
     };
+    text(v)
+}
+
+/// A field's value as its row shows it.
+fn text(v: Option<&Value>) -> String {
     match v {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Number(n)) => n.to_string(),
@@ -139,8 +150,19 @@ fn field(params: &Value, face: bool, field: &str) -> String {
     }
 }
 
+/// The end plate's hole size: its own, else its bolt's clearance. None for a bolt that names a
+/// parameter (no size here): the engine then makes the end plate's.
+fn end_hole(m: &Map<String, Value>) -> Option<Value> {
+    if let Some(hole) = m.get("plate").and_then(|p| p.get("hole")) {
+        return Some(hole.clone());
+    }
+    let bolt = m.get("bolt").map_or(Some(16.0), |b| crate::end_plate_geom::num(Some(b), &Default::default()))?;
+    Some(json!(mm(solidcraft_engine::doc::end_plate::clearance(bolt))))
+}
+
 /// Tick (`on`): the face plate starts as a copy of the end plate, with the end plate's hole size
-/// (its bolt's clearance unless it has its own) and slot fixed as its own. Untick: no face plate.
+/// (its bolt's clearance unless it has its own) and slot fixed as its own, and unticks the Mating
+/// Surface. Untick: no face plate.
 pub fn set_face_plate(params: &mut Value, on: bool) {
     let Some(m) = params.as_object_mut() else { return };
     if !on {
@@ -148,16 +170,46 @@ pub fn set_face_plate(params: &mut Value, on: bool) {
         return;
     }
     let Some(mut fp) = m.get("plate").and_then(Value::as_object).cloned() else { return };
-    // A bolt that names a parameter has no size here: the face plate then takes the end plate's
-    // hole as the engine makes it.
-    let bolt = m.get("bolt").map_or(Some(16.0), |b| crate::end_plate_geom::num(Some(b), &Default::default()));
-    if !fp.contains_key("hole")
-        && let Some(bolt) = bolt
-    {
-        fp.insert("hole".into(), json!(mm(solidcraft_engine::doc::end_plate::clearance(bolt))));
+    if let Some(hole) = end_hole(m) {
+        fp.insert("hole".into(), hole);
     }
     fp.insert("slot".into(), m.get("slot").cloned().unwrap_or_else(|| json!("0 mm")));
     m.insert("face_plate".into(), Value::Object(fp));
+    // A face plate takes the Mating Surface off: null, as left out a redefine would keep it.
+    m.insert("mating".into(), Value::Null);
+}
+
+/// Whether the Mating Surface is ticked.
+pub fn mating_on(params: &Value) -> bool {
+    params.get("mating").is_some_and(Value::is_object)
+}
+
+/// Tick (`on`): the Mating Surface's holes start as the end plate's (its hole size and slot fixed
+/// as their own, no chamfers), and the face plate goes. Untick: `null`, which takes an edited
+/// type's off (left out, a redefine keeps it).
+pub fn set_mating(params: &mut Value, on: bool) {
+    let Some(m) = params.as_object_mut() else { return };
+    if !on {
+        m.insert("mating".into(), Value::Null);
+        return;
+    }
+    let mut mating = json!({"slot": m.get("slot").cloned().unwrap_or_else(|| json!("0 mm")), "hole_top": "0 mm", "hole_bottom": "0 mm"});
+    if let Some(hole) = end_hole(m) {
+        mating["hole"] = hole;
+    }
+    m.remove("face_plate");
+    m.insert("mating".into(), mating);
+}
+
+/// One Mating Surface field (`hole`, `slot`, `hole_top`, `hole_bottom`) set; an empty text takes
+/// it out (its default).
+fn set_mating_field(params: &mut Value, key: &str, value: Value) {
+    let Some(m) = params.get_mut("mating").and_then(Value::as_object_mut) else { return };
+    if value.as_str().is_some_and(|s| s.trim().is_empty()) {
+        m.remove(key);
+    } else {
+        m.insert(key.into(), value);
+    }
 }
 
 /// `x` mm as the engine writes it.
@@ -202,29 +254,40 @@ fn fill_plate(params: &mut Value, inspect: &Value, generated: &mut Option<Value>
     }
 }
 
-/// The inspect reply's checks to show, as (level, text): at most [`MAX_CHECKS`] lines per plate
-/// (the face plate's start "Face plate: "), the final line (the placeholder note) always kept and
-/// counted with the end plate's.
-fn shown_checks(inspect: &Value) -> Vec<(String, String)> {
-    let all: Vec<(String, String)> = inspect
+/// The inspect reply's checks to show, as (level, text): the Mating Surface's lines (first) about
+/// the kind of mating face shown (`kind`) or about no one kind, at most [`MAX_CHECKS`] of them, and
+/// after them how many other kinds are in conflict; at most MAX_CHECKS lines each for the end plate
+/// and the face plate (whose start "Face plate: "), the final line (the placeholder note) always
+/// kept and counted with the end plate's.
+fn shown_checks(inspect: &Value, kind: usize) -> Vec<(String, String)> {
+    let shown = |c: &&Value| c["mating"] != true || c.get("kind").and_then(Value::as_u64).is_none_or(|k| k == kind as u64);
+    let all: Vec<(String, String, bool)> = inspect
         .get("checks")
         .and_then(Value::as_array)
         .into_iter()
         .flatten()
-        .map(|c| (c["level"].as_str().unwrap_or("info").to_string(), c["text"].as_str().unwrap_or("").to_string()))
+        .filter(shown)
+        .map(|c| (c["level"].as_str().unwrap_or("info").to_string(), c["text"].as_str().unwrap_or("").to_string(), c["mating"] == true))
         .collect();
-    let Some((last, rest)) = all.split_last() else { return all };
-    let (mut end, mut face) = (1, 0);
+    let Some((last, rest)) = all.split_last() else { return Vec::new() };
+    // The end plate's, the face plate's and the Mating Surface's.
+    let mut counts = [1, 0, 0];
     let mut out: Vec<(String, String)> = rest
         .iter()
-        .filter(|(_, text)| {
-            let n = if text.starts_with("Face plate: ") { &mut face } else { &mut end };
-            *n += 1;
-            *n <= MAX_CHECKS
+        .filter(|(_, text, mating)| {
+            let bucket = if *mating { 2 } else { usize::from(text.starts_with("Face plate: ")) };
+            counts.get_mut(bucket).is_some_and(|n| {
+                *n += 1;
+                *n <= MAX_CHECKS
+            })
         })
-        .cloned()
+        .map(|(level, text, _)| (level.clone(), text.clone()))
         .collect();
-    out.push(last.clone());
+    if let Some(others) = crate::end_plate_canvas::others_in_conflict(Some(inspect), kind) {
+        let at = counts.get(2).map_or(0, |n| (*n).min(MAX_CHECKS)).min(out.len());
+        out.insert(at, ("warn".into(), others));
+    }
+    out.push((last.0.clone(), last.1.clone()));
     out
 }
 
@@ -412,6 +475,54 @@ fn edit(host: &mut impl ToolBody, params: &mut Value, face: bool, label: &str, k
     enter
 }
 
+/// A hole field (`hole`, `slot`, `hole_top`, `hole_bottom`) of the plate edited, or of the Mating
+/// Surface (`mating`).
+fn edit_hole(host: &mut impl ToolBody, params: &mut Value, face: bool, mating: bool, label: &str, key: &str) -> bool {
+    if !mating {
+        return edit(host, params, face, label, key);
+    }
+    let mut typed = text(params.get("mating").and_then(|m| m.get(key)));
+    let before = typed.clone();
+    let enter = host.show([Field::expr(&format!("end_plate_{key}"), label, &mut typed, "")]);
+    if typed != before {
+        set_mating_field(params, key, json!(typed));
+    }
+    enter
+}
+
+/// The inspect reply's Mating Faces line: its kinds of mating face, their ends and the kinds with
+/// conflicts (when any kind has one), and whether any kind has one. None before the reply has them.
+fn mating_faces(app: &SolveApp, inspect: &Value) -> Option<(String, bool)> {
+    let kinds = inspect.get("mating")?.as_array()?;
+    let ends: usize = kinds.iter().map(|k| k["ends"].as_array().map_or(0, Vec::len)).sum();
+    let conflicts = kinds.iter().filter(|k| k["conflicts"].as_u64().is_some_and(|c| c > 0)).count();
+    let kinds = match kinds.len() {
+        1 => tr!(app, "ui.end_plate.mating_kinds_one").to_string(),
+        n => tr!(app, "ui.end_plate.mating_kinds_other", n = &n.to_string()).to_string(),
+    };
+    let ends = match ends {
+        1 => tr!(app, "ui.end_plate.mating_ends_one").to_string(),
+        n => tr!(app, "ui.end_plate.mating_ends_other", n = &n.to_string()).to_string(),
+    };
+    let line = match conflicts {
+        0 => tr!(app, "ui.end_plate.mating_faces_clear", kinds = &kinds, ends = &ends).to_string(),
+        n => tr!(app, "ui.end_plate.mating_faces", kinds = &kinds, ends = &ends, conflicts = &n.to_string()).to_string(),
+    };
+    Some((line, conflicts > 0))
+}
+
+/// The kind of mating face shown, as (Showing, Thickness): its ends and label, and its wall (both
+/// walls of a tube).
+fn mating_shown(app: &SolveApp, inspect: &Value, kind: usize) -> Option<(String, String)> {
+    let k = inspect.get("mating")?.get(kind)?;
+    let mark = inspect["mark"].as_str().unwrap_or("");
+    let ends = k["ends"].as_array().into_iter().flatten().filter_map(Value::as_u64).map(|n| format!("{mark}.{n}")).collect::<Vec<_>>();
+    let showing = format!("{} · {}", ends.join(", "), k["label"].as_str().unwrap_or(""));
+    let t = mm(k["thickness"].as_f64().filter(|t| t.is_finite())?);
+    let t = if k["tube"].as_bool() == Some(true) { tr!(app, "ui.end_plate.two_walls", t = &t).to_string() } else { t };
+    Some((showing, tr!(app, "ui.end_plate.thickness_from_member", t = &t).to_string()))
+}
+
 pub(crate) fn rows(
     app: &mut SolveApp,
     host: &mut impl ToolBody,
@@ -434,6 +545,10 @@ pub(crate) fn rows(
             })
             .collect();
         fill_plate(&mut k.params, report, &mut k.generated);
+        // A kind no longer in the reply (a split, an end taken out): back to the first.
+        if report.get("mating").and_then(Value::as_array).is_none_or(|m| k.mating_kind >= m.len()) {
+            k.mating_kind = 0;
+        }
         k.inspect = Some(report.clone());
     }
     ends_buttons(app, host, k, inputs, undo);
@@ -462,31 +577,58 @@ pub(crate) fn rows(
         host.show([Field::status("end_plate_pick_first", tr!(app, "ui.end_plate.pick_first"))]);
         return enter;
     }
-    let mut on = k.params.get("face_plate").is_some();
-    host.show([Field::toggle("end_plate_face_plate", tr!(app, "ui.end_plate.face_plate"), &mut on)]);
-    if on != k.params.get("face_plate").is_some() {
-        set_face_plate(&mut k.params, on);
-        k.face = on;
+    // Face Plate and Mating Surface: ticking one unticks the other; both may be off.
+    let was = [k.params.get("face_plate").is_some(), mating_on(&k.params)];
+    let mut on = was;
+    host.show([Field::toggle("end_plate_face_plate", tr!(app, "ui.end_plate.face_plate"), &mut on[0])]);
+    host.show([Field::toggle("end_plate_mating", tr!(app, "ui.end_plate.mating_surface"), &mut on[1])]);
+    if on[0] != was[0] {
+        set_face_plate(&mut k.params, on[0]);
+        k.face = on[0];
+    } else if on[1] != was[1] {
+        set_mating(&mut k.params, on[1]);
+        k.mating = on[1];
     }
-    k.face &= on;
-    if on {
+    let on = [k.params.get("face_plate").is_some(), mating_on(&k.params)];
+    k.face &= on[0];
+    k.mating &= on[1];
+    if on[0] || on[1] {
+        let other = if on[0] { "ui.end_plate.face_plate" } else { "ui.end_plate.mating_surface" };
+        let mut second = k.face || k.mating;
         // The field's own id scopes its segments: the sketch's Select | Hole sits in this panel too.
-        host.show([Field::binary("end_plate_which", "", &mut k.face, ["ui.end_plate.end_plate", "ui.end_plate.face_plate"])]);
+        host.show([Field::binary("end_plate_which", "", &mut second, ["ui.end_plate.end_plate", other])]);
+        (k.face, k.mating) = (second && on[0], second && on[1]);
     } else {
         host.show([Field::content("end_plate_heading", Content::Heading("ui.end_plate.end_plate"))]);
     }
     host.end_plate_preview(app, k);
-    let face = k.face;
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.thickness"), "thickness");
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.corners"), "corner");
-    // Top Chamfer first: Top is the member side, the face welded to the member, which the stored
-    // `bottom` (z = 0) chamfers. Bottom Chamfer, away from the member, is the stored `top` (z = t).
-    // The stored names stay as they are for files.
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_top"), "bottom");
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_bottom"), "top");
+    let (face, mating) = (k.face, k.mating);
+    if mating {
+        // The member's face, as the preview found it: read, not edited.
+        if let Some((line, conflicts)) = k.inspect.as_ref().and_then(|i| mating_faces(app, i)) {
+            let label = tr!(app, "ui.end_plate.mating_faces_strip");
+            if conflicts {
+                // In the warning colour: a row's value can't take one.
+                host.show([Field::warning("end_plate_mating_faces", &tr!(app, "ui.end_plate.labelled", label = label, value = &line))]);
+            } else {
+                host.show([Field::value("end_plate_mating_faces", label, &line)]);
+            }
+        }
+        if let Some((showing, thickness)) = k.inspect.as_ref().and_then(|i| mating_shown(app, i, k.mating_kind)) {
+            host.show([Field::value("end_plate_showing", tr!(app, "ui.end_plate.showing"), &showing)]);
+            host.show([Field::value("end_plate_mating_thickness", tr!(app, "ui.thickness"), &thickness)]);
+        }
+    } else {
+        enter |= edit(host, &mut k.params, face, tr!(app, "ui.thickness"), "thickness");
+        enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.corners"), "corner");
+        // Top Chamfer first: Top is the member side (the stored `bottom`, z = 0); Bottom Chamfer is the
+        // stored `top` (z = t). The stored names stay as they are for files.
+        enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_top"), "bottom");
+        enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_bottom"), "top");
+    }
     host.show([Field::content("end_plate_holes", Content::Heading("ui.end_plate.holes"))]);
-    if face {
-        enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole"), "hole");
+    if face || mating {
+        enter |= edit_hole(host, &mut k.params, face, mating, tr!(app, "ui.end_plate.hole"), "hole");
     } else {
         // The bolt from the offered sizes; another (an expression, a size typed in a script) is
         // edited as typed.
@@ -505,8 +647,10 @@ pub(crate) fn rows(
         }
     }
     // The plate's own, under its hole size: the least a hole's edge keeps from the plate's edge.
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_limit"), "edge_limit");
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.slot"), "slot");
+    if !mating {
+        enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.edge_limit"), "edge_limit");
+    }
+    enter |= edit_hole(host, &mut k.params, face, mating, tr!(app, "ui.end_plate.slot"), "slot");
     // With no holes yet, the direction new holes will take.
     let vertical = crate::end_plate_canvas::vertical(&k.params, k.canvas.vertical);
     let mut dir = usize::from(vertical);
@@ -520,12 +664,14 @@ pub(crate) fn rows(
         k.canvas.vertical = dir == 1;
         set_field(&mut k.params, face, "vertical", json!(dir == 1));
     }
-    // The holes the same way: Hole Top Chamfer (member side) is the stored `hole_bottom`.
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole_top"), "hole_bottom");
-    enter |= edit(host, &mut k.params, face, tr!(app, "ui.end_plate.hole_bottom"), "hole_top");
+    // The holes the same way: Hole Top Chamfer (member side) is the stored `hole_bottom`. The
+    // Mating Surface's own hole chamfers keep theirs: its top is on the mating face.
+    let (first, second) = if mating { ("hole_top", "hole_bottom") } else { ("hole_bottom", "hole_top") };
+    enter |= edit_hole(host, &mut k.params, face, mating, tr!(app, "ui.end_plate.hole_top"), first);
+    enter |= edit_hole(host, &mut k.params, face, mating, tr!(app, "ui.end_plate.hole_bottom"), second);
     if let Some(inspect) = &k.inspect {
         host.show([Field::content("end_plate_checks", Content::Heading("ui.end_plate.checks"))]);
-        for (i, (level, text)) in shown_checks(inspect).iter().enumerate() {
+        for (i, (level, text)) in shown_checks(inspect, k.mating_kind).iter().enumerate() {
             let id = format!("end_plate_check_{i}");
             host.show([match level.as_str() {
                 "err" => Field::error_status(&id, text),
@@ -573,11 +719,17 @@ pub fn commands(app: &SolveApp, k: &EndPlate, inputs: &[SelInput], extra: &Map<S
 /// the new type becomes (the design's next id, which `frame.end_plate` takes).
 pub fn preview(app: &SolveApp, k: &EndPlate, cmds: &mut Vec<(String, Value)>) {
     let feature = k.feature.unwrap_or_else(|| app.session.doc.next_id.max(1));
-    cmds.push(("frame.end_plate.inspect".into(), json!({ "feature": feature })));
+    let mut inspect = json!({ "feature": feature });
+    // Only while the Edit Plate window shows the Mating Surface: the kind shown, whose scan lines
+    // inspect then asks the kernel for (stepping to another kind asks again).
+    if k.canvas.window && crate::end_plate_canvas::mating_view(k) {
+        inspect["mating_kind"] = json!(crate::end_plate_canvas::shown_kind(k));
+    }
+    cmds.push(("frame.end_plate.inspect".into(), inspect));
 }
 
 pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind) -> Option<(Kind, Vec<SelInput>, Map<String, Value>)> {
-    let FeatureKind::FrameEndPlate { ends, plate, holes, bolt, slot, face, direction, .. } = kind else { return None };
+    let FeatureKind::FrameEndPlate { ends, plate, holes, bolt, slot, face, mating, direction, .. } = kind else { return None };
     let (_, mut inputs) = start(app, "frame.end_plate")?;
     // No mark: a redefine keeps the type's own.
     let mut params = json!({
@@ -593,6 +745,9 @@ pub fn for_feature(app: &SolveApp, id: u64, kind: &FeatureKind) -> Option<(Kind,
             m.insert("slot".into(), json!(fc.slot.to_string()));
         }
         params["face_plate"] = fp;
+    }
+    if let Some(m) = mating {
+        params["mating"] = serde_json::to_value(m).ok()?;
     }
     let mut k = EndPlate { feature: Some(id), ..EndPlate::default() };
     let state = app.session.model.state();
@@ -696,10 +851,46 @@ mod tests {
         let mut checks: Vec<Value> = (0..14).map(|i| json!({"level": "warn", "text": format!("Hole {i}")})).collect();
         checks.extend((0..12).map(|i| json!({"level": "warn", "text": format!("Face plate: Hole {i}")})));
         checks.push(json!({"level": "info", "text": "These checks are placeholders; the standards rules come later"}));
-        let shown = shown_checks(&json!({ "checks": checks }));
+        let shown = shown_checks(&json!({ "checks": checks }), 0);
         assert_eq!(shown.iter().filter(|(_, t)| t.starts_with("Hole")).count(), 9);
         assert_eq!(shown.iter().filter(|(_, t)| t.starts_with("Face plate: ")).count(), 10);
         assert!(shown.last().is_some_and(|(l, t)| l == "info" && t.starts_with("These checks are placeholders")));
+    }
+
+    /// The Mating Surface's lines are a bucket of their own, ahead of the plate's, which they never
+    /// crowd out: the shown kind's and those about no one kind, then the other kinds in conflict.
+    #[test]
+    fn end_plate_mating_checks_show_the_kind_shown_in_their_own_bucket() {
+        crate::i18n::install();
+        let line = |text: String, kind: Option<u64>| json!({"level": "warn", "text": text, "mating": true, "kind": kind});
+        let mut checks: Vec<Value> = (0..12).map(|i| line(format!("EP-1.1: hole {i} sits on the root radius"), Some(0))).collect();
+        checks.extend((0..3).map(|i| line(format!("EP-1.2: hole {i} sits off the member"), Some(1))));
+        checks.push(line("EP-1.3: couldn't check the mating face".into(), None));
+        checks.extend((0..9).map(|i| json!({"level": "warn", "text": format!("Hole {i}")})));
+        checks.push(json!({"level": "info", "text": "These checks are placeholders"}));
+        let kind = |conflicts: u64| json!({"label": "", "ends": [1], "conflicts": conflicts});
+        let inspect = json!({"checks": checks, "mating": [kind(12), kind(3), kind(0)]});
+        let texts = |kind: usize| shown_checks(&inspect, kind).into_iter().map(|(_, t)| t).collect::<Vec<_>>();
+        // Ten of the shown kind's twelve, then the other kind in conflict; the plate's own all stay.
+        let shown = texts(0);
+        assert_eq!(shown.iter().filter(|t| t.starts_with("EP-1.1:")).count(), 10, "{shown:?}");
+        assert!(!shown.iter().any(|t| t.starts_with("EP-1.2:")), "{shown:?}");
+        assert_eq!(shown.get(10).map(String::as_str), Some("1 other mating face in conflict"), "{shown:?}");
+        assert_eq!(shown.iter().filter(|t| t.starts_with("Hole")).count(), 9, "{shown:?}");
+        // The other kind: its three and the line about no one kind.
+        let shown = texts(1);
+        assert_eq!(
+            shown.iter().take(4).cloned().collect::<Vec<_>>(),
+            [
+                "EP-1.2: hole 0 sits off the member",
+                "EP-1.2: hole 1 sits off the member",
+                "EP-1.2: hole 2 sits off the member",
+                "EP-1.3: couldn't check the mating face",
+            ]
+        );
+        assert_eq!(shown.get(4).map(String::as_str), Some("1 other mating face in conflict"), "{shown:?}");
+        // A kind with no conflicts: both others.
+        assert!(texts(2).contains(&"2 other mating faces in conflict".to_string()), "{:?}", texts(2));
     }
 
     #[test]

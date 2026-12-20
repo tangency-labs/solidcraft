@@ -5151,6 +5151,66 @@ fn circle_just_inside_hexagon_corners_keeps_the_regions() {
     }
 }
 
+/// A regular polygon whose corners lie a few nanometres off a circle of radius 10 on its centre
+/// (#31100): the circle's inside is the polygon and the circle segments beyond its sides, each a
+/// hole of the region around them. Each side bounds the polygon and a segment, so both loops
+/// carry it alike and the holes merge into the circle, as they do with the corners exactly on it;
+/// the corners close on the circle, so the polygon is the one inscribed in it, of area
+/// n/2 · 10² · sin(2π/n). With the corners 100 nm out (radius 10.0001) they are past the join
+/// tolerance and stay where they are drawn: the hole is the circle and the polygon together, the
+/// circle plus n corner caps of R r sin φ - r² φ each, where φ = π/n - acos(R cos(π/n) / r) is the
+/// angle from a corner to where its sides cross the circle.
+#[test]
+fn polygon_corners_a_hair_off_a_circle_share_their_sides_with_the_segments() {
+    let r = 10.0;
+    for (sides, radius) in [
+        (16u32, 10.0),
+        (16, 10.000003),
+        (16, 9.999997),
+        (16, 10.000001),
+        (16, 10.00001),
+        (4, 10.000003),
+        (4, 9.999997),
+        (6, 10.000003),
+        (8, 10.000003),
+        (8, 9.999997),
+        (16, 10.0001),
+    ] {
+        let mut sk = Sketch::new();
+        let box_corners = [v(-25.0, -20.0), v(25.0, -20.0), v(25.0, 20.0), v(-25.0, 20.0)];
+        let box_pts: Vec<usize> = box_corners.iter().map(|c| sk.add_point(*c, None).unwrap()).collect();
+        for i in 0..4 {
+            sk.add_line_pts(box_pts[i], box_pts[(i + 1) % 4], None).unwrap();
+        }
+        sk.add_circle(v(0.0, 0.0), r, None, None).unwrap();
+        let n = f64::from(sides);
+        let corners: Vec<Vec2> = (0..sides).map(|i| Vec2::from_angle(FRAC_PI_2 + 2.0 * PI * f64::from(i) / n) * radius).collect();
+        let pts: Vec<usize> = corners.iter().map(|c| sk.add_point(*c, None).unwrap()).collect();
+        for i in 0..pts.len() {
+            sk.add_line_pts(pts[i], pts[(i + 1) % pts.len()], None).unwrap();
+        }
+        let case = format!("{sides} sides, radius {radius}");
+        let ps = find_profiles(&sk);
+        let plate = profile_at_point(&ps, v(20.0, 0.0)).unwrap();
+        let merged = merge_regions(std::slice::from_ref(&ps[plate].region));
+        assert_eq!(merged.len(), 1, "{case}");
+        assert_eq!(merged[0].holes.len(), 1, "{case}: {:?}", merged[0].holes.iter().map(|h| h.signed_area()).collect::<Vec<_>>());
+        let hole = -merged[0].holes[0].signed_area();
+        let want = if radius > 10.00005 {
+            let phi = PI / n - (radius * (PI / n).det_cos() / r).det_acos();
+            PI * r * r + n * (radius * r * phi.det_sin() - r * r * phi)
+        } else {
+            PI * r * r
+        };
+        assert!((hole - want).abs() < 1e-9, "{case}: hole area {hole}, want {want}");
+        if (radius - r).abs() <= 3e-6 {
+            let polygon = profile_at_point(&ps, v(0.0, 0.0)).unwrap();
+            let inscribed = n / 2.0 * r * r * (2.0 * PI / n).det_sin();
+            assert!((ps[polygon].area - inscribed).abs() < 1e-9, "{case}: polygon area {}, want {inscribed}", ps[polygon].area);
+        }
+    }
+}
+
 /// A circle crossing a hexagon's sides a hair from their corners (#20992): a hexagon of apothem
 /// 1 mm and a concentric circle just short of its corners. The sketch has thirteen regions (the
 /// centre, a sliver at each corner and a segment outside each side), and the centre one is found,
@@ -6254,4 +6314,88 @@ mod line_batch {
             assert_eq!(batch.sketch(), &before);
         }
     }
+}
+
+/// A line from the origin held perpendicular to an exact horizontal line is exactly vertical,
+/// however the profile tied to its far end was drawn. LM stops once every residual is below
+/// its tolerance, and a perpendicular's residual has no length in it: it left the line
+/// 1.6e-10 rad off vertical, so a revolve about it came out tilted (#30677). A Vertical line
+/// in its place, and the profile drawn at its solved size, are the controls.
+#[test]
+fn a_line_perpendicular_to_an_exact_horizontal_one_is_exactly_vertical() {
+    use ConstraintKind::*;
+    // The far end of the axis line, solved from a square ring section drawn `off` from its
+    // size, its axis held perpendicular to the horizontal line or vertical.
+    let axis_end = |off: f64, perpendicular: bool| {
+        let mut sk = Sketch::new();
+        let base = sk.add_line(v(0.0, 0.0), v(20.0, 0.0), None, None, None).unwrap();
+        let axis = sk.add_line(v(0.0, 0.0), v(0.0, -12.0), None, None, None).unwrap();
+        let [b0, b1] = [sk.curves[base].kind.point_ids()[0], sk.curves[base].kind.point_ids()[1]];
+        let [a0, a1] = [sk.curves[axis].kind.point_ids()[0], sk.curves[axis].kind.point_ids()[1]];
+        let corners = [v(5.0 + off, -2.0 - off), v(15.0 - off, -2.0 - off), v(15.0 - off, -12.0 + off), v(5.0 + off, -12.0 + off)];
+        let top = sk.add_line(corners[0], corners[1], None, None, None).unwrap();
+        let right = sk.add_line(corners[1], corners[2], sk.curves[top].kind.point_ids().get(1).copied(), None, None).unwrap();
+        let bottom = sk.add_line(corners[2], corners[3], sk.curves[right].kind.point_ids().get(1).copied(), None, None).unwrap();
+        let left = sk
+            .add_line(
+                corners[3],
+                corners[0],
+                sk.curves[bottom].kind.point_ids().get(1).copied(),
+                sk.curves[top].kind.point_ids().first().copied(),
+                None,
+            )
+            .unwrap();
+        let top_start = sk.curves[top].kind.point_ids()[0];
+        let [bottom_start, bottom_end] = [sk.curves[bottom].kind.point_ids()[0], sk.curves[bottom].kind.point_ids()[1]];
+        let held = if perpendicular { Perpendicular { a: axis, b: base } } else { Vertical { l: axis } };
+        for kind in [
+            Coincident { p: b0, q: 0 },
+            Coincident { p: a0, q: 0 },
+            Horizontal { l: base },
+            Distance { p: b0, q: b1, value: 20.0 },
+            held,
+            Horizontal { l: top },
+            Vertical { l: right },
+            Horizontal { l: bottom },
+            Vertical { l: left },
+            PointLineDistance { p: top_start, l: axis, value: 5.0 },
+            PointLineDistance { p: top_start, l: base, value: 2.0 },
+            HorizontalPoints { p: bottom_end, q: a1 },
+            Equal { a: top, b: right },
+            PointLineDistance { p: bottom_start, l: base, value: 12.0 },
+        ] {
+            sk.add_constraint(kind, None).unwrap();
+        }
+        let rep = solve(&mut sk);
+        assert!(rep.ok() && rep.dof == 0, "{rep:?}");
+        sk.points[a1].pos
+    };
+    for (off, perpendicular) in [(0.5, true), (0.5, false), (0.0, true)] {
+        let end = axis_end(off, perpendicular);
+        // Solved to rounding: every residual below 64 units in the last place of the largest
+        // coordinate (20), so the cosine is too and the 12 mm line's end is within 12 times that
+        // of x = 0 (3.4e-12; LM stopping at its tolerance of 1e-9 left it 8.9e-11 off).
+        let rounding = 12.0 * 20.0 * 64.0 * f64::EPSILON;
+        assert!(end.x.abs() < rounding && (end.y + 12.0).abs() < rounding, "off {off}, perpendicular {perpendicular}: {end:?}");
+    }
+}
+
+/// A closed polygon of 1000 sides (the most `crossing_loops` checks) crosses nowhere, and the
+/// check finds that without a search of the curves by id: it holds every piece's index.
+#[test]
+fn crossing_loops_of_a_large_simple_polygon_search_for_no_curve() {
+    let n = 1000;
+    let mut sk = Sketch::new();
+    let points: Vec<usize> = (0..n)
+        .map(|i| {
+            let t = std::f64::consts::TAU * i as f64 / n as f64;
+            sk.add_point(Vec2::new(100.0 * t.det_cos(), 100.0 * t.det_sin()), None).unwrap()
+        })
+        .collect();
+    for i in 0..n {
+        sk.add_line_pts(points[i], points[(i + 1) % n], None).unwrap();
+    }
+    ID_SEARCHES.with(|c| c.set(0));
+    assert_eq!(crossing_loops(&sk), Vec::new());
+    assert_eq!(ID_SEARCHES.with(std::cell::Cell::get), 0, "id searches in the crossing check");
 }

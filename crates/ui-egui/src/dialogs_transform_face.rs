@@ -194,7 +194,7 @@ impl DragStart {
         })
     }
 
-    fn apply(&self, app: &SolveApp, kind: &mut Kind, change: Change) {
+    fn apply(&self, app: &SolveApp, kind: &mut Kind, change: Change, grid_ctx: solidcraft_engine::view::GridDrawContext) {
         let Kind::TransformFace { translate, axis, custom_axis, angle, .. } = kind else { return };
         match (self, change) {
             (Self::Translate { fields, mm }, Change::Translate(delta)) => {
@@ -207,8 +207,20 @@ impl DragStart {
                         if field != original {
                             field.clone_from(original);
                         }
-                    } else {
+                    } else if crate::tool_modifiers::manipulator_free() {
                         *field = crate::length_input::model(&app.session.doc, value);
+                    } else {
+                        let candidate = crate::canvas::format_len_triad_drag(
+                            &app.session.doc,
+                            value,
+                            crate::canvas::snap_step(app.cam.half_height(), grid_ctx),
+                            app.preferences.length_decimals,
+                        );
+                        *field = if app.session.doc.eval(&candidate, ValueKind::Length).ok().is_some_and(valid_length) {
+                            candidate
+                        } else {
+                            crate::length_input::model(&app.session.doc, value)
+                        };
                     }
                 }
             }
@@ -241,7 +253,7 @@ impl DragStart {
     }
 }
 
-pub(crate) fn drag(app: &SolveApp, d: &mut Dialog, g: gizmo::Drag) {
+pub(crate) fn drag(app: &SolveApp, d: &mut Dialog, g: gizmo::Drag, grid_ctx: solidcraft_engine::view::GridDrawContext) {
     if pivot_input(d).is_some() {
         return;
     }
@@ -249,7 +261,7 @@ pub(crate) fn drag(app: &SolveApp, d: &mut Dialog, g: gizmo::Drag) {
         d.face_drag = DragStart::capture(&app.session, &d.kind, g.change).map(Into::into);
     }
     if let Some(start) = &d.face_drag {
-        start.apply(app, &mut d.kind, g.change);
+        start.apply(app, &mut d.kind, g.change, grid_ctx);
     }
     if g.done {
         d.face_drag = None;

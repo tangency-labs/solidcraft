@@ -98,8 +98,9 @@ impl Draft {
     }
 }
 
-/// A typed length in millimetres ("9" or "9 mm"): a finite number only.
-fn millimetres(text: &str) -> Result<f64, String> {
+/// A typed length in millimetres ("9" or "9 mm"): a finite number only. The revision tag's card
+/// reads its size with it too.
+pub(super) fn millimetres(text: &str) -> Result<f64, String> {
     let text = text.trim();
     let number = text.strip_suffix("mm").unwrap_or(text).trim();
     number.parse::<f64>().ok().filter(|value| value.is_finite()).ok_or_else(|| tr!("ui.drawing_parts_list.number").to_owned())
@@ -121,7 +122,8 @@ pub(super) fn card(app: &mut SolveApp, ctx: &egui::Context, selected: Option<u64
         // Placing, or an undo took the list away: nothing to edit, and the fields typed for it are
         // forgotten, so a redo that brings it back shows it as saved.
         app.drawing_workspace.parts_list = None;
-        if drawing_parts_list_tool_panel::placing(app, ctx, title, selected.is_none()) == Some(ui_kit::Action::Cancel) {
+        // Finish, Escape or the close button: each list was made at its click.
+        if drawing_parts_list_tool_panel::placing(app, ctx, title, selected.is_none()).is_some() {
             close_panel(app);
         }
         return;

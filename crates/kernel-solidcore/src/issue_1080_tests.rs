@@ -79,6 +79,75 @@ fn fillet_into_a_pocket_is_cut_by_it_and_one_that_fits_builds() {
     assert_eq!(b.face_count(), p.face_count() + 1);
 }
 
+/// What a chamfer `d` takes off the rim of a ball's pocket of radius `r` centred in a plate's
+/// top, `gap` from the plate's side. At the depth `z` the chamfer's cone has the radius `r + d`
+/// on the top falling to `r cos(t)` at `r sin(t)`, the chord `d` from the rim round the ball
+/// (`t = 2 asin(d / 2r)`), and the ball `sqrt(r² − z²)`: their discs, both cut off at the side,
+/// summed over the depth by Simpson's rule.
+fn open_pocket_chamfer(r: f64, gap: f64, d: f64) -> f64 {
+    let disc = |rho: f64| {
+        let past = if rho > gap { rho * rho * (gap / rho).det_acos() - gap * (rho * rho - gap * gap).sqrt() } else { 0.0 };
+        std::f64::consts::PI * rho * rho - past
+    };
+    let (sin, cos) = (2.0 * (d / (2.0 * r)).det_asin()).det_sin_cos();
+    let n = 20_000;
+    let step = r * sin / f64::from(n);
+    (0..=n)
+        .map(|i| {
+            let weight = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            let z = step * f64::from(i);
+            let cone = r + d + (r * cos - r - d) * z / (r * sin);
+            weight * step / 3.0 * (disc(cone) - disc((r * r - z * z).sqrt()))
+        })
+        .sum()
+}
+
+/// A plate 60 × 40 × 20 with a ball's pocket in its top, `gap` from each side of it in turn,
+/// the rim chamfered at each of `sizes`: every one is a valid solid with as many faces as a
+/// chamfer of 1, and takes off the closed form ([`open_pocket_chamfer`]).
+fn chamfers_of_an_open_pocket(r: f64, gap: f64, sizes: &[f64]) {
+    let plate = box_solid(Vec3::new(-30.0, -20.0, 0.0), Vec3::new(30.0, 20.0, 20.0)).unwrap();
+    for (x, y) in [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] {
+        let c = Vec3::new(x * (30.0 - gap), y * (20.0 - gap), 20.0);
+        let pocketed = boolean(&plate, &crate::build::sphere(c, r).unwrap(), BoolOp::Cut).unwrap().unwrap();
+        // a pick every 20 degrees takes each of the arcs the rim is split into
+        let rim: Vec<Vec3> = (0..18)
+            .map(|i| {
+                let (sin, cos) = (f64::from(i) * 20.0 + 7.0).to_radians().det_sin_cos();
+                c + Vec3::new(r * cos, r * sin, 0.0)
+            })
+            .filter(|p| p.x.abs() < 30.0 && p.y.abs() < 20.0)
+            .collect();
+        let faces = crate::chamfer(&pocketed, &rim, 1.0).unwrap().face_count();
+        let before = crate::measure(&pocketed).unwrap().volume;
+        for &d in sizes {
+            let case = format!("ball {r}, {gap} from the side at ({x}, {y}), chamfer {d}");
+            let b = crate::chamfer(&pocketed, &rim, d).unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert!(b.validity().is_empty(), "{case}: {:?}", b.validity());
+            let (v, want) = (crate::measure(&b).unwrap().volume, before - open_pocket_chamfer(r, gap, d));
+            assert!((v - want).abs() < 1e-5, "{case}: {v} vs {want}");
+            assert_eq!(b.face_count(), faces, "{case}");
+        }
+    }
+}
+
+/// #32020: the rim of a ball's pocket that opens through a plate's side, chamfered so wide that
+/// the chamfer's edge on the ball no longer reaches the side while the ball still does. The
+/// chamfer takes the whole edge between the ball and the side; a thin piece of wall stayed, or
+/// one of no thickness, between two flat faces at the side.
+#[test]
+fn a_chamfer_past_a_ball_pocket_s_opening_leaves_no_wall_in_it() {
+    chamfers_of_an_open_pocket(5.0, 4.0, &[3.1, 3.3, 3.5, 3.8]);
+    chamfers_of_an_open_pocket(6.0, 4.8, &[4.2]);
+    chamfers_of_an_open_pocket(10.0, 8.0, &[7.0, 7.5]);
+}
+
 /// A rib 4 mm wide: chamfers of its two top edges meet in the middle of its top face at 2 mm;
 /// past that they would cross each other. Neither reaches the far side's face below 4 mm,
 /// so only the two blends clash: refused as too large, and the largest that fits is 2 mm.
@@ -142,4 +211,20 @@ fn a_round_through_the_wall_into_a_cavity_is_refused_and_a_smaller_one_builds() 
     let want = 16000.0 - 8.0 * 16.0 * 8.0 - (1.0 - std::f64::consts::FRAC_PI_4) * r * r * 20.0;
     let v = crate::measure(&f).unwrap().volume;
     assert!((v - want).abs() < 1e-6 * want, "{v} vs {want}");
+}
+
+/// A chamfer at the foot of a ring standing on a plate (major radius 17, minor 3, its centre on
+/// the plate's top): the largest that fits is 3 mm, where its line touches the ring at its foot
+/// there. Every size above is refused and that one named, past the ring's top (4.243 mm from the
+/// edge) as short of it: there it built with another size than the one asked (#31445).
+#[test]
+fn a_chamfer_past_a_ring_s_top_names_the_one_that_fits() {
+    let plate = box_solid(Vec3::new(-35.0, -35.0, -10.0), Vec3::new(35.0, 35.0, 0.0)).unwrap();
+    let ring = crate::build::torus(Vec3::ZERO, 17.0, 3.0).unwrap();
+    let body = boolean(&plate, &ring, BoolOp::Union).unwrap().unwrap();
+    let edge = [Vec3::new(20.0, 0.0, 0.0)];
+    for d in [4.0, 4.3, 5.0, 6.0, 7.0] {
+        assert!(crate::chamfer(&body, &edge, d).is_err(), "{d}");
+        assert_eq!(crate::chamfer_max(&body, &edge, d).unwrap().map(|x| x.0), Some(3.0), "{d}");
+    }
 }

@@ -53,7 +53,7 @@ New shared crate `crates/ui-intent`: toolkit-free, wasm, `serde` + `schemars`, d
   - `Canvas { kind: CanvasKind, data, fallback }` (D7)
 - `validate()` and a published JSON Schema.
 
-`panel-layout::form`/`tool` move into `ui-intent` once the adapter (D17) is in place; `ui-kit::Item` is replaced by menu nodes and `ui-kit::Menu` becomes the desktop menu presenter.
+Tool forms and completion actions live in `solidcraft_ui_intent::form` and `solidcraft_ui_intent::tool`. The adapter (D17) uses these form types. `ui-kit::Item` is replaced by menu nodes and `ui-kit::Menu` becomes the desktop menu presenter.
 
 ### D2. Snapshot + intent, with an explicit interaction contract
 ```rust
@@ -118,6 +118,63 @@ Modules change the model only through `cx.run(id, params)`. Command *state* (`ch
 ### D7. Canvas is the only escape hatch, and it is fenced
 Inherently drawn things (horizontal timeline strip, motion plot, material spheres, navigator/compass, preference figures, hole/weld figures, sketch dimension boxes in model space) become `Canvas { kind, data, fallback }`: a closed `CanvasKind` with typed serde data, a mandatory semantic `fallback` node (the timeline strip falls back to a `Collection`), and `canvas-kinds.txt` that grows only by amendment. The ~40 single-tool `Accessory` variants are collapsed into `Value` types, `Group`s and a few canvas kinds.
 
+#### Viewport controls and dimensions (proposal for D8 review)
+
+The [viewport inventory](viewport-controls.json) records the existing paths for
+[85 interactions](https://github.com/tangency-labs/solidcraft/issues/33761).
+Run `cargo xtask viewport-controls` to check the case numbers and command IDs
+against the current registry. The report groups cases by route, calls out known
+gaps and lists commands outside the sample. Those commands include operations
+without a viewport interaction. A reference to a command does not establish
+coverage of every input, mode or device.
+
+Each row names the mode, input, current owner and handler, candidate operation
+or exclusion, preview and fallback. Source paths start in `crates/ui-egui/src`
+unless they begin with `crates/`. An empty command list denotes shared behavior.
+`test` points to existing evidence or the area to extend. `acceptance` records
+what a migration must demonstrate. Treat the case and handler pairs as the frozen
+legacy baseline. The existing `ui-modules` gate rejects additions to that list.
+When converting a mode, remove its old handler in the same change.
+Do not grant new tools a legacy exception. Keep ordinary selection, inspection,
+navigation, freehand input and passive feedback with their existing owners.
+
+**Ownership.** The active ToolPanel describes each writable field once. The D17
+adapter keeps the same draft and field identities through folds and reflow.
+The viewport indexes descriptions even for hidden cards. A selection measurement
+belongs to ViewportOverlay only when the tool has no matching binding. Deduplicate
+by semantic owner and binding key. Presenters share one accessible target and
+one edit lock for overlapping write sets.
+
+**Proposed schema.** Keep the 18 node kinds. Consider a versioned
+`CanvasKind::ManipulationSet` with closed operations referencing canonical
+fields. Bindings carry authority, units, domain, availability and revision.
+Operations specify the datum, frame, permitted motion and snap constraints.
+Reuse `SketchDimension` for existing sketch content. Measurements may reveal
+a driver. Moving their labels changes placement alone.
+
+**Compatibility.** Negotiate support before serialization. Send older clients
+the semantic fallback before they encounter an unknown enum. A Group contains
+the canonical fields or actions that reveal and focus existing fields, including
+collapsed ones. Stage compound values together and validate the tuple on apply.
+Report fallback-only support separately from direct interaction.
+
+**Editing.** Queue exact input on the original node. Direct input uses D2 phases
+with a typed Begin inside Live, absolute updates, a final value on Commit and
+a capture ID on Cancel. Preserve Begin and terminal events in queue order.
+Coalesce only intermediate updates to the same capture. Resolve targets from
+the operation on the receiver.
+Reject stale epochs, revisions and captures. The same validator handles both
+routes. Discard superseded previews. For tool drafts, Cancel restores the starting
+draft and only Apply records document history. Direct document edits retain
+their existing command and undo boundary. Verify live contact behavior
+separately from scratch previews (case 45).
+
+This proposal adds no wire variant. Before adoption, review the ownership,
+schema and fallback with the [interface owners](https://github.com/tangency-labs/solidcraft/issues/26803)
+and the [panel adapter](https://github.com/tangency-labs/solidcraft/pull/31874).
+The introducing PR must update the inventory of canvas kinds and this document
+under D8, with the vocabulary label and owner review.
+
 ### D8. Vocabulary governance
 Node kinds, value types, hints, roles, presenter variants and canvas kinds change only by amending this document in the same PR (label `vocabulary`, owner review). The counts are stated here (18 node kinds; their purpose sub-enums count as vocabulary too) so drift is visible.
 
@@ -166,5 +223,5 @@ A `Field → Node` adapter in `tool_form` builds the borrowed `Field`s each fram
 
 ## 5. Owner decisions (2026-12-05)
 1. **Familiar-layout names** use the real product name followed by "style" (e.g. "SolidWorks style", "Onshape style", "Shapr3D style"). Arrangement only; no icons, labels or text are copied (D4).
-2. **#26033 is retargeted** onto `ui-intent`: after PR-01 lands, it moves `panel-layout::form`/`tool` into `ui-intent` together with its semantic-layout work (absorbs PR-12). The adapter (D17) then wraps the `ui-intent` form types.
+2. **#26033 is retargeted** onto `ui-intent`: it brings the tool form types into that crate alongside its semantic layouts (absorbs PR-12). The adapter (D17) then wraps the `ui-intent` form types.
 3. **VR (#18712) and iPad (#25639) are not paused.** After the M1 gate their authors are asked to build on the intent queue and `HostCaps`.

@@ -645,7 +645,7 @@ fn intersected_face_with_a_hole_keeps_both_pieces_on_one_line() {
     assert_eq!(ends(&sk, &link), pieces);
     assert!(!sk.link(&link).unwrap().lost);
     // Intersecting the same face again finds both pieces already there, so nothing is added.
-    assert!(sk.link_geometry_or_points_present(&section), "the section is already linked");
+    assert!(sk.link_geometry_or_points_present(&section, &face(), None), "the section is already linked");
     // Projected, the same ring seen edge-on is still one line end to end.
     let projected = sk.add_link(LinkKind::Project, face(), &section).unwrap();
     let [[a, b]] = ends(&sk, &projected)[..] else { panic!("one line") };
@@ -2378,4 +2378,36 @@ fn partially_named_face_keeps_arc_ids_and_constraints_across_resize_and_rebuild(
     assert!(fsk.update_link_named(&flink, &f1, &partial_hole_names).is_err(), "0.9 mm shift at x=1e6 must not match as stationary");
     assert_eq!(fsk.points, saved_fsk.points);
     assert_eq!(fsk.curves, saved_fsk.curves);
+}
+
+#[test]
+fn circular_face_repartition_keeps_saved_profile_curve_ids() {
+    let c = Vec2::ZERO;
+    let points = [Vec2::new(2., 0.), Vec2::new(0., 2.), Vec2::new(-2., 0.), Vec2::new(0., -2.)];
+    let held: Vec<_> = (0..4).map(|i| LinkGeom::Arc { c, a: points[i], b: points[(i + 1) % 4] }).collect();
+    let mut sk = Sketch::new();
+    let link = sk.add_link(LinkKind::Project, face(), &held).unwrap();
+    let ids: Vec<_> = sk.link_curves(&link).iter().map(|&i| sk.curves[i].id.clone()).collect();
+    // An arbitrary new seam, neither a saved vertex nor a half-turn split.
+    let seam = Vec2::new(1.2, 1.6);
+    let fresh = [LinkGeom::Arc { c, a: points[2], b: seam }, LinkGeom::Arc { c, a: seam, b: points[2] }];
+    sk.update_link(&link, &fresh).unwrap();
+    assert_eq!(sk.link_curves(&link).iter().map(|&i| sk.curves[i].id.clone()).collect::<Vec<_>>(), ids);
+    for (index, expected) in sk.link_curves(&link).into_iter().zip(&held) {
+        assert_eq!(sk.curve_link_geom(index).as_ref(), Some(expected));
+    }
+    let profiles = crate::find_profiles(&sk);
+    assert_eq!(profiles.len(), 1);
+    assert!((profiles[0].region.area() - 4. * std::f64::consts::PI).abs() < 1e-10);
+    // Partial circles, duplicate coverage and a changed radius are not this recovery.
+    assert!(sk.saved_circle_partition(&link, &fresh[..1]).is_none());
+    assert!(sk.saved_circle_partition(&link, &[fresh[0].clone(), fresh[0].clone()]).is_none());
+    let shifted: Vec<_> = fresh
+        .iter()
+        .map(|g| match *g {
+            LinkGeom::Arc { c, a, b } => LinkGeom::Arc { c, a: a * 2., b: b * 2. },
+            _ => panic!("arc fixture"),
+        })
+        .collect();
+    assert!(sk.saved_circle_partition(&link, &shifted).is_none());
 }

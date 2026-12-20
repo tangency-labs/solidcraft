@@ -21,7 +21,7 @@
 //! open say.
 
 pub use solidcraft_kernel_api::rigor::{
-    CertifiedRetry, certified_retry_follows, follow_designs, following_designs, for_design, rigor, worded_by_rigor,
+    CertifiedRetry, certified_retry_follows, follow_designs, following_designs, for_design, retry_follows, rigor, within_retry, worded_by_rigor,
 };
 use solidcraft_kernel_api::runtime::Runtime;
 pub use solidcraft_kernel_api::{Certainty, Rigor};
@@ -38,27 +38,9 @@ pub fn with_rigor<R>(rigor: Rigor, f: impl FnOnce() -> R) -> R {
     )
 }
 
-/// What proving a body's unchecked faces gave ([`crate::Body::prove`]): how many faces each
-/// certainty, the certainty of every face looked at, and the faces' certainty after.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Proved {
-    /// Each face looked at (its index in the body's face order) and its certainty after the proof.
-    pub faces: Vec<(usize, Certainty)>,
-}
-
-impl Proved {
-    /// How many faces came out with `certainty`.
-    #[must_use]
-    pub fn count(&self, certainty: Certainty) -> usize {
-        self.faces.iter().filter(|(_, c)| *c == certainty).count()
-    }
-
-    /// The faces still unchecked after the proof, in order.
-    #[must_use]
-    pub fn unchecked(&self) -> Vec<usize> {
-        self.faces.iter().filter(|(_, c)| *c == Certainty::Unchecked).map(|(f, _)| *f).collect()
-    }
-}
+/// What proving a body's unchecked faces gave ([`crate::Body::prove`]): kernel-api's value, so a
+/// build with no kernel names it too.
+pub use solidcraft_kernel_api::rigor::Proved;
 
 thread_local! {
     /// This thread gave the kernel a body with unchecked faces ([`crate::Body::smlib`]): the
@@ -128,6 +110,17 @@ impl crate::Body {
             CARRIED.with(|c| c.set(true));
         }
         solidcraft_smlib::Brep::from_record_unchecked(self.record(), true, &fast)
+    }
+
+    /// Disposable SMLib round shaft stock, preserving its certified cylinders.
+    pub(crate) fn smlib_import_round_shaft(&self) -> solidcraft_smlib::Result<Option<solidcraft_smlib::Brep>> {
+        let own = self.own().unwrap_or(self);
+        let fast = own.unchecked_faces();
+        let shaft = solidcraft_smlib::Brep::from_round_shaft_record(own.record(), true, &fast)?;
+        if shaft.is_some() && !fast.is_empty() {
+            CARRIED.with(|c| c.set(true));
+        }
+        Ok(shaft)
     }
 
     /// Proves the body's unchecked faces, `faces` of them (record face indices) or every one,

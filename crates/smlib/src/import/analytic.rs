@@ -53,7 +53,9 @@ pub(super) fn analytic(brep: &b::Brep) -> R<Cow<'_, b::Brep>> {
                 }
             }
             b::Surface::RationalSpline { u_knots, v_knots, homogeneous } => {
-                let found = extruded_circle(u_knots, v_knots, homogeneous, trimmed(brep, f)?, 1e-9 * size.max(1.0));
+                // A face with a vertex loop has no trim box (`trimmed` gives none) and stays the
+                // spline it is, as any spline that is not a cylinder does.
+                let found = trimmed(brep, f)?.and_then(|trims| extruded_circle(u_knots, v_knots, homogeneous, trims, 1e-9 * size.max(1.0)));
                 // A face's trims run at most one turn round a cylinder (SMLib refuses more): one
                 // that winds further (a thread's flank) stays the spline it is, which holds any
                 // number of turns.
@@ -72,7 +74,7 @@ pub(super) fn analytic(brep: &b::Brep) -> R<Cow<'_, b::Brep>> {
         if matches!(surface, b::Surface::Torus { .. }) {
             range[1] = first_turn(range[1]);
         }
-        let flip = agree((&f.surface, f.domain), (&surface, range), tol)?;
+        let flip = agree(i, (&f.surface, f.domain), (&surface, range), tol)?;
         let face = out.get_or_insert_with(|| brep.clone()).faces.get_mut(i).ok_or(Unsupported::Invalid("face"))?;
         face.surface = surface;
         // A face with a NURBS form keeps its domain: it is the form's (its trims are on the form),
@@ -118,7 +120,8 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
     // A rational quadratic arc is a circle's only with a circle's own numbers. The fit below
     // cannot say so of a flat one: its points lie within any share of a radius of the circle
     // through three of them once that circle is large enough.
-    if arc_knots.len() == first.len() + 3 && !circular_spans(arc_knots, first, tol) {
+    let quadratic = arc_knots.len() == first.len() + 3;
+    if quadratic && !circular_spans(arc_knots, first, tol) {
         return None;
     }
     let arc = ExactCurve::read(&b::Curve::RationalSpline { knots: arc_knots.to_vec(), homogeneous: first.clone() }).ok()?;
@@ -135,6 +138,10 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
         .or_else(|| fit.filter(aligned))?;
     let x = (arc.point(arc_range[0])? - center).normalized()?;
     let y = z.cross(x);
+    let on_circle = |q: Vec3| solidcore_ops::curve_fit::point_on_circle(arr(q), [arr(x), arr(y), arr(z)], radius, tol);
+    if !quadratic && !on_circle(arc.point(arc_range[0])? - center) {
+        return None;
+    }
     // The arc's angles from x, unwrapped along its range one knot span at a time: a span of a
     // rational circle is under half a turn, so a few samples in each advance by a small part of
     // a turn however many turns the whole range winds (a count of samples over the whole range
@@ -159,6 +166,11 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
         let (from, to) = (*span.first()?, *span.get(1)?);
         for i in 1..=SAMPLES_PER_SPAN {
             let q = arc.point(from + (to - from) * f64::from(i) / f64::from(SAMPLES_PER_SPAN))? - center;
+            // Higher degrees have no control-point proof of circularity. Advancing
+            // angles alone also accepts non-circular rational cubic rows.
+            if !quadratic && !on_circle(q) {
+                return None;
+            }
             let mut a = q.dot(y).det_atan2(q.dot(x));
             while a - prev > std::f64::consts::PI {
                 a -= TAU;
@@ -217,11 +229,16 @@ fn circular_spans(knots: &[f64], row: &[[f64; 4]], tol: f64) -> bool {
 /// The box in its surface's parameters round face `f`'s loops: each use's pcurve over its edge's
 /// interval, its least and greatest u and v ([`pcurve_box`]). The range the face takes of its
 /// surface, which may run on past it.
-fn trimmed(brep: &b::Brep, f: &b::Face) -> R<[[f64; 2]; 2]> {
+///
+/// `None` for a face with a vertex loop (a pole or a collapsed boundary): a vertex has no pcurve
+/// to bound, and an SMLib cylinder takes no vertex loop, so such a face is no cylinder's and
+/// stays the spline it is. SMLib's fillet leaves one where a blend closes to a point on a
+/// spline face (#30299); refusing it refused every fillet whose result had one.
+fn trimmed(brep: &b::Brep, f: &b::Face) -> R<Option<[[f64; 2]; 2]>> {
     let mut lo = [f64::INFINITY; 2];
     let mut hi = [f64::NEG_INFINITY; 2];
     for l in &f.loops {
-        let b::Loop::Edges { edges } = l else { return Err(Unsupported::Invalid("a vertex loop on a cylinder's face")) };
+        let b::Loop::Edges { edges } = l else { return Ok(None) };
         for u in edges {
             let interval = brep.edges.get(u.edge as usize).ok_or(Unsupported::Invalid("edge"))?.interval;
             let [ru, rv] = pcurve_box(&u.pcurve, interval).ok_or(Unsupported::Invalid("a pcurve that does not evaluate"))?;
@@ -234,7 +251,7 @@ fn trimmed(brep: &b::Brep, f: &b::Face) -> R<[[f64; 2]; 2]> {
     if !(lo.iter().chain(&hi).all(|x| x.is_finite()) && lo[0] <= hi[0] && lo[1] <= hi[1]) {
         return Err(Unsupported::Invalid("a face without trims"));
     }
-    Ok([[lo[0], hi[0]], [lo[1], hi[1]]])
+    Ok(Some([[lo[0], hi[0]], [lo[1], hi[1]]]))
 }
 
 /// A pcurve's least and greatest u and v over `interval`, to rounding: on each Bézier span, the
@@ -567,8 +584,8 @@ fn analytic_uv(s: &b::Surface, p: Vec3, near: [f64; 2]) -> Option<[f64; 2]> {
 /// Checks the analytic surface against the record's over the face's domain, 5 × 5 points within
 /// `tol`, and says whether their natural normals are opposite (the face must be turned over),
 /// read at the domain's middle.
-fn agree((record, domain): (&b::Surface, [[f64; 2]; 2]), (analytic, range): (&b::Surface, [[f64; 2]; 2]), tol: f64) -> R<bool> {
-    let bad = Unsupported::Invalid("a surface its analytic form does not match");
+fn agree(face: usize, (record, domain): (&b::Surface, [[f64; 2]; 2]), (analytic, range): (&b::Surface, [[f64; 2]; 2]), tol: f64) -> R<bool> {
+    let bad = Unsupported::AnalyticMismatch { face };
     let s = ExactSurface::new(record).map_err(|_| bad.clone())?;
     let a = ExactSurface::new(analytic).map_err(|_| bad.clone())?;
     let [[u0, u1], [v0, v1]] = domain;
@@ -667,6 +684,64 @@ fn turn_over(brep: &mut b::Brep, face: usize) -> R<()> {
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    #[test]
+    fn a_revolution_mismatch_names_its_face_and_remains_an_error() {
+        let record = b::Surface::PlacedRevolution {
+            profile: Box::new(b::Curve::Line { start: [7.0, 0.0, 0.0], end: [7.0, 0.0, 3.0] }),
+            origin: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            matrix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            forward: true,
+        };
+        let wrong = b::Surface::Cylinder { frame: b::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 8.0 };
+        let error = agree(7, (&record, [[0.0, 1.0], [0.0, FRAC_PI_2]]), (&wrong, [[0.0, FRAC_PI_2], [0.0, 3.0]]), 1e-9).unwrap_err();
+        assert_eq!(error.to_string(), "face 7: a surface its analytic form does not match");
+    }
+
+    /// A short span between the whole-range sampling stations can leave the circle.
+    /// The other spans are exact rational arcs, elevated in homogeneous coordinates.
+    #[test]
+    fn an_extrusion_off_circle_between_agreement_stations_stays_a_spline() {
+        let ends = [0.0_f64, 0.1, 0.102, 1.0];
+        let mut row = Vec::new();
+        let mut knots = vec![0.0; 4];
+        for (i, span) in ends.windows(2).enumerate() {
+            let (a, b) = (span[0] * FRAC_PI_2, span[1] * FRAC_PI_2);
+            let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
+            let w = half.det_cos();
+            let p = [
+                [7.0 * a.det_cos(), 7.0 * a.det_sin(), 0.0, 1.0],
+                [7.0 * mid.det_cos(), 7.0 * mid.det_sin(), 0.0, w],
+                [7.0 * b.det_cos(), 7.0 * b.det_sin(), 0.0, 1.0],
+            ];
+            let mut cubic =
+                [p[0], std::array::from_fn(|k| (p[0][k] + 2.0 * p[1][k]) / 3.0), std::array::from_fn(|k| (2.0 * p[1][k] + p[2][k]) / 3.0), p[2]];
+            if i == 1 {
+                // At the span's midpoint the Bernstein inner coefficients sum to
+                // 3/4. Add a radial displacement of at least 7.5e-6 mm there.
+                for h in &mut cubic[1..3] {
+                    h[0] += 1e-5 * mid.det_cos() * h[3];
+                    h[1] += 1e-5 * mid.det_sin() * h[3];
+                }
+            }
+            row.extend(cubic.into_iter().skip(usize::from(i != 0)));
+            knots.extend(std::iter::repeat_n(span[1], if i == 2 { 4 } else { 3 }));
+        }
+        let arc = ExactCurve::read(&b::Curve::RationalSpline { knots: knots.clone(), homogeneous: row.clone() }).unwrap();
+        // Neither the 65 circle-fit stations nor agree's five u stations enter
+        // (0.1, 0.102). The circle fit therefore succeeds despite the bulge.
+        let fit = circle(&arc, [0.102, 1.0], [0.0, 1.0]).unwrap();
+        assert!((fit.1 - 7.0).abs() < 1e-10);
+        let bump = arc.point(0.101).unwrap();
+        assert!(bump.len() - 7.0 > 7e-6);
+        let net: Vec<_> = row.into_iter().map(|p @ [x, y, z, w]| vec![p, [x, y, z + 3.0 * w, w]]).collect();
+        let record = b::Surface::RationalSpline { u_knots: knots.clone(), v_knots: vec![0.0, 0.0, 1.0, 1.0], homogeneous: net.clone() };
+        let cylinder = b::Surface::Cylinder { frame: b::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 7.0 };
+        assert!(agree(0, (&record, [[0.0, 1.0]; 2]), (&cylinder, [[0.0, FRAC_PI_2], [0.0, 3.0]]), 1e-8).is_ok());
+        // Without the new per-span membership checks this returns a cylinder.
+        assert!(extruded_circle(&knots, &[0.0, 0.0, 1.0, 1.0], &net, [[0.0, 1.0]; 2], 1e-8).is_none());
+    }
 
     #[test]
     fn a_wider_fit_off_the_extrusion_axis_preserves_the_aligned_fit() {

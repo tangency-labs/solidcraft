@@ -2,10 +2,15 @@ use cad_values::Vec2;
 use egui::{Stroke, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::Document;
-use solidcraft_engine::doc::drawing::{Drawing, fold::Axonometry, view::Beside};
+use solidcraft_engine::doc::drawing::{
+    Drawing,
+    fold::Axonometry,
+    view::{Beside, kept_turn},
+};
+use solidcraft_engine::doc::drawing_view::ViewDirection;
 use solidcraft_engine::doc::ids::encode;
 use solidcraft_engine::geom::Vec3Geom;
-use solidcraft_engine::geom::drawing_view::ProjectedSide;
+use solidcraft_engine::geom::drawing_view::{NamedView, ProjectedSide, Scale};
 #[cfg(not(target_arch = "wasm32"))]
 use solidcraft_engine::geom::paper::Scene;
 use solidcraft_engine::render::VisualStyle;
@@ -14,17 +19,111 @@ use solidcraft_ui_text::tr_by_id;
 
 use crate::{SolveApp, drawing_sheet_page::Marks, ui_kit};
 
-const ORIENTATIONS: [(&str, &str); 7] = [
-    ("front", "ui.front"),
-    ("top", "ui.top"),
-    ("right", "ui.right"),
-    ("left", "ui.drawing_panel.left"),
-    ("bottom", "ui.bottom"),
-    ("back", "ui.back"),
-    ("iso", "ui.drawing_panel.iso"),
+pub(super) const PRINCIPAL_ORIENTATIONS: [(NamedView, &str, &str); 6] = [
+    (NamedView::Front, "front", "ui.front"),
+    (NamedView::Top, "top", "ui.top"),
+    (NamedView::Right, "right", "ui.right"),
+    (NamedView::Left, "left", "ui.drawing_panel.left"),
+    (NamedView::Bottom, "bottom", "ui.bottom"),
+    (NamedView::Back, "back", "ui.back"),
 ];
-const SCALES: [&str; 5] = ["1:4", "1:2", "1:1", "2:1", "4:1"];
+
+pub(super) const ISOMETRIC_ORIENTATIONS: [(NamedView, &str, &str); 4] = [
+    (NamedView::IsoFrontRight, "iso_front_right", "ui.drawing_panel.iso_front_right"),
+    (NamedView::IsoFrontLeft, "iso_front_left", "ui.drawing_panel.iso_front_left"),
+    (NamedView::IsoBackRight, "iso_back_right", "ui.drawing_panel.iso_back_right"),
+    (NamedView::IsoBackLeft, "iso_back_left", "ui.drawing_panel.iso_back_left"),
+];
+
+const QUARTER_TURNS: [(f64, &str); 4] = [(0.0, "0°"), (90.0, "90°"), (180.0, "180°"), (270.0, "270°")];
+/// The reductions and enlargements of ISO 5455, with 1:4 and 4:1 (#32932). After them the list
+/// has one more entry, for a scale typed in.
+const SCALES: [&str; 15] = ["1:200", "1:100", "1:50", "1:20", "1:10", "1:5", "1:4", "1:2", "1:1", "2:1", "4:1", "5:1", "10:1", "20:1", "50:1"];
+/// Where the panel starts: 1:1.
+const FULL_SIZE: usize = 8;
 const STYLES: [VisualStyle; 2] = [VisualStyle::Visible, VisualStyle::VisibleHidden];
+
+/// Parse an angle typed in degrees (with an optional `°` or `deg` suffix), normalized to
+/// `0..360°` in steps of `0.01°` via [`kept_turn`].
+pub(super) fn parse_angle_deg(typed: &str) -> Option<f64> {
+    let stripped = typed.trim().trim_end_matches('°').trim().trim_end_matches("deg").trim();
+    let value = stripped.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    Some(kept_turn(value))
+}
+
+/// Format a normalized angle (`0..360°`, `0.01°` precision) without trailing decimal zeros.
+pub(super) fn format_angle_deg(degrees: f64) -> String {
+    let kept = kept_turn(degrees);
+    let formatted = format!("{kept:.2}");
+    formatted.trim_end_matches('0').trim_end_matches('.').to_owned()
+}
+
+/// Result of [`orientation_picker`]: whether the angle can be used, and whether a chip, quarter-turn
+/// or Enter in the angle field should apply the orientation now.
+pub(super) struct OrientationPick {
+    pub valid: bool,
+    pub apply: bool,
+}
+
+/// Orientation chips (all six principal views and all four isometric corners) and in-plane
+/// rotation controls (`0°`, `90°`, `180°`, `270°` quick buttons plus a custom angle in degrees),
+/// shared between the Base View placement panel and the Edit View panel.
+pub(super) fn orientation_picker(ui: &mut egui::Ui, prefix: &str, selected: &mut Option<NamedView>, angle: &mut String) -> OrientationPick {
+    let mut apply = false;
+    let mut chip_group = |ui: &mut egui::Ui, items: &[(NamedView, &str, &str)]| {
+        ui.horizontal_wrapped(|ui| {
+            for &(view, slug, label) in items {
+                let style = if *selected == Some(view) { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
+                let response = ui_kit::button(ui, tr_by_id(label), style);
+                crate::scenario::publish_target(&format!("{prefix}:orientation:{slug}"), response.rect);
+                if response.clicked() {
+                    *selected = Some(view);
+                    apply = true;
+                }
+            }
+        });
+    };
+    chip_group(ui, &PRINCIPAL_ORIENTATIONS);
+    chip_group(ui, &ISOMETRIC_ORIENTATIONS);
+    if selected.is_none() {
+        ui_kit::text(ui, tr!("ui.drawing_panel.custom_orientation"), ui_kit::Text::Note("base_view_custom_orientation"));
+        return OrientationPick { valid: true, apply: false };
+    }
+    let parsed = parse_angle_deg(angle);
+    ui.horizontal_wrapped(|ui| {
+        for &(deg, label) in &QUARTER_TURNS {
+            let style = if parsed == Some(deg) { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
+            let response = ui_kit::button(ui, label, style);
+            crate::scenario::publish_target(&format!("{prefix}:angle:{}", deg as i32), response.rect);
+            if response.clicked() {
+                *angle = format_angle_deg(deg);
+                apply = true;
+            }
+        }
+    });
+    let angle_row = ui.scope(|ui| ui_kit::text_row(ui, tr!("ui.drawing_panel.angle"), angle, "0°"));
+    crate::scenario::publish_handle(&format!("{prefix}:angle"), angle_row.response.rect.right_center() - vec2(12.0, 0.0));
+    let (enter, _) = angle_row.inner;
+    let valid = parse_angle_deg(angle).is_some();
+    if !valid {
+        ui_kit::text(ui, tr!("ui.drawing_panel.angle_invalid"), ui_kit::Text::Error("base_view_angle_invalid"));
+    }
+    if enter && valid {
+        apply = true;
+    }
+    OrientationPick { valid, apply: apply && valid }
+}
+
+/// Writes a base view's direction through `drawing.view.edit`. One undo step.
+pub(super) fn apply_orientation(app: &mut SolveApp, view: u64, named: NamedView, degrees: f64) -> bool {
+    match app.run("drawing.view.edit", json!({"view": encode(view), "set": {"view": ViewDirection::rotated(named, degrees)}})) {
+        Ok(_) => true,
+        Err(error) => {
+            app.set_status(error, true);
+            false
+        }
+    }
+}
 
 /// What a base view can draw: the whole design, then every component occurrence nested ones
 /// included, parents before their children, each with the occurrence path `drawing.view.base`
@@ -40,10 +139,19 @@ pub(super) fn sources(doc: &Document) -> Vec<(String, Option<Vec<u64>>)> {
 
 pub(super) struct Placement {
     owner: (u64, u64, u64),
-    orientation: usize,
+    orientation: NamedView,
+    angle: String,
     scale: usize,
+    /// The scale typed in, used when `scale` is the entry after [`SCALES`].
+    typed_scale: String,
+    /// Whether a base view follows its sheet's scale, when the sheet has one; `scale` otherwise.
+    as_sheet: bool,
     style: usize,
     parent: Option<u64>,
+    /// Whether the Orientation buttons can act: on the base view being placed, or on a parent that
+    /// is a base view. A projected parent looks from its side of its own parent, and the command
+    /// refuses to turn it (#31852).
+    orientable: bool,
     /// The occurrence path a base view draws (`None`: the whole design).
     source: Option<Vec<u64>>,
     key: Option<(u64, Value)>,
@@ -56,10 +164,14 @@ impl Placement {
     pub(super) fn new(app: &SolveApp) -> Option<Self> {
         Some(Self {
             owner: (app.session.uid, app.session.drawing("drawing.view.base").ok()?.id, super::active_sheet(app)?),
-            orientation: 0,
-            scale: 2,
+            orientation: NamedView::Front,
+            angle: "0".into(),
+            scale: FULL_SIZE,
+            typed_scale: String::new(),
+            as_sheet: true,
             style: 0,
             parent: None,
+            orientable: true,
             source: None,
             key: None,
             preview: None,
@@ -76,7 +188,14 @@ impl Placement {
         }
         drawing.can_project_from(parent).ok()?;
         placement.parent = Some(parent);
+        placement.orientable = matches!(drawing.view(parent)?.kind, solidcraft_engine::doc::drawing::view::ViewKind::Base { .. });
         Some(placement)
+    }
+
+    /// The named view the Orientation buttons show as chosen.
+    #[cfg(test)]
+    pub(super) fn orientation(&self) -> NamedView {
+        self.orientation
     }
 
     /// Draw the whole design (`None`) or one occurrence path, as the model drop-down does.
@@ -96,12 +215,86 @@ impl Placement {
         self.target(drawing, cursor).map(|(_, _, request)| request)
     }
 
-    fn orientation(&self) -> &str {
-        ORIENTATIONS.get(self.orientation).unwrap_or(&ORIENTATIONS[0]).0
+    /// Base View's placement looking isometric from the front right: the ribbon's Pictorial View (#18995).
+    pub(super) fn pictorial(app: &SolveApp) -> Option<Self> {
+        let mut placement = Self::new(app)?;
+        placement.orientation = NamedView::IsoFrontRight;
+        Some(placement)
     }
 
-    fn scale(&self) -> &str {
-        SCALES.get(self.scale).copied().unwrap_or("1:1")
+    fn direction(&self) -> Option<ViewDirection> {
+        let degrees = parse_angle_deg(&self.angle)?;
+        Some(ViewDirection::rotated(self.orientation, degrees))
+    }
+
+    /// The scale of the sheet it places on.
+    pub(super) fn sheet_scale(&self, drawing: &Drawing) -> Option<Scale> {
+        drawing.own_scale(self.owner.2)
+    }
+
+    /// The scale of its sheet that the view being placed follows.
+    fn followed(&self, drawing: &Drawing) -> Option<Scale> {
+        self.sheet_scale(drawing).filter(|_| self.as_sheet && self.parent.is_none())
+    }
+
+    /// The scale chosen in the list when the view does not follow its sheet's: the listed one, or
+    /// the one typed in when it reads as a scale (`None` when it does not).
+    fn own_scale(&self) -> Option<String> {
+        match SCALES.get(self.scale) {
+            Some(listed) => Some((*listed).to_owned()),
+            None => self.typed_scale.trim().parse::<Scale>().ok().map(|scale| scale.to_string()),
+        }
+    }
+
+    /// The scale a base view is placed at: its sheet's when it follows that, else its own (`None`
+    /// when a typed scale does not read as one: nothing is previewed or placed until it does).
+    fn scale(&self, drawing: &Drawing) -> Option<String> {
+        match self.followed(drawing) {
+            Some(scale) => Some(scale.to_string()),
+            None => self.own_scale(),
+        }
+    }
+
+    /// Stop following the sheet's scale, choose the list's last entry and type `text` as the scale.
+    #[cfg(test)]
+    pub(super) fn type_scale(&mut self, text: &str) {
+        self.as_sheet = false;
+        self.scale = SCALES.len();
+        self.typed_scale = text.to_owned();
+    }
+
+    /// Stop following the sheet's scale and choose a listed scale by its text.
+    #[cfg(test)]
+    pub(super) fn choose_scale(&mut self, listed: &str) -> bool {
+        let found = SCALES.iter().position(|scale| *scale == listed);
+        self.as_sheet = false;
+        self.scale = found.unwrap_or(self.scale);
+        found.is_some()
+    }
+
+    /// The Scale choice: on a sheet with a scale, following it comes first; after the listed
+    /// scales comes one more entry, for a scale typed in (#32932).
+    fn scale_field(&mut self, ui: &mut egui::Ui, sheet: Option<Scale>) {
+        let as_sheet = sheet.map(|scale| tr!("ui.drawing_panel.scale_as_sheet", scale = &scale.to_string()));
+        let first = usize::from(as_sheet.is_some());
+        let other = tr!("ui.drawing_panel.scale_other");
+        let labels: Vec<&str> = as_sheet.as_deref().into_iter().chain(SCALES).chain(std::iter::once(other)).collect();
+        let mut chosen = if first == 1 && self.as_sheet { 0 } else { self.scale + first };
+        let row = ui_kit::choice_row(ui, tr!("ui.scale"), "base_view_scale", &mut chosen, &labels);
+        crate::scenario::publish_handle("drawing:placement:scale", row.rect.right_center() - vec2(12.0, 0.0));
+        if first == 1 {
+            self.as_sheet = chosen == 0;
+        }
+        if let Some(scale) = chosen.checked_sub(first) {
+            self.scale = scale;
+        }
+        let follows = first == 1 && self.as_sheet;
+        if !follows && self.scale >= SCALES.len() {
+            ui_kit::text_row(ui, tr!("ui.drawing_panel.scale_typed"), &mut self.typed_scale, "1:50");
+            if self.own_scale().is_none() && !self.typed_scale.trim().is_empty() {
+                ui_kit::text(ui, tr!("ui.drawing_panel.scale_unread"), ui_kit::Text::Error("ui.drawing_panel.scale_unread"));
+            }
+        }
     }
 
     fn style(&self) -> VisualStyle {
@@ -110,7 +303,8 @@ impl Placement {
 
     fn target(&self, drawing: &Drawing, cursor: Vec2) -> Option<(Vec2, Option<Beside>, Value)> {
         let Some(parent) = self.parent else {
-            let mut request = json!({"view":self.orientation(),"scale":self.scale(),"visual_style":self.style()});
+            let direction = self.direction()?;
+            let mut request = json!({"view":direction,"scale":self.scale(drawing)?,"visual_style":self.style()});
             if let Some(path) = &self.source {
                 request["source"] = json!({"occurrences":[path]});
             }
@@ -136,7 +330,9 @@ impl Placement {
         Some((at, Some(beside), request))
     }
 
-    pub(super) fn fields(&mut self, ui: &mut egui::Ui, doc: &Document) {
+    /// Draws the Base View fields. When a chip, quarter-turn or committed angle should take effect
+    /// now, returns the placed base view (if any) with that named view and in-plane turn.
+    pub(super) fn fields(&mut self, ui: &mut egui::Ui, doc: &Document, sheet_scale: Option<Scale>) -> Option<(Option<u64>, NamedView, f64)> {
         ui_kit::section_heading(ui, tr!("ui.drawing_panel.orientation"));
         ui_kit::text(
             ui,
@@ -146,17 +342,12 @@ impl Placement {
         if self.parent.is_none() {
             ui_kit::text(ui, tr!("ui.drawing_panel.face_pick"), ui_kit::Text::Note("base_view_face_pick"));
         }
+        let mut selected = Some(self.orientation);
+        let pick = ui.add_enabled_ui(self.orientable, |ui| orientation_picker(ui, "drawing:placement", &mut selected, &mut self.angle)).inner;
+        if let Some(chosen) = selected {
+            self.orientation = chosen;
+        }
         ui.add_enabled_ui(self.parent.is_none(), |ui| {
-            ui.horizontal_wrapped(|ui| {
-                for (index, (orientation, label)) in ORIENTATIONS.iter().enumerate() {
-                    let style = if index == self.orientation { ui_kit::Button::SmallSelected } else { ui_kit::Button::Small };
-                    let response = ui_kit::button(ui, tr_by_id(label), style);
-                    crate::scenario::publish_target(&format!("drawing:placement:orientation:{orientation}"), response.rect);
-                    if response.clicked() {
-                        self.orientation = index;
-                    }
-                }
-            });
             ui.add_enabled_ui(false, |ui| {
                 ui_kit::choice_row(ui, tr!("ui.drawing_panel.saved_view"), "base_view_saved", &mut 0, &[tr!("ui.drawing_panel.none")]);
             });
@@ -175,13 +366,14 @@ impl Placement {
             let labels: Vec<&str> = labels.iter().map(String::as_str).collect();
             ui_kit::choice_row(ui, tr!("ui.drawing_panel.model"), "base_view_model", &mut chosen, &labels);
             self.source = choices.get(chosen).and_then(|(_, path)| path.clone());
-            ui_kit::choice_row(ui, tr!("ui.scale"), "base_view_scale", &mut self.scale, &SCALES);
+            self.scale_field(ui, sheet_scale);
             let styles = ["ui.drawing_panel.visible", "ui.drawing_panel.hidden"].map(tr_by_id);
             ui_kit::choice_row(ui, tr!("ui.drawing_panel.visual_style"), "base_view_style", &mut self.style, &styles);
         });
         if self.parent.is_none() {
             super::panels::pending(ui, tr!("ui.drawing_panel.standard_views"));
         }
+        if pick.apply { parse_angle_deg(&self.angle).map(|degrees| (self.parent, self.orientation, degrees)) } else { None }
     }
 
     fn update_preview(&mut self, app: &SolveApp, ctx: &egui::Context, mut params: Value) {
@@ -277,6 +469,12 @@ pub(crate) fn on_sheet(
                 ("drawing.view.projected", json!({"parent":encode(parent),"side":beside,"place":place}))
             } else {
                 let mut request = request;
+                // Given no scale, the view follows its sheet's.
+                if placement.followed(drawing).is_some()
+                    && let Some(request) = request.as_object_mut()
+                {
+                    request.remove("scale");
+                }
                 request["sheet"] = json!(encode(sheet));
                 request["position_mm"] = json!([at.x, at.y]);
                 ("drawing.view.base", request)
@@ -297,4 +495,20 @@ pub(crate) fn on_sheet(
     }
     app.drawing_workspace.placement = Some(placement);
     true
+}
+
+#[cfg(test)]
+mod scale_tests {
+    use super::*;
+
+    #[test]
+    fn the_scale_list_starts_at_full_size_and_the_command_takes_every_entry() {
+        assert_eq!(SCALES.get(FULL_SIZE), Some(&"1:1"));
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.app.run("drawing.create", json!({})).unwrap();
+        for scale in SCALES {
+            h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "front", "scale": scale, "position_mm": [200, 150]})).unwrap();
+        }
+    }
 }

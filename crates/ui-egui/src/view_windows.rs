@@ -838,7 +838,8 @@ fn close(app: &mut SolveApp, id: WindowId, toast: bool) -> Result<Vec<u64>, Stri
     app.sketch_notices.close_window(app.session.uid, id);
     if toast {
         let tab = app.docs.active_tab();
-        app.view_windows.returned = Some(Returned { tab, design: app.session.doc.name.clone(), window, expires: app.now + 8.0 });
+        app.view_windows.returned =
+            Some(Returned { tab, design: app.session.doc.name.clone(), window, expires: app.now + crate::notice_host::RETURNED_SECONDS });
     }
     Ok(ids)
 }
@@ -1162,36 +1163,25 @@ pub fn refresh_displays(app: &mut SolveApp, monitors: impl FnOnce() -> Vec<crate
         .collect();
 }
 
-fn toast(app: &mut SolveApp, ctx: &Context) {
-    let _language = solidcraft_ui_text::scope(&app.preferences.language);
-    let Some(returned) = app.view_windows.returned.as_ref() else { return };
+pub(crate) fn returned_notice(app: &SolveApp) -> Option<(String, crate::ui_intent::Text)> {
+    use crate::ui_intent::{Arg, MessageId, Text};
+    let returned = app.view_windows.returned.as_ref()?;
     if app.now >= returned.expires || !app.docs.tab_open(returned.tab) {
-        app.view_windows.returned = None;
-        return;
+        return None;
     }
-    let count = returned.window.views.len().to_string();
-    let label = solidcraft_ui_text::format(
-        if count == "1" { "multi_window.returned.one" } else { "multi_window.returned.other" },
-        &[("n", &count), ("design", &returned.design)],
-    );
-    let edge = Container::new(ctx, Surface::ViewportStatus)
-        .area(egui::Id::unique("returned_design_views"))
-        .anchor(egui::Align2::CENTER_BOTTOM, egui::vec2(0.0, -64.0));
-    let undo = edge
-        .show(ctx, |ui| {
-            Container::new(ui.ctx(), Surface::ViewportStatus)
-                .show_frame(ui, Container::menu_frame(), ui.max_rect(), |ui| {
-                    ui.set_width(280.0);
-                    ui.horizontal(|ui| {
-                        ui.label(label);
-                        crate::ui_kit::button(ui, solidcraft_ui_text::tr_label("Undo"), crate::ui_kit::Button::Normal).clicked()
-                    })
-                    .inner
-                })
-                .inner
-        })
-        .inner;
-    if undo && let Some(returned) = app.view_windows.returned.take() {
+    let count = returned.window.views.len();
+    let key = if count == 1 { "multi_window.returned.one" } else { "multi_window.returned.other" };
+    let text = Text::Msg {
+        id: MessageId(key.into()),
+        args: [("n".into(), Arg::Text(count.to_string())), ("design".into(), Arg::Text(returned.design.clone()))].into(),
+    };
+    Some((format!("returned:{}:{}:{}", returned.tab, returned.window.id, returned.expires.to_bits()), text))
+}
+
+pub(crate) fn respond_returned(app: &mut SolveApp, undo: bool) {
+    if let Some(returned) = app.view_windows.returned.take()
+        && undo
+    {
         let root = app.docs.current_tab();
         if documents::select_tab(app, returned.tab) {
             let id = returned.window.id;
@@ -1203,8 +1193,21 @@ fn toast(app: &mut SolveApp, ctx: &Context) {
             documents::select_tab(app, root);
         }
     }
-    if let Some(returned) = &app.view_windows.returned {
-        ctx.request_repaint_after(std::time::Duration::from_secs_f64((returned.expires - app.now).max(0.0)));
+}
+
+fn toast(app: &mut SolveApp, ctx: &Context) {
+    let _language = solidcraft_ui_text::scope(&app.preferences.language);
+    let Some(returned) = app.view_windows.returned.as_ref() else { return };
+    if app.now >= returned.expires || !app.docs.tab_open(returned.tab) {
+        app.view_windows.returned = None;
+        return;
+    }
+    let left = returned.expires - app.now;
+    app.record_viewport_module(ctx, "notices");
+    if let Some(module) = app.ui_runtime.placement(app, "notices", None)
+        && crate::ui_kit::present::notices::returned(ctx, &module, &app.ui_runtime.post(), left)
+    {
+        app.apply_module_intents(ctx);
     }
 }
 
@@ -1798,6 +1801,28 @@ impl Host {
         });
     }
 
+    /// Runs a view window's pass with no Search commands slot but the one its own ribbon draws
+    /// in that pass (#26848), then gives the main window back its slot. The slot is egui
+    /// temporary data, which all windows share: with the main window's slot, a view window drew
+    /// a second Search commands box at the main window's place, and its own slot then replaced
+    /// the main window's.
+    fn with_own_search_slot<R>(ctx: &Context, pass: impl FnOnce() -> R) -> R {
+        let key = egui::Id::unique("sc_ribbon_search");
+        let main = ctx.data_mut(|data| {
+            let slot = data.get_temp::<egui::Rect>(key);
+            data.remove::<egui::Rect>(key);
+            slot
+        });
+        let out = pass();
+        ctx.data_mut(|data| {
+            data.remove::<egui::Rect>(key);
+            if let Some(slot) = main {
+                data.insert_temp(key, slot);
+            }
+        });
+        out
+    }
+
     fn swap(&mut self, app: &mut SolveApp) {
         self.viewport.gpu = app.viewport.gpu;
         self.viewport.gpu_unavailable = app.viewport.gpu_unavailable;
@@ -2009,14 +2034,17 @@ pub fn show(app: &mut SolveApp, ctx: &Context, render_state: Option<&egui_wgpu::
             }
             crate::workspace::sync_context(app);
             app.view_window_logic(ui.ctx());
-            window_content(
-                app,
-                ui,
-                id,
-                chrome,
-                had_dialog,
-                PanelContext { workspace: panel_workspace.as_ref(), tab: &panel_tab, layout: &window.panel_layout },
-            );
+            let ctx = ui.ctx().clone();
+            Host::with_own_search_slot(&ctx, || {
+                window_content(
+                    app,
+                    ui,
+                    id,
+                    chrome,
+                    had_dialog,
+                    PanelContext { workspace: panel_workspace.as_ref(), tab: &panel_tab, layout: &window.panel_layout },
+                )
+            });
             if app.docs.current_tab() == tab {
                 host.panels.save(app, &mut window.panel_layout);
             }

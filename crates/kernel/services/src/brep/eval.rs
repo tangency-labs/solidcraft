@@ -12,7 +12,7 @@ use super::normal_section::normal_section;
 use super::{Curve, Frame, Surface};
 use crate::plan_glue::partials::{Partials, tabulate, trig_derivative};
 use crate::plan_glue::uv::{self, Domain};
-use crate::plan_glue::{EvalCurve, EvalSurface, MAX_EVAL_KNOTS, MAX_EVAL_POINTS, from_kernel, from_kernel3, to_kernel};
+use crate::plan_glue::{EvalCurve, EvalSurface, MAX_EVAL_KNOTS, MAX_EVAL_POINTS};
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcore_record::brep::MAX_SPLINE_DEGREE;
@@ -113,12 +113,10 @@ impl SurfaceEval {
             Ok(SurfaceEval::Eval(e, dom))
         };
         match s {
-            Surface::Plane { origin, u_axis, v_axis } => {
-                eval(EvalSurface::Plane { origin: to_kernel(v3(*origin)), du: to_kernel(v3(*u_axis)), dv: to_kernel(v3(*v_axis)) })
-            }
+            Surface::Plane { origin, u_axis, v_axis } => eval(EvalSurface::Plane { origin: v3(*origin), du: v3(*u_axis), dv: v3(*v_axis) }),
             Surface::PlaneThrough { origin, u_point, v_point } => {
                 let o = v3(*origin);
-                eval(EvalSurface::Plane { origin: to_kernel(o), du: to_kernel(v3(*u_point) - o), dv: to_kernel(v3(*v_point) - o) })
+                eval(EvalSurface::Plane { origin: o, du: v3(*u_point) - o, dv: v3(*v_point) - o })
             }
             Surface::Cylinder { frame, radius } => Ok(SurfaceEval::Cylinder { axes: Axes::new(frame), radius: *radius }),
             Surface::Cone { frame, radius_at_origin, half_angle } => {
@@ -150,7 +148,7 @@ impl SurfaceEval {
                 let axis = v3(*axis).normalized().ok_or_else(|| Error::Invalid("revolution axis".into()))?;
                 // Column-major: matrix[column][row].
                 let transform = [0, 1, 2].map(|r| [matrix[0][r], matrix[1][r], matrix[2][r], matrix[3][r]]);
-                eval(EvalSurface::Revolved { profile, origin: to_kernel(v3(*origin)), axis: to_kernel(axis), transform, swap: !forward })
+                eval(EvalSurface::Revolved { profile, origin: v3(*origin), axis, transform, swap: !forward })
             }
         }
     }
@@ -174,7 +172,7 @@ impl SurfaceEval {
             return None;
         }
         Some(match self {
-            SurfaceEval::Eval(e, _) => return e.derivs(u, v).map(from_kernel3),
+            SurfaceEval::Eval(e, _) => return e.derivs(u, v),
             SurfaceEval::Cylinder { axes: a, radius } => {
                 let (r, dr) = a.radial(u);
                 (a.o + a.z * v + r * *radius, dr * *radius, a.z)
@@ -210,7 +208,7 @@ impl SurfaceEval {
             return None;
         }
         Some(match self {
-            SurfaceEval::Eval(e, _) => return e.second(u, v).map(from_kernel3),
+            SurfaceEval::Eval(e, _) => return e.second(u, v),
             SurfaceEval::Cylinder { axes: a, radius } => (a.radial(u).0 * -*radius, Vec3::ZERO, Vec3::ZERO),
             SurfaceEval::Cone { axes: a, radius_at_origin, slope } => {
                 let (r, dr) = a.radial(u);
@@ -244,7 +242,7 @@ impl SurfaceEval {
         let at_v = |k: usize| trig_derivative(v, k);
         let lift = |a: &Axes, i: usize, j: usize, x: Vec3| if i == 0 && j == 0 { a.o + x } else { x };
         match self {
-            SurfaceEval::Eval(e, _) => e.partials(u, v).map(crate::plan_glue::partials::from_kernel),
+            SurfaceEval::Eval(e, _) => e.partials(u, v),
             SurfaceEval::Cylinder { axes: a, radius } => tabulate(|i, j| {
                 let height = match j {
                     0 if i == 0 => a.z * v,
@@ -286,7 +284,7 @@ impl SurfaceEval {
     /// ([`uv::project_with`]), which must serve this surface only.
     pub fn project_with(&self, starts: &uv::Starts, p: Vec3, near: Option<[f64; 2]>, accept: f64) -> Option<[f64; 2]> {
         let q = match self {
-            SurfaceEval::Eval(e, dom) => return uv::project_with(e, dom, starts, to_kernel(p), near, accept),
+            SurfaceEval::Eval(e, dom) => return uv::project_with(e, dom, starts, p, near, accept),
             SurfaceEval::Cylinder { axes, .. } => {
                 let [a, b, h] = axes.local(p);
                 [angle(a, b, near.map(|n| n[0])), h]
@@ -336,7 +334,8 @@ fn nurbs(u_knots: &[f64], v_knots: &[f64], rows: &[Vec<[f64; 4]>]) -> Result<Eva
     if u_knots.len().max(v_knots.len()) > MAX_EVAL_KNOTS || nu.saturating_mul(nv) > MAX_EVAL_POINTS {
         return Err(Error::TooLarge(format!("a spline surface of {nu} × {nv} points")));
     }
-    let mut ctrl = Vec::with_capacity(nu * nv);
+    let mut ctrl = Vec::new();
+    ctrl.try_reserve_exact(nu * nv).map_err(|_| Error::TooLarge(format!("a spline surface of {nu} × {nv} points: no memory for its net")))?;
     for j in 0..nv {
         for row in rows {
             ctrl.push(*row.get(j).ok_or_else(|| Error::Invalid("ragged surface".into()))?);
@@ -465,7 +464,7 @@ impl CurveEval {
                 (p, d, Vec3::ZERO)
             }
             CurveEval::Spline(c) => match c.derivatives(t, 2)?.as_slice() {
-                [p, d1, d2] => (from_kernel(*p), from_kernel(*d1), from_kernel(*d2)),
+                [p, d1, d2] => (*p, *d1, *d2),
                 _ => return None,
             },
             CurveEval::Intersection(x) => return x.jet(t),
@@ -496,7 +495,7 @@ impl CurveEval {
                 let (a, b) = (*p.get(i)?, *p.get(i + 1)?);
                 Some((a + (b - a) * (t - i as f64), b - a))
             }
-            CurveEval::Spline(c) => c.eval(t).map(|(p, d)| (from_kernel(p), from_kernel(d))),
+            CurveEval::Spline(c) => c.eval(t),
             _ => None,
         }
     }
@@ -629,9 +628,7 @@ impl solidcraft_kernel_api::eval::SurfaceEval for SurfaceEval {
         use solidcraft_kernel_api::eval::{FormFrame, SurfaceForm};
         let frame = |a: &Axes| FormFrame { origin: a.o, x: a.x, y: a.y, z: a.z };
         match self {
-            SurfaceEval::Eval(EvalSurface::Plane { origin, du, dv }, _) => {
-                SurfaceForm::Plane { origin: from_kernel(*origin), du: from_kernel(*du), dv: from_kernel(*dv) }
-            }
+            SurfaceEval::Eval(EvalSurface::Plane { origin, du, dv }, _) => SurfaceForm::Plane { origin: *origin, du: *du, dv: *dv },
             SurfaceEval::Eval(EvalSurface::Nurbs { degree, knots, count, ctrl, .. }, _) => {
                 SurfaceForm::Nurbs { degree: *degree, knots: [&knots[0], &knots[1]], count: *count, ctrl }
             }
