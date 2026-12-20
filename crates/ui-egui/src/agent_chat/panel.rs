@@ -1825,6 +1825,7 @@ fn transcript_body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) ->
     // The height inside the margins, less a point so rounding never shows a scroll bar.
     let room = (height - 2.0 * f32::from(margin) - 1.0).max(0.0);
     let mut prose_rects = Vec::new();
+    let scroll_bar_id = chat.transcript_cache.scroll_id.map(|id| id.with(1usize));
     let conversation = egui::ScrollArea::vertical()
         .id_salt("sc_agent_chat_scroll")
         .min_scrolled_height(0.0)
@@ -1836,11 +1837,12 @@ fn transcript_body(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui) ->
                 ui.spacing_mut().item_spacing.y = Tokens::get().space_10;
                 let clip = ui.clip_rect();
                 let clip_y = Some((clip.top(), clip.bottom()));
-                prose_rects = conversation_in_viewport(chat, view, ui, room, clip_y);
+                prose_rects = conversation_in_viewport(chat, view, ui, room, clip_y, scroll_bar_id);
             });
             // Last, so the scroll goes to this area and not to one nested in the conversation.
             scroll_while_selecting(ui);
         });
+    chat.transcript_cache.scroll_id = Some(conversation.id);
     solidcraft_ui_registry::publish_rect("agent_chat:conversation", conversation.inner_rect);
     quote_selection_overlay(chat, ui, &prose_rects);
     stage_height + conversation.content_size.y
@@ -2762,9 +2764,13 @@ struct MeasuredBlock {
 pub(super) struct TranscriptLayoutCache {
     key: Option<TranscriptLayoutKey>,
     blocks: std::collections::HashMap<u64, MeasuredBlock>,
+    tool_payload_revs: std::collections::HashMap<u64, u64>,
     pub(super) selected_slots: Option<(u64, u64)>,
+    selecting_drag: bool,
     pub(super) focused_slot: Option<(Id, u64)>,
-    pub(crate) scroll_to_slot: Option<u64>,
+    #[cfg(test)]
+    pub(super) scroll_to_slot: Option<u64>,
+    pub(super) scroll_id: Option<Id>,
     pub(crate) last_laid_out_blocks: usize,
     /// Tests only: lay out every block, as without culling.
     #[cfg(test)]
@@ -2776,10 +2782,29 @@ impl TranscriptLayoutCache {
     pub(super) fn clear(&mut self) {
         self.key = None;
         self.blocks.clear();
+        self.tool_payload_revs.clear();
         self.selected_slots = None;
+        self.selecting_drag = false;
         self.focused_slot = None;
-        self.scroll_to_slot = None;
+        #[cfg(test)]
+        {
+            self.scroll_to_slot = None;
+        }
+        self.scroll_id = None;
         self.last_laid_out_blocks = 0;
+    }
+
+    pub(super) fn bump_tool_payload(&mut self, slot: u64) {
+        *self.tool_payload_revs.entry(slot).or_default() += 1;
+    }
+
+    fn tool_payload_rev(&self, slot: u64) -> u64 {
+        self.tool_payload_revs.get(&slot).copied().unwrap_or(0)
+    }
+
+    pub(super) fn invalidate_from(&mut self, from_slot: u64) {
+        self.blocks.retain(|&slot, _| slot < from_slot);
+        self.tool_payload_revs.retain(|&slot, _| slot < from_slot);
     }
 
     #[cfg(test)]
@@ -2879,8 +2904,8 @@ fn block_signature(chat: &AgentChat, view: &PanelView, ctx: &egui::Context, rang
                 }
                 details.is_open().hash(&mut h);
                 if details.is_open() {
-                    input.as_ref().map(ToString::to_string).hash(&mut h);
-                    output.hash(&mut h);
+                    chat.transcript_cache.tool_payload_rev(slot).hash(&mut h);
+                    output.as_ref().map(String::len).hash(&mut h);
                 }
             }
             Item::Plan(entries) => {
@@ -3321,10 +3346,42 @@ fn draw_conversation_block(
     focused
 }
 
+/// Whether laying out the block starting at item `n` emits at least one keyboard Tab stop (`Sense::FOCUSABLE`).
+#[cfg(not(target_arch = "wasm32"))]
+fn block_has_tab_stop(chat: &AgentChat, view: &PanelView, ctx: &egui::Context, n: usize, current: &Revision, screen_reader: bool) -> bool {
+    if is_tool_run_item(&chat.items[n]) {
+        // Either the group toggle header (when collapsible) or at least one visible tool card
+        // head (`Sense::click()`) is rendered, so every tool run has a Tab stop.
+        return true;
+    }
+    if screen_reader {
+        // With screen reader active, `egui::Label` adds `Sense::FOCUSABLE`.
+        return match &chat.items[n] {
+            Item::Plan(entries) => !entries.is_empty() || chat.stamp(n).took.is_some(),
+            Item::Agent { thought: false, text } => !text.is_empty() || chat.stamp(n).took.is_some(),
+            _ => true,
+        };
+    }
+    match &chat.items[n] {
+        Item::User { text, pictures, .. } => !text.is_empty() || pictures.iter().any(|p| p.decode.texture.get().is_some_and(Option::is_some)),
+        Item::Agent { thought, text } => *thought || !text.is_empty(),
+        Item::Tool { .. } => true,
+        Item::Plan(_) | Item::Notice { .. } => false,
+        Item::Permission { options, answer, plan, .. } => {
+            (answer.is_none() && !options.is_empty())
+                || plan.as_deref().is_some_and(|p| super::markdown_view::has_tab_stop(ctx, (chat.evicted_items + n as u64) as usize, p))
+        }
+        Item::Approval { id, answer, .. } => answer.is_none() || chat.held.iter().any(|held| held.id == *id && held.review.is_some()),
+        Item::Changes { revision, history, undone, .. } => {
+            !*undone && revision.same(current) && view.undo_history.as_ref().is_some_and(|h| history.same(h))
+        }
+    }
+}
+
 /// Lay out all items and trailing prompt queue when drawing without scroll viewport culling.
 #[cfg(all(test, not(target_arch = "wasm32")))]
 pub(super) fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room: f32) -> Vec<Rect> {
-    conversation_in_viewport(chat, view, ui, room, None)
+    conversation_in_viewport(chat, view, ui, room, None, None)
 }
 
 /// The conversation, in `room` points of height before it scrolls. Returns the visible prose
@@ -3332,9 +3389,16 @@ pub(super) fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui
 ///
 /// Lays out visible blocks inside `clip_y`, measuring unmeasured or changed blocks for real until
 /// two consecutive frames match, and allocating exact cached height for culled off-screen blocks
-/// unless pinned by selection, focus (plus immediate Tab neighbors), or a pending scroll target.
+/// unless pinned by selection or keyboard focus (plus the nearest Tab-stop neighbors).
 #[cfg(not(target_arch = "wasm32"))]
-fn conversation_in_viewport(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room: f32, clip_y: Option<(f32, f32)>) -> Vec<Rect> {
+fn conversation_in_viewport(
+    chat: &mut AgentChat,
+    view: &PanelView,
+    ui: &mut egui::Ui,
+    room: f32,
+    clip_y: Option<(f32, f32)>,
+    scroll_bar_id: Option<Id>,
+) -> Vec<Rect> {
     #[cfg(test)]
     let clip_y = if chat.transcript_cache.full_layout { None } else { clip_y };
     let t = Tokens::get();
@@ -3372,27 +3436,48 @@ fn conversation_in_viewport(chat: &mut AgentChat, view: &PanelView, ui: &mut egu
     let min_slot = chat.evicted_items;
     let max_slot = min_slot + chat.items.len() as u64;
     chat.transcript_cache.blocks.retain(|&slot, _| slot >= min_slot && slot < max_slot);
+    chat.transcript_cache.tool_payload_revs.retain(|&slot, _| slot >= min_slot && slot < max_slot);
 
-    let has_sel = ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
-    let primary_down = ui.input(|i| i.pointer.primary_down());
-    let primary_released = ui.input(|i| i.pointer.primary_released());
-    if ui.input(|i| i.pointer.primary_pressed() && !i.modifiers.shift) {
-        chat.transcript_cache.selected_slots = None;
+    let has_sel_before = ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
+    let (primary_pressed, primary_down, primary_released, shift, press_origin) = ui.input(|i| {
+        (
+            i.pointer.primary_pressed(),
+            i.pointer.primary_down(),
+            i.pointer.primary_released(),
+            i.modifiers.shift,
+            i.pointer.press_origin().or_else(|| i.pointer.interact_pos()),
+        )
+    });
+    let on_scrollbar = scroll_bar_id.is_some_and(|bar_id| {
+        ui.ctx().is_being_dragged(bar_id)
+            || press_origin.is_some_and(|pos| ui.ctx().viewport(|v| v.prev_pass.widgets.get(bar_id).is_some_and(|w| w.interact_rect.contains(pos))))
+    });
+    if primary_pressed {
+        if !shift {
+            chat.transcript_cache.selected_slots = None;
+        }
+        chat.transcript_cache.selecting_drag = false;
     }
-    if !has_sel && !primary_down && !primary_released {
-        chat.transcript_cache.selected_slots = None;
-    } else if let Some((s_min, s_max)) = chat.transcript_cache.selected_slots {
-        if s_max < min_slot {
+    if (!has_sel_before && !primary_pressed) || on_scrollbar {
+        chat.transcript_cache.selecting_drag = false;
+        if !has_sel_before {
+            chat.transcript_cache.selected_slots = None;
+        }
+    }
+    if let Some((s_min, s_max)) = chat.transcript_cache.selected_slots {
+        if s_max < min_slot || max_slot == min_slot {
             chat.transcript_cache.selected_slots = None;
         } else {
             chat.transcript_cache.selected_slots = Some((s_min.max(min_slot), s_max.min(max_slot.saturating_sub(1))));
         }
     }
+    let press_in_transcript = primary_pressed && !on_scrollbar && press_origin.is_some_and(|pos| clip_y.is_none_or(|_| ui.clip_rect().contains(pos)));
 
     let focused_id = ui.ctx().memory(|m| m.focused());
     if focused_id.is_none() || chat.transcript_cache.focused_slot.is_some_and(|(_, slot)| slot < min_slot || slot >= max_slot) {
         chat.transcript_cache.focused_slot = None;
     }
+    #[cfg(test)]
     if chat.transcript_cache.scroll_to_slot.is_some_and(|slot| slot < min_slot || slot >= max_slot) {
         chat.transcript_cache.scroll_to_slot = None;
     }
@@ -3411,6 +3496,14 @@ fn conversation_in_viewport(chat: &mut AgentChat, view: &PanelView, ui: &mut egu
 
     let prev_focused_slot = chat.transcript_cache.focused_slot.map(|(_, s)| s);
     let focused_bi = prev_focused_slot.and_then(|fs| blocks_meta.iter().position(|(_, _, slot)| *slot == fs));
+    let (focus_prev_bi, focus_next_bi) = if let Some(fbi) = focused_bi {
+        let screen_reader = ui.memory(|m| m.options.screen_reader);
+        let prev = (0..fbi).rev().find(|&i| block_has_tab_stop(chat, view, ui.ctx(), blocks_meta[i].0, current, screen_reader));
+        let next = (fbi + 1..blocks_meta.len()).find(|&i| block_has_tab_stop(chat, view, ui.ctx(), blocks_meta[i].0, current, screen_reader));
+        (prev, next)
+    } else {
+        (None, None)
+    };
     let mut matched_focus = false;
 
     let mut laid_out_blocks = 0usize;
@@ -3426,11 +3519,17 @@ fn conversation_in_viewport(chat: &mut AgentChat, view: &PanelView, ui: &mut egu
             _ => true,
         };
         let pinned_selection = chat.transcript_cache.selected_slots.is_some_and(|(s_min, s_max)| slot >= s_min && slot <= s_max);
-        let pinned_focus = focused_bi.is_some_and(|fbi| bi.abs_diff(fbi) <= 1);
+        let pinned_focus = focused_bi == Some(bi) || focus_prev_bi == Some(bi) || focus_next_bi == Some(bi);
+        #[cfg(test)]
         let pinned_scroll = chat.transcript_cache.scroll_to_slot == Some(slot);
+        let should_lay_out = in_viewport || pinned_selection || pinned_focus;
+        #[cfg(test)]
+        let should_lay_out = should_lay_out || pinned_scroll;
 
-        if in_viewport || pinned_selection || pinned_focus || pinned_scroll {
+        if should_lay_out {
             laid_out_blocks += 1;
+            let had_sel_before_block =
+                primary_pressed && !on_scrollbar && ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
             let mut block_focused = false;
             let focus_drawn = |ui: &egui::Ui| focused_id.is_some_and(|fid| ui.ctx().viewport(|v| v.this_pass.widgets.contains(fid)));
             let drawn_before = focus_drawn(ui);
@@ -3449,7 +3548,20 @@ fn conversation_in_viewport(chat: &mut AgentChat, view: &PanelView, ui: &mut egu
                 chat.transcript_cache.blocks.remove(&slot);
             }
 
-            if (primary_down || primary_released) && on_screen {
+            let started_sel_here = if primary_pressed && !on_scrollbar {
+                let has_sel_after_block = ui.ctx().plugin::<egui::text_selection::LabelSelectionState>().lock().has_selection();
+                (!had_sel_before_block && has_sel_after_block)
+                    || (press_in_transcript && has_sel_after_block && press_origin.is_some_and(|pos| block_rect.contains(pos)))
+            } else {
+                false
+            };
+            if started_sel_here {
+                chat.transcript_cache.selecting_drag = true;
+                chat.transcript_cache.selected_slots = Some(match chat.transcript_cache.selected_slots {
+                    Some((a, b)) => (a.min(slot), b.max(slot)),
+                    None => (slot, slot),
+                });
+            } else if chat.transcript_cache.selecting_drag && !primary_pressed && (primary_down || primary_released) && on_screen {
                 chat.transcript_cache.selected_slots = Some(match chat.transcript_cache.selected_slots {
                     Some((a, b)) => (a.min(slot), b.max(slot)),
                     None => (slot, slot),
@@ -3462,6 +3574,7 @@ fn conversation_in_viewport(chat: &mut AgentChat, view: &PanelView, ui: &mut egu
                 chat.transcript_cache.focused_slot = Some((fid, slot));
                 matched_focus = true;
             }
+            #[cfg(test)]
             if pinned_scroll {
                 ui.scroll_to_rect(block_rect, Some(egui::Align::Center));
                 if clip_y.is_none_or(|(vt, vb)| block_rect.bottom() >= vt && block_rect.top() <= vb) {
@@ -3471,6 +3584,9 @@ fn conversation_in_viewport(chat: &mut AgentChat, view: &PanelView, ui: &mut egu
         } else if let Some(h) = cached_height {
             let _ = ui.allocate_space(vec2(0.0, h));
         }
+    }
+    if !primary_down {
+        chat.transcript_cache.selecting_drag = false;
     }
     if focused_id.is_some() && !matched_focus {
         chat.transcript_cache.focused_slot = None;

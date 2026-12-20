@@ -62,6 +62,19 @@ fn blocks(ctx: &egui::Context, slot: usize, src: &str) -> Arc<Vec<Block>> {
     parsed
 }
 
+/// Whether rendering `src` with [`show_with_entities`] produces any keyboard Tab stop
+/// (fenced code Copy button or hyperlink) when screen-reader label focus is off.
+pub(super) fn has_tab_stop(ctx: &egui::Context, slot: usize, src: &str) -> bool {
+    let has_link = |spans: &[Span]| spans.iter().any(|s| matches!(s, Span::Link { .. }));
+    blocks(ctx, slot, src).iter().any(|block| match block {
+        Block::Code { .. } => true,
+        Block::Paragraph(s) | Block::Quote(s) => has_link(s),
+        Block::List { items, .. } => items.iter().any(|item| has_link(item)),
+        Block::Table { rows, .. } => rows.iter().any(|row| row.iter().any(|cell| has_link(cell))),
+        Block::Heading { .. } | Block::Pre(_) | Block::Rule => false,
+    })
+}
+
 fn job(
     ui: &egui::Ui,
     spans: &[Span],
