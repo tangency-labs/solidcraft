@@ -2419,7 +2419,8 @@ pub fn loft_edge_section(body: &Body, picks: &[Vec3]) -> Result<SpaceLoftSection
     if chain.len() > 4096 {
         return Err(invalid("a loft section has too many curves"));
     }
-    let curves: Vec<_> = chain.into_iter().map(|(edge, forward)| crate::loft_rails::edge_nurbs(body.record(), edge, forward)).collect::<Result<_>>()?;
+    let curves: Vec<_> =
+        chain.into_iter().map(|(edge, forward)| crate::loft_rails::edge_nurbs(body.record(), edge, forward)).collect::<Result<_>>()?;
     let (start, _) = curves.first().and_then(crate::loft_rails::curve_ends).ok_or_else(|| invalid("a loft edge cannot be evaluated"))?;
     Ok(SpaceLoftSection::Edges { curves, start })
 }

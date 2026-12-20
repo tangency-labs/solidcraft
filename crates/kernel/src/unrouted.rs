@@ -384,26 +384,6 @@ pub fn reduce_mesh(body: &Body, target: usize) -> Result<(Body, usize)> {
     solidcraft_kernel_solidcore::reduce_mesh(body, target)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::result_versions::{Family, take_used};
-
-    /// Each facade marks its family, as a routed operation does: a join of bodies apart is a
-    /// boolean, a mesh read into a body an exchange.
-    #[test]
-    fn a_facade_marks_its_family() {
-        let _ = take_used();
-        let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
-        let a = crate::box_solid(v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0)).expect("a box");
-        let _ = take_used();
-        let _ = crate::join_apart(&[a]);
-        assert!(take_used().has(Family::Boolean));
-        let _ = mesh_body(&[v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0)], &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]);
-        assert!(take_used().has(Family::Exchange));
-    }
-}
-
 /// Loft edge section.
 ///
 /// # Errors
@@ -447,4 +427,24 @@ pub fn adapt_boundary_guide(path: &PointPath, sections: &[BoundaryCurve]) -> Res
 pub fn align_boundary_guide(path: &PointPath, sections: &[BoundaryCurve], selected: [bool; 2]) -> Result<PointPath> {
     let _ = which(OpKind::Loft);
     solidcraft_kernel_solidcore::align_boundary_guide(path, sections, selected)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::result_versions::{Family, take_used};
+
+    /// Each facade marks its family, as a routed operation does: a join of bodies apart is a
+    /// boolean, a mesh read into a body an exchange.
+    #[test]
+    fn a_facade_marks_its_family() {
+        let _ = take_used();
+        let v = |x: f64, y: f64, z: f64| solidcraft_kernel_api::record::Vec3::new(x, y, z);
+        let a = crate::box_solid(v(0.0, 0.0, 0.0), v(1.0, 1.0, 1.0)).expect("a box");
+        let _ = take_used();
+        let _ = crate::join_apart(&[a]);
+        assert!(take_used().has(Family::Boolean));
+        let _ = mesh_body(&[v(0.0, 0.0, 0.0), v(1.0, 0.0, 0.0), v(0.0, 1.0, 0.0), v(0.0, 0.0, 1.0)], &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]);
+        assert!(take_used().has(Family::Exchange));
+    }
 }
