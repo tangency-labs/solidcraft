@@ -1720,11 +1720,6 @@ impl Drawing {
                 }
             }
         }
-        for c in self.centre_circles.iter_mut() {
-            for hole in &mut Arc::make_mut(c).holes {
-                name(&mut hole.body, renames);
-            }
-        }
         for n in self.notes.iter_mut() {
             let n = Arc::make_mut(n);
             anchor(&mut n.anchor, renames);

@@ -256,6 +256,28 @@ fn a_pitch_circles_holes_follow_a_body_rename() {
     let bodies: Vec<&str> = d.centre_circle(id).unwrap().holes.iter().map(|h| h.body.as_str()).collect();
     assert_eq!(bodies, ["Plate", "Plate", "Other"], "only the renamed body's holes");
 }
+
+/// Two bodies that swap names in one rename (as a relink that syncs names does) swap in every
+/// centre annotation reference, each renamed once: a second pass would swap them back.
+#[test]
+fn centre_annotation_references_swap_with_their_bodies_once() {
+    use crate::drawing::centre_circle::CentreCircle;
+    use crate::drawing::centre_line::{CentreLine, LineEnds};
+    let (mut d, _) = marked();
+    let mut ids = IdSource::seeded(32488);
+    let (circle, line) = (d.allocate_id(&mut ids).unwrap(), d.allocate_id(&mut ids).unwrap());
+    let edge = |body: &str, name: &str| ModelEdge { body: body.into(), origin_feature: 1, name: name.into(), path: vec![7] };
+    let view = d.views[0].id;
+    let holes = vec![edge("Alpha", "rim-a"), edge("Beta", "rim-b")];
+    d.add_centre_circles([Arc::new(CentreCircle { id: circle, view, holes, overshoot_mm: 2.0 })]);
+    let runs = LineEnds::Between { a: edge("Alpha", "left"), b: edge("Beta", "right") };
+    d.add_centre_lines([Arc::new(CentreLine { id: line, view, runs, overshoot_mm: 2.0, end_overshoot_mm: None })]);
+    d.rename_bodies(&std::collections::HashMap::from([("Alpha", "Beta"), ("Beta", "Alpha")]));
+    let holes: Vec<&str> = d.centre_circle(circle).unwrap().holes.iter().map(|h| h.body.as_str()).collect();
+    assert_eq!(holes, ["Beta", "Alpha"], "the pitch circle's holes");
+    let LineEnds::Between { a, b } = &d.centre_line(line).unwrap().runs else { panic!("still a line between edges") };
+    assert_eq!((a.body.as_str(), b.body.as_str()), ("Beta", "Alpha"), "the centre line's edges");
+}
 /// A newer build's field on one centre mark, centre line or pitch circle sets that record aside: the
 /// drawing still opens, says what it couldn't read, and saves the record back as it was.
 #[test]
