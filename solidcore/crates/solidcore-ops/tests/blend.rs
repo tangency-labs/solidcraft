@@ -17243,11 +17243,18 @@ fn a_round_along_a_chamfer_round_a_drafted_rounded_tray_builds() {
             // the upright cone, which carries its definition
             let (_, brep) = kernel_copy(&body);
             let faces = brep.face_list();
-            let mut kinds: Vec<&str> = made
-                .made
+            let round_faces: Vec<_> = made.made.iter().map(|&f| faces[f]).collect();
+            let mut kinds: Vec<&str> = round_faces
                 .iter()
                 .map(|&f| {
-                    let surface = brep.face(faces[f]).unwrap().surface.as_ref().unwrap();
+                    let surface = brep.face(f).unwrap().surface.as_ref().unwrap();
+                    if let SurfaceKind::Cone(cone) = surface.kind() {
+                        assert!(cone.is_cylinder(), "{case}: face {f:?} is not cylindrical");
+                        assert!(
+                            (cone.radius(0.0) - r).abs() <= brep.tolerance(),
+                            "{case}: face {f:?} has the wrong radius"
+                        );
+                    }
                     match surface.procedural_blend() {
                         Some(_) => "definition",
                         None => surface_kind_name(surface),
@@ -17297,10 +17304,20 @@ fn a_round_along_a_chamfer_round_a_drafted_rounded_tray_builds() {
                         let edges =
                             solidcore::topology::vertex::edges(&brep, corner, None).unwrap();
                         assert_eq!(edges.len(), 4, "{case}: chamfer joint at {p:?}");
+                        let mitres = edges
+                            .iter()
+                            .filter(|&&edge| {
+                                let incident = edge::faces(&brep, edge, None).unwrap();
+                                matches!(incident.as_slice(), [a, b]
+                                    if round_faces.contains(a) && round_faces.contains(b))
+                            })
+                            .count();
+                        assert_eq!(mitres, 1, "{case}: round-to-round mitre at {p:?}");
                     }
                 }
                 assert!(removed > 0.0, "{case}: {removed}");
             }
+            assert_eq!(body.to_record().unwrap().0.shells.len(), 1, "{case}");
         }
     }
 }
