@@ -194,6 +194,24 @@ impl Pipe {
             axis.transform_geometry(matrix);
         }
     }
+    /// Whether a paste that copies the features `ids` (by their ids) and the bodies `bodies` (by
+    /// the names the model shows) copies everything the record is rebuilt from: its source, and
+    /// the sketch, construction axis or body a revolve's axis is on. A line stated in numbers,
+    /// X, Y or Z and a line or axis of the profile's own sketch belong to the Form's component.
+    /// An edge or face picked without a name is not known to be on a copy.
+    pub fn inputs_copied(&self, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> bool {
+        let source = match &self.source {
+            PipeSource::Sketch { sketch, .. } => ids.contains_key(&sketch.0),
+            PipeSource::Edges { body, .. } => bodies.contains_key(body.as_ref()),
+        };
+        let axis = match self.axis() {
+            Some(AxisRef::SketchLine { sketch: Some(owner), .. }) => ids.contains_key(owner),
+            Some(AxisRef::Construction { feature }) => ids.contains_key(&feature.0),
+            Some(AxisRef::Model { geo }) => model_axis_copied(geo, ids, bodies),
+            Some(AxisRef::SketchLine { sketch: None, .. } | AxisRef::SketchAxis { .. } | AxisRef::World { .. } | AxisRef::Line { .. }) | None => true,
+        };
+        source && axis
+    }
     pub fn recompute(&self, cage: &Cage, model: &SourceModel<'_>) -> Result<Cage> {
         self.validate()?;
         if self.follow_path {
@@ -202,6 +220,21 @@ impl Pipe {
             cage.validate().map_err(|e| invalid(e.to_string()))?;
             Ok(cage.clone())
         }
+    }
+}
+/// Whether the edge, face, line or axis `geo` that a revolve turns about is on what a paste
+/// copies, as [`Pipe::inputs_copied`] asks: an edge or face whose name the paste remaps, a body
+/// or feature it copies. An origin datum, X, Y and Z belong to the Form's component; anything
+/// else, and an edge or face picked without a name, is not known to be on a copy.
+fn model_axis_copied(geo: &crate::construct::GeoRef, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> bool {
+    use crate::construct::GeoRef;
+    match geo {
+        GeoRef::Edge { name: Some(name), .. } | GeoRef::Face { name: Some(name), .. } => crate::remap_topology(name, ids, bodies) != *name,
+        GeoRef::PlacedEdge { body, .. } => bodies.contains_key(body.as_ref()),
+        GeoRef::Axis { feature } => ids.contains_key(&feature.0),
+        GeoRef::SketchCurve { sketch, .. } => ids.contains_key(sketch),
+        GeoRef::Datum { .. } | GeoRef::Origin | GeoRef::World { .. } => true,
+        _ => false,
     }
 }
 impl PipeSource {

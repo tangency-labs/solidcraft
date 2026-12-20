@@ -508,6 +508,31 @@ mod tests {
     }
 
     #[test]
+    fn form_revolve_in_an_inch_design_reads_a_stated_axis_as_a_revolve_does() {
+        // In a design in inches, the rectangle from 10 to 20 mm beside the vertical of the XZ
+        // plane, 20 mm down it, about the line up Z stated through [-10, 0, 0]. Points are given
+        // in millimetres whatever the design's unit, sketch points and a Revolve's axis origin
+        // alike (a Revolve reads the bare -10 as -10 mm, not -254): a ring 20 to 30 mm round
+        // x = -10, so x -40..20, y -30..30, z -20..0. The Form reads the line as the Revolve
+        // does, in its preview (its controls 15 to 35 mm off that axis, where -254 would put
+        // them 264 to 284 off) and once finished (its body in the Revolve's box).
+        let mut s = Session::default();
+        s.execute("document.units", &json!({"units":"in"})).unwrap();
+        let sketch = sketched(&mut s, "XZ", "Section", &[("sketch.rectangle.two_point", json!({"p0":[10,0],"p1":[20,20]}))]);
+        let axis = json!({"origin":[-10,0,0],"dir":[0,0,1]});
+        s.execute("solid.revolve", &json!({"sketch":sketch,"axis":axis,"body_name":"Solid"})).unwrap();
+        let solid = boxed(&mut s, "Solid", true);
+        assert!(near(solid, [[-40.0, -30.0, -20.0], [20.0, 30.0, 0.0]]), "{solid:?}");
+        s.execute("form.revolve", &json!({"sketch":sketch,"axis":axis,"segments":12})).unwrap();
+        let from_axis = |p: &Vec3| ((p.x + 10.0) * (p.x + 10.0) + p.y * p.y).sqrt();
+        let controls = s.forms_prototype.as_ref().unwrap().control_positions();
+        assert!(controls.iter().all(|p| (15.0..35.0).contains(&from_axis(p))), "{controls:?}");
+        s.execute("form.prototype.commit", &json!({"name":"Ring","tolerance":0.01})).unwrap();
+        let form = boxed(&mut s, "Solid", false);
+        assert!(near(form, solid), "{form:?} {solid:?}");
+    }
+
+    #[test]
     fn form_revolve_in_a_placed_component_takes_its_axis_in_the_world_and_keeps_it_in_the_component() {
         // A 20 mm cube at the origin, a parameter `w` of 0 mm, and the Form's component, which
         // stands 100 mm along X, a quarter turned about Z. The index of the cube's upright edge

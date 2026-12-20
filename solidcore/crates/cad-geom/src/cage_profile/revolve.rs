@@ -22,15 +22,17 @@
 //! A profile that leaves the axis at a slant makes a pointed tip, whose pole stays where it is.
 //! The surface around such a pole leans toward the axis within the first cells of its grid
 //! instead of ending in a cone, by a share of their length ([`LEAN_PER_CELL`]). Stations are
-//! therefore added next to a pointed tip: the cells of its grid are short ([`TIP_CELL`]), and
-//! rings whose spacing grows by [`TIP_GROWTH`] from one to the next lead on to the stations the
-//! profile has anyway.
+//! therefore added next to a pointed tip: the cells of its grid are short, and rings whose
+//! spacing grows from one to the next lead on to the stations the profile has anyway. How
+//! short and how fast is the caller's choice ([`TipCells`]), which goes with the tolerance it
+//! finishes the cage to.
 use super::{
-    Chain, JOIN_TOLERANCE, MAX_SEGMENTS, Measured, Path, ProfileCage, REACH, Refused, Section,
-    enclosed, joined, length, limit, meets_itself, stack,
+    Chain, JOIN_TOLERANCE, MAX_SEGMENTS, Path, ProfileCage, REACH, Refused, Section, enclosed,
+    joined, length, limit, meets_itself, stack,
 };
 use crate::det;
 use crate::path::rotate_about;
+use crate::polyline::Measured;
 use crate::prelude::*;
 use crate::vec_geom::line_point_distance;
 use cad_values::Vec3;
@@ -55,34 +57,52 @@ const AXIS_CLEARANCE: f64 = 1e-3;
 /// across it by a half, so the surface bends toward the axis within the first cells. Measured
 /// on cones of 5 to 80 degrees half angle with 8, 16 and 32 segments around the axis, the lean
 /// is 0.011 to 0.084 of the cells' length, the most at 45 degrees with 8 segments.
-const LEAN_PER_CELL: f64 = 0.085;
-/// How far a pointed tip may lean off its cone, in the unit of the points: half of the 0.01 mm
-/// to which a Form is finished.
-const TIP_LEAN: f64 = 0.005;
-/// The longest grid cell beside a pointed tip whose grid is at most [`COARSE_TIP_DEPTH`] cells
-/// deep: the one that leans by [`TIP_LEAN`].
-const TIP_CELL: f64 = TIP_LEAN / LEAN_PER_CELL;
-/// The cells from a pointed tip to its rim up to which a cell may be [`TIP_CELL`] long: those of
-/// 32 segments around a full turn.
-const COARSE_TIP_DEPTH: usize = 4;
-/// The longest grid cell beside a pointed tip with a deeper grid. Finishing a deeper grid with
-/// longer cells left its CAD faces 0.00001 to 0.0001 off their edges, and the check of the
-/// body refuses more than 0.000005; shorter cells leave less. Measured on
-/// nine cones of 3 to 63 degrees half angle, a double cone and an ogive, each two ways round
-/// and with 8, 16 and 32 segments along, finished at 0.01 mm: with cells of [`TIP_CELL`] none
-/// of 330 was refused with 8 to 40 segments around the axis, 17 of 64 with 48 and 15 of 42
-/// with 64; with 0.01, 11 of 56 with 48; with 0.005, 2 of 44 with 48; with 0.0025, none of
-/// 138 with 48 to 72, which with those 330 are 468.
-const FINE_TIP_CELL: f64 = 0.0025;
-/// By how much the spacing of the rings beside a pointed tip grows from one to the next, from
-/// the grid's cells out to the first station the profile has anyway. Doubling keeps the quads
-/// beside the grid near enough to square for the CAD fit: with rings that tripled, 12 of 54 of
-/// the same tips were refused with 32 segments around the axis, and the cone of 3 degrees in 8
-/// of 12 cases with 8 and 16.
-const TIP_GROWTH: f64 = 2.0;
-/// The most rings added beside a pointed tip. Their spacing has by then grown by more than any
-/// two lengths differ.
-const TIP_RINGS: usize = 64;
+pub const LEAN_PER_CELL: f64 = 0.085;
+/// The most rings added beside a pointed tip, which bounds the work. A spacing that doubles has
+/// by then grown by more than any two lengths differ.
+pub const TIP_RINGS: usize = 64;
+
+/// How the cells beside a pointed tip are laid out: short in its grid, so that the surface
+/// leans little off its cone there, and then growing out to the profile's own stations. These
+/// are the caller's choices; they go with the tolerance it finishes the cage to. Lengths are in
+/// the unit of the points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TipCells {
+    /// How far the surface beside a pointed tip may lean off its cone, more than 0. A grid at
+    /// most [`Self::coarse_depth`] cells deep takes cells of `lean / LEAN_PER_CELL`.
+    pub lean: f64,
+    /// The cells from a pointed tip to its rim up to which [`Self::lean`] sets the cells'
+    /// length.
+    pub coarse_depth: usize,
+    /// The longest grid cell beside a pointed tip with a deeper grid, more than 0.
+    pub fine_cell: f64,
+    /// By how much the spacing of the rings beside a pointed tip grows from one to the next,
+    /// from the grid's cells out to the first station the profile has anyway, more than 1. At
+    /// most [`TIP_RINGS`] rings are added: with a slow growth the cells beside a long first
+    /// span of the profile may stay longer than asked.
+    pub growth: f64,
+}
+
+impl TipCells {
+    /// Whether each length is a positive number and the spacing grows.
+    #[must_use]
+    pub fn in_range(&self) -> bool {
+        let positive = |length: f64| length.is_finite() && length > 0.0;
+        positive(self.lean)
+            && positive(self.fine_cell)
+            && self.growth.is_finite()
+            && self.growth > 1.0
+    }
+
+    /// The longest grid cell beside a pointed tip whose grid is `depth` cells deep.
+    fn longest(&self, depth: usize) -> f64 {
+        if depth > self.coarse_depth {
+            self.fine_cell
+        } else {
+            self.lean / LEAN_PER_CELL
+        }
+    }
+}
 
 /// How a profile is turned about an axis. Lengths are in the unit of the points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -101,8 +121,8 @@ pub struct Turn {
     /// one is raised by one.
     pub segments: usize,
     /// Segments around the axis, 1 to [`MAX_AROUND`], and at least 3 for a full turn. A profile
-    /// that meets the axis takes a multiple of two for each quarter of the turn, 8 for a full
-    /// turn: the next one up, or the last one within [`MAX_AROUND`].
+    /// that meets the axis takes a multiple of two for each started quarter of the turn, 8 for
+    /// a full turn: the next one up, or the last one within [`MAX_AROUND`].
     pub around: usize,
     /// The change of direction, in degrees from 1 to 180, above which the profile has a sharp
     /// corner, and above which a profile that leaves the axis makes a pointed tip with its
@@ -113,10 +133,13 @@ pub struct Turn {
     /// The most quads the cage may have. A turn that takes more is refused before its controls
     /// are solved.
     pub faces: usize,
+    /// How the cells beside a pointed tip are laid out.
+    pub tips: TipCells,
 }
 
 impl Turn {
-    /// Whether the angle, both segment counts and the corner angle are in their ranges.
+    /// Whether the angle, both segment counts, the corner angle and the cells beside a tip are
+    /// in their ranges.
     #[must_use]
     pub fn in_range(&self) -> bool {
         (MIN_ANGLE..=360.0).contains(&self.angle.abs())
@@ -124,6 +147,7 @@ impl Turn {
             && (1..=MAX_AROUND).contains(&self.around)
             && (self.around >= 3 || !self.full())
             && (1.0..=180.0).contains(&self.corner_angle)
+            && self.tips.in_range()
     }
 
     /// Whether the turn goes once round and closes on itself.
@@ -152,20 +176,6 @@ impl Turn {
         }
         (wedges, around, around / unit)
     }
-}
-
-/// A revolved profile's cage.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Revolved {
-    /// The controls ring by ring from the start of the turn, each ring from the profile's
-    /// first station off the grids at the axis to its last, then the controls of those grids
-    /// or of two closed ends; the quads, facing outward from a solid and away from the axis on
-    /// a sheet; the sharp edges and the fixed controls.
-    pub cage: ProfileCage,
-    /// The segments around the axis: those asked for, raised where the profile meets the axis.
-    pub around: usize,
-    /// How many ends of the profile lie on the axis, 0 to 2.
-    pub poles: usize,
 }
 
 /// Whether every one of `points` lies on the axis through `origin` along `direction`, of any
@@ -410,11 +420,17 @@ fn pointed(tangent: Vec3, axis: Axis, corner_angle: f64) -> bool {
 }
 
 /// The stations to add next to a pointed pole, each with its arc length along the profile, in
-/// the profile's order: `depth` equal cells of the pole's grid, no longer than a tip's cell
-/// may be, and then rings whose spacing is [`TIP_GROWTH`] times the one before, the last of
-/// which ends on the station next to the pole. None when that station is no further from the
-/// pole than a cell may be long. `last` is the pole at the profile's end.
-fn tip_stations(section: &Section, chain: &Measured, last: bool, depth: usize) -> Vec<(Vec3, f64)> {
+/// the profile's order: `depth` equal cells of the pole's grid, no longer than `tips` lets a
+/// cell be, and then rings whose spacing grows by `tips.growth` from one to the next, the last
+/// of which ends on the station next to the pole. None when that station is no further from
+/// the pole than a cell may be long. `last` is the pole at the profile's end.
+fn tip_stations(
+    section: &Section,
+    chain: &Measured,
+    last: bool,
+    depth: usize,
+    tips: &TipCells,
+) -> Vec<(Vec3, f64)> {
     let lengths = &section.lengths;
     let mut ends = lengths.iter().copied();
     let (pole, next) = if last {
@@ -426,11 +442,7 @@ fn tip_stations(section: &Section, chain: &Measured, last: bool, depth: usize) -
         return Vec::new();
     };
     let gap = (next - pole).abs();
-    let longest = if depth > COARSE_TIP_DEPTH {
-        FINE_TIP_CELL
-    } else {
-        TIP_CELL
-    };
+    let longest = tips.longest(depth);
     if gap <= longest {
         return Vec::new();
     }
@@ -438,7 +450,7 @@ fn tip_stations(section: &Section, chain: &Measured, last: bool, depth: usize) -
     // `depth + g + g^2 + ... + g^rings` cells.
     let (mut widths, mut step, mut rings) = (depth as f64, 1.0, 0);
     while gap / widths > longest && rings < TIP_RINGS {
-        step *= TIP_GROWTH;
+        step *= tips.growth;
         widths += step;
         rings += 1;
     }
@@ -447,7 +459,7 @@ fn tip_stations(section: &Section, chain: &Measured, last: bool, depth: usize) -
     let (mut out, mut spacing) = (cell * depth as f64, cell);
     for _ in 0..rings {
         distances.push(out);
-        spacing *= TIP_GROWTH;
+        spacing *= tips.growth;
         out += spacing;
     }
     if last {
@@ -630,17 +642,12 @@ fn add_pole(
 /// chain that stays off the axis is closed at both ends with `turn.caps`, each end with the
 /// grid an extrusion's end takes; any other partial turn is a sheet whose corners stay where
 /// they are. Faces point out of a closed surface and away from the axis.
-pub fn revolved(paths: &[Path], toward: Option<Vec3>, turn: &Turn) -> Result<Revolved, Refused> {
-    settled(paths, toward, turn).map(|(revolved, _)| revolved)
-}
-
-/// [`revolved`], and how many rounds the controls near the axis took to settle: none without a
-/// pole.
-pub(super) fn settled(
-    paths: &[Path],
-    toward: Option<Vec3>,
-    turn: &Turn,
-) -> Result<(Revolved, usize), Refused> {
+///
+/// The cage has the controls ring by ring from the start of the turn, each ring from the
+/// profile's first station off the grids at the axis to its last, then the controls of those
+/// grids or of two closed ends; the quads, facing outward from a solid and away from the axis
+/// on a sheet; the sharp edges and the fixed controls.
+pub fn revolved(paths: &[Path], toward: Option<Vec3>, turn: &Turn) -> Result<ProfileCage, Refused> {
     if !turn.in_range() {
         return Err(Refused::Settings);
     }
@@ -724,7 +731,7 @@ pub(super) fn settled(
     let measured = Measured::new(&chain);
     for (last, (pole, tip)) in [false, true].into_iter().zip(poles.into_iter().zip(tips)) {
         if pole && tip {
-            let new = tip_stations(&section, &measured, last, depth);
+            let new = tip_stations(&section, &measured, last, depth, &turn.tips);
             let at = if last {
                 section.stations.len().saturating_sub(1)
             } else {
@@ -844,7 +851,6 @@ pub(super) fn settled(
     if cage.faces.len() > turn.faces {
         return Err(Refused::Faces(cage.faces.len()));
     }
-    let mut rounds = 0;
     if pole_count > 0 {
         // The size of the cage that the solve is exact to: how far it reaches from the axis,
         // wherever along the axis its origin is.
@@ -856,15 +862,10 @@ pub(super) fn settled(
             corners,
             ..
         } = &mut cage;
-        rounds = limit::interpolate(points, faces, creases, corners, &targets, reach)?;
+        limit::interpolate(points, faces, creases, corners, &targets, reach)?;
     }
     if cage.points.iter().any(|point| !point.is_finite()) {
         return Err(Refused::Settle);
     }
-    let revolved = Revolved {
-        cage,
-        around,
-        poles: pole_count,
-    };
-    Ok((revolved, rounds))
+    Ok(cage)
 }

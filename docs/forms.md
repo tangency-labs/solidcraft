@@ -603,7 +603,7 @@ A profile may meet the axis at its ends. Each such end is a pole: the rings
 of quads stop short of it, and a grid of quads closes the Form over it, of
 four quarters for a full turn and one for each started quarter of a part of a
 turn. The segments around the axis are then raised to a multiple of 8 for a
-full turn, and of two for each quarter of a part of one. Where the profile
+full turn, and of two for each started quarter of a part of one. Where the profile
 leaves the axis at more than the corner angle from square to it, the pole is a
 sharp tip, as on a cone; otherwise the surface is round there, as on a ball.
 Beside a sharp tip the cage takes a few short rings of quads, which count

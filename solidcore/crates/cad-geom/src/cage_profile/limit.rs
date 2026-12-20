@@ -2,12 +2,11 @@
 //!
 //! A vertex's point on the surface, its limit point, is a weighted mean of the controls around
 //! it. The weights are those of the Catmull-Clark surface Forms evaluate
-//! ([`crate::cage_limit`], which `solidcore-forms` weighs with too). Which of them a vertex
-//! takes is decided here for the cages built here, whose sharp edges are fully sharp; the Forms
-//! evaluator decides it for any cage (`step_points` in its `form_subdivision`), and
-//! `feature-forms` tests that both give the cages built here one surface.
+//! ([`crate::cage_limit`], which `solidcore-forms` weighs with too), and so is the rule that
+//! picks which of them a vertex takes ([`VertexRule`]). The cages built here have only fully
+//! sharp edges; `feature-forms` tests that the Forms evaluator gives them the same surface.
 use super::Refused;
-use crate::cage_limit::{crease_limit, smooth_limit};
+use crate::cage_limit::{VertexRule, crease_limit, smooth_limit};
 use crate::vec_geom::Vec3Geom;
 use cad_values::Vec3;
 use std::collections::{BTreeMap, BTreeSet};
@@ -76,17 +75,17 @@ pub(super) fn stencils(
     let fixed: BTreeSet<usize> = corners.iter().copied().collect();
     let rows = neighbours.into_iter().zip(opposite).zip(along).enumerate();
     Ok(rows
-        .map(
-            |(vertex, ((neighbours, opposite), along))| match along.as_slice() {
-                _ if fixed.contains(&vertex) || neighbours.is_empty() => Stencil::Fixed,
-                &[a, b] => Stencil::Crease([a, b]),
-                [] | [_] => Stencil::Smooth {
+        .map(|(vertex, ((neighbours, opposite), along))| {
+            let corner = fixed.contains(&vertex) || neighbours.is_empty();
+            match (VertexRule::of(corner, along.len()), along.as_slice()) {
+                (VertexRule::Crease, &[a, b]) => Stencil::Crease([a, b]),
+                (VertexRule::Smooth, _) => Stencil::Smooth {
                     neighbours,
                     opposite,
                 },
                 _ => Stencil::Fixed,
-            },
-        )
+            }
+        })
         .collect())
 }
 

@@ -783,6 +783,16 @@ impl crate::AxisRef {
     }
 }
 
+impl crate::forms::Pipe {
+    /// Map the record's world geometry by `m`, as [`FeatureKind::transform_geometry`] maps that
+    /// of the Form which has it: the picks of its source's edges and its revolve axis's
+    /// geometry.
+    pub fn transform_geometry(&mut self, m: &Mat) {
+        use crate::walk::Walk;
+        self.walk_geometry_mut(&mut |g| map_geometry(m, g));
+    }
+}
+
 impl FeatureKind {
     /// The feature moved into another component by `m`, as [`Self::transform_geometry`] moves it,
     /// except where its points are kept on the bodies they lie on (a Surface Extend saved since

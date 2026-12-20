@@ -1,4 +1,5 @@
 //! Coordinate stencils used by an editable Catmull–Clark cage.
+use cad_geom::cage_limit::VertexRule;
 use solidcore_kernel::eval::vec::VecExt;
 use solidcore_kernel::math::det;
 use solidcore_kernel::Vec3;
@@ -295,13 +296,12 @@ pub fn step_points(
             .get(vertex)
             .ok_or_else(|| bad("invalid corner sharpness"))?;
         let surviving: Vec<_> = creases.iter().copied().filter(|(s, _)| *s > 1.0).collect();
-        let rule = |corner: bool, count: usize| if corner { 3 } else { count.min(3) };
-        let parent = rule(corner > 0.0, creases.len());
-        let child = rule(corner > 1.0, surviving.len());
+        let parent = VertexRule::of(corner > 0.0, creases.len());
+        let child = VertexRule::of(corner > 1.0, surviving.len());
         let mask = |rule, creases: &[(f64, usize)]| -> solidcore_kernel::Result<Vec3> {
             match rule {
-                0 | 1 => Ok(smooth),
-                2 => {
+                VertexRule::Smooth => Ok(smooth),
+                VertexRule::Crease => {
                     let (_, a) = creases
                         .first()
                         .ok_or_else(|| bad("missing crease endpoint"))?;
@@ -310,10 +310,10 @@ pub fn step_points(
                         .ok_or_else(|| bad("missing crease endpoint"))?;
                     Ok((p * 6.0 + point(*a)? + point(*b)?) / 8.0)
                 }
-                _ => Ok(p),
+                VertexRule::Corner => Ok(p),
             }
         };
-        let value = if parent < 2 {
+        let value = if parent == VertexRule::Smooth {
             smooth
         } else if parent == child {
             mask(parent, &creases)?

@@ -36,7 +36,10 @@ mod stack;
 #[cfg(test)]
 mod tests;
 
-pub use revolve::{MAX_AROUND, MIN_ANGLE, Revolved, Turn, on_axis, reach_from_axis, revolved};
+pub use revolve::{
+    LEAN_PER_CELL, MAX_AROUND, MIN_ANGLE, TIP_RINGS, TipCells, Turn, on_axis, reach_from_axis,
+    revolved,
+};
 
 /// The most segments around a profile.
 pub const MAX_SEGMENTS: usize = 256;
@@ -922,46 +925,6 @@ fn controls_through(points: &[Vec3], fixed: &[bool], closed: bool) -> Vec<Vec3> 
         }
     }
     out
-}
-
-/// A polyline with the arc length of each of its points from the first, measured once to find
-/// any number of points along it.
-struct Measured<'a> {
-    points: &'a [Vec3],
-    /// How far along the polyline each point lies.
-    marks: Vec<f64>,
-}
-
-impl<'a> Measured<'a> {
-    fn new(points: &'a [Vec3]) -> Self {
-        let mut walked = 0.0;
-        let further = points.windows(2).map(|pair| {
-            walked += chord(pair).len();
-            walked
-        });
-        let first = points.first().map(|_| 0.0);
-        Self {
-            marks: first.into_iter().chain(further).collect(),
-            points,
-        }
-    }
-
-    /// The point at the arc length `length` from the first point: an end beyond either of
-    /// them. `None` without points.
-    fn along(&self, length: f64) -> Option<Vec3> {
-        // The first chord that ends no sooner, and from there the first that has length.
-        let ends = self.marks.get(1..).unwrap_or_default();
-        let reached = ends.partition_point(|end| *end < length);
-        let chords = self.points.windows(2).zip(&self.marks).skip(reached);
-        for (pair, start) in chords {
-            let long = chord(pair).len();
-            if long > 0.0 {
-                let share = ((length - start) / long).max(0.0);
-                return pair.first().map(|&from| from + chord(pair) * share);
-            }
-        }
-        self.points.last().copied()
-    }
 }
 
 /// The length of a polyline.

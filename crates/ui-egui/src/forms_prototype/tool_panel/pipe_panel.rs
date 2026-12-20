@@ -223,9 +223,8 @@ impl Inputs {
         lines.sort_by_key(|(rank, _)| *rank);
         r.axes = lines.into_iter().map(|(_, id)| Axis::Line(id)).chain((0..3).map(Axis::World)).collect();
         let world = lines_first_world(&r.axes);
-        // The test a Revolve makes of a world axis: through the origin and along the plane, which
-        // then holds the axis's unit point too.
-        let in_plane = |plane: &solidcraft_kernel::api::Plane, d: Vec3| plane.height(Vec3::ZERO).abs() < 1e-9 && plane.height(d).abs() < 1e-9;
+        // The test a Revolve makes of a world axis.
+        let in_plane = solidcraft_engine::doc::world_axis_in_plane;
         r.axis = match kept {
             None if world > 0 => 0,
             None => sketch.and_then(|solved| [Vec3::X, Vec3::Y, Vec3::Z].into_iter().position(|d| in_plane(&solved.plane, d))).unwrap_or(2),

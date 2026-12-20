@@ -18566,7 +18566,7 @@ pub(crate) fn revolve_axis(
         AxisRef::World { axis } => {
             let (world, d) = world_axis(axis)?;
             let pl = &ss.plane;
-            if d.dot(pl.normal()).abs() > 1e-9 || pl.height(Vec3::ZERO).abs() > 1e-9 {
+            if !world_axis_in_plane(pl, d) {
                 return Err(DocError::WorldRevolveAxisOutsideSketchPlane { axis: world });
             }
             Ok((pl.to_local(Vec3::ZERO), Vec2::new(d.dot(pl.x), d.dot(pl.y))))
@@ -18586,6 +18586,13 @@ fn turned_about(kind: &FeatureKind) -> Option<&AxisRef> {
         FeatureKind::Form { definition, .. } => definition.pipe.as_deref().filter(|pipe| pipe.follow_path).and_then(crate::forms::Pipe::axis),
         _ => None,
     }
+}
+
+/// Whether the world axis through the origin along the unit `direction` lies in `plane`, as a
+/// Revolve takes a world axis: the plane passes through the origin and holds the axis's unit
+/// point too.
+pub fn world_axis_in_plane(plane: &Plane, direction: Vec3) -> bool {
+    plane.height(Vec3::ZERO).abs() <= 1e-9 && plane.height(direction).abs() <= 1e-9
 }
 
 /// The world axis `axis` names: its letter, and its direction through the origin.
