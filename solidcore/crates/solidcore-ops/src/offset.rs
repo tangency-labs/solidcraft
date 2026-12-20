@@ -983,7 +983,7 @@ pub fn transform_face_with(
         }) => Err(Error::OffsetRefused {
             face: named,
             why: OffsetRefusal::EdgeVanishes {
-                closes: edge_closes(body, order, face, motion),
+                closes: edge_closes(body, order, face, motion).map(Box::new),
             },
         }),
         other => other,
@@ -1004,14 +1004,30 @@ fn edge_closes(body: &Body, order: &Order, face: usize, motion: Motion) -> Optio
     let [(a, _), (b, _)] =
         crate::blend::edge_faces_along_ordered(body, order, edge, [0.0, 0.0, 1.0]).ok()?;
     let middle = body.edge_middle(order, edge).ok()?;
-    let [x, y, z] = motion.translate;
+    let Motion {
+        translate,
+        origin,
+        axis,
+        angle,
+    } = motion;
+    let motion = FaceMotion::new(
+        Vec3::from_array(translate),
+        Vec3::from_array(origin),
+        Vec3::from_array(axis),
+        angle,
+    )
+    .ok()?;
+    let (moved, turned) = motion.reach(at[0]);
+    let (distance, angle) = motion.reach(1.0);
     Some(EdgeCloses {
         edge,
         faces: [a, b],
         middle,
         at,
-        distance: (x * x + y * y + z * z).sqrt(),
-        angle: motion.angle,
+        moved,
+        distance,
+        turned,
+        angle,
     })
 }
 

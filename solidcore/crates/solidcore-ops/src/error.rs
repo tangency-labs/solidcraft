@@ -1209,7 +1209,7 @@ pub enum OffsetRefusal {
     /// planar face move, DM-1.1 of tangency-labs/solidcraft#16449); `None` otherwise.
     EdgeVanishes {
         /// The edge that closes first, where known.
-        closes: Option<EdgeCloses>,
+        closes: Option<Box<EdgeCloses>>,
     },
     /// A sheet's faces offset as one sheet (tangency-labs/solidcraft#32027): the face's offset
     /// by `distance` is trimmed away by its neighbours' offsets across their sharp edges, or
@@ -1290,7 +1290,8 @@ pub enum OffsetRefusal {
 }
 
 /// Which edge of a moved face's body closes to nothing first, and how much of the move it
-/// takes ([`OffsetRefusal::EdgeVanishes`]), as `local_events` finds it on the input.
+/// takes ([`OffsetRefusal::EdgeVanishes`]), as `local_events` finds it on the input. The
+/// lengths and turns are the kernel's (`FaceMotion::reach`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgeCloses {
     /// The edge's index in the input body's record.
@@ -1301,43 +1302,47 @@ pub struct EdgeCloses {
     pub middle: [f64; 3],
     /// The fraction of the move at which it closes, as an enclosure `[lo, hi]` in `(0, 1]`.
     pub at: [f64; 2],
-    /// The length of the move's translation, mm.
+    /// How far the move has gone at `at[0]`, mm: the edge stays while the move is shorter.
+    pub moved: f64,
+    /// The length of the whole move's translation, mm.
     pub distance: f64,
-    /// The move's turn, radians.
+    /// How far the move has turned at `at[0]`, radians (not signed).
+    pub turned: f64,
+    /// The whole move's turn, radians (not signed).
     pub angle: f64,
 }
 
 impl std::fmt::Display for EdgeCloses {
-    /// "the edge through (x, y, z), between faces a and b, closes at 75 % of the move (15 mm of
-    /// the 20 mm move)": the turn's part in degrees, for a move that turns.
+    /// "the edge through (x, y, z), between faces a and b, closes once the move reaches 15 mm
+    /// of its 20 mm", with "and 15° of its 20° turn" for a move that turns (the limit rounded
+    /// down, as [`degrees_down`] does).
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let [x, y, z] = self.middle;
         let [a, b] = self.faces;
-        let t = 0.5 * (self.at[0] + self.at[1]);
-        write!(
-            f,
-            "the edge through ({}, {}, {}), between faces {a} and {b}, closes at {} % of the move",
-            Length(x),
-            Length(y),
-            Length(z),
-            Length(100.0 * t)
-        )?;
         let mut parts = Vec::new();
         if self.distance > 0.0 {
             parts.push(format!(
-                "{} mm of the {} mm move",
-                Length(t * self.distance),
+                "{} mm of its {} mm",
+                Length(self.moved),
                 Length(self.distance)
             ));
         }
-        if self.angle != 0.0 {
-            let deg = self.angle.abs().to_degrees();
-            parts.push(format!("{}° of the {}° turn", Length(t * deg), Length(deg)));
+        if self.angle > 0.0 {
+            parts.push(format!(
+                "{} of its {} turn",
+                degrees_down(self.turned),
+                degrees(self.angle)
+            ));
         }
-        if !parts.is_empty() {
-            write!(f, " ({})", parts.join(", "))?;
-        }
-        Ok(())
+        write!(
+            f,
+            "the edge through ({}, {}, {}), between faces {a} and {b}, closes once the move \
+             reaches {}",
+            Length(x),
+            Length(y),
+            Length(z),
+            parts.join(" and ")
+        )
     }
 }
 
@@ -3655,7 +3660,10 @@ mod remedy_tests {
                 }),
                 UNSUPPORTED,
             ),
-            (offset(OffsetRefusal::EdgeVanishes { closes: None }), UNSUPPORTED),
+            (
+                offset(OffsetRefusal::EdgeVanishes { closes: None }),
+                UNSUPPORTED,
+            ),
             // a joined sheet offset's own (#32027): a smaller distance keeps the face, an edge
             // three faces share no size helps
             (
@@ -3845,7 +3853,7 @@ fn degrees_down(radians: f64) -> String {
 
 #[cfg(test)]
 mod chamfer_angle_message_tests {
-    use super::Error;
+    use super::{EdgeCloses, Error, OffsetRefusal};
 
     #[test]
     fn a_too_large_chamfer_angle_is_worded_in_degrees() {
@@ -3869,5 +3877,37 @@ mod chamfer_angle_message_tests {
             largest: 89.996 * std::f64::consts::PI / 180.0,
         };
         assert!(e.to_string().ends_with("below 89.99° fits"), "{e}");
+    }
+
+    /// DM-1.1: a move that slides and turns says how far it gets of each; one that only turns
+    /// says only the turn. The turn's limit is rounded down: 0.3 rad is 17.188733...°.
+    #[test]
+    fn an_edge_that_closes_names_the_slide_and_the_turn_the_move_gets_to() {
+        let closes = |distance: f64, moved: f64| EdgeCloses {
+            edge: 7,
+            faces: [2, 5],
+            middle: [10.0, 0.0, 7.5],
+            at: [0.75, 0.75],
+            moved,
+            distance,
+            turned: 0.3,
+            angle: 0.4,
+        };
+        let why = |c| OffsetRefusal::EdgeVanishes {
+            closes: Some(Box::new(c)),
+        };
+        assert_eq!(
+            why(closes(20.0, 15.0)).to_string(),
+            "an edge closes to nothing: the edge through (10, 0, 7.5), between faces 2 and 5, \
+             closes once the move reaches 15 mm of its 20 mm and 17.18° of its 22.92° turn; the \
+             edge stays only while the move is less than that"
+        );
+        assert!(
+            why(closes(0.0, 0.0))
+                .to_string()
+                .contains("reaches 17.18° of its 22.92° turn;"),
+            "{}",
+            why(closes(0.0, 0.0))
+        );
     }
 }

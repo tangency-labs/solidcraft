@@ -356,7 +356,7 @@ fn transform_face_refusal_names_the_edge_that_closes_and_how_far_the_move_gets()
     let b = cube();
     let top = Vec3::new(20.0, 15.0, 20.0);
     let e = crate::transform_face(&b, top, Vec3::Z * -25.0, top, Vec3::Z, 0.0).unwrap_err().to_string();
-    assert!(e.contains("closes at 80 % of the move (20 mm of the 25 mm move)"), "{e}");
+    assert!(e.contains("closes once the move reaches 20 mm of its 25 mm"), "{e}");
     assert!(e.contains(", 10), between faces "), "{e}");
 }
 
@@ -842,7 +842,10 @@ mod smlib {
         let typed = |why| SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face: None, why }, diagnostic: "offset::…".into() };
         let cases = [
             (typed(Why::EdgeVanishes { closes: None }), "an edge of the wall closes to nothing"),
-            (SmError::Refused(Ops::OffsetRefused { face: Some(3), why: Why::EdgeVanishes { closes: None } }), "an edge of the wall closes to nothing"),
+            (
+                SmError::Refused(Ops::OffsetRefused { face: Some(3), why: Why::EdgeVanishes { closes: None } }),
+                "an edge of the wall closes to nothing",
+            ),
             (typed(Why::Unsound { what: Unsoundness::NotManifoldSolid }), "the walls offset from this body do not close into a solid"),
             (typed(Why::LoopGapUncertified), "a gap in the outline of a face's offset cannot be bridged within tolerance"),
             (typed(Why::TangentGapUncertified), "where an open face is tangent to a round, an end of the step between them falls off its edge"),
@@ -960,8 +963,9 @@ mod smlib {
         };
         let b = extrude(&Plane::XY, &[Region2 { outer: section, holes: vec![] }], 0.0, 30.0).unwrap().pop().unwrap();
         let refusal = closed_shell_refusal(&b, 3.0);
-        let vanishes =
-            |r: &solidcore_ops::Error| matches!(r, solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::EdgeVanishes { .. }, .. });
+        let vanishes = |r: &solidcore_ops::Error| {
+            matches!(r, solidcore_ops::Error::OffsetRefused { why: solidcore_ops::OffsetRefusal::EdgeVanishes { .. }, .. })
+        };
         assert!(
             matches!(&refusal, solidcraft_smlib::Error::RefusedWithDiagnostic { refusal, .. } | solidcraft_smlib::Error::Refused(refusal) if vanishes(refusal)),
             "{refusal:?}"

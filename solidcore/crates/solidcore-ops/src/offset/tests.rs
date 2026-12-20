@@ -19052,8 +19052,16 @@ fn transform_face_names_the_edge_that_closes_and_where() {
     let b = make_box([0.0; 3], [10.0, 10.0, 15.0]).unwrap();
     let o = order(&b);
     let top = through(&b, &o, [5.0, 5.0, 15.0]);
-    let refused = transform_face(&b, &o, top, [0.0, 0.0, -20.0], [0.0; 3], [0.0, 0.0, 1.0], 0.0)
-        .expect_err("the top moved past the bottom");
+    let refused = transform_face(
+        &b,
+        &o,
+        top,
+        [0.0, 0.0, -20.0],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        0.0,
+    )
+    .expect_err("the top moved past the bottom");
     let Error::OffsetRefused {
         why: OffsetRefusal::EdgeVanishes { closes: Some(c) },
         ..
@@ -19066,15 +19074,28 @@ fn transform_face_names_the_edge_that_closes_and_where() {
         faces,
         middle,
         at,
+        moved,
         distance,
+        turned,
         angle,
-    } = *c;
-    assert!(at[0] <= 0.75 && 0.75 <= at[1] && at[1] - at[0] < 1e-9, "at {at:?}");
-    assert!((distance - 20.0).abs() < 1e-12 && angle == 0.0, "{distance} {angle}");
+    } = **c;
+    assert!(
+        at[0] <= 0.75 && 0.75 <= at[1] && at[1] - at[0] < 1e-9,
+        "at {at:?}"
+    );
+    // the kernel's reach at the enclosure's low end: 0.75 of the 20 mm move, and no turn
+    assert!(
+        (moved - 15.0).abs() < 1e-8 && (distance - 20.0).abs() < 1e-12,
+        "{moved} {distance}"
+    );
+    assert!(turned == 0.0 && angle == 0.0, "{turned} {angle}");
     // a vertical side edge: its middle at a corner of the square, halfway up
     let [x, y, z] = middle;
     let corner = |v: f64| v.abs() < 1e-9 || (v - 10.0).abs() < 1e-9;
-    assert!(corner(x) && corner(y) && (z - 7.5).abs() < 1e-9, "middle {middle:?}");
+    assert!(
+        corner(x) && corner(y) && (z - 7.5).abs() < 1e-9,
+        "middle {middle:?}"
+    );
     // its two faces are the side planes through that corner, and the record edge is between them
     let side_x = through(&b, &o, [x, 5.0, 7.5]);
     let side_y = through(&b, &o, [5.0, y, 7.5]);
@@ -19084,5 +19105,8 @@ fn transform_face_names_the_edge_that_closes_and_where() {
     want.sort_unstable();
     assert_eq!(got, want, "edge {edge}");
     let words = refused.to_string();
-    assert!(words.contains("75 %") && words.contains("15 mm of the 20 mm"), "{words}");
+    assert!(
+        words.contains("closes once the move reaches 15 mm of its 20 mm"),
+        "{words}"
+    );
 }
