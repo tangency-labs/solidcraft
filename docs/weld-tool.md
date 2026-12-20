@@ -11,9 +11,14 @@ place it builds its bead after every feature, display only, for the Welds folder
 adds `(2)`, `(3)`…), in a bronze colour. A bead is not a body: it is not listed
 under Bodies, does not count in mass properties and is not exported. Most welds
 need no real body. Beads become bodies only through "Convert welds to bodies",
-which is not built yet. A weld that does not build (its part or face is gone, or the
-size does not fit) has no bead; `weld.status` says why. A weld is built again only
-when its settings or the parts its picks name change.
+which is not built yet. A weld that does not build when the design is opened, or
+that never built in this session, has no bead; `weld.status` says why. A weld that
+built earlier in the session and then stops building (its part or face is gone, or
+the size does not fit) keeps its last good shape: the bead it last built stays in
+the Welds folder, `weld.status` marks it `last_good_shape: true`, and the folder
+shows the bead in the theme's error colour, the app's one error red in both themes.
+The keeping lasts only for the session: nothing new is saved. A weld is built again
+only when its settings or the parts its picks name change.
 The panel builds the symbol from the same settings for fillet and butt welds.
 Other types save a null symbol until #14654 supports more symbol kinds.
 
@@ -62,8 +67,9 @@ Sizes must be within the annotation record's 0.000001–100000 mm bounds.
 Coordinates also accept `{"x":0,"y":0,"z":0}`. A bare
 `{"body":"Body1","index":0}` pair means a face in
 groove/area/backing groups and an edge in the other groups. References must
-identify existing exact topology; these are saved references, with no automatic
-reattachment after topology changes in this first step. The `symbol` is a validated `geom::weld::Weld`, built by the panel on every save.
+identify existing exact topology. Each edge and face pick is saved with its
+persistent name, which finds it again after its part changes. If any pick
+cannot be named when the weld is created, all its picks are saved as given. The `symbol` is a validated `geom::weld::Weld`, built by the panel on every save.
 Butt keeps face, side and process even when penetration `s` is empty.
 
 **Preferences → Design → Weld symbol standard** selects `iso2553_2019_a`
