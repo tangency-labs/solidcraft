@@ -493,6 +493,21 @@ pub fn analytic_on_written_form(
     }
 }
 
+/// The cone `found` a reader recognised in a face's NURBS `form`, with its own numbers and
+/// generator heights, carrying `form` as its NURB where it evaluates as that form, so the face
+/// writes the same form again and the next read finds the same cone: the kernel's
+/// `found_cone_on_form`. `None` for another surface, or where the cone does not so evaluate.
+///
+/// # Errors
+/// The kernel's: those of the form's knots and of the evaluations, a cancellation.
+pub fn found_cone_on_form(
+    k: &Kernel,
+    found: &solidcore::surface::surface::Surface,
+    form: &solidcore::nurbs::b_spline_surface::BSplineSurface,
+) -> solidcore::Result<Option<solidcore::surface::surface::Surface>> {
+    solidcore::surface::implicit::found_cone_on_form(k, found, form)
+}
+
 /// A sphere, cone, torus, cylinder or plane given by its numbers, as a reader's label names it.
 pub use solidcore::surface::implicit::AnalyticSupport;
 
