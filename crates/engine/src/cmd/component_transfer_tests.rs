@@ -830,6 +830,24 @@ fn a_hole_placed_from_the_origin_is_pasted_with_its_block() {
     assert!(bored(&s, Vec3::new(5.0, 5.0, 3.0)) && !bored(&s, Vec3::new(7.0, 5.0, 3.0)), "both bores are at (5, 5) in the world");
 }
 
+/// #34880 review: the other way, a block and its hole placed from the origin, made in the root
+/// (whose origin reference has no frame yet) and pasted into the component placed 100 mm along X:
+/// the paste gives the reference its own map as the frame, so the copy comes back where the block
+/// is in the world with its bore at (5, 5). Left without a frame, the copy's origin was the
+/// component's, and its bore went 100 mm off.
+#[test]
+fn a_hole_placed_from_the_origin_is_pasted_into_a_placed_component_with_its_block() {
+    let (mut s, part) = block_and_part();
+    run(&mut s, "solid.hole", json!({"position": [3, 3, 5], "diameter": 2, "name": "H", "references": [{"origin": true, "offset": [5, 5]}]}));
+    run(&mut s, "timeline.copy", json!({"features": ["S", "Extrude1", "Top", "H"]}));
+    run(&mut s, "timeline.paste", json!({"component": part}));
+    let bored = |s: &Session, p: Vec3| {
+        s.world_state().unwrap().bodies.iter().all(|b| b.body.classify_point(p).unwrap() != solidcraft_kernel::PointClass::Inside)
+    };
+    assert!(s.world_state().unwrap().bodies.len() >= 2, "the copy is a second block");
+    assert!(bored(&s, Vec3::new(5.0, 5.0, 3.0)) && !bored(&s, Vec3::new(7.0, 5.0, 3.0)), "both bores are at (5, 5) in the world");
+}
+
 #[test]
 fn move_features_refusals_change_nothing() {
     let (mut s, part) = block_and_part();
