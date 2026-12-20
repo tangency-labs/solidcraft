@@ -915,11 +915,11 @@ impl AgentChat {
     }
 
     /// Opening an archived chat from Chat history would discard unsent work that will not be
-    /// preserved in an archive: pending file attachments, or a draft/queue with no transcript.
+    /// preserved in an archive: composer or queued file attachments, or a draft/queue with no transcript.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn has_unarchived_unsent_work(&self) -> bool {
         let has_draft = !self.input.trim().is_empty() || !self.pending.is_empty() || !self.quotes.is_empty();
-        self.files() > 0 || (self.items.is_empty() && has_draft)
+        self.files() > 0 || self.pending.iter().any(|p| !p.files.is_empty()) || (self.items.is_empty() && has_draft)
     }
 
     /// The agent reports models and is running.
@@ -2274,12 +2274,14 @@ pub(super) fn disconnect_endpoint(app: &mut SolveApp, id: &str) {
 #[cfg(not(target_arch = "wasm32"))]
 pub fn begin_shutdown(app: &mut SolveApp) -> Vec<std::thread::JoinHandle<()>> {
     end_turn(app);
-    flush_all_chats(app);
     let mut handles = Vec::new();
     if let Some(handle) = app.agent_chat.disconnect_document_async(&mut app.session) {
         handles.push(handle);
     }
     handles.extend(crate::documents::disconnect_background_chats_async(app));
+    // Flush AFTER disconnecting active and background chats so every departing turn has run
+    // `finish_turn` and recorded its `Item::Changes` summary before writing to disk.
+    flush_all_chats(app);
     // A model check still running has an agent of its own.
     app.agent_chat.pending_model_probes.clear();
     if let Some(mut probe) = app.agent_chat.active_model_probe.take() {
@@ -3421,6 +3423,7 @@ fn new_chat_inner(app: &mut SolveApp, archive_existing: bool) {
         chat.saved_fingerprint = None;
         chat.saved_config_choices.clear();
         chat.has_saved_on_disk = false;
+        chat.discarding_for_close = false;
         if !archive_existing {
             chat.fallback_unsaved_id = None;
         }
@@ -4908,7 +4911,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
                 if let Some(store) = store
                     && let Some(key) = store_key_for_slot_mut(&store, slot, true)
                 {
-                    persist_chat(&store, &key, &mut slot.agent_chat);
+                    let _ = persist_chat(&store, &key, &mut slot.agent_chat);
                 }
             }
             continue;
@@ -4926,7 +4929,7 @@ fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
             if let Some(store) = bg_store.as_ref()
                 && let Some(key) = store_key_for_slot_mut(store, slot, true)
             {
-                persist_chat(store, &key, &mut slot.agent_chat);
+                let _ = persist_chat(store, &key, &mut slot.agent_chat);
             }
         }
         for (id, signed_in) in slot.agent_chat.login_results.drain() {
@@ -6010,22 +6013,6 @@ fn resolve_unsaved_key(store: &store::Store, autosave_id: Option<&str>, chat: &m
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn store_key_for_active(app: &SolveApp) -> Option<store::StoreKey> {
-    if app.preferences.agent_shared_session {
-        return Some(store::StoreKey::Shared);
-    }
-    if let Some(path) = app.session.path.as_deref() {
-        return store::StoreKey::design(path);
-    }
-    app.autosave
-        .as_ref()
-        .and_then(|a| a.active.as_ref())
-        .map(|s| s.id.as_str())
-        .or(app.agent_chat.fallback_unsaved_id.as_deref())
-        .and_then(store::StoreKey::unsaved)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
 fn store_key_for_active_mut(store: &store::Store, app: &mut SolveApp, allocate: bool) -> Option<store::StoreKey> {
     if app.preferences.agent_shared_session {
         return Some(store::StoreKey::Shared);
@@ -6130,7 +6117,7 @@ fn snapshot_chat(chat: &AgentChat) -> store::ConversationSnapshot {
         attach_view: chat.attach_view,
         attach_selection: chat.attach_selection.0,
         quotes: chat.quotes.iter().map(store::StoredQuotePill::from).collect(),
-        pending_texts: chat.pending.iter().map(|p| p.text.clone()).collect(),
+        pending_texts: Vec::new(),
         pending_messages,
     };
     store::ConversationSnapshot {
@@ -6220,34 +6207,36 @@ fn apply_loaded_chat(chat: &mut AgentChat, loaded: store::LoadedConversation) {
     chat.chips_version += 1;
     chat.restored_from_store = !chat.items.is_empty();
     chat.has_saved_on_disk = chat_has_persistable_content(chat);
+    chat.discarding_for_close = false;
     chat.persist_dirty = false;
     chat.last_persisted_at = Some(crate::now_ms());
     chat.persisted_draft_hash = draft_hash(chat);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn persist_chat(store: &store::Store, key: &store::StoreKey, chat: &mut AgentChat) {
+fn persist_chat(store: &store::Store, key: &store::StoreKey, chat: &mut AgentChat) -> Result<(), String> {
     if chat.discarding_for_close {
-        return;
+        return Ok(());
     }
     let cur_draft = draft_hash(chat);
     let dirty = chat.persist_dirty || cur_draft != chat.persisted_draft_hash;
     // Never overwrite disk from a second untouched instance that made no local edits.
     if chat.has_saved_on_disk && !dirty {
-        return;
+        return Ok(());
     }
     if !chat_has_persistable_content(chat) {
         if chat.has_saved_on_disk {
-            if let Err(e) = store.clear_active_draft(key) {
+            let expected_id = (!chat.conv_id.is_empty()).then_some(chat.conv_id.as_str());
+            if let Err(e) = store.clear_active_draft(key, expected_id) {
                 log::warn!("agent_chat store: clear draft failed: {e}");
-                return;
+                return Err(e);
             }
             chat.has_saved_on_disk = false;
             chat.persist_dirty = false;
             chat.last_persisted_at = Some(crate::now_ms());
             chat.persisted_draft_hash = cur_draft;
         }
-        return;
+        return Ok(());
     }
     if chat.conv_id.is_empty() {
         chat.conv_id = store::new_conversation_id();
@@ -6256,12 +6245,13 @@ fn persist_chat(store: &store::Store, key: &store::StoreKey, chat: &mut AgentCha
     let snapshot = snapshot_chat(chat);
     if let Err(e) = store.save_active(key, &snapshot) {
         log::warn!("agent_chat store: save failed: {e}");
-        return;
+        return Err(e);
     }
     chat.has_saved_on_disk = true;
     chat.persist_dirty = false;
     chat.last_persisted_at = Some(crate::now_ms());
     chat.persisted_draft_hash = cur_draft;
+    Ok(())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6279,7 +6269,7 @@ fn persist_background_debounced(app: &mut SolveApp) {
         }
         let allocate = chat_has_persistable_content(&slot.agent_chat);
         if let Some(key) = store_key_for_slot_mut(&store, slot, allocate) {
-            persist_chat(&store, &key, &mut slot.agent_chat);
+            let _ = persist_chat(&store, &key, &mut slot.agent_chat);
         }
     }
 }
@@ -6289,7 +6279,7 @@ pub(crate) fn persist_active_now(app: &mut SolveApp) {
     let Some(store) = store_for(app) else { return };
     let allocate = chat_has_persistable_content(&app.agent_chat);
     let Some(key) = store_key_for_active_mut(&store, app, allocate) else { return };
-    persist_chat(&store, &key, &mut app.agent_chat);
+    let _ = persist_chat(&store, &key, &mut app.agent_chat);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -6306,7 +6296,7 @@ fn persist_active_debounced(app: &mut SolveApp) {
     }
     let allocate = chat_has_persistable_content(&app.agent_chat);
     let Some(key) = store_key_for_active_mut(&store, app, allocate) else { return };
-    persist_chat(&store, &key, &mut app.agent_chat);
+    let _ = persist_chat(&store, &key, &mut app.agent_chat);
 }
 
 /// Flush one conversation explicitly using a known path / unsaved recovery id (used by `recovery_ui::close`
@@ -6328,7 +6318,7 @@ pub(crate) fn flush_chat_with_key(
         resolve_unsaved_key(&store, unsaved_id, chat, chat_has_persistable_content(chat))
     };
     if let Some(key) = key {
-        persist_chat(&store, &key, chat);
+        let _ = persist_chat(&store, &key, chat);
     }
 }
 
@@ -6339,13 +6329,13 @@ pub(crate) fn flush_all_chats(app: &mut SolveApp) {
     let Some(store) = store_for(app) else { return };
     let allocate_active = chat_has_persistable_content(&app.agent_chat);
     if let Some(key) = store_key_for_active_mut(&store, app, allocate_active) {
-        persist_chat(&store, &key, &mut app.agent_chat);
+        let _ = persist_chat(&store, &key, &mut app.agent_chat);
     }
     if !app.preferences.agent_shared_session {
         for slot in app.docs.background_mut() {
             let allocate = chat_has_persistable_content(&slot.agent_chat);
             if let Some(key) = store_key_for_slot_mut(&store, slot, allocate) {
-                persist_chat(&store, &key, &mut slot.agent_chat);
+                let _ = persist_chat(&store, &key, &mut slot.agent_chat);
             }
         }
     }
@@ -6353,7 +6343,8 @@ pub(crate) fn flush_all_chats(app: &mut SolveApp) {
 
 /// Handle toggling Settings -> AI -> "Keep one chat across design tabs": flush the outgoing
 /// conversation under its previous bucket first, then switch to the new mode's saved conversation
-/// so active content is never silently redirected into the other bucket.
+/// so active content is never silently redirected into the other bucket. If persisting fails,
+/// revert the preference and keep the outgoing conversation intact.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn on_shared_session_changed(app: &mut SolveApp, was_shared: bool) {
     if let Some(store) = store_for(app) {
@@ -6366,21 +6357,40 @@ pub(crate) fn on_shared_session_changed(app: &mut SolveApp, was_shared: bool) {
             let autosave_id = app.autosave.as_ref().and_then(|a| a.active.as_ref()).map(|s| s.id.clone());
             resolve_unsaved_key(&store, autosave_id.as_deref(), &mut app.agent_chat, allocate)
         };
-        if let Some(key) = prev_key {
-            persist_chat(&store, &key, &mut app.agent_chat);
+        if let Some(key) = prev_key
+            && let Err(e) = persist_chat(&store, &key, &mut app.agent_chat)
+        {
+            app.preferences.agent_shared_session = was_shared;
+            app.agent_chat.notice(solidcraft_ui_text::format("ui.agent_chat_archive_failed", &[("error", &e)]), true);
+            return;
         }
         if !was_shared {
             for slot in app.docs.background_mut() {
                 let bg_alloc = chat_has_persistable_content(&slot.agent_chat);
-                if let Some(key) = store_key_for_slot_mut(&store, slot, bg_alloc) {
-                    persist_chat(&store, &key, &mut slot.agent_chat);
+                if let Some(key) = store_key_for_slot_mut(&store, slot, bg_alloc)
+                    && let Err(e) = persist_chat(&store, &key, &mut slot.agent_chat)
+                {
+                    app.preferences.agent_shared_session = was_shared;
+                    app.agent_chat.notice(solidcraft_ui_text::format("ui.agent_chat_archive_failed", &[("error", &e)]), true);
+                    return;
                 }
             }
         }
     }
+    let preserved_unsaved_id = app.agent_chat.fallback_unsaved_id.clone();
     disconnect(app);
     app.docs.parked_agent_chat = None;
     reset_empty_in_place(app);
+    // Keep the unsaved design's fallback bucket identity across shared-session toggles, and clear
+    // the outgoing composer (already flushed to its original bucket) so `restore_for_active` loads
+    // the destination bucket cleanly without overwriting it with the outgoing draft.
+    app.agent_chat.fallback_unsaved_id = preserved_unsaved_id;
+    app.agent_chat.input.clear();
+    app.agent_chat.input_chars = 0;
+    app.agent_chat.quotes.clear();
+    app.agent_chat.attach_view = false;
+    app.agent_chat.attach_selection = OnByDefault(true);
+    app.agent_chat.persisted_draft_hash = draft_hash(&app.agent_chat);
     restore_for_active(app);
 }
 
@@ -6415,7 +6425,7 @@ pub(crate) fn restore_for_active(app: &mut SolveApp) {
         return;
     }
     let Some(store) = store_for(app) else { return };
-    let Some(key) = store_key_for_active(app) else { return };
+    let Some(key) = store_key_for_active_mut(&store, app, false) else { return };
     match store.load_active(&key) {
         Ok(Some(loaded)) => hydrate_restored_chat(&mut app.agent_chat, &mut app.session, loaded),
         Ok(None) => {}
@@ -6512,7 +6522,7 @@ pub(crate) fn on_design_recovered(app: &mut SolveApp, uid: u64, old_id: &str, ne
 pub(crate) fn on_design_saved(app: &mut SolveApp, document_id: &str, new_path: Option<&str>, previous_path: Option<&str>) {
     let Some(store) = store_for(app) else { return };
     if app.preferences.agent_shared_session {
-        persist_chat(&store, &store::StoreKey::Shared, &mut app.agent_chat);
+        let _ = persist_chat(&store, &store::StoreKey::Shared, &mut app.agent_chat);
         return;
     }
     let Some(new_path) = new_path else { return };
@@ -6521,7 +6531,7 @@ pub(crate) fn on_design_saved(app: &mut SolveApp, document_id: &str, new_path: O
 
     if app.session.document_id == document_id {
         if is_save_as && let Some(old_key) = previous_path.and_then(store::StoreKey::design) {
-            persist_chat(&store, &old_key, &mut app.agent_chat);
+            let _ = persist_chat(&store, &old_key, &mut app.agent_chat);
             if let Err(e) = store.copy_active_to(&old_key, &new_key) {
                 log::warn!("agent_chat store: Save As copy failed: {e}");
             }
@@ -6536,9 +6546,9 @@ pub(crate) fn on_design_saved(app: &mut SolveApp, document_id: &str, new_path: O
             if let Some(fallback) = app.agent_chat.fallback_unsaved_id.take() {
                 let _ = store.promote_unsaved(&fallback, new_path);
             }
-            persist_chat(&store, &new_key, &mut app.agent_chat);
+            let _ = persist_chat(&store, &new_key, &mut app.agent_chat);
         } else {
-            persist_chat(&store, &new_key, &mut app.agent_chat);
+            let _ = persist_chat(&store, &new_key, &mut app.agent_chat);
         }
         return;
     }
@@ -6546,7 +6556,7 @@ pub(crate) fn on_design_saved(app: &mut SolveApp, document_id: &str, new_path: O
     for slot in app.docs.background_mut() {
         if slot.session.document_id == document_id {
             if is_save_as && let Some(old_key) = previous_path.and_then(store::StoreKey::design) {
-                persist_chat(&store, &old_key, &mut slot.agent_chat);
+                let _ = persist_chat(&store, &old_key, &mut slot.agent_chat);
                 if let Err(e) = store.copy_active_to(&old_key, &new_key) {
                     log::warn!("agent_chat store: background Save As copy failed: {e}");
                 }
@@ -6560,9 +6570,9 @@ pub(crate) fn on_design_saved(app: &mut SolveApp, document_id: &str, new_path: O
                 if let Some(fallback) = slot.agent_chat.fallback_unsaved_id.take() {
                     let _ = store.promote_unsaved(&fallback, new_path);
                 }
-                persist_chat(&store, &new_key, &mut slot.agent_chat);
+                let _ = persist_chat(&store, &new_key, &mut slot.agent_chat);
             } else {
-                persist_chat(&store, &new_key, &mut slot.agent_chat);
+                let _ = persist_chat(&store, &new_key, &mut slot.agent_chat);
             }
             return;
         }
@@ -6583,14 +6593,14 @@ pub(crate) fn on_file_renamed(app: &mut SolveApp, old_path: &str, new_path: &str
 pub(crate) fn on_tab_closing(app: &mut SolveApp, idx: usize, discard_unsaved_now: bool) {
     let Some(store) = store_for(app) else { return };
     if app.preferences.agent_shared_session {
-        persist_chat(&store, &store::StoreKey::Shared, &mut app.agent_chat);
+        finish_turn(&mut app.agent_chat, &mut app.session);
+        let _ = persist_chat(&store, &store::StoreKey::Shared, &mut app.agent_chat);
         return;
     }
     if idx == app.docs.active {
-        if let Some(path) = app.session.path.as_deref() {
-            if let Some(key) = store::StoreKey::design(path) {
-                persist_chat(&store, &key, &mut app.agent_chat);
-            }
+        if let Some(key) = app.session.path.as_deref().and_then(store::StoreKey::design) {
+            finish_turn(&mut app.agent_chat, &mut app.session);
+            let _ = persist_chat(&store, &key, &mut app.agent_chat);
         } else if discard_unsaved_now {
             app.agent_chat.discarding_for_close = true;
             if let Some(id) = app.autosave.as_ref().and_then(|a| a.active.as_ref()).map(|s| s.id.clone()) {
@@ -6607,10 +6617,9 @@ pub(crate) fn on_tab_closing(app: &mut SolveApp, idx: usize, discard_unsaved_now
         return;
     }
     if let Some(slot) = app.docs.slot_mut(idx) {
-        if let Some(path) = slot.session.path.as_deref() {
-            if let Some(key) = store::StoreKey::design(path) {
-                persist_chat(&store, &key, &mut slot.agent_chat);
-            }
+        if let Some(key) = slot.session.path.as_deref().and_then(store::StoreKey::design) {
+            finish_turn(&mut slot.agent_chat, &mut slot.session);
+            let _ = persist_chat(&store, &key, &mut slot.agent_chat);
         } else if discard_unsaved_now {
             slot.agent_chat.discarding_for_close = true;
             if let Some(id) = slot.autosave.as_ref().map(|s| s.id.clone()) {
@@ -6644,7 +6653,8 @@ pub(crate) fn on_slot_discarded(store_root: Option<&std::path::Path>, shared: bo
 /// Open the archived chat history dialog for the active design.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn request_history(app: &mut SolveApp) {
-    let entries = store_for(app).zip(store_key_for_active(app)).map(|(store, key)| store.list_archives(&key)).unwrap_or_default();
+    let entries =
+        store_for(app).and_then(|store| store_key_for_active_mut(&store, app, false).map(|key| store.list_archives(&key))).unwrap_or_default();
     app.agent_chat.history_entries = entries;
     app.agent_chat.history_confirm_open = None;
     app.agent_chat.history_open = true;
@@ -6680,7 +6690,7 @@ pub(crate) fn restore_archive(app: &mut SolveApp, archive_id: &str) {
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn delete_archive(app: &mut SolveApp, archive_id: &str) {
     let Some(store) = store_for(app) else { return };
-    let Some(key) = store_key_for_active(app) else { return };
+    let Some(key) = store_key_for_active_mut(&store, app, false) else { return };
     if let Err(e) = store.delete_archive(&key, archive_id) {
         log::warn!("agent_chat store: delete archive {archive_id} failed: {e}");
     }

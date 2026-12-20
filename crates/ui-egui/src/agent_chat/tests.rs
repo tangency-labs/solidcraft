@@ -12862,7 +12862,7 @@ fn persistence_unsaved_bucket_survives_autosaver_drop_and_close_suppresses_recre
         quotes: Vec::new(),
     });
     let key_a = resolve_unsaved_key(&store, Some("rec-a"), &mut app.agent_chat, true).expect("key a");
-    persist_chat(&store, &key_a, &mut app.agent_chat);
+    persist_chat(&store, &key_a, &mut app.agent_chat).unwrap();
     assert_eq!(app.agent_chat.fallback_unsaved_id.as_deref(), Some("rec-a"));
 
     // Clean-design undo drops autosaver -> `fallback_unsaved_id` keeps `rec-a` so New chat archives under it.
@@ -12875,13 +12875,16 @@ fn persistence_unsaved_bucket_survives_autosaver_drop_and_close_suppresses_recre
     let key_b = resolve_unsaved_key(&store, Some("rec-b"), &mut app.agent_chat, true).expect("key b");
     assert_eq!(store.list_archives(&key_b).len(), 1);
 
-    // 2. Closing a tab suppresses outgoing flush so `persist_active_now` does not recreate unsaved storage.
+    // 2. Closing a tab suppresses outgoing flush so `persist_active_now` does not recreate unsaved storage,
+    //    and resetting for a replacement design clears `discarding_for_close` so new chats still persist.
     app.agent_chat.input = "closing draft".into();
     let active = app.docs.active;
     on_tab_closing(&mut app, active, false);
     assert!(app.agent_chat.discarding_for_close);
     persist_active_now(&mut app);
     assert!(store.load_active(&key_b).unwrap().is_none());
+    reset_empty_in_place(&mut app);
+    assert!(!app.agent_chat.discarding_for_close, "replacement design must clear discarding_for_close");
 
     // 3. History switch discard confirmation triggers only for unarchived draft-only work or attachments.
     let mut c = AgentChat::default();
@@ -12897,6 +12900,37 @@ fn persistence_unsaved_bucket_survives_autosaver_drop_and_close_suppresses_recre
         quotes: Vec::new(),
     });
     assert!(!c.has_unarchived_unsent_work(), "transcript-backed draft is preserved inside archive");
+    // A queued message with an attached file must still require confirmation even with a transcript.
+    c.pending.push(Pending {
+        text: "check attached spec".into(),
+        image: false,
+        context: Context::default(),
+        files: vec![attach::Attachment::imported("spec.txt".into())],
+        quotes: Vec::new(),
+    });
+    assert!(c.has_unarchived_unsent_work(), "queued file attachment must require history discard confirmation");
+
+    // 4. Toggling shared-session mode on an unsaved tab with a composer draft keeps its unsaved key
+    //    and clears the outgoing composer so the destination bucket loads cleanly.
+    let mut unsaved_toggle = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    unsaved_toggle.agent_chat.store_root = Some(store_dir.clone());
+    unsaved_toggle.agent_chat.push(Item::User {
+        text: "Unsaved per-tab message".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    unsaved_toggle.agent_chat.input = "unsaved composer draft".into();
+    unsaved_toggle.preferences.agent_shared_session = true;
+    on_shared_session_changed(&mut unsaved_toggle, false);
+    assert!(unsaved_toggle.agent_chat.input.is_empty(), "outgoing draft must clear when switching buckets");
+    assert!(unsaved_toggle.agent_chat.fallback_unsaved_id.is_some(), "unsaved bucket identity must survive shared mode");
+    unsaved_toggle.preferences.agent_shared_session = false;
+    on_shared_session_changed(&mut unsaved_toggle, true);
+    assert!(matches!(&unsaved_toggle.agent_chat.items[..], [Item::User { text, .. }] if text == "Unsaved per-tab message"));
+    assert_eq!(unsaved_toggle.agent_chat.input, "unsaved composer draft");
 
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -33,6 +33,7 @@ use super::{Item, MAX_ITEMS, MAX_PICTURE_BYTES, Picture, QuotePill, Revision};
 const STORE_VERSION: u32 = 1;
 const MAX_TRANSCRIPT_BYTES: u64 = 32 << 20;
 const MAX_META_BYTES: u64 = 2 << 20;
+const MAX_DRAFT_BYTES: u64 = 4 << 20;
 const MAX_TITLE_CHARS: usize = 84;
 const MAX_SAFE_ID_LEN: usize = 128;
 
@@ -199,7 +200,7 @@ pub(crate) struct StoredDraft {
     pub attach_selection: bool,
     #[serde(default)]
     pub quotes: Vec<StoredQuotePill>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_texts: Vec<String>,
     #[serde(default)]
     pub pending_messages: Vec<StoredPending>,
@@ -632,20 +633,27 @@ impl Store {
     }
 
     /// Remove a previously persisted draft-only `active/` snapshot when the user explicitly clears
-    /// the draft before sending any message.
-    pub(crate) fn clear_active_draft(&self, key: &StoreKey) -> Result<(), String> {
+    /// the draft before sending any message. When `expected_conv_id` is provided, leaves disk
+    /// untouched if another instance replaced `active/` with a different conversation.
+    pub(crate) fn clear_active_draft(&self, key: &StoreKey, expected_conv_id: Option<&str>) -> Result<(), String> {
         let key_dir = key.dir(&self.root);
         let active_dir = key_dir.join("active");
         if !active_dir.is_dir() {
             return Ok(());
         }
+        if let Some(expected) = expected_conv_id
+            && let Some(disk_id) = read_meta_id(&active_dir)
+            && disk_id != expected
+        {
+            return Ok(());
+        }
         let draft_path = active_dir.join("draft.json");
         if draft_path.is_file() {
-            let _ = fs::remove_file(&draft_path);
+            fs::remove_file(&draft_path).map_err(|e| format!("could not remove draft.json: {e}"))?;
         }
         let transcript_empty = fs::metadata(active_dir.join("transcript.jsonl")).map(|m| m.len() == 0).unwrap_or(true);
         if transcript_empty {
-            let _ = fs::remove_dir_all(&active_dir);
+            fs::remove_dir_all(&active_dir).map_err(|e| format!("could not remove active conversation folder: {e}"))?;
             self.write_context(&key_dir, key, None, unix_ms_now())?;
         }
         Ok(())
@@ -672,7 +680,7 @@ impl Store {
         let active_dir = key_dir.join("active");
         if !snapshot.has_transcript() {
             if active_dir.exists() {
-                let _ = fs::remove_dir_all(&active_dir);
+                fs::remove_dir_all(&active_dir).map_err(|e| format!("could not clear active conversation folder: {e}"))?;
             }
             self.write_context(&key_dir, key, None, snapshot.updated_at)?;
             return Ok(None);
@@ -697,7 +705,7 @@ impl Store {
             return Err(format!("could not commit archive folder: {e}"));
         }
         if active_dir.exists() {
-            let _ = fs::remove_dir_all(&active_dir);
+            fs::remove_dir_all(&active_dir).map_err(|e| format!("could not clear active conversation folder: {e}"))?;
         }
         self.write_context(&key_dir, key, None, snapshot.updated_at)?;
         Ok(Some(ArchiveSummary {
@@ -1005,10 +1013,10 @@ fn write_conversation_dir(dir: &Path, snapshot: &ConversationSnapshot, include_d
 
     let draft_path = dir.join("draft.json");
     if include_draft && !snapshot.draft.is_empty() {
-        let bytes = serde_json::to_vec_pretty(&snapshot.draft).map_err(|e| format!("encode draft.json: {e}"))?;
+        let bytes = encode_bounded_draft(&snapshot.draft, usize::try_from(MAX_DRAFT_BYTES).unwrap_or(usize::MAX))?;
         write_private_atomic(&draft_path, &bytes).map_err(|e| format!("write draft.json: {e}"))?;
     } else if draft_path.exists() {
-        let _ = fs::remove_file(&draft_path);
+        fs::remove_file(&draft_path).map_err(|e| format!("remove draft.json: {e}"))?;
     }
 
     let meta = MetaFile {
@@ -1049,6 +1057,41 @@ fn bound_encoded_lines(encoded_lines: &[Vec<u8>], limit: usize) -> Vec<u8> {
     lines
 }
 
+fn encode_bounded_draft(draft: &StoredDraft, limit: usize) -> Result<Vec<u8>, String> {
+    let mut bounded = draft.clone();
+    // Never duplicate pending text into both `pending_texts` and `pending_messages`.
+    if !bounded.pending_messages.is_empty() {
+        bounded.pending_texts.clear();
+    }
+    let mut bytes = serde_json::to_vec(&bounded).map_err(|e| format!("encode draft.json: {e}"))?;
+    while bytes.len() > limit && !bounded.pending_messages.is_empty() {
+        bounded.pending_messages.remove(0);
+        bytes = serde_json::to_vec(&bounded).map_err(|e| format!("encode draft.json: {e}"))?;
+    }
+    while bytes.len() > limit && !bounded.pending_texts.is_empty() {
+        bounded.pending_texts.remove(0);
+        bytes = serde_json::to_vec(&bounded).map_err(|e| format!("encode draft.json: {e}"))?;
+    }
+    while bytes.len() > limit && !bounded.quotes.is_empty() {
+        bounded.quotes.pop();
+        bytes = serde_json::to_vec(&bounded).map_err(|e| format!("encode draft.json: {e}"))?;
+    }
+    if bytes.len() > limit && !bounded.input.is_empty() {
+        let keep = bounded.input.chars().count() / 2;
+        bounded.input = bounded.input.chars().take(keep).collect();
+        bytes = serde_json::to_vec(&bounded).map_err(|e| format!("encode draft.json: {e}"))?;
+        while bytes.len() > limit && !bounded.input.is_empty() {
+            let next_keep = bounded.input.chars().count() / 2;
+            bounded.input = bounded.input.chars().take(next_keep).collect();
+            bytes = serde_json::to_vec(&bounded).map_err(|e| format!("encode draft.json: {e}"))?;
+        }
+    }
+    if bytes.len() > limit {
+        return Err(format!("draft.json exceeds size limit ({} > {limit})", bytes.len()));
+    }
+    Ok(bytes)
+}
+
 fn read_conversation_dir(dir: &Path, include_draft: bool) -> Result<LoadedConversation, String> {
     let meta_path = dir.join("meta.json");
     let meta = match read_bounded(&meta_path, MAX_META_BYTES) {
@@ -1086,10 +1129,30 @@ fn read_conversation_dir(dir: &Path, include_draft: bool) -> Result<LoadedConver
         }
     }
 
+    // If byte-cap retention evicted the last `Item::Plan` from `transcript.jsonl`, restore the
+    // separately persisted `plan.json` so the UI and fallback seeding still see the saved plan.
+    if !items.iter().any(|item| matches!(item, Item::Plan(entries) if !entries.is_empty())) {
+        let plan_path = dir.join("plan.json");
+        if plan_path.is_file()
+            && let Ok(bytes) = read_bounded(&plan_path, MAX_META_BYTES)
+            && let Ok(plan) = serde_json::from_slice::<PlanFile>(&bytes)
+            && !plan.entries.is_empty()
+        {
+            if items.len() >= MAX_ITEMS {
+                items.remove(0);
+                if !times.is_empty() {
+                    times.remove(0);
+                }
+            }
+            items.push(Item::Plan(plan.entries));
+            times.push(Stamp::default());
+        }
+    }
+
     let draft = if include_draft {
         let draft_path = dir.join("draft.json");
         if draft_path.is_file() {
-            read_bounded(&draft_path, MAX_META_BYTES).ok().and_then(|bytes| serde_json::from_slice::<StoredDraft>(&bytes).ok()).unwrap_or_default()
+            read_bounded(&draft_path, MAX_DRAFT_BYTES).ok().and_then(|bytes| serde_json::from_slice::<StoredDraft>(&bytes).ok()).unwrap_or_default()
         } else {
             StoredDraft::default()
         }
@@ -1515,7 +1578,9 @@ mod tests {
         assert_eq!(loaded.design_fingerprint.as_deref(), Some("fp-abc"));
         assert_eq!(loaded.items.len(), snap.items.len());
         assert_eq!(loaded.draft.input, "next step...");
-        assert_eq!(loaded.draft.pending_texts, vec!["queued follow-up"]);
+        assert!(loaded.draft.pending_texts.is_empty(), "pending text must not be duplicated alongside pending_messages");
+        assert_eq!(loaded.draft.pending_messages.len(), 1);
+        assert_eq!(loaded.draft.pending_messages[0].text, "queued follow-up");
 
         match &loaded.items[0] {
             Item::User { text, pictures, context, files, quotes, .. } => {
@@ -1662,8 +1727,57 @@ mod tests {
         assert!(loaded.draft.attach_view);
         assert!(!loaded.draft.attach_selection);
 
-        store.clear_active_draft(&key).unwrap();
+        store.clear_active_draft(&key, Some("conv-t")).unwrap();
         assert!(store.load_active(&key).unwrap().is_none());
+
+        // Mismatched conversation ID must NOT clear another instance's active draft.
+        let mut snap2 = sample_snapshot("conv-other", "Other", 2000);
+        snap2.items.clear();
+        snap2.times.clear();
+        snap2.draft = StoredDraft { input: "newer instance draft".into(), ..StoredDraft::default() };
+        store.save_active(&key, &snap2).unwrap();
+        store.clear_active_draft(&key, Some("conv-stale")).unwrap();
+        let still_there = store.load_active(&key).unwrap().expect("newer instance draft preserved");
+        assert_eq!(still_there.draft.input, "newer instance draft");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restores_plan_json_when_transcript_has_no_plan_and_bounds_draft_size() {
+        let (store, dir) = temp_store("plan-and-draft-bound");
+        let key = StoreKey::design("/tmp/plan-bound.sc").unwrap();
+        let snap = sample_snapshot("conv-p", "Make a gear", 1000);
+        store.save_active(&key, &snap).unwrap();
+
+        // Simulate transcript retention dropping the earlier Item::Plan while plan.json survives.
+        let active_dir = key.dir(&dir).join("active");
+        let raw_transcript = fs::read_to_string(active_dir.join("transcript.jsonl")).unwrap();
+        let without_plan: String = raw_transcript.lines().filter(|l| !l.contains("\"type\":\"plan\"")).map(|l| format!("{l}\n")).collect();
+        fs::write(active_dir.join("transcript.jsonl"), without_plan).unwrap();
+
+        let loaded = store.load_active(&key).unwrap().expect("loaded");
+        assert!(
+            loaded.items.iter().any(|i| matches!(i, Item::Plan(entries) if entries.len() == 2)),
+            "plan.json must be restored when transcript retention removed Item::Plan"
+        );
+
+        // Oversized draft is trimmed to stay within the reader's byte limit.
+        let mut big_draft = StoredDraft::default();
+        for i in 0..5 {
+            big_draft.pending_messages.push(StoredPending {
+                text: format!("msg-{i}-{}", "x".repeat(400)),
+                image: false,
+                context: StoredContext::default(),
+                quotes: Vec::new(),
+            });
+        }
+        let encoded = encode_bounded_draft(&big_draft, 1_000).expect("bounded");
+        assert!(encoded.len() <= 1_000);
+        let decoded: StoredDraft = serde_json::from_slice(&encoded).expect("valid json");
+        assert!(!decoded.pending_messages.is_empty());
+        assert!(decoded.pending_texts.is_empty());
+
         let _ = fs::remove_dir_all(&dir);
     }
 

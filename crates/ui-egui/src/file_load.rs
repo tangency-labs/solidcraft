@@ -1465,16 +1465,19 @@ fn reoffer(app: &mut SolveApp, id: &str, dir: Option<&str>) {
 fn recovered(app: &mut SolveApp, request: &Request) {
     let Kind::Recover { id, dir } = &request.kind else { return };
     let kept = app.autosave.as_mut().map(|a| a.save(&app.session));
+    let autosave_ok = matches!(kept, Some(Ok(_)));
+    let autosave_failed = matches!(kept, Some(Err(_)));
     #[cfg(not(target_arch = "wasm32"))]
-    let chat_transferred = {
-        let new_id = app.autosave.as_ref().and_then(|a| a.active.as_ref()).map(|s| s.id.clone());
+    let chat_transferred = if autosave_failed {
+        // Replacement autosave failed: keep the old recovery entry and its chat bucket untouched.
+        false
+    } else {
+        let new_id = if autosave_ok { app.autosave.as_ref().and_then(|a| a.active.as_ref()).map(|s| s.id.clone()) } else { None };
         crate::agent_chat::on_design_recovered(app, app.session.uid, id, new_id.as_deref())
     };
     #[cfg(target_arch = "wasm32")]
-    let chat_transferred = true;
-    if let Some(Ok(_)) = kept
-        && chat_transferred
-    {
+    let chat_transferred = !autosave_failed;
+    if autosave_ok && chat_transferred {
         let _ = app.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
     }
     app.set_localized_status(format!("recovered {}: save it to keep it", request.path), false);
@@ -1490,13 +1493,15 @@ fn recovered_behind(app: &mut SolveApp, uid: u64, id: &str, dir: Option<&str>) {
     let (autosave, docs) = (&mut app.autosave, &mut app.docs);
     let Some(slot) = docs.background_slot_mut(uid) else { return };
     let kept = autosave.as_mut().map(|a| a.save_background(slot));
+    let autosave_ok = matches!(kept, Some(Ok(_)));
+    let autosave_failed = matches!(kept, Some(Err(_)));
     #[cfg(not(target_arch = "wasm32"))]
-    let new_id = slot.autosave.as_ref().map(|s| s.id.clone());
+    let new_id = if autosave_ok { slot.autosave.as_ref().map(|s| s.id.clone()) } else { None };
     #[cfg(not(target_arch = "wasm32"))]
-    let chat_transferred = crate::agent_chat::on_design_recovered(app, uid, id, new_id.as_deref());
+    let chat_transferred = if autosave_failed { false } else { crate::agent_chat::on_design_recovered(app, uid, id, new_id.as_deref()) };
     #[cfg(target_arch = "wasm32")]
-    let chat_transferred = true;
-    if let Some(Ok(_)) = kept
+    let chat_transferred = !autosave_failed;
+    if autosave_ok
         && chat_transferred
         && let Some(slot) = app.docs.background_slot_mut(uid)
     {
