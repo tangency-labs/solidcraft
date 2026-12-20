@@ -30,8 +30,14 @@ const OP_RECERTIFY: &str = "offset::draft::DraftDefinition::recertify";
 const AXIS_ALONG_PULL: f64 = 1e-9;
 
 /// The largest |n · pull| at which a plane counts as parallel to the pull (the capi's input
-/// threshold, compared as computed).
-const PLANE_ACROSS_PULL: f64 = 1e-6;
+/// threshold, compared as computed): its own lean is taken as 0, so it turns about its hinge
+/// by the draft angle's turn alone.
+const PLANE_ALONG_PULL: f64 = 1e-6;
+
+/// The largest |n × pull| at which a plane counts as square to the pull, a top or a floor
+/// with no side to lean ([`DraftRefusal::PlaneAcrossPull`]): the same threshold as
+/// [`PLANE_ALONG_PULL`], on the sine of the angle between the normal and the pull.
+const PLANE_SQUARE_TO_PULL: f64 = 1e-6;
 
 /// The smallest |pull · neutral normal| (or |axis · neutral normal|) at which the neutral
 /// plane crosses the pull (the capi's input threshold, compared as computed).
@@ -105,7 +111,7 @@ pub enum DraftRefusal {
     /// The face's surface is neither a plane nor a cone or cylinder, nor straight in one
     /// direction (a sweep, whose drafted wall is [`DraftRefusal::NotExtrusionAlongPull`]'s).
     NotPlaneOrCone,
-    /// The face is a plane not parallel to the pull.
+    /// The face is a plane square to the pull (a top or a floor): it has no side to lean.
     PlaneAcrossPull,
     /// The face is a plane and the pull lies in the neutral plane.
     PullInNeutralPlane,
@@ -113,9 +119,14 @@ pub enum DraftRefusal {
     /// not proved to [`HINGE_CONDITION`]: it has no hinge to turn about.
     PlaneParallelToNeutral,
     /// The face is a plane whose hinge makes too small an angle α with the pull for the
-    /// draft: no turn about it leaves the face at the draft angle θ to the pull
-    /// (|sin θ| > sin α).
+    /// draft: no turn about it leaves the face at its own lean λ plus the draft angle θ to
+    /// the pull (|sin(λ + θ)| > hypot(sin λ, sin α); for a side along the pull, λ = 0 and
+    /// |sin θ| > sin α).
     AngleBeyondHinge,
+    /// The face is a plane that already leans, and its lean λ plus the draft angle θ is not
+    /// below a right angle (|λ + θ| ≥ π/2): the drafted face would tip past square to the
+    /// pull.
+    LeanPastSquare,
     /// The face is a plane whose hinge runs along the pull: no sense leans it in.
     HingeAlongPull,
     /// The face is a cone or cylinder whose axis does not run along the pull.
@@ -283,9 +294,17 @@ pub fn plane_draft(
     draft: &Draft,
 ) -> std::result::Result<PlaneDraft, DraftRefusal> {
     let (p, big_n, angle) = (draft.pull, draft.neutral_normal, draft.angle);
-    if n.dot(p).abs() > PLANE_ACROSS_PULL {
+    if !above(n.cross(p).length(), PLANE_SQUARE_TO_PULL) {
         return Err(DraftRefusal::PlaneAcrossPull);
     }
+    // A = n . p, the sine of the face's own lean against the pull; a side within
+    // PLANE_ALONG_PULL of parallel to the pull leans by 0
+    let along = n.dot(p);
+    let along = if along.abs() > PLANE_ALONG_PULL {
+        along
+    } else {
+        0.0
+    };
     if p.dot(big_n).abs() < PULL_ACROSS_PLANE {
         return Err(DraftRefusal::PullInNeutralPlane);
     }
@@ -317,15 +336,33 @@ pub fn plane_draft(
     if !(hinge.x.is_finite() && hinge.y.is_finite() && hinge.z.is_finite()) {
         return Err(DraftRefusal::PlaneParallelToNeutral);
     }
-    // the turn that leaves the face at the draft angle to the pull: sin(turn) sin(alpha) =
-    // sin(angle), sin(alpha) = (d x n) . p, positive by the lean's sign
+    // the turn t about the hinge that adds the draft angle to the face's own lean, as
+    // `cone_draft` adds it to a cone's half-angle. The turned normal n cos t + (d x n) sin t
+    // meets the pull at A cos t + B sin t, B = (d x n) . p positive by the lean's sign, which
+    // must be sin(asin(A) + angle). For a side along the pull (A = 0) that is
+    // sin(t) B = sin(angle); otherwise, with R = hypot(A, B) and phi = atan2(A, B), it is
+    // R sin(t + phi), and t = asin(sin(asin(A) + angle) / R) - phi, the root nearest 0.
     let lean_dir = axis.cross(n);
     let sin_alpha = lean_dir.dot(p);
-    let ratio = det::sin(angle) / sin_alpha;
-    if !above(sin_alpha, 0.0) || ratio.is_nan() || above(ratio.abs(), 1.0) {
+    if !above(sin_alpha, 0.0) {
         return Err(DraftRefusal::AngleBeyondHinge);
     }
-    let turn = det::asin(ratio);
+    let (ratio, phi) = if along == 0.0 {
+        (det::sin(angle) / sin_alpha, 0.0)
+    } else {
+        let lean = det::asin(along) + angle;
+        if !above(core::f64::consts::FRAC_PI_2, lean.abs()) {
+            return Err(DraftRefusal::LeanPastSquare);
+        }
+        (
+            det::sin(lean) / det::hypot(along, sin_alpha),
+            det::atan2(along, sin_alpha),
+        )
+    };
+    if ratio.is_nan() || above(ratio.abs(), 1.0) {
+        return Err(DraftRefusal::AngleBeyondHinge);
+    }
+    let turn = det::asin(ratio) - phi;
     let normal = n * det::cos(turn) + lean_dir * det::sin(turn);
     Ok(PlaneDraft {
         hinge,

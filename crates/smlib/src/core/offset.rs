@@ -282,10 +282,10 @@ fn direction_ok(v: [f64; 3]) -> bool {
 /// `smlib_draft`: the faces nearest `points` (each within `tolerance`) of a solid drafted by
 /// `angle` radians about the neutral plane through `neutral_origin` with normal
 /// `neutral_normal`, leaning in going along `pull` ([`solidcore_ops::offset::draft`]: a plane
-/// parallel to the pull turned about its line on the neutral plane, a cone or cylinder about the
-/// pull about its circle on it, the side of an extrusion along the pull its ruled wall; the faces
-/// around them extended or trimmed to meet them, the tangent blends on them following); a face it
-/// cannot draft refused with what it is.
+/// not square to the pull turned about its line on the neutral plane, the angle added to its
+/// lean, a cone or cylinder about the pull about its circle on it, the side of an extrusion
+/// along the pull its ruled wall; the faces around them extended or trimmed to meet them, the
+/// tangent blends on them following); a face it cannot draft refused with what it is.
 pub(crate) fn draft(
     body: &Body,
     points: &[[f64; 3]],

@@ -1699,12 +1699,15 @@ fn draft_refused(r: DraftRefusal) -> Error {
         DraftRefusal::NotPlaneOrCone => {
             Error::Unsupported("a drafted face is neither a plane nor a cone or cylinder")
         }
-        DraftRefusal::PlaneAcrossPull => {
-            Error::Unsupported("a drafted plane is not parallel to the pull")
-        }
+        DraftRefusal::PlaneAcrossPull => Error::Unsupported(
+            "a drafted plane is square to the pull: a top or floor has no side to lean",
+        ),
         DraftRefusal::PlaneParallelToNeutral => Error::Unsupported(
             "a drafted plane is parallel, or too near parallel, to the neutral plane: it has no \
              line on it to turn about",
+        ),
+        DraftRefusal::LeanPastSquare => Error::Unsupported(
+            "a drafted plane's own lean plus the draft angle reaches a right angle to the pull",
         ),
         DraftRefusal::HingeAlongPull => {
             Error::Unsupported("a drafted plane meets the neutral plane along the pull")
@@ -1739,11 +1742,11 @@ fn draft_refused(r: DraftRefusal) -> Error {
 /// The faces of the solid `body` with record indices `faces` (through `order`, its record's
 /// [`Order`]) drafted by `angle` radians about the neutral plane through `neutral_origin` with
 /// normal `neutral_normal`, so that they lean in going along `pull` (a negative angle leans
-/// them out): a plane parallel to the pull turns about the line where it meets the neutral
-/// plane, a cone or cylinder about the pull about its circle on it ([`draft_surface`]), and the
-/// faces around them are extended or trimmed to meet them. The tangent blends on the drafted
-/// faces follow them, as they follow [`offset_faces`]: taken off, the faces drafted, put back at
-/// their sizes ([`OffsetFacesExecutive::move_onto`]).
+/// them out): a plane not square to the pull turns about the line where it meets the neutral
+/// plane, the angle added to its own lean, a cone or cylinder about the pull about its circle
+/// on it ([`draft_surface`]), and the faces around them are extended or trimmed to meet them.
+/// The tangent blends on the drafted faces follow them, as they follow [`offset_faces`]: taken
+/// off, the faces drafted, put back at their sizes ([`OffsetFacesExecutive::move_onto`]).
 ///
 /// # Errors
 /// [`Error::Argument`] for a neutral normal or pull not finite or not longer than 1e-12 (the

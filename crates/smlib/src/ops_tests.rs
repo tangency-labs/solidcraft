@@ -528,12 +528,41 @@ fn draft_tilts_a_side_about_its_line_on_the_neutral_plane() {
     assert!((leaned.volume(ACC).unwrap() - (8000.0 - wedge)).abs() < 1e-6);
     let out = c.draft(&side, 0.1, [0.0; 3], up, up, -5.0 * deg).unwrap();
     assert!((out.volume(ACC).unwrap() - (8000.0 + wedge)).abs() < 1e-6);
-    // The top isn't parallel to the pull.
-    let across = Error::Refused(solidcore_ops::Error::Unsupported("a drafted plane is not parallel to the pull"));
+    // The top is square to the pull: no side to lean.
+    let across = Error::Refused(solidcore_ops::Error::Unsupported("a drafted plane is square to the pull: a top or floor has no side to lean"));
     assert_eq!(c.draft(&[[10.0, 10.0, 20.0]], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap_err(), across);
     assert_eq!(c.draft(&side, 0.1, [0.0; 3], up, up, 0.0).unwrap_err(), Error::Argument);
     assert_eq!(c.draft(&[], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap_err(), Error::Argument);
     assert_untouched(&c, 8000.0, [6, 12, 8]);
+}
+
+/// Draft adds its angle to a side that already leans, as it does to a cone. The +x side of
+/// the 20 cube drafted 5° about z = 0 is x = 20 - z tan 5°. Drafted 3° more about z = 0 it
+/// is x = 20 - z tan 8°, the 8° draft in one step: 8000 - 4000 tan 8°. Drafted 3° more
+/// about z = 5 it turns about its line there, x = 20 - 5 tan 5° - (z - 5) tan 8°, whose
+/// mean over z in [0, 20] is 20 - 5 tan 5° - 5 tan 8°: 8000 - 2000 tan 5° - 2000 tan 8°.
+/// Drafted -5° it stands upright again: the cube. Each is still a box's 6 faces.
+#[test]
+fn draft_adds_its_angle_to_a_side_that_already_leans() {
+    let c = cube(20.0);
+    let deg = std::f64::consts::PI / 180.0;
+    let (t5, t8) = ((5.0 * deg).det_tan(), (8.0 * deg).det_tan());
+    let up = [0.0, 0.0, 1.0];
+    let leaned = c.draft(&[[20.0, 10.0, 10.0]], 0.1, [0.0; 3], up, up, 5.0 * deg).unwrap();
+    let side = [[20.0 - 10.0 * t5, 10.0, 10.0]];
+
+    let more = leaned.draft(&side, 0.1, [0.0; 3], up, up, 3.0 * deg).unwrap();
+    assert!((more.volume(ACC).unwrap() - (8000.0 - 4000.0 * t8)).abs() < 1e-6);
+    let at_once = c.draft(&[[20.0, 10.0, 10.0]], 0.1, [0.0; 3], up, up, 8.0 * deg).unwrap();
+    assert!((more.volume(ACC).unwrap() - at_once.volume(ACC).unwrap()).abs() < 1e-6);
+    assert_eq!(more.counts().unwrap(), at_once.counts().unwrap());
+
+    let higher = leaned.draft(&side, 0.1, [0.0, 0.0, 5.0], up, up, 3.0 * deg).unwrap();
+    assert!((higher.volume(ACC).unwrap() - (8000.0 - 2000.0 * t5 - 2000.0 * t8)).abs() < 1e-6);
+    assert_eq!(higher.counts().unwrap(), at_once.counts().unwrap());
+
+    let upright = leaned.draft(&side, 0.1, [0.0; 3], up, up, -5.0 * deg).unwrap();
+    assert!((upright.volume(ACC).unwrap() - 8000.0).abs() < 1e-6);
 }
 
 /// Draft and Offset Faces of a face given by its index give the body its point pick gives: the
