@@ -15886,7 +15886,6 @@ fn a_form_resting_on_a_box_joins_with_trims_that_run_straight_into_its_corner_po
 #[test]
 fn issue_35134_thin_loft_and_adjacent_loft_sharing_section_join() {
     use solidcore_ops::sweep::{loft, Curve as SweepCurve};
-    all_fixes();
 
     const K0276: &[[f64; 2]] = &[
         [-24.0000, 225.0000],
@@ -16191,6 +16190,8 @@ fn issue_35134_thin_loft_and_adjacent_loft_sharing_section_join() {
         [-23.5000, 238.8583],
         [-24.0000, 238.6183],
     ];
+
+    all_fixes();
 
     let make_sec = |x: f64, pts: &[[f64; 2]]| -> Vec<SweepCurve> {
         (0..pts.len())
