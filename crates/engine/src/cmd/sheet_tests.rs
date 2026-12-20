@@ -8768,28 +8768,33 @@ const FOUR_HEIGHTS: [f64; 4] = [38.6, 38.6, 30.0, 25.0];
 /// BA = θ·(R + K·T) the bend allowance; the panel spans w = s0 … the flange's height H.
 ///
 /// A flange that reaches past its neighbour follows x(w) only round the neighbour's top
-/// (#19758) where it stands at 90° itself: there the two are square to each other and the
-/// neighbour's top lies square to the line the two meet on. A leaning flange keeps x(w) to its
-/// tip, as before. With c = cosθ·cosφ (the cosine of the turn between the two, 0
-/// at such a corner) and S = √(1 − c²):
+/// (#19758), then steps out to the end it had, at any angle. With c = cosθ·cosφ (the cosine of
+/// the turn between the two) and S = √(1 − c²):
 /// - the inside faces meet on the line x_m(w) = (T·(1 − c) − w·sinθ·cosφ) / sinφ, in (x, w)
 ///   along (−sinθ·cosφ, sinφ)/S with (sinφ, sinθ·cosφ)/S square to it into the flange; x(w) is
 ///   that line moved p = g/√(2 + 2c) into the flange (g/(2·cos(turn/2)); p·S/sinφ along the edge
 ///   is x(w)'s first term);
 /// - a flange's inside face tops out Z = H·sinθ − T·(1 − cosθ) above the base's top face:
 ///   35.802375, 36.6, 26.460137 and 18.650635 here. At a corner the flange of the greater Z
-///   reaches past: here the 90° one past both its neighbours (the 75° and the 105° one reach
-///   past the 120° one, each leaning). The neighbour's top (Z′) crosses its line at
-///   w_h = T·tan(θ/2) + Z′/sinθ;
-/// - the cut runs p on along the line past that: to the line's w_s = w_h + p·sinφ/S, which on
-///   x(w) is w_f = w_s + p·sinθ·cosφ/S. (Were w_s past H, the cut would run to the tip.)
-/// - from there the end steps out square to the line, to the flange's own end x = 0 at
-///   w_o = w_s − x_m(w_s)·sinθ·cosφ/sinφ, and follows that to the tip. Where the step finds no
-///   such end ahead (x(w_f) ≤ 0, the flange grown past its end under a neighbour leaning out) or
-///   only above the tip (w_o ≥ H), it stops on the line at w_s and the line runs to the tip.
+///   reaches past: here the 90° one past both its neighbours, and the 75° and the 105° one past
+///   the 120° one;
+/// - the neighbour's top face, H′ up its outer face, is a plane square to it: over this flange's
+///   outer face the line w·sinθ·sinφ − x·cosφ = H′, and T·cosθ·sinφ further that way over its
+///   inside face. The flange keeps k clear of that plane through its whole thickness: it stays
+///   past the line w·sinθ·sinφ − x·cosφ = B, with B = H′ + k − min(0, T·cosθ·sinφ). A leaning
+///   flange passes over the neighbour's top, so k is the gap g. At 90° that top lies square to
+///   the line the two meet on and the neighbour, set back p = g/√2, stands that far off beside
+///   it: k = √(g² − p²) = g/√2 leaves the gap between them;
+/// - that line crosses x_m at w_s = (B·sinφ + T·(1 − c)·cosφ)/sinθ and x(w) at
+///   w_f = w_s + (g/2)·√(2 − 2c)·cosφ/sinθ. (Were w_s past H, the cut would run to the tip.)
+/// - from x(w_f) the end steps along that line to the flange's own end x = 0, at
+///   w_o = B/(sinθ·sinφ), and follows that to the tip. Where the line meets that end only above
+///   the tip (w_o ≥ H), the step stops on x_m at w_s and x_m runs to the tip.
 ///
-/// So: 90° beside 75°, w_f 38.235388 at x −7.808563, the line from w_s 38.143881; 90° beside
-/// 105°, w_f 28.710137, own end from w_o 31.424311.
+/// So: 75° beside 120°, w_f 21.498929 at x 15.031590, own end from w_o 30.483566; 90° beside
+/// 75°, w_f 38.235388 at x −7.808563, the line from w_s 38.143881 (w_o 40.327686); 90° beside
+/// 105°, w_f 28.710137, own end from w_o 31.424311; 105° beside 120°, w_f 22.192536 at x
+/// 14.767739, the line from w_s 22.363297 (w_o 31.019464).
 fn hand_panels() -> Vec<Vec<(f64, f64)>> {
     // Each edge's start corner, its direction, the direction into the base, and its length.
     let frames: [((f64, f64), (f64, f64), (f64, f64), f64); 4] = [
@@ -8812,17 +8817,18 @@ fn hand_panels() -> Vec<Vec<(f64, f64)>> {
             let end = |j: usize| -> Vec<(f64, f64)> {
                 let phi = FOUR_ANGLES[j].to_radians();
                 let c = th.det_cos() * phi.det_cos();
-                let (lean, s) = (th.det_sin() * phi.det_cos(), (1.0 - c * c).sqrt());
-                let x_m = |w: f64| (2.0 * (1.0 - c) - w * lean) / phi.det_sin();
-                let x_end = |w: f64| x_m(w) + 0.25 * (2.0 - 2.0 * c).sqrt() / phi.det_sin();
-                let p = 0.5 / (2.0 + 2.0 * c).sqrt();
-                let w_s = 2.0 * (th / 2.0).det_tan() + top(j) / th.det_sin() + p * phi.det_sin() / s;
-                if top(i) <= top(j) || w_s >= h || FOUR_ANGLES[i] != 90.0 {
+                let x_m = |w: f64| (2.0 * (1.0 - c) - w * th.det_sin() * phi.det_cos()) / phi.det_sin();
+                let back = 0.25 * (2.0 - 2.0 * c).sqrt() / phi.det_sin();
+                let x_end = |w: f64| x_m(w) + back;
+                let k = if FOUR_ANGLES[i] == 90.0 { 0.5 * FRAC_1_SQRT_2 } else { 0.5 };
+                let b = FOUR_HEIGHTS[j] + k - (2.0 * th.det_cos() * phi.det_sin()).min(0.0);
+                let w_s = (b * phi.det_sin() + 2.0 * (1.0 - c) * phi.det_cos()) / th.det_sin();
+                if top(i) <= top(j) || w_s >= h {
                     return vec![(x_end(s0), s0), (x_end(h), h)];
                 }
-                let w_f = w_s + p * lean / s;
-                let w_o = w_s - x_m(w_s) * lean / phi.det_sin();
-                let out = if x_end(w_f) > 0.0 && w_o < h { [(0.0, w_o), (0.0, h)] } else { [(x_m(w_s), w_s), (x_m(h), h)] };
+                let w_f = w_s + back * phi.det_cos() * phi.det_sin() / th.det_sin();
+                let w_o = b / (th.det_sin() * phi.det_sin());
+                let out = if w_o < h { [(0.0, w_o), (0.0, h)] } else { [(x_m(w_s), w_s), (x_m(h), h)] };
                 vec![(x_end(s0), s0), (x_end(w_f), w_f), out[0], out[1]]
             };
             let at = |u: f64, w: f64| {
@@ -14866,6 +14872,71 @@ fn contour_channel(gap: f64) -> Session {
 fn channel_with_returns_volume(gap: f64) -> f64 {
     let (bend, c) = (FRAC_PI_2 * 1.5, gap / 2.0_f64.sqrt());
     56.0 * 50.0 - 2.0 * (8.0 + c) * (1.0 + c) + 2.0 * (98.0 * 48.0 + 48.0 * bend + 98.0 * bend + 8.0 * (99.0 - c))
+}
+
+/// The volume of [`contour_channel`] with a return 10 high at `angle` degrees turned in along
+/// each side wall's top, by hand: the flat pattern's area times the thickness (K 0.5). With a
+/// the angle, s = 2·tan(a/2) the setback of the return's bend and c = gap/√2:
+/// - each side wall is 98 x (50 − s) and its bend to the web as long, π/2 · 1.5 across; the
+///   return's bend is 98 long and a · 1.5 across; its panel, 10 − s high, ends c off the web's
+///   inner face at x = 99, as at 90°;
+/// - the web, 56 x 50, follows the line its inside face meets the return's on, set back c from
+///   it: x(w) = (1 + c − w·cos a)/sin a below its top, w out from the side wall's outer face
+///   (the web's panel starts at w = 2). The return's top face is the plane w·sin a − x·cos a =
+///   10 over the web, which keeps c from it (the return stands c off beside, so the two are the
+///   gap apart): the cut leaves x(w) at w_f = (10 + c)·sin a + (1 + c)·cos a and runs along that
+///   plane's line to the web's top at w_o = (10 + c)/sin a. The web loses the four-sided
+///   (2, 0), (2, x(2)), (w_f, x(w_f)), (w_o, 0), less what of it lies above its top (beside a
+///   return leaning out the web rises with the line there).
+///
+/// At 90° that is [`channel_with_returns_volume`].
+fn channel_with_leaning_returns_volume(angle: f64, gap: f64) -> f64 {
+    let (a, c) = (angle.to_radians(), gap / 2.0_f64.sqrt());
+    let (sin, cos) = if angle == 90.0 { (1.0, 0.0) } else { (a.det_sin(), a.det_cos()) };
+    let s = 2.0 * (a / 2.0).det_tan();
+    let x = |w: f64| (1.0 + c - w * cos) / sin;
+    let (w_f, w_o) = ((10.0 + c) * sin + (1.0 + c) * cos, (10.0 + c) / sin);
+    let cut = [(2.0, 0.0), (2.0, x(2.0)), (w_f, x(w_f)), (w_o, 0.0)];
+    let lost = (0..4).map(|i| cut[(i + 1) % 4].0 * cut[i].1 - cut[i].0 * cut[(i + 1) % 4].1).sum::<f64>() / 2.0;
+    56.0 * 50.0 - 2.0 * lost + 2.0 * ((98.0 + FRAC_PI_2 * 1.5) * (50.0 - s) + 98.0 * a * 1.5 + (10.0 - s) * (99.0 - c))
+}
+
+/// #19758 at other angles: a leaning return moved the web's whole top onto the line the two meet
+/// on (returns at 60° stretched the web up to z 81.5, ones at 120° cut it on a slant from corner
+/// to corner), and a second leaning return beside the same web closed no corner at all. The web
+/// is mitred with each return only as far as the return reaches, at both corners, at any angle
+/// and in whatever order the returns are picked, in one feature or two.
+#[test]
+fn leaning_returns_beside_a_channels_web_move_it_only_beside_them() {
+    let (a, b) = (json!([50, 0, 50]), json!([50, 60, 50]));
+    let orders = [vec![json!([a, b])], vec![json!([b, a])], vec![json!([a]), json!([b])], vec![json!([b]), json!([a])]];
+    for angle in [45.0, 60.0, 75.0, 90.0, 105.0, 120.0, 135.0] {
+        for gap in [0.2, 1.0] {
+            for features in &orders {
+                let what = format!("returns at {angle}°, gap {gap}, {features:?}");
+                let mut s = contour_channel(gap);
+                for edges in features {
+                    run(&mut s, "sheet.flange", json!({"edges": edges, "height": 10, "flip": true, "angle": format!("{angle} deg")}));
+                }
+                assert!(no_errors_or_warnings(&s), "{what}: {:?}", s.model.results);
+                let body = &s.model.state().bodies[0].body;
+                assert!(body.validity().is_empty() && body.shell_count() == 1, "{what}");
+                let rips = s.model.state().surface_sheets[0]
+                    .sheet
+                    .joints
+                    .iter()
+                    .filter(|j| matches!(j.kind, solidcraft_feature_sheet_metal::JointKind::Rip(_)))
+                    .count();
+                assert_eq!(rips, 2, "{what}: each corner is a rip");
+                let (got, want) = (volume(&mut s), channel_with_leaning_returns_volume(angle, gap));
+                assert!(rel(got, want) < 1e-9, "{what}: {got} mm³, not {want}");
+                // The web keeps its top between the returns.
+                let got = classes(&mut s, &json!([[99.5, 30, 49.9], [99.5, 30, 50.1]]));
+                assert_eq!(got, ["inside", "outside"], "{what}");
+            }
+        }
+    }
+    assert!(rel(channel_with_leaning_returns_volume(90.0, 1.0), channel_with_returns_volume(1.0)) < 1e-12);
 }
 
 /// #19758: returns on a channel's side walls cut the top of its web down over its whole width, to

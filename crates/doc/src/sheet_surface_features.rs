@@ -19,10 +19,10 @@ use cad_geom::det::DetMath;
 
 pub(crate) use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_feature_sheet_metal::Cut;
-use solidcraft_feature_sheet_metal::set_back_past_to_line;
 use solidcraft_feature_sheet_metal::{
     Anchor, Bend, Datum, Development, Joint, JointKind, Lap, Panel, Relief, Rigid3, Rip, Sheet, Surface, Tail, ZoneEnds, develop,
 };
+use solidcraft_feature_sheet_metal::{SideRun, set_back_past_to_line};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::BoolOp;
 
@@ -637,13 +637,6 @@ impl SurfaceSheet {
         let turn = rip.turns.first().copied().ok_or_else(|| DocError::Invalid("the corner has no turn".into()))?;
         let (old_a, old_b) = rip.lap.cuts(turn, self.sheet.thickness);
         let (new_a, new_b) = lap.cuts(turn, self.sheet.thickness);
-        // How far past the shorter flange's side a lap keeps the taller one set back: what it cuts
-        // from a sheet of no thickness, the gap's share alone. A panel that covers is cut none.
-        let run_of = |lap: Lap| match lap {
-            Lap::Overlap { covering_a, gap, .. } => Lap::Overlap { covering_a, amount: None, gap }.cuts(turn, 0.0),
-            other => other.cuts(turn, 0.0),
-        };
-        let ((old_run_a, old_run_b), (new_run_a, new_run_b)) = (run_of(rip.lap), run_of(lap));
         // Each panel's bend at this corner, as the picks named it, on that panel.
         let bend_on = |panel: usize| {
             let bend_joint = if panel == first_panel { first } else { second };
@@ -669,25 +662,55 @@ impl SurfaceSheet {
                 .fold(f64::INFINITY, f64::min)
         };
         let corner_last = off_bend(true) < off_bend(false);
-        // A step out past the shorter flange clears it only where the two are square to each
-        // other and the meeting line runs square up from the shorter one's bend, as when the
-        // corner was closed (`close_corners_on`).
-        let square = (turn.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9;
-        let upright = |panel: usize, edge: &[Vec2]| {
-            let (Some((anchor, _)), Some(&start), Some(&end)) = (bend_on(panel), edge.first(), edge.last()) else { return false };
-            let length = start.dist(end);
-            length > 0.0 && cad_geom::circle_points::off_line(anchor.origin, anchor.dir.perp(), anchor.origin + (end - start)).abs() < 1e-9 * length
+        // Past the shorter flange's top the taller one stays set back only as far as keeps a lap's
+        // gap from that top, and steps to its own edge there, as when the corner was closed
+        // (`close_corners_on`): how far under the corner's lap and under the new one, and the way
+        // the step runs. The old run is the most it can have been (the side says where it stopped
+        // short of that).
+        // A part that cannot be folded for that keeps each side set back as far as it is.
+        let places = self
+            .develop()
+            .ok()
+            .and_then(|dev| crate::sheet_surface_convert::fold_onto(&self.sheet, &dev, &self.places).ok())
+            .map(|folded| folded.places);
+        let side_of = |panel: usize, edge: &[Vec2]| {
+            let (anchor, bend) = bend_on(panel)?;
+            let (from, end) = if corner_last { (edge.last()?, edge.first()?) } else { (edge.first()?, edge.last()?) };
+            let place = places.as_ref()?.get(panel).copied().flatten()?;
+            Some(cad_geom::corner_step::Side { place, from: *from, end: *end, origin: anchor.origin, along: anchor.dir, length: bend.length })
         };
-        let (clear_a, clear_b) = (square && upright(b.panel, &rip.edges.1), square && upright(a.panel, &rip.edges.0));
+        let thickness = self.sheet.thickness;
+        let old_lap = rip.lap;
+        let runs_of = |taller: (usize, &[Vec2]), shorter: (usize, &[Vec2]), cuts: [f64; 2]| {
+            let (side, near) = (side_of(taller.0, taller.1)?, side_of(shorter.0, shorter.1)?);
+            let (outline, near_outline) = (&self.sheet.panels.get(taller.0)?.region.outer, &self.sheet.panels.get(shorter.0)?.region.outer);
+            // The other flange's edge at the rip's end is its top only where it is no step of its
+            // own cut: that one is the taller of the two.
+            if cad_geom::corner_step::lap_step_at(near_outline, &near, cuts[0]) {
+                return None;
+            }
+            let top = cad_geom::corner_step::top_from(near_outline, &near)?;
+            let outside = cad_geom::corner_step::runs_outside(outline, &side);
+            let step = |lap: Lap, cut: f64, outside: bool| {
+                let gap = match lap {
+                    Lap::Miter { gap } | Lap::Overlap { gap, .. } => gap,
+                    Lap::Cut(..) => return None,
+                };
+                cad_geom::corner_step::side_step(&near, &side, top, thickness, gap, cut, outside)
+            };
+            let (old, _) = step(old_lap, cuts[0], true)?;
+            let rests = step(old_lap, cuts[0], outside).is_some_and(|(run, _)| run <= 1e-9);
+            let (new, way) = step(lap, cuts[1], outside)?;
+            Some(solidcraft_feature_sheet_metal::SideRuns { old, new, way: Some(way), rests })
+        };
+        let runs_a = runs_of((a.panel, &rip.edges.0), (b.panel, &rip.edges.1), [old_b, new_b]);
+        let runs_b = runs_of((b.panel, &rip.edges.1), (a.panel, &rip.edges.0), [old_a, new_a]);
         let mut next_origins = self.panel_origin_seeds();
         let rips = self.rip_origin_seeds();
         let mut history_work = crate::sheet::FlatWork::new();
         let mut next = self.sheet.clone();
-        for (panel, edge, old_cut, new_cut, runs) in [
-            (a.panel, &rip.edges.0, old_a, new_a, clear_a.then_some((old_run_a, new_run_a))),
-            (b.panel, &rip.edges.1, old_b, new_b, clear_b.then_some((old_run_b, new_run_b))),
-        ] {
-            if old_cut == new_cut && runs.is_none_or(|(old_run, new_run)| old_run == new_run) {
+        for (panel, edge, old_cut, new_cut, runs) in [(a.panel, &rip.edges.0, old_a, new_a, runs_a), (b.panel, &rip.edges.1, old_b, new_b, runs_b)] {
+            if old_cut == new_cut && runs.is_none_or(|runs| runs.old == runs.new) {
                 continue;
             }
             let Some((anchor, bend)) = bend_on(panel) else {
@@ -1052,7 +1075,7 @@ impl SurfaceSheet {
             let Some(s) = cross_lines((on_f.origin, on_f.dir), (a, m)).map(|c| (c - on_f.origin).dot(on_f.dir)) else { continue };
             let Some(region) = self.sheet.panels.get(on_f.panel).map(|x| x.region.clone()) else { continue };
             let cant = "a flange runs into the panel beside its own, and its side can't be cut back";
-            let Some(MovedSide { region, origins, .. }) = to_line(&region, self.panel_origins(on_f.panel), &on_f, -1.0, end, s, m, 0.0)? else {
+            let Some(MovedSide { region, origins, .. }) = side_on_line(&region, self.panel_origins(on_f.panel), &on_f, -1.0, end, s, m, 0.0)? else {
                 return err(cant);
             };
             // Between the anchor and the panel's start the metal is the bend's. Where the side
@@ -1832,7 +1855,7 @@ impl SurfaceSheet {
                 }
                 let Some(region) = self.sheet.panels.get(an.panel).map(|p| p.region.clone()) else { continue };
                 let Some(MovedSide { region, origins, .. }) =
-                    to_line(&region, self.panel_origins(an.panel), &an, -1.0, end, end, an.dir * slant - an.dir.perp(), 0.0)?
+                    side_on_line(&region, self.panel_origins(an.panel), &an, -1.0, end, end, an.dir * slant - an.dir.perp(), 0.0)?
                 else {
                     return err("the edges beside it close the flange before it reaches its height");
                 };
@@ -4207,7 +4230,7 @@ pub(crate) fn close_corners_on(
                 continue;
             };
             let (Some(MovedSide { region: rf, origins: of, .. }), Some(MovedSide { region: rw, origins: ow, .. })) = (
-                to_line(
+                side_on_line(
                     &rf,
                     origins.get(f).map(|source| copied_origins(source, &mut history_work)).unwrap_or_default(),
                     &on_f,
@@ -4217,7 +4240,7 @@ pub(crate) fn close_corners_on(
                     -on_f.dir.perp(),
                     t,
                 )?,
-                to_line(
+                side_on_line(
                     &rw,
                     origins.get(w).map(|source| copied_origins(source, &mut history_work)).unwrap_or_default(),
                     &on_w,
@@ -4268,7 +4291,8 @@ pub(crate) fn close_corners_on(
         // leans backward out of either panel: exact-anchor corners (e.g. a leaning converted wall)
         // still close as before, while unstretched inside-bend parent panels stay open.
         let band = if !across && side_q < 0.0 && open_in.is_none() && (parts(mf, &on_f, e1) || parts(mw, &on_w, e2)) { 0.0 } else { t };
-        let (Some(moved_f), Some(moved_w)) = (to_line(&rf, of, &on_f, -1.0, e1, s1, mf, band)?, to_line(&rw, ow, &on_w, side_w, e2, s2, mw, band)?)
+        let (Some(moved_f), Some(moved_w)) =
+            (side_on_line_or_beside(&rf, of, &on_f, -1.0, e1, s1, mf, band)?, side_on_line_or_beside(&rw, ow, &on_w, side_w, e2, s2, mw, band)?)
         else {
             continue;
         };
@@ -4287,33 +4311,37 @@ pub(crate) fn close_corners_on(
         // Convert reads a rip's turn).
         let (y, into_w) = (pf.z, (-pw.z).cross(way));
         let turn = into_w.dot(y).det_atan2(into_w.dot(way.cross(y)));
-        // The flange that reaches past the other keeps the mitre's gap round the other's far
-        // corner: set back as far as the rip's lap cuts it below, on past the rip's end by the
-        // gap's share of that cut, then out to the edge it had before the corner again (#19758).
+        // The flange that reaches past the other is set back as far as the rip's lap cuts it
+        // below only beside the other and as far past its top as keeps the gap from it, then runs
+        // out to the edge it had before the corner again (#19758).
         let lap = Lap::Miter { gap };
         let (cut_f, cut_w) = lap.cuts(turn, t);
-        let (run_f, run_w) = lap.cuts(turn, 0.0);
-        // A square step out past the shorter flange's top keeps the gap from it only where the
-        // two flanges are square to each other and the meeting line runs square up from the
-        // shorter one's bend: elsewhere the taller one passes over that top, and keeps the
-        // set-back to its tip.
-        let square = (turn.abs() - std::f64::consts::FRAC_PI_2).abs() < 1e-9;
-        let upright = |m: Vec2, an: &Anchor| cad_geom::circle_points::off_line(an.origin, an.dir.perp(), an.origin + m).abs() < 1e-9;
-        let (clear_f, clear_w) = (square && upright(mw, &on_w), square && upright(mf, &on_f));
         let inward = |m: Vec2, an: &Anchor, end: f64| {
             let along = if end == 0.0 { an.dir } else { -an.dir };
             (along - m * along.dot(m)).normalized()
         };
-        let step_back = |moved: MovedSide, m: Vec2, into: Option<Vec2>, cut: f64, run: f64, clear: bool| {
+        let (into_f, into_w) = (inward(mf, &on_f, e1), inward(mw, &on_w, e2));
+        let (top_f, top_w) = (moved_f.top, moved_w.top);
+        // `other`: the flange beside, by its place, its way along the meeting line and into its
+        // material, its top edge and its cut.
+        let step_back = |moved: MovedSide,
+                         place: &Rigid3,
+                         m: Vec2,
+                         into: Option<Vec2>,
+                         cut: f64,
+                         other: (&Rigid3, Vec2, Option<Vec2>, Option<[Vec2; 2]>, f64)| {
             let Some(into) = into.filter(|_| moved.rise > h + 1e-9 && cut > 1e-12) else {
                 return (moved.region, moved.origins);
             };
-            // Which side of the meeting line the panel's own end lay on: inside it (+1), outside (-1) or along it.
-            let inside = moved.own.map_or(0.0, |[near, far]| {
+            // How far inside the meeting line the panel's own end lay, at its two ends.
+            let offs = moved.own.map(|[near, far]| {
                 let off = |p: Vec2| {
                     cad_geom::circle_points::off_line(moved.base, m, p) * cad_geom::circle_points::off_line(moved.base, m, moved.base + into)
                 };
-                let (a, b) = (off(near), off(far));
+                (off(near), off(far))
+            });
+            // Which side of the line it lay on: inside it (+1), outside (-1) or along it.
+            let inside = offs.map_or(0.0, |(a, b)| {
                 if a.min(b) < -1e-9 {
                     -1.0
                 } else if a.max(b) > 1e-9 {
@@ -4322,12 +4350,27 @@ pub(crate) fn close_corners_on(
                     0.0
                 }
             });
+            // An end that ran along the line a relief inside it runs out to the line, as the flange
+            // would made first; one that leaves the line is the flange's own, and is kept.
+            let leaves = offs.is_some_and(|(a, b)| (a - b).abs() > 1e-9);
+            let own = moved.own.filter(|_| inside < 0.0 || (inside > 0.0 && leaves));
             // Flanges in one plane share the meeting line all the way up, so the longer one stays
             // set back to its tip, and so does a body's wall that ended short of the line: its
-            // metal never reached there. A flange made beside one already there stands back from
-            // the line too, but only by its own relief, and runs out to the line as it would made
-            // first.
-            let run = if level || !clear || (open_in.is_some() && inside > 0.0) { None } else { Some((run, moved.own.filter(|_| inside < 0.0))) };
+            // metal never reached there. So does a flange beside one whose top is no straight
+            // edge, or runs along the line.
+            let (near_place, near_m, near_into, near_top, near_cut) = other;
+            let run = if level || (open_in.is_some() && inside > 0.0) {
+                None
+            } else {
+                near_top.zip(near_into).and_then(|([a, b], near_into)| {
+                    // Past the line the flange runs on to its own end, however far out that is.
+                    let reach = if inside < 0.0 { -1e3 * (t + gap + 1.0) } else { 0.0 };
+                    let ways = [[place.vector(into.extend(0.0)), place.z], [near_place.vector(near_into.extend(0.0)), near_place.z]];
+                    let apart = cad_geom::corner_step::strips_apart(ways, t, [reach, near_cut]);
+                    let (run, way) = cad_geom::corner_step::top_step(near_place, place, b - a, [near_m, m], t, gap, apart)?;
+                    Some(SideRun { run, way: Some(way), own })
+                })
+            };
             let mut work = crate::sheet::FlatWork::new();
             if trace_tail(&moved.region, &mut work) {
                 match solidcraft_feature_sheet_metal::set_back_past_to_line_with_history(
@@ -4364,8 +4407,17 @@ pub(crate) fn close_corners_on(
                 }
             }
         };
-        let (rf, of) = step_back(moved_f, mf, inward(mf, &on_f, e1), cut_f, run_f, clear_f);
-        let (rw, ow) = step_back(moved_w, mw, inward(mw, &on_w, e2), cut_w, run_w, clear_w);
+        let makeshift = [moved_f.peak.map(|peak| (peak, moved_f.own)), moved_w.peak.map(|peak| (peak, moved_w.own))];
+        let (rf, of) = step_back(moved_f, pf, mf, into_f, cut_f, (pw, mw, into_w, top_w, cut_w));
+        let (rw, ow) = step_back(moved_w, pw, mw, into_w, cut_w, (pf, mf, into_f, top_f, cut_f));
+        // A side moved only as far as its own end's foot holds only once it has stepped back to
+        // its own edge short of there: otherwise the corner stays as it was.
+        let stepped = |(peak, own): (Vec2, Option<[Vec2; 2]>), r: &Region2| {
+            own.is_some_and(|own| cad_geom::corner_step::steps_to_own_edge(&r.outer, own, peak))
+        };
+        if makeshift.into_iter().zip([&rf, &rw]).any(|(side, r)| side.is_some_and(|side| !stepped(side, r))) {
+            continue;
+        }
         if let Some(x) = sheet.panels.get_mut(f) {
             x.region = rf;
         }
@@ -5301,6 +5353,11 @@ struct MovedSide {
     collapsed_past: Option<[Vec2; 2]>,
     /// The side as it was, from the anchor's end, where the edge past it is still in the outline.
     own: Option<[Vec2; 2]>,
+    /// The straight edge past the side, as it was: the panel's top where the side ends.
+    top: Option<[Vec2; 2]>,
+    /// Where a side whose line could end on no edge past it leaves the line for its own far end
+    /// (see [`to_line`]'s `beside`): a makeshift, gone once the side steps back to its own edge.
+    peak: Option<Vec2>,
 }
 
 /// A panel's region with its side at a corner moved onto the line where it meets another flange:
@@ -5312,7 +5369,25 @@ struct MovedSide {
 /// stops, where the line meets that. The new region and how far the side runs along the line;
 /// `None` where the side is not a straight edge from the anchor, the edge past it neither a line
 /// nor an arc, or the line meets either of them nowhere ahead.
-fn to_line(region: &Region2, origins: RegionOrigins, an: &Anchor, side: f64, end: f64, at: f64, m: Vec2, band: f64) -> Result<Option<MovedSide>> {
+///
+/// With `beside`, a side whose line can end on no edge past it (that edge another corner's step,
+/// say) is still moved: it leaves the line square to it at the foot of its own far end and runs
+/// to that end, the edge past it as it was. Only a caller that steps the side back to its own
+/// edge short of there may keep that (`peak` says where).
+///
+/// `origins` are taken by the call that moves the side.
+#[allow(clippy::too_many_arguments)]
+fn to_line(
+    region: &Region2,
+    origins: &mut Option<RegionOrigins>,
+    an: &Anchor,
+    side: f64,
+    end: f64,
+    at: f64,
+    m: Vec2,
+    band: f64,
+    beside: bool,
+) -> Result<Option<MovedSide>> {
     let (o, d, n) = (an.origin, an.dir, an.dir.perp() * side);
     let offset = |p: Vec2| (p - o).dot(n);
     let segs = &region.outer.segs;
@@ -5372,6 +5447,60 @@ fn to_line(region: &Region2, origins: RegionOrigins, an: &Anchor, side: f64, end
         let base_ext = -offset(*anchor_a) / my;
         (from - m * base_ext, base_ext)
     };
+    if beside {
+        if !matches!(past, Seg2::Line { .. }) {
+            return Ok(None);
+        }
+        let (near, far) = if side_first { (*side_a, *side_b) } else { (*side_b, *side_a) };
+        let (rise, peak) = cad_geom::corner_step::foot(from, m, far);
+        if !(rise > tol) || peak.dist(far) <= tol {
+            return Ok(None);
+        }
+        let mut out = segs.clone();
+        let was = out.get(anchor_at).copied();
+        if let Some(slot) = out.get_mut(anchor_at) {
+            *slot = match *slot {
+                Seg2::Line { a, .. } if side_first => Seg2::Line { a, b: base },
+                Seg2::Line { b, .. } => Seg2::Line { a: base, b },
+                other => other,
+            };
+        }
+        let anchor_moved = out.get(anchor_at) != was.as_ref();
+        if let (Some(Seg2::Line { a, b }), Some(Seg2::Line { a: p, b: q })) = (out.get(anchor_at), was.as_ref())
+            && !cad_geom::corner_step::same_way([*p, *q], [*a, *b], tol)
+        {
+            return Ok(None);
+        }
+        let halves = if side_first {
+            [Seg2::Line { a: base, b: peak }, Seg2::Line { a: peak, b: far }]
+        } else {
+            [Seg2::Line { a: far, b: peak }, Seg2::Line { a: peak, b: base }]
+        };
+        out.splice(side_at..=side_at, halves);
+        let outer = Loop2 { segs: out };
+        if crossed(&outer) {
+            return Ok(None);
+        }
+        let mut origins = origins.take().unwrap_or_default();
+        let mut work = crate::sheet::FlatWork::new();
+        if anchor_moved && let Some(source) = origins.outer.get_mut(anchor_at) {
+            *source = if charge_sources(&mut work, std::iter::once(&*source), 1, false) { split_sources(source) } else { None };
+        }
+        if side_at < origins.outer.len() {
+            origins.outer.splice(side_at..=side_at, [None, None]);
+        }
+        return Ok(Some(MovedSide {
+            region: Region2 { outer, holes: region.holes.clone() },
+            origins,
+            rise,
+            base,
+            base_ext,
+            collapsed_past: None,
+            own: Some([near, far]),
+            top: None,
+            peak: Some(peak),
+        }));
+    }
     // Where the line meets the edge past the side: on its line, or its circle, nearest the
     // side's old end there.
     let old = if side_first { past.start() } else { past.end() };
@@ -5458,31 +5587,42 @@ fn to_line(region: &Region2, origins: RegionOrigins, an: &Anchor, side: f64, end
     if !kept(out.get(anchor_at), segs.get(anchor_at)) || (collapsed_past.is_none() && !kept(out.get(past_at), segs.get(past_at))) {
         return Ok(None);
     }
-    let mut origins = origins;
-    let mut work = crate::sheet::FlatWork::new();
-    for i in [anchor_at, side_at, past_at] {
-        if collapsed_past.is_some() && i == past_at {
-            continue;
-        }
-        if out.get(i) != segs.get(i)
-            && let Some(source) = origins.outer.get_mut(i)
-        {
-            // The side itself is replaced by the requested line, not a retained piece of its old boundary.
-            *source = if i != side_at && charge_sources(&mut work, std::iter::once(&*source), 1, false) { split_sources(source) } else { None };
-        }
-    }
+    let changed = [anchor_at, side_at, past_at].map(|i| !(collapsed_past.is_some() && i == past_at) && out.get(i) != segs.get(i));
     if collapsed_past.is_some() {
         out.remove(past_at);
-        if past_at < origins.outer.len() {
-            origins.outer.remove(past_at);
-        }
     }
     let outer = Loop2 { segs: out };
     if crossed(&outer) {
         return Ok(None);
     }
+    let mut origins = origins.take().unwrap_or_default();
+    let mut work = crate::sheet::FlatWork::new();
+    for (i, changed) in [anchor_at, side_at, past_at].into_iter().zip(changed) {
+        if changed && let Some(source) = origins.outer.get_mut(i) {
+            // The side itself is replaced by the requested line, not a retained piece of its old boundary.
+            *source = if i != side_at && charge_sources(&mut work, std::iter::once(&*source), 1, false) { split_sources(source) } else { None };
+        }
+    }
+    if collapsed_past.is_some() && past_at < origins.outer.len() {
+        origins.outer.remove(past_at);
+    }
     let own = collapsed_past.is_none().then_some(if side_first { [*side_a, *side_b] } else { [*side_b, *side_a] });
-    Ok(Some(MovedSide { region: Region2 { outer, holes: region.holes.clone() }, origins, rise, base, base_ext, collapsed_past, own }))
+    // An edge the line took whole is no top: the outline runs on from the side's end.
+    let top = match past {
+        Seg2::Line { a, b } if collapsed_past.is_none() => Some([a, b]),
+        _ => None,
+    };
+    Ok(Some(MovedSide {
+        region: Region2 { outer, holes: region.holes.clone() },
+        origins,
+        rise,
+        base,
+        base_ext,
+        collapsed_past,
+        own,
+        top,
+        peak: None,
+    }))
 }
 
 /// Whether a loop crosses itself: two of its edges, not neighbours, meeting (on their polylines).
@@ -5499,6 +5639,41 @@ fn crossed(l: &Loop2) -> bool {
         })
     };
     pieces.iter().enumerate().any(|(i, p)| pieces.iter().enumerate().skip(i + 2).filter(|(j, _)| !(i == 0 && *j == n - 1)).any(|(_, q)| hit(p, q)))
+}
+
+/// [`to_line`] for a side whose line ends on the edge past it.
+#[allow(clippy::too_many_arguments)]
+fn side_on_line(
+    region: &Region2,
+    origins: RegionOrigins,
+    an: &Anchor,
+    side: f64,
+    end: f64,
+    at: f64,
+    m: Vec2,
+    band: f64,
+) -> Result<Option<MovedSide>> {
+    to_line(region, &mut Some(origins), an, side, end, at, m, band, false)
+}
+
+/// [`to_line`] for a side that may also be moved `beside` the edge past it, where its line ends
+/// on none.
+#[allow(clippy::too_many_arguments)]
+fn side_on_line_or_beside(
+    region: &Region2,
+    origins: RegionOrigins,
+    an: &Anchor,
+    side: f64,
+    end: f64,
+    at: f64,
+    m: Vec2,
+    band: f64,
+) -> Result<Option<MovedSide>> {
+    let mut origins = Some(origins);
+    match to_line(region, &mut origins, an, side, end, at, m, band, false)? {
+        Some(moved) => Ok(Some(moved)),
+        None => to_line(region, &mut origins, an, side, end, at, m, band, true),
+    }
 }
 
 /// Counts of the lookups [`SurfaceSheet::corner_join_sources`] makes, kept per thread for the tests
@@ -6119,26 +6294,111 @@ mod tests {
         (sheet, [covering, covered])
     }
 
+    /// Returns on the ends of two walls, beside one edge of the panel between them (a channel's
+    /// web), each close against that edge at any angle and in either order: folded, each is the
+    /// gap from the panel, measured exactly, and the panel's edge moves only beside each return.
+    #[test]
+    fn leaning_returns_at_both_ends_of_a_panels_edge_keep_the_gap_from_it() {
+        use solidcraft_kernel::{DistanceShape, MeshTolerance, body_distance};
+
+        let chord = 1e-3;
+        for angle in [90.0_f64, 60.0, 120.0, 45.0, 135.0, 75.0, 105.0] {
+            for near_first in [true, false] {
+                let what = format!("returns at {angle}, the near wall's first {near_first}");
+                let mut sheet = corner_sheet();
+                sheet.sheet.panels.truncate(1);
+                sheet.sheet.joints.clear();
+                sheet.places = vec![Some(Rigid3::IDENTITY)];
+                let walls = [
+                    FreeEdge { panel: 0, a: Vec2::ZERO, b: Vec2::new(120.0, 0.0), far_face: false },
+                    FreeEdge { panel: 0, a: Vec2::new(120.0, 90.0), b: Vec2::new(0.0, 90.0), far_face: false },
+                ]
+                .map(|edge| sheet.add_flange_on(edge, 50.0, std::f64::consts::FRAC_PI_2, 2.0, "inside", HeightFrom::Outer, true).unwrap());
+                let walls = walls.map(|joint| sheet.sheet.joints[joint].b.panel);
+                let plain = sheet.sheet.panels[0].region.clone();
+                // Each wall's end edge over the panel's edge x = 120, picked half way up it.
+                let mut returns = Vec::new();
+                for i in if near_first { [0, 1] } else { [1, 0] } {
+                    let y = if i == 0 { 1.0 } else { 89.0 };
+                    let edge = [25.0, -25.0]
+                        .into_iter()
+                        .find_map(|z| sheet.free_edge_at(Vec3::new(120.0, y, z)).unwrap().filter(|edge| edge.panel == walls[i]))
+                        .unwrap_or_else(|| panic!("{what}: no end edge on wall {i}"));
+                    // Towards the other wall: the way that closes against the panel.
+                    let joint = [true, false]
+                        .into_iter()
+                        .find_map(|flip| {
+                            let mut tried = sheet.clone();
+                            let joint = tried.add_flange_on(edge, 10.0, angle.to_radians(), 2.0, "inside", HeightFrom::Outer, flip).ok()?;
+                            let made = tried.sheet.joints[joint].b.panel;
+                            let closed = tried.sheet.joints.iter().any(|j| {
+                                matches!(j.kind, JointKind::Rip(_)) && [j.a.panel, j.b.panel].contains(&made) && [j.a.panel, j.b.panel].contains(&0)
+                            });
+                            closed.then(|| {
+                                sheet = tried;
+                                joint
+                            })
+                        })
+                        .unwrap_or_else(|| panic!("{what}: the return on wall {i} did not close against the panel"));
+                    returns.push(sheet.sheet.joints[joint].b.panel);
+                }
+                // The panel's outline is its own mirror image across y = 45, and keeps its edge
+                // between the two returns.
+                let outline: Vec<Vec2> = sheet.sheet.panels[0].region.outer.segs.iter().map(Seg2::start).collect();
+                for p in &outline {
+                    assert!(outline.iter().any(|q| q.dist(Vec2::new(p.x, 90.0 - p.y)) < 1e-9), "{what}: {outline:?}");
+                }
+                let kept = sheet.sheet.panels[0]
+                    .region
+                    .outer
+                    .segs
+                    .iter()
+                    .any(|s| matches!(*s, Seg2::Line { a, b } if (a.x - 120.0).abs() < 1e-9 && (b.x - 120.0).abs() < 1e-9 && a.dist(b) > 30.0));
+                assert!(kept && outline.len() > plain.outer.segs.len(), "{what}: {outline:?}");
+                let solids = sheet.corner_panel_solids(&sheet.develop().unwrap()).unwrap();
+                let panel = &solids[0][0];
+                let panel_mesh = panel.mesh(&MeshTolerance::chord(chord)).unwrap();
+                for made in returns {
+                    let body = &solids[made][0];
+                    let mesh = body.mesh(&MeshTolerance::chord(chord)).unwrap();
+                    let nearest = body_distance(&DistanceShape::new(panel, &panel_mesh, chord), &DistanceShape::new(body, &mesh, chord), 10.0)
+                        .unwrap()
+                        .unwrap();
+                    assert!(nearest.exact && (nearest.distance - 0.5).abs() < 1e-6, "{what}: {nearest:?} {outline:?}");
+                }
+                assert!(sheet.build().unwrap().validity().is_empty(), "{what}");
+            }
+        }
+    }
+
     /// A flange that reaches past its neighbour keeps the rule's gap from it at any angle and on
-    /// any corner of the base: stepped back out past the neighbour's top where it stands at 90°
-    /// on a square corner, set back to its tip elsewhere (leaning beside one at 90°, or at a
-    /// corner of 60° or 120°, a step out would pass over the neighbour's top nearer than the gap).
+    /// any corner of the base, and steps back out past the neighbour's top to the end it had:
+    /// folded, the two are the gap apart, measured exactly.
     #[test]
     fn a_taller_flange_keeps_the_gap_from_a_shorter_one_at_any_angle() {
         use solidcraft_kernel::{DistanceShape, MeshTolerance, body_distance};
 
         let chord = 1e-3;
-        // The taller flange's angle, the shorter one's, the base's corner, and whether the taller
-        // one steps back out (its outline then has more than the four corners of a side on one line).
-        for (taller, shorter, corner, steps) in [
-            (90.0_f64, 90.0_f64, 90.0_f64, true),
-            (90.0, 60.0, 90.0, true),
-            (90.0, 120.0, 90.0, true),
-            (60.0, 90.0, 90.0, false),
-            (120.0, 90.0, 90.0, false),
-            (90.0, 90.0, 60.0, false),
-            (90.0, 90.0, 120.0, false),
-            (75.0, 120.0, 90.0, false),
+        // The taller flange's angle, the shorter one's, and the base's corner.
+        for (taller, shorter, corner) in [
+            (90.0_f64, 90.0_f64, 90.0_f64),
+            (90.0, 60.0, 90.0),
+            (90.0, 120.0, 90.0),
+            (60.0, 90.0, 90.0),
+            (120.0, 90.0, 90.0),
+            (60.0, 60.0, 90.0),
+            (120.0, 120.0, 90.0),
+            (60.0, 120.0, 90.0),
+            (120.0, 60.0, 90.0),
+            (75.0, 120.0, 90.0),
+            (135.0, 135.0, 90.0),
+            (45.0, 45.0, 90.0),
+            (90.0, 90.0, 45.0),
+            (90.0, 90.0, 60.0),
+            (90.0, 90.0, 120.0),
+            (90.0, 90.0, 135.0),
+            (70.0, 110.0, 75.0),
+            (110.0, 70.0, 105.0),
         ] {
             for taller_first in [true, false] {
                 let what = format!("{taller} beside {shorter} at a corner of {corner}, taller first {taller_first}");
@@ -6159,7 +6419,7 @@ mod tests {
                 ];
                 let panels = joints.map(|joint| sheet.sheet.joints[joint].b.panel);
                 let tall = panels[if taller_first { 0 } else { 1 }];
-                assert_eq!(sheet.sheet.panels[tall].region.outer.segs.len() > 6, steps, "{what}: {:?}", sheet.sheet.panels[tall].region.outer.segs);
+                assert!(sheet.sheet.panels[tall].region.outer.segs.len() > 6, "{what}: {:?}", sheet.sheet.panels[tall].region.outer.segs);
                 let solids = sheet.corner_panel_solids(&sheet.develop().unwrap()).unwrap();
                 let (first, second) = (&solids[panels[0]][0], &solids[panels[1]][0]);
                 let (first_mesh, second_mesh) =
@@ -6169,6 +6429,85 @@ mod tests {
                     .unwrap();
                 assert!(nearest.exact && (nearest.distance - 0.5).abs() < 1e-6, "{what}: {nearest:?}");
                 assert!(sheet.build().unwrap().validity().is_empty(), "{what}");
+            }
+        }
+    }
+
+    /// Corner Join cuts a flange that reaches past its neighbour again for its own kind and gap at
+    /// any angle, whichever of the two covers: folded, the two are the join's gap apart, measured
+    /// exactly, and a butt joint at the rule's gap again gives the outlines the corner had.
+    #[test]
+    fn corner_join_keeps_its_gap_past_a_shorter_flange_at_any_angle() {
+        use solidcraft_kernel::{DistanceShape, MeshTolerance, body_distance};
+
+        let chord = 1e-3;
+        // The taller flange's angle, the shorter one's, and the base's corner.
+        for (taller, shorter, corner) in [
+            (90.0_f64, 90.0_f64, 90.0_f64),
+            (90.0, 60.0, 90.0),
+            (90.0, 120.0, 90.0),
+            (60.0, 90.0, 90.0),
+            (120.0, 90.0, 90.0),
+            (60.0, 60.0, 90.0),
+            (120.0, 120.0, 90.0),
+            (60.0, 120.0, 90.0),
+            (120.0, 60.0, 90.0),
+            (90.0, 90.0, 60.0),
+            (90.0, 90.0, 120.0),
+            (70.0, 110.0, 75.0),
+        ] {
+            for taller_first in [true, false] {
+                for (kind, overlap, gap, tall_covers) in [
+                    (CornerJoinKind::Butt, None, Some(0.8), true),
+                    (CornerJoinKind::Butt, None, Some(0.3), true),
+                    (CornerJoinKind::FullOverlap, None, None, true),
+                    (CornerJoinKind::FullOverlap, None, None, false),
+                    (CornerJoinKind::FullOverlap, None, Some(0.9), false),
+                    (CornerJoinKind::PartialOverlap, Some(1.0), None, true),
+                    (CornerJoinKind::PartialOverlap, Some(1.0), None, false),
+                ] {
+                    let what = format!(
+                        "{taller} beside {shorter} at a corner of {corner}, taller first {taller_first}, {kind:?} at {gap:?}, taller covers {tall_covers}"
+                    );
+                    let mut sheet = corner_sheet();
+                    sheet.sheet.panels.truncate(1);
+                    sheet.sheet.joints.clear();
+                    sheet.places = vec![Some(Rigid3::IDENTITY)];
+                    let turn = corner.to_radians();
+                    let far = Vec2::new(120.0 - 90.0 * cad_geom::det::cos(turn), 90.0 * cad_geom::det::sin(turn));
+                    sheet.sheet.panels[0].region =
+                        Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(120.0, 0.0), far, Vec2::new(0.0, far.y)]).ccw(), holes: Vec::new() };
+                    let first = FreeEdge { panel: 0, a: Vec2::ZERO, b: Vec2::new(120.0, 0.0), far_face: false };
+                    let second = FreeEdge { panel: 0, a: first.b, b: far, far_face: false };
+                    let (heights, angles) = if taller_first { ([40.0, 20.0], [taller, shorter]) } else { ([20.0, 40.0], [shorter, taller]) };
+                    let joints = [
+                        sheet.add_flange_on(first, heights[0], angles[0].to_radians(), 2.0, "inside", HeightFrom::Outer, true).unwrap(),
+                        sheet.add_flange_on(second, heights[1], angles[1].to_radians(), 2.0, "inside", HeightFrom::Outer, true).unwrap(),
+                    ];
+                    let panels = joints.map(|joint| sheet.sheet.joints[joint].b.panel);
+                    let made = panels.map(|panel| sheet.sheet.panels[panel].region.clone());
+                    let tall_at = if taller_first { 0 } else { 1 };
+                    let covering = joints[if tall_covers { tall_at } else { 1 - tall_at }];
+                    sheet.set_corner_join(joints, covering, kind, overlap, gap).unwrap_or_else(|e| panic!("{what}: {e}"));
+                    let solids = sheet.corner_panel_solids(&sheet.develop().unwrap()).unwrap();
+                    let (first, second) = (&solids[panels[0]][0], &solids[panels[1]][0]);
+                    let (first_mesh, second_mesh) =
+                        (first.mesh(&MeshTolerance::chord(chord)).unwrap(), second.mesh(&MeshTolerance::chord(chord)).unwrap());
+                    let nearest =
+                        body_distance(&DistanceShape::new(first, &first_mesh, chord), &DistanceShape::new(second, &second_mesh, chord), 10.0)
+                            .unwrap()
+                            .unwrap();
+                    assert!(nearest.exact && (nearest.distance - gap.unwrap_or(0.5)).abs() < 1e-6, "{what}: {nearest:?}");
+                    assert!(sheet.build().unwrap().validity().is_empty(), "{what}");
+                    sheet.set_corner_join(joints, covering, CornerJoinKind::Butt, None, Some(0.5)).unwrap_or_else(|e| panic!("{what}, back: {e}"));
+                    for (panel, made) in panels.into_iter().zip(&made) {
+                        let (now, was) = (&sheet.sheet.panels[panel].region.outer.segs, &made.outer.segs);
+                        assert!(
+                            now.len() == was.len() && now.iter().all(|p| was.iter().any(|q| p.start().dist(q.start()) < 1e-9)),
+                            "{what}, back: {now:?}, not {was:?}"
+                        );
+                    }
+                }
             }
         }
     }
@@ -6591,7 +6930,7 @@ mod tests {
         let tag = |edge| Some(vec![crate::sheet_surface::ConvertedEdge { edge, faces: [0, edge + 1] }]);
         let origins = RegionOrigins { outer: (0..4).map(tag).collect(), holes: vec![vec![tag(4)]] };
         let anchor = Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::new(1.0, 0.0) };
-        let moved = to_line(&region, origins.clone(), &anchor, 1.0, 0.0, 1.0, Vec2::new(0.0, 1.0), 0.0).unwrap().unwrap();
+        let moved = side_on_line(&region, origins.clone(), &anchor, 1.0, 0.0, 1.0, Vec2::new(0.0, 1.0), 0.0).unwrap().unwrap();
         let (cut, source) = (moved.region, moved.origins);
         // The x=0 side is replaced by x=1; only the shortened bottom/top and unchanged right retain their sources.
         assert_eq!(source.outer, vec![tag(0), tag(1), tag(2), None]);
@@ -6603,7 +6942,7 @@ mod tests {
         for source in &mut mixed.outer {
             source.as_mut().unwrap().push(crate::sheet_surface::ConvertedEdge { edge: 8, faces: [8, 9] });
         }
-        let source = to_line(&region, mixed.clone(), &anchor, 1.0, 0.0, 1.0, Vec2::new(0.0, 1.0), 0.0).unwrap().unwrap().origins;
+        let source = side_on_line(&region, mixed.clone(), &anchor, 1.0, 0.0, 1.0, Vec2::new(0.0, 1.0), 0.0).unwrap().unwrap().origins;
         assert_eq!(source.outer, vec![None, mixed.outer[1].clone(), None, None]);
         assert_eq!(source.holes, mixed.holes);
     }
@@ -6913,7 +7252,7 @@ mod tests {
         let tag = |edge| Some(vec![crate::sheet_surface::ConvertedEdge { edge, faces: [0, edge + 1] }]);
         let origins = RegionOrigins { outer: (0..4).map(tag).collect(), holes: Vec::new() };
         let anchor = Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X };
-        let moved = to_line(&region, origins.clone(), &anchor, 1.0, 0.0, 0.0, Vec2::Y, 0.0).unwrap().unwrap();
+        let moved = side_on_line(&region, origins.clone(), &anchor, 1.0, 0.0, 0.0, Vec2::Y, 0.0).unwrap().unwrap();
         let (kept, source) = (moved.region, moved.origins);
         assert_eq!(kept, region);
         assert_eq!(source, origins);
@@ -7487,8 +7826,8 @@ mod tests {
         let origins = RegionOrigins { outer: (0..4).map(tag).collect(), holes: Vec::new() };
         let anchor = Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X };
         let m = Vec2::new(0.5, 1.0);
-        assert!(to_line(&region, origins.clone(), &anchor, 1.0, 0.0, 3.0, m, 0.0).unwrap().is_none());
-        let moved = to_line(&region, origins.clone(), &anchor, 1.0, 0.0, 3.0, m, 2.0).unwrap().unwrap();
+        assert!(side_on_line(&region, origins.clone(), &anchor, 1.0, 0.0, 3.0, m, 0.0).unwrap().is_none());
+        let moved = side_on_line(&region, origins.clone(), &anchor, 1.0, 0.0, 3.0, m, 2.0).unwrap().unwrap();
         assert!((moved.base - Vec2::new(2.0, -2.0)).len() <= 1e-12);
         assert!((moved.rise - 10.0 * 1.25_f64.sqrt()).abs() <= 1e-12);
         assert!((moved.base_ext - 2.0 * 1.25_f64.sqrt()).abs() <= 1e-12);
@@ -7515,9 +7854,9 @@ mod tests {
         let tag = |edge| Some(vec![crate::sheet_surface::ConvertedEdge { edge, faces: [0, edge + 1] }]);
         let origins = RegionOrigins { outer: (0..6).map(tag).collect(), holes: Vec::new() };
         let anchor = Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X };
-        assert!(to_line(&region, origins.clone(), &anchor, 1.0, 10.0, 11.0, Vec2::Y, 0.0).unwrap().is_none());
+        assert!(side_on_line(&region, origins.clone(), &anchor, 1.0, 10.0, 11.0, Vec2::Y, 0.0).unwrap().is_none());
         for at in [10.0, 10.0 - 1e-8] {
-            let moved = to_line(&region, origins.clone(), &anchor, 1.0, 10.0, at, Vec2::Y, 0.0).unwrap().unwrap();
+            let moved = side_on_line(&region, origins.clone(), &anchor, 1.0, 10.0, at, Vec2::Y, 0.0).unwrap().unwrap();
             assert_eq!(moved.collapsed_past, Some([Vec2::new(8.0, 6.0), Vec2::new(10.0, 6.0)]));
             assert_eq!(moved.region.outer.segs.len(), 5);
             assert_eq!(moved.origins.outer, vec![tag(0), None, tag(3), tag(4), tag(5)]);
