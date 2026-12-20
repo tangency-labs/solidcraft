@@ -3776,7 +3776,11 @@ fn touches_at_a_vertex(b: &Brep, face: FaceId, code: i64) -> Result<bool> {
 /// `identify_fillet` then takes the direction by the relative sizes of the surface, which
 /// can name the end arcs as the rails. The moved face's edge is a rail of a round that
 /// follows it, so where the chosen direction does not have it as a rail and the other
-/// direction does, that direction's identification is the one.
+/// direction does, that direction's identification is the one, when it is a constant round
+/// (of a radius or of a distance). A reading forced along the other direction that is no
+/// constant round (a rim's corner piece over a larger vertical round read with its end arcs
+/// as rails, a radius law) is not a round that follows the face: `identify_fillet`'s reading
+/// stands, which the follow then leaves to the local operation (reported on #33597).
 ///
 /// # Errors
 ///
@@ -3799,7 +3803,9 @@ fn identify_along(
     }
     for dir in [SurfParamType::U, SurfParamType::V] {
         let mut along = identify_fillet_u_or_v(k, b, blend, dir, options)?;
-        if has(&along) {
+        let constant = (along.solver_type == 0 && along.radius > 0.0)
+            || (along.solver_type == 1 && along.dist > 0.0);
+        if has(&along) && constant {
             along.rail_direction = dir;
             return Ok(along);
         }
@@ -6390,6 +6396,56 @@ mod tests {
         assert_eq!(rim_edges.len(), 8);
         fillet_edges(k, &mut b, &rim_edges, rim, 1, 1, 1.0).unwrap();
         b
+    }
+
+    /// A rim rounded 2 over vertical rounds 5 (the #35366 box, 40 x 30 x 20): where the rim
+    /// runs over a vertical round it turns the corner, a constant round of radius 2 whose
+    /// rails are the edges it shares with the rim's straight rounds. Read across any of its
+    /// edges, as a moved face's edge reaches it, no face is taken for a variable round: the
+    /// reading forced along the other direction (its end arcs as rails, a radius law) is not
+    /// a round that follows (reported on #33597; Draft refused such a body naming a variable
+    /// round).
+    #[test]
+    fn a_rim_torus_over_a_larger_vertical_round_is_never_read_as_a_variable_round() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(-20.0, -15.0, -10.0), 40.0, 30.0, 20.0).unwrap();
+        let vertical: Vec<EdgeId> = [(-20.0, -15.0), (20.0, -15.0), (20.0, 15.0), (-20.0, 15.0)]
+            .into_iter()
+            .map(|(x, y)| edge_where(&b, |p| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6))
+            .collect();
+        fillet_edges(&mut k, &mut b, &vertical, 5.0, 1, 1, 1.0).unwrap();
+        let rim: Vec<EdgeId> = b
+            .edges()
+            .ids()
+            .filter(|&e| {
+                let (s, t) = edge::start_end_vertices(&b, e).unwrap();
+                [s, t]
+                    .into_iter()
+                    .flatten()
+                    .all(|v| (vertex::point(&b, v).unwrap().z - 10.0).abs() < 1e-6)
+            })
+            .collect();
+        assert_eq!(rim.len(), 8);
+        fillet_edges(&mut k, &mut b, &rim, 2.0, 1, 1, 1.0).unwrap();
+        // every round of this body is constant (the planes and the rounds of 5 and of 2,
+        // straight or turning a corner), so no face may read as a variable one
+        let faces = b.face_list().to_vec();
+        let options = IdentifyFilletOptions {
+            tol_3d: 1e-6,
+            tangency_tol_deg: TANGENCY_TOL_DEG,
+            require_tangent: true,
+            require_manifold: true,
+            want_min_max_radii: false,
+        };
+        for &f in &faces {
+            for e in face_edges(&b, f).unwrap() {
+                let id = identify_along(&k, &mut b, f, e, &options).unwrap();
+                assert!(
+                    !(id.is_fillet && id.solver_type == 2),
+                    "face {f:?} across {e:?}: read as a variable round: {id:?}"
+                );
+            }
+        }
     }
 
     /// tangency-labs/solidcore#3755: the top of a block whose vertical rounds and top rim
