@@ -1378,6 +1378,19 @@ impl OffsetExecutive {
                             }
                         }
                     }
+                    // each end whose vertex the raised tolerance grows keeps a clear ball of that
+                    // size: an edge or vertex of a face round it inside the new zone would be
+                    // excused by it (#34749 review)
+                    if on_every_face {
+                        for w in [Some(v), far_vertex].into_iter().flatten() {
+                            if b.vertex(w)?.tolerance < value
+                                && !ball_is_clear(kernel, b, w, value)?
+                            {
+                                on_every_face = false;
+                                break;
+                            }
+                        }
+                    }
                     let clear = on_every_face;
                     if clear {
                         set_edge_curve(kernel, b, e, curve, notifications)?;

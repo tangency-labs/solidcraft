@@ -23,7 +23,7 @@
 //! limit; otherwise the edge is left as the stitch made it. Edges under the limit are never
 //! touched, so a body without such a seam is unchanged.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::p2::OffsetNotifications;
 use crate::curve::curve::Curve;
@@ -39,11 +39,15 @@ use crate::surface::surface::Surface;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
-use crate::topology::{vertex, Brep, EdgeId, FaceId, VertexId};
+use crate::topology::{vertex, Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 /// Points the mid curve passes through: enough for a cubic to follow a seam of a lofted
 /// face (the certified bound below decides whether it did).
 const SAMPLES: usize = 33;
+
+/// How far a seam's faces are extended, in multiples of the seam's tolerance: the mid curve lies
+/// half the gap, about half the tolerance, past each face's edge, so this is four times that.
+const REACH: f64 = 2.0;
 
 /// Rounds of projecting the midpoint onto both faces: each halves the midpoint's distance
 /// from the faces' meeting line again.
@@ -74,22 +78,24 @@ pub(super) fn mate_wide_seams(
         return Ok(());
     }
     let mut wide = Vec::new();
-    let mut widest = 0.0_f64;
     for e in bp1::edges(b, None)? {
         let tolerance = b.edge(e)?.tolerance;
         if tolerance >= limit {
-            wide.push(e);
-            widest = widest.max(tolerance);
+            wide.push((e, tolerance));
         }
     }
-    // how far each seam's faces are extended: past the mid curve, which lies half the gap
-    // (half the stitch's tolerance) beyond each face's edge, with room to spare
-    let margin = 4.0 * widest;
-    let mut extended: BTreeSet<FaceId> = BTreeSet::new();
+    // Each face's installed reach: a face two seams share is extended once, by the larger reach
+    // either needs (#34749 review).
+    let mut extended: BTreeMap<FaceId, f64> = BTreeMap::new();
     // Every seam's curve first: the vertices at their ends often join two or three such
     // edges, and a vertex can only come under the limit once all of them have.
     let mut ends = BTreeSet::new();
-    for e in wide {
+    for (e, tolerance) in wide {
+        // how far this seam's faces are extended: past the mid curve, which lies half the gap
+        // (half the stitch's tolerance) beyond each face's edge, four times over; from this
+        // seam's own tolerance, so a wider edge elsewhere never asks more of these faces
+        // (#34749 review)
+        let margin = REACH * tolerance;
         kernel.check_cancelled("offset::offset_executive::wide_seams")?;
         let mated = b.with_rollback(
             |b| {
@@ -114,7 +120,10 @@ pub(super) fn mate_wide_seams(
             Err(_) => None,
         };
         if let Some(faces) = mated {
-            extended.extend(faces);
+            for f in faces {
+                let installed = extended.entry(f).or_insert(0.0);
+                *installed = installed.max(margin);
+            }
             // the ends through the edge's uses: the stitch rewires only those, so the edge's
             // cached pair can name a vertex it merged away (#34749 review)
             let (start, end) = edge::start_end_vertices(b, e)?;
@@ -140,14 +149,14 @@ pub(super) fn mate_wide_seams(
 /// [`mate_wide_seams`] on one edge: its two faces, now holding their extensions, when the
 /// edge's new tolerance is under `limit` (the caller keeps the edit and then recentres the
 /// vertices at its ends), `None` when the edge is not a seam of two faces or the mid curve does
-/// not bring it under (the caller rolls back). A face in `extended` already holds its
-/// extension by `margin`; any other is extended here.
+/// not bring it under (the caller rolls back). A face in `extended` holds its extension by the
+/// reach given there, kept when it is at least `margin`; any other is extended here.
 fn mate_seam(
     k: &mut Kernel,
     b: &mut Brep,
     e: EdgeId,
     (limit, margin): (f64, f64),
-    extended: &BTreeSet<FaceId>,
+    extended: &BTreeMap<FaceId, f64>,
     exact_offset: bool,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<Option<[FaceId; 2]>> {
@@ -155,10 +164,17 @@ fn mate_seam(
         return Ok(None);
     };
     let extend = |f: FaceId, s: Surface| -> Result<Surface> {
-        if extended.contains(&f) {
+        if extended.get(&f).is_some_and(|&reach| reach >= margin) {
             Ok(s)
         } else {
-            super::p1::extension_of(k, &s, margin)
+            // (#34749 probe) the boundary span's polynomial continued, smooth in the parameters
+            s.extended_sides_keeping_parameters(
+                k,
+                &crate::surface::side::BoxSide::ALL,
+                crate::surface::extend::Continuity::Natural,
+                margin,
+            )
+            .map(|m| m.surface)
         }
     };
     let surfaces = (extend(f0, s0)?, extend(f1, s1)?);
@@ -227,18 +243,86 @@ fn mate_seam(
         width = width.max(bound * HEADROOM);
     }
     let key_of = notifications.result_key_of;
+    let held = [(f0, surfaces.0.clone()), (f1, surfaces.1.clone())];
     for (f, surface) in [(f0, surfaces.0), (f1, surfaces.1)] {
-        if !extended.contains(&f) {
+        if !extended.get(&f).is_some_and(|&reach| reach >= margin) {
             take_extension(k, b, f, key_of(EntityRef::Face(f)), surface)?;
         }
     }
-    super::step_gaps::set_edge_curve(k, b, e, Curve::from(mid), notifications)?;
+    let space = Curve::from(mid);
+    super::step_gaps::set_edge_curve(k, b, e, space.clone(), notifications)?;
     for u in b.edge(e)?.edgeuses.clone() {
         eu::delete_uv_trim_curve(b, u)?;
         eu3::get_or_create_uv_trim_curve(k, b, u, false, false, true)?.status?;
     }
     edge::set_tolerance(b, e, width, false, false)?;
+    // (#34749) The trims above were fitted at the stitch's wide tolerance, so a fit can come
+    // back as the face's old boundary while the new curve runs past it (0.012 mm off on the
+    // #20595 loft at 5 mm, where the shrink to the trims then cut the seam off its faces). Each
+    // trim's image is certified against the new curve at the lowered tolerance; one that misses
+    // is fitted again at it, and where that one is not certified either (or the fit raises the
+    // tolerance to the limit), the seam is left as it was (#34749 review: a tolerance its trims
+    // do not meet is never stored).
+    let span = [range.min(), range.max()];
+    for u in b.edge(e)?.edgeuses.clone() {
+        let Some(surface) = eu::face(b, u)?
+            .and_then(|f| held.iter().find(|h| h.0 == f))
+            .map(|h| &h.1)
+        else {
+            return Ok(None);
+        };
+        if trim_fits(k, b, u, surface, &space, span, width)? {
+            continue;
+        }
+        eu::delete_uv_trim_curve(b, u)?;
+        if eu3::get_or_create_uv_trim_curve(k, b, u, false, false, true)?
+            .status
+            .is_err()
+        {
+            return Ok(None);
+        }
+        let now = edge::tolerance(b, e)?;
+        if !(now < limit && trim_fits(k, b, u, surface, &space, span, now)?) {
+            return Ok(None);
+        }
+    }
     Ok(Some([f0, f1]))
+}
+
+/// Whether edge use `u`'s UV trim on `surface` has its image within `tol` of `space` over
+/// `span` (the curve's parameters), by a certified bound
+/// ([`crate::query::curve_surface_gap::trim_image_gap_bound_within`]); `false` where the trim is
+/// missing or the bound is not enclosed.
+///
+/// # Errors
+///
+/// Those of the bound.
+fn trim_fits(
+    k: &Kernel,
+    b: &Brep,
+    u: EdgeuseId,
+    surface: &Surface,
+    space: &Curve,
+    span: [f64; 2],
+    tol: f64,
+) -> Result<bool> {
+    let (Some(uv), _) = eu::uv_trim_curve(b, u)? else {
+        return Ok(false);
+    };
+    let uv = uv.clone();
+    Ok(
+        crate::query::curve_surface_gap::trim_image_gap_bound_within(
+            k,
+            surface,
+            space,
+            &uv,
+            span,
+            0.0,
+            [tol, tol],
+            Some(1024),
+        )?
+        .is_some_and(|g| g <= tol),
+    )
 }
 
 /// Gives face `f` the extension `surface` of its surface, which keeps its parameters, so each

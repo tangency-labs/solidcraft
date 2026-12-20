@@ -783,26 +783,36 @@ impl<'d> NetSurface<'d> {
         ))
     }
 
-    /// (#34749) `w` with each coordinate that lies within a billionth of its knot range of a knot
-    /// of the net moved onto that knot. Nearest points dropped on either side of a knot line by
-    /// rounding (1e-13 apart across the corner of two such lines on #20595's file shelled as a
+    /// (#34749) The ends of a piece with each coordinate that both ends hold within a billionth of
+    /// its knot range of one knot of the net, on its two sides or on it, moved onto that knot.
+    /// Nearest points dropped on either side of a knot line by rounding (1e-13 apart across the
+    /// corner of two such lines on #20595's file shelled as a
     /// tube) make the piece between them straddle both lines, which [`Self::partials_with`]
     /// refuses, so the bound of a curve lying 1e-8 off the surface was not enclosed and the
     /// shell was refused. Any point of the surface is a witness of the bound (`dist(C(t), S) <=
     /// |C(t) - S(w)|`, as [`plane_face_gap_bound`] says), so the bound stays sound.
     /// Pinned by `a_piece_across_a_corner_of_two_knot_lines_by_rounding_is_bounded`.
-    fn onto_knot_lines(&self, w: Point2) -> Point2 {
+    fn onto_knot_lines(&self, [w0, w1]: [Point2; 2]) -> [Point2; 2] {
         let n = &self.net;
         let (du, dv) = self.domain();
-        let snap = |x: f64, knots: &[f64], d: Ivl| {
+        // a coordinate is moved only where both ends lie within a billionth of the range of one
+        // knot and do not lie on one side of it: there the piece's box would cross the line by
+        // rounding alone; a piece on one side keeps its feet, so its bound is not loosened
+        // (#34749 review)
+        let snap = |a: f64, z: f64, knots: &[f64], d: Ivl| {
             let near = 1e-9 * (d.hi - d.lo);
+            let (lo, hi) = if a <= z { (a, z) } else { (z, a) };
             knots
                 .iter()
                 .copied()
-                .find(|&k| (x - k).abs() <= near && d.lo <= k && k <= d.hi)
-                .unwrap_or(x)
+                .find(|&k| {
+                    lo <= k && k <= hi && k - lo <= near && hi - k <= near && d.lo <= k && k <= d.hi
+                })
+                .map_or((a, z), |k| (k, k))
         };
-        Point2::new(snap(w.x, &n.u, du), snap(w.y, &n.v, dv))
+        let (u0, u1) = snap(w0.x, w1.x, &n.u, du);
+        let (v0, v1) = snap(w0.y, w1.y, &n.v, dv);
+        [Point2::new(u0, v0), Point2::new(u1, v1)]
     }
 
     /// The knot lines strictly inside `u x v` across which the surface is not C^1 (a knot of
@@ -6444,7 +6454,7 @@ fn surface_piece(
     centre: bool,
 ) -> Result<Option<PieceBound>> {
     // (ends a rounding apart across a knot line are taken onto it, [`NetSurface::onto_knot_lines`])
-    let [w0, w1] = [s.onto_knot_lines(w0), s.onto_knot_lines(w1)];
+    let [w0, w1] = s.onto_knot_lines([w0, w1]);
     let mut ends = 0.0_f64;
     for t in [a, b] {
         let at = Ivl::from(t);
@@ -14398,6 +14408,14 @@ mod tests {
             bound >= lift * (1.0 - 1.0e-9) && bound <= lift * (1.0 + 1.0e-6),
             "{bound:e} against {lift:e}"
         );
+        // a piece on one side of a knot line keeps its feet, so its bound is not loosened; the
+        // straddling ends are taken onto both lines (#34749 review)
+        let side = [
+            Point2::new(1.0 + 5.0e-12, 0.5),
+            Point2::new(1.0 + 6.0e-12, 0.6),
+        ];
+        assert_eq!(net.onto_knot_lines(side), side);
+        assert_eq!(net.onto_knot_lines(ends), [Point2::new(1.0, 1.0); 2]);
     }
 
     /// The bound is to the image `S(W)` itself, not only to the surface's closure (#18219
