@@ -20,6 +20,7 @@ use std::sync::Arc;
 use crate::gpu::{Frame, GpuScene, GpuTarget, SceneSlot};
 use crate::navigation::{CameraInput, NavCaps, orbit_drag};
 use crate::selection::{BoxSel, origin_quads, origin_size, ray_quad};
+use crate::selection_mode::For;
 use crate::{SolveApp, icons};
 use solidcraft_theme::Tokens;
 use solidcraft_viewport_egui::ViewportCallback;
@@ -784,6 +785,10 @@ pub enum Hit {
     },
     /// A numbered opening in the active pattern dialog's viewport overlay.
     PatternOpening {
+        handle: usize,
+    },
+    /// A control point or grid square marker of the T-spline net editor (`tspline_edit`).
+    TsplineMarker {
         handle: usize,
     },
 }
@@ -6653,6 +6658,10 @@ pub(crate) fn pick_hover(app: &mut SolveApp, proj: &Proj, pos: Pos2, ctx: &egui:
 }
 
 fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option<&egui::Context>) -> Vec<Hit> {
+    // The T-spline net editor picks its own markers and nothing else.
+    if crate::tspline_edit::active(app) {
+        return crate::tspline_edit::hit(app, proj, pos).map(|handle| Hit::TsplineMarker { handle }).into_iter().collect();
+    }
     if crate::pattern_skip::active(app) {
         let markers = crate::pattern_skip::project(app, proj);
         return crate::selection::nearest_glyph(markers, pos, crate::pattern_skip::MARKER_RADIUS + 3.0)
@@ -8013,30 +8022,49 @@ fn feature_parts(app: &SolveApp, id: u64, shown_only: bool) -> Vec<Sel> {
         return Vec::new();
     }
     let st = crate::open_meshing::shown_world(app);
+    let mut out = named_feature_parts(app, &st, id, shown_only, |b| Some(solidcraft_engine::doc::naming::face_names(b)));
+    if out.is_empty() {
+        // A later edit renamed the faces this feature made (an Offset Face, Replace Face or
+        // Delete Face leaves them named after whatever last touched them): light the faces it
+        // changed, found by comparing the states either side of it.
+        out = changed_faces(app, id, &st, shown_only);
+    }
+    out
+}
+
+/// What the pointer over a face lights in the Features selection mode: the faces of feature `id`,
+/// which made that face, on the bodies whose face names are known. The others' faces light once
+/// [`crate::timeline::name_followed`] has had them named.
+pub(crate) fn hovered_feature_geometry(app: &SolveApp, id: u64) -> Vec<Sel> {
+    if !app.session.model.result(id).is_some_and(|r| !r.skipped && r.error.is_none()) {
+        return Vec::new();
+    }
+    named_feature_parts(app, &crate::open_meshing::shown_world(app), id, true, |b| {
+        // No face of an imported mesh is looked up: its import lights it whole.
+        if crate::timeline::imported_mesh(app, b) { Some(Default::default()) } else { crate::timeline::followed_names(b) }
+    })
+}
+
+/// The faces named after feature `id` on the bodies of `st`, a body it made whole where none is;
+/// `face_names` gives a body's names, `None` to leave the body out.
+fn named_feature_parts(
+    app: &SolveApp,
+    st: &solidcraft_engine::doc::ModelState,
+    id: u64,
+    shown_only: bool,
+    face_names: impl Fn(&solidcraft_engine::doc::ModelBody) -> Option<std::sync::Arc<Vec<String>>>,
+) -> Vec<Sel> {
     let mut out = Vec::new();
     for b in &st.bodies {
         if shown_only && (!app.body_visible(&b.name) || app.preview.effective_replaced().contains(&b.name)) {
             continue;
         }
-        let names = solidcraft_engine::doc::naming::face_names(b);
+        let Some(names) = face_names(b) else { continue };
         let target_indices: std::collections::HashSet<usize> =
             names.iter().enumerate().filter(|(_, n)| solidcraft_engine::doc::persistent_name::made_by(n) == Some(id)).map(|(i, _)| i).collect();
         let mut found_face = false;
         if !target_indices.is_empty() {
-            let m = b.mesh();
-            let mut face_points: std::collections::HashMap<usize, cad_values::Vec3> = std::collections::HashMap::new();
-            for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-                let fi = *f as usize;
-                if target_indices.contains(&fi)
-                    && !face_points.contains_key(&fi)
-                    && let Some([a, b, c]) = m.tri(t)
-                {
-                    face_points.insert(fi, (a + b + c) / 3.0);
-                    if face_points.len() == target_indices.len() {
-                        break;
-                    }
-                }
-            }
+            let face_points = first_triangle_point(&b.mesh(), &target_indices);
             for index in 0..names.len() {
                 if let Some(&point) = face_points.get(&index) {
                     out.push(Sel::Face { body: b.name.clone(), index, point });
@@ -8047,12 +8075,6 @@ fn feature_parts(app: &SolveApp, id: u64, shown_only: bool) -> Vec<Sel> {
         if !found_face && b.feature == id {
             out.push(Sel::Body { name: b.name.clone() });
         }
-    }
-    if out.is_empty() {
-        // A later edit renamed the faces this feature made (an Offset Face, Replace Face or
-        // Delete Face leaves them named after whatever last touched them): light the faces it
-        // changed, found by comparing the states either side of it.
-        out = changed_faces(app, id, &st, shown_only);
     }
     out
 }
@@ -8772,7 +8794,7 @@ pub fn hit_sel(h: &Hit) -> Option<Sel> {
         Hit::ConstructionPoint { name, feature } => Sel::ConstructionPoint { name: name.clone(), feature: *feature },
         Hit::PointCloudPoint { cloud, index, point, .. } => Sel::PointCloudPoint { cloud: *cloud, index: *index, point: *point },
         // Only the Frame Member dialog's path takes one (`dialogs_frame::end_pick`).
-        Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. } => return None,
+        Hit::MemberEnd { .. } | Hit::Centreline { .. } | Hit::PatternOpening { .. } | Hit::TsplineMarker { .. } => return None,
     })
 }
 
@@ -8917,7 +8939,7 @@ fn preview_row_hover(app: &mut SolveApp, ray: Option<(Vec3, Vec3)>, feedback: Op
         .as_ref()
         .and_then(|d| d.marked.as_ref())
         .and(app.viewport.hover.as_ref())
-        .and_then(|hit| candidate(app, std::slice::from_ref(hit)))
+        .and_then(|hit| hover_candidate(app, std::slice::from_ref(hit)))
         .map(|(_, sel)| sel);
     if let Some(d) = app.dialog.as_mut() {
         let view_hover = row.map(|sel| (0, sel));
@@ -9069,7 +9091,25 @@ pub(crate) fn sketch_group_glyph_at(app: &SolveApp, pos: Pos2, hit: Option<&Hit>
 /// What a click would pick: the first hit the open dialog's active input accepts, or with no
 /// dialog the first hit (sketch entities only belong to the active sketch).
 pub fn candidate(app: &SolveApp, hits: &[Hit]) -> Option<(Hit, Sel)> {
-    candidate_with_profile_behind(app, hits).0
+    candidate_with_profile_behind(app, hits, For::Click).0
+}
+
+/// [`candidate`] for the pointer passing over `hits`, asked at every frame: it works out no face
+/// names ([`For::Hover`]).
+fn hover_candidate(app: &SolveApp, hits: &[Hit]) -> Option<(Hit, Sel)> {
+    candidate_with_profile_behind(app, hits, For::Hover).0
+}
+
+/// What a click on the hovered `hit` picks, where the hover's own `sel` may stand in for a feature
+/// not known yet ([`For::Hover`]).
+fn clicked_pick(app: &SolveApp, hit: Hit, sel: Option<Sel>) -> (Hit, Option<Sel>) {
+    let stands_in = matches!((&hit, &sel), (Hit::Face { .. }, Some(Sel::Feature { .. })))
+        && app.tool.is_none()
+        && !app.dialog.as_ref().is_some_and(|d| d.wants_picks());
+    if stands_in && let Some((hit, sel)) = hit_candidate(app, &hit, For::Click) {
+        return (hit, Some(sel));
+    }
+    (hit, sel)
 }
 
 /// The first profile establishes the plane. Before that, a visible sketch can
@@ -9096,7 +9136,7 @@ fn face_profile_plane(app: &SolveApp) -> Option<Plane> {
 }
 
 /// Also report when the dialog's profile pick is behind a face under the pointer.
-fn candidate_with_profile_behind(app: &SolveApp, hits: &[Hit]) -> (Option<(Hit, Sel)>, bool) {
+fn candidate_with_profile_behind(app: &SolveApp, hits: &[Hit], asked: For) -> (Option<(Hit, Sel)>, bool) {
     if let Some(d) = app.dialog.as_ref().filter(|d| d.wants_picks()) {
         // In a sketch modify dialog, any hit accepted by the active input (e.g. a straight sketch
         // line or origin axis for Direction / Mirror line) must beat an earlier hit that only the
@@ -9151,7 +9191,7 @@ fn candidate_with_profile_behind(app: &SolveApp, hits: &[Hit]) -> (Option<(Hit, 
         let behind = behind || picking_member_ends(app) && matches!(first, Some((Hit::Face { .. }, _)));
         return (first, behind);
     }
-    (hits.iter().filter(|h| crate::selection_mode::allowed(app, h)).find_map(|h| hit_candidate(app, h)), false)
+    (hits.iter().filter(|h| crate::selection_mode::allowed(app, h)).find_map(|h| hit_candidate(app, h, asked)), false)
 }
 
 /// Whether the view fills the profiles of `sketch`, as the sketch scene decides it: not when the
@@ -9190,7 +9230,7 @@ pub fn candidates(app: &SolveApp, hits: &[Hit]) -> Vec<(Hit, Sel)> {
             })
             .collect();
     }
-    hits.iter().filter(|h| crate::selection_mode::allowed(app, h)).filter_map(|h| hit_candidate(app, h)).collect()
+    hits.iter().filter(|h| crate::selection_mode::allowed(app, h)).filter_map(|h| hit_candidate(app, h, For::Click)).collect()
 }
 
 /// What the selection filter lets a joint origin or trace point take (`snaps`: the dialog's active
@@ -9209,7 +9249,7 @@ pub(crate) fn snap_allowed(app: &SolveApp, snaps: bool, h: &Hit) -> bool {
 }
 
 /// The selection a click on `h` makes with no dialog (sketch entities only belong to the active sketch).
-fn hit_candidate(app: &SolveApp, h: &Hit) -> Option<(Hit, Sel)> {
+fn hit_candidate(app: &SolveApp, h: &Hit, asked: For) -> Option<(Hit, Sel)> {
     match h {
         Hit::SketchCurve { sketch, id, .. }
             if crate::sketch_view::active_sketch(app) != Some(*sketch)
@@ -9225,7 +9265,7 @@ fn hit_candidate(app: &SolveApp, h: &Hit) -> Option<(Hit, Sel)> {
         // engine keeps a profile to its sketch as well (a profile goes with its sketch).
         Hit::Profile { sketch, .. } if crate::sketch_view::active_sketch(app).is_some_and(|active| active != *sketch) => None,
         Hit::Face { body, index, .. } if crate::selection_mode::picks(app).whole() => {
-            crate::selection_mode::whole_pick(app, body, *index).map(|s| (h.clone(), s))
+            crate::selection_mode::whole_pick(app, body, *index, asked).map(|s| (h.clone(), s))
         }
         _ => hit_sel(h).map(|s| (h.clone(), s)),
     }
@@ -9794,7 +9834,7 @@ fn hovered_body(app: &SolveApp) -> Option<String> {
             _ => None,
         };
     }
-    let (_, selected) = candidate(app, std::slice::from_ref(hit))?;
+    let (_, selected) = hover_candidate(app, std::slice::from_ref(hit))?;
     match selected {
         Sel::Body { name } => Some(name),
         _ => None,
@@ -9922,6 +9962,21 @@ fn hash_sel(sel: &Sel, h: &mut impl Hasher) {
     }
 }
 
+/// How many bodies the light of the face under the pointer is read from have their face names: the
+/// highlight is made again as [`crate::timeline::name_followed`] has them worked out, under a
+/// pointer that does not move.
+pub(crate) fn followed_names_known(app: &SolveApp) -> usize {
+    let Some(Hit::Face { body, .. }) = &app.viewport.hover else { return 0 };
+    let known = |b: &solidcraft_engine::doc::ModelBody| crate::timeline::followed_names(b).is_some();
+    if crate::selection_mode::lights_features(app) {
+        crate::open_meshing::shown_world(app).bodies.iter().filter(|b| known(b)).count()
+    } else if app.preferences.hover_feature_outline {
+        usize::from(crate::open_meshing::still_world(app).body(body).is_some_and(known))
+    } else {
+        0
+    }
+}
+
 fn highlight_geometry_key(app: &SolveApp) -> u64 {
     let selected = highlighted_cow(app);
     highlight_geometry_key_with(app, scene_key(app), &selected)
@@ -9976,6 +10031,7 @@ fn highlight_geometry_key_with(app: &SolveApp, model_key: u64, selected: &[Sel])
     }
     lights_hovered_edge(app).hash(&mut h);
     app.preferences.hover_feature_outline.hash(&mut h);
+    followed_names_known(app).hash(&mut h);
     // Which mesh lights a face follows how the model draws its body (see `shown_mesh`), and at
     // which display quality its plan and edges are made (this window's).
     crate::prefs::drawn_quality(app).hash(&mut h);
@@ -10573,7 +10629,7 @@ fn hovered_feature_faces(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, 
     {
         return None;
     }
-    let names = solidcraft_engine::doc::naming::face_names(b);
+    let names = crate::timeline::followed_names(b)?;
     let made_by = |n: &String| solidcraft_engine::doc::persistent_name::made_by(n);
     let id = made_by(names.get(index)?)?;
     Some(names.iter().enumerate().filter(|(_, n)| made_by(n) == Some(id)).map(|(i, _)| i).collect())
@@ -12315,7 +12371,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         };
         let hit = crate::brush_3d::depth_hover(app, &proj, point, ui.ctx());
         (hit.filter(|_| !primary_down || ink_color_pick || crate::brush_3d::tracks_hover_during_drag(app)).map(|h| (h, None)), false)
-    } else if let Some(hit) = hits.first().filter(|h| matches!(h, Hit::PatternOpening { .. })) {
+    } else if let Some(hit) = hits.first().filter(|h| matches!(h, Hit::PatternOpening { .. } | Hit::TsplineMarker { .. })) {
         (Some((hit.clone(), None)), false)
     } else if app.tool.is_some() {
         (tool_hover(app, &hits).map(|h| (h, None)), false)
@@ -12325,7 +12381,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         // A centreline of the Frame Member being made lights up for Remove Tube (#15705).
         (Some((hit, None)), false)
     } else {
-        let (pick, behind) = candidate_with_profile_behind(app, &hits);
+        let (pick, behind) = candidate_with_profile_behind(app, &hits, For::Hover);
         (pick.map(|(h, s)| (h, Some(s))), behind)
     };
     let cand = stable_alignment_hover(app, &proj, hover.filter(|_| inside && !navigating), cand);
@@ -12337,6 +12393,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::frame_watch::step(app, "joint glyphs");
     app.viewport.hover_glyph = hover_glyph;
     let cand = if hover_glyph.is_some() { None } else { cand };
+    let cand = if resp.clicked() { cand.map(|(hit, sel)| clicked_pick(app, hit, sel)) } else { cand };
     // The view moved under a still pointer: the highlight under it stays on the face it
     // was on instead of going off (#2130). It is picked again when the gesture ends.
     if brush_pointer || picking_pivot || !(hover_frozen && inside) {
@@ -13004,6 +13061,16 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // The GD&T tool's place on its plane, or a placed frame or datum opened in it.
             } else if app.tool.is_none() && app.dialog.is_none() && crate::model_notes::click(app, p, resp.double_clicked()) {
                 // A note's callout: selected, or edited in place on a double-click.
+            } else if let Some((Hit::TsplineMarker { handle }, None)) = &cand {
+                // A control point or grid square of the T-spline net editor.
+                crate::tspline_edit::apply_picks(app, std::iter::once(*handle), add, allow_toggle);
+            } else if cand.is_none() && crate::tspline_edit::active(app) {
+                // Empty canvas in the cage editor: a plain click clears the cage picks and the
+                // selection, as an empty box does; with Shift or Ctrl held it keeps them.
+                if !add {
+                    crate::tspline_edit::apply_picks(app, std::iter::empty(), false, false);
+                    select(app, None, false, false);
+                }
             } else if crate::pencil::tap_ends_chain(app, &proj, p) {
                 crate::tools::finish(app);
             } else if app.tool.is_some() {
@@ -13345,6 +13412,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
                 // A centreline of the Frame Member being made: its Remove Tube menu (#15705).
             } else if crate::loft_handles::open_menu(app, p) {
                 // A section's outline in a loft dialog: its Add Connector menu (#16528).
+            } else if crate::tspline_edit::open_menu(app, p) {
+                // The T-spline cage editor: its menu, on the hovered point, line or square.
             } else if app.preferences.right_click_confirms {
                 crate::dialogs::right_click(app);
             }
@@ -14419,6 +14488,12 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
     if app.applying.is_some() {
         return;
     }
+    if crate::tspline_edit::active(app) {
+        let size = egui::Vec2::splat(2.0 * crate::tspline_edit::POINT_REACH);
+        let handles = crate::tspline_edit::boxed(app, proj, |at| bx.takes_rect(Rect::from_center_size(at, size)));
+        crate::tspline_edit::apply_picks(app, handles.into_iter(), add, allow_toggle);
+        return;
+    }
     if crate::pattern_skip::active(app) {
         let size = egui::Vec2::splat(2.0 * crate::pattern_skip::MARKER_RADIUS);
         let picks = crate::pattern_skip::project(app, proj);
@@ -15359,7 +15434,7 @@ pub fn follow_pointer_without_frame(app: &mut SolveApp, ctx: &egui::Context, pos
     let Some(picks) = picks_with_feedback(app, &q.proj, pos, false, Some(ctx)) else {
         return false;
     };
-    let hover = candidate(app, &picks).map(|(hit, _)| hit);
+    let hover = hover_candidate(app, &picks).map(|(hit, _)| hit);
     if hover_drawn(&hover) != q.hover {
         return false;
     }
