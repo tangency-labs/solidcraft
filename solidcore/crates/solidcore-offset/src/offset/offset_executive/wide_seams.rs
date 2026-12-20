@@ -105,12 +105,12 @@ pub(super) fn mate_wide_seams(
             },
             |kept| matches!(kept, Ok(Some(_))),
         );
-        // a seam this pass cannot mate keeps the stitch's result, which is what `main` gives:
-        // only a stop is passed on, so the optional repair never fails the offset (#34749
-        // review)
+        // a seam this pass cannot mate keeps the stitch's result, which is what `main` gives: a
+        // refusal of the geometry leaves the seam as it was, so the optional repair never fails
+        // the offset; a stop and a kernel defect are passed on (#34749 review)
         let mated = match mated {
             Ok(m) => m,
-            Err(e) if e.is_cancelled() => return Err(e),
+            Err(e) if e.is_cancelled() || e.is_defect() => return Err(e),
             Err(_) => None,
         };
         if let Some(faces) = mated {
@@ -129,7 +129,7 @@ pub(super) fn mate_wide_seams(
             |kept| matches!(kept, Ok(true)),
         );
         if let Err(e) = moved {
-            if e.is_cancelled() {
+            if e.is_cancelled() || e.is_defect() {
                 return Err(e);
             }
         }
