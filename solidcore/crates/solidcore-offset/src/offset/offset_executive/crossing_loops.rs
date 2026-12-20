@@ -992,7 +992,10 @@ pub(super) type CurveSpan<'a> = (&'a Curve, &'a Extent1d, f64);
 /// meet at a single point (within `tol`) more than ten times the larger of `tol` and both
 /// tolerances from every point of `exempt` (the contacts the caller expects: a loop scan
 /// passes both curves' ends, a bridge only its own two joints), where their tangents make
-/// more than the angle whose sine is `sine`. A search that fails (other than by
+/// more than the angle whose sine is `sine`. A bridge (`failed`) takes any such contact for
+/// a crossing, whatever the angle: a bridge that meets another edge away from its joints,
+/// even running the same way there (under the angle, or crossing at an inflection), makes a
+/// loop that meets itself (#34749 review). A search that fails (other than by
 /// cancellation) answers `failed`: a loop scan moves on to the next pair, while a bridge
 /// that could not be checked counts as crossing, so it is not installed (#34749 review).
 ///
@@ -1084,6 +1087,11 @@ pub(super) fn curves_cross(
         };
         if exempted {
             continue;
+        }
+        // a bridge meeting another edge here is not clear of it, at any angle; the loop
+        // scan keeps its angle, a tangent touch is not its crossing (#34749 review)
+        if failed {
+            return Ok(true);
         }
         let tangent = |c: &Curve, t: f64| -> Result<Option<Vec3>> {
             Ok(c.evaluate(kernel, t, 1, false, false)?.get(1).copied())
@@ -4022,6 +4030,95 @@ mod tests {
         assert!(
             crosses(&along, &[p0, p1]),
             "an edge along the whole bridge overlaps it"
+        );
+    }
+
+    /// #34749 review: a bridge (`failed` = true) is not clear of an edge it meets away from its
+    /// joints, however small the angle there. A line crossing the bridge at 0.3 degrees (sine
+    /// 0.0052, under the 0.01 passed) is one point contact, which the old angle test took for
+    /// a touch and passed; so is the edge (s, s^3, 0), s from -1 to 1, crossing it at an
+    /// inflection with a parallel tangent, wherever the solver finds it a point. A loop scan
+    /// (`failed` = false) keeps its angle: neither is its crossing.
+    #[test]
+    fn a_bridge_met_at_a_small_angle_or_a_tangent_crossing_is_not_clear() {
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let kernel = Kernel::default();
+        let line =
+            |a: Point3, b: Point3| Curve::from(BSplineCurve::create_line_segment(3, a, b).unwrap());
+        let joints = [Point3::new(-1.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)];
+        let bridge = line(joints[0], joints[1]);
+        let bi = bridge.natural_interval();
+        let (tol, sine) = (1e-7, 0.01);
+        let crosses = |other: &Curve, bridge_check: bool| {
+            let oi = other.natural_interval();
+            curves_cross(
+                &kernel,
+                (&bridge, &bi, tol),
+                (other, &oi, tol),
+                &joints,
+                tol,
+                sine,
+                bridge_check,
+            )
+            .unwrap()
+        };
+        let kinds = |other: &Curve| -> Vec<SolutionType> {
+            let oi = other.natural_interval();
+            bridge
+                .global_curve_intersect(
+                    &kernel,
+                    &bi,
+                    other,
+                    &oi,
+                    tol,
+                    &CurveIntersectOptions::<NoObject>::default(),
+                )
+                .unwrap()
+                .as_slice()
+                .iter()
+                .map(|s| s.solution_type)
+                .collect()
+        };
+        // tan 0.3 degrees = 0.005236
+        let shallow = line(
+            Point3::new(-0.5, -0.5 * 0.005236, 0.0),
+            Point3::new(0.5, 0.5 * 0.005236, 0.0),
+        );
+        assert_eq!(
+            kinds(&shallow),
+            [SolutionType::SingleValue],
+            "one point contact"
+        );
+        assert!(
+            crosses(&shallow, true),
+            "a bridge crossed at 0.3 degrees is not clear"
+        );
+        assert!(!crosses(&shallow, false), "a loop scan keeps its angle");
+        // s = 2t - 1 over [0, 1]: x = s and y = s^3 in Bernstein form
+        let pw = [
+            (-1.0, -1.0),
+            (-1.0 / 3.0, 1.0),
+            (1.0 / 3.0, -1.0),
+            (1.0, 1.0),
+        ]
+        .iter()
+        .map(|&(x, y)| CPoint::new(x, y, 0.0, NOW))
+        .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let cubic = Curve::from(BSplineCurve::from_nurb(
+            NurbCurve::new(pw, 3, knots).unwrap(),
+            3,
+            false,
+        ));
+        assert!(
+            crosses(&cubic, true),
+            "a bridge crossed at an inflection ({:?}) is not clear",
+            kinds(&cubic)
+        );
+        assert!(
+            !crosses(&cubic, false),
+            "a loop scan takes a tangent contact for a touch"
         );
     }
 

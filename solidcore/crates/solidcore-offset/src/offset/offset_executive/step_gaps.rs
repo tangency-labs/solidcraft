@@ -172,6 +172,127 @@ fn ball_is_clear(kernel: &Kernel, b: &Brep, v: VertexId, r: f64) -> Result<bool>
     Ok(true)
 }
 
+/// Not upstream (#34749 review): whether a tube of radius `r` along `curve` over `ivl` (edge
+/// `e`'s curve as an edit leaves it) reaches nothing of the faces of `e` that does not meet
+/// `e`, so that `e`'s tolerance may grow to `r` (Jackson 1995, §3.1: a tolerance region is the
+/// entity's own). Every vertex of those faces other than `e`'s own must lie farther than `r`
+/// plus its tolerance from the curve ([`curve_clears`]), and every edge of them that shares no
+/// vertex with `e` farther than `r` plus the edge's tolerance ([`curves_clear`]): a hole by the
+/// edge's middle included, which the balls at its ends ([`ball_is_clear`]) do not reach. The
+/// edges at `e`'s vertices meet it there, and the balls decide near them.
+///
+/// Pinned by `an_edge_tube_that_reaches_another_edge_is_not_clear`.
+///
+/// # Errors
+///
+/// A cancellation; those of the topology reads and the proofs.
+fn tube_is_clear(
+    kernel: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    curve: &Curve,
+    ivl: &Extent1d,
+    r: f64,
+) -> Result<bool> {
+    const OP: &str = "step_gaps::tube_is_clear";
+    let own: Vec<VertexId> = edge::vertices(b, e, None)?.into_iter().flatten().collect();
+    let mut seen: Vec<EdgeId> = vec![e];
+    for g in edge::faces(b, e, None)? {
+        for o in crate::topology::topology_traverser::face_edges(b, g)? {
+            if seen.contains(&o) {
+                continue;
+            }
+            seen.push(o);
+            kernel.check_cancelled(OP)?;
+            let ends: Vec<VertexId> = edge::vertices(b, o, None)?.into_iter().flatten().collect();
+            for w in &ends {
+                if own.contains(w) {
+                    continue;
+                }
+                let x = b.vertex(*w)?;
+                if curve_clears(kernel, curve, ivl, x.point, r + x.tolerance)? != Some(true) {
+                    return Ok(false);
+                }
+            }
+            if ends.iter().any(|w| own.contains(w)) {
+                continue;
+            }
+            let Some(other) = b.edge(o)?.curve.as_ref() else {
+                continue;
+            };
+            let reach = r + b.edge(o)?.tolerance;
+            let other_ivl = b.edge(o)?.interval;
+            if curves_clear(kernel, curve, ivl, other, &other_ivl, reach)? != Some(true) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Not upstream (#34749 review): whether every point of `a` over `ia` lies farther than
+/// `reach` from every point of `b` over `ib`, proved with the certified boxes that hold them,
+/// as [`curve_clears`] proves it for a point: a pair of pieces is halved (the piece with the
+/// larger box) until each pair's boxes lie beyond `reach` (`Some(true)`), or the two pieces'
+/// middles lie within it (`Some(false)`). `None` when a piece has no certified box or cannot
+/// be evaluated, or the proof takes more than four times [`CLEAR_BOXES`] pairs: one count for
+/// the whole search, so the work stays bounded however the halves branch.
+///
+/// Pinned by `an_edge_tube_that_reaches_another_edge_is_not_clear`.
+///
+/// # Errors
+///
+/// A cancellation, a kernel defect, and those of the boxes.
+fn curves_clear(
+    kernel: &Kernel,
+    a: &Curve,
+    ia: &Extent1d,
+    b: &Curve,
+    ib: &Extent1d,
+    reach: f64,
+) -> Result<Option<bool>> {
+    const OP: &str = "step_gaps::curves_clear";
+    let point = |c: &Curve, t: f64| -> Result<Option<Point3>> {
+        match c.evaluate_point(kernel, t) {
+            Ok(q) => Ok(Some(q)),
+            Err(e) if e.is_cancelled() || e.is_defect() => Err(e),
+            Err(_) => Ok(None),
+        }
+    };
+    let mut pairs = vec![((ia.min(), ia.max()), (ib.min(), ib.max()))];
+    let mut count = 0_usize;
+    while let Some(((alo, ahi), (blo, bhi))) = pairs.pop() {
+        kernel.check_cancelled(OP)?;
+        count += 1;
+        if count > 4 * CLEAR_BOXES {
+            return Ok(None);
+        }
+        let (Some(box_a), Some(box_b)) = (
+            a.certified_bounding_box(kernel, &Extent1d::from_min_max(alo, ahi))?,
+            b.certified_bounding_box(kernel, &Extent1d::from_min_max(blo, bhi))?,
+        ) else {
+            return Ok(None);
+        };
+        if box_a.min_distance(&box_b) > reach {
+            continue;
+        }
+        let (ma, mb) = (0.5 * (alo + ahi), 0.5 * (blo + bhi));
+        match (point(a, ma)?, point(b, mb)?) {
+            (Some(p), Some(q)) if p.distance(q) <= reach => return Ok(Some(false)),
+            (Some(_), Some(_)) => {}
+            _ => return Ok(None),
+        }
+        if box_a.size().length() >= box_b.size().length() {
+            pairs.push(((alo, ma), (blo, bhi)));
+            pairs.push(((ma, ahi), (blo, bhi)));
+        } else {
+            pairs.push(((alo, ahi), (blo, mb)));
+            pairs.push(((alo, ahi), (mb, bhi)));
+        }
+    }
+    Ok(Some(true))
+}
+
 /// The most certified boxes [`curve_clears`] takes for one edge before it gives up.
 const CLEAR_BOXES: usize = 256;
 
@@ -1451,6 +1572,21 @@ impl OffsetExecutive {
                                 break;
                             }
                         }
+                    }
+                    // the raised tolerance's tube along the whole edited edge reaches nothing of
+                    // its faces that does not meet it: a hole by its middle, which neither end's
+                    // ball sees, would be excused by it (#34749 review)
+                    if on_every_face
+                        && !tube_is_clear(
+                            kernel,
+                            b,
+                            e,
+                            &Curve::from(curve.clone()),
+                            &joined,
+                            value,
+                        )?
+                    {
+                        on_every_face = false;
                     }
                     let clear = on_every_face;
                     if clear {
@@ -5670,6 +5806,62 @@ mod tests {
             .unwrap();
         assert!(ball_is_clear(&kernel, &b, v, 9.9).unwrap());
         assert!(!ball_is_clear(&kernel, &b, v, 10.5).unwrap());
+    }
+
+    /// (#34749 review) An edge's tolerance grows over a near trim only where the tube of the
+    /// new tolerance along the whole edge reaches nothing of its faces that does not meet it;
+    /// the balls at its two ends do not see a hole by its middle. On a 10 mm box the edge
+    /// (0, 0, 10) to (10, 0, 10) has the parallel edges of its two faces 10 mm away along its
+    /// whole length: a tube of 9.9 mm is clear, one of 10.5 mm is not. And the review's case
+    /// at a thousandth of its size: a hole's edge by the middle of the edge (2, 0.01, 0) to
+    /// (4, 0, 0), 0.002 from it, lies inside a tube of 0.01 that neither end's ball reaches,
+    /// and outside one of 0.001.
+    #[test]
+    fn an_edge_tube_that_reaches_another_edge_is_not_clear() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut kernel = Kernel::default();
+        let b = create_box(&mut kernel, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let at = |p: Point3| {
+            bp1::vertices(&b, None)
+                .unwrap()
+                .into_iter()
+                .find(|&v| b.vertex(v).unwrap().point.distance(p) < 1e-9)
+                .unwrap()
+        };
+        let (v0, v1) = (
+            at(Point3::new(0.0, 0.0, 10.0)),
+            at(Point3::new(10.0, 0.0, 10.0)),
+        );
+        let e = bp1::edges(&b, None)
+            .unwrap()
+            .into_iter()
+            .find(|&e| {
+                let ends: Vec<VertexId> = edge::vertices(&b, e, None)
+                    .unwrap()
+                    .into_iter()
+                    .flatten()
+                    .collect();
+                ends.contains(&v0) && ends.contains(&v1)
+            })
+            .unwrap();
+        let curve = b.edge(e).unwrap().curve.clone().unwrap();
+        let ivl = b.edge(e).unwrap().interval;
+        assert!(tube_is_clear(&kernel, &b, e, &curve, &ivl, 9.9).unwrap());
+        assert!(!tube_is_clear(&kernel, &b, e, &curve, &ivl, 10.5).unwrap());
+        let line =
+            |p: [f64; 3], q: [f64; 3]| Curve::from(spline(&[p, q], 1, &[0.0, 0.0, 1.0, 1.0]));
+        let edited = line([2.0, 0.01, 0.0], [4.0, 0.0, 0.0]);
+        let hole = line([2.999, 0.007, 0.0], [3.001, 0.007, 0.0]);
+        let unit = Extent1d::from_min_max(0.0, 1.0);
+        assert_eq!(
+            curves_clear(&kernel, &edited, &unit, &hole, &unit, 0.01).unwrap(),
+            Some(false)
+        );
+        assert_eq!(
+            curves_clear(&kernel, &edited, &unit, &hole, &unit, 0.001).unwrap(),
+            Some(true)
+        );
     }
 
     /// (#34749 review) An edge clears a ball only by a proof: the quadratic arc through

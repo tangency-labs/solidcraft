@@ -1478,6 +1478,15 @@ pub fn shell(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Body> {
     refused("shell")
 }
 
+/// The body hollowed outward: walls of `thickness` grown out of its faces, open at the faces
+/// nearest `open`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn shell_outward(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Body> {
+    refused("shell")
+}
+
 /// The isoparametric curves of face `face` of `body` for Isocurve Analysis, `count` each way.
 ///
 /// # Errors

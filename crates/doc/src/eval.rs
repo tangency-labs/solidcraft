@@ -34762,26 +34762,48 @@ fn eval_feature_kind(
                             return Err(DocError::Invalid("shell thickness must be positive".into()));
                         }
                         let (out, inn) = if direction == "outside" { (t, 0.0) } else { (t / 2.0, t / 2.0) };
-                        let samples = face_samples(&mb);
-                        // Each pick's face found once, not again for every sample (#28161: up to
-                        // 4096 picks); a pick on no face still matches a sample on none.
-                        let open_faces: std::collections::HashSet<Option<usize>> =
-                            open.iter().map(|q| crate::appearance::face_index_at(&mb, *q)).collect();
-                        let opened = |p: &Vec3| open_faces.contains(&crate::appearance::face_index_at(&mb, *p));
-                        let walls: Vec<Vec3> = samples.iter().filter(|p| !opened(p)).copied().collect();
-                        let outer = Traced::step(kernel::offset_faces(&mb.body, &walls, out)?, &[&input]);
-                        // The cavity's faces are the shell's inner walls, named after the faces they offset.
-                        let inner = mb.before_as(crate::lineage::Operand::Inner(mb.name.clone()));
-                        let cavity = if inn > 0.0 { Traced::step(kernel::offset_faces(&mb.body, &walls, -inn)?, &[&inner]) } else { inner };
-                        // The open faces pushed out of the way (none: the cavity stays sealed inside).
-                        let cavity = if open.is_empty() {
-                            cavity
-                        } else {
-                            Traced::step(kernel::offset_faces(&cavity.body, &open, 2.0 * t + 1.0)?, &[&cavity])
+                        let grown = || -> Result<_> {
+                            let samples = face_samples(&mb);
+                            // Each pick's face found once, not again for every sample (#28161: up to
+                            // 4096 picks); a pick on no face still matches a sample on none.
+                            let open_faces: std::collections::HashSet<Option<usize>> =
+                                open.iter().map(|q| crate::appearance::face_index_at(&mb, *q)).collect();
+                            let opened = |p: &Vec3| open_faces.contains(&crate::appearance::face_index_at(&mb, *p));
+                            let walls: Vec<Vec3> = samples.iter().filter(|p| !opened(p)).copied().collect();
+                            let outer = Traced::step(kernel::offset_faces(&mb.body, &walls, out)?, &[&input]);
+                            // The cavity's faces are the shell's inner walls, named after the faces they offset.
+                            let inner = mb.before_as(crate::lineage::Operand::Inner(mb.name.clone()));
+                            let cavity = if inn > 0.0 { Traced::step(kernel::offset_faces(&mb.body, &walls, -inn)?, &[&inner]) } else { inner };
+                            // The open faces pushed out of the way (none: the cavity stays sealed inside).
+                            let cavity = if open.is_empty() {
+                                cavity
+                            } else {
+                                Traced::step(kernel::offset_faces(&cavity.body, &open, 2.0 * t + 1.0)?, &[&cavity])
+                            };
+                            let cut = kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
+                                .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?;
+                            Ok((cut, vec![outer, cavity]))
                         };
-                        let cut = kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
-                            .ok_or_else(|| DocError::Invalid("the shell removed everything".into()))?;
-                        (cut, vec![outer, cavity])
+                        match grown() {
+                            // (#20595) Where the offset of the faces refuses an outside wall (on
+                            // the issue's loft, at every wall: how far a face's neighbours extend
+                            // to meet it has no certified bound), the kernel's shell grown outward
+                            // builds it. Only then: an outside shell that builds keeps its result
+                            // and its names, and one both refuse keeps the offset's words. A stop
+                            // is the answer, as it is everywhere. Pinned by
+                            // `outside_shells_of_a_loft_with_nearly_tangent_sides_agree_with_its_inside_shells`.
+                            Err(DocError::Kernel(refused))
+                                if direction == "outside"
+                                    && !matches!(refused, kernel::KernelError::Stopped(_) | kernel::KernelError::Internal(_)) =>
+                            {
+                                match kernel::shell_outward(&mb.body, &open, t) {
+                                    Ok(made) => (made, vec![mb.traced()]),
+                                    Err(stop @ (kernel::KernelError::Stopped(_) | kernel::KernelError::Internal(_))) => return Err(stop.into()),
+                                    Err(_) => return Err(DocError::Kernel(refused)),
+                                }
+                            }
+                            grown => grown?,
+                        }
                     }
                     o => return Err(DocError::Invalid(format!("unknown shell direction `{o}` (inside, outside or both)"))),
                 })
