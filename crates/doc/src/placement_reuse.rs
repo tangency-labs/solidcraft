@@ -1345,6 +1345,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Display only: no feature's geometry depends on it.
         edgeless_bodies: _,
         triangle_edge_bodies: _,
+        // Read only where mass is worked out: no feature's geometry depends on it.
+        massless_bodies: _,
         user_materials,
         appearances,
         body_components,
@@ -1377,7 +1379,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         container_generator: _,
         // The route a design was saved on is a record; the process's route builds it.
         kernel: _,
-        // Weld graphics do not feed feature evaluation.
+        // Weld graphics and their sequence do not feed feature evaluation.
+        weld_sequence: _,
         welds: _,
         weld_execution_class: _,
         bend_notes: _,
