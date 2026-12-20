@@ -101,6 +101,7 @@ fn drawing_commands_return_the_ids_they_create() {
         ("sketch.rectangle.two_point", json!({"p0": [1, 1], "p1": [21, 15]})),
         ("sketch.rectangle.three_point", json!({"p0": [0, 0], "p1": [20, 5], "p2": [18, 15]})),
         ("sketch.rectangle.center", json!({"center": [3, 2], "corner": [13, 9]})),
+        ("sketch.rectangle.center_three_point", json!({"center": [3, 2], "p1": [13, 5], "p2": [6, 11]})),
         ("sketch.circle.center", json!({"center": [5, 5], "diameter": 8})),
         ("sketch.circle.two_point", json!({"p0": [0, 0], "p1": [10, 0]})),
         ("sketch.circle.three_point", json!({"p0": [0, 0], "p1": [10, 0], "p2": [5, 6]})),

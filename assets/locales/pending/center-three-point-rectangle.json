@@ -1,0 +1,47 @@
+{
+  "ar": {
+    "cmd.sketch_rectangle_center_three_point": "مستطيل مركزه بنقاط ثلاث",
+    "help.sketch.rectangle.center_three_point": "يرسم مستطيلاً بأي زاوية متمركزًا حول نقطة في الاتجاهين. انقر فوق المركز، ثم نقطة تحدد اتجاه الضلع الأول وطوله، ثم العرض.",
+    "sketch.hint.rectangle.center_three_point": "مستطيل مركزه بنقاط ثلاث: انقر فوق المركز، ثم نقطة تحدد اتجاه الضلع الأول وطوله، ثم العرض"
+  },
+  "de": {
+    "cmd.sketch_rectangle_center_three_point": "Zentriertes 3-Punkt-Rechteck",
+    "help.sketch.rectangle.center_three_point": "Zeichnet ein Rechteck in beliebigem Winkel, das in beiden Richtungen um einen Punkt zentriert ist. Klicken Sie auf den Mittelpunkt, einen Punkt für Richtung und Länge der ersten Seite und dann auf die Breite.",
+    "sketch.hint.rectangle.center_three_point": "Zentriertes 3-Punkt-Rechteck: Mittelpunkt klicken, dann einen Punkt für Richtung und Länge der ersten Seite, dann die Breite"
+  },
+  "en": {
+    "cmd.sketch_rectangle_center_three_point": "3-Point Center Rectangle",
+    "help.sketch.rectangle.center_three_point": "Draws a rectangle at any angle, centered on one point in both directions. Click the center, a point that sets one side's direction and length, then the width.",
+    "sketch.hint.rectangle.center_three_point": "3-point center rectangle: click the center, then a point along the first side (sets its direction and length), then the width"
+  },
+  "en-GB": {
+    "cmd.sketch_rectangle_center_three_point": "3-Point Centre Rectangle",
+    "help.sketch.rectangle.center_three_point": "Draws a rectangle at any angle, centred on one point in both directions. Click the centre, a point that sets one side's direction and length, then the width.",
+    "sketch.hint.rectangle.center_three_point": "3-point centre rectangle: click the centre, then a point along the first side (sets its direction and length), then the width"
+  },
+  "he": {
+    "cmd.sketch_rectangle_center_three_point": "מלבן מרכז בשלוש נקודות",
+    "help.sketch.rectangle.center_three_point": "משרטט מלבן בכל זווית, ממורכז حول נקודה בשני הכיוונים. לחצו על המרכז, על נקודה הקובעת את כיוון הצלע הראשונה ואורכה, ולאחר מכן על הרוחב.",
+    "sketch.hint.rectangle.center_three_point": "מלבן מרכז בשלוש נקודות: לחצו על המרכז, על נקודה הקובעת כיוון ואורך של הצלע הראשונה, ולאחר מכן על הרוחב"
+  },
+  "ja": {
+    "cmd.sketch_rectangle_center_three_point": "3点中心長方形",
+    "help.sketch.rectangle.center_three_point": "中心を基準に両方向へ対称な、任意の角度の長方形を描きます。中心、1辺の向きと長さを決める点、幅の順にクリックします。",
+    "sketch.hint.rectangle.center_three_point": "3点中心長方形: 中心、1辺の向きと長さを決める点、幅の順にクリック"
+  },
+  "ko": {
+    "cmd.sketch_rectangle_center_three_point": "3점 중심 직사각형",
+    "help.sketch.rectangle.center_three_point": "임의의 각도로 한 점을 중심으로 양방향 대칭인 직사각형을 그립니다. 중심, 첫 변의 방향과 길이를 정하는 점, 너비를 차례로 클릭합니다.",
+    "sketch.hint.rectangle.center_three_point": "3점 중심 직사각형: 중심을 클릭한 다음 첫 변의 방향과 길이를 정하는 점, 너비를 클릭합니다"
+  },
+  "vi": {
+    "cmd.sketch_rectangle_center_three_point": "Hình chữ nhật tâm 3 điểm",
+    "help.sketch.rectangle.center_three_point": "Vẽ hình chữ nhật ở mọi góc, đối xứng qua một tâm theo cả hai hướng. Nhấp vào tâm, một điểm xác định hướng và chiều dài cạnh đầu tiên, rồi nhấp vào chiều rộng.",
+    "sketch.hint.rectangle.center_three_point": "Hình chữ nhật tâm 3 điểm: nhấp vào tâm, rồi một điểm xác định hướng và chiều dài cạnh đầu tiên, rồi chiều rộng"
+  },
+  "zh": {
+    "cmd.sketch_rectangle_center_three_point": "三点中心矩形",
+    "help.sketch.rectangle.center_three_point": "绘制任意角度、在两个方向上以一个点为中心的矩形。先单击中心，再单击确定第一条边方向和长度的点，最后单击宽度。",
+    "sketch.hint.rectangle.center_three_point": "三点中心矩形：单击中心，再单击第一条边的方向和长度点，最后单击宽度"
+  }
+}

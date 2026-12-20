@@ -81,6 +81,8 @@ pub fn boxes_for(cmd: &str, n: usize) -> Vec<DimBox> {
         // The first edge by its length and angle, then the width across from it (#29733).
         ("sketch.rectangle.three_point", 1) => vec![b("Length", Length), b("Angle", Angle)],
         ("sketch.rectangle.three_point", 2) => vec![b("Width", Length)],
+        ("sketch.rectangle.center_three_point", 1) => vec![b("Length", Length), b("Angle", Angle)],
+        ("sketch.rectangle.center_three_point", 2) => vec![b("Width", Length)],
         ("sketch.conic", 2) => vec![b("Rho", Unitless)],
         ("sketch.slot.center_to_center" | "sketch.slot.overall" | "sketch.slot.center_point", 2)
         | ("sketch.slot.arc_center" | "sketch.slot.arc_three_point", 3) => vec![b("Width", Length)],
@@ -270,6 +272,20 @@ pub fn effective(app: &SolveApp, t: &Tool, h: Vec2) -> Vec2 {
                 let c0 = t.pts.first().map(|p| p.0).unwrap_or(a);
                 let n = dir_or_x(a - c0).perp();
                 c0 + n * (w * sign(n.dot(h - c0)))
+            }
+            None => h,
+        },
+        // The first side's direction and whole length, measured from the centre: its half-length
+        // is on each side, as the midpoint line's length is.
+        ("sketch.rectangle.center_three_point", 1) => {
+            let v = h - a;
+            let ang = lk("Angle").unwrap_or_else(|| if t.hover.as_ref().is_some_and(|x| x.1.is_some()) { v.angle() } else { snap_axis(v.angle()) });
+            a + Vec2::from_angle(ang) * lk("Length").map_or(v.len(), |l| l * 0.5)
+        }
+        ("sketch.rectangle.center_three_point", 2) => match lk("Width") {
+            Some(w) => {
+                let c0 = t.pts.first().map(|p| p.0).unwrap_or(a);
+                corner_at_width(c0, a, h, w * 0.5)
             }
             None => h,
         },
@@ -565,6 +581,14 @@ fn live(app: &SolveApp, t: &Tool, e: Vec2, px: f64) -> Vec<(f64, Vec2)> {
             let w = width_across(first, a, e);
             vec![(w.abs(), e + n * (sign(w) * 2.5 * off))]
         }
+        // The centred rectangle's first side shows its length and angle from the centre; its
+        // width box shows the full width, twice the cursor's distance from the first side's line.
+        ("sketch.rectangle.center_three_point", 1) => line_boxes(a * 2.0 - e, e, px, off),
+        ("sketch.rectangle.center_three_point", 2) => {
+            let n = dir_or_x(a - first).perp();
+            let w = width_across(first, a, e);
+            vec![(2.0 * w.abs(), e + n * (sign(w) * 2.5 * off))]
+        }
         ("sketch.circle.center", 1) => vec![(2.0 * (e - a).len(), (a + e) * 0.5 + dir_or_x(e - a).perp() * off)],
         ("sketch.circle.two_point", 1) => vec![((e - a).len(), (a + e) * 0.5 + dir_or_x(e - a).perp() * off)],
         ("sketch.ellipse", 1) => vec![((e - a).len(), (a + e) * 0.5 + dir_or_x(e - a).perp() * off)],
@@ -753,6 +777,7 @@ pub fn sync(t: &mut Tool) {
                     | "sketch.ellipse"
                     | "sketch.rectangle.edge_center"
                     | "sketch.rectangle.three_point"
+                    | "sketch.rectangle.center_three_point"
                     | "sketch.slot.center_to_center"
                     | "sketch.slot.overall"
                     | "sketch.slot.center_point"

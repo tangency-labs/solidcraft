@@ -25,6 +25,7 @@ fn rect(kind: &str) -> (Session, Vec<String>) {
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let r = match kind {
         "center" => run(&mut s, "sketch.rectangle.center", json!({"center": [3, 2], "corner": [13, 9]})),
+        "center_three" => run(&mut s, "sketch.rectangle.center_three_point", json!({"center": [3, 2], "p1": [13, 2], "p2": [3, 8]})),
         "two" => run(&mut s, "sketch.rectangle.two_point", json!({"p0": [1, 1], "p1": [21, 15]})),
         _ => run(&mut s, "sketch.rectangle.three_point", json!({"p0": [0, 0], "p1": [20, 5], "p2": [18, 15], "connect": false})),
     };
@@ -40,7 +41,7 @@ fn healthy(s: &mut Session, what: &str) -> i64 {
     si["dof"].as_i64().unwrap_or(-1)
 }
 
-const KINDS: [&str; 3] = ["center", "two", "three"];
+const KINDS: [&str; 4] = ["center", "two", "three", "center_three"];
 
 /// Equal is part of creation: the initial coordinates and the persistent relation agree, and
 /// dimensioning just one side subsequently drives both sides.
@@ -281,8 +282,8 @@ fn fresh_rectangles_have_the_expected_freedom() {
     for k in KINDS {
         let (mut s, _) = rect(k);
         let dof = healthy(&mut s, k);
-        // Centre/two-point: x, y, width, height. Three-point adds the rotation.
-        let want = if k == "three" { 5 } else { 4 };
+        // Centre/two-point: x, y, width, height. Three-point and its centred form add the rotation.
+        let want = if k == "three" || k == "center_three" { 5 } else { 4 };
         assert_eq!(dof, want, "{k}");
     }
 }
@@ -295,7 +296,7 @@ fn rectangles_take_dimensions_without_conflict() {
         healthy(&mut s, &format!("{k} width"));
         run(&mut s, "sketch.dimension", json!({"entities": [l[1]], "value": 12}));
         let dof = healthy(&mut s, &format!("{k} width+height"));
-        assert_eq!(dof, if k == "three" { 3 } else { 2 }, "{k}");
+        assert_eq!(dof, if k == "three" || k == "center_three" { 3 } else { 2 }, "{k}");
     }
 }
 
@@ -316,7 +317,7 @@ fn rectangles_can_be_dragged_pinned_and_made_square() {
         healthy(&mut s, &format!("{k} square"));
         run(&mut s, "sketch.dimension", json!({"entities": [l[0]], "value": 10}));
         let dof = healthy(&mut s, &format!("{k} square sized"));
-        assert_eq!(dof, if k == "three" { 1 } else { 0 }, "{k}");
+        assert_eq!(dof, if k == "three" || k == "center_three" { 1 } else { 0 }, "{k}");
     }
 }
 
@@ -399,6 +400,136 @@ fn a_rotatable_rectangle_turns_once_its_one_horizontal_is_deleted() {
     let (mut s, _) = rect("two");
     assert_eq!((constraints_of(&mut s, "horizontal").len(), constraints_of(&mut s, "vertical").len()), (2, 2));
     assert_eq!(constraints_of(&mut s, "parallel").len(), 0);
+}
+
+// ---- Center 3-Point Rectangle ----------------------------------------------------------
+
+fn corners_of(s: &Session, r: &Value) -> Vec<(f64, f64)> {
+    let sk = active(s);
+    ["bottom_left", "bottom_right", "top_right", "top_left"]
+        .iter()
+        .map(|key| {
+            let id = r["corners"][key].as_str().unwrap();
+            let p = sk.point(sk.resolve_point(id).unwrap()).unwrap();
+            (p.x, p.y)
+        })
+        .collect()
+}
+
+#[test]
+fn center_three_point_rectangle_axis_example_and_quadrants() {
+    // Centre (3,2); 20 long along +x (p1 at distance 10) and 10 wide (p2 5 off the line).
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let r = run(&mut s, "sketch.rectangle.center_three_point", json!({"center": [3, 2], "p1": [13, 2], "p2": [3, 7]}));
+    let c = corners_of(&s, &r);
+    let want = [(-7.0, -3.0), (13.0, -3.0), (13.0, 7.0), (-7.0, 7.0)];
+    for (got, want) in c.iter().zip(want) {
+        assert!(near(got.0, want.0) && near(got.1, want.1), "{c:?} vs {want:?}");
+    }
+    assert_eq!(ids(&r["curves"]).len(), 4, "{r}");
+    let (n, area, ok) = profile(&s);
+    assert!(n == 1 && ok && near(area, 200.0), "{n} {area} {ok}");
+    assert_eq!(healthy(&mut s, "center three point"), 5);
+    let si = run(&mut s, "sketch.inspect", json!({}));
+    assert_eq!(si["curves"].as_array().map(Vec::len), Some(6), "four sides and two diagonals: {si}");
+    assert_eq!(si["curves"].as_array().unwrap().iter().filter(|c| c["construction"] == true).count(), 2, "{si}");
+    // The same rectangle from either side of the first direction: p2 only sets the width.
+    let mut other = crate::session();
+    run(&mut other, "sketch.create", json!({"plane": "XY"}));
+    let flipped = run(&mut other, "sketch.rectangle.center_three_point", json!({"center": [3, 2], "p1": [13, 2], "p2": [3, -3]}));
+    assert_eq!(corners_of(&other, &flipped), c);
+    assert!(near(profile(&other).1, 200.0));
+}
+
+#[test]
+fn center_three_point_rectangle_rotates_any_angle_symmetrically() {
+    for deg in [30.0_f64, 135.0, -70.0, 210.0] {
+        let (sin, cos) = deg.to_radians().det_sin_cos();
+        let d = [cos, sin];
+        let n = [-sin, cos];
+        let (center, half_length, half_width) = ([4.0, -3.0], 5.0, 3.5);
+        let p1 = [center[0] + d[0] * half_length, center[1] + d[1] * half_length];
+        let p2 = [center[0] + n[0] * half_width, center[1] + n[1] * half_width];
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let r = run(&mut s, "sketch.rectangle.center_three_point", json!({"center": center, "p1": p1, "p2": p2}));
+        let c = corners_of(&s, &r);
+        let want = [
+            (center[0] - d[0] * half_length - n[0] * half_width, center[1] - d[1] * half_length - n[1] * half_width),
+            (center[0] + d[0] * half_length - n[0] * half_width, center[1] + d[1] * half_length - n[1] * half_width),
+            (center[0] + d[0] * half_length + n[0] * half_width, center[1] + d[1] * half_length + n[1] * half_width),
+            (center[0] - d[0] * half_length + n[0] * half_width, center[1] - d[1] * half_length + n[1] * half_width),
+        ];
+        for (got, want) in c.iter().zip(want) {
+            assert!(near(got.0, want.0) && near(got.1, want.1), "{deg}: {c:?} vs {want:?}");
+        }
+        let (count, area, ok) = profile(&s);
+        assert!(count == 1 && ok && near(area, 4.0 * half_length * half_width), "{deg}: {count} {area} {ok}");
+        assert_eq!(healthy(&mut s, &format!("center three point {deg}")), 5);
+    }
+}
+
+#[test]
+fn center_three_point_rectangle_center_snap_and_dimensions() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [2, 2]], "ids": ["base"]}));
+    let base = ids(&line["curves"])[0].clone();
+    let r = run(&mut s, "sketch.rectangle.center_three_point", json!({"center": format!("mid:{base}"), "p1": [5, 1], "p2": [1, 4]}));
+    let c = corners_of(&s, &r);
+    let midpoint = |a: (f64, f64), b: (f64, f64)| ((a.0 + b.0) * 0.5, (a.1 + b.1) * 0.5);
+    assert!(near(midpoint(c[0], c[2]).0, 1.0) && near(midpoint(c[0], c[2]).1, 1.0), "{c:?}");
+    assert!(near(midpoint(c[1], c[3]).0, 1.0) && near(midpoint(c[1], c[3]).1, 1.0), "{c:?}");
+    // The clicked centre stays at the modelled point behind the snap and at the diagonal's middle.
+    assert_eq!(constraints_of(&mut s, "midpoint").len(), 2, "the line's midpoint snap and the rectangle centre");
+    let (n, area, ok) = profile(&s);
+    assert!(n == 1 && ok && near(area, 48.0), "{n} {area} {ok}");
+
+    // Typed dimensions: length 20 along 45 degrees, width 10, centred on (2, 3).
+    let mut d = crate::session();
+    run(&mut d, "sketch.create", json!({"plane": "XY"}));
+    let out = run(
+        &mut d,
+        "sketch.draw.dimensioned",
+        json!({
+            "command": "sketch.rectangle.center_three_point",
+            "params": {"center": [2, 3], "p1": [7, 3], "p2": [4, 8]},
+            "dimensions": {"length": 20, "angle": "45 deg", "width": 10},
+        }),
+    );
+    assert!(out["dimensions"]["length"].is_object(), "{out}");
+    assert!(out["dimensions"]["angle"].is_object(), "{out}");
+    assert!(out["dimensions"]["width"].is_object(), "{out}");
+    let c = corners_of(&d, &out);
+    let root2 = std::f64::consts::SQRT_2;
+    let h = 10.0 / root2;
+    let half = 5.0 / root2;
+    let want =
+        [(2.0 - h + half, 3.0 - h - half), (2.0 + h + half, 3.0 + h - half), (2.0 + h - half, 3.0 + h + half), (2.0 - h - half, 3.0 - h + half)];
+    for (got, want) in c.iter().zip(want) {
+        assert!(near(got.0, want.0) && near(got.1, want.1), "{c:?} vs {want:?}");
+    }
+    assert!(near(profile(&d).1, 200.0), "{:?}", profile(&d));
+}
+
+#[test]
+fn center_three_point_rectangle_refuses_bad_input_atomically() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let before = active(&s).curves.len();
+    let undo = s.undo.len();
+    for p in [
+        json!({"center": [0, 0], "p1": [0, 0], "p2": [1, 1]}),
+        json!({"center": [0, 0], "p1": [5, 0], "p2": [9, 0]}),
+        json!({"center": [0, 0], "p1": "l1.end", "p2": [1, 1]}),
+        json!({"center": [0, 0], "p1": [5, 0], "p2": [1, true]}),
+        json!({"center": [0, 0], "p1": [5, 0]}),
+    ] {
+        assert!(s.execute("sketch.rectangle.center_three_point", &p).is_err(), "{p}");
+    }
+    assert_eq!(active(&s).curves.len(), before, "a refused rectangle leaves nothing behind");
+    assert_eq!(s.undo.len(), undo);
 }
 
 // ---- Edge Center Rectangle -------------------------------------------------------------

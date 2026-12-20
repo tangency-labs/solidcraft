@@ -34,8 +34,9 @@ use crate::schema::sketch_session::{
 use crate::schema::sketch_shapes::{
     ArcCenterPointParams, ArcThreePointParams, CircleCenterParams, CircleThreePointParams, CircleTwoPointParams, Created, DrawResult,
     EdgeCenterRectCorners, EdgeCenterRectResult, EdgeCenterRectSides, LineParams, PointParams, PointResult, PolygonCircumscribedParams,
-    PolygonEdgeParams, PolygonInscribedParams, PolygonResult, RectCenterParams, RectCorners, RectEdgeCenterParams, RectResult, RectRoundedParams,
-    RectSides, RectThreePointParams, RectTwoPointParams, RoundedRectResult, SlotCenterToCenterParams, SlotOverallParams,
+    PolygonEdgeParams, PolygonInscribedParams, PolygonResult, RectCenterParams, RectCenterThreePointParams, RectCorners, RectEdgeCenterParams,
+    RectResult, RectRoundedParams, RectSides, RectThreePointParams, RectTwoPointParams, RoundedRectResult, SlotCenterToCenterParams,
+    SlotOverallParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session, SketchEntry, Snapshot};
@@ -117,6 +118,7 @@ const RECT_TWO_POINT_CONTRACT: TypedContract<RectTwoPointParams> = TypedContract
 const RECT_THREE_POINT_CONTRACT: TypedContract<RectThreePointParams> = TypedContract::new();
 const RECT_ROUNDED_CONTRACT: TypedContract<RectRoundedParams> = TypedContract::new();
 const RECT_CENTER_CONTRACT: TypedContract<RectCenterParams> = TypedContract::new();
+const RECT_CENTER_THREE_POINT_CONTRACT: TypedContract<RectCenterThreePointParams> = TypedContract::new();
 const RECT_EDGE_CENTER_CONTRACT: TypedContract<RectEdgeCenterParams> = TypedContract::new();
 const POLYGON_INSCRIBED_CONTRACT: TypedContract<PolygonInscribedParams> = TypedContract::new();
 const POLYGON_CIRCUMSCRIBED_CONTRACT: TypedContract<PolygonCircumscribedParams> = TypedContract::new();
@@ -193,6 +195,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&RECT_CENTER_CONTRACT)
         .output(output_schema_for::<RectResult>)
         .params(concat!("center, corner: [x,y] (a coordinate may be an expression over the design's parameters and the sketch's other points (\"p1.x\"): the point is fixed and follows them; text naming no parameter, such as \"5\", is just that number, in the design's length unit (a JSON number is mm), and does not itself fix the point), or a snap that holds the point there, as `sketch.point` takes one: \"mid:<line>\", \"on:<curve>:x,y\", \"x:<a>+<b>:x,y\", \"vertex:x,y,z\", {vertex: [x,y,z]} or {on_edge: [x,y,z]} of the model; equal?: bool (default false; use the larger centre-to-corner extent to place a square and keep adjacent sides equal); construction?: bool; rotatable?: bool (as in `sketch.rectangle.two_point`). Returns sides {bottom, right, top, left} (line ids) and corners {bottom_left, bottom_right, top_right, top_left} (point ids)", sketch_target_doc!(), connect_doc!(), created_doc!())),
+    CommandSpec::new("sketch.rectangle.center_three_point", "3-Point Center Rectangle", crate::checked!("sketch.rectangle.center_three_point", rect_center_three_point))
+        .in_sketch_part()
+        .at("SKETCH", "CREATE")
+        .icon("rect_center_three_point")
+        .enabled(in_sketch)
+        .contract(&RECT_CENTER_THREE_POINT_CONTRACT)
+        .output(output_schema_for::<RectResult>)
+        .params(concat!("center: [x,y] (a coordinate may be an expression over the design's parameters and the sketch's other points (\"p1.x\"): the point is fixed and follows them; text naming no parameter, such as \"5\", is just that number, in the design's length unit (a JSON number is mm), and does not itself fix the point), or a snap that holds the point there, as `sketch.point` takes one: \"mid:<line>\", \"on:<curve>:x,y\", \"x:<a>+<b>:x,y\", \"vertex:x,y,z\", {vertex: [x,y,z]} or {on_edge: [x,y,z]} of the model; p1: a point from the centre along one pair of sides, as [x,y] in mm: its direction is that side's direction and twice its distance from the centre is the side's full length; p2: a point off the line through center and p1, as [x,y] in mm: twice its perpendicular distance from that line is the rectangle's full width, on both sides; construction?: bool. Returns sides {bottom, right, top, left} and corners {bottom_left, bottom_right, top_right, top_left} in the rectangle's frame, whose x runs from the centre towards p1", sketch_target_doc!(), connect_doc!(), created_doc!())),
     CommandSpec::new("sketch.rectangle.edge_center", "Edge Center Rectangle", crate::checked!("sketch.rectangle.edge_center", rect_edge_center))
         .at("SKETCH", "CREATE")
         .icon("rect_edge_center")
@@ -2798,6 +2808,63 @@ fn rect_center(s: &mut Session, given: &Value) -> Result<Value> {
         // Both diagonals (construction), the centre at their crossing. Only the first carries
         // the midpoint constraint: diagonals of a parallelogram bisect each other, so a second
         // one would be redundant (over-constrained).
+        if let (Some(p0), Some(p1), Some(p2), Some(p3)) = (pts.first(), pts.get(1), pts.get(2), pts.get(3)) {
+            let diag = sk.add_line_pts(*p0, *p2, None)?;
+            let diag2 = sk.add_line_pts(*p1, *p3, None)?;
+            for d in [diag, diag2] {
+                if let Some(cu) = sk.curves.get_mut(d) {
+                    cu.construction = true;
+                }
+            }
+            let cp = match snap_point(sk, &centre) {
+                Some(i) => i,
+                None => sk.add_point(c, None)?,
+            };
+            place_point(sk, Some(&cp), ec);
+            cons.push(add_c(sk, ConstraintKind::Midpoint { p: cp, l: diag })?);
+            join_snapped(sk, &centre, Some(&cp), &mut cons, &mut joined)?;
+        }
+        mark_construction(sk, &l, p);
+        cons.extend(connect_points_except(sk, first, p, &joined, &mut pts)?);
+        drop_implied_axes(sk, &mut cons);
+        Ok(((ids_of(sk, &l), cons), rect_names(sk, &l, &pts)))
+    })?;
+    rect_result(out, names, info)
+}
+
+/// A rectangle centred on one point in both directions at any angle: `p1` sets one pair of sides'
+/// direction and half-length, `p2` the width on both sides of the line through the centre and
+/// `p1`. The centre stays at the crossing of the construction diagonals.
+fn rect_center_three_point(s: &mut Session, given: &Value) -> Result<Value> {
+    let cmd = "sketch.rectangle.center_three_point";
+    // The centre takes the snaps a centre rectangle's does (#18756); p1 and p2 are plain points.
+    snaps_in_edited_sketch(s, given, &["center"], cmd)?;
+    let p = &super::sketch_project::snap_points(s, given, cmd)?;
+    let sk = sketch_store::read_for_command(s, p, cmd)?;
+    let centre = corner_or_snap(s, &sk, given, p, "center", cmd)?;
+    let (c, ec) = (centre.at, centre.exprs.clone());
+    let p1 = req_vec2(cmd, p, "p1")?;
+    let p2 = req_vec2(cmd, p, "p2")?;
+    if p1 == c {
+        return Err(bad(cmd, "p1 must differ from the centre"));
+    }
+    let Some(corners) = crate::kernel::affine::rectangle_center_three_point([c.x, c.y], [p1.x, p1.y], [p2.x, p2.y]) else {
+        return Err(bad(cmd, "p2 must lie off the line through the centre and p1"));
+    };
+    let ((out, names), info) = edit(s, p, cmd, false, |sk, _| {
+        let first = sk.points.len();
+        let corners = corners.map(|[x, y]| (Vec2::new(x, y), None));
+        let mut cons: Vec<String> = snap_holds(sk, &centre);
+        let (l, mut pts) = polygon_lines_on(sk, &corners)?;
+        if let [l0, l1, l2, l3] = l[..] {
+            cons.push(add_c(sk, ConstraintKind::Perpendicular { a: l0, b: l1 })?);
+            cons.push(add_c(sk, ConstraintKind::Parallel { a: l0, b: l2 })?);
+            cons.push(add_c(sk, ConstraintKind::Parallel { a: l1, b: l3 })?);
+        }
+        // Both diagonals (construction), the centre at their crossing. Only the first carries
+        // the midpoint constraint: diagonals of a parallelogram bisect each other, so a second
+        // one would be redundant (over-constrained).
+        let mut joined = Vec::new();
         if let (Some(p0), Some(p1), Some(p2), Some(p3)) = (pts.first(), pts.get(1), pts.get(2), pts.get(3)) {
             let diag = sk.add_line_pts(*p0, *p2, None)?;
             let diag2 = sk.add_line_pts(*p1, *p3, None)?;

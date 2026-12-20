@@ -31,6 +31,7 @@ pub const MODIFIERS: &[ToolModifiers] = &[
     ToolModifiers { tool: "sketch.line", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.rectangle.two_point", scopes: DRAW_SCOPES, bindings: SQUARE_BINDINGS, audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.rectangle.center", scopes: DRAW_SCOPES, bindings: SQUARE_BINDINGS, audit: Audit::Implemented },
+    ToolModifiers { tool: "sketch.rectangle.center_three_point", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.rectangle.rounded", scopes: DRAW_SCOPES, bindings: SQUARE_BINDINGS, audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.rectangle.three_point", scopes: DRAW_SCOPES, bindings: SQUARE_BINDINGS, audit: Audit::Implemented },
     ToolModifiers { tool: "sketch.rectangle.edge_center", scopes: DRAW_SCOPES, bindings: &[], audit: Audit::Implemented },
@@ -172,6 +173,7 @@ impl Tool {
             "sketch.line" => ("sketch.line", Kind::Draw(0)),
             "sketch.rectangle.two_point" => ("sketch.rectangle.two_point", Kind::Draw(2)),
             "sketch.rectangle.center" => ("sketch.rectangle.center", Kind::Draw(2)),
+            "sketch.rectangle.center_three_point" => ("sketch.rectangle.center_three_point", Kind::Draw(3)),
             "sketch.rectangle.rounded" => ("sketch.rectangle.rounded", Kind::Draw(2)),
             "sketch.rectangle.three_point" => ("sketch.rectangle.three_point", Kind::Draw(3)),
             "sketch.rectangle.edge_center" => ("sketch.rectangle.edge_center", Kind::Draw(3)),
@@ -246,6 +248,7 @@ pub fn hint(id: &str) -> String {
         "sketch.line" => tr!("sketch.hint.line").into(),
         "sketch.rectangle.two_point" => tr!("sketch.hint.rectangle.two_point").into(),
         "sketch.rectangle.center" => tr!("sketch.hint.rectangle.center").into(),
+        "sketch.rectangle.center_three_point" => tr!("sketch.hint.rectangle.center_three_point").into(),
         "sketch.rectangle.rounded" => tr!("sketch.hint.rectangle.rounded").into(),
         "sketch.rectangle.three_point" => tr!("sketch.hint.rectangle.three_point").into(),
         "sketch.rectangle.edge_center" => tr!("sketch.hint.rectangle.edge_center").into(),
@@ -1074,6 +1077,7 @@ fn run_shape(app: &mut SolveApp, t: &Tool) -> Result<Vec<String>, String> {
         "sketch.rectangle.center" => {
             json!({"center": held(app, &p[0]), "corner": held(app, &p[1]), "rotatable": t.rotatable})
         }
+        "sketch.rectangle.center_three_point" => json!({"center": held(app, &p[0]), "p1": xy(&p[1]), "p2": xy(&p[2])}),
         "sketch.rectangle.rounded" => {
             json!({"p0": xy(&p[0]), "p1": xy(&p[1]), "radius": crate::sketch_dims::rounded_radius_value(app, t, p[0].0, p[1].0)})
         }
@@ -2375,6 +2379,16 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
                 line(k[i], k[(i + 1) % 4]);
             }
         }
+        ("sketch.rectangle.center_three_point", [a]) => {
+            line(*a * 2.0 - h, h);
+        }
+        ("sketch.rectangle.center_three_point", [a, b]) => {
+            if let Some(corners) = center_three_point_outline(*a, *b, h) {
+                for i in 0..4 {
+                    line(corners[i], corners[(i + 1) % 4]);
+                }
+            }
+        }
         (_, [a]) => line(*a, h),
         (_, [a, b]) => {
             line(*a, *b);
@@ -2392,6 +2406,13 @@ pub(crate) fn edge_end(a: Vec2, p: &(Vec2, Option<String>)) -> Vec2 {
         return p.0;
     }
     a + Vec2::from_angle(crate::sketch_dims::snap_axis(v.angle())) * v.len()
+}
+
+/// The corners of the centred three-point rectangle whose half-length runs from `center` to
+/// `side` and whose half-width reaches `across`.
+fn center_three_point_outline(center: Vec2, side: Vec2, across: Vec2) -> Option<[Vec2; 4]> {
+    solidcraft_engine::kernel::affine::rectangle_center_three_point([center.x, center.y], [side.x, side.y], [across.x, across.y])
+        .map(|corners| corners.map(|[x, y]| Vec2::new(x, y)))
 }
 
 /// The corners of the edge-centre rectangle whose edge is centred at `a` and ends at `e`, with

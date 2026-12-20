@@ -892,6 +892,35 @@ pub struct RectCenterParams {
     pub rotatable: Option<bool>,
 }
 
+/// Draw a rectangle at any angle, centred on one point in both directions: `p1` sets the
+/// direction and half-length of one pair of sides, and `p2` sets the width on both sides.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct RectCenterThreePointParams {
+    /// The sketch to draw in: its feature id or name. Default: the one being edited.
+    #[serde(default)]
+    pub sketch: Option<SketchTarget>,
+    /// The centre of the rectangle: [x, y] or {x, y} in mm. A coordinate may be an expression, or
+    /// a snap: `"mid:<line>"`, `"on:<curve>:x,y"`, `"x:<a>+<b>:x,y"`, `"vertex:x,y,z"`,
+    /// `{vertex: [x,y,z]}` or `{on_edge: [x,y,z]}` of the model.
+    pub center: CornerOrSnap,
+    /// A point from the centre along one pair of sides, as [x, y] or {x, y} in mm: its direction
+    /// is that side's direction and twice its distance from the centre is the side's full length.
+    /// An expression, a point's id or a snap is not taken.
+    pub p1: PlainPoint,
+    /// A point off the line through `center` and `p1`, as [x, y] or {x, y} in mm: twice its
+    /// perpendicular distance from that line is the rectangle's full width, on both sides. An
+    /// expression, a point's id or a snap is not taken.
+    pub p2: PlainPoint,
+    /// Draw construction geometry, which is not part of a profile. Default: false.
+    #[serde(default)]
+    pub construction: Option<bool>,
+    /// Make a new point that lands exactly on an existing point (the origin too) coincident with
+    /// it. Default: true.
+    #[serde(default)]
+    pub connect: Option<bool>,
+}
+
 /// Draw a rectangle from the middle of one edge and a corner of the opposite edge (#4798). The
 /// edge can run in any direction; the middle stays at the middle of its edge.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1043,33 +1072,35 @@ pub struct PolygonEdgeParams {
     pub connect: Option<bool>,
 }
 
-/// An axis-aligned rectangle's sides by place, as line ids.
+/// A rectangle's sides in its own frame, as line ids: for an axis-aligned rectangle, the world
+/// x and y directions; for a rectangle at an angle, along the first side and its perpendicular.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct RectSides {
-    /// The bottom side (least y).
+    /// The bottom side (least y in the rectangle's frame).
     pub bottom: Option<String>,
-    /// The right side (greatest x).
+    /// The right side (greatest x in the rectangle's frame).
     pub right: Option<String>,
-    /// The top side (greatest y).
+    /// The top side (greatest y in the rectangle's frame).
     pub top: Option<String>,
-    /// The left side (least x).
+    /// The left side (least x in the rectangle's frame).
     pub left: Option<String>,
 }
 
-/// An axis-aligned rectangle's corners by place, as point ids.
+/// A rectangle's corners in its own frame, as point ids.
 #[derive(Debug, Default, Serialize, JsonSchema)]
 pub struct RectCorners {
-    /// The corner with the least x and y.
+    /// The corner with the least x and y in the rectangle's frame.
     pub bottom_left: Option<String>,
-    /// The corner with the greatest x and least y.
+    /// The corner with the greatest x and least y in the rectangle's frame.
     pub bottom_right: Option<String>,
-    /// The corner with the greatest x and y.
+    /// The corner with the greatest x and y in the rectangle's frame.
     pub top_right: Option<String>,
-    /// The corner with the least x and greatest y.
+    /// The corner with the least x and greatest y in the rectangle's frame.
     pub top_left: Option<String>,
 }
 
-/// What `sketch.rectangle.two_point` and `sketch.rectangle.center` return.
+/// What `sketch.rectangle.two_point`, `sketch.rectangle.center` and
+/// `sketch.rectangle.center_three_point` return.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct RectResult {
     /// The ids of the four sides, counter-clockwise from the bottom side.

@@ -1114,6 +1114,12 @@ sketch.rectangle.center .corner<CornerOrSnap> Point2
 sketch.rectangle.center .corner<CornerOrSnap>.on_edge Point3
 sketch.rectangle.center .corner<CornerOrSnap>.vertex Point3
 sketch.rectangle.center .corner<CornerOrSnap>[] LengthExpr
+sketch.rectangle.center_three_point .center<CornerOrSnap> Point2
+sketch.rectangle.center_three_point .center<CornerOrSnap>.on_edge Point3
+sketch.rectangle.center_three_point .center<CornerOrSnap>.vertex Point3
+sketch.rectangle.center_three_point .center<CornerOrSnap>[] LengthExpr
+sketch.rectangle.center_three_point .p1 Point2
+sketch.rectangle.center_three_point .p2 Point2
 sketch.rectangle.edge_center .anchor<SnapPoint> Point2
 sketch.rectangle.edge_center .anchor<SnapPoint>.at Point2
 sketch.rectangle.edge_center .anchor<SnapPoint>.on_edge Point3

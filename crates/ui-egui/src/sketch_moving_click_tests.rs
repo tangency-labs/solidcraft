@@ -35,6 +35,7 @@ fn clicks_that_move_place_their_points() {
         ("sketch.line", vec![[-20.0, 0.0], [20.0, 5.0]], Some("Escape")),
         ("sketch.arc.three_point", vec![[-20.0, 0.0], [20.0, 0.0], [0.0, 10.0]], None),
         ("sketch.rectangle.three_point", vec![[-20.0, 0.0], [20.0, 0.0], [20.0, 10.0]], None),
+        ("sketch.rectangle.center_three_point", vec![[0.0, 0.0], [20.0, 0.0], [20.0, 10.0]], None),
         ("sketch.circle.three_point", vec![[-20.0, 0.0], [20.0, 0.0], [0.0, 20.0]], None),
         ("sketch.ellipse", vec![[0.0, 0.0], [25.0, 0.0], [0.0, 10.0]], None),
         ("sketch.spline.fit_point", vec![[-20.0, 0.0], [0.0, 10.0], [20.0, 0.0]], Some("right")),

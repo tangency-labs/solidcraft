@@ -127,3 +127,133 @@ pub fn rectangle_three_point(
     (corners.iter().flatten().all(|v| v.is_finite()) && far_b != b && far_a != a && far_b != far_a)
         .then_some(corners)
 }
+
+/// A rectangle centred on `center`, symmetric in both directions, with one pair of sides
+/// parallel to the ray from `center` to `side`. The full length of those sides is twice the
+/// distance from `center` to `side`. The other pair lies on both sides of that ray; twice the
+/// perpendicular distance from `across` to the ray is their full length. Corners
+/// `[bottom_left, bottom_right, top_right, top_left]` in the frame whose x runs from `center`
+/// towards `side` and whose y is a quarter turn to its left. `None` for numbers that are not
+/// finite, a `side` at the centre, an `across` on the ray, overflow or collapsed geometry.
+#[must_use]
+pub fn rectangle_center_three_point(
+    center: [f64; 2],
+    side: [f64; 2],
+    across: [f64; 2],
+) -> Option<[[f64; 2]; 4]> {
+    if !center
+        .iter()
+        .chain(&side)
+        .chain(&across)
+        .all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let ([cx, cy], [sx, sy], [ax, ay]) = (center, side, across);
+    let (dx, dy) = (sx - cx, sy - cy);
+    let half_length = det::hypot(dx, dy);
+    if !(half_length.is_finite() && half_length > 0.0) {
+        return None;
+    }
+    let (nx, ny) = (-dy / half_length, dx / half_length);
+    let half_width = (nx * (ax - cx) + ny * (ay - cy)).abs();
+    if !(half_width.is_finite() && half_width > 0.0) {
+        return None;
+    }
+    let (fx, fy) = (nx * half_width, ny * half_width);
+    let corners = [
+        [cx - dx - fx, cy - dy - fy],
+        [cx + dx - fx, cy + dy - fy],
+        [cx + dx + fx, cy + dy + fy],
+        [cx - dx + fx, cy - dy + fy],
+    ];
+    let [q0, q1, q2, q3] = corners;
+    (corners.iter().flatten().all(|v| v.is_finite())
+        && q0 != q1
+        && q1 != q2
+        && q2 != q3
+        && q3 != q0
+        && q0 != q2
+        && q1 != q3)
+        .then_some(corners)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn near(a: [f64; 2], b: [f64; 2]) -> bool {
+        (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9
+    }
+
+    #[test]
+    fn center_three_point_rectangle_is_symmetric_in_both_directions() {
+        let corners = rectangle_center_three_point([0.0, 0.0], [10.0, 0.0], [0.0, 3.0]).unwrap();
+        for (got, want) in
+            corners
+                .into_iter()
+                .zip([[-10.0, -3.0], [10.0, -3.0], [10.0, 3.0], [-10.0, 3.0]])
+        {
+            assert!(near(got, want), "{got:?} != {want:?}");
+        }
+        // The side of the width point does not matter: the rectangle is symmetric.
+        let other = rectangle_center_three_point([0.0, 0.0], [10.0, 0.0], [0.0, -3.0]).unwrap();
+        assert_eq!(corners, other);
+        // The first point is the centre, wherever it is, and the rectangle turns with the first
+        // point's ray.
+        let moved = rectangle_center_three_point([5.0, -2.0], [5.0, 8.0], [9.0, -2.0]).unwrap();
+        for (got, want) in
+            moved
+                .into_iter()
+                .zip([[9.0, -12.0], [9.0, 8.0], [1.0, 8.0], [1.0, -12.0]])
+        {
+            assert!(near(got, want), "{got:?} != {want:?}");
+        }
+    }
+
+    #[test]
+    fn center_three_point_rectangle_turns_to_any_angle() {
+        for deg in [30.0_f64, 135.0, -70.0, 210.0] {
+            let (sin, cos) = det::sin_cos(deg.to_radians());
+            let (half_length, half_width) = (8.0, 3.0);
+            let center = [4.0, -3.0];
+            let side = [center[0] + cos * half_length, center[1] + sin * half_length];
+            let across = [center[0] - sin * half_width, center[1] + cos * half_width];
+            let corners = rectangle_center_three_point(center, side, across).unwrap();
+            // Opposite corners are reflections about the centre, and the side lengths are twice
+            // the distances the two points set. Adjacent sides are perpendicular.
+            let mid = |a: [f64; 2], b: [f64; 2]| [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5];
+            assert!(
+                near(mid(corners[0], corners[2]), center),
+                "{deg}: {corners:?}"
+            );
+            assert!(
+                near(mid(corners[1], corners[3]), center),
+                "{deg}: {corners:?}"
+            );
+            let d = |a: [f64; 2], b: [f64; 2]| det::hypot(b[0] - a[0], b[1] - a[1]);
+            assert!(
+                (d(corners[0], corners[1]) - 2.0 * half_length).abs() < 1e-9,
+                "{deg}"
+            );
+            assert!(
+                (d(corners[1], corners[2]) - 2.0 * half_width).abs() < 1e-9,
+                "{deg}"
+            );
+            let a = [corners[1][0] - corners[0][0], corners[1][1] - corners[0][1]];
+            let b = [corners[2][0] - corners[1][0], corners[2][1] - corners[1][1]];
+            assert!(
+                (a[0] * b[0] + a[1] * b[1]).abs() < 1e-9,
+                "{deg}: not square"
+            );
+        }
+    }
+
+    #[test]
+    fn center_three_point_rectangle_refuses_degenerate_or_bad_numbers() {
+        assert!(rectangle_center_three_point([0.0, 0.0], [0.0, 0.0], [1.0, 1.0]).is_none());
+        assert!(rectangle_center_three_point([0.0, 0.0], [1.0, 0.0], [2.0, 0.0]).is_none());
+        assert!(rectangle_center_three_point([f64::NAN, 0.0], [1.0, 0.0], [0.0, 1.0]).is_none());
+        assert!(rectangle_center_three_point([0.0, 0.0], [1e308, 1e308], [0.0, 1.0]).is_none());
+    }
+}

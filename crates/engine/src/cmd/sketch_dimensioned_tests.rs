@@ -534,6 +534,7 @@ fn sample(creator: &str) -> Option<Value> {
         "sketch.line.midpoint" => json!({"mid":[3,4],"end":[9,12]}),
         "sketch.rectangle.two_point" => json!({"p0":[0,0],"p1":[30,20]}),
         "sketch.rectangle.center" => json!({"center":[0,0],"corner":[15,10]}),
+        "sketch.rectangle.center_three_point" => json!({"center":[0,0],"p1":[15,5],"p2":[-4,12]}),
         "sketch.rectangle.three_point" => json!({"p0":[0,0],"p1":[30,10],"p2":[25,25]}),
         "sketch.rectangle.rounded" => json!({"p0":[0,0],"p1":[30,20],"radius":3}),
         "sketch.rectangle.edge_center" => json!({"anchor":[0,0],"corner":[10,6],"direction":[1,0]}),

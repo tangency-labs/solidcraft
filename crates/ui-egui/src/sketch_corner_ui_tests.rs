@@ -1780,12 +1780,13 @@ fn clicked_then_undone(tool: &str, before: &[[i32; 3]]) -> crate::scenario::Harn
 /// other shapes that send a stored snap again.
 #[test]
 fn a_shape_whose_stored_click_lost_its_curve_to_undo_is_still_drawn() {
-    let cases: [(&str, &[[i32; 3]], &[[i32; 3]], usize); 6] = [
+    let cases: [(&str, &[[i32; 3]], &[[i32; 3]], usize); 7] = [
         ("sketch.circle.center", &[[20, 0, 0]], &[[40, 20, 0]], 1),
         ("sketch.arc.center_point", &[[20, 0, 0]], &[[40, 15, 0], [10, 20, 0]], 1),
         ("sketch.arc.center_point", &[[20, 15, 0], [20, 0, 0]], &[[35, 15, 0]], 1),
         ("sketch.circle.three_point", &[[20, 0, 0]], &[[40, 20, 0], [5, 20, 0]], 1),
         ("sketch.arc.three_point", &[[20, 0, 0]], &[[45, 20, 0], [30, 15, 0]], 1),
+        ("sketch.rectangle.center_three_point", &[[20, 0, 0]], &[[35, 5, 0], [15, 10, 0]], 6),
         ("sketch.rectangle.edge_center", &[[20, 0, 0]], &[[40, 8, 0], [40, 20, 0]], 4),
     ];
     let mut failed = Vec::new();
