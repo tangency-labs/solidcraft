@@ -1530,8 +1530,9 @@ pub fn curve_distance_bound(
 /// hull property, `c` the largest computed coefficient's size, and `|F(X)| ≤ (c + τ) / W₀^d`
 /// with `W₀ > 0` the least control weight. For a plane `F` is the signed distance times the
 /// normal's length; for a cone the point of the surface at the same height and angle lies
-/// `|F| / (ρ + ρ_P) ≤ |F| / ρ_P` away, `ρ_P` bounded below by [`radius_floor`] (`None` near
-/// the apex). The decomposition's rounding is [`segment_distance_bound`]'s slack, a chain of
+/// `d = |F| / (ρ + ρ_P) ≤ |F| / ρ_P = e₁` away, `ρ_P` bounded below by [`radius_floor`] (`None`
+/// near the apex), and since `ρ ≥ ρ_P - d ≥ ρ_P - e₁`, `d ≤ |F| / (2 ρ_P - e₁)` where that
+/// denominator is positive. The decomposition's rounding is [`segment_distance_bound`]'s slack, a chain of
 /// at most `p` convex combinations per point. Where the curve lies on `a` the bound is that
 /// rounding ([`curve_distance_bound`]); where it lies off by `e`, about `e`.
 ///
@@ -1603,7 +1604,16 @@ pub fn curve_off_bound(curve: &BSplineCurve, a: &Implicit) -> Result<Option<f64>
                 ) else {
                     return Ok(None);
                 };
-                (f / Ivl::from(floor)).hi
+                // `|F| / ρ_P` bounds the radial distance `d = |ρ - ρ_P|` by `e₁`; then
+                // `ρ ≥ ρ_P - e₁`, so `ρ + ρ_P ≥ 2 ρ_P - e₁` and `d ≤ |F| / (2 ρ_P - e₁)`, about
+                // half (not upstream: the first bound alone is twice the distance)
+                let first = (f / Ivl::from(floor)).hi;
+                let across = Ivl::from(2.0) * Ivl::from(floor) - Ivl::from(first);
+                if across.lo > 0.0 {
+                    (f / across).hi.min(first)
+                } else {
+                    first
+                }
             }
             Implicit::Sphere { .. } | Implicit::Torus { .. } => return Ok(None),
         };
@@ -4644,6 +4654,38 @@ fn recognise(k: &Kernel, kind: SupportKind, form: &BSplineSurface) -> Result<Opt
 /// Those of the parameter conversion and the evaluations and of the form's knots.
 fn evaluates_as(k: &Kernel, surface: &Surface, form: &BSplineSurface) -> Result<bool> {
     Ok(evaluation_margin(k, surface, form)?.is_some_and(|m| m <= 1.0))
+}
+
+/// Not upstream (#22596 follow-up): the cone `found` that a reader recognised in `form`, with
+/// its own placement, radius, semi-angle, sweep and generator heights, carrying `form` itself
+/// as its NURB, where it evaluates as `form` at the form's own parameters ([`evaluates_as`]).
+/// `None` for a surface that is not a cone, or that does not so evaluate.
+///
+/// [`AnalyticSupport::build`] on the same form keeps those numbers too, but reads the
+/// generator's heights again off the form's ends, which gives them back only to rounding
+/// (`1.0` for a recognised `1.0000000000000018`, `-2.8e-45` for `0`, #20931). A reader that
+/// keeps the recognised cone where the two differ in nothing else then wrote the cone's own
+/// NURB, made again from its numbers, and read a cone a few units in the last place away the
+/// next time: a body that went through the record after every feature met all its cones as
+/// new ones and checked them again (each chamfer of a circular pattern re-checked every
+/// earlier copy's cones). Carried on the written form, the cone writes that form again, so
+/// the next read recognises the same cone.
+///
+/// # Errors
+///
+/// Those of the form's knots and of [`evaluates_as`].
+pub fn found_cone_on_form(
+    k: &Kernel,
+    found: &Surface,
+    form: &BSplineSurface,
+) -> Result<Option<Surface>> {
+    let mut kept = found.clone();
+    let SurfaceKind::Cone(c) = kept.kind_mut() else {
+        return Ok(None);
+    };
+    c.rev.base = form.copy();
+    exact_form_converter(c, form, false)?;
+    Ok(evaluates_as(k, &kept, form)?.then_some(kept))
 }
 
 /// [`evaluates_as`]'s ratio of distance to bound between the analytic surface's STEP point
@@ -8127,6 +8169,9 @@ mod tests {
         assert!(!curve_lies_on(&arc, &cylinder).unwrap());
         let d = curve_off_bound(&arc, &cylinder).unwrap().unwrap();
         assert!((e..1e-8).contains(&d), "{d}");
+        // the ends' coefficients are `2 r e`, over the least weight's square (1/2): `|F| ≤ 4 r e`,
+        // so `|F| / ρ_P` alone gave at least 4 e; `|F| / (2 ρ_P - e₁)` gives about 2 e
+        assert!(d < 3.0 * e, "{d}");
         let sphere = Implicit::Sphere {
             centre: Vec3::new(0.0, 0.0, 0.0),
             radius: r,

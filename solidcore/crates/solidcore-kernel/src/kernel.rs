@@ -157,6 +157,10 @@ pub struct Caches {
     /// [`Self::uv_drop_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
     /// changes no result, only speed.
     pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    /// Not upstream (#33805): a memo a higher layer keeps through the kernel, typed by that
+    /// layer (the offset's sampled nets, `offset::construction::sheets::SampledNetMemo`, which
+    /// this base layer cannot name). Clearing it changes no result, only speed.
+    pub(crate) layer_memo: Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>>,
     /// Not upstream (#18166): whether a lazily built UV trim raises its edge's tolerance by
     /// the trim's proved distance from the edge (`topology::edgeuse::p3::trim_raise_distance`),
     /// as it does by default, or by upstream's sampled distance, as a file's translation asks
@@ -220,6 +224,7 @@ impl Default for Caches {
             fit_gap_memo: Arc::default(),
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
+            layer_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),
@@ -251,7 +256,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 83;
+const COUNTERS: usize = 84;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -288,6 +293,7 @@ pub struct WorkCounters {
     feet_tm_coefficients: Cell<u64>,
     mass_iso_evaluations: Cell<u64>,
     mass_closure_evaluations: Cell<u64>,
+    mass_turned_passes: Cell<u64>,
     coincident_curves_classified: Cell<u64>,
     containment_edge_drops: Cell<u64>,
     loop_walks: Cell<u64>,
@@ -497,6 +503,13 @@ impl WorkCounters {
     #[must_use]
     pub fn mass_closure_evaluations(&self) -> u64 {
         self.mass_closure_evaluations.get()
+    }
+
+    /// Bodies the precise mass properties measured a second time, turned so that the one
+    /// direction they are thin along is z (`turned_pass`). Not the fork's.
+    #[must_use]
+    pub fn mass_turned_passes(&self) -> u64 {
+        self.mass_turned_passes.get()
     }
 
     /// Edge curves of two coincident faces that `FaceIntersect` classifies on both: those
@@ -1066,6 +1079,7 @@ impl WorkCounters {
         self.feet_tm_coefficients.set(0);
         self.mass_iso_evaluations.set(0);
         self.mass_closure_evaluations.set(0);
+        self.mass_turned_passes.set(0);
         self.coincident_curves_classified.set(0);
         self.containment_edge_drops.set(0);
         self.loop_walks.set(0);
@@ -1464,6 +1478,12 @@ impl WorkCounters {
             .set(self.mass_closure_evaluations.get().saturating_add(1));
     }
 
+    /// Counts one body measured again turned ([`WorkCounters::mass_turned_passes`]).
+    pub(crate) fn add_mass_turned_pass(&self) {
+        self.mass_turned_passes
+            .set(self.mass_turned_passes.get().saturating_add(1));
+    }
+
     /// Every counter, in the order the struct declares them ([`Counted`] names them by it).
     fn cells(&self) -> [&Cell<u64>; COUNTERS] {
         // every counter, by name: a new counter must be added here to compile
@@ -1485,6 +1505,7 @@ impl WorkCounters {
             feet_tm_coefficients,
             mass_iso_evaluations,
             mass_closure_evaluations,
+            mass_turned_passes,
             coincident_curves_classified,
             containment_edge_drops,
             loop_walks,
@@ -1570,6 +1591,7 @@ impl WorkCounters {
             feet_tm_coefficients,
             mass_iso_evaluations,
             mass_closure_evaluations,
+            mass_turned_passes,
             coincident_curves_classified,
             containment_edge_drops,
             loop_walks,
@@ -1941,7 +1963,7 @@ impl Default for KernelOptions {
 #[inline(never)]
 fn stopped_error(token: &CancelToken, operation: &'static str) -> SolidError {
     match token.out_of_fuel() {
-        Some((spent, limit)) if !token.flagged() => SolidError::OutOfFuel {
+        Some((spent, limit)) if !token.is_explicitly_cancelled() => SolidError::OutOfFuel {
             operation,
             spent,
             limit,
@@ -2146,7 +2168,7 @@ impl CancelToken {
             }
             if !work.charge(Some(1)) {
                 // Real stop signals remain observable after optional analysis stops.
-                return Some(if current.flagged() {
+                return Some(if current.is_explicitly_cancelled() {
                     SolidError::Cancelled { operation }
                 } else {
                     work.stopped(operation)
@@ -2175,10 +2197,15 @@ impl CancelToken {
         }
     }
 
-    /// Whether [`Self::cancel`] was called on this token or one it was joined with, without
-    /// polling (spending) anything.
-    fn flagged(&self) -> bool {
-        self.flag.load(Ordering::Relaxed) || self.also.as_deref().is_some_and(CancelToken::flagged)
+    /// Whether [`Self::cancel`] was signalled on this token or one it was joined with.
+    /// Reading the flag does not spend fuel or advance a poll count.
+    #[must_use]
+    pub fn is_explicitly_cancelled(&self) -> bool {
+        self.flag.load(Ordering::Relaxed)
+            || self
+                .also
+                .as_deref()
+                .is_some_and(CancelToken::is_explicitly_cancelled)
     }
 
     /// Whether [`Self::cancel`] has been called since construction or the last
@@ -2817,7 +2844,11 @@ impl Kernel {
     /// # Errors
     /// [`SolidError::Cancelled`] when a real cancellation flag has been set.
     pub(crate) fn check_real_cancelled(&self, operation: &'static str) -> crate::Result<()> {
-        if self.cancel.as_ref().is_some_and(CancelToken::flagged) {
+        if self
+            .cancel
+            .as_ref()
+            .is_some_and(CancelToken::is_explicitly_cancelled)
+        {
             return Err(SolidError::Cancelled { operation });
         }
         Ok(())

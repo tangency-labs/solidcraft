@@ -254,6 +254,23 @@ millimetres, so changing the view scale does not change that extension.
 - **Elsewhere:** center mark, centermark.
 - **For translators:** a mark printed on the drawing, not the mouse pointer.
 
+### circular symmetry
+
+A Form's repetition of equal sectors around an axis, so that an edit to one sector is copied
+turned to all the others.
+
+Each control's partner is the control one sector further around; a control on the axis is its own
+partner and moves only along the axis.
+
+- **In SolidCraft:** `form.prototype.make_circular` (`axis` or `line`, `sectors`, `keep`,
+  `sector_point`, `tolerance`) sets it up; `form.prototype.inspect` reports `symmetry_axis`; a
+  Form's saved `symmetry` carries `circular`.
+- **Don't use:** rotational pattern, circular pattern (Circular Pattern copies features),
+  radial mirror.
+- **Elsewhere:** radial symmetry, rotational symmetry.
+- **For translators:** not Circular Pattern, which makes copies; this keeps one Form's sectors
+  alike.
+
 ### component
 
 A named container of bodies, sketches, construction geometry and other components that can be
@@ -688,6 +705,20 @@ Each occurrence of a linked subassembly is a *rigid occurrence* or a *flexible o
 - **Elsewhere:** sub-assembly, nested assembly.
 - **For translators:** see *subassembly*; this entry is the linked kind.
 
+### Make circular
+
+A Form edit that pairs the control points through the cage layout, from one sector to the next
+around an axis, and makes every sector a turned copy of the kept one, then keeps the Form's
+*circular symmetry* about that axis.
+
+- **In SolidCraft:** `form.prototype.make_circular` with `axis` or `line`, `sectors`, `keep`,
+  `sector_point` and `tolerance`; `form.prototype.inspect` reports the axis as `symmetry_axis`;
+  a Form's saved `symmetry` carries `circular`.
+- **Don't use:** Circular Pattern (it copies bodies or features), revolve, radial mirror.
+- **Elsewhere:** radial symmetry, circular symmetry.
+- **For translators:** not Circular Pattern, which makes copies; this changes one Form so that
+  its sectors match.
+
 ### manipulator
 
 The on-screen arrows and rings for moving and rotating selected geometry.
@@ -1003,6 +1034,20 @@ at Z = 0, with the centre of mass over the origin; the design itself does not mo
 - **Elsewhere:** place on face, lay flat, bed face.
 - **For translators:** the face the part stands on while it prints, not the printer's bed.
 
+### Pull
+
+A Form edit that moves points of a Form onto a body, or to a set distance from it, and tells
+whether the Form between the points keeps that distance.
+
+- **In SolidCraft:** `form.prototype.pull` with `body`, `faces`, `vertices`, `points`, `offset`,
+  `direction`, `max_distance` and `clearance`; the `pull` of its reply and of a
+  `form.prototype.tool.preview` reply, whose `clearance` gives the `verdict`.
+- **Don't use:** snap, wrap, project (Flatten and Straighten project points onto a plane or a
+  line).
+- **Elsewhere:** pull, conform, shrink wrap, snap to surface.
+- **For translators:** not Press Pull, which moves faces of a body; this moves the points of one
+  Form onto another body.
+
 ### quantity
 
 What one placement of a component means in a bill of materials: a number of pieces or a length.
@@ -1118,6 +1163,17 @@ sketch. The sketches and slabs are ordinary features in one timeline folder.
 - **For translators:** "section" is a cut through a mesh body that makes sketch geometry, not
   a section plane of Section Analysis, which only changes the view; "slabs" are the solid layers
   extruded between the planes.
+
+### sector
+
+One of the equal turns of a Form with circular symmetry: the part between one partner and the
+next around the axis.
+
+- **In SolidCraft:** `form.prototype.make_circular` `sectors` (2 to 64), keep `sector` with
+  `sector_point`; the symmetry row's **Circular** choice shows the sector count.
+- **Don't use:** segment (a Form's spans), slice, wedge.
+- **Elsewhere:** circular sector, repeat.
+- **For translators:** a geometric sector of a turn, not a business sector.
 
 ### settings profile
 
