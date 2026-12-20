@@ -1665,9 +1665,10 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
 
 /// The radii and picks of #33159 that #33593 left out, on the caps of
 /// [`a_round_builds_at_the_crossing_of_spherical_valleys`]: all eight pieces at r 0.5 and
-/// r 4 meet in one ball on the shared offset centre, five of the issue's six seam picks
-/// (the x = 10 arm and the y = 10 arm's half at x < 10) build, and each arm alone
-/// builds, the two arms adding the same volume by symmetry.
+/// r 4 meet in one ball on the shared offset centre, the issue's partial pick builds (the
+/// whole x = 10 arm and the y = 10 arm's half at x < 10: five edges on the issue's design,
+/// six pieces here, where each arm is split at a meridian), and each arm alone builds, the
+/// two arms adding the same volume by symmetry.
 #[test]
 fn rounds_at_the_crossing_of_spherical_valleys_build_at_other_radii_and_picks() {
     all_fixes();
@@ -1717,12 +1718,15 @@ fn rounds_at_the_crossing_of_spherical_valleys_build_at_other_radii_and_picks() 
         grown_by_radius.push(grown);
     }
 
-    let (_, five) = added(&ARM, &ARM[..2], 1.0);
+    let (_, x_arm_and_left_half) = added(&ARM, &ARM[..2], 1.0);
     let (_, x_arm) = added(&ARM, &[], 1.0);
     let (_, y_arm) = added(&[], &ARM, 1.0);
     let (_, all) = added(&ARM, &ARM, 1.0);
     assert!(rel(x_arm, y_arm) < 1e-9, "{x_arm} against {y_arm}");
-    assert!(x_arm < five && five < all, "{x_arm} < {five} < {all}");
+    assert!(
+        x_arm < x_arm_and_left_half && x_arm_and_left_half < all,
+        "{x_arm} < {x_arm_and_left_half} < {all}"
+    );
     // A larger ball fills more of the valley.
     assert!(
         grown_by_radius[0] < all && all < grown_by_radius[1],
