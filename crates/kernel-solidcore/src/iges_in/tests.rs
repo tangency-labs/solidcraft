@@ -1203,11 +1203,9 @@ fn trim_gap_closed_by_later_unions_is_not_reported_open() {
     assert!(!t.warnings.iter().any(|w| w.contains("trim-loop joins stay open")), "{:?}", t.warnings);
 }
 
-/// A 504 edge's line may run past its vertices: here one runs from x = -1 to 11 between vertices
-/// at 0 and 10. The edge is the part between its vertices, so the 10 mm box still sews into one
-/// closed solid of 10 × 10 × 10 = 1000 mm³, as it did when copies were matched by midpoint.
-#[test]
-fn iges_box_with_an_edge_line_past_its_vertices_imports_closed() {
+/// A 10 mm box written by our IGES export, with the first 504 edge line along x on y = z = 0
+/// (from x = `v[0]` to `v[3]`) rewritten as `edit(v)` gives it.
+fn box_with_edge_line_rewritten(edit: impl Fn(&[f64]) -> String) -> String {
     let good = iges_export_bodies(
         &[ExportBody { name: "B".into(), body: &box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap(), color: None }],
         &StepHeader::default(),
@@ -1239,13 +1237,38 @@ fn iges_box_with_an_edge_line_past_its_vertices_imports_closed() {
                 return l.to_string();
             }
             changed = true;
-            let s = (v[3] - v[0]).signum();
-            let data = format!("110,{:?},0.,0.,{:?},0.,0.;", v[0] - s, v[3] + s);
-            format!("{data:<64}{}", &l[64..])
+            format!("{:<64}{}", edit(&v), &l[64..])
         })
         .collect::<Vec<_>>()
         .join("\n");
     assert!(changed, "no edge line along x on y = z = 0");
+    text
+}
+
+/// A 504 edge's line may run past its vertices: here one runs from x = -1 to 11 between vertices
+/// at 0 and 10. The edge is the part between its vertices, so the 10 mm box still sews into one
+/// closed solid of 10 × 10 × 10 = 1000 mm³, as it did when copies were matched by midpoint.
+#[test]
+fn iges_box_with_an_edge_line_past_its_vertices_imports_closed() {
+    let text = box_with_edge_line_rewritten(|v| {
+        let s = (v[3] - v[0]).signum();
+        format!("110,{:?},0.,0.,{:?},0.,0.;", v[0] - s, v[3] + s)
+    });
+    let imp = iges_import(&text).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(imp.bodies[0].closed && rel(m.volume, 1000.0) < 1e-6, "volume {} {:?}", m.volume, imp.warnings);
+}
+
+/// A 504 edge whose vertices sit just off its curve still imports. The export writes a
+/// resolution of 1e-6 mm, so the reader's tolerance is its floor of 1e-5 mm; here one edge
+/// line is moved 2e-5 mm (twice that) off its vertices in y. Its vertices cannot bound the
+/// curve within tolerance, so the edge keeps the curve's own samples and still sews by its
+/// ends: one closed box. The faces are the planes x, y, z = 0 and 10, untouched, so the
+/// volume stays 10 × 10 × 10 = 1000 mm³.
+#[test]
+fn iges_box_with_a_vertex_just_off_its_edge_curve_imports_closed() {
+    let text = box_with_edge_line_rewritten(|v| format!("110,{:?},0.00002,0.,{:?},0.00002,0.;", v[0], v[3]));
     let imp = iges_import(&text).unwrap();
     assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
     let m = measure(&imp.bodies[0].body).unwrap();

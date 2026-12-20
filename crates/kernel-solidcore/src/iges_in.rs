@@ -2229,13 +2229,15 @@ fn brep_edge(t: &mut Tr, sw: &mut Sewer, list: i64, ndx: i64, xf: &Xf) -> R<(usi
     let mut s = if along { *s } else { s.reversed() };
     let geometry = t.curves.get(&s.curve).ok_or_else(|| "edge curve has no geometry".to_string())?;
     let fractions: Vec<f64> = (0..SAMPLES).map(|k| k as f64 / (SAMPLES - 1) as f64).collect();
-    let samples = solidcore_ops::curve::edge_vertex_samples(&geometry.0, geometry.1, [a, b], t.tol, &fractions)
-        .map_err(|e| format!("edge vertices cannot bound their curve: {e:?}"))?;
-    let points: Vec<V3> = samples.iter().map(|p| p.point).collect();
-    s.pts = points.try_into().map_err(|_| "edge sample count differs".to_string())?;
-    s.q = s.pts[SAMPLES / 4];
-    s.mid = s.pts[SAMPLES / 2];
-    s.q3 = s.pts[3 * SAMPLES / 4];
+    // A vertex just off its curve (beyond the file's tolerance) keeps the curve's own samples,
+    // as a trim gap does: the edge still sews by its ends instead of failing the import.
+    let samples = solidcore_ops::curve::edge_vertex_samples(&geometry.0, geometry.1, [a, b], t.tol, &fractions);
+    if let Some(pts) = samples.ok().and_then(|samples| <[V3; SAMPLES]>::try_from(samples.iter().map(|p| p.point).collect::<Vec<_>>()).ok()) {
+        s.pts = pts;
+        s.q = pts[SAMPLES / 4];
+        s.mid = pts[SAMPLES / 2];
+        s.q3 = pts[3 * SAMPLES / 4];
+    }
     s.a = a;
     s.b = b;
     Ok(sw.edge(&s, t))
