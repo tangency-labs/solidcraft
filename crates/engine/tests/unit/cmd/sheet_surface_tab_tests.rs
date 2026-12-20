@@ -508,6 +508,13 @@ fn a_tab_extending_a_flange_across_a_closed_corner_rip_builds() {
     run(&mut s, "sketch.finish", json!({}));
     refused(&mut s, json!({"sketch": "Inside"}), solidcraft_doc::sheet::TAB_ADDS_NOTHING);
 
+    // Control 3a: carrying Diagonal across the closed-corner rip far enough to overlap End in the
+    // flat pattern (`flat_apart`) is refused as overlapping (`TAB_OVERLAPS`).
+    run(&mut s, "sketch.create", json!({"plane": diag_plane, "name": "OverlapFlat"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-25, 15], "p1": [3, 25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    refused(&mut s, json!({"sketch": "OverlapFlat"}), solidcraft_doc::sheet::TAB_OVERLAPS);
+
     // Main case (#34870): carrying the 45-degree flange across the closed-corner rip edge to x = 0
     // at y = 20..30 (20 mm clear of the bend) builds and adds `width * 10 * 2.5` mm^3, where
     // `width = 2.5 + 0.2 / sqrt(2)` is the exact rip setback from x = 0.
@@ -521,4 +528,64 @@ fn a_tab_extending_a_flange_across_a_closed_corner_rip_builds() {
     assert!((delta - expected_added).abs() < 1e-2, "delta={delta:.6}, expected={expected_added:.6}");
     solidcraft_kernel::check_kept(&s.model.state().body("Body1").unwrap().body).unwrap();
     assert_eq!(flat(&mut s)["outline"].as_array().map(Vec::len), Some(1));
+
+    // Control 3b: now that Diagonal occupies x in [0, 2.64] beneath End's miter, carrying End
+    // across its closed-corner rip into Diagonal's metal in 3D (`clear_folded`, while clear in
+    // the flat) is refused as overlapping (`TAB_OVERLAPS`).
+    let end_plane = json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, -1]});
+    run(&mut s, "sketch.create", json!({"plane": end_plane, "name": "Overlap3D"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-22, 12], "p1": [-5, 22]}));
+    run(&mut s, "sketch.finish", json!({}));
+    refused(&mut s, json!({"sketch": "Overlap3D"}), solidcraft_doc::sheet::TAB_OVERLAPS);
+}
+
+/// Regression control for #34870: with an open corner (two edge flanges separated by a wide corner
+/// gap on a `JointKind::Rip`), a tab carried across the rip far enough to touch the neighbouring
+/// flange in the flat must still be refused as overlapping (`TAB_OVERLAPS`).
+#[test]
+fn a_tab_across_an_open_corner_rip_touching_the_neighbouring_flange_in_the_flat_is_refused() {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "S25Open", "thickness": "2.5 mm", "bend_radius": "2.5 mm", "k_factor": 0.44, "gap": "3 mm", "corner_relief_shape": "round", "corner_relief": "8 mm", "active": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 100]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "flip": true}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[100, 0, 0]], "height": "42.43 mm", "angle": "45 deg", "position": "inside", "flip": true, "name": "Diagonal"}),
+    );
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[0, 50, 0]], "height": "30 mm", "angle": "90 deg", "position": "inside", "flip": true, "name": "End"}),
+    );
+    // Confirm the corner really is an open-corner rip with the 3 mm gap.
+    {
+        let st = s.model.state();
+        let has_open_rip = st.surface_sheets[0].sheet.joints.iter().any(|j| {
+            matches!(
+                j.kind,
+                solidcraft_feature_sheet_metal::JointKind::Rip(solidcraft_feature_sheet_metal::Rip {
+                    lap: solidcraft_feature_sheet_metal::Lap::Miter { gap }
+                        | solidcraft_feature_sheet_metal::Lap::Overlap { gap, .. },
+                    ..
+                }) if gap >= 2.9
+            )
+        });
+        assert!(has_open_rip, "expected an open-corner rip with a 3 mm gap");
+    }
+    let diag_plane =
+        json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, -std::f64::consts::FRAC_1_SQRT_2, -std::f64::consts::FRAC_1_SQRT_2]});
+    // Extending Diagonal across the 3 mm open-corner rip to x = -25 stays clear of End in 3D
+    // (Diagonal runs beneath End's mitered edge), yet overlaps End in the flat pattern: `flat_apart`
+    // must refuse it with `TAB_OVERLAPS`.
+    run(&mut s, "sketch.create", json!({"plane": diag_plane, "name": "OpenOverlapFlat"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-25, 15], "p1": [10, 25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    refused(&mut s, json!({"sketch": "OpenOverlapFlat"}), solidcraft_doc::sheet::TAB_OVERLAPS);
 }
