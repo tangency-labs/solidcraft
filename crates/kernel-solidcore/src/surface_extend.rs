@@ -1253,7 +1253,7 @@ fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
     if !refused {
         return Ok(false);
     }
-    met_crossing(piece, body, tol, &near_edge)
+    met_crossing(piece, body, tol, near_edge)
 }
 
 /// The second read of [`crosses_the_face`]: where the surface of `piece` (its whole surface, as
