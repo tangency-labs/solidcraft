@@ -453,6 +453,8 @@ pub fn link_read_scope(file: &str) -> Option<solidcraft_io::vfs::PathScope> {
 
 /// Only reviewed input readers can access a folder granted for read without write.
 /// A new command defaults to needing both permissions until its file effects are audited.
+/// Even a reader that can also write (a STEP insert's `split_to_files`) never writes there:
+/// its scope holds those folders read-only ([`solidcraft_io::vfs::PathScope::with_read_only`]).
 fn input_only_command(id: &str) -> bool {
     matches!(
         id,
@@ -471,7 +473,8 @@ fn input_only_command(id: &str) -> bool {
     )
 }
 
-/// Whether a plugin changed the design, sketch being edited, pending moves or visibility.
+/// Whether a plugin changed the design, sketch being edited, pending moves, visibility, the
+/// active component or the open drawing.
 fn changed_by(live: &Session, computed: &Session) -> bool {
     !std::sync::Arc::ptr_eq(&live.doc, &computed.doc)
         || live.active_sketch != computed.active_sketch
@@ -480,6 +483,9 @@ fn changed_by(live: &Session, computed: &Session) -> bool {
         || computed.edit_start_sequence != 0
         || live.pending_moves != computed.pending_moves
         || live.visibility != computed.visibility
+        || live.active_component != computed.active_component
+        || live.active_occurrence_path != computed.active_occurrence_path
+        || live.open_drawing != computed.open_drawing
 }
 
 /// The first feature of `after` that fails and did not fail the same way in `before`, or that the
@@ -1179,6 +1185,23 @@ fn storage_error(call: &str, error: crate::EngineError) -> HostError {
     }
 }
 
+/// A command's error as the plugin that ran it gets it (#25682). A refusal of the plugin's
+/// authority (the app's command check, a path outside its folders) is `permission_denied` and
+/// cancellation is `cancelled`: both end the run. Anything else is the command's own answer,
+/// `command_failed`: the command left the design as it was, and the plugin may go on.
+fn command_error(command: &str, error: EngineError, refused_path: bool) -> HostError {
+    // A refusal the host already typed (another plugin's data it may not read) stays as it is.
+    if let Some(host) = error.host_error().filter(|host| !matches!(host, HostError::CommandFailed { .. })) {
+        return host.clone();
+    }
+    match error {
+        EngineError::Refused { reason, .. } => HostError::PermissionDenied { permission: format!("command {command}: {reason}") },
+        EngineError::Cancelled(_) => HostError::Cancelled,
+        error if refused_path => HostError::PermissionDenied { permission: format!("command {command}: {error}") },
+        error => HostError::CommandFailed { command: command.into(), reason: error.to_string() },
+    }
+}
+
 /// The commands an importer may run on its own design to check it: they read the model, and
 /// `timeline.roll_to` moves only that private session's marker.
 pub const EVALUATE_COMMANDS: &[&str] = &["document.inspect", "inspect.measure", "model.edges", "model.faces", "timeline.roll_to"];
@@ -1226,7 +1249,11 @@ impl PluginHost for SolidCraftHost {
             return Err(HostError::PermissionDenied { permission: format!("evaluate: {command} is not one of {}", EVALUATE_COMMANDS.join(", ")) });
         }
         let s = self.evaluation.as_mut().ok_or_else(|| HostError::InvalidInput { field: "evaluate".into(), reason: "no design is open".into() })?;
-        Ok(solidcraft_io::vfs::scoped(Some(Default::default()), || s.execute(command, args)).unwrap_or_else(|e| json!({"error": e.to_string()})))
+        Ok(solidcraft_io::vfs::scoped(Some(Default::default()), || {
+            let _frame = crate::frames::host_call();
+            s.execute(command, args)
+        })
+        .unwrap_or_else(|e| json!({"error": e.to_string()})))
     }
     fn evaluate_close(&mut self) {
         self.evaluation = None;
@@ -1304,10 +1331,14 @@ impl PluginHost for SolidCraftHost {
                     .map(|g| (g.name.as_str(), g.folder.as_path()))
                     .collect();
                 let resolved = resolve_grant_paths(params, &named).map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
-                let folders = folders.iter().cloned();
+                // An input reader reaches folders granted for reading only, but never writes in
+                // them, whatever its parameters ask (a STEP insert's `split_to_files`): every file
+                // write, new folder and removal there is refused by the scope itself.
+                let read_only: Vec<PathBuf> = folders.iter().filter(|f| !self.file_folders.contains(f)).cloned().collect();
+                let own = solidcraft_io::vfs::PathScope::new(folders.iter().cloned()).without_hidden().with_read_only(read_only);
                 let scope = match solidcraft_io::vfs::current_scope() {
-                    Some(caller) => solidcraft_io::vfs::PathScope::new(folders).without_hidden().intersect(&caller),
-                    None => solidcraft_io::vfs::PathScope::new(folders).without_hidden(),
+                    Some(caller) => own.intersect(&caller),
+                    None => own,
                 };
                 (scope, Some(resolved))
             }
@@ -1326,11 +1357,28 @@ impl PluginHost for SolidCraftHost {
         // Even implicit font and linked-design reads have no authority from a command grant.
         let ui_caller = s.plugin_state.ui_caller.clone();
         let link_scope = scope.clone();
-        let reply = solidcraft_io::vfs::scoped(Some(scope), || s.execute(name, params));
+        let refused_paths = solidcraft_io::vfs::refused_paths();
+        let reply = solidcraft_io::vfs::scoped(Some(scope), || {
+            let _frame = crate::frames::host_call();
+            s.execute(name, params)
+        });
         // Replacing the design clears ambient callers. This component still owns its
         // active transaction and may populate its panels for the newly opened design.
         s.plugin_state.ui_caller = ui_caller;
-        let reply = reply.map_err(|e| HostError::CommandFailed { command: name.into(), reason: e.to_string() })?;
+        let refused_path = solidcraft_io::vfs::refused_paths() != refused_paths;
+        if reply.is_err() {
+            // A failed command restores the session as it was once its edit started. A sketch
+            // closed by that start (`sketch.edit` closes the open one first) stays closed; one the
+            // command closed itself is open again, so that exit is dropped.
+            let open = s.active_sketch;
+            s.sketch_finish_events
+                .retain(|event| event.sequence <= finish_sequence || event.domain != crate::SketchDomain::Model || Some(event.sketch) != open);
+        }
+        // The plugin goes on after a command's own error, so the exits stay with the run.
+        for event in s.sketch_finish_events.iter().filter(|event| event.sequence > finish_sequence && event.domain == crate::SketchDomain::Model) {
+            self.sketch_exits.push(Some(event.sketch));
+        }
+        let reply = reply.map_err(|e| command_error(name, e, refused_path))?;
         // A linked design the plugin brought in (any link its file or design command added or
         // pointed elsewhere, those of a design it opened too) is read again later, by the app,
         // within the folders the plugin could read then (`link_read_scope`).
@@ -1342,9 +1390,6 @@ impl PluginHost for SolidCraftHost {
             }
         }
         let camera_after = s.camera;
-        for event in s.sketch_finish_events.iter().filter(|event| event.sequence > finish_sequence && event.domain == crate::SketchDomain::Model) {
-            self.sketch_exits.push(Some(event.sketch));
-        }
         if matches!(name, "sketch.finish" | "sketch.cancel") {
             self.sketch_exits.push(reply.get("sketch").and_then(Value::as_u64));
         }

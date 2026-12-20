@@ -22,7 +22,8 @@ use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::face_closest_point_in_shape;
 use solidcore::query::brep::{BrepQuery, LiveBrepObjects};
 use solidcore::query::continuity::{
-    continuity_along, continuity_over, edge_comb, iso_comb, ContinuityStation, CurvatureAt,
+    closed_seam_along, continuity_along, continuity_over, edge_comb, iso_comb, ContinuityStation,
+    CurvatureAt,
 };
 use solidcore::query::tangent_edge::{tangent_all_along, Tangency};
 use solidcore::topology::edgeuse::p1 as eu1;
@@ -263,6 +264,40 @@ fn report(
         worst,
         stations: out,
     })
+}
+
+/// The seam of a closed face's surface `surface` (clamped, closed in `closes`), which no pair of
+/// face uses reaches: `stations` measures along it between the surface's two halves (the
+/// kernel's [`closed_seam_along`]), judged against `tolerances` as [`Body::continuity_report`]
+/// judges an edge between two faces and reported as record edge `edge`; `None` where no station
+/// measured. Its G1 verdict is [`G1AllAlong::NotDecided`]: the kernel proves edges between face
+/// uses only.
+///
+/// # Errors
+/// [`Error::Argument`] for a station count outside [`MIN_STATIONS`]..=[`MAX_STATIONS`] or a
+/// tolerance that is negative or not finite; the kernel's error.
+pub(crate) fn closed_seam_report(
+    surface: &solidcore::nurbs::srf_basic::Surface,
+    closes: solidcore::nurbs::srf_basic::Direction,
+    edge: usize,
+    stations: usize,
+    tolerances: ContinuityTolerances,
+) -> Result<Option<SeamReport>> {
+    let tol = tolerances.by_order();
+    if !(MIN_STATIONS..=MAX_STATIONS).contains(&stations)
+        || !tol.iter().all(|t| t.is_finite() && *t >= 0.0)
+    {
+        return Err(Error::Argument);
+    }
+    let measured = run_on("continuity::closed_seam", &[], |k| {
+        closed_seam_along(k, surface, closes, stations).map(Ok::<_, Error>)
+    })??;
+    Ok(report(
+        edge,
+        measured,
+        tol,
+        G1AllAlong::NotDecided("a face's own seam".into()),
+    ))
 }
 
 impl Body {
