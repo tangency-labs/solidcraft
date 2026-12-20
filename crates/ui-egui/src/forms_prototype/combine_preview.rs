@@ -487,7 +487,7 @@ mod tests {
         assert!(h.app.session.forms_prototype.is_none(), "Finish closes Form mode");
         let frustum = PI * 20.0 * (100.0 + 150.0 + 225.0) / 3.0;
         assert!((volume("Can", &h.app) - frustum).abs() <= 1e-6 * frustum, "{}", volume("Can", &h.app));
-        let world = doc::world_state(&h.app.session.doc, h.app.session.model.state()).unwrap();
+        let world = doc::world_state(&h.app.session.doc, &h.app.session.model.state()).unwrap();
         let finished = world.body("Can").unwrap().mesh();
         assert_eq!(finished.triangles, shown.triangles, "the preview's triangles are Finish's");
         assert_eq!(finished.positions.len(), shown.positions.len());
