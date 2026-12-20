@@ -2338,15 +2338,15 @@ fn try_split_hairpin(
             if (snap_to.is_some() && !snap) || (snap_to.is_none() && tried_as_found) {
                 continue;
             }
-            let (reend, certified) = if let Some(p) = snap_to {
+            let reend = if let Some(p) = snap_to {
                 match plan_reend(k, b, v_mid, None, p, &[]) {
-                    Ok(Some(plans)) => (Some((p, plans)), None),
+                    Ok(Some(plans)) => Some((p, plans)),
                     Err(e) if e.is_cancelled() => return Err(e),
                     _ => continue,
                 }
             } else {
                 match coincident_edges::certify_split_hairpin(k, b, face, &sides) {
-                    Ok(Some(plan)) => (None, Some(plan)),
+                    Ok(Some(_)) => None,
                     Err(e) if e.is_cancelled() => return Err(e),
                     _ => continue,
                 }
@@ -2354,16 +2354,13 @@ fn try_split_hairpin(
             let mut bound_out = 0.0_f64;
             let mut collapsed_bound_out: Option<f64> = None;
             let ok = try_with_rollback_env(k, b, env, long_tol, max_v_tol, &watch, |k, b, env| {
-                let plan = if let Some((p, plans)) = reend {
+                if let Some((p, plans)) = reend {
                     apply_reend(k, b, env, v_mid, None, p, plans)?;
-                    let Some(plan) = coincident_edges::certify_split_hairpin(k, b, face, &sides)?
-                    else {
-                        return Ok(false);
-                    };
-                    plan
-                } else if let Some(plan) = certified {
-                    plan
-                } else {
+                }
+                // The early check only rejects candidates. Never carry a
+                // split parameter across local validation or a vertex move.
+                let Some(plan) = coincident_edges::certify_split_hairpin(k, b, face, &sides)?
+                else {
                     return Ok(false);
                 };
                 let Ok(d) = coincident_edges::apply_split_hairpin(k, b, env, face, loop_id, plan)?
