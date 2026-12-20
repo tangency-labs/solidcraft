@@ -1504,7 +1504,8 @@ pub struct SolveApp {
     pub(crate) pen_offer: pen_offer::State,
     /// The one-time question to make a smooth-scrolling mouse wheel zoom (`wheel_hint`).
     pub wheel_hint: wheel_hint::State,
-    pub file_load: file_load::FileLoad,
+    /// Boxed to keep about 48 KiB of file-load state off the iPad's limited startup stack.
+    pub file_load: Box<file_load::FileLoad>,
     /// An opened design's bodies still being meshed, off the UI thread.
     pub(crate) open_meshing: Option<open_meshing::Meshing>,
     /// A design is being put in the window and will be meshed after it: framing it uses outlines.
@@ -1870,7 +1871,7 @@ impl SolveApp {
             space_mouse: Default::default(),
             pen_offer: Default::default(),
             wheel_hint: Default::default(),
-            file_load: file_load::FileLoad::default(),
+            file_load: Default::default(),
             open_meshing: None,
             open_meshing_next: false,
             frame_watch: Default::default(),
