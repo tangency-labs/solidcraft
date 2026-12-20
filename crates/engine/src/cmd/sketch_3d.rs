@@ -1705,7 +1705,20 @@ fn edit_drawn(
 ) -> Result<(usize, Value)> {
     edit(s, p, cmd, false, |sk, _| {
         let mut moves = Vec::new();
+        let mut exact = 0;
         for (wire, index) in picks {
+            // A whole exact curve (a circle taken off the plane) is carried rigidly and stays exact.
+            if let Some(w) =
+                sk.wire_index(wire).and_then(|w| sk.wires.get_mut(w)).filter(|w| w.fit.is_empty() && !w.exact.is_empty() && w.link.is_none())
+            {
+                if index.is_some() {
+                    return Err(bad(cmd, format!("`{wire}` is an exact curve: move the whole curve")));
+                }
+                let space = w.space;
+                carry_exact(w, cmd, |q| transform(space, q))?;
+                exact += 1;
+                continue;
+            }
             let drawn = sk
                 .wire_index(wire)
                 .and_then(|w| sk.wires.get(w))
@@ -1720,7 +1733,7 @@ fn edit_drawn(
                 which.into_iter().filter_map(|i| drawn.fit.get(i).map(|q| (i, *q))).map(|(i, q)| (i, transform(drawn.space, q))).collect();
             moves.extend(moved.into_iter().map(|(i, to)| (wire.clone(), i, to)));
         }
-        let moved = move_drawn_points_checked(sk, cmd, &moves)?;
+        let moved = move_drawn_points_checked(sk, cmd, &moves)? + exact;
         if factor != 1.0 {
             for (id, _) in picks {
                 if let Some(w) = sk.wires.iter_mut().find(|w| w.id == *id) {
@@ -1730,6 +1743,17 @@ fn edit_drawn(
         }
         Ok(moved)
     })
+}
+
+/// Carries the exact wire `w` (no fit points) by the rigid motion `point`, whose linear part moves
+/// its directions, so a circle stays one exact circle.
+pub(super) fn carry_exact(w: &mut solidcraft_sketch::Wire, cmd: &str, point: impl Fn(Vec3) -> Vec3) -> Result<()> {
+    let origin = point(Vec3::ZERO);
+    w.map(&point, |v| point(v) - origin);
+    if w.exact.is_empty() {
+        return Err(bad(cmd, format!("`{}` cannot be moved: its exact curve cannot be carried", w.id)));
+    }
+    Ok(())
 }
 
 /// Apply simultaneous fit/control point moves with the same constraints as sketch Move/Copy.

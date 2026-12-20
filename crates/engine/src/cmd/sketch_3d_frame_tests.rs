@@ -1760,6 +1760,60 @@ fn move_z_takes_a_circle_off_the_plane_as_one_exact_circle() {
     check(&mut reopened);
 }
 
+/// #35496: a circle off the plane, by `z` or by world Move (`spatial`), takes the ordinary Move
+/// and Copy (`translate`, `angle`, `z`) and stays one exact circle. A drawn point pick on it and
+/// a linked 3D curve are still refused.
+#[test]
+fn an_exact_circle_off_the_plane_takes_ordinary_move_and_copy() {
+    for spatial in [false, true] {
+        let (mut s, sketch) = plane_3d_sketch();
+        run(&mut s, "sketch.circle.center", json!({"center":[10,0],"radius":5}));
+        let lift = if spatial { json!({"entities":["c1"],"spatial":{"translate":[0,0,10]}}) } else { json!({"entities":["c1"],"z":10}) };
+        run(&mut s, "sketch.move", lift);
+        let circle_at = |s: &Session, id: &str, centre: Vec3| {
+            let (c, x, y, radius) = exact_circle(s, sketch, id);
+            near(c, centre);
+            assert!((radius - 5.0).abs() < 1e-9, "{spatial}: {radius}");
+            assert!(x.z.abs() < 1e-12 && y.z.abs() < 1e-12, "{spatial}: the plane stays parallel: {x:?} {y:?}");
+        };
+        let closed = |s: &mut Session| {
+            let info = run(s, "sketch.inspect", json!({"sketch": sketch}));
+            info["profiles_3d"].as_array().unwrap().len()
+        };
+        circle_at(&s, "c1", Vec3::new(10.0, 0.0, 10.0));
+        run(&mut s, "sketch.move", json!({"entities":["c1"],"translate":[1,0]}));
+        circle_at(&s, "c1", Vec3::new(11.0, 0.0, 10.0));
+        assert_eq!(s.doc.sketch(sketch).unwrap().wires.len(), 1);
+        assert_eq!(closed(&mut s), 1, "{spatial}");
+        run(&mut s, "sketch.move", json!({"entities":["c1"],"angle":90}));
+        circle_at(&s, "c1", Vec3::new(0.0, 11.0, 10.0));
+        run(&mut s, "sketch.move", json!({"entities":["c1"],"z":5}));
+        circle_at(&s, "c1", Vec3::new(0.0, 11.0, 15.0));
+        assert_eq!(closed(&mut s), 1, "{spatial}");
+        run(&mut s, "sketch.move", json!({"entities":["c1"],"translate":[0,20],"copy":true}));
+        circle_at(&s, "c1", Vec3::new(0.0, 11.0, 15.0));
+        let sk = s.doc.sketch(sketch).unwrap().clone();
+        assert_eq!(sk.wires.len(), 2, "{spatial}: {:?}", sk.wires);
+        let copy = sk.wires[1].id.clone();
+        assert_ne!(copy, "c1");
+        circle_at(&s, &copy, Vec3::new(0.0, 31.0, 15.0));
+        sk.validate_wires().unwrap();
+        assert_eq!(closed(&mut s), 2, "{spatial}");
+        // A drawn point of an exact circle has no meaning; a linked 3D curve stays put.
+        let e = s.execute("sketch.move", &json!({"entities":["c1@0"],"translate":[1,0]})).unwrap_err().to_string();
+        assert!(e.contains("exact curve"), "{e}");
+        let mut linked = sk.wires[0].clone();
+        linked.id = "ref".into();
+        linked.link = Some("e1".into());
+        s.doc_mut().sketch_mut(sketch).unwrap().wires.push(linked);
+        let before = s.doc.to_json();
+        for copy in [false, true] {
+            assert!(s.execute("sketch.move", &json!({"entities":["ref"],"translate":[1,0],"copy":copy})).is_err(), "{spatial} {copy}");
+            assert_eq!(s.doc.to_json(), before);
+        }
+    }
+}
+
 /// `z` lifts an arc too (#24977): it becomes an exact drawn 3D arc through its start, middle
 /// and end, that far off the plane, and its centre point goes. One undo puts the arc back.
 #[test]
