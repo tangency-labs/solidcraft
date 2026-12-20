@@ -95,6 +95,10 @@ fn an_svg_sheet_format_becomes_a_template() {
         let why = s.execute(id, &p).unwrap_err().to_string();
         assert!(why.contains("part of its sheet's format"), "{id}: {why}");
     }
+    // A drag on the sheet goes through drawing.object.move: the format note stays and says why.
+    let stayed = run(&mut s, "drawing.object.move", json!({"objects": [job], "by_mm": [5, 5]}));
+    assert_eq!(stayed["moved"], json!([]), "{stayed}");
+    assert!(stayed["not_moved"][0]["why"].as_str().unwrap().contains("part of its sheet's format"), "{stayed}");
     // Its sheet exports with the format drawn.
     let svg = run(&mut s, "drawing.export", json!({"sheet": "Sheet 1"}));
     assert!(svg["svg"].as_str().is_some_and(|t| t.contains("<path")), "{svg}");
