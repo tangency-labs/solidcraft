@@ -5485,6 +5485,57 @@ fn update_links_keeps_references_off_the_body_that_took_a_deleted_bodys_number()
     }
 }
 
+/// A STEP or IGES file given to Insert Design is not read as a design, whose reader answered
+/// only "HDR resource admission: expected value at line 1 column 1": the refusal names
+/// file.insert_step, which inserts it, and leaves the design as it was. A file of another kind
+/// keeps its own refusal, and `reuse` still places one more occurrence of the link
+/// file.insert_step keeps to a STEP file.
+#[test]
+fn insert_design_refuses_a_step_file_and_names_file_insert_step() {
+    let dir = folder("insert-design-step");
+    let mut part = Session::default();
+    run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": 5, "corner": [0, 0, 0]}));
+    let step = dir.join("bracket.step");
+    run(&mut part, "file.export", json!({"path": step}));
+    let bytes = std::fs::read(&step).unwrap();
+    for name in ["bracket.stp", "bracket.igs"] {
+        std::fs::write(dir.join(name), &bytes).unwrap();
+    }
+    std::fs::write(dir.join("bracket.dat"), &bytes).unwrap();
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0]}));
+    let undo = s.undo.len();
+    let components = s.doc.components.len();
+    for (name, kind) in [("bracket.step", "a STEP file"), ("bracket.stp", "a STEP file"), ("bracket.igs", "an IGES file")] {
+        let path = dir.join(name);
+        let refused = s.execute("component.insert_design", &json!({"path": path, "translate": [0, 40, 0]})).unwrap_err().to_string();
+        assert!(refused.contains(&format!("{name} is {kind}")), "{name}: {refused}");
+        assert!(refused.contains("file.insert_step"), "{name}: {refused}");
+        assert!(!refused.contains("HDR"), "{name}: {refused}");
+        assert_eq!((s.undo.len(), s.doc.components.len(), s.doc.links.len()), (undo, components, 0), "{name}: nothing changed");
+    }
+    // Another kind of file keeps the refusal it had: it is no CAD file file.insert_step reads.
+    let other = s.execute("component.insert_design", &json!({"path": dir.join("bracket.dat")})).unwrap_err().to_string();
+    assert!(!other.contains("file.insert_step"), "{other}");
+    assert_eq!(s.undo.len(), undo);
+
+    // The command the refusal names inserts the same file, and Insert Design reuses its link.
+    let inserted = run(&mut s, "file.insert_step", json!({"path": step}));
+    let component = inserted["component"].as_u64().unwrap();
+    assert_eq!(s.doc.links.len(), 1, "file.insert_step keeps a link to the STEP file");
+    let reused = run(&mut s, "component.insert_design", json!({"path": step, "reuse": true, "translate": [0, 40, 0]}));
+    assert_eq!(reused["component"].as_u64(), Some(component), "{reused}");
+    assert!(reused["occurrence"].as_u64().is_some(), "{reused}");
+    // Without a link to reuse, the STEP file is refused as above.
+    let stp = s.execute("component.insert_design", &json!({"path": dir.join("bracket.stp"), "reuse": true})).unwrap_err().to_string();
+    assert!(stp.contains("file.insert_step"), "{stp}");
+    let with_cfg = s.execute("component.insert_design", &json!({"path": step, "reuse": true, "configuration": "Default"})).unwrap_err().to_string();
+    assert!(with_cfg.contains("file.insert_step"), "{with_cfg}");
+    assert!(!with_cfg.contains("HDR"), "{with_cfg}");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 fn body_volume(s: &Session, name: &str) -> f64 {
     let state = s.model.state();
     let body = state.body(name).unwrap_or_else(|| panic!("missing body `{name}`"));

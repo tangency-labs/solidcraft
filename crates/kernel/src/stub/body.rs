@@ -1449,6 +1449,26 @@ impl Body {
         refused("open stretches")
     }
 
+    /// Exact plane sections labelled by record face.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no faces of its own.
+    pub fn plane_sections(&self, _plane: &Plane) -> Result<Vec<(usize, solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
+        refused("plane sections")
+    }
+
+    /// Exact plane sections of the listed record faces only.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no faces of its own.
+    pub fn selected_plane_sections(
+        &self,
+        _plane: &Plane,
+        _faces: &[usize],
+    ) -> Result<Vec<(usize, solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
+        refused("plane sections")
+    }
+
     /// The nearest points of face `face` of this body and face `other_face` of `other` held to
     /// the plane through `origin` square to `along`, and their distance.
     ///

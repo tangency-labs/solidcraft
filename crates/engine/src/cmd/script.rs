@@ -48,7 +48,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          features would not keep their ids; a linked design whose import feature is suppressed, missing or changed, or would not keep its id; a reference to an item the \
          design does not have. Also listed in omitted, having no step: drawings, notes, model annotations, welds, \
          named selections, spur gear settings, collision shapes, edge display of bodies, construction plane sizes, \
-         the design's Front and Top, plugin data, render settings",
+         the design's Front and Top, plugin data, render settings, bend notes, plugin screens, the materials imported files gave their bodies",
     ),
 ];
 
@@ -487,6 +487,9 @@ fn timeline_steps(
         (doc.view_frame.is_none(), "the design's Front and Top"),
         (doc.plugin_data.is_empty(), "plugin data"),
         (doc.render.is_empty(), "render settings"),
+        (doc.bend_notes.is_empty(), "bend notes (sheet.bend_notes.add)"),
+        (doc.plugin_screens.is_empty(), "live-canvas plugin screens (plugin.screen)"),
+        (doc.file_materials.is_empty(), "materials the imported files gave their bodies"),
     ] {
         if !empty {
             omitted.push(what.to_string());
