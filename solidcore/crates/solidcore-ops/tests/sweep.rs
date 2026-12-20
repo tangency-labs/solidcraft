@@ -3568,6 +3568,71 @@ fn a_drafted_notch_that_splits_the_section_extrudes_to_both_parts() {
     }
 }
 
+/// #33901 review: the 20 x 4 rectangle with the same V notch at x = 5 and at x = 15, drafted
+/// as above. Both tips reach the base at the same height s = 1 / (1 + sqrt 10), so the
+/// section splits twice there, into three parts: after the first split the other tip is on
+/// a stretch of the base already, at the height the search starts from. Below s the
+/// profile's A = 80 - 2 * 3 = 74, P = 44 + 4 sqrt 10 and K = 4 + 4 (sqrt 10 - 1) / 3 - 2 * 3
+/// (four right corners, four notch tops, two reflex tips). Above it the outer parts are the
+/// single notch's trapezoid, and the middle one is a trapezoid of the same height 4 - 2 s
+/// with its base 10 at the split points and its top `2 x_top` between the two notches' sides,
+/// with `P = 10 + 2 x_top + 2 (4 - 2 s) sqrt 10 / 3` and K = 4 sqrt 10 / 3 (two corners of each
+/// kind of the outer parts' slanted side). Before, the second tip was skipped and its walls
+/// ran on through the base: two parts, one crossing itself. Fourteen faces: the bottom, the
+/// three tops and the ten walls.
+#[test]
+fn two_equal_drafted_notches_split_the_section_into_three_parts() {
+    rig_fixes();
+    let r10 = 10f64.sqrt();
+    let s = 1.0 / (1.0 + r10);
+    let piece = |a: f64, per: f64, k: f64, h: f64| a * h - per * h * h / 2.0 + k * h * h * h / 3.0;
+    let below = piece(
+        74.0,
+        44.0 + 4.0 * r10,
+        4.0 + 4.0 * (r10 - 1.0) / 3.0 - 6.0,
+        s,
+    );
+    let height = 4.0 - 2.0 * s;
+    let x_top = (12.0 + s - r10 * s) / 3.0;
+    let outer_area = height * ((5.0 - s) + (x_top - s)) / 2.0;
+    let outer_per = (5.0 - s) + height + (x_top - s) + height * r10 / 3.0;
+    let outer = piece(outer_area, outer_per, 2.0 + 2.0 * r10 / 3.0, 1.0 - s);
+    let middle_area = height * (10.0 + 2.0 * x_top) / 2.0;
+    let middle_per = 10.0 + 2.0 * x_top + 2.0 * height * r10 / 3.0;
+    let middle = piece(middle_area, middle_per, 4.0 * r10 / 3.0, 1.0 - s);
+    let want = below + 2.0 * outer + middle;
+    let pts = [
+        [0.0, 0.0, 0.0],
+        [20.0, 0.0, 0.0],
+        [20.0, 4.0, 0.0],
+        [16.0, 4.0, 0.0],
+        [15.0, 1.0, 0.0],
+        [14.0, 4.0, 0.0],
+        [6.0, 4.0, 0.0],
+        [5.0, 1.0, 0.0],
+        [4.0, 4.0, 0.0],
+        [0.0, 4.0, 0.0],
+    ];
+    let mut reversed = pts;
+    reversed.reverse();
+    for (label, profile) in [("ccw", polygon(&pts)), ("cw", polygon(&reversed))] {
+        let body = extrude(
+            &profile,
+            Z,
+            1.0,
+            45f64.to_radians(),
+            DraftCorner::Curvature,
+            true,
+        )
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let report = body.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {}", report.text);
+        let v = body.volume(1e-10).unwrap();
+        assert!((v - want).abs() <= 1e-9 * want, "{label}: {v} vs {want}");
+        assert_eq!(body.counts().unwrap()[0], 14, "{label}");
+    }
+}
+
 /// A profile whose cubic Bézier turns sharply at its end (#22184), extruded 10 mm: a closed
 /// solid of the profile's area times 10. By Green's theorem the area is 1559.6287689399
 /// mm^2 (the Bézier's part of the integral exactly, by five-point Gauss on its degree-5

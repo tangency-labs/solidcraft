@@ -1787,9 +1787,14 @@ const LOOP_OPEN: &str = "following the section's stretches from one, each to the
 /// for one). Its signed area: the chords' (the shoelace sum) and each arc's segment beyond
 /// its chord, `r^2 (t - sin t) / 2` for its angle `t`, on the side its axis turns.
 fn profile_winding(walls: &[Wall], n: Vec3) -> f64 {
+    // (the chords' cross products taken about the first point, a fan: the same sum, without
+    // the cancellation of coordinates far from the origin)
+    let Some(o) = walls.first().map(|w| w.start) else {
+        return 0.0;
+    };
     let mut area = 0.0;
     for w in walls {
-        area += 0.5 * n.dot(w.start.cross(w.end));
+        area += 0.5 * n.dot((w.start - o).cross(w.end - o));
         if w.arc {
             let t = w.end_ang - w.start_ang;
             let turn = if w.axis.dot(n) >= 0.0 { 1.0 } else { -1.0 };
@@ -1902,7 +1907,34 @@ fn split_event(
             let Some(g0) = side(from)? else {
                 continue;
             };
+            // within the stretch's extent at `f`: between its crossings with the stretches
+            // beside it
+            let inside = |f: f64, point: Point3| -> Result<bool> {
+                let (Some(xa), Some(xb)) = (
+                    sections.at(at(&sections.ins, s)?, f)?,
+                    sections.at(at(&sections.outs, s)?, f)?,
+                ) else {
+                    return Ok(false);
+                };
+                let (p, d, _) = section(wall, f);
+                let (ta, tb, t) = ((xa - p).dot(d), (xb - p).dot(d), (point - p).dot(d));
+                Ok(t > ta + tol && t < tb - tol)
+            };
             if !(g0.abs() > tol) {
+                // (#33901 review) a corner already on the stretch where the search starts,
+                // above the profile: a contact at the height of the event just taken (two
+                // equal notches reach the base together, and the first split leaves the
+                // other's tip on a stretch of the base). It splits there too. The corner
+                // just split is not found again: its walls now cross the stretch's two parts
+                // at convex corners.
+                if from > 0.0 && inside(from, q0)? && best.is_none_or(|b| from < b.f) {
+                    best = Some(Split {
+                        f: from,
+                        corner: c,
+                        hit: s,
+                        point: q0,
+                    });
+                }
                 continue;
             }
             let top = best.map_or(below, |b| b.f);
@@ -1951,16 +1983,7 @@ fn split_event(
             let Some(point) = sections.at(corner, f)? else {
                 continue;
             };
-            // within the stretch's extent: between its crossings with the stretches beside it
-            let (Some(xa), Some(xb)) = (
-                sections.at(at(&sections.ins, s)?, f)?,
-                sections.at(at(&sections.outs, s)?, f)?,
-            ) else {
-                continue;
-            };
-            let (p, d, _) = section(wall, f);
-            let (ta, tb, t) = ((xa - p).dot(d), (xb - p).dot(d), (point - p).dot(d));
-            if !(t > ta + tol && t < tb - tol) {
+            if !inside(f, point)? {
                 continue;
             }
             if best.is_none_or(|b| f < b.f) {
@@ -2596,10 +2619,17 @@ fn walls_closing_at_apexes(
                 let mut order = Vec::new();
                 let mut used = vec![false; steps.len()];
                 for _ in 0..steps.len() {
-                    let Some((j, (step, _, to))) =
-                        steps.iter().enumerate().find(|(j, (_, from, _))| {
+                    // the nearest unused step on from here (not the first listed: an end seam
+                    // and a start seam may both start near the split's point)
+                    let Some((j, (step, _, to))) = steps
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, (_, from, _))| {
                             !used.get(*j).copied().unwrap_or(true)
                                 && from.distance(here) <= 10.0 * tol
+                        })
+                        .min_by(|(_, (_, a, _)), (_, (_, b, _))| {
+                            a.distance(here).total_cmp(&b.distance(here))
                         })
                     else {
                         return Ok(refuse(TaperCornerRefusal::WallCloses, here - h));
