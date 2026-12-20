@@ -6428,6 +6428,18 @@ fn pattern_rect(s: &mut Session, p: &Value) -> Result<Value> {
     pattern::run(s, p, false)
 }
 
+/// Why Move, Transform or Scale cannot take a point the sketch holds: a fixed point stays where
+/// it is; a projected one follows its source, so the refusal names the way out, changing the
+/// source or Break Link (#35219).
+fn held_point_refusal(x: &solidcraft_sketch::SPoint, cmd: &str) -> crate::EngineError {
+    let id = &x.id;
+    if x.link.is_some() {
+        bad(cmd, format!("point `{id}` is projected and follows its source: change the source, or use Break Link on it first"))
+    } else {
+        bad(cmd, format!("point `{id}` is fixed and cannot move"))
+    }
+}
+
 /// Move the points of the entities (in place) through `f`; circle radii scale by `k`.
 fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) -> Vec2, k: f64, cmd: &str) -> Result<()> {
     let mut pts = involved_points(sk, cs, ps);
@@ -6436,11 +6448,8 @@ fn transform_in_place(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Ve
     // two it is, so the user knows what to move instead (#16164). One the transform takes onto
     // itself, as a turn or scale about the origin takes the origin, is left where it is (#24823).
     let held = |x: &solidcraft_sketch::SPoint| x.fixed || x.link.is_some();
-    if let Some((id, reason)) = pts.iter().find_map(|q| {
-        let x = sk.points.get(*q)?;
-        (held(x) && (f(x.pos) - x.pos).len() > TOL).then(|| (x.id.as_str(), if x.link.is_some() { "projected" } else { "fixed" }))
-    }) {
-        return Err(bad(cmd, format!("point `{id}` is {reason} and cannot move")));
+    if let Some(x) = pts.iter().find_map(|q| sk.points.get(*q).filter(|&x| held(x) && (f(x.pos) - x.pos).len() > TOL)) {
+        return Err(held_point_refusal(x, cmd));
     }
     pts.retain(|q| sk.points.get(*q).is_some_and(|x| !held(x)));
     // A point the origin holds goes where the move takes it: the coincidence that held it
@@ -7040,8 +7049,7 @@ fn stretched_ellipse_axes(
                 && (x.fixed || x.link.is_some())
                 && x.pos.dist(to) > TOL
             {
-                let reason = if x.link.is_some() { "projected" } else { "fixed" };
-                return Err(bad(cmd, format!("point `{}` is {reason} and cannot move", x.id)));
+                return Err(held_point_refusal(x, cmd));
             }
         }
         out.push((i, minor.len(), at));
