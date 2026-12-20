@@ -118,8 +118,14 @@ pub(super) fn add_geometry(sk: &mut Sketch, geom: &[Geom2], f: &dyn Fn(Vec2) -> 
 }
 
 /// The shapes of a drawing that made no curve, by kind (a point and a text are not curves, so
-/// they are not counted).
-type Dropped = std::collections::BTreeMap<&'static str, usize>;
+/// they are not counted): `empty` ones had no length or size to draw, `refused` ones were shaped
+/// well but the sketch would not take them (a radius or extent beyond its range, or no room left
+/// for curves).
+#[derive(Default)]
+struct Dropped {
+    empty: std::collections::BTreeMap<&'static str, usize>,
+    refused: std::collections::BTreeMap<&'static str, usize>,
+}
 
 /// [`add_geometry`], also counting the shapes that made no curve: a line, arc or conic whose ends
 /// came to one point, a circle or ellipse with no size, a spline with fewer than two distinct points.
@@ -152,7 +158,7 @@ pub(super) fn add_geometry_counting(
     };
     let mut curves = Vec::new();
     let mut texts = Vec::new();
-    let mut dropped = Dropped::new();
+    let mut dropped = Dropped::default();
     for g in geom {
         let made = match g {
             Geom2::Point(p) => {
@@ -284,9 +290,19 @@ pub(super) fn add_geometry_counting(
                 None
             }
         };
-        match made.and_then(|kind| sk.add_curve(kind, None).ok()) {
-            Some(c) => curves.push(c),
-            None => {
+        // A shape with a size the sketch cannot hold (a radius from 1e9 up) or no room left for it
+        // is the sketch's refusal; one with no size at all, which the sketch also refuses, is not.
+        let refused_by_sketch = |kind: &CurveKind, e: &solidcraft_sketch::SketchError| {
+            matches!(e, solidcraft_sketch::SketchError::TooLarge)
+                || matches!(kind, CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. } if r.is_finite() && *r >= solidcraft_sketch::MAX_COORD)
+        };
+        let added = made.and_then(|kind| match sk.add_curve(kind.clone(), None) {
+            Err(e) if !refused_by_sketch(&kind, &e) => None,
+            added => Some(added),
+        });
+        match added {
+            Some(Ok(c)) => curves.push(c),
+            none_or_refused => {
                 let name = match g {
                     Geom2::Point(_) | Geom2::Text { .. } => continue,
                     Geom2::Line(..) => "line",
@@ -296,17 +312,30 @@ pub(super) fn add_geometry_counting(
                     Geom2::Spline { .. } | Geom2::Nurbs { .. } => "spline",
                     Geom2::Conic { .. } => "elliptical arc",
                 };
-                *dropped.entry(name).or_default() += 1;
+                let kind = if none_or_refused.is_some() { &mut dropped.refused } else { &mut dropped.empty };
+                *kind.entry(name).or_default() += 1;
             }
         }
     }
     Ok((curves, texts, dropped))
 }
 
-/// The note for the shapes of a DXF that came to nothing to draw.
-fn dropped_note(dropped: &Dropped) -> Option<String> {
-    let list: Vec<String> = dropped.iter().map(|(name, n)| format!("{n} {name}(s)")).collect();
-    (!list.is_empty()).then(|| format!("{} with no length or size to draw were left out", list.join(", ")))
+/// The notes for the shapes of a DXF that came to nothing: those with no length or size to draw,
+/// and those the sketch refused for another reason.
+fn dropped_notes(dropped: &Dropped) -> Vec<String> {
+    let list =
+        |m: &std::collections::BTreeMap<&'static str, usize>| m.iter().map(|(name, n)| format!("{n} {name}(s)")).collect::<Vec<_>>().join(", ");
+    let mut notes = Vec::new();
+    if !dropped.empty.is_empty() {
+        notes.push(format!("{} with no length or size to draw were left out", list(&dropped.empty)));
+    }
+    if !dropped.refused.is_empty() {
+        notes.push(format!(
+            "{} the sketch would not take (a size beyond its range, or no room for more curves) were left out",
+            list(&dropped.refused)
+        ));
+    }
+    notes
 }
 
 /// The box around a drawing's geometry (arcs, circles and curves by their extent).
@@ -796,7 +825,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     })?;
     // Said of a DXF only: an SVG's import is the subject of its own notes.
     if !svg {
-        warnings.extend(dropped_note(&dropped));
+        warnings.extend(dropped_notes(&dropped));
     }
     if group && made.is_none() {
         warnings.push("the drawing has no curves to make a group of; nothing was made a group".into());
@@ -1535,6 +1564,23 @@ mod tests {
         let r = insert(&both).unwrap();
         assert_eq!(r["curves"], 1, "{r}");
         assert_eq!(words(&r).len(), 2, "{r}");
+        // A circle with a size, but one beyond what a sketch holds, is not "no size": it is said to
+        // be a shape the sketch would not take, and the zero-size circle beside it is still counted
+        // as one with nothing to draw.
+        let r = insert(&file("", &format!("{LINE}0\nCIRCLE\n10\n0\n20\n0\n40\n1e9\n0\nCIRCLE\n10\n0\n20\n0\n40\n0\n"))).unwrap();
+        assert_eq!(r["curves"], 1, "{r}");
+        assert_eq!(
+            words(&r),
+            [
+                "1 circle(s) with no length or size to draw were left out",
+                "1 circle(s) the sketch would not take (a size beyond its range, or no room for more curves) were left out"
+            ],
+            "{r}"
+        );
+        // `$INSUNITS` with no value after it (the next pair is another group code) names no unit.
+        let r = insert(&file("9\n$INSUNITS\n", LINE)).unwrap();
+        assert_eq!(r["curves"], 1, "{r}");
+        assert!(r.get("warnings").is_none(), "{r}");
         // A file of nothing the import reads, and an empty one, are refused as before.
         for text in [file("9\n$INSUNITS\n70\n99\n", "0\nHATCH\n"), file("", "")] {
             let err = insert(&text).unwrap_err().to_string();

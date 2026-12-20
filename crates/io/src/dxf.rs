@@ -116,7 +116,12 @@ pub fn dxf_unit_note(text: &str) -> Option<String> {
     let parsed = ParsedDxf::read(text).ok()?;
     let p = &parsed.pairs;
     let i = p.iter().position(|(c, v)| *c == 9 && v == "$INSUNITS")?;
-    let (_, value) = p.get(i + 1)?;
+    // The value is group code 70; a header variable cut short has the next pair here instead, and
+    // that pair's text is no unit.
+    let (code, value) = p.get(i + 1)?;
+    if *code != 70 {
+        return None;
+    }
     if value.parse::<i32>().ok().and_then(insunits_mm).is_some() {
         return None;
     }
