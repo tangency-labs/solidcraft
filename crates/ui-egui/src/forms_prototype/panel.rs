@@ -79,7 +79,11 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 }
             }
             if !profile {
-                controls::result(app, ui);
+                // While Insert Edge or Insert Points is on, the card is that tool's: its options
+                // stay where they were, in view, and Result comes back when it ends.
+                if !tools::active(app) {
+                    controls::result(app, ui);
+                }
                 tools::show_switches(app, ui, true);
             }
         });
