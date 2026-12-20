@@ -615,8 +615,10 @@ pub fn law_ends_apart(
 /// cause, in place of a failure with no reason of its own).
 ///
 /// The slopes are taken along the edge's length: the law's derivative at the edge map's two
-/// ends (from inside it), times the map's scale, over the edge curve's speed at each end (a
-/// closed curve's speed may differ at its two ends). They differ as
+/// ends (from inside it), times the map's scale, times the edge's interval over its arc
+/// length, as the round reads the law along the edge's arc length (T-5031). A law with corners
+/// inside the edge, which the round reads in the edge's parameter, and an edge whose length
+/// cannot be measured take the law's slope over the edge curve's speed at each end. They differ as
 /// [`FilletLaw::corner_parameters`] tells a corner inside the edge: by more than `EFF_ZERO`
 /// of one plus their sizes, the same test, so a law smooth where the edge closes (a law
 /// rising and falling back with zero slope at both ends) never has this corner, and one that
@@ -645,6 +647,17 @@ pub fn law_corner_where_it_closes(
         return Ok(None); // the law's own evaluation refuses it
     }
     let scale = map.length() / interval.length();
+    // a law with corners inside the edge runs in the edge's parameter
+    // (`FilletLaw::along_arc_length`)
+    let length = if law.corner_parameters(&interval, false)?.is_empty() {
+        match curve.length(k, &interval, 1.0e-9 * (1.0 + interval.length())) {
+            Ok(l) => Some(l).filter(|l| *l > 0.0 && l.is_finite()),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     // the law's slope along the edge's length at edge parameter `t`, law parameter `at`,
     // from inside the edge
     let slope = |t: f64, at: f64, from_left: bool| -> Result<f64> {
@@ -653,7 +666,13 @@ pub fn law_corner_where_it_closes(
         let (Some(law_d), Some(edge_d)) = (law_d.get(1), edge_d.get(1)) else {
             return Ok(f64::NAN);
         };
-        Ok(law_d.x * scale / edge_d.length())
+        // (T-5031) the law runs along the edge's arc length: its slope along the length is
+        // the same multiple of its own slope at both ends (`length` the edge's arc length);
+        // an edge with no length or no speed takes its speed at the end, as before
+        Ok(match length {
+            Some(l) => law_d.x * scale * interval.length() / l,
+            None => law_d.x * scale / edge_d.length(),
+        })
     };
     let start_slope = slope(interval.min(), map.min(), false)?;
     let end_slope = slope(interval.max(), map.max(), true)?;

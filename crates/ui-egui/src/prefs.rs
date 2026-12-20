@@ -1722,6 +1722,9 @@ macro_rules! preference_settings {
         ui_kit::checkbox($ui, solidcraft_ui_text::tr_label($label), &mut $app.preferences.$field)
             $(.backing_on_hover_text(solidcraft_ui_text::tr_label($help)))?
     };
+    (@control $app:ident, $ui:ident, $field:ident, check_label_help($label:literal, $help:literal)) => {
+        ui_kit::checkbox($ui, solidcraft_ui_text::tr_label($label), &mut $app.preferences.$field).backing_on_hover_text(tr!($app, $help))
+    };
     (@control $app:ident, $ui:ident, $field:ident, check_tr($label:literal)) => {
         ui_kit::checkbox($ui, tr!($label), &mut $app.preferences.$field)
     };
@@ -2362,7 +2365,7 @@ fn follow_row(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.horizontal_wrapped(|ui| {
         ui.add_enabled_ui(FOLLOW_AVAILABLE, |ui| {
             let mut on = !path.is_empty();
-            let check = ui_kit::checkbox(ui, tr!(app, "prefs.theme_follow"), &mut on);
+            let check = ui_kit::checkbox(ui, tr!(app, "prefs.theme_follow"), &mut on).backing_on_hover_text(tr!(app, "prefs.theme_follow_note"));
             crate::scenario::publish_target("prefs:theme_follow_toggle", check.rect);
             if check.changed() {
                 if on {
@@ -2537,15 +2540,18 @@ pub fn desktop_prefers_dark(appearance: Option<u32>, gnome: Option<&str>, gtk_th
     (appearance.is_some() || gnome.is_some() || theme.is_some()).then_some(false)
 }
 
-/// The display quality this window's views are drawn at this frame: what its last [`apply`] set
-/// (the process-wide level before the first).
+/// The display quality this window's views are drawn at this frame: what its last [`apply`] set,
+/// or this window's own preference before the first [`apply`] (never the process-wide level, which
+/// another window in the process may have set).
 pub(crate) fn drawn_quality(app: &SolveApp) -> solidcraft_engine::doc::display_quality::DisplayQuality {
     // Reuse the ready reference buffers during the progressive preview. A
     // separate quality plan would tessellate each part again on the UI thread.
     if crate::file_load::browser_preview(app) {
         return solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
     }
-    app.prefs_window.drawn_quality.unwrap_or_else(solidcraft_engine::doc::display_quality::current)
+    app.prefs_window
+        .drawn_quality
+        .unwrap_or_else(|| solidcraft_engine::doc::display_quality::DisplayQuality::parse(&app.preferences.display_quality).unwrap_or_default())
 }
 
 /// Settings that follow the preferences every frame: the theme when it follows the system, and
@@ -3166,7 +3172,8 @@ const WINDOWS_SMOOTH_WINDOW_DRAG_UNAVAILABLE: &str =
 /// so a script or MCP client written for an older version keeps working and the other settings in
 /// the same request still apply. A saved file's removed keys are read past like any unknown one.
 /// - `cosmetic_threads`: cosmetic thread markings are always shown (owner, 2026-12-14).
-pub(crate) const RETIRED_PREFERENCES: &[&str] = &["cosmetic_threads"];
+/// - `forms_compact_editor`: Form mode has one layout, the shared environment card (owner, 2026-12-15).
+pub(crate) const RETIRED_PREFERENCES: &[&str] = &["cosmetic_threads", "forms_compact_editor"];
 
 fn refuse_unavailable_preferences(p: &serde_json::Value, available: bool) -> Result<(), String> {
     if !available && p.get("windows_smooth_window_drag").is_some() {
@@ -5996,15 +6003,6 @@ mod tests {
     }
 
     #[test]
-    fn compact_form_editor_is_opt_in_and_resets_with_design() {
-        assert!(!super::Prefs::default().forms_compact_editor);
-        let mut prefs = serde_json::from_value::<super::Prefs>(serde_json::json!({"forms_compact_editor":true})).unwrap();
-        assert!(prefs.forms_compact_editor);
-        assert_eq!(serde_json::to_value(&prefs).unwrap()["forms_compact_editor"], true);
-        super::reset_preferences(&mut prefs, super::PAGE_DESIGN);
-        assert!(!prefs.forms_compact_editor);
-    }
-    #[test]
     fn form_drag_feedback_defaults_on_preserves_legacy_and_resets_with_design() {
         assert!(super::Prefs::default().forms_drag_feedback);
         let mut prefs = serde_json::from_value::<super::Prefs>(serde_json::json!({"forms_drag_feedback":false})).unwrap();
@@ -6061,6 +6059,8 @@ mod tests {
             ("surface_extrude_symmetric_per_side", json!(true)),
             ("cosmetic_threads", json!(false)),
             ("cosmetic_threads", json!(true)),
+            ("forms_compact_editor", json!(false)),
+            ("forms_compact_editor", json!(true)),
         ] {
             let saved = json!({"length_decimals": 4, removed: value});
             let p = serde_json::from_value::<super::Prefs>(saved.clone()).unwrap();
@@ -6537,6 +6537,8 @@ mod tests {
             ("browser_rows_start_closed", "prefs.browser_rows_start_closed"),
             ("browser_eye_left", "prefs.browser_eye_left"),
             ("browser_body_features", "prefs.browser_body_features"),
+            ("browser_indent_guides", "prefs.browser_indent_guides"),
+            ("browser_color_tabs", "prefs.browser_color_tabs"),
             ("history_folder_kind_icon", "prefs.history_folder_kind_icon"),
             ("history_steps_component", "prefs.history_steps_component"),
             ("history_last_stops_at_component", "prefs.history_last_stops_at_component"),
@@ -6621,7 +6623,14 @@ mod tests {
                 "history_last_stops_at_component",
                 "feature_menus_act_on_selection",
             ],
-            &["browser_components_open", "browser_rows_start_closed", "browser_eye_left", "browser_body_features"],
+            &[
+                "browser_components_open",
+                "browser_rows_start_closed",
+                "browser_eye_left",
+                "browser_body_features",
+                "browser_indent_guides",
+                "browser_color_tabs",
+            ],
             &[
                 "sketch_tab_always",
                 "persistent_ribbon_pressed",
@@ -8765,6 +8774,8 @@ mod tests {
             ("browser_hide_features_folder", json!(true), PAGE_LAYOUT),
             ("browser_hide_sketches_folder", json!(true), PAGE_LAYOUT),
             ("browser_history_without_folder", json!(true), PAGE_LAYOUT),
+            ("browser_indent_guides", json!(true), PAGE_LAYOUT),
+            ("browser_color_tabs", json!(true), PAGE_LAYOUT),
             ("quick_measure", json!(true), PAGE_GRAPHICS),
             ("origin_plane_names", json!("top_front_right"), PAGE_DESIGN),
             ("origin_plane_scale", json!(2.0), PAGE_DESIGN),
@@ -13689,6 +13700,59 @@ mod tests {
         assert_eq!(h.app.preferences.history_sketches, HistorySketches::UnderFeature);
     }
 
+    /// Only a vertical History lists sketches under their features. Picking Under their feature
+    /// while the History is only at the bottom also shows the History in the Browser, so the
+    /// choice has a visible result; Cancel takes both back. A History already at the left stays.
+    #[test]
+    fn under_their_feature_with_the_history_at_the_bottom_shows_the_history_in_the_browser() {
+        let mut h = crate::scenario::Harness::new();
+        assert!(!crate::panel_runtime::history_at_side(&h.app) && !h.app.preferences.history_in_browser, "the History starts at the bottom");
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        let row = h.app.tr_by_id("prefs.history_sketches").to_string();
+        let under = h.app.tr_by_id("prefs.history_sketches_under_feature").to_string();
+        let handle = format!("dialog:{row}:{under}");
+        super::reveal_preference(&mut h, &handle);
+        let at = crate::scenario::handle_at(&handle).unwrap();
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert_eq!(h.app.preferences.history_sketches, HistorySketches::UnderFeature);
+        assert!(h.app.preferences.history_in_browser, "the History moves into the Browser, where sketches nest");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.history_sketches, HistorySketches::InOrder);
+        assert!(!h.app.preferences.history_in_browser, "Cancel takes both choices back");
+
+        let reply = h.call("ui.prefs", json!({"history_sketches": "under_feature"}));
+        assert_eq!(reply["result"]["history_sketches"], "under_feature");
+        assert!(!h.app.preferences.history_in_browser, "a programmatic call sets only the setting it names");
+        h.call("ui.prefs", json!({"history_sketches": "in_order"}));
+
+        h.app.run("view.browser", json!({"visible": false})).unwrap();
+        h.frames(2);
+        assert!(!crate::browser::panel_open(&h.app));
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        super::reveal_preference(&mut h, &handle);
+        let at = crate::scenario::handle_at(&handle).unwrap();
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert!(h.app.preferences.history_in_browser);
+        assert!(crate::browser::panel_open(&h.app), "a closed Browser opens, so the History stays in view");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert!(!h.app.preferences.history_in_browser);
+        assert!(!crate::browser::panel_open(&h.app), "Cancel closes the Browser again");
+        h.app.run("view.browser", json!({"visible": true})).unwrap();
+        h.frames(2);
+
+        h.app.run("view.history_layout", json!({"dock": "left"})).unwrap();
+        h.frames(2);
+        assert!(crate::panel_runtime::history_at_side(&h.app));
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        super::reveal_preference(&mut h, &handle);
+        let at = crate::scenario::handle_at(&handle).unwrap();
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        assert_eq!(h.app.preferences.history_sketches, HistorySketches::UnderFeature);
+        assert!(!h.app.preferences.history_in_browser, "a History at the left already nests sketches");
+        assert!(crate::panel_runtime::history_at_side(&h.app));
+        h.call("ui.prefs", json!({"button": "cancel"}));
+    }
+
     #[test]
     fn dialog_buttons_default_bottom_and_follow_preferences_transactions() {
         use crate::ui_kit::DialogButtons;
@@ -14613,6 +14677,23 @@ mod tests {
     // pinned the removed setting's default-off value, its checkbox and its Cancel/Apply/Defaults
     // round-trip. That the markings show with no setting is pinned in viewport.rs
     // (`cosmetic_threads_mark_internal_and_external_threads_with_no_setting_…`).
+    /// Form mode has one layout, the shared environment card (owner, 2026-12-15): the Compact Form
+    /// editor setting is gone. A request still sending it is accepted, the key ignored and the
+    /// rest of the request applied; a saved file with it loads.
+    #[test]
+    fn forms_compact_editor_setting_is_gone_and_old_requests_still_work() {
+        assert!(serde_json::to_value(Prefs::default()).unwrap().get("forms_compact_editor").is_none());
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.load_prefs(&json!({"preferences": {"forms_compact_editor": false, "theme": "light"}}).to_string());
+        assert_eq!(app.preferences.theme, "light", "a saved file with the old key loads");
+        let written: serde_json::Value = serde_json::from_str(&app.prefs()).unwrap();
+        assert!(written["preferences"].get("forms_compact_editor").is_none(), "it is not written back");
+        let mut h = crate::scenario::Harness::new();
+        let reply = h.call("ui.prefs", json!({"forms_compact_editor":true, "sketch_tab_always":true}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(h.app.preferences.sketch_tab_always, "the other settings in the request still apply");
+        assert_eq!(reply["result"]["ignored"], json!(["forms_compact_editor"]), "{reply}");
+    }
     #[test]
     fn cosmetic_threads_setting_is_gone_and_old_files_and_requests_still_work() {
         assert!(serde_json::to_value(Prefs::default()).unwrap().get("cosmetic_threads").is_none());
@@ -16795,6 +16876,139 @@ mod settings_search_tests {
                 let target = crate::scenario::rect_of(handle).unwrap();
                 assert!(page.contains_rect(target), "{query} reveals the real control: page={page:?}, target={target:?}");
             }
+        }
+    }
+
+    /// The settings of each Preferences page that have no help yet: `(page, row or control name)`.
+    /// A checkbox is never listed. The list only shrinks: give a row its help (`settings_row_help`,
+    /// or a tooltip on its control) and take it out (#32429).
+    const ROWS_WITHOUT_HELP: &[(usize, &str)] = &[
+        (0, "Interface language"),
+        (0, "On startup"),
+        (0, "Profile name"),
+        (1, "(no name)"),
+        (1, "Accent"),
+        (1, "Click to edit color"),
+        (1, "Font"),
+        (1, "Hover edge width"),
+        (1, "Interface scale"),
+        (3, "Field of view"),
+        (3, "Ground shadow style"),
+        (3, "Joint symbols"),
+        (3, "Visual style"),
+        (4, "Angle decimals"),
+        (4, "Length decimals"),
+        (4, "Mass decimals"),
+        (4, "Origin plane size"),
+        (4, "Sheet color"),
+        (4, "Sheets section"),
+        (4, "Template for new assembly drawings"),
+        (4, "Template for new part drawings"),
+        (4, "True size calibration"),
+        (4, "Weld symbol standard"),
+        (6, "Constraint glyph size"),
+        (6, "Dimension color"),
+        (6, "Dimension text size"),
+        (6, "Largest sketch"),
+        (7, "(no name)"),
+        (7, "Far-axis step"),
+        (8, "Animation speed"),
+        (8, "Arcball sensitivity"),
+        (8, "Home and Fit size"),
+        (8, "Left drag"),
+        (8, "Middle drag"),
+        (8, "Mouse wheel zoom speed"),
+        (8, "Right drag"),
+        (8, "Side button (back) drag"),
+        (8, "Side button (forward) drag"),
+        (9, "Axis 1"),
+        (9, "Axis 2"),
+        (9, "Axis 3"),
+        (9, "Axis 4"),
+        (9, "Axis 5"),
+        (9, "Axis 6"),
+        (9, "Overall speed"),
+        (9, "Port"),
+        (9, "Position"),
+        (10, "Slot 1"),
+        (10, "Slot 2"),
+        (10, "Slot 3"),
+        (10, "Slot 4"),
+        (10, "Slot 5"),
+        (10, "Slot 6"),
+        (10, "Slot 7"),
+        (11, "Ctrl + modifiers"),
+        (11, "Filter commands or keys"),
+        (11, "SolidCraft (default)"),
+        (12, "Changes per message"),
+        (12, "Speed"),
+        (13, "Max plugin fuel"),
+        (13, "Max plugin guest time (ms)"),
+        (13, "Max plugin host calls"),
+        (13, "Max plugin memory (MiB)"),
+        (13, "Search plugins"),
+    ];
+
+    /// Every setting on every Preferences page has help: a tooltip on its control, or the help
+    /// icon beside its row's label. Two Design checkboxes had none in v0.64.0, and a new setting
+    /// could be added without one (#32429).
+    #[test]
+    fn every_preferences_setting_has_a_tooltip() {
+        use egui::accesskit::Role;
+        let mut missing = std::collections::BTreeSet::new();
+        for page in crate::prefs::PAGE_GENERAL..=crate::prefs::PAGE_PRIVACY {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", serde_json::json!({"width":1600,"height":9000}));
+            h.app.preferences.language = "en".into();
+            // The plugin limits are folded away by default: unfolded, their fields are read too.
+            h.app.preferences.plugin_limits_expanded = true;
+            crate::prefs::open_at(&mut h.app, page);
+            h.frames(6);
+            let body = crate::scenario::rect_of("prefs:page_body").unwrap();
+            let helped: Vec<String> =
+                solidcraft_ui_registry::rects("dialog:row_help:").into_iter().map(|(name, _)| name["dialog:row_help:".len()..].to_owned()).collect();
+            let rows = solidcraft_ui_registry::rects("dialog:row:");
+            let tree = h.output.accesskit_update.as_ref().unwrap();
+            let mut settings = 0;
+            for (_, node) in &tree.nodes {
+                let role = node.role();
+                if !matches!(
+                    role,
+                    Role::CheckBox | Role::Slider | Role::ComboBox | Role::SpinButton | Role::TextInput | Role::RadioButton | Role::ColorWell
+                ) {
+                    continue;
+                }
+                let Some(bounds) = node.bounds() else { continue };
+                let centre = egui::pos2(((bounds.x0 + bounds.x1) / 2.0) as f32, ((bounds.y0 + bounds.y1) / 2.0) as f32);
+                // The page's own controls: below the search field, inside the page's column.
+                if centre.y < body.top() || !body.x_range().contains(centre.x) {
+                    continue;
+                }
+                settings += 1;
+                let row =
+                    rows.iter().find(|(_, rect)| rect.contains(centre)).map(|(name, _)| &name["dialog:row:".len()..]).filter(|name| !name.is_empty());
+                if node.description().is_some() || row.is_some_and(|row| helped.iter().any(|name| name == row)) {
+                    continue;
+                }
+                let name = match (role, row) {
+                    (Role::CheckBox, _) | (_, None) => node.label().unwrap_or("(no name)"),
+                    (_, Some(row)) => row,
+                };
+                assert!(role != Role::CheckBox || node.label().is_none(), "page {page}: the checkbox \"{name}\" has no tooltip");
+                missing.insert((page, name.to_owned()));
+            }
+            // A build without usage statistics has only a note on the Privacy page.
+            let none_expected = page == crate::prefs::PAGE_PRIVACY && !cfg!(feature = "usage-stats");
+            assert!(settings > 0 || none_expected, "page {page} drew no settings");
+        }
+        let listed: std::collections::BTreeSet<(usize, String)> = ROWS_WITHOUT_HELP.iter().map(|(page, name)| (*page, (*name).to_owned())).collect();
+        let new: Vec<_> = missing.difference(&listed).collect();
+        assert!(new.is_empty(), "these settings have no tooltip and no help icon (page, name): {new:?}");
+        // What a page shows can differ between systems, so the list is held to the truth on one.
+        if cfg!(target_os = "linux") {
+            let stale: Vec<_> = listed.difference(&missing).collect();
+            assert!(stale.is_empty(), "these have help now; take them out of ROWS_WITHOUT_HELP: {stale:?}");
         }
     }
 
