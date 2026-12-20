@@ -1227,11 +1227,9 @@ mod tests {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 30})).unwrap();
         h.step(&json!({"start": "component.properties"})).unwrap();
-        // The card settles its size over a few frames: click where the footer button ends up.
+        // The card settles its size over a few frames: step on the footer button by name.
         h.frames(3);
-        let [x, y] = h.widget("Copy properties").expect("the Copy properties button");
-        let (request, _reply) = crate::control::ControlRequest::new("ui.click", json!({"x": x, "y": y}));
-        crate::control::handle(&mut h.app, &h.ctx, &request);
+        h.step(&json!({"widget": "Copy properties"})).unwrap();
         let mut copied = Vec::new();
         for _ in 0..12 {
             h.frame();
