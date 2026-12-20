@@ -1343,6 +1343,7 @@ fn symmetry_report(report: solidcraft_feature_forms::make_symmetric::Report) -> 
     })
 }
 fn make_circular(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     use solidcraft_feature_forms::make_symmetric::CircularKeep;
     let args: params::MakeCircular = parse(p)?;
     let (origin, direction) = match (args.axis, &args.line) {

@@ -242,6 +242,10 @@ fn open_in_form(s: &mut Session, p: &Value) -> Result<Value> {
 pub(super) fn finish_in_form(s: &mut Session, name: Option<&Value>) -> Result<Value> {
     let form = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
     let source = form.edit_face.as_ref().ok_or_else(|| EngineError::Other("this Form edits no face".into()))?;
+    // As Finish Form: a Form tool's preview is applied or cancelled first, never committed half-made.
+    if form.tool_original.is_some() {
+        return Err(EngineError::Other("apply or cancel the active Form tool first".into()));
+    }
     // Where the points are now, the Form's placement included (a move of every point is kept as
     // the Form's placement, not in its cage), read back in the body's own frame.
     let placed: Vec<Vec3> = form.control_positions().into_iter().map(|p| source.frame.local_point(p)).collect();
