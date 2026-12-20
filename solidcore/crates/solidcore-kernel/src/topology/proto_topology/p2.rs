@@ -4200,8 +4200,52 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                     _ => None,
                 };
                 if let Some(at) = at {
+                    let pre_split_after: Vec<EdgeDefId> = self
+                        .proto_edge(this_pe)
+                        .map(|pe_rec| {
+                            let defs = pe_rec.edge_definitions();
+                            defs.iter()
+                                .position(|&x| x == ed)
+                                .map(|pos| defs.iter().skip(pos + 1).copied().collect())
+                                .unwrap_or_default()
+                        })
+                        .unwrap_or_default();
                     let (_, new_pe) = self.proto_edge_split(k, brep, this_pe, at)?;
                     if let Some(new_pe) = new_pe {
+                        // If splitting made the lower child (`this_pe`) incident to
+                        // `calling_pv`, any not-yet-visited sibling definition that stayed
+                        // on `this_pe` after `ed` (omitted by the initial lookup because it
+                        // had neither matching source nor initial `calling_pv` incidence)
+                        // must still reach the interior-point trim check in original order.
+                        let lower_incident = self.proto_edge(this_pe).is_some_and(|pe_rec| {
+                            pe_rec.start_proto_vertex() == calling_pv
+                                || pe_rec.end_proto_vertex() == calling_pv
+                        });
+                        if lower_incident && !pre_split_after.is_empty() {
+                            let lower_defs: Vec<EdgeDefId> = self
+                                .proto_edge(this_pe)
+                                .map(|pe_rec| pe_rec.edge_definitions().to_vec())
+                                .unwrap_or_default();
+                            let to_insert: Vec<EdgeDefId> = pre_split_after
+                                .into_iter()
+                                .filter(|sib| {
+                                    lower_defs.contains(sib)
+                                        && !eds.iter().take(next).any(|&seen| seen == *sib)
+                                })
+                                .collect();
+                            if to_insert.iter().any(|sib| !eds.contains(sib)) {
+                                let mut rebuilt = Vec::new();
+                                rebuilt.extend(eds.iter().take(next).copied());
+                                rebuilt.extend(to_insert.iter().copied());
+                                rebuilt.extend(
+                                    eds.iter()
+                                        .skip(next)
+                                        .copied()
+                                        .filter(|d| !to_insert.contains(d)),
+                                );
+                                eds = rebuilt;
+                            }
+                        }
                         let upper = self
                             .proto_edge(new_pe)
                             .ok_or(dangling("proto edge is deleted"))?
@@ -8252,5 +8296,94 @@ mod tests {
             .vertex_defs_on_src_topo(&geo, 2, e_old)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn update_edges_trims_lower_child_sibling_after_split_adds_calling_pv_incidence() {
+        let k = Kernel::default();
+        let mut geo = Geo::default();
+        geo.curves.push(line([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]));
+        geo.curves.push(line([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]));
+        let c0 = H(0, ClassObjectKind::Curve);
+        let c1 = H(1, ClassObjectKind::Curve);
+        let ivl = geo.curves[0].natural_interval();
+        let (a, b) = (ivl.min(), ivl.max());
+        let split_t = a + 0.99 * (b - a);
+        let e_old = H(20, ClassObjectKind::Edge);
+        let e_new = H(21, ClassObjectKind::Edge);
+        geo.edge_ivl
+            .push((20, Extent1d::from_min_max(a, split_t), 1e-6, 0));
+        geo.edge_ivl
+            .push((21, Extent1d::from_min_max(split_t, b), 1e-6, 0));
+
+        let mut m = manager();
+        let v0 = m
+            .new_proto_vertex(Point3::new(0.0, 0.0, 0.0), 1e-5)
+            .unwrap();
+        let v1 = m
+            .new_proto_vertex(Point3::new(1.0, 0.0, 0.0), 1e-5)
+            .unwrap();
+        m.add_proto_vertex(v0);
+        m.add_proto_vertex(v1);
+
+        let mut cc0 = CurveClassification::new(&k);
+        cc0.set_curve(Some(c0), false);
+        let mut on_edge = PointClassification::new(1e-5);
+        on_edge.set_class_object(PointClassType::Edge, Some(e_old));
+        on_edge.set_t_param(0.5, false);
+        let mut ci1 = CurveInterval::with_interval(&k, &ivl, Some(&cc0));
+        ci1.mid = on_edge;
+        let mut ci2 = CurveInterval::with_interval(&k, &ivl, Some(&cc0));
+        ci2.mid = region_pc(R1);
+        let pe = m
+            .create_proto_edge(&k, &mut geo, Some(v0), Some(v1), &cc0, &ci1, &cc0, &ci2)
+            .unwrap();
+
+        // Add a second sibling definition on `pe` whose source is a face (not `e_old`) and
+        // whose 10-tol split guard (`10 * 0.002 = 0.02 > 0.01`) keeps it on the lower child
+        // `pe` when `pe` splits at `0.99`, where `pe` becomes incident to `calling_pv`.
+        let sib = m
+            .insert_edge_definition(EdgeDefinition::new(
+                Some(c1),
+                ivl,
+                F0,
+                R1,
+                0.002,
+                None,
+                None,
+                None,
+            ))
+            .unwrap();
+        m.pe_attach_edge_def(pe, sib).unwrap();
+
+        let calling = m
+            .insert_vertex_definition(
+                VertexDefinition::new(
+                    &k,
+                    &geo,
+                    &region_pc(R0),
+                    &region_pc(R1),
+                    Point3::new(0.99, 0.0, 0.0),
+                    1e-5,
+                    1e-6,
+                    None,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let pv = m
+            .new_proto_vertex(Point3::new(0.99, 0.0, 0.0), 1e-5)
+            .unwrap();
+        m.add_proto_vertex(pv);
+        m.add_vertex_definition(pv, calling).unwrap();
+
+        m.update_edges(&k, &mut geo, 1, Some(e_old), &[e_old, e_new], Some(calling))
+            .unwrap();
+
+        let trimmed = m.edge_def(sib).unwrap().xsect_interval();
+        assert!(
+            (trimmed.max() - split_t).abs() < 1e-6,
+            "lower-child sibling must be trimmed to split_t ({split_t}), got {trimmed:?}"
+        );
     }
 }

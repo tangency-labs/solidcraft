@@ -3467,6 +3467,7 @@ fn split_edges_at_vertices<O: ClassObject + SolutionObject + Ord>(
             && zone.is_finite()
             && zone >= 0.0;
         if finite_edge {
+            widest = widest.max(zone);
             if let Some(vbox) = verts_box.filter(|_| verts_box_valid && max_v_zone_valid) {
                 let reach = xsect_tol_3d_from_zones(k, max_v_zone, zone);
                 let pad = reach
@@ -3476,7 +3477,6 @@ fn split_edges_at_vertices<O: ClassObject + SolutionObject + Ord>(
                     continue;
                 }
             }
-            widest = widest.max(zone);
         } else {
             all_edge_zones_finite = false;
         }
@@ -3901,12 +3901,14 @@ fn split_proto_edge_pairs<O: ClassObject + SolutionObject + Ord, B: ProtoBrep<O>
 
     // Assign a strictly increasing creation/listing rank to every PE so candidate sets
     // sort back into exact `mgr.proto_edges()` order even after splits and deletions.
+    k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;
     let mut pe_rank: std::collections::BTreeMap<ProtoEdgeId, usize> =
         std::collections::BTreeMap::new();
     let mut rank_to_pe: Vec<ProtoEdgeId> = Vec::new();
     let mut same_curve_pes: std::collections::BTreeMap<O, Vec<ProtoEdgeId>> =
         std::collections::BTreeMap::new();
     for &pe in mgr.proto_edges() {
+        k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;
         let r = rank_to_pe.len();
         pe_rank.insert(pe, r);
         rank_to_pe.push(pe);
@@ -3930,11 +3932,13 @@ fn split_proto_edge_pairs<O: ClassObject + SolutionObject + Ord, B: ProtoBrep<O>
          extra_candidates: &mut Vec<ProtoEdgeId>,
          spatial: &mut SpatialIndex|
          -> Result<()> {
+            k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;
             indexed_pes.clear();
             indexed_pes.extend_from_slice(mgr.proto_edges());
             pe_indexed_box.clear();
             let mut boxes: Vec<Option<Extent3d>> = Vec::new();
             for &pe in indexed_pes.iter() {
+                k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;
                 let bbox = match cached_pe_box(k, brep, mgr, pe_boxes, pe) {
                     Ok(b) => b,
                     Err(e) if e.is_unported_or_cancelled() => return Err(e),
@@ -4207,6 +4211,7 @@ fn remove_coincident_proto_vertices<O: ClassObject + SolutionObject + Ord>(
     let mut step2_index: Option<SpatialIndex> = None;
     let mut ii = mgr.proto_vertices().len();
     while ii > 0 {
+        k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;
         let pv = *mgr
             .proto_vertices()
             .get(ii - 1)
@@ -4214,14 +4219,11 @@ fn remove_coincident_proto_vertices<O: ClassObject + SolutionObject + Ord>(
         if mgr
             .proto_vertex(pv)
             .is_some_and(|p| !p.proto_edges().is_empty())
-            && k.check_cancelled(OP_INTERSECT_TOPOLOGY).is_ok()
         {
             ii -= 1;
             continue;
         }
-        let edgeless_pos = if pes.len() > PE_SPATIAL_THRESHOLD
-            && k.check_cancelled(OP_INTERSECT_TOPOLOGY).is_ok()
-        {
+        let edgeless_pos = if pes.len() > PE_SPATIAL_THRESHOLD {
             mgr.proto_vertex(pv)
                 .filter(|p| p.proto_edges().is_empty())
                 .map(ProtoVertex::position)
@@ -4234,6 +4236,7 @@ fn remove_coincident_proto_vertices<O: ClassObject + SolutionObject + Ord>(
             } else {
                 let mut boxes: Vec<Option<Extent3d>> = Vec::new();
                 for &pe in &pes {
+                    k.check_cancelled(OP_INTERSECT_TOPOLOGY)?;
                     let padded = match mgr.proto_edge(pe) {
                         Some(edge) => {
                             let dom = edge.xsect_interval();
@@ -5296,5 +5299,16 @@ mod tests {
             jj -= 1;
         }
         assert_eq!(mgr_fast.proto_vertices(), mgr_nan_naive.proto_vertices());
+
+        // Cancelled kernel must propagate `Cancelled` immediately (not discard the stop and
+        // fall back to scanning or removing vertices).
+        let mut k_cancel = Kernel::default();
+        let cancel = crate::kernel::CancelToken::new();
+        cancel.cancel();
+        k_cancel.set_cancel_token(cancel);
+        assert!(matches!(
+            remove_coincident_proto_vertices(&k_cancel, &brep, &mut mgr_fast, &PeBoxCache::new()),
+            Err(SolidError::Cancelled { .. })
+        ));
     }
 }
