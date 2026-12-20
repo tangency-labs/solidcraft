@@ -391,9 +391,9 @@ fn show_nets(s: &mut Session, p: &Value) -> Result<Value> {
     if add {
         // A face picked again is shown once, as this call says.
         let again = |k: &NetPick| {
-            picks
-                .iter()
-                .any(|(f, n)| n.body == k.body && st.body(&k.body).and_then(|b| face_near(std::iter::once(b), k.at)).map(|(_, face)| face) == Some(*f))
+            picks.iter().any(|(f, n)| {
+                n.body == k.body && st.body(&k.body).and_then(|b| face_near(std::iter::once(b), k.at)).map(|(_, face)| face) == Some(*f)
+            })
         };
         s.control_nets.retain(|k| !again(k));
     } else {
