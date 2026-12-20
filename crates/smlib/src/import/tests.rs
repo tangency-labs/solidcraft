@@ -460,11 +460,8 @@ fn quarter_cylinder_run_off(trims: [f64; 2]) -> Record {
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let row = [([10.0, 0.0], 1.0), ([10.0, 10.0], w), ([0.0, 10.0], 1.0), ([-2.5, 10.0], 1.0), ([-5.0, 10.0], 1.0)];
     let homogeneous = row.iter().map(|&([x, y], wt)| vec![[x * wt, y * wt, 0.0, wt], [x * wt, y * wt, 20.0 * wt, wt]]).collect();
-    let surface = Surface::RationalSpline {
-        u_knots: vec![0.0, 0.0, 0.0, arc_end, arc_end, end, end, end],
-        v_knots: vec![0.0, 0.0, 20.0, 20.0],
-        homogeneous,
-    };
+    let surface =
+        Surface::RationalSpline { u_knots: vec![0.0, 0.0, 0.0, arc_end, arc_end, end, end, end], v_knots: vec![0.0, 0.0, 20.0, 20.0], homogeneous };
     let [u0, u1] = trims;
     let corners = [[u0, 0.0], [u1, 0.0], [u1, 20.0], [u0, 20.0]];
     let edges: Vec<OrientedEdge> = (0..4)
