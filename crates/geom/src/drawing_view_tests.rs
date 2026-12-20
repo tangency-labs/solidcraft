@@ -210,6 +210,32 @@ fn a_scale_reads_and_writes_as_paper_to_model() {
     }
 }
 
+/// A detail view's default scale is twice its parent's, kept as an exact pair: 2:3's is 4:3, not
+/// 1.3333333333333333:1, and 3:4's is 3:2 (#33774). A parent of X:1 or 1:X doubles as before.
+#[test]
+fn a_doubled_scale_is_an_exact_pair() {
+    for (parent, doubled) in [
+        ("1:1", "2:1"),
+        ("2:1", "4:1"),
+        ("1.5:1", "3:1"),
+        ("1:2", "1:1"),
+        ("1:4", "1:2"),
+        ("1:5", "1:2.5"),
+        ("2:3", "4:3"),
+        ("3:4", "3:2"),
+        ("2:5", "4:5"),
+        ("1.5:2", "3:2"),
+    ] {
+        let s: Scale = parent.parse().unwrap();
+        assert_eq!(s.doubled().unwrap().to_string(), doubled, "{parent}");
+        assert_eq!(s.doubled().unwrap().factor(), s.factor() * 2.0, "{parent}");
+    }
+    assert!("1000:1".parse::<Scale>().unwrap().doubled().is_err(), "past the largest scale");
+    // A pair whose doubled paper side is past the largest side is written from the factor.
+    let wide: Scale = "600000:600001".parse().unwrap();
+    assert!((wide.doubled().unwrap().factor() - wide.factor() * 2.0).abs() < 1e-12);
+}
+
 /// A scale may also be typed as one number, paper millimetres per model millimetre, which reads as
 /// the smallest whole numbers (3 is 3:1, 0.1 is 1:10, 2.5 is 5:2), or as a fraction, paper/model
 /// (1/4 is 1:4). Either is the same scale as its paper:model text, and is saved as that text (#29971).

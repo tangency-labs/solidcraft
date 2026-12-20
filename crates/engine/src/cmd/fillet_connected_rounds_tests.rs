@@ -90,6 +90,32 @@ fn valid_volume(s: &mut Session, body: &str) -> f64 {
     run(s, "inspect.measure", json!({"bodies": [body]}))["bodies"][0]["volume_mm3"].as_f64().unwrap()
 }
 
+/// The equal-area G2 section has a 2 mm footprint but a minimum curvature radius
+/// about 1.2072 mm. The top loop's rolling ball cannot fit at r2; its refusal
+/// must retain that bound without offering it as a size that builds.
+#[test]
+fn sequential_g2_box_rounds_name_a_bound_without_offering_a_fit() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center":[0,0], "corner":[30,15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":20, "body_name":"Block"}));
+    run(&mut s, "solid.fillet", json!({"edges":[[-30,-15,10],[-30,15,10],[30,-15,10],[30,15,10]], "radius":2, "type":"curvature"}));
+    // Four equal-area sections, extruded 20 mm, remove 80 (1-pi/4) r².
+    let want = 36000.0 - 320.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    assert!((valid_volume(&mut s, "Block") - want).abs() < 0.01);
+    let before = s.doc.to_json();
+    let error = s.execute("solid.fillet", &json!({"edges":[[0,-15,20]], "radius":2, "type":"curvature"})).unwrap_err();
+    assert_eq!(error.largest_fit(), None, "{error}");
+    let error = error.to_string();
+    assert!(!error.contains("largest radius that fits"), "{error}");
+    let marker = "the geometry limits the radius to ";
+    let size: f64 = error.split_once(marker).unwrap_or_else(|| panic!("{error}")).1.split_whitespace().next().unwrap().parse().unwrap();
+    assert!(size > 1.0 && size < 1.3, "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    assert!((valid_volume(&mut s, "Block") - want).abs() < 0.01);
+}
+
 /// A round that builds takes material off and leaves a valid body; one the kernel can't build is
 /// refused in the app's own words, never with a bare blend status.
 fn rounds_or_says_why(s: &mut Session, body: &str, params: Value) {
@@ -1433,5 +1459,36 @@ fn projected_edge_picks_keep_two_body_cursor_ghost_window() {
         // A's vertical edge has x=y=0; B's pick is already on its vertical edge.
         assert!(picks.points[0].dist(Vec3::new(0.0, 0.0, 50.0)) < 1e-6);
         assert_eq!(picks.points[1], Vec3::new(100.8, -100.0, 50.0));
+    }
+}
+
+/// Fixes #34471: a mitre split leaves a 3.46 degree strip of an R10 slot end that runs on
+/// tangentially into a plane, and an R4 or R5 round on the edge between the mitre and the strip
+/// failed with status 1001 (R0.5 to R3.5 built). The ball touches the mitre and the plane past
+/// the strip at every radius, so the strip is used up. The kept piece's volume is the 2D
+/// derivation in the issue (the section's area by Green's theorem, less the area between the
+/// corner and the ball, times the 10 mm depth): R4 4465.291 mm^3, R5 4422.723 mm^3, rounded to
+/// the thousandth.
+#[test]
+fn a_round_past_a_mitred_slot_end_strip_rolls_onto_the_plane_beyond() {
+    for (radius, expected) in [(4.0, 4465.291), (5.0, 4422.723)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 105, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Tab"}));
+        run(&mut s, "sketch.line", json!({"points": [[70.0, 10.0], [70, -10], [36.904746, -10.00142], [51.339746, 15.0]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [60.0, 10.0], "start": [70.0, 10.0], "end": [51.339746, 15.0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Tab", "distance": 10, "body_name": "Tab", "name": "Tab"}));
+        run(
+            &mut s,
+            "solid.split_body",
+            json!({"body": "Tab", "plane": {"origin": [51.657752, 100, 15.514244], "normal": [0.76903, 0, 0.63922]}, "keep_name_at": [50, 100, 0]}),
+        );
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[51.657752, 100, 15.514244]], "radius": radius, "tangent_chain": true, "body": "Tab", "name": "Fillet"}),
+        );
+        let got = valid_volume(&mut s, "Tab");
+        assert!((got - expected).abs() < 5e-3, "R{radius}: {got} mm^3, expected {expected}");
     }
 }

@@ -1700,6 +1700,68 @@ mod tests {
         }
         assert!(hangul > 100, "the Korean catalog has Hangul to check");
     }
+
+    /// In an English UI, mixed Chinese text like "草图" splits across two CJK fallbacks:
+    /// shared kanji ('草') hits the Japanese fallback first, while simplified-only '图' falls
+    /// through to the Chinese fallback. Whether the fallback faces differ by `hhea.lineGap`
+    /// (like Windows' Yu Gothic at 0.5 em) or by ascent/descent alone (`lineGap == 0`), every
+    /// character on the line must share one baseline and one logical y-range with Latin text.
+    #[test]
+    fn fallback_faces_with_different_vertical_metrics_share_a_baseline() {
+        let mut japanese_with_gap = japanese_font_bytes();
+        let num_tables = u16::from_be_bytes([japanese_with_gap[4], japanese_with_gap[5]]) as usize;
+        let mut patched = false;
+        for i in 0..num_tables {
+            let record = 12 + i * 16;
+            if &japanese_with_gap[record..record + 4] == b"hhea" {
+                let offset = u32::from_be_bytes(japanese_with_gap[record + 8..record + 12].try_into().unwrap()) as usize;
+                japanese_with_gap[offset + 8..offset + 10].copy_from_slice(&1024_i16.to_be_bytes());
+                patched = true;
+                break;
+            }
+        }
+        assert!(patched, "BIZ UDPGothic has an hhea table");
+        let chinese = include_bytes!(concat!(env!("OUT_DIR"), "/package-inputs/assets/fonts/craft-ui-sc/CraftUI-SC.otf")).to_vec();
+
+        let old_baseline = |g: &egui::epaint::text::Glyph| g.font_face_ascent + 0.5 * (g.font_height - g.font_face_height);
+        for (label, japanese, min_old_shift) in
+            [("with half-em line gap", japanese_with_gap, 3.0), ("zero line gap, differing ascent", japanese_font_bytes(), 0.5)]
+        {
+            let mut fonts = look::definitions();
+            for name in fallback_order("en") {
+                let bytes = match name {
+                    CJK_FALLBACK => Some(japanese.clone()),
+                    CHINESE_FALLBACK => Some(chinese.clone()),
+                    _ => None,
+                };
+                if let Some(bytes) = bytes {
+                    fonts = with_fallback(fonts, name, bytes).unwrap();
+                }
+            }
+
+            let ctx = test_context();
+            install(&ctx, fonts);
+            let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+            output.textures_delta.clear();
+
+            let galley = ctx.fonts_mut(|f| f.layout_no_wrap("草图 Sketch".to_owned(), FontId::proportional(14.0), egui::Color32::WHITE));
+            let glyphs = &galley.rows[0].row.glyphs;
+            let find = |ch: char| glyphs.iter().find(|g| g.chr == ch).unwrap_or_else(|| panic!("{label}: missing glyph for {ch:?}"));
+            let cao = find('草');
+            let tu = find('图');
+            let latin = find('S');
+            assert!(
+                (old_baseline(cao) - old_baseline(tu)).abs() > min_old_shift,
+                "{label}: centering face heights would separate 草 ({}) and 图 ({}) by >{min_old_shift} pt",
+                old_baseline(cao),
+                old_baseline(tu),
+            );
+            assert_eq!(cao.pos.y, tu.pos.y, "{label}: 草 and 图 must sit on the same baseline");
+            assert_eq!(cao.pos.y, latin.pos.y, "{label}: CJK fallbacks and Latin must sit on the same baseline");
+            assert_eq!(cao.logical_rect().y_range(), tu.logical_rect().y_range(), "{label}");
+            assert_eq!(cao.logical_rect().y_range(), latin.logical_rect().y_range(), "{label}");
+        }
+    }
 }
 
 /// The kit's CJK font loader over SolidCraft's languages (the catalogs decide which are CJK).
