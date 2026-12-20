@@ -52,12 +52,13 @@
 //!   outputs and the record are those of a successful drop of that one curve. A curve
 //!   it does not apply to is traced as upstream.
 //! - **A start near a pole.** Not upstream (#32208): a start point the singularity test
-//!   reads as singular is on the pole only when its surface point lies within the drop's
-//!   tolerance of the pole ([`start_at_a_pole`]). The test also reads one by its
-//!   derivatives alone, in a band that does not shrink with the tolerance, and upstream
-//!   then replaced the start's parameter by the pole direction of the curve's tangent:
-//!   a circle 2.5e-5 from a cone's apex did not drop at 1e-5, and dropped at 1e-4 to a
-//!   generator a quarter turn off.
+//!   reads as singular is on the pole only when its surface point lies within the larger
+//!   of the drop's tolerance and the zone tolerance of the pole ([`start_at_a_pole`]),
+//!   the zone tolerance being the one a body's pole vertex is placed within. The test
+//!   also reads one by its derivatives alone, in a band that does not shrink with the
+//!   tolerance, and upstream then replaced the start's parameter by the pole direction
+//!   of the curve's tangent: a circle 2.5e-5 from a cone's apex did not drop at 1e-5,
+//!   and dropped at 1e-4 to a generator a quarter turn off.
 //! - **A start where an open surface's ends meet.** Not upstream (#26782): a start point
 //!   on an end of a direction the surface is not closed in, where the opposite end is the
 //!   same 3D point but the point halfway between them is not (a round whose radius law has
@@ -2429,7 +2430,9 @@ impl Surface {
         start.uv_pd[0] = start_uv(&solutions, 0)?;
 
         // Characterize DropPoint loc: bOnPole (not upstream, #32208: only a start within
-        // the tolerance of a pole, `start_at_a_pole`)
+        // the larger of the drop's and the zone tolerance of a pole, `start_at_a_pole`; a
+        // drop tighter than the zone tolerance still takes a start the zone tolerance
+        // from an apex vertex for the apex)
         let on_pole = singularities != SS_NONE && {
             let s = this.is_singularity_with_poles(
                 k,
@@ -2448,7 +2451,7 @@ impl Surface {
                         start.uv_pd[0],
                         singularities,
                         &pole_points,
-                        approx_tol_3d,
+                        max2(approx_tol_3d, ZONE_TOL_3D),
                     )?)
         };
 
