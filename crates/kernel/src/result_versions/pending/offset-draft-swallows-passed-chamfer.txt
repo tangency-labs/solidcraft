@@ -1,0 +1,1 @@
+offset: rebuild drafted surfaces after defeature in move_onto_past and check planar polygon vertices in passed_features so inward draft swallows adjacent chamfers cleanly (#33411)
