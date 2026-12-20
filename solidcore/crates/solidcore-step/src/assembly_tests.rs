@@ -1146,6 +1146,104 @@ fn a_face_narrower_than_the_tolerance_that_cannot_be_read_is_left_out_its_sides_
     assert!(both.notes.iter().any(|n| n.contains("1 faces narrower than")), "{:?}", both.notes);
 }
 
+/// A block 10 × 20 × 30 whose profile (in x and y, the block along z) has two corners rounded
+/// with a radius of 0.01 mm, each round in two faces: one of 85° and a sliver of 5° up to the
+/// quarter line where the round ends, 0.87 µm wide, narrower than the tolerance of 0.01 mm
+/// (#28748, a part written so). At that tolerance its start is on that quarter line too (0.01 mm is
+/// a radian on that radius), so its form spans no angle and the read refuses it for enclosing no
+/// (u, v) area; the record
+/// check names only the first face it disagrees on: the read after the first sliver is left out
+/// is refused on the second. Each is left out in turn, and the block reads whole: the rounds keep
+/// their 85° faces, and the volume is the profile's area times 30, to within the slivers' own.
+#[test]
+fn a_block_with_a_sliver_on_each_of_two_rounds_reads_as_a_solid() {
+    use std::f64::consts::PI;
+    let (a, b, h, r) = (10.0, 20.0, 30.0, 0.01);
+    let mut asm = Assembly::new(0.01, None);
+    // Each round's centre, and its frame's x and y axes: angle 0 where it leaves the straight side
+    // before it, 90° where it meets the one after it.
+    let rounds = [([a - r, r], [0.0, -1.0], [1.0, 0.0]), ([r, b - r], [0.0, 1.0], [-1.0, 0.0])];
+    let on_round = |k: usize, angle: f64| {
+        let (c, x, y) = rounds[k];
+        let (s, co) = det::sin_cos(angle);
+        [c[0] + r * (co * x[0] + s * y[0]), c[1] + r * (co * x[1] + s * y[1])]
+    };
+    let split = 5.0 * PI / 180.0;
+    // The profile, counter-clockwise about +z: each corner, and the round it starts (with its
+    // angles) where the side from it is an arc.
+    let profile: [([f64; 2], Option<(usize, [f64; 2])>); 8] = [
+        ([0.0, 0.0], None),
+        (on_round(0, 0.0), Some((0, [0.0, PI / 2.0 - split]))),
+        (on_round(0, PI / 2.0 - split), Some((0, [PI / 2.0 - split, PI / 2.0]))),
+        (on_round(0, PI / 2.0), None),
+        ([a, b], None),
+        (on_round(1, 0.0), Some((1, [0.0, PI / 2.0 - split]))),
+        (on_round(1, PI / 2.0 - split), Some((1, [PI / 2.0 - split, PI / 2.0]))),
+        (on_round(1, PI / 2.0), None),
+    ];
+    let n = profile.len();
+    let at = |i: usize, z: f64| [profile[i % n].0[0], profile[i % n].0[1], z];
+    let mut vertices = [[0u32; 8]; 2];
+    for (level, z) in [0.0, h].into_iter().enumerate() {
+        for (i, v) in vertices[level].iter_mut().enumerate() {
+            *v = asm.add_vertex(at(i, z)).unwrap();
+        }
+    }
+    let frame = |k: usize, z: f64| {
+        let (c, x, y) = rounds[k];
+        Frame { origin: [c[0], c[1], z], x_axis: [x[0], x[1], 0.0], y_axis: [y[0], y[1], 0.0] }
+    };
+    // The profile's sides at the bottom and the top, each from corner i to corner i + 1, and
+    // the uprights at each corner.
+    let mut sides = [[0u32; 8]; 2];
+    for (level, z) in [0.0, h].into_iter().enumerate() {
+        for i in 0..n {
+            let ends = [vertices[level][i], vertices[level][(i + 1) % n]];
+            let (curve, interval) = match profile[i].1 {
+                Some((k, angles)) => (BCurve::Circle { frame: frame(k, z), radius: r }, angles),
+                None => (BCurve::Line { start: at(i, z), end: at(i + 1, z) }, [0.0, 1.0]),
+            };
+            let (e, along) = asm.add_edge((level * 10 + i) as u64, curve, interval, ends).unwrap();
+            assert!(along, "side {i} at {z}");
+            sides[level][i] = e;
+        }
+    }
+    let mut uprights = [0u32; 8];
+    for (i, u) in uprights.iter_mut().enumerate() {
+        let line = BCurve::Line { start: at(i, 0.0), end: at(i, h) };
+        *u = asm.add_edge(20 + i as u64, line, [0.0, 1.0], [vertices[0][i], vertices[1][i]]).unwrap().0;
+    }
+    let mut shell = Vec::new();
+    // The bottom, its outer normal -z, and the top.
+    let bottom = BSurface::Plane { origin: [0.0; 3], u_axis: [0.0, 1.0, 0.0], v_axis: [1.0, 0.0, 0.0] };
+    let uses = (0..n).rev().map(|i| (sides[0][i], false)).collect();
+    shell.push((asm.add_face(30, bottom, vec![Bound::Edges(uses)], Some(0), true).unwrap(), true));
+    let top = BSurface::Plane { origin: [0.0, 0.0, h], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+    let uses = (0..n).map(|i| (sides[1][i], true)).collect();
+    shell.push((asm.add_face(31, top, vec![Bound::Edges(uses)], Some(0), true).unwrap(), true));
+    // Each side of the profile swept along z: its loop counter-clockwise about its outer normal.
+    for i in 0..n {
+        let surface = match profile[i].1 {
+            Some((k, _)) => BSurface::Cylinder { frame: frame(k, 0.0), radius: r },
+            None => {
+                let (p, q) = (at(i, 0.0), at(i + 1, 0.0));
+                let d = det::hypot(q[0] - p[0], q[1] - p[1]);
+                BSurface::Plane { origin: p, u_axis: [(q[0] - p[0]) / d, (q[1] - p[1]) / d, 0.0], v_axis: [0.0, 0.0, 1.0] }
+            }
+        };
+        let uses = vec![(sides[0][i], true), (uprights[(i + 1) % n], true), (sides[1][i], false), (uprights[i], false)];
+        shell.push((asm.add_face(40 + i as u64, surface, vec![Bound::Edges(uses)], Some(0), true).unwrap(), true));
+    }
+    let solid = asm.finish(0, "block".into(), vec![shell], Kind::Solid).unwrap();
+    assert!(!solid.sheet, "{:?}", solid.notes);
+    assert_eq!(solid.brep.faces.len(), 8, "{:?}", solid.notes);
+    assert!(!solid.face_origin.contains(&42) && !solid.face_origin.contains(&46), "{:?}", solid.face_origin);
+    assert!(solid.face_origin.contains(&41) && solid.face_origin.contains(&45), "{:?}", solid.face_origin);
+    assert!(solid.notes.iter().any(|n| n.contains("2 faces narrower than")), "{:?}", solid.notes);
+    let expected = h * (a * b - 2.0 * (r * r - PI * r * r / 4.0));
+    assert!((volume(&solid) - expected).abs() < 1e-6, "{} {expected}", volume(&solid));
+}
+
 /// The box with its corner 0 cut off by a triangle of side `size` (mm) between the ends of the three
 /// edges there: corner 0 is three vertices, 8 on the edge along x, 9 along y and 10 along z, and
 /// the box's three faces at the corner each meet the triangle along one edge.

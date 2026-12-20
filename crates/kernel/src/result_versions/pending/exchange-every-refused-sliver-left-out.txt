@@ -1,0 +1,1 @@
+exchange: STEP import leaves out each face narrower than the file's tolerance that a further read is refused on, not only the first, so a part with such a sliver on each of two rounds comes in as a solid, not surfaces (#28748)

@@ -1220,10 +1220,13 @@ impl<'t> Assembly<'t> {
     ///
     /// A body with faces narrower than the tolerance ([`slivers`]) is read with them first; where
     /// that is refused, the slivers the refusal names (each refused on its own: such a face has
-    /// no area in its own parameters) are left out, their sides made one, and it is read again. A
-    /// sliver the refusal does not name reads, and is kept; a refusal that names none stands.
-    /// So does the refusal where the read after a face of no area is left out (its edges not one
-    /// pair, or none long) is refused again: it stays the first read's.
+    /// no area in its own parameters) are left out, their sides made one, and it is read again.
+    /// The record check names only the first face it disagrees on, so a body with two slivers
+    /// (one on each of two rounds) is refused again on the second: each further read refused
+    /// on a sliver leaves that one out too, and is read again, until a read is taken or refused
+    /// on no sliver. A sliver no refusal names reads, and is kept; a first refusal that names none
+    /// stands. So does the first refusal where the last read is refused and a face of no area was
+    /// left out (its edges not one pair, or none long): the body is refused as it was.
     pub fn finish(mut self, item: u64, name: String, shells: Vec<Vec<(u32, bool)>>, kind: Kind) -> R<Solid> {
         if !self.has_slivers()? {
             return self.finish_as_given(item, name, shells, kind, &mut Vec::new(), &mut Vec::new());
@@ -1233,24 +1236,32 @@ impl<'t> Assembly<'t> {
             Ok(solid) => return Ok(solid),
             Err(m) => m,
         };
-        let (shells, dropped) = self.collapse_slivers(shells, &named, &empty)?;
+        let (mut shells, mut dropped) = self.collapse_slivers(shells, &named, &empty)?;
         if dropped.is_empty() {
             return Err(refusal);
         }
-        // A face of the shapes the collapse was not first made for (a dot, several pairs of edges)
-        // that leaves the body refused stays as the first read refused it: the body is refused as
-        // it was, never by what the collapse made of it.
-        let wide = dropped.iter().any(|(_, wide)| *wide);
+        // Each pass leaves out at least one face, so there are no more passes than faces.
+        let mut solid = loop {
+            let (mut named, mut empty) = (Vec::new(), Vec::new());
+            let why = match self.clone().finish_as_given(item, name.clone(), shells.clone(), kind, &mut named, &mut empty) {
+                Ok(solid) => break solid,
+                Err(why) => why,
+            };
+            let (next, more) = self.collapse_slivers(shells, &named, &empty)?;
+            if more.is_empty() {
+                // A face of the shapes the collapse was not first made for (a dot, several pairs of
+                // edges) that leaves the body refused stays as the first read refused it: the body
+                // is refused as it was, never by what the collapse made of it.
+                return Err(if dropped.iter().any(|(_, wide)| *wide) { refusal } else { why });
+            }
+            shells = next;
+            dropped.extend(more);
+        };
         let mut note = format!("{} faces narrower than {} mm left out, their two sides made one edge", dropped.len(), self.tol);
-        if wide {
+        if dropped.iter().any(|(_, wide)| *wide) {
             let faces = dropped.iter().map(|(origin, _)| format!("#{origin}")).collect::<Vec<_>>().join(", ");
             note += &format!(" (face {faces}: it encloses no area; the faces beside it meet where it was)");
         }
-        let mut solid = match self.finish_as_given(item, name, shells, kind, &mut Vec::new(), &mut Vec::new()) {
-            Ok(solid) => solid,
-            Err(_) if wide => return Err(refusal),
-            Err(e) => return Err(e),
-        };
         solid.notes.insert(0, note);
         Ok(solid)
     }
