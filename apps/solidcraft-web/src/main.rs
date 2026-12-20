@@ -124,6 +124,24 @@ impl Launch {
     }
 }
 
+/// Choose the display name and loader extension from the URL path, never its query.
+#[cfg(any(target_arch = "wasm32", test))]
+fn linked_file(url: &url::Url) -> (String, String) {
+    let filename = url.path_segments().and_then(|mut segments| segments.next_back()).filter(|name| !name.is_empty()).unwrap_or("Design");
+    let decoded = percent_encoding::percent_decode_str(filename).decode_utf8_lossy();
+    let (stem, extension) = match decoded.rsplit_once('.') {
+        Some((stem, ext))
+            if !stem.is_empty()
+                && (solidcraft_engine::io::is_design_ext(ext)
+                    || solidcraft_engine::io::formats::open_extensions(true).iter().any(|known| ext.eq_ignore_ascii_case(known))) =>
+        {
+            (stem, ext.to_ascii_lowercase())
+        }
+        _ => (decoded.as_ref(), solidcraft_engine::io::DESIGN_EXT.to_owned()),
+    };
+    (stem.chars().take(255).collect(), extension)
+}
+
 #[cfg(any(target_arch = "wasm32", test))]
 fn design_url(value: &str, page_origin: &str) -> Result<url::Url, String> {
     if value.len() > 16_384 {
@@ -2023,6 +2041,20 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linked_files_choose_the_name_and_loader_from_the_url_path() {
+        for (url, name, extension) in [
+            ("https://x/y/bracket.STEP?raw=1", "bracket", "step"),
+            ("https://x/arm.sc", "arm", "sc"),
+            ("https://x/arm.solidcraft", "arm", "solidcraft"),
+            ("https://x/part.igs#frag", "part", "igs"),
+            ("https://x/part", "part", "sc"),
+            ("https://x/part.unknown?name=part.step", "part.unknown", "sc"),
+        ] {
+            assert_eq!(linked_file(&url::Url::parse(url).unwrap()), (name.into(), extension.into()));
+        }
+    }
 
     /// The frames that compare the settings: those with input, the frame after each, and every
     /// frame after a save that changed them; not a run of pointer motion. A setting recorded a
