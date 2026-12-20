@@ -7579,12 +7579,14 @@ mod tests {
         };
         let v = Vec2::new;
         let base = Loop2::polygon(&[v(0.0, 0.0), v(-720.0, 0.0), v(-720.0, 1290.3076), v(-420.0, 1290.3076)]).ccw();
-        let (mut s, _) = crate::SurfaceSheet::base("Body1", "S5", &rule, cad_values::Plane::XY, Region2 { outer: base, holes: vec![] }, &[], 1).unwrap();
+        let (mut s, _) =
+            crate::SurfaceSheet::base("Body1", "S5", &rule, cad_values::Plane::XY, Region2 { outer: base.clone(), holes: vec![] }, &[], 1).unwrap();
         s.add_flange(Vec3::new(-210.0, 645.1538, 5.0), 200.0, 89.3_f64.to_radians(), 20.0, "material_outside", HeightFrom::Outer, false).unwrap();
         let _folded = s.build().unwrap();
         assert_eq!(s.bend_infos().len(), 1);
         s.unfolded = true;
         let flat_body = s.build().unwrap();
+        let flat_sheet = s.clone();
         let cut_loop = Loop2::polygon(&[
             v(-25.0, -2.0),
             v(14.1144, 4.5943),
@@ -7595,13 +7597,45 @@ mod tests {
             v(-25.0, -200.0),
         ])
         .ccw();
-        let tool = solidcraft_kernel::extrude_planar_regions(&cad_values::Plane::XY, &[Region2 { outer: cut_loop, holes: vec![] }], -25.0, 25.0).unwrap();
+        let tool =
+            solidcraft_kernel::extrude_planar_regions(&cad_values::Plane::XY, &[Region2 { outer: cut_loop, holes: vec![] }], -25.0, 25.0).unwrap();
         let cut_body = solidcraft_kernel::boolean(&flat_body, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
         let (mut s, _) = crate::sheet_surface_cuts::cut(&s, &flat_body, &cut_body, true, None).unwrap();
+        let dev = s.develop().unwrap();
+        let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut crate::sheet::FlatWork::new()).unwrap().geometry;
+        let panel_area: f64 = pieces.iter().filter(|(p, _)| matches!(p, crate::sheet_surface::Piece::Panel(_))).map(|(_, r)| r.area()).sum();
+        let zone_area: f64 = pieces.iter().filter(|(p, _)| matches!(p, crate::sheet_surface::Piece::Zone(_))).map(|(_, r)| r.area()).sum();
+        assert!(zone_area > 40_000.0, "bend zone must stay a Zone piece, not become a flat Tab: {zone_area}");
         s.unfolded = false;
         let refolded = s.build().unwrap();
-        assert_eq!(s.bend_infos().len(), 1, "refold must preserve the 89.3 deg R20 bend");
+        let bends = s.bend_infos();
+        assert_eq!(bends.len(), 1, "refold must preserve the 89.3 deg R20 bend");
+        assert!((bends[0].angle_deg - 89.3).abs() < 1e-9, "angle: {}", bends[0].angle_deg);
+        assert!((bends[0].radius - 20.0).abs() < 1e-9, "radius: {}", bends[0].radius);
         assert_eq!(refolded.shell_count(), 1, "refolded sheet must be one closed shell");
         assert!(refolded.validity().is_empty(), "refolded sheet must be valid: {:?}", refolded.validity());
+        let expected_vol = panel_area * 5.0 + zone_area * 5.0 * (22.5 / 22.2);
+        let actual_vol = solidcraft_kernel::measure_mass(&refolded).unwrap().volume;
+        assert!(((actual_vol - expected_vol) / expected_vol).abs() < 1e-5, "refolded volume {actual_vol} vs expected {expected_vol}");
+        // Sweep the cut vertex across the full near-tangent band around `zone.far` (±1.5e-5 mm):
+        // every perturbation that boolean_2d can snap must still preserve the bend and 1-shell solid.
+        let [fa, fb] = dev.zones[0].far;
+        let fu = (fb - fa).normalized().unwrap();
+        let fn_perp_xy = Vec2::new(-fu.y, -fu.x);
+        for shift in [-1.5e-5_f64, -9e-6, -5e-6, -1e-6, 0.0, 1e-6, 5e-6, 9e-6, 1.5e-5] {
+            let v1 = v(14.114408441831184, 4.594302747849434) + fn_perp_xy * shift;
+            let cut2 =
+                Loop2::polygon(&[v(-25.0, -2.0), v1, v(40.4511, 13.167), v(155.4013, 54.9992), v(600.0, 200.0), v(600.0, -200.0), v(-25.0, -200.0)])
+                    .ccw();
+            let tool2 =
+                solidcraft_kernel::extrude_planar_regions(&cad_values::Plane::XY, &[Region2 { outer: cut2, holes: vec![] }], -25.0, 25.0).unwrap();
+            let cut_body2 = solidcraft_kernel::boolean(&flat_body, &tool2, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+            let (mut s2, _) = crate::sheet_surface_cuts::cut(&flat_sheet, &flat_body, &cut_body2, true, None).unwrap();
+            s2.unfolded = false;
+            let refolded2 = s2.build().unwrap();
+            assert_eq!(s2.bend_infos().len(), 1, "shift={shift:e}: bend lost");
+            assert_eq!(refolded2.shell_count(), 1, "shift={shift:e}: shell count");
+            assert!(refolded2.validity().is_empty(), "shift={shift:e}: validity {:?}", refolded2.validity());
+        }
     }
 }

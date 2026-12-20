@@ -2150,7 +2150,11 @@ fn a_flat_cut_across_the_curved_bend_end_of_a_slanted_flange_refolds() {
     run(&mut s, "sketch.line", json!({"points": [[0.0, 0.0], [-720.0, 0.0], [-720.0, 1290.3076], [-420.0, 1290.3076]], "closed": true}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "sheet.flange", json!({"sketch": "Base"}));
-    run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[-210.0, 645.1538, 5.0]], "height": "200 mm", "angle": "89.3 deg", "position": "material_outside"}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[-210.0, 645.1538, 5.0]], "height": "200 mm", "angle": "89.3 deg", "position": "material_outside"}),
+    );
     let before_table = run(&mut s, "sheet.export_bend_table", json!({"format": "json"}));
     assert_eq!(before_table["bends"].as_u64(), Some(1), "before cut: {before_table}");
 

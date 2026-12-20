@@ -275,7 +275,10 @@ pub(crate) fn compose_regions(
 const CLEAR: f64 = 1e-6;
 
 /// How far (mm) a piece's edge may lie off a zone's tangent line and still run along it.
-const ON_LINE: f64 = 1e-7;
+/// Matches the kernel's planar boolean vertex-merge reach (`2e-5` mm): a cut corner within kernel
+/// vertex tolerance of a tangent line can pull the shared endpoint off the exact line by more than
+/// `1e-7` mm while the piece still runs along the bend (#35449).
+const ON_LINE: f64 = 2e-5;
 
 /// A development's pieces before they are joined: each placed panel less its trims, and the
 /// zones, all less what the development cuts from the flat (the corners' reliefs and the sheet's
