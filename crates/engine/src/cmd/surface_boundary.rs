@@ -396,7 +396,7 @@ mod tests {
         assert_eq!(flat_edges.len(), 4, "{flat_edges:?}");
         run(&mut s, "edit.undo", json!({}));
         for crown in [0.5, -0.5] {
-            let peak = crown * 40.8;
+            let peak: f64 = crown * 40.8;
             run(&mut s, "surface.boundary", json!({"curves": curves, "crown": crown}));
             let (area, [lo, hi], edges) = shape(&mut s);
             assert!(area > 400.0 + 1.0, "crown {crown}: {area}");
