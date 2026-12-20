@@ -975,7 +975,8 @@ impl FilletSession<'_> {
     /// [`Self::create_corners`] as solidcore-ops does, opens the same scope.
     pub fn do_fillet(&mut self, k: &mut Kernel) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::session::do_fillet");
-        if self.trace_consumed_riser(k)?.is_none() && self.finish_separate_ends(k)? {
+        self.ensure_riser_traced(k)?;
+        if self.consumed_riser.is_none() && self.finish_separate_ends(k)? {
             return Ok(());
         }
         let tolerance = self.net_tolerance(k);
@@ -1321,7 +1322,23 @@ impl FilletSession<'_> {
                 self.objects.target_serial,
             )?;
             self.objects.target.take_attributes();
-            for face in result? {
+            let faces = match result {
+                Ok(faces) => faces,
+                Err(error) if error.is_cancelled() => return Err(error),
+                Err(defect) => {
+                    // install rolls back its body edits. With the cached event consumed,
+                    // corners now follow the ordinary executive, including turns.
+                    let ordinary = self
+                        .create_corners(k, None)
+                        .and_then(|()| self.do_filleting_steps(k, error_out.as_deref_mut()));
+                    return match ordinary {
+                        Ok(()) => Ok(()),
+                        Err(error) if error.is_cancelled() => Err(error),
+                        Err(_) => Err(defect),
+                    };
+                }
+            };
+            for face in faces {
                 self.mark_target_blend_face(
                     k,
                     face,

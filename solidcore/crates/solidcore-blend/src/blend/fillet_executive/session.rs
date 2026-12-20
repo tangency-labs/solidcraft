@@ -2102,6 +2102,11 @@ fn replay_corner_error(
 /// One actual executive and its live target, pseudo-B-rep, solvers and corners.
 #[derive(Debug)]
 pub struct FilletSession<'target> {
+    riser_traced: bool,
+    #[cfg(test)]
+    ordinary_corners_entered: bool,
+    #[cfg(test)]
+    pub(crate) riser_trace_times: Vec<std::time::Duration>,
     consumed_riser: Option<crate::blend::paired_riser::ConsumedRiser>,
     executive: FilletExecutive<FilletObject>,
     objects: SessionObjects<'target>,
@@ -2234,6 +2239,11 @@ impl<'target> FilletSession<'target> {
             },
         );
         Ok(Self {
+            riser_traced: false,
+            #[cfg(test)]
+            ordinary_corners_entered: false,
+            #[cfg(test)]
+            riser_trace_times: Vec::new(),
             consumed_riser: None,
             executive,
             objects: SessionObjects {
@@ -2494,6 +2504,36 @@ impl<'target> FilletSession<'target> {
             },
         );
         self.typed_unblendable(k, prepared)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_riser_event(
+        &mut self,
+        event: Option<crate::blend::paired_riser::ConsumedRiser>,
+    ) {
+        self.riser_traced = true;
+        self.consumed_riser = event;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_ordinary_corners_entered(&self) -> bool {
+        self.ordinary_corners_entered
+    }
+
+    fn ensure_riser_traced(&mut self, k: &Kernel) -> Result<()> {
+        if !self.riser_traced {
+            #[cfg(test)]
+            let start = std::time::Instant::now();
+            let result = match self.trace_consumed_riser(k) {
+                Err(error) if !error.is_cancelled() => Ok(None),
+                result => result,
+            };
+            #[cfg(test)]
+            self.riser_trace_times.push(start.elapsed());
+            self.consumed_riser = result?;
+            self.riser_traced = true;
+        }
+        Ok(())
     }
 
     /// Trace the shared rail when two circular solvers consume a prism riser.
@@ -2876,9 +2916,13 @@ impl<'target> FilletSession<'target> {
         error_info: Option<&mut ErrorInfo<FilletObject>>,
     ) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::session::create_corners");
-        self.consumed_riser = self.trace_consumed_riser(k)?;
+        self.ensure_riser_traced(k)?;
         if self.consumed_riser.is_some() {
             return Ok(());
+        }
+        #[cfg(test)]
+        {
+            self.ordinary_corners_entered = true;
         }
         // solvers loaded since the last sync (`SetFilletParameters`) read the handler
         // during the corners' traces

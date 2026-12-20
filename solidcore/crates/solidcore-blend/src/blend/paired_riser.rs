@@ -359,9 +359,20 @@ fn side_face(
 /// treads are not this section event.
 ///
 /// # Errors
-/// Exact sweep, face-copy, deletion and stitching failures. Installation rolls
-/// back as a whole; a partially replaced body is never returned.
+/// Cancellation and exhausted fuel propagate; other probe failures mean no match.
 pub(crate) fn trace(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    radii: &[f64],
+) -> Result<Option<ConsumedRiser>> {
+    match trace_candidate(k, b, edges, radii) {
+        Err(error) if !error.is_cancelled() => Ok(None),
+        result => result,
+    }
+}
+
+fn trace_candidate(
     k: &Kernel,
     b: &mut Brep,
     edges: &[EdgeId],
@@ -409,7 +420,9 @@ pub(crate) fn trace(
         x_axis: [x.x, x.y, x.z],
         y_axis: [y.x, y.y, y.z],
     };
-    let Some(mut section) = measure::section_for_paired_riser(k, b, &frame) else {
+    let section = measure::section_for_paired_riser(k, b, &frame);
+    k.check_cancelled(OP)?;
+    let Some(mut section) = section else {
         return Ok(None);
     };
     let scale = len
@@ -825,12 +838,7 @@ impl ConsumedRiser {
 mod tests {
     use super::*;
 
-    /// The 1.5 mm riser is consumed by two unit rounds (2r > h).
-    /// Exactly two definitions and two ledger faces follow from the two arcs,
-    /// while the two caps and retained treads are ordinary prism faces.
-    #[test]
-    fn fillet_session_records_consumed_riser_definitions() {
-        use crate::blend::fillet_executive::session::FilletSession;
+    fn fixture() -> (Kernel, Brep, Vec<EdgeId>) {
         use crate::prism::profile::{Loop2, Region2};
         let mut k = Kernel {
             blend_face_log: Some(crate::blend::definition_check::BlendFaceLog::default()),
@@ -860,7 +868,7 @@ mod tests {
             },
             holes: Vec::new(),
         };
-        let mut body = extrude_region(&mut k, &frame, &region, 0.0, 10.0).unwrap();
+        let body = extrude_region(&mut k, &frame, &region, 0.0, 10.0).unwrap();
         let edges: Vec<_> = p1::edges(&body, None)
             .unwrap()
             .into_iter()
@@ -876,6 +884,134 @@ mod tests {
             })
             .collect();
         assert_eq!(edges.len(), 2);
+        (k, body, edges)
+    }
+
+    #[test]
+    fn paired_riser_large_non_prism_prints_its_time() {
+        use crate::blend::fillet_executive::session::FilletSession;
+        use crate::prism::profile::{Loop2, Region2};
+        let mut k = Kernel::default();
+        let points: Vec<_> = (0..64)
+            .map(|i| {
+                let angle = f64::from(i) * std::f64::consts::TAU / 64.0;
+                Point2::new(20.0 * det::cos(angle), 20.0 * det::sin(angle))
+            })
+            .collect();
+        let region = Region2 {
+            outer: Loop2 {
+                segs: points
+                    .iter()
+                    .zip(points.iter().cycle().skip(1))
+                    .map(|(&a, &b)| Seg2::Line { a, b })
+                    .collect(),
+            },
+            holes: Vec::new(),
+        };
+        let frame = Frame {
+            origin: [0.0; 3],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let prism = extrude_region(&mut k, &frame, &region, 0.0, 10.0).unwrap();
+        // A spherical cavity destroys the uniform-prism certificate while leaving
+        // all 64 outer straight edges and their planar supports intact.
+        let ball = crate::primitive::api_primitives::create_sphere(
+            &mut k,
+            crate::math::Point3::new(0.0, 0.0, 5.0),
+            0.5,
+        )
+        .unwrap();
+        let mut body = crate::boolean::api_brep::boolean_difference(&mut k, prism, ball).unwrap();
+        assert!(p1::faces(&body, None).unwrap().len() > 64);
+        let edges: Vec<_> = p1::edges(&body, None)
+            .unwrap()
+            .into_iter()
+            .filter(|&e| {
+                let (Some(a), Some(b)) = edge::start_end_vertices(&body, e).unwrap() else {
+                    return false;
+                };
+                let a = body.vertex(a).unwrap().point;
+                let b = body.vertex(b).unwrap().point;
+                (a.z - b.z).abs() > 9.0
+            })
+            .take(2)
+            .collect();
+        assert_eq!(edges.len(), 2);
+        let mut session = FilletSession::new(&mut k, &mut body).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &edges, 0.1, 1, 1, 0.5)
+            .unwrap();
+        let start = std::time::Instant::now();
+        let result = session.do_fillet(&mut k);
+        println!(
+            "large non-prism fillet wall time: {:?} ({result:?})",
+            start.elapsed()
+        );
+        println!(
+            "large non-prism trace time: {:?}; calls: {}",
+            session
+                .riser_trace_times
+                .iter()
+                .sum::<std::time::Duration>(),
+            session.riser_trace_times.len()
+        );
+        assert_eq!(session.riser_trace_times.len(), 1);
+    }
+
+    #[test]
+    fn paired_riser_probe_errors_leave_the_ordinary_path_available() {
+        let (k, mut body, edges) = fixture();
+        let stale = edges[0];
+        let mut empty = Brep::default();
+        assert!(trace(&k, &mut empty, &[stale, stale], &[1.0, 1.0])
+            .unwrap()
+            .is_none());
+        assert!(trace(&k, &mut body, &edges, &[1.0, 1.0]).unwrap().is_some());
+    }
+
+    #[test]
+    fn paired_riser_failed_install_runs_ordinary_corners() {
+        use crate::blend::fillet_executive::session::FilletSession;
+        let (mut ordinary_k, mut ordinary_body, ordinary_edges) = fixture();
+        let ordinary = {
+            let mut session = FilletSession::new(&mut ordinary_k, &mut ordinary_body).unwrap();
+            session
+                .prepare_constant_radius_edges(&mut ordinary_k, &ordinary_edges, 1.0, 1, 1, 0.5)
+                .unwrap();
+            session.test_riser_event(None);
+            session
+                .create_corners(&ordinary_k, None)
+                .and_then(|()| session.do_filleting(&mut ordinary_k, None))
+        };
+        let (mut k, mut body, edges) = fixture();
+        let mut broken = trace(&k, &mut body, &edges, &[1.0, 1.0]).unwrap().unwrap();
+        broken.section.hi = broken.section.lo;
+        let mut session = FilletSession::new(&mut k, &mut body).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &edges, 1.0, 1, 1, 0.5)
+            .unwrap();
+        session.test_riser_event(Some(broken));
+        session.create_corners(&k, None).unwrap();
+        let result = session.do_filleting(&mut k, None);
+        assert_eq!(result.is_ok(), ordinary.is_ok());
+        // The ordinary path must have been entered, even when it too refuses.
+        assert!(session.test_ordinary_corners_entered());
+        if let Err(error) = result {
+            assert!(matches!(
+                error.blend_failure(),
+                Some(crate::error::blend::BlendFailure::Defect { .. })
+            ));
+        }
+    }
+
+    /// The 1.5 mm riser is consumed by two unit rounds (2r > h).
+    /// Exactly two definitions and two ledger faces follow from the two arcs,
+    /// while the two caps and retained treads are ordinary prism faces.
+    #[test]
+    fn fillet_session_records_consumed_riser_definitions() {
+        use crate::blend::fillet_executive::session::FilletSession;
+        let (mut k, mut body, edges) = fixture();
         // Unequal rounds are not this shared-rail event and leave the ordinary
         // executive available; probing applicability must not consume topology.
         let count = p1::faces(&body, None).unwrap().len();
