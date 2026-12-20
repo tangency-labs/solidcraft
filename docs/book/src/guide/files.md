@@ -736,9 +736,10 @@ Drive) can be open on two computers at once. The desktop app watches for two wri
   user's); with `prune_stale: true` it deletes the stale ones only.
 - **Read-only on disk.** A design whose file is read-only on disk (a PDM marks a checked-in file
   that way: no write permission on Linux and macOS, the read-only attribute on Windows) opens
-  read-only, the same as **Open Read-Only** and `solidcraft --read-only`, and the status bar says
-  why. Save asks for a new file, and nothing replaces the read-only one. A file made read-only
-  after you opened it is refused when you save, with the same choice of saving elsewhere.
+  read-only, the same as **Open Read-Only** and `solidcraft --read-only`, and SolidCraft says
+  why. Save asks for a new file, and nothing replaces the read-only one. If the file becomes
+  read-only after you opened it, Save stops before writing anything and says so: use **Save As**
+  to keep your changes in another file.
 - **Changed on disk.** If a sync service changes only the file's modification time, SolidCraft
   checks the contents and saves normally when they match. If another program edits the file,
   Save offers **Save a Copy** (the default), **Overwrite** and **Cancel**.
