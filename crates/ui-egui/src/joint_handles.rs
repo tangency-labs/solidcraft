@@ -59,7 +59,10 @@ enum Frames {
     /// release applies the last value as one `joint.drive`.
     Shown(Box<Shown>),
     /// Each frame runs `joint.drive` directly on the live design (e.g. with contact sets on).
-    Applied { step: Option<Arc<Document>>, checkpoint: Option<u64> },
+    /// `step`: the drag's undo step once a frame put it on top of the history, as the history's
+    /// length then and the design the step goes back to. The length tells it from an earlier step
+    /// that goes back to the same design: hiding or showing something leaves the design as it was.
+    Applied { step: Option<(usize, Arc<Document>)>, checkpoint: Option<u64> },
 }
 
 #[derive(Clone, Debug)]
@@ -578,7 +581,9 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
             app.viewport.joint_handles = Some(mode);
             return;
         }
-        Frames::Applied { step, .. } if step.as_ref().is_some_and(|doc| !app.session.undo.last().is_some_and(|s| Arc::ptr_eq(&s.doc, doc))) => {
+        Frames::Applied { step: Some((len, doc)), .. }
+            if !(app.session.undo.len() == *len && app.session.undo.last().is_some_and(|s| Arc::ptr_eq(&s.doc, doc))) =>
+        {
             mode.drag = Some(d);
             app.viewport.joint_handles = Some(mode);
             end_drag(app);
@@ -642,7 +647,8 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
                             }
                             app.session.undo.push(own_step);
                         } else if pushed {
-                            *step = app.session.undo.last().map(|s| s.doc.clone());
+                            let undo = &app.session.undo;
+                            *step = undo.last().map(|s| (undo.len(), s.doc.clone()));
                         }
                         if let Ok(reply) = reply
                             && let Some(why) = crate::dialogs_assembly::drive_stop(&reply)
@@ -1367,6 +1373,54 @@ mod tests {
         assert!(h.app.session.drag_preview.is_none());
         assert!(!Arc::ptr_eq(&h.app.session.doc, &before_doc), "release applies the drive to the live document");
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the whole handle drag");
+    }
+
+    /// Undo during a handle drag whose frames run on the design (contact sets on) takes the drag
+    /// back and ends it, and the edit before the drag keeps its own undo step. That edit is a new
+    /// parameter, or hiding the joint, which leaves the design as it was: its undo step goes back
+    /// to the same design as the drag's, and used to pass for the drag's own, so the drag went on
+    /// inside it and one more undo took back both.
+    #[test]
+    fn undo_during_a_handle_drag_on_the_design_leaves_the_edit_before_it_alone() {
+        for hide in [false, true] {
+            let (mut h, joint) = assembly("slider", Vec3::X, false);
+            h.app.run("contact.enable_sets", json!({"enabled":true})).unwrap();
+            let (design, shown_before) = (h.app.session.doc.clone(), h.app.session.visibility.clone());
+            if hide {
+                h.app.run("browser.visibility", json!({"items":["Guide"],"visible":false})).unwrap();
+                assert!(Arc::ptr_eq(&design, &h.app.session.doc), "hiding leaves the design as it was");
+                assert_ne!(h.app.session.visibility, shown_before, "the joint is hidden");
+            } else {
+                h.app.run("parameters.add", json!({"name":"width","expression":"10 mm"})).unwrap();
+            }
+            h.app.start("occurrence.move");
+            h.frames(3);
+            let a = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
+            let proj = projection(&h);
+            let r = radius(&proj, &a).unwrap();
+            let start = a.origin + a.axis * r * 0.7;
+            let (from, to, halfway) =
+                (proj.to_screen(start).unwrap(), proj.to_screen(start + a.axis * 10.).unwrap(), proj.to_screen(start + a.axis * 5.).unwrap());
+            let value = |h: &Harness| joints::joint_values(&h.app.session.doc.assembly).get(&joint).and_then(|q| q.first()).copied();
+            let (before, undo, at_rest) = (h.app.session.doc.clone(), h.app.session.undo.len(), value(&h));
+            pointer(&mut h, from, true);
+            move_to(&mut h, to);
+            assert!(active(&h.app) && began_on(&h.app).is_none(), "the drag's frames run on the design ({hide})");
+            assert!(!Arc::ptr_eq(&h.app.session.doc, &before), "a frame moved the part ({hide})");
+            assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag ({hide})");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!(Arc::ptr_eq(&h.app.session.doc, &before), "the undo took the drag back ({hide})");
+            move_to(&mut h, halfway);
+            pointer(&mut h, halfway, false);
+            assert_eq!(h.app.session.undo.len(), undo, "no undo step was added after the undo ({hide})");
+            assert_eq!(value(&h), at_rest, "nothing moved the part after the undo ({hide})");
+            assert!(Arc::ptr_eq(&h.app.session.doc, &before), "nor changed the design ({hide})");
+            assert!(!active(&h.app), "the undo ended the drag ({hide})");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!(!h.app.session.doc.params.iter().any(|p| p.name == "width"), "the next undo takes back that edit ({hide})");
+            assert_eq!(h.app.session.visibility, shown_before, "the next undo takes back that edit ({hide})");
+            assert_eq!(value(&h), at_rest, "and only that edit ({hide})");
+        }
     }
 
     /// Two flexible occurrences of one hinge design, both held still: `hinge:1` where its design
