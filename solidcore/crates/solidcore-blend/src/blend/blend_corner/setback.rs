@@ -4140,6 +4140,126 @@ pub fn create_setback_patches(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::blend::fillet_geom::p1::{FilletSolverId, FilletVertex};
+    use crate::blend::fillet_solver::p1::FilletSolver;
+    use crate::topology::Vertex;
+
+    struct UnplacedSetback;
+
+    impl BallSolvers for UnplacedSetback {
+        fn solver_of_edgeuse(&self, _: EdgeuseId) -> Result<Option<FilletSolverId>> {
+            Err(SolidError::null_pointer("test"))
+        }
+
+        fn solver(&self, _: FilletSolverId) -> Result<&FilletSolver> {
+            Err(SolidError::null_pointer("test"))
+        }
+
+        fn solver_type(&self, _: FilletSolverId) -> Result<FilletSolverType> {
+            Err(SolidError::null_pointer("test"))
+        }
+
+        fn offset_radii_can_change(&self, _: FilletSolverId) -> Result<bool> {
+            Err(SolidError::null_pointer("test"))
+        }
+    }
+
+    impl SetbackSolvers for UnplacedSetback {
+        fn calc_set_back_vert(
+            &mut self,
+            _: &Kernel,
+            _: &Brep,
+            pseudo: &mut FilletBrep,
+            _: &FilletCorner,
+            vertex: VertexId,
+        ) -> Result<()> {
+            pseudo
+                .fillet_vertex_mut(vertex)?
+                .set_status(FilStatus::SolverNotConverge);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn unplaced_growth_preserves_the_typed_rail_reach_refusal() {
+        let k = Kernel::default();
+        let mut target = Brep::new();
+        let vertex = target.add_vertex_record(Vertex::default()).unwrap();
+        let mut pseudo = FilletBrep::new();
+        let end_vertex = pseudo
+            .brep_mut()
+            .add_vertex_record(Vertex::default())
+            .unwrap();
+        let mut placed = FilletVertex::new(&k, None);
+        placed.set_status(FilStatus::Processed);
+        pseudo.insert_fillet_vertex(end_vertex, placed);
+        let mut corner = FilletCorner::new(
+            FilletCornerKind::NByTwo,
+            Some(vertex),
+            None,
+            None,
+            1e-5,
+            1e-4,
+        );
+        corner.vertices = vec![end_vertex; 3];
+        corner.setback = Some(SetbackCorner {
+            setbacks: vec![1.0],
+            ..SetbackCorner::default()
+        });
+        let planes = CornerPlanes {
+            faces: Vec::new(),
+            planes: vec![Face {
+                kind: FaceKind::Cylinder,
+                axis: Vec3::Z,
+                radius: 10.0,
+                ..Face::default()
+            }],
+            edges: vec![
+                Edge {
+                    away: Vec3::X,
+                    radius: 1.0,
+                    faces: [0, 0],
+                },
+                Edge {
+                    away: Vec3::Y,
+                    radius: 2.0,
+                    faces: [0, 0],
+                },
+            ],
+        };
+        let reach = 1.25;
+        let growth = Growth {
+            k: &k,
+            target: &target,
+            planes: &planes,
+            tol: corner.approx_tol_3d,
+            ordered_planar_g1: false,
+            model_grown: false,
+            base: vec![1.0],
+            most: vec![reach],
+            rail_bound: Some(reach),
+        };
+
+        let Err(refusal) = grow_curved(
+            &growth,
+            &mut pseudo,
+            &mut corner,
+            &mut UnplacedSetback,
+            None,
+            true,
+            2.0,
+            None,
+        )
+        .unwrap() else {
+            panic!("a fill cannot certify without placed ends");
+        };
+        assert_eq!(
+            refusal.refusal,
+            Some(BlendRefusal::SetbackUncertifiedWithinRails { vertex, reach }),
+            "{}",
+            refusal.comment
+        );
+    }
 
     /// A box with its first edge's curve taken away, the edge and its start vertex.
     fn box_with_curveless_edge() -> (Brep, EdgeId, VertexId) {

@@ -863,6 +863,40 @@ fn unequal_rounds_fit_the_spring_above_a_cylindrical_trim() {
 }
 
 #[test]
+fn unequal_rounds_are_refused_at_the_cylindrical_spring_trim_limit() {
+    let (mut k, mut body, _, case) = d_prism_case();
+    // At setback 4 the upright round's cylindrical rail ends at z = 6.
+    // Growth moves that end down while the top round's rail stays at z = 7.
+    // The notch roof at z = 7.5 limits the spring fit before the fill certifies.
+    let notch = create_box(&mut k, Point3::new(1.5, 9.5, -1.0), 0.16, 1.0, 8.5).unwrap();
+    body = boolean_difference(&mut k, body, notch).unwrap();
+    let edges = [
+        pick(&k, &body, [4.0, 0.0, 10.0]),
+        pick(&k, &body, [case.v.x, case.v.y, 5.0]),
+        pick(&k, &body, [-10.0, 0.0, 10.0]),
+    ];
+    let rounded = round_asked(
+        &mut k,
+        &mut body,
+        &edges,
+        &[2.0, 2.5, 3.0],
+        case.v,
+        Some(4.0),
+    );
+
+    assert_eq!(rounded.event, Some(BlendCornerEvent::Setback));
+    assert!(!rounded.ok);
+    assert_eq!(rounded.fit, 0.0);
+    assert!(
+        rounded
+            .reason
+            .contains("within the spring curve's trim limit"),
+        "{}",
+        rounded.reason
+    );
+}
+
+#[test]
 fn a_symmetric_cylindrical_spring_keeps_its_reflection_plane() {
     use solidcore::blend::blend_setback::{spring_curve, Face, FaceKind};
 
