@@ -31026,6 +31026,8 @@ fn variable_round_respects_explicit_tangent_propagation() {
         b.check_solid().unwrap();
         let (_, result) = kernel_copy(&b);
         assert_eq!(result.face_list().len(), if propagate { 10 } else { 7 });
-        assert_eq!(result.edge_list().len(), if propagate { 20 } else { 13 });
+        // Without propagation the round's two ends have their full 0.25 radius where the tangent
+        // neighbours begin, so each end is an edge across the round: 13 + 2.
+        assert_eq!(result.edge_list().len(), if propagate { 20 } else { 15 });
     }
 }
