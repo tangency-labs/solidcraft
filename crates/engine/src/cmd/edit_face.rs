@@ -1,0 +1,160 @@
+//! Edit Face (`surface.edit_face`): control points of one face of a body moved in place, kept as
+//! an offset field over the face (`kernel::nets::face_field`) that the feature adds again on every
+//! evaluation (`kernel::nets::field_face`). The body keeps its name, its faces, edges and their
+//! names; the edit is one feature and one undo step. A B-spline face is edited on its own net; an
+//! analytic face (plane, cylinder, cone, sphere, torus) on its exact NURBS form
+//! (`kernel::nets::edit_net`), which the edited face keeps: the user asked for the conversion.
+//! A neighbour follows a moved edge where it can (a spline sharing the edge's row, a plane the
+//! edge stays in), and the edit is refused naming the one that can't.
+//!
+//! The pick goes into the frame of the body under it as Rebuild Surface's do (`frames`), and the
+//! moves are displacements in that body's frame.
+
+use serde_json::Value;
+use solidcraft_doc::{BodyName, EditFaceBase, EditField, EditKnots, FacePick, FeatureKind, NetCounts};
+use solidcraft_kernel::api::record::Vec3;
+
+use super::CommandSpec;
+use super::features::add_feature;
+use crate::params::bad;
+use crate::schema::control_net::Uv;
+use crate::schema::edit_face::{BODY, EditFaceParams, EditFaceResult, FACE, LOCKS, MOVES, edit_face_pick, field_locks, point_moves};
+use crate::schema::net_edits::RebuildFace;
+use crate::schema::{TypedContract, output_schema_for};
+use crate::{EngineError, Result, Session};
+
+const EDIT_FACE_CONTRACT: TypedContract<EditFaceParams> = TypedContract::new();
+
+pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("surface.edit_face", "Edit Face", crate::checked!("surface.edit_face", edit_face))
+    .begins_edit()
+    .icon("surface_fair")
+    .contract(&EDIT_FACE_CONTRACT)
+    .output(output_schema_for::<EditFaceResult>)
+    .params(
+        "face: [x,y,z] a point on the face | {\"name\": face name from model.faces}; body?: name (narrows the pick to its \
+         faces); moves: [{at: [i, j] the point's u and v index in the face's net (inspect.control_net), by: [x,y,z] its \
+         displacement in mm, in the body's frame}] (1…4096); locks?: {u_min?, u_max?, v_min?, v_max?: free (default) | g0 \
+         (the side's edge stays) | g1 (and the tangent across it) | g2 (and the curvature)}, u_min being net row 0; name?. \
+         Keeps the moves as an offset field over the face, added again whenever the design is evaluated, so the edit \
+         follows the face through upstream changes, and fails naming what changed where it cannot (the face gone, \
+         split, merged, reversed, trimmed, or its net changed under a moved side: net_changed). An analytic face \
+         (plane, cylinder, cone, sphere, torus) needs freeform: true (Convert to freeform, the user's choice; else \
+         refused not_spline) and is then edited on its exact NURBS form (model.control_net with edit: true reads its \
+         points), which the face keeps. A neighbour follows a moved \
+         edge where it can (a spline on the edge's row, a plane the edge stays in); else refused naming it. Refuses a \
+         face with no net (not_spline: a blend by its definition), a trimmed spline face (trimmed), a move outside the \
+         net or held by a lock. → the feature's result, plus body, face, face_name, degree {u,v}, count {u,v} \
+         and largest_move_mm",
+    )];
+
+/// The u and v counts as the design keeps them.
+fn net_counts(c: [usize; 2]) -> NetCounts {
+    NetCounts { u: u32::try_from(c[0]).unwrap_or(u32::MAX), v: u32::try_from(c[1]).unwrap_or(u32::MAX) }
+}
+
+/// `surface.edit_face`: the face at `face` edited by `moves`, its sides held by `locks`.
+fn edit_face(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "surface.edit_face";
+    // Every parameter is read, and refused with its own message, before the model is.
+    let body = crate::schema::control_net::body_name(p.get("body")).ok_or_else(|| bad(cmd, BODY))?;
+    let face = edit_face_pick(p.get("face")).ok_or_else(|| bad(cmd, FACE))?;
+    let moves = point_moves(p.get("moves")).ok_or_else(|| bad(cmd, MOVES))?;
+    let locks = field_locks(p.get("locks")).ok_or_else(|| bad(cmd, LOCKS))?;
+    let world = s.world_state()?;
+    let model = s.model.state();
+    let scoped = |b: &solidcraft_doc::ModelBody| body.is_none_or(|n| b.name == n || b.definition_name() == n);
+    if let Some(name) = body
+        && !world.bodies.iter().any(&scoped)
+    {
+        return Err(bad(cmd, super::no_body(name, world.bodies.iter().map(|b| b.name.as_str()))));
+    }
+    // A pick the viewport mapping took into the frame of the body under it (the one `body`
+    // names, an occurrence included) is already on that body: it is never looked for again among
+    // the placed bodies, where another occurrence can have a face at the same point.
+    let under = match &face {
+        RebuildFace::Point(at) => crate::frames::picked_nth(*at, 0)
+            .and_then(|bodies| bodies.into_iter().next())
+            .and_then(|under| world.bodies.iter().find(|b| b.name == under))
+            .map(|b| (b.definition_name().to_owned(), *at)),
+        RebuildFace::Name(_) => None,
+    };
+    let (model_name, at): (String, Vec3) = if let Some(under) = under {
+        under
+    } else {
+        match &face {
+            RebuildFace::Point(at) => {
+                let picked = crate::frames::picked_world(*at, 0);
+                let seen = picked.unwrap_or(*at);
+                let b = super::net_edits::face_near(world.bodies.iter().filter(|b| scoped(b) && s.body_visible(&b.name)), seen)
+                    .ok_or_else(|| bad(cmd, format!("no face of a shown body at [{}, {}, {}]", seen.x, seen.y, seen.z)))?;
+                let own = match picked {
+                    Some(seen) => crate::frames::in_body_frame(s, &b.name, seen).unwrap_or(*at),
+                    None => *at,
+                };
+                (b.definition_name().to_owned(), own)
+            }
+            RebuildFace::Name(name) => {
+                let hit = solidcraft_doc::naming::locate_one(&model, body, name).map_err(|why| bad(cmd, why))?;
+                let b = model.bodies.get(hit.body).ok_or_else(|| bad(cmd, format!("no face is named `{name}`")))?;
+                let at = solidcraft_doc::naming::named_face_point(&model, Some(b.name.as_str()), name).map_err(|why| bad(cmd, why))?;
+                (b.name.clone(), at)
+            }
+        }
+    };
+    let mb = model.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}`")))?.clone();
+    let fi = solidcraft_doc::appearance::one_face_at(&mb, at)
+        .map_err(|held| bad(cmd, solidcraft_doc::appearance::one_face_problem(&model_name, at, &held)))?;
+    let freeform = p.get("freeform").and_then(Value::as_bool).unwrap_or(false);
+    needs_freeform(cmd, &mb, fi, freeform)?;
+    // The face's net now (refused for an analytic, trimmed or rational face in its own words), and
+    // the field the moves make on it.
+    let refusal = |why: &dyn std::fmt::Display, code: &str| bad(cmd, format!("{why} ({code})"));
+    let net = crate::kernel::nets::edit_net(&mb.body, fi, usize::MAX).map_err(|why| refusal(&why, why.code()))?;
+    let field = crate::kernel::nets::face_field(&mb.body, fi, &moves, locks).map_err(|why| refusal(&why, why.code()))?;
+    if field.is_zero() {
+        return Err(bad(cmd, "the moves move nothing"));
+    }
+    let largest_move_mm = field.vectors.iter().map(|v| v.iter().map(|c| c * c).sum::<f64>().sqrt()).fold(0.0, f64::max);
+    let kind = FeatureKind::EditFace {
+        body: BodyName::from(model_name.clone()),
+        face: FacePick(at),
+        field: EditField {
+            degree: net_counts(field.degree),
+            count: net_counts(field.count),
+            knots: EditKnots { u: field.knots[0].clone(), v: field.knots[1].clone() },
+            vectors: field.vectors.clone(),
+        },
+        made_on: EditFaceBase { degree: net_counts(net.degree), count: net_counts(net.count), same_sense: net.same_sense },
+        freeform,
+    };
+    let mut out = add_feature(s, p, kind)?;
+    let after = s.model.state();
+    let edited = after.body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}` after the edit")))?;
+    let names = solidcraft_doc::naming::face_names(edited);
+    let json = |v: serde_json::Result<Value>| v.map_err(|e| EngineError::Other(e.to_string()));
+    if let Some(o) = out.as_object_mut() {
+        o.insert("body".into(), Value::String(model_name));
+        o.insert("face".into(), json(serde_json::to_value(fi))?);
+        o.insert("face_name".into(), json(serde_json::to_value(names.get(fi).filter(|n| !n.is_empty())))?);
+        o.insert("degree".into(), json(serde_json::to_value(Uv::from(field.degree)))?);
+        o.insert("count".into(), json(serde_json::to_value(Uv::from(field.count)))?);
+        o.insert("largest_move_mm".into(), json(serde_json::to_value(largest_move_mm))?);
+    }
+    Ok(out)
+}
+
+/// An analytic face (plane, cylinder, cone, sphere, torus) is edited only after Convert to
+/// freeform (`freeform: true`), never converted behind the user's back.
+fn needs_freeform(cmd: &str, mb: &solidcraft_doc::ModelBody, face: usize, freeform: bool) -> Result<()> {
+    match crate::kernel::nets::face_net(&mb.body, face, usize::MAX) {
+        Err(crate::kernel::nets::NetRefused::NotSpline { kind }) if !freeform => Err(bad(
+            cmd,
+            format!("the face is a {kind}, not a spline: pick Convert to freeform (freeform: true) to edit it on its exact NURBS form (not_spline)"),
+        )),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+#[path = "edit_face_tests.rs"]
+mod tests;

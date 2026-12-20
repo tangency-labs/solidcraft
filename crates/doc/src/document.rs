@@ -3458,6 +3458,12 @@ pub enum FeatureKind {
         /// design saved before it was kept is opened.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stays: Option<FoldSide>,
+        /// A fold saved before folds kept their side, with no fixed point: until the design
+        /// opens and settles `stays`, its side is decided as the builds that saved it decided
+        /// it (on the base, the larger side of the base itself; see
+        /// `SurfaceSheet::fold_side`), not by how much of the sheet is joined to either side.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        side_as_before: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
     },
@@ -4070,6 +4076,12 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// How picked faces that turn sharply across an edge they share move (#32027): as one
+        /// sheet, each extended or trimmed to meet its neighbour, or each on its own, coming apart
+        /// there. New features save it; `None`, a design saved before it, builds apart, as it
+        /// always did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        corners: Option<solidcraft_kernel::OffsetCorners>,
         /// The picks are where the source sheet, in another, moved component, is shown
         /// from this feature's component. Features saved before pick it where it is modelled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -4293,6 +4305,23 @@ pub enum FeatureKind {
         tolerance: Expr,
         #[serde(default, skip_serializing_if = "NetContinuity::is_keep")]
         continuity: NetContinuity,
+    },
+    /// The B-spline face at `face` of `body` edited in place (Edit Face, `surface.edit_face`): its
+    /// surface displaced by `field`, an offset field over the face's normalised parameter box,
+    /// added again every time the design is evaluated, so an upstream change to the face carries
+    /// the edit with it (never baked). `made_on` is the face's net when the edit was made. A face
+    /// whose net has changed since still takes the field where the field keeps its sides still;
+    /// where it moves a side, or the face is gone, split, merged, reversed, trimmed or no longer
+    /// a spline, the feature fails saying which. The body keeps its faces, edges and names.
+    EditFace {
+        body: BodyName,
+        face: FacePick,
+        field: EditField,
+        made_on: EditFaceBase,
+        /// Convert to freeform was picked: an analytic face is edited on its exact NURBS form.
+        /// Without it an analytic face is refused, never converted behind the user's back.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        freeform: bool,
     },
     /// Morph a solid or sheet body (or selected `faces` of it) by mapping a base reference surface
     /// (`base`, optional `base_face` pick) onto a target reference surface (`control`, optional
@@ -4711,6 +4740,35 @@ pub struct NetCounts {
     pub v: u32,
 }
 
+/// An Edit Face's offset field ([`FeatureKind::EditFace`]): a B-spline displacement over the
+/// face's normalised `[0, 1] x [0, 1]` parameter box, `degree` and `count` along u and v, the u
+/// and v `knots` on `[0, 1]`, and `count.u * count.v` displacement `vectors` (in mm, the body's
+/// frame) row by row, the u index first. A side whose rows are zero keeps its edge.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EditField {
+    pub degree: NetCounts,
+    pub count: NetCounts,
+    pub knots: EditKnots,
+    pub vectors: Vec<[f64; 3]>,
+}
+
+/// An [`EditField`]'s knots along u and v, each on `[0, 1]`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EditKnots {
+    pub u: Vec<f64>,
+    pub v: Vec<f64>,
+}
+
+/// The face an Edit Face was made on: its net's degrees and point counts along u and v, and
+/// whether the face ran with its surface's normal (`None` where it was not read).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditFaceBase {
+    pub degree: NetCounts,
+    pub count: NetCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_sense: Option<bool>,
+}
+
 /// What a face next to a rebuilt one keeps with it across their shared edge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -4735,7 +4793,8 @@ pub enum ExtendMode {
     /// The surface itself, continued.
     #[default]
     Natural,
-    /// A ruled run-off in the surface's tangent plane (G1).
+    /// A flat ruled run-off in the surface's tangent plane (G1): straight along the surface's
+    /// tangent across the edge, never bending.
     Tangent,
     /// A run-off that keeps the surface's curvature across the edge (G2).
     ///
@@ -6079,6 +6138,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => "MatchFeature",
             FeatureKind::SurfaceFair { .. } => "FairFeature",
             FeatureKind::SurfaceRebuild { .. } => "RebuildFeature",
+            FeatureKind::EditFace { .. } => "EditFaceFeature",
             FeatureKind::SurfaceMorph { .. } => "MorphFeature",
             FeatureKind::Stitch { .. } => "StitchFeature",
             FeatureKind::Thicken { .. } => "ThickenFeature",
@@ -6201,6 +6261,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => "surface_match",
             FeatureKind::SurfaceFair { .. } => "surface_fair",
             FeatureKind::SurfaceRebuild { .. } => "surface_rebuild",
+            FeatureKind::EditFace { .. } => "edit_face",
             FeatureKind::SurfaceMorph { .. } => "surface_morph",
             FeatureKind::SurfaceTrim { .. } => "surface_trim",
             FeatureKind::SurfaceFillet { .. } => "surface_fillet",
@@ -6310,6 +6371,7 @@ impl FeatureKind {
             "MatchFeature" => "surface_match",
             "FairFeature" => "surface_fair",
             "RebuildFeature" => "surface_rebuild",
+            "EditFaceFeature" => "edit_face",
             "MorphFeature" => "surface_morph",
             "StitchFeature" => "stitch",
             "ThickenFeature" => "thicken",
@@ -6439,6 +6501,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => DefaultFeatureKind::Match,
             FeatureKind::SurfaceFair { .. } => DefaultFeatureKind::Fair,
             FeatureKind::SurfaceRebuild { .. } => DefaultFeatureKind::Rebuild,
+            FeatureKind::EditFace { .. } => DefaultFeatureKind::EditFace,
             FeatureKind::SurfaceMorph { .. } => DefaultFeatureKind::Morph,
             FeatureKind::Stitch { .. } => DefaultFeatureKind::Stitch,
             FeatureKind::Thicken { .. } => DefaultFeatureKind::Thicken,
@@ -6692,6 +6755,7 @@ define_default_feature_kinds!(
     Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
     Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
     Rebuild => ("Rebuild", "feature_name.Rebuild", Some("cmd.surface_rebuild")),
+    EditFace => ("EditFace", "feature_name.EditFace", Some("cmd.surface_edit_face")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),
     Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),
     Thicken => ("Thicken", "feature_name.Thicken", Some("cmd.surface_thicken")),
@@ -7703,6 +7767,10 @@ pub struct Visibility {
     /// Assembly joints by id: their glyphs are not drawn (they still constrain and move).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_joints: Vec<u64>,
+    /// Weld symbols by weld graphic id: their symbols are not drawn in the 3D view (the welds and
+    /// their beads still are).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_weld_symbols: Vec<u64>,
     /// Named joint origins whose triads are hidden. Their names are independent of joint and construction names.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_joint_origins: Vec<String>,
@@ -7780,6 +7848,7 @@ impl Visibility {
             && self.hidden_sketches.is_empty()
             && self.shown_sketches.is_empty()
             && self.hidden_joints.is_empty()
+            && self.hidden_weld_symbols.is_empty()
             && self.hidden_joint_origins.is_empty()
             && self.origin_hidden.is_none()
             && self.shown_component_origins.is_empty()

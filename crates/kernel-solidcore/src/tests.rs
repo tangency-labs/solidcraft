@@ -157,6 +157,38 @@ fn round_past_a_thin_tilted_disc_side_builds() {
     }
 }
 
+/// #31988: a hole whose side runs along a pocket wall leaning 2e-6 into it over 4 mm, where the
+/// wall runs into an exact R1 round (a cylinder, as an extruded sketch arc is), cuts to a valid
+/// solid, as it does with the wall exactly parallel. The hole only shaves the 2e-6 lean off the
+/// pocket's side, so the volume is the block's less the pocket's and the hole's within it.
+#[test]
+fn a_hole_along_a_pocket_wall_leaning_a_hair_into_it_at_an_exact_round_cuts() {
+    let (r, block, height, inside) = (7.55, 30.0, 100.0, 21.5);
+    for lean in [0.0, 2e-6] {
+        let top = -r + lean;
+        let pocket = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(-r, -2.0), b: Vec2::new(top, 2.0) },
+                Seg2::Arc { center: Vec2::new(top - 1.0, 2.0), radius: 1.0, start: 0.0, sweep: PI / 2.0 },
+                Seg2::Line { a: Vec2::new(top - 1.0, 3.0), b: Vec2::new(-11.0, 3.0) },
+                Seg2::Line { a: Vec2::new(-11.0, 3.0), b: Vec2::new(-11.0, -2.0) },
+                Seg2::Line { a: Vec2::new(-11.0, -2.0), b: Vec2::new(-r, -2.0) },
+            ],
+        };
+        let h = block / 2.0;
+        let square = Loop2::polygon(&[Vec2::new(-h, -h), Vec2::new(h, -h), Vec2::new(h, h), Vec2::new(-h, h)]);
+        let section = Region2 { outer: square, holes: vec![pocket.reversed()] };
+        let body = extrude_planar_regions(&Plane::XY, &[section], -height / 2.0, height / 2.0).unwrap();
+        let hole = cylinder(Vec3::new(0.0, 16.0, 25.0), -Vec3::Y, r, 22.5).unwrap();
+        let cut = boolean(&body, &hole, BoolOp::Cut).unwrap_or_else(|e| panic!("lean {lean}: {e}")).unwrap();
+        assert!(cut.validity().is_empty(), "lean {lean}: {:?}", cut.validity());
+        let pocket_area = (11.0 - r) * 5.0 - (1.0 - PI / 4.0);
+        let want = block * block * height - pocket_area * height - PI * r * r * inside;
+        let m = measure(&cut).unwrap();
+        assert!(rel(m.volume, want) < 1e-6, "lean {lean}: {} vs {want}", m.volume);
+    }
+}
+
 #[test]
 fn box_fillet_cut_volume() {
     let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
