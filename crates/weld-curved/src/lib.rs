@@ -1,4 +1,4 @@
-//! Weld playground (local only, never a PR): a fillet bead along one root edge, sewn from faces
+//! A fillet bead along one root edge, sewn from faces
 //! the kernel holds exactly. Each leg's face is its part's own plane or cylinder up to a toe
 //! curve fitted through the sections; the bead's face is ruled between the toe curves (in strips
 //! for a concave or convex face); the ends are flat. A leg that crosses onto the next face of its

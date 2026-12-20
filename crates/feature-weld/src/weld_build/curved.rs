@@ -1,4 +1,4 @@
-//! Weld playground (local only, never a PR): a fillet along contact edges (cope cuts, round
+//! A fillet along contact edges (cope cuts, round
 //! tubes, joints of several parts), built by the curved bead builder (`solidcraft-weld-curved`).
 //! It takes the joints [`chosen`] gives it. Each root of the joint is a bead of its own; the beads as sewn are
 //! shown at once, and then cut off at the other parts. A root the builder cannot do is left out

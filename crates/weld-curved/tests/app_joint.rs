@@ -1,4 +1,4 @@
-//! Weld playground (local only, never a PR): a fillet all around a joint of several parts, built
+//! A fillet all around a joint of several parts, built
 //! the way the app builds it (`solidcraft_doc::weld_build`) with the curved builder switched on,
 //! against the same roots built straight with [`fillet_sewn`] and `trimmed`; and the triangle
 //! builder still there with it off.

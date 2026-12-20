@@ -1,4 +1,4 @@
-//! Weld playground (local only, never a PR): the joints the curved bead builder ([`super::curved`])
+//! The joints the curved bead builder ([`super::curved`])
 //! takes, read from a fillet's picks as the edges of one part lying on another, and the open weld
 //! editor's hold on the work behind its preview.
 

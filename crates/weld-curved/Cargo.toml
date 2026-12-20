@@ -1,6 +1,6 @@
 [package]
 name = "solidcraft-weld-curved"
-description = "Weld playground (local only, never a PR): fillet beads sewn from the parts' own planes and cylinders"
+description = "Weld fillet beads sewn from the parts' own planes and cylinders"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

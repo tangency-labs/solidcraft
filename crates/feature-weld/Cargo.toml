@@ -25,7 +25,7 @@ solidcraft-profile = { workspace = true }
 solidcraft-feature-sheet-metal = { workspace = true }
 # weld: the execution class reads a saved string or number
 serde_json = { workspace = true }
-# Weld playground (local only, never a PR): the curved-face bead builder, and the times it prints
+# the curved-face bead builder (fillets on planes and cylinders), and the clock its timings read
 solidcraft-weld-curved = { workspace = true }
 web-time = { workspace = true }
 

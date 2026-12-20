@@ -36,7 +36,7 @@ solidcraft-feature-mesh-fit = { path = "crates/feature-mesh-fit", default-featur
 solidcraft-feature-fabrication = { path = "crates/feature-fabrication", default-features = false }
 solidcraft-feature-shaft-spline = { path = "crates/feature-shaft-spline", default-features = false }
 solidcraft-feature-weld = { path = "crates/feature-weld", default-features = false }
-# Weld playground (local only, never a PR): the curved-face bead builder
+# the curved-face weld bead builder (feature-weld's fillets on planes and cylinders)
 solidcraft-weld-curved = { path = "crates/weld-curved", default-features = false }
 solidcraft-feature-plastic = { path = "crates/feature-plastic", default-features = false }
 solidcraft-feature-cam = { path = "crates/feature-cam" }
@@ -313,32 +313,6 @@ opt-level = 1
 [profile.dev]
 opt-level = 1
 debug = "line-tables-only"
-
-# Weld playground (local only, never a PR): the geometry a weld bead is built with, fully
-# optimised in the dev build too, so previews and OK do not crawl.
-[profile.dev.package.solidcore]
-opt-level = 3
-[profile.dev.package.solidcore-kernel]
-opt-level = 3
-[profile.dev.package.solidcore-sweep]
-opt-level = 3
-[profile.dev.package.solidcore-blend]
-opt-level = 3
-[profile.dev.package.solidcore-offset]
-opt-level = 3
-[profile.dev.package.solidcore-ops]
-opt-level = 3
-[profile.dev.package.solidcore-record]
-opt-level = 3
-[profile.dev.package.solidcore-tess]
-opt-level = 3
-[profile.dev.package.solidcraft-kernel]
-opt-level = 3
-[profile.dev.package.solidcraft-doc]
-opt-level = 2
-# The curved-face bead builder (crates/weld-curved, local only): its own sums, fully optimised.
-[profile.dev.package.solidcraft-weld-curved]
-opt-level = 3
 
 # Tests and lints (`cargo xtask ci`, GitHub CI): quick to build, quick enough to run. Light
 # optimisation, line tables only (file:line in backtraces), no LTO, no debug assertions.

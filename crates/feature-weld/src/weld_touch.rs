@@ -1,4 +1,4 @@
-//! Weld playground (local only, never a PR): which face of a part a point lies on, by formula
+//! Which face of a part a point lies on, by formula
 //! where the part is made of planes and cylinders alone.
 //!
 //! The kernel answers the same question exactly, but one question at a time to a body (it holds
