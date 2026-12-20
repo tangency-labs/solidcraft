@@ -247,17 +247,18 @@ impl ChainLine {
     /// nearest point of the fine polyline, then refined on that edge's own curve between the
     /// samples either side (golden-section search).
     fn nearest_with_distance(&self, p: Vec3) -> (f64, Option<f64>) {
-        let mut best = (f64::INFINITY, 0.0, 0usize, 0.0, 0.0);
-        for w in self.samples.windows(2) {
+        let closing_idx = self.closed.then(|| self.samples.len().saturating_sub(2));
+        let mut best = (f64::INFINITY, 0.0, 0usize, 0.0, 0.0, false);
+        for (idx, w) in self.samples.windows(2).enumerate() {
             let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
             let len = a.p.dist(b.p);
             let f = if len > 1e-12 { ((p - a.p).dot(b.p - a.p) / (len * len)).clamp(0.0, 1.0) } else { 0.0 };
             let d = p.dist(a.p + (b.p - a.p) * f);
             if d < best.0 && a.edge == b.edge {
-                best = (d, a.s + len * f, a.edge, a.t, b.t);
+                best = (d, a.s + len * f, a.edge, a.t, b.t, closing_idx == Some(idx));
             }
         }
-        let (chord, s, edge, ta, tb) = best;
+        let (chord, s, edge, ta, tb, at_closing) = best;
         if !chord.is_finite() {
             return (s, None);
         }
@@ -279,6 +280,15 @@ impl ChainLine {
             }
             Some(ends.min(d(0.5 * (lo + hi)))).filter(|x| x.is_finite())
         });
+        let on_curve = if at_closing {
+            let seam_start = self.samples.first().and_then(|first| self.point(first.edge, first.t).ok()).map(|q| q.dist(p)).filter(|x| x.is_finite());
+            match (on_curve, seam_start) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        } else {
+            on_curve
+        };
         // The chord locates a candidate interval. Only a point on the trimmed curve measures the gap.
         (s, on_curve)
     }

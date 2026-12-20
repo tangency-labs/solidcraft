@@ -566,4 +566,27 @@ fn closed_chain_line_keeps_last_edge_parameter_at_seam() {
     assert!(st.p.dist(p_start) < 1e-4, "seam teleported to {:?}", st.p);
     let (_, dist) = line.nearest_with_distance(Vec3::new(1.0, -0.5 * gap, 0.0));
     assert!(dist.unwrap() < 1e-4, "unexpected seam distance: {dist:?}");
+
+    // 3. Single closed circular edge with interval [0, 2*pi - gap] and a closing sample at
+    // p_start: nearest-point refinement on the closing window must measure against both the
+    // end parameter and the start seam endpoint.
+    let single_curve = ExactCurve::read(&circle).unwrap();
+    let single_end = single_curve.point(tau - gap).unwrap();
+    let single = ChainLine {
+        curves: vec![(single_curve, [0.0, tau - gap])],
+        samples: vec![
+            Sample { p: p_start, s: 0.0, edge: 0, t: 0.0 },
+            Sample { p: p_mid, s: pi, edge: 0, t: pi },
+            Sample { p: single_end, s: tau - gap, edge: 0, t: tau - gap },
+            Sample { p: p_start, s: tau, edge: 0, t: tau - gap },
+        ],
+        closed: true,
+    };
+    let seam_gap = p_start.dist(single_end);
+    let q_start = p_start + (single_end - p_start) * 0.25;
+    let (_, d_start) = single.nearest_with_distance(q_start);
+    assert!(d_start.is_some_and(|d| (d - 0.25 * seam_gap).abs() < 1e-9), "expected ~0.25 * {seam_gap}, got {d_start:?}");
+    let q_end = p_start + (single_end - p_start) * 0.75;
+    let (_, d_end) = single.nearest_with_distance(q_end);
+    assert!(d_end.is_some_and(|d| (d - 0.25 * seam_gap).abs() < 1e-9), "expected ~0.25 * {seam_gap}, got {d_end:?}");
 }
