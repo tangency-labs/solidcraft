@@ -801,15 +801,19 @@ fn shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall() {
     match shell(30.0) {
         Ok(_) => failures.push("30 mm: built, though the walls cannot fit".into()),
         Err(e) if e.starts_with("internal error: ") => failures.push(format!("30 mm: an internal error, not a refusal: {e}")),
-        Err(e) => match e.rsplit("a wall of ").next().and_then(|rest| rest.strip_suffix(" mm builds")).and_then(|w| w.parse::<f64>().ok()) {
-            // the wall the refusal names must build as every wall above does, not only be
-            // accepted (#34749 review)
-            Some(w) if w < 30.0 => match shell(w) {
-                Ok((s, outside)) => judge(w, &s, outside, &mut failures),
-                Err(again) => failures.push(format!("30 mm: the refusal names {w} mm, which is refused too: {again}")),
+        // the wall the refusal names must be a wall (finite, positive, thinner than 30 mm) and
+        // build as every wall above does, not only be accepted; only a refusal that names no wall
+        // is taken as a plain "too thick" (#34749 review)
+        Err(e) => match e.rsplit_once("a wall of ").and_then(|(_, rest)| rest.strip_suffix(" mm builds")) {
+            Some(named) => match named.parse::<f64>() {
+                Ok(w) if w.is_finite() && w > 0.0 && w < 30.0 => match shell(w) {
+                    Ok((s, outside)) => judge(w, &s, outside, &mut failures),
+                    Err(again) => failures.push(format!("30 mm: the refusal names {w} mm, which is refused too: {again}")),
+                },
+                _ => failures.push(format!("30 mm: the refusal names a wall no shell can have: {e}")),
             },
-            _ if e.contains("too thick") => {}
-            _ => failures.push(format!("30 mm: refused, but not as too thick: {e}")),
+            None if e.contains("too thick") => {}
+            None => failures.push(format!("30 mm: refused, but not as too thick: {e}")),
         },
     }
     assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));

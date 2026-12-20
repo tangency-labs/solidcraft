@@ -238,21 +238,38 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
 /// edge's own tolerance, raises no tolerance, and keeps the body only when SMLib's check then
 /// accepts it. An offset trim fitted across its face's knot line a few micrometres short of its
 /// end vertex, where a mated seam put that vertex just past the face's edge, bends so (the
-/// #20595 loft at 5 mm, by 7e-6 to 1e-5 mm). Only a heal that splits no edge is taken, so the
-/// result's numbering, and the step's history read from it, stay as the shell made them. `None`
+/// #20595 loft at 5 mm, by 7e-6 to 1e-5 mm). Only a heal that keeps the result's numbering is
+/// taken ([`keeps_numbering`]), so the step's history read from it stays as the shell made it.
+/// A stop of the heal is the shell's stop ([`KernelError::Stopped`]), the one kind the shell's
+/// second try and its thinner walls pass on at once (#34749 review). `None`
 /// for another operation or refusal, or where the heal keeps nothing; a heal that cannot run
 /// leaves the refusal as it was.
 /// Pinned by `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall` (5 mm): without it
 /// that wall is refused by test #13.
-fn cusps_healed(name: &str, body: &Body, detail: &str) -> Result<Option<Body>> {
+pub(crate) fn cusps_healed(name: &str, body: &Body, detail: &str) -> Result<Option<Body>> {
     if name != "shell" || !detail.contains("Bad CurveCusp") {
         return Ok(None);
     }
     match crate::tolerance_heal::heal_curve_cusps(body) {
-        Ok(healed) => Ok(healed.filter(|(_, heal)| heal.split_edges == 0 && heal.check.is_none()).map(|(healed, _)| healed)),
+        Ok(healed) => Ok(healed.filter(|(made, heal)| keeps_numbering(body, made, heal) && heal.check.is_none()).map(|(healed, _)| healed)),
         Err(KernelError::Heal(crate::tolerance_heal::HealFailure::CouldNotRun(_))) => Ok(None),
+        Err(e @ KernelError::Heal(crate::tolerance_heal::HealFailure::Stopped)) => Err(KernelError::Stopped(format!("SMLib {name}: {e}"))),
         Err(e) => Err(e),
     }
+}
+
+/// (#34749 review) Whether the cusp-healed body `made` keeps the numbering of `body`, the shell's
+/// result, so the history read from that result names the same faces, edges and vertices of
+/// it: no edge split, every face where it was (the heal's `face_source` the identity), and as
+/// many edges and vertices. The heal rebuilds curves in place and writes the body in its walk
+/// order, which over the same faces in the same order and the same topology meets the edges
+/// and vertices in the same order. A heal that renumbers anything is not taken.
+fn keeps_numbering(body: &Body, made: &Body, heal: &crate::tolerance_heal::CurveCuspHeal) -> bool {
+    heal.split_edges == 0
+        && heal.face_source.len() == body.face_count()
+        && heal.face_source.iter().enumerate().all(|(i, &f)| i == f)
+        && made.edge_count() == body.edge_count()
+        && made.vertex_count() == body.vertex_count()
 }
 
 /// (#34749) Whether SMLib's check refused a result for an edge or vertex tolerance past what the

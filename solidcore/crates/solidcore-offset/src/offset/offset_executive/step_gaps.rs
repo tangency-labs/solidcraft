@@ -5729,6 +5729,28 @@ mod tests {
         assert!(piece_within(&line, 0.0, 0.001, Point3::ZERO, 0.01));
     }
 
+    /// (#34749 review) The rounding allowance counts the poles the cut combines, not only the
+    /// piece it gives: a line with x poles `±2^40` on `[-1, 1]`, moved into the frame of a joint
+    /// at `x = -2^-15`, loses the joint's `2^-15` to rounding, so the piece cut over
+    /// `[0, 2^-52]` reads `[0, 2^-12]`, within 0.00025 of the joint, while it truly runs out to
+    /// `2^-12 + 2^-15` (0.000275) from it. With the moved poles' size counted, the allowance
+    /// (`γ(36) 2^40`, 0.0044) refuses the piece at 0.00025, and a ball of 0.01 still takes it,
+    /// so the cut is made. An allowance at the piece's own poles' size alone took it at 0.00025.
+    #[test]
+    fn an_overlap_cut_from_far_poles_counts_their_rounding() {
+        use super::super::crossing_loops::piece_within;
+
+        let far = 1_099_511_627_776.0; // 2^40
+        let line = Curve::from(spline(
+            &[[-far, 0.0, 0.0], [far, 0.0, 0.0]],
+            1,
+            &[-1.0, -1.0, 1.0, 1.0],
+        ));
+        let joint = Point3::new(-1.0 / 32_768.0, 0.0, 0.0);
+        assert!(!piece_within(&line, 0.0, f64::EPSILON, joint, 0.000_25));
+        assert!(piece_within(&line, 0.0, f64::EPSILON, joint, 0.01));
+    }
+
     /// A separate bridge is checked against the gap's own edge too (#34749 review): on a 10 mm
     /// box, the edge from (0, 0, 10) to (10, 0, 10) is the gap's edge, its joint the vertex at
     /// (0, 0, 10), and a bridge on the top face from (1, -1, 10) to (5, 1, 10) crosses that edge

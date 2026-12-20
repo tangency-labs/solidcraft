@@ -677,6 +677,20 @@ mod smlib {
         assert!(e.to_string().contains("shell: the wall may be too thick: no room for a cavity could be shown inside the body"), "{e}");
     }
 
+    /// (#34749 review) A stop while the shell's cusp heal runs reaches the shell as its own stop
+    /// (`KernelError::Stopped`), the one kind the second try with mated edges and the search for a
+    /// thinner wall pass on at once, not as the heal's `Heal(Stopped)`, which the second try's
+    /// catch-all replaced with the first wall's refusal and the search took for a wall that fails.
+    /// The stop is set before the call, so the heal's run is refused at its start.
+    #[test]
+    fn a_stop_in_the_cusp_heal_reaches_the_shell_as_a_stop() {
+        let b = ell();
+        let stop = solidcraft_smlib::stop::Stop::new();
+        stop.stop();
+        let e = stop.within(|| offset_backend::cusps_healed("shell", &b, "SmBSplineCurve::Test #13 Bad CurveCusp")).unwrap_err();
+        assert!(matches!(e, crate::KernelError::Stopped(_)), "{e:?}");
+    }
+
     /// A hole's wall is stored as two halves; a pick on the line between them opens the whole
     /// wall (kernel-cases shell/4010). The cavity is the plate inset by 2.5 less the hole's
     /// cylinder, open to the hole.

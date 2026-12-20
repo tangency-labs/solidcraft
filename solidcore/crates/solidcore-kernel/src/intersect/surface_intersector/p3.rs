@@ -1058,7 +1058,7 @@ impl SurfaceIntersector<'_> {
                             continue;
                         }
                         // the start point's own gap between the two surfaces, measured at the
-                        // UVs it keeps, with its rounding: `use_boundary_point` stores the
+                        // UVs it keeps: `use_boundary_point` stores the
                         // larger of it and the solution's value as its deviation, so the
                         // deviation bounds the gap whichever parameter was taken; a gap that
                         // cannot be measured gives no bound, and the point is not taken
@@ -1426,16 +1426,14 @@ impl SurfaceIntersector<'_> {
             < (surface.evaluate_point(k, was)? - there).length())
     }
 
-    /// (#34749) Units of rounding (`EFF_ZERO` at the points' size) a measured gap is allowed
-    /// for: two surface evaluations and a distance, each a few roundings, with room to spare.
-    const GAP_ROUNDINGS: f64 = 16.0;
-
     /// (#34749) The distance between surface `this`'s point and surface `other`'s point at
-    /// their UVs in `uvs`, with an allowance for the rounding of the two evaluations and of the
-    /// distance at the points' size (`EFF_ZERO` of it, the kernel's unit of rounding, as the
-    /// curve classifier's seam bound counts it). An estimate, not a proved bound: the surface
-    /// evaluators give no error bound. The allowance grows with the coordinates (1.6e-5 mm at
-    /// 1 km from the origin), far below any tolerance at a model's size.
+    /// their UVs in `uvs`: the gap the two evaluations measure there. No allowance is added for
+    /// their rounding: the surface evaluators give no error bound, so an allowance would be an
+    /// estimate stored as a bound, one taken at the points' size would grow with the distance
+    /// from the origin, and it pushed every start whose two points coincide past the rounding
+    /// the cylinder-start order asks of a seed (`p5::grazes_multiple_sides`), which the start's
+    /// own solution value meets (#34749 review).
+    /// Pinned by `a_coincident_boundary_start_keeps_its_measured_gap`.
     ///
     /// # Errors
     ///
@@ -1443,8 +1441,7 @@ impl SurfaceIntersector<'_> {
     fn gap_at(&self, k: &Kernel, [this, other]: [SrfIndex; 2], uvs: [Point2; 2]) -> Result<f64> {
         let p = self.surface(this).evaluate_point(k, *at(&uvs, this))?;
         let q = self.surface(other).evaluate_point(k, *at(&uvs, other))?;
-        let size = max2(1.0, max2(p.length(), q.length()));
-        Ok((p - q).length() + Self::GAP_ROUNDINGS * EFF_ZERO * size)
+        Ok((p - q).length())
     }
 
     /// The parameter along this surface's boundary of the point at `t` on the boundary
@@ -4802,6 +4799,64 @@ mod tests {
         // a tangent curve along the boundary is no crossing
         let out = run(line(at, [0.3, 0.5, 0.5 * tol]), TsectCurveType::Tangent);
         assert_eq!(out.curve_types, [TsectCurveType::Tangent]);
+    }
+
+    /// (#34749 review) A boundary start on both surfaces keeps the gap its two points measure as
+    /// its deviation, with no allowance added at the points' size: two planes that meet along a
+    /// line, at the origin and 1e5 mm from it, give starts whose deviation is within the rounding
+    /// the cylinder-start order asks of a seed (`γ(16)` of the points' size) of the measured
+    /// distance, so such a start keeps its place in that order. Before, each carried `16
+    /// EFF_ZERO` of its points' size more (1.6e-11 at the origin, 1.6e-6 at 1e5), past that
+    /// rounding at either place.
+    #[test]
+    fn a_coincident_boundary_start_keeps_its_measured_gap() {
+        let k = Kernel::default();
+        let boundary = SolveModes {
+            point_test_enabled: false,
+            process_boundary_curves: true,
+        };
+        for shift in [0.0, 1.0e5] {
+            let a = plane([shift, shift, shift], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+            let b = plane(
+                [shift, shift + 0.5, shift - 0.5],
+                [1.0, 0.0, 0.0],
+                [0.0, 0.0, 1.0],
+            );
+            let all = Extent3d::from_bounds(
+                shift - 10.0,
+                shift - 10.0,
+                shift - 10.0,
+                shift + 10.0,
+                shift + 10.0,
+                shift + 10.0,
+            );
+            let mut caches: Vec<_> = [(&a, SrfIndex::First), (&b, SrfIndex::Second)]
+                .map(|(s, i)| surface_cache::<SrfIndex>(&k, s, Some(i)).expect("cache"))
+                .to_vec();
+            let mut si = intersector(&k, &a, &b);
+            let mut out = TsectCurves::default();
+            si.find_boundary_start_points_under(
+                &k,
+                &mut caches,
+                [boundary; 2],
+                &all,
+                &mut out,
+                None,
+            )
+            .expect("boundary start points");
+            assert!(!si.start_points().is_empty(), "{shift}: no start found");
+            for &id in si.start_points() {
+                let p = si.point(id).expect("start");
+                let (on_a, on_b) = (p.srf_pos(SrfIndex::First), p.srf_pos(SrfIndex::Second));
+                let rounding = gamma(16) * on_a.max_dimension().max(on_b.max_dimension());
+                assert!(
+                    p.deviation <= on_a.distance(on_b) + rounding,
+                    "{shift}: deviation {:e} past the measured {:e} by more than {rounding:e}",
+                    p.deviation,
+                    on_a.distance(on_b)
+                );
+            }
+        }
     }
 
     #[test]
