@@ -1,0 +1,1 @@
+make: an extrusion or primitive merged into a solid drops a void-sided cone sheet the same regularized merge now removes (#2963)

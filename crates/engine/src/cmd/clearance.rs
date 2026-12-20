@@ -42,7 +42,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.clearance", "C
      below it is contact, 0) → overlaps: [{a, b, volume_mm3, area_mm2, bbox, center}] and near (below) leave out the pairs declared intended, for the session (inspect.interference exclude_pairs with a reason) or saved in the design (assembly.intended_contact.add): those are intended?: [{a, b, reason, volume_mm3? | distance_mm?, saved?: {a, b: {body? | occurrence? | gone_body?}} (the saved contact's sides: pass each one's value, a body's name or an occurrence's id, to assembly.intended_contact.remove; absent for a pair declared for this session only), session?: true (declared for this session, whose reason is shown; removing the saved contact leaves it intended until the session ends)}]; near: [{a, b, distance_mm, from, to, overlap_mm3?: \
      a contact's shared volume below min_volume, exact?: false when measured on the meshes}], nearest by body (the same for pairs that overlap: 0); \
      nearest: {body: [{body, distance_mm}]} (omits pairs in unchecked); unchecked: [{a, b, reason, distance_mm?, exact?}] (pairs whose overlap could not be worked out, with non-boolean minimum distance when computable and exact: false when measured on the meshes; each mesh body, STL/3MF/OBJ import, is not measured and is listed as {a: name, b: null, reason: \"mesh body: not checked\"}, also when named in `bodies` or `against`; each pair with an open body (surface body or open shell) that touches or lies inside the other is listed with reason \"open body: not checked ...\" (and distance_mm when computable); the result's `bodies` counts the solid bodies only); unchecked_count (length of `unchecked`; non-zero means the check is incomplete); pairs_checked; \
-     pairs_reused (of those, measured by an earlier call: neither body changed or moved since); pairs_pruned (ruled out by their boxes); pairs_tested (the pairs measured or taken from an earlier call, as pairs_checked); ms and elapsed_ms (how long it took); note?: string (when `bodies` names one body and there is no `against`: no pair, nothing checked). Distances are measured on the exact faces and edges, the meshes only rule pairs out",
+     pairs_reused (of those, measured by an earlier call: neither body changed or moved since); pairs_pruned (ruled out by their boxes); pairs_tested (the pairs measured or taken from an earlier call, as pairs_checked); truncated (true when more than 200000 pairs have boxes that meet, each box grown by half the clearance: the pairs past 200000 are not measured); ms and elapsed_ms (how long it took); note?: string (when the call makes no pair, so nothing was checked: one body in `bodies` and no `against`, or fewer than two solid bodies, or `bodies`, `against`, `pairs`, `skip_within` or `envelopes` leave none). Distances are measured on the exact faces and edges, the meshes only rule pairs out",
 )];
 
 /// Most bodies one call takes.
@@ -964,9 +964,17 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     // One body and nothing to check it against: empty lists must not read as "clear" (#26389).
     let alone = pair_set.is_none() && against.is_none() && subjects.len() == 1 && !p.get("bodies").is_none_or(Value::is_null);
-    let note = alone.then(|| {
-        "one body in `bodies` and no `against` makes no pair, so nothing was checked for overlap or clearance: name a second body, or give the others in `against`".to_string()
-    });
+    // Any other call that left no pair to check says so as well: its empty lists are no more "clear".
+    let note = if alone {
+        Some("one body in `bodies` and no `against` makes no pair, so nothing was checked for overlap or clearance: name a second body, or give the others in `against`".to_string())
+    } else if total == 0 {
+        Some(
+            "no pair of solid bodies was left to check, so nothing was checked for overlap or clearance: fewer than two solid bodies are in play, or `bodies`, `against`, `pairs`, `skip_within` or `envelopes` leave none; empty `overlaps` and `near` do not mean the bodies are clear"
+                .to_string(),
+        )
+    } else {
+        None
+    };
     let reply = ClearanceReply {
         overlaps,
         near,
