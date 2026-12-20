@@ -585,6 +585,61 @@ fn an_origin_offset_off_the_face_is_refused() {
     bore_at(&s, 45.0, 35.0, 10.0);
 }
 
+/// #34880 review: an origin offset is checked against the face the hole was picked on, not the
+/// face its centre lands on. Two plates side by side, tops at z = 10: the hole picked at (10, 8)
+/// on plate A (x 0 to 50) with the offset (80, 5) puts its centre on plate B (x 70 to 120). It is
+/// refused for Hole and Cylinder alike and adds nothing; before, the centre replaced the position
+/// and evaluation found B's face there, so B was drilled.
+#[test]
+fn an_origin_offset_onto_another_plate_is_refused() {
+    let mut s = plate();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [70, 0, 0], "operation": "new"}));
+    let before = s.doc.features.len();
+    let hole = json!({"position": [10, 8, 10], "diameter": 5, "depth": 4, "references": [{"origin": true, "offset": [80, 5]}]});
+    let cylinder = json!({"base": [10, 8, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "references": [{"origin": true, "offset": [80, 5]}]});
+    for (command, p) in [("solid.hole", hole), ("solid.cylinder", cylinder)] {
+        match s.execute(command, &p) {
+            Err(EngineError::Internal(..)) | Ok(_) => panic!("{command}: an offset onto the other plate is refused"),
+            Err(e) => assert!(e.to_string().contains("off its face"), "{command}: {e}"),
+        }
+    }
+    assert_eq!(s.doc.features.len(), before, "a refused placement adds nothing");
+    assert!(solid_at(&s, Vec3::new(80.0, 5.0, 8.0)), "plate B is not drilled");
+}
+
+/// #34880 review: a pattern's markers of a cylinder placed from the design's origin, after a Move
+/// took the plate 30 mm up and off the cylinder's drawn base. The cylinder (base offset (25, 20) on
+/// the top at z = 10) is carried to z = 40 with the plate; a pattern 10 mm along +x copies it to
+/// (35, 20). Before, the marker seed rebuilt the cylinder at its drawn base, where no face is now,
+/// and the whole pattern's markers were refused; the pattern itself built.
+#[test]
+fn an_origin_cylinder_moved_off_its_base_keeps_its_pattern_markers() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"base": [25, 20, 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "name": "C", "references": [{"origin": true, "offset": [25, 20]}]}),
+    );
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [0, 0, 30]}));
+    let pattern = json!({"features": ["C"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10, "name": "P"});
+    let markers = s.pattern_markers("solid.pattern.rectangular", &pattern).expect("the pattern's markers");
+    // the copy's marker, at the moved cylinder's middle: its base carried to z = 40, 5 mm high
+    let at_copy = |p: &Vec3| (p.x - 35.0).abs() < 1e-6 && (p.y - 20.0).abs() < 1e-6 && (p.z - 42.5).abs() < 1e-6;
+    assert!(
+        markers.iter().any(|m| m.positions.iter().any(at_copy)),
+        "a marker at (35, 20, 42.5): {:?}",
+        markers.iter().map(|m| m.positions).collect::<Vec<_>>()
+    );
+    run(&mut s, "solid.pattern.rectangular", pattern);
+    for f in &s.doc.features {
+        assert!(s.model.result(f.id).is_some_and(|r| r.error.is_none()), "{}: {:?}", f.name, s.model.result(f.id).map(|r| &r.error));
+    }
+    for x in [25.0, 35.0] {
+        assert!(solid_at(&s, Vec3::new(x, 20.0, 42.0)), "a cylinder at ({x}, 20) above the moved plate");
+    }
+}
+
 /// #34880 review: a cylinder placed from the design's origin whose base point has no flat face
 /// (here 50 mm above the plate) is refused and adds nothing, while the nearest body is far away:
 /// before, the plate was taken as its body and the cylinder was built in empty space. The same

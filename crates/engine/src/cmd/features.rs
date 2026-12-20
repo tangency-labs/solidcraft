@@ -8444,7 +8444,16 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
             solidcraft_doc::hole_reference::circle_frame(&st, at, dir, (r.edge.0, None), true)
         }
         .map_err(|e| bad(cmd, e.to_string()))?;
-        return frame.place(offset).map_err(|e| bad(cmd, e.to_string()));
+        let centre = frame.place(offset).map_err(|e| bad(cmd, e.to_string()))?;
+        // The origin's offset must leave the centre on the face picked at `at`. It is checked here,
+        // before the centre replaces the position: evaluation then finds the face at the centre,
+        // which may be another body's face at the same height (#34880 review).
+        if r.datum == Some(solidcraft_doc::HoleDatum::Origin)
+            && solidcraft_doc::hole_reference::on_origin_face(&st, at, dir, centre).map_err(|e| bad(cmd, e.to_string()))? == Some(false)
+        {
+            return Err(bad(cmd, format!("the origin reference's offset puts the {} off its face", placed_what(cmd))));
+        }
+        return Ok(centre);
     }
     let mut distances = Vec::with_capacity(references.len());
     for r in references {
@@ -8456,14 +8465,18 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
     let frame = solidcraft_doc::hole_reference::reference_frame_with(&st, at, dir, &lines, true).map_err(|e| bad(cmd, e.to_string()))?;
     let centre = frame.place(at, &distances).map_err(|e| bad(cmd, e.to_string()))?;
     if !solidcraft_doc::hole_reference::on_reference_face(&st, &frame, centre) {
-        let what = match cmd {
-            "solid.cylinder" => "cylinder's base",
-            "solid.cone" => "cone's base",
-            _ => "hole's centre",
-        };
-        return Err(bad(cmd, format!("the reference distances put the {what} off its face")));
+        return Err(bad(cmd, format!("the reference distances put the {} off its face", placed_what(cmd))));
     }
     Ok(centre)
+}
+
+/// What a reference places for command `cmd`, as its refusals name it.
+fn placed_what(cmd: &str) -> &'static str {
+    match cmd {
+        "solid.cylinder" => "cylinder's base",
+        "solid.cone" => "cone's base",
+        _ => "hole's centre",
+    }
 }
 
 /// A hole's reference edges (#37): `references: [{edge: [x, y, z], distance: expr}]`, at most

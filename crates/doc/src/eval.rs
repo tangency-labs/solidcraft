@@ -25880,7 +25880,7 @@ pub fn pattern_marker_info_within(
                 }
             }
         } else {
-            let seed = pattern_tool_positions(doc, &vals, st, component, src)?;
+            let seed = pattern_tool_positions(doc, &vals, st, component, src, copier)?;
             budget(copies.len().checked_mul(seed.len()).and_then(|count| count.checked_add(markers.len() + unavailable_members)))?;
             for copy in &copies {
                 for (index, (key, anchors)) in seed.iter().enumerate() {
@@ -28847,6 +28847,7 @@ fn pattern_tool_positions(
     st: &ModelState,
     own: u64,
     src: &Feature,
+    copier: Option<usize>,
 ) -> Result<Vec<PatternToolAnchor>> {
     let single = Some(PatternMemberKey::Stable(PatternMemberIdentity::Single));
     let centre = |points: &[Vec3]| {
@@ -28887,6 +28888,8 @@ fn pattern_tool_positions(
             tools.iter().map(|tool| Ok((None, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
         }
         _ => {
+            let drawn = datum_base_as_drawn(doc, vals, st, src, own, copier)?;
+            let src = drawn.as_ref().unwrap_or(src);
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
             let tools = feature_tools_with_constructor(
                 doc,
@@ -28903,6 +28906,39 @@ fn pattern_tool_positions(
             tools.iter().zip(keys).map(|(tool, key)| Ok((key, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
         }
     }
+}
+
+/// A pattern's marker seed of a Cylinder or Cone placed from the design's origin and axes alone
+/// (#33236), where Moves after it carried its body (#34880 review): its base resolved where they
+/// carried the body, as [`hole_spots_before_moves`] resolves a hole's, and taken back to where it
+/// was drawn, as a plain base there. The copies' transforms carry the seed again, so the markers
+/// are where the copies go. On the model as it is now, a base the Moves took off its face finds
+/// no face at the drawn point and is refused, which failed the whole pattern's markers. `None`
+/// for any other source, and where no Move carries it (the seed is then built as before).
+fn datum_base_as_drawn(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    src: &Feature,
+    own: u64,
+    copier: Option<usize>,
+) -> Result<Option<Feature>> {
+    let (FeatureKind::Cylinder { base, axis, references, .. } | FeatureKind::Cone { base, axis, references, .. }) = &src.kind else {
+        return Ok(None);
+    };
+    if references.is_empty() || references.iter().any(|r| r.datum.is_none()) {
+        return Ok(None);
+    }
+    let Some(carry) = moves_since(doc, st, src, own, copier) else { return Ok(None) };
+    let Some(back) = crate::mat_inverse(&carry) else { return Ok(None) };
+    let axis = direction(vals, axis, "axis")?;
+    let centre = with_references(vals, st, src, point(vals, base)?, -axis, true, Some(&carry))?;
+    let mut drawn = src.clone();
+    if let FeatureKind::Cylinder { base, references, .. } | FeatureKind::Cone { base, references, .. } = &mut drawn.kind {
+        *base = crate::point_expr(crate::apply_point(&back, centre));
+        references.clear();
+    }
+    Ok(Some(drawn))
 }
 
 fn pattern_hole_side(st: &ModelState, src: &Feature) -> Option<(Vec3, bool)> {
