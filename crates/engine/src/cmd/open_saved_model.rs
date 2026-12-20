@@ -8,13 +8,16 @@
 //! saved copy in front of it would stop its component following the file through Update Links.
 //! A design whose rebuild matches is left exactly as it opened.
 //!
-//! The comparison is on the exact geometry, within the bodies' own tolerances: topology counts
-//! and every vertex's place first, then every edge and face. One held the same way in the same
-//! place is the same. Any other must be one of the other body's held the same way nearby, or lie
-//! on one nearby: its points (along the edge, spread over the face) on that member by the kernel's
-//! exact queries (on its surface and inside its loops). A point no nearby member holds is put to
-//! the exact closest-point solve against all of them. Both ways round, so a face or edge held
-//! another way (a plane by another of its points) still matches while a moved hole, a mirrored
+//! The comparison is on the exact geometry, within the bodies' own tolerances: topology counts and
+//! every vertex's place first, then every edge and face. A vertex that only splits one curve in two
+//! (two edges end there, both between the same two faces) is no difference in shape: one kernel may
+//! cut a curve short a little way off a face it touches, where another ends it on that face, so the
+//! counts are compared without such vertices and the geometry decides. One held the same way in the
+//! same place is the same. Any other must be one of the other body's held the same way nearby, or
+//! lie on one nearby: its points (along the edge, spread over the face) on that member by the
+//! kernel's exact queries (on its surface and inside its loops). A point no nearby member holds is
+//! put to the exact closest-point solve against all of them. Both ways round, so a face or edge
+//! held another way (a plane by another of its points) still matches while a moved hole, a mirrored
 //! feature or a body turned in place does not. Members are found near a point through a grid of
 //! their sample points, so the comparison stays near linear in the number of faces. Rounding that
 //! differs between builds and operating systems stays far inside the tolerances.
@@ -49,7 +52,10 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
     }
     let counts = |x: &solidcraft_kernel::Body| (x.face_count(), x.edge_count(), x.vertex_count(), x.shell_count());
     let (ca, cb) = (counts(a), counts(b));
-    if ca != cb {
+    let split = if ca == cb { (Vec::new(), Vec::new()) } else { (split_vertices(a), split_vertices(b)) };
+    // Each vertex that only splits a curve adds one edge and one vertex, and nothing else.
+    let net = |c: (usize, usize, usize, usize), s: usize| (c.0, c.1.saturating_sub(s), c.2.saturating_sub(s), c.3);
+    if net(ca, split.0.len()) != net(cb, split.1.len()) {
         let mut parts = Vec::new();
         for (what, x, y) in [("faces", ca.0, cb.0), ("edges", ca.1, cb.1), ("vertices", ca.2, cb.2), ("shells", ca.3, cb.3)] {
             if x != y {
@@ -58,7 +64,7 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
         }
         return Some(with_volume(parts.join(", "), saved, rebuilt));
     }
-    if let Some(moved) = moved_vertex(a, b) {
+    if let Some(moved) = moved_vertex(a, b, [&split.0, &split.1]) {
         return Some(with_volume(moved, saved, rebuilt));
     }
     // Then every edge and face: one held the same way in the same place is the same; any other
@@ -68,6 +74,32 @@ pub(crate) fn difference(saved: &ModelBody, rebuilt: Option<&ModelBody>) -> Opti
         return Some(with_volume(what, saved, rebuilt));
     }
     None
+}
+
+/// The vertices of `body` that only split one curve in two: two edges end there, each once, and
+/// both lie between the same two faces. Where one kernel ends a curve on a face it touches at a
+/// point (a slot's side tangent to a bore where the bore leaves another face), another may cut it
+/// a few hundredths of a micrometre short and join the rest on as a second edge; the shape is the
+/// same either way.
+fn split_vertices(body: &solidcraft_kernel::Body) -> Vec<usize> {
+    let topology = body.topology();
+    let mut ends: Vec<Vec<usize>> = vec![Vec::new(); body.vertex_count()];
+    for e in 0..body.edge_count() {
+        let Some(vertices) = topology.edge_vertices(e) else { continue };
+        for v in vertices {
+            if let Some(list) = usize::try_from(v).ok().and_then(|v| ends.get_mut(v)) {
+                list.push(e);
+            }
+        }
+    }
+    let faces = |e: usize| topology.edge_face_pair(e).map(|[f, g]| [f.min(g), f.max(g)]);
+    ends.iter()
+        .enumerate()
+        .filter_map(|(v, edges)| match edges.as_slice() {
+            [e, f] if e != f && faces(*e).is_some() && faces(*e) == faces(*f) => Some(v),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Points of edge `edge` of `body`, exactly: at a quarter, half and three quarters of it.
@@ -223,7 +255,9 @@ fn moved_edge(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f64
         !pa.is_empty() && pa.len() == pb.len() && pa.iter().zip(&pb).all(|(p, q)| dist(*p, *q) <= tol + BASE_TOL)
     };
     let mut targets: Option<(Target, Target)> = None;
-    for i in 0..a.edge_count() {
+    // Every edge of either body: where a vertex splits a curve in one of them only, they have not
+    // the same number.
+    for i in 0..a.edge_count().max(b.edge_count()) {
         if same_place(i) {
             continue;
         }
@@ -371,9 +405,12 @@ fn mesh_difference(saved: &ModelBody, rebuilt: &ModelBody) -> Option<String> {
 }
 
 /// A vertex of either body with none of the other's within their tolerances, said in plain words.
-fn moved_vertex(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Option<String> {
-    let points = |x: &solidcraft_kernel::Body| -> Option<Vec<([f64; 3], f64)>> {
+/// The vertices in `skip` (of `a`, then of `b`) only split a curve, and are left out: the edges
+/// either side of one are compared as edges.
+fn moved_vertex(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, skip: [&[usize]; 2]) -> Option<String> {
+    let points = |x: &solidcraft_kernel::Body, skip: &[usize]| -> Option<Vec<([f64; 3], f64)>> {
         (0..x.vertex_count())
+            .filter(|i| !skip.contains(i))
             .map(|i| {
                 let p = x.vertex_point(i)?;
                 let tol = x.vertex_tolerance(i).filter(|t| t.is_finite() && *t >= 0.0).unwrap_or(0.0);
@@ -381,7 +418,7 @@ fn moved_vertex(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Opt
             })
             .collect()
     };
-    let (Some(pa), Some(pb)) = (points(a), points(b)) else { return Some("its vertices could not be read".into()) };
+    let (Some(pa), Some(pb)) = (points(a, skip[0]), points(b, skip[1])) else { return Some("its vertices could not be read".into()) };
     let unmatched = |from: &[([f64; 3], f64)], to: &[([f64; 3], f64)]| -> Option<[f64; 3]> {
         // Sorted along x, so each vertex looks only at those within reach of it along x.
         let mut sorted: Vec<&([f64; 3], f64)> = to.iter().collect();
@@ -1277,7 +1314,7 @@ mod tests {
                 t.elapsed().as_secs_f64() * 1000.0
             };
             let vertices = step(&|| {
-                let _ = super::moved_vertex(x, y);
+                let _ = super::moved_vertex(x, y, [&[], &[]]);
             });
             let edges = step(&|| {
                 let _ = super::moved_edge(x, y, tol);

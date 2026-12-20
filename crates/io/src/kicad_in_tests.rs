@@ -311,6 +311,45 @@ fn curved_outlines_and_circular_cutouts_make_an_annular_board() {
     assert!((measure.volume - expected).abs() < expected * 0.01, "{measure:?}");
 }
 
+/// KiCad 5 wrote an arc as `(start centre) (end first-point) (angle degrees)`, positive clockwise
+/// on the board as drawn. A 20 by 10 board with 2 mm round corners, drawn that way, is one closed
+/// outline of the area the corners leave: 200 less four corners of 2 * 2 * (1 - pi / 4).
+#[test]
+fn a_kicad_5_boards_rounded_corners_are_arcs_of_its_outline() {
+    let source = r#"(kicad_pcb (version 20171130) (general (thickness 1.6))
+      (gr_line (start 2 0) (end 18 0) (layer Edge.Cuts) (width 0.1))
+      (gr_arc (start 18 2) (end 18 0) (angle 90) (layer Edge.Cuts) (width 0.1))
+      (gr_line (start 20 2) (end 20 8) (layer Edge.Cuts) (width 0.1))
+      (gr_arc (start 18 8) (end 20 8) (angle 90) (layer Edge.Cuts) (width 0.1))
+      (gr_line (start 18 10) (end 2 10) (layer Edge.Cuts) (width 0.1))
+      (gr_arc (start 2 8) (end 2 10) (angle 90) (layer Edge.Cuts) (width 0.1))
+      (gr_line (start 0 8) (end 0 2) (layer Edge.Cuts) (width 0.1))
+      (gr_arc (start 2 2) (end 0 2) (angle 90) (layer Edge.Cuts) (width 0.1)))"#;
+    let board = parse_kicad_board(source.as_bytes(), "rounded.kicad_pcb").unwrap();
+    assert_eq!(board.warnings, Vec::<String>::new());
+    let [outline] = board.outlines.as_slice() else { panic!("expected one closed outline, got {}", board.outlines.len()) };
+    let twice_area: f64 = outline.iter().zip(outline.iter().cycle().skip(1)).map(|(a, b)| a[0] * b[1] - b[0] * a[1]).sum();
+    let expected = 200.0 - 4.0 * 4.0 * (1.0 - std::f64::consts::FRAC_PI_4);
+    // The outline is a polygon whose chords stay within CURVE_TOLERANCE of the arcs.
+    assert!((twice_area.abs() / 2.0 - expected).abs() < 0.2, "area {} not {expected}", twice_area.abs() / 2.0);
+    // A footprint's own arcs are written the same way, in its own frame.
+    let footprint = r#"(kicad_pcb (general (thickness 1.6))
+      (module "m" (layer F.Cu) (at 10 10 90)
+        (fp_arc (start 0 0) (end 2 0) (angle -90) (layer Edge.Cuts) (width 0.1))))"#;
+    let board = parse_kicad_board(footprint.as_bytes(), "arc.kicad_pcb").unwrap();
+    let [arc] = board.footprints[0].graphics.as_slice() else { panic!("expected the footprint's arc") };
+    // From (2, 0) a quarter turn anticlockwise on the board (negative angle), about (0, 0).
+    let [a, m, b] = arc.circular.clone().unwrap().try_into().unwrap();
+    let close = |p: [f64; 2], q: [f64; 2]| (p[0] - q[0]).abs() < 1e-9 && (p[1] - q[1]).abs() < 1e-9;
+    let half = std::f64::consts::FRAC_1_SQRT_2 * 2.0;
+    assert!(close(a, [2.0, 0.0]) && close(m, [half, -half]) && close(b, [0.0, -2.0]), "{:?}", arc.circular);
+    // An angle that is no turn at all is skipped with a word, not drawn as a point.
+    let flat = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_arc (start 2 2) (end 0 2) (angle 0) (layer Edge.Cuts)))"#;
+    let board = parse_kicad_board(flat.as_bytes(), "flat.kicad_pcb").unwrap();
+    assert!(board.warnings.iter().any(|w| w.contains("angle")), "{:?}", board.warnings);
+}
+
 #[test]
 fn drilled_pads_cut_holes_in_the_substrate() {
     let source = r#"(kicad_pcb (general (thickness 1.6))

@@ -2107,6 +2107,13 @@ pub fn sketch_centre_plane(st: &ModelState, id: u64) -> Result<Plane> {
     }
 }
 
+/// A model edge or face resolved as an axis reference, in the state it was looked up in.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ModelAxisPick {
+    Edge { body: String, index: usize, point: Vec3 },
+    Face { body: String, index: usize, point: Vec3 },
+}
+
 impl GeoRef {
     /// Where a picked edge or face is now, found the way evaluation finds it (by its persistent
     /// name when it has one, else at the picked point): a point on it. `None` for other references and for an
@@ -2121,6 +2128,36 @@ impl GeoRef {
                 edge_pick(st, on, &None).ok().map(|_| on)
             }
             GeoRef::Face { at, name, body } => face_of(st, *at, name, body).ok().map(|(_, _, p)| p),
+            _ => None,
+        }
+    }
+
+    /// The exact body, index and point an edge or face axis reference resolves to in `st`, found
+    /// the same way [`model_axis`] finds it (including round-face axis recovery via
+    /// [`crate::name_lookup::locate_axis_face`]). `None` for other references or a gone target.
+    pub fn model_axis_pick(&self, st: &ModelState) -> Option<ModelAxisPick> {
+        match self {
+            GeoRef::Edge { at, name } => match name.as_deref() {
+                Some(n) => {
+                    let (body, hit) = named_edge(st, *at, n)?;
+                    (hit.edge < body.body.edge_count()).then(|| ModelAxisPick::Edge { body: body.name.clone(), index: hit.edge, point: hit.point })
+                }
+                None => {
+                    let (body, index, _) = edge_pick(st, *at, &None).ok()?;
+                    (index < body.body.edge_count()).then(|| ModelAxisPick::Edge { body: body.name.clone(), index, point: *at })
+                }
+            },
+            GeoRef::Face { at, name, body } => match name.as_deref() {
+                Some(n) => {
+                    let hit = crate::name_lookup::locate_axis_face(st, body.as_ref().map(|b| b.0.as_str()), n, *at)?;
+                    let b = st.bodies.get(hit.body).filter(|b| !b.body.is_mesh() && hit.face < b.body.face_count())?;
+                    Some(ModelAxisPick::Face { body: b.name.clone(), index: hit.face, point: hit.point })
+                }
+                None => {
+                    let (b, index, point) = face_of(st, *at, &None, body).ok()?;
+                    Some(ModelAxisPick::Face { body: b.name.clone(), index, point })
+                }
+            },
             _ => None,
         }
     }
