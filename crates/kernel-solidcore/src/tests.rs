@@ -5934,22 +5934,17 @@ fn exact_tangent_balls_meet_without_reference_meshes() {
 
 #[test]
 fn issue_34643_holes_overlapping_by_2e_5_far_from_origin() {
-    let lens_area = |r: f64, d: f64| -> f64 {
-        2.0 * r * r * cad_geom::det::acos(d / (2.0 * r)) - 0.5 * d * (4.0 * r * r - d * d).sqrt()
-    };
+    let lens_area = |r: f64, d: f64| -> f64 { 2.0 * r * r * cad_geom::det::acos(d / (2.0 * r)) - 0.5 * d * (4.0 * r * r - d * d).sqrt() };
     let mut failed = Vec::new();
     // Repro 1: linear
     let (r, h, spacing) = (4.0, 10.0, 7.99998);
     let want_lin = 120.0 * 40.0 * h - h * (5.0 * std::f64::consts::PI * r * r - 4.0 * lens_area(r, spacing));
-    for (label, c) in [
-        ("origin", Vec3::ZERO),
-        ("10k", Vec3::new(10_000.0, -20_000.0, 5_000.0)),
-        ("100k", Vec3::new(100_000.0, -200_000.0, 50_000.0)),
-    ] {
+    for (label, c) in [("origin", Vec3::ZERO), ("10k", Vec3::new(10_000.0, -20_000.0, 5_000.0)), ("100k", Vec3::new(100_000.0, -200_000.0, 50_000.0))]
+    {
         let mut body = box_solid(c, c + Vec3::new(120.0, 40.0, h)).unwrap();
         let mut ok = true;
-        for i in 0..5 {
-            let hole = cylinder(c + Vec3::new(44.00004 + (i as f64) * spacing, 20.0, 0.0), Vec3::Z, r, h).unwrap();
+        for i in 0u32..5 {
+            let hole = cylinder(c + Vec3::new(44.00004 + f64::from(i) * spacing, 20.0, 0.0), Vec3::Z, r, h).unwrap();
             match boolean(&body, &hole, BoolOp::Cut) {
                 Ok(Some(next)) => body = next,
                 Ok(None) => {
@@ -5975,15 +5970,11 @@ fn issue_34643_holes_overlapping_by_2e_5_far_from_origin() {
     // Repro 2: circular
     let (rc, hc, ring) = (0.05, 0.1, 0.09998);
     let want_circ = hc * (std::f64::consts::PI * 0.4 * 0.4 - 6.0 * std::f64::consts::PI * rc * rc + 6.0 * lens_area(rc, ring));
-    for (label, c) in [
-        ("origin", Vec3::ZERO),
-        ("1k", Vec3::new(1_000.0, -2_000.0, 500.0)),
-        ("100k", Vec3::new(100_000.0, -200_000.0, 50_000.0)),
-    ] {
+    for (label, c) in [("origin", Vec3::ZERO), ("1k", Vec3::new(1_000.0, -2_000.0, 500.0)), ("100k", Vec3::new(100_000.0, -200_000.0, 50_000.0))] {
         let mut body = cylinder(c, Vec3::Z, 0.4, hc).unwrap();
         let mut ok = true;
-        for i in 0..6 {
-            let ang = (i as f64) * std::f64::consts::PI / 3.0;
+        for i in 0u32..6 {
+            let ang = f64::from(i) * std::f64::consts::PI / 3.0;
             let hole = cylinder(c + Vec3::new(ring * cad_geom::det::cos(ang), ring * cad_geom::det::sin(ang), 0.0), Vec3::Z, rc, hc).unwrap();
             match boolean(&body, &hole, BoolOp::Cut) {
                 Ok(Some(next)) => body = next,

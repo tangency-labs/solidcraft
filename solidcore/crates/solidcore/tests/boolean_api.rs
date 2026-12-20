@@ -3597,20 +3597,24 @@ fn holes_overlapping_by_2e_5_cut_cleanly_far_from_origin() {
     };
 
     let mut failed = Vec::new();
+    let make_cyl = |k: &mut Kernel, base: Point3, rad: f64, ht: f64, rot: f64| {
+        let mut c = api::create_cylinder(k, Point3::new(0.0, 0.0, 0.0), rad, ht).unwrap();
+        let (c_ang, s_ang) = (det::cos(rot), det::sin(rot));
+        let place = Axis2Placement::new(
+            base,
+            Vec3::new(c_ang, s_ang, 0.0),
+            Vec3::new(-s_ang, c_ang, 0.0),
+        );
+        solidcore::topology::brep::p5::transform(k, &mut c, &place, None, false).unwrap();
+        c
+    };
 
-    // Repro 1: 120 x 40 x 10 plate (along X and along Y), two Ø8 holes spaced 7.99998 apart
+    // Repro 1: 120 x 40 x 10 plate (along X and along Y), five Ø8 holes spaced 7.99998 apart
     // (both unrotated seam and SolidCraft's rotated seam angle 0.6131 rad).
     let r = 4.0;
     let h = 10.0;
     let spacing = 7.99998;
-    let want_lin = 120.0 * 40.0 * h - h * (2.0 * PI * r * r - lens_area(r, spacing));
-    let make_cyl = |k: &mut Kernel, base: Point3, rad: f64, ht: f64, rot: f64| {
-        let mut c = api::create_cylinder(k, Point3::new(0.0, 0.0, 0.0), rad, ht).unwrap();
-        let (c_ang, s_ang) = (det::cos(rot), det::sin(rot));
-        let place = Axis2Placement::new(base, Vec3::new(c_ang, s_ang, 0.0), Vec3::new(-s_ang, c_ang, 0.0));
-        solidcore::topology::brep::p5::transform(k, &mut c, &place, None, false).unwrap();
-        c
-    };
+    let want_lin = 120.0 * 40.0 * h - h * (5.0 * PI * r * r - 4.0 * lens_area(r, spacing));
     for (label, corner) in [
         ("origin", Point3::new(0.0, 0.0, 0.0)),
         ("10k", Point3::new(10_000.0, -20_000.0, 5_000.0)),
@@ -3634,32 +3638,43 @@ fn holes_overlapping_by_2e_5_cut_cleanly_far_from_origin() {
                 ),
             ] {
                 let mut k = rig_kernel();
-                let plate = api::create_box(&mut k, corner, bx, by, h).unwrap();
-                let h0 = make_cyl(&mut k, corner + base0, r, h, rot);
-                let after0 = match boolean_difference(&mut k, plate, h0) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        failed.push(format!("lin {label} {seam_label} {dir_label} h0: {e}"));
-                        continue;
-                    }
-                };
-                let h1 = make_cyl(&mut k, corner + base0 + step, r, h, rot);
-                match boolean_difference(&mut k, after0, h1) {
-                    Err(e) => failed.push(format!("lin {label} {seam_label} {dir_label} h1: {e}")),
-                    Ok(mut out) => {
-                        let check = check_brep(&mut k, &mut out, CheckLevel::Level2).unwrap();
-                        let got = volume_of(&k, &mut out);
-                        let rel = (got - want_lin).abs() / want_lin;
-                        if !check.is_valid() {
-                            failed.push(format!(
-                                "lin {label} {seam_label} {dir_label}: Level2 invalid: {:?}",
-                                check.lines()
-                            ));
-                        } else if rel.is_nan() || rel > 1e-5 {
-                            failed.push(format!(
-                                "lin {label} {seam_label} {dir_label}: vol={got} vs {want_lin} (rel={rel:.3e})"
-                            ));
+                let mut body = Some(api::create_box(&mut k, corner, bx, by, h).unwrap());
+                for i in 0u32..5 {
+                    let pos = if i == 1 {
+                        corner + base0 + step
+                    } else {
+                        corner + base0 + f64::from(i) * step
+                    };
+                    let hole = make_cyl(&mut k, pos, r, h, rot);
+                    let cur = body.take().unwrap();
+                    match boolean_difference(&mut k, cur, hole) {
+                        Ok(next) => body = Some(next),
+                        Err(e) => {
+                            failed.push(format!("lin {label} {seam_label} {dir_label} h{i}: {e}"));
+                            break;
                         }
+                    }
+                }
+                if let Some(mut out) = body {
+                    let check = check_brep(&mut k, &mut out, CheckLevel::Level2).unwrap();
+                    let manifold =
+                        solidcore::topology::brep::is_outward_touching_solids(&mut k, &mut out)
+                            .unwrap();
+                    let got = volume_of(&k, &mut out);
+                    let rel = (got - want_lin).abs() / want_lin;
+                    if !check.is_valid() {
+                        failed.push(format!(
+                            "lin {label} {seam_label} {dir_label}: Level2 invalid: {:?}",
+                            check.lines()
+                        ));
+                    } else if !manifold {
+                        failed.push(format!(
+                            "lin {label} {seam_label} {dir_label}: not a closed manifold solid"
+                        ));
+                    } else if rel.is_nan() || rel > 1e-5 {
+                        failed.push(format!(
+                            "lin {label} {seam_label} {dir_label}: vol={got} vs {want_lin} (rel={rel:.3e})"
+                        ));
                     }
                 }
             }
@@ -3676,33 +3691,47 @@ fn holes_overlapping_by_2e_5_cut_cleanly_far_from_origin() {
         ("1k", Point3::new(1_000.0, -2_000.0, 500.0)),
         ("100k", Point3::new(100_000.0, -200_000.0, 50_000.0)),
     ] {
-        let mut k = rig_kernel();
-        let mut body = Some(api::create_cylinder(&mut k, center, 0.4, hc).unwrap());
-        for i in 0..6 {
-            let ang = (i as f64) * PI / 3.0;
-            let p = Point3::new(
-                center.x + ring * det::cos(ang),
-                center.y + ring * det::sin(ang),
-                center.z,
-            );
-            let hole = api::create_cylinder(&mut k, p, rc, hc).unwrap();
-            let cur = body.take().unwrap();
-            match boolean_difference(&mut k, cur, hole) {
-                Ok(next) => body = Some(next),
-                Err(e) => {
-                    failed.push(format!("circ {label} hole {i}: {e}"));
-                    break;
+        for (seam_label, rot) in [("seam0", 0.0), ("seam6131", 0.6131)] {
+            let mut k = rig_kernel();
+            let mut body = Some(make_cyl(&mut k, center, 0.4, hc, rot));
+            for i in 0u32..6 {
+                let ang = f64::from(i) * PI / 3.0;
+                let p = Point3::new(
+                    center.x + ring * det::cos(ang),
+                    center.y + ring * det::sin(ang),
+                    center.z,
+                );
+                let hole = make_cyl(&mut k, p, rc, hc, rot);
+                let cur = body.take().unwrap();
+                match boolean_difference(&mut k, cur, hole) {
+                    Ok(next) => body = Some(next),
+                    Err(e) => {
+                        failed.push(format!("circ {label} {seam_label} hole {i}: {e}"));
+                        break;
+                    }
                 }
             }
-        }
-        if let Some(mut body) = body {
-            let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
-            let got = volume_of(&k, &mut body);
-            let rel = (got - want_circ).abs() / want_circ;
-            if !check.is_valid() {
-                failed.push(format!("circ {label}: Level2 invalid: {:?}", check.lines()));
-            } else if rel.is_nan() || rel > 1e-5 {
-                failed.push(format!("circ {label}: vol={got} vs {want_circ} (rel={rel:.3e})"));
+            if let Some(mut body) = body {
+                let check = check_brep(&mut k, &mut body, CheckLevel::Level2).unwrap();
+                let manifold =
+                    solidcore::topology::brep::is_outward_touching_solids(&mut k, &mut body)
+                        .unwrap();
+                let got = volume_of(&k, &mut body);
+                let rel = (got - want_circ).abs() / want_circ;
+                if !check.is_valid() {
+                    failed.push(format!(
+                        "circ {label} {seam_label}: Level2 invalid: {:?}",
+                        check.lines()
+                    ));
+                } else if !manifold {
+                    failed.push(format!(
+                        "circ {label} {seam_label}: not a closed manifold solid"
+                    ));
+                } else if rel.is_nan() || rel > 1e-5 {
+                    failed.push(format!(
+                        "circ {label} {seam_label}: vol={got} vs {want_circ} (rel={rel:.3e})"
+                    ));
+                }
             }
         }
     }
