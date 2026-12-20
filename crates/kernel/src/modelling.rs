@@ -1065,6 +1065,9 @@ pub fn loft_to_point(plane: &Plane, lp: &Loop2, apex: Vec3) -> Result<Body> {
 /// plane, sections and the apex not apart from one another.
 pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex: Vec3) -> Result<Body> {
     let op = OpKind::Loft;
+    // Marked whoever makes it: a held kernel's loft is of the family too, so a saved design
+    // records it and a later change of the family's results reaches it (#34991 review).
+    crate::result_versions::mark(op);
     // the route's kernel is asked first, as for every loft, so a strict route refuses solidcore's
     // answer and a fallback is counted (#34991 review)
     if let Some(made) = crate::held_kernel::ask(op.name(), |k| k.loft_sections_to_point(sections, joins, apex)) {

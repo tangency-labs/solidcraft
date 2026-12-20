@@ -3118,6 +3118,8 @@ fn a_loft_of_three_or_more_sections_closes_at_a_point() {
     ] {
         let refusal = s.execute("solid.loft", &bad).unwrap_err().to_string();
         assert!(refusal.contains(why), "{bad}: {refusal}");
+        // a refused loft leaves the design as it was (#34991 review)
+        assert_eq!(s.doc.to_json(), before, "{bad}");
     }
     run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Rail"}));
     run(&mut s, "sketch.line", json!({"points": [[15, 0], [0, -30]], "ids": ["edge"]}));
