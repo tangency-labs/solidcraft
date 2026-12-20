@@ -598,12 +598,13 @@ impl Form<'_> {
     }
 }
 
-/// Cached per-span state for [`PieceBallPrep`].
-#[allow(clippy::large_enum_variant)]
-enum PreparedSpan {
-    Unloaded { span_a: f64, span_b: f64 },
+/// Compact per-span load state for [`PieceBallPrep`]; loaded [`Span`] evaluators live in a
+/// separate pool so unloaded spans do not reserve inline evaluator arrays.
+#[derive(Clone, Copy)]
+enum SpanState {
+    Unloaded,
     Invalid,
-    Ready(Span),
+    Ready(usize),
 }
 
 enum PieceBallPrepInner<'c> {
@@ -614,7 +615,8 @@ enum PieceBallPrepInner<'c> {
     Spline {
         curve: &'c BSplineCurve,
         intervals: Vec<(f64, f64)>,
-        spans: Vec<PreparedSpan>,
+        states: Vec<SpanState>,
+        loaded: Vec<Span>,
     },
 }
 
@@ -649,22 +651,20 @@ impl<'c> PieceBallPrep<'c> {
                     return Ok(None);
                 };
                 let mut intervals = Vec::new();
-                let mut spans = Vec::new();
+                let mut states = Vec::new();
                 for w in cuts.windows(2) {
                     if let [x, y] = *w {
                         if x < y {
                             intervals.push((x, y));
-                            spans.push(PreparedSpan::Unloaded {
-                                span_a: x,
-                                span_b: y,
-                            });
+                            states.push(SpanState::Unloaded);
                         }
                     }
                 }
                 Ok(Some(Self(PieceBallPrepInner::Spline {
                     curve: c,
                     intervals,
-                    spans,
+                    states,
+                    loaded: Vec::new(),
                 })))
             }
         }
@@ -707,29 +707,44 @@ impl<'c> PieceBallPrep<'c> {
                 };
                 Ok(ball_from_tube(tube))
             }
-            PieceBallPrepInner::Spline { curve, spans, .. } => {
+            PieceBallPrepInner::Spline {
+                curve,
+                intervals,
+                states,
+                loaded,
+            } => {
                 if x >= y {
                     let Some(tube) = soft(Form::Spline(curve).tube(x, y))?.flatten() else {
                         return Ok(None);
                     };
                     return Ok(ball_from_tube(tube));
                 }
-                let Some(slot) = spans.get_mut(span_idx) else {
+                let Some(&(span_a, span_b)) = intervals.get(span_idx) else {
                     return Ok(None);
                 };
-                if let PreparedSpan::Unloaded { span_a, span_b } = *slot {
-                    if !spline_piece_connected(curve, span_a, span_b)? {
-                        *slot = PreparedSpan::Invalid;
-                        return Ok(None);
+                let Some(state) = states.get_mut(span_idx) else {
+                    return Ok(None);
+                };
+                let loaded_idx = match *state {
+                    SpanState::Unloaded => {
+                        if !spline_piece_connected(curve, span_a, span_b)? {
+                            *state = SpanState::Invalid;
+                            return Ok(None);
+                        }
+                        if let Some(span) = soft(Span::of(curve, 0.5 * (span_a + span_b)))? {
+                            let idx = loaded.len();
+                            loaded.push(span);
+                            *state = SpanState::Ready(idx);
+                            idx
+                        } else {
+                            *state = SpanState::Invalid;
+                            return Ok(None);
+                        }
                     }
-                    if let Some(span) = soft(Span::of(curve, 0.5 * (span_a + span_b)))? {
-                        *slot = PreparedSpan::Ready(span);
-                    } else {
-                        *slot = PreparedSpan::Invalid;
-                        return Ok(None);
-                    }
-                }
-                let PreparedSpan::Ready(span) = slot else {
+                    SpanState::Invalid => return Ok(None),
+                    SpanState::Ready(idx) => idx,
+                };
+                let Some(span) = loaded.get(loaded_idx) else {
                     return Ok(None);
                 };
                 Ok(span
@@ -2870,5 +2885,8 @@ mod tests {
             );
             assert_eq!(prep.piece_ball(idx, x, y).unwrap(), None);
         }
+
+        // 5. Unloaded span entries stay compact (no inline `Span` array reserved per span).
+        assert!(size_of::<SpanState>() <= 16);
     }
 }

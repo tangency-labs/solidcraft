@@ -2585,17 +2585,9 @@ fn cover_step_inversion_in<O: SolutionObject>(
                     && uv.y.is_finite()
                     && dist.is_finite()
                     && anal_domain.contains_point(uv, 0.0)
+                    && dist <= tol
                 {
-                    if dist <= tol {
-                        return Ok((uv, LocationType::Interior));
-                    }
-                    let margin = tol * (1.0 + 1e-6) + 1e-12 * (1.0 + point.max_dimension());
-                    if dist > margin {
-                        return Err(SolidError::surface(
-                            "surface::surface::cover_step_inversion_in",
-                            SurfaceFailure::PointOffSurface,
-                        ));
-                    }
+                    return Ok((uv, LocationType::Interior));
                 }
             }
         }
@@ -4125,5 +4117,26 @@ mod tests {
             .continuation_fold(&k, &Extent2d::from_bounds(0.0, 0.0, 2.0, 2.0))
             .unwrap();
         assert!(fold.is_some());
+
+        // Slightly skewed axes (`|X·Y| = 5e-13 <= EFF_ZERO`) with a distant origin must fall
+        // through to the general solver instead of returning an early PointOffSurface error.
+        let mut skewed = Plane::new(
+            Point3::new(1.0e6, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(5.0e-13, 1.0, 0.0),
+            crate::math::Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(-2.0e6, -2.0, 2.0e6, 2.0),
+        );
+        skewed.make_nurb().unwrap();
+        let s_skew = Surface::from(skewed);
+        let skew_dom = s_skew.step_uv_domain();
+        let skew_pt = Point3::new(2.5e-13, 0.5, 0.0);
+        let skew_tol = 1.0e-7;
+        let fast_skew = cover_step_inversion_in::<NoObject>(
+            &s_skew, &k, &skew_dom, skew_pt, skew_tol, None, &mut None,
+        );
+        let gen_skew = s_skew.step_inversion(&k, &skew_dom, skew_pt, skew_tol, None);
+        assert!(gen_skew.is_ok(), "gen_skew={gen_skew:?}");
+        assert!(fast_skew.is_ok(), "fast_skew={fast_skew:?}");
     }
 }

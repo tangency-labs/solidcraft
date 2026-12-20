@@ -1271,7 +1271,7 @@ impl Cone {
     #[must_use]
     pub fn radius(&self, height: f64) -> f64 {
         if self.semi_angle_deg == 0.0 {
-            return self.base_radius + 0.0 * height;
+            return self.base_radius + self.semi_angle_deg * height;
         }
         self.base_radius + det::tan(deg2rad(self.semi_angle_deg)) * height
     }
@@ -3747,5 +3747,18 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn radius_preserves_signed_zero_semi_angle() {
+        let k = Kernel::default();
+        let neg_zero =
+            Cone::new_unbounded(&k, Point3::ZERO, Vec3::X, Vec3::Y, -0.0, -0.0, false, false)
+                .unwrap();
+        assert_eq!(neg_zero.radius(1.0).to_bits(), (-0.0_f64).to_bits());
+        let pos_zero =
+            Cone::new_unbounded(&k, Point3::ZERO, Vec3::X, Vec3::Y, 0.0, 0.0, false, false)
+                .unwrap();
+        assert_eq!(pos_zero.radius(1.0).to_bits(), 0.0_f64.to_bits());
     }
 }

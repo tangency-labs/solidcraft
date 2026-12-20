@@ -8298,6 +8298,16 @@ fn affine_bspline_endpoints(
     {
         return None;
     }
+    // Reject knot spans whose interior basis denominator can fall at or below `EFF_ZERO_SQ`
+    // (`basis_eval_into` rejects those spans even when endpoints return control points directly).
+    let knot_scale = k0.abs().max(k1.abs());
+    let min_den = (Ivl::from(crate::math::EFF_ZERO_SQ)
+        + Ivl::from(4.0 * f64::EPSILON) * Ivl::from(knot_scale))
+    .hi;
+    let den = Ivl::from(k1) - Ivl::from(k0);
+    if !(min_den.is_finite() && den.lo > min_den && den.hi.is_finite()) {
+        return None;
+    }
     let rational = nurb.is_rational();
     let extract = |cp: &crate::nurbs::math::CPoint| -> Option<[f64; 3]> {
         if (cp.w != NOW) != rational || (rational && cp.w != 1.0) {
@@ -8323,10 +8333,6 @@ fn affine_bspline_endpoints(
                 z: Ivl::from(p1[2]),
             });
         }
-        let den = Ivl::from(k1) - Ivl::from(k0);
-        if !(den.lo > 0.0 && den.hi.is_finite()) {
-            return None;
-        }
         let w0 = (Ivl::from(k1) - Ivl::from(t)) / den;
         let w1 = (Ivl::from(t) - Ivl::from(k0)) / den;
         let lerp = |a: f64, b: f64| {
@@ -8343,9 +8349,35 @@ fn affine_bspline_endpoints(
         };
         (v.x.is_finite() && v.y.is_finite() && v.z.is_finite()).then_some(v)
     };
+    // Per-coordinate rounding bound for degree-1 `crv_eval` (`basis_eval_into` + linear
+    // combination):
+    // - non-rational: `n0, n1` have relative error <= gamma(4), weighted sum adds <= gamma(2),
+    //   total <= gamma(6) * max(|p0_i|, |p1_i|) < 4 * eps * max(|p0_i|, |p1_i|).
+    // - rational (`w == 1`): dividing by `fl(n0 + n1)` adds <= gamma(6), total <= gamma(13) <
+    //   8 * eps * max(|p0_i|, |p1_i|).
+    // Encloses interior rounding (including large-offset and opposite-sign cancellation) while
+    // keeping exact endpoint enclosures separate and far-from-origin bounds tight.
+    let err_factor = if rational {
+        8.0 * f64::EPSILON
+    } else {
+        4.0 * f64::EPSILON
+    };
+    let coord_err = |a: f64, b: f64| -> Option<f64> {
+        let m = a.abs().max(b.abs());
+        if m == 0.0 {
+            return Some(0.0);
+        }
+        let e = (Ivl::from(err_factor) * Ivl::from(m) + Ivl::from(f64::MIN_POSITIVE)).hi;
+        (e.is_finite() && e >= 0.0).then_some(e)
+    };
+    let eval_err = [
+        coord_err(p0[0], p1[0])?,
+        coord_err(p0[1], p1[1])?,
+        if is_2d { 0.0 } else { coord_err(p0[2], p1[2])? },
+    ];
     Some(AffineCurveEndpoints {
         exact: [eval_at(lo)?, eval_at(hi)?],
-        eval_err: [0.0; 3],
+        eval_err,
     })
 }
 
@@ -16853,6 +16885,124 @@ mod tests {
         assert_eq!(
             plane_affine_trim_gap_bound(&surf, &quad, &uv_bs, [0.0, 1.0], 1e-6),
             None
+        );
+
+        // 7. Tiny knot span below `EFF_ZERO_SQ` (`basis_eval_into` rejects interior eval) must
+        //    decline the affine shortcut rather than returning a finite certificate.
+        let tiny_span = 1.0e-25;
+        let tiny_3d = Curve::from(
+            BSplineCurve::from_data(
+                3,
+                1,
+                3,
+                1,
+                &[
+                    CPoint::new(0.0, 0.0, 0.0, NOW),
+                    CPoint::new(0.0, 1.0, 0.0, NOW),
+                ],
+                &[0.0, 0.0, tiny_span, tiny_span],
+            )
+            .unwrap(),
+        );
+        let tiny_uv = Curve::from(
+            BSplineCurve::from_data(
+                2,
+                1,
+                3,
+                1,
+                &[
+                    CPoint::new(0.0, 0.0, crate::nurbs::math::NOZ, NOW),
+                    CPoint::new(0.0, 1.0, crate::nurbs::math::NOZ, NOW),
+                ],
+                &[0.0, 0.0, tiny_span, tiny_span],
+            )
+            .unwrap(),
+        );
+        assert!(affine_curve_endpoints(&tiny_3d, [0.0, tiny_span], false).is_none());
+        assert_eq!(
+            analytic_affine_trim_gap_bound(&surf, &tiny_3d, &tiny_uv, [0.0, tiny_span], 1e-6),
+            None
+        );
+
+        // 8. Interior B-spline evaluation rounding at large offset M must be enclosed by the
+        //    affine plane certificate (must not understate the 2^-12 displacement at t = 0.1).
+        let big_m = 1.5 * ((1_u64 << 40) as f64) + 2.0 / ((1_u64 << 12) as f64);
+        let plane_big = Surface::from(Plane::new(
+            Point3::new(-big_m, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 2.0 * big_m, 2.0),
+        ));
+        let uv_big = Curve::from(
+            BSplineCurve::from_data(
+                2,
+                1,
+                3,
+                1,
+                &[
+                    CPoint::new(big_m, 0.0, crate::nurbs::math::NOZ, NOW),
+                    CPoint::new(big_m, 1.0, crate::nurbs::math::NOZ, NOW),
+                ],
+                &[0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let c3d_unit = Curve::from(
+            BSplineCurve::from_data(
+                3,
+                1,
+                3,
+                1,
+                &[
+                    CPoint::new(0.0, 0.0, 0.0, NOW),
+                    CPoint::new(0.0, 1.0, 0.0, NOW),
+                ],
+                &[0.0, 0.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let bound_big =
+            analytic_affine_trim_gap_bound(&plane_big, &c3d_unit, &uv_big, [0.0, 1.0], 1e-8)
+                .unwrap();
+        let eval_uv = uv_big.evaluate_point(&k, 0.1).unwrap();
+        let eval_c = c3d_unit.evaluate_point(&k, 0.1).unwrap();
+        let eval_s = plane_big
+            .evaluate_point(&k, Point2::new(eval_uv.x, eval_uv.y))
+            .unwrap();
+        let actual_gap = eval_c.distance(eval_s);
+        assert!(
+            bound_big >= actual_gap && bound_big > 1e-8,
+            "bound_big={bound_big:e} actual_gap={actual_gap:e}"
+        );
+
+        // 9. Opposite-sign cancellation on a degree-1 B-spline with A = 2^52 encloses interior
+        //    rounding error.
+        let big_a = (1_u64 << 52) as f64;
+        let c_cancel = Curve::from(
+            BSplineCurve::from_data(
+                3,
+                1,
+                3,
+                1,
+                &[
+                    CPoint::new(2.0, 0.0, -big_a, NOW),
+                    CPoint::new(2.0, 0.0, big_a, NOW),
+                ],
+                &[0.0, 0.0, big_a, big_a],
+            )
+            .unwrap(),
+        );
+        let ep_cancel =
+            affine_curve_endpoints(&c_cancel, [0.5 * big_a - 1.0, 0.5 * big_a + 1.0], false)
+                .unwrap();
+        let p_mid = c_cancel.evaluate_point(&k, 0.5 * big_a - 0.25).unwrap();
+        let actual_z_err = (p_mid.z - (-0.5)).abs();
+        assert!(
+            ep_cancel.eval_err[2] >= actual_z_err,
+            "eval_err_z={} actual_z_err={}",
+            ep_cancel.eval_err[2],
+            actual_z_err
         );
     }
 }
