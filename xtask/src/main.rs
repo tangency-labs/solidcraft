@@ -89,6 +89,7 @@ commands:
                   and runs solidcraft-cli plugin test --require-cases on its package
   plugin-ui       write crates/ui-kit/plugin-ui/ (the plugin UI schema, author types, panel! macro
                   and reference page) from the UI kit's plugin controls
+  viewport-controls  audit viewport cases against registered commands and list coverage gaps
   features        list SolidCraft's commands by area in docs/features.md (from the registry)
   python          the Python client's generated bindings in python/src/solidcraft/_generated/ [--cli PATH] [--out DIR]
   typescript      the TypeScript client's generated bindings in typescript/src/generated/ [--cli PATH] [--out DIR]
@@ -312,6 +313,7 @@ fn main() -> ExitCode {
         Some("icons") => icons::run(&root()),
         Some("app-icons") => app_icons::run(&root()),
         Some("document-icons") => document_icons::run(&root()),
+        Some("viewport-controls") => ui_modules::viewport_controls(&root()),
         Some("features") => features::run(&root()),
         Some("python") => python::run(&root(), &rest),
         Some("typescript") => typescript::run(&root(), &rest),
