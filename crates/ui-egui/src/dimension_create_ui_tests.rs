@@ -3202,6 +3202,54 @@ fn ctrl_drags_a_feature_value_free_of_the_step_and_alt_leaves_it() {
     assert!((free / 5.0 - (free / 5.0).round()).abs() > 1e-3, "free of the 5 mm step: {free}");
 }
 
+/// A click on a face of a body nobody named does not work its face names out on the window thread:
+/// nothing shows at first, and the values of the face's own feature once a thread has worked the
+/// names out. A click elsewhere meanwhile drops the wait.
+#[test]
+fn a_click_on_a_body_nobody_named_shows_its_values_once_the_names_are_known() {
+    use solidcraft_engine::doc::naming::{face_names, face_names_ready};
+    crate::feature_dims::cancel();
+    let plate = || {
+        let mut h = Harness::new();
+        h.app.run("select.dimensions_on_click", json!({"on": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+        let hole = h.app.run("solid.hole", json!({"position": [30, 20, 10], "diameter": 8, "depth": "10 mm", "name": "Drill"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        (h, hole)
+    };
+    // The hole's wall, found on a second plate, so nobody asks the first one for its names.
+    let (twin, made) = plate();
+    let twin = crate::open_meshing::still_world(&twin.app);
+    let wall = face_names(twin.bodies.first().unwrap())
+        .iter()
+        .position(|name| solidcraft_engine::doc::persistent_name::made_by(name) == Some(made))
+        .expect("the hole's wall");
+
+    let (mut h, hole) = plate();
+    crate::timeline::finish_naming();
+    let world = crate::open_meshing::still_world(&h.app);
+    let body = world.bodies.first().unwrap();
+    let pick = solidcraft_engine::Sel::Face { body: body.name.clone(), index: wall, point: cad_values::Vec3::new(34.0, 20.0, 5.0) };
+    h.app.session.selection = vec![pick.clone()];
+    crate::feature_dims::clicked(&mut h.app, Some(&pick), None);
+    assert!(face_names_ready(body).is_none(), "the click worked the names out");
+    assert_eq!(h.app.viewport.edit_feature, None, "nothing shows at first");
+    crate::feature_dims::show_waiting(&mut h.app);
+    assert_eq!(h.app.viewport.edit_feature, None);
+    assert!(crate::timeline::name_followed(&h.app), "a thread works the names out");
+    crate::timeline::finish_naming();
+    crate::feature_dims::show_waiting(&mut h.app);
+    assert_eq!(h.app.viewport.edit_feature, Some(hole), "then the hole's values");
+
+    let (mut h, _) = plate();
+    h.app.session.selection = vec![pick.clone()];
+    crate::feature_dims::clicked(&mut h.app, Some(&pick), None);
+    assert!(crate::feature_dims::waiting_body().is_some());
+    crate::feature_dims::clicked(&mut h.app, None, None);
+    assert_eq!(crate::feature_dims::waiting_body(), None, "a click elsewhere drops the wait");
+}
+
 /// An edge picked shows the dimensions of the feature that cut it: a hole's rim, between the
 /// plate's top and the hole's wall, shows the hole's values, not the plate's.
 #[test]
