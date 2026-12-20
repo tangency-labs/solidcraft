@@ -8,7 +8,7 @@ description: "Use when writing, placing or running tests in SolidCraft: a regres
 The long form is `docs/book/src/dev/testing.md`.
 
 ## Placement
-- A regression test goes in its area's existing test file (booleans, blends, shell, STEP, naming, ...), never a per-bug file (#3226). In `autotests = false` crates (`crates/engine`, `solidcore/crates/solidcore`, `solidcore/crates/solidcore-ops`), a focused test file joins an existing area binary (`tests/<area>/main.rs` via `#[path]`), not a new `[[test]]` target (`solidcore/docs/agent-style.md`).
+- A regression test goes in its area's existing test file (booleans, blends, shell, STEP, naming, ...), never a per-bug file (#3226). In `autotests = false` crates (`crates/engine`, `solidcore/crates/solidcore`, `solidcore/crates/solidcore-ops`), a focused test file joins an existing area binary (`tests/<area>/main.rs` via `#[path]`), unless process isolation or a runner needs a `[[test]]` target (`solidcore/docs/agent-style.md`).
 - Engine tests sit next to the code or in `*_tests.rs` files, measured against a value you can derive.
 - UI scenarios are JSON in `crates/ui-egui/tests/scenarios/*.json`. Put `{"pending": "why"}` in a scenario that records a bug before it is fixed, and remove it in the fixing PR.
 - Reference tests live in `tests/oracle/<case>/recipe.json` with `expected.json`, run by `cargo xtask oracle`, expected values in closed form (`tools/oracle-analytic/`) or from FreeCAD run separately (`tools/freecad-oracle/`). Known failures name `"known_failure": "#123"`. Never change expected values to match SolidCraft or take them from commercial CAD.

@@ -80,7 +80,10 @@ area instead of one binary per file:
 - **Focused discovery and execution:** each `#[path]` file prefixes its test names with `<module>::`,
   so `cargo test -p solidcore --test blend -- --list` discovers all registered modules and
   `cargo test -p solidcore --test blend <module>::` (or `cargo test -p solidcore-ops --test ops <module>::`)
-  runs one module without rebuilding a separate binary.
+  runs tests matching that substring without rebuilding a separate binary. Because libtest matches
+  the filter as a substring rather than a module prefix (for example, `face::` also matches
+  `surface::`), check `-- --list` when narrowing, use `-- --exact` for a single full test name, or
+  anchor with `cargo nextest` (`-E 'test(/^<module>::/)'`).
 - **Unit test and implementation splits in `src/`:** keep small unit tests inline in
   `#[cfg(test)] mod tests`, or split larger unit tests into sibling `tests.rs` / `<name>_tests.rs`
   files under `#[cfg(test)]`. For SolidCore's layer rules when splitting implementation or unit-test

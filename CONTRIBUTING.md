@@ -273,9 +273,9 @@ a sorted `#[path = "..."] mod <name>;` line in the existing area binary (`tests/
 `solidcore/crates/solidcore/tests/<area>/main.rs`, or `solidcore/crates/solidcore-ops/tests/ops/main.rs`)
 instead of adding a new `[[test]]` Cargo target (`every_test_file_is_built` fails if a `tests/*.rs`
 file is left unregistered). Reserve new `[[test]]` targets for process-isolated tests (such as
-`panic_fuzz` or `session::set_fixes` tests) or dedicated runners (`kernel_cases`), and run one
-focused module with `--test <area> <module>::`. For splitting SolidCore implementation and unit-test
-modules within their layer, see
+`panic_fuzz` or `session::set_fixes` tests) or dedicated runners (`kernel_cases`), and filter a
+module with `--test <area> <module>::` (libtest matches substrings; confirm with `-- --list`).
+For splitting SolidCore implementation and unit-test modules within their layer, see
 [solidcore/docs/agent-style.md](solidcore/docs/agent-style.md#splitting-implementation-and-test-modules).
 
 **UI scenarios** drive the real app headless: start a tool, click a plane or a sketch point,

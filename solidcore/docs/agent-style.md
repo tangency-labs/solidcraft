@@ -123,7 +123,10 @@ source file from a new Cargo test target:
   until every `tests/*.rs` file is either mounted in an area `main.rs` or declared as a
   `[[test]]` target in `Cargo.toml`.
 
-**Discovery, focused execution, and full coverage.** Run these from `solidcore/`:
+**Discovery, focused execution, and full coverage.** Run these from `solidcore/` (note that
+libtest filters match substrings rather than anchored module prefixes, so confirm matched names
+with `-- --list`, pass `-- --exact` for one full test name, or use `cargo nextest` with
+`-E 'test(/^<module>::/)'`):
 
 ```sh
 # 1. Layer check (all crates, uncut solidcore-kernel ratchet, and facade re-export check):
