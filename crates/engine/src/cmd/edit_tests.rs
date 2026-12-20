@@ -1529,6 +1529,28 @@ fn edit_refuses_unknown_fields() {
     assert_eq!(def["combine"], json!(true), "{def}");
 }
 
+/// The limit on a number is on a number the file stores as a float: a field stored as an integer
+/// (an id, a counter such as a frame member's `next_pair`) keeps its large values, an integer given
+/// for a coordinate is checked, and a value nested deeper than the check reaches is refused, not
+/// left unchecked.
+#[test]
+fn the_number_limit_leaves_integer_fields_alone_and_refuses_what_it_cannot_reach() {
+    use super::refuse_numbers_beyond_the_file as check;
+    let before = json!({"next_pair": 5, "x": 1.5, "shape": {"count": 3}});
+    let run_check = |set: Value| check(&set, Some(&before), "F", &mut Vec::new(), "timeline.edit").map_err(|e| e.to_string());
+    assert!(run_check(json!({"next_pair": 1_000_000_001_u64, "shape": {"count": 4_000_000_000_u64}})).is_ok());
+    let e = run_check(json!({"x": 1_000_000_001_u64})).unwrap_err();
+    assert!(e.contains("`x`") && e.contains("1e9"), "{e}");
+    let e = run_check(json!({"new_field": 1_000_000_001_u64})).unwrap_err();
+    assert!(e.contains("`new_field`"), "{e}");
+    let mut nested = json!(1e10);
+    for _ in 0..40 {
+        nested = json!({ "base": nested });
+    }
+    let e = run_check(json!({ "plane": nested })).unwrap_err();
+    assert!(e.contains("nests deeper than a design file holds"), "{e}");
+}
+
 /// An edit that puts a number past what a design file holds (1e9 either way) is refused, naming the
 /// feature, the field and the number. A feature behind the history marker is not built, so nothing
 /// else meets the number: the edit was taken, and the design saved but did not open again. A built
