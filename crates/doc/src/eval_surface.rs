@@ -191,7 +191,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .collect::<Result<_>>()?;
                 let refs: Vec<&kernel::Body> =
                     idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
-                kernel::stitch(&refs, tol)?
+                kernel::stitch_at_requested_tolerance(&refs, tol)?
             };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
