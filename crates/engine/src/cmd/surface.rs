@@ -7243,8 +7243,9 @@ mod tests {
         }
     }
 
-    /// The Tangent extension of [`short_quarter_cylinder`]'s edge at (0, 10) up to the plane
-    /// x = -3, worked out from its construction (solidcore-kernel `surface/extend.rs`: the
+    /// The Tangent extension 0.67.0 built of [`short_quarter_cylinder`]'s edge at (0, 10) up to
+    /// the plane x = -3 (the mirrored run-off, before #31971 made Tangent run off flat), worked
+    /// out from its construction (solidcore-kernel `surface/extend.rs`: the
     /// boundary piece mirrored, the extension at `b + s` is `L C(b - s)`). The arc's net is
     /// (10, 0), (10, 10) of weight √2/2, (0, 10), homogeneous `H = w P`. `L` fixes the hyperplane
     /// lifted from the plane x = 0 through the end point (normal to the last leg,
@@ -7273,10 +7274,19 @@ mod tests {
         (far_y, 10.0 * (5.0 * std::f64::consts::PI + length))
     }
 
-    /// "Sheet" as [`tangent_up_to_minus_3`] works it out: its area, and its far edge on x = -3 at
-    /// that y, from z = 0 to z = 10.
-    fn as_tangent_up_to_minus_3(s: &Session, when: &str) {
-        let (far_y, want) = tangent_up_to_minus_3();
+    /// The flat run-off this build makes of the same extension (#31971: Tangent continues the
+    /// surface straight along its tangent across the edge). The circle's tangent at (0, 10) is
+    /// -x, so the strip is the plane y = 10 from x = 0 to the plane x = -3, 10 high: the sheet is
+    /// the quarter cylinder's 10 · 5π and the strip's 3 · 10, `50 π + 30 = 187.0796326795`, its
+    /// far edge on x = -3 at y = 10 (the area [`extend_a_cylinder_up_to_a_target_near_its_edge`]
+    /// gives the law strip at 0°). Returns the far edge's y and the area.
+    fn flat_up_to_minus_3() -> (f64, f64) {
+        (10.0, 50.0 * std::f64::consts::PI + 30.0)
+    }
+
+    /// "Sheet" as `want` (a far edge's y and an area) works it out: its area, and its far edge on
+    /// x = -3 at that y, from z = 0 to z = 10.
+    fn as_up_to_minus_3(s: &Session, (far_y, want): (f64, f64), when: &str) {
         let a = area(s, "Sheet");
         assert!((a - want).abs() < 1e-9, "{when}: area {a} vs {want}");
         let state = s.world_state().unwrap();
@@ -7291,30 +7301,33 @@ mod tests {
     /// #32273: SolidCraft 0.67.0 saved `extend-up-to-tangent-quarter-cylinder-0.67.0.sc` from
     /// [`short_quarter_cylinder`] with its edge at (0, 10) extended in Tangent mode up to the plane
     /// x = -3, when an extension up to a target was built 50 body sizes long first (866 mm here)
-    /// and cut back at the target. It built this one (area 188.00818470584855). This build starts
-    /// it near the target (3.75 mm here) and doubles it while it misses. A Tangent extension is
-    /// the boundary piece mirrored, `L C(b - s)` for every `s` up to the length, whatever the
-    /// length (a longer one adds mirror steps only past the source's whole range, beyond the
-    /// cut), so the cut sheet is the same surface cut at the same place: as worked out, fresh and
-    /// saved. Opened, the design is shown as saved; its Offset results are rebuilt (the pending
-    /// result version `offset-extend-up-to-starts-at-the-target`), the rebuild finds nothing that
-    /// came out differently and says nothing, and the sheet stays as worked out.
+    /// and cut back at the target, and Tangent was the mirrored run-off: area 188.00818470584855
+    /// ([`tangent_up_to_minus_3`]). This build starts the extension near the target (3.75 mm
+    /// here) and doubles it while it misses, and since #31971 Tangent runs off flat
+    /// ([`flat_up_to_minus_3`], 50 π + 30); a straight run-off cut at the target is the same
+    /// strip whatever length it starts at, so the fresh build is that closed form. Opened, the
+    /// design is shown as saved; its Offset results are rebuilt (the pending result versions
+    /// `offset-extend-tangent-runs-off-flat` and `offset-extend-up-to-starts-at-the-target`), the
+    /// rebuild says the sheet came out differently and keeps it as saved, and Undo shows it
+    /// rebuilt flat, as built fresh here.
     #[test]
-    fn a_tangent_extension_up_to_a_plane_saved_by_0_67_0_rebuilds_to_the_same_sheet() {
+    fn a_tangent_extension_up_to_a_plane_saved_by_0_67_0_says_it_came_out_differently() {
         let mut fresh = Session::default();
         short_quarter_cylinder(&mut fresh);
         let up_to = json!({"body": "Sheet", "edges": [[0, 10, 5]], "mode": "tangent", "up_to": {"origin": [-3, 0, 0], "normal": [1, 0, 0]}});
         run(&mut fresh, "surface.extend", up_to);
-        as_tangent_up_to_minus_3(&fresh, "built here");
+        as_up_to_minus_3(&fresh, flat_up_to_minus_3(), "built here");
 
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-up-to-tangent-quarter-cylinder-0.67.0.sc");
         let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut opened, "doc.open", json!({"path": path}));
-        as_tangent_up_to_minus_3(&opened, "shown as 0.67.0 saved it");
+        as_up_to_minus_3(&opened, tangent_up_to_minus_3(), "shown as 0.67.0 saved it");
         assert!(opened.recheck.is_some(), "0.67.0's Offset results are rebuilt");
         let said = opened.settle_recheck(true).join(" ");
-        assert!(!said.contains("came out differently"), "{said}");
-        as_tangent_up_to_minus_3(&opened, "rebuilt here");
+        assert!(said.contains("Sheet came out differently"), "{said}");
+        as_up_to_minus_3(&opened, tangent_up_to_minus_3(), "kept as saved");
+        run(&mut opened, "edit.undo", json!({}));
+        as_up_to_minus_3(&opened, flat_up_to_minus_3(), "rebuilt here");
     }
 
     fn bbox(s: &Session, name: &str) -> solidcraft_geom::Aabb3 {
