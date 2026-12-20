@@ -591,7 +591,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
     }
     match &f.kind {
         // It reads its anchors' placements from the root.
-        FeatureKind::CableBody { route: _ } => false,
+        FeatureKind::CableBody { .. } => false,
         FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
         | FeatureKind::MeshImport { file: _, meshes: _ } => no_attachments(f),
         FeatureKind::Sketch { plane, sketch } => {
@@ -1276,6 +1276,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::SurfaceBlend { .. }
         | FeatureKind::SurfaceBoundary { .. }
         | FeatureKind::SurfaceNetwork { .. }
+        | FeatureKind::SurfaceTspline { .. }
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceRebuild { .. }
@@ -1297,6 +1298,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         load_warnings: _,
         // Which parts the built beads touch: read from the beads, never an input.
         weld_touches: _,
+        body_name_log: _,
         newer_file: _,
         render,
         format,
@@ -1377,7 +1379,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         container_generator: _,
         // The route a design was saved on is a record; the process's route builds it.
         kernel: _,
-        // Weld graphics do not feed feature evaluation.
+        // Weld graphics and their sequence do not feed feature evaluation.
+        weld_sequence: _,
         welds: _,
         weld_bodies: _,
         weld_symbol_look: _,
