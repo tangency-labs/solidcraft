@@ -700,12 +700,10 @@ fn a_target_taken_out_by_hand_stays_out() {
     assert_eq!(h.app.session.model.state().bodies.len(), 1, "every body it touches joins, the To body among them");
 }
 
-/// A face Join keeps its host. Clearing a new Cut's visible targets explicitly chooses All,
-/// including bodies hidden when the cut was made.
+/// A face Join keeps its host. Choosing All in a new Cut includes hidden bodies.
 #[test]
-fn clearing_the_visible_targets_explicitly_cuts_hidden_bodies_too() {
+fn choosing_all_explicitly_cuts_hidden_bodies_too() {
     let mut h = join_to_scene();
-    h.app.preferences.extrude_visible_targets = true;
     h.app.dialog = None;
     h.app.run("browser.visibility", json!({"items": ["Target"], "visible": false})).unwrap();
     let sketch = h.app.session.doc.find_feature("Top").unwrap().id;
@@ -721,7 +719,7 @@ fn clearing_the_visible_targets_explicitly_cuts_hidden_bodies_too() {
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch: floor, index: 0 }];
     set_operation(&mut h, 2);
     assert_eq!(target_bodies(dialog(&h)), ["Base"]);
-    remove_target(&mut h, "Base");
+    choose_targets(&mut h, "All");
     assert!(target_bodies(dialog(&h)).is_empty());
     assert_eq!(targets_chip(&h), Some("All"));
     let mut params = extrude_params(&h);
@@ -853,26 +851,50 @@ fn extrude_cut_keeps_each_face_in_its_own_part() {
     }
 }
 
+fn choose_targets(h: &mut Harness, mode: &str) {
+    h.step(&json!({"click":{"handle":"dialog:Target Bodies"}})).unwrap();
+    h.step(&json!({"click":{"handle":format!("dialog:Target Bodies:{mode}")}})).unwrap();
+    h.frames(3);
+}
+
 #[test]
-fn extrude_visible_targets_is_remembered_and_can_be_switched_off() {
+fn extrude_target_dropdown_defaults_to_visible_and_remembers_all() {
     let mut h = join_to_scene();
-    assert!(!h.app.preferences.extrude_visible_targets);
+    assert!(h.app.preferences.extrude_visible_targets);
     h.app.run("browser.visibility", json!({"items":["Target"],"visible":false})).unwrap();
     set_operation(&mut h, crate::op_auto::CUT);
-    assert_eq!(extrude_params(&h)["all_bodies_touched"], true);
-    h.step(&json!({"widget":"Visible Bodies Only"})).unwrap();
-    h.frames(3);
     assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
+    choose_targets(&mut h, "All");
+    assert_eq!(extrude_params(&h)["all_bodies_touched"], true);
     let saved = serde_json::to_value(&h.app.preferences).unwrap();
     h.app.preferences = serde_json::from_value(saved).unwrap();
     h.app.dialog = None;
-    let sketch = floor_sketch(&mut h);
+    let sketch = h.app.session.doc.find_feature("Top").unwrap().id;
     h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
     h.app.start("solid.extrude");
     set_operation(&mut h, crate::op_auto::JOIN);
+    assert_eq!(extrude_params(&h)["all_bodies_touched"], true);
+    choose_targets(&mut h, "Visible Bodies Only");
+    assert!(h.app.preferences.extrude_visible_targets);
     assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
-    h.step(&json!({"widget":"Visible Bodies Only"})).unwrap();
+}
+
+#[test]
+fn extrude_select_bodies_never_falls_back_to_all_when_empty() {
+    let mut h = join_to_scene();
+    set_operation(&mut h, crate::op_auto::CUT);
+    choose_targets(&mut h, "Select Bodies");
+    assert!(apply_commands(&h.app, dialog(&h)).is_err());
+    let d = h.app.dialog.as_mut().unwrap();
+    assert_eq!(d.inputs[d.active].label, "Target Bodies");
+    d.pick(&h.app.session, Sel::Body { name: "Base".into() });
     h.frames(3);
+    assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
+    h.step(&json!({"click":{"handle":"dialog:clear:Bodies"}})).unwrap();
+    h.frames(3);
+    assert!(apply_commands(&h.app, dialog(&h)).is_err());
+    assert!(h.app.preferences.extrude_visible_targets);
+    choose_targets(&mut h, "All");
     assert_eq!(extrude_params(&h)["all_bodies_touched"], true);
 }
 
