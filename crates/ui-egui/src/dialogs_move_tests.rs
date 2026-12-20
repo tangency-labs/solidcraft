@@ -1918,6 +1918,43 @@ fn the_browser_move_opens_move_copy_on_the_component() {
 }
 
 #[test]
+fn move_copy_moves_selected_placements_from_ribbon() {
+    assert_move_copy_moves_selected_placements(|app, _| app.start("solid.move"));
+}
+
+#[test]
+fn move_copy_moves_selected_placements_from_browser() {
+    assert_move_copy_moves_selected_placements(|app, clicked| {
+        let target = crate::context_menu::Target::Occurrence { path: vec![clicked] };
+        let item = crate::context_menu::items(app, &target).into_iter().find(|item| item.id == "ui.moveOccurrence").unwrap();
+        crate::context_menu::run_item(app, &item, egui::Pos2::ZERO);
+    });
+}
+
+fn assert_move_copy_moves_selected_placements(open: impl Fn(&mut crate::SolveApp, u64)) {
+    let (mut h, first) = part_harness();
+    let second = h.app.run("occurrence.copy", json!({"occurrence":first,"translate":[50,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let third = h.app.run("occurrence.copy", json!({"occurrence":first,"translate":[100,0,0]})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":first,"translate":[5,0,0],"capture":false})).unwrap();
+
+    let selected = vec![occurrence(&[first]), occurrence(&[second])];
+    h.app.run("select.set", json!({"items":selected})).unwrap();
+    open(&mut h.app, second);
+    assert!(h.app.tree.capture_prompt.is_none(), "Move/Copy can continue from a pending position");
+    assert_eq!(picks(&h), selected);
+    crate::dialogs::cancel(&mut h.app);
+    assert_eq!(h.app.session.selection, selected);
+
+    open(&mut h.app, second);
+    type_x(&mut h, "10 mm");
+    press_ok(&mut h);
+    assert!(h.app.dialog.is_none());
+    assert!((placement_x(&h, first) - 15.0).abs() < 1e-6);
+    assert!((placement_x(&h, second) - 60.0).abs() < 1e-6);
+    assert!((placement_x(&h, third) - 100.0).abs() < 1e-6);
+}
+
+#[test]
 fn a_component_picked_before_create_copy_is_ticked_is_copied_as_a_component() {
     let (mut h, occurrence) = click_cube_in_move(true, false);
     h.app.dialog.as_mut().unwrap().extra.insert("copy".into(), json!(true));
