@@ -241,7 +241,7 @@ fn multiple_radii_have_no_single_canvas_radius_editor() {
         assert!(d.primary().is_none(), "{style}");
     }
     d.extra.insert("type".into(), json!("curvature"));
-    assert_eq!(d.primary().map(|(label, _, _)| label), Some("Equivalent Radius"));
+    assert_eq!(d.primary().map(|(label, _, _)| label), Some("Radius"));
     let mut chamfer = crate::dialogs::Dialog::for_command(&h.app, "solid.chamfer").unwrap();
     assert!(chamfer.primary().is_some(), "chamfer distances are unaffected");
 }

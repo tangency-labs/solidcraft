@@ -4,6 +4,8 @@ use solidcore::form_cage as kernel;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::Vec3;
 
+pub mod pull;
+
 pub use kernel::extrusion::{Selection as ExtrusionSelection, Wall as ExtrusionWall};
 pub use kernel::projection::Projection;
 pub use kernel::smooth::{SmoothLevel, Smoothing};

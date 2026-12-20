@@ -659,9 +659,12 @@ pub(crate) struct KeyHold {
     since: f64,
 }
 
-/// A menu, the command box or a focused widget has the keyboard, so the view keys are not ours.
+/// A menu, the command box, an open window or modal, or a focused widget has the keyboard, so
+/// the view keys are not ours.
 fn view_keys_blocked(app: &SolveApp, ctx: &egui::Context, canvas: Option<egui::Id>) -> bool {
     (app.prefs_window.shell.open && app.prefs_window.shell.section == crate::prefs::PAGE_LAYOUT)
+        || crate::ui_kit::Window::holds_keyboard(ctx)
+        || ctx.memory(|m| m.top_modal_layer().is_some())
         || (egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx))
         || app.viewport.context_menu.is_some()
         || app.ui.palette_open
@@ -7904,6 +7907,95 @@ mod view_key_tests {
         assert!(!h.app.tree.content.browser_focused(), "a click in the view takes the keyboard back");
         let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
         assert!(yaw.abs() > 0.1, "and the arrows turn the view: {yaw}");
+    }
+
+    /// #33290: an open window keeps the view keys even with nothing in it focused (Preferences on
+    /// General); a click in the view gives them back, and so does closing the window.
+    #[test]
+    fn an_open_window_keeps_the_view_keys_until_a_click_in_the_view() {
+        let mut h = Harness::new();
+        h.app.preferences.look_at_anim = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "front"}})).unwrap();
+        h.frames(3);
+        h.call("ui.prefs", json!({"open": "General"}));
+        h.frames(3);
+        assert!(h.app.prefs_window.shell.open);
+        assert!(h.ctx.memory(|m| m.focused().is_none()), "nothing in Preferences has focus");
+        let (yaw, pitch) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() < 1e-9 && pitch.abs() < 1e-9, "the view behind Preferences does not turn: {yaw} {pitch}");
+        let distance = h.app.cam.distance;
+        h.step(&json!({"key": "PageUp"})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.cam.distance, distance, "nor zoom");
+
+        let rect = h.app.viewport.rect.expect("the view is laid out");
+        let at = egui::pos2(rect.left() + 40.0, rect.center().y);
+        assert_eq!(h.ctx.layer_id_at(at).map(|layer| layer.order), Some(egui::Order::Background), "the click lands on the view, not the window");
+        h.step(&json!({"click": [at.x, at.y]})).unwrap();
+        h.frames(2);
+        assert!(h.app.prefs_window.shell.open, "Preferences stays open");
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() > 0.1, "a click in the view gives it the arrows back: {yaw}");
+
+        h.app.prefs_window.shell.open = false;
+        h.frames(3);
+        h.call("ui.prefs", json!({"open": "General"}));
+        h.frames(3);
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() < 1e-9, "Preferences opened again has the keys: {yaw}");
+        h.app.prefs_window.shell.open = false;
+        h.frames(3);
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() > 0.1, "closing it gives the view its keys back: {yaw}");
+    }
+
+    /// #33290: a quick tap (press and release in one frame) hands the keys over like a slow
+    /// click; a window that appears on its own (Stand this part up?) leaves them to the view; a
+    /// modal keeps them even with nothing in it focused.
+    #[test]
+    fn taps_offers_and_modals_decide_who_has_the_view_keys() {
+        fn tap(at: egui::Pos2) -> Vec<egui::Event> {
+            let button =
+                |pressed| egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+            vec![egui::Event::PointerMoved(at), button(true), button(false)]
+        }
+        let mut h = Harness::new();
+        h.app.preferences.look_at_anim = false;
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.step(&json!({"call": "ui.view", "params": {"view": "front"}})).unwrap();
+        h.frames(3);
+
+        h.call("ui.prefs", json!({"open": "General"}));
+        h.frames(3);
+        let rect = h.app.viewport.rect.expect("the view is laid out");
+        h.frame_with(tap(egui::pos2(rect.left() + 40.0, rect.center().y)));
+        h.frames(2);
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() > 0.1, "a quick tap in the view gives it the arrows back: {yaw}");
+        let window = crate::scenario::rect_of("dialog:window").expect("Preferences is drawn");
+        h.frame_with(tap(egui::pos2(window.center().x, window.top() + 8.0)));
+        h.frames(2);
+        let (yaw, pitch) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() < 1e-9 && pitch.abs() < 1e-9, "a quick tap on Preferences takes them again: {yaw} {pitch}");
+        h.app.prefs_window.shell.open = false;
+        h.frames(3);
+
+        h.app.stand_up = Some(vec!["Box".into()]);
+        h.frames(3);
+        let (yaw, _) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(h.app.stand_up.is_some(), "the offer is still up");
+        assert!(yaw.abs() > 0.1, "the stand-up offer leaves the arrows to the view: {yaw}");
+        h.app.stand_up = None;
+        h.frames(3);
+
+        let ctx = h.ctx.clone();
+        assert!(crate::view_setups_ui::handle(&mut h.app, &ctx, "layout.manage"));
+        h.frames(3);
+        assert!(h.ctx.memory(|m| m.top_modal_layer().is_some()), "Manage views is a modal");
+        assert!(h.ctx.memory(|m| m.focused().is_none()), "nothing in it has focus");
+        let (yaw, pitch) = turned(&mut h, json!({"key": "ArrowLeft"}));
+        assert!(yaw.abs() < 1e-9 && pitch.abs() < 1e-9, "the view behind a modal does not turn: {yaw} {pitch}");
     }
 
     /// #16601: in an orthographic view, zooming to the cursor and orbiting around it never move the target along
