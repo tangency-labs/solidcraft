@@ -1220,19 +1220,46 @@ mod tests {
         let ctx = crate::test_support::context();
         let id = egui::Id::unique("inline-menu-opening-enter");
         let items = [Item::action("delete", "Delete", "delete")];
-        let frame = |fresh| {
+        let frame = |fresh, events| {
             let mut result = MenuOutput::default();
-            let mut output = ctx.run_ui(egui::RawInput { events: key(egui::Key::Enter), ..Default::default() }, |ui| {
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 result = Menu::items(ui, id, &items, fresh);
             });
             output.textures_delta.clear();
             result
         };
-        let opened = frame(true);
+        let opened = frame(true, key(egui::Key::Enter));
         assert!(opened.open && !opened.close && opened.picked.is_none());
-        assert_eq!(frame(false).picked.map(|item| item.id), Some("delete".into()));
-        let reopened = frame(true);
+        frame(false, key(egui::Key::ArrowDown));
+        assert_eq!(frame(false, key(egui::Key::Enter)).picked.map(|item| item.id), Some("delete".into()));
+        let reopened = frame(true, key(egui::Key::Enter));
         assert!(reopened.open && !reopened.close && reopened.picked.is_none(), "immediate reopening also protects the opener key");
+    }
+
+    /// #35452: a menu opened with the mouse has no row chosen. Enter then runs nothing, not its
+    /// first row (it ran Trim from the Sketch tab's Modify menu), and is used up by the menu.
+    #[test]
+    fn enter_with_no_row_chosen_runs_nothing() {
+        let ctx = crate::test_support::context();
+        let id = egui::Id::unique("enter-with-no-row-chosen");
+        let items = [Item::action("trim", "Trim", "trim"), Item::action("offset", "Offset", "offset")];
+        let frame = |events| {
+            let (mut result, mut leaked) = (MenuOutput::default(), false);
+            let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                result = Menu::popup(ui.ctx(), id, MenuAnchor::Point(pos2(10.0, 10.0)), &items, false);
+                leaked = ui.input(|input| input.key_pressed(egui::Key::Enter));
+            });
+            output.textures_delta.clear();
+            (result, leaked)
+        };
+        frame(vec![]);
+        frame(vec![]);
+        let (entered, leaked) = frame(key(egui::Key::Enter));
+        assert!(entered.picked.is_none(), "Enter ran {:?} with no row chosen", entered.picked.map(|item| item.id));
+        assert!(entered.open && !entered.close, "the menu stays open");
+        assert!(!leaked, "the menu uses up the Enter");
+        frame(key(egui::Key::ArrowDown));
+        assert_eq!(frame(key(egui::Key::Enter)).0.picked.map(|item| item.id), Some("trim".into()), "a row chosen with the keys still runs");
     }
 
     #[test]
