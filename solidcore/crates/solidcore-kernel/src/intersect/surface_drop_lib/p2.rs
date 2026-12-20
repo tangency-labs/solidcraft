@@ -1967,10 +1967,9 @@ mod tests {
     /// the knot onto v = 0, and the stored curve keeps its tangent there. The review's polygon
     /// (knot spans 3 and 1, both derivatives (0.003, 0.012) at the knot) had only its v
     /// clamped: (0.003, 0.005) in, a 17 degree corner (sine 0.29). Controls: handles inside
-    /// are stored as traced, and a knot on v = 0 flattens both handles onto it (none is
-    /// collapsed onto the knot). At a corner knot (within the tolerance of u = 0 and v = 0) a
-    /// handle outside both is shortened onto u = 0 and stays inside v = 0 on the traced
-    /// direction (0.004, 0.003); clamping each coordinate made a 52 degree corner.
+    /// are stored as traced. At an exact contact and a crossing near a corner, the
+    /// shorter legs would create tight bends. The longer controls flatten at the
+    /// contact and preserve the 4:3 direction at the crossing.
     #[test]
     fn a_flush_shortens_a_crossing_handle_into_the_domain_keeping_its_tangent() {
         let k = (0.5, 0.005);
@@ -1994,11 +1993,25 @@ mod tests {
         assert!(sin.abs() < 1e-9, "{sin}");
         assert_eq!([(p[2].x, p[2].y), (p[4].x, p[4].y)], [a, b]);
 
-        // exact boundary: a knot on v = 0 flattens both handles onto it, as upstream
+        // Exact contact would flatten both handles onto V = 0.
         let (r, curves, changed, _) = flush_about(
             (0.497, -0.012),
             (0.5, 0.0),
             (0.501, 0.004),
+            [0.0, 3.0, 4.0],
+            None,
+        );
+        assert_eq!(
+            r.unwrap_err().intersect_failure(),
+            Some(&IntersectFailure::UvPolygonNotInDomain)
+        );
+        assert!(curves.is_empty() && !changed);
+        // Flattening the short legs above puts both end radii below
+        // 1e-4. Longer legs allow the same contact.
+        let (r, curves, changed, _) = flush_about(
+            (0.47, -0.012),
+            (0.5, 0.0),
+            (0.51, 0.004),
             [0.0, 3.0, 4.0],
             None,
         );
@@ -2008,13 +2021,22 @@ mod tests {
         assert!(sin.abs() < 1e-9, "{sin}");
         assert_eq!(
             [(p[2].x, p[2].y), (p[4].x, p[4].y)],
-            [(0.497, 0.0), (0.501, 0.0)]
+            [(0.47, 0.0), (0.51, 0.0)]
         );
 
-        // corner: 1/400 of the handle kept, on u = 0 at v = 0.0009925
+        // Clipping to U = 0 would leave only 1/400 of the leg and create a tight bend.
         let b = (0.00401, 0.004);
         let (r, curves, changed, _) =
             flush_about((-0.00399, -0.002), (1e-5, 0.001), b, [0.0, 1.0, 2.0], None);
+        assert_eq!(
+            r.unwrap_err().intersect_failure(),
+            Some(&IntersectFailure::UvPolygonNotInDomain)
+        );
+        assert!(curves.is_empty() && !changed);
+        // Keep the 4:3 direction with more room before U reaches zero.
+        let b = (0.007, 0.007);
+        let (r, curves, changed, _) =
+            flush_about((-0.001, 0.001), (0.003, 0.004), b, [0., 1., 2.], None);
         r.unwrap();
         assert!(changed);
         let (p, sin) = stored_turn(&curves[0], 1.0);
@@ -2029,7 +2051,8 @@ mod tests {
     /// 4/9 0.00875 = 0.0039. Within a 0.01 budget the curve is stored with its tangent and
     /// that bound counted. With 0.0035 left, keep the contained original,
     /// even though clamping V alone would fit and create a 17 degree corner.
-    /// A lower crossing leaves the face and needs a proved repair.
+    /// Lowering the knot makes the clipped bend too tight. A longer
+    /// crossing clears the bend test but exceeds the movement budget.
     #[test]
     fn a_bounded_flush_shortens_a_crossing_handle_or_refuses_the_curve() {
         use crate::nurbs::b_spline_surface::p1::BSplineSurface;
@@ -2071,6 +2094,16 @@ mod tests {
         let short = plane(0.0035);
         let (r, curves, changed, left) =
             flush_about(lower(a), lower(k), lower(b), knots, Some(&short));
+        assert_eq!(
+            r.unwrap_err().intersect_failure(),
+            Some(&IntersectFailure::UvPolygonNotInDomain)
+        );
+        assert!(curves.is_empty() && !changed && short.refused());
+        assert_eq!(left, knots);
+        // At the original height, extend the incoming leg on the same
+        // line. Its clip preserves the radius but exceeds the budget.
+        let short = plane(0.0035);
+        let (r, curves, changed, left) = flush_about((0.48875, -0.04), k, b, knots, Some(&short));
         assert_eq!(
             r.unwrap_err().intersect_failure(),
             Some(&IntersectFailure::MoveNotProved { budget: 0.0035 })

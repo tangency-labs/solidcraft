@@ -1040,11 +1040,10 @@ pub(super) const RUNS_ALONG: f64 = 1.0;
 
 /// Keeps the piecewise cubic Bezier UV curve of `ctrl_poly` (knot points at every
 /// third point) inside `uv_domain` (`sm_FixBoundaryCurves`): knot points outside are
-/// snapped to the boundary; the neighbours of an interior knot point exactly on a
-/// boundary move onto it; a neighbour outside the domain of one near a boundary that the
-/// curve crosses is shortened towards it onto the boundary, keeping the tangent's
-/// direction; the inner neighbour of an end
-/// point on a boundary is clamped into the domain. Returns whether a boundary
+/// snapped to the boundary. Propose flattening at an exact contact, shortening
+/// the outer handle of a crossing along its tangent and clamping the inner
+/// neighbour of a terminal point. Even an exact contact must pass the end
+/// radius check before the edit is kept. Returns whether a boundary
 /// adjustment was made (`rbFixBCChange` is only ever set); fewer than four points
 /// change nothing. Check all spans, since projecting the two neighbours
 /// leaves the far handles unconstrained. If the proposed changes lose
@@ -1104,7 +1103,7 @@ pub(super) fn propose_boundary_curves(
     uv_tol_y: f64,
 ) -> Result<Option<BoundaryEdit>> {
     use super::boundary_moves::{
-        coord, flattening_would_cusp, handle_into, runs_along, with_coord, Axis,
+        clamp_uv, coord, flattening_would_cusp, handle_into, runs_along, with_coord, Axis,
     };
 
     let mut edit = BoundaryEdit::default();
@@ -1135,22 +1134,12 @@ pub(super) fn propose_boundary_curves(
     // for every curve knot
     for ii in 0..=num_spans {
         let this_pt = 3 * ii;
-        let mut knot = *ctrl_poly.get(this_pt).ok_or_else(bad)?;
-
-        // snap KnotPts outside of domain to domain boundary
-        if knot.x < u0 {
-            knot.x = u0;
+        let point = ctrl_poly.get_mut(this_pt).ok_or_else(bad)?;
+        if clamp_uv(point, uv_domain) {
+            edit.changed = true;
+            edit.required = true;
         }
-        if knot.x > u1 {
-            knot.x = u1;
-        }
-        if knot.y < v0 {
-            knot.y = v0;
-        }
-        if knot.y > v1 {
-            knot.y = v1;
-        }
-        *ctrl_poly.get_mut(this_pt).ok_or_else(bad)? = knot;
+        let knot = *point;
 
         // when interior KnotPoint is on (or within tolerance of) a boundary and the
         // curve runs along it - move adjacent points to the bdry. A curve that
@@ -1427,7 +1416,11 @@ impl Surface {
     /// # Errors
     ///
     /// Those of the drop curve trace (`SmSurfaceDropCurve::DoTrace`, which defers
-    /// non-plane `SmSurface::DropCurve` to `intersect.surface_drop_lib_p3`);
+    /// non-plane `SmSurface::DropCurve` to `intersect.surface_drop_lib_p3`).
+    /// A failed trace leaves the record unset and returns the cause. The
+    /// record describes the whole trim, never a partial trace. To inspect the
+    /// pending polygon and knots for one interval, use [`Surface::drop_curve_base`].
+    ///
     /// `SM_ERR_NULL_POINTER` for a traced UV curve that is not a B-spline kind.
     pub fn drop_and_trim_curve<O: SolutionObject>(
         &self,

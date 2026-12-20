@@ -1814,7 +1814,8 @@ impl<'s> SurfaceDropCurve<'s> {
     /// # Errors
     ///
     /// `SM_ERR_NULL_POINTER` without breaks; `InvalidInput` for an unknown `start`;
-    /// those of the domain intersection and the flush.
+    /// those of the domain intersection and the flush. A refused boundary
+    /// proof returns its error without queuing this start for a later trace.
     pub fn trace_curve_2(
         &mut self,
         k: &Kernel,
@@ -1835,6 +1836,7 @@ impl<'s> SurfaceDropCurve<'s> {
         cache: Option<&SurfaceCache<O>>,
         mut context: Option<DropSolveContext<'_, O>>,
     ) -> Result<()> {
+        let pending = self.base.curve_points.len();
         self.base.curve_points.push(start);
         // set by `boundary_start_points`, which the caller has not run (its state)
         let breaks = self
@@ -1912,7 +1914,10 @@ impl<'s> SurfaceDropCurve<'s> {
                             )
                         ) =>
                 {
-                    return Err(e)
+                    // The base trace consumes this list on fallback. A refused
+                    // interval must not supply a point for the next one.
+                    self.base.curve_points.truncate(pending);
+                    return Err(e);
                 }
                 Err(_) => None,
             };
@@ -2558,6 +2563,59 @@ mod tests {
     }
 
     #[test]
+    fn drop_and_trim_clears_the_previous_record_on_trace_failure() {
+        use crate::intersect::surface_drop_lib::{p1::DropFailRecord, p2::REFUSE_AFTER_PIECE};
+        use crate::surface::surface::p2::{DropCurveFail, DropOutcome};
+        let k = &Kernel::default();
+        let s = arch();
+        let dom = Extent2d::from_bounds(0., 0., 1., 1.);
+        let c = segment(Vec3::new(0.5, 0.25, 0.5), Vec3::new(0.75, 0.75, 0.375));
+
+        let mut fail = DropCurveFail::<NoObject>::default();
+        let cause = IntersectFailure::MoveNotProved { budget: 0. };
+        // The direct call records the refused interval. The whole-curve
+        // wrapper must not leave those diagnostics attached to a new trace.
+        REFUSE_AFTER_PIECE.set(Some((0, cause)));
+        let direct = s.drop_curve_base(
+            k,
+            &dom,
+            &c,
+            &c.natural_interval(),
+            1e-6,
+            true,
+            Some(DropFailRecord {
+                fail: &mut fail,
+                surface: None,
+                curve: None,
+            }),
+        );
+        assert!(REFUSE_AFTER_PIECE.take().is_none());
+        assert_eq!(direct.err().unwrap().intersect_failure(), Some(&cause));
+        assert!(matches!(fail.outcome, DropOutcome::Stopped(_)));
+        assert!(fail.knots.len() >= 2 && !fail.ctrl_poly.is_empty());
+
+        REFUSE_AFTER_PIECE.set(Some((0, cause)));
+        let result = s.drop_and_trim_curve(
+            k,
+            &dom,
+            &c,
+            &c.natural_interval(),
+            1e-6,
+            true,
+            true,
+            Some(DropFailRecord {
+                fail: &mut fail,
+                surface: None,
+                curve: None,
+            }),
+        );
+        assert!(REFUSE_AFTER_PIECE.take().is_none(), "no nested drop");
+        assert_eq!(result.unwrap_err().intersect_failure(), Some(&cause));
+        assert_eq!(fail.outcome, DropOutcome::Unset);
+        assert!(fail.ctrl_poly.is_empty() && fail.knots.is_empty());
+    }
+
+    #[test]
     fn trace_preserves_a_failed_boundary_proof() {
         use crate::intersect::surface_drop_lib::p2::REFUSE_AFTER_PIECE;
         let k = &Kernel::default();
@@ -2583,6 +2641,14 @@ mod tests {
             Some(&IntersectFailure::NotFinite)
         );
         assert!(out.curves_3d.is_empty() && out.uv_curves.is_empty());
+        assert!(
+            t.base.curve_points.is_empty(),
+            "a refused drop leaked {:?}",
+            t.base.curve_points
+        );
+        t.trace_curve_2(k, id, &mut out).unwrap();
+        assert_eq!(out.uv_curves.len(), 1);
+        assert_eq!(t.base.curve_points, [id]);
     }
 
     /// The arch `(u, v, 2u(1 - u))` over `[0, 1]^2`, a B-spline: quadratic in `u`,
