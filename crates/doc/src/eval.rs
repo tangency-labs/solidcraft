@@ -153,11 +153,6 @@ pub struct ModelBody {
     /// is worked out from, guard direct replacement, and the table of a replacing body takes
     /// the old one's place.
     running_on: Arc<std::sync::Mutex<Option<(Body, Arc<kernel::RunningOn>)>>>,
-    /// The body's edges as fine polylines ([`ModelBody::blend_edge_lines`]), worked out once:
-    /// a fillet or chamfer remembers where its picked edges sat from them, on every preview of
-    /// every pick and size (T-4536: over half a second each on a spline rim). Shared by
-    /// snapshots of this geometry; the body's shape guards direct replacement.
-    blend_edge_lines: Arc<OnceLock<(Body, Option<Arc<Vec<kernel::EdgeInfo>>>)>>,
     /// The body's exact box ([`ModelBody::exact_box`]), measured once. Shared by snapshots of this
     /// geometry; the body guards direct replacement. It holds a handle on the body (no geometry is
     /// copied) and a box: about 0.2 KB for each body. A body replaced in place keeps its old handle
@@ -538,7 +533,6 @@ impl ModelBody {
             cam_curves: Arc::new(OnceLock::new()),
             edge_lines: Arc::new(OnceLock::new()),
             running_on: Arc::new(std::sync::Mutex::new(None)),
-            blend_edge_lines: Arc::new(OnceLock::new()),
             exact: Arc::new(OnceLock::new()),
             mirrored_mesh: None,
             opposite_hand: Arc::new(OnceLock::new()),
@@ -872,18 +866,6 @@ impl ModelBody {
     pub(crate) fn exact_box(&self) -> Option<solidcraft_geom::Aabb3> {
         let (body, measured) = self.exact.get_or_init(|| (self.body.clone(), more::exact_box(&self.body)));
         if body.same(&self.body) { *measured } else { more::exact_box(&self.body) }
-    }
-
-    /// The body's edges as polylines with a chord of a thousandth of its size (at least 1 µm),
-    /// the ones [`edge_refs`] finds a blend's picked edges on; `None` when the kernel cannot draw
-    /// them. Worked out once and shared by the snapshots of this geometry.
-    pub fn blend_edge_lines(&self) -> Option<Arc<Vec<kernel::EdgeInfo>>> {
-        let work = || {
-            let size = self.body.size();
-            self.body.edges((size * 1e-3).max(1e-3)).ok().map(Arc::new)
-        };
-        let (body, lines) = self.blend_edge_lines.get_or_init(|| (self.body.clone(), work()));
-        if placed_mesh::same_triangles(body, &self.body) { lines.clone() } else { work() }
     }
 
     /// The display edges that are one edge to the user with display edge `edge`, sorted, `edge`
@@ -14695,7 +14677,8 @@ fn voids(b: &Body) -> usize {
 
 /// A cut whose tool covers a whole body takes that body out of the design: almost never what a
 /// cut means, so it says which bodies are gone, as a hole does (#10702). So do the copies of cuts
-/// a Mirror or Pattern of features makes. A Hole says it itself; a Combine removes its tools.
+/// a Mirror or Pattern of features makes. A Hole says it itself; a Combine's tools are not
+/// counted, as it consumes them unless it keeps them.
 fn note_cut_removed(doc: &Document, before: &ModelState, after: &ModelState, f: &Feature, warning: &mut Option<String>) {
     let what = match &f.kind {
         FeatureKind::Hole { .. } => return,
@@ -14708,6 +14691,8 @@ fn note_cut_removed(doc: &Document, before: &ModelState, after: &ModelState, f: 
     // A Boundary Fill told to remove its tools takes them away on purpose.
     let (discarded, discarded_features): (&[crate::BodyName], &[FeatureId]) = match &f.kind {
         FeatureKind::BoundaryFill { tools, tool_features, remove_tools: true, .. } => (tools, tool_features),
+        // A Combine takes its tools away unless it keeps them: only its target counts as removed.
+        FeatureKind::Combine { tools, tool_features, keep_tools: false, .. } => (tools, tool_features),
         _ => (&[], &[]),
     };
     let after_by_name = after.bodies_by_name();
@@ -14748,6 +14733,7 @@ fn only_cuts(doc: &Document, f: &Feature, depth: usize) -> bool {
             // copy it starts from lies `MAX_NESTING` deep.
             depth <= MAX_NESTING && !copied.is_empty() && copied.iter().all(|g| only_cuts(doc, g, depth + 1))
         }
+        FeatureKind::Combine { operation, .. } => *operation == Operation::Cut,
         _ => feature_operation(f) == Some(Operation::Cut),
     }
 }
@@ -15228,12 +15214,27 @@ fn warn_empty_cut(
     warning: &mut Option<String>,
     apply: impl FnOnce(&mut ModelState) -> Result<()>,
 ) -> Result<()> {
-    let before: Option<Vec<Body>> = (op == Operation::Cut).then(|| st.bodies.iter().map(|b| b.body.clone()).collect());
+    let before: Option<Vec<Body>> = matches!(op, Operation::Cut | Operation::Join).then(|| st.bodies.iter().map(|b| b.body.clone()).collect());
     apply(st)?;
     if before.as_deref().is_some_and(|before| cut_left_bodies_unchanged(before, st)) {
-        append_warning(warning, format!("the cut removes no material; {} {onto}", overlap_check(f)));
+        if op == Operation::Join {
+            append_warning(warning, join_adds_nothing_note(st, "check where it lies, the direction and the size"));
+        } else {
+            append_warning(warning, format!("the cut removes no material; {} {onto}", overlap_check(f)));
+        }
     }
     Ok(())
+}
+
+/// What a Join says when it left every body as it was: what it builds lies inside a body already,
+/// so it adds nothing (a cut that takes nothing says so, #9969). It names the body when one
+/// is left, and `check` says what to look at.
+fn join_adds_nothing_note(st: &ModelState, check: &str) -> String {
+    let inside = match st.bodies.as_slice() {
+        [only] => format!("`{}`", only.name),
+        _ => "the bodies".to_string(),
+    };
+    format!("the join adds no material: what it builds lies inside {inside} already; {check}")
 }
 
 thread_local! {
@@ -17266,24 +17267,40 @@ fn picked_bodies(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) 
     }
 }
 
-/// References for edges picked at `pts` on the bodies a blend would go on (the state before it).
+/// References for edges picked at `pts` on the bodies a blend would go on (the state before it):
+/// the body's exact box ([`kernel::Body::exact_bounds`]), and the direction of the edge a blend
+/// takes at each pick ([`kernel::blend_edges`], the edge [`edge_names_for`] names) when its curve
+/// is one straight line ([`kernel::datum::edge_line`], what the references are read back with),
+/// else zero. A pick the blend finds no edge for has no direction. Nothing is read off a display
+/// mesh, so a reference does not change with the tessellation. Empty when a body's box cannot be
+/// measured.
 pub fn edge_refs(st: &ModelState, body: &Option<crate::BodyName>, pts: &[Vec3]) -> Vec<EdgeRef> {
     let Some(on) = picked_bodies(st, body, pts) else { return Vec::new() };
-    let mut seen: BTreeMap<usize, Option<(Arc<Vec<kernel::EdgeInfo>>, solidcraft_geom::Aabb3)>> = BTreeMap::new();
-    let mut out = Vec::with_capacity(pts.len());
-    for (p, ti) in pts.iter().zip(on) {
-        let found = seen.entry(ti).or_insert_with(|| {
-            let mb = st.bodies.get(ti)?;
-            Some((mb.blend_edge_lines()?, mb.mesh().bounds()))
-        });
-        let Some((edges, bb)) = found else { return Vec::new() };
-        let e = edges.iter().min_by(|x, y| {
-            let d = |e: &kernel::EdgeInfo| e.points.windows(2).map(|w| p.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
-            d(x).total_cmp(&d(y))
-        });
-        out.push(EdgeRef { dir: e.map(edge_dir).unwrap_or(Vec3::ZERO), min: bb.min, max: bb.max });
+    let mut out: Vec<Option<EdgeRef>> = vec![None; pts.len()];
+    let mut done: Vec<usize> = Vec::new();
+    for &ti in &on {
+        if done.contains(&ti) {
+            continue;
+        }
+        done.push(ti);
+        let Some(b) = st.bodies.get(ti) else { return Vec::new() };
+        let Ok(bb) = b.body.exact_bounds() else { return Vec::new() };
+        // The body's picks are resolved together, as the blend resolves them.
+        let idx: Vec<usize> = on.iter().enumerate().filter(|(_, t)| **t == ti).map(|(i, _)| i).collect();
+        let at: Vec<Vec3> = idx.iter().filter_map(|i| pts.get(*i).copied()).collect();
+        let edges: Vec<Option<usize>> = match kernel::blend_edges(&b.body, &at) {
+            Ok(edges) => edges.into_iter().map(Some).collect(),
+            // One pick with no edge refuses them all: each of the others still has its edge.
+            Err(_) => at.iter().map(|p| kernel::blend_edges(&b.body, std::slice::from_ref(p)).ok().and_then(|e| e.first().copied())).collect(),
+        };
+        for (i, e) in idx.into_iter().zip(edges) {
+            let dir = e.and_then(|e| kernel::datum::edge_line(&b.body, e).ok()).map_or(Vec3::ZERO, |(_, along)| along);
+            if let Some(slot) = out.get_mut(i) {
+                *slot = Some(EdgeRef { dir, min: bb.min, max: bb.max });
+            }
+        }
     }
-    out
+    out.into_iter().collect::<Option<Vec<_>>>().unwrap_or_default()
 }
 
 /// Persistent names of the edges picked at `pts`, each on the body it lies on (see
@@ -17968,11 +17985,11 @@ pub(crate) fn blend_edges_on(
             continue;
         };
         // The body changed since the pick: the pick may now sit at an end of the edge. `None`: no
-        // box was saved with the pick.
+        // box was saved with the pick. The box now is the exact one, as [`edge_refs`] saves it; a
+        // body whose box cannot be measured counts as moved.
         let moved_since = f.edge_refs.get(i).map(|r| {
-            let now = mb.mesh().bounds();
             let tight = (mb.body.size() * 2e-3).max(1e-3);
-            now.min.dist(r.min) > tight || now.max.dist(r.max) > tight
+            !mb.body.exact_bounds().is_ok_and(|now| now.min.dist(r.min) <= tight && now.max.dist(r.max) <= tight)
         });
         let named = trusted_edge_name(f, i, p);
         // On the body the pick was made on, a pick on an edge named alike but for its faces' tie
@@ -20515,7 +20532,8 @@ fn hole_reach(
 ) -> Result<HoleReach> {
     let r = val(vals, diameter, Kind::Length)? / 2.0;
     if !(r > 1e-6) {
-        return Err(DocError::Invalid("hole diameter must be positive".into()));
+        // A diameter of 1e-9 is positive: the floor is the limit to name (the tools are built on it).
+        return Err(DocError::Invalid(format!("the hole diameter must be more than {} mm, not {} mm", show_mm(2e-6), 2.0 * r)));
     }
     // The bore's radius, where it is cut wider than the drill (#28931): material within it is
     // the bore's to cut, so the run-on keeps clear of it there too.
@@ -20715,14 +20733,14 @@ pub fn hole_through_recess_check(doc: &Document, st: &ModelState, f: &Feature) -
                 if !(dc > 0.0) {
                     continue;
                 }
-                (dc, "the counterbore must be wider than the hole and shallower than it")
+                (dc, "the counterbore")
             }
             HoleKind::Countersink { head_clearance: Some(hc), .. } => {
                 let hc = val(&vals, hc, Kind::Length)?;
                 if !(hc > 0.0) {
                     continue;
                 }
-                (hc, "the countersink head clearance must be shallower than the hole")
+                (hc, "the countersink head clearance")
             }
             _ => continue,
         };
@@ -20736,7 +20754,11 @@ pub fn hole_through_recess_check(doc: &Document, st: &ModelState, f: &Feature) -
         if let FarExit::At(exit) = hole_last_exit(st, &spot.at, dir, reach, &cut)
             && !(recess < exit)
         {
-            return Err(DocError::Invalid(msg.into()));
+            return Err(DocError::Invalid(format!(
+                "{msg} must be shallower than the hole, which comes out {} mm from its entry: {} mm is not shallower than it",
+                show_mm(exit),
+                show_mm(recess)
+            )));
         }
     }
     Ok(())
@@ -20829,8 +20851,24 @@ fn hole_tools_reaching(
         HoleKind::Drilled { tip_angle } => tools.extend(bore(Some(tip_angle))?),
         HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle, bridge } => {
             let (rc, dc) = (val(vals, cb_diameter, Kind::Length)? / 2.0, val(vals, cb_depth, Kind::Length)?);
-            if !(rc > r && dc > 0.0 && -dc > bottom) {
-                return Err(DocError::Invalid("the counterbore must be wider than the hole and shallower than it".into()));
+            // Each limit is told apart, with the values: a counterbore of no depth is not one too
+            // narrow or too deep.
+            if !(rc > r) {
+                return Err(DocError::Invalid(format!(
+                    "the counterbore must be wider than the hole: its {} mm diameter is not wider than the hole's {} mm",
+                    show_mm(2.0 * rc),
+                    show_mm(2.0 * r)
+                )));
+            }
+            if !(dc > 0.0) {
+                return Err(DocError::Invalid(format!("the counterbore depth must be more than 0 mm, not {} mm", show_mm(dc))));
+            }
+            if !(-dc > bottom) {
+                let of = if depth.is_some() { format!("the hole's {} mm depth", show_mm(-bottom)) } else { "the part".to_string() };
+                return Err(DocError::Invalid(format!(
+                    "the counterbore must be shallower than {of}: its {} mm depth reaches the end of it",
+                    show_mm(dc)
+                )));
             }
             // Wide and shallow first: the narrow hole then crosses the pocket floor.
             tools.push(cyl(rc, -dc, top, "cbore")?);
@@ -25000,14 +25038,14 @@ fn body_made_by_suppressed_feature(doc: &Document, f: &Feature, name: &str) -> b
 /// faces are picked. The tool bodies themselves are not changed: the grown copies cut.
 fn grown_cut_tools(
     vals: &BTreeMap<String, Value>,
-    tools: Vec<Traced>,
+    tools: Vec<(String, Traced)>,
     offset: f64,
     offset_edges: &crate::OffsetEdges,
     offset_faces: &[crate::FacePick],
     offset_radius: Option<&crate::Expr>,
 ) -> Result<Vec<Traced>> {
     if offset == 0.0 {
-        return Ok(tools);
+        return Ok(tools.into_iter().map(|(_, t)| t).collect());
     }
     let round = match (offset_edges, offset_radius) {
         (crate::OffsetEdges::Sharp, None) => None,
@@ -25017,13 +25055,17 @@ fn grown_cut_tools(
         (crate::OffsetEdges::Round, None) => Some(offset.abs()),
         (crate::OffsetEdges::Round, Some(e)) => Some(val(vals, e, Kind::Length)?),
     };
+    let style = match offset_edges {
+        crate::OffsetEdges::Sharp => "sharp",
+        crate::OffsetEdges::Round => "round",
+    };
     // Each picked face goes to the tool it lies on (exactly: its nearest face).
     let mut picked: Vec<Vec<Vec3>> = vec![Vec::new(); tools.len()];
     for p in offset_faces.iter().map(|p| p.0) {
         let nearest = tools
             .iter()
             .enumerate()
-            .filter_map(|(i, t)| t.body.nearest_face(p).map(|(d, _)| (d, i, t.body.size())))
+            .filter_map(|(i, (_, t))| t.body.nearest_face(p).map(|(d, _)| (d, i, t.body.size())))
             .min_by(|a, b| a.0.total_cmp(&b.0));
         match nearest {
             Some((d, i, size)) if d <= size * 1e-3 + 1e-6 => {
@@ -25034,15 +25076,40 @@ fn grown_cut_tools(
             _ => return Err(DocError::Invalid(format!("no tool face at ({:.3}, {:.3}, {:.3}) to offset", p.x, p.y, p.z))),
         }
     }
+    let validation = EVAL_VALIDATION.get();
     tools
         .into_iter()
         .zip(picked)
-        .map(|(t, at)| match (offset_faces.is_empty(), at.is_empty()) {
+        .map(|((name, t), at)| match (offset_faces.is_empty(), at.is_empty()) {
             // Faces are picked, none of this tool's: it cuts as it is.
             (false, true) => Ok(t),
             (all, _) => {
                 let faces = if all { None } else { Some(at.as_slice()) };
-                Ok(Traced::step(kernel::offset_tool(&t.body, faces, offset, round)?, &[&t]))
+                let grown = kernel::offset_tool(&t.body, faces, offset, round).map_err(|e| match e {
+                    kernel::KernelError::Failed(detail) => {
+                        DocError::Invalid(format!("the {} mm {style} offset of `{name}` gives an invalid body: {detail}", show_mm(offset)))
+                    }
+                    other => DocError::Kernel(other),
+                })?;
+                // Under `EachFeature` validation, `offset_tool` defers SMLib's check on the grown
+                // copy. Because the grown copy is a temporary cutter and never enters
+                // `ModelState::bodies`, `check_kept` at the feature's end never checks it: an
+                // invalid grown copy can make the cut leave the target unchanged and emit a
+                // misleading "removes no material" warning (#34848). Check it before cutting, and
+                // keep `Off`-mode previews from bypassing this check when promoted to `EachFeature`.
+                match validation {
+                    kernel::Validation::EachFeature => {
+                        if let Err(e) = check_feature_body(&grown) {
+                            return Err(DocError::Invalid(format!(
+                                "the {} mm {style} offset of `{name}` gives an invalid body: {e}",
+                                show_mm(offset),
+                            )));
+                        }
+                    }
+                    kernel::Validation::Off => kernel::not_recordable(),
+                    kernel::Validation::EachStep => {}
+                }
+                Ok(Traced::step(grown, &[&t]))
             }
         })
         .collect()
@@ -25100,7 +25167,7 @@ fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
     for t in tools {
         let Some(b) = st.body(t) else {
             if let Some(p) = placed.body(t) {
-                found.push(p.traced());
+                found.push((t.0.clone(), p.traced()));
                 continue;
             }
             // A piece a cut used to split off (`Posts (1)`, before #2247) is in `Posts` now, or a
@@ -25123,9 +25190,9 @@ fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
                 let into_target =
                     crate::mat_inverse(&w).ok_or_else(|| DocError::Invalid(format!("`{target}` is placed where it cannot be combined")))?;
                 let rel = crate::mat_mul(&into_target, &world);
-                found.push(Traced::step(kernel::transform_matrix(&b.body, rel)?, &[&traced]));
+                found.push((t.0.clone(), Traced::step(kernel::transform_matrix(&b.body, rel)?, &[&traced])));
             }
-            None => found.push(traced),
+            None => found.push((t.0.clone(), traced)),
         }
     }
     if tools.is_empty() {
@@ -25134,7 +25201,7 @@ fn combine_copy_tools(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featur
     // Every tool left out because its feature is suppressed: the Combine changes nothing, and
     // neither do its copies (the replay applies no copies of a Combine that has none).
     if found.is_empty() {
-        return Ok(found);
+        return Ok(Vec::new());
     }
     grown_cut_tools(vals, found, offset, offset_edges, offset_faces, offset_radius.as_ref())
 }
@@ -33599,6 +33666,19 @@ fn repair_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<solidcraft_
                 "mesh repair could not close the mesh: closed shells appear to share edges; separate the shells before converting".into(),
             ));
         }
+        // One closed surface touching itself along an edge (#33929): where, so it can be found.
+        if let Some([a, b]) = report.first_pinched_edge {
+            let at = |p: Vec3| format!("({}, {}, {})", p.x, p.y, p.z);
+            let edges = match report.pinched_edges {
+                1 => "one edge".to_string(),
+                n => format!("{n} edges, the first"),
+            };
+            return Err(DocError::Invalid(format!(
+                "mesh repair could not close the mesh: it is one closed surface that touches itself along {edges} from {} to {}, where four triangles meet; move the two parts apart there before converting",
+                at(a),
+                at(b)
+            )));
+        }
         // A lone sheet is said to be one: it is no damage the repair failed at.
         let sheets = match report.sheets_left_open {
             0 => String::new(),
@@ -33646,6 +33726,46 @@ mod repair_mesh_tests {
         assert!(record.validate().is_err());
         let body = converted_body(record).unwrap();
         assert_eq!(body.record().faces.len(), 6);
+    }
+
+    #[test]
+    fn a_surface_touching_itself_along_an_edge_is_refused_saying_where() {
+        // #33929: five 10 mm cubes as one shell, its own corners to each facet as an STL gives
+        // them, touching itself along x = y = 10, z 0..10. The refusal says it does, and where.
+        let cells = [[0, 0, 0], [1, 1, 0], [0, 0, 1], [0, 1, 1], [1, 1, 1]];
+        let (mut positions, mut triangles) = (Vec::new(), Vec::new());
+        for c in cells {
+            for axis in 0..3 {
+                for side in [0, 1] {
+                    let mut beyond = c;
+                    beyond[axis] += if side == 1 { 1 } else { -1 };
+                    if cells.contains(&beyond) {
+                        continue;
+                    }
+                    let (u, v) = ((axis + 1) % 3, (axis + 2) % 3);
+                    let mut corners = [[0, 0], [1, 0], [1, 1], [0, 1]];
+                    if side == 0 {
+                        corners.reverse();
+                    }
+                    let first = u32::try_from(positions.len()).unwrap();
+                    for [du, dv] in corners {
+                        let mut p = c;
+                        p[axis] += side;
+                        p[u] += du;
+                        p[v] += dv;
+                        let [x, y, z] = p.map(|k| f64::from(k) * 10.0);
+                        positions.push(Vec3::new(x, y, z));
+                    }
+                    triangles.extend([[first, first + 1, first + 2], [first, first + 2, first + 3]]);
+                }
+            }
+        }
+        match repair_mesh(&positions, &triangles) {
+            Err(DocError::Invalid(why)) => {
+                assert!(why.contains("one closed surface that touches itself along one edge from (10, 10, 0) to (10, 10, 10)"), "{why}")
+            }
+            other => panic!("expected a refusal, got {other:?}"),
+        }
     }
 
     #[test]
@@ -34288,10 +34408,15 @@ fn eval_feature_kind(
             // A cut that removes material usually leaves a face on a surface the body didn't
             // have (a wall of the pocket). Measuring volumes takes far longer than the cut, so
             // they are only compared when the body shows no such face.
-            let before: Option<Vec<Body>> = (*operation == Operation::Cut).then(|| st.bodies.iter().map(|b| b.body.clone()).collect());
+            let before: Option<Vec<Body>> =
+                matches!(operation, Operation::Cut | Operation::Join).then(|| st.bodies.iter().map(|b| b.body.clone()).collect());
             let unchanged = |st: &ModelState, warning: &mut Option<String>| {
                 if before.as_deref().is_some_and(|before| cut_left_bodies_unchanged(before, st)) {
-                    append_warning(warning, "the cut removes no material; check where its profile lies, the direction and the distance".into());
+                    if *operation == Operation::Join {
+                        append_warning(warning, join_adds_nothing_note(st, "check where its profile lies, the direction and the distance"));
+                    } else {
+                        append_warning(warning, "the cut removes no material; check where its profile lies, the direction and the distance".into());
+                    }
                 }
             };
             // An extrude that cuts a sheet made from surfaces leaves pockets as deep as it was drawn,
@@ -35959,13 +36084,13 @@ fn eval_feature_kind(
                                 let into_target = crate::mat_inverse(&w)
                                     .ok_or_else(|| DocError::Invalid(format!("`{target}` is placed where it cannot be combined")))?;
                                 let rel = crate::mat_mul(&into_target, &world);
-                                tb.push(Traced::step(kernel::transform_matrix(&b.body, rel)?, &[&traced]));
+                                tb.push((t.0.clone(), Traced::step(kernel::transform_matrix(&b.body, rel)?, &[&traced])));
                             }
-                            None => tb.push(traced),
+                            None => tb.push((t.0.clone(), traced)),
                         }
                     }
                     None if placed.body(t).is_some() => {
-                        tb.extend(placed.body(t).map(ModelBody::traced));
+                        tb.extend(placed.body(t).map(|b| (t.0.clone(), b.traced())));
                         // Removing it would remove the body from every placement of its component.
                         if !keep_tools {
                             let source = placed.body(t).and_then(|b| b.source_name.as_deref()).unwrap_or(t.0.as_str());
@@ -40660,7 +40785,7 @@ mod blend_reference_hardening_tests {
         let mut picks = vec![Vec3::new(f64::NAN, 0.0, 0.0), Vec3::new(f64::INFINITY, 1.0, 1.0)];
         for _ in 0..300 {
             let b = &st.bodies[(rnd() * st.bodies.len() as f64) as usize];
-            let lines = b.blend_edge_lines().unwrap();
+            let lines = b.body.edges((b.body.size() * 1e-3).max(1e-3)).unwrap();
             let line = &lines[(rnd() * lines.len() as f64) as usize].points;
             let on = line[(rnd() * line.len() as f64) as usize];
             let dir = Vec3::new(rnd() - 0.5, rnd() - 0.5, rnd() - 0.5).normalized().unwrap_or(Vec3::X);
@@ -40701,6 +40826,58 @@ mod blend_reference_hardening_tests {
             assert!(edge_names_for(&st, &None, &picks).iter().all(|n| !n.is_empty()));
         });
         assert_eq!(counts.edge_searches, 4, "{counts:?}");
+    }
+
+    /// #34766: a pick's reference holds the body's exact box, not its display mesh's. A cylinder
+    /// tilted off the axes reaches its extremes between the mesh's vertices, so the mesh's box
+    /// is smaller than the body by up to the display chord. The curved rim has no direction; a
+    /// box's straight edge has its own.
+    #[test]
+    fn edge_refs_hold_the_exact_box_and_the_edge_direction() {
+        // Base at the origin, unit axis a = (1, 2, 2)/3, radius 10, height 40. Along axis e_i
+        // the body runs from its base to h·a_i, and each end disc (radius r, normal a) reaches
+        // r·√(1 − a_i²) past its centre either way.
+        let a = [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0];
+        let (r, h) = (10.0, 40.0);
+        let solid = kernel::cylinder(Vec3::ZERO, Vec3::new(a[0], a[1], a[2]), r, h).unwrap();
+        let tol = solid.tolerance();
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Tilted".into(), solid, 1));
+        // On the top rim: h·a + r·u with u = (−2, −1, 2)/3, a unit vector normal to a.
+        let rim = Vec3::new(40.0 / 3.0 - 20.0 / 3.0, 80.0 / 3.0 - 10.0 / 3.0, 80.0 / 3.0 + 20.0 / 3.0);
+        let refs = edge_refs(&st, &None, &[rim]);
+        assert_eq!(refs.len(), 1);
+        let reach = |ai: f64| r * (1.0 - ai * ai).sqrt();
+        let want_min = Vec3::new(-reach(a[0]), -reach(a[1]), -reach(a[2]));
+        let want_max = Vec3::new(h * a[0] + reach(a[0]), h * a[1] + reach(a[1]), h * a[2] + reach(a[2]));
+        assert!(refs[0].min.dist(want_min) <= tol && refs[0].max.dist(want_max) <= tol, "{:?} against {want_min}..{want_max}", refs[0]);
+        assert_eq!(refs[0].dir, Vec3::ZERO);
+
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Box".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)).unwrap(), 1));
+        // On the edge x = 40, z = 10, which runs along y.
+        let refs = edge_refs(&st, &None, &[Vec3::new(40.0, 15.0, 10.0)]);
+        assert_eq!(refs.len(), 1);
+        assert_eq!((refs[0].min, refs[0].max), (Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)));
+        assert_eq!((refs[0].dir.x, refs[0].dir.y.abs(), refs[0].dir.z), (0.0, 1.0, 0.0));
+    }
+
+    /// #34766: a pick where an upright cylinder's seam meets its top rim takes the rim, as the
+    /// blend takes it and [`edge_names_for`] names it, so its reference has no direction; a pick
+    /// halfway up the seam takes the seam, which runs along the axis.
+    #[test]
+    fn edge_refs_take_the_edge_the_blend_takes() {
+        let solid = kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 40.0).unwrap();
+        let seams: Vec<_> = (0..solid.edge_count()).filter_map(|e| solid.edge_line(e)).collect();
+        assert_eq!(seams.len(), 1, "an upright cylinder has one straight edge, its seam");
+        let seam = &seams[0];
+        let top = if seam.start.z > seam.end.z { seam.start } else { seam.end };
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Upright".into(), solid, 1));
+        let refs = edge_refs(&st, &None, &[top, (seam.start + seam.end) * 0.5]);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].dir, Vec3::ZERO, "the rim at {top}");
+        assert_eq!((refs[1].dir.x, refs[1].dir.y, refs[1].dir.z.abs()), (0.0, 0.0, 1.0), "the seam");
     }
 }
 
