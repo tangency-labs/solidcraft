@@ -482,7 +482,7 @@ fn extend_edges<'de, D: Deserializer<'de>>(d: D) -> Result<Option<FacePoints>, D
 
 fn extend_edges_schema(generator: &mut SchemaGenerator) -> Schema {
     json_schema!({
-        "description": "Points on the boundary edges to push out: 1 to 10 000.",
+        "description": "Points on the boundary edges to push out (law mode: or on edges between two faces): 1 to 10 000.",
         "type": "array",
         "items": point_schema(generator),
         "minItems": 1,
@@ -542,11 +542,12 @@ fn extend_required(schema: &mut Schema) {
     schema.insert("anyOf".into(), json!([{"required": ["distance"]}, {"required": ["up_to"]}]));
 }
 
-/// Push boundary edges of a surface body out. One undo step.
+/// Push boundary edges of a surface body out, or (law mode) build a strip off edges between two
+/// faces of any body as a new surface body. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = extend_required)]
 pub struct SurfaceExtendParams {
-    /// The surface body, by name.
+    /// The surface body, by name (law mode, off edges between two faces: any body).
     #[serde(deserialize_with = "body_name")]
     pub body: String,
     // Optional in the type, required in the schema: left out, the handler refuses the call with

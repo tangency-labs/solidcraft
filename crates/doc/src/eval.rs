@@ -9665,7 +9665,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         // component, and a plane the design names is found there: each is taken into the frame of
         // its body, so moving a body that lies outside that component, relative to it, extends it
         // again (one in it is read in its own frame, wherever the component goes).
-        FeatureKind::SurfaceExtend { body, up_to, picks_on_bodies, .. } => {
+        FeatureKind::SurfaceExtend { body, up_to, picks_on_bodies, mode, .. } => {
             let target = match up_to {
                 Some(crate::ExtendTo::Body(t) | crate::ExtendTo::Face(crate::FaceAt { body: t, .. })) => Some(t),
                 _ => None,
@@ -9689,6 +9689,11 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
                 frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
                 reads.placed_body(st, body);
                 reads.placed_body(st, target);
+            } else if *mode == crate::ExtendMode::Law {
+                // A law strip off edges between two faces is a new body, kept in the feature's
+                // frame only where the sheet is (#35407): moving the sheet's part evaluates it
+                // again, to be refused there.
+                reads.placed_body(st, body);
             }
         }
         // A mutual trim, and a fillet or chamfer of two surfaces, cut the second body where it is

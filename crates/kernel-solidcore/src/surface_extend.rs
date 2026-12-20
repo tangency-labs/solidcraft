@@ -2711,7 +2711,10 @@ fn law_picks(record: &brep::Brep, size: f64, at: &[Vec3]) -> Result<LawPicks> {
     if faces_beside.iter().all(|n| *n == 1) {
         return on_the_boundary(record, &edges).map(LawPicks::Boundary);
     }
-    if faces_beside.iter().any(|n| *n != 1 && *n != 2) {
+    if faces_beside.contains(&0) {
+        return Err(KernelError::Invalid("a picked edge has no face beside it: a law strip leaves a face".into()));
+    }
+    if faces_beside.iter().any(|n| *n > 2) {
         return Err(KernelError::Invalid(
             "a law extension takes edges with one face beside them or two, not an edge where three or more faces meet".into(),
         ));
@@ -4908,6 +4911,52 @@ mod tests {
         assert_eq!(notes, vec![ExtendNote::StandsAlone]);
         assert!(rel(area(&out), 120.0) < 1e-9, "{}", area(&out));
         assert!(has_vertex(&out, Vec3::new(0.0, 26.0, 20.0)) && has_vertex(&out, Vec3::new(20.0, 26.0, 20.0)));
+    }
+
+    /// A solid cylinder's top rim (radius 10 at z = 20), between the top disc and the wall, the
+    /// top the reference, tangent (0°), 10 mm: the plane ring from radius 10 to 20 in z = 20,
+    /// π (20² − 10²) = 300π mm². Turned 90° toward the top's normal (+z), the strip stands on the
+    /// rim as the wall continued: the cylinder from z = 20 to 30, 2π · 10 · 10 = 200π mm².
+    #[test]
+    fn a_law_strip_off_a_cylinders_rim_is_a_ring_or_its_wall_continued() {
+        let c = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+        let at = [Vec3::new(10.0, 0.0, 20.0)];
+        let top = Some(Vec3::new(0.0, 0.0, 20.0));
+        let (out, notes) = extend_surface_noted(&c, &at, &law_from(0.0, ExtendLimit::Distance(10.0), top)).unwrap();
+        assert_eq!(notes, vec![ExtendNote::StandsAlone]);
+        assert!(rel(area(&out), 300.0 * PI) < 1e-9, "{}", area(&out));
+        let (out, _) = extend_surface_noted(&c, &at, &law_from(90.0, ExtendLimit::Distance(10.0), top)).unwrap();
+        assert!(rel(area(&out), 200.0 * PI) < 1e-9, "{}", area(&out));
+    }
+
+    /// Up to a face off a sheet's seam: the floor-and-wall sheet's seam, the wall continued down
+    /// (the wall the reference, 0°) up to the top face (z = −6) of a box below it: 20 × 6 =
+    /// 120 mm², its far corners at (0 | 20, 20, −6).
+    #[test]
+    fn a_law_strip_off_a_sheets_seam_goes_up_to_a_face() {
+        let sheet = sewn_up(&floor(&FLOOR), &wall(0.0, 20.0));
+        let below = crate::box_solid(Vec3::new(-5.0, 10.0, -20.0), Vec3::new(25.0, 30.0, -6.0)).unwrap();
+        let face = crate::surfaces::picked_face(&below, Vec3::new(10.0, 20.0, -6.0)).unwrap();
+        let to = SplitTool::Face { body: &below, face };
+        let wall_face = Some(Vec3::new(10.0, 20.0, 5.0));
+        let (out, notes) = extend_surface_noted(&sheet, &[Vec3::new(10.0, 20.0, 0.0)], &law_from(0.0, ExtendLimit::UpTo(&to), wall_face)).unwrap();
+        assert_eq!(notes, vec![ExtendNote::StandsAlone]);
+        assert!(rel(area(&out), 120.0) < 1e-9, "{}", area(&out));
+        assert!(has_vertex(&out, Vec3::new(0.0, 20.0, -6.0)) && has_vertex(&out, Vec3::new(20.0, 20.0, -6.0)));
+    }
+
+    /// On boundary edges the reference face is the only face there: given, the strip is the same
+    /// as without it (the 10 mm square's edge x = 10 at 30°, 10 mm: 100 + 10 · 10 = 200 mm² either
+    /// way), sewn on, with nothing said.
+    #[test]
+    fn a_reference_face_on_boundary_edges_changes_nothing() {
+        let s = square();
+        let at = [Vec3::new(10.0, 5.0, 0.0)];
+        let (plain, said) = extend_surface_noted(&s, &at, &law(30.0, ExtendLimit::Distance(10.0))).unwrap();
+        let (with, said_with) = extend_surface_noted(&s, &at, &law_from(30.0, ExtendLimit::Distance(10.0), Some(Vec3::new(5.0, 5.0, 0.0)))).unwrap();
+        assert!(said.is_empty() && said_with.is_empty(), "{said:?} {said_with:?}");
+        assert_eq!(with.face_count(), plain.face_count());
+        assert!(rel(area(&plain), 200.0) < 1e-9 && rel(area(&with), 200.0) < 1e-9, "{} {}", area(&with), area(&plain));
     }
 
     /// Refused off edges between two faces, each with its reason: a reference face beside none of

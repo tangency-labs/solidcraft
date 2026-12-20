@@ -4183,7 +4183,7 @@ pub enum FeatureKind {
         /// measured from (#35407). Unset: the face beside the most picked edges, as Ruled Surface
         /// takes it; a boundary edge has only the one.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        face: Option<FacePick>,
+        face: Option<Position>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         up_to: Option<ExtendTo>,
         #[serde(default = "yes", skip_serializing_if = "is_yes")]
