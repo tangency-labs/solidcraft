@@ -4410,6 +4410,8 @@ impl Session {
             // change then (a feature that moves what a joint sits on would never settle). One
             // solve more than the evaluations, to see that.
             let mut value_evaluated = false;
+            // The values and placements this refresh began with, for a design that never settles.
+            let started = evaluated_for.clone();
             let rounds = if named_values { 4 } else { 3 };
             for round in 0..rounds {
                 let before = self.doc.clone();
@@ -4419,8 +4421,8 @@ impl Session {
                 // Values that move matter when a feature reads one.
                 let moved_values = evaluated_for.as_ref().is_some_and(|read| self.doc.moved_joint_values_with_readers(read));
                 if moved_values && value_evaluated {
-                    if let Some(read) = evaluated_for.clone() {
-                        self.fail_unsettled_readers(&read);
+                    if let (Some(read), Some(start)) = (evaluated_for.clone(), started.clone()) {
+                        self.fail_unsettled_readers(&read, &start);
                     }
                     evaluated_after_solve = false;
                     break;
@@ -4593,7 +4595,7 @@ impl Session {
 
     /// A refresh found a feature that changes a joint value it reads: the reason is kept for the
     /// command to fail with, and the readers show it as their error meanwhile.
-    fn fail_unsettled_readers(&mut self, read: &Document) {
+    fn fail_unsettled_readers(&mut self, read: &Document, start: &Document) {
         let why = self.joint_param_cycle_message(read);
         let readers: Vec<u64> = self
             .doc
@@ -4603,14 +4605,17 @@ impl Session {
             .collect::<std::collections::BTreeSet<u64>>()
             .into_iter()
             .collect();
+        // The design goes back to the values and placements this refresh began with, and the
+        // model is built for them: model and design agree, and a design that stays unsettled
+        // does not creep one solve further with each refresh.
+        let doc = self.doc_mut();
+        doc.assembly.joints.clone_from(&start.assembly.joints);
+        doc.occurrences.clone_from(&start.occurrences);
+        self.evaluate_design();
+        self.evaluations = self.evaluations.saturating_add(1);
+        self.joints_settled = None;
         self.model.mark_failed(&readers, &why);
         self.joint_param_cycle = Some(why);
-        // The model and the design agree on the values the model read: the solve that moved them
-        // again is not kept, so a design that stays unsettled does not creep with each refresh.
-        let doc = self.doc_mut();
-        doc.assembly.joints.clone_from(&read.assembly.joints);
-        doc.occurrences.clone_from(&read.occurrences);
-        self.joints_settled = None;
     }
 
     /// The reason a refresh refused to settle: `read` is the design the model was evaluated for;
