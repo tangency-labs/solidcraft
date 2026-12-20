@@ -546,13 +546,17 @@ fn a_double_toggle_of_the_browser_tree_leaves_it_open() {
 fn navigation_bar_display_menu_toggles_manufacturing_intent() {
     let mut h = Harness::new();
     moved_block(&mut h);
-    h.app.preferences.navigation_bar.slots = vec!["display".into()];
-    h.settle();
     let before = serde_json::to_value(&h.app.session.doc).unwrap();
+    h.step(&json!({"click":{"handle":"nav:view"}})).unwrap();
     for visible in [true, false] {
-        crate::test_support::click(&mut h, "nav:slot:display");
-        h.frames(2);
-        crate::test_support::click(&mut h, "view:intent_shown");
+        h.step(&json!({"click":{"handle":"view:intent_shown"}})).unwrap();
+        let module = h.app.navigation_placement(&h.ctx).unwrap();
+        let display = crate::ui_kit::present::view_navigation::child(&module.root, "display").unwrap();
+        let row = crate::ui_kit::present::view_navigation::child(display, "intent_shown").unwrap();
+        match &row.kind {
+            crate::ui_intent::NodeKind::Action(action) => assert_eq!(action.checked, Some(visible)),
+            _ => panic!("manufacturing intent must be a Display action"),
+        }
         assert_eq!(h.app.intent_shown.get(), visible);
         assert_eq!(serde_json::to_value(&h.app.session.doc).unwrap(), before, "visibility must not change the design");
     }
