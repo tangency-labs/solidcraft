@@ -6528,6 +6528,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                         link_warnings: &mut link_warnings,
                         kept_imports: &mut kept_imports,
                         rebind_queue: &mut rebind_queue,
+                        image_queue: &mut image_queue,
                         tie_queue: &mut tie_queue,
                         realigned_features: &mut realigned_features,
                         post_entries: &mut post_entries,
