@@ -1306,12 +1306,7 @@ pub(crate) fn profiles(p: &Value, cmd: &str) -> Result<ProfileSel> {
 /// [`solidcraft_doc::Document::eval`] reads it as mm. So does a bare number in a formula naming
 /// none (`1 + 0` is 1 in and 0 in).
 pub(super) fn built_length(s: &Session, e: &str) -> solidcraft_doc::Result<f64> {
-    // Only a formula reads differently; a plain number needs no parameter values.
-    if solidcraft_doc::expr::is_literal(e) {
-        s.doc.eval(e, Kind::Length)
-    } else {
-        solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), e, Kind::Length)
-    }
+    s.doc.eval_as_built(e, Kind::Length)
 }
 
 /// Whether `e` can be read as a `kind`: a length as the feature reads it ([`built_length`]).

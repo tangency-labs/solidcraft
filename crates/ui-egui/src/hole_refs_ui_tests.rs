@@ -68,6 +68,39 @@ fn solid_at(h: &Harness, p: Vec3) -> bool {
     h.app.session.model.state().bodies.iter().any(|b| b.body.classify_point(p).unwrap() == solidcraft_engine::kernel::PointClass::Inside)
 }
 
+/// #34880 review: Edit Feature of a hole placed in an inch design by edge distances written as
+/// fractions (`3/8`, `1/2`), or by a circle's offsets (`-1/2`, `1/4`), puts the dialog's hole
+/// where the feature built it: the fractions read in inches, as the feature reads them. Read
+/// as millimetres, the dialog put the first hole at (50.3, 0.375) and the second at
+/// (37.6, 9.775), and OK unchanged would have sent that place. Then a distance typed as a bare
+/// number moves it in inches, as OK places it.
+#[test]
+fn editing_a_hole_placed_by_fractions_in_an_inch_design_keeps_its_place() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.app.run("solid.box", json!({"length": "2 in", "width": "1 in", "height": "0.5 in", "corner": [0, 0, 0]})).unwrap();
+    let edges = json!([{"edge": [25.4, 0, 12.7], "distance": "3/8"}, {"edge": [50.8, 12.7, 12.7], "distance": "1/2"}]);
+    h.app.run("solid.hole", json!({"position": [25.4, 12.7, 12.7], "diameter": "0.25 in", "depth": "0.25 in", "references": edges})).unwrap();
+    let circle = json!([{"circle": [41.275, 9.525, 12.7], "offset": ["-1/2", "1/4"]}]);
+    h.app.run("solid.hole", json!({"position": [25.4, 12.7, 12.7], "diameter": "0.125 in", "depth": "0.25 in", "references": circle})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+    h.settle();
+    let holes: Vec<_> = h.app.session.doc.features.iter().filter(|f| matches!(f.kind, FeatureKind::Hole { .. })).map(|f| f.id).collect();
+    assert_eq!(holes.len(), 2);
+    for (id, built) in holes.iter().zip([Vec3::new(38.1, 9.525, 12.7), Vec3::new(25.4, 15.875, 12.7)]) {
+        h.step(&json!({"call": "ui.editFeature", "params": {"feature": id}})).unwrap();
+        h.frames(4);
+        assert!(place(&h).dist(built) < 1e-6, "hole {id:?}: the dialog's hole at {:?}, built at {built:?}", place(&h));
+        if *id == holes[0] {
+            type_into(&mut h, "dialog:Distance 1", "0.5");
+            assert!(place(&h).dist(Vec3::new(38.1, 12.7, 12.7)) < 1e-6, "0.5 typed is 0.5 in from the front edge: {:?}", place(&h));
+        }
+        h.app.dialog = None;
+        h.frames(2);
+    }
+}
+
 #[test]
 fn a_hole_is_placed_by_its_distances_from_two_edges() {
     let mut h = plate();

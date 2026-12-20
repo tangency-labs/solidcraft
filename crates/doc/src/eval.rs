@@ -5733,6 +5733,29 @@ impl Document {
     pub fn eval_as_features(vals: &BTreeMap<String, Value>, e: &str, kind: Kind) -> Result<f64> {
         val(vals, e, kind)
     }
+
+    /// `e` as the features read it ([`Self::eval_as_features`]): a bare number alone is
+    /// millimetres, one in a formula is in the design's unit (#9015). Only the parameters `e`
+    /// names are worked out, as [`Self::eval`] works them out, so a value read on every frame
+    /// (a dialog's preview) does not evaluate every parameter of a large design.
+    pub fn eval_as_built(&self, e: &str, kind: Kind) -> Result<f64> {
+        let scale = match expr::unit_info(self.units.trim()) {
+            Some((Kind::Length, scale)) => scale,
+            _ => 1.0,
+        };
+        if kind != Kind::Length || scale == 1.0 || expr::is_literal(e) {
+            return self.eval(e, kind);
+        }
+        let names = expr::references(e);
+        let wanted: Vec<&str> = names.iter().map(String::as_str).collect();
+        let vals = self.param_values_of(&wanted);
+        let look = |n: &str| match vals.get(n) {
+            Some(v) => Ok(*v),
+            None => self.param_values_of(&[n]).get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`"))),
+        };
+        let defaults = expr::Defaults { len: scale, ..expr::Defaults::default() };
+        expr::eval_with_defaults_members(e, &look, None, defaults)?.to_kind_in(kind, defaults)
+    }
 }
 
 /// The values features are evaluated with: the parameters, and the design's length unit.

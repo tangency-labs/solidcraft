@@ -106,18 +106,50 @@ struct SeenCircle {
 /// The text that drives the model for reference `k`: the exact measured value while the field
 /// still shows its rounded form, else what the user typed.
 fn model_text(refs: &Refs, k: usize) -> Option<&str> {
+    model_source(refs, k).map(|(t, _)| t)
+}
+
+/// [`model_text`], and whether it is the text saved in the feature (`true`) or typed here.
+fn model_source(refs: &Refs, k: usize) -> Option<(&str, bool)> {
     match (refs.exact.get(k).and_then(Option::as_deref), refs.shown.get(k).and_then(Option::as_deref)) {
-        (Some(exact), Some(shown)) if refs.distance.get(k).is_some_and(|d| d == shown) => Some(exact),
-        _ => refs.distance.get(k).map(String::as_str),
+        (Some(exact), Some(shown)) if refs.distance.get(k).is_some_and(|d| d == shown) => Some((exact, true)),
+        _ => refs.distance.get(k).map(|t| (t.as_str(), false)),
     }
+}
+
+/// Distance `k` as OK places the hole: [`model_source`] read by [`length_now`].
+fn distance_value(s: &Session, refs: &Refs, k: usize) -> Option<f64> {
+    let (text, saved) = model_source(refs, k)?;
+    length_now(s, text, saved)
+}
+
+/// A reference length as OK places the hole (#34880 review): text saved in the feature as the
+/// feature reads it (a bare number alone is millimetres, one in a formula such as `3/8` is in
+/// the design's unit), and text typed here as the command takes it (a bare number in the
+/// design's unit). Read as millimetres, an inch design's `3/8` put the dialog's hole 0.375 mm
+/// from its edge instead of 3/8 in.
+fn length_now(s: &Session, text: &str, saved: bool) -> Option<f64> {
+    let typed;
+    let read = if saved {
+        text
+    } else {
+        typed = s.doc.with_design_unit(text, ValueKind::Length);
+        &typed
+    };
+    s.doc.eval_as_built(read, ValueKind::Length).ok()
 }
 
 /// The text that drives the model for offset `k`: as [`model_text`] for the distances.
 fn offset_text(refs: &Refs, k: usize) -> &str {
+    offset_source(refs, k).0
+}
+
+/// [`offset_text`], and whether it is the text saved in the feature (`true`) or typed here.
+fn offset_source(refs: &Refs, k: usize) -> (&str, bool) {
     let typed = refs.offset.get(k).map_or("", |t| t.trim());
     match (refs.offset_exact.get(k).and_then(Option::as_deref), refs.offset_shown.get(k).and_then(Option::as_deref)) {
-        (Some(exact), Some(shown)) if typed == shown.trim() => exact,
-        _ => typed,
+        (Some(exact), Some(shown)) if typed == shown.trim() => (exact, true),
+        _ => (typed, false),
     }
 }
 
@@ -323,8 +355,8 @@ fn circled(d: &Dialog) -> bool {
 fn offset_values(s: &Session, refs: &Refs) -> Option<[f64; 2]> {
     let mut out = [0.0; 2];
     for (k, v) in out.iter_mut().enumerate() {
-        let t = offset_text(refs, k);
-        *v = if t.is_empty() { 0.0 } else { s.doc.eval(t, ValueKind::Length).ok()? };
+        let (t, saved) = offset_source(refs, k);
+        *v = if t.is_empty() { 0.0 } else { length_now(s, t, saved)? };
     }
     Some(out)
 }
@@ -446,7 +478,7 @@ pub(crate) fn drag_to(s: &Session, d: &mut Dialog, i: usize, near: Vec3) -> Resu
         return Err(Stuck::Not);
     }
     let Some(refs) = refs(d).filter(|_| takes(d)) else { return Err(Stuck::Not) };
-    let values: Option<Vec<f64>> = picked.iter().map(|k| model_text(refs, *k).and_then(|e| s.doc.eval(e, ValueKind::Length).ok())).collect();
+    let values: Option<Vec<f64>> = picked.iter().map(|k| distance_value(s, refs, *k)).collect();
     let Some(to) = values.and_then(|v| f.place(near, &v).ok()) else { return Err(Stuck::Not) };
     if !on_reference_face(&crate::open_meshing::session_world(s), &f, to) {
         return Err(Stuck::OffFace);
@@ -506,8 +538,7 @@ pub(crate) fn sync(s: &Session, d: &mut Dialog, decimals: u8) {
         match same {
             // Typed: the hole goes to the distances.
             Some(sn) if sn.distance != refs.distance => {
-                let values: Option<Vec<f64>> =
-                    picked.iter().map(|k| model_text(refs, *k).and_then(|e| s.doc.eval(e, ValueKind::Length).ok())).collect();
+                let values: Option<Vec<f64>> = picked.iter().map(|k| distance_value(s, refs, *k)).collect();
                 if let Some(c) =
                     values.and_then(|v| f.place(at, &v).ok()).filter(|c| on_reference_face(&crate::open_meshing::session_world(s), f, *c))
                 {
@@ -690,8 +721,7 @@ fn datum_place(
     let st = crate::open_meshing::session_world(s);
     // Read as the feature reads it: the parameters, and a bare number in the design's unit
     // (#34482; #34880 review: an expression such as `1 + 0` too).
-    let vals = s.doc.evaluation_values();
-    let length = |e: &solidcraft_engine::doc::Expr| solidcraft_engine::doc::Document::eval_as_features(&vals, e.as_str(), ValueKind::Length).ok();
+    let length = |e: &solidcraft_engine::doc::Expr| s.doc.eval_as_built(e.as_str(), ValueKind::Length).ok();
     if let [r] = refs
         && r.datum == Some(solidcraft_engine::doc::HoleDatum::Origin)
     {
@@ -878,7 +908,7 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, component: u64, references: &
     if let Some(f) = &found
         && let Some(refs) = refs(d)
     {
-        let values: Option<Vec<f64>> = (0..f.lines.len()).map(|k| model_text(refs, k).and_then(|e| s.doc.eval(e, ValueKind::Length).ok())).collect();
+        let values: Option<Vec<f64>> = (0..f.lines.len()).map(|k| distance_value(s, refs, k)).collect();
         if let Some(c) = values.and_then(|v| f.place(at, &v).ok()).filter(|c| on_reference_face(&st, f, *c)) {
             to = c;
         }
