@@ -1,4 +1,4 @@
-//! Geometry on already-captured triangle coordinates, without mesh, body or
+//! Geometry on retained triangle coordinates and mesh-body facets, without B-rep or
 //! renderer state. Keep packed binary32 and captured binary64 arithmetic
 //! separate: accepting a new packed winding needs agreement between them.
 
@@ -14,6 +14,17 @@ pub fn area_and_signed_volume6([a, b, c]: [Vec3; 3], origin: Vec3) -> (f64, f64)
         (b - a).cross(c - a).len(),
         (a - origin).dot((b - origin).cross(c - origin)),
     )
+}
+
+/// Boundary polylines of a mesh-body facet in edge order, excluding seams.
+/// Missing seam flags mean non-seam edges; missing edge polylines are skipped.
+#[must_use]
+pub fn mesh_facet_edges(mesh: &cad_mesh::Mesh, facet: u32) -> Vec<Vec<Vec3>> {
+    mesh.face_edges(facet)
+        .into_iter()
+        .filter(|edge| !mesh.seams.get(*edge).copied().unwrap_or(false))
+        .filter_map(|edge| mesh.edges.get(edge).cloned())
+        .collect()
 }
 
 type Packed = [f32; 3];
@@ -132,6 +143,23 @@ pub fn triangle_gap_exceeds_clearance(a: [Vec3; 3], b: [Vec3; 3], clearance: f64
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_facet_edges_keep_face_labels_and_skip_seams_and_missing_data() {
+        let boundary = vec![Vec3::ZERO, Vec3::X];
+        let mesh = cad_mesh::Mesh {
+            positions: vec![Vec3::ZERO, Vec3::X * 3.0, Vec3::Y * 3.0, Vec3::Z],
+            triangles: vec![[0, 1, 3], [0, 1, 2], [0, 1, 99], [0, 1, 2]],
+            tri_face: vec![8, 7, 7],
+            edges: vec![boundary.clone(), vec![Vec3::Y], vec![Vec3::Z]],
+            edge_faces: vec![vec![7], vec![7], vec![8], vec![7]],
+            seams: vec![false, true],
+            ..Default::default()
+        };
+        assert_eq!(mesh_facet_edges(&mesh, 7), vec![boundary]);
+        assert_eq!(mesh_facet_edges(&mesh, 8), vec![vec![Vec3::Z]]);
+        assert!(mesh_facet_edges(&mesh, 9).is_empty());
+    }
 
     fn widen(p: Packed) -> Vec3 {
         Vec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2]))

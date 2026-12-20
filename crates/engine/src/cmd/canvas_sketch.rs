@@ -141,6 +141,8 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     let r = super::sketch::create_sketch_with_plane(s, &json!({ "name": name }), plane, None)?;
     // `sketch.create` always reports the id of the sketch it made.
     let id = r.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "could not start a sketch on the canvas"))?;
+    // A sketch takes its name trimmed, and a blank one is numbered: the reply says what it is called.
+    let name = r.get("name").and_then(Value::as_str).map_or(name, str::to_string);
     let tol = (sc * 0.01).max(1e-6);
     let made = super::sketch::edit_solve(s, &json!({}), cmd, false, |sk, _| {
         let (cs, _) = super::sketch_import::add_geometry(sk, &geom, &|q| q, 1.0, tol)?;
@@ -897,6 +899,20 @@ mod tests {
         let mut out = std::io::Cursor::new(Vec::new());
         drawing().write_to(&mut out, image::ImageFormat::Png).unwrap();
         image_file(&out.into_inner())
+    }
+
+    /// The reply names the sketch as the design holds it: a name is trimmed, and a blank one is
+    /// numbered like any new sketch.
+    #[test]
+    fn the_reply_names_the_sketch_as_the_design_holds_it() {
+        let mut s = Session::default();
+        s.execute("canvas.insert", &json!({"path": picture(), "plane": "XY", "width": 100, "center": [10, 5], "name": "Pic"})).unwrap();
+        let padded = s.execute("canvas.to_sketch", &json!({"name": "  Trace  "})).unwrap();
+        assert_eq!(padded["name"], json!("Trace"), "{padded}");
+        let blank = s.execute("canvas.to_sketch", &json!({"name": "   "})).unwrap();
+        let held = blank["sketch"].as_u64().and_then(|id| s.doc.feature(id)).map(|f| f.name.clone());
+        assert_eq!(blank["name"].as_str(), held.as_deref(), "{blank}");
+        assert_ne!(blank["name"], json!("   "), "{blank}");
     }
 
     #[test]
