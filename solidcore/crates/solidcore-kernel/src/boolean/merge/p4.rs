@@ -708,7 +708,7 @@ fn kept_patch_region(
 }
 
 /// Not upstream (#17118, #25632): a bound on how far any point of `f` lies from
-/// the plane of `partner_face`, for a cylinder, cone or spline patch. A spline uses
+/// the plane of `partner_face`, for a cylinder, cone, spline patch or revolution. A spline uses
 /// its certified net restricted to its trimmed UV domain; `None` when no bound
 /// is known. The cone bound below is proved from its boundary.
 ///
@@ -752,6 +752,7 @@ fn face_gap_to_plane(
         matches!(
             surface.kind(),
             crate::surface::surface::SurfaceKind::BSpline(_)
+                | crate::surface::surface::SurfaceKind::SurfOfRevolution(_)
         ) && !surface.net_is_fitted()
     }) {
         let Some(domain) = crate::topology::face::p1::certified_uv_trim_domain(k, b, f)? else {
@@ -821,7 +822,9 @@ fn face_gap_to_plane(
     ))
 }
 
-/// A spline face's distance to a plane, bounded over its whole UV rectangle. The
+/// A spline or revolution face's distance to a plane over its whole UV rectangle.
+/// A revolution's rational net is exact, so its restricted positive-weight hull
+/// encloses the swept profile, including angular extrema between trim edges. The
 /// certified box encloses the restricted net with positive weights and rounding;
 /// interval subtraction and projection include rounding in the plane distance too.
 /// An oblique plane may give a coarse bound, but never an underestimate.
@@ -834,7 +837,11 @@ fn spline_patch_gap_to_plane(
 ) -> Result<Option<f64>> {
     use crate::blend::fillet_section::interval::Ivl;
     use crate::surface::surface::SurfaceKind;
-    if !matches!(surface.kind(), SurfaceKind::BSpline(_)) || surface.net_is_fitted() {
+    if !matches!(
+        surface.kind(),
+        SurfaceKind::BSpline(_) | SurfaceKind::SurfOfRevolution(_)
+    ) || surface.net_is_fitted()
+    {
         return Ok(None);
     }
     let Some(bounds) = surface.certified_bounding_box(k, domain)? else {
@@ -1008,7 +1015,7 @@ fn face_boundary_points(k: &Kernel, b: &Brep, f: FaceId) -> Result<Vec<Vec3>> {
 
 /// Not upstream (#17118, #25632): whether the source face of a tangent patch (`of` when `reverse`, `pf`
 /// otherwise) is a copy of part of its partner face: it lies within the tolerance of the
-/// partner's surface everywhere, proved for a cylinder, cone or B-spline patch against
+/// partner's surface everywhere, proved for a cylinder, cone, B-spline patch or revolution against
 /// a plane ([`face_gap_to_plane`]), and its boundary lies within the partner face's trimmed
 /// extent ([`points_in_face`]). Any other face is left to the ray.
 fn within_partner(
@@ -4063,6 +4070,57 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(whole >= 1.0, "{whole}");
+    }
+
+    /// The profile has z(t) = 12e-6 t(1-t). Sweeping it through a full
+    /// turn leaves its interior maximum at 3e-6 although both rims have z = 0.
+    #[test]
+    fn a_revolution_face_gap_covers_the_spline_profile_between_its_rims() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::{
+            BSplineCurve, BSplineCurveForm, CanonicalData, KnotType,
+        };
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        use crate::surface::surface::{Surface, SurfaceKind};
+
+        let k = Kernel::default();
+        let points = [
+            Point3::new(1.0, 0.0, 0.0),
+            Point3::new(2.0, 0.0, 4e-6),
+            Point3::new(3.0, 0.0, 4e-6),
+            Point3::new(4.0, 0.0, 0.0),
+        ];
+        let profile = Curve::from(
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 3,
+                control_points: &points,
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[4, 4],
+                knots: &[0.0, 1.0],
+                knot_type: KnotType::PiecewiseBezierKnots,
+                weights: None,
+                trim: None,
+            })
+            .unwrap(),
+        );
+        for swap in [false, true] {
+            let surface = Surface::from(
+                SurfOfRevolution::create_canonical(&k, profile.clone(), Vec3::ZERO, Vec3::Z, swap)
+                    .unwrap(),
+            );
+            assert!(matches!(surface.kind(), SurfaceKind::SurfOfRevolution(_)));
+            let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+            let gap = spline_patch_gap_to_plane(&k, &surface, &domain, Vec3::ZERO, Vec3::Z)
+                .unwrap()
+                .unwrap();
+            assert!((3e-6..5e-6).contains(&gap), "{gap}");
+            // A full revolution reaches x = -4 too, not only the profile at x > 0.
+            let radial = spline_patch_gap_to_plane(&k, &surface, &domain, Vec3::ZERO, Vec3::X)
+                .unwrap()
+                .unwrap();
+            assert!(radial >= 4.0, "{radial}");
+        }
     }
 
     /// #17118: a face counts as a copy of part of its partner only when its boundary lies within
