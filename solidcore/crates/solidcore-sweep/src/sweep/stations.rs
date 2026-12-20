@@ -1483,21 +1483,13 @@ mod tests {
             CPoint::new(1.0, 0.0, 0.0, NOW),
             CPoint::new(2.0, 1.0, 0.0, NOW),
         ];
-        let before = NurbCurve::new(
-            points.clone(),
-            2,
-            vec![0.0, 0.0, 0.0, knot, knot, knot],
-        )
-        .unwrap();
+        let before =
+            NurbCurve::new(points.clone(), 2, vec![0.0, 0.0, 0.0, knot, knot, knot]).unwrap();
         let mut points = points;
         points.push(CPoint::new(3.0, 2.0, 0.0, NOW));
         points.push(CPoint::new(4.0, 3.0, 0.0, NOW));
-        let full = NurbCurve::new(
-            points,
-            2,
-            vec![0.0, 0.0, 0.0, knot, knot, 1.0, 1.0, 1.0],
-        )
-        .unwrap();
+        let full =
+            NurbCurve::new(points, 2, vec![0.0, 0.0, 0.0, knot, knot, 1.0, 1.0, 1.0]).unwrap();
         let (_, _, expected) = spline_at(&before, 1.0).unwrap();
         let (_, _, actual) = spline_at(&full, 1.0).unwrap();
         for (a, b) in actual.iter().zip(expected) {

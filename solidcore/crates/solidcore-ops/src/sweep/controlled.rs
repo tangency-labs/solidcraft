@@ -245,7 +245,10 @@ pub fn sweep_controlled(
     if path.is_empty() || laws.rails.len() > 2 {
         return Err(Error::Argument);
     }
-    if path.iter().any(|piece| matches!(piece, Piece::Spline { .. })) {
+    if path
+        .iter()
+        .any(|piece| matches!(piece, Piece::Spline { .. }))
+    {
         return Err(Error::Unsupported(
             "a spline path: not certified in the controlled sweep",
         ));

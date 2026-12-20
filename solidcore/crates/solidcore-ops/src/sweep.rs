@@ -4278,8 +4278,8 @@ mod tests {
             &path,
             &controlled::ControlledSweep::default(),
         );
-        assert!(matches!(result, Err(Error::Unsupported(ref why))
-            if *why == "a spline path: not certified in the controlled sweep"));
+        assert!(matches!(result, Err(Error::Unsupported(why))
+            if why == "a spline path: not certified in the controlled sweep"));
     }
 
     #[test]
