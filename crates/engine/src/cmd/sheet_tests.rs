@@ -38,6 +38,18 @@ fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1e-12)
 }
 
+/// The exact volume of the sheet's body, from its B-rep (not its facets).
+fn exact_volume(s: &Session) -> f64 {
+    s.model.state().bodies.first().map_or(f64::NAN, |b| solidcraft_kernel::measure_mass(&b.body).map_or(f64::NAN, |m| m.volume))
+}
+
+/// Simpson's rule for `f` over `a` to `b` in `n` (even) steps.
+fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64, n: usize) -> f64 {
+    let h = (b - a) / n as f64;
+    let inner: f64 = (1..n).map(|i| f(a + h * i as f64) * if i % 2 == 1 { 4.0 } else { 2.0 }).sum();
+    (f(a) + f(b) + inner) * h / 3.0
+}
+
 fn flat(s: &mut Session) -> Value {
     run(s, "sheet.flat_pattern", json!({}))
 }
@@ -93,6 +105,19 @@ fn plain_solid_sheet_operations_explain_how_to_start_sheet_metal() {
     }
     run(&mut s, "sheet.recognize", json!({"body": body}));
     run(&mut s, "sheet.unfold", json!({"body": body}));
+}
+
+#[test]
+fn refold_with_no_unfolded_sheet_says_what_folds_a_sheet_and_what_bends_an_edge() {
+    // #34334: a design that holds only a sketch has no sheet to fold back, so the refusal says
+    // what Refold is for and what bends an edge instead of reading as the bending tool.
+    let mut s = Session::default();
+    rectangle_tool(&mut s, "Base", [0.0, 0.0], [100.0, 60.0]);
+    let before = s.doc.to_json();
+    let error = s.execute("sheet.refold", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("Refold folds back a sheet that Unfold laid flat"), "{error}");
+    assert!(error.contains("to bend an edge, start a sheet with Flange"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
 }
 
 #[test]
@@ -2565,6 +2590,40 @@ fn an_older_designs_fold_gets_its_side_once_as_it_opens_and_keeps_it() {
     }
 }
 
+/// A fold saved before folds kept their side, with no fixed point, folds the side it folded then
+/// as the design opens (#10606): the larger side of the base itself (x < 60 here), though a tall
+/// flange on the other side holds more of the sheet, which a fold made now keeps.
+#[test]
+fn an_older_designs_fold_keeps_the_side_the_build_that_saved_it_kept() {
+    use solidcraft_doc::FoldSide::{Left, Right};
+    let as_before = |d: &solidcraft_doc::Document| {
+        d.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SheetFold { side_as_before: true, .. }))
+    };
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2.5]], "height": 50}));
+    fold_line_at(&mut s, 60.0);
+    run(&mut s, "sheet.fold", json!({"sketch": "FoldLine", "curve": "fl"}));
+    assert_eq!(fold_stays(&s), Some(Right));
+    let made = bbox(&mut s);
+    let volume_made = volume(&mut s);
+    // The file such a build saved: no side on the fold, and a format before this change's.
+    let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    strip_stays(&mut file);
+    file["format_pending"].as_array_mut().unwrap().retain(|n| n != "fold-side-as-before");
+    let older = solidcraft_doc::Document::from_json(&file.to_string()).unwrap();
+    assert!(as_before(&older));
+    let mut s = Session::new(older);
+    assert_eq!(fold_stays(&s), Some(Left), "converted as it opens");
+    assert!(!as_before(&s.doc), "the side is kept in `stays`, the mark dropped");
+    // The base's left end lies where it was; folded the other way, it stood up from x = 60.
+    let opened = bbox(&mut s);
+    let min_x = |b: &Value| b["min"][0].as_f64().unwrap_or(f64::NAN);
+    assert!(min_x(&opened).abs() < 1e-6, "{opened}");
+    assert!(min_x(&made) > 50.0, "{made}");
+    assert!((volume(&mut s) - volume_made).abs() < 1e-6 * volume_made);
+}
+
 #[test]
 fn fold_carries_flanges_on_the_moving_side() {
     let mut s = Session::default();
@@ -4469,7 +4528,7 @@ fn bend_notes_are_added_once_per_bend_and_read_their_text_from_the_bend() {
     // 1 mm (the bend radius) from the axis, which runs along x.
     let mut s = shop_bend(90.0, None);
     let added = run(&mut s, "sheet.bend_notes.add", json!({}));
-    let id = added["notes"][0].as_u64().expect("a note");
+    let id = solidcraft_doc::ids::ObjectId::from_json(&added["notes"][0]).expect("a note");
     assert_eq!(added["notes"].as_array().map(Vec::len), Some(1), "{added}");
     assert_eq!(run(&mut s, "sheet.bend_notes.add", json!({}))["notes"], json!([]));
     let list = run(&mut s, "bend_note.list", json!({}));
@@ -7331,9 +7390,11 @@ fn round_cut_out_crosses_a_fold_across_slanted_edges(name: &str, draw: (&str, Va
 }
 
 /// #296: two bends meeting at an open corner relief touch only along an edge, so the folded
-/// material the machining guard checks must not be sewn into one solid.
+/// material the machining guard checks must not be sewn into one solid. A hole beside them cuts.
+/// A hole whose circle runs across the second flange's bend and out past the sheet's edge is
+/// closed along the flat's outline (#21032) and takes its shadow from the bend and the flange.
 #[test]
-fn hole_beside_two_adjacent_edge_flanges_cuts_and_bends_stay_guarded() {
+fn hole_beside_two_adjacent_edge_flanges_cuts_and_one_across_a_bend_to_the_edge_closes() {
     let build = |s: &mut Session| {
         base(s, 80.0, 40.0);
         run(s, "sheet.flange", json!({"edges":[[40.0, 0.0, 2.5]],"height":30,"angle":90}));
@@ -7360,10 +7421,40 @@ fn hole_beside_two_adjacent_edge_flanges_cuts_and_bends_stay_guarded() {
     }
     let after = volume(&mut s);
     assert!((before - after - 9.0 * PI * 2.5).abs() < 0.05, "{before} -> {after}");
-    let mut bend = Session::default();
-    build(&mut bend);
-    let error = hole(&mut bend, "Bend", [78.5, 20.0]).unwrap_err().to_string();
-    assert!(error.contains("bend"), "{error}");
+    // The hole of R 3 at (78.5, 20) runs across the second flange's bend (tangent line x = 75, the
+    // flange's metal x 77.5 to 80, its leg 15 - (R + T) = 10 long) and out past the sheet's edge
+    // x = 80 (the circle reaches x = 81.5), so it takes its shadow, as the drill of
+    // `a_hole_cut_down_through_a_base_flange_into_its_bend_and_flange_is_cut_from_each`:
+    // - the plate: nothing, the circle starts at x = 75.5, past the tangent line;
+    // - the flange: the centre lies 3.5 from the tangent line, within the metal (2.5 to 5), so the
+    //   chord is the whole diameter 6, over the leg: 6 x 10 x 2.5 = 150 mm³;
+    // - the bend: the fibre turned phi from the flange lies 2.5 to 5 from the axis, x - 75 = rho cos(phi),
+    //   and the hole meets it with its chord at the fibre's nearest point to the centre: 6 up to
+    //   cos(phi) = 0.7, then 2 sqrt(9 - (3.5 - 5 cos(phi))^2) down to cos(phi) = 0.1, none past it,
+    //   times (5^2 - 2.5^2) / 2 per radian: 75.206 mm³ (by Simpson, the sqrt ends the only roughness).
+    // Together 225.206 mm³, 1e-5 of it as in that test: the curves in the bend are put through points.
+    let mut across = Session::default();
+    build(&mut across);
+    let v0 = exact_volume(&across);
+    if let Err(e) = hole(&mut across, "Bend", [78.5, 20.0]) {
+        panic!("hole across the bend to the sheet's edge: {e}");
+    }
+    let (r, centre, t): (f64, f64, f64) = (3.0, 3.5, 2.5);
+    let chord = |phi: f64| {
+        let (near, far) = (2.5 * phi.det_cos() - centre, 5.0 * phi.det_cos() - centre);
+        let gap = if near <= 0.0 && far >= 0.0 { 0.0 } else { near.abs().min(far.abs()) };
+        2.0 * (r * r - gap * gap).max(0.0).sqrt()
+    };
+    let bend_removed = simpson(chord, 0.0, FRAC_PI_2, 200_000) * (5.0 * 5.0 - 2.5 * 2.5) / 2.0;
+    let removed = 2.0 * r * 10.0 * t + bend_removed;
+    assert!(((v0 - exact_volume(&across)) - removed).abs() < 1e-5 * removed, "removed {} vs {removed}", v0 - exact_volume(&across));
+    let m = run(&mut across, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    run(&mut across, "sheet.unfold", json!({}));
+    run(&mut across, "sheet.refold", json!({}));
+    let refolded = exact_volume(&across);
+    assert!((refolded - (v0 - removed)).abs() < 1e-4 * v0, "after refold: {refolded} vs {}", v0 - removed);
 }
 
 /// The guard of #296 sews every bend on its own. A bend that carries a folded round cut-out
@@ -9610,18 +9701,29 @@ fn a_box_cut_straight_through_a_flat_sheet_is_a_cutout_like_the_extrude_cut() {
     let f = flat(&mut s);
     assert_eq!(f["pockets"].as_array().map(Vec::len), Some(1));
     assert_eq!(f["pockets"][0]["depth_mm"], 1.0);
-    // A box across a folded bend, or a cylinder lying in the sheet, is still 3D machining
-    // and still refused atomically.
+    // A box across a folded bend that reaches the sheet's edge is a notch, closed along the flat's
+    // outline (#21032). The flange runs the whole edge y = 0, so the sheet's section is the same all
+    // along x: the plate from y = 5 (the tangent line, R + T in from the edge) to 60, a quarter
+    // annulus of radii 2.5 and 5 for the bend, and a leg 20 - (R + T) = 15 long, all 2.5 thick.
     let mut tilted = Session::default();
     base(&mut tilted, 100.0, 60.0);
     run(&mut tilted, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20}));
-    let before = tilted.doc.to_json();
-    let error = tilted
-        .execute("solid.box", &json!({"corner": [40, -10, -5], "length": 20, "width": 20, "height": 40, "operation": "cut"}))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("bend") || error.contains("preserv"), "{error}");
-    assert_eq!(tilted.doc.to_json(), before);
+    let (bend, leg) = (PI / 4.0 * (5.0 * 5.0 - 2.5 * 2.5), 15.0 * 2.5);
+    let v0 = exact_volume(&tilted);
+    assert!((v0 - 100.0 * (55.0 * 2.5 + bend + leg)).abs() < 1e-6 * v0, "the sheet: {v0}");
+    // The box x 40 to 60, y -10 to 10, z -5 to 35 takes 20 mm of the section for y < 10: the bend,
+    // the whole leg, and the plate from y = 5 to 10: 20 x (14.726 + 37.5 + 12.5) = 1294.524 mm³.
+    run(&mut tilted, "solid.box", json!({"corner": [40, -10, -5], "length": 20, "width": 20, "height": 40, "operation": "cut"}));
+    let removed = 20.0 * (bend + leg + 5.0 * 2.5);
+    let v1 = exact_volume(&tilted);
+    assert!(((v0 - v1) - removed).abs() < 1e-6 * v0, "removed {} vs {removed}", v0 - v1);
+    let m = run(&mut tilted, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    run(&mut tilted, "sheet.unfold", json!({}));
+    run(&mut tilted, "sheet.refold", json!({}));
+    assert!((exact_volume(&tilted) - v1).abs() < 1e-4 * v1, "after refold: {} vs {v1}", exact_volume(&tilted));
+    // A cylinder lying in the sheet is still 3D machining, refused atomically.
     let error = s
         .execute("solid.cylinder", &json!({"base": [10, 50, 1.25], "axis": "X", "radius": 1, "height": 20, "operation": "cut"}))
         .unwrap_err()
@@ -11266,6 +11368,105 @@ fn a_modelled_thread_in_a_sheet_hole_is_refused_but_a_cosmetic_one_is_not() {
     assert!(error.contains("would lose what Thread2 changed"), "{error}");
 }
 
+/// #34081: an extrude suppressed while a cut is added to the sheet would be lost by that cut
+/// when it comes back (the cut rebuilds the body from its sheet). Unsuppressing it is refused,
+/// as adding the cut with it active is, and the design stays as it was.
+#[test]
+fn unsuppressing_a_pad_that_a_later_sheet_cut_would_lose_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Sketch1"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2.5]], "height": "20 mm"}));
+    let flanged = volume(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 2.5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [20, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch2", "distance": 5, "operation": "join"}));
+    assert!((volume(&mut s) - (flanged + 500.0)).abs() < 1e-6, "the pad is 10 x 10 x 5");
+    run(&mut s, "timeline.suppress", json!({"feature": "Extrude1", "suppressed": true}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 2.5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.circle.center", json!({"center": [50, 30], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch3", "distance": -5, "operation": "cut"}));
+    let cut = volume(&mut s);
+    assert!(cut < flanged, "the hole is cut");
+
+    let error = s.execute("timeline.suppress", &json!({"feature": "Extrude1", "suppressed": false})).unwrap_err().to_string();
+    assert!(error.contains("would lose what Extrude1 changed"), "{error}");
+    assert!(s.doc.features.iter().any(|f| f.name == "Extrude1" && f.suppressed), "Extrude1 stays suppressed");
+    assert!((volume(&mut s) - cut).abs() < 1e-6, "the body is as it was");
+}
+
+/// A flanged 100 x 60 sheet with a joined 10 x 10 pad named `first` at (10, 10) and one named
+/// `second` at (70, 10), both then suppressed, and a flange on the front edge after them.
+fn sheet_with_two_suppressed_pads_and_a_later_flange(s: &mut Session, first: &str, second: &str) {
+    run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "sheet.flange", json!({"sketch": "Sketch1"}));
+    for (name, x) in [(first, 10.0), (second, 70.0)] {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 2.5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": format!("{name} sketch")}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [x, 10], "p1": [x + 10.0, 20]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": format!("{name} sketch"), "distance": 5, "operation": "join", "name": name}));
+        run(s, "timeline.suppress", json!({"feature": name, "suppressed": true}));
+    }
+    run(s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": "20 mm"}));
+}
+
+/// #34081: with the timeline rolled back to before the later sheet feature, unsuppressing a pad
+/// that feature would lose is refused all the same, and the marker stays where it was.
+#[test]
+fn unsuppressing_a_pad_a_later_sheet_feature_would_lose_is_refused_with_the_timeline_rolled_back() {
+    let mut s = Session::default();
+    sheet_with_two_suppressed_pads_and_a_later_flange(&mut s, "Pad A", "Pad B");
+    let before_flange = s.doc.features.len() - 1;
+    run(&mut s, "timeline.rollback", json!({"position": before_flange}));
+    let marker = s.doc.marker;
+    assert!(marker.is_some(), "the timeline is rolled back");
+    let error = s.execute("timeline.suppress", &json!({"feature": "Pad A", "suppressed": false})).unwrap_err().to_string();
+    assert!(error.contains("would lose what Pad A changed"), "{error}");
+    assert!(s.doc.features.iter().any(|f| f.name == "Pad A" && f.suppressed), "Pad A stays suppressed");
+    assert_eq!(s.doc.marker, marker, "the marker stays");
+}
+
+/// #34081: a design that already loses one pad (an older one) still refuses a second pad that the
+/// same later feature would lose, naming the second.
+#[test]
+fn unsuppressing_a_second_pad_a_later_sheet_feature_would_lose_is_refused() {
+    let mut s = Session::default();
+    sheet_with_two_suppressed_pads_and_a_later_flange(&mut s, "Pad A", "Pad B");
+    // An older design: its first pad is active, and lost by the flange.
+    if let Some(f) = s.doc_mut().features.iter_mut().find(|f| f.name == "Pad A") {
+        f.suppressed = false;
+    }
+    s.refresh();
+    let error = s.execute("timeline.suppress", &json!({"feature": "Pad B", "suppressed": false})).unwrap_err().to_string();
+    assert!(error.contains("would lose what Pad B changed"), "{error}");
+    assert!(s.doc.features.iter().any(|f| f.name == "Pad B" && f.suppressed), "Pad B stays suppressed");
+}
+
+/// A feature whose name is part of another's warning is not the one lost: a safe feature named `A`
+/// comes back although an older design loses a pad named `B what A`.
+#[test]
+fn unsuppressing_a_feature_named_in_another_features_warning_is_not_refused() {
+    let mut s = Session::default();
+    sheet_with_two_suppressed_pads_and_a_later_flange(&mut s, "B what A", "Pad B");
+    if let Some(f) = s.doc_mut().features.iter_mut().find(|f| f.name == "B what A") {
+        f.suppressed = false;
+    }
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Apart"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Apart", "distance": 5, "operation": "new_body", "name": "A"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "A", "suppressed": true}));
+    s.refresh();
+    run(&mut s, "timeline.suppress", json!({"feature": "A", "suppressed": false}));
+    assert!(s.doc.features.iter().any(|f| f.name == "A" && !f.suppressed), "A is back");
+}
+
 /// #18292: a pad extruded onto a sheet and joined to it would be lost by a later flange, which
 /// rebuilds the body from its sheet features. The flange is refused, naming the pad's extrude,
 /// and the design keeps the pad (the issue's script).
@@ -11650,6 +11851,48 @@ fn a_flange_on_part_of_a_stepped_outline_spans_that_part() {
     let allowance = PI / 2.0 * (1.0 + 0.44 * 1.0);
     let expected = 215.8 * 403.5 + 377.8 * (allowance + 18.0);
     assert!(rel(flat_area(&flat(&mut s)), expected) < 1e-9, "{} vs {expected}", flat_area(&flat(&mut s)));
+}
+
+/// #17541: a flange on a segment that stands proud of the rest of its side by less than bend
+/// radius + thickness (T 2, R 1: 3) still spans only that segment. On a 54 x 135.6 base whose
+/// left side steps out between Y 31.8 and Y 103.8, a flange picked on the step has one bend,
+/// 72 long, from Y 31.8 to Y 103.8, for a step of 0.5, 1, 2 or 2.9 as for 3 (#11034's case). Before,
+/// below 3 it ran the base's whole side (135.6). Two such steps, one on each long side, picked
+/// in one flange, give a 72 bend on each; before, they were refused ("ambiguous edge contact").
+#[test]
+fn a_flange_on_a_segment_stepping_out_less_than_its_bend_needs_spans_that_segment() {
+    let base = |s: &mut Session, left: f64, right: f64| {
+        run(s, "sheet.manage_rules", json!({"name": "R", "thickness": "2", "k_factor": "0.33", "bend_radius": "1", "active": true}));
+        run(s, "sketch.create", json!({"plane": "XY", "name": "Flat"}));
+        // Each side steps out by its own amount between Y 31.8 and 103.8, or runs straight.
+        let mut pts = vec![[0.0, 0.0], [54.0, 0.0]];
+        if right > 0.0 {
+            pts.extend([[54.0, 31.8], [54.0 + right, 31.8], [54.0 + right, 103.8], [54.0, 103.8]]);
+        }
+        pts.extend([[54.0, 135.6], [0.0, 135.6], [0.0, 103.8], [-left, 103.8], [-left, 31.8], [0.0, 31.8]]);
+        run(s, "sketch.line", json!({"points": pts, "closed": true}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "sheet.flange", json!({"sketch": "Flat", "name": "Base"}));
+    };
+    let on_the_step = |spans: &[(f64, f64, f64)]| {
+        spans.iter().all(|&(len, y0, y1)| (len - 72.0).abs() < 1e-9 && (y0 - 31.8).abs() < 1e-9 && (y1 - 103.8).abs() < 1e-9)
+    };
+    for step in [0.5, 1.0, 2.0, 2.9, 3.0] {
+        let mut s = Session::default();
+        base(&mut s, step, 0.0);
+        run(&mut s, "sheet.flange", json!({"edges": [[-step, 68, 2]], "height": 22.7, "name": "Back"}));
+        let spans = bend_spans(&mut s);
+        assert!(spans.len() == 1 && on_the_step(&spans), "step {step}: {spans:?}");
+    }
+    let mut s = Session::default();
+    base(&mut s, 1.0, 1.0);
+    run(&mut s, "sheet.flange", json!({"edges": [[-1, 68, 2], [55, 68, 2]], "height": 22.7, "name": "Back"}));
+    let spans = bend_spans(&mut s);
+    assert!(spans.len() == 2 && on_the_step(&spans), "{spans:?}");
+    // One on each side: the base is 54 wide, so one bend lies left of its middle and one right.
+    let mut xs: Vec<f64> = flat(&mut s)["bends"].as_array().unwrap().iter().map(|b| b["start"][0].as_f64().unwrap()).collect();
+    xs.sort_by(f64::total_cmp);
+    assert!(xs.len() == 2 && xs[0] < 27.0 && xs[1] > 27.0, "{xs:?}");
 }
 
 /// The corner of a 130 x 90 base (T 1.2, R 1.2, K 0.4, gap 0.8) with 40 high walls on its front
