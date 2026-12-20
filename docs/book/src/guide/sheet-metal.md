@@ -342,22 +342,27 @@ so parameters work, and each is a feature input of its own (`Edge angle`, `Edge 
 `Height` and `Angle`. The corners between such flanges close like those between equal ones:
 the ends run toward each other the rule's gap apart, either side of the plane halfway between
 the two flanges. The mitre runs only as far as both flanges reach: a taller flange's end is cut
-back beside the shorter one and for the gap's clearance past its far edge (gap/√2 at 90°), and
-above that it runs out again to the end it had before the corner was closed, or to the line
-the two flanges meet on where it ended short of that line. That holds where the taller
-flange stands at 90° on a square corner of the part, whatever the shorter one's angle; a
-leaning taller flange, or one at a corner that is not square, keeps its end on the mitre up to
-its tip, and so does one made beside a shorter flange that already has a hem on its top folded
-outwards, or one too little taller than a leaning flange for the cut-back to end below the
-taller one's top. A hem made on the taller flange's top after the shorter flange, folded to
+back beside the shorter one and only as far past its far edge as keeps the gap from that edge
+(gap/√2 along the end where the taller flange stands at 90° on a square corner; more where it
+leans over the shorter one, through its whole thickness), and past that it runs out again to
+the end it had before the corner was closed, or to the line the two flanges meet on where it
+ended short of that line. A flange that reaches past the shorter one by less than that stays
+set back to its tip. That holds at any angle and on any corner of the part:
+where a flange leans, the step out follows the shorter flange's far edge, on a slant across the
+taller one. Flanges that lie in one plane (returns on two walls) differ: they share their
+meeting line all the way up, and the taller one stays set back to its tip. So does a taller
+flange beside one whose far edge is not straight, a wall of a converted body that ended
+short of the meeting line, and a flange made beside a shorter one that already has a hem on
+its top folded outwards, unless it leans away so far that the shorter flange's end, which runs
+out with it, lies clear of the hem's end. A hem made on the taller flange's top after the shorter flange, folded to
 that flange's side with a leg that comes down past where the taller one runs out again, or past
 the shorter flange's top, ends at the cut-back and not at the corner, so it stays clear of the
-shorter flange; otherwise it runs the whole edge. To have one flange cover the other's end at
-its full height instead, use Corner Join with a full overlap. Corner Join cuts a taller flange
-again for its own kind and gap, on both corners of a
-panel in either order: covering, it is not cut past the shorter flange at all; under the
-shorter flange, where it steps back out as above, it stands the gap off that flange's far edge
-as well as its face, and elsewhere it stays set back to its tip.
+shorter flange; otherwise it runs the whole edge. Where the taller flange leans, or the corner
+is not square, such a hem ends at the cut-back whatever its leg. To have
+one flange cover the other's end at its full height instead, use Corner Join with a full
+overlap. Corner Join cuts a taller flange again for its own kind and gap, on both corners of a
+panel in either order, and keeps that gap from the shorter flange's far edge as well as its
+face: a covering flange at 90° is not cut past the shorter one at all.
 On a panel so short that the cuts at its two corners meet, Corner Join is refused. Flanges at
 different angles made by separate features close their corner the same way. In the Flange
 dialog, picking more than one edge shows a row per edge with an angle and a height box; an

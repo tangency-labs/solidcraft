@@ -37,6 +37,7 @@ pub mod chain;
 pub mod chord_step;
 pub mod circle_points;
 pub mod constraint;
+pub mod corner_step;
 pub mod correlation;
 pub mod cover;
 pub mod curve_joins;
