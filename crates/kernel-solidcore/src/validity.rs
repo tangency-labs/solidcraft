@@ -38,6 +38,10 @@ pub fn largest_gap(body: &Body) -> Result<Option<f64>, String> {
 /// # Errors
 /// The record cannot be made or imported; the test could not run.
 pub fn crossing(body: &Body) -> Result<Option<solidcraft_kernel_api::validation::Crossing>, String> {
+    // a mesh body has no B-rep faces to cross
+    if body.is_mesh() {
+        return Ok(None);
+    }
     let record = brep_record(body).map_err(|e| e.to_string())?;
     let (decoded, order) = solidcore_ops::Body::from_record(&record, true).map_err(|e| e.to_string())?;
     let found = decoded.first_crossing(&order).map_err(|e| e.to_string())?;
