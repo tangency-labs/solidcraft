@@ -2108,19 +2108,19 @@ mod tests {
         for flat in [&bowed, &d] {
             let full = super::crown_loop_sheet(flat, 0.25).unwrap();
             assert!(own_edges(&full, flat), "an edge that is not the flat sheet's");
-            // Each edge as loose as the flat sheet's edge it is, and each of its ends as loose as
-            // that edge and its ends.
+            // Each edge as loose as the flat sheet's edge it is (its history's origin), and each
+            // of its ends as loose as that edge and its ends.
             let (made, source) = (record(&full), record(flat));
-            let middle_of = |e: &b::Edge| ExactCurve::read(e.parameters()).unwrap().point((e.interval[0] + e.interval[1]) / 2.0).unwrap();
-            for e in &made.edges {
-                let m = middle_of(e);
-                let src = source.edges.iter().min_by(|a, b| middle_of(a).dist(m).total_cmp(&middle_of(b).dist(m))).unwrap();
-                assert!(middle_of(src).dist(m) < 1e-9, "no flat edge at {m}");
-                assert!(e.tolerance >= src.tolerance, "the edge at {m} holds {} where the flat one held {}", e.tolerance, src.tolerance);
+            let history = full.history().expect("the crowned sheet's history");
+            assert_eq!(history.edges.len(), made.edges.len());
+            for (e, prov) in made.edges.iter().zip(&history.edges) {
+                let [EdgeOrigin::Edge { operand: 0, edge }] = prov.origins.as_slice() else { panic!("an edge that is not one of the flat sheet's") };
+                let src = &source.edges[*edge];
+                assert!(e.tolerance >= src.tolerance, "edge {edge} holds {} where the flat one held {}", e.tolerance, src.tolerance);
                 let ends = src.vertices.iter().map(|v| source.vertices[*v as usize].tolerance).fold(src.tolerance, f64::max);
                 for v in e.vertices {
                     let t = made.vertices[v as usize].tolerance;
-                    assert!(t >= ends, "an end of the edge at {m} holds {t} where the flat edge and its ends held {ends}");
+                    assert!(t >= ends, "an end of edge {edge} holds {t} where the flat edge and its ends held {ends}");
                 }
             }
             let (middle, size) = crowned_middle(&full);

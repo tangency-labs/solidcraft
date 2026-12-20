@@ -376,8 +376,11 @@ mod tests {
     /// A crown on a loop of four curves (#34060) is Patch's crown: the middle of the 20 × 20 square
     /// moves along the sketch's normal (+z) by crown × the loop's size, 0.5 × 40.8 = 20.4 (the
     /// kernel's `a_crowned_loop_sheet_raises_its_middle_and_keeps_its_edges` derives the 40.8), so
-    /// the box reaches z = 20.4 with crown 0.5 and z = -20.4 with -0.5, and the bump is never on the
-    /// other side (every control point it moves, it moves one way). The four edges are the flat
+    /// the box tops out at z = 20.4 with crown 0.5 and at -20.4 with -0.5. That is the bump's
+    /// extreme: each control point it moves takes crown × 40.8 times the bubble's blossom at its
+    /// knots, which is never negative inside the box, so a partly raised span stays between 0 and
+    /// the bubble, whose largest value, 1, is at the middle. (The box is SMLib's tight box; it is
+    /// held to 10⁻⁴ of the peak.) The bump is never on the other side. The four edges are the flat
     /// patch's, exactly where they were, so the plan stays 0…20 each way, and the face is larger
     /// than its 400 mm² plan. Crown 0 is still the flat 400 mm². Undo, redo and a reopen rebuild
     /// the same patch.
@@ -385,8 +388,9 @@ mod tests {
     fn a_crown_raises_the_middle_of_a_loop_patch_and_keeps_its_edges() {
         let mut s = new_sketch();
         let curves = square(&mut s);
-        // A triangle beside it, 20 wide and 15 high (150 mm²), for three curves.
-        let corners = [[40, 0], [60, 0], [50, 15], [40, 0]];
+        // An equilateral triangle of side 20 beside it (100√3 mm²), for three curves.
+        let apex = 10.0 * 3.0f64.sqrt();
+        let corners = [json!([40, 0]), json!([60, 0]), json!([50.0, apex]), json!([40, 0])];
         let triangle: Vec<String> =
             corners.windows(2).map(|w| ids(&run(&mut s, "sketch.line", json!({"points": [w[0], w[1]]}))["created"]["curves"])[0].clone()).collect();
         run(&mut s, "surface.boundary", json!({"curves": curves, "crown": 0}));
@@ -405,7 +409,7 @@ mod tests {
                 assert!(lo[d].abs() < 1e-6 && (hi[d] - 20.0).abs() < 1e-6, "crown {crown}: the plan is {lo:?} … {hi:?}");
             }
             let (near, far) = if crown > 0.0 { (lo[2], hi[2]) } else { (-hi[2], -lo[2]) };
-            assert!(near > -1e-6 && far >= peak.abs() - 1e-6, "crown {crown}: z from {} to {}, the peak {peak}", lo[2], hi[2]);
+            assert!(near > -1e-6 && (far - peak.abs()).abs() <= 1e-4 * peak.abs(), "crown {crown}: z from {} to {}, the peak {peak}", lo[2], hi[2]);
             // Undo takes it away, redo and a reopen give it back as it was.
             run(&mut s, "edit.undo", json!({}));
             assert!(s.model.state().bodies.is_empty(), "undo left a body");
@@ -415,14 +419,17 @@ mod tests {
             assert_eq!(shape(&mut reopened), (area, [lo, hi], edges), "crown {crown}: reopened");
             run(&mut s, "edit.undo", json!({}));
         }
-        // Three curves: the triangle's patch rises too, on its three edges.
+        // Three curves: the triangle's patch rises too, on its three edges, to crown × 10.2√7 (the
+        // kernel test derives its size).
         run(&mut s, "surface.boundary", json!({"curves": triangle}));
         let (flat_area, _, flat_edges) = shape(&mut s);
-        assert!((flat_area - 150.0).abs() < 1e-6, "the flat triangle: {flat_area}");
+        assert!((flat_area - 100.0 * 3.0f64.sqrt()).abs() < 1e-6, "the flat triangle: {flat_area}");
         run(&mut s, "edit.undo", json!({}));
         run(&mut s, "surface.boundary", json!({"curves": triangle, "crown": 1}));
         let (area, [lo, hi], edges) = shape(&mut s);
-        assert!(area > 150.0 + 1.0 && hi[2] > 1.0 && lo[2] > -1e-6, "the crowned triangle: {area}, z {} … {}", lo[2], hi[2]);
+        let peak = 10.2 * 7.0f64.sqrt();
+        assert!(area > 100.0 * 3.0f64.sqrt() + 1.0, "the crowned triangle: {area}");
+        assert!(lo[2] > -1e-6 && (hi[2] - peak).abs() <= 1e-4 * peak, "the crowned triangle: z {} … {}, the peak {peak}", lo[2], hi[2]);
         assert!(same_edges(&edges, &flat_edges), "the triangle's edges moved: {edges:?} against {flat_edges:?}");
     }
 
