@@ -1262,6 +1262,29 @@ struct Anchor {
     hit: Point3,
 }
 
+/// Rejects two guide rails whose physical on-section anchor points (`hit + nudge`) coincide
+/// on any section.
+fn check_distinct_anchors(anchors: &[Vec<Anchor>], size: f64) -> Result<()> {
+    let two = anchors.len() == 2;
+    let same_point = 1e-12 * size.max(1e-9);
+    for (r, a) in anchors.iter().enumerate() {
+        for b in anchors.iter().skip(r + 1) {
+            for (p, q) in a.iter().zip(b) {
+                let on_p = p.hit + p.nudge;
+                let on_q = q.hit + q.nudge;
+                if on_p.distance(on_q) <= same_point {
+                    return Err(invalid(if two {
+                        "the two guide rails meet a section at the same point"
+                    } else {
+                        "the guide rails meet a section at the same point"
+                    }));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The loft's sections as plain curves and the construction of its stations.
 struct Loft<'a> {
     sections: Vec<Vec<(Plain, NurbCurve)>>,
@@ -1565,28 +1588,7 @@ impl<'a> Loft<'a> {
             }
             out.push(anchors);
         }
-        let two = out.len() == 2;
-        #[allow(clippy::cast_precision_loss)] // at most MAX_CURVES
-        let n_curves = self.sections.first().map_or(0, Vec::len) as f64;
-        for (r, a) in out.iter().enumerate() {
-            for b in out.iter().skip(r + 1) {
-                for (p, q) in a.iter().zip(b) {
-                    let raw = (p.g - q.g).abs();
-                    let gap = if self.opts.closed && n_curves > 0.0 {
-                        raw.min((n_curves - raw).abs())
-                    } else {
-                        raw
-                    };
-                    if gap <= 1e-12 {
-                        return Err(invalid(if two {
-                            "the two guide rails meet a section at the same point"
-                        } else {
-                            "the guide rails meet a section at the same point"
-                        }));
-                    }
-                }
-            }
-        }
+        check_distinct_anchors(&out, self.size)?;
         Ok(out)
     }
 
@@ -2628,7 +2630,12 @@ mod tests {
         assert!(loft.bounds[0] <= 1e-3, "{:?}", loft.bounds);
 
         // Non-monotonic planar section order must be rejected.
-        assert!(loft_rails(&mut k, &[s0, s2, s1], &[&rail], &opts).is_err());
+        let err = loft_rails(&mut k, &[s0, s2, s1], &[&rail], &opts).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("a guide rail turns back between sections"),
+            "unexpected error for non-monotonic planar order: {err}"
+        );
 
         // Two rails meeting at a closed section's seam (g = 0 vs g = n) must be rejected.
         let a0 = arc_curve(
@@ -2663,6 +2670,14 @@ mod tests {
             Point3::new(10.0, -1e-13, 0.0),
             Point3::new(10.0, -1e-13, 10.0),
         );
+        let (g_plus, _, _) =
+            closest_on_section(&k, &[&a0, &a1], None, Point3::new(10.0, 1e-13, 0.0)).unwrap();
+        let (g_minus, _, _) =
+            closest_on_section(&k, &[&a0, &a1], None, Point3::new(10.0, -1e-13, 0.0)).unwrap();
+        assert!(
+            g_plus < 0.5 && g_minus > 1.5,
+            "expected opposite sides of closed seam: g_plus={g_plus}, g_minus={g_minus}"
+        );
         let c0 = RailSection {
             origin: Point3::ZERO,
             normal: Vec3::Z,
@@ -2677,6 +2692,51 @@ mod tests {
             closed: true,
             ..RailLoftOptions::new(1e-3)
         };
-        assert!(loft_rails(&mut k, &[c0, c1], &[&r_plus, &r_minus], &closed_opts).is_err());
+        let err = loft_rails(&mut k, &[c0, c1], &[&r_plus, &r_minus], &closed_opts).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the two guide rails meet a section at the same point"),
+            "unexpected error for closed-seam duplicate rails: {err}"
+        );
+
+        // Directly verify check_distinct_anchors uses physical points instead of wire parameters:
+        // distinct physical points 10 mm apart with |g_a - g_b| = 1e-14 pass, while opposite-seam
+        // parameters (g = 0.0 vs g = 2.0) at 2e-13 physical separation are rejected.
+        let distinct = [
+            vec![Anchor {
+                g: 0.0,
+                nudge: Vec3::ZERO,
+                t: 0.0,
+                hit: Point3::new(0.0, 0.0, 0.0),
+            }],
+            vec![Anchor {
+                g: 1e-14,
+                nudge: Vec3::ZERO,
+                t: 0.0,
+                hit: Point3::new(10.0, 0.0, 0.0),
+            }],
+        ];
+        assert!(check_distinct_anchors(&distinct, 20.0).is_ok());
+
+        let seam_dup = [
+            vec![Anchor {
+                g: 0.0,
+                nudge: Vec3::ZERO,
+                t: 0.0,
+                hit: Point3::new(10.0, 1e-13, 0.0),
+            }],
+            vec![Anchor {
+                g: 2.0,
+                nudge: Vec3::ZERO,
+                t: 0.0,
+                hit: Point3::new(10.0, -1e-13, 0.0),
+            }],
+        ];
+        let err = check_distinct_anchors(&seam_dup, 20.0).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("the two guide rails meet a section at the same point"),
+            "unexpected error for seam duplicate anchors: {err}"
+        );
     }
 }

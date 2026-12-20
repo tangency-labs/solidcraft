@@ -1021,7 +1021,24 @@ pub(crate) fn rail_crossing_in(
     t: Vec3,
     bracket: (f64, f64),
 ) -> Result<(f64, Point3)> {
-    let RailPlaneRoots { roots, .. } = rail_plane_roots(rail, p, t)?;
+    let RailPlaneRoots { roots, ends } = rail_plane_roots(rail, p, t)?;
+    if roots.len() <= 1 {
+        return match roots.as_slice() {
+            [x] => {
+                let touches =
+                    ends.is_some_and(|(s, e)| (s > 0.0 && e > 0.0) || (s < 0.0 && e < 0.0));
+                if touches {
+                    return Err(invalid(
+                        "a guide rail touching a station's plane without crossing it",
+                    ));
+                }
+                Ok((*x, rail.evaluate_point(k, *x)?))
+            }
+            _ => Err(invalid(
+                "a guide rail that does not reach a station's plane: it must run the path's length",
+            )),
+        };
+    }
     let (lo, hi) = (bracket.0.min(bracket.1), bracket.0.max(bracket.1));
     let in_span: Vec<f64> = roots.into_iter().filter(|&x| lo <= x && x <= hi).collect();
     match in_span.as_slice() {
