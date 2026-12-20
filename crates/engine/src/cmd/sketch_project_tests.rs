@@ -88,7 +88,16 @@ fn sketch_on_another_parts_plane(paste: bool) {
     run(&mut s, "sketch.finish", json!({}));
     let root = if paste {
         run(&mut s, "timeline.copy", json!({"features":[profile]}));
-        run(&mut s, "timeline.paste", json!({"component":"root"}))["pasted"][0]["id"].as_u64().unwrap()
+        let copy = run(&mut s, "timeline.paste", json!({"component":"root"}))["pasted"][0]["id"].as_u64().unwrap();
+        // A deliberate translation still moves a copy off its plane and survives a further copy.
+        let shifted = run(&mut s, "timeline.paste", json!({"component":"root", "translate":[0,0,10]}))["pasted"][0]["id"].as_u64().unwrap();
+        run(&mut s, "timeline.copy", json!({"features":[shifted]}));
+        let repeated = run(&mut s, "timeline.paste", json!({"component":"root"}))["pasted"][0]["id"].as_u64().unwrap();
+        for id in [shifted, repeated] {
+            let z = s.model.state().sketch(id).unwrap().plane.origin.z;
+            assert!((z - 15.).abs() < 1e-6, "translated copy at z={z}");
+        }
+        copy
     } else {
         run(&mut s, "component.move_features", json!({"features":[profile], "component":"root"}));
         profile

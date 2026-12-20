@@ -265,7 +265,11 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // A copy in the root reads them live, like any root sketch. Only the border of a face
             // that was copied too is read from the copy (below).
             if comp == 0 {
-                release_external_plane(plane, |id| sketches.values().any(|&copy| copy == id));
+                // An explicit translation needs the saved placement. Copying within the root
+                // also keeps any translation an earlier paste gave the sketch.
+                if f.component != 0 && shift == solidcraft_doc::IDENTITY {
+                    release_external_plane(plane, |id| sketches.values().any(|&copy| copy == id));
+                }
                 solidcraft_doc::project::release_link_sketch_placements(sketch, &m, |link| {
                     link.auto_face && matches!(&link.source, solidcraft_sketch::LinkSource::Face { body, .. } if bodies.contains_key(body))
                 });
