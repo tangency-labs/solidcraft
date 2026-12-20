@@ -82,9 +82,18 @@ pub fn chain(body: &Body, at: &[Vec3]) -> Result<Chain> {
 /// The refusal of picked edges that do not run on from one another (#35276): which two picked
 /// edges (numbered from 1 in the order picked) stop short of each other, how far apart their ends
 /// are, and, when unpicked edges of the body join them across that gap, that picking those joins
-/// them.
+/// them. A left-over edge that meets the run at one of its corners is named as a fork instead.
 fn not_running_on(r: &Brep, chain: &Chain, ends: [u32; 2], rest: &[usize], picked: &[usize], numbered: impl Fn(usize) -> usize) -> String {
     const PLAIN: &str = "the picked edges do not run on from one another";
+    // A left-over edge that starts at a corner the run already passes through is a fork, not a
+    // gap: the nearest run end is then a whole edge away, and no edge between them is missing.
+    let on_run = |v: u32| chain.iter().any(|(e, _)| r.edges.get(*e).is_some_and(|x| x.vertices.contains(&v)));
+    if let Some(&fork) = rest.iter().find(|e| r.edges.get(**e).is_some_and(|x| x.vertices.iter().any(|v| on_run(*v)))) {
+        return format!(
+            "{PLAIN}: picked edge {} (numbered from 1 in the order picked) forks off at a corner where two of the others already meet",
+            numbered(fork)
+        );
+    }
     let Ok(Some(gap)) = solidcore_ops::pick::chain_gap(r, ends, rest, picked) else { return PLAIN.into() };
     let run_end = if gap.end == 0 { chain.first() } else { chain.last() };
     let Some(&(near, _)) = run_end else { return PLAIN.into() };

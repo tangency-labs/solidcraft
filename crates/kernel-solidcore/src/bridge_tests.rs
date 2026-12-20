@@ -541,3 +541,19 @@ fn picked_edges_that_stop_short_name_the_gap_and_the_edge_between() {
     assert!(e.to_string().contains("picked edges 1 and 3 (numbered from 1 in the order picked) end 0.019 mm apart"), "{e}");
     assert_eq!(chain(&block, &[left, tiny, right]).unwrap().len(), 3);
 }
+
+/// Three picked edges that meet at one corner of a cube fork there: two run on through the corner
+/// and the third starts at it. That is not a gap: no two of them end apart, and the refusal names
+/// the third pick, not a distance.
+#[test]
+fn a_picked_edge_starting_at_a_corner_the_others_pass_through_is_named_as_a_fork() {
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+    let pts = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)].map(|(x, y)| Vec2::new(x, y));
+    let cube = crate::extrude(&Plane::XY, &[Region2 { outer: Loop2::polygon(&pts), holes: vec![] }], 0.0, 10.0).unwrap().remove(0);
+    let (along_x, along_y, upright) = (Vec3::new(5.0, 0.0, 10.0), Vec3::new(0.0, 5.0, 10.0), Vec3::new(0.0, 0.0, 5.0));
+    let Err(e) = chain(&cube, &[along_x, along_y, upright]) else { panic!("three edges at one corner were chained") };
+    assert_eq!(
+        e.to_string(),
+        "invalid input: the picked edges do not run on from one another: picked edge 3 (numbered from 1 in the order picked) forks off at a corner where two of the others already meet"
+    );
+}

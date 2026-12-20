@@ -628,20 +628,27 @@ pub fn chain_gap(
             || crate::measure::point_distance(b, p)?.value <= distance)
     };
     // Fewest edges first: a breadth-first walk from the run's end over unpicked edges, through
-    // vertices inside the gap, to the left-over edge's vertex.
+    // vertices inside the gap, to the left-over edge's vertex. The unpicked edges at each vertex
+    // are listed once, so the walk reads each edge at most twice however many vertices the gap
+    // holds.
+    let picked: std::collections::BTreeSet<usize> = picked.iter().copied().collect();
+    let mut at_vertex: BTreeMap<u32, Vec<(usize, u32)>> = BTreeMap::new();
+    for (k, e) in record.edges.iter().enumerate() {
+        let [p, q] = e.vertices;
+        if p == q || picked.contains(&k) {
+            continue;
+        }
+        at_vertex.entry(p).or_default().push((k, q));
+        at_vertex.entry(q).or_default().push((k, p));
+    }
     let mut came: BTreeMap<u32, Option<(u32, usize)>> = BTreeMap::new();
     came.insert(from, None);
     let mut front = vec![from];
     while !front.is_empty() && !came.contains_key(&to) {
         let mut next = Vec::new();
         for &v in &front {
-            for (k, e) in record.edges.iter().enumerate() {
-                if picked.contains(&k) || !e.vertices.contains(&v) {
-                    continue;
-                }
-                let [p, q] = e.vertices;
-                let w = if p == v { q } else { p };
-                if w == v || came.contains_key(&w) || !inside(w)? {
+            for &(k, w) in at_vertex.get(&v).map_or(&[][..], Vec::as_slice) {
+                if came.contains_key(&w) || !inside(w)? {
                     continue;
                 }
                 came.insert(w, Some((v, k)));
