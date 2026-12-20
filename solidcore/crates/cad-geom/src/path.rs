@@ -801,4 +801,38 @@ mod tests {
             None
         );
     }
+
+    #[test]
+    fn path_span_arc_tangents_match_along_for_negative_angle() {
+        for angle in [
+            std::f64::consts::FRAC_PI_2,
+            -std::f64::consts::FRAC_PI_2,
+            -2.1,
+            2.1,
+        ] {
+            let arc = PathSpan::Arc {
+                a: Vec3::new(1.0, 0.0, 0.0),
+                center: Vec3::ZERO,
+                axis: Vec3::Z,
+                angle,
+            };
+            let (t0, t1) = arc.tangents().expect("arc tangents");
+            let (_, a0) = arc.along(0.0).expect("along(0.0)");
+            let (_, a1) = arc.along(1.0).expect("along(1.0)");
+            assert!(
+                len3(t0 - a0) < 1e-12,
+                "angle={angle}: start tangent {t0:?} != along(0) {a0:?}"
+            );
+            assert!(
+                len3(t1 - a1) < 1e-12,
+                "angle={angle}: end tangent {t1:?} != along(1) {a1:?}"
+            );
+            let rev = arc.reversed();
+            let (rt0, rt1) = rev.tangents().expect("reversed tangents");
+            assert!(
+                len3(rt0 + t1) < 1e-12 && len3(rt1 + t0) < 1e-12,
+                "angle={angle}: reversed tangents ({rt0:?}, {rt1:?}) must negate ({t0:?}, {t1:?})"
+            );
+        }
+    }
 }
