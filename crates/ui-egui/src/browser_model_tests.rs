@@ -1241,7 +1241,10 @@ fn a_pick_in_the_viewport_keeps_ancestors_closed_while_browser_select_unfolds_is
     assert_eq!(h.app.tree.reveal_occurrence.as_ref(), Some(&path), "the pick still reveals the placement");
     assert!(!super::is_open(&h.app, &outer_key, false), "the pick does not unfold the placement above");
     h.frames(2);
-    assert!(h.app.tree.reveal_occurrence.is_none(), "the revealed placement row was drawn and scrolled to");
+    // With the unfold off, the row is never drawn inside the closed placement ("a closed row
+    // never draws what is inside it"), so the reveal stays pending instead of being consumed
+    // by a draw-and-scroll.
+    assert_eq!(h.app.tree.reveal_occurrence.as_ref(), Some(&path), "the reveal stays pending while the placement stays closed");
 
     // Find in Browser for the same placement still opens the rows down to it.
     crate::browser::reveal_occurrence(&mut h.app, &path);
