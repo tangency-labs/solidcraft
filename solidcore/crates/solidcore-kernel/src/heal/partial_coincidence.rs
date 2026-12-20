@@ -2059,22 +2059,21 @@ fn has_edge_between(b: &Brep, va: VertexId, vb: VertexId) -> Result<bool> {
     Ok(false)
 }
 
-/// Moves `survivor` vertex to `new_point`, re-ends every incident neighbour edge in `neighbours`
-/// onto `new_point` (except `skip_edges`), merges `drop_vertex` (if `Some`) onto `survivor`, and
-/// updates curves & trims after verifying all re-ended curves are certified within tolerance.
-fn certify_and_reend_vertex_group(
+type ReendPlan = Vec<(EdgeId, Curve, FaceGaps)>;
+
+/// Compute all replacement curves without mutating topology or saving a rollback copy.
+fn plan_reend(
     k: &Kernel,
-    b: &mut Brep,
-    env: &mut NotifyEnv<'_>,
+    b: &Brep,
     v_keep: VertexId,
     v_drop: Option<VertexId>,
     new_point: Point3,
     skip_edges: &[EdgeId],
-) -> Result<bool> {
+) -> Result<Option<ReendPlan>> {
     let keep_pt = vertex::point(b, v_keep)?;
     let keep_tol = vertex::tolerance(b, v_keep)?;
     if !bounds::points(new_point, keep_pt).is_ok_and(|d| within(d, GAP_SHARE * keep_tol)) {
-        return Ok(false);
+        return Ok(None);
     }
     let keep_unmoved = new_point == keep_pt;
     let mut edges_to_update: Vec<EdgeId> = Vec::new();
@@ -2099,11 +2098,11 @@ fn certify_and_reend_vertex_group(
     for &n in &edges_to_update {
         let (s, t) = edge::start_end_vertices(b, n)?;
         if s == t || (is_target_v(s) && is_target_v(t)) {
-            return Ok(false);
+            return Ok(None);
         }
         let at_start = is_target_v(s);
         let Some(c) = re_ended_any(k, b, n, at_start, new_point)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let range = c.natural_interval();
         let (end_t, far_t, far_v) = if at_start {
@@ -2113,33 +2112,45 @@ fn certify_and_reend_vertex_group(
         };
         let near = match bounds::point_at_curve(new_point, &c, end_t) {
             Ok(d) if within(d, GAP_SHARE * keep_tol) => d,
-            _ => return Ok(false),
+            _ => return Ok(None),
         };
         let Some(fv) = far_v else {
-            return Ok(false);
+            return Ok(None);
         };
         let fv_tol = vertex::tolerance(b, fv)?;
         if !bounds::point_at_curve(vertex::point(b, fv)?, &c, far_t)
             .is_ok_and(|d| within(d, fv_tol))
         {
-            return Ok(false);
+            return Ok(None);
         }
         let n_tol = edge::tolerance(b, n)?;
         let n_faces = edge::faces(b, n, None)?;
         let Some(gaps) =
             face_gaps_for_curve(k, b, &n_faces, &c, [range.min(), range.max()], n_tol)?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         for &(_, g) in &gaps {
             let off = crate::geom::certified::next_up(g + near);
             if !within(off, GAP_SHARE * keep_tol) {
-                return Ok(false);
+                return Ok(None);
             }
         }
         plans.push((n, c, gaps));
     }
 
+    Ok(Some(plans))
+}
+
+fn apply_reend(
+    k: &Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    v_keep: VertexId,
+    v_drop: Option<VertexId>,
+    new_point: Point3,
+    plans: ReendPlan,
+) -> Result<()> {
     b.vertex_mut(v_keep)?.point = new_point;
     if let Some(vd) = v_drop {
         merge_vertex_into(b, env, v_keep, vd)?;
@@ -2152,7 +2163,7 @@ fn certify_and_reend_vertex_group(
         b.edge_mut(n)?.interval = nat;
         remake_trims_certified(k, b, n, &gaps)?;
     }
-    Ok(true)
+    Ok(())
 }
 
 fn eu_vertex(b: &Brep, eu: EdgeuseId) -> Result<Option<VertexId>> {
@@ -2224,19 +2235,14 @@ fn try_vertex_close_merge_and_fold(
     }
 
     for target_p in [p_mid, p_keep, p_drop] {
+        let plans = match plan_reend(k, b, v_keep, Some(v_drop), target_p, &[e_a, e_b]) {
+            Ok(Some(plans)) => plans,
+            Err(e) if e.is_cancelled() => return Err(e),
+            _ => continue,
+        };
         let mut bound_out = 0.0_f64;
         let ok = try_with_rollback_env(k, b, env, 0.0, 0.0, &watch, |k, b, env| {
-            if !certify_and_reend_vertex_group(
-                k,
-                b,
-                env,
-                v_keep,
-                Some(v_drop),
-                target_p,
-                &[e_a, e_b],
-            )? {
-                return Ok(false);
-            }
+            apply_reend(k, b, env, v_keep, Some(v_drop), target_p, plans)?;
             let Some(folded_bound) =
                 try_fold_equal_pair(k, b, env, face, loop_id, eu_a, eu_b, true)?
             else {
@@ -2332,16 +2338,32 @@ fn try_split_hairpin(
             if (snap_to.is_some() && !snap) || (snap_to.is_none() && tried_as_found) {
                 continue;
             }
+            let (reend, certified) = if let Some(p) = snap_to {
+                match plan_reend(k, b, v_mid, None, p, &[]) {
+                    Ok(Some(plans)) => (Some((p, plans)), None),
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    _ => continue,
+                }
+            } else {
+                match coincident_edges::certify_split_hairpin(k, b, face, &sides) {
+                    Ok(Some(plan)) => (None, Some(plan)),
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    _ => continue,
+                }
+            };
             let mut bound_out = 0.0_f64;
             let mut collapsed_bound_out: Option<f64> = None;
             let ok = try_with_rollback_env(k, b, env, long_tol, max_v_tol, &watch, |k, b, env| {
-                if let Some(p) = snap_to {
-                    if !certify_and_reend_vertex_group(k, b, env, v_mid, None, p, &[])? {
+                let plan = if let Some((p, plans)) = reend {
+                    apply_reend(k, b, env, v_mid, None, p, plans)?;
+                    let Some(plan) = coincident_edges::certify_split_hairpin(k, b, face, &sides)?
+                    else {
                         return Ok(false);
-                    }
-                }
-                let Some(plan) = coincident_edges::certify_split_hairpin(k, b, face, &sides)?
-                else {
+                    };
+                    plan
+                } else if let Some(plan) = certified {
+                    plan
+                } else {
                     return Ok(false);
                 };
                 let Ok(d) = coincident_edges::apply_split_hairpin(k, b, env, face, loop_id, plan)?
@@ -3012,6 +3034,24 @@ mod tests {
     use crate::nurbs::math::{CPoint, NOW};
     use crate::surface::plane::Plane;
     use crate::surface::surface::Surface;
+
+    #[test]
+    fn reend_planning_rejects_a_distant_target_before_an_edit() {
+        let mut k = Kernel::default();
+        let body =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 2.0, 3.0, 4.0)
+                .unwrap();
+        let v = body.vertex_list()[0];
+        let p = super::vertex::point(&body, v).unwrap();
+        let distant = p + Vec3::X;
+        assert!(super::plan_reend(&k, &body, v, None, distant, &[])
+            .unwrap()
+            .is_none());
+        let unchanged = super::plan_reend(&k, &body, v, None, p, &[])
+            .unwrap()
+            .unwrap();
+        assert!(unchanged.is_empty());
+    }
 
     fn cubic_through(pts: [[f64; 3]; 4]) -> Curve {
         let cpts: Vec<CPoint> = pts
