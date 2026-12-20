@@ -1,0 +1,1 @@
+offset: an open shell whose round leaves an inside round of 1e-4 on a part tens of metres across builds, where the round's surface was refused its Ruled extension and SMLib's import its cylinder (#30027)
