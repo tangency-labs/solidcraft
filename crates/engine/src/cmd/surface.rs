@@ -7367,10 +7367,11 @@ mod tests {
     /// and cut back at the target. It built this one (area 188.00818470584855), Tangent then
     /// being the boundary piece mirrored. Since #31971 Tangent runs off flat, so built here it is
     /// the flat run to x = -3 ([`as_flat_tangent_up_to_minus_3`]). Opened, the design is shown as
-    /// saved; its Offset results are rebuilt (the pending result versions), and the sheet is then
-    /// the flat run too.
+    /// saved; its Offset results are rebuilt (the pending result version
+    /// `offset-extend-up-to-starts-at-the-target`), the rebuild finds nothing that came out
+    /// differently and says nothing, and the sheet stays as 0.67.0 saved it.
     #[test]
-    fn a_tangent_extension_up_to_a_plane_saved_by_0_67_0_rebuilds_to_the_flat_run() {
+    fn a_tangent_extension_up_to_a_plane_saved_by_0_67_0_keeps_its_sheet() {
         let mut fresh = Session::default();
         short_quarter_cylinder(&mut fresh);
         let up_to = json!({"body": "Sheet", "edges": [[0, 10, 5]], "mode": "tangent", "up_to": {"origin": [-3, 0, 0], "normal": [1, 0, 0]}});
@@ -7382,8 +7383,9 @@ mod tests {
         run(&mut opened, "doc.open", json!({"path": path}));
         as_tangent_up_to_minus_3(&opened, "shown as 0.67.0 saved it");
         assert!(opened.recheck.is_some(), "0.67.0's Offset results are rebuilt");
-        opened.settle_recheck(true);
-        as_flat_tangent_up_to_minus_3(&opened, "rebuilt here");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{said}");
+        as_tangent_up_to_minus_3(&opened, "rebuilt here");
     }
 
     fn bbox(s: &Session, name: &str) -> solidcraft_geom::Aabb3 {
