@@ -1063,27 +1063,10 @@ fn past_outlines(sk: &Sketch, drawn: &[(&Profile, bool)], in_profile: &HashSet<&
             continue;
         }
         for seg in sk.segs(i) {
+            // Only the outline segments whose boxes meet this one's can run along it.
             let bounds = seg.bounds();
-            let mut covered: Vec<(f64, f64)> = outlines
-                .iter()
-                .filter(|(b, o)| b.overlaps(&bounds) && [o.start(), o.mid(), o.end()].iter().all(|p| seg.distance_to(*p) <= TOL))
-                .map(|(_, o)| {
-                    let (a, b) = (seg.closest_param(o.start()), seg.closest_param(o.end()));
-                    (a.min(b), a.max(b))
-                })
-                .collect();
-            covered.sort_by(|a, b| a.0.total_cmp(&b.0));
-            covered.push((1.0, 1.0));
-            let mut at = 0.0_f64;
-            for (from, to) in covered {
-                if from > at {
-                    let gap = seg.part(at, from);
-                    if gap.length() > TOL {
-                        past.push(gap);
-                    }
-                }
-                at = at.max(to);
-            }
+            let near: Vec<Seg2> = outlines.iter().filter(|(b, _)| b.overlaps(&bounds)).map(|(_, o)| *o).collect();
+            past.extend(seg.uncovered_by(&near, TOL));
         }
     }
     past
