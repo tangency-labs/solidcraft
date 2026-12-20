@@ -4,8 +4,9 @@ use super::CommandSpec;
 use crate::params::{bad, req_expr};
 use crate::schema::weld::{
     WeldCreateParams, WeldCreated, WeldDeleteParams, WeldDeleted, WeldDesignStandard, WeldDesignStandardParams, WeldEditParams, WeldEdited,
-    WeldExecutionClass, WeldExecutionClassParams, WeldSizeMeasured, WeldSizeUpToParams, WeldStatusEntry, WeldStatusKind, WeldStatusNote,
-    WeldStatusParams, WeldStatuses, WeldSymbolPlaceParams, WeldSymbolPlaced, WeldSymbolVisibility, WeldSymbolVisibilityParams,
+    WeldExecutionClass, WeldExecutionClassParams, WeldSequence, WeldSequenceParams, WeldSequenceStep, WeldSizeMeasured, WeldSizeUpToParams,
+    WeldStatusEntry, WeldStatusKind, WeldStatusNote, WeldStatusParams, WeldStatuses, WeldSymbolPlaceParams, WeldSymbolPlaced, WeldSymbolVisibility,
+    WeldSymbolVisibilityParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -18,6 +19,7 @@ const DELETE: TypedContract<WeldDeleteParams> = TypedContract::new();
 const EDIT: TypedContract<WeldEditParams> = TypedContract::new();
 const STANDARD: TypedContract<WeldDesignStandardParams> = TypedContract::new();
 const EXECUTION_CLASS: TypedContract<WeldExecutionClassParams> = TypedContract::new();
+const SEQUENCE: TypedContract<WeldSequenceParams> = TypedContract::new();
 const SIZE_UP_TO: TypedContract<WeldSizeUpToParams> = TypedContract::new();
 const STATUS: TypedContract<WeldStatusParams> = TypedContract::new();
 const SYMBOL_PLACE: TypedContract<WeldSymbolPlaceParams> = TypedContract::new();
@@ -37,6 +39,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("weld.standard", "Weld Standard", crate::checked!("weld.standard", standard))
         .icon("weld").contract(&STANDARD).output(output_schema_for::<WeldDesignStandard>)
         .params("standard?: iso2553_2019_a|iso2553_2019_b|aws_a2_4_2020, sets the design's weld symbol standard: every weld's symbol_standard is rewritten to it in one undo step, under AWS a fillet sized by its throat a taking the equal leg z = a·√2 (refused, naming the weld, when one has no symbol under it), a new weld takes it when it names none and is refused when it names another; clear?: true removes it, only in a design with no welds; neither: reads it → standard (null when none)"),
+    CommandSpec::new("weld.sequence", "Weld Sequence", crate::checked!("weld.sequence", sequence))
+        .icon("weld").contract(&SEQUENCE).output(output_schema_for::<WeldSequence>)
+        .params("order?: weld identities, each once, first made first: the design's weld sequence (welds left out have no place in it; [] or clear: true removes it); neither: reads it → sequence: [{step, id, weld}] in order"),
     CommandSpec::new("weld.size_up_to", "Size Up To", crate::checked!("weld.size_up_to", size_up_to))
         .icon("weld").noundo().read_only().contract(&SIZE_UP_TO).output(output_schema_for::<WeldSizeMeasured>)
         .params("weld: weld.create's parameters (its line picks name the joint; its sizes are not read); size: z|a|z1|z2 (fillet); target: an edge, face or fixed point (a vertex) pick → value_mm, measured once, nothing saved"),
@@ -311,6 +316,10 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let params: WeldDeleteParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let index = s.doc.welds.iter().position(|w| w.id == params.id).ok_or_else(|| bad(CMD, "weld graphic does not exist"))?;
     let record = s.doc_mut().welds.remove(index);
+    // A deleted weld leaves the sequence; the welds after it move up a step.
+    if s.doc.weld_sequence.contains(&record.id) {
+        s.doc_mut().weld_sequence.retain(|id| *id != record.id);
+    }
     // The deleted weld's id leaves the hidden list, as a deleted joint's does.
     s.visibility.hidden_weld_symbols.retain(|h| *h != record.id);
     serde_json::to_value(WeldDeleted { deleted: record.id, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
@@ -397,6 +406,40 @@ fn no_form_under(welds: &[solidcraft_doc::weld::WeldRecord], name: &str) -> Opti
             format!("{label} has no symbol under {name} ({why}): give it a size that standard draws, then switch")
         })
     })
+}
+/// The design's weld sequence (#24180 W55): set, cleared or read. Setting the order it already has
+/// changes nothing (no undo step).
+fn sequence(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "weld.sequence";
+    let params: WeldSequenceParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let order = match (params.order, params.clear.unwrap_or(false)) {
+        (Some(_), true) => return Err(bad(CMD, "give order or clear, not both")),
+        (Some(order), false) => {
+            let mut seen = std::collections::BTreeSet::new();
+            for id in &order {
+                if !s.doc.welds.iter().any(|w| w.id == *id) {
+                    return Err(bad(CMD, format!("weld {id} does not exist")));
+                }
+                if !seen.insert(*id) {
+                    return Err(bad(CMD, format!("weld {id} is in the order twice")));
+                }
+            }
+            order
+        }
+        (None, true) => Vec::new(),
+        (None, false) => s.doc.weld_sequence.clone(),
+    };
+    if s.doc.weld_sequence != order {
+        s.doc_mut().weld_sequence.clone_from(&order);
+    }
+    // A saved id whose weld is gone (an older file) is skipped, not shown.
+    let sequence = order
+        .iter()
+        .filter_map(|id| s.doc.welds.iter().find(|w| w.id == *id))
+        .zip(1u32..)
+        .map(|(w, step)| WeldSequenceStep { step, id: w.id, weld: w.name() })
+        .collect();
+    serde_json::to_value(WeldSequence { sequence, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }
 /// The manufacturing data fields [`edit`] sets or clears on several welds at once.
 const EDITABLE: &[&str] = &["process", "position", "quality", "wps", "filler", "tail_text", "ndt"];
