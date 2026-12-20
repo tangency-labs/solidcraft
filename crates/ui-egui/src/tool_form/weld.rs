@@ -6,7 +6,6 @@ use cad_geom::det::DetMath;
 use egui::{FontId, Rect, RichText, Sense, TextFormat, Ui, pos2, vec2};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::form::weld::SizeSection;
-use solidcraft_ui_text::tr_by_id as tr;
 
 /// A row's label: what the value is in words, then (for a size) the letter the sketch shows.
 fn row_label(ui: &Ui, t: &Tokens, words: &str, letter: Option<&str>, width: f32) -> std::sync::Arc<egui::Galley> {
@@ -19,7 +18,7 @@ fn row_label(ui: &Ui, t: &Tokens, words: &str, letter: Option<&str>, width: f32)
     );
     if let Some(letter) = letter {
         job.append(
-            tr(&format!("ui.weld.dim.{letter}")),
+            solidcraft_ui_text::tr_by_id(&format!("ui.weld.dim.{letter}")),
             t.space_4,
             TextFormat { font_id: FontId::monospace(t.font_label), color: t.form_ink, italics: true, ..Default::default() },
         );
@@ -43,8 +42,12 @@ pub(super) fn size(ui: &mut Ui, section: SizeSection<'_>) {
     let box_width = (t.form_label_width + t.space_24).min(width * 0.4);
     let label_width = (width - box_width - unit_width - 2.0 * t.space_6).max(0.0);
     let labels: Vec<_> = rows.iter().map(|row| row_label(ui, t, row.label, row.letter, label_width)).collect();
-    let hints: Vec<_> =
-        rows.iter().map(|row| row.hint.map(|id| ui.painter().layout(tr(id).into(), FontId::proportional(t.font_body), t.form_dim, width))).collect();
+    let hints: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            row.hint.map(|id| ui.painter().layout(solidcraft_ui_text::tr_by_id(id).into(), FontId::proportional(t.font_body), t.form_dim, width))
+        })
+        .collect();
     let row_gap = t.space_6;
     let figure_gap = if sketched && !rows.is_empty() { t.space_8 } else { 0.0 };
     // (where the row starts, its height, the height of its first line) for every row, before
