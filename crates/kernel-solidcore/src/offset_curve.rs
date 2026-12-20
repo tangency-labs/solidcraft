@@ -137,9 +137,10 @@ impl Region<'_> {
         ) {
             Ok(o) => Ok((o.curve, o.deviation)),
             Err(e) if leaves_surface(&e) || crate::body::ops_stopped(&e) => Err(e),
-            // a straight distance the faces do not reach is refused, not tried again on the
-            // source's face alone (where its geodesic would only leave the face)
-            Err(e) if self.measure == OffsetMeasure::Straight && e.to_string().contains(OUT_OF_REACH) => Err(e),
+            // measured straight, a station that fails across the faces (one the distance does not
+            // reach, or one the polish does not settle) is refused, not tried again on the
+            // source's face alone, where its geodesic would only leave the face or hide the failure
+            Err(e) if self.measure == OffsetMeasure::Straight => Err(e),
             Err(_) => self.alone(s, range, distance, probe.unwrap_or(tolerance)),
         }
     }
@@ -396,10 +397,6 @@ pub(crate) fn run_ends(pieces: &[[Vec3; 2]], tol: f64) -> Vec<Vec3> {
 fn leaves_surface(e: &solidcore_ops::Error) -> bool {
     e.to_string().contains("leaves the surface")
 }
-
-/// What the kernel's straight measure says when the face does not reach the distance from the
-/// source (`solidcore::curve::straight_offset`).
-const OUT_OF_REACH: &str = "finds no point that far in a straight line";
 
 /// Whether a source's refusal `e` leaves it out of the offset (the chain stops before it) rather
 /// than refusing the offset: only for a piece of an edge's tangent chain other than the edge
