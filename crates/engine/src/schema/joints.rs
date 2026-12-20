@@ -3114,10 +3114,11 @@ pub struct ReachParams {
     /// Default: false.
     #[serde(default)]
     pub continuous: Option<bool>,
-    /// With contact sets on, a frame of a drag: the most positions the step's contact drives check,
-    /// all of them together. Where they would check more, it stops at the last position checked clear,
-    /// once a drive has one past where it started (`stopped_by_budget` {budget: `frame`}), and the next
-    /// frame goes on from there. Default: no limit.
+    /// With contact sets on, a frame of a drag: the most positions the step's contact drives sample
+    /// along the way, all of them together; the check where each drive starts and closing in on a
+    /// contact found come on top. Where they would sample more, it stops at the last position checked
+    /// clear, once a drive has one past where it started (`stopped_by_budget` {budget: `frame`}), and
+    /// the next frame goes on from there. Default: no limit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(range(min = 1))]
     pub frame_checks: Option<u64>,
