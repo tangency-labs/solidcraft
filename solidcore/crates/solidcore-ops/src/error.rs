@@ -3940,7 +3940,11 @@ mod chamfer_angle_message_tests {
         // the bound is cut on the exact value: just below a six-decimal boundary it stays below
         for (moved, at, below) in [
             ([15.123_456_7, 15.123_456_8], "15.123457", "15.123456"),
-            ([15.123_455_999_5, 15.123_455_999_6], "15.123456", "15.123455"),
+            (
+                [15.123_455_999_5, 15.123_455_999_6],
+                "15.123456",
+                "15.123455",
+            ),
         ] {
             let w = words(20.5, moved);
             assert!(

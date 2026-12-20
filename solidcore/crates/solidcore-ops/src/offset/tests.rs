@@ -19113,8 +19113,11 @@ fn transform_face_names_the_edge_that_closes_and_where() {
     let words = refused.to_string();
     // the low end is within 20 * 1e-9 below 15, so rounded down it reads 14.999999 or 15
     assert!(
-        words.contains("closes when the move reaches 15 mm of its 20 mm (a move below 14.999999 mm keeps it)")
-            || words.contains("closes when the move reaches 15 mm of its 20 mm (a move below 15 mm keeps it)"),
+        words.contains(
+            "closes when the move reaches 15 mm of its 20 mm (a move below 14.999999 mm keeps it)"
+        ) || words.contains(
+            "closes when the move reaches 15 mm of its 20 mm (a move below 15 mm keeps it)"
+        ),
         "{words}"
     );
 }
@@ -19146,7 +19149,11 @@ fn a_read_after_a_refused_move_keeps_the_move_s_failure() {
     )
     .expect_err("the top moved past the bottom");
     let refused = session::failed_so_far();
-    assert_eq!(refused.0.map(|c| c.call), Some("TransformFace"), "{refused:?}");
+    assert_eq!(
+        refused.0.map(|c| c.call),
+        Some("TransformFace"),
+        "{refused:?}"
+    );
     let read = super::keeping_failure(|| offset_faces(&b, &o, &[top], -20.0).ok());
     assert!(read.is_none());
     assert_eq!(session::failed_so_far(), refused);
