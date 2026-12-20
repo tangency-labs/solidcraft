@@ -1,1 +1,0 @@
-blend: a round or chamfer on a face with a boss whose wall is a small face on a plane with a far larger stored UV domain (a foot chamfer ending at a rounded upright edge) builds where it was refused with status 1001 for finding no point inside that wall (solidcore#3741)
