@@ -6140,6 +6140,24 @@ fn the_placed_once_note_follows_the_active_components_frame() {
     assert!(!crate::dialogs::placements_are_placed_once(&h.app.session, &first_only), "a part's first placement is sent by name");
 }
 
+/// #35218: the Pattern window does not say a placement inside a subassembly's first placement is
+/// placed once, as the engine now keeps a pattern of it; in the subassembly's second placement it
+/// still is.
+#[test]
+fn the_placed_once_note_is_not_shown_for_a_placement_in_a_subassembly() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let outer = h.app.run("component.create", json!({"name": "Outer"})).unwrap()["occurrence"].as_u64().unwrap();
+    let inner = h.app.run("component.create", json!({"name": "Inner"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "InnerBody"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let nested = [Sel::Occurrence { path: vec![outer, inner] }];
+    assert!(!crate::dialogs::placements_are_placed_once(&h.app.session, &nested), "a pattern of it is kept");
+    let again = h.app.run("occurrence.copy", json!({"component": "Outer", "translate": [0, 50, 0]})).unwrap()["occurrence"].as_u64().unwrap();
+    let in_second = [Sel::Occurrence { path: vec![again, inner] }];
+    assert!(crate::dialogs::placements_are_placed_once(&h.app.session, &in_second), "in the second placement it is placed once");
+}
+
 /// Editing a body pattern can switch it to a component: OK redefines the same feature, without
 /// the body copies' options (#22942).
 #[test]

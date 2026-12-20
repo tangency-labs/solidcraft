@@ -490,7 +490,7 @@
     "parts_library.sort_name_ascending": "Ad A–Z",
     "parts_library.sort_name_descending": "Ad Z–A",
     "pattern.alignment": "Hizalama",
-    "pattern.components_placed_once": "Bu yerleşimler bir kez yerleştirilir ve zaman çizelgesinde tutulmaz. Yalnızca herhangi bir alt montajın dışındaki ve başka bir desenin oluşturmadığı yerleşimler, sonradan düzenlenebilen bir desen verir. Taşınmış veya döndürülmüş bir bileşen etkinken, bir bileşenin ilk yerleşimi dışındaki seçili yerleşimler her zaman bir kez yerleştirilir.",
+    "pattern.components_placed_once": "Bu yerleşimler bir kez yerleştirilir ve zaman çizelgesinde tutulmaz. Yalnızca herhangi bir alt montajın dışındaki veya tümü tek bir alt montajın ilk yerleşiminin içindeki ve başka bir desenin oluşturmadığı yerleşimler, sonradan düzenlenebilen bir desen verir. Taşınmış veya döndürülmüş bir bileşen etkinken, bir bileşenin ilk yerleşimi dışındaki seçili yerleşimler her zaman bir kez yerleştirilir.",
     "plugin_data.not_loaded": "{count} eklenti dosyası yüklenmedi (ilki: {file}: {reason}). Değişikliklerinizi korumak için Farklı Kaydet'i kullanın; özgün dosyanın üzerine yazılmayacak.",
     "plugin_error.fuel_fixed_budget": "Bu eklentinin dinleyicisi veya çalışma alanı kancası girişinin yakıtının tamamı olan {allowed} yakıtı kullanıldı. Bu girişlerin sabit bir bütçesi vardır, hiçbir ayar yükseltmez. Girişin daha az iş yapması için eklenti yazarına sorun.",
     "plugin_import.failed_title": "İçe aktarma başarısız",

@@ -175,6 +175,7 @@ pub(crate) use features::find_sketch;
 pub use features::head_counterbore;
 pub use features::head_countersink;
 pub use features::joinable_body;
+pub use features::root_placements;
 pub(crate) use features::loft_centerline_curves;
 pub(crate) use features::loft_connectors_form;
 pub(crate) use features::loft_face_form;

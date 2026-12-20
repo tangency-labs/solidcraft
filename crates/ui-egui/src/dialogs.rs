@@ -5311,8 +5311,8 @@ fn object_type_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, s: &Sess
     if d.editing.is_none() && !mirror && ty == 0 {
         crate::pattern_components::offer_row(d, host, s);
     }
-    // Placements in a subassembly, or placed by another pattern, are placed once, with no
-    // timeline feature; so are any but components' first placements (sent by component) when a
+    // Placements in a subassembly's other placements, in two components, or placed by another
+    // pattern, are placed once, with no timeline feature; so are any but components' first placements (sent by component) when a
     // component placed moved or turned is active. Two placements of one component give one (#34451).
     if components
         && !mirror
@@ -12781,29 +12781,16 @@ pub(crate) fn placements_are_placed_once(s: &Session, objects: &[Sel]) -> bool {
 }
 
 /// Whether a new pattern of the picked objects, sent as placements, is kept as a timeline feature,
-/// as the engine's `root_placements` decides: every pick is a placement at the root, none a copy a
-/// pattern places, and no component placed moved or turned is active. Two placements of one
-/// component are, and so is a component's later placement.
+/// as the engine's `root_placements` decides: every pick is a placement at the root, or all are in
+/// one subassembly's first placement (#35218), none a copy a pattern places, and no component
+/// placed moved or turned is active. Two placements of one component are, and so is a component's
+/// later placement.
 fn placements_are_kept_as_a_pattern(s: &Session, objects: &[Sel]) -> bool {
     if s.active_component != 0 && !solidcraft_engine::doc::is_identity(&s.active_component_frame()) {
         return false;
     }
-    let copies: std::collections::HashSet<u64> = s
-        .doc
-        .features
-        .iter()
-        .filter_map(|f| match &f.kind {
-            FeatureKind::Pattern { occurrences, .. } => Some(occurrences.iter().copied()),
-            _ => None,
-        })
-        .flatten()
-        .collect();
-    !objects.is_empty()
-        && objects.iter().all(|x| {
-            let Sel::Occurrence { path } = x else { return false };
-            let [id] = path.as_slice() else { return false };
-            s.doc.occurrences.iter().any(|o| o.id == *id && o.parent == 0) && !copies.contains(id)
-        })
+    let paths: Option<Vec<Vec<u64>>> = objects.iter().map(|x| if let Sel::Occurrence { path } = x { Some(path.clone()) } else { None }).collect();
+    paths.is_some_and(|paths| solidcraft_engine::cmd::root_placements(&s.doc, &paths).is_some())
 }
 
 fn pattern_reference_params(app: &SolveApp, d: &Dialog, p: &mut Value, direction: usize, count: &str) -> Result<bool, String> {
