@@ -1,1 +1,0 @@
-exchange: a perspective-projected curve's derivatives are the projected curve's, so a perspective intersection's Newton steps read the right slopes (#34008)

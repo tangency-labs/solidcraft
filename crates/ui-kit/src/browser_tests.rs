@@ -3,6 +3,8 @@
 //! app does.
 use super::*;
 use crate::menu::Item;
+use crate::test_support::{context, each_shape, raw_frame};
+use crate::{Status, StatusTip};
 use egui::{Event as Input, Modifiers, PointerButton, RawInput};
 use serde_json::json;
 use std::cell::{Cell, RefCell};
@@ -1154,5 +1156,67 @@ fn a_badge_after_a_cut_off_name_stays_clear_of_the_count() {
         assert_eq!(name.0, cut, "{label}: the name is cut off only when it does not fit");
         assert!(badge.left() >= name.1.right(), "{label}: badge {badge:?} overlaps the name {:?}", name.1);
         assert!(badge.right() <= count.left(), "{label}: badge {badge:?} overlaps the count {count:?}");
+    }
+}
+
+/// A short name beside a longer secondary text ("Mount   Bracket left:1 – Bracket right:1") shows it
+/// whole when the row has room for both; a long name still keeps most of the row, and the
+/// secondary text is then cut to its share.
+#[test]
+fn a_short_name_leaves_its_room_to_the_secondary_text() {
+    let ctx = egui::Context::default();
+    let secondary = "Bracket left:1 – Bracket right:1";
+    for (label, whole) in [("Mount", true), ("A very long joint name that needs the row", false)] {
+        let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(600.0, 100.0))), ..Default::default() };
+        let out = crate::test_support::raw_frame(&ctx, input, |ui| {
+            ui.set_width(300.0);
+            tree_row(ui, ui.scope_id().with(label), &Row { label, name: true, secondary, eye: Some(true), ..Default::default() });
+        });
+        let elided = out
+            .shapes
+            .iter()
+            .find_map(|clipped| match &clipped.shape {
+                egui::Shape::Text(text) if text.galley.text().starts_with("Bracket") => Some(text.galley.elided),
+                _ => None,
+            })
+            .expect("the secondary text is drawn");
+        assert_eq!(!elided, whole, "{label}: the secondary text is whole only when the name leaves room for it");
+    }
+}
+
+/// #31170: a row with both a warning and a hidden folder says both in its tooltip.
+#[test]
+fn a_rows_status_tooltip_keeps_the_note_about_its_hidden_folder() {
+    let hovered = |tail: &str, eye_note: Option<&str>| {
+        let ctx = context();
+        ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+        let status = StatusTip { head: "Base".into(), warning: Some("A face was refused".into()), tail: tail.into(), ..Default::default() };
+        let mut at = egui::Pos2::ZERO;
+        let mut texts = Vec::new();
+        for frame in 0..8 {
+            let events = if frame == 0 { vec![] } else { vec![egui::Event::PointerMoved(at)] };
+            let output = raw_frame(&ctx, egui::RawInput { events, ..Default::default() }, |ui| {
+                let row =
+                    Row { label: "Base", eye: Some(true), eye_note, status: Some(Status::Warning), status_tip: Some(&status), ..Default::default() };
+                at = tree_row(ui, ui.scope_id().with("row"), &row).rect.unwrap().center();
+            });
+            texts.clear();
+            for clipped in &output.shapes {
+                each_shape(&clipped.shape, &mut |shape| {
+                    if let egui::Shape::Text(text) = shape {
+                        texts.push(text.galley.text().to_string());
+                    }
+                });
+            }
+        }
+        texts.join("\n")
+    };
+    for tail in ["", "Open the report"] {
+        let plain = hovered(tail, None);
+        assert!(plain.contains("A face was refused") && plain.contains(tail) && !plain.contains("Hidden by"), "{plain}");
+        let noted = hovered(tail, Some("Hidden by the folder Bodies."));
+        for part in ["A face was refused", tail, "Hidden by the folder Bodies."] {
+            assert!(noted.contains(part), "{part}: {noted}");
+        }
     }
 }

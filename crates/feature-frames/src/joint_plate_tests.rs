@@ -4,7 +4,7 @@ use super::*;
 
 fn m(deg: f64, through: bool, start: f64, reach: f64) -> Member {
     let a = deg.to_radians();
-    Member { dir: Vec2::new(det::cos(a), det::sin(a)), side: 0.0, width: 100.0, flat: 80.0, through, start, reach }
+    Member { dir: Vec2::new(det::cos(a), det::sin(a)), side: 0.0, width: 100.0, flat: 80.0, through, start, ends: None, reach }
 }
 
 const STRAIGHT: OutlineSpec = OutlineSpec { edges: Edges::Straight, setback: 0.0, cutback: 0.0 };
@@ -809,14 +809,24 @@ fn crossing_chords_split_into_two() {
 }
 
 #[test]
-fn equal_gaps_dont_clip_each_other() {
+fn equal_gaps_go_to_the_lower_member() {
     let ms = t(260.0);
     let o = outline(&ms, &STRAIGHT).unwrap();
-    let ps = packer_region(&ms, 1, &[10.0, 10.0], &o.boundary).unwrap();
+    // The chord keeps its whole band.
+    let ps = packer_region(&ms, 0, &[10.0, 10.0], &o.boundary).unwrap();
     assert_eq!(ps.len(), 1, "{ps:?}");
-    let want = contact_area(&ms, 1, &o.boundary).unwrap();
+    let want = contact_area(&ms, 0, &o.boundary).unwrap();
     let s = area(&ps[0]);
     assert!((s - want).abs() < 1e-3, "{s} vs {want}");
+    // The branch loses the 100 x 50 of its band on the chord.
+    let ps = packer_region(&ms, 1, &[10.0, 10.0], &o.boundary).unwrap();
+    assert_eq!(ps.len(), 1, "{ps:?}");
+    let want = contact_area(&ms, 1, &o.boundary).unwrap() - 5000.0;
+    let s = area(&ps[0]);
+    assert!((s - want).abs() < 1e-3, "{s} vs {want}");
+    for (_, y) in corners(&ps[0]) {
+        assert!(y >= 50.0 - 1e-9, "{ps:?}");
+    }
 }
 
 #[test]
@@ -834,6 +844,124 @@ fn gaps_must_match_members() {
         assert!(packer_region(&ms, 1, gaps, &o.boundary).is_err(), "{gaps:?}");
     }
     assert!(packer_region(&ms, 2, &[0.0, 10.0], &o.boundary).is_err());
+}
+
+#[test]
+fn plate_region_has_a_hole_per_hole() {
+    let ms = k();
+    let o = outline(&ms, &STRAIGHT).unwrap();
+    let hs = holes(&ms, &o.boundary, &HOLES).unwrap();
+    assert_eq!(hs.len(), 12);
+    let r = plate_region(&o.boundary, &hs, 22.0).unwrap();
+    assert_eq!(r.outer, o.boundary);
+    assert_eq!(r.holes.len(), 12);
+    for (l, h) in r.holes.iter().zip(&hs) {
+        match l.segs[..] {
+            [Seg2::Arc { center, radius, sweep, .. }] => {
+                assert_eq!(center, h.at);
+                assert!((radius - 11.0).abs() < 1e-12, "{l:?}");
+                assert!((sweep + TAU).abs() < 1e-12, "{l:?}");
+            }
+            _ => panic!("{l:?}"),
+        }
+    }
+    assert_eq!(hole_loops(&hs, 22.0).unwrap(), r.holes);
+    let s = r.outer.signed_area() + r.holes.iter().map(|h| h.signed_area()).sum::<f64>();
+    let want = 103792.8066 - 12.0 * PI * 11.0 * 11.0;
+    assert!((s - want).abs() < 1e-3, "{s} vs {want}");
+}
+
+/// A hole at `(x, y)` on member 0.
+fn hole_at(x: f64, y: f64) -> Hole {
+    Hole { at: Vec2::new(x, y), member: 0, along: x, across: y }
+}
+
+/// The reason `plate_region` refuses `holes` on `boundary` with, at d0 22.
+fn region_refusal(boundary: &Loop2, holes: &[Hole]) -> &'static str {
+    match plate_region(boundary, holes, 22.0) {
+        Err(Refused { reason, .. }) => reason,
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_hole_off_the_edge_is_refused() {
+    let o = outline(&k(), &STRAIGHT).unwrap();
+    let edge = "edge distance must be more than half the hole";
+    // 10 mm from the bottom edge, under the 11 mm radius.
+    assert_eq!(region_refusal(&o.boundary, &[hole_at(0.0, -40.0)]), edge);
+    // Exactly the radius from it: the circle touches the edge.
+    assert_eq!(region_refusal(&o.boundary, &[hole_at(0.0, -39.0)]), edge);
+    assert_eq!(region_refusal(&o.boundary, &[hole_at(0.0, -100.0)]), "a hole centre outside the plate");
+    assert_eq!(region_refusal(&o.boundary.reversed(), &[]), "the plate outline must run counter-clockwise");
+}
+
+#[test]
+fn an_outline_whose_area_overflows_is_refused() {
+    // Finite corners whose area overflows to a NaN: refused, not taken as a plate.
+    let c = 1e308;
+    let corners = [Point2::new(-c, -c), Point2::new(c, -c), Point2::new(c, c), Point2::new(-c, c)];
+    let square = Loop2 { segs: corners.iter().zip(corners.iter().cycle().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }).collect() };
+    assert!(square.signed_area().is_nan());
+    assert_eq!(region_refusal(&square, &[]), "the plate outline must run counter-clockwise");
+}
+
+/// A member laid along x, its body running `along`.
+fn laid_along(through: bool, along: (f64, f64)) -> Laid {
+    let member = Member { dir: Vec2::new(1.0, 0.0), side: 0.0, width: 100.0, flat: 80.0, through, start: along.0, ends: None, reach: 260.0 };
+    Laid { member, along, top: 0.0, bottom: -100.0 }
+}
+
+#[test]
+fn a_packer_piece_stops_where_its_member_does() {
+    let corners = [Point2::new(-300.0, -50.0), Point2::new(300.0, -50.0), Point2::new(300.0, 50.0), Point2::new(-300.0, 50.0)];
+    let band = Loop2 { segs: corners.iter().zip(corners.iter().cycle().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }).collect() };
+    let span = |l: &Loop2| {
+        let xs: Vec<f64> = l
+            .segs
+            .iter()
+            .flat_map(|s| match *s {
+                Seg2::Line { a, b } => [a.x, b.x],
+                _ => panic!("{s:?}"),
+            })
+            .collect();
+        (xs.iter().copied().fold(f64::INFINITY, f64::min), xs.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+    };
+    // A branch whose body ends at 170: cut there. A through member ending either way: cut both.
+    let piece = trim_packer(&band, &laid_along(false, (50.0, 170.0))).unwrap().unwrap();
+    let (lo, hi) = span(&piece);
+    assert!((lo + 300.0).abs() < 1e-9 && (hi - 170.0).abs() < 1e-9, "{piece:?}");
+    let piece = trim_packer(&band, &laid_along(true, (-120.0, 170.0))).unwrap().unwrap();
+    let (lo, hi) = span(&piece);
+    assert!((lo + 120.0).abs() < 1e-9 && (hi - 170.0).abs() < 1e-9, "{piece:?}");
+    assert_eq!(trim_packer(&band, &laid_along(false, (400.0, 500.0))).unwrap().map(|p| span(&p)), Some((-300.0, 300.0)));
+    assert_eq!(trim_packer(&band, &laid_along(true, (400.0, 500.0))).unwrap(), None);
+    // Two lobes meeting at a point: not one simple loop, so refused rather than extruded.
+    let pts = [(0.0, 0.0), (-100.0, 50.0), (-100.0, -50.0), (0.0, 0.0), (100.0, -50.0), (100.0, 50.0)].map(|(x, y)| Point2::new(x, y));
+    let lobes = Loop2 { segs: pts.iter().zip(pts.iter().cycle().skip(1)).map(|(&a, &b)| Seg2::Line { a, b }).collect() };
+    let e = trim_packer(&lobes, &laid_along(true, (-1000.0, 1000.0))).unwrap_err();
+    assert_eq!(e.reason, "not supported yet: a packer in two parts");
+}
+
+#[test]
+fn holes_that_touch_or_overlap_are_refused() {
+    let ms = k();
+    let o = outline(&ms, &STRAIGHT).unwrap();
+    let touching = HoleSpec { pitch: 22.0, ..HOLES };
+    let overlapping = HoleSpec { lines: Lines::Two { gauge: 10.0, staggered: false }, ..HOLES };
+    for spec in [touching, overlapping] {
+        let hs = holes(&ms, &o.boundary, &spec).unwrap();
+        assert_eq!(region_refusal(&o.boundary, &hs), "holes that overlap or touch", "{spec:?}");
+    }
+}
+
+#[test]
+fn hole_numbers_past_1e6_are_refused() {
+    let hs = [hole_at(0.0, 0.0)];
+    assert!(hole_loops(&hs, 1e300).is_err());
+    assert!(hole_loops(&[hole_at(1e7, 0.0)], 22.0).is_err());
+    assert!(hole_loops(&[hole_at(0.0, -1e7)], 22.0).is_err());
+    assert!(hole_loops(&hs, 22.0).is_ok());
 }
 
 #[test]
@@ -1054,4 +1182,168 @@ fn edge_runs_wrap_past_the_loop_start() {
     assert!((run.length - want).abs() < 1e-3, "{} vs {want}", run.length);
     // The 100 x 100 square both members cover counts for member 0.
     assert_reaches(&e.per_member, &[410.0 + h, 210.0 + h]);
+}
+
+/// The plane z = 50, x = (1, 0, 0), y = (0, 1, 0).
+fn face() -> Frame {
+    Frame { origin: [0.0, 0.0, 50.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }
+}
+
+fn p3(x: f64, y: f64, z: f64) -> Point3 {
+    Point3::new(x, y, z)
+}
+
+fn chord() -> (Point3, Point3) {
+    (p3(-500.0, 0.0, 0.0), p3(500.0, 0.0, 0.0))
+}
+
+/// The chord and two braces from `(0, y0, 0)` at 45° and 135°.
+fn k_lines(y0: f64) -> Vec<(Point3, Point3)> {
+    vec![chord(), (p3(0.0, y0, 0.0), p3(300.0, y0 + 300.0, 0.0)), (p3(0.0, y0, 0.0), p3(-300.0, y0 + 300.0, 0.0))]
+}
+
+/// `p` through `m` as `transform_matrix` applies it: column-major, translation in `m[3]`.
+fn apply(m: &[[f64; 4]; 4], p: Point3) -> Point3 {
+    let r = |i: usize| m[0][i] * p.x + m[1][i] * p.y + m[2][i] * p.z + m[3][i];
+    p3(r(0), r(1), r(2))
+}
+
+#[test]
+fn joint_frame_meets_at_the_lines() {
+    let j = joint_frame(&face(), &k_lines(0.0)).unwrap();
+    assert_eq!(j.frame.origin, [0.0, 0.0, 50.0]);
+    assert_eq!(j.frame.x_axis, [1.0, 0.0, 0.0]);
+    assert_eq!(j.frame.y_axis, [0.0, 1.0, 0.0]);
+    let z = j.frame.to_plane().normal();
+    assert!(z.distance(Vec3::new(0.0, 0.0, 1.0)) < 1e-12, "{z:?}");
+    // J would be the mean (0, 2/3), 0.67 off the chord.
+    assert!(joint_frame(&face(), &k_lines(2.0)).is_err());
+    let j = joint_frame(&face(), &k_lines(0.4)).unwrap();
+    let o = Point3::from_array(j.frame.origin);
+    assert!(o.distance(p3(0.0, 0.0, 50.0)) <= 0.4, "{o:?}");
+    assert!((o.z - 50.0).abs() < 1e-12, "{o:?}");
+}
+
+#[test]
+fn axes_tell_through_from_branch() {
+    let lines = k_lines(0.0);
+    let j = joint_frame(&face(), &lines).unwrap();
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let a: Vec<Axes> = lines.iter().map(|&l| axes(&j, l).unwrap()).collect();
+    assert!(a[0].through);
+    assert!((a[0].dir.x.abs() - 1.0).abs() < 1e-12 && a[0].dir.y.abs() < 1e-12);
+    for (ax, want) in a[1..].iter().zip([Vec2::new(c, c), Vec2::new(-c, c)]) {
+        assert!(!ax.through, "{ax:?}");
+        assert!(ax.dir.distance(want) < 1e-12, "{ax:?}");
+    }
+    let p = p3(300.0 * c, 300.0 * c, 50.0);
+    let q = apply(&a[1].to_local, p);
+    assert!(q.distance(p3(300.0, 0.0, 0.0)) < 1e-9, "{q:?}");
+    // Its y is the left normal in the plate, its z the plate normal.
+    let q = apply(&a[1].to_local, p3(-c, c, 51.0));
+    assert!(q.distance(p3(0.0, 1.0, 1.0)) < 1e-12, "{q:?}");
+}
+
+#[test]
+fn laid_reads_the_body_bounds() {
+    let j = joint_frame(&face(), &k_lines(0.0)).unwrap();
+    let a = axes(&j, chord()).unwrap();
+    let l = laid(&a, p3(-500.0, -50.0, -100.0), p3(500.0, 50.0, 0.0), [100.0, 100.0], 10.0, 260.0).unwrap();
+    assert_eq!(l.member.side, 0.0);
+    assert_eq!(l.member.width, 100.0);
+    assert_eq!(l.member.flat, 80.0);
+    assert_eq!(l.member.reach, 260.0);
+    assert!(l.member.through);
+    assert_eq!(l.member.dir, a.dir);
+    assert_eq!((l.top, l.bottom), (0.0, -100.0));
+    let l = laid(&a, p3(-500.0, -40.0, -100.0), p3(500.0, 60.0, 0.0), [100.0, 100.0], 10.0, 260.0).unwrap();
+    assert_eq!(l.member.side, 10.0);
+    // A branch starts where its body does.
+    let b = axes(&j, k_lines(0.0)[1]).unwrap();
+    let l = laid(&b, p3(-35.0, -50.0, -100.0), p3(420.0, 50.0, 0.0), [100.0, 100.0], 10.0, 260.0).unwrap();
+    assert_eq!(l.member.start, -35.0);
+    // Corners wider than the member, and numbers that are not finite.
+    assert!(laid(&a, p3(-500.0, -50.0, -100.0), p3(500.0, 50.0, 0.0), [100.0, 100.0], 51.0, 260.0).is_err());
+    assert!(laid(&a, p3(-500.0, f64::NAN, -100.0), p3(500.0, 50.0, 0.0), [100.0, 100.0], 10.0, 260.0).is_err());
+}
+
+#[test]
+fn laid_refuses_a_member_turned_off_square() {
+    let j = joint_frame(&face(), &k_lines(0.0)).unwrap();
+    let a = axes(&j, chord()).unwrap();
+    let at = |y: f64, z: f64, section: [f64; 2]| laid(&a, p3(-500.0, -0.5 * y, -z), p3(500.0, 0.5 * y, 0.0), section, 5.0, 260.0);
+    // A 100 x 200 tube on its side, and spans off by bound noise, are square to the plate.
+    let l = at(200.0, 100.0, [100.0, 200.0]).unwrap();
+    assert_eq!((l.member.width, l.member.flat), (200.0, 190.0));
+    assert!(at(100.0 * (1.0 + 1e-9), 100.0, [100.0, 100.0]).is_ok());
+    // Turned 45° or 3° about its axis, its bounds are wider than the tube.
+    let turned = "not supported yet: a member turned off square to the plate";
+    for y in [141.42, 105.2, 100.001] {
+        let e = at(y, y, [100.0, 100.0]).unwrap_err();
+        assert!(e.to_string().contains(turned), "{y}: {e}");
+    }
+    // A section that is not a size.
+    for bad in [[0.0, 100.0], [-100.0, 100.0], [f64::NAN, 100.0], [100.0, 2e6]] {
+        assert!(at(100.0, 100.0, bad).is_err(), "{bad:?}");
+    }
+}
+
+#[test]
+fn thin_gaps_are_those_too_thin_for_a_packer() {
+    let gaps = [0.0, 1e-9, 2e-6, 0.3, 0.4999, MIN_PACKER, 10.0];
+    assert_eq!(thin_gaps(&gaps), [(2, 2e-6), (3, 0.3), (4, 0.4999)]);
+    assert!(thin_gaps(&[]).is_empty());
+}
+
+#[test]
+fn members_off_the_plate_or_the_joint_are_refused() {
+    let j = joint_frame(&face(), &k_lines(0.0)).unwrap();
+    // Rising 1 mm in z over its length.
+    let rising = (p3(0.0, 0.0, 0.0), p3(300.0, 300.0, 1.0));
+    assert!(joint_frame(&face(), &[chord(), rising]).is_err());
+    assert!(axes(&j, rising).is_err());
+    // Ending 5 mm short of J.
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let short = (p3(5.0 * c, 5.0 * c, 0.0), p3(300.0, 300.0, 0.0));
+    assert!(axes(&j, short).is_err());
+    // Passing 5 mm beside J.
+    assert!(axes(&j, (p3(-500.0, 5.0, 0.0), p3(500.0, 5.0, 0.0))).is_err());
+    // A single line, too many, and numbers that are not finite.
+    assert!(joint_frame(&face(), &[chord()]).is_err());
+    assert!(joint_frame(&face(), &[chord(); MAX_MEMBERS + 1]).is_err());
+    let nan = (p3(f64::NAN, 0.0, 0.0), p3(300.0, 300.0, 0.0));
+    assert!(joint_frame(&face(), &[chord(), nan]).is_err());
+}
+
+#[test]
+fn lifted_moves_the_frame_along_its_normal() {
+    let up = lifted(&face(), 10.0).unwrap();
+    assert_eq!(up.origin, [0.0, 0.0, 60.0]);
+    assert_eq!((up.x_axis, up.y_axis), (face().x_axis, face().y_axis));
+    // x × y = (0, -1, 0) here.
+    let wall = Frame { y_axis: [0.0, 0.0, 1.0], ..face() };
+    let out = lifted(&wall, -5.0).unwrap();
+    assert!(Point3::from_array(out.origin).distance(p3(0.0, 5.0, 50.0)) < 1e-12, "{out:?}");
+    assert!(lifted(&face(), f64::NAN).is_err());
+    assert!(lifted(&face(), 2e6).is_err());
+    let skew = Frame { y_axis: [1.0, 0.0, 0.0], ..face() };
+    assert!(lifted(&skew, 1.0).is_err());
+}
+
+#[test]
+fn levels_stack_the_plates_and_gaps() {
+    let tb = [(0.0, -100.0), (-10.0, -90.0), (-10.0, -95.0)];
+    let ls: Vec<Laid> = k().into_iter().zip(tb).map(|(member, (top, bottom))| Laid { member, along: (0.0, 0.0), top, bottom }).collect();
+    let l = levels(&ls, 10.0).unwrap();
+    assert_eq!((l.top, l.bottom), (0.0, -100.0));
+    assert_eq!((l.near_plate, l.far_plate), ((0.0, 10.0), (-10.0, 0.0)));
+    assert_eq!(l.near_gaps, [0.0, 10.0, 10.0]);
+    assert_eq!(l.far_gaps, [0.0, 10.0, 5.0]);
+    for t in [0.0, -1.0, f64::NAN, 2e6] {
+        assert!(levels(&ls, t).is_err(), "{t}");
+    }
+    assert!(levels(&ls[..1], 10.0).is_err());
+    let mut bad = ls.clone();
+    bad[1].top = f64::INFINITY;
+    assert!(levels(&bad, 10.0).is_err());
 }
