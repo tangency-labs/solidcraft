@@ -1249,6 +1249,7 @@ fn expand_and_collapse_all_open_the_browser_tree_from_the_design_menu() {
     let n = app.session.undo.len();
     let root = Target::Component { id: 0 };
     assert!(context_menu::entries(&app, &root).iter().any(|i| i.label == "Expand All" && i.id == "browser.expand_all"));
+    assert!(context_menu::entries(&app, &root).iter().any(|i| i.label == "Expand All Visible" && i.id == "browser.expand_visible"));
     act(&mut app, &root, "Collapse All");
     assert!(app.tree.collapsed.contains("c0/bodies"), "{:?}", app.tree.collapsed);
     assert!(!app.tree.collapsed.contains("c0"), "the design row stays open: {:?}", app.tree.collapsed);
@@ -1256,6 +1257,11 @@ fn expand_and_collapse_all_open_the_browser_tree_from_the_design_menu() {
     act(&mut app, &root, "Expand All");
     assert!(!app.tree.collapsed.contains("c0/bodies"), "{:?}", app.tree.collapsed);
     assert!(app.tree.expanded.contains("origin") && app.tree.expanded.contains("c0/features"), "{:?}", app.tree.expanded);
+    assert_eq!(app.session.undo.len(), n);
+
+    act(&mut app, &root, "Expand All Visible");
+    assert!(!app.tree.collapsed.contains("c0/bodies"), "{:?}", app.tree.collapsed);
+    assert!(app.tree.collapsed.contains("docsettings") && app.tree.collapsed.contains("namedviews") && app.tree.collapsed.contains("c0/features"));
     assert_eq!(app.session.undo.len(), n);
 
     let created = app.run("component.create", json!({"name": "Part"})).unwrap();
@@ -1268,6 +1274,11 @@ fn expand_and_collapse_all_open_the_browser_tree_from_the_design_menu() {
     assert!(!app.tree.collapsed.contains("c0/bodies"), "a placement's collapse leaves the rest of the tree: {:?}", app.tree.collapsed);
     act(&mut app, &Target::Occurrence { path: path.clone() }, "Expand Below");
     assert!(!app.tree.collapsed.contains(&format!("o:{occ}/{child}")), "{:?}", app.tree.collapsed);
+
+    app.run("browser.visibility", json!({"paths": [[occ, child]], "visible": false})).unwrap();
+    act(&mut app, &Target::Occurrence { path: path.clone() }, "Expand Visible Below");
+    assert!(!app.tree.collapsed.contains(&format!("o:{occ}")), "{:?}", app.tree.collapsed);
+    assert!(app.tree.collapsed.contains(&format!("o:{occ}/{child}")), "hidden child placement collapses: {:?}", app.tree.collapsed);
 
     // #11866: Collapse All on a nested placement rolls up the whole tree, every placement at every
     // level, as it does from the design row; the design row stays open.
@@ -2065,6 +2076,22 @@ fn v_toggles_what_is_selected() {
     context_menu::toggle_visibility(&mut app);
     assert_eq!(app.session.visibility.hidden_bodies, vec![b]);
     assert_eq!(find(&context_menu::items(&app, &Target::Body { name: body(&app) }), "Show/Hide").shortcut, "V");
+}
+
+/// A body clicked in the view is what V hides, not a component picked in the browser before
+/// the click: the design row stays picked after activating it, and V hid the whole assembly
+/// (#34383).
+#[test]
+fn v_after_a_click_in_the_view_hides_only_the_clicked_body() {
+    let mut app = sample_app();
+    app.run("solid.box", json!({"length": 5, "width": 5, "height": 5, "operation": "new"})).unwrap();
+    let clicked = app.session.model.state().bodies.last().unwrap().name.clone();
+    assert!(app.session.model.state().bodies.len() > 1, "the design has other bodies");
+    app.tree.picked_components = vec![0];
+    crate::viewport::select(&mut app, Some(solidcraft_engine::Sel::Body { name: clicked.clone() }), false, false);
+    assert!(app.tree.picked_components.is_empty(), "the click lets go of the picked component");
+    context_menu::toggle_visibility(&mut app);
+    assert_eq!(app.session.visibility.hidden_bodies, vec![clicked]);
 }
 
 /// V pressed with a browser menu open runs that menu's Show/Hide, as its row says, on the row

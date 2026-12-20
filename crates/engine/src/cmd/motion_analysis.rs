@@ -11,7 +11,7 @@ use serde_json::{Map, Value, json};
 use solidcraft_doc::motion::MotionStudy;
 use solidcraft_doc::{Document, FeatureKind, apply_point};
 
-use super::contact_sweep::{ContactGeometry, Member, MemberKey};
+use super::contact_sweep::{ContactGeometry, MemberKey, TOO_FINELY_MESHED};
 use super::{drive_with_contact, joint_id, keyed, occurrences_with_root, path_world, study_index, traced_point, values_at};
 use crate::cmd::joints::{active_joint_values, occurrence_id};
 use crate::params::{bad, bool_, num};
@@ -39,8 +39,9 @@ pub const INTERFERENCE_DOC: &str = "study: id|name; occurrences?: [ids or names]
      time the check may take instead, looked at between samples, for a mechanism such as a gear train that needs longer → intended?: [{a, b, reason}] (pairs of bodies declared intended, for the session or saved in the design with assembly.intended_contact.add: not checked, never a collision); collisions: [{a, b, first_step, last_step, steps: [[from, to]…] (the step ranges where they overlap), \
      volume_mm3 (the most volume they share at a sample, worked out exactly from the bodies), deepest_step (the first sample \
      sharing that volume), not_measured (null, or why the volume was not worked out at every sample they overlap, such as \
-     a budget it ran past: then volume_mm3 and deepest_step are null, never an estimate), depth_mm (how far into each \
-     other at most: an estimate from points of the bodies' contact meshes, not exact)}], clear (every sample checked and none collide; never while truncated), \
+     a budget it ran past: then volume_mm3 and deepest_step are null, never an estimate), depth_mm (the greatest certified \
+     lower bound on penetration at the checked samples; 0 where a face has no depth bound and the shared volume alone found \
+     the overlap)}], clear (every sample checked and none collide; never while truncated), \
      pairs (checked), samples (taken), truncated (the work budget, or budget_s, ran out; checked_to: the last step checked), budget_s \
      (when given), stopped_at, \
      stopped_by_loop. The study plays as motion.play plays it but contact sets do not stop it, on a copy (the design is not \
@@ -331,7 +332,8 @@ struct Collision {
     names: (String, String),
     /// The samples where they overlap, in order.
     samples: Vec<usize>,
-    /// The most sampled mesh depth.
+    /// The greatest certified sampled lower bound on penetration depth (0 where only the shared
+    /// volume found the overlap).
     depth: f64,
     /// The most exact shared volume and the first sample sharing it, or why it is not measured
     /// (a sample's volume was not worked out).
@@ -403,6 +405,8 @@ pub(super) fn checked_pairs(s: &Session, p: &Value, cmd: &str) -> Result<Contact
         (None, false) => everything(),
     };
     let mut geometry = ContactGeometry::of_sets(s, &sets).map_err(|e| match e {
+        // Already says what to change on the body it names.
+        EngineError::BadParams { msg, .. } if msg.contains(TOO_FINELY_MESHED) => bad(cmd, msg),
         EngineError::BadParams { msg, .. } => bad(cmd, format!("{msg} (check fewer parts: list the `occurrences`)")),
         e => e,
     })?;
@@ -471,7 +475,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
 /// the time is looked at before each sample, so the last one may run past it (#7855).
 /// Leaves out of `geometry` the pairs of bodies declared intended in `s` (for the session, or saved
 /// in the design, #32248), and returns them as the reply lists them.
-fn set_aside_intended(s: &Session, geometry: &mut ContactGeometry) -> Vec<DeclaredPair> {
+pub(super) fn set_aside_intended(s: &Session, geometry: &mut ContactGeometry) -> Vec<DeclaredPair> {
     let declared = crate::cmd::interference::Declared::new(s);
     let st = s.model.state();
     let world = |name: &str, path: &[u64]| {
@@ -505,6 +509,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         intended.iter().flat_map(|x| [(x.a.clone(), x.b.clone()), (x.b.clone(), x.a.clone())]).collect();
     let mut found: BTreeMap<(MemberKey, MemberKey), Collision> = BTreeMap::new();
     let (mut work, mut checked, mut truncated) = (0usize, 0usize, false);
+    let mut last_checked = None;
     let mut booleans = MAX_BOOLEANS;
     // A design with a Cable feature, whose body follows the joints, is rebuilt and its geometry
     // read again at every pose (a body made from the cable's, or one a study's configuration
@@ -512,7 +517,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
     // sample is not clear.
     let follows = s.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::CableBody { .. }));
     let mut unbuilt: BTreeMap<u64, (String, Vec<usize>, String)> = BTreeMap::new();
-    // The samples where a cable was not built: not counted as checked.
+    // Samples with a failed cable build, or a pair whose exact intersection failed, are not checked.
     let mut unchecked = std::collections::BTreeSet::new();
     let stop = play_rebuilding(s, &m, n, false, follows, cmd, |t, k, rebuilt| {
         if deadline.is_some_and(|d| web_time::Instant::now() >= d) {
@@ -539,13 +544,13 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
                 }
             }
         }
-        // Placing the meshes is work too, also where nothing comes near.
-        work = work.saturating_add(geometry.vertex_count());
+        // Charge for placing the bodies and checking their bounds even when they are apart.
+        work = work.saturating_add(geometry.placement_work());
         if work > budget {
             truncated = true;
             return Ok(false);
         }
-        let hits: Vec<(Member, Member, f64)> = match geometry.hits(t, &mut work, budget, true) {
+        let (hits, complete) = match geometry.hits(t, &mut work, budget, true) {
             Ok(h) => h,
             Err(_) if work > budget => {
                 truncated = true;
@@ -554,6 +559,12 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
             Err(e) => return Err(e),
         };
         checked = k + 1;
+        if !complete {
+            unchecked.insert(k);
+        }
+        if !unchecked.contains(&k) {
+            last_checked = Some(k);
+        }
         for ((a, an), (b, bn), depth) in hits {
             // Each pair once, ordered by member key.
             let ((a, an), (b, bn)) = if a <= b { ((a, an), (b, bn)) } else { ((b, bn), (a, an)) };
@@ -616,7 +627,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         })
         .collect();
     // A check cut short says nothing about the steps it did not reach, so it is not clear (#7855).
-    let clear = collisions.is_empty() && !truncated && unbuilt.is_empty();
+    let clear = collisions.is_empty() && !truncated && unchecked.is_empty();
     let unbuilt: Vec<UnbuiltCable> = unbuilt
         .into_values()
         .map(|(cable, samples, reason)| UnbuiltCable { cable, first_step: step_of(&m, samples[0], n), steps: ranges(&m, &samples, n), reason })
@@ -633,8 +644,7 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         // `checked` are taken off.
         samples: checked - unchecked.range(..checked).count(),
         truncated,
-        // At least one sample was checked (none is refused above), so this is a step.
-        checked_to: if truncated { checked.checked_sub(1).map(|k| step_of(&m, k, n)) } else { None },
+        checked_to: if truncated { last_checked.map(|k| step_of(&m, k, n)) } else { None },
         budget_s: seconds,
         stop: stop.stop,
         param_warnings: Vec::new(),
@@ -681,6 +691,17 @@ mod tests {
         let cut = (0..31).find_map(|i| interference_within(&mut s, &p, 1usize << i, None).ok()).unwrap_or_default();
         assert!(cut["truncated"] == true && cut["samples"].as_u64().is_some_and(|n| (1..16).contains(&n)), "{cut}");
         assert!(cut["collisions"] == json!([]) && cut["clear"] == false, "{cut}");
+    }
+
+    #[test]
+    fn a_disjoint_motion_sample_charges_two_placements_and_one_pair() {
+        let mut s = touching();
+        let p = json!({"study": "Push", "occurrences": ["A", "B"]});
+        assert!(interference_within(&mut s, &p, 2, None).is_err());
+        let r = interference_within(&mut s, &p, 3, None).unwrap();
+        assert_eq!(r["samples"], 1, "{r}");
+        assert_eq!(r["truncated"], true, "{r}");
+        assert_eq!(r["collisions"], json!([]), "{r}");
     }
 
     /// #7855: given `budget_s`, the time is the budget, not the work: the smallest work budget,
