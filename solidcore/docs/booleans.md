@@ -730,7 +730,14 @@ follows the new child when each of its ends has an imprinted vertex there and on
 corner vertex lies 1.4e-5 below it crosses the two thin wall triangles at that corner in pieces 7e-7
 long: each piece's ends are 7e-7 apart with tolerances of 5e-7, two points. Dropped as shorter than
 the 1e-6 tolerance, they left the cut's loop open (`solidcore-ops` `split/tests.rs`,
-`a_faceted_body_cut_on_its_flat_top_splits`).
+`a_faceted_body_cut_on_its_flat_top_splits`). Ends exactly their reach apart are one point: they
+must lie past it by a thousandth of it (#32502). Where a block's top corner lies g inside two walls of
+a box, the line its top plane crosses a wall in has an end piece g long, from the wall's corner edge
+to the corner's foot, and that end lies g from the corner: one length read twice, which rounding
+called two points at some corners and poses and one at others, and a union at g 1.9e-5 was refused
+(`a_drafted_block_less_a_box_whose_walls_its_top_stops_a_hair_inside`). Far from the origin the two
+readings differ by the rounding of the boolean's move near the origin (2.8e-11 at 1e5), which the
+margin covers.
 
 For a chart vertex on a smooth closed material edge, overlapping crossing regions can
 reach the old rim even when the new intersection lies on a different face. During lookup
@@ -1052,6 +1059,44 @@ What the port does today:
   tolerance each band takes the class of the point a hundred intersection tolerances off its
   middle, away from the other band. There is no lower bound: the circles are imprinted below the
   contact tolerance too.
+  Two planes crossing at a small angle θ leave the same kind of strip where one stops a hair
+  inside the other (#32349, `plane_strip_witness`): a block's side drafted until its top edge
+  stops g inside a box's wall crosses the wall g / sin θ below that edge, and between the
+  crossing and the edge the side lies within g of the wall, the wall within g of the side. The
+  edge lies on the wall by the summed tolerances and is imprinted there, so each strip has
+  both its long edges on the other operand's boundary, and the radial sector at either,
+  stepped off within the tolerance, reads past the strip to where the planes have crossed:
+  for every g from 5e-6 to the intersection tolerance both strips were kept, four faces met
+  at the crossing line, and the merge refused (the wrong sector, or no face use of the other
+  operand). The distance to a plane is affine, so a plane face with line edges lies between
+  its vertices' distances from the other plane; a face is such a strip where every vertex lies
+  within the intersection tolerance of a plane face of the other operand that its plane
+  crosses, all on one side past the rounding (none on the other past the contact tolerance),
+  one of its edges lies on that plane to the contact tolerance (the crossing), and every
+  vertex's foot falls within that face's box. The two strips lie on opposite sides of each
+  other's planes, unlike two cylinders' strips, which each lie inside the other: each takes
+  the class of the point a hundred intersection tolerances off a point of the strip on its own
+  side. That point is the crossing's middle stepped across it, in the strip's plane, half the
+  way to the nearest other edge of the strip that line meets, and it must classify into the
+  strip and its foot into the other face, against their loops, or the strip is left to the
+  radial sector: the vertices' mean is not enough, since a U-shaped strip's lies in its notch
+  (a notch out of the top of the box's wall leaves both strips U-shaped, and at the mean, over
+  the notch, the side's strip was taken for outside the box: for every g from 1e-5 the cut was
+  no solid, the union refused, the intersection empty;
+  `a_drafted_block_less_a_notched_box_whose_strip_is_u_shaped`). A
+  cut then drops both and ends the walls at the crossing line, a union keeps the wall's strip
+  and an intersection the side's. Two parallel planes within the tolerance are the coincident
+  case of §5, not a strip, and so are two whose gap changes by no more than the intersection
+  tolerance across both faces' box, the sine of their angle times its diagonal: they part nowhere
+  either face reaches (a ring's and a tube's rib sides drawn at one angle from rounded points,
+  1.3e-7 rad apart over 80 mm, taken for strips, lost the ring's rib side from the union;
+  `a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs`). The two faces must also bound
+  their bodies on the same side (outward normals within a quarter turn), so that each body runs
+  on into the other past the strip, as
+  the block's top runs into the box: two faces facing each other across such a strip are two
+  bodies touching along a sliver within the tolerance (two cubes, one turned a few degrees,
+  `wr_619_imprint_skips_collapsed_definition`), whose overlap is under the tolerance
+  everywhere, and stay the contact of §5's near-coincident strips.
   Two more sites read the same contact where a surface intersection meets such a lens. The
   surface intersection of a curved face with a wall standing on the other face's flat (a
   ball cut flat, or a half torus, under a boss a hair past its rim) finds the lens where it
@@ -1091,6 +1136,19 @@ What the port does today:
   (`solidcore-ops` `boolean.rs`, `parallel_holes_a_hair_less_than_tangent_cut_as_touching`).
   Parallel cones overlapping past the tolerance (drill points) are still met by the marching
   intersection, and so are coplanar faces bounded by such circles.
+  Two cylinders whose axes cross and whose walls overlap past touching by no more than the
+  contact tolerance, where both bound faces, touch at one point (`crossed_walls_in_contact`,
+  `surface/cone/p3.rs`): on the common perpendicular of the axes, the walls are nearest there,
+  and the point is taken midway between them, which must lie within that tolerance of both
+  walls and on both faces' domains; elsewhere they cross nowhere. A hole along a pocket wall
+  that ends in an exact round, the round's start a hair inside the hole's wall, had the
+  marching intersection trace a loop about ten micrometres long across the round, which the
+  wall's line of contact with the hole did not meet, and the merge put a face in the wrong
+  sector (`kernel-solidcore` `tests.rs`,
+  `a_hole_along_a_pocket_wall_leaning_a_hair_into_it_at_an_exact_round_cuts`, and
+  `solidcore-ops` `boolean.rs`,
+  `a_hole_whose_wall_dips_a_hair_into_a_crossing_hole_cuts_as_touching`). Walls overlapping
+  past the tolerance are still met by the marching intersection.
 - **A contact at the tolerance.** Each site decides the contact from its own copy of the two
   curves (an edge's circle, a face pair's intersection curve, an osculating circle), the same
   curves by different constructions, a few roundings of their coordinates apart. A boss placed
@@ -1156,6 +1214,18 @@ What the port does today:
   them had no vertex to end on (a plate cut by notches whose entry arcs are tangent to its
   side). The touch is taken only along an end that the requested part of the wall holds and
   where its line meets the plane's own patch; else the crossing stays.
+  A plane that leans a hair off a cylinder's axis direction, past the parallel test's angle
+  (3.6e-8 rad), is read as a cone's generator is: where a face's wall and the plane meet and
+  both ends of the wall's generator under the normal lie within the zone tolerance of the
+  plane (by `within_contact_tol`), the plane touches the wall along that generator. The
+  plane's distance is affine along the generator, so the whole of it lies within that
+  tolerance. The exact section is an ellipse of major radius r / θ (1.5e7 mm at r = 7.55 and
+  θ = 5e-7): trimmed to the face, a hairpin round the generator whose tip has a radius of
+  curvature θ r, a few millionths of a millimetre, about a sliver no deeper than the
+  tolerance, which the check refused as a cusp (a hole whose side runs along a pocket wall
+  drawn 1e-6 off parallel, `solidcore-ops` `boolean.rs`,
+  `a_cylinder_cut_along_a_pocket_wall_leaning_a_hair_into_it_at_a_fillet_is_valid`). Bare
+  surfaces keep the ellipse.
 - **A cusp swept onto a face.** A profile whose arc runs tangentially into its line at a
   corner (a cusp) has two edges there that stay within the tolerance of each other for
   `√(2rτ)` past the corner, about 0.02 mm at r = 30, and swept, two faces as close.

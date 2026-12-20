@@ -65,6 +65,10 @@ struct DrivenPiece {
 #[derive(Clone, Debug)]
 pub(crate) struct DrivenOffset {
     pieces: Vec<DrivenPiece>,
+    /// The distance a driving dimension gives it (signed as [`OffsetChain::distance`]), when the
+    /// solve reads it for a dimension on its outputs and not for a driven distance: one more
+    /// row, the distance held there (#32863).
+    held: Option<f64>,
 }
 
 type At<'a> = &'a dyn Fn(usize) -> Vec2;
@@ -90,6 +94,9 @@ impl DrivenOffset {
             return;
         }
         let d = first.signed(p(first.start), p, round);
+        if let Some(held) = self.held {
+            out.push(d - held);
+        }
         for (i, piece) in self.pieces.iter().enumerate() {
             let before = self.pieces.get((i + n - 1) % n).unwrap_or(piece);
             let start = p(piece.start);
@@ -155,24 +162,25 @@ impl DrivenPiece {
 }
 
 impl Sketch {
-    /// Each analytic offset whose dimension is driven, with its index in `offsets`.
+    /// Each analytic offset the solve reads, with its index in `offsets`: one whose dimension
+    /// is driven, its distance an unknown, and one with a driving dimension on its outputs, its
+    /// distance held ([`Sketch::offset_is_dimensioned`]).
     pub(crate) fn driven_offsets(&self) -> Vec<(usize, DrivenOffset)> {
-        let driven: Vec<&str> = self
-            .constraints
-            .iter()
-            .filter_map(|c| match &c.kind {
-                ConstraintKind::OffsetDistance { output, .. } if c.driven => Some(output.as_str()),
-                _ => None,
-            })
-            .collect();
-        if driven.is_empty() {
+        if self.offsets.is_empty() || self.constraints.is_empty() {
             return Vec::new();
         }
-        self.offsets
-            .iter()
-            .enumerate()
-            .filter(|(_, o)| driven.iter().any(|id| o.owns_output(id)))
-            .filter_map(|(i, _)| Some((i, self.driven_offset(i)?)))
+        (0..self.offsets.len())
+            .filter_map(|i| {
+                if self.offset_is_driven(i) {
+                    return Some((i, self.driven_offset(i)?));
+                }
+                if !self.offset_is_dimensioned(i) {
+                    return None;
+                }
+                let mut offset = self.driven_offset(i)?;
+                offset.held = Some(self.offsets.get(i)?.distance);
+                Some((i, offset))
+            })
             .collect()
     }
 
@@ -180,6 +188,44 @@ impl Sketch {
     pub(crate) fn offset_is_driven(&self, index: usize) -> bool {
         let Some(offset) = self.offsets.get(index) else { return false };
         self.constraints.iter().any(|c| c.driven && matches!(&c.kind, ConstraintKind::OffsetDistance { output, .. } if offset.owns_output(output)))
+    }
+
+    /// Whether a driving dimension of offset `index`'s own geometry reads an output of it, a
+    /// chain of lines and arcs (#32863): the length of an offset side, say. Its outputs are then unknowns of the solve,
+    /// kept one offset of their sources at the offset's distance, so the dimension moves the
+    /// sources with them. Held in place, as an offset's outputs otherwise are, they could only
+    /// refuse it.
+    pub(crate) fn offset_is_dimensioned(&self, index: usize) -> bool {
+        let Some(offset) = self.offsets.get(index).filter(|o| o.topology.is_none()) else { return false };
+        // The dimension is the offset's own: it reads an output, and everything it reads is an
+        // output or a source of this offset (a side's length, the gap between two sides). One
+        // that reads other geometry too (a free point to an offset side) moves that geometry
+        // against the outputs held in place, as before, and leaves the sources as drawn.
+        let ends = |curve: &crate::Curve, p: usize| matches!(curve.kind, CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } if a == p || b == p);
+        let is_output = |curve: &crate::Curve| offset.outputs.contains(&curve.id);
+        let is_source = |curve: &crate::Curve| offset.sources.iter().any(|(id, _)| *id == curve.id);
+        let reads = |c: &crate::Constraint| {
+            let (points, curves) = c.kind.indices();
+            let on = |own: &dyn Fn(&crate::Curve) -> bool| {
+                curves.iter().any(|k| self.curves.get(*k).is_some_and(own))
+                    || points.iter().any(|p| self.curves.iter().any(|curve| own(curve) && ends(curve, *p)))
+            };
+            let within = curves.iter().all(|k| self.curves.get(*k).is_some_and(|curve| is_output(curve) || is_source(curve)))
+                && points.iter().all(|p| self.curves.iter().any(|curve| (is_output(curve) || is_source(curve)) && ends(curve, *p)));
+            on(&is_output) && within
+        };
+        let dimensioned = self.constraints.iter().any(|c| {
+            !c.driven
+                && c.kind.is_dimension()
+                && !matches!(c.kind, ConstraintKind::OffsetDistance { .. } | ConstraintKind::PatternSpacing { .. })
+                && reads(c)
+        });
+        dimensioned && self.driven_offset(index).is_some_and(|o| o.pieces.iter().all(|p| p.along != Along::Circle))
+    }
+
+    /// Whether the solve reads offset `index`: its outputs are unknowns, not held in place.
+    pub(crate) fn offset_is_solved(&self, index: usize) -> bool {
+        self.offset_is_driven(index) || self.offset_is_dimensioned(index)
     }
 
     /// Offset `index` as a solve reads it: `None` unless each source is a line, an arc or a
@@ -203,7 +249,7 @@ impl Sketch {
             pieces.push(DrivenPiece { along, source, output, forward: *forward, from, to, start, end, join: Join::Open, open_end: true });
         }
         if pieces.len() != n || pieces.iter().any(|p| p.along == Along::Circle) {
-            return Some(DrivenOffset { pieces });
+            return Some(DrivenOffset { pieces, held: None });
         }
         for i in 0..n {
             let Some(h) = (if i > 0 { Some(i - 1) } else { offset.closed.then(|| n - 1) }) else { continue };
@@ -219,7 +265,7 @@ impl Sketch {
                 slot.open_end = false;
             }
         }
-        Some(DrivenOffset { pieces })
+        Some(DrivenOffset { pieces, held: None })
     }
 
     /// The signed distance of the association that owns an output (including retired roles).
@@ -283,7 +329,7 @@ impl Sketch {
     /// offset (#28023).
     pub fn offset_pinned_point_curve(&self, point: usize) -> Option<&str> {
         for (index, offset) in self.offsets.iter().enumerate() {
-            if self.offset_is_driven(index) {
+            if self.offset_is_solved(index) {
                 continue;
             }
             for id in &offset.outputs {
@@ -358,7 +404,7 @@ impl Sketch {
             }
         };
         for (index, offset) in self.offsets.iter().enumerate() {
-            if self.offset_is_driven(index) {
+            if self.offset_is_solved(index) {
                 continue;
             }
             for id in &offset.outputs {
@@ -600,8 +646,9 @@ impl Sketch {
         // it, and again after a convex offset, the only step here that adds or removes curves.
         let mut curve_at: Option<std::collections::HashMap<String, usize>> = None;
         for index in 0..self.offsets.len() {
-            // A driven offset's points are unknowns of the solve, which keeps them one offset.
-            let pinned = !self.offset_is_driven(index);
+            // A driven offset's points are unknowns of the solve, which keeps them one offset;
+            // so are those of an offset with a dimension on its outputs.
+            let pinned = !self.offset_is_solved(index);
             if pinned && self.refresh_convex_offset(index)? {
                 curve_at = None;
                 continue;

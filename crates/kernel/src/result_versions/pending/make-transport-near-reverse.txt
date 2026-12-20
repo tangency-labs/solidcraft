@@ -1,0 +1,1 @@
+make: a pipe or ribbon frame carried through a turn past a quarter writes 1 + a·b as |a×b|²/(1 − a·b), so frames near a reversal move at rounding level
