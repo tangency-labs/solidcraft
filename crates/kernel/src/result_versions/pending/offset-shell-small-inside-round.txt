@@ -1,1 +1,0 @@
-offset: an open shell meets the inside walls at a sharp edge when a convex round leaves a positive radius below the supported fillet size (#30027)

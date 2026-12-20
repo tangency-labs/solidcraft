@@ -73,6 +73,61 @@ pub fn poisoned(bodies: &[&Body]) -> Result<()> {
 }
 
 impl Body {
+    /// Enclose the greatest boundary penetration of either body inside the other.
+    /// The kernel refines the bracket relative to `tol`. The caller decides how to
+    /// use both bounds if the geometric search reaches its work limit.
+    /// Returns `None` if an exact surface definition has no depth enclosure.
+    ///
+    /// # Errors
+    /// Invalid operands, cancellation or exhausted caller fuel, and failures of
+    /// the exact contact query.
+    pub fn penetration(
+        &self,
+        other: &Body,
+        tol: f64,
+        remaining: &mut usize,
+    ) -> Result<Option<(f64, f64)>> {
+        const CALL: &str = "contact::penetration";
+
+        poisoned(&[self, other])?;
+        // The kernel bounds its subdivisions. Charge each poll to the caller's
+        // budget, or just count it when the caller uses a deadline instead.
+        let token = if *remaining == usize::MAX {
+            crate::cancel::CancelToken::after_polls(u64::MAX)
+        } else {
+            crate::cancel::CancelToken::with_fuel(*remaining as u64)
+        };
+        let depth = crate::cancel::within(&token, || {
+            run_on(CALL, &[("a", self), ("b", other)], |k| {
+                let a = copy_of(k, self)?;
+                let b = copy_of(k, other)?;
+                match c::penetration(k, &a, &b, tol) {
+                    Err(solidcore::SolidError::Unsupported {
+                        operation: "query::contact::penetration",
+                        ..
+                    }) => Ok(None),
+                    depth => depth.map(Some),
+                }
+            })
+        });
+        *remaining = remaining
+            .saturating_sub(usize::try_from(token.polls().unwrap_or(0)).unwrap_or(usize::MAX));
+        if let Some((spent, limit)) = token.out_of_fuel() {
+            // `within` has restored the caller's token, without the local tank.
+            if matches!(depth, Err(Error::Cancelled))
+                && crate::cancel::current().is_some_and(|caller| caller.is_explicitly_cancelled())
+            {
+                return depth;
+            }
+            return Err(Error::OutOfFuel {
+                op: CALL,
+                spent,
+                limit,
+            });
+        }
+        depth
+    }
+
     /// Whether this body and `other` meet at `tol` (the caller's: ops invents none): share
     /// material, or have boundaries within `tol` of each other
     /// ([`solidcore::query::contact::meets`]). Neither body changes; `other` may be this body.
@@ -198,6 +253,30 @@ pub fn flush_contact_points(target: &Body, tool: &Body) -> Result<Vec<[f64; 3]>>
 mod tests {
     use super::*;
     use crate::body::make_box;
+
+    #[test]
+    fn caller_cancellation_takes_precedence_over_the_depth_budget() {
+        let a = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let b = make_box([8.0, 2.0, 2.0], [10.0, 10.0, 10.0]).unwrap();
+        assert!(matches!(
+            a.penetration(&b, 0.001, &mut 0),
+            Err(Error::OutOfFuel { .. })
+        ));
+        let caller = crate::cancel::CancelToken::new();
+        caller.cancel();
+        let result = crate::cancel::within(&caller, || a.penetration(&b, 0.001, &mut 0));
+        assert!(matches!(result, Err(Error::Cancelled)), "{result:?}");
+    }
+
+    #[test]
+    fn a_local_depth_budget_stop_does_not_spend_an_extra_caller_poll() {
+        let a = make_box([0.0, 0.0, 0.0], [10.0, 10.0, 10.0]).unwrap();
+        let b = make_box([8.0, 2.0, 2.0], [10.0, 10.0, 10.0]).unwrap();
+        let caller = crate::cancel::CancelToken::with_fuel(1);
+        let result = crate::cancel::within(&caller, || a.penetration(&b, 0.001, &mut 0));
+        assert!(matches!(result, Err(Error::OutOfFuel { .. })), "{result:?}");
+        assert_eq!(caller.polls(), Some(1));
+    }
 
     /// Two 10 mm cubes that share the plane y = 10: the tool's bottom face is
     /// back-to-back on the target's top, and the contact is that face's centroid.
