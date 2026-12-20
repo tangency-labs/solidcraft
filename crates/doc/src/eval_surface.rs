@@ -191,7 +191,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .collect::<Result<_>>()?;
                 let refs: Vec<&kernel::Body> =
                     idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
-                kernel::stitch(&refs, tol)?
+                kernel::stitch_at_requested_tolerance(&refs, tol)?
             };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
@@ -527,18 +527,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 };
                 Ok((own, shown, placed))
             };
-            let out = match up_to {
+            let (out, notes) = match up_to {
                 None => {
                     let d = val(vals, distance, Kind::Length)?;
                     let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::Distance(d)))?;
-                    // Never silent: an edge whose distance is met at its side's middle only.
-                    for said in notes.iter().filter_map(|n| middle_only(n, d)) {
+                    // Never silent: an edge whose distance is met at its side's middle only, an
+                    // extension that could not be checked for running back through its face.
+                    for said in notes.iter().filter_map(|n| middle_only(n, d).or_else(|| self_crossing_unchecked(n))) {
                         super::append_warning(warning, said);
                     }
-                    out
+                    (out, notes)
                 }
-                Some(crate::ExtendTo::Bounds) => kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::Bounds))?,
-                Some(crate::ExtendTo::EachOther) => kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::EachOther))?,
+                Some(crate::ExtendTo::Bounds) => (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::Bounds))?, Vec::new()),
+                Some(crate::ExtendTo::EachOther) => (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::EachOther))?, Vec::new()),
                 Some(crate::ExtendTo::Plane(plane)) => {
                     // A plane given by its place is kept in the sheet's frame; one the design
                     // names (a construction plane, an origin plane, a datum: [`crate::PlaneRef::found_in_component`])
@@ -555,7 +556,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         None => plane,
                     };
                     let tool = kernel::SplitTool::Plane(plane);
-                    kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
+                    kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
                 }
                 Some(crate::ExtendTo::Body(name)) => {
                     if name == body {
@@ -582,9 +583,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                                 *slot = own.remade(Traced::step(grown, &[&own.traced()]));
                             }
                         }
-                        out
+                        (out, Vec::new())
                     } else {
-                        kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?
+                        (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?, Vec::new())
                     }
                 }
                 Some(crate::ExtendTo::Face(t)) => {
@@ -604,9 +605,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let face = crate::appearance::face_index_at(&shown, point)
                         .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at the target point", t.body)))?;
                     let tool = kernel::SplitTool::Face { body: &shown.body, face };
-                    kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
+                    kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
                 }
             };
+            // Never silent: a tangent extension that bends with the surface says so.
+            for said in notes.iter().filter_map(tangent_bends) {
+                append_warning(warning, said);
+            }
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = ModelBody { sheet: mb.sheet || *stays_surface, ..ModelBody::new(mb.name, out, mb.feature) };
             }
@@ -665,6 +670,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 kernel::boundary_patch(&boundaries, *crown, *samples)?
             };
             push_sheet(st, f, numbered(body));
+            Ok(())
+        }
+        FeatureKind::SurfaceTspline { definition } => {
+            // The saved T-spline is checked as it is read (the file is untrusted), then built
+            // exactly as one face: its grid lines carried across give one tensor B-spline.
+            push_sheet(st, f, numbered(definition.sheet()?));
             Ok(())
         }
         FeatureKind::SurfaceNetwork { u, v, operation } => {
@@ -1267,13 +1278,15 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick } => {
+        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick, corners } => {
             let d = val(vals, distance, Kind::Length)?;
             let tol = match tolerance {
                 Some(t) => val(vals, t, Kind::Length)?,
                 None => 0.01,
             };
-            let made = from_shown(doc, st, f, *shown_pick, |st| {
+            // a design saved before `corners` moves each face on its own, as it always did (#32027)
+            let corners = corners.unwrap_or(kernel::OffsetCorners::Apart);
+            let (made, kept_apart) = from_shown(doc, st, f, *shown_pick, |st| {
                 let i = body_at(st, body, &crate::plain(faces))?;
                 let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
                 let picks = if *chain { smooth_chain(mb, &crate::plain(faces)) } else { crate::plain(faces) };
@@ -1285,8 +1298,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         picked.push(fi);
                     }
                 }
-                Ok(Traced::step(kernel::offset_surface(&mb.body, &picked, d, tol)?, &[&mb.traced()]))
+                let (moved, kept_apart) = kernel::offset_surface_with(&mb.body, &picked, d, tol, corners)?;
+                Ok((Traced::step(moved, &[&mb.traced()]), kept_apart))
             })?;
+            // faces extended corners could not join move apart: never silently (#32027)
+            for note in kept_apart {
+                append_warning(warning, format!("Offset: {note}"));
+            }
             let name = new_name(st, f, 0);
             st.bodies.push(ModelBody::traced_new(name, made, f.id));
             stays_a_surface(st, *stays_surface);
@@ -2591,6 +2609,15 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
         .collect())
 }
 
+/// What a Surface Extend says of a tangent extension that could not run off flat and follows
+/// the surface instead (#31971); nothing of another note.
+fn tangent_bends(n: &kernel::ExtendNote) -> Option<String> {
+    match n {
+        kernel::ExtendNote::TangentFollowsSurface => Some(format!("Surface Extend: {}.", kernel::TANGENT_FOLLOWS_THE_SURFACE)),
+        _ => None,
+    }
+}
+
 /// What Surface Extend says about an edge whose distance `d` is met at the middle of its side
 /// only ([`kernel::ExtendNote::MiddleOnly`]), naming the edge by the point picked on it to a
 /// thousandth of a mm; nothing for a note it does not know.
@@ -2609,9 +2636,42 @@ fn middle_only(n: &kernel::ExtendNote, d: f64) -> Option<String> {
     }
 }
 
+/// What Surface Extend says about an extension that could not be checked for running back
+/// through the face it extends ([`kernel::ExtendNote::SelfCrossingUnchecked`], #34464): it is
+/// built as asked, and the user is told it was not checked, in their terms: the kernel's reason
+/// (an SMLib check's text) is for the log, not the warning. Nothing for another note.
+fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
+    match n {
+        kernel::ExtendNote::SelfCrossingUnchecked { why } => {
+            log::debug!("Surface Extend: self-crossing check not made: {why}");
+            Some("the extension could not be checked for running back through the face it extends, so it is built unchecked: look it over".into())
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #34464: an extension the self-crossing check could not be made on is built and said,
+    /// without the kernel's reason, after a warning already said; the other note is not taken for it.
+    #[test]
+    fn an_extension_not_checked_against_its_own_face_says_so() {
+        let n = kernel::ExtendNote::SelfCrossingUnchecked { why: "a classification found 0 nearest points".into() };
+        assert_eq!(
+            self_crossing_unchecked(&n).as_deref(),
+            Some("the extension could not be checked for running back through the face it extends, so it is built unchecked: look it over")
+        );
+        assert_eq!(middle_only(&n, 20.0), None);
+        let other = kernel::ExtendNote::MiddleOnly { at: Vec3::new(0.0, 0.0, 0.0), uniform_up_to: None, why: String::new() };
+        assert_eq!(self_crossing_unchecked(&other), None);
+        let mut warning = Some("earlier".to_string());
+        for said in [n].iter().filter_map(|n| middle_only(n, 20.0).or_else(|| self_crossing_unchecked(n))) {
+            super::super::append_warning(&mut warning, said);
+        }
+        assert!(warning.as_deref().is_some_and(|w| w.starts_with("earlier; the extension could not be checked")), "{warning:?}");
+    }
 
     /// #32916: an edge whose distance is met at its side's middle only is said, with how far
     /// the same distance all along it builds where the kernel names that.
