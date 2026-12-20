@@ -84,6 +84,8 @@ use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
+use crate::math::{det, Vec3, PI};
+use crate::surface::sphere::Sphere;
 use crate::surface::spline_seam::spline_seam_at;
 use crate::surface::step_seam::seam_into_widest_gap;
 use crate::surface::step_window::{has_exact_nurb, BoundaryEdge};
@@ -140,6 +142,169 @@ pub fn sphere_seam_turns_off_chain(
     chain: &[EdgeId],
 ) -> Result<Vec<(FaceId, TurnedSeam)>> {
     chain_seam_turns(k, b, chain, false, true)
+}
+
+/// (T-7759) The turns the spheres beside the chain `chain` take where the sphere's seam ends at
+/// one of the chain's vertices: a box set into a sphere with a corner on the seam's meridian.
+/// The seam edge is one more edge at that corner, and the corner is then built as one where an
+/// unrounded edge comes in: lopsided against the corners off the seam, though the sphere is the
+/// same point set there. Each such sphere is placed again about the axis through its centre
+/// ([`seam_clear_of`]) whose seam (the half circle from pole to pole) and poles keep farthest
+/// from every edge of the face, so the seam meets none of them. `None` of a sphere is turned
+/// where no placement keeps [`SEAM_CLEARANCE_DEG`] from its edges, or another face lies on the
+/// placed sphere already ([`seams_back`] leaves spheres turned).
+///
+/// # Errors
+/// Those of the topology walks, the seam tests, the edges' evaluations and the placement.
+pub fn sphere_seam_turns_off_corners(
+    k: &Kernel,
+    b: &mut Brep,
+    chain: &[EdgeId],
+) -> Result<Vec<(FaceId, TurnedSeam)>> {
+    if std::env::var_os("T7759_OFF").is_some() { return Ok(Vec::new()); } // DBG
+    let mut faces: Vec<FaceId> = Vec::new();
+    for &e in chain {
+        for f in edge::faces(b, e, None)? {
+            if !faces.contains(&f) {
+                faces.push(f);
+            }
+        }
+    }
+    let mut chain_vertices = Vec::new();
+    for &e in chain {
+        let (s, z) = edge::start_end_vertices(b, e)?;
+        chain_vertices.extend([s, z].into_iter().flatten());
+    }
+    let mut turns: Vec<(FaceId, TurnedSeam)> = Vec::new();
+    for f in faces {
+        let Some(was) = b.face(f)?.surface.clone() else {
+            continue;
+        };
+        if was.procedural_definition().is_some() {
+            continue;
+        }
+        let SurfaceKind::Sphere(sphere) = was.kind() else {
+            continue;
+        };
+        let mut seam_at_corner = false;
+        let edges = face4::edges(b, f, None, false, None)?;
+        for &e in &edges {
+            if chain.contains(&e)
+                || edge::faces(b, e, None)?.as_slice() != [f]
+                || !edge::is_seam(k, b, e)?
+            {
+                continue;
+            }
+            let (start, end) = edge::start_end_vertices(b, e)?;
+            seam_at_corner |= [start, end]
+                .into_iter()
+                .flatten()
+                .any(|v| chain_vertices.contains(&v));
+        }
+        if !seam_at_corner {
+            continue;
+        }
+        let centre = sphere.base().position().origin();
+        let mut dirs = Vec::new();
+        for &e in &edges {
+            if edge::faces(b, e, None)?.as_slice() == [f] && edge::is_seam(k, b, e)? {
+                continue;
+            }
+            let Some(curve) = edge::curve(b, e)? else {
+                continue;
+            };
+            let on = b.edge(e)?.interval;
+            for i in 0..=EDGE_SAMPLES {
+                let p =
+                    curve.evaluate_point(k, on.evaluate(f64::from(i) / f64::from(EDGE_SAMPLES)))?;
+                if let Some((_, d)) = (p - centre).length_and_unit() {
+                    dirs.push(d);
+                }
+            }
+        }
+        let Some((axis, x)) = seam_clear_of(&dirs) else {
+            eprintln!("DBG t7759 face {f:?}: no clear seam");
+            continue;
+        };
+        eprintln!("DBG t7759 face {f:?}: axis {axis:?} x {x:?} from {} dirs", dirs.len());
+        let y = axis.cross(x);
+        // outward exactly when the flags agree (`Sphere::evaluate_normal`), as
+        // `clear_sphere_poles` places one again
+        let inside_out = sphere.base().swap_uv() != sphere.inside_out();
+        let radius = sphere.radius();
+        let signed = if inside_out { -radius } else { radius };
+        let placed = Sphere::create_canonical(k, &Axis2Placement::new(centre, x, y), signed)?;
+        let turned = Surface::from(placed);
+        let key = turned_placed(&turned);
+        let mut taken = turns.iter().any(|(_, t)| turned_placed(&t.turned) == key);
+        for &g in b.face_list() {
+            taken |= g != f && b.face(g)?.surface.as_ref().and_then(turned_placed) == key;
+        }
+        if taken {
+            continue;
+        }
+        turns.push((f, TurnedSeam { was, turned }));
+    }
+    Ok(turns)
+}
+
+/// Samples along each edge of a sphere's face for [`sphere_seam_turns_off_corners`].
+const EDGE_SAMPLES: u32 = 32;
+
+/// The least angle, in degrees, a sphere's placed seam and poles keep from the face's edges
+/// ([`sphere_seam_turns_off_corners`]); a placement that keeps less is not made.
+pub const SEAM_CLEARANCE_DEG: f64 = 10.0;
+
+/// The candidate axes [`seam_clear_of`] tries, spread evenly over the sphere.
+const CANDIDATE_AXES: u32 = 256;
+
+/// The turns of a seam about each candidate axis [`seam_clear_of`] tries, evenly round.
+const CANDIDATE_TURNS: u32 = 36;
+
+/// The angle, in radians, from unit direction `d` to the half circle from `axis` through `x` to
+/// `-axis` (a sphere's seam placed with `axis` and longitude start `x`, both unit and square).
+fn angle_to_seam(d: Vec3, axis: Vec3, x: Vec3) -> f64 {
+    let (da, dx) = (d.dot(axis), d.dot(x));
+    if dx >= 0.0 {
+        // square off the seam's plane, onto the half circle
+        let dy = d.dot(axis.cross(x)).abs();
+        det::atan2(dy, (da * da + dx * dx).sqrt())
+    } else {
+        // past the poles' line: the nearer pole
+        det::acos(da.abs().min(1.0))
+    }
+}
+
+/// The sphere placement (`axis`, longitude start `x`) whose seam keeps the widest angle from
+/// every unit direction `dirs` (the face's edges seen from the centre), among
+/// [`CANDIDATE_AXES`] axes spread evenly over the sphere (a Fibonacci lattice) each turned to
+/// [`CANDIDATE_TURNS`] longitudes; `None` where the widest is under [`SEAM_CLEARANCE_DEG`].
+/// The first candidate wins a tie, so the choice is the same on every run.
+fn seam_clear_of(dirs: &[Vec3]) -> Option<(Vec3, Vec3)> {
+    let golden = PI * (3.0 - 5.0f64.sqrt());
+    let mut best: Option<(f64, Vec3, Vec3)> = None;
+    for i in 0..CANDIDATE_AXES {
+        let z = 1.0 - (2.0 * f64::from(i) + 1.0) / f64::from(CANDIDATE_AXES);
+        let r = (1.0 - z * z).max(0.0).sqrt();
+        let th = golden * f64::from(i);
+        let axis = Vec3::new(r * det::cos(th), r * det::sin(th), z);
+        let Ok([axis, x0, y0]) = axis.make_unit_ortho_vectors(None) else {
+            continue;
+        };
+        for j in 0..CANDIDATE_TURNS {
+            let ph = 2.0 * PI * f64::from(j) / f64::from(CANDIDATE_TURNS);
+            let x = x0 * det::cos(ph) + y0 * det::sin(ph);
+            let clear = dirs
+                .iter()
+                .map(|&d| angle_to_seam(d, axis, x))
+                .fold(f64::INFINITY, f64::min);
+            if best.is_none_or(|(c, ..)| clear > c) {
+                best = Some((clear, axis, x));
+            }
+        }
+    }
+    best.filter(|&(c, ..)| c.to_degrees() >= SEAM_CLEARANCE_DEG)
+        .map(|(_, axis, x)| (axis, x))
 }
 
 /// The same turns for a single open round, allowing unselected boundaries to

@@ -1,0 +1,1 @@
+offset: a round rebuilt beside a moved face whose corner lies on a sphere's seam is built with the sphere's seam placed clear of the face's edges, as the corners off the seam, where it was built lopsided (T-7759)

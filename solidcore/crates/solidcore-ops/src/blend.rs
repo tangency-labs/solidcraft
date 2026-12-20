@@ -60,7 +60,7 @@ use solidcore::blend::blend_refusal::{
 };
 use solidcore::blend::chain_seams::{
     seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
-    turn_seams, TurnedSeam,
+    sphere_seam_turns_off_corners, turn_seams, TurnedSeam,
 };
 use solidcore::blend::chamfer_side::{
     faces_along, sides_kept_along_chains, sides_kept_along_chains_tied, wedge_at_middle,
@@ -1430,12 +1430,33 @@ struct Made {
 /// across its seam, after the first pass fails so ([`side_face_across_seam`], #25576), and that
 /// pass is kept only where its result is as sound as the body it was given
 /// ([`pass_turning_seams_sound`]); else the first pass's refusal is given.
+///
+/// Before all that (T-7759), a sphere whose seam ends at a vertex of the chain (a corner of a
+/// box set into it on the seam's meridian) is placed again with its seam clear of the face's
+/// edges ([`sphere_seam_turns_off_corners`]) and the pass run on it first: on the seam, the
+/// corner is built lopsided. That pass is kept only where its result is as sound as the body
+/// it was given ([`pass_turning_seams_sound`]); otherwise the pass runs as below on `b` as it
+/// was.
 fn pass(
     k: &mut Kernel,
     b: &mut Brep,
     p: Pass<'_>,
     stopped: &mut Stopped,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    let corners = sphere_seam_turns_off_corners(k, b, p.edges)?;
+    if !corners.is_empty() {
+        let (given, note) = (stopped.clone(), crate::session::note());
+        match crate::attempts::run_nested("ops.pass.turning_corner_sphere_seams", || {
+            pass_turning_seams_sound(k, b, p.clone(), stopped, corners)
+        }) {
+            Ok(Ok(made)) => return Ok(Ok(made)),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(Err(r)) => { eprintln!("DBG t7759 turned pass refused: {:?}", match &r { Refused::Error(e) => format!("{e:?}"), _ => "other".into() }); }
+            Err(e) => { eprintln!("DBG t7759 turned pass error: {e:?}"); }
+        }
+        *stopped = given;
+        crate::session::note_back(note);
+    }
     if let [selected] = p.edges {
         if matches!(p.section, Section::Round(_))
             && p.overflow.is_none()

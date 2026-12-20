@@ -33,6 +33,8 @@ mod blend_overflow_first;
 mod blend_room;
 #[path = "../blend_seam_band.rs"]
 mod blend_seam_band;
+#[path = "../blend_sphere_seam_corner.rs"]
+mod blend_sphere_seam_corner;
 #[path = "../blend_surface.rs"]
 mod blend_surface;
 #[path = "../centerline.rs"]
