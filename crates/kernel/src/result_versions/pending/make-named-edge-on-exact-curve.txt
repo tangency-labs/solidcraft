@@ -1,0 +1,1 @@
+make: construction axes, planes and points, holes, Forms and pipes find their stored edge names on the exact edge, not the display mesh, so a saved pick near the pick reach of a curved edge is judged on or off the exact curve (#34998)

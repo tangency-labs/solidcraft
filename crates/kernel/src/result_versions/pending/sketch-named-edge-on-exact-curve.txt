@@ -1,0 +1,1 @@
+sketch: a sketch's projected and linked edges find their stored names on the exact edge, not the display mesh, so a saved pick near the pick reach of a curved edge is judged on or off the exact curve (#34998)
