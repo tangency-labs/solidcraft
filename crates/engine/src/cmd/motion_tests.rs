@@ -6199,6 +6199,25 @@ fn a_cable_body_rounds_a_sharp_routes_corners_at_its_corner_radius() {
 }
 
 #[test]
+fn a_ribbons_body_rounds_its_sharp_corners_at_the_corner_radius() {
+    let mut s = lid();
+    // The flat cable of `ribbon_route` with its corner left sharp: the body rounds it at R8 and
+    // lies flat round it, 16 × 0.1 along the same 44 + 4π mm as the route rounded at R8.
+    let anchors = json!([
+        {"occurrence": "Base", "point": [-20, -50, -6], "normal": [0, 1, 0]},
+        {"occurrence": "Base", "point": [10, -50, -6]},
+        {"occurrence": "Base", "point": [10, -20, -6]}
+    ]);
+    let ribbon = json!({"kind": "ribbon", "width": 16, "thickness": 0.1});
+    let made = run(&mut s, "route.create", json!({"name": "Sharp ribbon", "anchors": anchors, "section": ribbon}));
+    let body = run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable", "corner_radius": 8}));
+    assert_eq!(body["warning"], Value::Null, "{body}");
+    let length = 44.0 + 4.0 * std::f64::consts::PI;
+    let (volume, _) = cable_measure(&s);
+    assert!((volume - 1.6 * length).abs() < 1e-3 * 1.6 * length, "volume {volume} against {}", 1.6 * length);
+}
+
+#[test]
 fn motion_interference_checks_a_cable_where_each_pose_lays_it() {
     let mut s = lid();
     // A root box inside the lid plate at every step: found by default and when the root is named.
