@@ -35,6 +35,7 @@ fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension 
         role: Default::default(),
         last_good: None,
         from_model: None,
+        extension_from_point: false,
     }
 }
 
@@ -2543,11 +2544,11 @@ fn an_extension_line_starts_past_a_visible_edge_in_line_and_not_a_hidden_or_thin
     let r = read(&[[0.0, 0.0], [0.0, 30.0]], "30.00");
     let fonts = PaperFonts::new("", "en", true);
     let (wide, thin) = (LineKind::Visible.width_mm(LineGroup::DEFAULT), LineKind::Thin.width_mm(LineGroup::DEFAULT));
-    let starts = |lines: Option<Group>| {
+    let starts_of = |d: &Dimension, lines: Option<Group>| {
         let shape = ViewShape { boundary: None, lines: lines.as_ref(), neighbours: &[], centre_strokes: &[] };
         extension_starts(
             &paper_group(
-                &d,
+                d,
                 &r,
                 &view_at("1:1"),
                 0.0,
@@ -2562,10 +2563,15 @@ fn an_extension_line_starts_past_a_visible_edge_in_line_and_not_a_hidden_or_thin
             .unwrap(),
         )
     };
+    let starts = |lines: Option<Group>| starts_of(&d, lines);
     let base = |y: f64| Seg2::Line { a: Vec2::new(0.0, y), b: Vec2::new(10.0, y) };
     let from = |x: f64| [Vec2::new(x, 0.0), Vec2::new(1.0, 30.0)];
     let visible = starts(Some(one_stroke(base(0.0), wide, None)));
     assert!(same_points(&visible, &from(11.0)), "{visible:?}");
+    // A dimension from an older drawing keeps starting at its point (1, 0), as it did before #32542.
+    let older = Dimension { extension_from_point: true, ..d.clone() };
+    let kept = starts_of(&older, Some(one_stroke(base(0.0), wide, None)));
+    assert!(same_points(&kept, &from(1.0)), "an older drawing's dimension: {kept:?}");
     let hidden = Some(solidcraft_geom::paper::Dashes { lengths_mm: vec![3.0, 1.5], phase_mm: 0.0 });
     let not_in_line = [
         ("no lines", None),

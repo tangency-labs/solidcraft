@@ -98,6 +98,7 @@ fn measured() -> (Drawing, [u64; 3]) {
             length_format: None,
             first_end: None,
             second_end: None,
+            extension_from_point: false,
         })]);
     }
     d.validate().unwrap();
@@ -284,6 +285,26 @@ fn end_styles_save_by_name_and_older_drawings_keep_filled_arrows() {
     assert_ne!(unknown, "read");
 }
 
+/// A dimension placed now saves no `extension_from_point` mark, so its extension lines start past a
+/// visible edge in line with them (#32542). A drawing saved before then (its `format_pending` without
+/// this change) marks its linear and length dimensions as it opens, but not its angle, so each draws
+/// as it did; the mark is saved and read back.
+#[test]
+fn an_older_drawings_extension_lines_keep_starting_from_their_points() {
+    let (d, [linear, length, angle]) = measured();
+    assert!(d.dimensions.iter().all(|one| !one.extension_from_point));
+    assert!(!d.to_json().unwrap().contains("extension_from_point"), "a dimension placed now saves no mark");
+    let mut v = file(&d);
+    let before: Vec<String> = DRAWING.pending_names().into_iter().filter(|name| name != "dimension-extension-from-point").collect();
+    v["format_pending"] = json!(before);
+    let older = Drawing::from_json(&v.to_string()).unwrap();
+    let marked = |id| older.dimension(id).unwrap().extension_from_point;
+    assert_eq!([marked(linear), marked(length), marked(angle)], [true, true, false]);
+    let saved = older.to_json().unwrap();
+    assert!(saved.contains("\"extension_from_point\":true"), "{saved}");
+    assert_eq!(Drawing::from_json(&saved).unwrap(), older, "and keeps it");
+}
+
 /// What reading refuses, each rule by name, on both sides of every cap: the view a dimension is
 /// on, the names, the feature and the path of its references, a corner's edges, its direction and
 /// reading, its offset and text place, its decimals and its text, its id, how many there are, and
@@ -450,6 +471,7 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         length_format: None,
         first_end: None,
         second_end: None,
+        extension_from_point: false,
     })]);
     d.validate().unwrap();
     let radial_id = ids::encode(id);
@@ -496,6 +518,7 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         length_format: None,
         first_end: None,
         second_end: None,
+        extension_from_point: false,
     })]);
     d.validate().unwrap();
     let chain_id = ids::encode(id);
@@ -558,6 +581,7 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         length_format: None,
         first_end: None,
         second_end: None,
+        extension_from_point: false,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -623,6 +647,7 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         length_format: None,
         first_end: None,
         second_end: None,
+        extension_from_point: false,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -679,6 +704,7 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             length_format: None,
             first_end: None,
             second_end: None,
+            extension_from_point: false,
         })]);
         d.validate().unwrap();
         let encoded = ids::encode(id);
@@ -826,6 +852,7 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         length_format: None,
         first_end: None,
         second_end: None,
+        extension_from_point: false,
     })]);
     d.validate().unwrap();
     let silhouettes = ids::encode(id);
@@ -1718,6 +1745,7 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         text_height: None,
         first_end: None,
         second_end: None,
+        extension_from_point: false,
         length_format: None,
     })]);
     d.validate().unwrap();

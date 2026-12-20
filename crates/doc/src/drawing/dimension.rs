@@ -363,6 +363,11 @@ pub struct Dimension {
     /// How its dimension lines end at the other end, over its sheet's end style.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_end: Option<solidcraft_geom::paper::annotate::EndStyle>,
+    /// Its extension lines start at a gap from the points it measures, as before #32542, even where a
+    /// visible edge is in line with them: set only on a linear, length, flat length, chain or baseline
+    /// dimension saved before then, so an older drawing draws as it did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub extension_from_point: bool,
 }
 
 /// One of the model's own dimensions, by what defines it: ids, so it is still the same one after

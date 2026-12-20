@@ -187,6 +187,17 @@ fn a_dimension_is_added_by_points_or_edges_and_saved_by_name() {
     assert_eq!(listed, json!(added.into_iter().map(ids::encode).collect::<Vec<_>>()));
 }
 
+/// A dimension added now carries no `extension_from_point` mark and saves none, so its extension
+/// lines start past a visible edge in line with them (#32542); only an older drawing's are marked.
+#[test]
+fn a_dimension_added_now_is_drawn_the_new_way() {
+    let (mut s, view) = front_view();
+    add(&mut s, view, json!({"length": {"edge": [40, 0, 30]}}));
+    let drawing = s.drawing(ADD).unwrap();
+    assert!(!drawing.dimensions.is_empty() && drawing.dimensions.iter().all(|one| !one.extension_from_point));
+    assert!(!drawing.to_json().unwrap().contains("extension_from_point"));
+}
+
 /// Placing reads the new dimension on the caller's drawing and takes it out again: `add` and
 /// `from_model` both place on a drawing they keep using.
 #[test]

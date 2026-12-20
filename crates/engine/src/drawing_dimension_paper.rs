@@ -467,7 +467,9 @@ pub(crate) fn laid_out(
         let outline = Outline::of(shape, turn);
         ordinate(&on, *direction, dimension.offset_mm, resolved, &outline, &set, stack_mm_for(text_height_mm), &mut drawn)?;
     } else {
-        let edges = Edges { lines: shape.lines, turn, width_mm: LineKind::Visible.width_mm(group) };
+        // A dimension from an older drawing starts its extension lines from its points, as it did.
+        let lines = if dimension.extension_from_point { None } else { shape.lines };
+        let edges = Edges { lines, turn, width_mm: LineKind::Visible.width_mm(group) };
         let centre_strokes: Vec<(Vec2, Vec2)> = if matches!(dimension.kind, DimensionKind::Linear { .. }) && !shape.centre_strokes.is_empty() {
             shape.centre_strokes.iter().map(|&(a, b)| (turn.back(a), turn.back(b))).collect()
         } else {
