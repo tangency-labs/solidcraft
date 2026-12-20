@@ -2641,8 +2641,30 @@ mod tests {
     }
 
     #[test]
+    fn a_round_taller_than_its_wall_is_refused() {
+        // SolidCraft #190: an r 13 disc 2 high cannot take a round of 2.001 on its top
+        // circle; the pinned kernel refuses it, and the refused case passes on that.
+        let case: Case = serde_json::from_value(json!({
+            "name": "disc-round-too-tall",
+            "steps": [
+                {"op": "cylinder", "id": "disc", "origin": [0.0, 0.0, 0.0], "radius": 13.0,
+                 "height": 2.0},
+                {"op": "fillet", "id": "result", "body": "disc", "edges": [[0.0, 13.0, 2.0]],
+                 "radius": 2.001}
+            ],
+            "expect": {"refused": {"step": "result", "error": "status 1001"}}
+        }))
+        .unwrap();
+        validate(&case).unwrap();
+        let run = run_rust(&case);
+        assert_eq!(verdict(&case.expect, &run).0, "PASS", "{run:?}");
+    }
+
+    #[test]
     fn a_round_past_its_wall_within_the_tolerance_is_trimmed_at_its_crease() {
-        // SolidCraft #190, generic-blend §3.4: a round that passes the rim within the
+        // SolidCraft #190, generic-blend §3.4, with `fillet_trace_reaches_rails` as
+        // SolidCraft runs it (the corner's rail meets the seam's line below the wall): a
+        // round that passes the rim within the
         // tolerance is trimmed at its crease. In a radial section the arc keeps radius
         // r, tangent to the top and to the wall continued below the bottom: centre
         // (a, -(r - h)) with a = 13 - r. The bottom cuts it at a + x, x = sqrt(r² -
@@ -2658,7 +2680,8 @@ mod tests {
         let removed = 2.0 * PI * (a * (r * x - q) + moment) + ring;
         let disc = PI * rim * rim * h;
         let case: Case = serde_json::from_value(json!({
-            "name": "disc-round-too-tall",
+            "name": "disc-round-past-its-wall",
+            "fixes": ["fillet_trace_reaches_rails"],
             "steps": [
                 {"op": "cylinder", "id": "disc", "origin": [0.0, 0.0, 0.0], "radius": 13.0,
                  "height": 2.0},
