@@ -303,6 +303,14 @@ impl Product {
                         pressed: (*control == crate::ui_kit::HistoryTransport::Play).then_some(app.timeline_playback.is_some()),
                     }
                 })
+                // No header button: a row of the History list's ⋯ menu (T-7454).
+                .chain((self == Self::History && crate::timeline::history_is_list(app)).then(|| RuntimeAction {
+                    id: ControlId(SKETCH_CONTENTS.into()),
+                    label: tr!("prefs.history_sketch_contents").into(),
+                    enabled: true,
+                    disabled_reason: None,
+                    pressed: Some(app.preferences.history_sketch_contents),
+                }))
                 .chain(
                     self.header_actions()
                         .into_iter()
@@ -731,7 +739,10 @@ pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult
         }
         match action.product {
             Product::History | Product::Timeline2d => {
-                if [TIMELINE_EXPAND, TIMELINE_COLLAPSE].contains(&action.action.0.as_str()) {
+                if action.action.0 == SKETCH_CONTENTS {
+                    let on = !app.preferences.history_sketch_contents;
+                    crate::prefs::set(app, &json!({ "history_sketch_contents": on })).map_err(|reason| error(Rule::Availability, reason))?;
+                } else if [TIMELINE_EXPAND, TIMELINE_COLLAPSE].contains(&action.action.0.as_str()) {
                     set_timeline_tall(app, action.action.0 == TIMELINE_EXPAND)?;
                 } else if let Some(control) = crate::ui_kit::HistoryTransport::WITH_PLAY.into_iter().find(|control| control.id() == action.action.0) {
                     crate::timeline::run_transport(app, control);
@@ -1294,6 +1305,8 @@ pub(crate) const TIMELINE_EXPAND: &str = "timeline-expand";
 pub(crate) const TIMELINE_COLLAPSE: &str = "timeline-collapse";
 /// The 2D Timeline's header button that opens its options.
 pub(crate) const TIMELINE_SETTINGS: &str = "settings";
+/// The side History's ⋯ menu row that lists sketches' projections under them (T-7454).
+pub(crate) const SKETCH_CONTENTS: &str = "sketch-contents";
 
 /// The bottom History as a one-row strip: a 28-point chip and six-point inset on each side, plus the
 /// shared content slot's own symmetric two-point inset.
@@ -1330,6 +1343,20 @@ pub(super) fn history_row(integration: &AppPanelRuntime) -> (bool, bool) {
         let bottom = section.location.zone() == Zone::Bottom;
         (bottom, bottom && !section.collapsed && tall_height(section.size.height))
     })
+}
+
+/// Whether the History is open as a column at a side (at the left, or under the Browser), where
+/// it can list sketches under their features. The bottom row never does.
+pub(crate) fn history_at_side(app: &crate::SolveApp) -> bool {
+    crate::timeline::panel_open(app)
+        && app.panel_runtime.as_ref().is_some_and(|integration| {
+            integration
+                .runtime()
+                .layout()
+                .layout()
+                .containing(&InstanceId(Product::History.id().into()))
+                .is_ok_and(|section| section.location.zone() != Zone::Bottom)
+        })
 }
 
 /// Whether the History is a bottom row tall enough to be the 2D Timeline.

@@ -12,7 +12,7 @@ use serde_json::Value;
 use solidcraft_geom::paper::{Group, Item, ObjectKind, Scene};
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::profile::line_family::MAX_DASHES;
-use solidcraft_kernel::hatch::MAX_FAMILIES;
+use solidcraft_kernel::hatch::max_families;
 use solidcraft_sketch::{CurveKind, Profile, find_profiles_checked};
 
 use super::hatch::{MAX_DESCRIPTION_CHARS, MAX_NAME_BYTES, Pattern};
@@ -160,7 +160,7 @@ pub(super) fn check_raw_patterns<'a>(records: impl IntoIterator<Item = &'a Value
                 })?;
             }
             if let Some(families) = pattern.get("families").and_then(Value::as_array) {
-                require(families.len() <= MAX_FAMILIES, || "sheet fill: raw pattern families exceeds 64".into())?;
+                require(families.len() <= max_families(), || "sheet fill: raw pattern families exceeds 64".into())?;
                 for family in families {
                     if let Some(dashes) = family.get("dashes").and_then(Value::as_array) {
                         require(dashes.len() <= MAX_DASHES, || "sheet fill: raw pattern dashes exceeds 6".into())?;

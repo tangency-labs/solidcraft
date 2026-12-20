@@ -1,1 +1,0 @@
-make: keep tiny-radius loft section circles far from the origin at degree 2 without spurious seam recomposition (#32854)
