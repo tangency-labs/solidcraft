@@ -164,9 +164,9 @@ fn every_groove_shape_has_its_own_sketch() {
     let grooves = solidcraft_engine::doc::weld::ALL_GROOVES;
     let drawn: Vec<_> = (0..grooves.len()).map(|groove| check(&WeldPanelState { groove, ..panel(WeldType::Butt) })).collect();
     // on a sketch (T79) with its thickness dimensioned
-    for groove in 0..grooves.len() {
+    for (groove, name) in grooves.iter().enumerate() {
         let floating = WeldPanelState { groove, floating: true, ..panel(WeldType::Butt) };
-        assert!(from_panel(&floating).shown.contains("t"), "{}", grooves[groove]);
+        assert!(from_panel(&floating).shown.contains("t"), "{name}");
         check(&floating);
     }
     for (first, a) in drawn.iter().enumerate() {

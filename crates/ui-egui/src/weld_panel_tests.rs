@@ -527,13 +527,15 @@ fn weld_symbol_is_drawn_for_every_type_and_groove_shape() {
 
 #[test]
 fn weld_symbol_tail_follows_every_tail_field_and_aws_shows_a_throat_as_its_leg() {
-    let mut state = WeldPanelState::default();
-    state.process = "135".into();
-    state.quality = "ISO 5817-C".into();
-    state.position = "PA".into();
-    state.filler = "G 3Si1".into();
-    state.wps = "12".into();
-    state.tail_text = "site".into();
+    let mut state = WeldPanelState {
+        process: "135".into(),
+        quality: "ISO 5817-C".into(),
+        position: "PA".into(),
+        filler: "G 3Si1".into(),
+        wps: "12".into(),
+        tail_text: "site".into(),
+        ..WeldPanelState::default()
+    };
     assert_eq!(symbol::record(&state).expect("record").tail.as_deref(), Some("135/ISO 5817-C/PA/G 3Si1/WPS 12/site"));
     // a fillet sized by its throat is still drawn in full under AWS A2.4, by its leg
     state.symbol_standard = "aws_a2_4_2020".into();
