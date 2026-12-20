@@ -565,47 +565,13 @@ pub fn draft_surface(
     finish_pending_draft_face(k, b, draft, pending)
 }
 
-/// First face in `wall_faces` that shares an edge of `b` with another distinct face in
-/// `wall_faces` (not a seam). Two distinct moved non-analytic walls produce two
-/// `SurfaceKind::BSpline` surfaces (`AnalyticSupport::of == None`), and neither moved face
-/// is stripped as a followed blend, pocket, recess, or eliminated band, so
-/// [`crate::offset::offset_executive::reach::local_extension_reach`] unconditionally refuses
-/// `(Exact::Net(_), Exact::Net(_))` with [`OffsetFailure::ReachUncertified`].
-fn adjacent_wall_face(b: &Brep, wall_faces: &[FaceId]) -> Result<Option<FaceId>> {
-    if wall_faces.len() < 2 {
-        return Ok(None);
-    }
-    for &f in wall_faces {
-        let Some(fu) = outer_faceuse(b, f)? else {
-            continue;
-        };
-        for lu in crate::topology::edgeuse::p1::faceuse_loopuses(b, fu, false, None)? {
-            for edgeuse in crate::topology::loopuse::edgeuses(b, lu, None, None)? {
-                let Some(radial) = crate::topology::edgeuse::p1::radial(b, edgeuse)? else {
-                    continue;
-                };
-                if radial == edgeuse {
-                    continue;
-                }
-                if let Some(other) = crate::topology::edgeuse::p1::face(b, radial)? {
-                    if other != f && wall_faces.contains(&other) {
-                        return Ok(Some(f));
-                    }
-                }
-            }
-        }
-    }
-    Ok(None)
-}
-
 /// Drafted surfaces for all picked `faces` of `b` under `draft`, running fast per-face
-/// eligibility and regularity checks plus [`refuse_closing_wall`] and the upfront
-/// adjacent-spline reach check before building expensive certified B-spline offset walls.
+/// eligibility and regularity checks plus [`refuse_closing_wall`] before building expensive
+/// certified B-spline offset walls.
 ///
 /// # Errors
 ///
-/// As [`draft_surface`] and [`refuse_closing_wall`], plus [`OffsetFailure::ReachUncertified`]
-/// when two distinct picked non-analytic walls share an edge of `b`.
+/// As [`draft_surface`] and [`refuse_closing_wall`].
 pub fn draft_surfaces(
     k: &Kernel,
     b: &Brep,
@@ -613,25 +579,17 @@ pub fn draft_surfaces(
     draft: &Draft,
 ) -> Result<std::result::Result<Vec<Surface>, DraftRefusal>> {
     let mut pending = Vec::new();
-    let mut wall_faces = Vec::new();
     for &f in faces {
         k.check_cancelled(OP)?;
         let item = match prepare_draft_face(k, b, f, draft)? {
             Ok(item) => item,
             Err(refusal) => return Ok(Err(refusal)),
         };
-        if let PendingDraftFace::Wall { face, .. } = &item {
-            wall_faces.push(*face);
-        }
         pending.push(item);
     }
 
-    // Preserve closing-wall refusal precedence before upfront adjacent-wall reach refusal.
+    // Check closing walls before spending time fitting certified B-spline offset nets.
     refuse_closing_wall(k, b, faces, draft)?;
-
-    if let Some(face) = adjacent_wall_face(b, &wall_faces)? {
-        return Err(Failure::new(OP, OffsetFailure::ReachUncertified { face }).into_error());
-    }
 
     let mut surfaces = Vec::new();
     for item in pending {

@@ -32,7 +32,7 @@ use solidcore::geom::attribute::{ids, Attribute, Behavior};
 use solidcore::offset::construction::extract::ConstructionOptions;
 use solidcore::offset::construction::extract_sheet::construct_offset_sheet;
 use solidcore::offset::construction::mitres::sheet_meets_sharply;
-use solidcore::offset::draft::{draft_surfaces, drafted_through_draft, Draft, DraftRefusal};
+use solidcore::offset::draft::{draft_surfaces, Draft, DraftRefusal};
 use solidcore::offset::offset_executive::by_shell::{offset_by_shell, shell_by_shell};
 use solidcore::offset::offset_executive::closed_thicken::{
     orient_closed_sheet_outward, thicken_closed_symmetric,
@@ -1840,25 +1840,7 @@ pub fn draft_with(
         let surfaces = match draft_surfaces(k, b, &picked, &the_draft) {
             Ok(Ok(s)) => s,
             Ok(Err(r)) => return Ok(Err(draft_refused(r))),
-            Err(e) => {
-                // Preserve the cut-through diagnostic when a mixed selection drafts both a
-                // plane that cuts into another face and adjacent spline walls refused upfront.
-                if matches!(
-                    e.failure().map(|f| &f.reason),
-                    Some(Reason::Offset(OffsetFailure::ReachUncertified { .. }))
-                ) {
-                    if let Some(t) = drafted_through_draft(k, b, &picked, &the_draft)
-                        .ok()
-                        .flatten()
-                    {
-                        return Ok(Err(Error::DraftCutsThrough {
-                            at: [t.at.x, t.at.y, t.at.z],
-                            depth: t.depth,
-                        }));
-                    }
-                }
-                return Ok(Err(status(e, &in_order(order))));
-            }
+            Err(e) => return Ok(Err(status(e, &in_order(order)))),
         };
         // the marks live for this call only: put on the picked faces, read and removed once the
         // kernel has moved them (a refused call puts the body back as it came in, unmarked)

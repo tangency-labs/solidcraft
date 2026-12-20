@@ -10441,11 +10441,10 @@ mod drafts {
     }
 
     /// Two adjacent extruded B-spline walls meeting at sharp vertical edges: drafting both walls
-    /// together always hits `ReachUncertified` on `(Exact::Net, Exact::Net)`. `draft_with` must
-    /// refuse upfront before building the expensive certified offset nets for each spline wall,
-    /// while still preserving `WallFolds` on an over-steep draft angle.
+    /// at a valid angle builds a valid solid, while an invalid second face (or an over-steep fold
+    /// angle) is refused during fast wall preparation before building certified offset nets.
     #[test]
-    fn draft_adjacent_bspline_walls_refuses_reach_uncertified_before_building_offsets() {
+    fn draft_prepares_all_spline_walls_before_building_certified_offsets() {
         use crate::cancel::{within, CancelToken};
         use crate::sweep::Curve;
         all_fixes();
@@ -10489,37 +10488,47 @@ mod drafts {
                 )
             })
             .collect();
+        let cap = (0..rec.faces.len())
+            .find(|&i| !walls.contains(&i))
+            .expect("extrusion has a planar cap");
         assert_eq!(walls.len(), 2);
 
         let before = volume(&b);
+        // Selecting a spline wall first and an unsupported perpendicular cap second must refuse
+        // during fast face preparation without building the first wall's certified offset net.
         let probe = CancelToken::after_polls(u64::MAX);
-        let err = within(&probe, || draft(&b, &o, &walls, [0.0; 3], Z, Z, THREE)).unwrap_err();
+        let err = within(&probe, || {
+            draft(&b, &o, &[walls[0], cap], [0.0; 3], Z, Z, THREE)
+        })
+        .unwrap_err();
         assert!(
-            matches!(
-                err,
-                Error::OffsetRefused {
-                    face: Some(face),
-                    why: crate::OffsetRefusal::ReachUncertified,
-                } if walls.contains(&face)
-            ),
-            "expected ReachUncertified naming a wall face in {walls:?}, got {err:?}"
+            matches!(err, Error::Unsupported(_)),
+            "expected perpendicular cap refusal, got {err:?}"
         );
         assert_eq!(volume(&b), before);
-        // Without the upfront check, building 4 certified offset rows for 2 spline walls plus
-        // recertifying both walls spends hundreds of cancel polls; upfront refusal finishes in a
-        // handful of polls (only `wall_of` + `certify_regular` on the base walls).
         let polls = probe.polls().unwrap();
         assert!(
             polls < 40,
-            "expected upfront ReachUncertified before certified_offset, spent {polls} polls"
+            "expected upfront refusal before certified_offset on earlier wall, spent {polls} polls"
         );
 
-        // A folding angle on the same two walls still reports the fold refusal first.
-        let fold_err = draft(&b, &o, &walls, [0.0; 3], Z, Z, FORTY).unwrap_err();
+        // A folding angle on the two walls also refuses before building certified offset nets.
+        let fold_probe = CancelToken::after_polls(u64::MAX);
+        let fold_err =
+            within(&fold_probe, || draft(&b, &o, &walls, [0.0; 3], Z, Z, FORTY)).unwrap_err();
         assert!(
             matches!(fold_err, Error::Unsupported(why) if why.contains("fold")),
             "{fold_err:?}"
         );
+        assert!(
+            fold_probe.polls().unwrap() < 40,
+            "expected upfront fold refusal before certified_offset"
+        );
+
+        // Drafting both adjacent B-spline walls together at a valid angle still succeeds.
+        draft(&b, &o, &walls, [0.0; 3], Z, Z, THREE).unwrap();
+        b.check_solid().unwrap();
+        assert!(volume(&b) < before);
     }
 
     /// Acid-6's needle: R = 0.5, h = 1000, neutral at z = -1600, theta = 0.02 degrees.
