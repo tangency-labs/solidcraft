@@ -16028,3 +16028,99 @@ fn a_form_resting_on_a_box_joins_with_trims_that_run_straight_into_its_corner_po
     let report = back.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
 }
+
+/// Loads the 4,558-patch bicubic B-spline solid from tangency-labs/solidcraft#32736
+/// (`tests/data/issue_32736_bspline_slab.record.json.gz`), whose non-adjacent patches 24 and 35
+/// cross transversely around z = 2 while z = 4 has no self-crossing.
+fn issue_32736_bspline_solid() -> Body {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/data/issue_32736_bspline_slab.record.json.gz"
+    );
+    let gz = std::fs::File::open(path).unwrap();
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_string(&mut text)
+        .unwrap();
+    let record: solidcore_record::brep::Brep = serde_json::from_str(&text).unwrap();
+    Body::from_record(&record, false).unwrap().0
+}
+
+/// Cutting #32736's self-intersecting B-spline solid with a 100 x 100 x 40 mm box at z = 2
+/// fails on main with `LoopLeftOpen`; the bounded failure-path probe identifies the crossing
+/// non-adjacent patches (faces 24 and 35) and refuses with `Error::OperandSelfIntersects`.
+#[test]
+fn bspline_slab_cut_at_z2_refuses_with_operand_self_intersects_faces_24_and_35() {
+    all_fixes();
+    let solid = issue_32736_bspline_solid();
+    let slab = make_box([-50.0, -50.0, 2.0], [100.0, 100.0, 40.0]).unwrap();
+    let err = boolean(solid, slab, BooleanOp::Subtract).unwrap_err();
+    match err {
+        Error::OperandSelfIntersects {
+            face_a,
+            face_b,
+            in_other,
+            at,
+        } => {
+            assert_eq!((face_a, face_b), (24, 35), "crossing faces: {err}");
+            assert!(!in_other, "first operand self-intersects: {err}");
+            assert!(
+                at.iter().all(|c| c.is_finite()),
+                "crossing point finite: {at:?}"
+            );
+            // The intersection of face 24 and face 35's control-net bounding boxes is
+            // x in [14.22, 15.66], y in [-2.97, -2.05], z in [1.29, 2.31].
+            assert!(
+                (14.2..=15.7).contains(&at[0])
+                    && (-3.0..=-2.0).contains(&at[1])
+                    && (1.2..=2.4).contains(&at[2]),
+                "crossing point {at:?} outside overlap of faces 24 and 35"
+            );
+        }
+        other => panic!("expected OperandSelfIntersects naming faces 24 and 35, got: {other:?}"),
+    }
+}
+
+/// Cutting #32736's B-spline solid at z = 4 succeeds on main (no non-adjacent crossing meets the
+/// cut) and must keep cutting as on main, because the self-intersection probe runs only on the
+/// failure path.
+#[test]
+fn bspline_slab_cut_at_z4_still_cuts_as_on_main() {
+    all_fixes();
+    let solid = issue_32736_bspline_solid();
+    let full_vol = solid.volume(1e-6).unwrap();
+    let slab = make_box([-50.0, -50.0, 4.0], [100.0, 100.0, 40.0]).unwrap();
+    let cut = boolean(solid, slab, BooleanOp::Subtract)
+        .expect("z = 4 cut must succeed as on main")
+        .expect("z = 4 cut leaves bottom piece");
+    assert!(cut.is_manifold_solid().unwrap());
+    assert_eq!(cut.solid_count().unwrap(), 1);
+    let report = cut.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let [faces, edges, vertices] = cut.counts().unwrap();
+    assert!(faces > 0 && edges > 0 && vertices > 0);
+    // Euler characteristic for a genus-0 closed solid: V - E + F = 2.
+    assert_eq!(
+        vertices + faces,
+        edges + 2,
+        "Euler characteristic of z = 4 cut: V={vertices} E={edges} F={faces}"
+    );
+    let vol = cut.volume(1e-6).unwrap();
+    assert!(
+        vol > 0.0 && vol < full_vol,
+        "cut volume {vol} must lie in (0, {full_vol})"
+    );
+}
+
+/// When a boolean fails on clean (non-self-intersecting) operands, the failure-path probe finds
+/// no crossing non-adjacent faces and returns main's existing error unchanged.
+#[test]
+fn clean_body_boolean_failure_keeps_mains_error_unchanged() {
+    all_fixes();
+    let (part, hole, _, _) = issue_19680_first_hole(1.5e-5);
+    let err = boolean(part, hole, BooleanOp::Subtract).unwrap_err();
+    assert!(
+        matches!(err, Error::LoopLeftOpen(_)),
+        "clean body failure must keep main's LoopLeftOpen error unchanged, got: {err:?}"
+    );
+}
