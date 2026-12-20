@@ -900,6 +900,12 @@ impl WindingHull {
         (lo.x <= hi.x && lo.y <= hi.y).then_some(Self { lo, hi, face: f })
     }
 
+    /// The UV hull's lower and upper corners `(lo, hi)`.
+    #[must_use]
+    pub(crate) const fn bounds(&self) -> (Point2, Point2) {
+        (self.lo, self.hi)
+    }
+
     /// Whether `uv` lies outside the hull in `u` or `v` by more than an evaluation's
     /// rounding (`1e-6` of the hull's size and of the coordinates), so that the walk of
     /// [`contains_uv_point`] from it cannot answer [`PointContainment::Inside`], given

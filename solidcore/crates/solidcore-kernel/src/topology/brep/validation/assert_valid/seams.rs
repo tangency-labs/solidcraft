@@ -205,6 +205,17 @@ pub(super) fn assert_test_vertex1_certified(
             if !crate::topology::vertexuse::has_vertex_face_gap(b, vu)? {
                 continue;
             }
+            let face = match crate::topology::vertexuse::faceuse(b, vu)? {
+                Some(fu) => b.faceuse(fu)?.face,
+                None => None,
+            };
+            if let Some(f) = face {
+                if let Some(&upper) = net_gaps.certified_vertex_face.get(&(v, f)) {
+                    if upper <= tolerance {
+                        continue;
+                    }
+                }
+            }
             let cached = b.vertexuse(vu)?.vertex_face_gap;
             if cached.is_init() {
                 if cached.gap_3d > tolerance {
@@ -213,10 +224,6 @@ pub(super) fn assert_test_vertex1_certified(
                 }
                 continue;
             }
-            let face = match crate::topology::vertexuse::faceuse(b, vu)? {
-                Some(fu) => b.faceuse(fu)?.face,
-                None => None,
-            };
             let Some(f) = face else {
                 all_proven = false;
                 break;
