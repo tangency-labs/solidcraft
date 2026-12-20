@@ -7,7 +7,7 @@
     "cmd.surface.tspline.split": "Zatitu T-spline karratuak",
     "feature_name.TSpline": "TSpline{number}",
     "help.surface.tspline": "Kontrol-puntuen sare lau bat sortzen du plano batean, eta gainazalari forma ematen zaio puntuak mugitzean. Erabili forma libreko panelentzat, formari eskuz tira egin nahi diozunean eta xehetasunak eremu bakar batean gehitu nahi dituzunean.",
-    "ui.tspline.cancel": "Utzi editatzeari",
+    "ui.tspline.cancel": "Utzi editatzea bertan behera",
     "ui.tspline.centred": "Planoaren jatorrian zentratuta",
     "ui.tspline.degree": "Maila",
     "ui.tspline.degree_cubic": "Kubikoa (leuna)",
