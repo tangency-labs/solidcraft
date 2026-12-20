@@ -1403,14 +1403,17 @@ impl<'a> LookupEdges<'a> {
     }
 
     /// Whether the picked point `near` lies on edge `i`, within a pick's reach ([`pick_reach`]):
-    /// on a B-rep, of its exact curve as [`solidcraft_kernel::edge_distance`] measures it (a
-    /// periodic face's seam or a pole, which it does not measure, is never near); on a mesh body,
-    /// of its polyline. Then a reference keeps it.
+    /// on a B-rep, of its exact curve as [`solidcraft_kernel::edge_distance`] measures it, and of
+    /// its display polyline where the kernel does not measure it (a periodic face's seam or a
+    /// pole: [`unmeasured_edge_near`]); on a mesh body, of its polyline. Then a reference keeps it.
     fn near(&self, i: usize, near: Vec3) -> bool {
-        let reach = pick_reach(self.b);
         match &self.mesh_body {
-            Some(m) => m.edges.get(i).is_some_and(|e| e.windows(2).any(|w| near.dist_to_segment(w[0], w[1]) < reach)),
-            None => solidcraft_kernel::edge_distance(&self.b.body, i, near).ok().flatten().is_some_and(|d| d < reach),
+            Some(m) => edge_near(self.b, m, i, near),
+            None => match solidcraft_kernel::edge_distance(&self.b.body, i, near) {
+                Ok(Some(d)) => d < pick_reach(self.b),
+                Ok(None) => unmeasured_edge_near(self.b, i, near),
+                Err(_) => false,
+            },
         }
     }
 
@@ -1429,6 +1432,15 @@ impl<'a> LookupEdges<'a> {
 /// An imported mesh body's mesh, whose edges are the body's edges; `None` for a B-rep.
 fn mesh_body_edges(b: &ModelBody) -> Option<Arc<Mesh>> {
     b.body.is_mesh().then(|| b.mesh())
+}
+
+/// Whether the picked point `near` lies within a pick's reach of the display polyline of edge `i`
+/// of B-rep `b`, for an edge whose exact curve [`solidcraft_kernel::edge_distance`] does not
+/// measure (a periodic face's own seam or a pole). The lookup measured every edge so before it
+/// read the exact curve; such an edge keeps that answer rather than counting as never near, which
+/// would turn a reference that keeps its point on the edge into one that is refused or moved.
+fn unmeasured_edge_near(b: &ModelBody, i: usize, near: Vec3) -> bool {
+    edge_near(b, &b.mesh(), i, near)
 }
 
 /// Whether the picked point `near` lies on edge `i` of body `b` (whose mesh is `m`): then a

@@ -1,0 +1,1 @@
+keeps a saved point on a periodic face's seam or a pole, which the kernel's exact edge distance does not measure, by the display polyline as main did (review of #35001)
