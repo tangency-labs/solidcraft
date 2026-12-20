@@ -1307,7 +1307,8 @@ impl FilletCorner {
                                     != eu2::is_convex_radial_sector(k, b, eu1_, 4, false, 0.0)?
                             {
                                 // a classification that fails is no Roll-over: the
-                                // refusal stands
+                                // refusal stands (a ledge, cusp or notch, #23148, is
+                                // noted and built in two passes)
                                 if let Some(noted) = roll_overs.as_mut() {
                                     match crate::blend::blend_corner::rollover::classify_roll_over(
                                         k,
@@ -1491,6 +1492,22 @@ impl FilletCorner {
                             c.pinch = true;
                             Some(c)
                         }
+                        // Not upstream (tangency-labs/solidcore#3466): a concave blend whose
+                        // face narrows to the point where its rim touches the edge
+                        // tangentially, its walls and cliffs split there by smooth edges (a
+                        // mirrored or revolved boss on its plate): the section runs on through
+                        // the vertex and the cliff, continued, trims the blend
+                        _ if can_join_at_cliff => super::topology::join::tangent_cliff_join(
+                            k,
+                            b,
+                            vertex,
+                            solver_eus,
+                            &all_eus,
+                            tan_tol_deg,
+                        )?
+                        .map(|event| {
+                            blend_corner(FilletCornerKind::NByTwo, event, BlendEnd::OnEndFace)
+                        }),
                         _ => None, // MSG: Corner Case Not Implemented
                     }
                 }

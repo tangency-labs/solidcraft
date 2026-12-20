@@ -53,6 +53,8 @@
 //! Deviations: none (no upstream counterpart). Any step that does not go through leaves the
 //! body to the executive unchanged; only a cancellation is passed on.
 
+mod corners;
+
 use super::consumed;
 use super::covered_recess::{edges_across, loop_count, outward_normal};
 use crate::curve::curve::Curve;
@@ -589,14 +591,72 @@ pub fn offset_with_pinched_rims(
             .into_error());
         }
     }
-    if holes.is_empty() {
+    // round corners of pockets, windows and inside corners (the holes' walls are whole
+    // cylinders, never corners)
+    let corners = or_none(corners::pinched_corners(k, b, distance).map(Some))?.unwrap_or_default();
+    // the same for a round corner this event does not build (a teardrop's major arc, or
+    // something else within the distance of the corner's region)
+    if let Some(c) = corners.iter().find(|c| c.blocked) {
+        if let Some(rim) = c.rims.first() {
+            use crate::error::offset::OffsetFailure;
+            use crate::error::Failure;
+            let largest = (c.rho - b.tolerance()).max(0.0);
+            return Err(Failure::new(
+                OP,
+                OffsetFailure::TubeFolds {
+                    edge: rim.edge,
+                    distance,
+                    largest: (largest > 0.0).then_some(largest),
+                },
+            )
+            .into_error());
+        }
+    }
+    if holes.is_empty() && corners.is_empty() {
         return Ok(None);
     }
-    let Some(mut x) = or_none(filled(k, b, distance, holes.len()))? else {
+    let filled_body = if holes.is_empty() {
+        None
+    } else {
+        let Some(x) = or_none(filled(k, b, distance, holes.len()))? else {
+            return Ok(None);
+        };
+        Some(x)
+    };
+    let base: &Brep = filled_body.as_ref().unwrap_or(b);
+    // the corners again on the filled copy (it numbers its objects afresh)
+    let corners = if holes.is_empty() {
+        corners
+    } else {
+        match or_none(corners::pinched_corners(k, base, distance).map(Some))? {
+            Some(c) if c.len() == corners.len() => c,
+            _ => return Ok(None),
+        }
+    };
+    let mut x = if corners.is_empty() {
+        match filled_body {
+            Some(x) => x,
+            None => return Ok(None),
+        }
+    } else {
+        let sh = corners::sharpened(k, base, &corners);
+        let Some(sharp) = or_none(sh)? else {
+            return Ok(None);
+        };
+        sharp
+    };
+    let off = offset(k, &mut x);
+    let Some(mut o) = or_none(off.map(Some))? else {
         return Ok(None);
     };
-    let Some(o) = or_none(offset(k, &mut x).map(Some))? else {
-        return Ok(None);
-    };
-    or_none(dimpled(k, o, &holes, distance))
+    if !holes.is_empty() {
+        let Some(dimpled) = or_none(dimpled(k, o, &holes, distance))? else {
+            return Ok(None);
+        };
+        o = dimpled;
+    }
+    if corners.is_empty() {
+        return Ok(Some(o));
+    }
+    or_none(corners::cornered(k, &o, &corners, distance))
 }
