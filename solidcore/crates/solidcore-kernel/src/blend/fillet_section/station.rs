@@ -1917,7 +1917,10 @@ pub fn gn_top_jets<T: GnScalar>(
 /// which is 0 on a circle). `lambda_i` is the root nearest 1 of
 /// `c - lambda b + lambda^2 a = 0`, `c = N_j . (c_i0 - F_j)`, `b = N_j . c_i1`,
 /// `a = N_j . c_i2`: `h_i` is 0, and face j's own terms decide its height's `t^3` term (0 on
-/// a plane). Between planes `lambda` is 1 and nothing moves. Both roots are taken without
+/// a plane). Only where the section dips through face j, `h_i` on the other side of face
+/// j from face i's foot, is it rescaled: every other section is main's (`lambda` 1), and
+/// as `h_i` tends to 0 the root nearest 1 tends to 1, so the two meet where `h_i` changes
+/// sign. Between planes `lambda` is 1 and nothing moves. Both roots are taken without
 /// cancellation, from `q = b + sign(b) sqrt(b^2 - 4 a c)`: `2 c / q`, and `q / (2 a)` where
 /// `a` is not 0 (their product is `c / a`); the one nearest 1 is chosen by the constant
 /// terms (in sigma).
@@ -1928,7 +1931,7 @@ pub fn gn_top_jets<T: GnScalar>(
 ///
 /// # Errors
 /// `SectionDegenerate` only for an enclosure that leaves the choice open over its box: its
-/// `N_j . c_i1` or `b^2 - 4 a c` not kept off 0 (some points scale and some do not), or the
+/// `h_i c`, `N_j . c_i1` or `b^2 - 4 a c` not kept off 0 (some points scale and some do not), or the
 /// two roots' distances from 1 not kept apart. That box is left unproved, and its parts are
 /// tried.
 fn gn_cross_term_free<T: GnScalar>(
@@ -2026,6 +2029,16 @@ fn gn_cross_term_free<T: GnScalar>(
         let disc = b
             .mul(&b, sigma)
             .sub(&a.mul(&c, sigma).scale(T::of(4.0), sigma), sigma);
+        // only a section that dips through face j moves: its t^3 term there, h = c - b + a
+        // (the quadratic at lambda = 1), on the other side of face j from face i's foot
+        // (c); elsewhere main's jets, lambda_i = 1. lambda tends to 1 as h tends to 0, so
+        // the sections on either side of where h changes sign meet
+        let (c0, b0, a0) = (c.at(0, 0), b.at(0, 0), a.at(0, 0));
+        match sign((c0 - b0 + a0) * c0) {
+            Sign::Positive | Sign::Zero => continue,
+            Sign::Unknown => return Err(vanishes()),
+            Sign::Negative => {}
+        }
         // no real root, or b = 0 (sign(b) undefined): main's jets, lambda_i = 1
         let b_sign = sign(b.at(0, 0));
         let disc_sign = sign(disc.at(0, 0));
@@ -4824,10 +4837,11 @@ mod tests {
         gn_cross_term_free(tr, &nivl, &mut fi).unwrap();
         assert_eq!(fi, want_i);
 
-        // face 1 with b = N_0.c11 = 0 (its first jet along face 0's plane), a = -1/2
+        // face 1 with b = N_0.c11 = 0 (its first jet along face 0's plane), a = -2: it dips
+        // (h = c - b + a = -1), b^2 - 4ac = 8
         let b_zero = [
             no_root[0],
-            [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, -0.5]],
+            [[0.0, 0.0, 1.0], [0.0, 1.0, 0.0], [0.0, 0.0, -2.0]],
         ];
         let mut f = cross_term_jets::<f64>(b_zero);
         let want = f;
@@ -4882,13 +4896,31 @@ mod tests {
             .and_then(|v| v.a.get(2))
             .map(|s| s.at(0, 1));
         assert_eq!(z1, Some(1.25));
-        // c = 1, b = 6, a = 5: the roots 1/5 and 1, the nearer the larger: jets unchanged
+        // c = 1, b = 31/5, a = 5 (h = -1/5): the roots about 0.19 and 1.049, the nearer the
+        // larger, which the scaled c11 shows
         let mut near_big = cross_term_jets::<f64>([
             no_root[0],
-            [[0.0, 0.0, 1.0], [0.0, 0.0, 6.0], [0.0, 0.0, 5.0]],
+            [[0.0, 0.0, 1.0], [0.0, 0.0, 6.2], [0.0, 0.0, 5.0]],
         ]);
-        let want = near_big;
         gn_cross_term_free(tr, &n64, &mut near_big).unwrap();
-        assert_eq!(near_big, want);
+        let lambda = near_big
+            .get(1)
+            .and_then(|v| v.a.get(2))
+            .map_or(0.0, |s| s.at(0, 1) / 6.2);
+        assert!((lambda - 1.049_42).abs() < 1e-4, "{lambda}");
+        assert!(
+            (1.0 - 6.2 * lambda + 5.0 * lambda * lambda).abs() < 1e-12,
+            "{lambda}"
+        );
+
+        // a section that does not dip (h = c - b + a >= 0 on face i's side) keeps main's
+        // jets though the quadratic has roots: c = 1, b = 4, a = 7/2, h = 1/2, b^2 - 4ac = 2
+        let mut no_dip = cross_term_jets::<f64>([
+            no_root[0],
+            [[0.0, 0.0, 1.0], [0.0, 0.0, 4.0], [0.0, 0.0, 3.5]],
+        ]);
+        let want = no_dip;
+        gn_cross_term_free(tr, &n64, &mut no_dip).unwrap();
+        assert_eq!(no_dip, want);
     }
 }

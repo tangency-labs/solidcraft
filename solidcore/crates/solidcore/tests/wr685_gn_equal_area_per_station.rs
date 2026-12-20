@@ -427,28 +427,62 @@ fn equal_area_thumbweight_is_each_station_s_own() {
 /// order n are the face curves' normal parts (the cylinder's from its order-n partials),
 /// which moves these nets from 7102bc5's (planes are unchanged). The fork's volumes there
 /// integrate the round's definition (4a10ed8), within the integrator's 1e-7 of the net's.
-/// Order 2 has since left the fork's jets (each face's taken at the parameter scale that
-/// leaves the other face no t^3 term): its volumes are the closed form's, its nets no
-/// longer the fork's; order 3 is the fork's still.
 #[test]
 fn pipe_root_rounds_are_the_fork_s() {
     use solidcore::boolean::api_brep::boolean_union;
     use solidcore::geom::axis2_placement::Axis2Placement;
     use solidcore::math::Vec3;
     use solidcore::primitive::api_primitives::create_cylinder;
-    let cases: [(usize, f64, f64, Option<ForkNet>); 3] = [
-        // order 2: 40165.784613529 + 60 times the closed-form section's area (the corpus
-        // case pipe-on-plate-r2's method; `nearest_one_rescaled` in
-        // fork_ea59e9c_section_orders.rs), each face's jets at the root nearest 1 that leaves
-        // the other face no t^3 term: the fork's nets (its normal-part jets, 40307.88564 and
-        // 40267.70927) are no longer this section's
-        (2, GN_DEFAULT_THUMBWEIGHT, 40295.881_350_874_9, None),
-        (2, 0.0, 40252.704_815_086_7, None),
+    let cases: [(usize, f64, f64, ForkNet); 3] = [
+        (
+            2,
+            GN_DEFAULT_THUMBWEIGHT,
+            40307.885637878353,
+            (
+                7,
+                8,
+                [
+                    2400.014560000001,
+                    1672.5032862093772,
+                    617.99033980872366,
+                    76.340345337018292,
+                ],
+                4690.508186018099,
+                [
+                    19.999999999999996,
+                    29.185391179444686,
+                    12.011560328527208,
+                    0.9051790507776456,
+                ],
+            ),
+        ),
+        (
+            2,
+            0.0,
+            40267.709270590589,
+            (
+                7,
+                8,
+                [
+                    2400.014560000001,
+                    1660.151886377726,
+                    611.05246913580243,
+                    74.081036709808572,
+                ],
+                4671.2189155135275,
+                [
+                    19.999999999999996,
+                    28.991604748421537,
+                    11.570987654320987,
+                    0.7559289460184544,
+                ],
+            ),
+        ),
         (
             3,
             GN_DEFAULT_THUMBWEIGHT,
             40302.538375279823,
-            Some((
+            (
                 7,
                 11,
                 [
@@ -464,7 +498,7 @@ fn pipe_root_rounds_are_the_fork_s() {
                     12.285024031652828,
                     1.9249659751603994,
                 ],
-            )),
+            ),
         ),
     ];
     for (n, w, want_v, net) in cases {
@@ -483,15 +517,7 @@ fn pipe_root_rounds_are_the_fork_s() {
         let v = volume_of(&k, &mut b);
         let what = format!("pipe n {n} w {w}");
         let got = blend_nets(&b, 3 * n + 1);
-        let nets: Vec<ForkNet> = net.into_iter().collect();
-        if nets.is_empty() {
-            assert!(
-                (v - want_v).abs() <= 1e-7 * want_v,
-                "{what}: volume {v} want {want_v}"
-            );
-        } else {
-            check(&what, v, want_v, &got, &nets, false);
-        }
+        check(&what, v, want_v, &got, &[net], false);
         one_span_along(&what, &got, 60.0);
     }
 }
