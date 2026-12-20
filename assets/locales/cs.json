@@ -5938,7 +5938,7 @@
   "settings.msaa_unsupported": "Toto grafické zařízení nepodporuje",
   "settings.names_from_file": "Pojmenovat karty a horní řádek prohlížeče podle souboru návrhu",
   "settings.reference_geometry_through_bodies": "Zobrazit referenční geometrii skrz tělesa",
-  "settings.reference_geometry_through_bodies_help": "Vykreslit neaktivní obrysy náčrtu a referenční roviny přes stínovaná tělesa",
+  "settings.reference_geometry_through_bodies_help": "Vykreslit referenční roviny, osy a body přes stínovaná tělesa (zobrazené náčrty se přes ně kreslí vždy)",
   "settings.reset_intro": "Tato nastavení na tomto počítači nefungují a bránila by spuštění SolidCraftu, proto byla změněna:",
   "settings.reset_title": "Nastavení byla změněna",
   "settings.snap_points": "Při výběru bodu přichytávat ke středům, polovinám a koncovým bodům",

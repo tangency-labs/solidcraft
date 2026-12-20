@@ -31,9 +31,9 @@ pub type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 /// What one run gets beside the code: a context value, a Stop and a clock.
 #[derive(Clone, Default)]
 pub struct Run {
-    context: Arc<Json>,
-    stop: Option<StopFn>,
-    clock: Option<ClockFn>,
+    pub(crate) context: Arc<Json>,
+    pub(crate) stop: Option<StopFn>,
+    pub(crate) clock: Option<ClockFn>,
 }
 
 impl Run {
@@ -118,7 +118,7 @@ struct State {
 }
 
 /// A lock that a panic in another run can't poison for good: the state is reset per run.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -168,13 +168,13 @@ impl State {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn default_clock() -> Option<ClockFn> {
+pub(crate) fn default_clock() -> Option<ClockFn> {
     let start = std::time::Instant::now();
     Some(Arc::new(move || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)))
 }
 
 #[cfg(target_arch = "wasm32")]
-fn default_clock() -> Option<ClockFn> {
+pub(crate) fn default_clock() -> Option<ClockFn> {
     None
 }
 
@@ -510,7 +510,7 @@ impl Runtime {
 
 /// Run `f`, turning a panic that escaped into [`ScriptError::Internal`] (wasm aborts instead,
 /// so there the limits are the defence).
-fn guarded<T>(f: impl FnOnce() -> Result<T, ScriptError>) -> Result<T, ScriptError> {
+pub(crate) fn guarded<T>(f: impl FnOnce() -> Result<T, ScriptError>) -> Result<T, ScriptError> {
     match std::panic::catch_unwind(AssertUnwindSafe(f)) {
         Ok(r) => r,
         Err(p) => {
@@ -606,7 +606,7 @@ fn register_host(engine: &mut Engine, state: &Arc<State>, limits: &Limits, name:
         }
         let context = lock(&state.control).context.clone();
         let stopped = || state.controls().is_some();
-        let result = f(&Call { name: &fname, context: &context, stopped: &stopped }, &json);
+        let result = f(&Call { name: &fname, context: &context, position: None, stopped: &stopped }, &json);
         // Time spent inside the call counts toward the deadline, and Stop during it ends the run.
         if let Some(why) = state.controls() {
             return Err(state.stop(why));

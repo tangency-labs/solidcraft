@@ -28,6 +28,8 @@ use crate::flat;
 pub enum Unsupported {
     /// The record failed `Brep::validate`.
     Invalid(&'static str),
+    /// An analytic replacement disagrees with the indexed face.
+    AnalyticMismatch { face: usize },
     /// A part of schema 4 this mapping does not carry yet.
     NotYet(&'static str),
 }
@@ -35,6 +37,7 @@ pub enum Unsupported {
 impl std::fmt::Display for Unsupported {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Unsupported::AnalyticMismatch { face } => write!(f, "face {face}: a surface its analytic form does not match"),
             Unsupported::Invalid(w) => write!(f, "invalid B-rep record: {w}"),
             Unsupported::NotYet(w) => write!(f, "not supported yet: {w} in SMLib"),
         }

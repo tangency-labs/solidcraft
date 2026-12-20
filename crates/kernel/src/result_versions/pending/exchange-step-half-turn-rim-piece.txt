@@ -1,1 +1,0 @@
-exchange: a STEP cylinder wall with no seam edge whose rim has a sloped spline piece going exactly half way round keeps its wall, where the import left it out and came in open (#29424)

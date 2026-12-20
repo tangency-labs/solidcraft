@@ -24,6 +24,9 @@ pub enum KernelError {
     HalfSpaceOutOfRange,
     #[error("the operation failed: {0}")]
     Failed(String),
+    /// The contact query could not prove whether the bodies meet. Carries the query's bounds in words.
+    #[error("the operation failed: {0}")]
+    ContactUndecided(String),
     /// Work that stopped before it gave an answer: cancelled, out of fuel, or a call made inside
     /// another (solidcore's stops, as its adapter's `ops_failure` reads them). Not a refusal of
     /// the input: a caller passes it on rather than reading it as an answer. The same words as
@@ -45,6 +48,14 @@ pub enum KernelError {
     /// shown like any feature that isn't supported yet.
     #[error("the operation failed: not supported yet: {0}")]
     TooLarge(String),
+    /// A sheet loft whose strip between curve `curve` of section `section` and the same curve of
+    /// the section after it has no area: the two lie on one straight line, so the skin through
+    /// them is a line, not a surface (both counted from 0). With `column`, the skin is of a degree
+    /// above 1 and passes through that curve of every section, so the whole column lies on the
+    /// line (`section` is 0 then). Shown like any feature that isn't supported yet; a caller with
+    /// another construction may build it that way.
+    #[error("the operation failed: {}", strip_words(*.section, *.curve, *.column))]
+    DegenerateStrip { section: usize, curve: usize, column: bool },
     /// The vendored kernel panicked; the model is unchanged.
     #[error("kernel internal error: {0}")]
     Internal(String),
@@ -78,6 +89,17 @@ pub enum KernelError {
     /// asks for no fallback to solidcore (`SOLIDCRAFT_KERNEL_FALLBACK=refuse`, a measurement).
     #[error("the operation failed: {op}: the kernel {kernel} {why}, and this run takes no fallback to solidcore")]
     Refused { op: String, kernel: String, why: String },
+}
+
+/// The words of [`KernelError::DegenerateStrip`] after "the operation failed: ".
+pub fn strip_words(section: usize, curve: usize, column: bool) -> String {
+    // A skin through three or more sections passes through the whole column.
+    let which = if column {
+        format!("curve {} of every section", curve.saturating_add(1))
+    } else {
+        format!("curve {} of sections {} and {}", curve.saturating_add(1), section.saturating_add(1), section.saturating_add(2))
+    };
+    format!("not supported yet: a loft strip with no area: {which} lies on one straight line")
 }
 
 /// An order the kernels do not build (`Continuity::built_by`) is invalid input.
@@ -198,6 +220,7 @@ impl From<KernelError> for BackendError {
             }
             KernelError::Internal(m) => BackendError::Internal(m),
             KernelError::Failed(m) | KernelError::GrazingCut { detail: m, .. } => BackendError::Failed(m),
+            KernelError::ContactUndecided(m) => BackendError::ContactUndecided(m),
             // The interface's `Cancelled` names an operation, not these words: a stop crossing
             // back keeps its words as a failure.
             KernelError::Stopped(m) => BackendError::Failed(m),
@@ -209,6 +232,7 @@ impl From<KernelError> for BackendError {
             KernelError::Dome(r) => BackendError::Failed(r.to_string()),
             KernelError::WallFolds { op, largest, at } => BackendError::Invalid(fold_words(&op, &largest, &at)),
             KernelError::Datum(r) => BackendError::Invalid(r.to_string()),
+            KernelError::DegenerateStrip { section, curve, column } => BackendError::Failed(strip_words(section, curve, column)),
             KernelError::Refused { op, kernel, why } => {
                 BackendError::Failed(format!("{op}: the kernel {kernel} {why}, and this run takes no fallback to solidcore"))
             }
@@ -231,6 +255,7 @@ impl From<BackendError> for KernelError {
                 KernelError::TooLarge(why)
             }
             BackendError::Internal(m) => KernelError::Internal(m),
+            BackendError::ContactUndecided(m) => KernelError::ContactUndecided(m),
             e @ BackendError::Cancelled(_) => KernelError::Failed(e.to_string()),
             e @ BackendError::Unsupported(_) => KernelError::Failed(e.to_string()),
             BackendError::NoRoom { why: m, .. }
@@ -250,7 +275,7 @@ mod tests {
     /// here: what a user reads, and what a stored failing feature keeps.
     #[test]
     fn every_kind_keeps_its_words() {
-        let call = CallError { words: "SMLib status 1001".into(), status: Some(1001) };
+        let call = CallError { words: "SMLib status 1001".into(), status: Some(1001), offset: None };
         let words = |e: KernelError| e.to_string();
         assert_eq!(words(KernelError::Invalid("an open profile".into())), "invalid input: an open profile");
         assert_eq!(words(KernelError::CoordinateCeiling), "invalid input: portable B-rep: non-finite or excessive coordinate");
