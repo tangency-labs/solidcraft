@@ -1955,7 +1955,7 @@ mod tests {
     fn flat_sheet(sides: &[solidcore_record::Seg2]) -> Body {
         let side = |k: usize| crate::BoundaryCurve {
             label: format!("side {k}"),
-            source: crate::CurveSource::Sketch { plane: Plane::XY, segs: vec![sides[k].clone()] },
+            source: crate::CurveSource::Sketch { plane: Plane::XY, segs: vec![sides[k]] },
             continuity: super::Continuity::G0,
             strength: 1.0,
         };
