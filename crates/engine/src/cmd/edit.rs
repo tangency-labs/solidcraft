@@ -1725,6 +1725,99 @@ fn unknown_field_message(field: &[Step], def: &Value, kind: &FeatureKind) -> Str
     format!("unknown field `{field}`; {type_name} has {list} (timeline.inspect shows them with their values)")
 }
 
+/// Names the field in `set` that stopped the merged feature definition from deserializing, and
+/// points to `timeline.redefine` for a creating command's input forms. `Feature` flattens the
+/// internally tagged `FeatureKind`, so serde drops the field path on failure; probing `set`
+/// against the already-valid `before` recovers it.
+fn invalid_feature_message(before: &Value, set: &Value, err: &serde_json::Error) -> String {
+    let mut path = Vec::new();
+    let mut probes = 0;
+    match locate_invalid_field(before, Some(before), set, &mut path, 0, &mut probes) {
+        Some((field, field_err)) => format!(
+            "invalid feature field `set.{}`: {field_err}; timeline.edit takes the stored definition form from timeline.inspect (use timeline.redefine for the creating command's input forms)",
+            path_text(&field)
+        ),
+        None => format!("invalid feature: {err}"),
+    }
+}
+
+/// Applies `value` at `path` inside a clone of `before` (merging objects as [`merge`] does) and
+/// returns the deserialization error if `Feature` rejects it.
+fn trial_feature_error(before: &Value, path: &[Step], value: &Value, probes: &mut usize) -> Option<serde_json::Error> {
+    const MAX_PROBES: usize = 64;
+    if *probes >= MAX_PROBES {
+        return None;
+    }
+    *probes += 1;
+    let mut trial = before.clone();
+    let (last, parent) = path.split_last()?;
+    let slot = at_path_mut(&mut trial, parent)?;
+    let depth = path.len();
+    match (slot, last) {
+        (Value::Object(o), Step::Key(k)) => match o.get_mut(k) {
+            Some(existing) if existing.is_object() && value.is_object() => merge(existing, value, depth),
+            _ => {
+                o.insert(k.clone(), value.clone());
+            }
+        },
+        (Value::Array(a), Step::Index(i)) => {
+            let existing = a.get_mut(*i)?;
+            if existing.is_object() && value.is_object() {
+                merge(existing, value, depth);
+            } else {
+                *existing = value.clone();
+            }
+        }
+        _ => return None,
+    }
+    serde_json::from_value::<Feature>(trial).err()
+}
+
+fn locate_invalid_field(
+    base_before: &Value,
+    before_node: Option<&Value>,
+    patch_node: &Value,
+    path: &mut Vec<Step>,
+    depth: usize,
+    probes: &mut usize,
+) -> Option<(Vec<Step>, serde_json::Error)> {
+    if depth > 16 {
+        return None;
+    }
+    match (before_node, patch_node) {
+        (Some(Value::Object(b)), Value::Object(p)) => {
+            // An object switching a tagged enum variant must be validated as a whole rather than
+            // field by field against the previous variant.
+            if depth > 0 && ["type", "kind"].iter().any(|tag| p.get(*tag).is_some_and(|val| b.get(*tag) != Some(val))) {
+                return None;
+            }
+            for (k, v) in p {
+                path.push(Step::Key(k.clone()));
+                if let Some(err) = trial_feature_error(base_before, path, v, probes) {
+                    let found = locate_invalid_field(base_before, b.get(k), v, path, depth + 1, probes).unwrap_or_else(|| (path.clone(), err));
+                    path.pop();
+                    return Some(found);
+                }
+                path.pop();
+            }
+            None
+        }
+        (Some(Value::Array(b)), Value::Array(p)) if b.len() == p.len() => {
+            for (i, v) in p.iter().enumerate() {
+                path.push(Step::Index(i));
+                if let Some(err) = trial_feature_error(base_before, path, v, probes) {
+                    let found = locate_invalid_field(base_before, b.get(i), v, path, depth + 1, probes).unwrap_or_else(|| (path.clone(), err));
+                    path.pop();
+                    return Some(found);
+                }
+                path.pop();
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
 /// `set` with dotted keys (`"plane.distance"`, as timeline.edit's unknown-field message lists the
 /// fields) expanded into the nested form (`{"plane": {"distance": …}}`), merged with any nested
 /// form given next to them. A key the definition itself has at that level stays as it is. A field
@@ -2385,7 +2478,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         object.remove("mirror_outward");
     }
     resolve_feature_names(&mut v, &s.doc, f.component, cmd)?;
-    let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
+    let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, invalid_feature_message(&before, set, &e)))?;
     nf.id = f.id;
     // The default pick stays with the features whose default it is, also across an edit that
     // turns an extrude thin (#33362).
