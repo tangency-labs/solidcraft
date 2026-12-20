@@ -1671,9 +1671,6 @@ mod tests {
         assert!(!body.is_surface());
     }
 
-    /// A solid Form needs a closed cage: Finish of an open one names the openings and the switch,
-    /// and leaves the Form open. A Form with no choice saved (every older design) makes a surface
-    /// of it, as it always did.
     /// A solid Form may be opened and closed again a step at a time: only Finish needs the cage
     /// closed. A refined solid box with a face deleted in each of two sides fills the first
     /// opening while the second is still open, then the second, and finishes as the solid the
@@ -1756,6 +1753,9 @@ mod tests {
         assert!(error.contains("closed cage"), "{error}");
     }
 
+    /// A solid Form needs a closed cage: Finish of an open one names the openings and the switch,
+    /// and leaves the Form open. A Form with no choice saved (every older design) makes a surface
+    /// of it, as it always did.
     #[test]
     fn a_solid_form_with_openings_is_refused_and_an_older_one_keeps_its_meaning() {
         let mut s = Session::default();
