@@ -1223,6 +1223,39 @@ fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
             let cosine = (PI / 4.0).det_cos();
             assert!((normal.x.abs() - cosine).abs() <= cosine * 1e-9);
             assert!((normal.z.abs() - cosine).abs() <= cosine * 1e-9);
+
+            // The two remaining straight walls have section equations
+            // y = y_c +/- 7.5/c + (b/c) z, where (c,-b) is the
+            // normalised sketch y direction. Their wedges satisfy cos(w)=+/-b.
+            // Shared normal offsets [d,d] give setback t=d(1+cos(w))/sin(w)
+            // on both supports, and angle (pi-w)/2 from z=0. These are the
+            // actual fallback dimensions, not the requested d and pi/4.
+            let length = (0.803857_f64 * 0.803857 + 0.594823 * 0.594823).sqrt();
+            let c = 0.803857 / length;
+            let b = 0.594823 / length;
+            for sign in [-1.0, 1.0] {
+                let edge_y = y + sign * 7.5 / c;
+                let setback = distance * (1.0 + sign * b) / c;
+                let top = Vec3::new(0.0, edge_y + sign * setback, 0.0);
+                let wall = Vec3::new(0.0, edge_y + b * setback, c * setback);
+                let middle = Vec3::new(0.0, (top.y + wall.y) / 2.0, wall.z / 2.0);
+                let face = (0..query.face_count())
+                    .find(|&f| query.face_contains(f, middle, tolerance))
+                    .expect("chamfer face at the slanted wall's section");
+                for rail in [top, wall] {
+                    assert!(query.face_contains(face, rail, tolerance));
+                    assert!(query.faces_at(rail, tolerance).iter().any(|&(_, f)| f != face));
+                }
+                let uv = query.face_uv(face, top, tolerance).unwrap();
+                let measured = query.face_point(face, uv).unwrap();
+                assert!((sign * (measured.y - edge_y) - setback).abs() <= tolerance);
+                let uv = query.face_uv(face, middle, tolerance).unwrap();
+                let normal = query.face_normal(face, uv).unwrap();
+                // cos((pi-w)/2) = sqrt((1-cos(w))/2).
+                let cosine = ((1.0 - sign * b) / 2.0).sqrt();
+                assert!((normal.z.abs() - cosine).abs() <= 1e-9);
+                assert!((setback - distance).abs() > distance * 0.4);
+            }
         }
         let after = volume(&mut s);
         assert!(after > 0.0 && after < before, "{before} -> {after}");

@@ -1588,9 +1588,11 @@ impl FilletSession<'_> {
                     uniform = false;
                 }
             }
-            // A distance and angle define one reference section, not a new angle on
-            // every planar member. Changing the reference wedge changes both normal
-            // offsets, so the rails cannot meet at a smooth Join, at any scale.
+            // Limitation: retain a shared reference section. Holding the requested
+            // angle on every planar member needs a varying second setback on curves,
+            // retaining the reference support and the angle at each station. The current
+            // station representation holds two fixed setbacks; remeasuring planar
+            // members here would leave their rails disconnected at the curved joins.
             // chamfers_run_on retains the input picks before appending run-ons;
             // on_chain is built in that same index order. Thus its first member
             // is the first pick on this chain, even on a rounded corner. Use

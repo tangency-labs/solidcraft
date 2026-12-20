@@ -83,7 +83,12 @@ or a law r(t).
   A distance-and-angle chain uses the parameter midpoint of its first picked member as the
   reference section. Its offsets stay constant across the chain, including planar members with
   different wedges:
-  remeasuring the angle at each member would give incompatible rails at smooth joins.
+  the setback and angle can differ on other walls. This is a limitation of the current
+  construction, not a distance-and-angle chamfer on every member. Holding the angle at
+  each member requires varying the second setback through the curved members. For a
+  distance-and-angle chain the station representation must retain the reference support
+  and recompute the second setback and its derivative from the local wedge; the current
+  station representation holds only two fixed setbacks.
   A second chamfer kind, setbacks held at every station (each foot a straight line of its size
   from the edge, in the plane square to it), is defined but not built: its record
   (`ChamferKindRecord::Setbacks`, its radius `RadiusRecord::Edge`, the edge as its leader) is
