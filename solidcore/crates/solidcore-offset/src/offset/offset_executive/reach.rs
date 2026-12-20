@@ -2848,6 +2848,33 @@ fn quadric_net_piece(
     })
 }
 
+/// Two nets met in every normal section of an edge piece ([`net::section_nets_meet`]).
+fn nets_piece(
+    over: (Dv, Dv),
+    mid: (Dv, Dv),
+    dt: Ivl,
+    a: &net::Net,
+    b: &net::Net,
+    guess: &std::cell::Cell<Option<[f64; 4]>>,
+) -> Result<PieceBound> {
+    let moving = |(p, t): (Dv, Dv)| net::Moving {
+        p: [p.x.v, p.y.v, p.z.v],
+        p_rate: [p.x.d, p.y.d, p.z.d],
+        t: [t.x.v, t.y.v, t.z.v],
+        t_rate: [t.x.d, t.y.d, t.z.d],
+    };
+    Ok(
+        match net::section_nets_meet(a, b, &moving(over), &moving(mid), dt, guess)? {
+            Some((upper, lower)) => PieceBound::Value {
+                upper,
+                lower,
+                crosses: false,
+            },
+            None => PieceBound::Unknown,
+        },
+    )
+}
+
 /// Two quadrics met in every normal section of an edge piece, proved by the shared
 /// three-equation certificate. The midpoint's root only guides refinement; an unproved
 /// section stays unknown and is subdivided, never classified as apart.
@@ -4610,8 +4637,32 @@ pub fn local_extension_reach_across(
                     // to within a part of the reach ([`Slack::Part`])
                     pieces_to(&piece, Slack::Part, bounds, pair, surfaces.as_deref())?
                 }
-                (Exact::Torus(_) | Exact::Net(_), Exact::Net(_))
-                | (Exact::Net(_), Exact::Torus(_)) => return Err(uncertified()),
+                (Exact::Torus(_), Exact::Net(_)) | (Exact::Net(_), Exact::Torus(_)) => {
+                    return Err(uncertified())
+                }
+                (Exact::Net(na), Exact::Net(nb)) => {
+                    // decided on the faces in id order: the same from either face
+                    let (first, second) = if own_face <= other_face {
+                        (na, nb)
+                    } else {
+                        (nb, na)
+                    };
+                    let guess = std::cell::Cell::new(None);
+                    let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
+                        nets_piece(over, mid, dt, first, second, &guess)
+                    };
+                    let pair =
+                        EdgeQuantity::Meeting(own_face.min(other_face), own_face.max(other_face));
+                    let mut surfaces = first.bits();
+                    surfaces.extend(second.bits());
+                    // a moved net's reach to within the move ([`Slack::Attained`])
+                    let slack = if net_moved {
+                        Slack::Attained
+                    } else {
+                        Slack::Tolerance
+                    };
+                    pieces_to(&piece, slack, bounds, pair, Some(surfaces.as_slice()))?
+                }
                 (&Exact::Plane(plane), Exact::Net(n)) | (Exact::Net(n), &Exact::Plane(plane)) => {
                     let guess = std::cell::Cell::new(None);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {

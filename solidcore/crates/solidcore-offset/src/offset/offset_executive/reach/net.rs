@@ -2303,6 +2303,155 @@ pub(super) fn section_quadric_meets(
     section_quadric_boundary_meets(net, q, over, mid, h, guess, boundary_sides)
 }
 
+/// Where the nets `a` and `b` meet in the normal sections of a piece of an edge, the planes
+/// through the edge point `p(t)` across its tangent `τ(t)` (`over` the piece, `mid` its middle
+/// `t_m`, `h` the range of `t − t_m`): certified upper and lower bounds on the distance from
+/// `p(t)` of a meeting proved in every section of the piece, or `None`.
+///
+/// The meeting solves `F(ua, va, ub, vb; t) = (A − B, τ · (A − p)) = 0` (`A`, `B` the nets),
+/// as [`plane_and_nets_meet`] does at a vertex, with the section moving along the edge as in
+/// [`section_quadric_meets`]: the root's first-order motion `s = −C ∂F/∂t`
+/// (`∂F/∂t = (0, 0, 0, τ' · (A − p) − τ · p')` at fixed parameters) is taken out, and for every
+/// `t` of the piece a root `δ` in `y = ỹ + s (t − t_m) + δ` is proved in one small box by
+/// Krawczyk's operator: `F` at `δ = 0` by its mean-value form in `t`, `F(t_m) + (dF/dt) h` with
+/// `dF/dt = (A_y s_a − B_y s_b, τ' · (A − p) + τ · (A_y s_a − p'))` over the box `ỹ + s h`, and
+/// `F′` over that box plus `δ`. Both meetings are on the nets as built ([`Net::jet_as_built`]).
+/// The distance is bounded as [`section_quadric_meets`] bounds it, on `A`.
+///
+/// Two nets that are tangent along the edge (a loft's walls across a tangent seam of its
+/// profile) meet in a double root, where `F′` is singular and no box is proved: the piece is
+/// then not certified here.
+///
+/// Newton starts from the edge point's own parameters on each net ([`Net::foot`]), `guess`
+/// carrying them from one piece to the next; it only steers Newton.
+///
+/// # Errors
+///
+/// A cancel.
+#[allow(clippy::too_many_lines)] // the moving root's set-up, its proof and its distance
+pub(super) fn section_nets_meet(
+    a: &Net,
+    b: &Net,
+    over: &Moving,
+    mid: &Moving,
+    h: Ivl,
+    guess: &Cell<Option<[f64; 4]>>,
+) -> Result<Option<(f64, f64)>> {
+    let (mp, mt) = (middle(mid.p), middle(mid.t));
+    let at = |y: [f64; 4]| -> Result<Linearised<4>> {
+        let [ua, va, ub, vb] = y;
+        let (Some((pa, au, av)), Some((pb, bu, bv))) = (a.at(ua, va)?, b.at(ub, vb)?) else {
+            return Ok(None);
+        };
+        let d = pa - pb;
+        Ok(Some((
+            [d.x, d.y, d.z, (pa - mp).dot(mt)],
+            [
+                [au.x, au.y, au.z, mt.dot(au)],
+                [av.x, av.y, av.z, mt.dot(av)],
+                [-bu.x, -bu.y, -bu.z, 0.0],
+                [-bv.x, -bv.y, -bv.z, 0.0],
+            ],
+        )))
+    };
+    let (ga, gb) = match guess.get() {
+        Some([ua, va, ub, vb]) => (Some([ua, va]), Some([ub, vb])),
+        None => (None, None),
+    };
+    let (Some([ua0, va0]), Some([ub0, vb0])) = (a.foot(mp, ga)?, b.foot(mp, gb)?) else {
+        return Ok(None);
+    };
+    guess.set(Some([ua0, va0, ub0, vb0]));
+    let Some(root) = newton([ua0, va0, ub0, vb0], &at, &inverse_of_columns4)? else {
+        return Ok(None);
+    };
+    let Some((pa, _, _)) = a.at(root[0], root[1])? else {
+        return Ok(None);
+    };
+    let Some((_, j)) = at(root)? else {
+        return Ok(None);
+    };
+    let Some(c) = inverse_of_columns4(&j) else {
+        return Ok(None);
+    };
+    // the root's rate along the edge (a choice of centre only: any rate keeps the proof valid);
+    // `∂F/∂t` is non-zero in the section's row alone, so the rate is that column of `C`
+    let f_t = (pa - mp).dot(middle(mid.t_rate)) - mt.dot(middle(mid.p_rate));
+    let rate = c.map(|row| -row[3] * f_t);
+    if !rate.iter().all(|r| r.is_finite()) {
+        return Ok(None);
+    }
+    let [rua, rva, rub, rvb] = rate.map(Ivl::from);
+    let [y0a, y1a, y0b, y1b] = root.map(Ivl::from);
+    let (bua, bva) = (y0a + rua * h, y1a + rva * h);
+    let (bub, bvb) = (y0b + rub * h, y1b + rvb * h);
+    let (Some(a_root), Some(b_root)) = (a.jet_near(y0a, y1a, mp)?, b.jet_near(y0b, y1b, mp)?)
+    else {
+        return Ok(None);
+    };
+    let (Some(a_box), Some(b_box)) = (a.jet_near(bua, bva, mp)?, b.jet_near(bub, bvb, mp)?) else {
+        return Ok(None);
+    };
+    let a_moves = add(scale(a_box.su, rua), scale(a_box.sv, rva));
+    let b_moves = add(scale(b_box.su, rub), scale(b_box.sv, rvb));
+    let [gx, gy, gz] = sub(a_root.p, b_root.p);
+    let f_mid = [gx, gy, gz, dot(mid.t, sub(a_root.p, mid.p))];
+    let [mx, my, mz] = sub(a_moves, b_moves);
+    let f_rate = [
+        mx,
+        my,
+        mz,
+        dot(over.t_rate, sub(a_box.p, over.p)) + dot(over.t, sub(a_moves, over.p_rate)),
+    ];
+    let mut at_zero = f_mid;
+    for (v, (f, d)) in at_zero.iter_mut().zip(f_mid.iter().zip(f_rate)) {
+        *v = *f + d * h;
+    }
+    let value = |_: [Ivl; 4]| -> Result<Option<[Ivl; 4]>> { Ok(Some(at_zero)) };
+    let jacobian = |y: [Ivl; 4]| -> Result<Option<[[Ivl; 4]; 4]>> {
+        let [da, ea, db, eb] = y;
+        let (Some(ja), Some(jb)) = (
+            a.jet_near(bua + da, bva + ea, mp)?,
+            b.jet_near(bub + db, bvb + eb, mp)?,
+        ) else {
+            return Ok(None);
+        };
+        let zero = Ivl::from(0.0);
+        let minus = Ivl::from(-1.0);
+        let col = |s: I3, on: Ivl| {
+            let [x, y, z] = s;
+            [x, y, z, on]
+        };
+        Ok(Some([
+            col(ja.su, dot(over.t, ja.su)),
+            col(ja.sv, dot(over.t, ja.sv)),
+            col(scale(jb.su, minus), zero),
+            col(scale(jb.sv, minus), zero),
+        ]))
+    };
+    let Some([da, ea, db, eb]) = krawczyk([0.0; 4], c, &value, &jacobian)? else {
+        return Ok(None);
+    };
+    let (fua, fva) = (bua + da, bva + ea);
+    if a.jet_as_built(fua, fva, mp)?.is_none() || b.jet_as_built(bub + db, bvb + eb, mp)?.is_none()
+    {
+        return Ok(None);
+    }
+    // the partials over the hull of the root and the proved box
+    let Some(hull) = a.jet_near(fua.hull(y0a), fva.hull(y1a), mp)? else {
+        return Ok(None);
+    };
+    let along = sub(add(scale(hull.su, rua), scale(hull.sv, rva)), over.p_rate);
+    let off = add(
+        add(sub(a_root.p, mid.p), scale(along, h)),
+        add(scale(hull.su, da), scale(hull.sv, ea)),
+    );
+    let upper = length_bound(off);
+    let least = sub(a_root.p, mid.p).map(Ivl::mig);
+    let lower = sqrt(least.iter().map(|x| x * x).sum::<f64>());
+    Ok(upper.is_finite().then_some((upper, lower)))
+}
+
 /// Transverse meeting of `net` and `q` in the edge's normal section, proved by Krawczyk's
 /// operator on `[(S(u, v) - p)·t, Q(S(u, v))] = 0`.
 ///
