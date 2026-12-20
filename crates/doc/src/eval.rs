@@ -4569,6 +4569,15 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // (#17974).
         "move-about-bodies-frame-17974".hash(&mut h);
     }
+    if matches!(&f.kind, FeatureKind::Extrude { extent, .. } | FeatureKind::SurfaceExtrude { extent, .. }
+        if extent.to.is_some() || extent.from.is_some() || extent.to2.is_some())
+        || matches!(&f.kind, FeatureKind::Revolve { to: Some(_), .. })
+    {
+        // Saved extrudes and revolves to an object picked by a point rebuild once: the face the point
+        // is on is now found by the exact distance to the trimmed faces, not by the display mesh, which
+        // beside a thin curved wall can lie nearer the wall's other side.
+        "to-object-face-exact-34550".hash(&mut h);
+    }
     if let FeatureKind::Loft { sections, .. } = &f.kind
         && sections.iter().any(|s| doc.feature(s.sketch.0).is_some_and(|g| g.component != f.component))
     {
