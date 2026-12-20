@@ -55,8 +55,8 @@ use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face;
 use crate::topology::topology::Topology;
 use crate::topology::{
-    shell, vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, LoopuseId, LoopuseStart,
-    ShellId, VertexId, VertexuseId,
+    shell, vertex, vertexuse, Brep, EdgeId, EdgeuseId, EdgeuseOwner, FaceId, FaceuseId, LoopuseId,
+    LoopuseStart, ShellId, VertexId, VertexuseId, VertexuseOwner,
 };
 
 const OP: &str = "topology::topology_traverser";
@@ -78,12 +78,88 @@ pub enum Entity {
     Shell(ShellId),
 }
 
+/// Maximum entries kept in compact sparse storage per entity kind inside [`Marks`] before
+/// promoting to arena-indexed dense storage.
+const MARKS_SPARSE_LIMIT: usize = 32;
+
+/// Per-kind mark storage inside [`Marks`]: small walks stay compact in a structure-of-arrays
+/// sparse table (avoiding ~128-byte-per-slot dense resizes up to the arena high-water mark),
+/// while larger walks promote once to arena-indexed dense storage for O(1) lookups.
+#[derive(Debug, Clone)]
+enum MarkTable {
+    Sparse {
+        keys: Vec<usize>,
+        records: Vec<Topology>,
+    },
+    Dense(Vec<Option<Topology>>),
+}
+
+impl Default for MarkTable {
+    fn default() -> Self {
+        Self::Sparse {
+            keys: Vec::new(),
+            records: Vec::new(),
+        }
+    }
+}
+
+impl MarkTable {
+    fn get(&self, i: usize) -> Option<&Topology> {
+        match self {
+            Self::Sparse { keys, records } => {
+                let pos = keys.iter().position(|&k| k == i)?;
+                records.get(pos)
+            }
+            Self::Dense(table) => table.get(i)?.as_ref(),
+        }
+    }
+
+    fn get_or_insert_mut(&mut self, i: usize) -> Option<&mut Topology> {
+        let needs_promote = matches!(
+            self,
+            Self::Sparse { keys, .. } if keys.len() >= MARKS_SPARSE_LIMIT && !keys.contains(&i)
+        );
+        if needs_promote {
+            let mut dense = Vec::new();
+            if let Self::Sparse { keys, records } = self {
+                let max_idx = keys.iter().copied().fold(i, usize::max);
+                dense.resize(max_idx.checked_add(1)?, None);
+                for (idx, rec) in std::mem::take(keys)
+                    .into_iter()
+                    .zip(std::mem::take(records))
+                {
+                    if let Some(slot) = dense.get_mut(idx) {
+                        *slot = Some(rec);
+                    }
+                }
+            }
+            *self = Self::Dense(dense);
+        }
+        match self {
+            Self::Sparse { keys, records } => {
+                if let Some(pos) = keys.iter().position(|&k| k == i) {
+                    return records.get_mut(pos);
+                }
+                keys.push(i);
+                records.push(Topology::default());
+                records.last_mut()
+            }
+            Self::Dense(table) => {
+                if table.len() <= i {
+                    table.resize(i.checked_add(1)?, None);
+                }
+                Some(table.get_mut(i)?.get_or_insert_with(Topology::default))
+            }
+        }
+    }
+}
+
 /// Topology mark records for one B-rep; retain across calls using the same context.
 ///
-/// One optional record per arena slot of each entity kind, as upstream keeps the
-/// record in the object: lookups are indexed, not searched.
+/// Small walks stay compact in a sparse table per entity kind, promoting once to an
+/// arena-indexed dense vector when a walk touches more than [`MARKS_SPARSE_LIMIT`] slots.
 #[derive(Debug, Clone, Default)]
-pub struct Marks([Vec<Option<Topology>>; 6]);
+pub struct Marks([MarkTable; 6]);
 
 /// Mark access shared by face traversal and a production topology record store.
 /// Implementations must retain marks across calls under the same kernel context.
@@ -119,11 +195,7 @@ impl Marks {
     /// The record of `entity`, made default first if it has none.
     fn record_mut(&mut self, entity: Entity) -> Option<&mut Topology> {
         let (kind, i) = Self::slot(entity);
-        let table = self.0.get_mut(kind)?;
-        if table.len() <= i {
-            table.resize(i + 1, None);
-        }
-        Some(table.get_mut(i)?.get_or_insert_with(Topology::default))
+        self.0.get_mut(kind)?.get_or_insert_mut(i)
     }
 
     /// Import the caller's persistent topology record before traversal.
@@ -137,7 +209,7 @@ impl Marks {
     #[must_use]
     pub fn record(&self, entity: Entity) -> Option<&Topology> {
         let (kind, i) = Self::slot(entity);
-        self.0.get(kind)?.get(i)?.as_ref()
+        self.0.get(kind)?.get(i)
     }
 
     /// Whether `entity` carries the kernel's current `mark` value.
@@ -373,6 +445,25 @@ fn for_each_loopuse_edgeuse(
         }
     }
     Ok(())
+}
+
+/// Walks the vertex uses of `lu` without allocating, stopping early when `visit` returns
+/// `Ok(false)`. Mirrors `loopuse::vertexuses(b, lu, None)`.
+fn for_each_loopuse_vertexuse(
+    b: &Brep,
+    lu: LoopuseId,
+    mut visit: impl FnMut(Option<VertexuseId>) -> Result<bool>,
+) -> Result<()> {
+    match b.loopuse(lu)?.start {
+        LoopuseStart::Vertexuse(vu) => {
+            let _ = visit(vu)?;
+            Ok(())
+        }
+        LoopuseStart::Edgeuse(Some(_)) => {
+            for_each_loopuse_edgeuse(b, lu, |cur| visit(b.edgeuse(cur)?.vertexuse))
+        }
+        LoopuseStart::Edgeuse(None) | LoopuseStart::Unknown => Ok(()),
+    }
 }
 
 /// Traverse radial face-use connections. The mark is not incremented.
@@ -614,10 +705,10 @@ pub fn faceuse_shell_replacement(
 /// deleting the faces inside a union of a body of 10,000 faces walked it again for each
 /// face. With none asked the order is upstream's, which the lists of edge and face
 /// uses it fills keep.
-fn shell_connectivity(
+fn shell_connectivity<M: FaceTraversalMarks + ?Sized>(
     k: &Kernel,
     b: &Brep,
-    marks: &mut (impl FaceTraversalMarks + ?Sized),
+    marks: &mut M,
     start: VertexuseId,
     shell: ShellId,
     mark: MarkType,
@@ -628,12 +719,44 @@ fn shell_connectivity(
     marks.mark(k, Entity::Vertexuse(start), mark);
     let breadth_first = !asked.is_empty();
     let mut stack = VecDeque::from([start]);
-    while let Some(vu) = if breadth_first {
-        stack.pop_front()
-    } else {
-        stack.pop_back()
-    } {
+    // For early-exit vertex-reachability walks (`breadth_first`), expand the current
+    // vertex use's own loop immediately and defer a multi-loop face's other loops until
+    // the immediate edge/vertex/own-loop frontier drains. This avoids scanning hundreds of
+    // unrelated inner hole loops on a perforated face when all `asked` vertices sit on
+    // the same local loop, while preserving exact reachability over the full shell.
+    let mut deferred_faces: VecDeque<FaceuseId> = VecDeque::new();
+    let mut expanded_loops: BTreeSet<LoopuseId> = BTreeSet::new();
+    let push_loop_vertexuses =
+        |lu: LoopuseId, marks: &mut M, stack: &mut VecDeque<VertexuseId>| -> Result<()> {
+            for_each_loopuse_vertexuse(b, lu, |next| {
+                let next = link(next, NO_LOOP_VERTEXUSE)?;
+                if !marks.is_marked(k, Entity::Vertexuse(next), mark)
+                    && vertexuse::shell(b, next)? == Some(shell)
+                {
+                    marks.mark(k, Entity::Vertexuse(next), mark);
+                    stack.push_back(next);
+                }
+                Ok(true)
+            })
+        };
+    loop {
+        let Some(vu) = (if breadth_first {
+            stack.pop_front()
+        } else {
+            stack.pop_back()
+        }) else {
+            if let Some(fu) = deferred_faces.pop_front() {
+                for &lu in &b.faceuse(fu)?.loopuses {
+                    if expanded_loops.insert(lu) {
+                        push_loop_vertexuses(lu, marks, &mut stack)?;
+                    }
+                }
+                continue;
+            }
+            break;
+        };
         let mut propagate = Vec::new();
+        let mut own_lu: Option<LoopuseId> = None;
         let fu = if vertexuse::is_edge_vertexuse(b, vu)? {
             let e = link(vertexuse::edgeuse(b, vu)?, NO_EDGEUSE)?;
             if let Some(out) = edgeuses {
@@ -647,12 +770,14 @@ fn shell_connectivity(
                     stack.push_back(mate_vu);
                 }
             }
-            if eu::is_loop_edgeuse(b, e)? {
+            if let EdgeuseOwner::Loopuse(lu) = b.edgeuse(e)?.owner {
+                own_lu = lu;
                 vertexuse::faceuse(b, vu)?
             } else {
                 None
             }
-        } else if vertexuse::is_loop_vertexuse(b, vu)? {
+        } else if let VertexuseOwner::Loopuse(lu) = b.vertexuse(vu)?.owner {
+            own_lu = lu;
             vertexuse::faceuse(b, vu)?
         } else {
             None
@@ -677,7 +802,7 @@ fn shell_connectivity(
             if asked.remove(&v) && asked.is_empty() {
                 return Ok(());
             }
-            for next in vertex::vertexuses(b, v)? {
+            for &next in &b.vertex(v)?.vertexuses {
                 if !marks.is_marked(k, Entity::Vertexuse(next), mark)
                     && vertexuse::shell(b, next)? == Some(shell)
                 {
@@ -686,16 +811,28 @@ fn shell_connectivity(
                 }
             }
         }
-        for fu in propagate {
-            for &lu in &b.faceuse(fu)?.loopuses {
-                for next in face::loopuse_vertexuses(b, lu)? {
-                    let next = link(next, NO_LOOP_VERTEXUSE)?;
-                    if !marks.is_marked(k, Entity::Vertexuse(next), mark)
-                        && vertexuse::shell(b, next)? == Some(shell)
-                    {
-                        marks.mark(k, Entity::Vertexuse(next), mark);
-                        stack.push_back(next);
+        if breadth_first {
+            if let Some(lu) = own_lu {
+                if expanded_loops.insert(lu) {
+                    push_loop_vertexuses(lu, marks, &mut stack)?;
+                }
+            }
+            for fu in propagate {
+                let loopuses = &b.faceuse(fu)?.loopuses;
+                if loopuses.len() == 1 {
+                    if let Some(&lu) = loopuses.first() {
+                        if expanded_loops.insert(lu) {
+                            push_loop_vertexuses(lu, marks, &mut stack)?;
+                        }
                     }
+                } else if !loopuses.is_empty() {
+                    deferred_faces.push_back(fu);
+                }
+            }
+        } else {
+            for fu in propagate {
+                for &lu in &b.faceuse(fu)?.loopuses {
+                    push_loop_vertexuses(lu, marks, &mut stack)?;
                 }
             }
         }
@@ -837,11 +974,13 @@ pub(crate) fn shell_wire_split_check(
             }
         }
         for fu in propagate {
+            let mut connected = false;
             for &lu in &b.faceuse(fu)?.loopuses {
-                for next in face::loopuse_vertexuses(b, lu)? {
+                for_each_loopuse_vertexuse(b, lu, |next| {
                     let next = link(next, NO_LOOP_VERTEXUSE)?;
                     if seen_vu.get(other).is_some_and(|s| s.contains(&next)) {
-                        return Ok(WireSplitCheck::Connected);
+                        connected = true;
+                        return Ok(false);
                     }
                     if !seen_vu.get(side).is_some_and(|s| s.contains(&next))
                         && vertexuse::shell(b, next)? == Some(shell)
@@ -853,6 +992,10 @@ pub(crate) fn shell_wire_split_check(
                             q.push_back(next);
                         }
                     }
+                    Ok(true)
+                })?;
+                if connected {
+                    return Ok(WireSplitCheck::Connected);
                 }
             }
         }
@@ -938,7 +1081,7 @@ fn shell_walk(
     }
     lock.new_mark(std::slice::from_mut(&mut k.context))?;
     check_mark(lock.mark_type())?;
-    for vu in vertex::vertexuses(b, start)? {
+    for &vu in &b.vertex(start)?.vertexuses {
         if vertexuse::shell(b, vu)? == Some(shell) {
             shell_connectivity(
                 k,
@@ -1572,5 +1715,139 @@ mod tests {
 
         // Dangling face id returns NotFound, matching face_edges.
         assert!(has_lamina_edge(&open, FaceId::from_index(u32::MAX)).is_err());
+    }
+
+    #[test]
+    fn marks_sparse_to_dense_promotion_preserves_records_and_high_indices() {
+        let mut k = Kernel::default();
+        let lock = MarkLock::new(
+            std::slice::from_mut(&mut k.context),
+            0,
+            crate::geom::context::ALL_MARKS,
+        )
+        .unwrap();
+        lock.new_mark(std::slice::from_mut(&mut k.context)).unwrap();
+        let mark = lock.mark_type();
+
+        let mut marks = Marks::default();
+        // Sparse path with high arena index stays in Sparse storage without allocating a dense table.
+        let high = Entity::Vertexuse(VertexuseId::from_index(50_000));
+        marks.mark(&k, high, mark);
+        assert!(matches!(marks.0[4], MarkTable::Sparse { .. }));
+        assert!(marks.is_marked(&k, high, mark));
+        assert!(!marks.is_marked(&k, Entity::Vertexuse(VertexuseId::from_index(49_999)), mark));
+
+        // Insert a custom record and more than MARKS_SPARSE_LIMIT entries to trigger Dense promotion.
+        let mut custom = Topology::default();
+        custom.set_user_index1(42);
+        marks.set_record(Entity::Vertex(VertexId::from_index(7)), custom);
+        for i in 0..=(MARKS_SPARSE_LIMIT as u32 + 10) {
+            marks.mark(&k, Entity::Vertex(VertexId::from_index(i)), mark);
+        }
+        assert!(matches!(marks.0[2], MarkTable::Dense(_)));
+        assert_eq!(
+            marks
+                .record(Entity::Vertex(VertexId::from_index(7)))
+                .map(Topology::user_index1),
+            Some(42)
+        );
+        for i in 0..=(MARKS_SPARSE_LIMIT as u32 + 10) {
+            assert!(marks.is_marked(&k, Entity::Vertex(VertexId::from_index(i)), mark));
+        }
+        assert!(!marks.is_marked(
+            &k,
+            Entity::Vertex(VertexId::from_index(MARKS_SPARSE_LIMIT as u32 + 99)),
+            mark
+        ));
+    }
+
+    #[test]
+    fn shell_traversal_to_vertices_defers_unrelated_loops_and_falls_back_across_face() {
+        use crate::curve::curve::Curve;
+        use crate::math::Point3;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| -> Vec<Curve> {
+            let pts = [
+                Point3::new(x0, y0, 0.0),
+                Point3::new(x1, y0, 0.0),
+                Point3::new(x1, y1, 0.0),
+                Point3::new(x0, y1, 0.0),
+                Point3::new(x0, y0, 0.0),
+            ];
+            pts.windows(2)
+                .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+                .collect()
+        };
+        let mut curves = rect(0.0, 0.0, 100.0, 100.0);
+        for i in 0..12 {
+            let x0 = 2.0 + f64::from(i) * 7.0;
+            curves.extend(rect(x0, 10.0, x0 + 4.0, 14.0));
+        }
+        let b = create_planar_faces(&mut k, &curves).unwrap();
+        let f = b.face_list()[0];
+        let fu = b.face(f).unwrap().faceuse.unwrap();
+        let shell = b.faceuse(fu).unwrap().shell.unwrap();
+        let loopuses = b.faceuse(fu).unwrap().loopuses.clone();
+        assert_eq!(loopuses.len(), 13);
+
+        let loop_verts = |lu: LoopuseId| -> Vec<VertexId> {
+            face::loopuse_vertexuses(&b, lu)
+                .unwrap()
+                .into_iter()
+                .map(|vu| b.vertexuse(vu.unwrap()).unwrap().vertex.unwrap())
+                .collect()
+        };
+        let hole0_verts = loop_verts(loopuses[1]);
+        let hole5_verts = loop_verts(loopuses[6]);
+        let start = hole0_verts[0];
+
+        let lock = MarkLock::new(
+            std::slice::from_mut(&mut k.context),
+            0,
+            crate::geom::context::ALL_MARKS,
+        )
+        .unwrap();
+
+        // Case 1: asked vertices all live on hole0 -> exits without expanding unrelated loops,
+        // so Marks::Vertexuse stays in compact Sparse storage (<< 52 total face vertexuses).
+        let mut marks = Marks::default();
+        let mut asked: BTreeSet<VertexId> = hole0_verts.iter().copied().collect();
+        shell_traversal_to_vertices(&mut k, &b, &mut marks, start, shell, &mut asked, &lock)
+            .unwrap();
+        assert!(asked.is_empty());
+        for &v in &hole0_verts {
+            assert!(marks.is_marked(&k, Entity::Vertex(v), lock.mark_type()));
+        }
+        assert!(
+            matches!(marks.0[4], MarkTable::Sparse { .. }),
+            "local loop walk must stay sparse and avoid scanning unrelated hole loops"
+        );
+        assert!(
+            !marks.is_marked(&k, Entity::Vertex(hole5_verts[0]), lock.mark_type()),
+            "unrelated hole loop should not be visited when local loop satisfies asked"
+        );
+
+        // Case 2: asked includes a vertex on a different loop of the same face -> deferred_faces
+        // expands the remaining loops and reaches it.
+        let mut marks2 = Marks::default();
+        let mut asked2: BTreeSet<VertexId> = BTreeSet::from([start, hole5_verts[0]]);
+        shell_traversal_to_vertices(&mut k, &b, &mut marks2, start, shell, &mut asked2, &lock)
+            .unwrap();
+        assert!(asked2.is_empty());
+        assert!(marks2.is_marked(&k, Entity::Vertex(hole5_verts[0]), lock.mark_type()));
+
+        // Case 3: unreachable stray vertex exhausts the full shell and leaves only stray.
+        let mut marks3 = Marks::default();
+        let stray = VertexId::from_index(u32::MAX);
+        let mut asked3: BTreeSet<VertexId> = BTreeSet::from([start, stray]);
+        shell_traversal_to_vertices(&mut k, &b, &mut marks3, start, shell, &mut asked3, &lock)
+            .unwrap();
+        assert_eq!(asked3, BTreeSet::from([stray]));
+        for &v in &hole5_verts {
+            assert!(marks3.is_marked(&k, Entity::Vertex(v), lock.mark_type()));
+        }
     }
 }
