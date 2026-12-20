@@ -1,1 +1,0 @@
-offset: a Move or Offset Faces put-back that reblends a concave round past a pocket touching its chain builds it as a fillet does (T-7369)

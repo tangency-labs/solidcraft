@@ -339,10 +339,13 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
     solidcraft_kernel_solidcore::fair_faces(body, faces, opts)
 }
 
-/// [`solidcraft_kernel_solidcore::match_surface`], marking the OffsetFaces operation's family used.
+/// [`solidcraft_kernel_solidcore::match_surface`], marking the OffsetFaces operation's family used,
+/// and the split family's too: a match cuts the face's holes again with Surface Trim's
+/// dropped-curve cut (#34058), so a change to that cut must rebuild a saved match as well.
 #[allow(clippy::too_many_arguments)]
 pub fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[Vec3], order: Continuity) -> Result<Body> {
     let _ = which(OpKind::OffsetFaces);
+    crate::result_versions::mark_family(crate::result_versions::Family::Split);
     solidcraft_kernel_solidcore::match_surface(body, faces, target, target_pick, order)
 }
 
