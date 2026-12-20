@@ -2191,12 +2191,15 @@ impl FilletBrep {
                         // Not upstream: a rib that leaves the tangent end through a knee
                         // (`TangentEndRib::knee`) is noted with the point where the knee
                         // ends, for its edge to be cut there once it is in the target
-                        rib_knee = match rib.knee {
-                            Some(t) => Some(EndRibKnee {
+                        // (a knee whose point cannot be evaluated is not noted: the rib
+                        // is kept uncut, as it was built before the cut)
+                        rib_knee = match rib.knee.map(|t| rib.curve_3d.evaluate_point(t)) {
+                            Some(Ok(at)) => Some(EndRibKnee {
                                 tangent_end: tangent_point,
-                                at: rib.curve_3d.evaluate_point(t)?,
+                                at,
                             }),
-                            None => None,
+                            Some(Err(e)) if e.is_cancelled() => return Err(e),
+                            Some(Err(_)) | None => None,
                         };
                         Ok(SrfSrfCurves {
                             curve_3d: Some(Curve::from(rib.curve_3d)),

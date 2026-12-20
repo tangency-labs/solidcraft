@@ -79,16 +79,36 @@ impl FilletSession<'_> {
     /// edge in the target turns too sharply there to pass the check as one edge. Empties
     /// the noted list.
     ///
+    /// The cut only improves a round that is already built: where finding a rib's edge, the
+    /// split or the owners' renaming fails for any reason but cancellation, the target, its
+    /// notification records and attributes are put back as they came in, and the round
+    /// finishes uncut, as it was built before the cut.
+    ///
     /// # Errors
     ///
-    /// Those of the edges' curves and vertices, the drop of the knee's point, the split and
-    /// the owners' renaming; cancellation.
+    /// Cancellation (and a spent work budget); the target's snapshot.
     pub(super) fn cut_end_ribs_at_knees(&mut self, k: &mut Kernel) -> Result<()> {
         let knees = self.objects.pseudo.take_end_rib_knees();
         if knees.is_empty() {
             return Ok(());
         }
         crate::profile::profile_scope!(k, "blend::session::cut_end_ribs_at_knees");
+        let saved = self.objects.target.snapshot()?;
+        let records = self.objects.notification_records.clone();
+        let attributes = self.objects.attributes.clone();
+        match self.cut_knees_and_rename(k, &knees) {
+            Err(e) if !e.is_cancelled() => {
+                self.objects.target.restore(saved);
+                self.objects.notification_records = records;
+                self.objects.attributes = attributes;
+                Ok(())
+            }
+            result => result,
+        }
+    }
+
+    /// [`Self::cut_end_ribs_at_knees`] with any error passed up.
+    fn cut_knees_and_rename(&mut self, k: &mut Kernel, knees: &[EndRibKnee]) -> Result<()> {
         // the split's new edge curves are named by the session's identity, as the merge's
         // are, and rebound to the target's naming after it, also after an error (as
         // `split_fillet_faces_at_radius_corners` does)
@@ -97,7 +117,7 @@ impl FilletSession<'_> {
         // other edits of it do)
         let editing = self.objects.target.editing_enabled();
         self.objects.target.set_editing_enabled(true);
-        let result = self.cut_noted_ribs(k, &knees);
+        let result = self.cut_noted_ribs(k, knees);
         self.objects.target.set_editing_enabled(editing);
         let naming = self.objects.target.naming();
         let serial = self.objects.target_serial;
