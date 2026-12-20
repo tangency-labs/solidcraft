@@ -278,6 +278,7 @@ pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex:
     // no matter, as solidcore orients the stitched solid
     apex_above(plane, apex)?;
     let joins = joins.contains(&true).then_some(joins);
+    let runs = joins.is_some();
     let (mut pieces, first) = crate::build::loft_plan_joined(sections, joins)?;
     if first != 0 {
         // the plan runs from the section given last: back to the order given
@@ -286,7 +287,7 @@ pub fn loft_sections_to_point(sections: &[(Plane, Loop2)], joins: &[bool], apex:
     if rails.is_empty() {
         crate::smlib_sweeps::loft_sections_to_point(&pieces, apex)
     } else {
-        crate::smlib_sweeps::loft_sections_to_point_with_rails(&pieces, apex, rails, fit)
+        crate::smlib_sweeps::loft_sections_to_point_with_rails(&pieces, apex, rails, fit, runs)
     }
 }
 

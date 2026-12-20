@@ -3235,6 +3235,20 @@ fn a_loft_to_a_point_through_sections_makes_one_wall_per_drawn_curve() {
     assert!(pyramid.validity().is_empty(), "{:?}", pyramid.validity());
     let got = solidcraft_kernel::measure(pyramid).unwrap().volume;
     assert!(rel(got, 400.0 * 20.0 / 3.0) < 1e-6, "{got}");
+    // a guide rail keeps that: the rail from the spline's point (0, 12) through the circle's
+    // (0, 6) at z = 10 to the point, on the plane x = 0 (#34991 review)
+    let yz = json!({"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]});
+    run(&mut s, "sketch.create", json!({"plane": yz, "name": "Rail"}));
+    run(&mut s, "sketch.line", json!({"points": [[12, 0], [6, 10], [0, 30]], "ids": ["r1", "r2"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let mut railed = loft(json!([sec("Spline"), sec("Circle"), apex("Tip")]), "Railed");
+    railed["rails"] = json!([{"sketch": "Rail", "curves": ["r1", "r2"]}]);
+    run(&mut s, "solid.loft", railed);
+    let st = s.model.state();
+    let faces = |name: &str| st.body(name).unwrap().body.face_count();
+    let hull = &st.body("Railed").unwrap().body;
+    assert!(hull.validity().is_empty(), "{:?}", hull.validity());
+    assert_eq!(faces("Railed") - 1, 1, "walls of the railed loft to the point: one per drawn curve, not per span");
 }
 
 /// #21216: a flat face of a body is a loft section, as it is Extrude's profile. The 20 mm square

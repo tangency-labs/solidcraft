@@ -3228,16 +3228,13 @@ mod imp {
         apex: Vec3,
         rails: &[Vec<Vec3>],
         fit: crate::RailFit,
+        runs: bool,
     ) -> Result<Body> {
         check_rail_count(rails.len())?;
         let Some((plane, pieces)) = sections.first() else { return Err(KernelError::Invalid("loft to a point: no section".into())) };
-        let secs = sections
-            .iter()
-            .map(|(pl, ps)| {
-                let segs: Vec<Seg2> = ps.iter().map(|x| x.seg).collect();
-                crate::loft_rails::Section::of(pl, &segs, ps.iter().map(|x| x.numbers.clone()).collect())
-            })
-            .collect::<Result<Vec<_>>>()?;
+        // with `runs`, each run of one drawn curve is one curve, so one wall, as in the railed
+        // loft between two sections (#34991 review)
+        let secs = rail_sections(sections, runs)?;
         let (rows, along) = crate::loft_rails::railed_sections_to_point(&secs, apex, rails, fit)?;
         let rows: Vec<Vec<Curve>> = rows.iter().map(|row| row.iter().map(rows_curve).collect()).collect();
         let brep = Brep::loft_to_point_through(&rows, p(apex), &along).map_err(|e| failed("loft to a point", e))?;
