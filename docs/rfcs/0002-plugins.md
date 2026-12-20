@@ -95,7 +95,9 @@ This section is the proposal for `net`. It follows the plugin-network discussion
 
 **Web build.** The same rules, through a host-approved fetch: the web app makes the request for the plugin, to approved origins only, never through the page's own fetch.
 
-**Other kinds of connection.** [#21771](https://github.com/tangency-labs/solidcraft/pull/21771) proposes TLS, SSH and plain TCP connections that the host makes for a plugin. This section only covers `https`; whether those connections use the same tiers and rules, with a host and port in place of an origin, is an open question (section 9).
+**The implementation base.** [#21771](https://github.com/tangency-labs/solidcraft/pull/21771) is the starting point for plugin networking: its `net@0.1` capability already has the host make every connection, with the user's approval. The tiers and rules above build on it, starting with the developer tier.
+
+**Other kinds of connection.** #21771 also proposes TLS, SSH and plain TCP connections that the host makes for a plugin. This section only covers `https`; whether those connections use the same tiers and rules, with a host and port in place of an origin, is an open question (section 9).
 
 ## 3. Runtime and sandbox
 
