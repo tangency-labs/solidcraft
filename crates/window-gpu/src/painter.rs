@@ -154,6 +154,8 @@ pub struct Painter {
     msaa_texture_view: ViewportIdMap<wgpu::TextureView>,
     surfaces: ViewportIdMap<SurfaceState>,
     surface_host: Option<Arc<dyn crate::SurfaceHost>>,
+    /// Whether the last [`Painter::paint_and_update_textures`] put its frame on the screen.
+    presented: bool,
 }
 
 impl Painter {
@@ -190,6 +192,7 @@ impl Painter {
             surfaces: Default::default(),
             msaa_texture_view: Default::default(),
             surface_host: None,
+            presented: false,
         }
     }
 
@@ -622,6 +625,7 @@ impl Painter {
         capture_data: Vec<egui::ScreenshotCallback>,
         window: &Arc<winit::window::Window>,
     ) -> f32 {
+        self.presented = false;
         let device = self.render_state.as_ref().map(|rs| (rs.device.clone(), rs.queue.clone()));
         let painted = survive_device_loss(|| {
             self.paint_frame(viewport_id, pixels_per_point, clear_color, clipped_primitives, textures_delta, capture_data, window)
@@ -930,9 +934,17 @@ impl Painter {
             let start = web_time::Instant::now();
             render_state.queue.present(output_frame);
             vsync_sec += start.elapsed().as_secs_f32();
+            self.presented = true;
         }
 
         vsync_sec
+    }
+
+    /// Whether the last [`Painter::paint_and_update_textures`] put its frame on the screen: a
+    /// surface to reconfigure or recreate, a skipped frame or a lost device leave the window on
+    /// its previous picture (#34244 review).
+    pub fn presented(&self) -> bool {
+        self.presented
     }
 
     pub fn gc_viewports(&mut self, active_viewports: &ViewportIdSet) {

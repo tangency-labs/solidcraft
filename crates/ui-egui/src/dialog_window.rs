@@ -142,8 +142,14 @@ pub(crate) fn drop_keys(app: &mut SolveApp) {
 
 /// [`run_keys`] where the dialog the app holds now is the window's (a design view's pass, with its
 /// own design selected): otherwise the keys stay queued for the pass of the design that holds it.
-/// A modal layer open in this window, as in the main window's, keeps them from running.
+/// A modal layer open in this window, as in the main window's, keeps them from running, and the
+/// command palette, while it holds the keys, drops them, as it does the main window's (#34244
+/// review).
 pub(crate) fn run_keys_of_held(app: &mut SolveApp, ctx: &egui::Context) {
+    if crate::viewport_status::enabled(app) && app.ui.palette_open {
+        app.dialog_window.keys_out.clear();
+        return;
+    }
     if app.dialog_window.keys_out.is_empty()
         || !app.dialog.as_ref().is_some_and(|d| shows(&app.dialog_window, d))
         || ctx.memory(|m| m.top_modal_layer().is_some())
@@ -868,6 +874,37 @@ mod tests {
         h.app.dialog_window.keys_out.push(crate::keymap::key_name(egui::Key::Z, egui::Modifiers::COMMAND));
         h.frames(2);
         assert_eq!((h.app.session.undo.len(), h.app.dialog_window.keys_out.len()), (undo_depth, 0));
+    }
+
+    /// The command palette, while it holds the keys (a viewport status shown), keeps a design
+    /// view's pass from running a held dialog's keys too, as the main window's pass does: a
+    /// rebound Dialog OK pressed in the dialog's window is dropped, and the dialog stays open with
+    /// the design unchanged (#34244 review). Without the check that pass applied the dialog
+    /// behind the palette.
+    #[test]
+    fn the_command_palette_keeps_a_held_dialogs_keys() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.ctx.set_embed_viewports(false);
+        h.os_windows.push(viewport());
+        crate::keymap::bind(&mut h.app, "ui.dialog_ok", "F9", false).expect("F9 is free");
+        h.app.start("solid.box");
+        h.frames(2);
+        h.app.start("ui.dialog_pop_out");
+        h.frames(2);
+        let opened = h.app.dialog.as_ref().filter(|d| shows(&h.app.dialog_window, d)).map(|d| d.opened);
+        assert!(opened.is_some(), "in its own window");
+        let undo_depth = h.app.session.undo.len();
+        h.app.preferences.viewport_analysis_status = true;
+        h.app.ui.palette_open = true;
+        h.app.dialog_window.keys_out.push(crate::keymap::key_name(egui::Key::F9, egui::Modifiers::NONE));
+        let ctx = h.ctx.clone();
+        run_keys_of_held(&mut h.app, &ctx);
+        assert!(h.app.dialog_window.keys_out.is_empty(), "the key is dropped");
+        h.app.ui.palette_open = false;
+        h.frames(2);
+        assert_eq!(h.app.dialog.as_ref().map(|d| d.opened), opened, "the dialog stays open");
+        assert_eq!(h.app.session.undo.len(), undo_depth, "and the design is unchanged");
     }
 
     /// A rebound Dialog OK pressed in the window applies the dialog, and with nothing of the

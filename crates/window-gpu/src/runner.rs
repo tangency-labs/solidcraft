@@ -619,6 +619,11 @@ impl Shared {
                     viewport.painted = child.then(|| Painted { shapes: shapes.clone(), pixels_per_point, size });
                     let clipped = self.ctx.tessellate(shapes, pixels_per_point);
                     self.painter.paint_and_update_textures(id, pixels_per_point, clear, &clipped, &mut viewport.pending_delta, screenshots, &window);
+                    // a frame that did not reach the screen leaves the window on its old picture,
+                    // so none is kept and the next pass paints again (#34244 review)
+                    if !self.painter.presented() {
+                        viewport.painted = None;
+                    }
                 }
                 if std::mem::take(&mut viewport.show_after_paint) {
                     let settings = if id == ViewportId::ROOT { self.shown_settings.take() } else { None };
