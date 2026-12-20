@@ -1047,4 +1047,12 @@ fn issue_35634_negative_full_turn_dispatches_full_revolution() {
         .is_err(),
         "crossing axial section at -360° (with repetitions) must be refused"
     );
+
+    // Non-finite angles must never dispatch to the full-revolution builder.
+    for bad in [f64::NEG_INFINITY, f64::INFINITY, f64::NAN] {
+        assert!(
+            create_rotational_sweep(&mut k, &curves, origin, y_axis, bad, true).is_err(),
+            "non-finite angle {bad} must be refused"
+        );
+    }
 }
