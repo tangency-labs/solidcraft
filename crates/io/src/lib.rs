@@ -3306,6 +3306,13 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(w[0].starts_with("2 STL triangle(s)"), "{w:?}");
         assert_eq!(read_stl(text.as_bytes()).unwrap().len(), 2);
+        // A facet that starts before the previous one ended runs into it: both are left out and
+        // neither is imported, as the reader always read it (the good facet before it stays).
+        let run_on = format!("solid t\n{}facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n{}", facet("0 1 0"), facet("0 1 0"));
+        let w = warnings(run_on.as_bytes());
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("2 STL triangle(s)"), "{w:?}");
+        assert_eq!(read_stl(run_on.as_bytes()).unwrap().len(), 1, "the run-on facets import nothing");
     }
 
     /// An STL holding `triangles` as a binary file.
