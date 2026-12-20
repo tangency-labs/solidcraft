@@ -1686,16 +1686,9 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         d.components.retain(|c| c.id != t);
         d.remove_configuration_components(&[t]);
         d.appearances.components.remove(&t);
-        d.materials.retain(|b, _| !sc.bodies.contains(b));
-        d.collision_shapes.retain(|b, _| !sc.bodies.contains(b));
-        // What else was set on its bodies by name: a later body given one of those names must
-        // not take it up.
-        d.edgeless_bodies.retain(|b| !sc.bodies.contains(b));
-        d.triangle_edge_bodies.retain(|b| !sc.bodies.contains(b));
-        d.print_faces.retain(|b, _| !sc.bodies.contains(b));
-        d.plastic.assigned.retain(|b, _| !sc.bodies.contains(b));
-        d.appearances.bodies.retain(|b, _| !sc.bodies.contains(b));
-        d.appearances.faces.retain(|f| !sc.bodies.contains(&f.body));
+        // What was set on its bodies by name (materials, looks, offsets, configuration columns and
+        // the like): a later body given one of those names must not take it up.
+        d.forget_bodies(&sc.bodies);
         d.browser_groups.retain(|g| g.component != t);
         d.browser_order.retain(|key, _| key.split_once('/').is_none_or(|(c, _)| c != t.to_string()));
         if s.active_component == t {
@@ -2193,12 +2186,16 @@ mod tests {
         let beam = box_solid(Vec3::ZERO, Vec3::new(20.0, 4.0, 4.0)).unwrap();
         let pin = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 10.0)).unwrap();
         let part = |name: &str, body| ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: name.into(),
             bodies: vec![ExportBody { name: name.into(), body, color: None }],
             children: Vec::new(),
         };
         let products = [
             ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Rig".into(),
                 bodies: Vec::new(),
                 children: vec![
@@ -2210,6 +2207,8 @@ mod tests {
             },
             part("Base", &plate),
             ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Arm".into(),
                 bodies: Vec::new(),
                 children: vec![(3, at(0.0, 0.0, 0.0), "Beam-1".into()), (4, at(18.0, 1.0, 4.0), "Pin-1".into())],
@@ -2281,8 +2280,20 @@ mod tests {
         let step = dir.path().join("rig.step");
         let beam = box_solid(Vec3::ZERO, Vec3::new(20.0, 4.0, 4.0)).unwrap();
         let products = [
-            ExportProduct { name: "Rig".into(), bodies: Vec::new(), children: vec![(1, solidcraft_doc::IDENTITY, "Beam-1".into())] },
-            ExportProduct { name: "Beam".into(), bodies: vec![ExportBody { name: "Beam".into(), body: &beam, color: None }], children: Vec::new() },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Rig".into(),
+                bodies: Vec::new(),
+                children: vec![(1, solidcraft_doc::IDENTITY, "Beam-1".into())],
+            },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Beam".into(),
+                bodies: vec![ExportBody { name: "Beam".into(), body: &beam, color: None }],
+                children: Vec::new(),
+            },
         ];
         std::fs::write(&step, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
 
@@ -2323,9 +2334,27 @@ mod tests {
         let at = |x| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
         let beam = box_solid(Vec3::ZERO, Vec3::new(20.0, 4.0, 4.0)).unwrap();
         let products = [
-            ExportProduct { name: "Rig".into(), bodies: Vec::new(), children: vec![(1, at(10.0), "Arm-1".into())] },
-            ExportProduct { name: "Arm".into(), bodies: Vec::new(), children: vec![(2, at(0.0), "Beam-1".into()), (2, at(25.0), "Beam-2".into())] },
-            ExportProduct { name: "Beam".into(), bodies: vec![ExportBody { name: "Beam".into(), body: &beam, color: None }], children: Vec::new() },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Rig".into(),
+                bodies: Vec::new(),
+                children: vec![(1, at(10.0), "Arm-1".into())],
+            },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Arm".into(),
+                bodies: Vec::new(),
+                children: vec![(2, at(0.0), "Beam-1".into()), (2, at(25.0), "Beam-2".into())],
+            },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Beam".into(),
+                bodies: vec![ExportBody { name: "Beam".into(), body: &beam, color: None }],
+                children: Vec::new(),
+            },
         ];
         let step = dir.join("rig.step");
         std::fs::write(&step, step_export_products(&products, 0, &StepHeader::default()).unwrap()).unwrap();
@@ -3839,6 +3868,29 @@ mod tests {
         run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [50, 0, 0], "body_name": "Nub"}));
         assert!(!s.doc.edgeless_bodies.contains("Nub"), "{:?}", s.doc.edgeless_bodies);
         assert!(!s.doc.print_faces.contains_key("Nub"), "{:?}", s.doc.print_faces.keys().collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Replace with Link takes the replaced bodies' configuration columns and file material with
+    /// them: a body made later under one of their names is not set by a column of the old body.
+    #[test]
+    fn replace_with_link_leaves_no_column_or_file_material_of_the_replaced_bodies_behind() {
+        let dir = folder("replace-columns");
+        let file = dir.join("plate.solidcraft");
+        let mut part = Session::default();
+        run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Plate"}));
+        run(&mut part, "file.save", json!({"path": file}));
+        let mut s = Session::default();
+        let linked = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+        run(&mut s, "component.create", json!({"name": "Copy", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Nub"}));
+        run(&mut s, "config.column", json!({"material": "Nub"}));
+        run(&mut s, "config.column", json!({"appearance": "Nub"}));
+        s.doc_mut().file_materials.insert("Nub".into(), "Brass".into());
+        run(&mut s, "component.activate", json!({"component": 0}));
+        run(&mut s, "component.replace_with_link", json!({"component": "Copy", "with": linked}));
+        assert!(s.doc.configs.columns.is_empty(), "{:?}", s.doc.configs.columns);
+        assert!(!s.doc.file_materials.contains_key("Nub"), "{:?}", s.doc.file_materials);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

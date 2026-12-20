@@ -413,6 +413,45 @@ fn a_design_that_moved_off_its_active_row_keeps_the_table_and_reports_the_row() 
     same(&mut s, &mut t);
 }
 
+/// What no script step makes is named in `omitted`, not dropped without a word.
+#[test]
+fn what_no_step_makes_is_listed_as_left_out() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10}));
+    run(&mut s, "drawing.create", json!({}));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "note.add", json!({"text": "deburr", "anchor": [0, 0, 10]}));
+    run(&mut s, "weld.create", json!({"weld_type": "fillet"}));
+    run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}));
+    run(&mut s, "body.collision", json!({"body": "Body1", "shape": "box"}));
+    run(&mut s, "body.edge_lines", json!({"body": "Body1", "show": false}));
+    let mut camera = solidcraft_viewport::Camera::default();
+    camera.set_view(solidcraft_viewport::StandardView::Right);
+    run(&mut s, "view.frame", json!({"set": "front", "camera": camera}));
+    run(&mut s, "gear.insert", json!({"module": 2, "teeth": 20}));
+    // Stored data that no command here makes.
+    s.doc_mut().named_selections.push(solidcraft_doc::NamedSelection { name: "Top".into(), items: Vec::new(), generated: false });
+    s.doc_mut().plane_extents.insert(1, [0.0, 0.0, 10.0, 10.0]);
+    s.doc_mut().plugin_data.insert("acme.tool/state.json".into(), Vec::from(*b"{}").into());
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    let omitted = r["omitted"].as_array().unwrap().iter().filter_map(Value::as_str).collect::<Vec<_>>();
+    for what in [
+        "drawings",
+        "notes (note.add)",
+        "model annotations",
+        "welds",
+        "named selections",
+        "spur gear settings (gear.edit)",
+        "collision shapes",
+        "edge display of bodies (body.edge_lines, body.triangle_edges)",
+        "construction plane sizes",
+        "the design's Front and Top",
+        "plugin data",
+    ] {
+        assert!(omitted.contains(&what), "`{what}` is not listed: {r}");
+    }
+}
+
 /// The export leaves the whole table out and says why, and the rest of the script replays
 /// without it (#15441).
 fn left_out(s: &mut Session, reason: &str) {
