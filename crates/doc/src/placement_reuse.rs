@@ -591,7 +591,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
     }
     match &f.kind {
         // It reads its anchors' placements from the root.
-        FeatureKind::CableBody { route: _ } => false,
+        FeatureKind::CableBody { .. } => false,
         FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
         | FeatureKind::MeshImport { file: _, meshes: _ } => no_attachments(f),
         FeatureKind::Sketch { plane, sketch } => {
@@ -759,7 +759,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             edge_radii: _,
             overflow: _,
         }
-        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _ } => {
+        | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _, measure: _ } => {
             no_face_attachments(f)
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
@@ -768,6 +768,15 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         }
         FeatureKind::Shell { faces: _, thickness: _, body, direction: _, tangent_chain: _ } => {
             no_edge_attachments(f)
+                && face_names_owned_by(doc, components, before, f, f.component)
+                && match body {
+                    Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
+                    None => modified_or_created_bodies_owned_by(doc, components, before, after, f.component, true),
+                }
+        }
+        FeatureKind::PartingDraft { plane, angle: _, method: _, split: _, normal: _, body, exclude: _ } => {
+            no_edge_attachments(f)
+                && local_plane(plane, 0)
                 && face_names_owned_by(doc, components, before, f, f.component)
                 && match body {
                     Some(name) => body_owned_by(doc, components, before, &name.0, f.component),
@@ -832,6 +841,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             modeled: _,
             continuous_flanks: _,
             cone_tip: _,
+            start_on_face: _,
             from: _,
             up_to,
             series: _,
@@ -935,6 +945,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             tool_sheet: _,
             tool_faces: _,
             tool_bodies,
+            tool_body_features,
             sketch,
             line: _,
             curves: _,
@@ -954,6 +965,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             no_edge_attachments(f)
                 && face_names_owned_by(doc, components, before, f, f.component)
                 && body_owned_by(doc, components, before, &body.0, f.component)
+                && tool_body_features.is_empty()
                 && tool_ok
         }
         FeatureKind::Combine {
@@ -1026,7 +1038,20 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                     None => before.surface_sheets.last().is_some_and(|s| body_owned_by(doc, components, before, &s.body, f.component)),
                 }
         }
-        FeatureKind::SheetFold { sketch, curve: _, a: _, b: _, angle: _, radius: _, position: _, flip: _, fixed: _, stays: _, body } => {
+        FeatureKind::SheetFold {
+            sketch,
+            curve: _,
+            a: _,
+            b: _,
+            angle: _,
+            radius: _,
+            position: _,
+            flip: _,
+            fixed: _,
+            stays: _,
+            side_as_before: _,
+            body,
+        } => {
             no_attachments(f)
                 && sketch.is_none_or(|sk| own_sketch(doc, components, sk.0, f.component))
                 && match body {
@@ -1251,9 +1276,11 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
         | FeatureKind::SurfaceBlend { .. }
         | FeatureKind::SurfaceBoundary { .. }
         | FeatureKind::SurfaceNetwork { .. }
+        | FeatureKind::SurfaceTspline { .. }
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceRebuild { .. }
+        | FeatureKind::EditFace { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceTrim { .. }
         | FeatureKind::SurfaceFillet { .. }
@@ -1440,6 +1467,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
+        name_kept_by,
         section_face_order,
         plate_face_history,
         pattern_names_in_order,
@@ -1469,6 +1497,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
+        && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *plate_face_history == b.plate_face_history
         && *pattern_names_in_order == b.pattern_names_in_order

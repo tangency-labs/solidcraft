@@ -100,6 +100,7 @@ pub mod naming;
 pub mod occurrence_mirror;
 mod occurrence_tree;
 mod params;
+pub mod parting_draft;
 pub mod persistent_name;
 pub mod physical_material;
 mod piece_names;
@@ -187,6 +188,7 @@ mod symmetric_thicken_skin_names;
 pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
+pub mod tspline_surface;
 pub mod weld_beads;
 pub mod weld_follow;
 // The weld builders live in solidcraft-feature-weld; doc keeps the paths they always had.
@@ -298,8 +300,6 @@ pub use eval::loft_shape::{
 pub use eval::lost_blend_picks;
 pub use eval::map_wire;
 pub use eval::mesh_content_digest;
-#[doc(hidden)]
-pub use eval::mirror_torus_salt;
 pub use eval::object_height;
 pub use eval::on_a_face_exactly;
 pub use eval::pattern_instance_markers;
@@ -345,7 +345,9 @@ pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
 pub use eval::{BlendPick, blend_picks};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
-pub use eval::{feature_operation, keeps_removed_material};
+#[doc(hidden)]
+pub use eval::{edge_flange_cut_salt, mirror_torus_salt};
+pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size};
 pub use eval::{installation_now, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};

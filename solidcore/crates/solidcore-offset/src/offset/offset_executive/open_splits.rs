@@ -15,8 +15,8 @@
 //! cavity is taken from keeps its split, so the faces of the result are the input's.
 //!
 //! The rule: where a wall's offset is certified to cross the surface of the open face beside it
-//! ([`crossing`]), the open faces on that surface that follow each other edge to edge are joined.
-//! The joined copy stands only where the open faces then hold the crossings ([`improves`]):
+//! ([`opening_crossing`]), the open faces on that surface that follow each other edge to edge are
+//! joined. The joined copy stands only where the open faces then hold the crossings ([`improves`]):
 //! otherwise the faces stay as they were. It is decided from the input's geometry, before
 //! anything is offset.
 //!
@@ -25,7 +25,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::p2::{cone_equation, inset_surface};
-use super::reach::{crossing, smooth_openings};
+use super::reach::{opening_crossing, smooth_openings, Held};
 use crate::error::{ignored, Result};
 use crate::kernel::Kernel;
 use crate::math::Vec3;
@@ -125,7 +125,8 @@ fn improves(before: &[Met], after: &[Met], pieces: &BTreeSet<FaceId>) -> bool {
 }
 
 /// Each wall of `b` beside a face of `open` that it runs smoothly into, whose offset by `wall`
-/// is certified to cross that face's surface on the face's side ([`crossing`]), edge by edge.
+/// is certified to cross that face's surface on the face's side ([`opening_crossing`]), edge by
+/// edge.
 fn crossings(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec<Met>> {
     let tangency = OffsetGeometryCreation::default_tangency_tol_radians().to_degrees();
     let mut found = Vec::new();
@@ -133,14 +134,20 @@ fn crossings(k: &Kernel, b: &mut Brep, open: &[FaceId], wall: f64) -> Result<Vec
         k.check_cancelled(OP)?;
         // a wall that has no offset, or whose crossing is not decided, has none to hold: the
         // offset itself refuses the one and bridges the other
-        let Some(Some(moved)) = ignored(inset_surface(k, b, at.wall, wall))? else {
+        let inset = |b: &Brep, face: FaceId| {
+            if open.contains(&face) {
+                return Ok(None);
+            }
+            Ok(ignored(inset_surface(k, b, face, wall))?.flatten())
+        };
+        let Some(moved) = inset(b, at.wall)? else {
             continue;
         };
-        if let Some(Some(met)) = ignored(crossing(k, b, at.open_use, &moved))? {
+        if let Some(Some(met)) = ignored(opening_crossing(k, b, at.open_use, &moved, &inset))? {
             found.push(Met {
                 open: at.open,
                 wall: at.wall,
-                held: met.held,
+                held: met.held != Held::No,
             });
         }
     }
