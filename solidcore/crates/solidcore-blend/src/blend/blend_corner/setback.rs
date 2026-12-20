@@ -2118,6 +2118,8 @@ struct Growth<'a> {
     planes: &'a CornerPlanes,
     tol: f64,
     ordered_planar_g1: bool,
+    /// Use the lift search and its trim check during growth.
+    lift_springs: bool,
     /// The planar G1 corner's whose setbacks were grown on the model's rounds
     /// (`certified_scale`) before its fill (equal radii, or one asked,
     /// [`SetbackCorner::model_named`]), so `grow_curved` asks its next thousandth first.
@@ -2218,19 +2220,23 @@ impl Growth<'_> {
         trial_certifies(self.k, &self.planes.planes, self.tol, &ends, &fit.lifts)
     }
 
-    fn adjusts_cylindrical_springs(&self) -> bool {
-        (0..self.planes.planes.len()).any(|f| uses_cylindrical_chord(self.planes, f))
-    }
-
     fn cylindrical_springs(
         &self,
         pseudo: &FilletBrep,
         corner: &FilletCorner,
     ) -> Result<Option<FittedSprings>> {
-        if !self.adjusts_cylindrical_springs() {
+        if !self.lift_springs {
             return Ok(Some(FittedSprings::default()));
         }
-        match springs_on_faces(self.k, self.target, pseudo, corner, self.planes, self.tol)? {
+        match springs_on_faces(
+            self.k,
+            self.target,
+            pseudo,
+            corner,
+            self.planes,
+            self.tol,
+            true,
+        )? {
             Springs::Clear(fit) => Ok(Some(fit)),
             _ => Ok(None),
         }
@@ -2318,7 +2324,7 @@ fn grow_curved<S: SetbackSolvers>(
     let top = (hi_scale * 1000.0) as i32;
     let mut clear_top = top;
     let mut trim_limited = false;
-    if growth.adjusts_cylindrical_springs() {
+    if growth.lift_springs {
         // Bracket the scales with both placed ends and proved springs before
         // testing curvature. Each rejection replaces the upper end of the
         // bracket. Only a spring failure after placement sets a trim limit.
@@ -2414,6 +2420,7 @@ fn grow_curved<S: SetbackSolvers>(
             corner,
             growth.planes,
             growth.tol,
+            growth.lift_springs,
         )?
     } else {
         Springs::Clear(FittedSprings::default())
@@ -2503,6 +2510,7 @@ enum Springs {
 #[derive(Default)]
 struct FittedSprings {
     curves: Vec<SpringCurve>,
+    /// One entry per face when the lift search certified the springs, including zero lifts.
     lifts: Vec<f64>,
 }
 
@@ -2675,6 +2683,7 @@ fn springs_on_faces(
     corner: &FilletCorner,
     planes: &CornerPlanes,
     tol: f64,
+    lift_cylindrical: bool,
 ) -> Result<Springs> {
     let vtx = corner
         .vertex
@@ -2691,11 +2700,18 @@ fn springs_on_faces(
         .zip(&mut springs)
         .enumerate()
     {
-        let use_chord = uses_cylindrical_chord(planes, f);
+        let use_chord = lift_cylindrical && uses_cylindrical_chord(planes, f);
         let Some(trims) = spring_trims(k, target, face, vtx, tol, use_chord)? else {
             return Ok(Springs::Leave);
         };
         if use_chord {
+            // Clearance must spend at least one pair per piece, whatever the lift.
+            if trims
+                .iter()
+                .any(|(pieces, _)| pieces.len() > on_face::PAIRS)
+            {
+                return Ok(Springs::Leave);
+            }
             let bounds = || crate::query::face::p1::proved_bounding_box(k, target, face, &mut None);
             let mut holds = false;
             let clear_piece = |trial: &SpringCurve, extra: f64| -> Result<bool> {
@@ -2724,14 +2740,16 @@ fn springs_on_faces(
             if !spring_clear(k, spring_halves(spring), &trims, 0.0)? {
                 return Ok(Springs::Leave);
             }
-            lifts.push(0.0);
+            if lift_cylindrical {
+                lifts.push(0.0);
+            }
         }
     }
     // The cylindrical coefficient search already checked its own removed pieces.
     let remaining = springs
         .iter()
         .enumerate()
-        .filter(|&(f, _)| !uses_cylindrical_chord(planes, f))
+        .filter(|&(f, _)| !lift_cylindrical || !uses_cylindrical_chord(planes, f))
         .map(|(f, spring)| (f, spring_halves(spring)));
     Ok(
         match pieces_hold(k, target, pseudo, corner, planes, remaining, tol)? {
@@ -2742,6 +2760,27 @@ fn springs_on_faces(
             Decision::Blocked | Decision::Undecided => Springs::Holds,
         },
     )
+}
+
+/// Try the lifted spring before falling back to the unshifted spring and its trim check.
+fn springs_at_setback(
+    k: &Kernel,
+    target: &Brep,
+    pseudo: &FilletBrep,
+    corner: &FilletCorner,
+    planes: &CornerPlanes,
+    tol: f64,
+) -> Result<Springs> {
+    let lift = (0..planes.planes.len()).any(|f| uses_cylindrical_chord(planes, f));
+    let springs = springs_on_faces(k, target, pseudo, corner, planes, tol, lift)?;
+    if lift && matches!(springs, Springs::Leave | Springs::Holds) {
+        if let Springs::Clear(fit) =
+            springs_on_faces(k, target, pseudo, corner, planes, tol, false)?
+        {
+            return Ok(Springs::Clear(fit));
+        }
+    }
+    Ok(springs)
 }
 
 type TrimPieces = Vec<(Vec<Vec<on_face::Hom>>, f64)>;
@@ -3097,7 +3136,7 @@ fn springs_refusal<S: SetbackSolvers>(
     fills: &[SetBackFill],
     tol: f64,
 ) -> Result<core::result::Result<FittedSprings, SetbackRefusal>> {
-    let at_base = springs_on_faces(k, target, pseudo, corner, planes, tol)?;
+    let at_base = springs_at_setback(k, target, pseudo, corner, planes, tol)?;
     let (why, test, none, rule) = match at_base {
         Springs::Clear(fit) => return Ok(Ok(fit)),
         Springs::Unmade => return Ok(Ok(FittedSprings::default())),
@@ -3134,13 +3173,14 @@ fn springs_refusal<S: SetbackSolvers>(
         most: vec![BIG_DOUBLE; base.len()],
         base,
         ordered_planar_g1: false,
+        lift_springs: false,
         model_grown: false,
         rail_bound: None,
     };
     let fit = largest_clear_scale(&growth, least_scale, |scale| {
         Ok(match growth.place(pseudo, corner, solvers, scale)? {
             Some(_) => !matches!(
-                springs_on_faces(k, target, pseudo, corner, planes, tol)?,
+                springs_at_setback(k, target, pseudo, corner, planes, tol)?,
                 Springs::Clear(_)
             ),
             None => true,
@@ -3332,6 +3372,7 @@ fn setback_growth<'a>(
         planes,
         tol,
         ordered_planar_g1: mixed_planar_g1,
+        lift_springs: false,
         model_grown: !curved && order == 1 && (!mixed_planar_g1 || model_named),
         base,
         most,
@@ -3347,6 +3388,74 @@ struct EarlyGrowth<'a> {
     hi_scale: f64,
     /// The trial's verdict at 1.001, or its error.
     next: Result<bool>,
+}
+
+struct GrownSetback {
+    ends: Ends,
+    springs: FittedSprings,
+    /// The unshifted fill may already certify at the starting setbacks.
+    fill: Option<Fill>,
+}
+
+/// Try the original curved fill when the lifted growth is refused. Start with the
+/// original setback and spring check, then grow with the ordinary fill-only trials.
+/// Keep the lifted refusal if the unshifted construction also finds no size.
+#[allow(clippy::too_many_arguments)]
+fn grow_unshifted<S: SetbackSolvers>(
+    growth: &mut Growth<'_>,
+    pseudo: &mut FilletBrep,
+    corner: &mut FilletCorner,
+    solvers: &mut S,
+    asked: Option<SetBackFill>,
+    hi_scale: f64,
+    order: usize,
+    lifted_refusal: SetbackRefusal,
+) -> Result<core::result::Result<GrownSetback, SetbackRefusal>> {
+    growth.lift_springs = false;
+    let Some(ends) = growth.place(pseudo, corner, solvers, 1.0)? else {
+        return Ok(Err(lifted_refusal));
+    };
+    let springs = match springs_on_faces(
+        growth.k,
+        growth.target,
+        pseudo,
+        corner,
+        growth.planes,
+        growth.tol,
+        false,
+    )? {
+        Springs::Clear(fit) => fit,
+        Springs::Unmade => FittedSprings::default(),
+        Springs::Leave | Springs::Holds => return Ok(Err(lifted_refusal)),
+    };
+    let mut stats = FillStats::default();
+    match fill_hole_counted(
+        growth.k,
+        &growth.planes.planes,
+        &rounds_of(&ends.0, &ends.1),
+        order,
+        growth.tol,
+        true,
+        &mut stats,
+    ) {
+        Ok(fill) => Ok(Ok(GrownSetback {
+            ends,
+            springs,
+            fill: Some(fill),
+        })),
+        Err(_) if stats.uncertified => Ok(
+            match grow_curved(growth, pseudo, corner, solvers, asked, true, hi_scale, None)? {
+                Ok((ends, springs)) => Ok(GrownSetback {
+                    ends,
+                    springs,
+                    fill: None,
+                }),
+                Err(refusal) if refusal.fit_setback.is_some_and(|fit| fit > 0.0) => Err(refusal),
+                Err(_) => Err(lifted_refusal),
+            },
+        ),
+        Err(_) => Ok(Err(lifted_refusal)),
+    }
 }
 
 /// `SmBlendCorner::BuildSetBackFill` (the fork's 61547af, 1506e2f): the Setback's fill
@@ -3602,7 +3711,7 @@ pub fn build_setback_fill<S: SetbackSolvers>(
         },
         Err(_) => {
             let asked = set_back_fill_of(fills, vtx);
-            let (growth, hi_scale, next_done) = if let Some(early) = early {
+            let (mut growth, hi_scale, next_done) = if let Some(early) = early {
                 (early.growth, early.hi_scale, Some(early.next))
             } else {
                 let (growth, hi_scale) = setback_growth(
@@ -3617,24 +3726,56 @@ pub fn build_setback_fill<S: SetbackSolvers>(
                 )?;
                 (growth, hi_scale, None)
             };
-            match grow_curved(
+            growth.lift_springs = !fitted_springs.lifts.is_empty();
+            let grown = match grow_curved(
                 &growth, pseudo, corner, solvers, asked, curved, hi_scale, next_done,
             )? {
+                Ok((ends, springs)) => Ok(GrownSetback {
+                    ends,
+                    springs,
+                    fill: None,
+                }),
+                Err(refusal)
+                    if growth.lift_springs && !refusal.fit_setback.is_some_and(|fit| fit > 0.0) =>
+                {
+                    grow_unshifted(
+                        &mut growth,
+                        pseudo,
+                        corner,
+                        solvers,
+                        asked,
+                        hi_scale,
+                        order,
+                        refusal,
+                    )?
+                }
+                Err(refusal) => Err(refusal),
+            };
+            match grown {
                 // the fill where the grown setbacks put the blends' ends, made as a corner
                 // asked for those setbacks would make it
-                Ok(((grown_surfaces, grown_sides), grown_springs)) => {
+                Ok(GrownSetback {
+                    ends: (grown_surfaces, grown_sides),
+                    springs: grown_springs,
+                    fill,
+                }) => {
                     surfaces = grown_surfaces;
                     sides = grown_sides;
                     fitted_springs = grown_springs;
-                    match fill_hole_with_spring_lifts(
-                        k,
-                        &planes.planes,
-                        &rounds_of(&surfaces, &sides),
-                        order,
-                        tol,
-                        !open,
-                        &fitted_springs.lifts,
-                        &mut stats,
+                    match fill.map_or_else(
+                        || {
+                            fill_hole_with_spring_lifts(
+                                k,
+                                &planes.planes,
+                                &rounds_of(&surfaces, &sides),
+                                order,
+                                tol,
+                                !open,
+                                &fitted_springs.lifts,
+                                &mut stats,
+                            )
+                        },
+                        Ok,
                     ) {
                         Ok(fill) => {
                             certified = true;
@@ -3700,7 +3841,7 @@ pub fn build_setback_fill<S: SetbackSolvers>(
     )
     };
     for f in 0..n {
-        let certify_trim = uses_cylindrical_chord(&planes, f);
+        let certify_trim = !fitted_springs.lifts.is_empty() && uses_cylindrical_chord(&planes, f);
         let mut actual = [Vec::new(), Vec::new()];
         for kk in 0..2 {
             let e = *corner.edges.get(3 * f + kk).ok_or_else(three)?;
@@ -4242,6 +4383,7 @@ mod tests {
             planes: &planes,
             tol: corner.approx_tol_3d,
             ordered_planar_g1: false,
+            lift_springs: true,
             model_grown: false,
             base: vec![1.0],
             most: vec![reach],
