@@ -285,7 +285,7 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
             back_to_bounds(body, &faces.into_iter().collect::<Vec<_>>()).map(alone)
         }
         // Not returned early: a tangent refusal is taken below.
-        ExtendLimit::Distance(d) => continued(body, at, &picked, d, opts.mode, true).and_then(|(out, _, free, said)| {
+        ExtendLimit::Distance(d) => continued(body, at, &picked, d, opts.mode, true).map_err(KernelError::from).and_then(|(out, _, free, said)| {
             crosses_nothing_now(&out, &free)?;
             if body.face_count() == 1 {
                 notes.extend(runs_back_through_nothing(body, &out, &picked, opts.mode)?);
@@ -313,7 +313,7 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
                 _ => body.size().max(1e-6) * REACH,
             };
             let grown = |notes: &mut Vec<ExtendNote>| match opts.limit {
-                ExtendLimit::Distance(d) => continued(body, at, &picked, d, ExtendMode::Natural, true).and_then(|(out, _, free, said)| {
+                ExtendLimit::Distance(d) => continued(body, at, &picked, d, ExtendMode::Natural, true).map_err(KernelError::from).and_then(|(out, _, free, said)| {
                     crosses_nothing_now(&out, &free)?;
                     notes.extend(said);
                     Ok(alone(out))
