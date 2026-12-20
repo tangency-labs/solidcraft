@@ -1054,7 +1054,8 @@ pub(super) const RUNS_ALONG: f64 = 1.0;
 ///
 /// [`SolidError::InvalidInput`] for `3k` points (`k >= 2`), which upstream reads past
 /// (see the module notes). [`IntersectFailure::UvPolygonNotInDomain`] if neither
-/// curve is proved inside with the original nonzero legs preserved.
+/// the original nor a repair can be proved inside the domain with
+/// the shortened tangents and opposite ends of the spans preserved.
 /// The polygon is then left as given.
 pub fn fix_boundary_curves(
     ctrl_poly: &mut [Point3],
@@ -1062,35 +1063,37 @@ pub fn fix_boundary_curves(
     uv_tol_x: f64,
     uv_tol_y: f64,
 ) -> Result<bool> {
-    use super::boundary_moves::{keeps_legs, polygon_inside};
+    use super::boundary_moves::{polygon_inside, valid_repair};
     if ctrl_poly.len() < 4 {
         return Ok(false);
     }
     let traced = ctrl_poly.to_vec();
-    let changed = propose_boundary_curves(ctrl_poly, &traced, uv_domain, uv_tol_x, uv_tol_y)?;
-    // A projected tangent constrains only one handle of each span.
-    // Certify the complete result before committing any edits.
-    if !keeps_legs(&traced, ctrl_poly) || !polygon_inside(None, ctrl_poly, uv_domain)? {
-        ctrl_poly.copy_from_slice(&traced);
-        if polygon_inside(None, &traced, uv_domain)? {
-            return Ok(false);
+    if let Some(changed) =
+        propose_boundary_curves(ctrl_poly, &traced, uv_domain, uv_tol_x, uv_tol_y)?
+    {
+        if valid_repair(None, &traced, ctrl_poly, uv_domain, (uv_tol_x, uv_tol_y))? {
+            return Ok(changed);
         }
-        return Err(SolidError::intersect_uv_polygon_not_in_domain(
-            OP_FIX_CURVES,
-        ));
     }
-    Ok(changed)
+    ctrl_poly.copy_from_slice(&traced);
+    if polygon_inside(None, &traced, uv_domain)? {
+        return Ok(false);
+    }
+    Err(SolidError::intersect_uv_polygon_not_in_domain(
+        OP_FIX_CURVES,
+    ))
 }
 
 /// Shared proposal before proof. The bounded caller checks the whole polygon
 /// and can retry with a different repair.
+/// `None` if a shortened handle lost its direction.
 pub(super) fn propose_boundary_curves(
     ctrl_poly: &mut [Point3],
     traced: &[Point3],
     uv_domain: &Extent2d,
     uv_tol_x: f64,
     uv_tol_y: f64,
-) -> Result<bool> {
+) -> Result<Option<bool>> {
     use super::boundary_moves::{
         coord, flattening_would_cusp, handle_into, runs_along, with_coord, Axis,
     };
@@ -1099,7 +1102,7 @@ pub(super) fn propose_boundary_curves(
 
     // curve is expected to have at least one piecewise cubic segment
     if num_pts < 4 {
-        return Ok(false);
+        return Ok(Some(false));
     }
 
     // span count
@@ -1146,6 +1149,7 @@ pub(super) fn propose_boundary_curves(
         // it would turn the curve back on itself in a cusp.
         if ii > 0 && ii < num_spans {
             let (prev, next) = (this_pt - 1, this_pt + 1);
+            let mut preserves = true;
             for (axis, interval, tol) in [(Axis::U, u_ivl, uv_tol_x), (Axis::V, v_ivl, uv_tol_y)] {
                 let c = coord(knot, axis);
                 if !(c < interval.min() + tol || c > interval.max() - tol) {
@@ -1172,6 +1176,11 @@ pub(super) fn propose_boundary_curves(
                         uv_domain,
                         (uv_tol_x, uv_tol_y),
                     );
+                // A V projection replaces the component rounded by a U clip.
+                // Only a retained shortening has to preserve that direction.
+                if flatten {
+                    preserves = true;
+                }
                 for i in [prev, next] {
                     let p = ctrl_poly.get_mut(i).ok_or_else(bad)?;
                     // A crossing keeps its tangent's direction: a handle outside is
@@ -1179,11 +1188,17 @@ pub(super) fn propose_boundary_curves(
                     let new = if flatten {
                         with_coord(*p, axis, c)
                     } else {
-                        handle_into(*p, knot, axis, (interval.min(), interval.max()))
+                        let (clipped, kept) =
+                            handle_into(*p, knot, axis, (interval.min(), interval.max()));
+                        preserves &= kept;
+                        clipped
                     };
                     changed |= flatten || new != *p;
                     *p = new;
                 }
+            }
+            if !preserves {
+                return Ok(None);
             }
         }
 
@@ -1214,8 +1229,15 @@ pub(super) fn propose_boundary_curves(
         }
     }
 
-    super::boundary_moves::check_flattenings(ctrl_poly, traced, uv_domain, (uv_tol_x, uv_tol_y));
-    Ok(changed)
+    Ok(
+        super::boundary_moves::check_flattenings(
+            ctrl_poly,
+            traced,
+            uv_domain,
+            (uv_tol_x, uv_tol_y),
+        )
+        .then_some(changed),
+    )
 }
 
 /// Removes the solutions whose start UV (`start.parameters[0..2]`) is within
