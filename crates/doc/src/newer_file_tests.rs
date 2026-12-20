@@ -214,6 +214,10 @@ fn what_truly_cant_be_read_says_why() {
         ("not json", "not a SolidCraft design: expected"),
         ("", "not a SolidCraft design: EOF while parsing"),
         ("{\"format\":\"solidcraft/70\",\"name\":\"cut sho", "not a SolidCraft design: EOF while parsing"),
+        // Cut short after a value the typed budget read already refuses (`null` and `3` are no render):
+        // still a text that ends early, not a refusal of the resource budgets.
+        ("{\"render\":null", "not a SolidCraft design: EOF while parsing"),
+        ("{\"render\":3", "not a SolidCraft design: EOF while parsing"),
         ("{\"format\":\"solidcraft/0\",\"name\":\"x\"}", "format 0"),
         ("{\"format\":\"someone-else/9\"}", "not a SolidCraft design (format `someone-else/9`)"),
     ] {

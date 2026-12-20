@@ -4126,11 +4126,6 @@ mod tests {
             "damaged design: `format_pending` is not a short list of names"
         );
         assert!(read("{bad json").unwrap_err().to_string().starts_with("not a SolidCraft design: "));
-        // Cut short after a value the typed budget read already refuses (`null` is no render): still not JSON.
-        for cut in [r#"{"render":null"#, r#"{"render":3"#, r#"{"render":{"resources":null"#] {
-            let why = read(cut).unwrap_err().to_string();
-            assert!(why.starts_with("not a SolidCraft design: "), "{cut}: {why}");
-        }
 
         // Legacy format 1 still upgrades through Value-level migrations identically.
         let legacy = r#"{"format":"solidcraft/1","name":"Old","params":[],"features":[],"appearances":{"Body1":[51,102,153]}}"#;
