@@ -871,6 +871,24 @@ fn csv_import_with_an_unclosed_quote_leaves_parameters_alone() {
     assert_eq!(s.doc.to_json(), before);
 }
 
+/// A spreadsheet set to German, French or Spanish saves a CSV with `;` between columns and a decimal
+/// comma inside numbers. It is read, and a `;` or `,` inside a quoted comment stays in the comment.
+#[test]
+fn a_semicolon_separated_csv_is_imported_with_its_decimal_commas() {
+    let mut s = Session::default();
+    let csv = "name;expression;comment\nlen;2,5 mm;\"a; b, c\"\nwide;len * 2;\n";
+    run(&mut s, "parameters.import", json!({"text": csv}));
+    assert_eq!(expr_of(&mut s, "len"), "2,5 mm");
+    assert_eq!(expr_of(&mut s, "wide"), "len * 2");
+    assert_eq!(s.doc.param("len").map(|p| p.comment.as_str()), Some("a; b, c"));
+    let (values, errors) = s.doc.param_values();
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(
+        values.get("wide").and_then(|v| v.to_kind(solidcraft_doc::expr::Kind::Length).ok()).is_some_and(|mm| (mm - 5.0).abs() < 1e-9),
+        "{values:?}"
+    );
+}
+
 /// #8960: the text marker accepts ASCII case variants without changing numeric units.
 #[test]
 fn text_parameter_imports_accept_mixed_case_units() {

@@ -189,6 +189,14 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         },
     };
     let budget = std::time::Duration::from_secs_f64(budget_s);
+    let limit = match p.get("limit") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(
+            v.as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| bad(cmd, "`limit` must be a whole number of 0 or more (0 lists no overlap, for the totals)"))?,
+        ),
+    };
     let want = string_list(cmd, p, "bodies")?;
     // `against`, as in inspect.clearance: only pairs with one body in `bodies` and the other
     // here. Absent or `null`: every pair of `bodies`. An empty list pairs nothing. `"*"`: every
@@ -533,8 +541,22 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
         "no pair of solid bodies was left to check, so nothing was checked for interference and `count: 0` does not mean the bodies are clear: name a second body in `bodies`, or give the others in `against` (\"*\": the rest of the design)"
             .to_string()
     });
+    // `limit` lists the largest overlaps only; the count and the volume they share together stay
+    // those of them all, with how many the list leaves out.
+    let count = hits.len();
+    let (total_volume_mm3, omitted) = match limit {
+        Some(n) => {
+            let total = hits.iter().map(|h| h.overlap.volume_mm3).sum::<f64>();
+            hits.sort_by(|x, y| y.overlap.volume_mm3.total_cmp(&x.overlap.volume_mm3));
+            hits.truncate(n);
+            (Some(total), Some(count - hits.len()))
+        }
+        None => (None, None),
+    };
     let reply = InterferenceResult {
-        count: hits.len(),
+        count,
+        total_volume_mm3,
+        omitted,
         thread_engagements,
         thread_hand_mismatches,
         interferences: hits,
