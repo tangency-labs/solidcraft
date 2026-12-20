@@ -805,3 +805,90 @@ fn bspline(points: &[CPoint], degree: usize, knots: &[f64]) -> Result<BSplineCur
     };
     BSplineCurve::from_data(3, n, r, degree, points, knots)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pt(p: [f64; 3], w: f64) -> CPoint {
+        CPoint {
+            x: p[0] * w,
+            y: p[1] * w,
+            z: p[2] * w,
+            w,
+        }
+    }
+
+    fn non_rational(p: [f64; 3]) -> CPoint {
+        CPoint {
+            x: p[0],
+            y: p[1],
+            z: p[2],
+            w: NOW,
+        }
+    }
+
+    #[test]
+    fn join_pieces_preserves_geometry_when_adjacent_endpoint_weights_differ() {
+        let k = Kernel::default();
+        // Piece 0: a quarter-circle rational quadratic trimmed inside its span so its
+        // end control point has weight != 1.0 (specifically w = 0.5 + 0.5 * FRAC_1_SQRT_2).
+        let w_mid = std::f64::consts::FRAC_1_SQRT_2;
+        let mut arc = bspline(
+            &[
+                pt([1.0, 0.0, 0.0], 1.0),
+                pt([1.0, 1.0, 0.0], w_mid),
+                pt([0.0, 1.0, 0.0], 1.0),
+            ],
+            2,
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let mut interval = Extent1d::from_min_max(0.0, 0.5);
+        arc.trim(&k, &mut interval, TrimMode::Silent).unwrap();
+        let joint = arc.evaluate_point(arc.natural_interval().max()).unwrap();
+        let joint_end_w = arc.control_points().unwrap().last().unwrap().w;
+        assert!(
+            (joint_end_w - 1.0).abs() > 0.1,
+            "trimmed rational arc should have non-unit end weight, got {joint_end_w}"
+        );
+
+        // Piece 1: a non-rational line segment continuing from `joint` (explicit weight 1.0).
+        let mid_end = [joint.x - 1.0, joint.y + 1.0, 0.0];
+        let line = bspline(
+            &[
+                non_rational([joint.x, joint.y, joint.z]),
+                non_rational(mid_end),
+            ],
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+
+        // Piece 2: a rational quadratic with distinct non-unit start, middle, and end weights.
+        let p2 = bspline(
+            &[
+                pt(mid_end, 2.5),
+                pt([mid_end[0] - 1.0, mid_end[1] + 0.5, 0.0], 1.25),
+                pt([mid_end[0] - 2.0, mid_end[1] + 0.2, 0.0], 0.75),
+            ],
+            2,
+            &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+
+        let (joined, pieces) = join_pieces(vec![arc, line, p2]).unwrap();
+        for (i, piece) in pieces.iter().enumerate() {
+            for s in 0..=20 {
+                let t = i as f64 + (s as f64) / 20.0;
+                let a = joined.evaluate_point(t).unwrap();
+                let b = piece.evaluate_point(t).unwrap();
+                let err = (a - b).length();
+                assert!(
+                    err < 1e-12,
+                    "span {i} t={t}: joined {a:?} != piece {b:?} (err={err:.3e})"
+                );
+            }
+        }
+    }
+}
