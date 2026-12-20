@@ -552,9 +552,9 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
 
 impl Body {
     /// Whether any pair of exact trimmed faces lies within `tol`.
-    /// Face boxes reject distant pairs; remaining pairs are solved in increasing box-gap
-    /// order, stopping at the first touch. `None` means bounds are unavailable and the
-    /// caller must use the full exact closest-face query.
+    /// Face boxes reject faces with no partner within `tol`; the faces left are solved in one
+    /// exact closest-face query. `None` means bounds are unavailable and the caller must use
+    /// the full exact closest-face query.
     ///
     /// # Errors
     /// Returns an error when the exact closest-face solve fails.
@@ -563,31 +563,31 @@ impl Body {
             return Ok(None);
         }
         let (Some(boxes_a), Some(boxes_b)) = (self.face_boxes(), other.face_boxes()) else { return Ok(None) };
-        let mut pairs = Vec::new();
+        // Only faces with a partner whose box comes within tol can touch: the Euclidean box gap
+        // is a lower bound on the exact face gap. Those faces go to one exact solve, which
+        // copies both bodies once and searches the selections together.
+        let (mut near_a, mut near_b) = (vec![false; boxes_a.len()], vec![false; boxes_b.len()]);
         for (a, ba) in boxes_a.iter().enumerate() {
             for (b, bb) in boxes_b.iter().enumerate() {
-                // The Euclidean box gap is a lower bound on the exact face gap.
-                // Inflating by tol on each axis also admits diagonal gaps greater
-                // than tol, needlessly copying and solving both B-reps.
-                let gap = ba.distance_to_box(bb);
-                if gap <= tol {
-                    pairs.push((gap, a, b));
+                if ba.distance_to_box(bb) <= tol {
+                    if let Some(x) = near_a.get_mut(a) {
+                        *x = true;
+                    }
+                    if let Some(x) = near_b.get_mut(b) {
+                        *x = true;
+                    }
                 }
             }
         }
-        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        if pairs.is_empty() {
+        let faces_a: Vec<usize> = near_a.iter().enumerate().filter_map(|(i, &n)| n.then_some(i)).collect();
+        let faces_b: Vec<usize> = near_b.iter().enumerate().filter_map(|(i, &n)| n.then_some(i)).collect();
+        if faces_a.is_empty() || faces_b.is_empty() {
             return Ok(Some(false));
         }
         let (Some(form_a), Some(form_b)) = (exact_body(self)?, exact_body(other)?) else { return Ok(None) };
         let ((ops_a, order_a), (ops_b, order_b)) = (&*form_a, &*form_b);
-        for (_, a, b) in pairs {
-            let closest = ops_a.closest_faces(order_a, &[a], ops_b, order_b, &[b]).map_err(|e| failed(&e))?;
-            if closest.distance <= tol {
-                return Ok(Some(true));
-            }
-        }
-        Ok(Some(false))
+        let closest = ops_a.closest_faces(order_a, &faces_a, ops_b, order_b, &faces_b).map_err(|e| failed(&e))?;
+        Ok(Some(closest.distance <= tol))
     }
 }
 
