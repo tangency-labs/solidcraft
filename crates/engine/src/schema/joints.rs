@@ -1180,6 +1180,7 @@ impl<'de> Deserialize<'de> for DriveJointParams {
             index,
             quiet: flag(&m, "quiet")?,
             continuous: flag(&m, "continuous")?,
+            frame: flag(&m, "frame")?,
             stop_at_budget: flag(&m, "stop_at_budget")?,
         })
     }
@@ -3158,7 +3159,20 @@ impl<'de> Deserialize<'de> for ReachParams {
             Some(v) => Some(ReachScopeName::deserialize(v).map_err(|_| D::Error::custom(whole("`scope` must be chain, subassembly or joint")))?),
         };
         let from = given(&m, "from", ReachStarts::read)?;
-        Ok(ReachParams { occurrence, path, point, at, z, axis, joints, scope, from, quiet: flag(&m, "quiet")?, continuous: flag(&m, "continuous")? })
+        Ok(ReachParams {
+            occurrence,
+            path,
+            point,
+            at,
+            z,
+            axis,
+            joints,
+            scope,
+            from,
+            quiet: flag(&m, "quiet")?,
+            continuous: flag(&m, "continuous")?,
+            frame: flag(&m, "frame")?,
+        })
     }
 }
 
