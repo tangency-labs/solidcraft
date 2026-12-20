@@ -229,7 +229,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "features: [id|name], position: insertion slot in the current history; selected features keep their relative order; active?: bool (as timeline.reorder's); refused when a feature that worked would fail, unless allow_errors?: bool (default false): then made, and broken: [{feature, error}] lists the features it broke",
     ),
-    CommandSpec::new("timeline.redefine", "Edit Feature", crate::checked!("timeline.redefine", redefine))
+    CommandSpec::new("timeline.redefine", "Edit Feature", crate::checked!("timeline.redefine", redefine_or_restore))
         .icon("edit")
         .contract(&REDEFINE_CONTRACT)
         .output(output_schema_for::<TimelineRedefined>)
@@ -4460,11 +4460,11 @@ fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value
     None
 }
 
-fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
+fn redefine_or_restore(s: &mut Session, p: &Value) -> Result<Value> {
     // A redefinition refused before it is taken leaves the design as it was, its body's name
     // included.
     let mut before_rename = None;
-    let result = redefine_renaming(s, p, &mut before_rename);
+    let result = redefine(s, p, &mut before_rename);
     if result.is_err()
         && let Some(before) = before_rename
     {
@@ -4475,9 +4475,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     result
 }
 
-/// [`redefine`], with the document as it was before the body's rename in `before_rename` until
-/// the redefinition is taken.
-fn redefine_renaming(s: &mut Session, p: &Value, before_rename: &mut Option<Arc<Document>>) -> Result<Value> {
+/// [`redefine_or_restore`]'s work, with the document as it was before the body's rename in
+/// `before_rename` until the redefinition is taken.
+fn redefine(s: &mut Session, p: &Value, before_rename: &mut Option<Arc<Document>>) -> Result<Value> {
     let cmd = "timeline.redefine";
     let id = feature_id(s, p.get("feature"), cmd)?;
     let cid = str_(p, "command").ok_or_else(|| bad(cmd, "`command` must name the feature's command"))?;
