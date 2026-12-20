@@ -1572,6 +1572,37 @@ fn ends_in_grid_zone(grid: Point3, ends: [Option<Point3>; 2], tol: f64) -> bool 
         .all(|end| end.is_some_and(|p| p.distance(grid) <= tol))
 }
 
+/// The point of the grid vertex of a shared grid Join `join` where both rails' contacts,
+/// `ends`, lie in the part's zone of it ([`ends_in_grid_zone`]): the one point known to fit
+/// both, where the Join is placed. `None` for a Join not shared or a contact outside the zone.
+fn shared_grid_point(
+    target: &Brep,
+    join: crate::blend::fillet_solver::p1::GridJoin,
+    ends: [Option<Point3>; 2],
+) -> Result<Option<Point3>> {
+    if !join.shared {
+        return Ok(None);
+    }
+    let grid = vertex::point(target, join.grid)?;
+    Ok(ends_in_grid_zone(grid, ends, target.tolerance()).then_some(grid))
+}
+
+/// The contact of a grid Join's second rail, of geometry `g`, solved at `tsect`: its point on
+/// the base of the geometry's offset surface `rail`.
+fn continuation_contact(
+    fb: &FilletBrep,
+    k: &Kernel,
+    solvers: &RailSolvers<'_>,
+    (g, rail): (FilletGeomId, usize),
+    tsect: &TsectPnt,
+) -> Result<Point3> {
+    let base = solvers
+        .offset_surface(fb, g, rail)?
+        .ok_or_else(|| missing_set_up(OP_RAIL_EU, FilletSetUp::RailOffsetSurface))?
+        .base_surface();
+    base.evaluate_point(k, tsect.uv_pos(srf(rail, OP_RAIL_EU)?))
+}
+
 /// Where the rolling ball in the normal section at the vertex touches one support.
 /// The end topology also needs this point to size a continuation along a tangent seam.
 pub(crate) fn corner_section_contact(
@@ -4868,8 +4899,9 @@ impl FilletBrep {
             };
             // The solver can find a root on the extension of a side edge.
             // Prefer a root on the continuation itself. Only fall back to
-            // the first extension hit for the shared-end check below.
-            let mut extension = None;
+            // an extension hit for the shared-end check below: the first
+            // that it places at the grid, else the first, which it refuses.
+            let mut extension: Option<(f64, TsectPnt, bool)> = None;
             for guess in guesses {
                 if found {
                     break;
@@ -4907,7 +4939,29 @@ impl FilletBrep {
                     if let (Some(initial), Some(e)) = (initial, side_edge2) {
                         if !edge::interval(target, e)?.contains_value(p, 0.) {
                             let candidate = std::mem::replace(&mut tsect2, initial);
-                            extension.get_or_insert((p, candidate));
+                            if extension.as_ref().is_none_or(|kept| !kept.2) {
+                                let at_grid = match grid_side.filter(|join| join.shared) {
+                                    Some(join) => {
+                                        let contact = continuation_contact(
+                                            self,
+                                            k,
+                                            solvers,
+                                            (g2, other_rail_index),
+                                            &candidate,
+                                        )?;
+                                        shared_grid_point(
+                                            target,
+                                            join,
+                                            [first_contact, Some(contact)],
+                                        )?
+                                        .is_some()
+                                    }
+                                    None => false,
+                                };
+                                if extension.is_none() || at_grid {
+                                    extension = Some((p, candidate, at_grid));
+                                }
+                            }
                             continue;
                         }
                     }
@@ -4925,7 +4979,7 @@ impl FilletBrep {
             // touches the cylinder's surface past the edge that cut it away), which the solve
             // then finds. Ends that agree are left as found, to the last bit.
             if !found {
-                if let Some((t, point)) = extension {
+                if let Some((t, point, _)) = extension {
                     tsect2 = point;
                     edgeuse_parameter2 = t;
                     found = true;
@@ -5009,11 +5063,8 @@ impl FilletBrep {
             // vertex on the side edge, where a retry detects the grid Join again.
             let mut placed = None;
             if let Some(join) = grid_side {
-                let base = solvers
-                    .offset_surface(self, g2, other_rail_index)?
-                    .ok_or_else(|| missing_set_up(OP, FilletSetUp::RailOffsetSurface))?
-                    .base_surface();
-                let contact = base.evaluate_point(k, tsect2.uv_pos(srf(other_rail_index, OP)?))?;
+                let contact =
+                    continuation_contact(self, k, solvers, (g2, other_rail_index), &tsect2)?;
                 let e = side_edge2.ok_or_else(|| edge_use_without_edge(OP, side_eu2))?;
                 let ivl = edge::interval(target, e)?;
                 // At the shared vertex the two rail ends already meet.
@@ -5021,13 +5072,7 @@ impl FilletBrep {
                 // The two contacts may lie on opposite sides of the grid and
                 // farther than the tolerance from each other. Only the grid
                 // point is known to fit both when the parameter snaps there.
-                let at_grid = join
-                    .shared
-                    .then(|| vertex::point(target, join.grid))
-                    .transpose()?
-                    .filter(|&point| {
-                        ends_in_grid_zone(point, [first_contact, Some(contact)], target.tolerance())
-                    });
+                let at_grid = shared_grid_point(target, join, [first_contact, Some(contact)])?;
                 if at_grid.is_some() {
                     edgeuse_parameter2 = if starts_at_grid(target, e, join.grid)? {
                         ivl.min()
@@ -7446,11 +7491,14 @@ mod tests {
 
     /// A rail end search stub: on the continuation `to` it answers `continuation` (`None`: no
     /// end), elsewhere the guess it is given. It records each search's edge use and guess.
+    /// Every end's section is at (0.25, 0.5) on both surfaces, except the first hit's on the
+    /// continuation, which is at `first_hit_uv` where that is set.
     struct ContinuationStub {
         base: FilletSolver,
         to: EdgeuseId,
         continuation: Option<f64>,
         first_hit: Option<f64>,
+        first_hit_uv: Option<Point2>,
         searched: Vec<(EdgeuseId, f64)>,
     }
 
@@ -7472,12 +7520,20 @@ mod tests {
             tsect: &mut TsectPnt,
         ) -> Result<Option<f64>> {
             self.searched.push((edgeuse, guess));
+            let first = if edgeuse == self.to {
+                self.first_hit.take()
+            } else {
+                None
+            };
+            let uv = first
+                .and(self.first_hit_uv)
+                .unwrap_or(Point2::new(0.25, 0.5));
             for srf in [SrfIndex::First, SrfIndex::Second] {
-                *tsect.uv_pos_mut(srf) = Point2::new(0.25, 0.5);
+                *tsect.uv_pos_mut(srf) = uv;
             }
             tsect.point_type = IntersectionPointType::Crossing;
             Ok(if edgeuse == self.to {
-                self.first_hit.take().or(self.continuation)
+                first.or(self.continuation)
             } else {
                 Some(guess)
             })
@@ -7647,6 +7703,7 @@ mod tests {
                     to: join.to,
                     continuation: None,
                     first_hit: None,
+                    first_hit_uv: None,
                     searched: Vec::new(),
                 }
             };
@@ -7888,6 +7945,47 @@ mod tests {
         let neighbour = eu1::radial(&case.target, case.join.to).unwrap();
         assert_eq!(v.point_class_object(), neighbour.map(EntityRef::Edgeuse));
         assert!(case.fb.fillet_vertex(case.mate).unwrap().is_processed());
+    }
+
+    /// A shared grid Join, the first rail's contact at the grid, whose adjacent round's
+    /// contact is found only on the continuation's extension: the first hit's a unit off the
+    /// grid, every later one's at it. The later hit places the Join at the grid, at the
+    /// continuation's end there, no rollover pending. Control: the later contacts off the grid
+    /// too, no hit places it, and the first is refused as outside the domain, leaving the Join
+    /// unfinished.
+    #[test]
+    fn a_later_extension_hit_at_the_grid_places_a_shared_grid_join() {
+        for later_at_grid in [true, false] {
+            let mut case = GridJoinCase::new();
+            case.join.shared = true;
+            case.stubs[1].base.grid_join = Some(case.join);
+            case.contacts_near_grid([0., if later_at_grid { 0. } else { 1. }]);
+            let ivl = edge::interval(&case.target, case.continuation).unwrap();
+            case.stubs[1].first_hit = Some(ivl.max() + 0.5 * ivl.length());
+            case.stubs[1].first_hit_uv = Some(Point2::new(1.25, 0.5));
+            case.stubs[1].continuation = Some(ivl.max() + 0.25 * ivl.length());
+            let solved = case.solve();
+            if !later_at_grid {
+                let err = solved.unwrap_err();
+                assert!(
+                    matches!(err.blend_failure(), Some(BlendFailure::OutsideDomain(_))),
+                    "{err:?}"
+                );
+                case.assert_unfinished();
+                continue;
+            }
+            solved.unwrap();
+            let from_grid =
+                starts_at_grid(&case.target, case.continuation, case.join.grid).unwrap();
+            let end = if from_grid { ivl.min() } else { ivl.max() };
+            let v = case.fb.fillet_vertex(case.v).unwrap();
+            assert!(
+                v.is_processed() && v.placed_at_grid && !v.awaits_grid_rollover,
+                "{v:?}"
+            );
+            assert_eq!(v.original_t_param(), end);
+            assert!(case.fb.fillet_vertex(case.mate).unwrap().is_processed());
+        }
     }
 
     /// A grid Join's continuation guesses are the same points of the continuation under any

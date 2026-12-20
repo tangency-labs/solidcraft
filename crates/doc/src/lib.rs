@@ -299,8 +299,6 @@ pub use eval::loft_shape::{
 pub use eval::lost_blend_picks;
 pub use eval::map_wire;
 pub use eval::mesh_content_digest;
-#[doc(hidden)]
-pub use eval::mirror_torus_salt;
 pub use eval::object_height;
 pub use eval::on_a_face_exactly;
 pub use eval::pattern_instance_markers;
@@ -346,6 +344,8 @@ pub use eval::world_state_moved_reusing_keeping_forms;
 pub use eval::world_state_reusing;
 pub use eval::{BlendPick, blend_picks};
 pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step_evaluation_bytes};
+#[doc(hidden)]
+pub use eval::{edge_flange_cut_salt, mirror_torus_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size};
 pub use eval::{installation_now, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};

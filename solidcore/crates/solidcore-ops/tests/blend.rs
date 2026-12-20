@@ -31397,11 +31397,7 @@ fn a_tangent_grid_round_shares_the_exit_inside_the_retained_corner() {
     for delta in [3.85e-6, 3.92228e-6] {
         let r = 5_f64.hypot(1.) - 5. - delta;
         let finish = |reverse| {
-            let body = round_slot_at(5., 4., r, |_, edges| {
-                if reverse {
-                    edges.reverse();
-                }
-            });
+            let body = round_slot_floor(r, reverse);
             let (record, _) = body.to_record().unwrap();
             for x in [-4., 4.] {
                 let at = Vec3::new(x, 25., 9.);
@@ -31432,6 +31428,117 @@ fn a_tangent_grid_round_keeps_disjoint_contacts_near_the_grid() {
     assert_rail_contacts(&body, floor / 2., nose / 2., r / 2., |x, dy, dz| {
         Vec3::new(x, 12.5 + dy, (5. + nose) / 2. + dz)
     });
+}
+
+/// The floor reaches the lip. The rail opposite the seam is about
+/// 50 nm long on both sides. One supporting face has a 40 nm fit,
+/// the other 10 nm. Both rails must retain their two distinct ends.
+#[test]
+fn a_short_rail_inside_the_floor_keeps_both_ends() {
+    check_short_rail(5e-6, false);
+}
+
+/// A 38 nm rail is shorter than one of the two faces' 40 nm zone.
+/// On that side the shared vertex must serve both arcs after reload.
+#[test]
+fn a_collapsed_floor_rail_shares_the_gap_between_its_sections() {
+    check_short_rail(3.8e-6, true);
+}
+
+fn check_short_rail(extra: f64, collapsed: bool) {
+    all_fixes();
+    let (floor, nose) = (6_f64, 5.7);
+    let r = floor.hypot(floor - nose) - floor + extra;
+    let finish = |reverse: bool| {
+        let body = round_slot_placed(
+            floor,
+            nose,
+            r,
+            11.,
+            (0.5, [0.; 3]),
+            |_, edges| {
+                if reverse {
+                    edges.reverse();
+                }
+            },
+            make_box,
+        );
+        let (saved, _) = body.to_record().unwrap();
+        let (restored, _) = Body::from_record(&saved, true).unwrap();
+        let (record, order) = restored.to_record().unwrap();
+        assert!(restored.check(CheckLevel::All).unwrap().is_valid());
+        assert_rail_contacts(&restored, floor / 2., nose / 2., r / 2., |x, dy, dz| {
+            Vec3::new(x, 12.5 + dy, (5. + nose) / 2. + dz)
+        });
+        // Locate the rolling centre on each seam plane, then project
+        // onto the floor cylinder. Verify the contacts after the body is read back.
+        let d = floor - nose;
+        let y = ((floor + r).powi(2) - d * d).sqrt() - floor;
+        let z = d - ((floor + r).powi(2) - floor * floor).sqrt();
+        let scale = floor / (floor + r);
+        for sign in [-1., 1.] {
+            let at = |dy: f64, dz: f64| {
+                Vec3::new(
+                    sign * ((nose + r).powi(2) - dy * dy - dz * dz).sqrt(),
+                    25. - floor + scale * (floor + dy),
+                    5. + floor - scale * (d - dz),
+                ) * 0.5
+            };
+            let (a, b) = (at(y, 0.), at(0., z));
+            if collapsed && sign > 0. {
+                let middle = (a + b) * 0.5;
+                let (index, common) = record
+                    .vertices
+                    .iter()
+                    .enumerate()
+                    .find(|(_, v)| Vec3::from(v.point).distance(middle) < 1e-8)
+                    .expect("shared midpoint after reload");
+                let ends = restored.edge_samples(&order, &[0., 1.]).unwrap();
+                let mut hits = [Vec::new(), Vec::new()];
+                for (i, (edge, pts)) in record.edges.iter().zip(&ends).enumerate() {
+                    for (id, point) in edge.vertices.iter().zip(pts) {
+                        if *id as usize != index {
+                            continue;
+                        }
+                        let end = Vec3::from(*point);
+                        assert!(
+                            end.distance(Vec3::from(common.point)) <= common.tolerance,
+                            "edge {i} end {end:?}, tolerance {}",
+                            common.tolerance
+                        );
+                        for (contact, matched) in [a, b].into_iter().zip(&mut hits) {
+                            if end.distance(contact) < 1e-8 {
+                                matched.push(i);
+                            }
+                        }
+                    }
+                }
+                assert!(
+                    hits[0].iter().any(|i| hits[1].iter().any(|j| i != j)),
+                    "missing distinct ends {hits:?}"
+                );
+                continue;
+            }
+            let spans = |i: usize, j: usize| {
+                i != j
+                    && Vec3::from(record.vertices[i].point).distance(a) < 1e-8
+                    && Vec3::from(record.vertices[j].point).distance(b) < 1e-8
+            };
+            assert_eq!(
+                record
+                    .edges
+                    .iter()
+                    .filter(|e| {
+                        let [i, j] = e.vertices.map(|id| id as usize);
+                        spans(i, j) || spans(j, i)
+                    })
+                    .count(),
+                1
+            );
+        }
+        restored
+    };
+    assert_same_slot_trims(r / 2., finish(false), finish(true));
 }
 
 /// The floor reaches the lip. Each short transition has a Join at
@@ -31594,22 +31701,8 @@ fn a_floor_round_keeps_both_contacts_up_to_the_tangent_grid() {
         let cut = round_slot_floor(r, reverse);
         let (record, order) = cut.to_record().unwrap();
         let ends = cut.edge_samples(&order, &[0., 1.]).unwrap();
-        // Intersect the offset floor with the two coordinate planes of
-        // the grid. On the curved side project the centre back to R4.
-        let dy = ((5. + r).powi(2) - 1.).sqrt() - 5.;
-        let dz = 1. - ((5. + r).powi(2) - 25.).sqrt();
-        let (x1, y, x2, z) = if r > crossing {
-            let scale = 4. / (4. + r);
-            let (y, z) = (scale * dy, scale * dz);
-            ((16. - y * y).sqrt(), y, (16. - z * z).sqrt(), z)
-        } else {
-            (4., dy, 4., dz)
-        };
         for sign in [-1., 1.] {
-            for p in [
-                Vec3::new(sign * x1, 25. + y, 9.),
-                Vec3::new(sign * x2, 25., 9. + z),
-            ] {
+            for p in floor_round_grid_contacts(r, sign) {
                 assert!(
                     ends.iter()
                         .flatten()
@@ -31628,6 +31721,21 @@ fn a_floor_round_keeps_both_contacts_up_to_the_tangent_grid() {
         let (read, _) = Body::from_record(&record, true).unwrap();
         assert!(read.check(CheckLevel::All).unwrap().is_valid());
     }
+}
+
+// A rail midpoint lies on one cylinder and away from the seams at
+// x = ±4, y = 25 or z = 9. Use the same test for shared and split ends.
+const GRID_SEAM_OFFSET: f64 = 1e-3;
+const GRID_SURFACE_DISTANCE: f64 = 1e-4;
+fn on_grid_bottom(p: Vec3) -> bool {
+    (p.x.hypot(p.z - 9.) - 4.).abs() < GRID_SURFACE_DISTANCE
+        && p.x.abs() < 4. - GRID_SEAM_OFFSET
+        && p.y < 25. - GRID_SEAM_OFFSET
+}
+fn on_grid_nose(p: Vec3) -> bool {
+    (p.x.hypot(p.y - 25.) - 4.).abs() < GRID_SURFACE_DISTANCE
+        && p.y > 25. + GRID_SEAM_OFFSET
+        && p.z > 9. + GRID_SEAM_OFFSET
 }
 
 /// The contacts of [`round_slot_floor`]'s round at `r` beside the grid vertex
@@ -31764,19 +31872,6 @@ fn a_trim_end_left_at_the_grid_vertex_reaches_neither_contact() {
 fn a_floor_round_shares_a_tangent_grid_vertex_only_inside_its_zone() {
     all_fixes();
     let crossing = 26_f64.sqrt() - 5.;
-    // An edge's midpoint tells a fitted rail from the seams at the grid,
-    // which lie on a cylinder at x = 4, y = 25 or z = 9.
-    let (on_surface, off_seam) = (1e-4, 1e-3);
-    let on_bottom = |p: Vec3| {
-        (p.x.hypot(p.z - 9.) - 4.).abs() < on_surface
-            && p.x.abs() < 4. - off_seam
-            && p.y < 25. - off_seam
-    };
-    let on_nose = |p: Vec3| {
-        (p.x.hypot(p.y - 25.) - 4.).abs() < on_surface
-            && p.y > 25. + off_seam
-            && p.z > 9. + off_seam
-    };
     for r in [crossing - 1e-6, 0.09902, crossing + 1e-6] {
         let cut = round_slot_floor(r, true);
         let (record, order) = cut.to_record().unwrap();
@@ -31849,8 +31944,8 @@ fn a_floor_round_shares_a_tangent_grid_vertex_only_inside_its_zone() {
                 }
                 out
             };
-            let first = trims(&on_bottom);
-            let second = trims(&on_nose);
+            let first = trims(&on_grid_bottom);
+            let second = trims(&on_grid_nose);
             assert_eq!(first.len(), 1, "r={r}: bottom trims at {at:?}: {first:?}");
             assert_eq!(second.len(), 1, "r={r}: nose trims at {at:?}: {second:?}");
             assert_ne!(first[0].0, second[0].0, "r={r}: one trim at {at:?}");
@@ -31884,18 +31979,7 @@ fn a_floor_round_shares_a_tangent_grid_vertex_only_inside_its_zone() {
 fn a_floor_round_keeps_its_two_tangent_grid_rails_apart_off_the_crossing() {
     all_fixes();
     let crossing = 26_f64.sqrt() - 5.;
-    // As in the shared vertex's test, `near` its check of a rail's end.
-    let (on_surface, off_seam, near) = (1e-4, 1e-3, 1e-5);
-    let on_bottom = |p: Vec3| {
-        (p.x.hypot(p.z - 9.) - 4.).abs() < on_surface
-            && p.x.abs() < 4. - off_seam
-            && p.y < 25. - off_seam
-    };
-    let on_nose = |p: Vec3| {
-        (p.x.hypot(p.y - 25.) - 4.).abs() < on_surface
-            && p.y > 25. + off_seam
-            && p.z > 9. + off_seam
-    };
+    let near = 1e-5;
     for r in [0.09901, 0.09903] {
         let cut = round_slot_floor(r, true);
         let (record, order) = cut.to_record().unwrap();
@@ -31903,18 +31987,9 @@ fn a_floor_round_keeps_its_two_tangent_grid_rails_apart_off_the_crossing() {
         // The contacts on the seams z = 9 and y = 25, as
         // `a_floor_round_keeps_both_contacts_up_to_the_tangent_grid` checks them to 1e-6.
         let above = r > crossing;
-        let scale = if above { 4. / (4. + r) } else { 1. };
-        let y = scale * (((5. + r).powi(2) - 1.).sqrt() - 5.);
-        let z = scale * (1. - ((5. + r).powi(2) - 25.).sqrt());
-        let (x1, x2) = if above {
-            ((16. - y * y).sqrt(), (16. - z * z).sqrt())
-        } else {
-            (4., 4.)
-        };
         for sign in [-1., 1.] {
             let at = Vec3::new(4. * sign, 25., 9.);
-            let on_z9 = Vec3::new(sign * x1, 25. + y, 9.);
-            let on_y25 = Vec3::new(sign * x2, 25., 9. + z);
+            let [on_z9, on_y25] = floor_round_grid_contacts(r, sign);
             let (bottom, nose) = if above {
                 (on_y25, on_z9)
             } else {
@@ -31932,10 +32007,10 @@ fn a_floor_round_keeps_its_two_tangent_grid_rails_apart_off_the_crossing() {
                     })
                     .flatten()
                     .map(Vec3::from)
-                    .filter(|p| p.distance(at) < off_seam)
+                    .filter(|p| p.distance(at) < GRID_SEAM_OFFSET)
                     .collect()
             };
-            let (first, second) = (ends(&on_bottom), ends(&on_nose));
+            let (first, second) = (ends(&on_grid_bottom), ends(&on_grid_nose));
             assert_eq!(
                 first.len(),
                 1,
@@ -31994,18 +32069,10 @@ fn a_floor_round_ends_both_trims_on_the_shared_tangent_grid_vertex() {
             on.dedup();
             on
         };
-        let dy = ((5. + r).powi(2) - 1.).sqrt() - 5.;
-        let dz = 1. - ((5. + r).powi(2) - 25.).sqrt();
-        let (x1, y, x2, z) = if r > crossing {
-            let scale = 4. / (4. + r);
-            let (y, z) = (scale * dy, scale * dz);
-            ((16. - y * y).sqrt(), y, (16. - z * z).sqrt(), z)
-        } else {
-            (4., dy, 4., dz)
-        };
         for sign in [-1., 1.] {
-            let one = ending_at(Vec3::new(sign * x1, 25. + y, 9.));
-            let two = ending_at(Vec3::new(sign * x2, 25., 9. + z));
+            let [on_z9, on_y25] = floor_round_grid_contacts(r, sign);
+            let one = ending_at(on_z9);
+            let two = ending_at(on_y25);
             if shared {
                 let at = Vec3::new(4. * sign, 25., 9.);
                 let common = record
@@ -32167,6 +32234,195 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
         let (got, want) = (volume(&b) - before, added(r));
         assert!(rel(got, want) < 1e-9, "r {r}: {got} vs {want}");
     }
+}
+
+/// A ball of radius `r` about the origin with everything above z = `top` cut away: a hemisphere
+/// at `top` 0, a ball segment elsewhere. Its flat face's rim is the circle of radius
+/// `sqrt(r^2 - top^2)` at z = `top`.
+fn ball_below(r: f64, top: f64) -> (Body, usize) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+    let ball = make_sphere([0.0; 3], r).unwrap();
+    let above = make_box([-2.0 * r, -2.0 * r, top], [4.0 * r, 4.0 * r, 2.0 * r]).unwrap();
+    let b = boolean(ball, above, BooleanOp::Subtract).unwrap().unwrap();
+    // off the ball's seam, which runs down the xz plane through x > 0
+    let rim = (r * r - top * top).sqrt();
+    let edge = edge_at(&b, [rim * 0.6, rim * 0.8, top]);
+    (b, edge)
+}
+
+/// What a chamfer to its flat face's centre takes off [`ball_below`], its foot on the ball the
+/// angle `psi_f` round the ball's centre from the outward level line (negative below it): in
+/// the half plane `(rho, z)`, the region between the flat face, the meridian from the rim to the
+/// foot and the line from the foot back to the flat face's centre `(0, top)`, turned about z.
+/// By Green's theorem `V = |∮ π ρ² dz|`: `π r³ [sin ψ - sin³ ψ / 3]` along the meridian (`ρ = r
+/// cos ψ`, `z = r sin ψ`) from the rim's angle to the foot's, `π (top - z_f) ρ_f² / 3` along
+/// the line to the centre, nothing along the flat face.
+fn apex_chamfer_takes(r: f64, top: f64, psi_f: f64) -> f64 {
+    let psi_a = (top / r).asin();
+    let along = |psi: f64| psi.sin() - psi.sin().powi(3) / 3.0;
+    let (rho_f, z_f) = (r * psi_f.cos(), r * psi_f.sin());
+    let meridian = PI * r.powi(3) * (along(psi_f) - along(psi_a));
+    let line = PI * (top - z_f) * rho_f * rho_f / 3.0;
+    (meridian + line).abs()
+}
+
+/// The faces of `b` by their surfaces' kinds: (spheres, cones, planes, others).
+fn sphere_cone_plane(b: &Body) -> (usize, usize, usize, usize) {
+    let (_, brep) = kernel_copy(b);
+    let mut n = (0, 0, 0, 0);
+    for &f in brep.face_list() {
+        let s = solidcore::topology::face::p2::surface(&brep, f)
+            .unwrap()
+            .unwrap();
+        match s.kind() {
+            SurfaceKind::Sphere(_) => n.0 += 1,
+            SurfaceKind::Cone(c) if !c.is_cylinder() => n.1 += 1,
+            SurfaceKind::Plane(_) => n.2 += 1,
+            _ => n.3 += 1,
+        }
+    }
+    n
+}
+
+/// A hemisphere's rim chamfered to its centre: along its flat face by its radius, so the flat
+/// face shrinks to a point, and the chamfer is a cone with its apex there. The blend refused it
+/// ("Fillet Corner Error"): the flat face's offset and the ball's normal at the foot meet in
+/// that one point, so the offsets give the chamfer no spine. Now it is the cone. The hemisphere
+/// of radius 5 chamfered 5 and 5 has its foot the chord 5 down the ball, 60° below the rim: what
+/// it takes off is the spherical sector between the flat face and the cone, `2 π R³ sin 60° / 3`,
+/// and what is left is a sphere and a cone face, both analytic, no flat face. By its sides: 5 on
+/// the flat face and 3 down the ball (`2 asin 0.3` below), either face first; 5 at 30° to the
+/// flat face (30° below). Each matches its closed form to 1e-9 and is a valid solid.
+#[test]
+fn a_hemisphere_s_rim_chamfered_to_its_centre_is_a_cone_to_its_apex() {
+    all_fixes();
+    let r: f64 = 5.0;
+    let sector = |theta: f64| 2.0 * PI * r.powi(3) * theta.sin() / 3.0;
+    let whole = 2.0 * PI * r.powi(3) / 3.0;
+    let check = |b: &Body, theta: f64, what: &str| {
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        let (want, got) = (whole - sector(theta), volume(b));
+        assert!(rel(got, want) < 1e-9, "{what}: {got} vs {want}");
+        assert!(
+            rel(apex_chamfer_takes(r, 0.0, -theta), sector(theta)) < 1e-12,
+            "{what}: the two closed forms"
+        );
+        assert_eq!(
+            sphere_cone_plane(b),
+            (1, 1, 0, 0),
+            "{what}: a sphere and a cone"
+        );
+    };
+    let (b, rim) = ball_below(r, 0.0);
+    assert!(rel(volume(&b), whole) < 1e-9);
+    blend(&b, Blend::Chamfer, &[rim], &[5.0], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("5 and 5: {e:?}"));
+    check(&b, PI / 3.0, "5 and 5");
+    let down3 = 2.0 * (0.3f64).asin();
+    let (b, rim) = ball_below(r, 0.0);
+    chamfer_sides_facing(
+        &b,
+        &[rim],
+        5.0,
+        ChamferSecond::Distance(3.0),
+        [0.0, 0.0, 1.0],
+    )
+    .unwrap_or_else(|e| panic!("5 on the flat, 3 down: {e:?}"));
+    check(&b, down3, "5 on the flat, 3 down");
+    let (b, rim) = ball_below(r, 0.0);
+    chamfer_sides_facing(
+        &b,
+        &[rim],
+        3.0,
+        ChamferSecond::Distance(5.0),
+        [0.0, 0.0, -1.0],
+    )
+    .unwrap_or_else(|e| panic!("3 down, 5 on the flat: {e:?}"));
+    check(&b, down3, "3 down, 5 on the flat");
+    let (b, rim) = ball_below(r, 0.0);
+    chamfer_sides_facing(
+        &b,
+        &[rim],
+        5.0,
+        ChamferSecond::Angle(PI / 6.0),
+        [0.0, 0.0, 1.0],
+    )
+    .unwrap_or_else(|e| panic!("5 at 30 degrees: {e:?}"));
+    check(&b, PI / 6.0, "5 at 30 degrees");
+}
+
+/// A ball segment's rim chamfered to its centre, as
+/// [`a_hemisphere_s_rim_chamfered_to_its_centre_is_a_cone_to_its_apex`]: the ball of radius 5
+/// cut at z = 3 (a rim of radius 4, more than half the ball) and at z = -2 (a rim of radius
+/// sqrt 21, a cap), each chamfered equally by its rim's radius. The foot is the chord down the
+/// ball from the rim, `2 asin(d / 2R)` round the ball's centre below it; what it takes off is
+/// [`apex_chamfer_takes`]. A slab of the ball between z = 0 and -2 chamfered 5 would put the
+/// foot 4.33 down, past the slab's floor: the chamfer would run off the ball into it, and is
+/// refused (too large, it runs into the part's material), the body left as it was.
+#[test]
+fn a_ball_segment_s_rim_chamfered_to_its_centre_is_a_cone_to_its_apex() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let r: f64 = 5.0;
+    for top in [3.0_f64, -2.0] {
+        let (b, rim) = ball_below(r, top);
+        let before = volume(&b);
+        let d = (r * r - top * top).sqrt();
+        blend(&b, Blend::Chamfer, &[rim], &[d], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{top}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{top}");
+        let psi_f = (top / r).asin() - 2.0 * (d / (2.0 * r)).asin();
+        let (taken, want) = (before - volume(&b), apex_chamfer_takes(r, top, psi_f));
+        assert!(rel(taken, want) < 1e-9, "{top}: {taken} vs {want}");
+        assert_eq!(sphere_cone_plane(&b), (1, 1, 0, 0), "{top}");
+    }
+    let (b, _) = ball_below(r, 0.0);
+    let floor = make_box([-10.0, -10.0, -12.0], [20.0, 20.0, 10.0]).unwrap();
+    let slab = boolean(b, floor, BooleanOp::Subtract).unwrap().unwrap();
+    let rim = edge_at(&slab, [3.0, 4.0, 0.0]);
+    let before = volume(&slab);
+    match blend(&slab, Blend::Chamfer, &[rim], &[5.0], &[], Corners::Filled) {
+        Err(Error::TooLarge { .. } | Error::NoRoom | Error::BlendFailed { .. }) => {}
+        other => panic!("the slab built: {other:?}"),
+    }
+    assert_eq!(volume(&slab), before, "refused, yet changed");
+}
+
+/// A hemisphere's rim chamfered to its centre, where the part within the chamfer's cone holds
+/// the chamfer's volume only by coincidence: a void of radius 1/2 inside the chamfer's region
+/// (centre (3, 0, -1.5), where the region runs from the flat face z = 0 down to the ball at
+/// z = -4) takes pi/6 out of it, and a separate lump over the flat face, 1 by pi/3 by 1/2 inside
+/// the cone's reach above the face (1/8 of the rim's radius, 0.625), puts pi/6 back. The volumes
+/// match, but the void's and the lump's faces bound other material, so the chamfer is refused as
+/// running into material and the body is left as it was.
+#[test]
+fn a_chamfer_to_the_centre_whose_cone_holds_other_material_is_refused() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp, RoomReason};
+    all_fixes();
+    let r: f64 = 5.0;
+    let (b, _) = ball_below(r, 0.0);
+    let void = make_sphere([3.0, 0.0, -1.5], 0.5).unwrap();
+    let b = boolean(b, void, BooleanOp::Subtract).unwrap().unwrap();
+    let lump = make_box([-0.5, 1.0, 0.1], [1.0, PI / 3.0, 0.5]).unwrap();
+    let b = boolean(b, lump, BooleanOp::Union).unwrap().unwrap();
+    let rim = edge_at(&b, [r * 0.6, r * 0.8, 0.0]);
+    let before = volume(&b);
+    let whole = 2.0 * PI * r.powi(3) / 3.0;
+    assert!(
+        rel(before, whole) < 1e-9,
+        "the void and the lump cancel: {before} vs {whole}"
+    );
+    match blend(&b, Blend::Chamfer, &[rim], &[r], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            why: Some(RoomReason::RunsIntoMaterial),
+            ..
+        }) => {}
+        other => panic!("the cone holding other material built: {other:?}"),
+    }
+    assert_eq!(volume(&b), before, "refused, yet changed");
 }
 
 /// A variable round of the top rim of a half cylinder (radius 5 about the z axis, 6 high, its
@@ -32376,6 +32632,48 @@ fn a_bored_ball_s_rim_chamfered_down_its_whole_bore_is_a_cone_to_the_far_rim() {
         Err(_) => {}
         Ok(()) => panic!("the cone holding the bead built"),
     }
+    assert_eq!(volume(&b), before, "refused, yet changed");
+}
+
+/// A ball segment's rim chamfered to its centre with its first distance along a face named by
+/// index: naming the flat face builds the cone to its apex, and naming a face that is not one
+/// of the rim's faces (the segment's floor, z = -4.6, below the chamfer's foot at -4.33) is
+/// refused, as main refuses it, and the body is left as it was.
+#[test]
+fn a_chamfer_to_the_centre_named_along_a_face_not_of_its_edge_is_refused() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let r: f64 = 5.0;
+    let slab = || {
+        let (b, _) = ball_below(r, 0.0);
+        let floor = make_box([-10.0, -10.0, -12.0], [20.0, 20.0, 12.0 - 4.6]).unwrap();
+        let b = boolean(b, floor, BooleanOp::Subtract).unwrap().unwrap();
+        let rim = edge_at(&b, [r * 0.6, r * 0.8, 0.0]);
+        (b, rim)
+    };
+    let face_at = |b: &Body, z: f64| {
+        let (k, brep) = kernel_copy(b);
+        brep.face_list()
+            .iter()
+            .position(|&f| {
+                let bx = face_bounding_box(&k, &brep, f, true).unwrap();
+                (bx.min().z - z).abs() < 1e-9 && (bx.max().z - z).abs() < 1e-9
+            })
+            .unwrap()
+    };
+    let (b, rim) = slab();
+    let flat = face_at(&b, 0.0);
+    chamfer_sides(&b, &[rim], &[flat], r, ChamferSecond::Distance(r))
+        .unwrap_or_else(|e| panic!("along the flat face: {e:?}"));
+    assert_eq!(sphere_cone_plane(&b).1, 1, "the cone to the apex");
+    let (b, rim) = slab();
+    let floor = face_at(&b, -4.6);
+    let before = volume(&b);
+    assert!(
+        chamfer_sides(&b, &[rim], &[floor], r, ChamferSecond::Distance(r)).is_err(),
+        "a face not of the edge"
+    );
     assert_eq!(volume(&b), before, "refused, yet changed");
 }
 

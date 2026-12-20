@@ -260,6 +260,21 @@ fn direction_from_tip(
         .then_some(chord))
 }
 
+/// Reaching the point alone need not replace the old surface and
+/// rails. Reverse only a complete replacement from this pass.
+///
+/// # Errors
+/// A tip trace which reached its end without building the round.
+fn tip_replacement(flush: fillet_intersector::FlushOutcome) -> Result<()> {
+    if flush.made && !flush.unmade {
+        return Ok(());
+    }
+    Err(SolidError::blend_trace(
+        OP_RECALC,
+        crate::error::blend::TraceFailure::TraceBuiltNoSurface,
+    ))
+}
+
 /// `sFI.DoPointIntersection(crContext, sTsectPnts, bExtendBefore, bExtendAfter,
 /// pOptMarchDir, NULL, &dTolerance, &dAngTol, ...)`: writes each point's curve
 /// parameter (negative when it is not on the traced curve).
@@ -1493,7 +1508,7 @@ impl FilletBrep {
                 if from_tip.is_some() {
                     pnts.reverse();
                 }
-                let traced = do_point_intersection(
+                let mut traced = do_point_intersection(
                     &mut fi,
                     &mut *solver,
                     self,
@@ -1508,12 +1523,17 @@ impl FilletBrep {
                         ang_tol_rad: Some(ang_tol),
                     },
                 );
+                let flushed = fi.take_flush_outcome();
                 if let (Some(_), [tip, start]) = (from_tip, pnts.as_mut_slice()) {
                     // In either direction the two parameters are zero and
                     // the traced length (negative if the end was missed).
                     // Keep the miss on the last point for the checks below.
-                    if traced.is_ok() && start.curve_parameter >= 0. {
-                        crate::blend::fillet_solver::p4::reverse_traced_geoms(k, self, [g])?;
+                    if start.curve_parameter >= 0. {
+                        traced = traced
+                            .and_then(|()| tip_replacement(flushed))
+                            .and_then(|()| {
+                                crate::blend::fillet_solver::p4::reverse_traced_geoms(k, self, [g])
+                            });
                     }
                     std::mem::swap(&mut tip.curve_parameter, &mut start.curve_parameter);
                     pnts.reverse();
@@ -2296,6 +2316,17 @@ mod tests {
         let mut s = FilletSolver::new(1e-6, 1e-3, 1e-6);
         s.executive = executive.then_some(FilletExecutiveRef);
         s
+    }
+
+    #[test]
+    fn reaching_the_tip_does_not_prove_a_replacement() {
+        use crate::blend::fillet_intersector::FlushOutcome;
+        for (made, unmade) in [(false, false), (false, true), (true, true), (true, false)] {
+            assert_eq!(
+                tip_replacement(FlushOutcome { unmade, made }).is_ok(),
+                made && !unmade
+            );
+        }
     }
 
     #[test]

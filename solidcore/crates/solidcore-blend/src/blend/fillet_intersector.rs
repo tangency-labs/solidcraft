@@ -120,7 +120,7 @@
 //! - **Not ported.** `Dump` and the `SM_DEBUG_CODE` drawing blocks; `SM_ASSERT`s.
 
 mod skin_bound;
-pub(crate) use skin_bound::round_within_radius;
+pub(crate) use skin_bound::{mirrored_round_within_radius, round_within_radius};
 
 use crate::blend::fillet_custom_solver::{offset_evaluate_1st, ConstantRadiusAssistedFs};
 use crate::blend::fillet_geom::p1::{set_rail_curve, FilletBrep, FilletGeomId};

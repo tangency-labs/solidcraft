@@ -719,6 +719,12 @@ impl<O: ClassObject> PointClassification<O> {
         self.param_set = false;
 
         self.pre_snap_param = BIG_DOUBLE;
+        self.clear_sss_point();
+    }
+
+    /// Discard a tentative three-surface contact and its corner witness
+    /// when a vertex supplies the position instead.
+    pub fn clear_sss_point(&mut self) {
         self.cut_corner = None;
         self.sss_point_flag = false;
         self.sss_point = Point3::new(0.0, 0.0, 0.0);
@@ -1471,7 +1477,8 @@ impl<O: ClassObject> PointClassification<O> {
         point: Point3,
     ) -> Result<()> {
         let geometry = access.geometry();
-        // init side effect values
+        // Reprojection invalidates the solved contact even if the drop fails.
+        self.cut_corner = None;
         self.gap_3d = 0.0;
         self.t_param = 0.0;
         self.uv_param = Point2::new(0.0, 0.0);

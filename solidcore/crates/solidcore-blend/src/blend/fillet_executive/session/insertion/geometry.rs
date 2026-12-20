@@ -939,6 +939,26 @@ impl ClassGeometry<FilletObject> for InsertionGeometry<'_> {
     }
 }
 impl ClassGeometryMut<FilletObject> for InsertionGeometry<'_> {
+    fn filleting_grid_vertex(&self) -> Option<FilletObject> {
+        let mut v = self.rail_grid?.vertex;
+        if self.target.vertices().get(v).is_none() {
+            // The solver still names the original grid. Only its actual
+            // survivor inherits its position, never a nearby vertex.
+            let replacements = &self.curves.as_deref()?.merged_vertices;
+            let body = self.target.notify_serial()?;
+            for _ in 0..replacements.len() {
+                v = *replacements.get(&(body, v))?;
+                if self.target.vertices().get(v).is_some() {
+                    break;
+                }
+            }
+            self.target.vertices().get(v)?;
+        }
+        Some(FilletObject::Topology(
+            FilletBody::Target,
+            EntityRef::Vertex(v),
+        ))
+    }
     fn set_filleting_edge_curve(&mut self, object: FilletObject, curve: Curve) -> Result<()> {
         self.replace_filleting_curve(object, curve)
     }

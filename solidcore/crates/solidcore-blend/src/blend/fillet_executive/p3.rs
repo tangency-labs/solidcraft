@@ -147,6 +147,23 @@ fn rail_ends_crossed(e: &SolidError) -> bool {
     false
 }
 
+/// (not the fork's) Whether `e`, or an error it was caused by, is a Join's with no section to
+/// end on ([`BlendFailure::JoinBlendsRollOffSection`]), a grid Join's whose rollover never came
+/// among them.
+fn join_rolls_off_section(e: &SolidError) -> bool {
+    let mut at = Some(e);
+    while let Some(e) = at {
+        if matches!(
+            e.blend_failure(),
+            Some(BlendFailure::JoinBlendsRollOffSection)
+        ) {
+            return true;
+        }
+        at = e.cause();
+    }
+    false
+}
+
 fn failure_after(cause: SolidError) -> SolidError {
     keeping_cause(failure(), cause)
 }
@@ -4273,11 +4290,15 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     /// failed, so no blend that builds is refused; a failure already refused with its own
     /// reason, a cancelled call, a blend with no such rail or with no size named keeps
     /// `failed`, and so does a failure noted elsewhere than on the edge of a blend whose
-    /// rail passes that far end only to within the tolerance ([`EndRun::clear`]). A refusal
-    /// keeps `failed` as its cause.
+    /// rail passes that far end only to within the tolerance ([`EndRun::clear`]). A Join's
+    /// failure ([`BlendFailure::JoinBlendsRollOffSection`], a grid Join's at classification
+    /// among them) is refused only for a run on an edge its corner blends, the corner the
+    /// failure is noted on: a run on another chain does not explain it, so it stays the
+    /// failure. A refusal keeps `failed` as its cause.
     ///
     /// # Errors
-    /// The refusal, caused by `failed`, or `failed`; those of the sizing.
+    /// The refusal, caused by `failed`, or `failed`; those of the sizing and the corner's
+    /// lookups.
     fn refuse_end_run_not_built(
         &mut self,
         k: &mut Kernel,
@@ -4287,6 +4308,19 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         if failed.is_unported_or_cancelled() || self.error.code == FilletErrorType::NoRoom as i32 {
             return Err(failed);
         }
+        let join_edges = if join_rolls_off_section(&failed) {
+            // Without a completed corner no end run can explain this Join.
+            // A pending solver list must leave the original cause intact.
+            let Some(vertex) = self.error.vertex else {
+                return Err(failed);
+            };
+            let Ok(Some(corner)) = self.fillet_corner_of_vertex(vertex) else {
+                return Err(failed);
+            };
+            Some(access.geometry_corner_blended_edges(corner)?)
+        } else {
+            None
+        };
         let mut index = 0;
         while let Some(solver) = self.solvers.get(index).copied() {
             index += 1;
@@ -4295,9 +4329,16 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             let Some(&(_, run)) = self.end_runs.iter().find(|(noted, _)| *noted == solver) else {
                 continue;
             };
+            let edge = access.geometry_edge(solver)?;
+            if join_edges
+                .as_ref()
+                .is_some_and(|edges| !edges.contains(&edge))
+            {
+                continue;
+            }
             // a rail through the side's far end to within the tolerance may end there as
             // built: only a failure noted on its own edge is its own
-            if !run.clear && self.error.edge != Some(access.geometry_edge(solver)?) {
+            if !run.clear && self.error.edge != Some(edge) {
                 continue;
             }
             let (code, status, comment) = (
@@ -4321,7 +4362,6 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 self.error.comment = comment;
                 continue;
             }
-            let edge = access.geometry_edge(solver)?;
             let (reason, why) = if !run.into_material {
                 (
                     NoRoomReason::RailLeavesFace,
@@ -4352,7 +4392,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 self.error.location = Some(at);
                 self.error.no_room_without_site = false;
             }
-            // the failure it replaces (a grid Join's refusal among them) is kept as its cause
+            // the failure it replaces (a Join's at a corner of this edge among them) is kept
+            // as its cause
             return refused.map_err(|refusal| keeping_cause(refusal, failed));
         }
         Err(failed)

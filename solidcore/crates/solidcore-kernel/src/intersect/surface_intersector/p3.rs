@@ -239,13 +239,6 @@ impl TsectPnt {
     }
 }
 
-/// The last output 3D curve (the one being added).
-fn last_curve(out: &mut TsectCurves) -> Result<&mut Curve> {
-    out.curves_3d
-        .last_mut()
-        .ok_or_else(|| SolidError::invalid_input(OP_FBSP, "no output curve"))
-}
-
 /// `rSol.m_vStart[i]` / `m_vEnd[i]`.
 fn par(e: &SolutionEnd, i: usize) -> f64 {
     e.parameters.get(i).copied().unwrap_or(0.0)
@@ -1413,123 +1406,96 @@ impl SurfaceIntersector<'_> {
         let mut result = crate::surface::surface_cache::p1::copy_as_bspline(tgt)?;
         let mut trim_ivl = Extent1d::from_min_max(par(&sol.start, 0), par(&sol.end, 0));
         result.trim(k, &mut trim_ivl, TrimMode::Notify)?;
-        out.curves_3d.push(result);
-
-        // Get UVCurves on surface 1
-        let drop1 = {
-            let c = last_curve(out)?;
-            let ivl = c.natural_interval();
-            surface_drop_and_trim_curve(
-                k,
-                self.surface(SrfIndex::First),
-                caches.first(),
-                &self.uv_domains[0],
-                c,
-                &ivl,
-                tol,
-            )?
+        // A retry skips curves already in out. Keep the candidate local until
+        // both projections, the type and the point tests have succeeded.
+        let Some((mut first, d1)) = boundary_projection(
+            k,
+            self.surface(SrfIndex::First),
+            caches.first(),
+            &self.uv_domains[0],
+            &result,
+            l_side,
+            tol,
+        )?
+        else {
+            return Ok(());
         };
-        match drop1.uv_curves.len() {
-            2 => out.uv_curves[0].extend(drop1.uv_curves.get(l_side).cloned()),
-            1 => out.uv_curves[0].extend(drop1.uv_curves.first().cloned()),
-            _ => {
-                out.curves_3d.pop();
-                return Ok(());
-            }
-        }
-
-        // Trim the 3D curve to the UV curve's interval
-        let uv_ivl = out.uv_curves[0]
-            .last()
-            .map(Curve::natural_interval)
-            .unwrap_or_default();
-        if !trim_ivl.is_contained_by(&uv_ivl, 0.0) {
-            trim_ivl = uv_ivl;
-            last_curve(out)?.trim(k, &mut trim_ivl, TrimMode::Notify)?;
-        }
-
-        // Get UVCurves on surface 2
-        let drop2 = {
-            let c = last_curve(out)?;
-            let ivl = c.natural_interval();
-            surface_drop_and_trim_curve(
-                k,
-                self.surface(SrfIndex::Second),
-                caches.get(1.min(caches.len().saturating_sub(1))),
-                &self.uv_domains[1],
-                c,
-                &ivl,
-                tol,
-            )?
+        // Limit the second projection to the part that reached the first face.
+        let model = result.natural_interval();
+        let Ok(mut overlap) = model.intersect(&first.natural_interval()) else {
+            return Ok(());
         };
-        match drop2.uv_curves.len() {
-            2 => out.uv_curves[1].extend(drop2.uv_curves.get(l_side).cloned()),
-            1 => out.uv_curves[1].extend(drop2.uv_curves.first().cloned()),
-            _ => {
-                out.curves_3d.pop();
-                out.uv_curves[0].pop();
-                return Ok(());
-            }
-        }
-
-        // Trim the 3D curve and the first UV curve to the second UV curve's interval
-        let uv_ivl2 = out.uv_curves[1]
-            .last()
-            .map(Curve::natural_interval)
-            .unwrap_or_default();
-        if !trim_ivl.is_contained_by(&uv_ivl2, 0.0) {
-            trim_ivl = uv_ivl2;
-            last_curve(out)?.trim(k, &mut trim_ivl, TrimMode::Notify)?;
-            if let Some(c) = out.uv_curves[0].last_mut() {
-                c.trim(k, &mut trim_ivl, TrimMode::Notify)?;
-            }
-        }
-
-        if drop1.dist_to_surf > tol || drop2.dist_to_surf > tol {
-            // don't use this curve
-            out.uv_curves[0].pop();
-            out.uv_curves[1].pop();
-            out.curves_3d.pop();
+        if overlap.is_degenerate(0.) {
             return Ok(());
         }
+        if overlap != model {
+            result.trim(k, &mut overlap, TrimMode::Notify)?;
+        }
 
-        // set the curve deviation and type
-        out.deviations
-            .push(max2(drop1.dist_to_surf, drop2.dist_to_surf));
-        let curve_type = match (out.uv_curves[0].last(), out.uv_curves[1].last()) {
-            (Some(c0), Some(c1)) => compute_curve_type(
-                k,
-                self.surface(SrfIndex::First),
-                self.surface(SrfIndex::Second),
-                c0,
-                c1,
-            )?,
-            _ => return Err(SolidError::invalid_input(OP_FBSP, "no uv curve")),
+        let Some((mut second, d2)) = boundary_projection(
+            k,
+            self.surface(SrfIndex::Second),
+            caches.get(1).or_else(|| caches.first()),
+            &self.uv_domains[1],
+            &result,
+            l_side,
+            tol,
+        )?
+        else {
+            return Ok(());
         };
+        let Some(deviation) = trim_boundary_curves(
+            k,
+            &mut result,
+            [
+                (self.surface(SrfIndex::First), &mut first),
+                (self.surface(SrfIndex::Second), &mut second),
+            ],
+            max2(d1, d2),
+            tol,
+        )?
+        else {
+            return Ok(());
+        };
+        let curve_type = compute_curve_type(
+            k,
+            self.surface(SrfIndex::First),
+            self.surface(SrfIndex::Second),
+            &first,
+            &second,
+        )?;
+
+        // Test the same curves in the same order as the completed output.
+        let on_output = |p| -> Result<bool> {
+            Ok(self.is_point_on_curve(k, p, &out.curves_3d, None)?
+                || self.is_point_on_curve(k, p, core::slice::from_ref(&result), None)?)
+        };
+        let mut starts = Vec::with_capacity(self.start_points.len());
+        for &id in self.start_points() {
+            if !on_output(self.point(id)?.crv_pos())? {
+                starts.push(id);
+            }
+        }
+        let mut kept = Vec::with_capacity(work.edge_crossings.len());
+        for p in core::mem::take(&mut work.edge_crossings) {
+            if !on_output(p.crv_pos())? {
+                kept.push(p);
+            }
+        }
+
+        self.start_points = starts;
+        work.edge_crossings = kept;
         if matches!(
             curve_type,
             TsectCurveType::Coincident | TsectCurveType::RegionBoundary
         ) {
             self.check_for_interior_curves = false;
         }
+        out.curves_3d.push(result);
+        out.uv_curves[0].push(first);
+        out.uv_curves[1].push(second);
+        out.deviations.push(deviation);
         out.curve_types.push(curve_type);
-
-        // remove start points on the new curve
-        for id in self.start_points().to_vec() {
-            let p = self.point(id)?.crv_pos();
-            if self.is_point_on_curve(k, p, &out.curves_3d, None)? {
-                unlink(&mut self.start_points, id);
-            }
-        }
-
-        // remove edge crossings on the new curve
-        let mut kept = Vec::with_capacity(work.edge_crossings.len());
-        for p in core::mem::take(&mut work.edge_crossings) {
-            if !self.is_point_on_curve(k, p.crv_pos(), &out.curves_3d, None)? {
-                kept.push(p);
-            }
-        }
-        work.edge_crossings = kept;
         Ok(())
     }
 
@@ -3869,28 +3835,106 @@ fn surface_global_curve_intersect<O: Copy + PartialEq>(
         .collect())
 }
 
-/// The outputs of `SmSurface::DropAndTrimCurve` used here.
-struct DropAndTrim {
-    /// `rdDistToSurf`.
-    dist_to_surf: f64,
-    /// `rUVCurves`.
-    uv_curves: Vec<Curve>,
+/// Return the deviation after trimming all three curves to the same range.
+/// Snapping can leave different end parameters even when a trim reports
+/// success. Keep the 3D parameterization and account for moving either UV.
+fn trim_boundary_curves(
+    k: &Kernel,
+    model: &mut Curve,
+    projections: [(&Surface, &mut Curve); 2],
+    deviation: f64,
+    tol: f64,
+) -> Result<Option<f64>> {
+    use crate::geom::certified::next_up;
+    use crate::surface::surface::exact_pieces::{common_trim_interval, within_trim_snap};
+    if !deviation.is_finite() || deviation > tol {
+        return Ok(None);
+    }
+    let [(s1, first), (s2, second)] = projections;
+    let (a, b, c) = (
+        model.natural_interval(),
+        first.natural_interval(),
+        second.natural_interval(),
+    );
+    if a == b && a == c {
+        return Ok(Some(deviation));
+    }
+    let Ok(overlap) = a.intersect(&b).and_then(|ivl| ivl.intersect(&c)) else {
+        return Ok(None);
+    };
+    if overlap.is_degenerate(0.) {
+        return Ok(None);
+    }
+    let domain = common_trim_interval(k, &[model, first, second], overlap, OP_FBSP)?;
+    let speed = model.speed_bound(&a.union(&b).union(&c));
+    let mut cut = domain;
+    model.trim(k, &mut cut, TrimMode::Notify)?;
+    let target = model.natural_interval();
+    if !within_trim_snap(target, domain) {
+        return Ok(None);
+    }
+    let mut bound = deviation;
+    for (surface, uv) in [(s1, first), (s2, second)] {
+        let mut cut = domain;
+        uv.trim(k, &mut cut, TrimMode::Notify)?;
+        let actual = uv.natural_interval();
+        if actual == target {
+            continue;
+        }
+        if !within_trim_snap(actual, target) {
+            return Ok(None);
+        }
+        // An affine change of parameter moves farthest at an end. The
+        // original model's speed converts that shift to a distance even
+        // when the parameter interval is tiny compared with the edge.
+        let Some(speed) = speed else {
+            return Ok(None);
+        };
+        let shift = (actual.min() - target.min())
+            .abs()
+            .max((actual.max() - target.max()).abs());
+        let moved = next_up(speed * next_up(shift));
+        let adjusted = next_up(deviation + moved);
+        if !adjusted.is_finite() || adjusted > tol {
+            return Ok(None);
+        }
+        bound = bound.max(adjusted);
+        uv.edit_parameterization_exactly(k, &target)?;
+        if uv.natural_interval() != target {
+            return Ok(None);
+        }
+        // Include roundoff in the actual lifted ends as well.
+        for t in [target.min(), target.max()] {
+            let p = uv.evaluate_point(k, t)?;
+            let lifted = surface.evaluate_point(k, Point2::new(p.x, p.y))?;
+            let gap = lifted.distance(model.evaluate_point(k, t)?);
+            if !gap.is_finite() || gap > tol {
+                return Ok(None);
+            }
+            bound = bound.max(gap);
+        }
+    }
+    Ok(Some(bound))
 }
 
+/// The projection on this side of the seam and its deviation. A single
+/// projection serves either side. Other counts than one or two are unusable.
+///
 /// `surface.DropAndTrimCurve(ctx, domain, curve, interval, tol, dist, deviation,
 /// uv_curves, TRUE, TRUE)`. Its trace (`smsurf_GetSurfaceCache` inside `DoTrace`)
 /// runs on a copy of `cache`, the surface's cache the intersector holds, as
 /// [`surface_global_curve_intersect`] does; with no cache, or one that does not name
 /// its surface, the trace builds its own.
-fn surface_drop_and_trim_curve<O: Copy + PartialEq>(
+fn boundary_projection<O: Copy + PartialEq>(
     k: &Kernel,
     surface: &Surface,
     cache: Option<&SurfaceCache<O>>,
     domain: &Extent2d,
     curve: &Curve,
-    interval: &Extent1d,
+    side: usize,
     tol: f64,
-) -> Result<DropAndTrim> {
+) -> Result<Option<(Curve, f64)>> {
+    let interval = &curve.natural_interval();
     let r = match cache {
         Some(c) if c.surface_handle().is_some() => {
             let surface_object = SolveObject::Surface(surface.natural_uv_domain_with_nurb(k)?);
@@ -3911,10 +3955,15 @@ fn surface_drop_and_trim_curve<O: Copy + PartialEq>(
             k, domain, curve, interval, tol, true, true, None,
         )?,
     };
-    Ok(DropAndTrim {
-        dist_to_surf: r.max_drop_to_surf,
-        uv_curves: r.uv_curves,
-    })
+    let index = match r.uv_curves.len() {
+        1 => 0,
+        2 => side,
+        _ => return Ok(None),
+    };
+    Ok(r.uv_curves
+        .into_iter()
+        .nth(index)
+        .map(|uv| (uv, r.max_drop_to_surf)))
 }
 
 /// The Euclidean control points of a rational Bézier piece (its homogeneous points);
@@ -4596,6 +4645,169 @@ mod tests {
         // a tangent curve along the boundary is no crossing
         let out = run(line(at, [0.3, 0.5, 0.5 * tol]), TsectCurveType::Tangent);
         assert_eq!(out.curve_types, [TsectCurveType::Tangent]);
+    }
+
+    #[test]
+    fn both_boundary_projections_share_the_model_interval_after_knot_snaps() {
+        let k = Kernel::default();
+        let plane = |axis| {
+            Surface::from(Plane::new(
+                Vec3::ZERO,
+                Vec3::X,
+                axis,
+                Point2::new(1., 1.),
+                &Extent2d::from_bounds(-250., 0., 1250., 1.),
+            ))
+        };
+        let (xy, xz) = (plane(Vec3::Y), plane(Vec3::Z));
+        // The same straight edge. The second projection is clipped inside
+        // the first. Each of the other curves has a knot near a different end.
+        let line = |dim, params: &[f64], origin: f64, speed: f64| {
+            let points = params
+                .iter()
+                .map(|&x| CPoint::new((x - origin) * speed, 0., 0., NOW))
+                .collect();
+            let knots = [params[0]]
+                .into_iter()
+                .chain(params.iter().copied())
+                .chain([params[params.len() - 1]])
+                .collect();
+            Curve::from(BSplineCurve::from_nurb(
+                NurbCurve::new(points, 1, knots).unwrap(),
+                dim,
+                false,
+            ))
+        };
+        // Within the knot snap range, outside the full-interval shortcut.
+        let delta = 5e-11;
+        // Orthogonal planes share the X axis, so either UV point
+        // (u,0) lifts to (u,0,0). Use the same knots on a long and
+        // a short parameter interval, with the same physical length.
+        for (span, length, fits) in [(0.5, 0.5, true), (0.5, 1000., true), (0.001, 1000., false)] {
+            for reverse in [false, true] {
+                let speed = length / span;
+                let (lo, hi) = (0.25, 0.25 + span);
+                let (left, right) = (lo - span / 4., hi + span / 4.);
+                let mut model = line(3, &[left, lo + delta, right], lo, speed);
+                let mut a = line(2, &[left, hi - delta, right], lo, speed);
+                let mut b = line(2, &[lo, hi], lo, speed);
+                if reverse {
+                    core::mem::swap(&mut a, &mut b);
+                }
+                let result =
+                    trim_boundary_curves(&k, &mut model, [(&xy, &mut a), (&xz, &mut b)], 0., 1e-6)
+                        .unwrap();
+                if !fits {
+                    assert!(result.is_none());
+                    continue;
+                }
+                let bound = result.unwrap();
+                let common = model.natural_interval();
+                assert!((common.min() - lo).abs() <= 2. * delta);
+                assert!((common.max() - hi).abs() <= 2. * delta);
+                assert_eq!([a.natural_interval(), b.natural_interval()], [common; 2]);
+                for t in [common.min(), common.max()] {
+                    let x = model.evaluate_point(&k, t).unwrap().x;
+                    for uv in [&a, &b] {
+                        let u = uv.evaluate_point(&k, t).unwrap().x;
+                        assert!((x - u).abs() <= bound, "x={x} u={u} bound={bound}");
+                    }
+                }
+            }
+        }
+        // A line trim can also leave the original interval intact.
+        let mut a = Curve::from(
+            crate::curve::line::Line::create_line_segment(2, Vec3::ZERO, Vec3::X, None).unwrap(),
+        );
+        let end = 1. - 2. * f64::EPSILON;
+        let mut model = line(3, &[0., 1.], 0., 1.);
+        let mut b = line(2, &[0., end], 0., 1.);
+        assert!(
+            trim_boundary_curves(&k, &mut model, [(&xy, &mut a), (&xz, &mut b)], 0., 1e-6)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(model.natural_interval(), a.natural_interval());
+        assert_eq!(model.natural_interval(), b.natural_interval());
+        assert_eq!(
+            a.evaluate_point(&k, a.natural_interval().max()).unwrap(),
+            Vec3::X
+        );
+    }
+
+    // The lower edge of a vertical wall follows the arch z = 2x(1-x)
+    // along y = x. Its projection on the arch is not an iso curve.
+    #[test]
+    fn a_refused_projection_leaves_the_boundary_curve_for_a_retry() {
+        use crate::intersect::surface_drop_lib::p2::REFUSE_AFTER_PIECE;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        let k = &Kernel::default();
+        let patch = |net: &[Vec<CPoint>]| {
+            Surface::from(
+                BSplineSurface::from_data(
+                    2,
+                    1,
+                    2,
+                    1,
+                    5,
+                    3,
+                    net,
+                    &[0., 0., 0., 1., 1., 1.],
+                    &[0., 0., 1., 1.],
+                )
+                .unwrap(),
+            )
+        };
+        let row = |x: f64, z: f64| vec![CPoint::new(x, 0., z, 1.), CPoint::new(x, 1., z, 1.)];
+        let arch = patch(&[row(0., 0.), row(0.5, 1.), row(1., 0.)]);
+        let row = |x: f64, z: f64| vec![CPoint::new(x, x, z, 1.), CPoint::new(x, x, z + 0.5, 1.)];
+        let wall = patch(&[row(0.25, 0.375), row(0.5, 0.625), row(0.75, 0.375)]);
+        let domain = Extent2d::from_bounds(0., 0., 1., 1.);
+        let mut cache = surface_cache::<()>(k, &wall, Some(())).unwrap();
+        let edges = cache.iso_boundary_curves(k, &domain, 1e-6).unwrap();
+        let edge = &edges.curves[1];
+        let mut sol = Solution::new();
+        sol.start.parameters[0] = edge.natural_interval().min();
+        sol.end.parameters[0] = edge.natural_interval().max();
+        let all = Extent3d::from_bounds(-2., -2., -2., 2., 2., 2.);
+        let sizes = |v: &TsectCurves| {
+            [
+                v.curves_3d.len(),
+                v.uv_curves[0].len(),
+                v.uv_curves[1].len(),
+                v.deviations.len(),
+                v.curve_types.len(),
+            ]
+        };
+        // The wall takes the iso shortcut, so only the projection on
+        // the arch reaches the forced refusal, first or second.
+        for (a, b) in [(&arch, &wall), (&wall, &arch)] {
+            let mut si = intersector(k, a, b);
+            let caches = [a, b].map(|s| surface_cache::<()>(k, s, Some(())).unwrap());
+            let mut out = TsectCurves::default();
+            push_touching_curve(&mut out, Vec3::new(0., 0., 0.), &TsectPnt::new()).unwrap();
+            let cause = IntersectFailure::MoveNotProved { budget: 0. };
+            REFUSE_AFTER_PIECE.set(Some((0, cause)));
+            let result = si.add_boundary_curve(
+                k,
+                &caches,
+                edge,
+                &sol,
+                0,
+                &mut out,
+                &mut BoundaryWork::default(),
+            );
+            assert!(REFUSE_AFTER_PIECE.take().is_none());
+            assert_eq!(result.unwrap_err().intersect_failure(), Some(&cause));
+            assert_eq!(sizes(&out), [1; 5]);
+            si.find_boundary_start_points(k, &all, &mut out).unwrap();
+            assert_eq!(sizes(&out), [2; 5]);
+            assert_eq!(out.curve_types[0], TsectCurveType::Touching);
+            assert_eq!(
+                out.curves_3d[1].evaluate_point(k, 0.5).unwrap(),
+                Vec3::new(0.5, 0.5, 0.5)
+            );
+        }
     }
 
     #[test]

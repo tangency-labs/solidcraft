@@ -1530,7 +1530,7 @@ pub(crate) fn cover_merged_ends(k: &Kernel, b: &mut Brep, v: VertexId) -> Result
 /// evaluated point's distance plus `√3` times the curve's bound on its evaluation's
 /// error, each step rounded up by 4 ulps ([`edge_end_reach`]'s bound of one end). `None`
 /// when the evaluation fails, the curve kind has no error bound or the bound is not finite.
-fn certified_end_distance(k: &Kernel, curve: &Curve, t: f64, at: Point3) -> Option<f64> {
+pub(crate) fn certified_end_distance(k: &Kernel, curve: &Curve, t: f64, at: Point3) -> Option<f64> {
     let up = |x: f64| x * (1.0 + 4.0 * f64::EPSILON);
     let p = curve.evaluate_point(k, t).ok()?;
     let error = curve.point_error_bound(t)?;

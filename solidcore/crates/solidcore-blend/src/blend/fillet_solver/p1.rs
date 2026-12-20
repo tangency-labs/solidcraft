@@ -649,14 +649,15 @@ pub struct RolledEdge {
 pub(crate) struct GridJoin {
     /// Vertex common to the side edge and its continuation.
     pub(crate) grid: VertexId,
-    /// The two contacts are inside the same vertex zone.
+    /// Proposes a shared vertex. The solved contacts must still fit its zone.
     pub(crate) shared: bool,
     /// The grid's vertex zone as `grid_sides` read it, where the vertex survives beside the
     /// rail and each contact was proved on its own seam within that zone. A contact beyond
     /// twice the part tolerance requires a short leg and a fit inside both seam zones. `None` for a vertex cut off, a Join shared only by a gap below `EFF_ZERO`, or
     /// one not shared.
     pub(crate) retained: Option<f64>,
-    /// Side edge use on the original triangular support.
+    /// Side edge use on the triangular support, or the entry seam's use
+    /// on the intervening face when crossing a pair of seams.
     pub(crate) from: EdgeuseId,
     /// Its continuation on the new support.
     pub(crate) to: EdgeuseId,

@@ -1614,7 +1614,8 @@ impl FilletBrep {
         // On a grid the re-traced piece supplies the section; on the
         // fitted piece it runs across the skin. Use the same proved
         // trim as for a section running across a corner round.
-        if g2.is_none() && matches!(surface1.kind(), SurfaceKind::BSpline(_)) {
+        let grid_section = g2.is_none() && matches!(surface1.kind(), SurfaceKind::BSpline(_));
+        if grid_section {
             second = self.rolled_grid_section(mate, g1, resolve)?;
             if second.is_some() {
                 crossed = g1;
@@ -1727,9 +1728,13 @@ impl FilletBrep {
                 )?
                 .ok_or(SolidError::Unsupported {
                     operation: OP_CROSS,
-                    reason: "two rounds that meet at a corner apart by more than the \
+                    reason: if grid_section {
+                        "the grid section is not proved to lie on the fitted round within tolerance"
+                    } else {
+                        "two rounds that meet at a corner apart by more than the \
                              tolerance: the section they share is not proved to lie on \
-                             the round it runs across",
+                             the round it runs across"
+                    },
                 })?;
                 Some(lifted)
             } else {

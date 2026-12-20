@@ -852,7 +852,10 @@ pub(super) fn grid_end_residue(
     }
     let p = crate::topology::vertex::point(target, grid)?;
     let tol = target.tolerance();
-    let Some(hull) = rail.piece_hull_points(&ivl.interval) else {
+    k.check_cancelled(OP)?;
+    let hull = rail.piece_hull_points(&ivl.interval);
+    k.check_cancelled(OP)?;
+    let Some(hull) = hull else {
         return Ok(false);
     };
     // a NaN or negative error bounds nothing; an infinite one leaves the verdict undecided

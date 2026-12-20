@@ -178,6 +178,9 @@ impl ClassGeometry<FilletObject> for FaceObjectsMut<'_, '_> {
     }
 }
 impl ClassGeometryMut<FilletObject> for FaceObjectsMut<'_, '_> {
+    fn filleting_grid_vertex(&self) -> Option<FilletObject> {
+        self.geometry.filleting_grid_vertex()
+    }
     fn curve_mut(&mut self, _o: FilletObject) -> Option<&mut Curve> {
         None
     }
@@ -407,6 +410,12 @@ fn resolve_rail_span(
         _ => false,
     };
     if !agrees {
+        return Ok(());
+    }
+    // A previous merge may have consumed this vertex. Only the
+    // repair through that vertex needs it. The solved rail contacts
+    // still identify their own edges.
+    if target.vertices().get(grid).is_none() {
         return Ok(());
     }
     let sides = vertex::edges(target, grid, Some(face))?;
@@ -932,6 +941,10 @@ impl SolvedContact {
         if class == Pc::Edge {
             pc.set_t_param(self.t, false);
             pc.set_sss_point(self.point);
+        } else if class == Pc::Vertex {
+            // The merge must use the named vertex, not the tentative
+            // edge contact returned by the face query.
+            pc.clear_sss_point();
         }
         pc.set_pre_snap_param(param);
         pc.set_gap_3d(self.gap);
@@ -1115,6 +1128,37 @@ mod tests {
     type Intervals = Vec<CurveInterval<FilletObject>>;
     type Classification = CurveClassification<FilletObject>;
 
+    #[test]
+    fn naming_a_grid_vertex_discards_the_tentative_edge_point() {
+        use crate::intersect::point_class::PointClassification;
+        let mut pc = PointClassification::new(1e-6);
+        let edge = EdgeId::from_index(1);
+        let contact = SolvedContact {
+            edge,
+            t: 0.25,
+            point: Point3::new(1., 0., 0.),
+            gap: 0.,
+        };
+        pc.set_class_object(
+            Pc::Edge,
+            Some(FilletObject::Topology(
+                FilletBody::Target,
+                EntityRef::Edge(edge),
+            )),
+        );
+        pc.set_sss_point(Point3::new(2., 0., 0.));
+        contact.name(
+            &mut pc,
+            (Pc::Vertex, EntityRef::Vertex(VertexId::from_index(0))),
+            0.5,
+        );
+        assert_eq!(pc.point_class(), Pc::Vertex);
+        assert!(!pc.sss_point_flag());
+        contact.name(&mut pc, (Pc::Edge, EntityRef::Edge(edge)), 0.5);
+        assert!(pc.sss_point_flag());
+        assert_eq!(pc.sss_point(), contact.point);
+    }
+
     /// A box's round, its first rail made a chord across a corner of its face from a
     /// Join on one of the corner's edges to a rollover split on the other, a tenth of
     /// each edge from the corner and clear of it, classified as the face query splits
@@ -1124,7 +1168,7 @@ mod tests {
     fn repaired(
         record: impl FnOnce(EdgeId, VertexId, VertexId) -> Option<RailGrid>,
     ) -> (Intervals, Intervals, [EdgeId; 2], [Point3; 2]) {
-        repaired_with(record, true)
+        repaired_with(record, true, false)
     }
 
     /// [`repaired`], the rollover split carrying the exit seam's parameter at the chord's
@@ -1132,6 +1176,7 @@ mod tests {
     fn repaired_with(
         record: impl FnOnce(EdgeId, VertexId, VertexId) -> Option<RailGrid>,
         solved_exit: bool,
+        deleted_grid: bool,
     ) -> (Intervals, Intervals, [EdgeId; 2], [Point3; 2]) {
         let mut k = Kernel::default();
         let mut target = crate::primitive::api_primitives::create_box(
@@ -1214,14 +1259,95 @@ mod tests {
                 b.end
                     .set_class_object(Pc::Edge, Some(at(EntityRef::Edge(exit))));
                 b.end.set_t_param(t1, false);
-                *cc.at_mut(0)? = a;
-                cc.insert_at(k, 1, b)?;
-                let before = cc.intervals().to_vec();
                 geometry.set_rail_grid(record(rail, grid, other));
-                resolve_rail_span(geometry, k, face, &mut cc)?;
+                if deleted_grid {
+                    use crate::boolean::topology_intersector::p2::IntersectorBrepP2;
+                    // The entire span was classified on the exit seam.
+                    let interval = cc.at_mut(0)?;
+                    interval.start = b.end;
+                    interval.mid = b.end;
+                    interval.end = b.end;
+                    geometry.target.set_editing_enabled(true);
+                    let point = geometry.target.vertex(grid)?.point;
+                    let mut survivor = grid;
+                    for _ in 0..2 {
+                        let next = geometry
+                            .with_edit(InsertionBody::Target, |body, _| body.add_vertex(point))?;
+                        geometry.brep_combine_coincident_vertices(
+                            kernel,
+                            FilletObject::Body(FilletBody::Target),
+                            at(EntityRef::Vertex(next)),
+                            at(EntityRef::Vertex(survivor)),
+                        )?;
+                        assert!(geometry.target.vertices().get(survivor).is_none());
+                        survivor = next;
+                    }
+                    assert_eq!(geometry.grid_rail(), Some(curve));
+                    // A later rail still names the original grid. Its
+                    // contact sits inside the survivor's vertex zone.
+                    geometry.set_rail_grid(Some(RailGrid {
+                        curve,
+                        vertex: grid,
+                    }));
+                    let zone = vertex::tolerance(geometry.target, survivor)?;
+                    let before = geometry.target.vertex(survivor)?.point;
+                    let contact = before + Point3::new(zone * 0.5, 0., 0.);
+                    assert_ne!(contact, before);
+                    geometry.pseudo.brep_mut().vertex_mut(start)?.point = contact;
+                    let classified = |v| {
+                        let mut cc =
+                            CurveClassification::with_curve_interval(&*kernel, curve, span, 1e-6);
+                        cc.set_fillet_data(Some(curve), true);
+                        cc.at_mut(0)
+                            .unwrap()
+                            .start
+                            .set_class_object(Pc::Vertex, Some(v));
+                        cc
+                    };
+                    let rail_class = classified(FilletObject::Topology(
+                        FilletBody::Pseudo,
+                        EntityRef::Vertex(start),
+                    ));
+                    // An unrelated vertex at the very same point can
+                    // still move to a solved contact within its zone.
+                    let unrelated = geometry
+                        .with_edit(InsertionBody::Target, |body, _| body.add_vertex(before))?;
+                    for (to, expected) in [(survivor, before), (unrelated, contact)] {
+                        crate::intersect::curve_class::p7::set_do_filleting_geometry_mut(
+                            kernel,
+                            geometry,
+                            0,
+                            &classified(at(EntityRef::Vertex(to))),
+                            Some(&rail_class),
+                            1,
+                        )?;
+                        assert_eq!(geometry.target.vertex(to)?.point, expected);
+                    }
+                } else {
+                    *cc.at_mut(0)? = a;
+                    cc.insert_at(k, 1, b)?;
+                }
+                let before = cc.intervals().to_vec();
+                resolve_rail_span(geometry, kernel, face, &mut cc)?;
                 Ok((before, cc.intervals().to_vec(), [entry, exit], [p, q]))
             })
             .unwrap()
+    }
+
+    #[test]
+    fn a_single_exit_interval_keeps_its_rail_when_the_grid_vertex_is_consumed() {
+        let (before, after, _, _) = repaired_with(
+            |rail, grid, _| {
+                Some(RailGrid {
+                    curve: FilletObject::Curve(FilletBody::Pseudo, rail),
+                    vertex: grid,
+                })
+            },
+            true,
+            true,
+        );
+        assert_eq!(before.len(), 1);
+        assert_eq!(before, after);
     }
 
     /// Control: the merge names the corner as the grid of the rail's round
@@ -1292,9 +1418,9 @@ mod tests {
                 vertex: grid,
             })
         };
-        let (_, solved, _, _) = repaired_with(at_grid, true);
+        let (_, solved, _, _) = repaired_with(at_grid, true, false);
         assert_eq!(solved.len(), 1, "control: {solved:?}");
-        let (before, after, [_, exit], _) = repaired_with(at_grid, false);
+        let (before, after, [_, exit], _) = repaired_with(at_grid, false, false);
         assert_eq!(before.len(), 2, "fixture: split at the corner");
         assert_eq!(after, before);
         // the merge still meets the grid vertex inside the rail, the exit seam beyond it

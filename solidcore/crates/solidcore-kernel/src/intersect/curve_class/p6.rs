@@ -125,6 +125,12 @@ fn combine_in<O: ClassObject>(
     Ok(())
 }
 
+enum RailEnds {
+    Ordinary,
+    Separate,
+    Shared(Point3),
+}
+
 /// Refuse only a proved violation of invariant 7. An undecided enclosure is not
 /// evidence that an edge is covered. Equality covers the edge too: its length
 /// must be strictly greater than its tolerance.
@@ -721,7 +727,7 @@ impl<O: ClassObject> CurveClassification<O> {
     ///
     /// # Errors
     /// Those of [`Self::merge_interval`]; [`SolidError::Unported`] from the fillet
-    /// geometry step (whose other statuses upstream ignores).
+    /// geometry step, or a failed whole-rail endpoint check.
     pub fn merge_interval_with(
         &mut self,
         k: &Kernel,
@@ -825,7 +831,13 @@ impl<O: ClassObject> CurveClassification<O> {
             && ivl.end.point_class() == Pc::Edge
             && ivl.start.object() != ivl.end.object()
             && (ivl.start.cuts_corner() || ivl.end.cuts_corner());
-        let ends_meet = end_end_dist < closed_xsect_tol_3d && !cut;
+        let near = end_end_dist < closed_xsect_tol_3d && !cut;
+        let rail = if near {
+            self.rail_ends(a, peer, start_pt, end_pt, end_end_dist)?
+        } else {
+            RailEnds::Ordinary
+        };
+        let ends_meet = near && !matches!(rail, RailEnds::Separate);
         let mut closed = false;
         if ends_meet {
             // find out if interval is closed or degenerate
@@ -915,9 +927,16 @@ impl<O: ClassObject> CurveClassification<O> {
 
                 // for closed or short curves - create just one vertex (the start vertex)
                 // and insert it into the topology graph
-                self.merge_point_class_in(
+                // A collapsed rail has one point for two sections. Use the
+                // centre of the chord to minimize the larger endpoint gap.
+                let shared = match rail {
+                    RailEnds::Shared(point) if degenerate => Some(point),
+                    _ => None,
+                };
+                self.merge_point_class_at(
                     a,
                     index,
+                    shared,
                     Some(&mut out.new_edges),
                     Some(&mut out.new_vertices),
                 )?;
@@ -960,7 +979,9 @@ impl<O: ClassObject> CurveClassification<O> {
                 }
 
                 // When DoingFillets with FilletData (1: start vertex)
-                self.fillet_geometry(a, index, peer, 1)?;
+                if shared.is_none() {
+                    self.fillet_geometry(a, index, peer, 1)?;
+                }
 
                 // make nextPointClassification = thisPointClassification (cleans up
                 // tolerances)
@@ -1448,7 +1469,7 @@ impl<O: ClassObject> CurveClassification<O> {
     }
 
     /// `sm_SetDoFilletingGeometry(index, *this, todo)` when doing fillets with fillet
-    /// data (its status is ignored).
+    /// data. A whole rail must fit before the merge can succeed.
     fn fillet_geometry(
         &self,
         a: &mut impl Imprint<O>,
@@ -1459,9 +1480,9 @@ impl<O: ClassObject> CurveClassification<O> {
         if !self.doing_fillets() {
             return Ok(());
         }
-        match peer {
+        let result = match peer {
             FilletPeer::Linked(other) => {
-                ignore_status(a.set_do_filleting_geometry_linked(self, index, other, todo))
+                a.set_do_filleting_geometry_linked(self, index, other, todo)
             }
             FilletPeer::Metadata(other) => {
                 if self.other_classification().is_none() {
@@ -1473,9 +1494,84 @@ impl<O: ClassObject> CurveClassification<O> {
                         "intersect.curve_class_p7",
                     ));
                 };
-                ignore_status(a.set_do_filleting_geometry(self, index, Some(other), todo))
+                a.set_do_filleting_geometry(self, index, Some(other), todo)
             }
+        };
+        match result {
+            Err(e) if super::p7::refused_rail(&e) => Err(e),
+            other => ignore_status(other),
         }
+    }
+
+    /// Both ends of a rail can lie inside the same face. Counting its
+    /// tolerance twice can turn an open rail into a single vertex.
+    /// The matching edge on the fillet already
+    /// has two ends. When their zones are disjoint, keep the edge if it
+    /// clears the face and curve zones. Otherwise one vertex must serve
+    /// both sections, without favouring the first in traversal order.
+    fn rail_ends(
+        &self,
+        a: &impl Imprint<O>,
+        peer: FilletPeer<'_, O>,
+        start: Point3,
+        end: Point3,
+        distance: f64,
+    ) -> Result<RailEnds> {
+        let FilletPeer::Linked(other) = peer else {
+            return Ok(RailEnds::Ordinary);
+        };
+        let ([here], [there]) = (self.intervals(), other.intervals()) else {
+            return Ok(RailEnds::Ordinary);
+        };
+        let Some(face) = here.mid.face_object() else {
+            return Ok(RailEnds::Ordinary);
+        };
+        if !self.doing_fillets()
+            || !a
+                .geometry()
+                .grid_rail()
+                .is_some_and(|rail| Some(rail) == self.curve())
+            || other.curve() != self.curve()
+            || here.interval != there.interval
+            || here.start.face_object() != Some(face)
+            || here.end.face_object() != Some(face)
+            || there.mid.edge_object().is_none()
+        {
+            return Ok(RailEnds::Ordinary);
+        }
+        let (Some(first), Some(last)) = (there.start.vertex_object(), there.end.vertex_object())
+        else {
+            return Ok(RailEnds::Ordinary);
+        };
+        let p = vertex_point(a.geometry(), first)?;
+        let q = vertex_point(a.geometry(), last)?;
+        let left = there.start.obj_zone_tol_3d(a.kernel(), a.geometry())?;
+        let right = there.end.obj_zone_tol_3d(a.kernel(), a.geometry())?;
+        let reach = xsect_tol_3d_from_zones(a.kernel(), left, right);
+        // Keep the face and the source curve's own coincidence test.
+        // A shorter edge can disappear on rebuilding the trims.
+        let face_zone = here.mid.obj_zone_tol_3d(a.kernel(), a.geometry())?;
+        let source = src_zone_tol_3d_of(a.kernel(), Some(self));
+        let size = start.max_dimension().max(end.max_dimension());
+        let minimum = crate::geom::tol::coincidence_reach_3d(a.kernel(), face_zone, source, size);
+        let span = p.distance(q);
+        if !(span > reach
+            && distance > reach
+            && p.distance(start) <= left
+            && q.distance(end) <= right)
+        {
+            return Ok(RailEnds::Ordinary);
+        }
+        // A separate edge needs room both at its original contacts
+        // and after the vertices are snapped to the matching rail.
+        if distance.min(span) > minimum {
+            return Ok(RailEnds::Separate);
+        }
+        Ok(RailEnds::Shared(Point3::new(
+            p.x.midpoint(q.x),
+            p.y.midpoint(q.y),
+            p.z.midpoint(q.z),
+        )))
     }
 
     /// `SmTol::IsDegenerate(m_cpCurve, rIvl.m_vInterval, &tol)`.

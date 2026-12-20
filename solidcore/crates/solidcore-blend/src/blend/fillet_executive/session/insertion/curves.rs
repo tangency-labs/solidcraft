@@ -4,6 +4,7 @@ use crate::curve::curve::Curve;
 use crate::geom::attribute::AttributeStore;
 use crate::geom::context::Context;
 use crate::geom::object::{NotifyOperation, ObjectRef};
+use crate::topology::VertexId;
 use crate::{Result, SolidError};
 
 /// An issued identity and its live operation-owned Curve slot.
@@ -38,6 +39,10 @@ struct OwnedCurve {
 #[derive(Debug, Default)]
 pub struct InsertionCurves {
     curves: Vec<OwnedCurve>,
+    /// Successive rail merges borrow different views of the same target.
+    /// Keep the replacements of their corners, qualified by body because
+    /// a second base can have vertices with the same indices.
+    pub(super) merged_vertices: std::collections::BTreeMap<(u64, VertexId), VertexId>,
 }
 impl InsertionCurves {
     /// Move an actual curve copy into operation ownership and issue its identity.

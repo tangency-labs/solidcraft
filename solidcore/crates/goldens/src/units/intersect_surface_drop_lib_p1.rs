@@ -1782,6 +1782,7 @@ mod wr455_trim {
         tol: f64,
         breaks: Vec<f64>,
         iso: Vec<Curve>,
+        boundary: Vec<f64>,
         rec: Vec<f64>,
     }
 
@@ -1807,12 +1808,22 @@ mod wr455_trim {
         let dom = ext(domain.unwrap());
         let [lo, hi] = interval.unwrap();
         let ivl = Extent1d::from_min_max(lo, hi);
+        let mut boundary = Vec::new();
         let (at, breaks, iso) = {
             let mut drop = SurfaceDropCurve::new(&k, &s, &dom, &c, &ivl).unwrap();
             drop.set_curve_is_on_surface(true);
             let mut cache = tracer_surface_cache::<NoObject>(&k, &drop.base).unwrap();
-            drop.drop_trace(&k, &mut cache, (*tol != 0.0).then_some(*tol), None, None)
-                .unwrap();
+            if *tol != 0.0 {
+                drop.base.approx_tol_3d = *tol;
+            }
+            // Verify the boundary contacts independently of whether the
+            // interior trace can be certified over its entire interval.
+            let mut pieces = solidcore::intersect::surface_tracer::TraceOutput::default();
+            drop.boundary_start_points(&k, &mut cache, &mut pieces).unwrap();
+            for cv in pieces.uv_curves {
+                boundary.push(cv.type_code() as f64);
+                put_uv_curve(&mut boundary, &cv).unwrap().unwrap();
+            }
             let at = drop.base.approx_tol_3d;
             let iso = cache.iso_boundary_curves(&k, &dom, at / 3.0).unwrap().curves.to_vec();
             (at, drop.curve_breaks.clone().unwrap(), iso)
@@ -1826,6 +1837,7 @@ mod wr455_trim {
             tol: at,
             breaks,
             iso,
+            boundary,
             rec,
         }
     }
@@ -2025,20 +2037,23 @@ mod wr455_trim {
     /// so main's piece lies within the tolerance of the domain's boundary over its whole length,
     /// and it is at most 1.8e-6 long: a touch of the boundary at the curve's end, of no length at
     /// that tolerance, which the drop reports as no piece wherever the contact lies within
-    /// `EFF_ZERO_SQRT / 100` of the end. Every other value of the record is main's, exactly
-    /// (PROVEN), but six V coordinates: the two lines' (each level in V) and the B-spline's
-    /// first two control points', which tangency-labs/solidcraft#31931's exact polar-to-NURB
-    /// reading of the torus's profile arc moves by 1.4e-13 to 3.4e-12 ([`equal_but_moved`]);
-    /// in 3D at most `|S_v|` times that, asserted under 1e-9 against the tolerance 9.43e-3.
-    /// Class: equal at tolerance; main's piece is a point set the new row lacks, but one
-    /// shorter than the tolerance and on the boundary within it.
+    /// `EFF_ZERO_SQRT / 100` of the end. The two other lines keep the profile adjustment
+    /// from #31931. Class: the end contact is equal at tolerance, but
+    /// the complete drop is refused. The old cubic crossed the open V
+    /// boundary. A shorter trace ending there loses the far contact.
     #[test]
     fn wr455_trim0041_end_touch_is_one_contact() {
         let r = replay("trim0041");
         assert!(matches!(r.surface.kind(), SurfaceKind::SurfOfRevolution(_)));
         assert_eq!(
             r.breaks,
-            [2.0, 2.000_006_221_610_731_5, 9.415_200_699_179_575, 9.415_211_055_639_727, 12.0]
+            [
+                2.0,
+                2.000_006_221_610_731_5,
+                9.415_200_699_179_575,
+                9.415_211_055_639_727,
+                12.0
+            ]
         );
         let new = contacts(&r, 3)
             .into_iter()
@@ -2052,11 +2067,15 @@ mod wr455_trim {
         // main's pieces: two lines, the sliver line over [old, 12], the B-spline
         let sliver = main.get(40..58).unwrap();
         assert_eq!(sliver.get(16..18).unwrap(), [old[0], 12.0]);
-        let mut want = main.get(..40).unwrap().to_vec();
-        want.extend_from_slice(main.get(58..).unwrap());
-        want[3] = 3.0;
-        // only the sliver is gone, and #31931 moved six V coordinates
-        let dv = equal_but_moved(&r.rec, &want, &[8, 12, 26, 30, 44, 48], 4e-12, "trim0041");
+        // The two remaining boundary lines keep their coordinate checks.
+        let dv = equal_but_moved(&r.boundary, &main[4..40], &[4, 8, 22, 26], 4e-12, "trim0041 lines");
+        // Main's first cubic was outside at its midpoint, not merely
+        // outside in its control polygon. Returning just the prefix up
+        // to V=0 would miss the far contact at the next break.
+        let old = &main[58..];
+        let mid_v = (old[4] + 3. * old[8] + 3. * old[12] + old[16]) / 8.;
+        assert!(mid_v < -0.04);
+        assert_eq!(r.rec, [1001.0]);
         let SurfaceKind::SurfOfRevolution(rev) = r.surface.kind() else {
             panic!("a surface of revolution");
         };

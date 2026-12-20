@@ -2203,11 +2203,8 @@ mod tests {
     fn patch_face(k: &mut Kernel) -> (Brep, FaceId) {
         use crate::geom::tol::USE_DEFAULT;
         use crate::nurbs::b_spline_surface::BSplineSurface;
-        use crate::topology::brep::p2::ArenaNotifyState;
         use crate::topology::brep::p3::new_brep;
-        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
-        use crate::topology::brep_cache::{arena_identity, CacheObject};
-        use crate::topology::topology_traverser::Marks;
+        use crate::topology::brep::sheet::face_on;
         let surface = Surface::from(
             BSplineSurface::create_bilinear_surface(
                 Vec3::new(4.0, 0.0, 0.0),
@@ -2219,16 +2216,8 @@ mod tests {
         );
         let domain = surface.natural_uv_domain_with_nurb(k).unwrap();
         let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
-        let mut state = ArenaNotifyState::new(&b);
-        let mut env = state.env(None);
-        let mut marks = Marks::default();
-        let keys = |f| arena_identity(CacheObject::Face(f));
-        let mut fenv = FaceBuildEnv {
-            env: &mut env,
-            marks: &mut marks,
-            this_face: &keys,
-        };
-        let face = create_face_from_surface(k, &mut b, Some(surface), &domain, &mut fenv).unwrap();
+        let face = face_on(k, &mut b, surface, &domain).unwrap();
+        b.refresh_cached_topology();
         (b, face)
     }
 
@@ -2244,6 +2233,20 @@ mod tests {
         let mut k = Kernel::default();
         let (mut b, f) = patch_face(&mut k);
         assert!(proved_uv_box(&k, &b, f, &mut None).unwrap().is_some());
+        // A caller which bounds normal directions must also distinguish a
+        // certified patch from an approximation, even on a trial copy.
+        let angle = |b: &Brep| {
+            let fu = fp2::faceuses(b, f).unwrap().0.unwrap();
+            crate::query::face_normal_angle::normal_angle_interval(
+                &k,
+                b,
+                f,
+                fu,
+                Vec3::new(0., 0., 1.),
+            )
+            .unwrap()
+        };
+        assert!(angle(&b).is_some());
         let line = BSplineCurve::create_line_segment(
             3,
             Vec3::new(4.0, 0.0, 0.0),
@@ -2261,6 +2264,8 @@ mod tests {
         let fitted = fp2::surface(&trial, f).unwrap().unwrap();
         assert!(fitted.procedural_definition().is_none() && fitted.net_is_fitted());
         assert!(proved_uv_box(&k, &trial, f, &mut None).unwrap().is_none());
+        assert_eq!(angle(&b), None);
+        assert_eq!(angle(&trial), None);
         clear_uv_trim_curves(&mut b, f).unwrap();
         let mut scratch = None;
         assert!(proved_uv_box(&k, &b, f, &mut scratch).unwrap().is_none());
