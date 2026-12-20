@@ -6462,7 +6462,7 @@ fn ring_area_volume(n: usize, big_r: f64, r: f64) -> (f64, f64) {
         );
     }
     let volume = PI * big_r * r * r * 2.0 * enclosed;
-    let pieces = 64;
+    let pieces: usize = 64;
     let mut area = 0.0;
     // (the square root is not a polynomial in u: 16 pieces a span)
     for piece_u in 0..n * 16 {
