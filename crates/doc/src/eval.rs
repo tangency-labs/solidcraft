@@ -36921,7 +36921,7 @@ fn eval_sketch(
         }
     };
     if let Some(delta) = sketch.plane_translation {
-        plane.origin += delta;
+        plane.origin = cad_geom::affine::translated_point(plane.origin.into(), delta.into()).into();
         if !plane.origin.is_finite() {
             return Err(DocError::Invalid("invalid sketch plane translation".into()));
         }

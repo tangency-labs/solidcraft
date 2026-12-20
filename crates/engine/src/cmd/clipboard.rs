@@ -245,7 +245,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         kind.remap_refs(&sketches, &names);
         let frame = frame_change.get(&f.component).unwrap_or(&solidcraft_doc::IDENTITY);
         let m = solidcraft_doc::mat_mul(&shift, frame);
-        let mut translate_plane = false;
+        let mut plane_translation = None;
         let moved = m.iter().enumerate().any(|(i, row)| row.iter().enumerate().any(|(j, v)| (v - if i == j { 1.0 } else { 0.0 }).abs() > 1e-12));
         // A body made by an earlier copy is the one this copy acts on (#613).
         kind.remap_bodies(&bodies);
@@ -269,7 +269,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 // Keep the requested translation separate from the captured component placement.
                 // It still applies when the sketch enters the root and the placement is released.
-                translate_plane = shift != solidcraft_doc::IDENTITY;
+                plane_translation = translate.filter(|&t| t != cad_values::Vec3::ZERO);
             }
             // Same-design pasted sketch links keep referring to their original definitions.
             // A copy in the root reads them live, like any root sketch. Only the border of a face
@@ -283,7 +283,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // Construction planes copied earlier in the selection have already been remapped.
             // Their definitions move too, unlike the external sources of sketch links.
-            solidcraft_doc::reframe_plane_placements(plane, if translate_plane { frame } else { &m }, |id| {
+            solidcraft_doc::reframe_plane_placements(plane, if plane_translation.is_some() { frame } else { &m }, |id| {
                 sketches
                     .iter()
                     .find(|(_, mapped)| **mapped == id)
@@ -422,10 +422,14 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             }
             super::clipboard_foreign::reframe_wires(sketch, doc, &m, &world_shift)?;
         }
-        if translate_plane {
+        if let Some(by) = plane_translation {
             kind.transform_geometry(frame);
             if let FeatureKind::Sketch { sketch, .. } = &mut kind {
-                let delta = solidcraft_doc::apply_point(&shift, sketch.plane_translation.unwrap_or(cad_values::Vec3::ZERO));
+                let prior = sketch.plane_translation.unwrap_or(cad_values::Vec3::ZERO);
+                let delta = cad_values::Vec3::from(cad_geom::affine::translated_point(prior.into(), by.into()));
+                if !solidcraft_doc::is_placement(&cad_geom::affine::translation_of(delta.into())) {
+                    return Err(bad(cmd, "invalid sketch plane translation"));
+                }
                 sketch.plane_translation = (delta != cad_values::Vec3::ZERO).then_some(delta);
             }
         } else if moved {

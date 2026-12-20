@@ -109,7 +109,7 @@ fn sketch_on_another_parts_plane(paste: bool) {
     let check_copies = |s: &Session, z: f64| {
         for id in [earlier, direct, later, repeated] {
             let origin = s.model.state().sketch(id).unwrap().plane.origin;
-            assert!(origin.dist(cad_values::Vec3::new(2., 3., z)) < 1e-6, "translated sketch {id} at {origin:?}");
+            assert_eq!([origin.x, origin.y, origin.z], [2., 3., z], "translated sketch {id}");
         }
     };
     check_copies(&s, 15.);
