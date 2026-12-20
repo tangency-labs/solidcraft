@@ -351,6 +351,14 @@ mod transport_pin {
                     (carried - old).length() <= bound,
                     "{u:?} {a:?} {b:?}: {carried:?} vs {old:?}"
                 );
+            } else {
+                // A carried direction along the next tangent (u = b, not across a): the two
+                // still agree on whether a perpendicular is left.
+                assert_eq!(
+                    transport(u, a, b).is_ok(),
+                    oracle(u, a, b).is_ok(),
+                    "{u:?} {a:?} {b:?}"
+                );
             }
         }
     }
