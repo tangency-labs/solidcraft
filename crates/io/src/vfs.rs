@@ -53,10 +53,15 @@ mod imp {
     }
     /// Writes the file whole or not at all: the bytes go to a temporary file beside it, which
     /// replaces it in one rename ([`crate::safe_write::write_atomic`]). A full disk or a crash
-    /// half way leaves the file that was there, not a cut-off copy of the new one.
+    /// half way leaves the file that was there, not a cut-off copy of the new one. A destination
+    /// that exists and is neither a regular file nor a folder (a pipe a reader waits on, a device)
+    /// is written to as it is: a rename over it would report success and leave the reader nothing.
     pub fn write(path: &str, bytes: &[u8]) -> Result<()> {
         check_write(path)?;
         touched();
+        if std::fs::metadata(path).is_ok_and(|m| !m.is_file() && !m.is_dir()) {
+            return std::fs::write(path, bytes);
+        }
         crate::safe_write::write_atomic(std::path::Path::new(path), bytes, false)
     }
     pub fn len(path: &str) -> Result<u64> {
@@ -1625,6 +1630,33 @@ mod tests {
             assert_eq!(super::agent_path_in_temp_dir(outside), None);
         });
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A write to an existing pipe goes into the pipe, where its reader is waiting: the atomic
+    /// replace renamed a regular file over it, reported success and left the reader nothing.
+    #[cfg(unix)]
+    #[test]
+    fn a_write_to_an_existing_pipe_reaches_its_reader() {
+        use std::os::unix::fs::FileTypeExt;
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-pipe-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let pipe = dir.join("export.obj");
+        assert!(std::process::Command::new("mkfifo").arg(&pipe).status().unwrap().success());
+        let (sent, received) = std::sync::mpsc::channel();
+        let reader_path = pipe.clone();
+        std::thread::spawn(move || {
+            let _ = sent.send(std::fs::read(reader_path).unwrap_or_default());
+        });
+        let wrote = super::write(&pipe.to_string_lossy(), b"exported");
+        let still_a_pipe = std::fs::symlink_metadata(&pipe).unwrap().file_type().is_fifo();
+        if still_a_pipe {
+            assert!(wrote.is_ok(), "{wrote:?}");
+            assert_eq!(received.recv_timeout(std::time::Duration::from_secs(10)).unwrap(), b"exported");
+            std::fs::remove_dir_all(&dir).unwrap();
+        } else {
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!("the pipe was replaced by a regular file (write: {wrote:?})");
+        }
     }
 
     /// A path refused on a worker thread an evaluation or a link read starts counts for the
