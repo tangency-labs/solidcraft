@@ -271,7 +271,7 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let values = s.doc.evaluation_values();
     let read = |e: &Expr| solidcraft_doc::Document::eval_as_features(&values, e, Kind::Length).ok();
     if read(&own.old).is_some_and(|old| Some(old) == read(&Expr::new(new.clone()))) {
-        return Ok(unchanged(f, field, &own.old.to_string(), &new));
+        return Ok(unchanged(f, field, own.old.as_ref(), &new));
     }
     let mut set = json!({});
     match (&f.kind, own.edge) {
@@ -336,7 +336,7 @@ fn set_count(s: &mut Session, cmd: &str, pattern: &Feature, what: &str, value: &
     }
     // The count the pattern has already: nothing to edit, and no undo step.
     if solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), old, Kind::Unitless).is_ok_and(|old| old == n) {
-        return Ok(unchanged(pattern, field, &old.to_string(), &value.to_string()));
+        return Ok(unchanged(pattern, field, old.as_ref(), value.as_ref()));
     }
     let old = old.to_string();
     let edit = super::find_command("timeline.edit").ok_or_else(|| bad(cmd, "timeline.edit"))?;
