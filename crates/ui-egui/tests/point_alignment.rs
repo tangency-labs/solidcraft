@@ -825,12 +825,17 @@ fn context_menu_aligns_multiple_ordinary_and_mixed_points() {
                 h.app.run("sketch.point", json!({"point":point,"id":id,"connect":false})).unwrap();
             }
             h.app.run("sketch.line", json!({"points":[[20,40],[60,60]],"infer":false,"connect":false})).unwrap();
+            h.app.run("sketch.line", json!({"points":[[100,70],[130,90]],"infer":false,"connect":false})).unwrap();
+            h.app.run("sketch.constraint.fix", json!({"entity":"l2"})).unwrap();
+            let constraint = h.app.session.model.state().sketches[0].sketch.constraints.last().unwrap().id.clone();
+            // A constraint glyph from the same selection must not hide the alignment rows.
             h.app.session.selection = ["a", "b", "c"].into_iter().map(|id| Sel::SketchPoint { id: id.into() }).collect();
             if mixed {
                 h.app.session.selection.push(Sel::SketchMidpoint { id: "l1".into() });
             }
+            let count = h.app.session.selection.len();
+            h.app.session.selection.push(Sel::SketchConstraint { id: constraint });
             let selected = h.app.session.selection.clone();
-            let count = selected.len();
             let before = h.app.session.doc.to_json();
             let undo = h.app.session.undo.len();
             let dof = h.app.session.model.state().sketches[0].report.dof;
@@ -857,6 +862,51 @@ fn context_menu_aligns_multiple_ordinary_and_mixed_points() {
             assert_eq!(h.app.session.doc.to_json(), after);
         }
     }
+}
+
+#[test]
+fn drawing_context_menu_aligns_multiple_sheet_points() {
+    use solidcraft_engine::Sel;
+    use solidcraft_ui_egui::{
+        context_menu::{self, Target},
+        drawing_workspace, workspace,
+    };
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":5})).unwrap();
+    let drawing = h.app.run("drawing.create", json!({})).unwrap();
+    workspace::enter(&mut h.app, "drawing").unwrap();
+    h.app.run("drawing.sketch.create", json!({"owner":drawing["sheets"][0]["id"]})).unwrap();
+    assert!(drawing_workspace::active(&h.app));
+    assert!(h.app.session.sheet_sketching());
+    for (id, point) in [("a", [20, 30]), ("b", [60, 45]), ("c", [90, 70])] {
+        h.app.run("sketch.point", json!({"point":point,"id":id,"connect":false})).unwrap();
+    }
+    let before = h.app.run("drawing.sketch.inspect", json!({})).unwrap();
+    let dof = before["dof"].as_u64().unwrap();
+    let undo = h.app.session.undo.len();
+    for (step, menu) in ["ui.horizontalConstraint", "ui.verticalConstraint"].into_iter().enumerate() {
+        h.app.session.selection = ["a", "b", "c"].into_iter().map(|id| Sel::SketchPoint { id: id.into() }).collect();
+        let items = context_menu::items(&h.app, &Target::Viewport);
+        assert!(items.iter().any(|item| item.id == "drawing.dimension"), "the drawing menu remains available");
+        let item = items.iter().find(|item| item.id == menu).unwrap();
+        assert_eq!(item.params.as_ref().unwrap()["points"], json!(["a", "b", "c"]));
+        context_menu::open_for(&mut h.app, egui::pos2(600.0, 400.0), Target::Viewport);
+        context_menu::pick(&mut h.app, menu).unwrap();
+        assert!(!h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "{:?}", h.app.status);
+        let reading = h.app.run("drawing.sketch.inspect", json!({})).unwrap();
+        assert_eq!(reading["dof"].as_u64().unwrap(), dof - 2 * (step as u64 + 1));
+        let points: Vec<_> = reading["points"].as_array().unwrap().iter().filter(|p| p["fixed"] == false).collect();
+        assert_eq!(points.len(), 3);
+        for point in &points[1..] {
+            assert!((point["at"][1].as_f64().unwrap() - points[0]["at"][1].as_f64().unwrap()).abs() < 1e-6);
+            if step == 1 {
+                assert!((point["at"][0].as_f64().unwrap() - points[0]["at"][0].as_f64().unwrap()).abs() < 1e-6);
+            }
+        }
+        assert_eq!(h.app.session.undo.len(), undo + step + 1);
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    assert!(!context_menu::items(&h.app, &Target::Viewport).iter().any(|item| item.id == "ui.horizontalConstraint"));
 }
 
 #[test]

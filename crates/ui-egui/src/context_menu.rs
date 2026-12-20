@@ -1275,6 +1275,12 @@ fn tool(app: &SolveApp, id: &str, label: &str, enabled: bool) -> Item {
 fn drawing_items(app: &SolveApp) -> Vec<Item> {
     use solidcraft_engine::doc::ids::encode;
     let mut v = Vec::new();
+    if app.session.sheet_sketching() {
+        v.extend(alignment_items(&app.session.selection));
+        if !v.is_empty() {
+            v.push(Item::sep());
+        }
+    }
     let drawing = app.session.drawing("drawing.inspect").ok();
     let chosen = crate::drawing_workspace::selected_objects(app);
     if let ([one], Some(drawing)) = (&chosen[..], drawing) {
@@ -2742,7 +2748,9 @@ fn break_link(app: &SolveApp, sk: &solidcraft_engine::sketch::Sketch, ents: &[St
 }
 
 fn alignment_items(selection: &[Sel]) -> Vec<Item> {
-    let Some(points) = crate::selection::alignment_points(selection) else { return Vec::new() };
+    // A selected constraint glyph does not change which sketch points alignment takes.
+    let geometry: Vec<_> = selection.iter().filter(|s| !matches!(s, Sel::SketchConstraint { .. })).cloned().collect();
+    let Some(points) = crate::selection::alignment_points(&geometry) else { return Vec::new() };
     vec![
         act("ui.horizontalConstraint", "Horizontal Constraint", "c_hv")
             .with(json!({"points": points, "mode": "horizontal", "if_redundant": "refuse"})),
