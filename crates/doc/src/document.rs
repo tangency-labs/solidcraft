@@ -1001,6 +1001,25 @@ impl DomeShape {
     }
 }
 
+/// How a Parting Draft drafts the walls.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PartingMethod {
+    /// Enlarge at the parting line: both sides grow to one outline there, the taller side's height
+    /// times the tangent of the angle; the taller side's far end keeps its size. Adds material.
+    #[default]
+    Enlarge,
+    /// Shrink at the far ends: the walls keep their size at the parting line and get smaller away
+    /// from it. Removes material.
+    Shrink,
+}
+
+impl PartingMethod {
+    pub fn is_enlarge(&self) -> bool {
+        *self == PartingMethod::Enlarge
+    }
+}
+
 /// Where a thin wall lies against its curves. A closed loop's inside is the area it encloses;
 /// an open chain's is the side it bends toward (a straight one's, the left of its first
 /// curve as drawn).
@@ -2198,6 +2217,31 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
     },
+    /// Draft every wall of a body away from a parting plane, on both sides, with no face picking
+    /// (#12626). Walls are planes along the plane's normal and cylinders and cones around it;
+    /// planes across it and rounds whose axis lies in it (natural draft) are left alone; any other
+    /// face is refused by name. A plane that misses the body is an error; one on a face of it (a
+    /// flat-back pattern) drafts the whole body away from it. The faces are sorted on every
+    /// rebuild.
+    PartingDraft {
+        plane: PlaneRef,
+        #[walk(angle = "Angle")]
+        angle: Expr,
+        #[serde(default, skip_serializing_if = "PartingMethod::is_enlarge")]
+        method: PartingMethod,
+        /// Split the part into two bodies at the parting plane, one for each side, instead of one.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        split: bool,
+        /// The parting plane's normal when the feature was made. The sides are named after it
+        /// (`pos`, `neg`), so a plane picked again from its other side does not swap them.
+        normal: Dir,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        body: Option<BodyName>,
+        /// Faces left exactly as drawn (Keep undrafted: a cored bore, a machined face), picks on
+        /// the body's faces. A kept face that is tangent to a drafted wall is refused.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        exclude: Vec<FacePick>,
+    },
     /// A construction plane (sketch placement, split tool).
     ConstructionPlane {
         plane: PlaneRef,
@@ -2234,6 +2278,10 @@ pub enum FeatureKind {
         /// the tool's body (#13303). Each cuts the pieces it crosses.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         tool_bodies: Vec<BodyName>,
+        /// With `tool_sheet` `body`: upstream features whose live surface bodies cut alongside
+        /// `tool` and `tool_bodies`, each whole and as it is.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tool_body_features: Vec<FeatureId>,
         /// Curves of this sketch as the tool (#1552), which follow the sketch: one straight line
         /// splits as the plane through it along the sketch's normal; any other curve, or the
         /// chain `line` and `curves` join into, is swept along the normal through the body, its
@@ -2425,6 +2473,12 @@ pub enum FeatureKind {
     CableBody {
         /// The route's id ([`crate::routes::CableRoute::id`]).
         route: u64,
+        /// The bend radius, in mm, at which the body rounds the corners a route without lengths
+        /// turns at and does not round itself; smaller where a corner's arc does not fit its
+        /// spans, with a warning. The route is not changed. `None` (older designs): such a
+        /// corner is refused.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        corner_radius: Option<f64>,
     },
     /// A separate fabrication plate attached to two planar support faces.
     FrameGusset {
@@ -2928,6 +2982,9 @@ pub enum FeatureKind {
         /// The plate, as resolved when the feature was made.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
+        /// Upstream features whose live created bodies are targeted dynamically alongside `targets`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_features: Vec<FeatureId>,
     },
     /// Tab and Slot (#17422): tabs on the tab plates' edges where they meet the slot plates, and
     /// matching slots cut through the slot plates, planned by solidcore
@@ -3407,6 +3464,12 @@ pub enum FeatureKind {
         /// design saved before it was kept is opened.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         stays: Option<FoldSide>,
+        /// A fold saved before folds kept their side, with no fixed point: until the design
+        /// opens and settles `stays`, its side is decided as the builds that saved it decided
+        /// it (on the base, the larger side of the base itself; see
+        /// `SurfaceSheet::fold_side`), not by how much of the sheet is joined to either side.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        side_as_before: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         body: Option<BodyName>,
     },
@@ -3965,8 +4028,9 @@ pub enum FeatureKind {
         /// How the rails reshape the sections between.
         #[serde(default, skip_serializing_if = "RailFit::is_scale")]
         rail_fit: RailFit,
-        /// The walls through planar sketch sections face the side Surface Extrude's would at the
-        /// first section: out of the region closed sections bound, as a solid loft's faces do,
+        /// The walls through planar sketch sections (and closed 3D sketch ones, in their mean
+        /// planes) face the side Surface Extrude's would at the first section: out of the region
+        /// closed sections bound, as a solid loft's faces do,
         /// and along an open section's direction crossed with its sketch normal. New surface
         /// lofts save it; designs saved before it keep each wall along its skinned surface's normal.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3995,7 +4059,8 @@ pub enum FeatureKind {
         /// result and what refers to its faces and edges stay as they were
         /// (`format/pending/surface-loft-sampled-sections.rs`). Off for a new surface loft and
         /// after any redefine: the loft then runs through the sections' own curves, exactly, as
-        /// one with guide rails always did.
+        /// one with guide rails always did. Closed sections, which the blend never built, are
+        /// lofted exactly whatever it says (#32025).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_sections: bool,
     },
@@ -4017,6 +4082,12 @@ pub enum FeatureKind {
         /// designs saved before it make a solid of a result that closes, as they always did.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stays_surface: bool,
+        /// How picked faces that turn sharply across an edge they share move (#32027): as one
+        /// sheet, each extended or trimmed to meet its neighbour, or each on its own, coming apart
+        /// there. New features save it; `None`, a design saved before it, builds apart, as it
+        /// always did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        corners: Option<solidcraft_kernel::OffsetCorners>,
         /// The picks are where the source sheet, in another, moved component, is shown
         /// from this feature's component. Features saved before pick it where it is modelled.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -4124,6 +4195,12 @@ pub enum FeatureKind {
         /// (#31077). Saved only when set; designs saved before it leave the target as it is.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend_target: bool,
+        /// Where its points are kept (#32918): set, each in the frame of the body it lies on (the
+        /// edges and a plane in the sheet's, a face's point in the target's); unset, as designs
+        /// saved before it keep them, all in the frame of the feature's component, from where the
+        /// extension reads them into those frames.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        picks_on_bodies: bool,
     },
     /// A blend surface bridging two picked edge chains of two bodies (`surface.blend`): each end
     /// repeats the surface it leaves up to its requested continuity, with the fullness `bulge`.
@@ -4147,6 +4224,11 @@ pub enum FeatureKind {
         /// Sew the blend onto its two bodies where the boundaries meet.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stitch: bool,
+    },
+    /// A sheet shaped by a grid of control points that can be refined square by square
+    /// (`surface.tspline`, #446): a T-spline, saved whole ([`crate::tspline_surface`]).
+    SurfaceTspline {
+        definition: Box<crate::tspline_surface::Definition>,
     },
     /// One surface patch through a network of two to four boundary curves of a sketch
     /// (`surface.boundary`, issue #763): the patch runs through the curves in loop order and leaves
@@ -4234,6 +4316,23 @@ pub enum FeatureKind {
         tolerance: Expr,
         #[serde(default, skip_serializing_if = "NetContinuity::is_keep")]
         continuity: NetContinuity,
+    },
+    /// The B-spline face at `face` of `body` edited in place (Edit Face, `surface.edit_face`): its
+    /// surface displaced by `field`, an offset field over the face's normalised parameter box,
+    /// added again every time the design is evaluated, so an upstream change to the face carries
+    /// the edit with it (never baked). `made_on` is the face's net when the edit was made. A face
+    /// whose net has changed since still takes the field where the field keeps its sides still;
+    /// where it moves a side, or the face is gone, split, merged, reversed, trimmed or no longer
+    /// a spline, the feature fails saying which. The body keeps its faces, edges and names.
+    EditFace {
+        body: BodyName,
+        face: FacePick,
+        field: EditField,
+        made_on: EditFaceBase,
+        /// Convert to freeform was picked: an analytic face is edited on its exact NURBS form.
+        /// Without it an analytic face is refused, never converted behind the user's back.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        freeform: bool,
     },
     /// Morph a solid or sheet body (or selected `faces` of it) by mapping a base reference surface
     /// (`base`, optional `base_face` pick) onto a target reference surface (`control`, optional
@@ -4652,6 +4751,35 @@ pub struct NetCounts {
     pub v: u32,
 }
 
+/// An Edit Face's offset field ([`FeatureKind::EditFace`]): a B-spline displacement over the
+/// face's normalised `[0, 1] x [0, 1]` parameter box, `degree` and `count` along u and v, the u
+/// and v `knots` on `[0, 1]`, and `count.u * count.v` displacement `vectors` (in mm, the body's
+/// frame) row by row, the u index first. A side whose rows are zero keeps its edge.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EditField {
+    pub degree: NetCounts,
+    pub count: NetCounts,
+    pub knots: EditKnots,
+    pub vectors: Vec<[f64; 3]>,
+}
+
+/// An [`EditField`]'s knots along u and v, each on `[0, 1]`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct EditKnots {
+    pub u: Vec<f64>,
+    pub v: Vec<f64>,
+}
+
+/// The face an Edit Face was made on: its net's degrees and point counts along u and v, and
+/// whether the face ran with its surface's normal (`None` where it was not read).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EditFaceBase {
+    pub degree: NetCounts,
+    pub count: NetCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_sense: Option<bool>,
+}
+
 /// What a face next to a rebuilt one keeps with it across their shared edge.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -4676,7 +4804,8 @@ pub enum ExtendMode {
     /// The surface itself, continued.
     #[default]
     Natural,
-    /// A ruled run-off in the surface's tangent plane (G1).
+    /// A flat ruled run-off in the surface's tangent plane (G1): straight along the surface's
+    /// tangent across the edge, never bending.
     Tangent,
     /// A run-off that keeps the surface's curvature across the edge (G2).
     ///
@@ -5918,6 +6047,7 @@ impl FeatureKind {
             FeatureKind::Shell { .. } => "ShellFeature",
             FeatureKind::Dome { .. } => "DomeFeature",
             FeatureKind::Draft { .. } => "DraftFeature",
+            FeatureKind::PartingDraft { .. } => "PartingDraftFeature",
             FeatureKind::Split { .. } => "SplitBodyFeature",
             FeatureKind::SplitFace { .. } => "SplitFaceFeature",
             FeatureKind::ConstructionAxis { .. } => "ConstructionAxis",
@@ -5981,9 +6111,11 @@ impl FeatureKind {
             FeatureKind::SurfaceLoft { .. } => "SurfaceLoftFeature",
             FeatureKind::SurfaceBlend { .. } => "BlendFeature",
             FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => "BoundaryFeature",
+            FeatureKind::SurfaceTspline { .. } => "TsplineSurfaceFeature",
             FeatureKind::SurfaceMatch { .. } => "MatchFeature",
             FeatureKind::SurfaceFair { .. } => "FairFeature",
             FeatureKind::SurfaceRebuild { .. } => "RebuildFeature",
+            FeatureKind::EditFace { .. } => "EditFaceFeature",
             FeatureKind::SurfaceMorph { .. } => "MorphFeature",
             FeatureKind::Stitch { .. } => "StitchFeature",
             FeatureKind::Thicken { .. } => "ThickenFeature",
@@ -6034,6 +6166,7 @@ impl FeatureKind {
             FeatureKind::Shell { .. } => "shell",
             FeatureKind::Dome { .. } => "dome",
             FeatureKind::Draft { .. } => "draft",
+            FeatureKind::PartingDraft { .. } => "parting_draft",
             FeatureKind::ConstructionPlane { .. } => "construction_plane",
             FeatureKind::Split { .. } => "split",
             FeatureKind::ConstructionAxis { .. } => "construction_axis",
@@ -6101,10 +6234,12 @@ impl FeatureKind {
             FeatureKind::SurfaceExtend { .. } => "surface_extend",
             FeatureKind::SurfaceBlend { .. } => "surface_blend",
             FeatureKind::SurfaceBoundary { .. } => "surface_boundary",
+            FeatureKind::SurfaceTspline { .. } => "surface_tspline",
             FeatureKind::SurfaceNetwork { .. } => "surface_network",
             FeatureKind::SurfaceMatch { .. } => "surface_match",
             FeatureKind::SurfaceFair { .. } => "surface_fair",
             FeatureKind::SurfaceRebuild { .. } => "surface_rebuild",
+            FeatureKind::EditFace { .. } => "edit_face",
             FeatureKind::SurfaceMorph { .. } => "surface_morph",
             FeatureKind::SurfaceTrim { .. } => "surface_trim",
             FeatureKind::SurfaceFillet { .. } => "surface_fillet",
@@ -6150,6 +6285,7 @@ impl FeatureKind {
             "ShellFeature" => "shell",
             "DomeFeature" => "dome",
             "DraftFeature" => "draft",
+            "PartingDraftFeature" => "parting_draft",
             "SplitBodyFeature" => "split",
             "SplitFaceFeature" => "split_face",
             "ConstructionAxis" => "construction_axis",
@@ -6210,9 +6346,11 @@ impl FeatureKind {
             "SurfaceLoftFeature" => "surface_loft",
             "BlendFeature" => "surface_blend",
             "BoundaryFeature" => "surface_boundary",
+            "TsplineSurfaceFeature" => "surface_tspline",
             "MatchFeature" => "surface_match",
             "FairFeature" => "surface_fair",
             "RebuildFeature" => "surface_rebuild",
+            "EditFaceFeature" => "edit_face",
             "MorphFeature" => "surface_morph",
             "StitchFeature" => "stitch",
             "ThickenFeature" => "thicken",
@@ -6276,6 +6414,7 @@ impl FeatureKind {
             FeatureKind::Shell { .. } => DefaultFeatureKind::Shell,
             FeatureKind::Dome { .. } => DefaultFeatureKind::Dome,
             FeatureKind::Draft { .. } => DefaultFeatureKind::Draft,
+            FeatureKind::PartingDraft { .. } => DefaultFeatureKind::PartingDraft,
             FeatureKind::Split { .. } => DefaultFeatureKind::Split,
             FeatureKind::SplitFace { .. } => DefaultFeatureKind::SplitFace,
             FeatureKind::ConstructionAxis { .. } => DefaultFeatureKind::Axis,
@@ -6338,9 +6477,11 @@ impl FeatureKind {
             FeatureKind::SurfaceLoft { .. } => DefaultFeatureKind::SurfaceLoft,
             FeatureKind::SurfaceBlend { .. } => DefaultFeatureKind::Blend,
             FeatureKind::SurfaceBoundary { .. } | FeatureKind::SurfaceNetwork { .. } => DefaultFeatureKind::Boundary,
+            FeatureKind::SurfaceTspline { .. } => DefaultFeatureKind::Tspline,
             FeatureKind::SurfaceMatch { .. } => DefaultFeatureKind::Match,
             FeatureKind::SurfaceFair { .. } => DefaultFeatureKind::Fair,
             FeatureKind::SurfaceRebuild { .. } => DefaultFeatureKind::Rebuild,
+            FeatureKind::EditFace { .. } => DefaultFeatureKind::EditFace,
             FeatureKind::SurfaceMorph { .. } => DefaultFeatureKind::Morph,
             FeatureKind::Stitch { .. } => DefaultFeatureKind::Stitch,
             FeatureKind::Thicken { .. } => DefaultFeatureKind::Thicken,
@@ -6367,6 +6508,7 @@ impl FeatureKind {
     pub fn has_feature_body_inputs(&self) -> bool {
         match self {
             FeatureKind::Combine { tool_features, .. } | FeatureKind::BoundaryFill { tool_features, .. } => !tool_features.is_empty(),
+            FeatureKind::Split { tool_body_features, .. } => !tool_body_features.is_empty(),
             FeatureKind::Move { body_features, .. }
             | FeatureKind::Scale { body_features, .. }
             | FeatureKind::Remove { body_features, .. }
@@ -6381,7 +6523,8 @@ impl FeatureKind {
             | FeatureKind::Pipe { target_features, .. }
             | FeatureKind::Emboss { target_features, .. }
             | FeatureKind::Coil { target_features, .. }
-            | FeatureKind::CellGrid { target_features, .. } => !target_features.is_empty(),
+            | FeatureKind::CellGrid { target_features, .. }
+            | FeatureKind::LivingHinge { target_features, .. } => !target_features.is_empty(),
             _ => false,
         }
     }
@@ -6398,6 +6541,7 @@ impl FeatureKind {
             | FeatureKind::Emboss { target_features, .. }
             | FeatureKind::Coil { target_features, .. }
             | FeatureKind::CellGrid { target_features, .. }
+            | FeatureKind::LivingHinge { target_features, .. }
             | FeatureKind::Thicken { target_features, .. } => target_features,
             _ => &[],
         }
@@ -6408,6 +6552,7 @@ impl FeatureKind {
     pub fn feature_body_ids(&self) -> Vec<FeatureId> {
         match self {
             FeatureKind::Combine { tool_features, .. } | FeatureKind::BoundaryFill { tool_features, .. } => tool_features.clone(),
+            FeatureKind::Split { tool_body_features, .. } => tool_body_features.clone(),
             FeatureKind::Move { body_features, .. }
             | FeatureKind::Scale { body_features, .. }
             | FeatureKind::Remove { body_features, .. }
@@ -6430,7 +6575,8 @@ impl FeatureKind {
             | FeatureKind::Pipe { target_features, .. }
             | FeatureKind::Emboss { target_features, .. }
             | FeatureKind::Coil { target_features, .. }
-            | FeatureKind::CellGrid { target_features, .. } => target_features.clone(),
+            | FeatureKind::CellGrid { target_features, .. }
+            | FeatureKind::LivingHinge { target_features, .. } => target_features.clone(),
             _ => Vec::new(),
         }
     }
@@ -6523,6 +6669,7 @@ define_default_feature_kinds!(
     Shell => ("Shell", "feature_name.Shell", Some("ui.shell")),
     Dome => ("Dome", "feature_name.Dome", Some("cmd.solid_dome")),
     Draft => ("Draft", "feature_name.Draft", None),
+    PartingDraft => ("PartingDraft", "feature_name.PartingDraft", None),
     Split => ("Split", "feature_name.Split", Some("ui.split_body")),
     SplitFace => ("SplitFace", "feature_name.SplitFace", Some("cmd.solid_split_face")),
     Axis => ("Axis", "feature_name.Axis", Some("ui.axis")),
@@ -6585,9 +6732,11 @@ define_default_feature_kinds!(
     SurfaceLoft => ("SurfaceLoft", "feature_name.SurfaceLoft", Some("cmd.surface_loft")),
     Blend => ("Blend", "feature_name.Blend", Some("cmd.surface_blend")),
     Boundary => ("Boundary", "feature_name.Boundary", None),
+    Tspline => ("TSpline", "feature_name.TSpline", None),
     Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
     Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
     Rebuild => ("Rebuild", "feature_name.Rebuild", Some("cmd.surface_rebuild")),
+    EditFace => ("EditFace", "feature_name.EditFace", Some("cmd.surface_edit_face")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),
     Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),
     Thicken => ("Thicken", "feature_name.Thicken", Some("cmd.surface_thicken")),
@@ -7599,6 +7748,13 @@ pub struct Visibility {
     /// Assembly joints by id: their glyphs are not drawn (they still constrain and move).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_joints: Vec<u64>,
+    /// Weld symbols by weld graphic id: their symbols are not drawn in the 3D view (the welds and
+    /// their beads still are).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_weld_symbols: Vec<u64>,
+    /// Named joint origins whose triads are hidden. Their names are independent of joint and construction names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_joint_origins: Vec<String>,
     /// The browser's Origin folder is hidden (`None`: the app's preference decides).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_hidden: Option<bool>,
@@ -7673,6 +7829,8 @@ impl Visibility {
             && self.hidden_sketches.is_empty()
             && self.shown_sketches.is_empty()
             && self.hidden_joints.is_empty()
+            && self.hidden_weld_symbols.is_empty()
+            && self.hidden_joint_origins.is_empty()
             && self.origin_hidden.is_none()
             && self.shown_component_origins.is_empty()
             && self.hidden_profiles.is_empty()

@@ -701,6 +701,25 @@ pub(crate) fn note_back(n: Note) {
     let _ = NOTED.try_with(|c| c.set(n));
 }
 
+/// The failure code and the kernel's words the last failed call on this thread left
+/// ([`take_failure_code`], [`take_failure_detail`]), for work that tries a call and gives it up
+/// to put back ([`failure_back`]): a refusal it returns reports as the one before the try.
+pub(crate) type Failed = (Option<FailureCode>, Option<String>);
+
+/// The failure code and words to put back with [`failure_back`], left in place.
+pub(crate) fn failed_so_far() -> Failed {
+    (
+        CODE.try_with(Cell::get).ok().flatten(),
+        DETAIL.try_with(|d| d.borrow().clone()).ok().flatten(),
+    )
+}
+
+/// Puts back what [`failed_so_far`] took, forgetting what failed since.
+pub(crate) fn failure_back((code, detail): Failed) {
+    let _ = CODE.try_with(|c| c.set(code));
+    let _ = DETAIL.try_with(|d| d.replace(detail));
+}
+
 /// [`noted`] for a kernel error already taken apart: its kind's code, its operation and its
 /// class.
 pub(crate) fn noted_as(kind: u16, operation: &'static str, class: ErrorClass, r: Error) -> Error {

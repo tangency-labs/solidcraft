@@ -17,6 +17,7 @@ pub use fill::{FreeRimSide, QuadCapRim, QuadCapSide};
 pub use fitting::{FaceFrameSite, Region};
 pub(crate) use topology::edge_uses;
 pub use topology::{AlignedLoop, BoundaryCollapse, LeafCut, LoopPoint, ParameterEdge, ParameterLeaf, UnweldSplit};
+pub(crate) use topology::{Merge, MergeRefusal};
 pub use trim_attachment::TrimAttachment;
 pub use trim_wall::TrimWall;
 

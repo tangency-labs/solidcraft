@@ -5596,7 +5596,11 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
             Some(crate::blend::fillet_solver::p1::FilletSurfaceGenerator::Circular(g))
                 if !g.approximate_arcs && !g.mirror
         );
-        Ok(exact_circles && self.ops.solver_type()?.ball_radius_varies())
+        // (a round square to its edge is the circles in the stations' planes: no ball's
+        // touch circle to hold the skin to)
+        Ok(exact_circles
+            && self.ops.solver_type()?.ball_radius_varies()
+            && self.ops.round_section() == crate::blend::fillet_law::RoundSection::RollingBall)
     }
 
     fn set_fillet_surface(

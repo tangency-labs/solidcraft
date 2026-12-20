@@ -523,6 +523,17 @@ impl FilletSurfaceGenerator {
                 ));
             }
         }
+        // (a round square to its edge: the circles in its stations' planes, about the
+        // centre line through both rails)
+        if let (Self::Circular(g), Some(ball), Some(center)) =
+            (&*self, ball, center_line.as_deref_mut())
+        {
+            if ball.square_to_edge() {
+                return g
+                    .create_surface_of_sections(k, approx_tol_3d, false, center, rail1, rail2)
+                    .map(|s| (Surface::from(s), None));
+            }
+        }
         let uv = [uv1, uv2];
         let [s1, s2] = surfaces;
         let [uv1, uv2] = uv;
@@ -2687,6 +2698,13 @@ pub trait FilletSolverOps: AsFilletSolverOps {
     /// is a [`VariableRadiusFs`].
     fn variable_radius_mut(&mut self) -> Option<&mut VariableRadiusFs> {
         None
+    }
+
+    /// Not upstream: the round a variable-radius solver's law builds
+    /// ([`crate::blend::fillet_law::RoundSection`]); the rolling ball for every other
+    /// solver.
+    fn round_section(&self) -> crate::blend::fillet_law::RoundSection {
+        crate::blend::fillet_law::RoundSection::RollingBall
     }
 
     /// `GetRadiusCornerParameters` (virtual, the fork's 6eecf04): the parameters on the

@@ -840,10 +840,10 @@ pub struct Resolved {
     /// other). Empty unless measured.
     pub points: Vec<Vec3>,
     /// Optional 3D segments `[start, end]` in the design's frame for a linear dimension's two
-    /// endpoints when an endpoint is the centre of a circular or arc edge seen edge-on in the view:
-    /// extension lines then start a gap past the rim instead of from the centre inside the part.
-    /// `[None, None]` for all other dimensions.
-    pub reach: [Option<[Vec3; 2]>; 2],
+    /// endpoints: an edge-on circular/arc rim for a centre endpoint, or straight/edge-on incident
+    /// edges meeting at a corner endpoint, so extension lines start a gap past the nearest end of
+    /// the edge or rim instead of running across the part. Empty for all other dimensions.
+    pub reach: [Vec<[Vec3; 2]>; 2],
 }
 
 /// One of a chain's members as the model has it now.
@@ -1973,7 +1973,7 @@ struct Found {
     measured: Measured,
     members: Vec<Measured>,
     points: Vec<Vec3>,
-    reach: [Option<[Vec3; 2]>; 2],
+    reach: [Vec<[Vec3; 2]>; 2],
     exact: bool,
     /// What its number is, where the kind alone doesn't say: a sphere's SØ or SR.
     label: Option<LabelKind>,
@@ -1982,7 +1982,7 @@ struct Found {
 impl Found {
     /// One measurement, no chain, whose kind says what its number is.
     fn new(measured: Measured, points: Vec<Vec3>, exact: bool) -> Found {
-        Found { measured, members: Vec::new(), points, reach: [None, None], exact, label: None }
+        Found { measured, members: Vec::new(), points, reach: [Vec::new(), Vec::new()], exact, label: None }
     }
 }
 
@@ -2145,7 +2145,7 @@ impl<'a> Lookup<'a> {
                 if !a.in_3d || !b.in_3d {
                     measured.foreshortened = true;
                 }
-                let reach = [self.edge_on_reach(a_ref, basis), self.edge_on_reach(b_ref, basis)];
+                let reach = [self.point_reach(a_ref, basis), self.point_reach(b_ref, basis)];
                 Ok(Found { reach, ..Found::new(measured, vec![a.at, b.at], a.exact && b.exact) })
             }
             DimensionKind::Length { edge, direction, reading } => {
@@ -2536,18 +2536,31 @@ impl<'a> Lookup<'a> {
         Some([end(lo), end(hi)])
     }
 
-    /// The edge-on projected segment `[start, end]` in the design's frame when `point` is the
-    /// centre of a circular or arc edge seen edge-on in `basis`, so linear extension lines can
-    /// start a gap past the rim instead of from the centre inside the part.
-    fn edge_on_reach(&mut self, point: &ModelPoint, basis: &Plane) -> Option<[Vec3; 2]> {
-        let ModelPoint::Body(bp) = point else { return None };
-        if !bp.centre {
-            return None;
+    /// 3D segments `[start, end]` in the design's frame along which a linear dimension's extension
+    /// line from `point` can reach before starting its gap:
+    /// - For a circle/arc centre (`centre == true`), the rim's edge-on projected segment in `basis`.
+    /// - For a corner (`centre == false`), each straight or edge-on incident edge named by the
+    ///   corner, so a dimension placed on the far side of an edge starts a gap past the edge's
+    ///   nearest end instead of running back over the edge.
+    fn point_reach(&mut self, point: &ModelPoint, basis: &Plane) -> Vec<[Vec3; 2]> {
+        let ModelPoint::Body(bp) = point else { return Vec::new() };
+        if bp.centre {
+            let Some(name) = bp.edges.first() else { return Vec::new() };
+            let edge = ModelEdge { body: bp.body.clone(), origin_feature: bp.origin_feature, name: name.clone(), path: bp.path.clone() };
+            return self.edges(&edge).ok().and_then(|found| self.edge_on(&found, basis)).into_iter().collect();
         }
-        let name = bp.edges.first()?;
-        let edge = ModelEdge { body: bp.body.clone(), origin_feature: bp.origin_feature, name: name.clone(), path: bp.path.clone() };
-        let found = self.edges(&edge).ok()?;
-        self.edge_on(&found, basis)
+        let mut out = Vec::new();
+        for name in &bp.edges {
+            let edge = ModelEdge { body: bp.body.clone(), origin_feature: bp.origin_feature, name: name.clone(), path: bp.path.clone() };
+            let Ok(found) = self.edges(&edge) else { continue };
+            if !found.whole {
+                continue;
+            }
+            if let Some(ends) = found.pieces.first().and_then(|(_, line)| straight(line)).or_else(|| self.edge_on(&found, basis)) {
+                out.push(ends);
+            }
+        }
+        out
     }
 
     /// The point `point` names, in the design's frame: a body corner/centre, the virtual sharp
