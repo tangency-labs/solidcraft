@@ -1579,7 +1579,27 @@ fn run_case_with_records(
         let record: Record = serde_json::from_value(recs[name].clone())
             .map_err(|x| Stop::Fail(format!("{name}: record: {x}")))?;
         let trusted = how["trusted"].as_bool().unwrap_or(true);
-        match Body::from_record(&record, trusted) {
+        // `unchecked`: the record faces (sorted indices) built with "Certify geometry" off,
+        // read as SolidCraft reads them ([`Body::from_record_unchecked`])
+        let unchecked = match how.get("unchecked") {
+            None => None,
+            Some(v) => Some(
+                v.as_array()
+                    .and_then(|a| {
+                        a.iter()
+                            .map(|i| i.as_u64().and_then(|i| usize::try_from(i).ok()))
+                            .collect::<Option<Vec<usize>>>()
+                    })
+                    .ok_or_else(|| {
+                        Stop::Fail(format!("{name}: unchecked must be record face indices"))
+                    })?,
+            ),
+        };
+        let made = match &unchecked {
+            Some(faces) => Body::from_record_unchecked(&record, trusted, faces),
+            None => Body::from_record(&record, trusted),
+        };
+        match made {
             Ok((b, order)) => {
                 bodies.insert(
                     name.clone(),
