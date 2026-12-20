@@ -12263,3 +12263,52 @@ fn vertex_corner_pick_handles_touching_bodies_and_cone_apex() {
     assert!(matches!(apex_pick, CornerPick::Edges(ref e) if e.len() == 1), "cone apex is one open edge: {apex_pick:?}");
     sc.doc.corner_reference(&sc.model, &apex_pick, &[]).unwrap();
 }
+
+/// `preview_cache` preserves a settled view's `Arc<Group>` lines and centre-mark strokes so
+/// `drawn_now` on a `scratch_for_preview` session reuses them without re-running HLR.
+#[test]
+fn preview_cache_reuses_view_lines_and_centre_strokes_without_redrawing() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [30, 20, 10], "direction": [0, 0, -1], "diameter": 10, "targets": ["Plate"]}));
+    run(&mut s, "drawing.create", json!({}));
+    let view_out = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [200, 150]}));
+    let view = ids::decode(view_out["view"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let rim = {
+        let state = s.model.state();
+        let mesh = state.body("Plate").unwrap().mesh();
+        mesh.edges
+            .iter()
+            .position(|l| {
+                !l.is_empty() && l.iter().all(|p| (p.z - 10.0).abs() < 1e-4 && (cad_geom::det::hypot(p.x - 30.0, p.y - 20.0) - 5.0).abs() < 1e-3)
+            })
+            .unwrap()
+    };
+    run(&mut s, "drawing.center_mark.add", json!({"view": view_out["view"], "edge": {"body": "Plate", "index": rim}, "overshoot_mm": 2.0}));
+    settled(&mut s, sheet);
+
+    let original_group = s.drawing_scenes.views.get(&view).unwrap().drawn.group.as_ref().unwrap().clone();
+    let copy = s.scratch_for_preview();
+    let d = copy.drawing("test").unwrap().clone();
+    let (boundary, lines, centre_strokes) = drawn_now(&copy, &d, view).expect("cached preview view");
+    assert!(boundary.is_some());
+    assert!(Arc::ptr_eq(&lines.expect("cached lines"), &original_group), "preview_cache shares the drawn Arc<Group> instead of redrawing");
+    assert!(!centre_strokes.is_empty(), "centre-mark strokes are preserved in preview_cache");
+
+    // End-to-end vertex-to-circle preview succeeds using the cached preview view.
+    let corner = vertex_at(&mut s, sheet, Vec2::new(170.0, 130.0), 1.0).unwrap().expect("plate corner");
+    let params = json!({
+        "view": view_out["view"],
+        "kind": {
+            "linear": {
+                "a": {"point": [corner.point_3d.x, corner.point_3d.y, corner.point_3d.z]},
+                "b": {"centre": {"body": "Plate", "index": rim}},
+                "direction": "horizontal"
+            }
+        },
+        "line_through_mm": [185, 190]
+    });
+    let scene = crate::cmd::drawing_dimension_preview(&s, &params).unwrap();
+    assert!(!scene.groups.is_empty());
+}

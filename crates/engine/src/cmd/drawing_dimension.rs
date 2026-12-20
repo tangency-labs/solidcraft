@@ -223,6 +223,14 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The dimension `request` asks for, added to the open drawing of `s`, and what inspect answers for it.
 fn added(s: &mut Session, request: AddParams) -> Result<Value> {
+    let (id, _) = add_record(s, request)?;
+    answer(s, ADD, id)
+}
+
+/// Adds the dimension `request` asks for to the open drawing of `s` and returns its id and the
+/// initial [`Resolved`] measurement (when already computed by [`placed`]), without running
+/// [`answer`]'s layout and JSON serialization so [`preview_scene`] lays it out only once.
+fn add_record(s: &mut Session, request: AddParams) -> Result<(u64, Option<Resolved>)> {
     let mut record = Drawing::clone(s.drawing(ADD)?);
     let view = request.view.0;
     record.view(view).ok_or_else(|| bad(ADD, format!("the drawing has no view {}", ids::encode(view))))?;
@@ -342,7 +350,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         choose_diameter,
         fit_sheet,
     };
-    let (mut dimension, _) = placed(s, &mut record, ADD, new)?.map_err(Refused::error)?;
+    let (mut dimension, resolved) = placed(s, &mut record, ADD, new)?.map_err(Refused::error)?;
     let id = dimension.id;
     // Placed where the pointer puts its text, by the drag that moves a placed one.
     if let Some(drag) = drag {
@@ -354,7 +362,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         d.add_dimensions([Arc::new(dimension)]);
         Ok(())
     })?;
-    answer(s, ADD, id)
+    Ok((id, resolved))
 }
 
 /// How `drawing.dimension.add` names what its picks pick, each on its own occurrence path: a corner
@@ -1909,14 +1917,18 @@ pub(super) fn alone_scene(paper: &crate::drawing_dimension_paper::OnPaper, centr
 pub fn preview_scene(s: &Session, params: &Value) -> Result<Scene> {
     let request: AddParams = crate::schema::read(ADD, params)?;
     let mut copy = s.scratch_for_preview();
-    let reply = added(&mut copy, request)?;
-    let id = reply["dimension"].as_str().and_then(ids::decode).ok_or_else(|| bad(ADD, "the dimension wasn't added"))?;
+    let (id, resolved) = add_record(&mut copy, request)?;
     let d = copy.drawing(ADD)?.clone();
     let dimension = d.dimension(id).ok_or_else(|| bad(ADD, "the dimension wasn't added"))?;
-    let resolved = crate::drawing_view::ViewSessions::new(&copy)
-        .read_on(&d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
-        .map_err(|e| bad(ADD, e.to_string()))?;
-    let r = resolved.into_iter().next().ok_or_else(|| bad(ADD, "the dimension wasn't read"))?;
+    let r = match resolved {
+        Some(r) => r,
+        None => crate::drawing_view::ViewSessions::new(&copy)
+            .read_on(&d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
+            .map_err(|e| bad(ADD, e.to_string()))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| bad(ADD, "the dimension wasn't read"))?,
+    };
     alone_on_sheet(&copy, &d, dimension, &r).map(|(.., scene)| scene).map_err(|why| bad(ADD, why.unwrap_or_else(|| NO_PLACE.to_string())))
 }
 

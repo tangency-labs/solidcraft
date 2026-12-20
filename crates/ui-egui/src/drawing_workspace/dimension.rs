@@ -44,12 +44,32 @@ const PREVIEW_TOLERANCE_MM: f64 = 0.01;
 /// Two lines whose directions' cross product is under this are parallel.
 const PARALLEL: f64 = 1e-6;
 
+/// Model-resolved descriptors for one picked item, computed once at click time so mouse-move
+/// previews never re-run `Picker::placed`, `edges_at_vertex`, or `BodyEdges::new` on every frame.
+#[derive(Clone, Debug)]
+struct ResolvedPick {
+    corner: Option<Value>,
+    end: Option<Value>,
+    has_centre: bool,
+}
+
+impl ResolvedPick {
+    fn of(app: &SolveApp, pick: &Picked) -> ResolvedPick {
+        let corner = if pick.is_vertex() { pick.corner(app) } else { None };
+        let end = if matches!(pick.shape, Shape::Straight(_)) { pick.end(app) } else { None };
+        let has_centre = matches!(pick.shape, Shape::Round(_)) && pick.has_centre(app);
+        ResolvedPick { corner, end, has_centre }
+    }
+}
+
 /// The tool's picks and its preview, on one sheet as of one revision of the design.
 pub(super) struct Draft {
     sheet: u64,
     revision: u64,
     view: u64,
     picks: Vec<Picked>,
+    /// Cached model references parallel to [`Draft::picks`], resolved once when each pick is clicked.
+    resolved: Vec<ResolvedPick>,
     /// A straight edge picked alone makes the body's overall width or height, rounded corners
     /// included, not the edge's own length: set by a double-click on the edge or the panel's option.
     overall: bool,
@@ -206,7 +226,7 @@ fn smaller_angle(a: [Vec2; 2], b: [Vec2; 2]) -> Option<(Vec2, Vec2, f64)> {
 ///
 /// `at` is on the sheet, as the picks are drawn. Which way it measures is worked out on the view's own
 /// axes ([`Picked::on_view`]), as the command reads it, so horizontal and vertical turn with the view.
-pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Value> {
+fn kind_for(picks: &[Picked], resolved: &[ResolvedPick], at: Vec2) -> Option<Value> {
     // The picks are all of one view, so of one turn.
     let at = picks.first()?.turn.back(at);
     if picks.iter().any(Picked::is_outline) {
@@ -215,13 +235,13 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
     if picks.iter().any(|p| matches!(p.of, Of::Flat(_))) {
         return flat_kind(picks, at);
     }
-    Some(match picks {
-        [one] => match one.on_view() {
+    Some(match (picks, resolved) {
+        ([one], [_]) => match one.on_view() {
             Shape::Straight([a, b]) => json!({"length": {"edge": one.edge(), "direction": axis_name(linear_axis(a, b, at))}}),
             Shape::Round(_) => json!({"radial": {"edge": one.edge()}}),
             Shape::Point(_) | Shape::Other => return None,
         },
-        [first, second] => match (first.on_view(), second.on_view()) {
+        ([first, second], [first_ref, second_ref]) => match (first.on_view(), second.on_view()) {
             (Shape::Straight(a), Shape::Straight(b)) => match smaller_angle(a, b) {
                 Some((vertex, d0, sweep)) => {
                     let t = at - vertex;
@@ -230,32 +250,32 @@ pub(crate) fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Val
                 }
                 None => {
                     let dir = (a[1] - a[0]).normalized()?;
-                    json!({"linear": {"a": first.end(app)?, "b": second.end(app)?, "direction": across(dir)}})
+                    json!({"linear": {"a": first_ref.end.clone()?, "b": second_ref.end.clone()?, "direction": across(dir)}})
                 }
             },
-            (Shape::Straight([p, q]), Shape::Round(_)) if second.has_centre(app) => {
-                json!({"linear": {"a": second.centre(), "b": first.end(app)?, "direction": across((q - p).normalized()?)}})
+            (Shape::Straight([p, q]), Shape::Round(_)) if second_ref.has_centre => {
+                json!({"linear": {"a": second.centre(), "b": first_ref.end.clone()?, "direction": across((q - p).normalized()?)}})
             }
-            (Shape::Round(_), Shape::Straight([p, q])) if first.has_centre(app) => {
-                json!({"linear": {"a": first.centre(), "b": second.end(app)?, "direction": across((q - p).normalized()?)}})
+            (Shape::Round(_), Shape::Straight([p, q])) if first_ref.has_centre => {
+                json!({"linear": {"a": first.centre(), "b": second_ref.end.clone()?, "direction": across((q - p).normalized()?)}})
             }
-            (Shape::Round(c), Shape::Round(d)) if first.has_centre(app) && second.has_centre(app) => {
+            (Shape::Round(c), Shape::Round(d)) if first_ref.has_centre && second_ref.has_centre => {
                 json!({"linear": {"a": first.centre(), "b": second.centre(), "direction": axis_name(linear_axis(c, d, at))}})
             }
             (Shape::Point(a), Shape::Point(b)) => {
-                json!({"linear": {"a": first.corner(app)?, "b": second.corner(app)?, "direction": axis_name(linear_axis(a, b, at))}})
+                json!({"linear": {"a": first_ref.corner.clone()?, "b": second_ref.corner.clone()?, "direction": axis_name(linear_axis(a, b, at))}})
             }
             (Shape::Point(_), Shape::Straight([p, q])) => {
-                json!({"linear": {"a": first.corner(app)?, "b": second.end(app)?, "direction": across((q - p).normalized()?)}})
+                json!({"linear": {"a": first_ref.corner.clone()?, "b": second_ref.end.clone()?, "direction": across((q - p).normalized()?)}})
             }
             (Shape::Straight([p, q]), Shape::Point(_)) => {
-                json!({"linear": {"a": second.corner(app)?, "b": first.end(app)?, "direction": across((q - p).normalized()?)}})
+                json!({"linear": {"a": second_ref.corner.clone()?, "b": first_ref.end.clone()?, "direction": across((q - p).normalized()?)}})
             }
-            (Shape::Point(a), Shape::Round(c)) if second.has_centre(app) => {
-                json!({"linear": {"a": first.corner(app)?, "b": second.centre(), "direction": axis_name(linear_axis(a, c, at))}})
+            (Shape::Point(a), Shape::Round(c)) if second_ref.has_centre => {
+                json!({"linear": {"a": first_ref.corner.clone()?, "b": second.centre(), "direction": axis_name(linear_axis(a, c, at))}})
             }
-            (Shape::Round(c), Shape::Point(b)) if first.has_centre(app) => {
-                json!({"linear": {"a": first.centre(), "b": second.corner(app)?, "direction": axis_name(linear_axis(c, b, at))}})
+            (Shape::Round(c), Shape::Point(b)) if first_ref.has_centre => {
+                json!({"linear": {"a": first.centre(), "b": second_ref.corner.clone()?, "direction": axis_name(linear_axis(c, b, at))}})
             }
             _ => return None,
         },
@@ -424,8 +444,8 @@ pub(crate) fn overall_direction(a: Vec2, b: Vec2) -> Option<&'static str> {
 
 /// What `drawing.dimension.add` takes for the picks with the text at `at`, or `None` when they make
 /// no dimension.
-fn params_for(app: &SolveApp, draft: &Draft, at: Vec2) -> Option<Value> {
-    let kind = overall_kind(draft).or_else(|| kind_for(app, &draft.picks, at))?;
+fn params_for(draft: &Draft, at: Vec2) -> Option<Value> {
+    let kind = overall_kind(draft).or_else(|| kind_for(&draft.picks, &draft.resolved, at))?;
     // A radius's or a sphere's text goes where the pointer is, its leader turned to it; the others'
     // line or arc passes through the pointer, their text on it, as a sketch dimension's line does.
     let drag = if kind.get("radial").is_some() || kind.get("flat_radial").is_some() || kind.get("sphere").is_some() {
@@ -446,7 +466,7 @@ impl Draft {
     /// ask comes with the pointer on the edge just picked, where the line is on either side and has
     /// no extension lines to reach from.
     fn snapped(&mut self, app: &SolveApp, at: OnScreen, point: Vec2, free: bool) -> Vec2 {
-        let Some(params) = params_for(app, self, point).filter(|p| p.get("line_through_mm").is_some()) else { return point };
+        let Some(params) = params_for(self, point).filter(|p| p.get("line_through_mm").is_some()) else { return point };
         let stale = |(kind, snap): &(Value, Option<TextSnap>)| {
             *kind != params["kind"] || snap.as_ref().is_some_and(|s| s.crossed(point) || s.left_its_line(point))
         };
@@ -461,7 +481,7 @@ impl Draft {
 /// The dimension the picks make with the pointer at `at`, drawn as the placed one will be: the same
 /// group from the same layout, at its paper size, so the preview is what the click places.
 fn preview(app: &mut SolveApp, draft: &Draft, at: Vec2) -> Option<Preview> {
-    let params = params_for(app, draft, at)?;
+    let params = params_for(draft, at)?;
     Some(match solidcraft_engine::cmd::drawing_dimension_preview(&app.session, &params) {
         Ok(scene) => Preview { at, marks: Some(crate::drawing_sheet_page::Marks::of(&scene, 0, PREVIEW_TOLERANCE_MM)), refused: None },
         Err(error) => Preview { at, marks: None, refused: Some(reason(&error)) },
@@ -471,7 +491,7 @@ fn preview(app: &mut SolveApp, draft: &Draft, at: Vec2) -> Option<Preview> {
 /// Adds the dimension the picks make with its text at `at`, as a click there does; on a refusal the
 /// status bar says why and the picks stay. Whether it was added.
 fn place(app: &mut SolveApp, draft: &Draft, at: Vec2) -> bool {
-    let Some(params) = params_for(app, draft, at) else {
+    let Some(params) = params_for(draft, at) else {
         let why = if draft.waits_for_second_vertex() {
             tr!("ui.drawing_dimension_tool.second_vertex")
         } else if draft.waits_for_second() {
@@ -557,15 +577,19 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             _ if no_size => {}
             // A first pick, or another edge of the same view as the first.
             (None, Some((view, picked))) => {
-                draft = Some(Draft { sheet, revision, view, picks: vec![picked], overall: false, preview: None, snap: None })
+                let resolved = vec![ResolvedPick::of(app, &picked)];
+                draft = Some(Draft { sheet, revision, view, picks: vec![picked], resolved, overall: false, preview: None, snap: None });
             }
             (Some(d), Some((view, picked))) if view == d.view && !d.picks.iter().any(|p| p.same(&picked)) => {
                 // A second pick that makes no dimension with the first is refused with a reason,
                 // rather than taken and then a place on the sheet asked for in vain (#20181).
                 let mut picks = d.picks.clone();
+                let mut resolved = d.resolved.clone();
+                resolved.push(ResolvedPick::of(app, &picked));
                 picks.push(picked);
-                if kind_for(app, &picks, point).is_some() {
+                if kind_for(&picks, &resolved, point).is_some() {
                     d.picks = picks;
+                    d.resolved = resolved;
                     d.overall = false;
                     d.preview = None;
                 } else {
@@ -626,6 +650,11 @@ mod tests {
     use solidcraft_engine::drawing_dimension_paper::Turn;
 
     use super::*;
+
+    fn kind_for(app: &SolveApp, picks: &[Picked], at: Vec2) -> Option<Value> {
+        let resolved: Vec<ResolvedPick> = picks.iter().map(|pick| ResolvedPick::of(app, pick)).collect();
+        super::kind_for(picks, &resolved, at)
+    }
 
     /// A box with a 6 mm hole through it inside component Block, and a front view of it.
     fn block_in_a_component() -> (SolveApp, Value, u64) {
@@ -928,10 +957,11 @@ mod tests {
                     .iter()
                     .map(|p| pick(&mut app, sheet, paper(*p), 1.0, true).unwrap().unwrap_or_else(|| panic!("{what}: nothing at {p:?}")).1)
                     .collect();
-                let mut draft = Draft { sheet, revision: app.session.revision, view: id, picks, overall: false, preview: None, snap: None };
+                let resolved: Vec<ResolvedPick> = picks.iter().map(|p| ResolvedPick::of(&app, p)).collect();
+                let mut draft = Draft { sheet, revision: app.session.revision, view: id, picks, resolved, overall: false, preview: None, snap: None };
                 draft.set_overall(overall);
                 assert_eq!(draft.overall, overall, "{what}: the overall size is offered");
-                let params = params_for(&app, &draft, paper(pointer)).unwrap_or_else(|| panic!("{what}: no dimension"));
+                let params = params_for(&draft, paper(pointer)).unwrap_or_else(|| panic!("{what}: no dimension"));
                 if let Some(direction) = direction {
                     let kind = params["kind"].as_object().and_then(|kind| kind.values().next()).unwrap();
                     assert_eq!(kind["direction"], direction, "{what}: {params}");
@@ -970,7 +1000,7 @@ mod tests {
             assert_eq!(kind_for(&app, std::slice::from_ref(corner), Vec2::new(200.0, 120.0)), None, "one corner alone measures nothing");
         }
         assert!(!boss.is_part_of_cylinder(), "the boss is a whole cylinder: {boss:?}");
-        let draft = Draft { sheet, revision: 0, view: 0, picks: vec![left.clone()], overall: false, preview: None, snap: None };
+        let draft = Draft { sheet, revision: 0, view: 0, picks: vec![left.clone()], resolved: Vec::new(), overall: false, preview: None, snap: None };
         assert!(draft.waits_for_second());
         assert!(!Draft { overall: true, ..draft }.waits_for_second(), "the overall size measures one corner's line");
 
@@ -1016,7 +1046,7 @@ mod tests {
         let past = kind_for(&app, std::slice::from_ref(&boss), Vec2::new(178.0, 175.0)).unwrap_or_else(|| panic!("no kind past the boss's end"));
         assert!(past.get("cylinder").is_some(), "past its end, the boss's Ø: {past}");
         // A lone corner's line waits for a second line only where it shows no length.
-        let draft = Draft { sheet, revision: 0, view: 0, picks: vec![corner], overall: false, preview: None, snap: None };
+        let draft = Draft { sheet, revision: 0, view: 0, picks: vec![corner], resolved: Vec::new(), overall: false, preview: None, snap: None };
         assert!(draft.waits_for_second());
         let beside = Preview { at: Vec2::new(150.0, 143.0), marks: None, refused: None };
         assert!(!Draft { preview: Some(beside), ..draft }.waits_for_second(), "beside it, its length shows");
