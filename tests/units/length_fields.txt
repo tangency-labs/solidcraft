@@ -1692,6 +1692,7 @@ surface.trim .plane<Plane>.origin<PointExpr3>[] LengthExpr
 surface.trim .tool.point Point3
 surface.unstitch .faces[] Point3
 surface.untrim .face.point Point3
+surface.untrim .faces[].point Point3
 surface.untrim .holes[] Point3
 weld.create .overlap LengthExpr
 weld.create .picks[][]<WeldPickParams>.edge Point3
