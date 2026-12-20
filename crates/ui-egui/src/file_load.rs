@@ -3132,7 +3132,12 @@ fn land_now(app: &mut SolveApp, mut running: Running) {
                         let left_out = crate::print_face_ui::left_out_names(app, &made.result)
                             .map(|bodies| tr!(app, "file_load.print_faces_left_out", bodies = &bodies));
                         if made.result.get("read_only").and_then(Value::as_bool) == Some(true) {
-                            app.set_status(tr!("document.opened_read_only").to_string(), false);
+                            let said = if made.result.get("read_only_on_disk").and_then(Value::as_bool) == Some(true) {
+                                tr!("document.opened_read_only_on_disk")
+                            } else {
+                                tr!("document.opened_read_only")
+                            };
+                            app.set_status(said.to_string(), false);
                             if let Some(text) = left_out {
                                 crate::print_face_ui::say_left_out(app, text, false);
                             }
@@ -4233,6 +4238,53 @@ M30
         }
         assert_eq!(app.session.path.as_deref(), Some(path.as_str()));
         assert!(app.session.read_only);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A design whose file is read-only on disk (a PDM's checked-in file) opens read-only from a
+    /// plain Open and says why; Save then asks for a new file and the read-only file stays byte
+    /// for byte (#35308).
+    #[test]
+    fn a_design_read_only_on_disk_opens_read_only_and_save_asks_for_a_new_file() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-read-only-on-disk-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("checked-in.sc");
+        let mut part = solidcraft_engine_app::session();
+        part.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        part.execute("file.save", &json!({"path": path, "cache": false})).unwrap();
+        let before = std::fs::read(&path).unwrap();
+        let mut permissions = std::fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions.clone()).unwrap();
+
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.open_chosen_file(&path.to_string_lossy());
+        let ctx = crate::fonts::test_context();
+        for _ in 0..5000 {
+            if app.file_load.running.is_none() && app.file_load.queued.is_empty() {
+                break;
+            }
+            tick(&mut app, &ctx);
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        assert!(app.session.read_only, "{:?}", app.status);
+        let said = tr!("document.opened_read_only_on_disk").to_string();
+        assert!(app.status.as_ref().is_some_and(|(text, _, error)| *text == said && !error), "{:?}", app.status);
+
+        app.run("solid.sphere", json!({"diameter": 4})).unwrap();
+        let copy = dir.join("checked-in copy.sc");
+        let chosen = copy.to_string_lossy().into_owned();
+        app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        crate::toolbar::save(&mut app);
+        // The picker's answer, then the save it starts, written on a worker.
+        crate::file_picker::tick(&mut app, &ctx);
+        crate::save_job::tick(&mut app, true);
+        assert!(copy.is_file(), "Save went to a new file: {:?}", app.status);
+        assert_eq!(std::fs::read(&path).unwrap(), before, "the read-only file is untouched");
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
