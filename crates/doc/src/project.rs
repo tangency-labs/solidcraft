@@ -1252,9 +1252,19 @@ fn resolve_uncached(
             let (f, q, d) = if target.body.is_mesh() {
                 nearest_face(&mesh, *at).ok_or_else(|| lost("the face"))?
             } else {
-                let face = target.body.face_within(*at, size * 0.25)?.ok_or_else(|| lost("the face"))?;
-                let q = target.body.point_lies_on_face(face, *at, size * 0.25)?.ok_or_else(|| lost("the face"))?;
-                (u32::try_from(face).map_err(|_| lost("the face"))?, q, 0.0)
+                let exact = target.body.face_within(*at, size * 0.25).and_then(|face| match face {
+                    Some(face) => Ok(target.body.point_lies_on_face(face, *at, size * 0.25)?.map(|q| (face, q))),
+                    None => Ok(None),
+                });
+                match exact {
+                    Ok(Some((face, q))) => (u32::try_from(face).map_err(|_| lost("the face"))?, q, 0.0),
+                    Ok(None) => return Err(lost("the face")),
+                    // A stop is the user's: it ends the Intersect.
+                    Err(e @ solidcraft_kernel::api::KernelError::Stopped(_)) => return Err(e.into()),
+                    // Any other kernel error picks the face from the display mesh, as main did;
+                    // its curve below still comes from the exact face.
+                    Err(_) => nearest_face(&mesh, *at).ok_or_else(|| lost("the face"))?,
+                }
             };
             if d > size * 0.25 {
                 return Err(lost("the face"));
@@ -5534,7 +5544,11 @@ fn exact_face_sections(body: &crate::ModelBody, plane: &Plane, faces: &[u32]) ->
     if out.iter().all(Option::is_some) {
         return Ok(out);
     }
-    let remaining: Vec<_> = faces.iter().zip(&out).filter(|(_, slot)| slot.is_none()).map(|(face, _)| *face as usize).collect();
+    // A face the body does not have is left out, so it alone takes the display mesh's section
+    // (with its warning) and the other faces stay exact.
+    let count = body.body.face_count();
+    let remaining: Vec<_> =
+        faces.iter().zip(&out).filter(|(_, slot)| slot.is_none()).map(|(face, _)| *face as usize).filter(|face| *face < count).collect();
     let Ok(sections) = body.body.selected_plane_sections(plane, &remaining) else {
         return Ok(out);
     };
@@ -5543,7 +5557,7 @@ fn exact_face_sections(body: &crate::ModelBody, plane: &Plane, faces: &[u32]) ->
         by_face.entry(face).or_default().push((curve, interval));
     }
     for (slot, face) in out.iter_mut().zip(faces) {
-        if slot.is_none() {
+        if slot.is_none() && (*face as usize) < count {
             let curves = by_face.get(&(*face as usize)).cloned().unwrap_or_default();
             *slot = section_curve_links(body, plane, curves).ok();
         }
@@ -6874,6 +6888,27 @@ mod projection_cache_tests {
 
     thread_local! {
         pub(super) static FAIL_EXACT_SECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// A face index the body does not have, among the faces asked for, is left to the display
+    /// mesh's section on its own: the box's real faces still come back exact, and the Intersect
+    /// is not refused.
+    #[test]
+    fn a_face_the_body_lacks_falls_back_alone_and_the_others_stay_exact() {
+        let mut doc = Document::new("section of a face the body lacks");
+        doc.add_feature(box_feature(Vec3::ZERO, "10", "10", "10"), Some("Box")).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let body = state.bodies.first().expect("the box");
+        let plane = Plane { origin: Vec3::new(0., 0., 5.), ..Plane::XY };
+        let count = u32::try_from(body.body.face_count()).unwrap();
+        let faces: Vec<u32> = (0..count).chain([count + 7]).collect();
+        let sections = exact_face_sections(body, &plane, &faces).unwrap();
+        assert_eq!(sections.len(), faces.len());
+        assert!(sections.last().unwrap().is_none(), "the missing face is left to the mesh");
+        let cut = sections.iter().take(faces.len() - 1).filter(|s| s.as_ref().is_some_and(|links| !links.is_empty())).count();
+        assert_eq!(cut, 4, "the plane at half height cuts the box's four side faces exactly");
     }
 
     #[test]
