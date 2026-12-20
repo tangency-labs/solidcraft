@@ -298,21 +298,21 @@ pub fn chain_off_short_seam_pieces(
         let Some(surface) = b.face(f)?.surface.clone() else {
             continue;
         };
+        // a turn before may have joined pieces of the chain on this face, its old seam's
+        // pieces now one edge: the gap is read from the chain's edges still on `b` (a bored
+        // ball's rim, split by the bore's seam and the ball's: once the bore's seam is turned
+        // its two pieces are one edge, and the ball's face was read with the gone piece, "edge
+        // not found"; a turned cup's outer and inner wall, solidcraft#35655)
+        let present: Vec<EdgeId> = live
+            .iter()
+            .copied()
+            .filter(|&e| b.edge(e).is_ok())
+            .collect();
         let turned = if matches!(surface.kind(), SurfaceKind::Cone(_) | SurfaceKind::Torus(_)) {
-            turned_about_axis(k, b, f, &live)?
+            turned_about_axis(k, b, f, &present)?
         } else if matches!(surface.kind(), SurfaceKind::Sphere(_)) {
-            ball_turned_mid_chain(k, b, f, &live)?
+            ball_turned_mid_chain(k, b, f, &present)?
         } else {
-            // a turn before may have joined pieces of the chain on this face, its old seam's
-            // pieces now one edge: the gap is read from the chain's edges still on `b` (a bored
-            // ball's rim, split by the bore's seam and the ball's: once the bore's seam is
-            // turned its two pieces are one edge, and the ball's face was read with the gone
-            // piece, "edge not found")
-            let present: Vec<EdgeId> = live
-                .iter()
-                .copied()
-                .filter(|&e| b.edge(e).is_ok())
-                .collect();
             spline_seam_in_gap(k, b, f, &present)?
         };
         let Some(turned) = turned else {
@@ -1454,7 +1454,7 @@ fn wrapping_split(k: &Kernel, b: &mut Brep, x: EdgeId) -> Result<Option<SeamSpli
     let mut boundary = crate::topology::face::p4::edges(b, f, None, false, None)?;
     boundary.extend(crate::topology::face::p4::edges(b, g, None, false, None)?);
     boundary.retain(|&e| e != x);
-    if let Some((_, middle)) = analytic_seam_in_gap(k, b, f, &boundary, b.tolerance())? {
+    if let Some((_, middle, _)) = analytic_seam_in_gap(k, b, f, &boundary, b.tolerance())? {
         let SurfaceKind::Cone(cone) = split.was.kind() else {
             return Ok(None);
         };
@@ -1726,10 +1726,11 @@ fn no_longer_than(k: &Kernel, b: &Brep, e: EdgeId, limit: f64) -> Result<bool> {
 }
 
 /// Whether piece `piece` of the chain `edges`, one end at the seam's vertex `at`, is proved no
-/// longer than the blend reaches along it from its other end: `reach` (how far the blend
-/// reaches from its edge at a right wedge) times the factor of the chain's corner there
-/// ([`corner_reach_factor`]). A piece within that reach has the corner's blend run on past the
-/// seam, which the piece's solver does not reach (solidcraft#30374).
+/// longer than the blend reaches along it: `reach` (how far the blend reaches from its edge at
+/// a right wedge) times the larger factor ([`corner_reach_factor`]) of its two ends, the chain's
+/// corner at its other end and an edge running acutely beside it at the seam's vertex. A piece
+/// within that reach has the corner's blend run on past the seam, which the piece's solver does
+/// not reach (solidcraft#30374, solidcraft#35655).
 ///
 /// # Errors
 /// Those of the topology walks, the curve evaluation and the length enclosure.
@@ -1741,15 +1742,18 @@ fn within_corner_reach(
     edges: &[EdgeId],
     reach: f64,
 ) -> Result<bool> {
+    let ang_tol_deg = k.tolerances.ang_tol_deg;
     let (s, z) = edge::start_end_vertices(b, piece)?;
     let far = if s == Some(at) { z } else { s };
-    let factor = match far {
-        Some(far) if far != at => {
-            corner_reach_factor(k, b, piece, far, edges, k.tolerances.ang_tol_deg)?
-        }
+    let far_factor = match far {
+        Some(far) if far != at => corner_reach_factor(k, b, piece, far, edges, ang_tol_deg)?,
         _ => 1.0,
     };
-    no_longer_than(k, b, piece, reach * factor)
+    // the seam's own edge running acutely beside the piece (a revolved face's generator meeting
+    // the chain where it crosses the seam) is counted as a side edge at the far end is
+    // (solidcraft#35655)
+    let at_factor = corner_reach_factor(k, b, piece, at, edges, ang_tol_deg)?;
+    no_longer_than(k, b, piece, reach * far_factor.max(at_factor))
 }
 
 /// How far, in sizes, a blend reaches along edge `e` of the chain `edges` from its end `v`: the
@@ -1893,7 +1897,9 @@ fn ball_turned_mid_chain(
 /// The surface of face `f`, a cone or a torus, turned about its axis so that its seam
 /// is in the middle of the widest gap the chain's arcs on `f` leave about the axis
 /// ([`analytic_seam_in_gap`], the arcs as its boundary, each there and back; closed edges left
-/// out). `None` where the chain has no arc on `f` that is not closed, or its arcs leave no gap.
+/// out). `None` where the chain has no arc on `f` that is not closed, or its arcs leave no gap,
+/// or the gap they leave is no wider than twice the kernel's angle tolerance (no seam in it is
+/// off the arcs): the seam stays where it is.
 fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Result<Option<Surface>> {
     let mut arcs = Vec::new();
     for &e in edges {
@@ -1904,7 +1910,13 @@ fn turned_about_axis(k: &Kernel, b: &Brep, f: FaceId, edges: &[EdgeId]) -> Resul
     if arcs.is_empty() {
         return Ok(None);
     }
-    if let Some((turned, _)) = analytic_seam_in_gap(k, b, f, &arcs, b.tolerance())? {
+    if let Some((turned, _, width)) = analytic_seam_in_gap(k, b, f, &arcs, b.tolerance())? {
+        // arcs that go all the way round and meet end to end leave a gap of no width at a
+        // vertex they meet at (the rounding of their windows): a seam turned into it would
+        // run through that vertex, within the angle tolerance of the arcs on both sides
+        if width <= 2.0 * k.tolerances.ang_tol_deg {
+            return Ok(None);
+        }
         return Ok(Some(turned));
     }
     let Some(surface) = b.face(f)?.surface.clone() else {
