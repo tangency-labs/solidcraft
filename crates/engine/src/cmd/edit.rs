@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
+use solidcraft_doc::bom;
 use solidcraft_doc::drawing::{self, Drawing};
 use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::{Document, Feature, FeatureKind, Operation};
@@ -554,6 +555,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     // undoing it again) takes the results it has.
     let was = Snapshot {
         part: snap.part,
+        numbers: snap.numbers.clone(),
         steps: snap.steps,
         section: snap.section.as_ref().map(|_| s.section_state()),
         evaluated: if snap.part.is_none() && s.keep_step_evaluations() && solidcraft_doc::step_evaluation_bytes() > 0 {
@@ -575,7 +577,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     let explicit_refs: Vec<(&str, &str)> = explicit_renames.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let mut snap = match snap.part {
         Some(id) => Snapshot {
-            doc: drawing_from(&s.doc, &snap.doc, id, &explicit_refs),
+            doc: drawing_from(&s.doc, &snap.doc, id, &explicit_refs, &snap.numbers),
             active_sheet_sketch: snap.active_sheet_sketch.clone(),
             section: snap.section.clone(),
             ..was.clone()
@@ -653,8 +655,9 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     Ok(was)
 }
 
-/// `doc` with its drawing `id` as `step` has it.
-fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64, explicit: &[(&str, &str)]) -> Arc<Document> {
+/// `doc` with its drawing `id`, and the item numbers of the bill of materials views `numbers`, as
+/// `step` has them: those views are the ones the drawing's step renumbered.
+fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64, explicit: &[(&str, &str)], numbers: &[(u64, bom::View)]) -> Arc<Document> {
     let mut doc = doc.clone();
     if let Some(then) = step.drawing(id) {
         // Bodies renamed since the step keep their references.
@@ -662,6 +665,9 @@ fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64, explicit: &[(&str
         if !doc.drawing(id).is_some_and(|now| Arc::ptr_eq(&then, now)) {
             Arc::make_mut(&mut doc).put_drawing(then);
         }
+    }
+    if !numbers.is_empty() {
+        bom::put_back(Arc::make_mut(&mut doc), step, numbers);
     }
     doc
 }
@@ -887,8 +893,15 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
     // A name belongs to the component that holds the feature (#11258): the name another
     // component holds is free here, and the name this component holds is refused.
     let component = s.doc.feature(id).map(|f| f.component).unwrap_or(0);
-    if s.doc.features.iter().any(|f| f.name == name && f.id != id && f.component == component) {
-        return Err(bad(cmd, format!("another feature is called `{name}`")));
+    // Two sketches clash in any letter case, as when one is made (`Document::name_clash`).
+    let is_sketch = s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. }));
+    let clash = s.doc.features.iter().find(|f| {
+        f.id != id
+            && f.component == component
+            && (f.name == name || (is_sketch && matches!(f.kind, FeatureKind::Sketch { .. }) && solidcraft_doc::same_feature_name(&f.name, name)))
+    });
+    if let Some(other) = clash {
+        return Err(bad(cmd, format!("another feature is called `{}`", other.name)));
     }
     if s.doc.feature(id).is_some_and(|f| matches!(f.kind, FeatureKind::ConstructionPlane { .. })) {
         super::features::check_plane_name(name, cmd)?;
@@ -6015,6 +6028,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         doc.edgeless_bodies = s.doc.edgeless_bodies.clone();
         doc.triangle_edge_bodies = s.doc.triangle_edge_bodies.clone();
         doc.collision_shapes = s.doc.collision_shapes.clone();
+        doc.massless_bodies = s.doc.massless_bodies.clone();
     }
     s.pending_moves = trial.pending_moves;
     s.pending_move_records = trial.pending_move_records;

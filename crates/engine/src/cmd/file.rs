@@ -3514,6 +3514,18 @@ fn errored_cache_note(s: &Session) -> Option<String> {
     }
 }
 
+/// An agent's save into the system's temporary folder (#35583): the design is saved, but it is
+/// not safe there, and the agent should say so and save it in one of the user's folders.
+fn temp_folder_save_warning(temp: &std::path::Path) -> String {
+    format!(
+        "Saved in the system's temporary folder ({}), where it is not kept safe: the system may delete files there \
+         (on Windows, Storage Sense and Disk Cleanup do), and a later agent session cannot reach this server's own folder in it. \
+         Save the design in a folder of the user's to keep it: one this server was started with `--allow-path DIR`, \
+         or the folder of a design the user opened.",
+        temp.display()
+    )
+}
+
 /// A successful save can exceed the opening limit on disk or when its contents are unpacked.
 fn save_limit_warning(bytes: usize, over_expanded_limit: bool) -> Option<String> {
     let limit = solidcraft_io::limits::max_design_bytes();
@@ -3757,6 +3769,9 @@ fn write_bytes(
         }
     }
     notes.extend(s.doc.plugin_data.summary_warning());
+    if !host_save && let Some(temp) = solidcraft_io::vfs::agent_path_in_temp_dir(path) {
+        notes.insert(0, temp_folder_save_warning(&temp));
+    }
     if !notes.is_empty() {
         out.warnings.get_or_insert_with(Vec::new).extend(notes);
     }
@@ -8607,6 +8622,9 @@ Shape { geometry Box { size 2 2 2 } }",
                 assert_ne!(changed["content_sha256"], cold["content_sha256"]);
             }
         }
+        // The last miss may still be writing on its own thread (after SMLib's check of the parts);
+        // a write landing after the overwrite below would leave a good entry behind.
+        cache.wait_for_writes();
         // Corruption is disposable; every open can recompute without losing the source.
         for entry in std::fs::read_dir(&cache_dir).unwrap() {
             std::fs::write(entry.unwrap().path(), b"damaged").unwrap();
@@ -8621,6 +8639,7 @@ Shape { geometry Box { size 2 2 2 } }",
         );
         assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 0, "disabled reuse never stores an import");
         assert_eq!(open_step(&path, &json!({}), Some(&cache), solidcraft_kernel::Validation::default()).unwrap().1["import_reused"], false);
+        cache.wait_for_writes();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -8645,6 +8664,7 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(open(true), (one.clone(), json!(false)), "a folder, fresh import");
         assert_eq!(open(true), (one, json!(true)), "a folder, reused import");
         assert_eq!(open(false), (vec![], json!(true)), "no folder, reused import");
+        cache.wait_for_writes();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -8673,6 +8693,7 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(open(true), (1, true, json!(false)), "PMI, fresh import");
         assert_eq!(open(true), (1, true, json!(true)), "PMI, reused import");
         assert_eq!(open(false), (0, false, json!(true)), "no PMI, reused import");
+        cache.wait_for_writes();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -9445,6 +9466,29 @@ Shape { geometry Box { size 2 2 2 } }",
         std::fs::write(&path, bytes).unwrap();
         retime();
         opened.execute("file.save", &json!({})).expect("the original bytes are back");
+    }
+
+    /// An agent's save into the system's temporary folder (the MCP server's scratch folder is
+    /// in it) succeeds and warns that the design is not kept safe there, naming where to save it
+    /// instead (#35583). The user's own save there, with no agent's scope, has no such warning.
+    #[test]
+    fn an_agents_save_into_the_temporary_folder_warns_that_it_is_not_kept() {
+        use solidcraft_io::vfs;
+        let dir = vfs::temp_dir().join(format!("solidcraft-mcp-save-warn-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Bracket.sc").to_string_lossy().to_string();
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let warned = |r: &Value| r["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).any(|w| w.contains("temporary folder"));
+        let agent = vfs::scoped(Some(vfs::PathScope::new([dir.clone()])), || s.execute("file.save", &json!({"path": path}))).unwrap();
+        assert!(warned(&agent), "{agent}");
+        let w = agent["warnings"][0].as_str().unwrap();
+        assert!(w.contains("--allow-path") && w.contains("Storage Sense"), "{w}");
+        assert!(std::path::Path::new(&path).is_file(), "the design is saved all the same");
+        s.execute("solid.sphere", &json!({"diameter": 6})).unwrap();
+        let user = s.execute("file.save", &json!({})).unwrap();
+        assert!(!warned(&user), "{user}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A Save into a folder that refuses the write says "can't write <file>" once, keeps the
@@ -10514,6 +10558,54 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(names, ["Box1", "Fillet1", "Ghost Saved Model"], "Block matches; Ghost is brought back: {reply}");
         assert!(reply["warnings"].to_string().contains("Ghost"), "{reply}");
         assert_eq!(opened.model.state().bodies.len(), 2);
+    }
+
+    /// A pattern copy with no material of its own takes its seed's. Kept as saved on open (a
+    /// Remove feature and a base feature), it is no copy any more: it keeps the seed's material
+    /// as its own, so the part's mass does not change; Undo gives the rebuilt copy, still
+    /// inheriting.
+    #[test]
+    fn a_copy_kept_as_saved_keeps_the_material_it_inherited() {
+        let dir = tempfile::tempdir().unwrap();
+        let build = |spacing: f64| {
+            let mut s = Session::default();
+            s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 10, "height": 10, "center": [0, 0, 5], "operation": "new"}))
+                .unwrap();
+            s.execute("solid.pattern.rectangular", &json!({"bodies": ["Block"], "dir1": [1, 0, 0], "count1": 2, "spacing1": spacing})).unwrap();
+            s.execute("material.assign", &json!({"bodies": ["Block"], "material": "Steel"})).unwrap();
+            s
+        };
+        let measure = |s: &mut Session| -> (f64, Vec<(String, String)>) {
+            let m = s.execute("inspect.measure", &json!({})).unwrap();
+            let bodies = m["bodies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| (b["name"].as_str().unwrap_or_default().to_string(), b["material"].as_str().unwrap_or_default().to_string()))
+                .collect();
+            (m["total"]["mass_g"].as_f64().unwrap(), bodies)
+        };
+        let mut s = build(25.0);
+        assert!(!s.doc.materials.contains_key("Block (2)"), "the copy inherits: {:?}", s.doc.materials);
+        assert_eq!(s.doc.body_material("Block (2)"), "Steel");
+        let (mass, _) = measure(&mut s);
+        // The other build placed the copy 30 mm away: the copy differs, the seed does not.
+        let other = build(30.0);
+        let path = with_stale_model(dir.path(), "copy.sc", &s.doc, &other.model.saved(&other.doc).unwrap());
+        let mut opened = Session::default();
+        let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!(opened.doc.find_feature("Block (2) Saved Model").is_some(), "{reply}");
+        assert!(opened.doc.find_feature("Block Saved Model").is_none(), "{reply}");
+        assert_eq!(opened.doc.body_material("Block (2)"), "Steel", "{:?}", opened.doc.materials);
+        assert_eq!(opened.doc.body_material("Block"), "Steel");
+        let (kept_mass, bodies) = measure(&mut opened);
+        assert_eq!(bodies.len(), 2, "{bodies:?}");
+        assert!(bodies.iter().all(|(_, m)| m == "Steel"), "{bodies:?}");
+        assert!((kept_mass - mass).abs() < 1e-6 * mass, "{kept_mass} g kept, {mass} g as saved");
+        // Undo gives the rebuilt copy, which inherits again.
+        opened.execute("edit.undo", &json!({})).unwrap();
+        assert!(!opened.doc.materials.contains_key("Block (2)"));
+        assert_eq!(opened.doc.body_material("Block (2)"), "Steel");
     }
 
     /// Opening a design saved by another build with `read_only: true` keeps any differing saved

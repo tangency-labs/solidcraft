@@ -875,6 +875,14 @@ impl Reader {
 
     fn units_of(&mut self, rep: u64) -> Units {
         let ctx = self.reps.get(&rep).and_then(|r| r.1);
+        // A context's length unit that the file leaves out or cannot be read is said once, when
+        // the context is first read; its lengths still read as they always have.
+        if let Some(id) = ctx
+            && !self.units.contains_key(&id)
+            && let Some(why) = solidcore_step::units::length_unit_note(&self.ex, id)
+        {
+            self.note(IssueKind::File, None, 0, format!("representation context #{id}: {why}"));
+        }
         context_units(&self.ex, ctx, &mut self.units)
     }
 
