@@ -108,6 +108,19 @@ fn plain_solid_sheet_operations_explain_how_to_start_sheet_metal() {
 }
 
 #[test]
+fn refold_with_no_unfolded_sheet_says_what_folds_a_sheet_and_what_bends_an_edge() {
+    // #34334: a design that holds only a sketch has no sheet to fold back, so the refusal says
+    // what Refold is for and what bends an edge instead of reading as the bending tool.
+    let mut s = Session::default();
+    rectangle_tool(&mut s, "Base", [0.0, 0.0], [100.0, 60.0]);
+    let before = s.doc.to_json();
+    let error = s.execute("sheet.refold", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("Refold folds back a sheet that Unfold laid flat"), "{error}");
+    assert!(error.contains("to bend an edge, start a sheet with Flange"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
 fn side_edge_flanges_across_a_bend_keep_their_relief_through_rebuild_and_reopen() {
     use cad_values::Vec3;
 

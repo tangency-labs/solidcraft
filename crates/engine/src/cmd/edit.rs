@@ -1918,6 +1918,8 @@ fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
             ("components", "the imported product tree"),
             ("body_index", "the selected STEP body (choose it when importing)"),
             ("records", "the imported B-rep records (a linked design's bodies)"),
+            ("link_faces", "the names a linked design gives its bodies' faces, by body (Update Links keeps them)"),
+            ("link_threads", "the cosmetic threads carried with a linked design's bodies"),
         ],
         FeatureKind::MeshImport { .. } => &[("meshes", "the imported meshes")],
         _ => &[],
@@ -2029,7 +2031,17 @@ fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureIn
     // meshes) it does not copy.
     let light = (!heavy_fields(&f.kind).is_empty()).then(|| {
         let mut light = f.clone();
-        let emptied = empty_payloads(&mut light.kind);
+        let mut emptied = empty_payloads(&mut light.kind);
+        // A linked design's face names and threads grow with its faces: tens of thousands of
+        // names for a few bodies.
+        if matches!(f.kind, FeatureKind::Import { .. }) {
+            if !std::mem::take(&mut light.link_faces).is_empty() {
+                emptied.push("link_faces");
+            }
+            if !std::mem::take(&mut light.link_threads).is_empty() {
+                emptied.push("link_threads");
+            }
+        }
         (light, emptied)
     });
     let emptied = light.as_ref().map_or(&[][..], |(_, emptied)| emptied.as_slice());
