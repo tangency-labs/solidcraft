@@ -1220,6 +1220,31 @@ fn a_notch_cut_across_a_bend_from_the_flats_edge_folds_with_the_sheet() {
     assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
 }
 
+/// A square notch cut across a bend from the sheet's edge while it is folded — square through
+/// the plate, the bend and the flange, open past the flange's end — takes what the same notch
+/// drawn on the flat takes: the flat's outline loses the notch, open at the edge, with no new
+/// cut-out, and unfolding and folding again holds the same volume.
+#[test]
+fn a_square_notch_across_a_bend_from_the_edge_folds_with_the_flat() {
+    let f = Flanged::new();
+    let (v0, before) = f.cut(Vec::new());
+    let (want, drawn) = f.cut(vec![f.rect([45.0, 55.0], [-1.0, 100.0])]);
+    let mut s = plate();
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 20}));
+    assert!((exact_volume(&s) - v0).abs() < 1e-6 * v0, "{} vs {v0}", exact_volume(&s));
+    let (outline0, cutouts0) = flat_outline(&mut s);
+    run(&mut s, "solid.box", json!({"corner": [45, -10, -10], "length": 10, "width": 15, "height": 50, "operation": "cut"}));
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+    let (outline, cutouts) = flat_outline(&mut s);
+    assert_eq!(cutouts, cutouts0, "no new cut-out");
+    let area = |sheet: &solidcraft_doc::SurfaceSheet| sheet.regions.iter().map(|r| r.area()).sum::<f64>();
+    let lost = area(&before) - area(&drawn);
+    assert!(lost > 0.0 && (outline0 - outline - lost).abs() < 1e-6 * lost, "flat outline lost {} of {lost}", outline0 - outline);
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "after refold: {} vs {want}", exact_volume(&s));
+}
+
 /// A fold beside a flange whose bend a notch took away, cut while the sheet was unfolded, is
 /// made: its line, run on, meets the bend's line only where the notch took the bend (#17543).
 /// The sheet weighs what it does with the same notch drawn on its flat.
