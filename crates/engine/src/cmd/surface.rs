@@ -1716,6 +1716,7 @@ mod tests {
         let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
         assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
         assert_eq!(reopened.world_state().unwrap().body("Sleeve").unwrap().body.face_count(), 1, "the two old halves select the whole wall once");
+        assert!(reopened.model.result(id).unwrap().warning.is_none(), "both old halves already cover the whole wall");
         // Same stem alone is insufficient: the saved pick must still lie on the wall.
         let mut wrong = solidcraft_doc::Document::from_json(&saved).unwrap();
         let FeatureKind::SurfaceOffset { faces, .. } = &mut wrong.feature_mut(id).unwrap().kind else { panic!("offset") };
@@ -1723,6 +1724,24 @@ mod tests {
         wrong.feature_mut(id).unwrap().face_names.truncate(1);
         let refused = Session::new(wrong);
         assert!(refused.model.result(id).unwrap().error.is_some());
+    }
+
+    #[test]
+    fn offset_warns_when_one_saved_cylinder_half_becomes_the_whole_wall() {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "body_name": "Can"}));
+        run(&mut s, "surface.offset", json!({"body": "Can", "faces": [[0, 10, 10]], "distance": -3, "body_name": "Sleeve", "name": "Offset"}));
+        let id = s.doc.find_feature("Offset").unwrap().id;
+        s.doc_mut().feature_mut(id).unwrap().face_names = vec!["F1:side#1".into()];
+        let saved = s.doc.to_json();
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+        assert_eq!(reopened.world_state().unwrap().body("Sleeve").unwrap().body.face_count(), 1);
+        // Radius 10 offset inwards by 3, height 20: the full wall has area 280π.
+        assert!((area(&reopened, "Sleeve") - 280.0 * std::f64::consts::PI).abs() < 1e-5);
+        let warning = reopened.model.result(id).unwrap().warning.as_deref().unwrap();
+        assert!(warning.contains("side#1"), "{warning}");
+        assert!(warning.contains("offset now covers the whole side wall"), "{warning}");
     }
 
     #[test]

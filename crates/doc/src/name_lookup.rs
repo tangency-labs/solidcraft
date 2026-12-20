@@ -2393,12 +2393,13 @@ pub fn locate_face_on_body(st: &ModelState, body: Option<&str>, name: &str, p: V
     locate_face_on_body_with(st, body, name, p, false)
 }
 
-/// Offset may recover the whole wall of an unchanged standalone cylinder. Keep this
+/// Offset may recover the whole wall of an unchanged standalone cylinder.
+/// The boolean records whether a numbered piece was recovered as the whole wall. Keep this
 /// separate from general face lookup: removing that wall in a shell would remove
 /// material outside the old numbered piece.
-pub(crate) fn locate_offset_face_on_body(doc: &crate::Document, st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<FaceHit> {
+pub(crate) fn locate_offset_face_on_body(doc: &crate::Document, st: &ModelState, body: Option<&str>, name: &str, p: Vec3) -> Option<(FaceHit, bool)> {
     if let Some(hit) = locate_face_on_body(st, body, name, p) {
-        return Some(hit);
+        return Some((hit, false));
     }
     let mut found = None;
     for (i, b) in st.bodies.iter().enumerate().filter(|(_, b)| !b.body.is_mesh() && body.is_none_or(|owner| b.name == owner)) {
@@ -2417,7 +2418,7 @@ pub(crate) fn locate_offset_face_on_body(doc: &crate::Document, st: &ModelState,
         if found.is_some() {
             return None;
         }
-        found = Some(FaceHit { body: i, face, point, verified: true, on_point: true });
+        found = Some((FaceHit { body: i, face, point, verified: true, on_point: true }, true));
     }
     found
 }
