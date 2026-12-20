@@ -2,7 +2,7 @@
 //! (#33236): the reference saves `datum: "origin" | "x" | "y" | "z"` beside its point, which is
 //! then the origin, and `datum_frame` (a 4 x 4 matrix) when Move Features took the feature into
 //! a component placed elsewhere, so the hole keeps its place in the world. Older designs have
-//! no such reference and read as before. The last release
-//! warns about the newer format number; it reads such a reference as an edge at the origin, so a
-//! hole placed from an axis or the origin fails to place there, or follows an edge that happens
-//! to run through the origin.
+//! no such reference and read as before. The last release asks for an update instead of meeting
+//! such a design: it would read the reference as an edge at the origin, so a hole placed from an
+//! axis or the origin would fail to place there, or follow an edge that happens to run through
+//! the origin.

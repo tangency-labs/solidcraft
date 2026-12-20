@@ -4145,8 +4145,12 @@ fn keep_datum_frames(old: &FeatureKind, new: &mut FeatureKind) {
     let (FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. }) = new else {
         return;
     };
+    // A datum the edit adds takes the frame its feature's other datums have: a Move moves them
+    // all, so a later Move composes onto one frame, and the hole's place cannot depend on which
+    // reference comes first (#34880 review).
+    let any = before.iter().find_map(|b| b.datum.and(b.datum_frame));
     for r in references.iter_mut().filter(|r| r.datum.is_some() && r.datum_frame.is_none()) {
-        r.datum_frame = before.iter().find(|b| b.datum == r.datum).and_then(|b| b.datum_frame);
+        r.datum_frame = before.iter().find(|b| b.datum == r.datum).and_then(|b| b.datum_frame).or(any);
     }
 }
 
