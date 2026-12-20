@@ -348,7 +348,7 @@ pub use eval::{KeptEvaluation, STEP_EVALUATION_BYTES, StepEvaluationLedger, step
 #[doc(hidden)]
 pub use eval::{edge_flange_cut_salt, mirror_torus_salt};
 pub use eval::{feature_operation, keeps_removed_material, names_pieces_by_size};
-pub use eval::{installation_now, solved_shape};
+pub use eval::{installation_now, part_frame, solved_shape};
 pub use eval::{pattern_marker_info, pattern_marker_info_within};
 pub use eval::{pattern_member_catalogue, pattern_member_catalogue_at};
 pub use expr::Expr;

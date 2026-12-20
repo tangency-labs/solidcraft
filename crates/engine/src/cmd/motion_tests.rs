@@ -6036,6 +6036,33 @@ fn a_joint_drive_rebuilds_only_the_cables_it_moves() {
     assert!((still_at(&s) - lying).len() < 1e-9);
 }
 
+/// A slack cable whose anchors are all on the lid, with no direction to keep: the side it
+/// bows to is the solve's to pick, and it picks it in the lid's frame, so the cable turns with
+/// the lid as one piece at every angle (and is moved, not laid again, where it sat before).
+#[test]
+fn a_cable_on_one_part_turns_with_it_as_one_piece() {
+    let mut s = lid();
+    let riding = json!([
+        {"occurrence": "Lid", "point": [-30, 10, 14]},
+        {"occurrence": "Lid", "point": [0, 10, 14]},
+        {"occurrence": "Lid", "point": [20, 30, 14]}
+    ]);
+    let made = run(&mut s, "route.create", json!({"name": "Riding", "anchors": riding, "cut_length": 75, "od": 3}));
+    run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Riding cable"}));
+    let at = |s: &Session, name: &str| crate::kernel::measure(&s.model.state().body(name).unwrap().body).unwrap();
+    let cable0 = at(&s, "Riding cable");
+    for angle in [90.0_f64, 37.0, 120.0, 0.0] {
+        run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": angle}));
+        let cable = at(&s, "Riding cable");
+        // The hinge turns the lid about X through the origin, by its angle.
+        let (sin, cos) = angle.to_radians().det_sin_cos();
+        let c = cable0.centroid;
+        let turned = Vec3::new(c.x, c.y * cos - c.z * sin, c.y * sin + c.z * cos);
+        assert!((cable.centroid - turned).len() < 1e-6, "at {angle}°: {:?}, turned {turned:?}", cable.centroid);
+        assert!((cable.volume - cable0.volume).abs() < 1e-6 * cable0.volume, "at {angle}°");
+    }
+}
+
 #[test]
 fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
     let mut s = lid();

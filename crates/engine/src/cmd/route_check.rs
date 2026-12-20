@@ -14,7 +14,7 @@ use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_doc::routes::{CableRoute, RouteAnchor, RouteSection};
 use solidcraft_feature_route::shape::{
-    Hold, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, Wall, WallContact, WallError, shape, shape_with_wall,
+    Hold, Rigid3, SWEEP_ARC_TURN, Shape, ShapeAnchor, ShapeError, ShapeOptions, Wall, WallContact, WallError, shape, shape_with_wall,
 };
 use solidcraft_feature_route::{
     LaidError, RibbonLaidError, RoundedOutcome, RoundedSample, Unresolved, Unrounded, measure, rounded, tube, tube_chord_error,
@@ -424,6 +424,8 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     // A flat cable's face normals at every pose, where its anchors' parts turn them.
     let ribbon = saved.and_then(|route| route.section.map(|section| (route, section)));
     let mut sampled_normals: Vec<Vec<Option<Vec3>>> = Vec::new();
+    // The frame each pose solves its cable in: the first anchor's part, as the Cable body is.
+    let mut sampled_frames: Vec<Option<Rigid3>> = Vec::new();
     let count = saved.map_or(anchored.len(), |route| route.anchors.len());
     let (n, mut motion) = if params.current_pose {
         (1, None)
@@ -530,6 +532,11 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
                 .map(|(path, d)| d.map(|d| super::path_world(&t, path, cmd).map(|m| super::routes::turned(&m, d))).transpose())
                 .collect::<Result<Vec<_>>>()?;
             sampled_directions.push(directions);
+            let frame = match (directed.first(), at.first()) {
+                (Some((path, _)), Some(&origin)) => solidcraft_doc::part_frame(&super::path_world(&t, path, cmd)?, origin),
+                _ => None,
+            };
+            sampled_frames.push(frame);
         }
         if let Some((route, _)) = ribbon {
             let normals = route
@@ -583,6 +590,7 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             let (shape, solved) = shapes(
                 &sampled,
                 &sampled_directions,
+                &sampled_frames,
                 &flags,
                 lengths,
                 default_radius,
@@ -671,6 +679,7 @@ enum PoseSolved {
 fn shapes(
     sampled: &[Vec<Vec3>],
     directions: &[Vec<Option<Vec3>>],
+    frames: &[Option<Rigid3>],
     flags: &[(bool, bool)],
     lengths: &[f64],
     radius: Option<f64>,
@@ -698,14 +707,15 @@ fn shapes(
             .zip(flags)
             .map(|((&point, &direction), &(_, slides))| ShapeAnchor { point, hold: if slides { Hold::Sliding } else { Hold::Tied }, direction })
             .collect();
+        let options = ShapeOptions { frame: frames.get(sample).copied().flatten(), ..ShapeOptions::default() };
         let solved = match walls.get(sample).filter(|w| w.is_some()) {
-            Some(Some(wall)) => match shape_with_wall(&anchors, lengths, seed.as_ref(), wall, ShapeOptions::default()) {
+            Some(Some(wall)) => match shape_with_wall(&anchors, lengths, seed.as_ref(), wall, options) {
                 Ok(leaned) => PoseSolved::Leaned { shape: leaned.shape, contact: leaned.contact },
                 Err(WallError::Free(e)) => PoseSolved::Failed(e),
                 Err(WallError::Unsupported(why)) => PoseSolved::Refused(why),
                 Err(WallError::Unsettled { iterations, residual_mm }) => PoseSolved::Failed(ShapeError::Unsettled { iterations, residual_mm }),
             },
-            _ => match shape(&anchors, lengths, seed.as_ref(), ShapeOptions::default()) {
+            _ => match shape(&anchors, lengths, seed.as_ref(), options) {
                 Ok(shape) => PoseSolved::Leaned { shape, contact: None },
                 Err(e) => PoseSolved::Failed(e),
             },
