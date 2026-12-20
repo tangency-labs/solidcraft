@@ -2038,7 +2038,7 @@ mod tests {
             a: v(a.0, a.1),
             b: v(b.0, b.1),
         };
-        let total = |pieces: &[Seg2]| pieces.iter().map(|piece| piece.length()).sum::<f64>();
+        let total = |pieces: &[Seg2]| pieces.iter().map(Seg2::length).sum::<f64>();
         let base = line((0.0, 0.0), (10.0, 0.0));
         let tol = 1e-3;
         // Half covered: the other half is left, from 5 to 10.
