@@ -1,0 +1,1 @@
+boolean: a loop of lines and conic arcs whose orientation the cells left undecided is now certified from its chords and the arcs' control triangles, so trim orientation builds where it refused and the SMLib export writes a clockwise loop as clockwise (#34993)

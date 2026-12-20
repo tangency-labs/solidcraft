@@ -240,46 +240,19 @@ pub fn bar_shown(app: &SolveApp) -> bool {
     app.session.assembling() && app.session.active_sketch.is_none()
 }
 
-/// The options panel's heading in Assemble mode: the mode's own name and icon.
-pub(crate) fn presentation(app: &SolveApp) -> Option<crate::panel_runtime::PanelPresentation> {
-    if !bar_shown(app) {
-        return None;
-    }
-    let spec = solidcraft_engine::find_command("assemble.begin")?;
-    Some(crate::panel_runtime::PanelPresentation {
-        title: app.tr_command(spec.id, spec.label).to_owned(),
-        icon: spec.icon.into(),
-        status: None,
-        attention: false,
-        actions: Vec::new(),
-        menu_heading: None,
-    })
-}
-
-/// The snap bar: one checkbox per kind of snap a dragged part takes.
-pub(crate) fn bar(app: &mut SolveApp, ui: &mut egui::Ui) {
+/// The snap bar: one checkbox per kind of snap a dragged part takes, the rows of Assemble mode's
+/// card (`environment::show_card`).
+pub(crate) fn rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     let k = app.viewport.assemble_snap;
-    let top = ui.cursor().top();
-    // The same inset as the sketch palette's body, so the rows and checkboxes clear the panel's
-    // edges and rounded corners.
-    let clicked = crate::ui_kit::scope(ui, |ui| {
-        egui::Frame::NONE
-            .inner_margin(crate::sketch_palette::body_inset())
-            .show(ui, |ui| {
-                crate::ui_kit::section(ui, "assemble_snap", tr!("ui.assemble_snap"), true, |ui| {
-                    [
-                        crate::ui_kit::checkbox_row(ui, "assemble_snap_centres", tr!("ui.assemble_snap_centres"), k.centres),
-                        crate::ui_kit::checkbox_row(ui, "assemble_snap_middles", tr!("ui.assemble_snap_middles"), k.middles),
-                        crate::ui_kit::checkbox_row(ui, "assemble_snap_corners", tr!("ui.assemble_snap_corners"), k.corners),
-                        crate::ui_kit::checkbox_row(ui, "assemble_snap_axes", tr!("ui.assemble_snap_axes"), k.axes),
-                        crate::ui_kit::checkbox_row(ui, "assemble_snap_faces", tr!("ui.assemble_snap_faces"), k.faces),
-                    ]
-                })
-            })
-            .inner
+    let clicked = crate::ui_kit::section(ui, "assemble_snap", tr!("ui.assemble_snap"), true, |ui| {
+        [
+            crate::ui_kit::checkbox_row(ui, "assemble_snap_centres", tr!("ui.assemble_snap_centres"), k.centres),
+            crate::ui_kit::checkbox_row(ui, "assemble_snap_middles", tr!("ui.assemble_snap_middles"), k.middles),
+            crate::ui_kit::checkbox_row(ui, "assemble_snap_corners", tr!("ui.assemble_snap_corners"), k.corners),
+            crate::ui_kit::checkbox_row(ui, "assemble_snap_axes", tr!("ui.assemble_snap_axes"), k.axes),
+            crate::ui_kit::checkbox_row(ui, "assemble_snap_faces", tr!("ui.assemble_snap_faces"), k.faces),
+        ]
     });
-    // The section sizes to its own rows, not the column or a sketch's height left from before.
-    crate::panel_runtime::report_content_extent(ui, top, ui.min_rect().bottom() - top, false);
     let Some([centres, middles, corners, axes, faces]) = clicked else { return };
     let k = &mut app.viewport.assemble_snap;
     k.centres ^= centres;

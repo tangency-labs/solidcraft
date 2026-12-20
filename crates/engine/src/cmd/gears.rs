@@ -294,6 +294,8 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     let active = s.active_component;
     let c = s.execute("component.create", &json!({"name": name, "grounded": false}))?;
     let (comp, occ) = (c["component"].as_u64().unwrap_or(0), c["occurrence"].as_u64().unwrap_or(0));
+    // A component takes its name trimmed, and a blank one is numbered: the reply says what it is called.
+    let name = s.doc.components.iter().find(|x| x.id == comp).map_or(name, |x| x.name.clone());
     build(s, &g, &ext, cmd)?;
     s.doc_mut().gears.insert(comp, record(&g, &ext));
     s.execute("component.activate", &json!({"component": active}))?;

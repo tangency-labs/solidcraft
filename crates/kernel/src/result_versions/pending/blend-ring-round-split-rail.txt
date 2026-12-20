@@ -1,0 +1,1 @@
+blend: a ring round removed to resize it, whose rail its tangent face's seam split in two, joins the two arcs and is removed, where it was refused as not a ring (T-7756)
