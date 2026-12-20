@@ -275,6 +275,42 @@ fn tangent_rail_crossings(
     Ok(crossings)
 }
 
+/// The crossing nearest `near` that `on_face` accepts (the first of equals). Where it
+/// accepts none and `or_nearest` is set, the nearest of all, the crossing
+/// [`super::p4::rail_crossing_nearest`] takes: a rail-limited pair off a tangent seam
+/// then builds as it did before the face's own crossing was asked for (#14073). Where the
+/// nearest of all is accepted, both answers are that crossing.
+///
+/// # Errors
+///
+/// Those of `on_face`; cancellation.
+fn nearest_crossing_on_face(
+    k: &Kernel,
+    crossings: Vec<(f64, Point3)>,
+    near: Point3,
+    or_nearest: bool,
+    mut on_face: impl FnMut(Point3) -> Result<bool>,
+) -> Result<Option<Point3>> {
+    let mut accepted: Option<(f64, Point3)> = None;
+    let mut nearest: Option<(f64, Point3)> = None;
+    for (_, crossing) in crossings {
+        k.check_cancelled(OP_INT_FILLET)?;
+        let gap = crossing.distance(near);
+        if nearest.is_none_or(|(best, _)| gap < best) {
+            nearest = Some((gap, crossing));
+        }
+        if accepted.is_some_and(|(best, _)| best <= gap) || !on_face(crossing)? {
+            continue;
+        }
+        accepted = Some((gap, crossing));
+    }
+    Ok(match (accepted, or_nearest) {
+        (Some((_, crossing)), _) => Some(crossing),
+        (None, true) => nearest.map(|(_, crossing)| crossing),
+        (None, false) => None,
+    })
+}
+
 /// The drop of a processed end vertex onto its rail that found no point: the last
 /// attempt's error, where it returned one, kept as the cause of
 /// [`BlendFailure::RailEndNotDropped`] (rule 6, its class deciding); a drop that found no
@@ -1213,28 +1249,21 @@ impl FilletBrep {
             let Some(EntityRef::Face(face)) = self.fillet_vertex(v)?.point_class_object() else {
                 return Err(broken_link(OP_INT_FILLET, SPLIT_END_OFF_FACE));
             };
-            // an empty search: the rail may not reach the opposite fillet surface on its face
-            let mut nearest: Option<(f64, Point3)> = None;
-            let crossings = if let Some(span) = self.tangent_seam_span(k, v)? {
+            // an empty search: the rail may not reach the opposite fillet surface
+            let (crossings, or_nearest) = if let Some(span) = self.tangent_seam_span(k, v)? {
                 // Use the sections of the round cut by the face across the seam.
                 section_on_second = Some(own == g1);
                 let forward = edge::start_vertex(self.brep(), rail)? == Some(v);
-                tangent_rail_crossings(k, curve, opposite, *point, span, forward, tol)?
+                let crossings =
+                    tangent_rail_crossings(k, curve, opposite, *point, span, forward, tol)?;
+                (crossings, false)
             } else {
-                super::p4::rail_crossings(k, curve, opposite, tol)?
+                (super::p4::rail_crossings(k, curve, opposite, tol)?, true)
             };
-            for (_, crossing) in crossings {
-                k.check_cancelled(OP_INT_FILLET)?;
-                let gap = crossing.distance(*point);
-                if nearest.is_some_and(|(best, _)| best <= gap)
-                    || crate::query::face::p1::point_on_face(k, target, face, crossing, tol)?
-                        .is_none()
-                {
-                    continue;
-                }
-                nearest = Some((gap, crossing));
-            }
-            let (_, crossing) = nearest.ok_or_else(|| {
+            let crossing = nearest_crossing_on_face(k, crossings, *point, or_nearest, |q| {
+                Ok(crate::query::face::p1::point_on_face(k, target, face, q, tol)?.is_some())
+            })?
+            .ok_or_else(|| {
                 SolidError::blend(
                     OP_INT_FILLET,
                     BlendFailure::SplitEndRailMissesFillet { tolerance: tol },
@@ -4554,6 +4583,42 @@ mod tests {
 
     fn kernel() -> Kernel {
         Kernel::default()
+    }
+
+    /// #14073 review: a rail-limited pair off a tangent seam takes the crossing main took
+    /// whenever that one lies on the split end's face or no crossing does. Three crossings 1,
+    /// 2 and 3 from the old end (listed out of order): with every one on the face, or the
+    /// nearest on it, the pick is the nearest, as main's; with none on the face, the nearest
+    /// still where main's fallback is asked, none where it is not (the seam's own search);
+    /// with only the farthest on the face, that one, the face filter's own answer.
+    #[test]
+    fn a_rail_limited_end_takes_mains_crossing_unless_the_face_holds_another() {
+        let k = kernel();
+        let near = Point3::ZERO;
+        let at = |d: f64| Point3::new(d, 0.0, 0.0);
+        let crossings = || vec![(0.2, at(2.0)), (0.1, at(1.0)), (0.3, at(3.0))];
+        let pick = |or_nearest: bool, on: &[f64]| {
+            nearest_crossing_on_face(&k, crossings(), near, or_nearest, |q| Ok(on.contains(&q.x)))
+                .unwrap()
+        };
+        for or_nearest in [true, false] {
+            assert_eq!(pick(or_nearest, &[1.0, 2.0, 3.0]), Some(at(1.0)));
+            assert_eq!(pick(or_nearest, &[1.0]), Some(at(1.0)));
+            assert_eq!(pick(or_nearest, &[3.0]), Some(at(3.0)));
+            assert_eq!(pick(or_nearest, &[2.0, 3.0]), Some(at(2.0)));
+        }
+        assert_eq!(pick(true, &[]), Some(at(1.0)));
+        assert_eq!(pick(false, &[]), None);
+        assert_eq!(
+            nearest_crossing_on_face(&k, Vec::new(), near, true, |_| Ok(true)).unwrap(),
+            None
+        );
+        // a failed face test is the pick's error, not a skipped crossing
+        let e = nearest_crossing_on_face(&k, crossings(), near, true, |_| {
+            Err(SolidError::invalid_input(OP_INT_FILLET, "face test"))
+        })
+        .unwrap_err();
+        assert!(!e.is_cancelled(), "{e:?}");
     }
 
     fn fb_with_points(k: &Kernel, pts: &[Point3]) -> (FilletBrep, Vec<VertexId>) {
