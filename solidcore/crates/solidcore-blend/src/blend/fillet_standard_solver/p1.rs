@@ -4121,6 +4121,41 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn two_arc_runout_smoothing_keeps_nonmatching_weights_unchanged() {
+        use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+
+        let k = Kernel::default();
+        let section = |weights: &[f64; 5]| {
+            BSplineCurve::create_canonical(&CanonicalData {
+                dim: 3,
+                degree: 2,
+                control_points: &[
+                    Vec3::X,
+                    Vec3::X + Vec3::Y,
+                    Vec3::Y,
+                    Vec3::Y - Vec3::X,
+                    -Vec3::X,
+                ],
+                form: BSplineCurveForm::Unspecified,
+                knot_multiplicities: &[3, 2, 3],
+                knots: &[0.0, 0.5, 1.0],
+                knot_type: KnotType::Unspecified,
+                weights: Some(weights),
+                trim: None,
+            })
+            .unwrap()
+        };
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let equal_arcs = [1.0, w, 1.0, w, 1.0];
+        for other in [[1.0, w, 1.0, 0.5, 1.0], [1.0, w, 0.9, w, 1.0]] {
+            let mut sections = [section(&equal_arcs), section(&other)];
+            smooth_two_arc_sections(&k, &mut sections).unwrap();
+            assert_eq!(sections[0].canonical().unwrap().weights, equal_arcs);
+            assert_eq!(sections[1].canonical().unwrap().weights, other);
+        }
+    }
+
     /// A closed skin over a ring whose rails close C1 (the section's end legs are equal), its
     /// interior column at `v = 1/2` with its first interior point moved off by `off`: six rows,
     /// cubic in `u` on equal end spans, three columns.
