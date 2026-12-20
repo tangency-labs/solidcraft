@@ -266,6 +266,26 @@ impl<'a> Query<'a> {
         )
     }
 
+    /// Partial wall-segment answer using certified enclosures for unreadable faces.
+    #[must_use]
+    pub fn ray_known_in_segment(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        let (hits, untested) = self
+            .inner
+            .ray_known_in_segment(vec3(o), vec3(d), accept, reach);
+        (
+            hits.into_iter()
+                .map(|(s, f, q)| (s, f, record_vec3(q)))
+                .collect(),
+            untested,
+        )
+    }
+
     /// Nearest point on the body's analytic faces strictly inside the ball about `center` of
     /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it
     /// ([`k::Query::closest_in_ball_known`]).

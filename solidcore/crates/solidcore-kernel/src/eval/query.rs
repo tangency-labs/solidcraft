@@ -499,6 +499,30 @@ impl Query {
         accept: f64,
         reach: f64,
     ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        self.ray_known_with_enclosure(o, d, accept, reach, |_| None)
+    }
+
+    /// Partial ray answer for a local wall segment. Unreadable definitions are
+    /// excluded only by their certified parameter-net enclosure.
+    #[must_use]
+    pub fn ray_known_in_segment(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        self.ray_known_with_enclosure(o, d, accept, reach, |f| self.face_box(f))
+    }
+
+    fn ray_known_with_enclosure(
+        &self,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+        enclosure: impl Fn(usize) -> Option<(Vec3, Vec3)>,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
         let Some(d) = d.normalized() else {
             return (Vec::new(), None);
         };
@@ -510,9 +534,7 @@ impl Query {
         let mut untested = None;
         for (f, face) in self.record.faces.iter().enumerate() {
             let Some(surface) = face.surface.as_ref() else {
-                if self
-                    .face_box(f)
-                    .is_none_or(|(lo, hi)| ray_reaches_box(o, d, lo, hi, accept, reach))
+                if enclosure(f).is_none_or(|(lo, hi)| ray_reaches_box(o, d, lo, hi, accept, reach))
                 {
                     untested = untested.or(Some(f));
                 }
@@ -2555,16 +2577,23 @@ mod tests {
                 loops: Vec::new(),
             }],
         });
+        // An unreadable definition remains unknown to the general query, even
+        // when its net is distant. Only the segment query uses that certificate.
         assert_eq!(
             q.ray_known(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 4.),
+            (Vec::new(), Some(0))
+        );
+        assert_eq!(q.ray(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 4.), Err(0));
+        assert_eq!(
+            q.ray_known_in_segment(Vec3::new(0., 0.5, 0.), Vec3::Z, 1e-9, 4.),
             (Vec::new(), None)
         );
         assert_eq!(
-            q.ray_known(Vec3::new(10.5, 0.5, 0.), Vec3::Z, 1e-9, 4.),
+            q.ray_known_in_segment(Vec3::new(10.5, 0.5, 0.), Vec3::Z, 1e-9, 4.),
             (Vec::new(), Some(0))
         );
         assert_eq!(
-            q.ray_known(Vec3::new(10.5, 0.5, 0.), Vec3::Z, 1e-9, 0.5),
+            q.ray_known_in_segment(Vec3::new(10.5, 0.5, 0.), Vec3::Z, 1e-9, 0.5),
             (Vec::new(), None)
         );
     }
@@ -2602,7 +2631,7 @@ mod tests {
             record.faces[0].deviation = deviation;
             let q = Query::new(record);
             assert_eq!(
-                q.ray_known(Vec3::new(9.5, 0.5, 0.), Vec3::Z, 1e-9, 4.),
+                q.ray_known_in_segment(Vec3::new(9.5, 0.5, 0.), Vec3::Z, 1e-9, 4.),
                 (Vec::new(), untested),
                 "{deviation:?}"
             );
