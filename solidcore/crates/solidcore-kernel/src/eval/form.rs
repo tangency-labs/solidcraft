@@ -461,12 +461,12 @@ fn surface_on(
             Curve::Spline { knots, points } => match super::label::knot_domain(knots, points.len())
             {
                 super::label::Natural::Range(a, b) => [a, b],
-                _ => return None,
+                _ => along,
             },
             Curve::RationalSpline { knots, homogeneous } => {
                 match super::label::knot_domain(knots, homogeneous.len()) {
                     super::label::Natural::Range(a, b) => [a, b],
-                    _ => return None,
+                    _ => along,
                 }
             }
             _ => along,
