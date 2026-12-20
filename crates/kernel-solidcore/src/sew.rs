@@ -27,35 +27,19 @@ use solidcraft_geom::Ring;
 use crate::body::Body;
 use crate::{KernelError, Result, guard};
 
-/// Most control points of one Bézier chain edge.
-pub const MAX_CHAIN_POINTS: usize = 3 * 1024 + 1;
-/// Highest degree of a Bézier chain's pieces.
-pub const MAX_CHAIN_DEGREE: usize = 9;
+/// A boundary edge, a face's surface and a face to sew, and the limits of a Bézier chain edge:
+/// the interface's.
+pub use solidcraft_kernel_api::op_values::{EdgeSpec, FaceSpec, MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS, SurfSpec};
 
-/// A boundary edge.
-#[derive(Clone, Debug, PartialEq)]
-pub enum EdgeSpec {
-    Line {
-        a: Vec3,
-        b: Vec3,
-    },
-    /// A circular arc from `a` to `b` through `mid`.
-    Arc {
-        a: Vec3,
-        b: Vec3,
-        mid: Vec3,
-    },
-    /// A chain of Bézier pieces of degree `degree` (1…[`MAX_CHAIN_DEGREE`]): `degree`·n + 1
-    /// control points (n ≥ 1); the curve passes through `ctrl[0]`, `ctrl[degree]`, …
-    /// `ctrl[degree·n]`. For curves with no exact line, arc or conic form, such as a font's
-    /// outline (cubic) or a cut-out edge traced across a sheet metal bend.
-    Chain {
-        degree: usize,
-        ctrl: Arc<[Vec3]>,
-    },
+/// What sewing reads of an edge, beside kernel-api's value.
+trait EdgeReads {
+    fn ends(&self) -> (Vec3, Vec3);
+    fn start_dir(&self) -> Option<Vec3>;
+    fn mid_key(&self) -> Option<Key>;
+    fn valid(&self) -> bool;
 }
 
-impl EdgeSpec {
+impl EdgeReads for EdgeSpec {
     fn ends(&self) -> (Vec3, Vec3) {
         match self {
             EdgeSpec::Line { a, b } | EdgeSpec::Arc { a, b, .. } => (*a, *b),
@@ -79,15 +63,6 @@ impl EdgeSpec {
             }
         };
         d.normalized()
-    }
-
-    /// The same edge, run the other way.
-    pub fn reversed(&self) -> EdgeSpec {
-        match self {
-            EdgeSpec::Line { a, b } => EdgeSpec::Line { a: *b, b: *a },
-            EdgeSpec::Arc { a, b, mid } => EdgeSpec::Arc { a: *b, b: *a, mid: *mid },
-            EdgeSpec::Chain { degree, ctrl } => EdgeSpec::Chain { degree: *degree, ctrl: ctrl.iter().rev().copied().collect() },
-        }
     }
 
     /// A point telling apart edges with the same ends, whichever way they run.
@@ -124,29 +99,6 @@ impl EdgeSpec {
             }
         }
     }
-}
-
-/// A face's surface.
-#[derive(Clone, Debug, PartialEq)]
-pub enum SurfSpec {
-    /// The plane of the boundary.
-    Plane,
-    /// The surface the line `a`→`b` sweeps turning `angle` about the axis.
-    Revolved { a: Vec3, b: Vec3, axis_origin: Vec3, axis: Vec3, angle: f64 },
-    /// The surface an arc sweeps moving along `dir`.
-    Extruded { a: Vec3, b: Vec3, mid: Vec3, dir: Vec3 },
-    /// The straight lines joining equal parameters of two Bézier chains of one degree with the
-    /// same number of pieces, `a` and `b` running the same way; both chains lie on it as
-    /// boundary edges.
-    Ruled { a: EdgeSpec, b: EdgeSpec },
-}
-
-/// A face: boundary loops, surface, and a point on it with its outward normal (curved faces).
-#[derive(Clone, Debug, PartialEq)]
-pub struct FaceSpec {
-    pub loops: Vec<Vec<EdgeSpec>>,
-    pub surface: SurfSpec,
-    pub probe: Option<(Vec3, Vec3)>,
 }
 
 type Key = (i64, i64, i64);
@@ -1038,7 +990,8 @@ fn sew_impl(faces: &[FaceSpec], touching: bool, sources: Option<&[Option<crate::
             }
         }
         let made = assemble(Parts { vertices, edges, faces: out, tolerance: tol }, true)?;
-        let smlib = solidcraft_smlib::Brep::from_record(&made.brep, true).map_err(|e| crate::smlib_error("sew: SMLib", e))?;
+        let smlib = solidcraft_profile::scope("kernel", "sew.smlib_from_record", || solidcraft_smlib::Brep::from_record(&made.brep, true))
+            .map_err(|e| crate::smlib_error("sew: SMLib", e))?;
         let (body, order) = crate::native::body_from_smlib_ordered(&smlib)?;
         // The face of `faces` each face of the body was built from: record face `c` is SMLib's
         // face `c`, which the order places in the body.
@@ -1635,6 +1588,7 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
             }
         }
     }
+    let edge_forms = solidcraft_profile::span("kernel", "sew.edge_forms");
     let mut labels: Vec<(b::Curve, [f64; 2])> = Vec::with_capacity(edges.len());
     let mut forms: Vec<Option<(b::Curve, [f64; 2])>> = Vec::with_capacity(edges.len());
     for ((e, frames), given) in edges.iter().zip(&frames_of).zip(&given_on) {
@@ -1657,6 +1611,8 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
     }
     // Each face on its NURBS form: a cylinder, cone, sphere or torus over the extent its label's
     // pcurves give, then every pcurve again on the forms, exactly.
+    drop(edge_forms);
+    let face_pcurves = solidcraft_profile::span("kernel", "sew.face_pcurves");
     let mut pcs: Vec<Vec<Vec<Curve2>>> = Vec::with_capacity(nf);
     let mut domains = Vec::with_capacity(nf);
     let mut face_forms: Vec<Option<b::Surface>> = Vec::with_capacity(nf);
@@ -1669,6 +1625,7 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
                 .filter(|(_, _, given)| given.is_none())
                 .filter_map(|&(e, _, _)| {
                     let edge = edges.get(e as usize)?;
+                    let _span = solidcraft_profile::span("kernel", "sew.folded_pcurve");
                     Some((e, pcurve::folded_pcurve(&f.surface, form, &edge.curve, edge.interval)?))
                 })
                 .collect()
@@ -1702,6 +1659,7 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
         pcs.push(pc);
         face_forms.push(form);
     }
+    drop(face_pcurves);
     let users = edge_users(edges.len(), &faces)?;
     let (groups, _) = components(nf, &users);
     if groups.len() > b::MAX_SHELLS {
@@ -1720,6 +1678,7 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
     }
     // Closed shells: the volume their outward normals enclose, positive for a solid's outside.
     let flux_of = |g: &[usize], field: &dyn Fn(Vec3) -> Vec3| -> Result<f64> {
+        let _span = solidcraft_profile::span("kernel", "sew.face_flux");
         let mut sum = 0.0;
         for &f in g {
             let (Some(face), Some(pc), Some(ls), Some(dom)) = (faces.get(f), pcs.get(f), loops.get(f), domains.get(f)) else { continue };
@@ -1839,7 +1798,8 @@ pub(crate) fn assemble(parts: Parts, solid: bool) -> Result<Assembled> {
         .collect();
     let record_vertices = vertices.iter().map(|point| b::Vertex { point: *point, tolerance: tol }).collect();
     let loose = b::Brep { version: b::VERSION, tolerance: tol, regions, shells, faces: record_faces, edges: record_edges, vertices: record_vertices };
-    let part = loose.canonical().map_err(|e| KernelError::Failed(format!("sew: the record is invalid: {e}")))?;
+    let part = solidcraft_profile::scope("kernel", "sew.canonical", || loose.canonical())
+        .map_err(|e| KernelError::Failed(format!("sew: the record is invalid: {e}")))?;
     let mut face_new = vec![usize::MAX; nf];
     for (c, &f) in part.faces.iter().enumerate() {
         if let Some(slot) = face_new.get_mut(f as usize) {
@@ -2213,6 +2173,137 @@ mod tests {
         right.reverse();
         left.extend(right.into_iter().skip(1));
         EdgeSpec::Chain { degree: 5, ctrl: left.into() }
+    }
+
+    /// The cubic (4,0) (5,0) (5,3) (4,3) of [`bulged_box`] cut into `n` equal pieces (each its
+    /// blossom over its span), at height `z`: one long spline edge of `n` pieces.
+    fn bulge_pieces(n: usize, z: f64) -> EdgeSpec {
+        let b = [(4.0, 0.0), (5.0, 0.0), (5.0, 3.0), (4.0, 3.0)].map(|(x, y)| Vec3::new(x, y, z));
+        let blossom = |t: [f64; 3]| {
+            let mut w = b.to_vec();
+            for t in t {
+                w = w.windows(2).map(|p| p[0] * (1.0 - t) + p[1] * t).collect();
+            }
+            w[0]
+        };
+        let mut ctrl = vec![b[0]];
+        for i in 0..n {
+            let (s, e) = (i as f64 / n as f64, (i + 1) as f64 / n as f64);
+            ctrl.extend([blossom([s, s, e]), blossom([s, e, e]), blossom([e, e, e])]);
+        }
+        EdgeSpec::Chain { degree: 3, ctrl: ctrl.into() }
+    }
+
+    /// The helix `(r cos θ, r sin θ, 5 + 4θ/π)` for θ from 0 to π/2, as a chain of `n` degree-7
+    /// Hermite pieces matching its point and first three derivatives at each joint: an edge
+    /// folded across a sheet metal bend.
+    fn helix_pieces(n: usize, r: f64) -> EdgeSpec {
+        let k = 4.0 / std::f64::consts::PI;
+        let d = std::f64::consts::FRAC_PI_2 / n as f64;
+        let at = |t: f64| {
+            let (s, c) = (t.det_sin(), t.det_cos());
+            [
+                Vec3::new(r * c, r * s, 5.0 + k * t),
+                Vec3::new(-r * s, r * c, k) * d,
+                Vec3::new(-r * c, -r * s, 0.0) * (d * d),
+                Vec3::new(r * s, -r * c, 0.0) * (d * d * d),
+            ]
+        };
+        let mut ctrl = vec![at(0.0)[0]];
+        for i in 0..n {
+            let ([p, p1, p2, p3], [q, q1, q2, q3]) = (at(d * i as f64), at(d * (i + 1) as f64));
+            ctrl.extend([
+                p + p1 * (1.0 / 7.0),
+                p + p1 * (2.0 / 7.0) + p2 * (1.0 / 42.0),
+                p + p1 * (3.0 / 7.0) + p2 * (3.0 / 42.0) + p3 * (1.0 / 210.0),
+                q - q1 * (3.0 / 7.0) + q2 * (3.0 / 42.0) - q3 * (1.0 / 210.0),
+                q - q1 * (2.0 / 7.0) + q2 * (1.0 / 42.0),
+                q - q1 * (1.0 / 7.0),
+                q,
+            ]);
+        }
+        EdgeSpec::Chain { degree: 7, ctrl: ctrl.into() }
+    }
+
+    /// A quarter of a sheet metal bend (radii 10 and 12 about z, from θ = 0 to π/2) standing on
+    /// z = 0, its top a helicoid ruled between the helices of [`helix_pieces`] on the two
+    /// cylinders: two chains of `n` pieces folded across cylinder faces.
+    fn helical_bend(n: usize) -> Vec<FaceSpec> {
+        let (r1, r2) = (10.0, 12.0);
+        let p = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+        let (a1, a2, b1, b2) = (p(r1, 0., 0.), p(r2, 0., 0.), p(0., r1, 0.), p(0., r2, 0.));
+        let (ta1, ta2, tb1, tb2) = (p(r1, 0., 5.), p(r2, 0., 5.), p(0., r1, 7.), p(0., r2, 7.));
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let (m1, m2) = (p(r1 * h, r1 * h, 0.), p(r2 * h, r2 * h, 0.));
+        let (h1, h2) = (helix_pieces(n, r1), helix_pieces(n, r2));
+        let line = |a: Vec3, b: Vec3| EdgeSpec::Line { a, b };
+        let k = 4.0 / std::f64::consts::PI;
+        vec![
+            FaceSpec {
+                loops: vec![vec![EdgeSpec::Arc { a: a1, b: b1, mid: m1 }, line(b1, b2), EdgeSpec::Arc { a: b2, b: a2, mid: m2 }, line(a2, a1)]],
+                surface: SurfSpec::Plane,
+                probe: None,
+            },
+            FaceSpec {
+                loops: vec![vec![line(ta1, ta2), h2.clone(), line(tb2, tb1), h1.reversed()]],
+                surface: SurfSpec::Ruled { a: h1.clone(), b: h2.clone() },
+                probe: Some((p(11.0 * h, 11.0 * h, 6.0), Vec3::new(k * h, -k * h, 11.0))),
+            },
+            FaceSpec {
+                loops: vec![vec![line(a1, ta1), h1, line(tb1, b1), EdgeSpec::Arc { a: b1, b: a1, mid: m1 }]],
+                surface: SurfSpec::Extruded { a: a1, b: b1, mid: m1, dir: Vec3::Z },
+                probe: Some((p(r1 * h, r1 * h, 2.0), p(-h, -h, 0.))),
+            },
+            FaceSpec {
+                loops: vec![vec![EdgeSpec::Arc { a: a2, b: b2, mid: m2 }, line(b2, tb2), h2.reversed(), line(ta2, a2)]],
+                surface: SurfSpec::Extruded { a: a2, b: b2, mid: m2, dir: Vec3::Z },
+                probe: Some((p(r2 * h, r2 * h, 2.0), p(h, h, 0.))),
+            },
+            quad(a1, a2, ta2, ta1),
+            quad(b2, b1, tb1, tb2),
+        ]
+    }
+
+    /// The time sewing takes on long spline edges: [`bulged_box`] with its bulge in 4 to 128
+    /// pieces, and [`helical_bend`] with its helices in as many, each sewn a few times (the best
+    /// time kept), then once more with the profiler on for where the time goes. Each body's
+    /// record is written to `SEW_BENCH_DUMP` (a directory) when that is set, to compare builds;
+    /// `SEW_BENCH_ONLY=helical_bend:128` sews only that case (for `perf stat`).
+    #[test]
+    #[ignore = "timing harness for sew on long spline edges; run with --profile profiling -- --ignored --nocapture"]
+    fn bench_sew_long_spline_edges() {
+        let dump = std::env::var_os("SEW_BENCH_DUMP").map(std::path::PathBuf::from);
+        let reps: usize = std::env::var("SEW_BENCH_REPS").ok().and_then(|r| r.parse().ok()).unwrap_or(5);
+        let only = std::env::var("SEW_BENCH_ONLY").ok();
+        for n in [4, 16, 64, 128] {
+            let cases = [("bulged_box", bulged_box(bulge_pieces(n, 0.0), bulge_pieces(n, 2.0))), ("helical_bend", helical_bend(n))];
+            for (name, faces) in cases {
+                if only.as_ref().is_some_and(|o| *o != format!("{name}:{n}")) {
+                    continue;
+                }
+                let first = sew(&faces).unwrap_or_else(|e| panic!("{name} {n}: {e}"));
+                assert!(first.validity().is_empty(), "{name} {n}: {:?}", first.validity());
+                let mut best = f64::INFINITY;
+                for _ in 0..reps {
+                    let t = std::time::Instant::now();
+                    let body = sew(&faces).unwrap();
+                    best = best.min(t.elapsed().as_secs_f64() * 1e3);
+                    drop(body);
+                }
+                solidcraft_profile::reset();
+                solidcraft_profile::set_enabled(true);
+                let body = sew(&faces).unwrap();
+                solidcraft_profile::set_enabled(false);
+                let report = solidcraft_profile::report();
+                println!("SEWBENCH {name} pieces={n} faces={} best_ms={best:.3}", body.face_count());
+                println!("{}", report.table(14));
+                if let Some(dir) = &dump {
+                    std::fs::create_dir_all(dir).unwrap();
+                    let record = serde_json::to_string(&crate::brep_record(&body).unwrap()).unwrap();
+                    std::fs::write(dir.join(format!("{name}-{n}.json")), record).unwrap();
+                }
+            }
+        }
     }
 
     #[test]

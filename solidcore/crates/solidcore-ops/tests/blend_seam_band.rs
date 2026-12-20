@@ -591,6 +591,204 @@ fn round_of_a_hole_through_a_sphere_beside_its_seam_refuses_as_on_main() {
     );
 }
 
+/// What a blend takes off the plate (round a pocket) or puts on it (round a boss) along the rim
+/// of one round form at the plate's top where another, its axis `apart` from the first's, cuts
+/// the rim: at each distance to `deep` from the top, the disc the blend opens to (radius `cut`)
+/// less the form's own (radius `wall`), both without the other form's disc (radius `other`).
+fn along_cut_rim(
+    apart: f64,
+    deep: f64,
+    wall: impl Fn(f64) -> f64,
+    cut: impl Fn(f64) -> f64,
+    other: impl Fn(f64) -> f64,
+) -> f64 {
+    let shared = |r: f64, s: f64| {
+        let half = |r: f64, s: f64| {
+            let a = (apart * apart + r * r - s * s) / (2.0 * apart * r);
+            let a = a.clamp(-1.0, 1.0).acos();
+            r * r * (a - 0.5 * (2.0 * a).sin())
+        };
+        half(r, s) + half(s, r)
+    };
+    let free = |r: f64, z: f64| std::f64::consts::PI * r * r - shared(r, other(z));
+    // Simpson in t, the distance deep t^2 (a round's section starts level with the top)
+    let n = 4000;
+    let sum: f64 = (0..=n)
+        .map(|i| {
+            let t = f64::from(i) / f64::from(n);
+            let z = deep * t * t;
+            let weight = match i {
+                0 => 1.0,
+                i if i == n => 1.0,
+                i if i % 2 == 1 => 4.0,
+                _ => 2.0,
+            };
+            weight * (free(cut(z), z) - free(wall(z), z)) * 2.0 * deep * t
+        })
+        .sum();
+    sum / (3.0 * f64::from(n))
+}
+
+/// A cylinder about +Z from `base`, its seam 35 degrees from +X.
+fn upright(base: [f64; 3], radius: f64, height: f64) -> Body {
+    let b = seam_at(make_cylinder([0.0; 3], radius, height).unwrap(), 35.0);
+    b.transform(&translation(base).unwrap()).unwrap();
+    b
+}
+
+/// `kind` of `size` on the whole rim, radius `r` about (0, 0) on the top of a 60 x 60 x 20
+/// plate, of the first of `forms`, each in turn cut out of the plate or joined to it: the volume
+/// taken off (cut) or added (joined).
+fn cut_rim_blended(
+    forms: Vec<Body>,
+    op: BooleanOp,
+    kind: Blend,
+    size: f64,
+    r: f64,
+) -> Result<f64, String> {
+    let mut b = make_box([-30.0, -30.0, 0.0], [60.0, 60.0, 20.0]).unwrap();
+    for form in forms {
+        b = boolean(b, form, op).unwrap().unwrap();
+    }
+    let before = volume(&b);
+    let (k, brep) = kernel_copy(&b);
+    // the rim's pieces: the edges through its points half way between whole degrees, where no
+    // other edge ends
+    let mut rim = Vec::new();
+    for deg in 0..360 {
+        let (sin, cos) = (f64::from(deg) + 0.5).to_radians().sin_cos();
+        let q = solidcore::Vec3::new(r * cos, r * sin, 20.0);
+        for (i, &e) in brep.edge_list().iter().enumerate() {
+            let near = solidcore::query::api_queries::edge_closest_point(&k, &brep, e, q).unwrap();
+            if near.closest.distance < 1e-6 && !rim.contains(&i) {
+                rim.push(i);
+            }
+        }
+    }
+    let (after, _) = blended_counts(&b, kind, size, &rim)?;
+    Ok(match op {
+        BooleanOp::Subtract => before - after,
+        _ => after - before,
+    })
+}
+
+/// Each of `got` within 1e-3 of its volume, or a list of those that are not.
+fn all_near(got: Vec<(String, Result<f64, String>, f64)>) {
+    let failed: Vec<String> = got
+        .into_iter()
+        .filter(|(_, v, want)| !matches!(v, Ok(v) if (v - want).abs() < 1e-3))
+        .map(|(what, v, want)| format!("{what}: {v:?} for {want}"))
+        .collect();
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A ball pocket's own rim, cut by a bore just past one of the two points that split it: the
+/// piece left there is shorter than the blend reaches, and is one edge with the next
+/// (solidcraft#32241).
+#[test]
+fn a_ball_pockets_rim_cut_just_past_its_split_point_blends() {
+    all_fixes();
+    let (ball, bore) = (5.0_f64, 8.0);
+    let mut got = Vec::new();
+    for [x, y] in [
+        [10.0, 7.0],
+        [10.0, -7.0],
+        [-7.0, 10.0],
+        [-10.0, 7.0],
+        [10.0, 6.4],
+    ] {
+        // 3 wide, the chamfer's foot passes behind the bore and closes there
+        for (kind, size) in [
+            (Blend::Chamfer, 2.0),
+            (Blend::Chamfer, 3.0),
+            (Blend::Round, 2.0),
+        ] {
+            let forms = vec![
+                make_sphere([0.0, 0.0, 20.0], ball).unwrap(),
+                upright([x, y, 10.0], bore, 11.0),
+            ];
+            // a chamfer's foot lies `size` from the rim on the ball; a round touches the ball on
+            // the line of their centres
+            let turn = 2.0 * (size / (2.0 * ball)).asin();
+            let centre = ((ball + size).powi(2) - size * size).sqrt();
+            let deep = match kind {
+                Blend::Chamfer => ball * turn.sin(),
+                _ => size * ball / (ball + size),
+            };
+            let want = along_cut_rim(
+                x.hypot(y),
+                deep,
+                |z| (ball * ball - z * z).sqrt(),
+                |z| match kind {
+                    Blend::Chamfer => ball + size - (ball + size - ball * turn.cos()) * z / deep,
+                    _ => centre - (z * (2.0 * size - z)).sqrt(),
+                },
+                |_| bore,
+            );
+            let v = cut_rim_blended(forms, BooleanOp::Subtract, kind, size, ball);
+            got.push((format!("bore at {x}, {y}, {kind:?} {size}"), v, want));
+        }
+    }
+    all_near(got);
+}
+
+/// The rim of a bore or a boss cut by a smaller one, blended just past the smaller one's seam,
+/// by less than the smaller one's rim is long up to it (solidcraft#32239).
+#[test]
+fn a_rim_cut_by_a_smaller_cylinder_blends_past_its_seam() {
+    all_fixes();
+    let mut got = Vec::new();
+    for (op, kind, large, small, apart, sizes) in [
+        (
+            BooleanOp::Subtract,
+            Blend::Chamfer,
+            9.0,
+            4.0,
+            8.0,
+            [1.81, 2.0, 2.31],
+        ),
+        (
+            BooleanOp::Union,
+            Blend::Round,
+            8.0,
+            3.0,
+            6.0,
+            [0.64, 0.8, 1.0],
+        ),
+    ] {
+        for [x, y] in [[apart, 0.0], [0.0, apart], [-apart, 0.0], [0.0, -apart]] {
+            for size in sizes {
+                // this round's foot just touches the smaller boss's, and the trace of it across
+                // that boss's wall ends where they touch: refused on main too (solidcraft#33231)
+                if size == 1.0 && y < 0.0 {
+                    continue;
+                }
+                let (z, h) = match op {
+                    BooleanOp::Subtract => (10.0, 11.0),
+                    _ => (20.0, 10.0),
+                };
+                let forms = vec![
+                    upright([0.0, 0.0, z], large, h),
+                    upright([x, y, z], small, h),
+                ];
+                let want = along_cut_rim(
+                    apart,
+                    size,
+                    |_| large,
+                    |z| match kind {
+                        Blend::Chamfer => large + size - z,
+                        _ => large + size - (z * (2.0 * size - z)).sqrt(),
+                    },
+                    |_| small,
+                );
+                let v = cut_rim_blended(forms, op, kind, size, large);
+                got.push((format!("{small} at {x}, {y}, {kind:?} {size}"), v, want));
+            }
+        }
+    }
+    all_near(got);
+}
+
 /// Rotating the cut around the stock's axis changes its position relative to the seam,
 /// while leaving the volume of the cut and rounded part invariant (#24782).
 #[test]

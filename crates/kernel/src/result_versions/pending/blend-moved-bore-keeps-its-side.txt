@@ -1,1 +1,0 @@
-blend: a fillet whose run-out fill moves a cylindrical face through the local operation turns the new cylinder by whether its normals point away from its axis, as offset-moved-bore-keeps-its-side, so a saved run-out on a cylinder is rebuilt with that rule (#32076)
