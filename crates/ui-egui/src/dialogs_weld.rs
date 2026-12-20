@@ -205,6 +205,17 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                     let text = tr!(app, "ui.weld.notice.stops_at_gap", stretches = &stretches, length = &length);
                     Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.stops_at_gap", text: Some(text), action: None })
                 }
+                "stops_past_fillet_angle" => {
+                    let source = told.words.iter().find(|(n, _)| *n == "source").map(|(_, w)| w.as_str())?;
+                    let degrees = format!("{:.0}", value("degrees")?);
+                    let text = tr!(app, "ui.weld.notice.stops_past_fillet_angle", degrees = &degrees, source = source);
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.stops_past_fillet_angle", text: Some(text), action: None })
+                }
+                "stops_where_leg_leaves_face" => {
+                    let degrees = format!("{:.0}", value("degrees")?);
+                    let text = tr!(app, "ui.weld.notice.stops_where_leg_leaves_face", degrees = &degrees);
+                    Some(WeldNotice { kind: NoticeKind::Info, message: "ui.weld.notice.stops_where_leg_leaves_face", text: Some(text), action: None })
+                }
                 "hole_under_toe" => {
                     let part = told.words.iter().find(|(n, _)| *n == "part").map(|(_, w)| w.as_str())?;
                     let text = tr!(app, "ui.weld.notice.hole_under_toe", part = part);

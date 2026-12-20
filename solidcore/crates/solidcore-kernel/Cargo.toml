@@ -14,6 +14,9 @@ test-support = []
 # The profiler (`solidcore::profile`): scopes and counters recorded in `Kernel::profiler`,
 # written as JSON Lines. Off, every scope compiles to nothing. Results never depend on it.
 profile = []
+# The log of the construction paths an operation tries (`solidcore::attempts`): each try's
+# path, time and outcome. Off, every try compiles to nothing. Results never depend on it.
+attempts = []
 
 [dependencies]
 # The plain data of a failure (its kinds and responses), shared with the crates above the kernel.
