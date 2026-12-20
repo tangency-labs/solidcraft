@@ -823,13 +823,12 @@ fn a_centre_read_only_in_the_view_has_no_true_length_and_none_where_the_view_see
         Err(e) => assert!(e.to_string().contains("3D points"), "{e}"),
         Ok(reply) => assert_ne!(reply["status"].as_str(), Some("ok"), "an arbitrary depth was read as true: {reply}"),
     }
-    let (mut s, top) = {
-        let mut s = Session::default();
-        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [0, 0, 0], "body_name": "Box"}));
-        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [0, -15, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
-        drawn_from(s, NamedView::Top)
-    };
-    let e = refused(&mut s, json!({"view": ids::encode(top), "kind": {"linear": {"a": [0, 0, 0], "b": {"centre": rim}}}}));
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [0, 0, 0], "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [0, -15, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    let foot = json!({"centre": {"body": "Box", "index": round_index(&s, [0.0, 0.0, 0.0], 10.0)}});
+    let (mut s, top) = drawn_from(s, NamedView::Top);
+    let e = refused(&mut s, json!({"view": ids::encode(top), "kind": {"linear": {"a": foot, "b": {"centre": rim}}}}));
     assert!(e.contains("isn't a circle or an arc"), "{e}");
 }
 
