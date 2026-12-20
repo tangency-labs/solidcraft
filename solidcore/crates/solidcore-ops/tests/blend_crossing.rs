@@ -1663,7 +1663,15 @@ fn rounds_meeting_chamfer_of_equal_size_do_not_build_open_body() {
     all_fixes();
     let base = make_box([0.0, 0.0, 0.0], [30.0, 25.0, 15.0]).unwrap();
     let chamfer_edge = edge_at(&base, [0.0, 12.5, 0.0]);
-    blend(&base, Blend::Chamfer, &[chamfer_edge], &[2.0], &[], Corners::Filled).unwrap();
+    blend(
+        &base,
+        Blend::Chamfer,
+        &[chamfer_edge],
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
     assert!(base.check(CheckLevel::All).unwrap().is_valid());
 
     let upright = edge_at(&base, [0.0, 0.0, 8.5]);
@@ -1671,25 +1679,87 @@ fn rounds_meeting_chamfer_of_equal_size_do_not_build_open_body() {
 
     // Radius 1 fits cleanly and builds a closed valid solid.
     let small = base.copy().unwrap();
-    blend(&small, Blend::Round, &[upright, bottom], &[1.0], &[], Corners::Filled).unwrap();
+    blend(
+        &small,
+        Blend::Round,
+        &[upright, bottom],
+        &[1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
     assert_eq!(small.solid_count().unwrap(), 1);
     assert!(small.check(CheckLevel::All).unwrap().is_valid());
 
-    // Radii around and exactly equal to the 2 mm chamfer must either build a valid closed solid
-    // or refuse cleanly with `TooLarge { why: Some(RoomReason::BandsOverlap), .. }`, never
-    // producing a non-closed solid error.
-    for r in [1.9, 1.99, 2.0, 2.0 - 1e-6, 2.0 + 1e-6, 2.01, 2.1] {
+    // Either edge filleted alone at radius 2 still builds a valid closed solid.
+    for edge in [upright, bottom] {
+        let single = base.copy().unwrap();
+        blend(&single, Blend::Round, &[edge], &[2.0], &[], Corners::Filled).unwrap();
+        assert_eq!(single.solid_count().unwrap(), 1);
+        assert!(single.check(CheckLevel::All).unwrap().is_valid());
+    }
+
+    // Both edges together at radius 2.0 (equal to the 2 mm chamfer) now enter `crossing_in_turns`
+    // and build a valid closed mitred solid rather than failing with `Err(NotSolid)`.
+    // Exact analytical volume:
+    //   box - chamfer = 30*25*15 - 2*25 = 11200
+    //   straight edges (13 + 28 = 41 mm of r = 2 quarter-round) = 41 * 4 * (1 - pi/4)
+    //   corner triangle {0<=x,z<=2, x+z>=2} mitred on x=z (u = 2-x, v = 2-z, u+v <= 2,
+    //   depth = 2 - sqrt(4 - max(u,v)^2)):
+    //     2 * (int_0^1 v*(2 - sqrt(4-v^2)) dv + int_1^2 (2-v)*(2 - sqrt(4-v^2)) dv)
+    //     = 6*sqrt(3) - 4/3 - 8*pi/3
+    let exact_r2 = 11200.0
+        - 164.0 * (1.0 - std::f64::consts::FRAC_PI_4)
+        - (6.0 * det::sqrt(3.0) - 4.0 / 3.0 - 8.0 * std::f64::consts::PI / 3.0);
+    let at_two = base.copy().unwrap();
+    let made = blend(
+        &at_two,
+        Blend::Round,
+        &[upright, bottom],
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert_eq!(made.dropped, vec![false, false]);
+    assert_eq!(at_two.solid_count().unwrap(), 1);
+    assert!(at_two.check(CheckLevel::All).unwrap().is_valid());
+    let vol = at_two.volume(1e-7).unwrap();
+    assert!(
+        (vol - exact_r2).abs() < 1e-4,
+        "r=2.0 volume {vol} vs exact {exact_r2}"
+    );
+
+    // Nearby radii (including within solver tolerance on either side of 2.0) either build a
+    // valid closed solid or refuse cleanly with `BandsOverlap`, never failing with `NotSolid`.
+    for r in [1.9, 1.99, 2.0 - 1e-6, 2.0 + 1e-6, 2.01, 2.1] {
         let copy = base.copy().unwrap();
-        match blend(&copy, Blend::Round, &[upright, bottom], &[r], &[], Corners::Filled) {
+        match blend(
+            &copy,
+            Blend::Round,
+            &[upright, bottom],
+            &[r],
+            &[],
+            Corners::Filled,
+        ) {
             Ok(_) => {
-                assert_eq!(copy.solid_count().unwrap(), 1, "r={r}: expected 1 closed solid");
-                assert!(copy.check(CheckLevel::All).unwrap().is_valid(), "r={r}: built body must be valid");
+                assert_eq!(
+                    copy.solid_count().unwrap(),
+                    1,
+                    "r={r}: expected 1 closed solid"
+                );
+                assert!(
+                    copy.check(CheckLevel::All).unwrap().is_valid(),
+                    "r={r}: built body must be valid"
+                );
             }
             Err(Error::TooLarge {
                 why: Some(RoomReason::BandsOverlap),
                 ..
             }) => {}
-            other => panic!("r={r}: expected valid closed solid or BandsOverlap refusal, got {other:?}"),
+            other => {
+                panic!("r={r}: expected valid closed solid or BandsOverlap refusal, got {other:?}")
+            }
         }
     }
 }
