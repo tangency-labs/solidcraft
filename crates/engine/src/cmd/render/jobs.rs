@@ -663,6 +663,16 @@ pub(crate) fn prepare_with_metadata(
     cancel: &solidcraft_render::job::CancelToken,
     retained: Option<&solidcraft_render::job::RetainedMetadata>,
 ) -> Result<Prepared> {
+    // A stale saved binding is refused with the body's name; this adds the setup it is saved in.
+    prepare_setup(s, params, command, cancel, retained).map_err(|e| super::with_setup_name(e, params.get("setup").and_then(Value::as_str)))
+}
+fn prepare_setup(
+    s: &Session,
+    params: &Value,
+    command: &str,
+    cancel: &solidcraft_render::job::CancelToken,
+    retained: Option<&solidcraft_render::job::RetainedMetadata>,
+) -> Result<Prepared> {
     cancel.check().map_err(job_error)?;
     let normalized = normalize_saved_job(s, params, command)?;
     let saved_hdr = normalized.as_ref().and_then(|normalized| normalized.hdr.as_ref());

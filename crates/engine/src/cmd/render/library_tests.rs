@@ -525,14 +525,22 @@ fn saved_surface_rejects_changed_feature_and_hidden_target_and_can_be_removed_of
     setup.surfaces.remove(&target);
     setup.surfaces.set(binding, false).unwrap();
     let scene = crate::product_scene::extract(&s).unwrap();
-    assert!(super::super::surface_bindings::resolve(&s, &scene, &setup.surfaces, "test").is_err());
+    let error = super::super::surface_bindings::resolve(&s, &scene, &setup.surfaces, "test").err().expect("a stale binding is refused").to_string();
+    assert!(error.contains("missing or changed") && error.contains("target `Panel`"), "the refusal names the body: {error}");
     s.visibility.hidden_bodies.push("Panel".into());
-    assert!(
-        super::super::surface_bindings::resolve(&s, &crate::product_scene::extract(&s).unwrap(), &s.doc.render.setups["P"].surfaces, "test").is_err()
-    );
+    let error = super::super::surface_bindings::resolve(&s, &crate::product_scene::extract(&s).unwrap(), &s.doc.render.setups["P"].surfaces, "test")
+        .err()
+        .expect("a hidden body is refused")
+        .to_string();
+    assert!(error.contains("hidden or absent") && error.contains("target `Panel`"), "{error}");
     let previous = s.doc.clone();
-    s.execute("render.library.surface.unbind", &json!({"name":"P","target":target})).unwrap();
+    let removed = s.execute("render.library.surface.unbind", &json!({"name":"P","target":target})).unwrap();
+    assert_eq!(removed["removed"], true, "{removed}");
     assert!(s.doc.render.setups["P"].surfaces.is_empty());
+    let history = (s.revision, s.undo.len());
+    let again = s.execute("render.library.surface.unbind", &json!({"name":"P","target":target})).unwrap();
+    assert_eq!(again["removed"], false, "nothing left to remove: {again}");
+    assert_eq!((s.revision, s.undo.len()), history, "removing nothing leaves no undo step");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc, previous);
     let before = s.doc.to_json();

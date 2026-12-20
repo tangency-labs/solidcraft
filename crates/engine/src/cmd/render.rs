@@ -197,8 +197,8 @@ CommandSpec::new("render.library.surface.bind", "Save Surface Binding", crate::c
     .params("name: CPU or GPU setup; set?: setup patch; surface: same input as render.library.surface.prepare; replace?: false. Pins exact source hashes and definition/feature/occurrence identity with local-mm mapping in one undo. No paths, mesh ordinals or physical material changes."),
 CommandSpec::new("render.library.surface.unbind", "Remove Surface Binding", crate::checked!("render.library.surface.unbind", surface_bindings::unbind)).icon("appearance").doc_only()
     .contract(&surface_bindings::UNBIND_CONTRACT)
-    .output(crate::schema::output_schema_for::<crate::schema::render_bindings::SurfaceBindingSaved>)
-    .params("name: setup, target: saved definition/feature/component/occurrence_path, set?: setup patch. Removes only that explicit binding in one undo; no device or current geometry required."),
+    .output(crate::schema::output_schema_for::<crate::schema::render_bindings::SurfaceBindingRemoved>)
+    .params("name: setup, target: saved definition/feature/component/occurrence_path, set?: setup patch. Removes only that explicit binding in one undo; no device or current geometry required. Replies removed: false, with the setup unchanged, when the body had no binding."),
     CommandSpec::new("render.result.pin", "Retain Displayed Render Result", crate::checked!("render.result.pin", jobs::pin)).icon("inspect").noundo().doc_only()
         .contract(&crate::schema::TypedContract::<crate::schema::render_jobs::PinParams>::new())
         .output(crate::schema::output_schema_for::<crate::schema::render_jobs::ResultPinned>)
@@ -458,6 +458,24 @@ fn set_settings(s: &mut Session, params: &Value) -> Result<Value> {
     settings.validate().map_err(|e| bad(cmd, e.to_string()))?;
     s.doc_mut().render = Arc::new(settings);
     typed_reply(cmd, reply)
+}
+
+/// The refusal for a saved binding whose body is gone, changed or not drawn: it names the body
+/// (`kind` is `surface`, `optical` or `clear-coat`; `what` says what is wrong with it).
+fn stale_target(command: &str, kind: &str, target: &solidcraft_doc::render_surface::RenderBodyTarget, what: &str) -> crate::EngineError {
+    let path = if target.occurrence_path.is_empty() { String::new() } else { format!(" (occurrence path {:?})", target.occurrence_path) };
+    bad(command, format!("saved {kind} target `{}`{path} {what}", target.definition))
+}
+
+/// Puts the render setup's name in front of a refusal made by `stale_target`, so a design with
+/// several setups says which one holds the binding. Any other error passes through.
+pub(super) fn with_setup_name(error: crate::EngineError, setup: Option<&str>) -> crate::EngineError {
+    match (setup, error) {
+        (Some(name), crate::EngineError::BadParams { cmd, msg }) if msg.starts_with("saved ") && msg.contains(" target `") => {
+            crate::EngineError::BadParams { cmd, msg: format!("render setup `{name}`: {msg}") }
+        }
+        (_, error) => error,
+    }
 }
 
 fn patched_settings(s: &Session, name: &str, set: &Value, cmd: &str) -> Result<RenderSetup> {
