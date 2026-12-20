@@ -295,7 +295,7 @@ impl FilletSession<'_> {
                 }
                 && sharp_far_edge(k, &*self.objects.target, inputs)?;
             let onto_edge_only = sharp && closed.is_some();
-            let rollovers = if let Some(rollovers) = closed.filter(|_| !sharp) {
+            let mut rollovers = if let Some(rollovers) = closed.filter(|_| !sharp) {
                 // the section is every section only on a face beyond that is prismatic
                 // along the edge too; elsewhere the rolled rails are proved after the trace
                 // (a lone round's as on main)
@@ -349,6 +349,22 @@ impl FilletSession<'_> {
                 }
                 rails_wholly_past(k, on, solver, inputs, onto_edge_only)?
             };
+            if apart == Apart::No && rollovers.iter().all(Option::is_none) && ids.len() >= 3 {
+                if let Some(pair) = probe(crossed_contacts(
+                    k,
+                    self.objects.target,
+                    inputs,
+                    &all_inputs,
+                ))?
+                .flatten()
+                {
+                    let base = self.objects.solver_mut(id)?.base_mut();
+                    base.crossed_seams = Some(pair.map(|r| r.edge));
+                    base.rollover_proof = RolloverProof::AfterTrace;
+                    rollovers = pair.map(Some);
+                }
+            }
+
             for (rail, rollover) in rollovers.into_iter().enumerate() {
                 if let Some(rollover) = rollover {
                     self.roll_rail_over(k, id, rail, rollover)?;
@@ -1905,7 +1921,7 @@ impl SessionObjects<'_> {
         k: &Kernel,
         id: FilletSolverId,
     ) -> Result<bool> {
-        let (rolled, rolled_edges, proof, geoms, fit, edgeuses) = {
+        let (rolled, rolled_edges, proof, geoms, fit, edgeuses, crossed) = {
             let base = self.solver(id)?.base();
             (
                 base.rolled_faces,
@@ -1914,6 +1930,7 @@ impl SessionObjects<'_> {
                 base.fillet_geoms(),
                 base.approx_tol_3d,
                 base.edgeuses,
+                base.crossed_seams,
             )
         };
         if proof == RolloverProof::ClosedForm || rolled.iter().all(Option::is_none) {
@@ -1935,9 +1952,16 @@ impl SessionObjects<'_> {
                     Some(rolled) => {
                         rail_on_edge(k, &*self.target, &self.pseudo, rail, rolled.edge, fit)
                     }
-                    None => {
-                        rail_within_face(k, self.target, &self.pseudo, rail, onto, orig_face, fit)
-                    }
+                    None => rail_within_face(
+                        k,
+                        self.target,
+                        &self.pseudo,
+                        rail,
+                        onto,
+                        orig_face,
+                        crossed.and_then(|seams| seams.get(which).copied()),
+                        fit,
+                    ),
                 };
                 if probe(within)? != Some(true) {
                     return Ok(false);
@@ -2053,6 +2077,7 @@ fn rail_on_edge(
 ///
 /// # Errors
 /// Those of the lookups, the evaluations, the drop, the classification and the bounds.
+#[allow(clippy::too_many_arguments)]
 fn rail_within_face(
     k: &Kernel,
     target: &mut Brep,
@@ -2060,6 +2085,7 @@ fn rail_within_face(
     rail: EdgeId,
     face: FaceId,
     orig_face: Option<FaceId>,
+    transferred: Option<EdgeId>,
     fit: f64,
 ) -> Result<bool> {
     let Some((curve, lo, hi)) = rail_span(pseudo, rail)? else {
@@ -2127,6 +2153,7 @@ fn rail_within_face(
         rail,
         face,
         orig_face,
+        transferred,
         surface: &surface,
         face_domain: &face_domain,
         domain: &domain,
@@ -2157,6 +2184,7 @@ struct RailEndCheck<'a> {
     rail: EdgeId,
     face: FaceId,
     orig_face: Option<FaceId>,
+    transferred: Option<EdgeId>,
     surface: &'a Surface,
     face_domain: &'a Extent2d,
     domain: &'a Extent2d,
@@ -2267,11 +2295,24 @@ fn end_inset_clear_of(
             ctx.hi - delta
         };
         let q = ctx.curve.evaluate_point(k, t_in)?;
-        let lower = crate::query::distance_bound::face_distance_lower_bound(
-            k, target, other, q, bound_want,
-        )?;
-        if lower.is_nan() || lower <= clear_want {
-            continue;
+        // The old plane continues under a transferred rail. Measure
+        // clearance from its trimmed boundary, as for the interior.
+        if let Some(seam) = ctx.transferred.filter(|_| ctx.orig_face == Some(other)) {
+            let point = RailPiece {
+                h: vec![[q.x, q.y, q.z, 1.]],
+                err: 0.,
+                depth: 0,
+            };
+            if !clear_of_seam(k, target, seam, &[point], clear_want)? {
+                continue;
+            }
+        } else {
+            let lower = crate::query::distance_bound::face_distance_lower_bound(
+                k, target, other, q, bound_want,
+            )?;
+            if lower.is_nan() || lower <= clear_want {
+                continue;
+            }
         }
         if !point_on_face(
             k,
@@ -2327,7 +2368,7 @@ fn rail_clear_with_end_touches(
     ctx: &RailEndCheck<'_>,
     other: FaceId,
 ) -> Result<bool> {
-    if ctx.orig_face == Some(other) {
+    if ctx.orig_face == Some(other) && ctx.transferred.is_none() {
         return Ok(false);
     }
     let p_lo = ctx.curve.evaluate_point(k, ctx.lo)?;
@@ -2405,6 +2446,14 @@ fn rail_clear_with_end_touches(
     let Some(interior) = rail_pieces_with_kernel(Some(k), ctx.curve, lo_in, hi_in)? else {
         return Ok(false);
     };
+    if let Some(seam) = ctx.transferred.filter(|_| ctx.orig_face == Some(other)) {
+        for e in face_p4::edges(target, ctx.face, None, false, None)? {
+            if e != seam && edge::faces(target, e, None)?.contains(&other) {
+                return Ok(false);
+            }
+        }
+        return clear_of_seam(k, target, seam, &interior, ctx.gap);
+    }
     rail_clear_of(k, target, other, &interior, ctx.gap)
 }
 
@@ -2901,6 +2950,186 @@ fn coaxial_ellipse_distance_lower_bound(a: &Curve, b: &Curve) -> Option<f64> {
         + rounding;
     let lower = ideal - slack;
     lower.is_finite().then_some(lower.max(0.0))
+}
+
+/// At a short straight link the two planar contacts may reach their respective
+/// smooth seams in reverse order. Between these stations both contacts lie
+/// on the neighbouring supports. The trace still has to pass the rail checks.
+fn crossed_contacts(
+    k: &Kernel,
+    b: &mut Brep,
+    link: &Inputs,
+    picks: &[Option<Inputs>],
+) -> Result<Option<[Rollover; 2]>> {
+    let radius = link.offsets[0].abs();
+    if link.chamfer
+        || !radius.is_finite()
+        || radius != link.offsets[1].abs()
+        || radius <= b.tolerance()
+    {
+        return Ok(None);
+    }
+    let (Some(a), Some(z)) = (
+        edge::start_vertex(b, link.edge)?,
+        edge::end_vertex(b, link.edge)?,
+    ) else {
+        return Ok(None);
+    };
+    let Some(section) = crate::blend::fillet_tangent_rollover::planar_section(
+        k,
+        b,
+        link.edge,
+        link.faces,
+        link.offsets,
+    )?
+    else {
+        return Ok(None);
+    };
+    let mut plan = [None, None];
+    let mut stations = [0.; 2];
+    for (station, v) in stations.iter_mut().zip([a, z]) {
+        let incident = crate::topology::vertex::edges(b, v, None)?;
+        if incident.len() != 3 {
+            return Ok(None);
+        }
+        let mut neighbors = picks
+            .iter()
+            .flatten()
+            .filter(|p| p.edge != link.edge && incident.contains(&p.edge));
+        let Some(next) = neighbors.next() else {
+            return Ok(None);
+        };
+        if neighbors.next().is_some()
+            || next.chamfer
+            || next.offsets.iter().any(|x| x.abs() != radius)
+        {
+            return Ok(None);
+        }
+        let Some(seam) = incident
+            .into_iter()
+            .find(|&e| e != next.edge && e != link.edge)
+        else {
+            return Ok(None);
+        };
+        let rail = match link.faces.map(|face| next.faces.contains(&face)) {
+            [false, true] => 0,
+            [true, false] => 1,
+            _ => return Ok(None),
+        };
+        let (Some(slot), Some(&offset)) = (plan.get_mut(rail), link.offsets.get(rail)) else {
+            return Ok(None);
+        };
+        if slot.is_some() {
+            return Ok(None);
+        }
+        let Some(face) = next.faces.iter().copied().find(|f| !link.faces.contains(f)) else {
+            return Ok(None);
+        };
+        let Some((true, opposite_normals)) =
+            probe(test_manifold_tangent_rollover(k, b, seam, link.tangency))?
+        else {
+            return Ok(None);
+        };
+
+        let Some(contact) = section.contact(rail, offset) else {
+            return Ok(None);
+        };
+        let Ok(dir) = (contact - section.m).unitize() else {
+            return Ok(None);
+        };
+        let Some(curve) = edge::curve(b, seam)? else {
+            return Ok(None);
+        };
+        // On a straight seam the transverse displacement is affine in
+        // distance. Intersect its trimmed chord with the contact line.
+        if curve.is_line(k, LINE_SAMPLES, CURVE_TOL)?.is_none() {
+            return Ok(None);
+        }
+        let iv = edge::interval(b, seam)?;
+        let start = curve.evaluate_point(k, iv.min())?;
+        let end = curve.evaluate_point(k, iv.max())?;
+        let u = (start - contact).dot(dir);
+        let w = (end - contact).dot(dir);
+        if !(u.min(w) < -b.tolerance() && u.max(w) > b.tolerance()) {
+            return Ok(None);
+        }
+        let point = start + (end - start) * (u / (u - w));
+        *station = (point - section.m).dot(section.d);
+
+        let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
+            return Ok(None);
+        };
+        let signed = if opposite_normals { -offset } else { offset };
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let drop =
+            surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
+        if !drop.success || !offset_proved_regular(k, b, face, signed, drop.result_uv)? {
+            return Ok(None);
+        }
+        *slot = Some(Rollover {
+            edge: seam,
+            face,
+            opposite_normals,
+            prismatic_beyond: false,
+            onto_edge: false,
+        });
+    }
+    let [Some(left), Some(right)] = plan else {
+        return Ok(None);
+    };
+    let along = (section.ends[1] - section.ends[0]).dot(section.d).signum();
+    if left.face != right.face && (stations[0] - stations[1]) * along > b.tolerance() {
+        return Ok(Some([left, right]));
+    }
+    Ok(None)
+}
+
+/// Bound the distance to the actual trim, since the unbounded tangent
+/// support stays within the fit zone long after the rail leaves the seam.
+fn clear_of_seam(
+    k: &Kernel,
+    b: &Brep,
+    seam: EdgeId,
+    interior: &[RailPiece],
+    gap: f64,
+) -> Result<bool> {
+    let Some(curve) = edge::curve(b, seam)? else {
+        return Ok(false);
+    };
+    let iv = edge::interval(b, seam)?;
+    let Some(trim) = rail_pieces_with_kernel(Some(k), curve, iv.min(), iv.max())? else {
+        return Ok(false);
+    };
+    if interior.is_empty() || trim.is_empty() {
+        return Ok(false);
+    }
+    let mut budget = RAIL_PIECES;
+    for a in interior {
+        for c in &trim {
+            let mut stack = vec![(a.clone(), c.clone())];
+            while let Some((p, q)) = stack.pop() {
+                k.check_cancelled(OP)?;
+                if budget == 0 {
+                    return Ok(false);
+                }
+                budget -= 1;
+                let (Some((x, r)), Some((y, s))) = (p.ball(), q.ball()) else {
+                    return Ok(false);
+                };
+                if x.distance(y) * (1. - crate::nurbs::math::gamma(16)) > r + s + gap {
+                    continue;
+                }
+                if p.depth >= RAIL_DEPTH || q.depth >= RAIL_DEPTH {
+                    return Ok(false);
+                }
+                let (big, small) = if r > s { (p, q) } else { (q, p) };
+                let (left, right) = big.halves();
+                stack.push((left, small.clone()));
+                stack.push((right, small));
+            }
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]

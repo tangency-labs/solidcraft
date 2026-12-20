@@ -2338,6 +2338,29 @@ impl FilletBrep {
         surface_backend: FaceSurfaceBackend,
     ) -> Result<()> {
         // check state - must have a FilletSurface
+        // A trace between crossed seams can continue around the other side
+        // of the supports. Cap at the common trimmed rail span, never at
+        // the far end of that continuation.
+        if let Some(id) = self.geom(g)?.fillet_solver() {
+            if resolve(id, OP_FACE)?.crossed_seams.is_some() {
+                let mut span = self
+                    .geom(g)?
+                    .fillet_surface(None)?
+                    .ok_or_else(|| SolidError::blend_solver(OP_FACE, no_surface(g)))?
+                    .natural_uv_domain_with_nurb(k)?
+                    .u_interval();
+                for rail in self.geom(g)?.rails.into_iter().flatten() {
+                    let curve = self
+                        .brep()
+                        .edge(rail)?
+                        .curve
+                        .as_ref()
+                        .ok_or_else(|| edge_without_curve(OP_FACE, rail))?;
+                    span = span.intersect(&curve.natural_interval())?;
+                }
+                self.trim_geom(k, g, &mut span)?;
+            }
+        }
         let uv_domain = self
             .geom(g)?
             .fillet_surface(None)?

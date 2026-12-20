@@ -1,0 +1,1 @@
+blend: follow both contacts of a constant round when tangent seams reverse order across a straight link
