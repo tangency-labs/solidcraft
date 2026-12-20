@@ -1581,7 +1581,7 @@ impl Net {
         // at an extremum where `normal · tangent == 0`, such as `t = 0` on a circle aligned
         // with the plane normal) as well as fallback seeds with nonzero derivative for
         // crossings on an open row's continuation past its ends.
-        let mut samples: Vec<(f64, f64, bool)> = Vec::with_capacity(GUESS_GRID as usize + 1);
+        let mut samples: Vec<(f64, f64, bool)> = Vec::new();
         for i in 0..=GUESS_GRID {
             let t = r0 + (r1 - r0) * f64::from(i) / f64::from(GUESS_GRID);
             if let Some((x, su, sv)) = numbers(t)? {
