@@ -357,7 +357,7 @@ impl JsonSchema for ArmParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "A line of an angle: an edge (a point on it [x, y, z], or {point} or {body, index}, with path?; also as {edge: an edge}), straight or round and seen edge-on; or {axis: a cylinder or cone face, with path?}, the face's axis, on a view that doesn't look along it; or {outline: {face, side}} or {outline: {face, toward}} for one outline line of a cylinder's or a cone's face (side: left or right of the line read toward the view's right, or up for an upright one; or toward: the way the line faces on the model, a direction [x, y, z] in the body's own frame).",
+            "description": "A line of an angle: an edge (a point on it [x, y, z], or {point} or {body, index}, with path?; also as {edge: an edge}), straight or round and seen edge-on; or {axis: a cylinder or cone face, with path?}, the face's axis, on a view that doesn't look along it; or {outline: {face, side}} or {outline: {face, toward}} for one outline line of a cylinder's or a cone's face (side: left or right of the line read toward the view's right, or up for an upright one; or toward: the way the line faces on the model, a direction [x, y, z] in the body's own frame, across the surface's axis).",
             "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
         })
     }

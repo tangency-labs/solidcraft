@@ -951,8 +951,8 @@ impl Document {
     /// the line faces on the body (a unit vector in the body's own frame) and the direction of the
     /// surface's axis there, which a later read compares. `facing` says which of the face's two
     /// lines on the view through `basis`: a plain side is turned into that way, a way is kept (made a
-    /// unit vector). A face on no cylinder or cone, or a way that is zero, too small or not finite,
-    /// is refused.
+    /// unit vector). A face on no cylinder or cone, a way that is zero, too small or not finite, or one along the surface's
+    /// axis, is refused.
     pub fn outline_of_face(&self, model: &Model, face: ModelFace, facing: &OutlineFacing, basis: &Plane) -> Result<ModelOutline> {
         if !matches!(self.face_round(model, &face), Some(RoundFace::Cylinder | RoundFace::Cone)) {
             return Err(DocError::Invalid(format!(
@@ -976,8 +976,7 @@ impl Document {
                     UnitVec3::new(*way).map(|way| *way).ok_or_else(|| DocError::Invalid("an outline's `toward` can't be made a direction".into()))?;
                 let axis = Lookup::new(self, model).surface_axis(&face).map_err(as_error)?;
                 // A way along the surface's axis faces no side of it: both lines lean the same, so none is meant.
-                let across = Vec3::new(toward.x, toward.y, toward.z) - axis * Vec3::new(toward.x, toward.y, toward.z).dot(axis);
-                if across.len() <= OUTLINE_TIE {
+                if !cad_geom::cylinder::faces_a_side(toward, axis, OUTLINE_TIE) {
                     return Err(DocError::Invalid(
                         "an outline's `toward` runs along the surface's axis, so it faces neither of its two lines: give a way across the axis"
                             .into(),

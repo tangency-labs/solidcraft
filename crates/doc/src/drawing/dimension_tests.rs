@@ -303,6 +303,7 @@ fn an_outline_as_a_point_is_refused_when_the_file_is_read() {
     for end in ["a", "b"] {
         let why = refused(&d, |v| dim(v, &linear_id)["kind"]["linear"][end] = outline.clone());
         assert_ne!(why, "read", "an outline is no point (end {end})");
+        assert!(why.contains("untagged enum ModelPoint"), "{why}");
     }
 }
 

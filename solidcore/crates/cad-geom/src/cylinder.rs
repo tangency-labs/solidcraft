@@ -191,6 +191,13 @@ pub fn outward_way(ray: Vec3, axis: Vec3) -> Option<Vec3> {
     (ray - axis * ray.dot(axis)).normalized()
 }
 
+/// Whether `toward` faces a side of the unit `axis`: its part square to the axis, as a share of its
+/// length, is longer than `tie`. False when `toward` is no direction.
+#[must_use]
+pub fn faces_a_side(toward: Vec3, axis: Vec3, tie: f64) -> bool {
+    toward.normalized().is_some_and(|t| (t - axis * t.dot(axis)).len() > tie)
+}
+
 /// Which of the two outline lines of a cylinder or a cone, facing the unit-or-not `ways` (outward from
 /// the axis, square to it), the direction `toward` means: the line facing nearer it. `Tie` when the
 /// two face as near as `tie` in their leans (cosines) toward it. `None` when `toward` is no direction.
@@ -409,6 +416,18 @@ mod tests {
         let z = V(0.0, 0.0, 1.0);
         assert_eq!(outward_way(V(2.0, 0.0, 2.0), z), Some(V(1.0, 0.0, 0.0)));
         assert_eq!(outward_way(V(0.0, 0.0, 3.0), z), None);
+    }
+
+    /// A direction along the axis faces no side; one across it, or leaning off it by more than the tie, does.
+    #[test]
+    fn a_direction_along_the_axis_faces_no_side() {
+        let z = V(0.0, 0.0, 1.0);
+        assert!(!faces_a_side(V(0.0, 0.0, 5.0), z, 1e-6));
+        assert!(!faces_a_side(V(0.0, 0.0, -1.0), z, 1e-6));
+        assert!(!faces_a_side(V(1e-9, 0.0, 1.0), z, 1e-6));
+        assert!(!faces_a_side(V(0.0, 0.0, 0.0), z, 1e-6));
+        assert!(faces_a_side(V(1.0, 0.0, 0.0), z, 1e-6));
+        assert!(faces_a_side(V(1.0, 0.0, 1.0), z, 1e-6));
     }
 
     /// Lines facing +X and -X: a direction near +X means the first, near -X the second, square to both is a tie.
