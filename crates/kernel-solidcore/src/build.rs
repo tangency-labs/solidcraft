@@ -17,7 +17,7 @@ use crate::sweep_path::RailFit;
 use crate::{KernelError, Result};
 
 pub(crate) const MAX_SEGS: usize = 20_000;
-pub use solidcraft_kernel_api::op_values::BUILD_PARAMETER_LIMIT;
+pub use solidcraft_kernel_api::op_values::{BUILD_PARAMETER_LIMIT, SEAM_ANGLE};
 
 pub(crate) fn build_parameter_in_range(x: f64) -> bool {
     x.is_finite() && x.abs() < BUILD_PARAMETER_LIMIT
@@ -528,9 +528,6 @@ pub fn wedge(corner: Vec3, size: Vec3, top_x: [f64; 2], top_z: [f64; 2]) -> Resu
         Body::from_record(record)
     })
 }
-
-/// Where primitives start their circles (radians from the frame's x axis).
-pub(crate) const SEAM_ANGLE: f64 = 0.6131;
 
 /// Cylinder with base centre `base`, axis direction `axis`, radius and height.
 pub fn cylinder(base: Vec3, axis: Vec3, radius: f64, height: f64) -> Result<Body> {
