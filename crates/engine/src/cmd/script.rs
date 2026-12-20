@@ -46,7 +46,9 @@ pub static COMMANDS: &[CommandSpec] = &[
          the export cannot express; a motion link on a joint the design does not keep; a gear, rack-and-pinion, screw or cam \
          coupling; a standard part whose builder output was changed or cannot be rebuilt from its library entry, or whose rebuilt \
          features would not keep their ids; a linked design whose import feature is suppressed, missing or changed, or would not keep its id; a reference to an item the \
-         design does not have",
+         design does not have. Also listed in omitted, having no step: drawings, notes, model annotations, welds, \
+         named selections, spur gear settings, collision shapes, edge display of bodies, construction plane sizes, \
+         the design's Front and Top, plugin data, render settings",
     ),
 ];
 
@@ -473,6 +475,18 @@ fn timeline_steps(
         (doc.timeline_groups.is_empty(), "timeline folders"),
         (!doc.user_parameter_groups.groups().iter().any(|g| !required_ns.contains(&g.id)), "user parameter groups"),
         (doc.visibility.is_empty(), "hidden items and display opacity"),
+        (doc.drawings.is_empty(), "drawings"),
+        (doc.notes.is_empty(), "notes (note.add)"),
+        (doc.annotations.is_empty(), "model annotations"),
+        (doc.welds.is_empty() && doc.weld_execution_class.is_none(), "welds"),
+        (doc.named_selections.is_empty(), "named selections"),
+        (doc.gears.is_empty(), "spur gear settings (gear.edit)"),
+        (doc.collision_shapes.is_empty(), "collision shapes"),
+        (doc.edgeless_bodies.is_empty() && doc.triangle_edge_bodies.is_empty(), "edge display of bodies (body.edge_lines, body.triangle_edges)"),
+        (doc.plane_extents.is_empty(), "construction plane sizes"),
+        (doc.view_frame.is_none(), "the design's Front and Top"),
+        (doc.plugin_data.is_empty(), "plugin data"),
+        (doc.render.is_empty(), "render settings"),
     ] {
         if !empty {
             omitted.push(what.to_string());

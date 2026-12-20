@@ -108,6 +108,19 @@ fn plain_solid_sheet_operations_explain_how_to_start_sheet_metal() {
 }
 
 #[test]
+fn refold_with_no_unfolded_sheet_says_what_folds_a_sheet_and_what_bends_an_edge() {
+    // #34334: a design that holds only a sketch has no sheet to fold back, so the refusal says
+    // what Refold is for and what bends an edge instead of reading as the bending tool.
+    let mut s = Session::default();
+    rectangle_tool(&mut s, "Base", [0.0, 0.0], [100.0, 60.0]);
+    let before = s.doc.to_json();
+    let error = s.execute("sheet.refold", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("Refold folds back a sheet that Unfold laid flat"), "{error}");
+    assert!(error.contains("to bend an edge, start a sheet with Flange"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
 fn side_edge_flanges_across_a_bend_keep_their_relief_through_rebuild_and_reopen() {
     use cad_values::Vec3;
 
@@ -11353,6 +11366,105 @@ fn a_modelled_thread_in_a_sheet_hole_is_refused_but_a_cosmetic_one_is_not() {
     }
     let error = s.execute("sheet.flange", &json!({"edges": [[50, 0, 2.5]], "height": 20})).unwrap_err().to_string();
     assert!(error.contains("would lose what Thread2 changed"), "{error}");
+}
+
+/// #34081: an extrude suppressed while a cut is added to the sheet would be lost by that cut
+/// when it comes back (the cut rebuilds the body from its sheet). Unsuppressing it is refused,
+/// as adding the cut with it active is, and the design stays as it was.
+#[test]
+fn unsuppressing_a_pad_that_a_later_sheet_cut_would_lose_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Sketch1"}));
+    run(&mut s, "sheet.flange", json!({"edges": [[100, 30, 2.5]], "height": "20 mm"}));
+    let flanged = volume(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 2.5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 10], "p1": [20, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch2", "distance": 5, "operation": "join"}));
+    assert!((volume(&mut s) - (flanged + 500.0)).abs() < 1e-6, "the pad is 10 x 10 x 5");
+    run(&mut s, "timeline.suppress", json!({"feature": "Extrude1", "suppressed": true}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 2.5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(&mut s, "sketch.circle.center", json!({"center": [50, 30], "radius": 5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Sketch3", "distance": -5, "operation": "cut"}));
+    let cut = volume(&mut s);
+    assert!(cut < flanged, "the hole is cut");
+
+    let error = s.execute("timeline.suppress", &json!({"feature": "Extrude1", "suppressed": false})).unwrap_err().to_string();
+    assert!(error.contains("would lose what Extrude1 changed"), "{error}");
+    assert!(s.doc.features.iter().any(|f| f.name == "Extrude1" && f.suppressed), "Extrude1 stays suppressed");
+    assert!((volume(&mut s) - cut).abs() < 1e-6, "the body is as it was");
+}
+
+/// A flanged 100 x 60 sheet with a joined 10 x 10 pad named `first` at (10, 10) and one named
+/// `second` at (70, 10), both then suppressed, and a flange on the front edge after them.
+fn sheet_with_two_suppressed_pads_and_a_later_flange(s: &mut Session, first: &str, second: &str) {
+    run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}}));
+    run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "sheet.flange", json!({"sketch": "Sketch1"}));
+    for (name, x) in [(first, 10.0), (second, 70.0)] {
+        run(s, "sketch.create", json!({"plane": {"origin": [0, 0, 2.5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": format!("{name} sketch")}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [x, 10], "p1": [x + 10.0, 20]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"sketch": format!("{name} sketch"), "distance": 5, "operation": "join", "name": name}));
+        run(s, "timeline.suppress", json!({"feature": name, "suppressed": true}));
+    }
+    run(s, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": "20 mm"}));
+}
+
+/// #34081: with the timeline rolled back to before the later sheet feature, unsuppressing a pad
+/// that feature would lose is refused all the same, and the marker stays where it was.
+#[test]
+fn unsuppressing_a_pad_a_later_sheet_feature_would_lose_is_refused_with_the_timeline_rolled_back() {
+    let mut s = Session::default();
+    sheet_with_two_suppressed_pads_and_a_later_flange(&mut s, "Pad A", "Pad B");
+    let before_flange = s.doc.features.len() - 1;
+    run(&mut s, "timeline.rollback", json!({"position": before_flange}));
+    let marker = s.doc.marker;
+    assert!(marker.is_some(), "the timeline is rolled back");
+    let error = s.execute("timeline.suppress", &json!({"feature": "Pad A", "suppressed": false})).unwrap_err().to_string();
+    assert!(error.contains("would lose what Pad A changed"), "{error}");
+    assert!(s.doc.features.iter().any(|f| f.name == "Pad A" && f.suppressed), "Pad A stays suppressed");
+    assert_eq!(s.doc.marker, marker, "the marker stays");
+}
+
+/// #34081: a design that already loses one pad (an older one) still refuses a second pad that the
+/// same later feature would lose, naming the second.
+#[test]
+fn unsuppressing_a_second_pad_a_later_sheet_feature_would_lose_is_refused() {
+    let mut s = Session::default();
+    sheet_with_two_suppressed_pads_and_a_later_flange(&mut s, "Pad A", "Pad B");
+    // An older design: its first pad is active, and lost by the flange.
+    if let Some(f) = s.doc_mut().features.iter_mut().find(|f| f.name == "Pad A") {
+        f.suppressed = false;
+    }
+    s.refresh();
+    let error = s.execute("timeline.suppress", &json!({"feature": "Pad B", "suppressed": false})).unwrap_err().to_string();
+    assert!(error.contains("would lose what Pad B changed"), "{error}");
+    assert!(s.doc.features.iter().any(|f| f.name == "Pad B" && f.suppressed), "Pad B stays suppressed");
+}
+
+/// A feature whose name is part of another's warning is not the one lost: a safe feature named `A`
+/// comes back although an older design loses a pad named `B what A`.
+#[test]
+fn unsuppressing_a_feature_named_in_another_features_warning_is_not_refused() {
+    let mut s = Session::default();
+    sheet_with_two_suppressed_pads_and_a_later_flange(&mut s, "B what A", "Pad B");
+    if let Some(f) = s.doc_mut().features.iter_mut().find(|f| f.name == "B what A") {
+        f.suppressed = false;
+    }
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 40], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Apart"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Apart", "distance": 5, "operation": "new_body", "name": "A"}));
+    run(&mut s, "timeline.suppress", json!({"feature": "A", "suppressed": true}));
+    s.refresh();
+    run(&mut s, "timeline.suppress", json!({"feature": "A", "suppressed": false}));
+    assert!(s.doc.features.iter().any(|f| f.name == "A" && !f.suppressed), "A is back");
 }
 
 /// #18292: a pad extruded onto a sheet and joined to it would be lost by a later flange, which

@@ -1748,6 +1748,8 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
     s.declare_overlaps(declared);
     let reply = InterferenceResult {
         count: hits.len(),
+        total_volume_mm3: None,
+        omitted: None,
         thread_engagements,
         thread_hand_mismatches,
         interferences: hits,
