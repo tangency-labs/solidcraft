@@ -213,13 +213,14 @@ impl Document {
             reads.push(owner.map(|j| self.joint_value_reads(j, p.index)).unwrap_or_default());
         }
         let ids: BTreeMap<&str, usize> = names.iter().enumerate().map(|(i, n)| (n.as_str(), i)).collect();
-        let places: Vec<Vec<usize>> = reads
-            .iter()
-            .enumerate()
-            .map(|(i, r)| {
-                if ids.get(names[i].as_str()) == Some(&i) { r.iter().filter_map(|n| ids.get(n.as_str()).copied()).collect() } else { Vec::new() }
-            })
-            .collect();
+        let places: Vec<Vec<usize>> =
+            reads
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    if ids.get(names[i].as_str()) == Some(&i) { r.iter().filter_map(|n| ids.get(n.as_str()).copied()).collect() } else { Vec::new() }
+                })
+                .collect();
         let bad = crate::params::cycles_among(names.iter().map(String::as_str), &ids, places);
         let start = named.iter().find(|p| bad.contains(&p.name))?;
         // The shortest way back to the value, for the message.

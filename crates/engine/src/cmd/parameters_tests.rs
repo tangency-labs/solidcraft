@@ -2690,7 +2690,11 @@ fn joint_value_design(reads: Option<&str>) -> Session {
     let base = s.doc.find_component("Base").and_then(|c| s.doc.occurrence_of(c)).map_or(0, |o| o.id);
     run(&mut s, "occurrence.ground", json!({"occurrence": base, "grounded": true}));
     let at = |o: &str| json!({"occurrence": o, "point": [0, 0, 0], "z": [1, 0, 0]});
-    run(&mut s, "joint.create", json!({"type": "slider", "a": at("Base"), "b": at("Carriage"), "flip": true, "name": "Slider Joint1", "values": [3]}));
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "slider", "a": at("Base"), "b": at("Carriage"), "flip": true, "name": "Slider Joint1", "values": [3]}),
+    );
     run(&mut s, "parameters.name_joint_value", json!({"joint": "Slider Joint1", "name": "x"}));
     if let Some(h) = reads {
         run(&mut s, "component.activate", json!({"component": "root"}));
@@ -2704,7 +2708,11 @@ fn joint_value_param_list_row_has_its_source_feature_and_input() {
     let mut s = joint_value_design(None);
     let l = run(&mut s, "parameters.list", json!({}));
     let r = row(&l, "x");
-    assert_eq!((&r["source"], &r["read_only"], &r["feature"], &r["input"]), (&json!("joint"), &json!(true), &json!("Slider Joint1"), &json!("distance")), "{r}");
+    assert_eq!(
+        (&r["source"], &r["read_only"], &r["feature"], &r["input"]),
+        (&json!("joint"), &json!(true), &json!("Slider Joint1"), &json!("distance")),
+        "{r}"
+    );
     assert!((r["value"].as_f64().unwrap_or(f64::NAN) - 3.0).abs() < 1e-9, "{r}");
     let only = run(&mut s, "parameters.list", json!({"filter": "joint"}));
     assert_eq!(only["parameters"].as_array().map(Vec::len), Some(1), "{only}");

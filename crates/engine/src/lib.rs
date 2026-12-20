@@ -4534,8 +4534,11 @@ impl Session {
                 let (a, b) = (was.get(&j.id), now.get(&j.id));
                 a.zip(b).is_some_and(|(a, b)| {
                     a.iter().zip(b).enumerate().any(|(i, (x, y))| {
-                        let tolerance =
-                            if j.kind.is_angle(i) { solidcraft_doc::joints::SOLVED_PLACEMENT_RAD } else { solidcraft_doc::joints::SOLVED_PLACEMENT_MM };
+                        let tolerance = if j.kind.is_angle(i) {
+                            solidcraft_doc::joints::SOLVED_PLACEMENT_RAD
+                        } else {
+                            solidcraft_doc::joints::SOLVED_PLACEMENT_MM
+                        };
                         (x - y).abs() > tolerance
                     })
                 })

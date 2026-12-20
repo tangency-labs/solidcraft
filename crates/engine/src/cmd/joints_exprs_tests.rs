@@ -1,5 +1,6 @@
 //! Joints whose offset, angle or values are typed as expressions follow the parameters they name.
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::Vec3;
@@ -375,7 +376,10 @@ fn slider_and_reader(reads: &str) -> Session {
 
 fn joint_value_of(s: &mut Session, joint: &str) -> f64 {
     let l = run(s, "joint.list", json!({"quiet": true}));
-    l["joints"].as_array().and_then(|js| js.iter().find(|j| j["name"] == joint)).map_or(f64::NAN, |j| j["values"][0]["value"].as_f64().unwrap_or(f64::NAN))
+    l["joints"]
+        .as_array()
+        .and_then(|js| js.iter().find(|j| j["name"] == joint))
+        .map_or(f64::NAN, |j| j["values"][0]["value"].as_f64().unwrap_or(f64::NAN))
 }
 
 #[test]
@@ -397,7 +401,11 @@ fn joint_value_extrude_follows_the_drive_and_undo_restores_it() {
     assert_eq!(l["joints"][0]["params"], json!(["slide"]), "{l}");
     let p = run(&mut s, "parameters.list", json!({}));
     let row = p["parameters"].as_array().and_then(|a| a.iter().find(|r| r["name"] == "slide")).cloned().unwrap_or_default();
-    assert_eq!((&row["source"], &row["read_only"], &row["feature"], &row["input"]), (&json!("joint"), &json!(true), &json!("Rail"), &json!("distance")), "{row}");
+    assert_eq!(
+        (&row["source"], &row["read_only"], &row["feature"], &row["input"]),
+        (&json!("joint"), &json!(true), &json!("Rail"), &json!("distance")),
+        "{row}"
+    );
 }
 
 #[test]
@@ -452,7 +460,7 @@ fn joint_value_four_bar_follower_updates_a_part() {
     run(&mut s, "component.activate", json!({"component": "root"}));
     run(&mut s, "component.create", json!({"name": "Reader"}));
     run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": "10 mm * (2 + cos(rk))", "corner": [200, 0, 0]}));
-    let height = |s: &mut Session| 10.0 * (2.0 + joint_value_of(s, "Rocker").to_radians().cos());
+    let height = |s: &mut Session| 10.0 * (2.0 + joint_value_of(s, "Rocker").to_radians().det_cos());
     let v0 = total_volume(&mut s);
     run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 60}));
     let v1 = total_volume(&mut s);

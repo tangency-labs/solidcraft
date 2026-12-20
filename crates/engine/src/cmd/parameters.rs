@@ -16,9 +16,9 @@ use crate::schema::parameters::{
     ExprEvaluatedBody, FailedFeature, ParamAddParams, ParamAdded, ParamChangeParams, ParamChanged, ParamChangedBody, ParamChangedOne,
     ParamCommentParams, ParamCommented, ParamDeleted, ParamDrivenNamed, ParamExportParams, ParamExportResult, ParamFavoriteParams, ParamFavorited,
     ParamGraphParams, ParamGraphResult, ParamGroupAssign, ParamGroupAssigned, ParamGroupCreate, ParamGroupDelete, ParamGroupDeleted,
-    ParamGroupRename, ParamGroupSaved, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved,
-    ParamJointValueNamed, ParamNameDrivenParams, ParamNameJointValueParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterGroup,
-    ParameterRow, ParameterUser, SwitchedFeature,
+    ParamGroupRename, ParamGroupSaved, ParamImportParams, ParamImportResult, ParamJointValueNamed, ParamListParams, ParamListResult, ParamMoveParams,
+    ParamMoved, ParamNameDrivenParams, ParamNameJointValueParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams,
+    ParamUsersResult, ParameterGroup, ParameterRow, ParameterUser, SwitchedFeature,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -871,7 +871,9 @@ fn name_joint_value(s: &mut Session, p: &Value) -> Result<Value> {
     let dofs = j.kind.dofs();
     let index = match p.get("value") {
         None | Some(Value::Null) => 0,
-        Some(Value::Number(n)) => n.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, "`value` must be a name or a whole number, 0 or more"))?,
+        Some(Value::Number(n)) => {
+            n.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, "`value` must be a name or a whole number, 0 or more"))?
+        }
         Some(Value::String(t)) => dofs
             .iter()
             .position(|d| d.eq_ignore_ascii_case(t.trim()))

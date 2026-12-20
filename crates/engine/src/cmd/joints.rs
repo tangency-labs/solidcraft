@@ -300,9 +300,10 @@ fn values_settled(doc: &Document, before: &BTreeMap<u64, Vec<f64>>, after: &BTre
         let (a, b) = (before.get(&j.id), after.get(&j.id));
         a.zip(b).is_none_or(|(a, b)| {
             a.len() == b.len()
-                && a.iter().zip(b).enumerate().all(|(i, (x, y))| {
-                    (x - y).abs() <= if j.kind.is_angle(i) { joints::SOLVED_PLACEMENT_RAD } else { joints::SOLVED_PLACEMENT_MM }
-                })
+                && a.iter()
+                    .zip(b)
+                    .enumerate()
+                    .all(|(i, (x, y))| (x - y).abs() <= if j.kind.is_angle(i) { joints::SOLVED_PLACEMENT_RAD } else { joints::SOLVED_PLACEMENT_MM })
         })
     })
 }
@@ -4839,7 +4840,10 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some((name, users)) = s.doc.joint_value_users(id, 0).into_iter().next() {
         let list: Vec<String> = users.iter().map(solidcraft_doc::ParamUser::describe).collect();
         let joint = s.doc.assembly.joints.iter().find(|j| j.id == id).map_or_else(|| id.to_string(), |j| j.name.clone());
-        return Err(bad(cmd, format!("joint `{joint}` cannot be deleted: its value `{name}` is used by {}. Change what reads it first", list.join(", "))));
+        return Err(bad(
+            cmd,
+            format!("joint `{joint}` cannot be deleted: its value `{name}` is used by {}. Change what reads it first", list.join(", ")),
+        ));
     }
     delete_joints(s.doc_mut(), &[id]);
     let sol = resolve(s);

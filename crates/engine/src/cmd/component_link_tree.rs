@@ -1098,8 +1098,17 @@ fn sync_doc_inner(
                     solidcraft_doc::joints::clamp(j, &mut values);
                     let captured = here.captured.clone();
                     let value_params = here.value_params.clone();
-                    let next_joint =
-                        Joint { id: here.id, name: here.name.clone(), suppressed: here.suppressed, captured, a, b, values, value_params, ..j.clone() };
+                    let next_joint = Joint {
+                        id: here.id,
+                        name: here.name.clone(),
+                        suppressed: here.suppressed,
+                        captured,
+                        a,
+                        b,
+                        values,
+                        value_params,
+                        ..j.clone()
+                    };
                     if *here != next_joint {
                         *here = next_joint;
                         changed = true;
