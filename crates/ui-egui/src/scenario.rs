@@ -421,6 +421,8 @@ impl Harness {
             || self.app.stand_up_later.is_some()
             || self.app.op_check.busy()
             || crate::pattern_skip::busy(&self.app)
+            // The face names the pointer's or a pick's light waits for.
+            || crate::timeline::naming_at_work()
             || !crate::drawing_jobs::idle(&self.app)
             || crate::drawing_workspace::drawing_settings::looking(&self.app)
             // The Form's source curves: their "Updating preview…" line moves the panel's rows.

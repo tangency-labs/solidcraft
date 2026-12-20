@@ -1,0 +1,1 @@
+sketch: plane sections and cylinder isoparametric curves use exact trimmed surfaces rather than reference tessellation

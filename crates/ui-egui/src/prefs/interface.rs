@@ -599,6 +599,17 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         ui_kit::Segments { intrinsic: true, ..Default::default() },
                     ) {
                         app.preferences.history_sketches = if selected == 1 { HistorySketches::UnderFeature } else { HistorySketches::InOrder };
+                        // Only a vertical History nests sketches: with the History along the
+                        // bottom alone, the choice would show nothing, so the History moves into
+                        // the Browser as well.
+                        if selected == 1 && !app.preferences.history_in_browser && !crate::panel_runtime::history_at_side(app) {
+                            app.preferences.history_in_browser = true;
+                            // A closed Browser would leave no History at all; Cancel closes it
+                            // again with the rest of the Preferences transaction.
+                            if !crate::browser::panel_open(app) {
+                                let _ = app.run("view.browser", json!({"visible": true}));
+                            }
+                        }
                     }
                 });
                 for (key, label) in [("in_order", "prefs.history_sketches_in_order"), ("under_feature", "prefs.history_sketches_under_feature")] {
@@ -713,6 +724,18 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         help: msg!("prefs.browser_body_features_note"),
                         key: "browser_body_features",
                         value: |p| &mut p.browser_body_features,
+                    },
+                    Check {
+                        label: msg!("prefs.browser_indent_guides"),
+                        help: msg!("prefs.browser_indent_guides_note"),
+                        key: "browser_indent_guides",
+                        value: |p| &mut p.browser_indent_guides,
+                    },
+                    Check {
+                        label: msg!("prefs.browser_color_tabs"),
+                        help: msg!("prefs.browser_color_tabs_note"),
+                        key: "browser_color_tabs",
+                        value: |p| &mut p.browser_color_tabs,
                     },
                 ],
             );
