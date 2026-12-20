@@ -58,6 +58,12 @@
 //! face whose pole is a vertex it shares with a moved face gets its sphere placed again
 //! about the axis through the face's middle (`clear_sphere_poles`), so the moved face's
 //! rim, which leaves the pole, does not change the kept face's loops round it.
+//! (not upstream, #13721) A full turn of a cone or cylinder (a face that meets itself
+//! across its seam) given a coaxial one of its semi-angle whose parameters do not carry
+//! the face's seam (a cylinder's sweep parameter is its arc length, of period `2π r`)
+//! takes its own surface offset onto the given one (`coaxial_cone_on_own_parameters`),
+//! proved on it exactly: the face's copied UV loops keep their angles there, and its seam
+//! lifts to one edge, where it was refused as a seam opened.
 
 use crate::math::det;
 use std::collections::{BTreeMap, BTreeSet};
@@ -270,6 +276,90 @@ pub fn offset_complete_cylinder(
     f: FaceId,
     distance: f64,
 ) -> Result<Option<()>> {
+    let Some(ring) = complete_cylinder_ring(k, b, f, distance)? else {
+        return Ok(None);
+    };
+    apply_cylinder_rings(k, b, vec![ring]).map(Some)
+}
+
+/// (not upstream) Several complete cylinder walls `faces`, each as
+/// [`offset_complete_cylinder`] takes one, moved `distance` together: each wall's ring is
+/// built from the body as it is, then all are added or all taken away. Where two rings
+/// overlap (two holes grown until they meet) the Booleans merge them, as moving the walls
+/// at once merges what they cross; the general move leaves crossing walls uncut
+/// (`OffsetFacesRefusal`: its results are not merged). Material taken away or added is the
+/// union of the rings either way, so their order does not matter.
+///
+/// `None` unless every face is such a wall, every move adds (or every move removes), and two of
+/// the rings reach each other (by their boxes); the caller moves the faces the general way. The body is as it was then, and on an error.
+///
+/// # Errors
+///
+/// Those of building the rings and of the Booleans (the body rolled back).
+pub fn offset_complete_cylinders(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    distance: f64,
+) -> Result<Option<()>> {
+    let mut rings = Vec::new();
+    for &f in faces {
+        let Some(ring) = complete_cylinder_ring(k, b, f, distance)? else {
+            return Ok(None);
+        };
+        rings.push(ring);
+    }
+    let Some(first) = rings.first() else {
+        return Ok(None);
+    };
+    let adds = first.adds;
+    if rings.iter().any(|r| r.adds != adds) {
+        return Ok(None);
+    }
+    // Only where two rings reach each other: walls whose rings stay apart are moved the
+    // general way, as before, which crosses nothing it has to merge.
+    let mut boxes = Vec::new();
+    for ring in &mut rings {
+        boxes.push(calculate_bounding_box(
+            k,
+            &mut ring.tool,
+            BoundingBoxOptions::default(),
+        )?);
+    }
+    let tol = b.tolerance();
+    let meet = boxes.iter().enumerate().any(|(i, one)| {
+        boxes
+            .iter()
+            .skip(i + 1)
+            .any(|other| one.min_distance(other) <= tol)
+    });
+    if !meet {
+        return Ok(None);
+    }
+    apply_cylinder_rings(k, b, rings).map(Some)
+}
+
+/// A complete cylinder wall's ring ([`complete_cylinder_ring`]): the solid between the
+/// wall's old and new radii over its height, the wall's and its rims' attributes on the
+/// ring's wall at the new radius and its rims, and whether the move adds it to the body
+/// (else it is taken away).
+struct CylinderRing {
+    tool: Brep,
+    adds: bool,
+}
+
+/// The ring of [`offset_complete_cylinder`] for wall `f` moved `distance`, built from `b`
+/// without changing it; `None` where `f` is not such a wall.
+///
+/// # Errors
+///
+/// Those of the sweep that builds the ring and of carrying the attributes.
+fn complete_cylinder_ring(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    distance: f64,
+) -> Result<Option<CylinderRing>> {
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     if !(distance.is_finite() && distance != 0.0) {
         return Ok(None);
@@ -375,33 +465,46 @@ pub fn offset_complete_cylinder(
         (old.copy(k)?, new.copy(k)?)
     };
     let adds = distance > 0.0;
+    let (mut tool, inner, outer) =
+        radial_sweep(k, &outer_s, &inner_s, &slab, b.tolerance(), Some(range))?;
+    // the wall at the new radius: the ring's outer wall where the wall grows
+    let wall = if grows { outer } else { inner };
+    let mut pairs = vec![(EntityRef::Face(f), EntityRef::Face(wall))];
+    let new_rims = rims_by_end(&tool, wall, axis, &[])?;
+    for (from, onto) in old_rims.iter().zip(&new_rims) {
+        let ([e], [to]) = (from.as_slice(), onto.as_slice()) else {
+            // the swept wall's rims are its two whole end circles
+            return Err(SolidError::topology(
+                OP,
+                TopologyFailure::RadialRimWithoutEdge,
+            ));
+        };
+        pairs.push((EntityRef::Edge(*e), EntityRef::Edge(*to)));
+    }
+    crate::offset::offset_executive::p2::copy_local_sweep_attributes(k, b, &pairs, &mut tool)?;
+    Ok(Some(CylinderRing { tool, adds }))
+}
+
+/// `rings` (all adding or all taking away) added to or taken from `b` by one Boolean each,
+/// in turn, and the result put in `b`'s place, as [`offset_complete_cylinder`] does with
+/// one; `b` rolled back on an error, or where the result fails the body's own check.
+///
+/// # Errors
+///
+/// Those of the Booleans and of the result's check.
+fn apply_cylinder_rings(k: &mut Kernel, b: &mut Brep, rings: Vec<CylinderRing>) -> Result<()> {
+    let count = rings.len();
     b.with_rollback_untouched(
         |b| {
             let mut input = InputStanding::of(b)?;
-            let (mut tool, inner, outer) =
-                radial_sweep(k, &outer_s, &inner_s, &slab, b.tolerance(), Some(range))?;
-            // the wall at the new radius: the ring's outer wall where the wall grows
-            let wall = if grows { outer } else { inner };
-            let mut pairs = vec![(EntityRef::Face(f), EntityRef::Face(wall))];
-            let new_rims = rims_by_end(&tool, wall, axis, &[])?;
-            for (from, onto) in old_rims.iter().zip(&new_rims) {
-                let ([e], [to]) = (from.as_slice(), onto.as_slice()) else {
-                    // the swept wall's rims are its two whole end circles
-                    return Err(SolidError::topology(
-                        OP,
-                        TopologyFailure::RadialRimWithoutEdge,
-                    ));
+            let mut result = b.clone_standing_for_self()?;
+            for ring in rings {
+                result = if ring.adds {
+                    crate::boolean::api_brep::boolean_union(k, result, ring.tool)?
+                } else {
+                    crate::boolean::api_brep::boolean_difference(k, result, ring.tool)?
                 };
-                pairs.push((EntityRef::Edge(*e), EntityRef::Edge(*to)));
             }
-            crate::offset::offset_executive::p2::copy_local_sweep_attributes(
-                k, b, &pairs, &mut tool,
-            )?;
-            let mut result = if adds {
-                crate::boolean::api_brep::boolean_union(k, b.clone_standing_for_self()?, tool)?
-            } else {
-                crate::boolean::api_brep::boolean_difference(k, b.clone_standing_for_self()?, tool)?
-            };
             let editing = b.editing_enabled();
             b.set_editing_enabled(true);
             let moved = move_faces(k, b, &mut result);
@@ -413,8 +516,10 @@ pub fn offset_complete_cylinder(
         Result::is_ok,
     )?;
     // (counted here, and taken back by the caller's rollback where the call is not kept)
-    k.work_counters.add_cylinder_ring();
-    Ok(Some(()))
+    for _ in 0..count {
+        k.work_counters.add_cylinder_ring();
+    }
+    Ok(())
 }
 
 /// The heights `[low, high]` on its cylinder `c`'s axis between which `f` is the whole of `c`
@@ -1431,9 +1536,11 @@ fn broken(why: &'static str) -> SolidError {
 /// [`OffsetFailure::SeamOpened`] (not upstream) when a face that meets itself across
 /// edges (seams) is given a surface its seams' two UV lines do not lift to one curve on
 /// (not closed in the seam's direction, or the lines not on its seam: `keeps_seams`),
-/// before anything changes; [`OffsetFailure::Unsound`] (not upstream) when the body built
-/// fails what `b` did not (`refuse_unsound`: a check failure class `b`'s check has fewer
-/// lines of, a geometry the check could not reach, a manifold solid lost, a volume not
+/// before anything changes (a cone or cylinder given a coaxial one of its semi-angle takes
+/// its own surface offset onto it instead, which keeps its parameters:
+/// `coaxial_cone_on_own_parameters`, #13721); [`OffsetFailure::Unsound`] (not upstream)
+/// when the body built fails what `b` did not (`refuse_unsound`: a check failure class
+/// `b`'s check has fewer lines of, a geometry the check could not reach, a manifold solid lost, a volume not
 /// positive); those of the callees ([`crate::offset::offset_executive::p2`], the surfaces'
 /// normals, reversal and analytic copy, the bounding box). On every error `b` is as it
 /// came in, the caches its surfaces had included (the operation edits a copy of it), and
@@ -1773,14 +1880,34 @@ fn local_operation_on(
             }
             // (not upstream) a face that meets itself across seams keeps its UV loops on
             // the surface it takes (turned as it will be): each seam's two lines must lift
-            // to one curve there, or it has no edge: refused before anything is changed
+            // to one curve there, or it has no edge: refused before anything is changed.
+            // (#13721) A full turn of a cone or cylinder given a coaxial one of another
+            // radius takes its own surface offset onto the given one instead, whose
+            // parameters are its own, so its loops and seam lift whole
             let kept = if attempt == Attempt::TrimsOffTheirSeam {
                 seams_kept(k, b, face, &new, true)?
             } else {
                 keeps_seams(k, b, face, &new)?
             };
             if !kept {
-                return Err(Failure::new(OP, OffsetFailure::SeamOpened { face }).into_error());
+                // (read again: the seam check borrowed the body to make its scratch copy)
+                let own = face_ops::surface(b, face)?
+                    .ok_or_else(|| SolidError::topology(OP, TopologyFailure::FaceWithoutSurface))?;
+                let on_own = coaxial_cone_on_own_parameters(
+                    k,
+                    own,
+                    &new,
+                    &b.face(face)?.uv_domain,
+                    b.tolerance(),
+                )?;
+                match on_own {
+                    Some(on_own) if keeps_seams(k, b, face, &on_own)? => new = on_own,
+                    _ => {
+                        return Err(
+                            Failure::new(OP, OffsetFailure::SeamOpened { face }).into_error()
+                        )
+                    }
+                }
             }
             new
         } else {
@@ -4294,6 +4421,11 @@ pub struct FaceMotion {
     translate: Vec3,
     angle: f64,
     placement: Axis2Placement,
+    /// The point the rotation axis passes through, and the axis as the unit vector the
+    /// placement turns about: what a fraction of the motion needs
+    /// ([`super::local_events`]).
+    origin: Vec3,
+    unit: Vec3,
 }
 
 impl FaceMotion {
@@ -4323,7 +4455,15 @@ impl FaceMotion {
             translate,
             angle,
             placement,
+            origin,
+            unit,
         })
+    }
+
+    /// The motion's parts as given and checked: the translation, the point the axis passes
+    /// through, the unit axis and the angle in radians. The rotation comes first.
+    pub(crate) const fn parts(&self) -> (Vec3, Vec3, Vec3, f64) {
+        (self.translate, self.origin, self.unit, self.angle)
     }
 }
 
@@ -4820,6 +4960,108 @@ pub(crate) fn moved_cone_past_its_apex(
     let least = implicit::cone_radius_floor(&cut, &equation, &form)?;
     let holds = off.is_some_and(|d| d <= tolerance) && least.is_some_and(|r| r > tolerance);
     Ok(holds.then_some(moved))
+}
+
+/// (not upstream, #13721) The cone or cylinder `own` of a face offset onto `new`, a coaxial
+/// cone of the same semi-angle (a cylinder of another radius, for a cylinder), so that the
+/// face's parameters keep their meaning: its UV loops are copied onto the surface it takes,
+/// and on `new` itself they are not the face's. A cylinder's sweep parameter is its arc
+/// length, of period `2π r`, so a side of radius 1 given a coaxial cylinder of radius 1.5
+/// copied over `u ∈ [0, 2π]` runs two thirds of the way round, and its seam's two lines
+/// lift to two rulings; a cone's runs over the same angle only at its own radii. The offset
+/// of `own` keeps its NURB's knots and weights and moves each control point along its row's
+/// normal ([`Cone::create_offset_surface`]), so each parameter lands at its own angle, on
+/// the ray from the axis through its old point, and the loops (and seam) lift whole.
+///
+/// The signed distance is the radii's difference at `own`'s origin times the cosine of the
+/// semi-angle (the offset moves a cone's radius at a fixed height by `d / cos`), signed as
+/// the offset reads it. The result is taken only where it is proved on `new`, nothing
+/// sampled: its net cut to the face's domain (which the result's domain must hold) within
+/// `tolerance` of `new`'s equation by [`implicit::off_surface_bound`], and, for a cone, on
+/// `new`'s own nappe more than `tolerance` in radius from its apex by
+/// [`implicit::cone_radius_floor`], as [`moved_cone_past_its_apex`] proves its cone.
+///
+/// `None`, and the caller keeps its refusal, unless both are bare cones (no procedural
+/// definition) and both cylinders or both not, their axes parallel to `1e-9`, and the
+/// offset exists (a cone offset past both radii has none) and is proved as above. A cone
+/// of another semi-angle is not an offset of `own`, and stays refused.
+///
+/// [`Cone::create_offset_surface`]: crate::surface::cone::Cone::create_offset_surface
+///
+/// # Errors
+///
+/// Those of the offset, of its NURB form (`as_b_spline`) and of the two bounds' reading of
+/// its cut.
+fn coaxial_cone_on_own_parameters(
+    k: &Kernel,
+    own: &Surface,
+    new: &Surface,
+    face_domain: &crate::geom::extent2d::Extent2d,
+    tolerance: f64,
+) -> Result<Option<Surface>> {
+    use crate::blend::fillet_section::station::as_b_spline;
+    use crate::boolean::topology_intersector::curved_strip::net_cut;
+    use crate::math::PI;
+
+    if own.procedural_definition().is_some() || new.procedural_definition().is_some() {
+        return Ok(None);
+    }
+    let (SurfaceKind::Cone(own_cone), SurfaceKind::Cone(new_cone)) = (own.kind(), new.kind())
+    else {
+        return Ok(None);
+    };
+    if own_cone.cylinder != new_cone.cylinder {
+        return Ok(None);
+    }
+    let Some(equation) = AnalyticSupport::of(new).map(|label| label.implicit()) else {
+        return Ok(None);
+    };
+    let implicit::Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = equation
+    else {
+        return Ok(None);
+    };
+    let position = own_cone.rev().position();
+    if axis.cross(position.z_axis()).length() > 1e-9 {
+        return Ok(None);
+    }
+    // `new`'s radius at `own`'s origin, less `own`'s there
+    let height = (position.origin() - origin).dot(axis);
+    let grown = radius + tan_angle * height - own_cone.radius(0.0);
+    let sign = if own_cone.rev().swap_uv() { -1.0 } else { 1.0 }
+        * if own_cone.inside_out() { -1.0 } else { 1.0 };
+    let distance = grown * det::cos(own_cone.semi_angle_deg * PI / 180.0) * sign;
+    if !distance.is_finite() {
+        return Ok(None);
+    }
+    let Some(moved) = own_cone.create_offset_surface(k, distance, tolerance)? else {
+        return Ok(None);
+    };
+    let moved = Surface::from(moved);
+    if !face_domain.is_contained_by(&moved.natural_uv_domain_with_nurb(k)?, EFF_ZERO) {
+        return Ok(None);
+    }
+    let Some(form) = as_b_spline(k, &moved)? else {
+        return Ok(None);
+    };
+    let Some(cut) = net_cut(&form, face_domain) else {
+        return Ok(None);
+    };
+    // (borrowed: no knot fixup, the net certified is the cut itself)
+    let cut = BSplineSurface::from_nurb(cut, true);
+    if !implicit::off_surface_bound(&cut, &equation, &form)?.is_some_and(|d| d <= tolerance) {
+        return Ok(None);
+    }
+    if !own_cone.cylinder
+        && !implicit::cone_radius_floor(&cut, &equation, &form)?.is_some_and(|r| r > tolerance)
+    {
+        return Ok(None);
+    }
+    Ok(Some(moved))
 }
 
 /// Whether the point `h / w` is proved within `tolerance` of `at`, its rounding counted:
@@ -6712,31 +6954,129 @@ mod tests {
         );
     }
 
-    /// A cylinder's side given a coaxial
-    /// cylinder of another radius. A cylinder's u is its arc length, of period `2π r`: the
-    /// side's UV loops, copied onto the new surface, run u over `[0, 2π]` (radius 1), which
-    /// on radius 1.5 is two thirds of the way round and on 0.5 twice round, so its seam
-    /// lines (u = 0 and u = 2π) lift to two different rulings and the seam has no edge:
-    /// refused as a seam opened before anything is built (before the seams were matched,
-    /// the body was built and the gate refused it: an edge's curve owner, #61, and a vertex
-    /// an edge is not on, #82).
+    /// `b`'s curved face, a full turn of a cone or cylinder, given `given`, a coaxial one
+    /// of another radius whose own parameters do not carry the face's seam (`keeps_seams`
+    /// refuses it as it came): built (#13721) on the face's own surface offset onto it, a
+    /// manifold solid of the closed-form `volume` (to the integrator's 1e-6) with the
+    /// faces, edges and vertices it had, the face on a cone of `radius` at the height
+    /// `height` (along z).
+    fn a_full_turn_given_a_coaxial_cone_is_built(
+        mut k: Kernel,
+        mut b: Brep,
+        given: Surface,
+        volume: f64,
+        (height, radius): (f64, f64),
+    ) {
+        let face = curved_face(&b);
+        assert!(meets_itself(&b, face).unwrap());
+        assert!(!keeps_seams(&k, &mut b, face, &given).unwrap());
+        let before = (b.faces().len(), b.edges().len(), b.vertices().len());
+        let why = refused_unchanged_or_returned(&mut k, &mut b, &[face], vec![given]);
+        assert!(why.is_none(), "{why:?}");
+        let (v, manifold) = volume_and_manifold(&k, &mut b);
+        assert!(manifold);
+        assert!((v - volume).abs() <= 1e-6 * volume, "{v} vs {volume}");
+        assert_eq!(
+            (b.faces().len(), b.edges().len(), b.vertices().len()),
+            before
+        );
+        let side = curved_face(&b);
+        let s = face_ops::surface(&b, side).unwrap().unwrap();
+        let SurfaceKind::Cone(c) = s.kind() else {
+            panic!("the side is not on a cone: {s:?}");
+        };
+        let p = c.rev().position();
+        let at = c.radius((Point3::new(0.0, 0.0, height) - p.origin()).dot(p.z_axis()));
+        assert!((at - radius).abs() <= 1e-9, "{at} vs {radius}");
+    }
+
+    /// A cylinder's side given a coaxial cylinder of another radius. A cylinder's u is its
+    /// arc length, of period `2π r`: the side's UV loops, copied onto the given surface, run
+    /// u over `[0, 2π]` (radius 1), which on radius 1.5 is two thirds of the way round and on
+    /// 0.5 twice round, so its seam lines (u = 0 and u = 2π) lift to two different rulings
+    /// there and the seam has no edge (it was refused as a seam opened; before the seams were
+    /// matched, the body was built and the gate refused it: an edge's curve owner, #61, and
+    /// a vertex an edge is not on, #82). The side takes its own cylinder offset onto the
+    /// given one, whose parameters are its own: the cylinder of radius 1.5 or 0.5 and
+    /// height 2, `2π r²`.
     #[test]
-    fn a_cylinder_given_a_coaxial_cylinder_of_another_radius_is_refused_as_a_seam_opened() {
+    fn a_cylinder_given_a_coaxial_cylinder_of_another_radius_is_built_on_its_own_parameters() {
         use crate::primitive::api_primitives as ap;
         for radius in [1.5, 0.5] {
             let mut k = Kernel::default();
-            let mut b = ap::create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
-            let face = curved_face(&b);
+            let b = ap::create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
             let s = Surface::from(
                 ap::create_cylinder_surface(&k, Point3::new(0.0, 0.0, -1.0), radius, 4.0).unwrap(),
             );
-            assert!(!keeps_seams(&k, &mut b, face, &s).unwrap(), "{radius}");
-            let why = refused_unchanged_or_returned(&mut k, &mut b, &[face], vec![s]);
-            assert!(
-                matches!(why, Some(OffsetFailure::SeamOpened { face: f }) if f == face),
-                "{radius}: {why:?}"
-            );
+            let volume = 2.0 * crate::math::PI * radius * radius;
+            a_full_turn_given_a_coaxial_cone_is_built(k, b, s, volume, (1.0, radius));
         }
+    }
+
+    /// A cylinder's side given a coaxial cylinder of radius 1.5 whose seam is turned 1 rad
+    /// about the axis: the side takes its own cylinder offset onto it, its seam where it
+    /// was (the given frame is not used): `2π 1.5²`.
+    #[test]
+    fn a_cylinder_given_a_wider_cylinder_with_its_seam_turned_is_built_on_its_own_parameters() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives as ap;
+        let mut k = Kernel::default();
+        let b = ap::create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
+        let mut s = Surface::from(
+            ap::create_cylinder_surface(&k, Point3::new(0.0, 0.0, -1.0), 1.5, 4.0).unwrap(),
+        );
+        let (c, n) = (det::cos(1.0), det::sin(1.0));
+        let turn = Axis2Placement::new(Point3::ZERO, Vec3::new(c, n, 0.0), Vec3::new(-n, c, 0.0));
+        s.transform(&k, &turn, None).unwrap();
+        let volume = 2.0 * crate::math::PI * 1.5 * 1.5;
+        a_full_turn_given_a_coaxial_cone_is_built(k, b, s, volume, (1.0, 1.5));
+    }
+
+    /// A 10 x 10 x 2 plate with a hole of radius 2 through it at (5, 5), its wall (a full
+    /// turn, facing the axis) given the coaxial cylinder of radius 3 or 1.5: the wall takes
+    /// its own cylinder offset onto it, the plate less the new hole, `200 − 2π r²`.
+    #[test]
+    fn a_hole_wall_given_a_coaxial_cylinder_of_another_radius_is_built_on_its_own_parameters() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives as ap;
+        for radius in [3.0, 1.5] {
+            let mut k = Kernel::default();
+            let plate = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 2.0).unwrap();
+            let hole = ap::create_cylinder(&mut k, Point3::new(5.0, 5.0, -1.0), 2.0, 4.0).unwrap();
+            let mut b = boolean_difference(&mut k, plate, hole).unwrap();
+            b.refresh_cached_topology();
+            let s = Surface::from(
+                ap::create_cylinder_surface(&k, Point3::new(5.0, 5.0, -1.0), radius, 4.0).unwrap(),
+            );
+            let volume = 200.0 - 2.0 * crate::math::PI * radius * radius;
+            a_full_turn_given_a_coaxial_cone_is_built(k, b, s, volume, (1.0, radius));
+        }
+    }
+
+    /// A cylinder's side given a coaxial cone (another semi-angle: no offset of its
+    /// cylinder) keeps the refusal: its copied seam lines are not the cone's own, and no
+    /// surface with its parameters is the cone.
+    #[test]
+    fn a_cylinder_given_a_coaxial_cone_is_refused_as_a_seam_opened() {
+        use crate::primitive::api_primitives as ap;
+        let mut k = Kernel::default();
+        let mut b = ap::create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
+        let face = curved_face(&b);
+        let s = Surface::from(
+            ap::create_cone_surface(&k, Point3::new(0.0, 0.0, -1.0), 2.0, 1.0, 4.0).unwrap(),
+        );
+        let own = face_ops::surface(&b, face).unwrap().unwrap().clone();
+        let domain = b.face(face).unwrap().uv_domain;
+        assert!(
+            coaxial_cone_on_own_parameters(&k, &own, &s, &domain, b.tolerance())
+                .unwrap()
+                .is_none()
+        );
+        let why = refused_unchanged_or_returned(&mut k, &mut b, &[face], vec![s]);
+        assert!(
+            matches!(why, Some(OffsetFailure::SeamOpened { face: f }) if f == face),
+            "{why:?}"
+        );
     }
 
     /// #27457: a seam's lines may lie off the new surface's seam by what the seam edge's
@@ -6775,27 +7115,29 @@ mod tests {
     /// axis (1e-12: any offset will do, as `is_own_surface` compares exactly; so not its
     /// own surface) with u and v swapped is closed in one direction, as the side is, but
     /// round its v: the side's seam lines (u = 0 and u = 2π) lift to two circles 2π apart
-    /// along the axis, so the seam has no edge there:
-    /// refused as a seam opened before anything is built. Unswapped, it keeps the seam.
-    /// Its own cylinder swapped is its own surface (`SwapUV` keeps the definition, WR-701,
-    /// and the parametrisation is not compared): the face keeps its own copy.
+    /// along the axis, so the seam has no edge there (it was refused as a seam opened).
+    /// Unswapped, it keeps the seam. Swapped, it is the side's own cylinder to rounding, so
+    /// (#13721) the side takes its own cylinder offset onto it by nothing, whose parameters
+    /// are its own: the body is built as it was, `2π`. Its own cylinder swapped is its own
+    /// surface (`SwapUV` keeps the definition, WR-701, and the parametrisation is not
+    /// compared): the face keeps its own copy.
     #[test]
-    fn a_cylinder_given_its_cylinder_swapped_is_refused_as_a_seam_opened() {
+    fn a_cylinder_given_its_cylinder_swapped_keeps_its_own_parameters() {
         use crate::primitive::api_primitives as ap;
+        {
+            let mut k = Kernel::default();
+            let mut b = ap::create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
+            let face = curved_face(&b);
+            let mut s = Surface::from(
+                ap::create_cylinder_surface(&k, Point3::new(1e-12, 0.0, -1.0), 1.0, 4.0).unwrap(),
+            );
+            assert!(keeps_seams(&k, &mut b, face, &s).unwrap());
+            s.swap_uv(&k).unwrap();
+            a_full_turn_given_a_coaxial_cone_is_built(k, b, s, 2.0 * crate::math::PI, (1.0, 1.0));
+        }
         let mut k = Kernel::default();
         let mut b = ap::create_cylinder(&mut k, Point3::ZERO, 1.0, 2.0).unwrap();
         let face = curved_face(&b);
-        let mut s = Surface::from(
-            ap::create_cylinder_surface(&k, Point3::new(1e-12, 0.0, -1.0), 1.0, 4.0).unwrap(),
-        );
-        assert!(keeps_seams(&k, &mut b, face, &s).unwrap());
-        s.swap_uv(&k).unwrap();
-        assert!(!keeps_seams(&k, &mut b, face, &s).unwrap());
-        let why = refused_unchanged_or_returned(&mut k, &mut b, &[face], vec![s]);
-        assert!(
-            matches!(why, Some(OffsetFailure::SeamOpened { face: f }) if f == face),
-            "{why:?}"
-        );
         let mut own = Surface::from(
             ap::create_cylinder_surface(&k, Point3::new(0.0, 0.0, -1.0), 1.0, 4.0).unwrap(),
         );
@@ -7449,6 +7791,9 @@ mod tests {
         }
     }
 
+    /// solidcraft#13721 (partial round, also #13718): both R = 2.3 and R = 2.05 go
+    /// through `local_operation` via `refused_unchanged_or_returned`, with the default
+    /// and all fix sets. This is the seam-free counterpart of the full-turn regression.
     /// The 10 mm cube's round r 2 about (8, 8) given a wider coaxial cylinder `R`. The sides
     /// x = 10 and y = 10 cut it at 8 ± w, w = √(R² − 4); only 8 + w is on the corner's side
     /// (the corner square [8, 10]²). The tangent edges are met there, at (10, 8 + w) and
