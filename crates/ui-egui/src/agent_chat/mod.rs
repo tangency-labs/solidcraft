@@ -876,10 +876,18 @@ pub struct AgentChat {
     #[cfg(not(target_arch = "wasm32"))]
     has_saved_on_disk: bool,
     /// Stable unsaved-chat identifier used when an unsaved design has no recovery autosaver yet
-    /// (e.g. chatting before making a CAD edit, or with autosave disabled). Migrated automatically
-    /// once autosave starts or on first save.
+    /// (e.g. chatting before making a CAD edit, after clean-design undo cleanup, or with autosave
+    /// disabled). Kept in sync with any active autosaver id and migrated automatically on save.
     #[cfg(not(target_arch = "wasm32"))]
     fallback_unsaved_id: Option<String>,
+    /// Archive id awaiting confirmation inside the Chat history dialog before discarding unsent
+    /// draft-only work or pending attachments.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) history_confirm_open: Option<String>,
+    /// True while an unsaved tab is closing and about to be discarded, suppressing the outgoing
+    /// tab-switch flush so its unsaved directory is never recreated right before deletion.
+    #[cfg(not(target_arch = "wasm32"))]
+    discarding_for_close: bool,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -904,6 +912,14 @@ impl AgentChat {
     /// New chat would lose something: a turn running, queued messages or attached files.
     pub fn new_chat_needs_confirm(&self) -> bool {
         self.state() == State::Busy || !self.pending.is_empty() || self.files() > 0
+    }
+
+    /// Opening an archived chat from Chat history would discard unsent work that will not be
+    /// preserved in an archive: pending file attachments, or a draft/queue with no transcript.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn has_unarchived_unsent_work(&self) -> bool {
+        let has_draft = !self.input.trim().is_empty() || !self.pending.is_empty() || !self.quotes.is_empty();
+        self.files() > 0 || (self.items.is_empty() && has_draft)
     }
 
     /// The agent reports models and is running.
@@ -3382,6 +3398,7 @@ fn new_chat_inner(app: &mut SolveApp, archive_existing: bool) {
     #[cfg(not(target_arch = "wasm32"))]
     if archive_existing && let Err(e) = archive_active_before_clear(app) {
         log::warn!("agent_chat store: archive failed before new chat: {e}");
+        app.agent_chat.confirm_new = false;
         app.agent_chat.notice(solidcraft_ui_text::format("ui.agent_chat_archive_failed", &[("error", &e)]), true);
         return;
     }
@@ -3393,6 +3410,7 @@ fn new_chat_inner(app: &mut SolveApp, archive_existing: bool) {
     {
         chat.export_tools = None;
         chat.history_open = false;
+        chat.history_confirm_open = None;
         chat.conv_id = store::new_conversation_id();
         chat.conv_created_at = store::unix_ms_now();
         chat.persist_dirty = false;
@@ -5967,13 +5985,16 @@ fn store_for(app: &SolveApp) -> Option<store::Store> {
 #[cfg(not(target_arch = "wasm32"))]
 fn resolve_unsaved_key(store: &store::Store, autosave_id: Option<&str>, chat: &mut AgentChat, allocate: bool) -> Option<store::StoreKey> {
     if let Some(id) = autosave_id {
-        if let Some(fallback) = chat.fallback_unsaved_id.take()
-            && fallback != id
-            && let Err(e) = store.move_unsaved(&fallback, id)
+        if let Some(prev) = chat.fallback_unsaved_id.as_deref()
+            && prev != id
+            && let Err(e) = store.move_unsaved(prev, id)
         {
-            log::warn!("agent_chat store: migrate fallback unsaved {fallback} -> {id} failed: {e}");
-            chat.fallback_unsaved_id = Some(fallback);
+            log::warn!("agent_chat store: migrate fallback unsaved {prev} -> {id} failed: {e}");
+            return store::StoreKey::unsaved(prev);
         }
+        // Keep `fallback_unsaved_id` synced with the active autosaver id so clean-design autosave
+        // cleanup never loses or orphans this tab's unsaved chat bucket.
+        chat.fallback_unsaved_id = Some(id.to_string());
         return store::StoreKey::unsaved(id);
     }
     if let Some(id) = chat.fallback_unsaved_id.as_deref() {
@@ -6147,7 +6168,7 @@ fn apply_loaded_chat(chat: &mut AgentChat, loaded: store::LoadedConversation) {
         chat.mode = loaded.mode;
     }
     chat.saved_session_id = loaded.session_id;
-    chat.saved_session_agent_id = loaded.session_agent_id.or_else(|| chat.agent_id.clone());
+    chat.saved_session_agent_id = if chat.saved_session_id.is_some() { loaded.session_agent_id.or_else(|| chat.agent_id.clone()) } else { None };
     chat.saved_session_cwd = loaded.session_cwd;
     chat.saved_fingerprint = loaded.design_fingerprint;
     chat.saved_config_choices = loaded.config_choices;
@@ -6206,6 +6227,9 @@ fn apply_loaded_chat(chat: &mut AgentChat, loaded: store::LoadedConversation) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn persist_chat(store: &store::Store, key: &store::StoreKey, chat: &mut AgentChat) {
+    if chat.discarding_for_close {
+        return;
+    }
     let cur_draft = draft_hash(chat);
     let dirty = chat.persist_dirty || cur_draft != chat.persisted_draft_hash;
     // Never overwrite disk from a second untouched instance that made no local edits.
@@ -6459,16 +6483,23 @@ pub(crate) fn on_design_recovered(app: &mut SolveApp, uid: u64, old_id: &str, ne
     };
     let Some(key) = key else { return true };
     if active_match {
+        if design_path.is_none() {
+            app.agent_chat.fallback_unsaved_id = Some(new_id.unwrap_or(old_id).to_string());
+        }
         if chat_is_fresh_for_restore(&app.agent_chat)
             && let Ok(Some(loaded)) = store.load_active(&key)
         {
             hydrate_restored_chat(&mut app.agent_chat, &mut app.session, loaded);
         }
-    } else if let Some(slot) = app.docs.background_slot_mut(uid)
-        && chat_is_fresh_for_restore(&slot.agent_chat)
-        && let Ok(Some(loaded)) = store.load_active(&key)
-    {
-        hydrate_restored_chat(&mut slot.agent_chat, &mut slot.session, loaded);
+    } else if let Some(slot) = app.docs.background_slot_mut(uid) {
+        if design_path.is_none() {
+            slot.agent_chat.fallback_unsaved_id = Some(new_id.unwrap_or(old_id).to_string());
+        }
+        if chat_is_fresh_for_restore(&slot.agent_chat)
+            && let Ok(Some(loaded)) = store.load_active(&key)
+        {
+            hydrate_restored_chat(&mut slot.agent_chat, &mut slot.session, loaded);
+        }
     }
     true
 }
@@ -6561,12 +6592,17 @@ pub(crate) fn on_tab_closing(app: &mut SolveApp, idx: usize, discard_unsaved_now
                 persist_chat(&store, &key, &mut app.agent_chat);
             }
         } else if discard_unsaved_now {
+            app.agent_chat.discarding_for_close = true;
             if let Some(id) = app.autosave.as_ref().and_then(|a| a.active.as_ref()).map(|s| s.id.clone()) {
                 store.remove_unsaved(&id);
             }
             if let Some(id) = app.agent_chat.fallback_unsaved_id.take() {
                 store.remove_unsaved(&id);
             }
+        } else {
+            // Suppress outgoing `switch` flush so the closing unsaved tab's directory is not
+            // recreated right before `on_slot_discarded` removes it.
+            app.agent_chat.discarding_for_close = true;
         }
         return;
     }
@@ -6576,12 +6612,15 @@ pub(crate) fn on_tab_closing(app: &mut SolveApp, idx: usize, discard_unsaved_now
                 persist_chat(&store, &key, &mut slot.agent_chat);
             }
         } else if discard_unsaved_now {
+            slot.agent_chat.discarding_for_close = true;
             if let Some(id) = slot.autosave.as_ref().map(|s| s.id.clone()) {
                 store.remove_unsaved(&id);
             }
             if let Some(id) = slot.agent_chat.fallback_unsaved_id.take() {
                 store.remove_unsaved(&id);
             }
+        } else {
+            slot.agent_chat.discarding_for_close = true;
         }
     }
 }
@@ -6607,6 +6646,7 @@ pub(crate) fn on_slot_discarded(store_root: Option<&std::path::Path>, shared: bo
 pub(crate) fn request_history(app: &mut SolveApp) {
     let entries = store_for(app).zip(store_key_for_active(app)).map(|(store, key)| store.list_archives(&key)).unwrap_or_default();
     app.agent_chat.history_entries = entries;
+    app.agent_chat.history_confirm_open = None;
     app.agent_chat.history_open = true;
 }
 
@@ -6624,6 +6664,7 @@ pub(crate) fn restore_archive(app: &mut SolveApp, archive_id: &str) {
         Ok(Some(loaded)) => {
             apply_loaded_chat(&mut app.agent_chat, loaded);
             app.agent_chat.history_open = false;
+            app.agent_chat.history_confirm_open = None;
             app.agent_chat.history_entries = store.list_archives(&key);
         }
         Ok(None) => {

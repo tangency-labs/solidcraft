@@ -12842,3 +12842,61 @@ fn persistence_shared_session_toggle_flushes_old_bucket_before_loading_new_bucke
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn persistence_unsaved_bucket_survives_autosaver_drop_and_close_suppresses_recreation() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-unsaved-drop-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store_dir = dir.join("store");
+    let store = store::Store::new(store_dir.clone());
+
+    // 1. Autosaver `rec-a` starts, chat persists, then autosaver drops on clean undo (`None`).
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.store_root = Some(store_dir.clone());
+    app.agent_chat.push(Item::User {
+        text: "Unsaved conversation".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    let key_a = resolve_unsaved_key(&store, Some("rec-a"), &mut app.agent_chat, true).expect("key a");
+    persist_chat(&store, &key_a, &mut app.agent_chat);
+    assert_eq!(app.agent_chat.fallback_unsaved_id.as_deref(), Some("rec-a"));
+
+    // Clean-design undo drops autosaver -> `fallback_unsaved_id` keeps `rec-a` so New chat archives under it.
+    new_chat(&mut app);
+    request_history(&mut app);
+    assert_eq!(app.agent_chat.history_entries.len(), 1);
+    assert_eq!(app.agent_chat.history_entries[0].title, "Unsaved conversation");
+
+    // Later autosaver `rec-b` seamlessly migrates `rec-a` archives to `rec-b`.
+    let key_b = resolve_unsaved_key(&store, Some("rec-b"), &mut app.agent_chat, true).expect("key b");
+    assert_eq!(store.list_archives(&key_b).len(), 1);
+
+    // 2. Closing a tab suppresses outgoing flush so `persist_active_now` does not recreate unsaved storage.
+    app.agent_chat.input = "closing draft".into();
+    let active = app.docs.active;
+    on_tab_closing(&mut app, active, false);
+    assert!(app.agent_chat.discarding_for_close);
+    persist_active_now(&mut app);
+    assert!(store.load_active(&key_b).unwrap().is_none());
+
+    // 3. History switch discard confirmation triggers only for unarchived draft-only work or attachments.
+    let mut c = AgentChat::default();
+    assert!(!c.has_unarchived_unsent_work());
+    c.input = "unsent draft".into();
+    assert!(c.has_unarchived_unsent_work());
+    c.items.push(Item::User {
+        text: "saved message".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    assert!(!c.has_unarchived_unsent_work(), "transcript-backed draft is preserved inside archive");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
