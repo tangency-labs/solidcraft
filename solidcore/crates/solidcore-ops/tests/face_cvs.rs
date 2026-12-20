@@ -2368,6 +2368,9 @@ fn knot_edits_of_two_walls_agree_along_their_inner_edges_or_are_refused() {
     match edit_faces_with(&r, &apart, &limits) {
         Err(EditRefusal::SpansDiffer { faces, .. }) => assert_eq!(faces, [walls[0], walls[1]]),
         other => panic!("{:?}", other.map(|_| ())),
+    }
+}
+
 /// Edit Face on an analytic face, asked for: a cylinder's side (radius 2, height 5) on its exact
 /// rational form, its top row moved out from the axis by half the radius. Each point moves, its
 /// weight kept, so the top rim is a circle of radius 3 and the side a cone's frustum; the top
