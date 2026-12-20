@@ -697,10 +697,6 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else {
                 ui.label(tr!(app, "forms.prototype.external_preview"));
             }
-            if !app.preferences.forms_compact_editor {
-                diagnostics::show_status(app, ui);
-                diagnostics::show_legacy_details(app, ui);
-            }
         });
     crate::scenario::publish_rect("forms_tool_body", body.inner_rect);
     let ready = state.as_ref().is_none_or(|tool| can_apply(tool) && context::complete(app)) && live_cad::mesh(app).is_some();
@@ -2276,7 +2272,6 @@ mod tests {
     fn make_symmetric_shows_the_design_of_an_isolated_form_only_while_its_mirror_face_is_picked() {
         use crate::scenario::Harness;
         let mut h = Harness::new();
-        h.app.preferences.forms_compact_editor = true;
         h.app.home.open = false;
         h.app.run("solid.box", json!({"corner":[30,0,0],"length":10,"width":10,"height":10,"body_name":"Support","operation":"new"})).unwrap();
         h.app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
