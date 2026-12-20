@@ -3819,13 +3819,14 @@ pub(super) fn follow_rebuilt_faces(s: &mut Session, old: &[(u64, &'static str)],
 /// the point on its axis that [`countersunk_seat`] gives for its size and the hole's bore, as
 /// `parts.fastener` seated it, and the size changes both the head and the shank. So each joint
 /// that holds an occurrence of `comp` at the old size's seat point, its z along the axis, goes to
-/// the new size's: the bore is the round face the joint's other side is on, and a flat face has
-/// none. A joint at any other point of the part (one made by hand) stays where it is, as does a
-/// seat whose hole has changed size since (it is at no seat of the old size), or one on the mouth
-/// of a hole in a curved face, whose joint names no bore. A change of length alone moves nothing.
-fn reseat_countersunk(s: &mut Session, comp: u64, old: &Shape, new: &Shape) {
+/// the new size's: the bore is the round face the joint's other side is on, as `st` (the design
+/// before the resize rolled it back) has it, and a flat face has none. A joint at any other point
+/// of the part (one made by hand) stays where it is, as does a seat whose hole has changed size
+/// since, in its own feature or a later one (it is at no seat of the old size, or its face is
+/// gone), or one on the mouth of a hole in a curved face, whose joint names no bore. A change of
+/// length alone moves nothing.
+fn reseat_countersunk(s: &mut Session, st: &solidcraft_doc::ModelState, comp: u64, old: &Shape, new: &Shape) {
     use solidcraft_doc::joints::{JointOrigin, Snap};
-    let st = s.model.state();
     let doc = &s.doc;
     // The new seat of `o`, held against `host`, where it is on the part at the old size's seat.
     let reseated = |o: &JointOrigin, host: &JointOrigin| -> Option<f64> {
@@ -3835,7 +3836,7 @@ fn reseat_countersunk(s: &mut Session, comp: u64, old: &Shape, new: &Shape) {
             return None;
         }
         let radius = match host.snap {
-            Snap::CircleCenter { .. } => doc.origin_radius(&st, host).ok()?,
+            Snap::CircleCenter { .. } => doc.origin_radius(st, host).ok()?,
             _ => 0.0,
         };
         let was = countersunk_seat(old, radius)?;
@@ -3901,6 +3902,10 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
         let placed = s.doc.body_frames_with_source(&st);
         (st, placed)
     });
+    // The holes a countersunk screw is seated in, as the design has them (#35494): rolled back to
+    // rebuild the part below, it would show a hole a later feature widened as it was before.
+    let old_shape = shape(&part.family, &part.size, part.length).ok();
+    let seated_in = old_shape.as_ref().and_then(|old| countersunk_seat(old, 0.0)).map(|_| s.model.state());
     let features: Vec<_> = s.doc.features.iter().enumerate().filter(|(_, f)| f.component == comp).collect();
     let position = features.first().map(|(index, _)| *index);
     let body_name = features.iter().flat_map(|(_, f)| &f.body_names).find(|name| !name.trim().is_empty()).cloned();
@@ -3924,8 +3929,8 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let new_kinds = feature_kinds(s, &made);
     s.doc_mut().restore_feature_configuration(held, &same_kinds_map(&old_kinds, &new_kinds));
     follow_rebuilt_faces(s, &old_kinds, &new_kinds, &drawn);
-    if let Ok(old) = shape(&part.family, &part.size, part.length) {
-        reseat_countersunk(s, comp, &old, &sh);
+    if let (Some(old), Some(st)) = (&old_shape, &seated_in) {
+        reseat_countersunk(s, st, comp, old, &sh);
     }
     let bodies: Vec<String> = s.model.state().bodies.iter().filter(|b| s.doc.model_body_component(b) == comp).map(|b| b.name.clone()).collect();
     for name in bodies {
@@ -4754,6 +4759,19 @@ mod tests {
         let (mut s, screw) = seated(&tapped, "M6", rim);
         run(&mut s, "parts.resize", json!({"component": screw, "size": "M8", "length": 20}));
         assert!(near(z(&s), want8), "{:?} {want8:?}", z(&s));
+
+        // A bore widened since by a later hole is not the one the screw was seated in (its joint no
+        // longer finds the face): its seat stays at the point it had, though the resize rebuilds the
+        // screw in the timeline before that hole, where the bore is still the old one.
+        let (mut s, screw) = seated(&clearance, "M5", [23.3, 15.0, 6.4]);
+        run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "type": "simple", "diameter": 6.8, "depth": 10}));
+        let seat = |s: &Session| match &s.doc.assembly.joints[0].b.snap {
+            solidcraft_doc::joints::Snap::Point { point, .. } => point.z,
+            other => panic!("{other:?}"),
+        };
+        let was = seat(&s);
+        run(&mut s, "parts.resize", json!({"component": screw, "size": "M6", "length": 20}));
+        assert_eq!(seat(&s), was);
     }
 
     /// #2091: the second and larger ISO sizes, M2, M2.5, M14, M24 and M30, are in the screw, bolt,
