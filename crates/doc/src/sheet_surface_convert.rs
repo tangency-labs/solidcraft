@@ -1680,7 +1680,15 @@ fn read_surfaces(
     // Recognizing, a face that another faces back at a small distance behind, as a shell's or a
     // plate's do: the sheet keeps that thickness and its material. (Converting, none: see
     // `behinds`.)
-    let thin = |f: usize| behind(f).filter(|(d, _, back)| *back && *d > 0.0 && d * 6.0 <= extent(f)).map(|(d, ..)| d);
+    // Recognizing with a rule, the thickness the caller named: a face with another that far behind it
+    // is the sheet's whatever its size, so a plate no wider than six thicknesses is still a plate
+    // (#35293). Without a rule, only a distance small against the face reads as a thickness.
+    let named = if recognizing { rule.and_then(|r| r(None).ok()).map(|r| r.thickness) } else { None };
+    let thin = |f: usize| {
+        behind(f)
+            .filter(|(d, _, back)| *back && *d > 0.0 && (d * 6.0 <= extent(f) || named.is_some_and(|n| (d - n).abs() <= tol)))
+            .map(|(d, ..)| d)
+    };
     // A face's area, exactly from its chart: a plane's chart is the plane, a cylinder's runs along
     // its axis and round it in radians. A cone's is no constant times its chart's: none.
     let face_area = |f: usize| -> f64 {

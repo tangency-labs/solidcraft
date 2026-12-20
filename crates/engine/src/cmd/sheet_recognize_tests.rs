@@ -1056,3 +1056,16 @@ fn a_helical_seam_of_a_rolled_tube_unrolls_to_straight_lines() {
     let slope = std::f64::consts::TAU * 148.5 / 1500.0;
     assert!(slanted.len() == 2 && slanted.iter().all(|k| (k - slope).abs() < 1e-3), "{slanted:?} against {slope}");
 }
+
+/// #35293: a 65 x 65 x 20 plate is recognized when the rule says 20 mm thick. Its face is 65 wide,
+/// under six thicknesses (its diagonal, 91.9, is under 120), and the face was then not read as
+/// having a thickness behind it: "not sheet metal". The rule names the thickness, so the 20 mm
+/// gap is the sheet's, as it was already from 85 x 85 on.
+#[test]
+fn a_plate_under_six_thicknesses_wide_is_recognized_at_the_rules_thickness() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "T20", "thickness": 20, "k_factor": 0.504, "bend_radius": 31.25, "active": true}));
+    run(&mut s, "solid.box", json!({"length": 65, "width": 65, "height": 20}));
+    run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "T20"}));
+    assert!(same_size(flat_size(&mut s), (65.0, 65.0), 1e-3), "{:?}", flat_size(&mut s));
+}
