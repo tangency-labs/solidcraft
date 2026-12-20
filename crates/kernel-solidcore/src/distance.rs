@@ -548,6 +548,52 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
     Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
 }
 
+impl Body {
+    /// Whether any pair of exact trimmed faces lies within `tol`.
+    /// Face boxes reject distant pairs; remaining pairs are solved in increasing box-gap
+    /// order, stopping at the first touch. `None` means bounds are unavailable and the
+    /// caller must use the full exact closest-face query.
+    ///
+    /// # Errors
+    /// Returns an error when the exact closest-face solve fails.
+    pub fn touches_within(&self, other: &Body, tol: f64) -> Result<Option<bool>> {
+        if !tol.is_finite() || tol < 0.0 {
+            return Ok(None);
+        }
+        let (Some(boxes_a), Some(boxes_b)) = (self.face_boxes(), other.face_boxes()) else { return Ok(None) };
+        let mut pairs = Vec::new();
+        for (a, ba) in boxes_a.iter().enumerate() {
+            let expanded = ba.inflated(tol);
+            for (b, bb) in boxes_b.iter().enumerate() {
+                if expanded.meets(bb) {
+                    let gap = [
+                        (ba.min.x, ba.max.x, bb.min.x, bb.max.x),
+                        (ba.min.y, ba.max.y, bb.min.y, bb.max.y),
+                        (ba.min.z, ba.max.z, bb.min.z, bb.max.z),
+                    ]
+                    .into_iter()
+                    .map(|(lo_a, hi_a, lo_b, hi_b)| (lo_a - hi_b).max(lo_b - hi_a).max(0.0))
+                    .fold(0.0_f64, |sum, d| sum + d * d);
+                    pairs.push((gap, a, b));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if pairs.is_empty() {
+            return Ok(Some(false));
+        }
+        let (Some(form_a), Some(form_b)) = (exact_body(self)?, exact_body(other)?) else { return Ok(None) };
+        let ((ops_a, order_a), (ops_b, order_b)) = (&*form_a, &*form_b);
+        for (_, a, b) in pairs {
+            let closest = ops_a.closest_faces(order_a, &[a], ops_b, order_b, &[b]).map_err(|e| failed(&e))?;
+            if closest.distance <= tol {
+                return Ok(Some(true));
+            }
+        }
+        Ok(Some(false))
+    }
+}
+
 /// The closest points of `p` and the faces or edges `to` of `b`, as [`edges_closest`] measures
 /// them; `from` is `p`. `None` for a mesh body.
 ///

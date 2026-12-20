@@ -16120,14 +16120,15 @@ fn unrecorded_touches(pieces: &[Body], touches: &[Vec<usize>]) -> Result<Vec<[us
         }
         let (Some(pa), Some(pb)) = (pieces.get(a), pieces.get(b)) else { continue };
         let tol = pa.tolerance().max(pb.tolerance());
-        // Exact face boxes reject only faces too far from the other piece to touch.
-        // Unavailable bounds retain the original full exact solve.
-        let faces_a = pa.faces_near_body_box(pb, tol).unwrap_or_else(|| (0..pa.face_count()).collect());
-        let faces_b = pb.faces_near_body_box(pa, tol).unwrap_or_else(|| (0..pb.face_count()).collect());
-        if faces_a.is_empty() || faces_b.is_empty() {
-            continue;
-        }
-        if kernel::faces_closest(pa, &faces_a, pb, &faces_b)?.is_some_and(|d| d.exact && d.distance <= tol) {
+        let touching = match pa.touches_within(pb, tol)? {
+            Some(touching) => touching,
+            None => {
+                let faces_a: Vec<_> = (0..pa.face_count()).collect();
+                let faces_b: Vec<_> = (0..pb.face_count()).collect();
+                kernel::faces_closest(pa, &faces_a, pb, &faces_b)?.is_some_and(|d| d.exact && d.distance <= tol)
+            }
+        };
+        if touching {
             out.push([a, b]);
         }
     }

@@ -1246,10 +1246,9 @@ impl Body {
         unanswered("Body::face_boxes", None)
     }
 
-    /// No exact face boxes are available without a kernel; keep every face.
-    #[must_use]
-    pub fn faces_near_body_box(&self, _other: &Body, _tol: f64) -> Option<Vec<usize>> {
-        unanswered("Body::faces_near_body_box", None)
+    /// No exact face boxes are available without a kernel.
+    pub fn touches_within(&self, _other: &Body, _tol: f64) -> Result<Option<bool>> {
+        unanswered("Body::touches_within", Ok(None))
     }
 
     /// Which faces' boxes lie within `tol` of `p`: none in the stub build.
