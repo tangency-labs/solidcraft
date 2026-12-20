@@ -145,6 +145,51 @@ pub use scale::{certified_scale, CertifiedScale};
 
 const OP: &str = "blend::blend_setback";
 
+std::thread_local! {
+    /// The stop flag of the search attempt this thread works on ([`with_attempt_stop`]).
+    static ATTEMPT_STOP: core::cell::RefCell<Option<std::sync::Arc<core::sync::atomic::AtomicBool>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// `f` with `stop` as this thread's attempt stop flag ([`attempt_stopped`]), the one before
+/// put back after. [`certified_scale`]'s search runs an attempt it may not need so (a
+/// node of its look-ahead whose ancestors' verdicts have turned the path away from it): the
+/// attempt's programmes and degrees poll the flag and give up with
+/// [`SolidError::Cancelled`], an answer nobody reads.
+pub(crate) fn with_attempt_stop<R>(
+    stop: std::sync::Arc<core::sync::atomic::AtomicBool>,
+    f: impl FnOnce() -> R,
+) -> R {
+    /// Puts the flag before back when dropped: on return and on a panic out of `f` alike, so
+    /// a later fill on this thread never reads a stopped attempt's flag.
+    struct Restore(Option<std::sync::Arc<core::sync::atomic::AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            ATTEMPT_STOP.with(|s| *s.borrow_mut() = before);
+        }
+    }
+    let _restore = Restore(ATTEMPT_STOP.with(|s| s.replace(Some(stop))));
+    f()
+}
+
+/// Whether this thread's attempt has been told to stop ([`with_attempt_stop`]); false where
+/// no attempt flag is set (every fill but a look-ahead attempt of the scale search).
+pub(crate) fn attempt_stopped() -> bool {
+    ATTEMPT_STOP.with(|s| {
+        s.borrow()
+            .as_ref()
+            .is_some_and(|f| f.load(core::sync::atomic::Ordering::Relaxed))
+    })
+}
+
+/// The error of an attempt told to stop ([`attempt_stopped`]).
+fn attempt_stop_error() -> SolidError {
+    SolidError::Cancelled {
+        operation: "blend::blend_setback: a search attempt off the search's path",
+    }
+}
+
 /// An index or size past a table of the setback fill ([`WHY_TABLE`], status `SM_ERR`): one
 /// condition at every index helper and size step of the fill and its child modules. Cold
 /// and out of line, so that the helpers ([`el`], [`el_ref`], [`el_mut`]) stay small enough to
@@ -2157,6 +2202,58 @@ fn affine_solutions(
     Ok(Some(Affine { x0, z }))
 }
 
+/// The energy's rows over `x = xp + Z y` (`ae` is `le x unknowns`, row-major, `le` =
+/// `e0.len()`): `mm = ae Z` (`le x free`, row-major, `free` = `z.len()`) and
+/// `rr = -(e0 + ae xp)`. Every entry is the same sum, its terms added in the order of `u`
+/// from the same start, as a dot product of `ae`'s row with the column would give: the
+/// columns of `Z` are laid side by side (`zt`, `unknowns x free`) so that one pass over a
+/// row of `ae` adds its terms to every column's sum at once.
+fn energy_over(
+    ae: &[f64],
+    e0: &[f64],
+    xp: &[f64],
+    z: &[Vec<f64>],
+    unknowns: usize,
+) -> Result<(Vec<f64>, Vec<f64>)> {
+    let (le, free) = (e0.len(), z.len());
+    let fits = |len: usize, rows: usize, cols: usize| rows.checked_mul(cols) == Some(len);
+    if !fits(ae.len(), le, unknowns)
+        || xp.len() != unknowns
+        || z.iter().any(|zf| zf.len() != unknowns)
+    {
+        return Err(past_table());
+    }
+    let mut mm = vec![0.0; le * free];
+    let mut rr: Vec<f64> = e0.iter().map(|&e| -e).collect();
+    if unknowns == 0 {
+        return Ok((mm, rr));
+    }
+    for (arow, (ri, &e)) in ae.chunks_exact(unknowns).zip(rr.iter_mut().zip(e0)) {
+        let mut s = e;
+        for (&a, &x) in arow.iter().zip(xp) {
+            s += a * x;
+        }
+        *ri = -s;
+    }
+    if free == 0 {
+        return Ok((mm, rr));
+    }
+    let mut zt = vec![0.0; unknowns * free];
+    for (f, zf) in z.iter().enumerate() {
+        for (zrow, &zu) in zt.chunks_exact_mut(free).zip(zf) {
+            *el_mut(zrow, f)? = zu;
+        }
+    }
+    for (arow, mrow) in ae.chunks_exact(unknowns).zip(mm.chunks_exact_mut(free)) {
+        for (&a, zrow) in arow.iter().zip(zt.chunks_exact(free)) {
+            for (t, &zu) in mrow.iter_mut().zip(zrow) {
+                *t += a * zu;
+            }
+        }
+    }
+    Ok((mm, rr))
+}
+
 /// `sm_SbLeastSquares`: the least squares solution of `M y = c` (`rows x cols`, row-major,
 /// `rows >= cols`) by Householder QR; `None` (`FALSE`) when `M`'s columns are dependent
 /// (relative to `tol`), and for fewer rows than columns.
@@ -2169,6 +2266,9 @@ fn least_squares(
 ) -> Result<Option<Vec<f64>>> {
     if rows < cols {
         return Ok(None);
+    }
+    if rows.checked_mul(cols).is_none_or(|len| mm.len() < len) || c.len() < rows {
+        return Err(past_table());
     }
     let mut diag = vec![0.0; cols];
     for k in 0..cols {
@@ -2196,15 +2296,24 @@ fn least_squares(
             dv += vi * vi;
         }
         if dv > 0.0 {
-            for j in k..cols {
-                let mut s = 0.0;
-                for i in k..rows {
-                    s += el(&v, i - k)? * el(&mm, i * cols + j)?;
+            // column j's s_j = 2 (v . M[k.., j]) / dv and M[k.., j] -= s_j v: each column's
+            // sum reads only that column, so all of them are summed in one pass down the
+            // rows, each term by term in the order of i, then each column updated
+            let width = cols - k;
+            let mut s = vec![0.0; width];
+            for (mrow, &vi) in mm.chunks_exact(cols).skip(k).zip(&v) {
+                let tail = mrow.get(k..).ok_or_else(past_table)?;
+                for (sj, &x) in s.iter_mut().zip(tail) {
+                    *sj += vi * x;
                 }
-                let s = 2.0 * s / dv;
-                for i in k..rows {
-                    let vi = el(&v, i - k)?;
-                    *el_mut(&mut mm, i * cols + j)? -= s * vi;
+            }
+            for sj in &mut s {
+                *sj = 2.0 * *sj / dv;
+            }
+            for (mrow, &vi) in mm.chunks_exact_mut(cols).skip(k).zip(&v) {
+                let tail = mrow.get_mut(k..).ok_or_else(past_table)?;
+                for (x, &sj) in tail.iter_mut().zip(&s) {
+                    *x -= sj * vi;
                 }
             }
             let mut s = 0.0;
@@ -3119,22 +3228,7 @@ fn fill_hole_with(
         }
         // the energy over x = xp + Z y
         let free = z.len();
-        let mut mm = vec![0.0; le * free];
-        let mut rr = vec![0.0; le];
-        for i in 0..le {
-            let mut s = el(&e0, i)?;
-            for u in 0..unknowns {
-                s += el(&ae, i * unknowns + u)? * el(&xp, u)?;
-            }
-            *el_mut(&mut rr, i)? = -s;
-            for (f, zf) in z.iter().enumerate() {
-                let mut t = 0.0;
-                for u in 0..unknowns {
-                    t += el(&ae, i * unknowns + u)? * el(zf, u)?;
-                }
-                *el_mut(&mut mm, i * free + f)? = t;
-            }
-        }
+        let (mm, rr) = energy_over(&ae, &e0, &xp, &z, unknowns)?;
         let Some(y) = least_squares(mm, rr, le, free, 1.0e-12)? else {
             continue;
         };
@@ -4217,5 +4311,187 @@ mod tests {
         assert_eq!(binomial(5, 0).unwrap(), 1.0);
         assert_eq!(binomial(5, 2).unwrap(), 10.0);
         assert_eq!(binomial(8, 4).unwrap(), 70.0);
+    }
+
+    /// A fixed stream of test values: mixed signs and sizes, with exact zeros (both signs)
+    /// and repeats, so the products and sums meet signed zeros and rounding ties.
+    struct Values(u64);
+
+    impl Values {
+        fn next(&mut self) -> f64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            let pick = self.0 % 16;
+            let unit = (self.0 >> 11) as f64 / (1u64 << 53) as f64 - 0.5;
+            match pick {
+                0 => 0.0,
+                1 => -0.0,
+                2 => 1.0,
+                3 => -0.5,
+                4 => unit * 1.0e-9,
+                5 => unit * 1.0e6,
+                _ => unit,
+            }
+        }
+
+        fn many(&mut self, len: usize) -> Vec<f64> {
+            (0..len).map(|_| self.next()).collect()
+        }
+    }
+
+    fn same_bits(a: &[f64], b: &[f64]) -> bool {
+        a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits())
+    }
+
+    /// The energy's rows as the fill computed them before [`energy_over`]: each entry its
+    /// own dot product, `u` by `u`.
+    fn energy_over_by_entry(
+        ae: &[f64],
+        e0: &[f64],
+        xp: &[f64],
+        z: &[Vec<f64>],
+        unknowns: usize,
+    ) -> (Vec<f64>, Vec<f64>) {
+        let (le, free) = (e0.len(), z.len());
+        let mut mm = vec![0.0; le * free];
+        let mut rr = vec![0.0; le];
+        for i in 0..le {
+            let mut s = e0[i];
+            for u in 0..unknowns {
+                s += ae[i * unknowns + u] * xp[u];
+            }
+            rr[i] = -s;
+            for (f, zf) in z.iter().enumerate() {
+                let mut t = 0.0;
+                for u in 0..unknowns {
+                    t += ae[i * unknowns + u] * zf[u];
+                }
+                mm[i * free + f] = t;
+            }
+        }
+        (mm, rr)
+    }
+
+    /// [`least_squares`] as it was before its columns were summed in one pass: each
+    /// column's reflection summed and applied in turn.
+    fn least_squares_by_column(
+        mut mm: Vec<f64>,
+        mut c: Vec<f64>,
+        rows: usize,
+        cols: usize,
+        tol: f64,
+    ) -> Option<Vec<f64>> {
+        if rows < cols {
+            return None;
+        }
+        let mut diag = vec![0.0; cols];
+        for k in 0..cols {
+            let mut norm = 0.0;
+            for i in k..rows {
+                norm += mm[i * cols + k] * mm[i * cols + k];
+            }
+            let norm = sqrt(norm);
+            if !(norm > 0.0) {
+                return None;
+            }
+            let alpha = if mm[k * cols + k] > 0.0 { -norm } else { norm };
+            let mut v: Vec<f64> = (k..rows).map(|i| mm[i * cols + k]).collect();
+            v[0] -= alpha;
+            let dv: f64 = v.iter().fold(0.0, |d, &vi| d + vi * vi);
+            if dv > 0.0 {
+                for j in k..cols {
+                    let mut s = 0.0;
+                    for i in k..rows {
+                        s += v[i - k] * mm[i * cols + j];
+                    }
+                    let s = 2.0 * s / dv;
+                    for i in k..rows {
+                        mm[i * cols + j] -= s * v[i - k];
+                    }
+                }
+                let mut s = 0.0;
+                for i in k..rows {
+                    s += v[i - k] * c[i];
+                }
+                let s = 2.0 * s / dv;
+                for i in k..rows {
+                    c[i] -= s * v[i - k];
+                }
+            }
+            diag[k] = mm[k * cols + k];
+        }
+        let max = diag.iter().fold(0.0, |m: f64, d| smax(m, d.abs()));
+        if diag.iter().any(|d| !(d.abs() > tol * max)) {
+            return None;
+        }
+        let mut y = vec![0.0; cols];
+        for k in (0..cols).rev() {
+            let mut s = c[k];
+            for j in k + 1..cols {
+                s -= mm[k * cols + j] * y[j];
+            }
+            y[k] = s / mm[k * cols + k];
+        }
+        Some(y)
+    }
+
+    #[test]
+    fn energy_rows_have_the_bits_of_their_dot_products() {
+        let mut values = Values(0x9e37_79b9_7f4a_7c15);
+        for (le, unknowns, free) in [(1, 1, 1), (7, 3, 2), (40, 17, 5), (300, 54, 12), (9, 0, 0)] {
+            for _ in 0..4 {
+                let ae = values.many(le * unknowns);
+                let e0 = values.many(le);
+                let xp = values.many(unknowns);
+                let z: Vec<Vec<f64>> = (0..free).map(|_| values.many(unknowns)).collect();
+                let (mm, rr) = energy_over(&ae, &e0, &xp, &z, unknowns).unwrap();
+                let (want_mm, want_rr) = energy_over_by_entry(&ae, &e0, &xp, &z, unknowns);
+                assert!(same_bits(&mm, &want_mm), "mm at {le} x {unknowns} x {free}");
+                assert!(same_bits(&rr, &want_rr), "rr at {le} x {unknowns} x {free}");
+            }
+        }
+        let mut values = Values(7);
+        let (ae, e0, xp) = (values.many(12), values.many(4), values.many(3));
+        let (mm, rr) = energy_over(&ae, &e0, &xp, &[], 3).unwrap();
+        let (want_mm, want_rr) = energy_over_by_entry(&ae, &e0, &xp, &[], 3);
+        assert!(
+            same_bits(&mm, &want_mm) && same_bits(&rr, &want_rr),
+            "no free unknowns"
+        );
+        assert!(energy_over(&ae, &e0, &xp, &[vec![0.0; 2]], 3).is_err());
+        assert!(energy_over(&ae[1..], &e0, &xp, &[], 3).is_err());
+    }
+
+    #[test]
+    fn least_squares_has_the_bits_of_its_column_by_column_reflections() {
+        let mut values = Values(0x2545_f491_4f6c_dd1d);
+        let mut solved = 0;
+        for (rows, cols) in [
+            (1, 1),
+            (3, 2),
+            (6, 6),
+            (25, 7),
+            (120, 18),
+            (432, 30),
+            (2, 3),
+        ] {
+            for _ in 0..4 {
+                let mm = values.many(rows * cols);
+                let c = values.many(rows);
+                let got = least_squares(mm.clone(), c.clone(), rows, cols, 1.0e-12).unwrap();
+                let want = least_squares_by_column(mm, c, rows, cols, 1.0e-12);
+                match (&got, &want) {
+                    (Some(g), Some(w)) => {
+                        assert!(same_bits(g, w), "{rows} x {cols}");
+                        solved += 1;
+                    }
+                    (None, None) => {}
+                    _ => panic!("{rows} x {cols}: {got:?} against {want:?}"),
+                }
+            }
+        }
+        assert!(solved >= 20, "only {solved} systems solved");
+        assert!(least_squares(vec![1.0; 5], vec![1.0; 3], 3, 2, 1.0e-12).is_err());
     }
 }

@@ -750,6 +750,8 @@ mod tests {
             }
         }
         assert!(hidden.len() > 50, "search leaves out the script-only commands ({} now)", hidden.len());
+        // #32368: Convert STL to STEP has no dialog and needs its two file names.
+        assert!(hidden.contains("file.stl_to_step"), "search offers Convert STL to STEP, which can only fail from there");
         // The window works the set out once per revision of the design.
         refresh_hidden(&mut app);
         assert_eq!(app.sbox.hidden.as_ref().map(|(revision, h)| (*revision, h.len())), Some((app.session.revision, hidden.len())));
@@ -1036,7 +1038,7 @@ mod tests {
             results.commands.iter().filter_map(CommandRow::from_row).find(|row| row.command == id).unwrap().enabled()
         };
         assert!(enabled("drawing.view.base.planned"), "known options are inspectable");
-        assert!(!enabled("drawing.view.section.planned"), "uncertain tools cannot start");
+        assert!(!enabled("drawing.view.auxiliary.planned"), "uncertain tools cannot start");
         assert!(!solidcraft_engine_app::find_command("drawing.view.base.planned").unwrap().info(&app.session).enabled);
     }
 

@@ -30,18 +30,19 @@ use crate::{KernelError, PathSeg, PointPath, Result};
 pub const CROSS_TOLERANCE: f64 = 0.01;
 /// How far the surface may stray from its curves (mm).
 pub const FIT_TOLERANCE: f64 = 1e-4;
-/// Most points picking the edges of one curve.
-pub const MAX_EDGE_PICKS: usize = 10_000;
-/// Most sketch curves one curve of a boundary surface chains.
-pub const MAX_CHAIN_CURVES: usize = 1000;
-/// Most curves in one direction of a network.
-pub const MAX_NETWORK_CURVES: usize = ops_net::MAX_BOUNDARY_CURVES;
-/// The smallest tangent strength of a G1 or G2 curve (the kernel's,
-/// `solidcore::nurbs::network::MIN_STRENGTH`).
-pub const MIN_TANGENT_STRENGTH: f64 = ops_net::MIN_STRENGTH;
-/// The largest tangent strength of a G1 or G2 curve (the kernel's,
-/// `solidcore::nurbs::network::MAX_STRENGTH`).
-pub const MAX_TANGENT_STRENGTH: f64 = ops_net::MAX_STRENGTH;
+/// Most curves in one direction of a network: kernel-api's, so every build names it.
+pub use solidcraft_kernel_api::op_values::MAX_NETWORK_CURVES;
+/// Most points picking the edges of one curve, and most sketch curves one curve of a boundary
+/// surface chains: kernel-api's, so every build names them.
+pub use solidcraft_kernel_api::op_values::{MAX_CHAIN_CURVES, MAX_EDGE_PICKS};
+// kernel-api repeats solidcore's number; the two must agree.
+const _: () = assert!(MAX_NETWORK_CURVES == ops_net::MAX_BOUNDARY_CURVES);
+/// The smallest and largest tangent strength of a G1 or G2 curve: kernel-api's, so every build
+/// names them (the kernel's, `solidcore::nurbs::network::{MIN_STRENGTH, MAX_STRENGTH}`).
+pub use solidcraft_kernel_api::op_values::{MAX_TANGENT_STRENGTH, MIN_TANGENT_STRENGTH};
+// kernel-api repeats solidcore's numbers; they must agree.
+const _: () = assert!(MIN_TANGENT_STRENGTH.to_bits() == ops_net::MIN_STRENGTH.to_bits());
+const _: () = assert!(MAX_TANGENT_STRENGTH.to_bits() == ops_net::MAX_STRENGTH.to_bits());
 
 /// The network's continuity for a curve's, refused past what a network builds
 /// ([`Construction::Network`]).
@@ -58,38 +59,11 @@ fn net_order(c: &BoundaryCurve) -> Result<ops_net::Continuity> {
     }
 }
 
-/// Where a curve of a boundary surface comes from.
-pub enum CurveSource<'a> {
-    /// Sketch segments on a plane, each starting where the one before it ends.
-    Sketch { plane: Plane, segs: Vec<Seg2> },
-    /// A curve held only as points: followed smoothly through them (a cubic spline). Where it is
-    /// a side of the face, the curve the side is proved against is the lines between the points.
-    Points(Vec<Vec3>),
-    /// A 3D sketch curve as its path: followed smoothly through the path's points
-    /// ([`PointPath::points`]), as [`CurveSource::Points`] is. Where it is a side of the face, the
-    /// side is proved against the path's own curves (each span of a drawn spline, each arc, each
-    /// line), one proof a curve, not against each line between two of those points.
-    Path(&'a PointPath),
-    /// A path supplied to the solver as its original curve segments.
-    ExactPath(&'a PointPath),
-    /// A chain of a body's edges, each picked by a point on it. A pick takes the whole edge the
-    /// user sees, every piece a seam cuts it into ([`edge_chain`]).
-    Edges { body: &'a Body, at: Vec<Vec3> },
-    /// A side collapsed to a point: the apex of a three-sided patch, where the sides beside it
-    /// meet.
-    Point(Vec3),
-}
+/// Where a curve of a boundary surface comes from: kernel-api's, over this crate's body.
+pub type CurveSource<'a> = solidcraft_kernel_api::op_values::CurveSource<'a, Body>;
 
-/// A curve of a boundary surface: a name for messages, where it comes from, and (for edges of a
-/// surface) its continuity with the face beside it and, with G1 or G2, its tangent strength: a
-/// factor on the length of the surface's tangent across the curve (1 for the kernel's own,
-/// [`MIN_TANGENT_STRENGTH`] to [`MAX_TANGENT_STRENGTH`]).
-pub struct BoundaryCurve<'a> {
-    pub label: String,
-    pub source: CurveSource<'a>,
-    pub continuity: Continuity,
-    pub strength: f64,
-}
+/// A curve of a boundary surface: kernel-api's, over this crate's body.
+pub type BoundaryCurve<'a> = solidcraft_kernel_api::op_values::BoundaryCurve<'a, Body>;
 
 /// The face beside edge `e` of `r`, walked the way `forward` says: its surface and domain, and
 /// whether its loop runs the edge the way the chain does. Refused for an edge that is not an
@@ -295,6 +269,15 @@ fn describe(r: NetworkSurfaceRefusal, u: &[BoundaryCurve], v: &[BoundaryCurve]) 
         R::CrossOutOfOrder => invalid("the curves cross out of order".into()),
         R::SamePlace => invalid("two curves cross the others at the same place".into()),
         R::OnEachOther { a, b } => invalid(format!("{} and {} lie on each other", label(a), label(b))),
+        // a failure of the kernel's fit, not of the input: still a failure, now with its reason
+        R::FitFailed { what, failure } => {
+            let fit = match what {
+                Some(Fitted::Curve(c)) => format!("the fit of {}", label(c)),
+                Some(Fitted::CrossTangent(c)) => format!("the fit of the cross-boundary tangent along {}", label(c)),
+                None => "the fit of the surface through the curves".to_owned(),
+            };
+            KernelError::Failed(format!("boundary surface: {fit} failed: {failure}"))
+        }
     }
 }
 
@@ -346,7 +329,7 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
                     OpsCurve::Sketch(pieces)
                 }
                 CurveSource::Points(pts) => OpsCurve::Points(pts.iter().map(|p| [p.x, p.y, p.z]).collect()),
-                CurveSource::Path(path) => OpsCurve::Points(path.points().iter().map(|p| [p.x, p.y, p.z]).collect()),
+                CurveSource::Path(path) => OpsCurve::Points(crate::point_path_points(path).iter().map(|p| [p.x, p.y, p.z]).collect()),
                 CurveSource::ExactPath(path) => OpsCurve::Sketch(path_pieces(path)?),
                 CurveSource::Point(p) => {
                     if !p.is_finite() {
@@ -440,14 +423,14 @@ fn sketch_pieces(label: &str, plane: &Plane, segs: &[Seg2]) -> Result<Vec<solidc
 
 /// The curves the 3D sketch path `path` is made of, each on its interval, in the path's order: a
 /// drawn spline's spans (cubics), an arc as its circle, any other exact curve as itself, and a
-/// polyline's lines. A span is one curve however many points [`PointPath::points`] gives it
+/// polyline's lines. A span is one curve however many points [`crate::point_path_points`] gives it
 /// ([`solidcraft_geom::catmull_rom::SPAN_SAMPLES`] for a drawn spline's): the proof of a side
 /// runs once a curve ([`input_gap`]), and a proof costs the same for a short line as for a whole
 /// span (#26358). A curve of no length is left out: it bounds nothing, as a line between two
 /// equal points bounds nothing.
 fn path_pieces(path: &PointPath) -> Result<Vec<(solidcore_record::brep::Curve, [f64; 2])>> {
     let mut out = Vec::new();
-    for seg in path.segs()? {
+    for seg in crate::point_path::path_segs(path)? {
         if seg.length().is_some_and(|l| l <= 0.0) {
             continue;
         }
@@ -485,7 +468,7 @@ pub fn align_boundary_guide(path: &PointPath, sections: &[BoundaryCurve<'_>], se
 /// A straight rail can continue past a section. Keep only the part between the
 /// two outside sections when each of their edge chains gives a single crossing.
 fn crop_straight_guide(path: &PointPath, sections: &[BoundaryCurve<'_>]) -> Result<Option<PointPath>> {
-    let segments = path.segs()?;
+    let segments = crate::point_path::path_segs(path)?;
     let [seg] = segments.as_slice() else { return Ok(None) };
     let (curve, _) = crate::point_path::record_curve(seg)?;
     if !matches!(curve, solidcore_record::brep::Curve::Line { .. }) {
@@ -529,12 +512,12 @@ fn crop_straight_guide(path: &PointPath, sections: &[BoundaryCurve<'_>]) -> Resu
     if from.dist(a) <= CROSS_TOLERANCE && to.dist(b) <= CROSS_TOLERANCE {
         return Ok(None);
     }
-    Ok(Some(PointPath { pieces: vec![crate::PathPiece::Segs(vec![PathSeg::Line { a: from, b: to }])] }))
+    Ok(Some(PointPath { pieces: vec![crate::PointPiece::Spans(vec![PathSeg::Line { a: from, b: to }])] }))
 }
 
 fn aligned_guide(path: &PointPath, sections: &[BoundaryCurve<'_>], selected: Option<[bool; 2]>) -> Result<PointPath> {
     use solidcore_record::brep::Curve;
-    let segments = path.segs()?;
+    let segments = crate::point_path::path_segs(path)?;
     let [seg] = segments.as_slice() else {
         return Err(KernelError::Invalid("guide adaptation needs one polynomial spline span".into()));
     };
@@ -632,7 +615,7 @@ fn aligned_guide(path: &PointPath, sections: &[BoundaryCurve<'_>], selected: Opt
     };
     spans.push(guide_bezier(middle)?);
     spans.extend(tail);
-    Ok(PointPath { pieces: vec![crate::PathPiece::Segs(spans)] })
+    Ok(PointPath { pieces: vec![crate::PointPiece::Spans(spans)] })
 }
 
 fn adapt_guide_span(curve: solidcore_record::brep::Curve, support: GuideEnd, reversed: bool) -> Result<PathSeg> {
@@ -1109,8 +1092,8 @@ mod tests {
         // Use the ordinary planar sketch representation of the polynomial.
         let plane = Plane { origin: Vec3::new(10.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
         let [p0, p1, p2, p3] = [Vec2::ZERO, Vec2::new(4.0, 2.0), Vec2::new(12.0, 5.0), Vec2::new(20.0, 9.0)];
-        let path = PointPath { pieces: vec![crate::PathPiece::Segs(vec![PathSeg::Curve { plane, seg: Seg2::Cubic { p0, p1, p2, p3 } }])] };
-        let adapted = adapt_boundary_guide(&path, &[section]).unwrap().segs().unwrap();
+        let path = PointPath { pieces: vec![crate::PointPiece::Spans(vec![PathSeg::Curve { plane, seg: Seg2::Cubic { p0, p1, p2, p3 } }])] };
+        let adapted = crate::point_path::path_segs(&adapt_boundary_guide(&path, &[section]).unwrap()).unwrap();
         let [PathSeg::Bezier(head), PathSeg::Bezier(middle)] = &adapted[..] else {
             panic!("expected a corrected head and an exact remainder");
         };
@@ -1143,8 +1126,8 @@ mod tests {
         let endpoints = [Vec3::new(5.0, 3.0, 0.0), Vec3::new(5.0, -13.0, 0.0)];
         let expected = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, -10.0, 0.0)];
         for [start, end] in [[0, 1], [1, 0]] {
-            let rail = PointPath { pieces: vec![crate::PathPiece::Segs(vec![PathSeg::Line { a: endpoints[start], b: endpoints[end] }])] };
-            let aligned = align_boundary_guide(&rail, &sections, [true, false]).unwrap().segs().unwrap();
+            let rail = PointPath { pieces: vec![crate::PointPiece::Spans(vec![PathSeg::Line { a: endpoints[start], b: endpoints[end] }])] };
+            let aligned = crate::point_path::path_segs(&align_boundary_guide(&rail, &sections, [true, false]).unwrap()).unwrap();
             let [span] = aligned.as_slice() else { panic!("expected the cropped straight rail") };
             assert!(span.start().dist(expected[start]) < 1e-8);
             assert!(span.end().dist(expected[end]) < 1e-8);
@@ -1167,8 +1150,8 @@ mod tests {
         let other = line3("other section", far, far + Vec3::X);
         let plane = Plane { origin: Vec3::new(5.0, 0.0, 0.0), x: Vec3::Y, y: Vec3::Z };
         let seg = Seg2::Cubic { p0: Vec2::new(7.0, 5.0), p1: Vec2::new(9.0, 4.0), p2: Vec2::new(10.2, 2.0), p3: Vec2::new(10.0, 0.0) };
-        let guide = PointPath { pieces: vec![crate::PathPiece::Segs(vec![PathSeg::Curve { plane, seg }])] };
-        let aligned = align_boundary_guide(&guide, &[rim, other], [true, false]).unwrap().segs().unwrap();
+        let guide = PointPath { pieces: vec![crate::PointPiece::Spans(vec![PathSeg::Curve { plane, seg }])] };
+        let aligned = crate::point_path::path_segs(&align_boundary_guide(&guide, &[rim, other], [true, false]).unwrap()).unwrap();
         let [PathSeg::Bezier(rest), PathSeg::Bezier(end)] = aligned.as_slice() else {
             panic!("only the end at the cylinder should be changed");
         };
@@ -1995,7 +1978,7 @@ mod tests {
 
     /// The 3D sketch path of one drawn spline through `fit`.
     fn drawn(fit: Vec<Vec3>) -> PointPath {
-        PointPath { pieces: vec![crate::PathPiece::Spline { fit, reversed: false }] }
+        PointPath { pieces: vec![crate::PointPiece::Spline { fit, reversed: false }] }
     }
 
     fn on_path<'a>(label: &str, path: &'a PointPath) -> BoundaryCurve<'a> {
@@ -2005,7 +1988,7 @@ mod tests {
     /// The points of `path` alone: the curve as the surface is fitted to it, and as a side was
     /// proved before #26358.
     fn on_points(label: &str, path: &PointPath) -> BoundaryCurve<'static> {
-        BoundaryCurve { label: label.into(), source: CurveSource::Points(path.points()), continuity: Continuity::G0, strength: 1.0 }
+        BoundaryCurve { label: label.into(), source: CurveSource::Points(crate::point_path_points(path)), continuity: Continuity::G0, strength: 1.0 }
     }
 
     /// The widest tolerance of the edges of `b`.
@@ -2064,9 +2047,9 @@ mod tests {
             let circle = solidcore_record::brep::Curve::Circle { frame, radius: 10.0 };
             PointPath {
                 pieces: vec![
-                    crate::PathPiece::Segs(crate::curve_path(&circle, [0.0, FRAC_PI_2]).unwrap()),
-                    crate::PathPiece::Polyline(vec![Vec3::new(0.0, 10.0, z), Vec3::new(-10.0, 10.0, z)]),
-                    crate::PathPiece::Spline {
+                    crate::PointPiece::Spans(crate::curve_path(&circle, [0.0, FRAC_PI_2]).unwrap()),
+                    crate::PointPiece::Polyline(vec![Vec3::new(0.0, 10.0, z), Vec3::new(-10.0, 10.0, z)]),
+                    crate::PointPiece::Spline {
                         fit: vec![Vec3::new(-10.0, 10.0, z), Vec3::new(-20.0, 8.0, z), Vec3::new(-30.0, 2.0, z)],
                         reversed: false,
                     },
@@ -2091,7 +2074,7 @@ mod tests {
         // an arc that turns nothing has no length: it is no curve to prove
         let still = PathSeg::Arc { a: Vec3::new(10.0, 0.0, 0.0), center: Vec3::ZERO, axis: Vec3::new(0.0, 0.0, 1.0), angle: 0.0 };
         let mut with_still = low.clone();
-        with_still.pieces.insert(0, crate::PathPiece::Segs(vec![still]));
+        with_still.pieces.insert(0, crate::PointPiece::Spans(vec![still]));
         assert_eq!(path_pieces(&with_still).unwrap().len(), pieces.len());
         let body = boundary_surface(&[on_path("U1", &low), on_path("U2", &high)], &[]).unwrap();
         assert_eq!((body.face_count(), body.edge_count()), (1, 4));
@@ -2122,7 +2105,7 @@ mod tests {
             )
         };
         let (near, far) = (side(0.0), side(60.0));
-        let points = near.points();
+        let points = crate::point_path_points(&near);
         assert!(points.windows(2).all(|w| w[0].dist(w[1]) < CROSS_TOLERANCE), "the lines are shorter than the tolerance");
         // the lines alone: no end is told from a joint
         let lines = input_curves(&on_points("U1", &near)).unwrap().unwrap();

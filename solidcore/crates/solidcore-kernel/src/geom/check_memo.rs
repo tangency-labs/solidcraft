@@ -63,6 +63,9 @@ pub struct CheckMemo {
     current: Option<Stars>,
     last_clean: [usize; 3],
     update_skips: usize,
+    /// The orientations the 3D walk of a face loop found (upstream's `SmOrientType` codes), by
+    /// the digest of what it reads ([`crate::topology::face::p3`]'s `loop_walk_key`).
+    walks: HashMap<ContentId, u8>,
 }
 
 impl std::fmt::Debug for CheckMemo {
@@ -237,6 +240,25 @@ pub(crate) fn salt(k: &Kernel, stitched: bool) -> Option<ContentId> {
     Some(d.finish())
 }
 
+/// The most loop orientations [`CheckMemo`] keeps from the 3D walk; past it the map starts
+/// again.
+const MOST_WALKS: usize = 4096;
+
+/// Not upstream: the orientation code the 3D walk of a face loop keyed `key` found before, if
+/// kept.
+pub(crate) fn loop_walk(k: &Kernel, key: ContentId) -> Option<u8> {
+    k.check_memo.borrow().walks.get(&key).copied()
+}
+
+/// Not upstream: keeps the orientation code the 3D walk of a face loop keyed `key` found.
+pub(crate) fn keep_loop_walk(k: &Kernel, key: ContentId, found: u8) {
+    let mut memo = k.check_memo.borrow_mut();
+    if memo.walks.len() >= MOST_WALKS {
+        memo.walks.clear();
+    }
+    memo.walks.insert(key, found);
+}
+
 /// The clean-set key of neighbourhood digest `d` for a check at `level`.
 fn at_level(d: ContentId, level: u8) -> ContentId {
     let mut out = Digest::new();
@@ -247,15 +269,21 @@ fn at_level(d: ContentId, level: u8) -> ContentId {
 }
 
 /// `salt` with what the tests read of the body as a whole: its tolerance (the floor of
-/// the vertex gap tests and the limit of the tolerance a check may grow), whether it is
-/// only validated and whether editing is enabled (which decide whether a trim may be raised).
+/// the vertex gap tests and the limit of the tolerance a check may grow) and whether it is
+/// only validated (which decides whether a trim the check builds may raise its edge's
+/// tolerance, `edgeuse::p1::set_uv_trim_curve`).
+///
+/// Whether editing is enabled is not in it: no test reads it. Where a check meets it, it
+/// picks a cache's path (a face's trim tree implanted or made standalone, a modified face's
+/// trim cache kept or made again), which answers as the other does. So a body checked clean
+/// with editing on is clean with it off, and the other way round: a removal checks its
+/// result with editing on and the blend after it checks the same body with editing off.
 fn body_salt(b: &Brep, salt: ContentId) -> ContentId {
     let mut d = Digest::new();
     d.tag(0xB0D7);
     d.hashed(&salt);
     d.f64(b.tolerance());
     d.bool(b.validate_only());
-    d.bool(b.editing_enabled());
     d.finish()
 }
 
@@ -663,7 +691,7 @@ impl Parts {
     }
 }
 
-fn edge_geometry_id(b: &Brep, e: EdgeId) -> Option<ContentId> {
+pub(crate) fn edge_geometry_id(b: &Brep, e: EdgeId) -> Option<ContentId> {
     let mut d = Digest::new();
     d.tag(0xE6);
     edge_geometry(b, e, &mut d)?;
@@ -681,7 +709,7 @@ fn trim_id(b: &Brep, eu: crate::topology::EdgeuseId) -> Option<ContentId> {
 }
 
 /// Face `f`'s surface, tolerance, parameter domain and whether its domain is its trim.
-fn surface_id(b: &Brep, f: FaceId) -> Option<ContentId> {
+pub(crate) fn surface_id(b: &Brep, f: FaceId) -> Option<ContentId> {
     let mut d = Digest::new();
     d.tag(0x5F);
     let face = b.face(f).ok()?;

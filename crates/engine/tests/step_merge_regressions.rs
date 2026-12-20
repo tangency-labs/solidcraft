@@ -1,5 +1,6 @@
 //! STEP export regressions found by round-tripping the robustness designs: faces the writer
 //! merges must keep their whole surface, so the body reads back as the same solid.
+#![cfg(feature = "solidcore")]
 
 use cad_geom::det::DetMath;
 use serde_json::{Value, json};

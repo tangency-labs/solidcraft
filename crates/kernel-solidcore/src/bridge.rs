@@ -30,20 +30,7 @@ pub use crate::continuity_order::Continuity;
 use crate::surfaces::Chain;
 use crate::{KernelError, Result};
 
-/// One station of a boundary: where the bridge starts, the direction it leaves in, and what the
-/// support surface does there along that direction.
-#[derive(Clone, Copy, Debug)]
-pub struct Frame {
-    /// The point on the boundary.
-    pub p: Vec3,
-    /// Unit direction the bridge leaves *towards the other boundary*, in the tangent plane of
-    /// the support surface at `p`.
-    pub leave: Vec3,
-    /// The support surface's curvature vector along `leave` (zero on a plane).
-    pub bend: Vec3,
-    /// The arclength derivative of `bend` along `leave` (zero on a plane).
-    pub bend_change: Vec3,
-}
+pub use solidcraft_kernel_api::op_values::Frame;
 
 /// The edges of `body` picked by points on them, chained: each runs on from the last, and the
 /// chain may close. Each is an edge of the body's record (its index) with whether the chain runs

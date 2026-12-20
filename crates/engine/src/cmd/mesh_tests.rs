@@ -249,7 +249,7 @@ fn a_box_mesh_gets_one_rectangle_sketch_on_each_plane() {
     }
     assert!(r["slabs"].as_array().unwrap().is_empty() && r["bodies"].as_array().unwrap().is_empty());
     // One folder holds the stack; the mesh body is as it was.
-    let group = r["group"].as_u64().unwrap();
+    let group = solidcraft_doc::ids::ObjectId::from_json(&r["group"]).unwrap();
     let folder = s.doc.timeline_groups.iter().find(|g| g.id == group).unwrap();
     assert_eq!(folder.features, sketches);
     assert_eq!(folder.name, "Section stack (Mesh)");
@@ -395,7 +395,7 @@ fn the_stack_is_one_undo_step() {
     let timeline = |s: &Session| {
         let features: Vec<(u64, String, String)> =
             s.doc.features.iter().map(|f| (f.id, f.name.clone(), format!("{:?}", std::mem::discriminant(&f.kind)))).collect();
-        let folders: Vec<(u64, Vec<u64>)> = s.doc.timeline_groups.iter().map(|g| (g.id, g.features.clone())).collect();
+        let folders: Vec<(solidcraft_doc::ids::ObjectId, Vec<u64>)> = s.doc.timeline_groups.iter().map(|g| (g.id, g.features.clone())).collect();
         (features, folders)
     };
     let mut s = box_mesh();

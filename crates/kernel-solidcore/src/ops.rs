@@ -607,7 +607,7 @@ fn moved_from(history: Option<&History>, f: usize) -> Option<usize> {
 /// `body` moved by a matrix that is not a rigid motion, in SMLib, its history from SMLib's tags.
 fn transformed(body: &Body, m: &[[f64; 4]; 4]) -> Result<Body> {
     let failed = |what: &str, e: solidcraft_smlib::Error| crate::smlib_error(format!("SMLib transform: {what}"), e);
-    let (handle, order) = crate::native::smlib_body_ordered(body)?;
+    let (handle, order) = crate::native::smlib_operand_ordered(body)?;
     let moved = handle.tagged(0).map_err(|e| failed("tag", e))?.transformed(m).map_err(|e| failed("operation", e))?;
     let (result, result_order) = crate::native::body_from_smlib_ordered(&moved)?;
     let history = match (order, result_order) {
@@ -662,9 +662,53 @@ pub fn split_by_plane(body: &Body, plane: &solidcore_record::Plane) -> Result<Ve
 /// carries, over the body and the box. The box's face in the plane, the part's cut face, is its
 /// start cap on the positive side and its end cap on the negative side.
 pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<(Option<Body>, Body)> {
+    half_space_with(body, plane, positive, |body, tool| boolean(body, tool, BoolOp::Intersect))
+}
+
+/// [`half_space`], the body's intersection with the box made by `intersect` (the router's
+/// boolean, for a body another kernel holds: that kernel makes it).
+pub fn half_space_with(
+    body: &Body,
+    plane: &solidcore_record::Plane,
+    positive: bool,
+    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<(Option<Body>, Body)> {
     let _span = solidcraft_profile::span("kernel", "half_space");
+    half_space_cut(body, plane, positive, half_box(body, plane, positive)?, intersect)
+}
+
+/// [`half_space`] with a box sized from the body alone: its square covers the body around the
+/// body's own centre and its depth reaches past the body's farthest point, so where the plane's
+/// origin sits does not matter. A box beyond the build limit is refused with
+/// [`KernelError::HalfSpaceOutOfRange`]. Revolve to a plane cuts with it; [`half_space`] keeps its
+/// box, so a split's result does not change.
+pub fn half_space_body_sized(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<(Option<Body>, Body)> {
+    half_space_body_sized_with(body, plane, positive, |body, tool| boolean(body, tool, BoolOp::Intersect))
+}
+
+/// [`half_space_body_sized`], the body's intersection with the box made by `intersect` (the
+/// router's boolean, for a body another kernel holds: that kernel makes it).
+pub fn half_space_body_sized_with(
+    body: &Body,
+    plane: &solidcore_record::Plane,
+    positive: bool,
+    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<(Option<Body>, Body)> {
+    let _span = solidcraft_profile::span("kernel", "half_space_body_sized");
+    half_space_cut(body, plane, positive, body_sized_half_box(body, plane, positive)?, intersect)
+}
+
+/// The part of `body` on one side of `plane`, cut with `tool`, a box from [`half_box`] or
+/// [`body_sized_half_box`], intersected by `intersect`.
+fn half_space_cut(
+    body: &Body,
+    plane: &solidcore_record::Plane,
+    positive: bool,
+    tool: Body,
+    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<(Option<Body>, Body)> {
     // The box's own construction roles describe no face of the design: the cut face has none.
-    let tool = half_box(body, plane, positive)?.with_face_sources(None);
+    let tool = tool.with_face_sources(None);
     // A body whose box lies wholly on one side needs no boolean: all of it, or none, is kept.
     if let Some(on_kept_side) = wholly_on_one_side(body, plane, positive)? {
         if !on_kept_side {
@@ -676,7 +720,7 @@ pub fn half_space(body: &Body, plane: &solidcore_record::Plane, positive: bool) 
         kept.operands = 2;
         return Ok((Some(body.clone().with_history(kept, &[body, &tool])?), tool));
     }
-    Ok((boolean(body, &tool, BoolOp::Intersect)?, tool))
+    Ok((intersect(body, &tool)?, tool))
 }
 
 /// The part of `body` inside the extruded section region. The prism is an auxiliary tool, so its
@@ -700,6 +744,17 @@ pub fn intersect_prism(
 /// cutting plane by plane would be one each. Planes its box lies wholly behind are passed over, and none left is no
 /// boolean. Also the region cut with (`None` when no plane cut).
 pub fn behind_planes(body: &Body, planes: &[solidcore_record::Plane]) -> Result<(Option<Body>, Option<Body>)> {
+    behind_planes_with(body, planes, |body, region| boolean(body, region, BoolOp::Intersect))
+}
+
+/// [`behind_planes`], the body's intersection with the region made by `intersect` (the router's
+/// boolean, for a body another kernel holds: that kernel makes it). The region's boxes are
+/// solidcore's, intersected with each other by solidcore.
+pub fn behind_planes_with(
+    body: &Body,
+    planes: &[solidcore_record::Plane],
+    intersect: impl FnOnce(&Body, &Body) -> Result<Option<Body>>,
+) -> Result<(Option<Body>, Option<Body>)> {
     let _span = solidcraft_profile::span("kernel", "behind_planes");
     let mut region: Option<Body> = None;
     for plane in planes {
@@ -716,7 +771,7 @@ pub fn behind_planes(body: &Body, planes: &[solidcore_record::Plane]) -> Result<
     }
     let Some(region) = region else { return Ok((Some(body.clone()), None)) };
     let region = region.with_face_sources(None);
-    Ok((boolean(body, &region, BoolOp::Intersect)?, Some(region)))
+    Ok((intersect(body, &region)?, Some(region)))
 }
 
 /// Whether `body`'s box lies wholly on the kept side of `plane` (`Some(true)`, the side its normal points to when
@@ -739,16 +794,45 @@ fn wholly_on_one_side(body: &Body, plane: &solidcore_record::Plane, positive: bo
 
 /// A box covering everything of `body` on one side of a plane, its start cap in the plane.
 pub(crate) fn half_box(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Body> {
-    body.require_brep("split")?;
+    // A body another kernel holds is checked without making its record: only its box is read
+    // here (its kernel's), and the boolean that cuts it asks for what else it needs.
+    if body.held_body().is_some() {
+        body.require_brep_query("split")?;
+    } else {
+        body.require_brep("split")?;
+    }
     let bb = body.exact_bounds()?;
     let reach = (bb.diagonal() + plane.origin.dist(bb.center())) * 2.0 + body.size();
     let c = plane.to_local(bb.center());
+    extrude_half_box(plane, c, reach, reach, positive)
+}
+
+/// A box covering everything of `body` on one side of a plane, its start cap in the plane, sized
+/// from the body alone (see [`half_space_body_sized`]).
+fn body_sized_half_box(body: &Body, plane: &solidcore_record::Plane, positive: bool) -> Result<Body> {
+    body.require_brep("split")?;
+    let bb = body.exact_bounds()?;
+    // The same plane, its origin moved to the body's centre seen along the normal: the square
+    // only has to cover the body around that point, and along the normal the box has to reach
+    // past the body's farthest point. Neither depends on where the plane's origin sits, in the
+    // plane or not, so a body or a plane origin far from the world origin is not refused for that.
+    let frame = solidcore_record::Plane { origin: plane.to_world(plane.to_local(bb.center())), ..*plane };
+    let side = bb.diagonal() * 2.0;
+    let reach = (bb.diagonal() + plane.height(bb.center()).abs()) * 2.0;
+    if ![side, reach].iter().all(|&x| crate::build::build_parameter_in_range(x)) {
+        return Err(KernelError::HalfSpaceOutOfRange);
+    }
+    extrude_half_box(&frame, solidcore_record::Vec2::new(0.0, 0.0), side, reach, positive)
+}
+
+/// The square of half-width `side` about `c` in `plane`, extruded `reach` to one side.
+fn extrude_half_box(plane: &solidcore_record::Plane, c: solidcore_record::Vec2, side: f64, reach: f64, positive: bool) -> Result<Body> {
     let sq = solidcore_record::Region2 {
         outer: solidcore_record::Loop2::polygon(&[
-            solidcore_record::Vec2::new(c.x - reach, c.y - reach),
-            solidcore_record::Vec2::new(c.x + reach, c.y - reach),
-            solidcore_record::Vec2::new(c.x + reach, c.y + reach),
-            solidcore_record::Vec2::new(c.x - reach, c.y + reach),
+            solidcore_record::Vec2::new(c.x - side, c.y - side),
+            solidcore_record::Vec2::new(c.x + side, c.y - side),
+            solidcore_record::Vec2::new(c.x + side, c.y + side),
+            solidcore_record::Vec2::new(c.x - side, c.y + side),
         ]),
         holes: vec![],
     };

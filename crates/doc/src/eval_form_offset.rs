@@ -125,6 +125,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let form =
             FeatureKind::Form { definition: Box::new(definition), tolerance: "0.02 mm".into(), operation: Operation::NewBody, targets: Vec::new() };
@@ -143,6 +144,7 @@ mod tests {
     fn moved(x: &str, angle: &str) -> FeatureKind {
         FeatureKind::Move {
             bodies: vec!["Body1".into()],
+            body_features: Vec::new(),
             translate: [x.into(), "3".into(), "0".into()],
             rotate_axis: Some(Vec3::new(0.6, 0.0, 0.8).into()),
             rotate_about: None,
@@ -190,14 +192,14 @@ mod tests {
             let (document, mb) = evaluated(cage, Vec::new());
             let (again, _, note) = offset(&document, &mb, &[]);
             assert!(note.contains(AGAIN), "{name}: {note}");
-            assert!(again.body.record() != mb.body.record(), "{name}: fitted again");
+            assert!(again.body.try_record().unwrap() != mb.body.try_record().unwrap(), "{name}: fitted again");
             let (faces, edges) = named_as(&again);
             // Told independently: where it lies. The fits are each within 0.02 of one surface.
             let near = |p: Option<Vec3>, q: &[Vec3]| q.windows(2).any(|s| p.unwrap().dist_to_segment(s[0], s[1]) < 0.1);
             let (ours, theirs) = (again.body.edge_faces_and_points(), mb.body.edge_faces_and_points());
             for (edge, onto) in edges.iter().enumerate() {
                 for t in [0.3, 0.5] {
-                    assert!(near(kernel::polyline_point_at(&ours[edge].1, t), &theirs[*onto].1), "{name}: edge {edge} named as {onto}");
+                    assert!(near(cad_geom::polyline::polyline_point_at(&ours[edge].1, t), &theirs[*onto].1), "{name}: edge {edge} named as {onto}");
                 }
             }
             for (face, onto) in faces.iter().enumerate() {
@@ -227,7 +229,7 @@ mod tests {
             let (document, mb) = evaluated(form(), vec![moved("700", "25 deg"), moved("-5", "-70 deg")]);
             // As read from a file that kept only the last state: nothing of the Form's own result.
             let mut read = mb.clone();
-            read.body = Body::from_record(mb.body.record().clone()).unwrap();
+            read.body = Body::from_record(mb.body.try_record().unwrap().clone()).unwrap();
             assert!(!read.body.same(&mb.body));
             for mb in [mb, read] {
                 let frame = mb.support_frame();
@@ -242,6 +244,7 @@ mod tests {
     fn scaled() -> FeatureKind {
         FeatureKind::Scale {
             bodies: vec!["Body1".into()],
+            body_features: Vec::new(),
             origin: Default::default(),
             about: None,
             factor: "1.001".into(),
