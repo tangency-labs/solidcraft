@@ -301,7 +301,7 @@ fn an_older_drawings_extension_lines_keep_starting_from_their_points() {
     let marked = |id| older.dimension(id).unwrap().extension_from_point;
     assert_eq!([marked(linear), marked(length), marked(angle)], [true, true, false]);
     let saved = older.to_json().unwrap();
-    assert!(saved.contains("\"extension_from_point\":true"), "{saved}");
+    assert_eq!(dim(&mut serde_json::from_str::<Value>(&saved).unwrap(), &ids::encode(linear))["extension_from_point"], json!(true), "{saved}");
     assert_eq!(Drawing::from_json(&saved).unwrap(), older, "and keeps it");
 }
 
