@@ -208,7 +208,13 @@ mod tests {
         let saved = |s: &Session| serde_json::from_str::<serde_json::Value>(&s.doc.to_json()).unwrap();
         let schema = serde_json::to_value(output_schema_for::<WeldSequence>()).unwrap();
         assert_keys(input_schema_for::<WeldSequenceParams>(), &["clear", "order"]);
-        let ids: Vec<u64> = (0..3).map(|_| s.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap()["id"].as_u64().unwrap()).collect();
+        // (a weld must be placed, and placed on the model it must build: each on a T joint of its own)
+        let ids: Vec<u64> = (0..3)
+            .map(|n| {
+                let p = crate::tests::tee_weld(&mut s, n, json!({}));
+                s.execute("weld.create", &p).unwrap()["id"].as_u64().unwrap()
+            })
+            .collect();
         let r = s.execute("weld.sequence", &json!({})).unwrap();
         assert_eq!(r["sequence"], json!([]), "{r}");
         assert!(saved(&s).get("weld_sequence").is_none(), "not saved while unset");

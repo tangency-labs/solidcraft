@@ -53,44 +53,6 @@ pub struct CornerRead {
     pub mitre_builds: bool,
 }
 
-/// Why a fillet weld's bead stops short of its edge's end, as the adapter's.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StopCause {
-    /// The faces open past the weld's limit.
-    Angle,
-    /// A toe at the weld's legs runs off its face.
-    LegOffFace,
-}
-
-/// Where a bead's stretch stops short of its edge's end, and why, as the adapter's.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BeadStop {
-    /// The angle (radians) between the faces at the stop.
-    pub angle: f64,
-    /// Why the bead stops there.
-    pub cause: StopCause,
-}
-
-/// A stretch of an edge a bead may run on, and its stops, as the adapter's.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BeadStretch {
-    /// `[from, to]` fractions of the edge's length from its start.
-    pub span: [f64; 2],
-    /// The stop at each end; none at an end of the edge itself.
-    pub stops: [Option<BeadStop>; 2],
-}
-
-/// Where a bead of [`weld_among`] stops short on one of its joints, as the adapter's.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct PlacedStop {
-    /// The placed joint's index in the call's joints.
-    pub placed: usize,
-    /// Where the bead stops, as a fraction of the joint's length; `None` for a joint left out.
-    pub at: Option<f64>,
-    /// The angle there and why the bead stops.
-    pub stop: BeadStop,
-}
-
 /// Joints meeting end to end as one path, as the adapter's.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Chain {
