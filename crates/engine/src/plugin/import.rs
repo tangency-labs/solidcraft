@@ -258,6 +258,7 @@ fn run_importer<R>(
     } else {
         craft_plugin::prepare_input(&schema, &with_schema_defaults(&schema, options))?
     };
+    let prepared = super::run_options(&prepared);
     let options = &prepared;
     let input_folders = folders::for_entry(session, &package, &importer.entry, options, consent)?;
     // The caller's file scope covers the file, and with input_folder, the folder it is in. The

@@ -717,12 +717,21 @@ fn storage_caller(manifest: &Manifest, rt: &RuntimeManifest) -> Option<storage::
     })
 }
 
+// Add host metadata only after schema validation; never alter the caller's options.
+fn run_options(values: &Value) -> Value {
+    let mut options = values.clone();
+    if let Some(object) = options.as_object_mut() {
+        object.insert("$ui_locale".into(), json!(solidcraft_ui_text::language()));
+    }
+    options
+}
+
 // Keep both hook protocols additive: general hooks take flat values, importers take file facts.
 #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
 fn dialog_context(values: &Value, file: Option<&dialog::FileFacts>) -> Value {
     let mut context = match file {
         Some(file) => json!({"values": values, "file": file}),
-        None => values.clone(),
+        None => run_options(values),
     };
     if let Some(object) = context.as_object_mut() {
         object.insert(if file.is_some() { "locale" } else { "$ui_locale" }.into(), json!(solidcraft_ui_text::language()));

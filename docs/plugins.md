@@ -1929,6 +1929,10 @@ plugin and importer.
 
 ## Importers
 
+The importer run's options carry the host-supplied `$ui_locale` for translating report text,
+for example `{"units":"mm","$ui_locale":"de"}`. It is the window's interface language,
+or `en` without a window. The host adds it after validation; callers cannot supply it.
+
 An importer turns a file of another format into a SolidCraft design. Its manifest says
 `"capabilities": ["formats@0.2"]`, and each of its entries has `"kind": "importer"` and the
 extensions it claims, lowercase without the dot. An importer's effect is `open`: it opens a file
@@ -2063,6 +2067,10 @@ values always take precedence. Automated imports therefore do not depend on earl
   `wasm-tools component new`: the host links no WASI, so a component that imports any is refused.
 
 ## Exporters
+
+The exporter run's options carry the host-supplied `$ui_locale` for translating report text,
+for example `{"units":"mm","$ui_locale":"de"}`. It is the window's interface language,
+or `en` without a window. The host adds it after validation; callers cannot supply it.
 
 An exporter writes the open design as a file of another format. It is an export slot in the sense
 of RFC 0015 §4: its manifest says `"capabilities": ["formats@0.2"]`, and each of its entries has
