@@ -128,18 +128,33 @@ pub(in crate::cmd) fn later_body_names(s: &Session) -> std::collections::BTreeSe
     names
 }
 
+fn base_plane(mut plane: &mut PlaneRef) -> &mut PlaneRef {
+    while let PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } =
+        plane
+    {
+        plane = base;
+    }
+    plane
+}
+
 /// Origin planes become explicit planes so a translation can move them.
-pub(in crate::cmd) fn explicit_planes(p: &mut PlaneRef) {
-    match p {
-        PlaneRef::Origin { name } => {
-            if let Some(plane) = cad_values::Plane::named(name) {
-                *p = PlaneRef::Custom { plane };
-            }
-        }
-        PlaneRef::Offset { base, .. } | PlaneRef::ThroughPoint { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => {
-            explicit_planes(base)
-        }
-        _ => {}
+pub(in crate::cmd) fn explicit_planes(plane: &mut PlaneRef) {
+    let base = base_plane(plane);
+    if let PlaneRef::Origin { name } = base
+        && let Some(plane) = cad_values::Plane::named(name)
+    {
+        *base = PlaneRef::Custom { plane };
+    }
+}
+
+/// A sketch entering the root follows a plane left in another part. If the plane comes along,
+/// keep their relative placement so the pair moves together.
+pub(in crate::cmd) fn release_external_plane(plane: &mut PlaneRef, came_along: impl Fn(u64) -> bool) {
+    if let PlaneRef::Construction { feature, placement } = base_plane(plane)
+        && placement.is_some()
+        && !came_along(feature.0)
+    {
+        *placement = None;
     }
 }
 
@@ -250,6 +265,7 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             // A copy in the root reads them live, like any root sketch. Only the border of a face
             // that was copied too is read from the copy (below).
             if comp == 0 {
+                release_external_plane(plane, |id| sketches.values().any(|&copy| copy == id));
                 solidcraft_doc::project::release_link_sketch_placements(sketch, &m, |link| {
                     link.auto_face && matches!(&link.source, solidcraft_sketch::LinkSource::Face { body, .. } if bodies.contains_key(body))
                 });
