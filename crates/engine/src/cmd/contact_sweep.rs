@@ -422,6 +422,20 @@ impl<'g> Placed<'g> {
     }
 }
 
+/// Pairs that passed into each other, where one placement has their bodies, with the flat parts among
+/// them made there ([`ContactGeometry::flats_at`]). Closing in asks of a placement both its gap and
+/// whether a move from it keeps the levels flat parts share, again at each step: the flat parts were
+/// made anew for each question. They depend only on the two bodies' outlines, which a geometry never
+/// changes, and on `frames`, which this holds with them; it lives no longer than the check that made
+/// it, so it never answers for another placement.
+struct FlatsAt<'g, 'p> {
+    frames: &'p [Mat],
+    pairs: &'p [Overlap],
+    /// For each pair, its two bodies as flat parts where `frames` has them; `None` for a pair decided
+    /// on its solids, or not flat along one direction there.
+    flats: Vec<Option<FlatPair<'g>>>,
+}
+
 /// A box that holds `body`'s contact mesh placed by `frame`: its exact box placed there, grown by how
 /// far the mesh may be off it: twice the record's tolerance, as [`solidcraft_kernel::apart`] grows
 /// it, the mesh's chord, and for rounding a quarter of the least tolerance a pair's boxes are tested
@@ -1032,6 +1046,8 @@ impl ContactGeometry {
     /// Two bodies as flat parts where `frames` has them; `None` when they are not both flat along one
     /// direction there.
     fn flat_pair(&self, (a, b): (usize, usize), frames: &[Mat]) -> Option<FlatPair<'_>> {
+        #[cfg(test)]
+        FLAT_PAIRS.with(|c| c.set(c.get() + 1));
         FlatPair::new(self.bodies.get(a)?.outlines(), frames.get(a)?, self.bodies.get(b)?.outlines(), frames.get(b)?)
     }
 
@@ -1057,24 +1073,33 @@ impl ContactGeometry {
         Ok(true)
     }
 
-    /// The least gap between the bodies of `pairs` where `frames` has them clear of each other: of flat
-    /// parts between the layers that were found overlapping, where their outlines give it, else their
+    /// The pairs `pairs` where `frames` has them, each found overlapping on outlines with its two bodies
+    /// as flat parts there ([`ContactGeometry::flat_pair`]): made once for a placement whose gap and
+    /// whether a move keeps its levels are both asked ([`ContactGeometry::at_rest`],
+    /// [`ContactGeometry::close_in`]).
+    fn flats_at<'p>(&self, frames: &'p [Mat], pairs: &'p [Overlap]) -> FlatsAt<'_, 'p> {
+        FlatsAt { frames, pairs, flats: pairs.iter().map(|pair| pair.met.as_ref().and_then(|_| self.flat_pair(pair.bodies, frames))).collect() }
+    }
+
+    /// The least gap between the bodies of the pairs of `at` where it has them clear of each other: of
+    /// flat parts between the layers that were found overlapping, where their outlines give it, else their
     /// exact distance ([`solidcraft_kernel::body_distance`]), less the meshes' chord tolerances
     /// where it could only be measured on the meshes, so the gap is never more than the bodies'.
     /// Between bodies that pass into each other it means nothing (a distance does not tell them
     /// from touching ones): it is asked only of placements known to be clear. With `levels_kept`, of
     /// moves that keep the levels flat parts share ([`ContactGeometry::keeps_levels`]): a gap no move
     /// of those comes nearer than, which another may ([`FlatPair::gap`]).
-    pub(super) fn gap(&self, frames: &[Mat], pairs: &[Overlap], levels_kept: bool) -> Result<f64> {
+    fn gap(&self, at: &FlatsAt<'_, '_>, levels_kept: bool) -> Result<f64> {
+        let (frames, pairs) = (at.frames, at.pairs);
         let mut placed: Vec<Option<solidcraft_kernel::Body>> = vec![None; self.bodies.len()];
         let mut least = f64::INFINITY;
-        for pair in pairs {
+        for (pair, flat) in pairs.iter().zip(&at.flats) {
             let (a, b) = pair.bodies;
             let (Some(ca), Some(cb), Some(fa), Some(fb)) = (self.bodies.get(a), self.bodies.get(b), frames.get(a), frames.get(b)) else {
                 return Err(limit("invalid contact geometry pair"));
             };
             if let Some(met) = &pair.met
-                && let Some(flat) = self.flat_pair(pair.bodies, frames)
+                && let Some(flat) = flat
                 && let Some(gap) = flat.gap(met, levels_kept)
             {
                 least = least.min(gap);
@@ -1097,11 +1122,11 @@ impl ContactGeometry {
         Ok(least)
     }
 
-    /// Whether the flat parts of `pairs` whose gap where `from` has them is taken between the levels
-    /// they share ([`FlatPair::is_narrowed`]) stand between the same levels where `to` has them
+    /// Whether the flat parts of the pairs of `from` whose gap where it has them is taken between the
+    /// levels they share ([`FlatPair::is_narrowed`]) stand between the same levels where `to` has them
     /// ([`FlatPair::keeps_levels`]).
-    fn keeps_levels(&self, from: &[Mat], to: &[Mat], pairs: &[Overlap]) -> bool {
-        pairs.iter().filter(|pair| pair.met.is_some()).all(|pair| match self.flat_pair(pair.bodies, from) {
+    fn keeps_levels(&self, from: &FlatsAt<'_, '_>, to: &[Mat]) -> bool {
+        from.pairs.iter().zip(&from.flats).filter(|(pair, _)| pair.met.is_some()).all(|(pair, here)| match here {
             Some(here) if here.is_narrowed() => self.flat_pair(pair.bodies, to).is_some_and(|there| here.keeps_levels(&there)),
             _ => true,
         })
@@ -1504,8 +1529,9 @@ impl ContactGeometry {
     /// closing in from there does not advance. The gap is taken as closing in takes it at its start.
     pub(super) fn at_rest(&self, frames: &[Mat], to: &[Mat], hits: &[Overlap]) -> Result<bool> {
         let (stand_off, near) = self.rest_band(hits);
-        let kept = self.keeps_levels(frames, to, hits);
-        Ok(self.gap(frames, hits, kept)? - stand_off <= near)
+        let here = self.flats_at(frames, hits);
+        let kept = self.keeps_levels(&here, to);
+        Ok(self.gap(&here, kept)? - stand_off <= near)
     }
 
     /// The last placement from `at` toward `hi` at which `hits` are known clear, next to their contact.
@@ -1520,10 +1546,12 @@ impl ContactGeometry {
         let (stand_off, near) = self.rest_band(hits);
         while *advances > 0 {
             *advances -= 1;
+            // The flat parts where `at` has them, made once for every measure of them below.
+            let here = self.flats_at(&at.frames, hits);
             // A gap taken between the levels flat parts share holds for moves that keep them, so for a
             // step only where both its ends do (a drive can curve: `hi` keeping them does not tell).
-            let mut kept = self.keeps_levels(&at.frames, &hi.frames, hits);
-            let mut gap = self.gap(&at.frames, hits, kept)? - stand_off;
+            let mut kept = self.keeps_levels(&here, &hi.frames);
+            let mut gap = self.gap(&here, kept)? - stand_off;
             if gap <= near {
                 break;
             }
@@ -1534,9 +1562,9 @@ impl ContactGeometry {
             let mut next = None;
             for _ in 0..64 {
                 let there = stand(at.t + step)?;
-                if kept && !self.keeps_levels(&at.frames, &there.frames, hits) {
+                if kept && !self.keeps_levels(&here, &there.frames) {
                     kept = false;
-                    gap = self.gap(&at.frames, hits, false)? - stand_off;
+                    gap = self.gap(&here, false)? - stand_off;
                     if gap <= near {
                         break;
                     }
@@ -1547,6 +1575,7 @@ impl ContactGeometry {
                 }
                 step *= 0.5;
             }
+            drop(here);
             match next {
                 Some(there) if there.t > at.t => at = there,
                 _ => break,
@@ -1807,6 +1836,8 @@ thread_local! {
     static MEASURED: Cell<usize> = const { Cell::new(0) };
     /// Meshes [`Placed::mesh`] placed (tests).
     static PLACED: Cell<usize> = const { Cell::new(0) };
+    /// Pairs of bodies [`ContactGeometry::flat_pair`] made flat parts of where they stand (tests).
+    static FLAT_PAIRS: Cell<usize> = const { Cell::new(0) };
 }
 
 /// Counts for tests: positions drives checked and placed, and a smaller check budget a test sets.

@@ -886,6 +886,75 @@ fn a_pin_driven_up_a_hole_across_stops_short_of_its_ceiling() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// Closing in asks of each placement both the gap of the flat parts that passed into each other and
+/// whether a move from there keeps the levels they share. The flat parts made once for both questions
+/// answer them as flat parts made afresh for each do, placement by placement, and those made at the
+/// placement before answer otherwise: flat parts kept from another placement would be caught. Whether a
+/// pair rests there makes each pair once where it stands (and once where the move ends, where its
+/// levels are narrowed). A pin in a hole across a plate, its layer narrowed to the pin's levels, driven
+/// up toward the hole's ceiling, and an arm turned into a post, nothing narrowed.
+#[test]
+fn flat_parts_made_once_at_a_placement_answer_as_made_afresh() {
+    let mut pin = Session::default();
+    let hole = json!({"radius": 2, "height": 40, "base": [20, -5, 5], "axis": [0, 1, 0], "operation": "cut"});
+    part(&mut pin, "Plate", &[("solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]})), ("solid.cylinder", hole)]);
+    part(&mut pin, "Pin", &[("solid.cylinder", json!({"radius": 0.5, "height": 2, "base": [20, 15, 4]}))]);
+    jointed(&mut pin, "slider", [0.0, 0.0, 1.0], "Plate", "Pin");
+    let mut arm_on_post = Session::default();
+    part(&mut arm_on_post, "Post", &[("solid.cylinder", json!({"radius": 10, "height": 10, "base": [70, 70, 0]}))]);
+    arm(&mut arm_on_post, 0.0);
+    jointed(&mut arm_on_post, "revolute", [0.0, 0.0, 1.0], "Post", "Arm");
+    // The pin's far top corner meets the hole's wall after 0.936, the arm the post at 32.16 deg.
+    let cases = [
+        (pin, [0.0, 0.2, 0.4, 0.6, 0.8].map(|v| json!(v)), json!(3), true),
+        (arm_on_post, ["0 deg", "10 deg", "20 deg", "28 deg", "31 deg"].map(|v| json!(v)), json!("40 deg"), false),
+    ];
+    for (mut s, way, past, narrowed) in cases {
+        let g = super::ContactGeometry::new(&s).unwrap();
+        run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+        let mut frames_at = |value: &Value| {
+            run(&mut s, "joint.drive", json!({"joint": "Joint", "value": value}));
+            (g.frames(&s).unwrap(), g.overlaps(&s, &mut super::Spent::default(), true).unwrap())
+        };
+        let (beyond, hits) = frames_at(&past);
+        assert!(hits.len() == 1 && hits.iter().all(super::Overlap::is_flat), "{past}");
+        let placements: Vec<Vec<Mat>> = way
+            .iter()
+            .map(|v| {
+                let (frames, met) = frames_at(v);
+                assert!(met.is_empty(), "clear at {v}");
+                frames
+            })
+            .collect();
+        for (k, from) in placements.iter().enumerate() {
+            let to = placements.get(k + 1).unwrap_or(&beyond);
+            let kept_afresh = g.keeps_levels(&g.flats_at(from, &hits), to);
+            let gap_afresh = g.gap(&g.flats_at(from, &hits), kept_afresh).unwrap();
+            let here = g.flats_at(from, &hits);
+            assert_eq!(here.flats.iter().filter(|f| f.as_ref().is_some_and(|f| f.is_narrowed())).count(), usize::from(narrowed), "{k}");
+            let kept = g.keeps_levels(&here, to);
+            assert_eq!(kept, kept_afresh, "{k}");
+            let gap = g.gap(&here, kept).unwrap();
+            assert_eq!(gap.to_bits(), gap_afresh.to_bits(), "{k}: {gap} against {gap_afresh}");
+            // Asked again for a move that keeps the levels or one that leaves them, as closing in asks.
+            for levels_kept in [true, false] {
+                let afresh = g.gap(&g.flats_at(from, &hits), levels_kept).unwrap();
+                assert_eq!(g.gap(&here, levels_kept).unwrap().to_bits(), afresh.to_bits(), "{k} {levels_kept}");
+            }
+            // (On the outlines: where the levels are left, the pin's gap is measured on the solids.)
+            if let Some(before) = k.checked_sub(1).and_then(|j| placements.get(j)) {
+                let (stale, own) = (g.gap(&g.flats_at(before, &hits), true).unwrap(), g.gap(&here, true).unwrap());
+                assert!(stale != own, "{k}: the placement before answers {stale}, this one {own}");
+            }
+            super::FLAT_PAIRS.with(|c| c.set(0));
+            let rest = g.at_rest(from, to, &hits).unwrap();
+            assert_eq!(super::FLAT_PAIRS.with(Cell::get), 1 + usize::from(narrowed), "{k}: made once where it stands");
+            let (stand_off, near) = g.rest_band(&hits);
+            assert_eq!(rest, gap_afresh - stand_off <= near, "{k}");
+        }
+    }
+}
+
 /// A rod slides down a bore along its own axis, a collar on it above a lip in the bore. The rod's end
 /// meets the floor after 1.7, and before that the collar, 0.5 thick as the lip is, meets the lip after 0.4
 /// and would be through it after 1.4. The samples are over 3 apart, and the first finds the rod alone in
