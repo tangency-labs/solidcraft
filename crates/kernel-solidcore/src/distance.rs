@@ -581,13 +581,10 @@ impl Body {
         }
         let (Some(form_a), Some(form_b)) = (exact_body(self)?, exact_body(other)?) else { return Ok(None) };
         let ((ops_a, order_a), (ops_b, order_b)) = (&*form_a, &*form_b);
-        for (_, a, b) in pairs {
-            let closest = ops_a.closest_faces(order_a, &[a], ops_b, order_b, &[b]).map_err(|e| failed(&e))?;
-            if closest.distance <= tol {
-                return Ok(Some(true));
-            }
-        }
-        Ok(Some(false))
+        // One measurement copy of both bodies for every candidate pair, nearest boxes first.
+        let pairs: Vec<(usize, usize)> = pairs.into_iter().map(|(_, a, b)| (a, b)).collect();
+        let first = ops_a.first_face_pair_within(order_a, ops_b, order_b, &pairs, tol).map_err(|e| failed(&e))?;
+        Ok(Some(first.is_some()))
     }
 }
 

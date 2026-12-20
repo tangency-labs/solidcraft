@@ -1772,6 +1772,100 @@ impl Body {
         other_order: &Order,
         other_faces: &[usize],
     ) -> Result<MembersClosest> {
+        self.on_merged_faces(
+            order,
+            faces,
+            other,
+            other_order,
+            other_faces,
+            |k, combined, first, second| {
+                let c =
+                    q::closest_between_faces(k, combined, BrepId::from_index(0), first, second)?;
+                Ok(MembersClosest {
+                    distance: c.distance,
+                    from: array(c.on_probe),
+                    to: array(c.on_members),
+                })
+            },
+        )
+    }
+
+    /// The first of `pairs` (a face of this body, a face of `other`) whose trimmed faces come
+    /// within `tol` of each other, solved as [`Body::closest_faces`] solves one pair, in the
+    /// order given. Both bodies are copied into one measurement B-rep once for all the pairs,
+    /// where calling [`Body::closest_faces`] per pair copies both whole bodies each time.
+    /// `None` when no pair comes within `tol`, or `pairs` is empty.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces or a tolerance that is negative or not
+    /// finite; the kernel's error when copying or solving a pair fails.
+    pub fn first_face_pair_within(
+        &self,
+        order: &Order,
+        other: &Body,
+        other_order: &Order,
+        pairs: &[(usize, usize)],
+        tol: f64,
+    ) -> Result<Option<usize>> {
+        if !tol.is_finite() || tol < 0.0 {
+            return Err(Error::Argument);
+        }
+        if pairs.is_empty() {
+            return Ok(None);
+        }
+        let mut faces: Vec<usize> = pairs.iter().map(|p| p.0).collect();
+        faces.sort_unstable();
+        faces.dedup();
+        let mut other_faces: Vec<usize> = pairs.iter().map(|p| p.1).collect();
+        other_faces.sort_unstable();
+        other_faces.dedup();
+        let at: Vec<(usize, usize)> = pairs
+            .iter()
+            .filter_map(|(a, b)| {
+                Some((
+                    faces.binary_search(a).ok()?,
+                    other_faces.binary_search(b).ok()?,
+                ))
+            })
+            .collect();
+        self.on_merged_faces(
+            order,
+            &faces,
+            other,
+            other_order,
+            &other_faces,
+            |k, combined, first, second| {
+                for (i, (a, b)) in at.iter().enumerate() {
+                    let (Some(fa), Some(fb)) = (first.get(*a), second.get(*b)) else {
+                        continue;
+                    };
+                    let c = q::closest_between_faces(
+                        k,
+                        combined,
+                        BrepId::from_index(0),
+                        &[*fa],
+                        &[*fb],
+                    )?;
+                    if c.distance <= tol {
+                        return Ok(Some(i));
+                    }
+                }
+                Ok(None)
+            },
+        )
+    }
+
+    /// Copies this body and `other` into one measurement-only B-rep and runs `solve` on it
+    /// with the copies of `faces` and `other_faces`, in the order given.
+    fn on_merged_faces<T: Answer>(
+        &self,
+        order: &Order,
+        faces: &[usize],
+        other: &Body,
+        other_order: &Order,
+        other_faces: &[usize],
+        solve: impl FnOnce(&mut Kernel, &mut Brep, &[FaceId], &[FaceId]) -> solidcore::Result<T>,
+    ) -> Result<T> {
         if faces.is_empty() || other_faces.is_empty() {
             return Err(Error::Argument);
         }
@@ -1834,18 +1928,7 @@ impl Body {
                 })?;
                 let second = mapped(&merged_map, &second)?;
                 combined.refresh_cached_topology();
-                let c = q::closest_between_faces(
-                    k,
-                    &mut combined,
-                    BrepId::from_index(0),
-                    &first,
-                    &second,
-                )?;
-                Ok(MembersClosest {
-                    distance: c.distance,
-                    from: array(c.on_probe),
-                    to: array(c.on_members),
-                })
+                solve(k, &mut combined, &first, &second)
             },
         )
     }
