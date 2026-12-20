@@ -8431,23 +8431,27 @@ fn held_or_one_offset<T>(
     use solidcore::blend::fillet_executive::session::open_chains_held_stationwise;
     let before = open_chains_held_stationwise();
     let made = attempt(selected);
-    let again = || retry_offset(body, selected, attempt);
-    match made {
-        Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,
-        Err(_) if open_chains_held_stationwise() == before => made,
-        // a refusal as too large for its faces (the room checks of a chamfer held at every
-        // station: its band's room, its ends' side edges) stands only where main's one offset
-        // is refused too: a size main builds is never refused here. Then the held chamfer's
-        // refusal, naming its own fit, is the answer
-        Err(Error::TooLarge { .. }) => match again() {
-            Ok(built) => Ok(built),
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                Err(e)
+    let mut refusal = match made {
+        Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => {
+            return made
+        }
+        Err(e) => e,
+    };
+    if open_chains_held_stationwise() != before {
+        let retry = retry_offset(body, selected, attempt);
+        match retry {
+            Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => {
+                return retry
             }
-            Err(_) => made,
-        },
-        Err(_) => again(),
+            // When both refuse, keep the held chamfer's own fit.
+            Err(_) if matches!(refusal, Error::TooLarge { .. }) => {}
+            Err(e) => refusal = e,
+        }
     }
+    // A turn or a side probe can run on a private copy. Its refusal
+    // describes the original body only while the picks still match.
+    selected_edits(body, selected)?;
+    Err(refusal)
 }
 
 /// Check cancellation after waiting for the same lock that verifies the picks.

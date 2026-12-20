@@ -906,6 +906,28 @@ fn a_rejected_selection_leaves_the_newer_body_available_for_install() {
 }
 
 #[test]
+fn a_refusal_from_a_copy_requires_the_same_selection() {
+    let wall = crate::make_box([0.; 3], [40., 30., 6.]).unwrap();
+    let fuel = Error::OutOfFuel {
+        op: "blend",
+        spent: 1,
+        limit: 1,
+    };
+    for (cause, expected) in [
+        (Error::NoRoom, Error::ChangedMeanwhile),
+        (Error::Cancelled, Error::Cancelled),
+        (fuel.clone(), fuel),
+    ] {
+        let mut selected = wall.content();
+        let got: Result<()> = held_or_one_offset(&wall, &mut selected, |_| {
+            moved(&wall);
+            Err(cause.clone())
+        });
+        assert_eq!(got, Err(expected));
+    }
+}
+
+#[test]
 fn an_offset_retry_follows_only_its_own_selection_read() {
     for concurrent in [false, true] {
         let plate = crate::make_box([0.; 3], [40., 30., 6.]).unwrap();
