@@ -918,6 +918,14 @@ fn finish_decode(
 ) -> Result<Document> {
     check_typed_numbers(&d)?;
     settle_links(&mut d);
+    // A fold without a saved side or fixed point still needs the legacy side rule,
+    // even when an unrelated pending change puts its file past the folded migration.
+    // New folds save `stays`; settling an old fold replaces this mark with `stays` too.
+    for feature in &mut d.features {
+        if let crate::FeatureKind::SheetFold { stays: None, fixed: None, side_as_before, .. } = &mut feature.kind {
+            *side_as_before = true;
+        }
+    }
     let mut legacy_by_feature = std::collections::BTreeMap::<usize, Vec<usize>>::new();
     for (feature, wire) in legacy_wires {
         legacy_by_feature.entry(feature).or_default().push(wire);
