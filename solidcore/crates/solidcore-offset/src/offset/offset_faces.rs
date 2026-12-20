@@ -1334,6 +1334,58 @@ fn lies_on_offset(k: &Kernel, s: &Surface, target: &OffsetSurface, tol: f64) -> 
     Ok(sheet_bound(k, target.base_surface(), &part, d)? <= tol)
 }
 
+/// For a planar face `f` whose boundary edges are all straight lines, proves whether every
+/// vertex of `f` lies strictly beyond planar `surface` on `outward`'s side (#33411).
+///
+/// A planar polygon lies inside the convex hull of its vertices and a half-space of a plane is
+/// convex, so checking each vertex through [`crate::offset::offset_executive::reach::beyond_surface`]
+/// (which applies interval-arithmetic rounding with `tol`) certifies slanted faces such as
+/// chamfers whose axis-aligned bounding box has an empty corner on the unpassed side.
+fn planar_face_beyond_plane(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    surface: &Surface,
+    at: crate::math::Vec3,
+    outward: crate::math::Vec3,
+    tol: f64,
+) -> Result<bool> {
+    use crate::offset::offset_executive::reach;
+    if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
+        return Ok(false);
+    }
+    if !matches!(
+        b.face(f)?.surface.as_ref().map(Surface::kind),
+        Some(SurfaceKind::Plane(_))
+    ) {
+        return Ok(false);
+    }
+    let edges = face_edges(b, f)?;
+    if edges.is_empty() {
+        return Ok(false);
+    }
+    for e in edges {
+        if !matches!(
+            edge::curve(b, e)?.map(crate::curve::curve::Curve::kind),
+            Some(CurveKind::Line(_))
+        ) {
+            return Ok(false);
+        }
+    }
+    let verts = crate::topology::face::p4::vertices(b, f, None, false, None)?;
+    if verts.is_empty() {
+        return Ok(false);
+    }
+    for v in verts {
+        let p = vertex::point(b, v)?;
+        let pt_box = crate::geom::extent3d::Extent3d::from_points(p, p);
+        if !reach::beyond_surface(k, surface, at, outward, &pt_box, tol)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Whether `s` is proved to coincide with `target` (e.g., an extension of `target` built by
 /// `Surface::extended_sides` during a local operation, which preserves `target`'s exact
 /// parameterisation over `target`'s natural domain while extending past its ends) everywhere
@@ -1765,7 +1817,9 @@ fn passed_features(
                 continue;
             }
             let extent = crate::query::api_queries::face_bounding_box(k, b, f, true)?;
-            if reach::beyond_surface(k, surface, at, outward, &extent, tol)? {
+            if reach::beyond_surface(k, surface, at, outward, &extent, tol)?
+                || planar_face_beyond_plane(k, b, f, surface, at, outward, tol)?
+            {
                 beyond.push(f);
             }
         }
@@ -4218,6 +4272,27 @@ impl OffsetFacesExecutive {
                 .find(|(i, _)| FollowedBlendMark::has(b, e, onto_code(*i)))
                 .map(|(_, s)| s.clone())
                 .ok_or_else(|| defect(MOVED_FACE_WITHOUT_SURFACE, SM_ERR))?;
+            // Removing a passed feature can extend `f` past its pre-defeature UV domain; rebuild
+            // a drafted replacement surface from the extended face so `local_operation` does not
+            // clamp the lifted loop back to the pre-defeature boundary (#33411).
+            let surface = match surface.procedural_blend() {
+                Some(crate::surface::procedural_blend::BlendRef::Draft { draft, .. }) => {
+                    match crate::offset::draft::draft_surface(k, b, f, draft.draft())? {
+                        Ok(redrafted) => redrafted,
+                        Err(why) => {
+                            FollowedBlendMark::remove_from_topology(b)?;
+                            b.refresh_cached_topology();
+                            return Err(self.refuse_after(
+                                OffsetFacesRefusal::Unsupported,
+                                "a drafted face's surface could not be rebuilt after taking off a passed feature",
+                                Some(&format!("{why:?}")),
+                                None,
+                            ));
+                        }
+                    }
+                }
+                _ => surface,
+            };
             moved.push(f);
             onto.push(surface);
         }
