@@ -3187,6 +3187,7 @@ impl Sketch {
                 group.points.clone_from(&sg.points);
                 group.radii.clone_from(&sg.radii);
                 group.texts.clone_from(&sg.texts);
+                group.length = sg.length;
             }
         }
         true

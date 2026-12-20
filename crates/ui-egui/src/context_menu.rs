@@ -2835,12 +2835,13 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.editSketchPattern", "Edit Sketch Pattern", "sketch_circ_pattern").with(json!({"pattern":pattern.id})));
         }
     }
-    // The group of the first selected member or axis line.
-    let in_group = curves.iter().find_map(|c| ss.sketch.group_of(c));
+    // The group of the first selected member, axis line, or selected text entity (including text points).
+    let text_entity = crate::sketch_text::selected_entity(app);
+    let in_group = curves.iter().find_map(|c| ss.sketch.group_of(c)).or_else(|| text_entity.as_deref().and_then(|e| ss.sketch.group_of(e)));
     if let Some(group) = in_group {
         v.extend(group_items(app, sid, &group.id, true));
     }
-    if !in_group.is_some_and(|g| !g.is_open()) && crate::sketch_text::selected_entity(app).is_some() {
+    if !in_group.is_some_and(|g| !g.is_open()) && text_entity.is_some() {
         v.push(cmd(app, "sketch.edit_text", "Edit Text"));
         v.extend(explode_text(app));
     }

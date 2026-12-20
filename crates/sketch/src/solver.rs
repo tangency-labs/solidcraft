@@ -5738,7 +5738,7 @@ fn solve_inner(
     } else {
         None
     };
-    let status = if max_residual < ACCEPT { SolveStatus::Solved } else { SolveStatus::Failed };
+    let mut status = if max_residual < ACCEPT { SolveStatus::Solved } else { SolveStatus::Failed };
     if status == SolveStatus::Failed {
         for id in named {
             if !failing.contains(&id) {
@@ -5751,18 +5751,19 @@ fn solve_inner(
             failing.push(id.clone());
         }
     }
-    let use_x = if status == SolveStatus::Solved { &x } else { &x0 };
-    // Write back.
-    for (i, p) in sk.points.iter_mut().enumerate() {
-        if let Some(v) = lay.pvar.get(i).copied().flatten() {
-            p.pos = Vec2::new(use_x.get(v).copied().unwrap_or(p.pos.x), use_x.get(v + 1).copied().unwrap_or(p.pos.y));
+    let write_back = |sk: &mut Sketch, vals: &[f64]| {
+        for (i, p) in sk.points.iter_mut().enumerate() {
+            if let Some(v) = lay.pvar.get(i).copied().flatten() {
+                p.pos = Vec2::new(vals.get(v).copied().unwrap_or(p.pos.x), vals.get(v + 1).copied().unwrap_or(p.pos.y));
+            }
         }
-    }
-    for (i, c) in sk.curves.iter_mut().enumerate() {
-        if let (CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }, Some(v)) = (&mut c.kind, lay.rvar.get(i).copied().flatten()) {
-            *r = use_x.get(v).copied().unwrap_or(*r).abs().max(1e-9);
+        for (i, c) in sk.curves.iter_mut().enumerate() {
+            if let (CurveKind::Circle { r, .. } | CurveKind::Ellipse { r, .. }, Some(v)) = (&mut c.kind, lay.rvar.get(i).copied().flatten()) {
+                *r = vals.get(v).copied().unwrap_or(*r).abs().max(1e-9);
+            }
         }
-    }
+    };
+    write_back(sk, if status == SolveStatus::Solved { &x } else { &x0 });
     if status == SolveStatus::Solved
         && let Some(positions) = periodic_positions
     {
@@ -5770,8 +5771,9 @@ fn solve_inner(
             point.pos = position;
         }
     }
-    if status == SolveStatus::Solved {
-        sk.sync_group_texts();
+    if status == SolveStatus::Solved && !sk.sync_group_texts() {
+        status = SolveStatus::Failed;
+        write_back(sk, &x0);
     }
     if status == SolveStatus::Failed {
         for (ci, a_before, b_before, reversed) in orientation_before.into_iter().rev() {

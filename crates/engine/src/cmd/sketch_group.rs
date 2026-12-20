@@ -77,7 +77,7 @@ fn from_selection(s: &Session) -> Option<Value> {
                 }
             }
             Sel::Profile { sketch, index } if !s.sheet_sketching() && *sketch == receiver_id => {
-                let ids = s.model.state().sketch(*sketch)?.profiles.get(*index)?.outer_curves.clone();
+                let ids = s.model.state().sketch(*sketch)?.profiles.get(*index)?.curve_ids();
                 for id in ids {
                     if !curves.contains(&id) {
                         curves.push(id);

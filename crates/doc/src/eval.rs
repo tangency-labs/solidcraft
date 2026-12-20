@@ -5664,6 +5664,17 @@ fn adopt_solution(stored: &mut solidcraft_sketch::Sketch, solved: &solidcraft_sk
         }
         solidcraft_sketch::keep_point_order(&mut c.kind, &d.kind);
     }
+    for group in &mut stored.groups {
+        if !group.is_open()
+            && let Some(sg) = solved.groups.iter().find(|g| g.id == group.id && !g.is_open())
+        {
+            group.curves.clone_from(&sg.curves);
+            group.points.clone_from(&sg.points);
+            group.radii.clone_from(&sg.radii);
+            group.texts.clone_from(&sg.texts);
+            group.length = sg.length;
+        }
+    }
     true
 }
 

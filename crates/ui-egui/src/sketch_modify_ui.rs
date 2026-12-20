@@ -1378,7 +1378,8 @@ pub(crate) fn entity_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<S
 }
 
 /// Sketch curve ids of the active sketch picked in input `i`, expanding picked profiles (such as
-/// text letters) to their outer curves.
+/// text letters) to their outer curves and expanding any selected text curve to all curves of its
+/// text link so Group Properties never drops counter loops.
 fn group_curve_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<String> {
     let session = &app.session;
     let mut out = Vec::new();
@@ -1404,6 +1405,29 @@ fn group_curve_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<String>
                 }
             }
             _ => {}
+        }
+    }
+    if let Some(sid) = session.active_sketch
+        && let Ok(sk) = session.doc.sketch(sid)
+    {
+        let mut links: Vec<String> = Vec::new();
+        for id in &out {
+            if let Some(ci) = sk.curve_index(id)
+                && sk.is_text_curve(ci)
+                && let Some(link) = sk.curves[ci].link.as_ref()
+                && !links.contains(link)
+            {
+                links.push(link.clone());
+            }
+        }
+        for link in links {
+            for ci in sk.link_curves(&link) {
+                if let Some(cid) = sk.curves.get(ci).map(|c| &c.id)
+                    && !out.contains(cid)
+                {
+                    out.push(cid.clone());
+                }
+            }
         }
     }
     out

@@ -410,17 +410,20 @@ impl Sketch {
     /// Update each closed group's member text sources from its current axis pose so `LinkSource::Text`
     /// stays in step with where the group moved, turned and, in free scale, scaled. Pose expressions
     /// (`x`, `y`, `angle`, `height`, `letter_spacing`) are cleared only when the group actually
-    /// changed that value.
-    pub fn sync_group_texts(&mut self) {
+    /// changed that value. Returns `false` (leaving text sources untouched) if any closed group's
+    /// resulting text pose or size would be out of range.
+    pub fn sync_group_texts(&mut self) -> bool {
         if self.groups.is_empty() || self.links.is_empty() {
-            return;
+            return true;
         }
         let mut updates: Vec<(String, Vec2, f64, f64, Option<f64>)> = Vec::new();
         for b in self.groups.iter().filter(|b| !b.is_open() && !b.texts.is_empty()) {
-            let Some((frame, len)) = self.axis_frame(&b.axis) else { continue };
+            let Some((frame, len)) = self.axis_frame(&b.axis) else {
+                return false;
+            };
             let scale_len = if b.scale == GroupScale::Free { len } else { b.length };
             if !(scale_len.is_finite() && scale_len > 1e-12) {
-                continue;
+                return false;
             }
             let axis_angle = frame.angle();
             for gt in &b.texts {
@@ -428,9 +431,17 @@ impl Sketch {
                 let new_angle = axis_angle + gt.angle;
                 let new_height = gt.height * scale_len;
                 if !in_range(new_at) || !new_angle.is_finite() || !(new_height.is_finite() && new_height > 1e-6 && new_height < 1e5) {
-                    continue;
+                    return false;
                 }
-                let new_ls = (gt.letter_spacing != 0.0).then_some(gt.letter_spacing * scale_len).filter(|v| v.is_finite());
+                let new_ls = if gt.letter_spacing != 0.0 {
+                    let v = gt.letter_spacing * scale_len;
+                    if !v.is_finite() {
+                        return false;
+                    }
+                    Some(v)
+                } else {
+                    None
+                };
                 updates.push((gt.link.clone(), new_at, new_angle, new_height, new_ls));
             }
         }
@@ -462,6 +473,7 @@ impl Sketch {
                 }
             }
         }
+        true
     }
 
     /// Update the closed group carrying text `link_id` after that text's outlines were rebuilt
@@ -1685,15 +1697,15 @@ impl Sketch {
             return Err(SketchError::TooLarge);
         }
         let mut ids = HashSet::new();
+        let mut claimed_texts = HashSet::new();
         for b in &self.groups {
             if !ids.insert(b.id.as_str()) {
                 return Err(SketchError::Duplicate(b.id.clone()));
             }
             check_group(b)?;
-            let mut text_ids = HashSet::new();
             for gt in &b.texts {
-                if !text_ids.insert(gt.link.as_str()) {
-                    return Err(SketchError::Invalid(format!("group `{}` lists text link `{}` more than once", b.id, gt.link)));
+                if !claimed_texts.insert(gt.link.as_str()) {
+                    return Err(SketchError::Invalid(format!("text link `{}` is claimed by more than one group entry (`{}`)", gt.link, b.id)));
                 }
                 if !self.link(&gt.link).is_some_and(|l| l.kind == LinkKind::Text) {
                     return Err(SketchError::Invalid(format!("group `{}` names unknown text link `{}`", b.id, gt.link)));
