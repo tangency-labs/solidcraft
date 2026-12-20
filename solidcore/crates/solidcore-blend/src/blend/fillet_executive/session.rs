@@ -4496,11 +4496,13 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 if !exact {
                     use crate::blend::blend_corner::section_mitre;
                     if let Some(pair) = section_mitre::section_pair(k, pseudo, e)? {
-                        // a G2 pair keeps its trace where the section mitre is not proved
+                        // a G2 pair keeps its trace, as on main, wherever the section mitre
+                        // is not made (not proved, or any other failure but a cancel: pseudo
+                        // is written only once the mitre is made)
                         let g2 = pair.order() == 2;
                         match section_mitre::section_mitre_curve(k, target, pseudo, corner, e, pair)
                         {
-                            Err(SolidError::Unsupported { .. }) if g2 => {}
+                            Err(err) if g2 && !err.is_cancelled() => {}
                             made => made?,
                         }
                     }

@@ -322,12 +322,16 @@ fn upright_round(
             along.cross(normal).length() <= AGREE * along.length()
         }
         SurfaceKind::BSpline(net) => {
-            match SurfOfExtrusion::is_nurb_surface_surf_of_extrusion(k, net, 1.0)? {
-                Some(extrusion) => {
+            // (a G2 round, which main traced without asking, keeps its trace on an error
+            // here: only a cancel passes)
+            match SurfOfExtrusion::is_nurb_surface_surf_of_extrusion(k, net, 1.0) {
+                Ok(Some(extrusion)) => {
                     let along = extrusion.extrusion_vector();
                     along.cross(normal).length() <= AGREE * along.length()
                 }
-                None => false,
+                Ok(None) => false,
+                Err(e) if order == 2 && !e.is_cancelled() => false,
+                Err(e) => return Err(e),
             }
         }
         _ => false,
