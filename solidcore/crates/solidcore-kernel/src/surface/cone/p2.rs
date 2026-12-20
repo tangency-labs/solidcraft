@@ -1588,21 +1588,52 @@ impl Cone {
         test_surface: &BSplineSurface,
         tolerance_scale: f64,
     ) -> Result<Option<Self>> {
+        Self::nurb_surface_cylinder_of(k, test_surface, tolerance_scale, None)
+    }
+
+    /// Not upstream (#35336): [`Self::is_nurb_surface_cylinder`]'s cylinder made with the radius
+    /// `radius` in place of the one its end circles give, all else as it finds it (its frame,
+    /// the sweep and heights its polar converter and generator read off `test_surface`). The
+    /// circles are fitted through points of the form in world coordinates, so far from the
+    /// origin their radius is off by a few units in the last place of those coordinates; a
+    /// caller that knows the radius the form was made with gives it here, and proves the
+    /// cylinder on the form itself (`implicit::found_cylinder_with_label_radius`).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::is_nurb_surface_cylinder`].
+    pub fn is_nurb_surface_cylinder_of_radius(
+        k: &Kernel,
+        test_surface: &BSplineSurface,
+        tolerance_scale: f64,
+        radius: f64,
+    ) -> Result<Option<Self>> {
+        Self::nurb_surface_cylinder_of(k, test_surface, tolerance_scale, Some(radius))
+    }
+
+    /// [`Self::is_nurb_surface_cylinder`], made with `radius` where one is given.
+    fn nurb_surface_cylinder_of(
+        k: &Kernel,
+        test_surface: &BSplineSurface,
+        tolerance_scale: f64,
+        radius: Option<f64>,
+    ) -> Result<Option<Self>> {
         if let Some(cylinder) =
-            Self::nurb_surface_cylinder(k, test_surface, tolerance_scale, false)?
+            Self::nurb_surface_cylinder(k, test_surface, tolerance_scale, false, radius)?
         {
             return Ok(Some(cylinder));
         }
-        Self::nurb_surface_cylinder(k, test_surface, tolerance_scale, true)
+        Self::nurb_surface_cylinder(k, test_surface, tolerance_scale, true, radius)
     }
 
     /// [`Self::is_nurb_surface_cylinder`] with its end circles from [`iso_arc_exact`], or with
-    /// `from_chord` from [`iso_arc_from_chord`].
+    /// `from_chord` from [`iso_arc_from_chord`]; made with `radius` where one is given.
     fn nurb_surface_cylinder(
         k: &Kernel,
         test_surface: &BSplineSurface,
         tolerance_scale: f64,
         from_chord: bool,
+        radius: Option<f64>,
     ) -> Result<Option<Self>> {
         let deg_u = test_surface.degree(SurfParamType::U);
         let deg_v = test_surface.degree(SurfParamType::V);
@@ -1821,7 +1852,7 @@ impl Cone {
             origin,
             x_axis,
             y_axis,
-            bot.radius,
+            radius.unwrap_or(bot.radius),
             top.start_ang,
             top.end_ang,
             height,

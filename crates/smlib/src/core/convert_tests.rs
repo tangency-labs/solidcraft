@@ -1089,7 +1089,8 @@ fn a_rounds_cylinders_far_from_the_origin_read_back_with_their_written_radius() 
     };
     for o in [[0.0, 0.0, 0.0], [30_000.0, -60_000.0, 15_000.0], [100_000.0, -200_000.0, 50_000.0]] {
         let block = Brep::make_box(o, [60.0, 40.0, 25.0]).unwrap();
-        let uprights: Vec<[f64; 3]> = [[0.0, 0.0], [60.0, 0.0], [0.0, 40.0], [60.0, 40.0]].iter().map(|[x, y]| [o[0] + x, o[1] + y, o[2] + 12.5]).collect();
+        let uprights: Vec<[f64; 3]> =
+            [[0.0, 0.0], [60.0, 0.0], [0.0, 40.0], [60.0, 40.0]].iter().map(|[x, y]| [o[0] + x, o[1] + y, o[2] + 12.5]).collect();
         let rounded = block.fillet(&uprights, 1e-3, 5.0).unwrap();
         let written = rounded.to_native().unwrap();
         let read = Brep::from_record(&written, true).unwrap().to_native().unwrap();

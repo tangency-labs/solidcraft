@@ -4696,12 +4696,15 @@ pub fn found_cone_on_form(
 /// is still 5e-8 there, and 1e-12 at the origin: no modelling size.
 const LABEL_REFIT_ULPS: f64 = 1024.0;
 
-/// Not upstream (#35336): the cylinder `found` that a reader recognised in `form`, with its own
-/// frame (its axis and seam) and sides, but the radius `label_radius` of the cylinder the face's
-/// label names, its sweep and heights read off the form at that radius (`label_placement`'s z axis), carrying `form` as its NURB, where the label is the found
-/// cylinder to the recogniser's rounding and the form proves it ([`AnalyticSupport::build`]:
-/// [`lies_on`] and [`evaluates_as`], both to the rounding of checking them, so a label of
-/// another radius or off the axis never passes).
+/// Not upstream (#35336): the cylinder `found` that a reader recognised in `form` (at tolerance
+/// scale 1), made again by the recogniser with the radius `label_radius` of the cylinder the
+/// face's label names (about `label_placement`'s z axis;
+/// [`Cone::is_nurb_surface_cylinder_of_radius`]), so it keeps `found`'s frame (its axis and
+/// seam), sweep, heights and sides and carries `form` as its NURB, where the label is the found
+/// cylinder to the recogniser's rounding and the form proves it: the form lies on the label's
+/// cylinder about the found axis ([`lies_on`]) and the cylinder made evaluates as the form
+/// ([`evaluates_as`]), both to the rounding of checking them, so a label of another radius or
+/// off the axis never passes.
 ///
 /// The recogniser fits circles through three points of each iso curve in world coordinates, so
 /// far from the origin its radius is off by a few units in the last place of those coordinates
@@ -4712,11 +4715,11 @@ const LABEL_REFIT_ULPS: f64 = 1024.0;
 /// its axis's tilt over the form's reach from the found origin are each within
 /// [`LABEL_REFIT_ULPS`] `u` times the form's largest coordinate (at least 1). `None` where it is
 /// not, where the radii are already equal, where `found` is not a cylinder, and where the
-/// surface built does not keep `found`'s frame and sides.
+/// cylinder made is not `found` in all but its radius.
 ///
 /// # Errors
 ///
-/// Those of the form's net. From the proof only an unported path or a cancellation.
+/// Those of the form's net, of the recogniser and of the proof.
 pub fn found_cylinder_with_label_radius(
     k: &Kernel,
     found: &Surface,
@@ -4745,24 +4748,23 @@ pub fn found_cylinder_with_label_radius(
     if !((label_radius - c.base_radius).abs() <= tol && off_axis <= tol && tilt <= tol) {
         return Ok(None);
     }
-    let support = AnalyticSupport::Cylinder {
+    let Some(kept) = Cone::is_nurb_surface_cylinder_of_radius(k, form, 1.0, label_radius)? else {
+        return Ok(None);
+    };
+    let same_but_radius = kept.cylinder
+        && kept.rev.position == c.rev.position
+        && kept.rev.anal_uv_domain == c.rev.anal_uv_domain
+        && kept.rev.swap_uv == c.rev.swap_uv
+        && kept.inside_out == c.inside_out;
+    let label = AnalyticSupport::Cylinder {
         placement: *at,
         radius: label_radius,
     };
-    let built = match support.build(k, form.copy()) {
-        Ok(built) => built,
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => return Ok(None),
-    };
-    let SurfaceKind::Cone(b) = built.kind() else {
-        return Ok(None);
-    };
-    let same_but_radius = b.cylinder
-        && b.rev.position == c.rev.position
-        && b.rev.swap_uv == c.rev.swap_uv
-        && b.inside_out == c.inside_out
-        && b.base_radius.to_bits() == label_radius.to_bits();
-    Ok(same_but_radius.then_some(built))
+    let kept = Surface::from(kept);
+    Ok(
+        (same_but_radius && lies_on(form, &label.implicit())? && evaluates_as(k, &kept, form)?)
+            .then_some(kept),
+    )
 }
 
 /// [`evaluates_as`]'s ratio of distance to bound between the analytic surface's STEP point
