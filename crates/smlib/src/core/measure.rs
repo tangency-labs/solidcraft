@@ -59,6 +59,7 @@ fn measure_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Str
 
 /// `smlib_brep_bounds`: `SmBrep::CalculateTightBoundingBox` ([`Body::bounds`]); no box (not
 /// finite, or its corners out of order) is the capi's rejected input.
+#[allow(deprecated)] // solidcore-ops' bare status, until #25054 moves this reader
 pub(crate) fn bounds(body: &Body) -> Result<([f64; 3], [f64; 3])> {
     ops_as(
         "bounds",
@@ -182,26 +183,33 @@ pub(crate) fn solid_count(body: &Body) -> Result<usize> {
 /// owners' identities the check cannot know, fails the check with "not supported yet": the check
 /// never reports a body valid on fewer tests than the C++ kernel runs.
 pub(crate) fn check(body: &Body, level: CheckLevel) -> Result<CheckReport> {
-    check_with(body, level, false)
+    check_scoped(body, level, ValidityScope::Body)
 }
 
-/// [`check`], stopped by the token over this thread's work when `stoppable` (a body the caller
-/// consumes); a body others read too is never stopped part way (solidcore#3247).
-pub(crate) fn check_with(body: &Body, level: CheckLevel, stoppable: bool) -> Result<CheckReport> {
-    check_scoped(body, level, stoppable, ValidityScope::Body)
-}
-
-/// [`check_with`] holding the tolerance pass to `scope`: [`ValidityScope::Stitched`] for a body a
-/// stitch produced.
-pub(crate) fn check_scoped(body: &Body, level: CheckLevel, stoppable: bool, scope: ValidityScope) -> Result<CheckReport> {
+/// [`check`] holding the tolerance pass to `scope`: [`ValidityScope::Stitched`] for a body a
+/// stitch produced. A body others read too is never stopped part way (solidcore#3247); a body
+/// the caller consumes is checked by [`check_owned`].
+pub(crate) fn check_scoped(body: &Body, level: CheckLevel, scope: ValidityScope) -> Result<CheckReport> {
     let lv = match level {
         CheckLevel::Basic => solidcore_ops::check::CheckLevel::Basic,
         CheckLevel::Geometry => solidcore_ops::check::CheckLevel::Geometry,
         CheckLevel::All => solidcore_ops::check::CheckLevel::All,
     };
-    let checked = || ops_as("check", &[("brep", body)], refused, || body.check_scoped(lv, scope));
     // a body others read too is checked whatever the token says (solidcore#3247)
-    let c = if stoppable { checked()? } else { crate::stop::unstoppable(checked)? };
+    let c = crate::stop::unstoppable(|| ops_as("check", &[("brep", body)], refused, || body.check_scoped(lv, scope)))?;
+    Ok(CheckReport { failures: c.failures, text: c.text })
+}
+
+/// [`check`] of a body nobody else reads, which it takes (a body made to be checked), stopped
+/// by the token over this thread's work: checked as it stands rather than on a copy of it
+/// ([`Body::check_scoped_taken`]). The body goes with the call, so a failure dumps no input.
+pub(crate) fn check_owned(body: Body, level: CheckLevel) -> Result<CheckReport> {
+    let lv = match level {
+        CheckLevel::Basic => solidcore_ops::check::CheckLevel::Basic,
+        CheckLevel::Geometry => solidcore_ops::check::CheckLevel::Geometry,
+        CheckLevel::All => solidcore_ops::check::CheckLevel::All,
+    };
+    let c = ops_as("check", &[], refused, || body.check_scoped_taken(lv, ValidityScope::Body))?;
     Ok(CheckReport { failures: c.failures, text: c.text })
 }
 

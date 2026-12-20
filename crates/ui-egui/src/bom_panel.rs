@@ -335,6 +335,9 @@ fn report(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut BomPanel) -> Option<Val
     let rows = bom["rows"].as_array().map_or(&[][..], Vec::as_slice);
     d.reconcile_pick(rows);
     ui.separator();
+    for (index, warning) in bom["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).enumerate() {
+        ui_kit::text(ui, &crate::i18n::tr_diagnostic(warning), ui_kit::Text::Note(&format!("bom-warning:{index}")));
+    }
     table(ui, d, rows);
     let summary = tr!("bom.summary", rows = &rows.len().to_string(), placed = &text(&bom, "total_occurrences"));
     ui_kit::text(ui, &summary, ui_kit::Text::Note("bom-summary"));
@@ -468,6 +471,49 @@ mod tests {
             )
             .unwrap();
         h.frames(4);
+    }
+
+    /// #32620: a parent saved before links recorded suppressions must warn in the report itself.
+    #[test]
+    fn an_old_link_shows_the_update_links_note_above_the_table_until_refreshed() {
+        use crate::i18n::LocaleNames as _;
+
+        let mut h = Harness::new();
+        let unit = h.dir.join("Mount.sc");
+        let parent = h.dir.join("old-linked-parent.json");
+        let mut source = solidcraft_engine_app::session();
+        source.execute("component.create", &json!({"name": "Plate"})).unwrap();
+        source.execute("solid.box", &json!({"length": 40, "width": 20, "height": 3})).unwrap();
+        source.execute("component.activate", &json!({"component": 0})).unwrap();
+        source.execute("component.create", &json!({"name": "Pin"})).unwrap();
+        source.execute("solid.cylinder", &json!({"diameter": 4, "height": 12, "base": [10, 10, 3]})).unwrap();
+        let pin = source.doc.features.last().unwrap().id;
+        source.execute("component.activate", &json!({"component": 0})).unwrap();
+        source.execute("timeline.suppress", &json!({"feature": pin, "suppressed": true})).unwrap();
+        source.execute("file.save", &json!({"path": unit})).unwrap();
+        let mut host = solidcraft_engine_app::session();
+        let link = host.execute("component.insert_design", &json!({"path": unit, "structure": true})).unwrap();
+        let mut design = serde_json::to_value(&*host.doc).unwrap();
+        let tree = &mut design["links"][link["component"].to_string()]["tree"];
+        assert!(tree.as_object_mut().unwrap().remove("suppressing").is_some());
+        std::fs::write(&parent, serde_json::to_vec(&design).unwrap()).unwrap();
+
+        h.app.run("doc.open", json!({"path": parent})).unwrap();
+        open_report(&mut h);
+        let reply = h.app.session.execute("assembly.bom", &json!({})).unwrap();
+        let note = reply["warnings"][0].as_str().unwrap();
+        assert!(note.contains("Mount") && note.contains("Update Links") && h.widget(note).is_some(), "{note}");
+        let warning = solidcraft_ui_registry::rect_of("dialog:note:bom-warning:0").unwrap();
+        let table = solidcraft_ui_registry::rect_of("dialog:table:bom:viewport").unwrap();
+        assert!(warning.bottom() <= table.top(), "{warning:?} above {table:?}");
+        let de = solidcraft_ui_text::Locale::for_language("de");
+        let translated = de.diagnostic(note);
+        assert!(translated.contains("Mount") && translated.contains(de.text("cmd.component_update_links")), "{translated}");
+
+        h.app.run("component.update_links", json!({})).unwrap();
+        h.frames(4);
+        assert!(h.widget(note).is_none());
+        assert!(h.widget("1 rows, 1 placed").is_some());
     }
 
     #[test]
@@ -779,12 +825,15 @@ mod tests {
         h.app.run("component.create", json!({"name":"Pin"})).unwrap();
         h.app.run("solid.box", json!({"length":2,"width":2,"height":8})).unwrap();
         h.app.run("component.activate", json!({"component":0})).unwrap();
-        h.call("ui.resize", json!({"width":1280,"height":720}));
+        // Test change: the right column starts below the view navigator, about 124 px lower than
+        // it used to, so the window is that much taller to keep the panel's height (and the
+        // report's share of it) where the widths below were judged.
+        h.call("ui.resize", json!({"width":1280,"height":850}));
         h.step(&json!({"start":"assembly.bom"})).unwrap();
         h.app.bom.as_mut().unwrap().group_children = true;
         for width in [280, 420, 560, 720, 900] {
             if width == 900 {
-                h.call("ui.resize", json!({"width":1600,"height":720}));
+                h.call("ui.resize", json!({"width":1600,"height":850}));
                 h.frames(2);
             }
             h.app

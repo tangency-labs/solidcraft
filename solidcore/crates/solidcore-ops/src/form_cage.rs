@@ -1,14 +1,18 @@
 //! Generate subdivision control cages through the kernel's coordinate primitives.
 
-use solidcore::geom::form_cage as kernel;
+use solidcore::form_cage as kernel;
 use solidcore_convert::{record_vec3, vec3};
 use solidcore_record::Vec3;
 
+pub mod pull;
+
 pub use kernel::extrusion::{Selection as ExtrusionSelection, Wall as ExtrusionWall};
 pub use kernel::projection::Projection;
+pub use kernel::smooth::{SmoothLevel, Smoothing};
 pub use kernel::{Primitive, MAX_FACES, MAX_POINTS};
 pub use solidcore::geom::regularized_fit::solve as fit_displacements;
 use solidcore::geom::spline_interpolation;
+pub use solidcore::geom::spline_interpolation::closed_curve as interpolate_closed_curve;
 pub use solidcore::geom::spline_interpolation::curve as interpolate_curve;
 
 /// Coordinates and oriented quad faces of a generated control cage.
@@ -61,6 +65,24 @@ pub fn project(
     let points = checked_controls(points)?;
     kernel::projection::project(&points, projection, direction.map(vec3), origin.map(vec3))
         .map(|points| points.into_iter().map(record_vec3).collect())
+}
+
+/// Smooth or Even out: step the moving points of each level toward the average of their
+/// neighbours along its edges; on rims and creases they slide along the given edges. Returns the
+/// points that moved, each with where it ends.
+pub fn smooth_points(
+    points: &[Vec3],
+    levels: &[SmoothLevel<'_>],
+    mode: Smoothing,
+    strength: f64,
+    iterations: usize,
+) -> solidcore::Result<Vec<(usize, Vec3)>> {
+    let points = checked_controls(points)?;
+    let moved = kernel::smooth::smooth_points(&points, levels, mode, strength, iterations)?;
+    Ok(moved
+        .into_iter()
+        .map(|(id, point)| (id, record_vec3(point)))
+        .collect())
 }
 
 fn checked_controls(points: &[Vec3]) -> solidcore::Result<Vec<solidcore::Vec3>> {
@@ -136,9 +158,12 @@ fn checked_path(path: &[Vec3]) -> solidcore::Result<Vec<solidcore::Vec3>> {
 }
 
 /// Fit a V-fast square sample grid and return clamped knots and U-fast cubic controls.
+/// `tangents` are prescribed boundary end tangents at its corners, as the kernel's
+/// `cubic_tensor_with_end_tangents` takes them.
 pub fn fit_cubic_tensor(
     samples: &[Vec3],
     parameters: &[f64],
+    tangents: &[[Option<Vec3>; 2]; 4],
 ) -> solidcore::Result<spline_interpolation::Interpolated<3>> {
     if !(4..=65).contains(&parameters.len()) || samples.len() != parameters.len() * parameters.len()
     {
@@ -148,7 +173,14 @@ pub fn fit_cubic_tensor(
         });
     }
     let samples = samples.iter().copied().map(vec3).collect::<Vec<_>>();
-    spline_interpolation::cubic_tensor(&samples, parameters)
+    let tangents = tangents.map(|pair| pair.map(|t| t.map(vec3)));
+    spline_interpolation::cubic_tensor_with_end_tangents(&samples, parameters, &tangents)
+}
+
+/// The end tangent, at the first parameter, of the cubic interpolant of a boundary's samples.
+pub fn cubic_start_tangent(parameters: &[f64], points: &[Vec3]) -> solidcore::Result<Vec3> {
+    let points = points.iter().copied().map(vec3).collect::<Vec<_>>();
+    spline_interpolation::cubic_start_tangent(parameters, &points).map(record_vec3)
 }
 
 /// Construct exact homogeneous controls for a ruled trim strip.

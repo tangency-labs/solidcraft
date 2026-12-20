@@ -11,10 +11,12 @@ use solidcore::surface::face_pair::OutwardPlane as KernelPlane;
 use solidcore::surface::mid_joint::{
     along_axis_to_plane as kernel_along_axis, area_left, band_coverage as kernel_band_coverage,
     circle_joint_bands, circle_on_plane as kernel_circle_on_plane,
-    ellipse_in_frame as kernel_ellipse_in_frame, move_edge_onto_line as kernel_move_edge,
+    ellipse_in_frame as kernel_ellipse_in_frame, joint_lines as kernel_joint_lines,
+    joint_lines_counts, move_edge_onto_line as kernel_move_edge,
     onto_cylinder as kernel_onto_cylinder, plane_meets_cylinder as kernel_plane_meets_cylinder,
-    planes_meeting as kernel_planes_meeting, Coverage, Ellipse3, JointCircle as KernelJointCircle,
-    Line3, PlaneCylinder as KernelPlaneCylinder,
+    planes_angle as kernel_planes_angle, planes_meeting as kernel_planes_meeting, Coverage,
+    Ellipse3, JointCircle as KernelJointCircle, Line3, Meeting as KernelMeeting,
+    PlaneCylinder as KernelPlaneCylinder, SheetOnPlane as KernelSheet,
 };
 use solidcore::surface::mid_sheet::Frame as KernelFrame;
 use solidcore::Vec3;
@@ -144,6 +146,126 @@ pub fn move_edge_onto_line(
     run("mid_joint::move_edge_onto_line", |k| {
         Ok(kernel_move_edge(k, &corners, edge, &line)?
             .map(|moved| moved.into_iter().map(array).collect()))
+    })
+}
+
+/// A flat sheet as [`joint_lines`] reads it: its corners in order and the halfway plane it lies
+/// in.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SheetOnPlane {
+    /// The polygon's corners, in order.
+    pub corners: Vec<[f64; 3]>,
+    /// The halfway plane the sheet lies in.
+    pub plane: OutwardPlane,
+}
+
+/// Where two walls' sheets were joined, or tried: the line their halfway planes meet in
+/// ([`planes_meeting`]) and the sheets of both walls there (indices into the sheets given).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Meeting {
+    /// The line the two halfway planes meet in.
+    pub line: Line,
+    /// The sheets of both walls, as indices into the sheets given.
+    pub sheets: Vec<usize>,
+}
+
+/// How the walls on a joint line meet ([`solidcore::surface::mid_joint::WallsMeet`]).
+pub use solidcore::surface::mid_joint::WallsMeet;
+
+/// Sheets that meet on one joint line ([`joint_lines`]).
+#[derive(Clone, Debug, PartialEq)]
+pub struct JointLine {
+    /// The sheets on the line, as indices into the sheets given, in increasing order.
+    pub sheets: Vec<usize>,
+    /// The line's two ends: where the stretch on which the same walls meet the same way starts
+    /// and ends.
+    pub ends: [[f64; 3]; 2],
+    /// How the walls meet on it.
+    pub meet: WallsMeet,
+}
+
+impl Answer for Vec<JointLine> {}
+
+/// The angle between two planes ([`planes_angle`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PlanesAngle {
+    /// The angle between the planes, radians, from 0 to a right angle.
+    pub angle: f64,
+    /// Whether they are square to each other within the kernel's angular tolerance.
+    pub square: bool,
+}
+
+impl Answer for PlanesAngle {}
+
+/// The angle between planes `a` and `b`, from 0 (parallel) to a right angle, and whether they
+/// are square to each other within the kernel's angular tolerance
+/// ([`solidcore::surface::mid_joint::planes_angle`]).
+///
+/// # Errors
+/// [`crate::Error::Refused`], the kernel's refusal of a normal that is not finite or of zero
+/// length.
+pub fn planes_angle(a: &OutwardPlane, b: &OutwardPlane) -> Result<PlanesAngle> {
+    run("mid_joint::planes_angle", |k| {
+        let got = kernel_planes_angle(k, &plane(a), &plane(b))?;
+        Ok(PlanesAngle {
+            angle: got.angle,
+            square: got.square,
+        })
+    })
+}
+
+/// The joint lines `meetings` make among `sheets`
+/// ([`solidcore::surface::mid_joint::joint_lines`]): each stretch of a line on which the same
+/// walls meet the same way, with a sheet's edge on it all along, the sheets on it (ending there,
+/// or running on past it on both sides), its two ends and how the walls meet. A stretch with
+/// fewer than two walls is left out.
+///
+/// # Errors
+/// [`crate::Error::Refused`], the kernel's refusal of too many sheets or meetings, a meeting
+/// naming more sheets than are given or a sheet past them, a sheet with fewer than three or too
+/// many corners, a corner, plane or line that is not finite, or a normal or direction of zero
+/// length. [`crate::Error::Cancelled`] or [`crate::Error::OutOfFuel`] when the work is stopped
+/// while it reads.
+pub fn joint_lines(sheets: &[SheetOnPlane], meetings: &[Meeting]) -> Result<Vec<JointLine>> {
+    run("mid_joint::joint_lines", |k| {
+        // The counts first: nothing too large is copied before the kernel would refuse it.
+        joint_lines_counts(
+            sheets.iter().map(|s| s.corners.len()),
+            meetings.iter().map(|m| m.sheets.len()),
+        )?;
+        let corners: Vec<Vec<Vec3>> = sheets
+            .iter()
+            .map(|s| s.corners.iter().copied().map(vec).collect())
+            .collect();
+        let on: Vec<KernelSheet> = sheets
+            .iter()
+            .zip(&corners)
+            .map(|(s, c)| KernelSheet {
+                corners: c,
+                plane: plane(&s.plane),
+            })
+            .collect();
+        let meetings: Vec<KernelMeeting> = meetings
+            .iter()
+            .map(|m| KernelMeeting {
+                line: Line3 {
+                    point: vec(m.line.point),
+                    direction: vec(m.line.direction),
+                },
+                sheets: m.sheets.clone(),
+            })
+            .collect();
+        Ok(kernel_joint_lines(k, &on, &meetings)?
+            .into_iter()
+            .map(|j| {
+                let [from, to] = j.ends;
+                JointLine {
+                    sheets: j.sheets,
+                    ends: [array(from), array(to)],
+                    meet: j.meet,
+                }
+            })
+            .collect())
     })
 }
 
@@ -424,6 +546,111 @@ pub fn join_on_circles(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_floor_and_a_wall_ending_on_one_line_are_a_corner_through_ops() {
+        // An L's two sheets as its joint leaves them: the floor at z = 1 and the wall at x = 1,
+        // each with an edge on x = 1, z = 1 from y = 1 to 40. One corner, those ends; the planes
+        // square to each other.
+        let floor = OutwardPlane {
+            point: [0.0, 0.0, 1.0],
+            outward: [0.0, 0.0, -1.0],
+        };
+        let wall = OutwardPlane {
+            point: [1.0, 0.0, 0.0],
+            outward: [-1.0, 0.0, 0.0],
+        };
+        let sheets = [
+            SheetOnPlane {
+                corners: vec![
+                    [1.0, 1.0, 1.0],
+                    [40.0, 1.0, 1.0],
+                    [40.0, 40.0, 1.0],
+                    [1.0, 40.0, 1.0],
+                ],
+                plane: floor,
+            },
+            SheetOnPlane {
+                corners: vec![
+                    [1.0, 1.0, 1.0],
+                    [1.0, 40.0, 1.0],
+                    [1.0, 40.0, 30.0],
+                    [1.0, 1.0, 30.0],
+                ],
+                plane: wall,
+            },
+        ];
+        let line = planes_meeting(&floor, &wall).unwrap().unwrap();
+        let got = joint_lines(
+            &sheets,
+            &[Meeting {
+                line,
+                sheets: vec![0, 1],
+            }],
+        )
+        .unwrap();
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(
+            (got[0].meet, got[0].sheets.clone()),
+            (WallsMeet::Corner, vec![0, 1])
+        );
+        let [a, b] = got[0].ends;
+        let mut ys = [a[1], b[1]];
+        ys.sort_by(f64::total_cmp);
+        assert!(
+            (ys[0] - 1.0).abs() < 1e-12 && (ys[1] - 40.0).abs() < 1e-12,
+            "{got:?}"
+        );
+        assert!(
+            [a, b]
+                .iter()
+                .all(|p| (p[0] - 1.0).abs() < 1e-12 && (p[2] - 1.0).abs() < 1e-12),
+            "{got:?}"
+        );
+        let angle = planes_angle(&floor, &wall).unwrap();
+        assert!(angle.square, "{angle:?}");
+        // A meeting naming a sheet past those given, or a normal of zero length, is the
+        // kernel's refusal: `Error::Refused`, as documented.
+        assert!(matches!(
+            joint_lines(
+                &sheets,
+                &[Meeting {
+                    line,
+                    sheets: vec![2]
+                }]
+            ),
+            Err(crate::Error::Refused { .. })
+        ));
+        let zero = OutwardPlane {
+            point: [0.0, 0.0, 0.0],
+            outward: [0.0, 0.0, 0.0],
+        };
+        assert!(matches!(
+            planes_angle(&floor, &zero),
+            Err(crate::Error::Refused { .. })
+        ));
+        // Too many corners (MAX_CORNERS + 1) or too many meetings (MAX_SHEETS + 1) are the
+        // kernel's refusal, read from the counts before anything is copied.
+        let big = SheetOnPlane {
+            corners: vec![[1.0, 1.0, 1.0]; solidcore::surface::mid_joint::MAX_CORNERS + 1],
+            plane: floor,
+        };
+        assert!(joint_lines(&[big], &[]).is_err());
+        let many = vec![
+            Meeting {
+                line,
+                sheets: vec![0],
+            };
+            solidcore::surface::mid_joint::MAX_SHEETS + 1
+        ];
+        assert!(joint_lines(&sheets, &many).is_err());
+        // A wall leaning so its normal is (3, 0, 4) / 5 from the floor's: not square.
+        let lean = OutwardPlane {
+            point: [0.0, 0.0, 0.0],
+            outward: [3.0, 0.0, 4.0],
+        };
+        assert!(!planes_angle(&floor, &lean).unwrap().square);
+    }
 
     #[test]
     fn a_tubes_halfway_cylinder_meets_a_plates_halfway_plane_in_a_circle_through_ops() {

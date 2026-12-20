@@ -2,7 +2,7 @@
 use super::*;
 use crate::doc::forms::{Definition, Pipe, PipeSource, Placement};
 use crate::forms_prototype::validation::{authoring_frame, pipe_source_state};
-use crate::geom::subdivision::{
+use solidcraft_feature_forms::{
     pipe_network::{PipeSettings, SegmentOverride},
     primitives::Parameters,
 };
@@ -151,6 +151,7 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
         parameters: Parameters { kind: "pipe".into(), dimensions: [diameter; 3], ..Default::default() },
         hierarchy: None,
         symmetry: None,
+        frozen: Default::default(),
     };
     if let Some(current) = &mut s.forms_prototype {
         current.adopt_pipe(definition)?;

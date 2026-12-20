@@ -7,6 +7,8 @@
 //! touches, refined by bisection when asked.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+
+use cad_geom::det::DetMath;
 use std::sync::{Arc, Mutex};
 
 use serde_json::{Value, json};
@@ -18,6 +20,7 @@ use super::CommandSpec;
 use super::clearance::PairCache;
 use crate::params::{bad, direction3, num, string_list};
 use crate::schema::clearance::MAX_CLEARANCE;
+use crate::schema::motion_analysis::DeclaredPair;
 use crate::schema::sweep_clearance::{MAX_IGNORED, MAX_STEPS, SweepClearance, SweepClearanceParams, SweepPair};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -39,7 +42,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Sweep Clearance",
          ignore_after_contact?: [body, occurrence or [a, b] pair] (such pairs are not tried again after their first contact) \
          → pairs: [{a (a body of the occurrence), b, min_clearance (least distance over the positions, 0 when they overlap or touch; null when none could be measured), at (the first position where it is reached), \
          overlap_intervals: [[first, last]…] (runs of consecutive positions in contact, in sweep order), first_contact (the first position in contact, refined with contact_tolerance; null when never), unchecked_steps}] (the nearest first); \
-         steps (positions tried); pairs_tested; pairs_culled (left out: their boxes, swept over the whole travel, stay farther apart than the clearance); measurements; refinement_truncated (only when true: the measurements ran out before every first_contact reached contact_tolerance, so some are the middle of a wider interval); elapsed_ms. \
+         intended?: [{a, b, reason}] (pairs declared intended, for the session or saved in the design with assembly.intended_contact.add: not tested); steps (positions tried); pairs_tested; pairs_culled (left out: their boxes, swept over the whole travel, stay farther apart than the clearance); measurements; refinement_truncated (only when true: the measurements ran out before every first_contact reached contact_tolerance, so some are the middle of a wider interval); elapsed_ms. \
          Each position is tried on a copy: the design is not changed; contact sets do not stop a joint",
     )];
 
@@ -53,6 +56,20 @@ const MAX_BODIES: usize = 20_000;
 const MAX_REFINEMENTS: usize = 60;
 /// Slack added to the boxes the culling compares (mm), so a pair that only touches is tested.
 const BOX_SLACK: f64 = 1e-6;
+/// Most bodies of the occurrence a joint sweep keeps placed, over every position it keeps: the
+/// copies posed for the boxes are measured rather than posed again, while they stay within this
+/// (each holds its own design and placed bodies); the positions past them are posed again.
+const MAX_KEPT_PLACEMENTS: usize = 64;
+/// Most per-step world boxes (`positions * bodies`) kept across a joint sweep (~96 MB at 48 B each).
+const MAX_KEPT_BOXES: usize = 2_000_000;
+
+fn kept_box_limit() -> usize {
+    #[cfg(test)]
+    if let Some(limit) = pose_counts::kept_box_limit() {
+        return limit;
+    }
+    MAX_KEPT_BOXES
+}
 
 /// How the occurrence moves.
 enum Motion {
@@ -64,6 +81,8 @@ enum Motion {
 
 /// A copy of the design with the occurrence at position `x` of its travel.
 fn pose(s: &Session, motion: &Motion, x: f64, cache: &Arc<Mutex<PairCache>>) -> Result<Session> {
+    #[cfg(test)]
+    pose_counts::record();
     let mut t = s.scratch();
     // The sweep's own pair cache: its many positions must not push the design's pairs out of the
     // session's.
@@ -205,6 +224,14 @@ impl PairState {
         }
         false
     }
+
+    /// Position `x` was ruled out by its per-position boxes: strictly farther apart than both
+    /// `threshold` and a finite distance already measured for this pair, so it cannot be in
+    /// contact or reach `min`.
+    fn observe_clear(&mut self, x: f64) {
+        self.close_run();
+        self.last_clear = Some(x);
+    }
 }
 
 /// Bodies, and pairs of bodies, that are not reported after their first contact.
@@ -230,6 +257,99 @@ fn shifted(b: &Aabb3, d: Vec3) -> Aabb3 {
 /// The exact box of a body of the world state, which is placed in the world.
 fn world_box(b: &solidcraft_doc::ModelBody) -> Aabb3 {
     b.body.exact_bounds().unwrap_or_else(|_| b.outline_bounds())
+}
+
+/// True when the boxes of `(a, b)` in `row` are finite, non-empty, within `MAX_CLEARANCE`
+/// (so `inspect.clearance` would measure the pair rather than dropping it as out of range),
+/// and strictly farther apart than `max(threshold, least) + BOX_SLACK`.
+fn box_prunes(row: &[Aabb3], (a, b): (usize, usize), min: Option<(f64, f64)>, threshold: f64) -> bool {
+    let Some((least, _)) = min.filter(|(d, _)| d.is_finite()) else { return false };
+    let (Some(ba), Some(bb)) = (row.get(a), row.get(b)) else { return false };
+    if ba.is_empty() || bb.is_empty() {
+        return false;
+    }
+    let gap = box_gap(ba, bb);
+    if !gap.is_finite() || gap <= threshold.max(least) + BOX_SLACK {
+        return false;
+    }
+    let u = ba.union(bb);
+    let diag = box_gap(&Aabb3 { min: u.min, max: u.min }, &Aabb3 { min: u.max, max: u.max });
+    diag.is_finite() && diag < MAX_CLEARANCE - 1.0
+}
+
+fn state_row(at: &solidcraft_doc::ModelState, relevant: &HashSet<&str>, body_index: &HashMap<String, usize>, body_count: usize) -> Vec<Aabb3> {
+    let mut row = vec![Aabb3::EMPTY; body_count];
+    for b in at.bodies.iter().filter(|b| !b.body.is_mesh() && relevant.contains(b.name.as_str())) {
+        if let (Some(&id), Ok(eb)) = (body_index.get(&b.name), b.body.exact_bounds()) {
+            row[id] = eb;
+        }
+    }
+    row
+}
+
+/// The design's solid bodies in world placement, and the occurrences each sits in: what a sweep
+/// moves and what it checks against.
+struct Scene {
+    world: Arc<solidcraft_doc::ModelState>,
+    paths: HashMap<String, Vec<u64>>,
+}
+
+impl Scene {
+    fn of(s: &Session, cmd: &str) -> Result<Self> {
+        let world = s.world_state()?;
+        let paths = s.doc.body_frames(&s.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect();
+        let scene = Scene { world, paths };
+        if scene.solid().count() > MAX_BODIES {
+            return Err(bad(cmd, format!("at most {MAX_BODIES} bodies")));
+        }
+        Ok(scene)
+    }
+
+    fn solid(&self) -> impl Iterator<Item = &solidcraft_doc::ModelBody> {
+        self.world.bodies.iter().filter(|b| !b.body.is_mesh())
+    }
+
+    /// The solid bodies under occurrence `id`.
+    fn under(&self, id: u64) -> Vec<String> {
+        self.solid().filter(|b| self.paths.get(&b.name).is_some_and(|path| path.contains(&id))).map(|b| b.name.clone()).collect()
+    }
+
+    /// A body's name, or an occurrence's id or name, as the solid bodies it means.
+    fn resolve(&self, s: &Session, token: &str, cmd: &str) -> Result<HashSet<String>> {
+        if self.solid().any(|b| b.name == token) {
+            return Ok(HashSet::from([token.to_string()]));
+        }
+        let id = super::joints::occurrence_id(s, Some(&Value::String(token.to_string())), cmd)
+            .map_err(|_| bad(cmd, format!("no body or occurrence `{token}`")))?;
+        let names = if id == 0 { Vec::new() } else { self.under(id) };
+        if names.is_empty() {
+            return Err(bad(cmd, format!("`{token}` holds no solid body")));
+        }
+        Ok(names.into_iter().collect())
+    }
+
+    /// The bodies the moving ones are checked against: those `against` names (sorted), or by
+    /// default every other solid body but component envelopes.
+    fn against(&self, s: &Session, against: Option<Vec<String>>, moving: &HashSet<&str>, cmd: &str) -> Result<Vec<String>> {
+        let Some(tokens) = against else {
+            let envelopes = super::envelopes::Envelopes::of(s, &self.world);
+            return Ok(self
+                .solid()
+                .filter(|b| !moving.contains(b.name.as_str()) && envelopes.by_default(&b.name, false))
+                .map(|b| b.name.clone())
+                .collect());
+        };
+        let mut out: Vec<String> = Vec::new();
+        for token in tokens {
+            for name in self.resolve(s, &token, cmd)? {
+                if !moving.contains(name.as_str()) && !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+        out.sort();
+        Ok(out)
+    }
 }
 
 fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
@@ -283,48 +403,14 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(CMD, "give exactly one of `direction` (a translation) and `joint` (a joint to drive)")),
     };
 
-    // The bodies, in world placement, and the occurrences they sit in.
-    let world = s.world_state()?;
-    let paths: HashMap<String, Vec<u64>> = s.doc.body_frames(&s.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect();
-    let solid: Vec<&solidcraft_doc::ModelBody> = world.bodies.iter().filter(|b| !b.body.is_mesh()).collect();
-    if solid.len() > MAX_BODIES {
-        return Err(bad(CMD, format!("at most {MAX_BODIES} bodies")));
-    }
-    let under = |id: u64| -> Vec<String> {
-        solid.iter().filter(|b| paths.get(&b.name).is_some_and(|path| path.contains(&id))).map(|b| b.name.clone()).collect()
-    };
-    let resolve = |token: &str| -> Result<HashSet<String>> {
-        if solid.iter().any(|b| b.name == token) {
-            return Ok(HashSet::from([token.to_string()]));
-        }
-        let id = super::joints::occurrence_id(s, Some(&Value::String(token.to_string())), CMD)
-            .map_err(|_| bad(CMD, format!("no body or occurrence `{token}`")))?;
-        let names = if id == 0 { Vec::new() } else { under(id) };
-        if names.is_empty() {
-            return Err(bad(CMD, format!("`{token}` holds no solid body")));
-        }
-        Ok(names.into_iter().collect())
-    };
-    let moving = under(occurrence);
+    let scene = Scene::of(s, CMD)?;
+    let moving = scene.under(occurrence);
     if moving.is_empty() {
         return Err(bad(CMD, "the occurrence holds no solid body to sweep"));
     }
     let moving_set: HashSet<&str> = moving.iter().map(String::as_str).collect();
-    let candidates: Vec<String> = if given("against") {
-        let mut out: Vec<String> = Vec::new();
-        for token in string_list(CMD, p, "against")? {
-            for name in resolve(&token)? {
-                if !moving_set.contains(name.as_str()) && !out.contains(&name) {
-                    out.push(name);
-                }
-            }
-        }
-        out.sort();
-        out
-    } else {
-        let envelopes = super::envelopes::Envelopes::of(s, &world);
-        solid.iter().filter(|b| !moving_set.contains(b.name.as_str()) && envelopes.by_default(&b.name, false)).map(|b| b.name.clone()).collect()
-    };
+    let against = if given("against") { Some(string_list(CMD, p, "against")?) } else { None };
+    let candidates = scene.against(s, against, &moving_set, CMD)?;
 
     let mut ignore = Ignore::default();
     match p.get("ignore_after_contact") {
@@ -340,9 +426,9 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             }
             for entry in entries {
                 match entry {
-                    Value::String(name) => ignore.names.extend(resolve(name)?),
+                    Value::String(name) => ignore.names.extend(scene.resolve(s, name, CMD)?),
                     Value::Array(two) => match two.as_slice() {
-                        [Value::String(x), Value::String(y)] => ignore.pairs.push((resolve(x)?, resolve(y)?)),
+                        [Value::String(x), Value::String(y)] => ignore.pairs.push((scene.resolve(s, x, CMD)?, scene.resolve(s, y, CMD)?)),
                         _ => return Err(bad(CMD, message)),
                     },
                     _ => return Err(bad(CMD, message)),
@@ -351,13 +437,43 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
 
+    // For a slide, verify joints do not hold the occurrence in place before computing boxes or
+    // measuring position 0 (#32749). Keep the posed copy so that position is not posed again.
+    let mut slide_kept: Option<(usize, Session)> = None;
+    if matches!(motion, Motion::Slide { .. })
+        && let Some((idx, &x)) = positions.iter().enumerate().find(|(_, x)| **x != 0.0)
+    {
+        if cancelled() {
+            return Err(bad(CMD, "cancelled"));
+        }
+        slide_kept = Some((idx, pose(s, &motion, x, &cache)?));
+    }
+
     // Each body's box over the whole travel: bodies whose boxes stay apart are never tested.
+    // Keep each body's box at each position as well so far pairs are skipped at positions that
+    // cannot be in contact or beat the least distance already measured for the pair.
     let relevant: HashSet<&str> = moving.iter().chain(&candidates).map(String::as_str).collect();
+    let mut body_index: HashMap<String, usize> = HashMap::with_capacity(moving.len() + candidates.len());
+    for name in moving.iter().chain(&candidates) {
+        let next = body_index.len();
+        body_index.entry(name.clone()).or_insert(next);
+    }
+    let body_count = body_index.len();
     let mut swept: HashMap<String, Aabb3> = HashMap::new();
-    match &motion {
+    // A joint sweep's copies, posed for the boxes, in the order of `positions`: the first of them
+    // are measured below instead of being posed again. They are the same copies: each pose starts
+    // from `s.scratch()` (nothing changes `s` meanwhile) and the drive resets every trial to that
+    // design, so a position depends on `s` and `x` alone; what the copies share is keyed by
+    // content (placed bodies by source body and matrix bits, the sweep's pairs by geometry key,
+    // which the boxes do not touch), and the world the measurement reads is the one the box pass
+    // placed with the same function.
+    let mut kept: Vec<Session> = Vec::new();
+    let box_limit = kept_box_limit();
+    let is_slide = matches!(motion, Motion::Slide { .. });
+    let joint_rows: Vec<Vec<Aabb3>> = match &motion {
         Motion::Slide { direction, .. } => {
             let (lowest, highest) = positions.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), &x| (lo.min(x), hi.max(x)));
-            for b in solid.iter().filter(|b| relevant.contains(b.name.as_str())) {
+            for b in scene.solid().filter(|b| relevant.contains(b.name.as_str())) {
                 let bx = world_box(b);
                 let reach = if moving_set.contains(b.name.as_str()) {
                     shifted(&bx, *direction * lowest).union(&shifted(&bx, *direction * highest))
@@ -366,22 +482,40 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 };
                 swept.insert(b.name.clone(), reach);
             }
+            Vec::new()
         }
         Motion::Joint { .. } => {
+            let keep = MAX_KEPT_PLACEMENTS.checked_div(moving.len()).unwrap_or(0);
+            let mut rows: Vec<Vec<Aabb3>> = Vec::with_capacity(positions.len().min(box_limit.checked_div(body_count).unwrap_or(0)));
             for &x in &positions {
                 if cancelled() {
                     return Err(bad(CMD, "cancelled"));
                 }
                 let t = pose(s, &motion, x, &cache)?;
                 let at = t.world_state()?;
+                let keep_row = (rows.len() + 1).saturating_mul(body_count) <= box_limit;
+                let mut row = if keep_row { vec![Aabb3::EMPTY; body_count] } else { Vec::new() };
                 for b in at.bodies.iter().filter(|b| !b.body.is_mesh() && relevant.contains(b.name.as_str())) {
-                    let bx = world_box(b);
+                    let exact = b.body.exact_bounds().ok();
+                    if keep_row && let (Some(&id), Some(eb)) = (body_index.get(&b.name), exact) {
+                        row[id] = eb;
+                    }
+                    let bx = exact.unwrap_or_else(|| b.outline_bounds());
                     let entry = swept.entry(b.name.clone()).or_insert(Aabb3::EMPTY);
                     *entry = entry.union(&bx);
                 }
+                if keep_row {
+                    rows.push(row);
+                }
+                if kept.len() < keep {
+                    kept.push(t);
+                }
             }
+            rows
         }
-    }
+    };
+    #[cfg(test)]
+    pose_counts::record_kept_rows(joint_rows.len());
     let mut tested: Vec<(String, String)> = Vec::new();
     for a in &moving {
         for b in &candidates {
@@ -393,6 +527,18 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let pairs_culled = (moving.len() * candidates.len()).saturating_sub(tested.len());
+    // Pairs declared intended, for the session or saved in the design (#32248), are not tested:
+    // listed apart, with why. `Declared` indexes the declarations, so each pair costs a few hash
+    // probes however many are saved, and the pair limit below still counts the rest.
+    let declared = super::interference::Declared::new(s);
+    let mut intended = Vec::new();
+    tested.retain(|(a, b)| match declared.reason(a, b) {
+        Some(reason) => {
+            intended.push(DeclaredPair { a: a.clone(), b: b.clone(), reason: reason.to_string() });
+            false
+        }
+        None => true,
+    });
     if tested.len() > MAX_PAIRS {
         return Err(bad(CMD, format!("{} pairs to test, at most {MAX_PAIRS}: narrow `against`", tested.len())));
     }
@@ -414,26 +560,86 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
             PairState::new(a.clone(), b.clone(), ignored)
         })
         .collect();
+    let pair_ids: Vec<(usize, usize)> =
+        tested.iter().map(|(a, b)| (*body_index.get(a).unwrap_or(&usize::MAX), *body_index.get(b).unwrap_or(&usize::MAX))).collect();
     let mut measurements = 0usize;
-    for &x in &positions {
+    let mut budget = 0usize;
+    // One copy per position, from the first: the kept copy of position `i` is taken at step `i`.
+    let mut kept = kept.into_iter();
+    for (step, &x) in positions.iter().enumerate() {
         if cancelled() {
             return Err(bad(CMD, "cancelled"));
         }
-        let live: Vec<(String, String)> = states.iter().filter(|st| !st.frozen).map(|st| (st.a.clone(), st.b.clone())).collect();
-        if live.is_empty() {
+        let kept_pose = kept.next();
+        let live_count = states.iter().filter(|st| !st.frozen).count();
+        if live_count == 0 {
             break;
         }
-        let mut t = pose(s, &motion, x, &cache)?;
-        let seen = measure(&mut t, &live)?;
-        measurements += live.len();
-        for st in states.iter_mut().filter(|st| !st.frozen) {
-            let observed = seen.get(&key(&st.a, &st.b)).copied().unwrap_or(Seen::Unchecked);
-            if st.observe(x, observed, threshold) && st.ignored {
-                st.close_run();
-                st.frozen = true;
+        budget += live_count;
+        // For `Slide`, pose the position first and read its world boxes from the posed state so
+        // parts carried along by joints, pattern copies, or mirrors are never pruned using stale
+        // start-pose boxes; measure any unpruned pairs on that same pose.
+        let mut slide_pose: Option<Session> = None;
+        let slide_row: Vec<Aabb3> = if is_slide {
+            // The trial copy posed above for the held-occurrence check is this position's own
+            // (#32749): it is not posed a second time.
+            let t = match slide_kept.take_if(|(i, _)| *i == step) {
+                Some((_, t)) => t,
+                None => pose(s, &motion, x, &cache)?,
+            };
+            let row = if states.iter().any(|st| !st.frozen && st.min.is_some_and(|(d, _)| d.is_finite())) {
+                let at = t.world_state()?;
+                state_row(&at, &relevant, &body_index, body_count)
+            } else {
+                Vec::new()
+            };
+            slide_pose = Some(t);
+            row
+        } else {
+            Vec::new()
+        };
+        let row_ref: Option<&[Aabb3]> =
+            if is_slide { (!slide_row.is_empty()).then_some(slide_row.as_slice()) } else { joint_rows.get(step).map(Vec::as_slice) };
+        let mut to_measure: Vec<usize> = Vec::new();
+        for (p, (st, &pair)) in states.iter().zip(&pair_ids).enumerate() {
+            if st.frozen {
+                continue;
+            }
+            if !row_ref.is_some_and(|row| box_prunes(row, pair, st.min, threshold)) {
+                to_measure.push(p);
+            }
+        }
+        let seen = if to_measure.is_empty() {
+            HashMap::new()
+        } else {
+            let live: Vec<(String, String)> = to_measure.iter().map(|&p| (states[p].a.clone(), states[p].b.clone())).collect();
+            let mut t = match slide_pose.or(kept_pose) {
+                Some(t) => t,
+                None => pose(s, &motion, x, &cache)?,
+            };
+            let seen = measure(&mut t, &live)?;
+            measurements += live.len();
+            seen
+        };
+        let mut measure_iter = to_measure.iter().copied().peekable();
+        for (p, st) in states.iter_mut().enumerate() {
+            if st.frozen {
+                continue;
+            }
+            if measure_iter.next_if_eq(&p).is_some() {
+                let observed = seen.get(&key(&st.a, &st.b)).copied().unwrap_or(Seen::Unchecked);
+                if st.observe(x, observed, threshold) && st.ignored {
+                    st.close_run();
+                    st.frozen = true;
+                }
+            } else {
+                st.observe_clear(x);
             }
         }
     }
+    // The copies of positions not measured (every pair stopped early) are let go before refining.
+    drop(kept);
+    drop(slide_kept);
 
     // First contacts: the first position in contact, or with `contact_tolerance` the middle of
     // the interval, halved until it is that small, between it and the clear position before it.
@@ -471,7 +677,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 if cancelled() {
                     return Err(bad(CMD, "cancelled"));
                 }
-                if measurements >= MAX_MEASUREMENTS {
+                if budget >= MAX_MEASUREMENTS {
                     refinement_truncated = true;
                     break;
                 }
@@ -480,6 +686,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut t = pose(s, &motion, mid, &cache)?;
                 let seen = measure(&mut t, &listed)?;
                 measurements += listed.len();
+                budget += listed.len();
                 for (&i, (a, b)) in members.iter().zip(&listed) {
                     let observed = seen.get(&key(a, b)).copied().unwrap_or(Seen::Unchecked);
                     if let Some(bracket) = brackets.get_mut(i) {
@@ -524,6 +731,7 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = SweepClearance {
         pairs_tested: pairs.len(),
         pairs,
+        intended,
         steps: positions.len(),
         pairs_culled,
         measurements,
@@ -534,6 +742,295 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(reply).map_err(|e| bad(CMD, e.to_string()))
 }
 
+/// Where a slide stops (`occurrence.move` with `until_contact`, #32341).
+pub(super) struct Seat {
+    /// How far the occurrence can move along the direction, at most the travel asked for.
+    pub travel: f64,
+    /// The pair it meets there: a body of the occurrence, then the other. `None`: it met nothing
+    /// within the travel.
+    pub stopped_by: Option<(String, String)>,
+    /// Pairs touching or within the clearance where it starts: they stop it only where the move
+    /// would bring them closer.
+    pub touching_at_start: Vec<(String, String)>,
+    /// Pairs overlapping where it starts: they do not stop it.
+    pub overlapping_at_start: Vec<(String, String)>,
+    /// Pairs that could not be measured (a mesh or open body): they do not stop it.
+    pub unchecked: Vec<(String, String)>,
+}
+
+/// When a followed pair counts as met over a stretch of the slide.
+enum Meets {
+    /// The stretch's swept volume shares volume with the other body.
+    Overlap,
+    /// The swept volume comes closer to the other body than this (mm).
+    Within(f64),
+}
+
+/// A pair [`seat`] follows: indexes into the moving bodies and the others, and when it is met.
+struct Followed {
+    moving: usize,
+    other: usize,
+    meets: Meets,
+}
+
+/// The least volume (mm³) that counts as two bodies sharing volume, for bodies of the sizes of
+/// `a` and `b`: below it a face the slide runs along is contact, not overlap.
+fn shared_volume_floor(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> f64 {
+    1e-9 * a.size().max(b.size()).max(1.0).det_powi(3)
+}
+
+/// Whether `a` and `b` share volume, as `inspect.interference` measures it. `Err`: it could not
+/// be told, with why.
+fn shares_volume(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<bool, String> {
+    let floor = shared_volume_floor(a, b);
+    match super::interference::measure_overlap(
+        a,
+        b,
+        solidcraft_kernel::measure_mass,
+        |m| super::interference::impossible_overlap(m, a, b),
+        |v| v > floor,
+        true,
+        || false,
+    ) {
+        super::interference::OverlapOutcome::Empty => Ok(false),
+        super::interference::OverlapOutcome::Measured(m) => Ok(m.volume > floor),
+        super::interference::OverlapOutcome::Unchecked { reason, .. } => Err(reason),
+    }
+}
+
+/// The least distance between the faces, edges and vertices of `a` and `b` (mm), the kernel's own
+/// exact minimum, as Measure takes it between two whole bodies. It is the distance between the
+/// bodies unless one holds the other, which [`shares_volume`] tells. `Err`: it could not be
+/// measured, with why.
+fn gap(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> std::result::Result<f64, String> {
+    let (faces, to): (Vec<usize>, Vec<usize>) = ((0..a.face_count()).collect(), (0..b.face_count()).collect());
+    match solidcraft_kernel::faces_closest(a, &faces, b, &to) {
+        Ok(Some(d)) => Ok(d.distance),
+        Ok(None) => Err("a mesh body has no exact faces to measure".into()),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
+/// How far the occurrence placed at `path` can slide along the unit world `direction`, up to
+/// `travel` mm, before one of its bodies comes within `clearance` of a body of `against` (bodies or
+/// occurrences; default every other solid body). Nothing is moved: the design is not changed.
+///
+/// The test is exact and continuous. Over the first `t` mm of the slide a moving body passes
+/// through its swept volume ([`solidcraft_kernel::swept_volume`]); the slide meets another body
+/// within those `t` mm exactly when that volume shares volume with it, or comes closer than the
+/// clearance. That grows with `t`, so the first contact is found by halving `t` until the last
+/// clear length and the first one in contact are `tolerance` apart; the stop is the clear one.
+/// No part is passed through, however thin, and no contact is missed between samples.
+///
+/// Where it starts, a pair that overlaps is left out (a plug partly in its socket is pushed on);
+/// a pair that touches, or is already within the clearance, stops it only where the slide would
+/// bring the two closer than they are: into each other, for a touching pair. Mesh and open bodies
+/// are listed as not measured and never stop it.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn seat(
+    s: &Session,
+    path: &[u64],
+    direction: Vec3,
+    travel: f64,
+    against: Option<Vec<String>>,
+    clearance: f64,
+    tolerance: f64,
+    cmd: &str,
+) -> Result<Seat> {
+    let scene = Scene::of(s, cmd)?;
+    let at_path = |name: &str| scene.paths.get(name).is_some_and(|p| p.starts_with(path));
+    let moving: Vec<&solidcraft_doc::ModelBody> = scene.solid().filter(|b| at_path(&b.name)).collect();
+    if moving.is_empty() {
+        return Err(bad(cmd, "the occurrence holds no solid body to stop at contact"));
+    }
+    let moving_set: HashSet<&str> = moving.iter().map(|b| b.name.as_str()).collect();
+    let listed = against.clone();
+    let candidates = scene.against(s, against, &moving_set, cmd)?;
+    let others: Vec<&solidcraft_doc::ModelBody> = candidates.iter().filter_map(|n| scene.world.body(n)).collect();
+    // What the moving bodies' boxes reach over the whole slide: only bodies that box meets can be met.
+    let reach = |b: &solidcraft_doc::ModelBody| {
+        let bx = world_box(b);
+        bx.union(&shifted(&bx, direction * travel)).inflated(clearance + BOX_SLACK)
+    };
+    let reaches: Vec<Aabb3> = moving.iter().map(|b| reach(b)).collect();
+    let meets_box = |bx: &Aabb3| reaches.iter().any(|r| box_gap(r, bx) <= 0.0);
+    let mut seat = Seat { travel, stopped_by: None, touching_at_start: Vec::new(), overlapping_at_start: Vec::new(), unchecked: Vec::new() };
+    // Meshes have no exact faces to sweep or measure: each one in the way is listed, never a stop.
+    let mesh_listed = |b: &solidcraft_doc::ModelBody| match &listed {
+        None => true,
+        Some(tokens) => tokens.iter().any(|t| {
+            *t == b.name
+                || super::joints::occurrence_id(s, Some(&Value::String(t.clone())), cmd)
+                    .is_ok_and(|id| id != 0 && scene.paths.get(&b.name).is_some_and(|p| p.contains(&id)))
+        }),
+    };
+    for b in scene.world.bodies.iter().filter(|b| b.body.is_mesh()) {
+        if at_path(&b.name) {
+            // A moving mesh: listed against each body its slide could reach.
+            let r = reach(b);
+            for o in others.iter().filter(|o| box_gap(&r, &world_box(o)) <= 0.0) {
+                seat.unchecked.push((b.name.clone(), o.name.clone()));
+            }
+        } else if mesh_listed(b) && meets_box(&world_box(b)) {
+            for (m, r) in moving.iter().zip(&reaches) {
+                if box_gap(r, &world_box(b)) <= 0.0 {
+                    seat.unchecked.push((m.name.clone(), b.name.clone()));
+                }
+            }
+        }
+    }
+    let mut followed: Vec<Followed> = Vec::new();
+    for (i, r) in reaches.iter().enumerate() {
+        for (j, b) in others.iter().enumerate() {
+            if box_gap(r, &world_box(b)) > 0.0 {
+                continue;
+            }
+            if followed.len() >= MAX_PAIRS {
+                return Err(bad(cmd, format!("more than {MAX_PAIRS} pairs to check: narrow `until_contact.against`")));
+            }
+            followed.push(Followed { moving: i, other: j, meets: Meets::Overlap });
+        }
+    }
+    let name = |f: &Followed| {
+        (moving.get(f.moving).map(|b| b.name.clone()).unwrap_or_default(), others.get(f.other).map(|b| b.name.clone()).unwrap_or_default())
+    };
+    let cancelled = || solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled());
+    // Where it starts: every pair is sorted before anything returns.
+    let mut kept: Vec<Followed> = Vec::new();
+    for mut f in followed {
+        if cancelled() {
+            return Err(bad(cmd, "cancelled"));
+        }
+        let (Some(a), Some(b)) = (moving.get(f.moving), others.get(f.other)) else { continue };
+        match shares_volume(&a.body, &b.body) {
+            Err(_) => seat.unchecked.push(name(&f)),
+            Ok(true) => seat.overlapping_at_start.push(name(&f)),
+            Ok(false) => match gap(&a.body, &b.body) {
+                Err(_) => seat.unchecked.push(name(&f)),
+                Ok(d) if d <= tolerance => {
+                    seat.touching_at_start.push(name(&f));
+                    kept.push(f);
+                }
+                Ok(d) if d - clearance <= tolerance => {
+                    // Within the clearance already: met only where the slide brings it closer.
+                    seat.touching_at_start.push(name(&f));
+                    f.meets = Meets::Within(d - tolerance);
+                    kept.push(f);
+                }
+                Ok(_) => {
+                    if clearance > 0.0 {
+                        f.meets = Meets::Within(clearance);
+                    }
+                    kept.push(f);
+                }
+            },
+        }
+    }
+    if kept.is_empty() {
+        return Ok(seat);
+    }
+    // The first followed pair met over the first `t` mm, if any.
+    let mut sweeps = 0usize;
+    let mut met = |t: f64| -> Result<Option<usize>> {
+        if cancelled() {
+            return Err(bad(cmd, "cancelled"));
+        }
+        sweeps += 1;
+        if sweeps > MAX_REFINEMENTS + 1 {
+            return Err(bad(cmd, "the stop was not found within the halvings allowed: raise `until_contact.tolerance`"));
+        }
+        let motion = solidcraft_kernel::api::sweep::SolidMotion::Slide { by: direction * t };
+        let mut swept: Vec<Option<solidcraft_kernel::Body>> = vec![None; moving.len()];
+        for (k, f) in kept.iter().enumerate() {
+            let (Some(a), Some(b)) = (moving.get(f.moving), others.get(f.other)) else { continue };
+            let Some(slot) = swept.get_mut(f.moving) else { continue };
+            if slot.is_none() {
+                let volume = solidcraft_kernel::swept_volume(&a.body, &motion)
+                    .map_err(|e| bad(cmd, format!("{} could not be swept along the move to find where it stops: {e}", a.name)))?;
+                *slot = Some(volume);
+            }
+            let Some(volume) = slot.as_ref() else { continue };
+            let hit = match f.meets {
+                Meets::Overlap => shares_volume(volume, &b.body),
+                // Within the clearance, or sharing volume: one holding the other is no gap.
+                Meets::Within(limit) => gap(volume, &b.body).and_then(|d| if d < limit { Ok(true) } else { shares_volume(volume, &b.body) }),
+            }
+            .map_err(|why| bad(cmd, format!("whether {} meets {} on the way could not be measured: {why}", a.name, b.name)))?;
+            if hit {
+                return Ok(Some(k));
+            }
+        }
+        Ok(None)
+    };
+    let Some(mut hit) = met(travel)? else {
+        return Ok(seat);
+    };
+    let (mut lo, mut hi) = (0.0, travel);
+    while hi - lo > tolerance {
+        let mid = (lo + hi) / 2.0;
+        match met(mid)? {
+            Some(k) => {
+                hi = mid;
+                hit = k;
+            }
+            None => lo = mid,
+        }
+    }
+    seat.travel = lo;
+    seat.stopped_by = kept.get(hit).map(name);
+    Ok(seat)
+}
+
+/// Per-thread count of the positions posed, for the tests; no production instrumentation.
 #[cfg(test)]
-#[path = "sweep_clearance_tests.rs"]
-mod tests;
+mod pose_counts {
+    use std::cell::Cell;
+
+    thread_local! {
+        static POSES: Cell<usize> = const { Cell::new(0) };
+        static BOX_LIMIT: Cell<usize> = const { Cell::new(0) };
+        static KEPT_ROWS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(super) fn record() {
+        POSES.with(|c| c.set(c.get() + 1));
+    }
+
+    pub(super) fn take() -> usize {
+        POSES.with(|c| c.replace(0))
+    }
+
+    pub(super) fn kept_box_limit() -> Option<usize> {
+        BOX_LIMIT.with(|c| {
+            let v = c.get();
+            (v > 0).then_some(v)
+        })
+    }
+
+    pub(super) fn record_kept_rows(n: usize) {
+        KEPT_ROWS.with(|c| c.set(n));
+    }
+
+    pub(super) fn take_kept_rows() -> usize {
+        KEPT_ROWS.with(|c| c.replace(0))
+    }
+
+    pub(super) struct BoxLimitGuard(usize);
+
+    impl BoxLimitGuard {
+        pub(super) fn set(limit: usize) -> Self {
+            let prev = BOX_LIMIT.with(|c| c.replace(limit));
+            Self(prev)
+        }
+    }
+
+    impl Drop for BoxLimitGuard {
+        fn drop(&mut self) {
+            BOX_LIMIT.with(|c| c.set(self.0));
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "sweep_clearance_pose_tests.rs"]
+mod pose_tests;

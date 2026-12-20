@@ -1,7 +1,8 @@
 //! Contract and reply type for `inspect.free_occurrences` (#24111), whose handler is
 //! `free_occurrences` in `cmd/free_occurrences.rs`: the top-level occurrences that are not
 //! grounded and still move (or have no joint at all), with their nearest neighbour and whether a
-//! library fastener sits unseated. It changes nothing.
+//! library fastener sits unseated, and apart from them the ones another occurrence places. It
+//! changes nothing.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -51,6 +52,19 @@ pub struct FreeOccurrence {
     pub unseated_fastener: bool,
 }
 
+/// An occurrence the joints leave free but that another one places, so it moves only with it.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct DrivenOccurrence {
+    pub occurrence: u64,
+    pub name: String,
+    /// The occurrence it follows.
+    pub follows: u64,
+    pub follows_name: String,
+    /// How it follows it: `mirror` (a mirror image kept following its source) or `pattern` (a
+    /// component-pattern copy, placed from its seed).
+    pub by: String,
+}
+
 /// The count of each finding.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct FreeOccurrencesSummary {
@@ -68,6 +82,10 @@ pub struct FreeOccurrencesResult {
     /// Mesh bodies (not measured) plus pairs the distance check could not measure: non-zero means
     /// some `nearest_neighbor` may be missing or farther than the truth.
     pub unchecked_count: usize,
+    /// The occurrences the joints leave free that another one places (a mirror image, a
+    /// component-pattern copy): not in `occurrences`, not counted as free. Left out when empty.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub driven: Vec<DrivenOccurrence>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

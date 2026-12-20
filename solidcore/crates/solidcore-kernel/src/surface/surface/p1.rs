@@ -307,6 +307,9 @@ pub fn evaluate_1st_derivatives<S: SurfaceEvaluate + ?Sized>(
     u_side: Side,
     v_side: Side,
 ) -> Result<(Point3, Vec3, Vec3)> {
+    if let Some([point, du, dv]) = surface.first_partials(k, uv)? {
+        return Ok((point, du, dv));
+    }
     let m = surface.evaluate(k, uv, 1, 1, side_flags(u_side, v_side, true))?;
     Ok((
         at_checked(&m, 0, 0)?,
@@ -2232,6 +2235,25 @@ impl Surface {
             .filter(Extent3d::is_defined))
     }
 
+    /// The points, row by row (one row per u index, along v), whose convex hull provably
+    /// holds every point of the surface over `uv_domain`, and the error bound of each of their coordinates, or `None` when none are
+    /// known: the control points of the piece of the net that
+    /// [`Surface::certified_bounding_box`] boxes ([`BSplineSurface::piece_points`]). Unlike
+    /// that box, the hull turns with the surface. Not upstream.
+    ///
+    /// # Errors
+    ///
+    /// Those of making a missing NURB.
+    pub fn certified_hull(
+        &self,
+        k: &Kernel,
+        uv_domain: &Extent2d,
+    ) -> Result<Option<(Vec<Vec<Vec3>>, f64)>> {
+        Ok(self
+            .certified_net(k)?
+            .and_then(|net| net.piece_points(uv_domain)))
+    }
+
     /// The net the surface is evaluated on, for the kinds whose net is the surface: a
     /// B-spline's own, or the NURB of a cone, sphere, torus, surface of revolution or
     /// surface of extrusion, made when missing; `None` for every other kind (not upstream;
@@ -2752,12 +2774,15 @@ impl Surface {
     /// Not upstream (`SmSurface::OffsetCollapses`, WR-464): whether the offset by
     /// `signed_offset_distance` shrinks a cone, cylinder, sphere or torus onto its spine
     /// (radius below `tol`), or a surface of revolution of one circular arc onto the arc's
-    /// centre or past it (`revolution_offset_collapses`, WR-567): the cases where
-    /// [`Self::create_offset_surface`] gives no surface. `false` for every other surface.
+    /// centre or past it (`revolution_offset_collapses`, WR-567), or a round of the ball's
+    /// circle or of an exact class whose radius it moves to zero or past it (whatever its
+    /// kind): the cases where [`Self::create_offset_surface`] gives no surface. `false` for
+    /// every other surface.
     ///
     /// # Errors
     ///
-    /// Those of the NURB conversion of the kind.
+    /// Those of the NURB conversion of the kind; for a round, those of reading which side
+    /// its ball is on.
     pub fn offset_collapses(
         &self,
         k: &Kernel,
@@ -2776,6 +2801,23 @@ impl Surface {
                 tol,
             )? {
                 return Ok(offset);
+            }
+        }
+        // an exact round (#19077), as `create_offset_surface` builds it: its radius moved to
+        // zero or past it, else its kind's offset (a chord offsets as its kind alone)
+        if let Some(crate::surface::procedural_blend::BlendRef::Exact { round, .. }) =
+            self.procedural_blend()
+        {
+            if round.class() != crate::surface::procedural_blend::exact::ExactClass::Chord
+                && crate::surface::procedural_blend::offset::exact_collapses(
+                    k,
+                    self,
+                    round,
+                    signed_offset_distance,
+                    tol,
+                )?
+            {
+                return Ok(true);
             }
         }
         Ok(match self.kind_with_nurb(k)? {
@@ -3954,11 +3996,18 @@ pub fn find_uv_curve_ivl_in_domain<O: SolutionObject>(
             // became a point, and the body a chord polygon). "Wholly inside" is checked at
             // both ends and three points between: a piece whose midpoint alone is within the
             // tolerance can still run outside, and is kept as it was, never joined.
+            // "Inside" allows the kernel's UV point tolerance, `EFF_ZERO_SQRT * (1 + |uv|)`, the
+            // one the offset's caller accepts the same curve with (its midpoint test and
+            // `uv_piece_in_domain`), not the splits' `scaled_zero`: a fitted trim that runs
+            // along a side strays outside by its fitting noise (1e-10) between its knots, and
+            // cutting it there kept half its edge (#33275). A piece that leaves the domain by
+            // more is still kept alone.
             let inside = |a: f64, b: f64| -> Result<bool> {
                 for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
                     let q = uv_curve.evaluate_point(k, a + t * (b - a))?;
+                    let tolerance = EFF_ZERO_SQRT * (1.0 + q.max_dimension());
                     if !trim_domain
-                        .contains_point_dist(Point2::new(q.x, q.y), scaled_zero)
+                        .contains_point_dist(Point2::new(q.x, q.y), tolerance)
                         .0
                     {
                         return Ok(false);
@@ -4943,6 +4992,12 @@ impl<'a> SspIntersectEnfo<'a> {
 pub struct SsiNormalizeEnfo<'a> {
     /// Caller context retained by evaluation callbacks.
     pub kernel: &'a Kernel,
+    /// Per-evaluator test sink; indices are requested derivative orders.
+    #[cfg(test)]
+    pub(super) request_sink: Option<&'a std::cell::Cell<[usize; 3]>>,
+    /// Test-only baseline order, absent from production builds.
+    #[cfg(test)]
+    pub(super) request_order: usize,
 
     /// `m_crSurface`.
     pub surface: &'a Surface,
@@ -4969,6 +5024,10 @@ impl<'a> SsiNormalizeEnfo<'a> {
     ) -> Self {
         Self {
             kernel: k,
+            #[cfg(test)]
+            request_sink: None,
+            #[cfg(test)]
+            request_order: 1,
             surface,
             other_surface,
             squared_tolerance,

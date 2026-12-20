@@ -65,23 +65,31 @@ pub use crate::route::Fold;
 pub use crate::route::HoleBend;
 pub use crate::route::HoleRefusal;
 pub use crate::route::MIN_BEAD_RADIUS;
+pub use crate::route::ProfileFrame;
+pub use crate::route::anchor_past_outer_sharp;
 pub use crate::route::bead_against;
 pub use crate::route::bead_flank_angle;
 pub use crate::route::bead_footprint;
 pub use crate::route::crossings;
 pub use crate::route::curve_through;
 pub use crate::route::cut_holes;
+pub use crate::route::edge_fractions;
 pub use crate::route::flat_hole_masses;
 pub use crate::route::hermite;
 pub use crate::route::hole_masses;
 pub use crate::route::offset_contour;
 pub use crate::route::overlap_across;
+pub use crate::route::profile_frame;
+pub use crate::route::profile_tilt;
 pub use crate::route::retarget_corner_tail;
 pub use crate::route::retarget_corner_tail_with_history;
 pub use crate::route::segment_in_region;
 pub use crate::route::set_back_past;
+pub use crate::route::set_back_past_to_line;
+pub use crate::route::set_back_past_to_line_with_history;
 pub use crate::route::set_back_past_with_history;
 pub use crate::route::shared_edge_ways;
+pub use crate::route::shift_along;
 pub use crate::route::tear_slit;
 pub use crate::route::zone_middle;
 pub use crate::route::zones_cross;
@@ -95,7 +103,8 @@ pub mod prelude {
     pub use crate::route::Rigid3Ops as _;
 }
 
-use crate::route::{JointRefusal, PanelRefusal, Refusal, RuleRefusal};
+pub use crate::route::JointRefusal;
+use crate::route::{PanelRefusal, Refusal, RuleRefusal};
 
 /// Why a sheet is not laid out or folded, in SolidCraft's words (solidcore's [`Refusal`]).
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
@@ -104,8 +113,10 @@ pub enum DevelopError {
     NoPanel(usize),
     #[error("panel {0}: {1}")]
     Panel(usize, &'static str),
-    #[error("joint {0}: {1}")]
-    Joint(usize, &'static str),
+    /// A joint the layout refused, and why: the caller names the joint's edge in its own terms
+    /// (an index means nothing to a user, #33844).
+    #[error("joint {0}: {words}", words = joint_words(*.1))]
+    Joint(usize, JointRefusal),
     #[error("the sheet exceeds the development's work limit")]
     TooLarge,
     #[error("the sheet's rule: {0}")]
@@ -119,7 +130,7 @@ impl From<Refusal> for DevelopError {
         match r {
             Refusal::NoPanel(i) => DevelopError::NoPanel(i),
             Refusal::Panel { panel, why } => DevelopError::Panel(panel, panel_words(why)),
-            Refusal::Joint { joint, why } => DevelopError::Joint(joint, joint_words(why)),
+            Refusal::Joint { joint, why } => DevelopError::Joint(joint, why),
             Refusal::TooLarge => DevelopError::TooLarge,
             Refusal::Rule(RuleRefusal::Thickness) => DevelopError::Rule("the thickness must be more than 0"),
             Refusal::Rule(RuleRefusal::KFactor) => DevelopError::Rule("the K-factor must be between 0 and 1"),
@@ -140,12 +151,14 @@ fn panel_words(why: PanelRefusal) -> &'static str {
     }
 }
 
-fn joint_words(why: JointRefusal) -> &'static str {
+/// Why a joint is refused, in SolidCraft's words.
+pub fn joint_words(why: JointRefusal) -> &'static str {
     match why {
         JointRefusal::NoDirection => "an anchor has no direction",
         JointRefusal::NotUnit => "an anchor's direction is not a unit vector",
         JointRefusal::OnePanel => "both anchors are on one panel",
         JointRefusal::BendRange => "a bend turns more than 0 and at most a half turn, round a radius of 0 or more",
+        JointRefusal::BendNeutral => "a bend's own K-factor leaves its neutral arc a radius of more than 0",
         JointRefusal::HalfTurnSharp => "a half turn has no virtual sharp: anchor it at its tangent lines",
         JointRefusal::ZoneEnds => "the zone's ends are not numbers",
         JointRefusal::BendOnRoll => "not supported yet: a bend on the edge of a roll",

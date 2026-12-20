@@ -61,3 +61,94 @@ fn a_see_through_container_never_blurs_but_a_glass_card_does() {
     assert!(!crate::blur::wants_backdrop(Color32::from_rgb(40, 80, 100), 1.0, true));
     assert!(!crate::blur::wants_backdrop(Color32::TRANSPARENT, 1.0, true));
 }
+
+/// Backdrop decoration must not replay the click that gave a sketch field focus.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn blurred_backdrop_keeps_focus_requested_during_a_viewport_click() {
+    let ctx = crate::test_support::context();
+    let id = egui::Id::unique("dimension_focus");
+    let mut text = String::new();
+    let pointer = egui::pos2(280.0, 350.0);
+    for pressed in [None, Some(true), Some(false)] {
+        let mut input = raw_input();
+        input.events.push(egui::Event::PointerMoved(pointer));
+        if let Some(pressed) = pressed {
+            input.events.push(egui::Event::PointerButton {
+                pos: pointer,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+        crate::test_support::raw_frame(&ctx, input, |ui| {
+            let response = ui.add(egui::TextEdit::singleline(&mut text).id(id));
+            if pressed == Some(false) {
+                assert!(ui.input(|input| input.pointer.any_click()));
+                response.request_focus();
+                assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
+                let state = crate::blur::panel_state(ui.painter(), response.rect.expand(5.0));
+                assert_eq!(state[1], 1.0, "the backdrop contains the focused field");
+                assert_eq!(ctx.memory(|memory| memory.focused()), Some(id), "decoration must preserve focus");
+                let outside = egui::Rect::from_min_size(pointer, egui::vec2(10.0, 10.0));
+                assert_eq!(crate::blur::panel_state(ui.painter(), outside)[1], 0.0);
+                assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
+            }
+        });
+    }
+    let mut input = raw_input();
+    input.events.push(egui::Event::Text("37".into()));
+    crate::test_support::raw_frame(&ctx, input, |ui| {
+        ui.add(egui::TextEdit::singleline(&mut text).id(id));
+    });
+    assert_eq!(text, "37", "typing after the click reaches the dimension field");
+}
+
+#[test]
+fn long_toolbar_tooltip_keeps_native_placement_below_button() {
+    long_help_with_room_below(false);
+}
+
+#[test]
+fn long_dialog_help_with_room_below_keeps_native_placement() {
+    long_help_with_room_below(true);
+}
+
+fn long_help_with_room_below(dialog: bool) {
+    let ctx = crate::test_support::context();
+    ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
+    let help = "This is a long description of a control with enough room underneath it. The help should continue to open below the control when it does not reach the dialog actions. We preserve the usual placement for this ordinary case.";
+    let mut button = egui::Rect::NOTHING;
+    let mut painted = None;
+    for frame in 0..8 {
+        let mut input = raw_input();
+        input.screen_rect = Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0)));
+        input.time = Some(frame as f64);
+        if frame > 1 {
+            input.events.push(egui::Event::PointerMoved(button.center()));
+        }
+        let output = crate::test_support::raw_frame(&ctx, input, |ui| {
+            if dialog {
+                crate::Window::new(ui.scope_id().with("help_dialog"), "settings", "Options").show(ui.ctx(), true, |ui| {
+                    crate::row(ui, "Field", |ui| {
+                        let response = ui.button("Control");
+                        button = response.rect;
+                        response.backing_on_hover_help(help);
+                    });
+                    ui.add_space(200.0);
+                });
+            } else {
+                let response = ui.button("Control");
+                button = response.rect;
+                response.backing_on_hover_text(help);
+            }
+        });
+        for text in crate::test_support::text_shapes(&output) {
+            if text.galley.text() == help {
+                painted = Some(egui::Rect::from_min_size(text.pos, text.galley.size()));
+            }
+        }
+    }
+    let painted = painted.expect("long tooltip is painted");
+    assert!(painted.top() >= button.bottom(), "help {painted:?} stays below {button:?}");
+}

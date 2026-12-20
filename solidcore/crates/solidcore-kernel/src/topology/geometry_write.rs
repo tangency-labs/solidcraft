@@ -178,7 +178,7 @@ fn write_procedural_blend(
     let has_law = i32::from(def.law.is_some());
     let swapped = i32::from(def.swapped);
     let [side0, side1] = def.sides;
-    let [r0, r1] = def.offsets;
+    let [r0, r1] = def.stored_offsets()?;
     let [a0, a1] = def.map_a;
     let [b0, b1] = def.map_b;
     let values = [

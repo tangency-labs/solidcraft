@@ -9,6 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use solidcraft_doc::{Feature, FeatureKind, is_identity, mat_inverse, mat_mul};
+use solidcraft_sketch::LinkSource;
 
 use super::super::clipboard::explicit_planes;
 use super::*;
@@ -47,7 +48,8 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "a recorded body transfer can't be moved"));
     }
     // The bodies that move with the features: those they are the origin of.
-    let moved_bodies: BTreeSet<String> = s.body_origins().into_iter().filter(|(_, f)| moving.contains(f)).map(|(body, _)| body).collect();
+    let origins = s.body_origins();
+    let moved_bodies: BTreeSet<String> = origins.iter().filter(|(_, f)| moving.contains(f)).map(|(body, _)| body.clone()).collect();
     if moved_bodies.iter().any(|b| s.doc.body_components.contains_key(b) || s.doc.body_offsets.contains_key(b)) {
         return Err(bad(cmd, "a body that was transferred between components can't be moved with its features"));
     }
@@ -65,6 +67,16 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     let dest_path = s.doc.first_path(dest);
     let before_errors: BTreeMap<u64, bool> = s.doc.features.iter().map(|f| (f.id, s.model.result(f.id).is_some_and(|r| r.error.is_some()))).collect();
 
+    // Points kept on a body (an extension's, #32918) move with that body, whichever feature
+    // moves: re-expressed in the new component where the body moves (its origin moves), left as
+    // they are where it stays.
+    let body_delta = |name: &str| -> Option<solidcraft_doc::Mat> {
+        let origin = origins.get(name).filter(|id| moving.contains(*id))?;
+        let from = s.doc.feature(*origin)?.component;
+        Some(mat_mul(&to_dest, &s.doc.component_transform(from)))
+    };
+    let picks_on_bodies = |k: &FeatureKind| matches!(k, FeatureKind::SurfaceExtend { picks_on_bodies: true, .. });
+
     let mut scratch = s.scratch();
     let doc = scratch.doc_mut();
     for old in &moved {
@@ -72,10 +84,15 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(f) = doc.feature_mut(old.id) else { continue };
         f.component = dest;
         if !is_identity(&delta) {
-            if let FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } = &mut f.kind {
-                explicit_planes(plane);
+            match &mut f.kind {
+                FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::Mirror { plane, .. } => {
+                    explicit_planes(plane)
+                }
+                _ => {}
             }
-            f.kind.transform_geometry(&delta);
+            f.kind.transform_geometry_with_bodies(&delta, &body_delta);
+        } else if picks_on_bodies(&f.kind) {
+            f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
         }
         if let Some(m) = f.profile_frame
             && let Some(sketch_id) = f.kind.constructor_profile_sketch()
@@ -97,10 +114,14 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             f.profile_frame = if new_o == dest && is_identity(&updated) { None } else { Some(updated) };
         }
     }
-    // Features outside `moved` whose captured profile sketch moved also need their frame rebased.
+    // Features outside `moved` whose captured profile sketch moved also need their frame rebased,
+    // and points they keep on a body that moved are re-expressed with it.
     for f in &mut doc.features {
         if moving.contains(&f.id) {
             continue;
+        }
+        if picks_on_bodies(&f.kind) {
+            f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
         }
         if let Some(m) = f.profile_frame
             && let Some(sketch_id) = f.kind.constructor_profile_sketch()
@@ -141,7 +162,19 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                         .unwrap_or(solidcraft_doc::IDENTITY)
                 };
                 let author_delta = delta(f.id);
-                solidcraft_doc::project::reframe_link_sketch_placements(sketch, &author_delta, delta)?;
+                if authored_here && dest == 0 {
+                    // In the root the links read their sources live, so they follow the joints.
+                    solidcraft_doc::project::release_link_sketch_placements(sketch, &author_delta, |link| match &link.source {
+                        LinkSource::SketchCurve { sketch, .. } | LinkSource::SketchPoint { sketch, .. } => moving.contains(sketch),
+                        LinkSource::Body { body }
+                        | LinkSource::Face { body, .. }
+                        | LinkSource::Edge { body, .. }
+                        | LinkSource::Vertex { body, .. } => moved_bodies.contains(body),
+                        _ => false,
+                    });
+                } else {
+                    solidcraft_doc::project::reframe_link_sketch_placements(sketch, &author_delta, delta)?;
+                }
                 solidcraft_doc::reframe_plane_placements(plane, &author_delta, delta)?;
                 if let Some(anchor) = crate::cmd::sketch::face::anchor_mut(plane) {
                     let moved_body = moved_bodies.contains(&anchor.target.body);
@@ -163,6 +196,24 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
             FeatureKind::Emboss { face: Some(face), .. } => {
                 let body = face.body.as_ref().to_string();
                 rewrite(&body, &mut face.path, &mut face.author_path);
+            }
+            FeatureKind::Split { body, keep_name_at, plane_trim, .. } if authored_here || moved_bodies.contains(body.as_ref()) => {
+                // Both points are in the target body's frame, even when the split lives elsewhere.
+                if let Some(FeatureKind::Split { keep_name_at: saved_name, plane_trim: saved_trim, .. }) = s.doc.feature(f.id).map(|old| &old.kind) {
+                    let trim_point = plane_trim.as_mut().and_then(|trim| trim.keep_piece.as_mut()).and_then(|piece| piece.at.as_mut());
+                    let saved_trim_point = saved_trim.as_ref().and_then(|trim| trim.keep_piece.as_ref()).and_then(|piece| piece.at.as_ref());
+                    let delta = if moved_bodies.contains(body.as_ref()) {
+                        s.model.state_before(f.id).body(body.as_ref()).map(|target| {
+                            let owner = s.doc.model_body_component(target);
+                            mat_mul(&to_dest, &s.doc.component_transform(owner))
+                        })
+                    } else {
+                        None
+                    };
+                    for (point, saved) in [keep_name_at.as_mut().zip(saved_name.as_ref()), trim_point.zip(saved_trim_point)].into_iter().flatten() {
+                        point.0 = delta.as_ref().map_or(saved.0, |delta| solidcraft_doc::apply_point(delta, saved.0));
+                    }
+                }
             }
             _ => {}
         }

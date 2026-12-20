@@ -120,6 +120,13 @@ pub const BOM_TYPE: &str = "bom_type";
 /// placement is one piece. The bill of materials evaluates it (`bom::Amount`).
 pub const BOM_QUANTITY: &str = "bom_quantity";
 
+/// A part number built from parameters (#26038): a words expression, as a sketch text's
+/// (`'STRIP-' + number(k, 0)`, or a text parameter's name), that the part number
+/// ([`PART_NUMBER`]) follows. Whenever a parameter changes, the part number is worked out from it
+/// again ([`crate::Document::refreshed_part_numbers`]), so a bill of materials, a drawing and an export
+/// read it as any part number. A design and a component each take it; it is no row of [`KEYS`].
+pub const PART_NUMBER_EXPRESSION: &str = "part_number_expression";
+
 /// A virtual component: one with no geometry (grease, paint, a label), listed in the bill of
 /// materials with its quantity. It holds `true`; it never holds bodies, sketches or placed
 /// components.
@@ -138,9 +145,19 @@ pub const CACHE_LEVEL: &str = "cache_level";
 /// The levels [`CACHE_LEVEL`] takes: Deflate's, from fastest to smallest.
 pub const CACHE_LEVELS: std::ops::RangeInclusive<u8> = 1..=9;
 
+/// The files every save of this design also writes beside it (Also save as STL, 3MF or STEP):
+/// a list of the formats in [`ALSO_EXPORT_FORMATS`], each once, in that order. Without it (or
+/// with an empty list) a save writes only the design, as before. A save that names its own
+/// `also_export` wins. It is a property of the design only, not a row of [`KEYS`]: a component
+/// refuses it.
+pub const ALSO_EXPORT: &str = "also_export";
+
+/// The formats [`ALSO_EXPORT`] takes, in the order a save writes them.
+pub const ALSO_EXPORT_FORMATS: [&str; 3] = ["stl", "3mf", "step"];
+
 /// The properties only a design holds, none of them a row of [`KEYS`]:
 /// `component.metadata.set` refuses them.
-pub const DESIGN_ONLY: [&str; 1] = [CACHE_LEVEL];
+pub const DESIGN_ONLY: [&str; 2] = [CACHE_LEVEL, ALSO_EXPORT];
 
 /// Longest key, in bytes.
 pub const MAX_KEY_BYTES: usize = 128;
@@ -185,7 +202,7 @@ pub fn key(name: &str) -> Option<&'static Key> {
 
 /// A key SolidCraft reads as a design or part property.
 pub fn is_well_known(name: &str) -> bool {
-    key(name).is_some() || PART_ONLY.contains(&name) || DESIGN_ONLY.contains(&name)
+    key(name).is_some() || PART_ONLY.contains(&name) || DESIGN_ONLY.contains(&name) || name == PART_NUMBER_EXPRESSION
 }
 
 /// A reverse-DNS key another tool keeps its data under: two or more dot-separated labels of
@@ -244,6 +261,26 @@ fn cache_level(value: Value) -> Result<Option<Value>> {
         Some(level) => Ok(Some(Value::from(level))),
         None => Err(invalid(format!("`{CACHE_LEVEL}` is a whole number from {} to {}", CACHE_LEVELS.start(), CACHE_LEVELS.end()))),
     }
+}
+
+/// The also-export list's check: an array of [`ALSO_EXPORT_FORMATS`] words (any case, each once),
+/// saved lower case in that order; `null` or an empty list removes it, so saves write only the
+/// design again.
+fn also_export(value: Value) -> Result<Option<Value>> {
+    let refused = || invalid(format!("`{ALSO_EXPORT}` is a list of formats: {}", ALSO_EXPORT_FORMATS.join(", ")));
+    let list = match value {
+        Value::Null => return Ok(None),
+        Value::Array(list) => list,
+        _ => return Err(refused()),
+    };
+    let mut asked = Vec::new();
+    for item in &list {
+        let word = item.as_str().map(str::to_ascii_lowercase).ok_or_else(refused)?;
+        let format = ALSO_EXPORT_FORMATS.iter().find(|f| **f == word).ok_or_else(refused)?;
+        asked.push(*format);
+    }
+    let kept: Vec<Value> = ALSO_EXPORT_FORMATS.iter().filter(|f| asked.contains(f)).map(|f| Value::from(*f)).collect();
+    Ok((!kept.is_empty()).then_some(Value::Array(kept)))
 }
 
 fn depth(v: &Value) -> usize {
@@ -335,6 +372,15 @@ impl Metadata {
         self.0.get(CACHE_LEVEL)?.as_u64().and_then(|level| u8::try_from(level).ok()).filter(|level| CACHE_LEVELS.contains(level))
     }
 
+    /// The formats every save of the design also writes beside it ([`ALSO_EXPORT`]), in
+    /// [`ALSO_EXPORT_FORMATS`]' order: none when the key is missing or holds something else, and
+    /// a word this build doesn't know is skipped (kept as it is).
+    pub fn also_export(&self) -> Vec<&'static str> {
+        let Some(list) = self.0.get(ALSO_EXPORT).and_then(Value::as_array) else { return Vec::new() };
+        let asked: Vec<String> = list.iter().filter_map(Value::as_str).map(str::to_ascii_lowercase).collect();
+        ALSO_EXPORT_FORMATS.iter().copied().filter(|f| asked.iter().any(|a| a == f)).collect()
+    }
+
     /// The keys SolidCraft doesn't read (other tools' data, or keys a newer SolidCraft added),
     /// kept as they are.
     pub fn others(&self) -> impl Iterator<Item = (&String, &Value)> {
@@ -371,6 +417,9 @@ impl Metadata {
 
 /// `value` as `key` may hold it in `owner`'s metadata (`None`: remove the key), or why it can't.
 fn check(owner: Owner, key: &str, value: Value) -> Result<Option<Value>> {
+    if key == PART_NUMBER_EXPRESSION {
+        return text(key, value);
+    }
     if owner == Owner::Component {
         match key {
             BOM_TYPE => return bom_type(value),
@@ -387,6 +436,9 @@ fn check(owner: Owner, key: &str, value: Value) -> Result<Option<Value>> {
     }
     if owner == Owner::Design && key == CACHE_LEVEL {
         return cache_level(value);
+    }
+    if owner == Owner::Design && key == ALSO_EXPORT {
+        return also_export(value);
     }
     if let Some(k) = self::key(key).filter(|k| k.scope.covers(owner)) {
         return (k.check)(key, value);
@@ -413,6 +465,64 @@ fn check(owner: Owner, key: &str, value: Value) -> Result<Option<Value>> {
         owner.names().0,
         key_list(owner)
     )))
+}
+
+impl crate::Document {
+    /// This design with every part number built from an expression ([`PART_NUMBER_EXPRESSION`])
+    /// worked out as the parameters make it now (#26038); `None` when none changes. An expression
+    /// that can't be worked out keeps the part number it had. A design without one costs nothing.
+    pub fn refreshed_part_numbers(&self) -> Option<crate::Document> {
+        let built = |m: &Metadata| m.text(PART_NUMBER_EXPRESSION).is_some();
+        if !built(&self.metadata) && !self.components.iter().any(|c| built(&c.metadata)) {
+            return None;
+        }
+        let (vals, _) = self.param_values();
+        let number = |m: &Metadata| -> Option<String> {
+            let text = self.eval_words(m.text(PART_NUMBER_EXPRESSION)?, &vals).ok()?;
+            (m.part_number() != Some(text.as_str())).then_some(text)
+        };
+        let mut next: Option<crate::Document> = None;
+        if let Some(text) = number(&self.metadata) {
+            let _ = next.get_or_insert_with(|| self.clone()).metadata.set(Owner::Design, PART_NUMBER, text.into());
+        }
+        for (i, c) in self.components.iter().enumerate() {
+            if let Some(text) = number(&c.metadata)
+                && let Some(c) = next.get_or_insert_with(|| self.clone()).components.get_mut(i)
+            {
+                let _ = c.metadata.set(Owner::Component, PART_NUMBER, text.into());
+            }
+        }
+        next
+    }
+}
+
+impl crate::Document {
+    /// Writes out what this design works from its parameters in `parts` (its own part properties
+    /// and its components'), for a design that takes them without the parameters: a link. A
+    /// quantity that names a parameter becomes its value, and a part number built from an
+    /// expression becomes the number it builds. Left in, they would read the other design's
+    /// parameters: unknown there, or another size under the same name. A quantity that doesn't
+    /// evaluate here stays as it is.
+    pub fn settle_part_properties<'a>(&self, parts: impl IntoIterator<Item = &'a mut Metadata>) {
+        let values = std::cell::OnceCell::new();
+        for m in parts {
+            if let Some(e) = m.text(PART_NUMBER_EXPRESSION) {
+                if let Ok(number) = self.eval_words(e, values.get_or_init(|| self.param_values().0)) {
+                    m.0.insert(PART_NUMBER.to_string(), number.into());
+                }
+                m.0.remove(PART_NUMBER_EXPRESSION);
+            }
+            if let Some(e) = m.bom_quantity().filter(|e| !crate::expr::references(e).is_empty())
+                && let Ok(amount) = crate::bom::amount_with(self, &values, e)
+            {
+                let value = match amount {
+                    crate::bom::Amount::Pieces(n) => n.to_string(),
+                    crate::bom::Amount::Length(mm) => format!("{mm} mm"),
+                };
+                m.0.insert(BOM_QUANTITY.to_string(), value.into());
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -570,6 +680,31 @@ mod tests {
         assert!(!keys(Design).any(|k| k.name == VIRTUAL || k.name == BOM_QUANTITY), "the Design Properties dialog lists neither");
     }
 
+    /// Also save as STL, 3MF or STEP is the design's own: a list of those formats, kept in one
+    /// order; a component refuses it, and anything else in a file reads as none and is kept.
+    #[test]
+    fn a_design_takes_the_formats_its_saves_also_write() {
+        let mut m = Metadata::default();
+        assert!(m.also_export().is_empty(), "off when missing");
+        assert!(m.set(Design, ALSO_EXPORT, json!(["STEP", "stl", "stl"])).unwrap());
+        assert_eq!((m.also_export(), m.get(ALSO_EXPORT)), (vec!["stl", "step"], Some(&json!(["stl", "step"]))));
+        assert!(!m.set(Design, ALSO_EXPORT, json!(["step", "stl"])).unwrap(), "the same formats are no change");
+        for bad in [json!("stl"), json!(["obj"]), json!([1]), json!(true), json!({"stl": true})] {
+            let refusal = m.set(Design, ALSO_EXPORT, bad.clone()).unwrap_err().to_string();
+            assert_eq!(refusal, "`also_export` is a list of formats: stl, 3mf, step", "{bad}");
+        }
+        assert_eq!(m.also_export(), ["stl", "step"], "a refused value leaves the old one");
+        assert!(m.others().next().is_none() && is_well_known(ALSO_EXPORT), "SolidCraft reads it");
+        assert!(m.set(Design, ALSO_EXPORT, json!([])).unwrap(), "an empty list removes it");
+        assert!(m.is_empty());
+        assert!(Metadata::default().set(Component, ALSO_EXPORT, json!(["stl"])).is_err(), "a component has no file of its own");
+        for odd in [json!("stl"), json!(["obj", "3mf"]), json!(7)] {
+            let other: Metadata = serde_json::from_value(json!({ "also_export": odd })).unwrap();
+            assert_eq!(other.get(ALSO_EXPORT), Some(&odd), "{odd}: kept");
+            assert!(other.also_export().iter().all(|f| *f == "3mf"), "{odd}");
+        }
+    }
+
     /// #19988: a design holds its own saved model level, a whole number from 1 to 9; a component
     /// doesn't, and anything else in a file reads as no level and is kept.
     #[test]
@@ -639,7 +774,11 @@ mod tests {
         }
         // Every key SolidCraft took on the design and on a component before the table still is.
         let rows = "project, part_number, revision, author, organization, description, material, finish, license";
-        assert_eq!(key_list(Design), format!("{rows}, {CACHE_LEVEL}"), "a design also takes its saved model level");
+        assert_eq!(
+            key_list(Design),
+            format!("{rows}, {CACHE_LEVEL}, {ALSO_EXPORT}"),
+            "a design also takes its saved model level and its also-export formats"
+        );
         assert_eq!(
             key_list(Component),
             format!("{rows}, {BOM_TYPE}, {BOM_QUANTITY}, {VIRTUAL}"),
@@ -670,9 +809,9 @@ mod tests {
         assert_eq!(
             refusal(Design, "colour"),
             "`colour` is not a design property: SolidCraft's are project, part_number, revision, author, organization, \
-             description, material, finish, license, cache_level; another tool's data goes under a reverse-DNS key such as \
+             description, material, finish, license, cache_level, also_export; another tool's data goes under a reverse-DNS key such as \
              `com.example.tool`",
-            "the design's wording, with its saved model level"
+            "the design's wording, with its saved model level and also-export formats"
         );
         assert_eq!(
             refusal(Component, "colour"),

@@ -43,9 +43,14 @@ supplies an owned scratch session and adopts its edits only after a successful c
    `doc` command sees only the granted folders; see below).
    Explicit paths and implicit reads during feature evaluation cannot inherit the caller's broader
    file access. Results are bounded JSON. Refused calls poison the transaction, even if guest code
-   catches the error and returns success. A feature that fails to compute is not a refusal: the
-   command's reply carries the feature and its `error`, as it does from a script, and the run goes
-   on. The plugin can delete the feature or change it until it computes.
+   catches the error and returns success: a command not granted, a missing permission (also one
+   refused to a plugin it runs with `plugin.run`), a limit, a cancel, and a command that fails
+   because a path outside the granted folders was refused (a command that gets past such a refusal
+   and succeeds does not end the run). A command's own error is not a refusal: `command_failed`
+   (a body that is not there, a shell too thick for its part, a mesh over the transfer budget) comes back to the plugin as it does to a script, the design stays as it
+   was before that command, and the run goes on. A feature that fails to compute is not a refusal
+   either: the command's reply carries the feature and its `error`, and the run goes on. The plugin
+   can delete the feature or change it until it computes.
 6. The result must be valid JSON, every feature the run added or changed must evaluate (unless it
    is suppressed), no feature may fail that did not fail the same way before the run, and the call
    must remain within its budget. Only then are the native results accepted as one undo step.
@@ -87,7 +92,8 @@ Entry inputs are object schemas; selection and target fields are arrays. Named s
 `{"kind":"menu","name":"…"}` or `{"kind":"ribbon","name":"…"}`; the app decides which
 slots exist. SolidCraft matches File and Help menu names ignoring case; other menu names draw no
 host menu items. The Model tab's Plugins group (and its Plugins menu) lists every installed entry regardless of its slots.
-Ribbon names match the existing Design tabs ignoring case; other names use the Plugins tab.
+Ribbon names match the existing Design tabs ignoring case; Model and unknown names draw no extra
+button, and there is no separate Plugins tab.
 Only enabled plugins contribute host slots. Each plugin's ribbon group carries its name, and every
 slot item has a plugin badge. Slot clicks resolve the namespaced entry against the Plugins menu's
 shared list and open the same input-schema dialog through `plugin_menu::open_entry`. The dialog
@@ -323,8 +329,16 @@ even if the guest catches the error.
 After an entry returns valid JSON, the runtime writes consumed fuel, remaining fuel and the
 configured fuel limit to the `craft_plugin_wasm` debug log target. These counters describe guest
 execution before the application commits changes or publishes staged files. In the CLI, pass `--debug` to see these counters on stderr.
-Normal command output and plugin result JSON are unchanged. The counter message contains no
-model data or package paths.
+The counter message contains no model data or package paths.
+
+A finished `plugin.run` also reports them in its reply, beside `result` and `messages`:
+`"usage": {"fuel_consumed": 42261, "fuel_limit": 10000000, "host_calls": 3, "host_calls_limit": 256,
+"memory_peak_bytes": 1114112, "memory_limit_bytes": 67108864, "running_ms": 12, "deadline_ms": 5000}`.
+`memory_peak_bytes` is the largest size the guest's memory reached. `running_ms` is the time the
+guest's own code ran, which is what the deadline limits; time inside host calls does not count.
+Each figure stands beside the budget the run had, so an author sees how much headroom a heavy
+input leaves before a run fails. The entry's own `result` is unchanged. A plugin that wants the
+figure during its run calls `get` of `craft:host/limits` (capability `host@0.1`) and reads `fuel-left`.
 
 Plugins install from a `.zip` with `plugin.install` (see [Plugins](plugins.md#installing)).
 Compiled components are kept between sessions in Wasmtime's own compilation cache, in

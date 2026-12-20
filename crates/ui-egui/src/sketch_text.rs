@@ -125,6 +125,13 @@ pub(crate) fn one_letter() -> bool {
     ONE_LETTER.with(std::cell::Cell::get)
 }
 
+/// The profiles a pointer on profile `index` of `sketch` stands for as one text: [`text_profiles`],
+/// unless Shift is held (it picks one letter). A click picks them and the hover lights them, so
+/// the two cannot drift apart.
+pub(crate) fn whole_text(s: &solidcraft_engine::Session, sketch: u64, index: usize) -> Option<Vec<usize>> {
+    if one_letter() { None } else { text_profiles(s, sketch, index) }
+}
+
 /// A text is picked whole: the profiles of its letters when profile `index` of `sketch` is a
 /// letter of one text (none when it is bounded by other geometry alone, or by two texts). A
 /// letter that other geometry crosses (a face's projected edge the text runs over) is cut into
@@ -133,6 +140,31 @@ pub(crate) fn one_letter() -> bool {
 /// that counter alone (#4753); inside one, a letter is a letter again. The picked profile comes
 /// first.
 pub(crate) fn text_profiles(s: &solidcraft_engine::Session, sketch: u64, index: usize) -> Option<Vec<usize>> {
+    match classify(s, sketch, index, true)? {
+        Part::Letters(letters) => Some(letters),
+        Part::Counter | Part::Other => None,
+    }
+}
+
+/// Whether profile `index` of `sketch` is a counter of a text, or a piece of one: inside an even
+/// number of the text's outlines, but not none (the inside of an O, also where a line crosses it).
+/// A marquee leaves it out, as a click on a letter does (#32588).
+pub(crate) fn is_counter(s: &solidcraft_engine::Session, sketch: u64, index: usize) -> bool {
+    matches!(classify(s, sketch, index, false), Some(Part::Counter))
+}
+
+/// What a profile of a sketch is to the text that bounds it.
+enum Part {
+    /// A letter: the profiles of all the text's letters, the picked one first.
+    Letters(Vec<usize>),
+    /// A counter, or a piece of one.
+    Counter,
+    /// Outside every letter though the text bounds it (a region round the letters).
+    Other,
+}
+
+/// `list_letters` false leaves a letter's list empty, for a caller that only asks what it is.
+fn classify(s: &solidcraft_engine::Session, sketch: u64, index: usize, list_letters: bool) -> Option<Part> {
     let state = crate::open_meshing::session_world(s);
     let ss = state.sketch(sketch)?;
     // The one text bounding a profile, with or without other curves.
@@ -158,22 +190,26 @@ pub(crate) fn text_profiles(s: &solidcraft_engine::Session, sketch: u64, index: 
         }
     }
     let outlines = solidcraft_engine::sketch::find_profiles(&own);
-    let in_letter = |i: usize| {
-        ss.profiles.get(i).is_some_and(|p| {
+    let around = |i: usize| {
+        ss.profiles.get(i).map_or(0, |p| {
             let at = p.region.interior_point();
-            outlines.iter().filter(|o| o.region.outer.contains(at)).count() % 2 == 1
+            outlines.iter().filter(|o| o.region.outer.contains(at)).count()
         })
     };
+    let in_letter = |i: usize| around(i) % 2 == 1;
     // Only a piece inside a letter picks the text: the region round the letters (a face's,
     // bounded by its edges and the letters crossing them) does not, and neither does a counter
     // (the inside of an e or the circles of a %), which is picked alone (#4753, #12196).
     if !in_letter(index) {
-        return None;
+        return Some(if around(index) > 0 { Part::Counter } else { Part::Other });
+    }
+    if !list_letters {
+        return Some(Part::Letters(Vec::new()));
     }
     let mut letters: Vec<usize> =
         (0..ss.profiles.len()).filter(|&i| ss.profiles.get(i).and_then(text_of).is_some_and(|l| l == link) && in_letter(i)).collect();
     letters.sort_by_key(|&i| i != index);
-    (!letters.is_empty()).then_some(letters)
+    (!letters.is_empty()).then_some(Part::Letters(letters))
 }
 
 /// Only a complete selection belonging to one text source can seed the editor.
@@ -348,7 +384,7 @@ pub(crate) fn open(app: &mut SolveApp, entity: &str) {
 /// The Text tool's click: put a placeholder text down at `at` (sketch coordinates) and open
 /// Edit Text on it, its text selected so that typing replaces it. Cancel takes it away again;
 /// OK keeps it as one undo step.
-pub(crate) fn place(app: &mut SolveApp, at: solidcraft_kernel::api::record::Vec2, height: f64) {
+pub(crate) fn place(app: &mut SolveApp, at: cad_values::Vec2, height: f64) {
     let Some(checkpoint) = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64()) else { return };
     let placed = app.run("sketch.text", json!({"text": PLACEHOLDER, "at": [at.x, at.y], "height": height}));
     let curve = placed.as_ref().ok().and_then(|v| v["curves"].get(0)?.as_str().map(str::to_owned));
@@ -528,6 +564,21 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput]
     if !bold_enabled {
         k.style.bold = false;
     }
+    let font_arg = (!k.font.trim().is_empty()).then_some(k.font.trim());
+    let font_note = (!k.text.trim_start().starts_with(FORMULA))
+        .then(|| solidcraft_engine::sketch::sketch_text_font_note(font_arg, &k.text, k.style.bold, k.style.italic))
+        .flatten();
+    let font_status = font_note.as_ref().and_then(|note| {
+        if !note.missing_scripts.is_empty() {
+            let scripts = note.missing_scripts.join(", ");
+            Some(("font_missing_script", tr!("sketch_text.missing_script_font", scripts = scripts.as_str())))
+        } else if !note.fallback_families.is_empty() {
+            let families = note.fallback_families.join(", ");
+            Some(("font_fallback", tr!("sketch_text.fallback_font", families = families.as_str())))
+        } else {
+            None
+        }
+    });
     let mut fields = vec![
         Field::control(
             "content",
@@ -553,6 +604,11 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput]
                 chosen: &mut chosen_font,
             },
         ),
+    ];
+    if let Some((id, text)) = &font_status {
+        fields.push(Field::status(id, text));
+    }
+    fields.extend([
         Field::control(
             "style",
             Control::Emphasis {
@@ -583,7 +639,7 @@ pub(crate) fn rows(host: &mut impl ToolBody, k: &mut Tx, inputs: &mut [SelInput]
                 targets: &["dialog:Vertical baseline", "dialog:Vertical top", "dialog:Vertical middle", "dialog:Vertical bottom"],
             },
         ),
-    ];
+    ]);
     let on_path = k.style.path.is_some();
     let (xy, rest) = k.values.split_at_mut(2);
     if let [x, y] = xy {
@@ -907,7 +963,7 @@ mod tests {
         let sk = h.app.session.doc.sketch(sid).unwrap();
         let expected = LinkSource::Text {
             text: "O".into(),
-            at: solidcraft_kernel::api::record::Vec2::new(25.0, 12.0),
+            at: cad_values::Vec2::new(25.0, 12.0),
             height: 20.0,
             angle: std::f64::consts::FRAC_PI_2,
             font: None,
@@ -1369,7 +1425,7 @@ mod tests {
         // A placeholder is down at once, Edit Text is open on it with the text selected, and the tool has ended.
         assert!(editing(&h.app));
         assert!(h.app.tool.is_none());
-        let at = solidcraft_kernel::api::record::Vec2::new(5.0, 5.0);
+        let at = cad_values::Vec2::new(5.0, 5.0);
         assert!(matches!(texts(&h).as_slice(), [LinkSource::Text { text, at: a, .. }] if text == PLACEHOLDER && a.dist(at) < 1e-9));
         // Typing replaces it, and the canvas follows every key.
         h.step(&json!({"text":"Hi"})).unwrap();
@@ -1451,6 +1507,44 @@ mod tests {
         assert!(matches!(&h.app.session.doc.sketch(sid).unwrap().link(&link).unwrap().source, LinkSource::Text { text, .. } if text == "A\nB"));
     }
 
+    /// #29737: words that start with `=` are built from parameters, and the Text box lists their
+    /// names as a value field does: `=p_S` offers the text parameter `p_SerialNo`, Tab takes it, and
+    /// OK gives the text its words, `x038-007`, kept as the expression. Plain words list nothing.
+    #[test]
+    fn the_text_box_lists_parameters_once_its_words_start_with_equals() {
+        let (mut h, link, _) = setup();
+        h.app.run("parameters.add", json!({"name": "p_SerialNo", "unit": "text", "expression": "x038-007"})).unwrap();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        h.step(&json!({"text": "p_S"})).unwrap();
+        h.frames(2);
+        assert!(crate::expression_complete::popup_state(&h.ctx).is_none(), "plain words list no names");
+        for _ in 0..3 {
+            h.step(&json!({"key": "Backspace"})).unwrap();
+        }
+        // Words in quotes are text, not a name (#29737 review).
+        h.step(&json!({"text": "='p_S"})).unwrap();
+        h.frames(2);
+        assert!(crate::expression_complete::popup_state(&h.ctx).is_none(), "`='p_S` lists no names");
+        for _ in 0..5 {
+            h.step(&json!({"key": "Backspace"})).unwrap();
+        }
+        h.step(&json!({"text": "=p_S"})).unwrap();
+        h.frames(2);
+        assert_eq!(tx(&h.app).text, "=p_S");
+        assert!(crate::expression_complete::popup_state(&h.ctx).is_some(), "`=p_S` lists p_SerialNo");
+        h.step(&json!({"key": "Tab"})).unwrap();
+        h.frames(2);
+        assert_eq!(tx(&h.app).text, "=p_SerialNo");
+        assert!(editing(&h.app), "taking the name leaves the dialog open");
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.frames(2);
+        assert!(!editing(&h.app), "{:?}", h.app.session.log);
+        let sid = h.app.session.active_sketch.unwrap();
+        let source = &h.app.session.doc.sketch(sid).unwrap().link(&link).unwrap().source;
+        assert!(matches!(source, LinkSource::Text { text, .. } if text == "x038-007"), "{source:?}");
+    }
+
     /// The hint is there while the Text box is being typed in, and gone once the focus is elsewhere
     /// (#17121 review). The rest of the dialog stays where it is when it goes.
     #[test]
@@ -1519,7 +1613,7 @@ mod tests {
         };
         let whole = area(&h, &text_profiles(&h.app.session, sid, i).unwrap());
         // The I's stem, below where the rectangle's top will cross it.
-        let stem = solidcraft_kernel::api::record::Vec2::new(h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles[i].centroid.x, 2.0);
+        let stem = cad_values::Vec2::new(h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles[i].centroid.x, 2.0);
         h.app.run("sketch.rectangle.two_point", json!({"p0":[-5,-5],"p1":[40,8]})).unwrap();
         let state = h.app.session.world_state().unwrap();
         let profiles = &state.sketch(sid).unwrap().profiles;
@@ -1528,7 +1622,7 @@ mod tests {
         assert_eq!(picked[0], below);
         assert!(picked.len() > 2, "the letters are cut in pieces: {picked:?}");
         assert!((area(&h, &picked) - whole).abs() < 1e-5 * whole, "{} {whole}", area(&h, &picked));
-        let round = solidcraft_engine::sketch::profile_at_point(profiles, solidcraft_kernel::api::record::Vec2::new(-3.0, -3.0)).unwrap();
+        let round = solidcraft_engine::sketch::profile_at_point(profiles, cad_values::Vec2::new(-3.0, -3.0)).unwrap();
         assert!(text_profiles(&h.app.session, sid, round).is_none());
     }
 
@@ -1594,6 +1688,98 @@ mod tests {
         h.step(&json!({"click":{"sketch":[at.x,at.y]}})).unwrap();
         h.frames(2);
         assert_eq!(h.app.session.selection.len(), 2);
+    }
+
+    /// The start of every line the hover highlight draws in the profile-outline colour.
+    fn hover_points(h: &Harness) -> Vec<(f64, f64)> {
+        let scene = crate::viewport::build_highlight(&h.app).merged();
+        let hover = crate::viewport::c4(solidcraft_theme::Tokens::get().hover_profile_edge);
+        let float = |line: &[u8], at: usize| line.get(at..at + 4).and_then(|b| b.try_into().ok()).map_or(0.0, |b| f64::from(f32::from_le_bytes(b)));
+        [&scene.overlay, &scene.lines]
+            .into_iter()
+            .flat_map(|bytes| bytes.as_chunks::<{ crate::gpu::LINE_SIZE }>().0.iter())
+            .filter(|line| {
+                let index = line.get(24..28).and_then(|b| b.try_into().ok()).map_or(0, u32::from_le_bytes);
+                scene.palette.get(crate::gpu::PaletteIndex(index)) == Some(hover)
+            })
+            .map(|line| (float(line, 0), float(line, 4)))
+            .collect()
+    }
+
+    /// Hovering a letter of a sketch text lights the whole text, as a click picks it, and no other
+    /// text: the second "IO", 20 mm above, lights alone when it is hovered.
+    #[test]
+    fn hovering_a_letter_lights_the_whole_text_and_no_other() {
+        let (mut h, sid, i, ring, _) = letters();
+        // The first text's I and O ring, read before the second text changes the profile list.
+        let state = h.app.session.world_state().unwrap();
+        let profiles = &state.sketch(sid).unwrap().profiles;
+        let (ring_at, i_at) = (profiles[ring].centroid, profiles[i].centroid);
+        h.app.run("sketch.text", json!({"text":"IO","at":[0,20],"height":10})).unwrap();
+        h.app.session.selection.clear();
+        h.app.cam.distance = 90.0;
+        h.frames(3);
+        // A point of the lit outlines near `x`, in the first text (y under 15) or the second.
+        let lit = |points: &[(f64, f64)], x: f64, second: bool| points.iter().any(|&(px, py)| (px - x).abs() < 3.0 && (py > 15.0) == second);
+        // Hover the I of the first text: its O's ring lights too, the second text stays dark.
+        let [px, py] = h.at(&json!({"sketch":[i_at.x, i_at.y]})).unwrap();
+        h.step(&json!({"move":[px, py]})).unwrap();
+        h.frames(2);
+        let points = hover_points(&h);
+        assert!(lit(&points, i_at.x, false), "the hovered letter is lit: {points:?}");
+        assert!(lit(&points, ring_at.x, false), "the other letter of the hovered text is lit: {points:?}");
+        assert!(!points.iter().any(|&(_, y)| y > 15.0), "the other text stays dark: {points:?}");
+        // Hover the second text's I: only that text lights.
+        let [px, py] = h.at(&json!({"sketch":[i_at.x, i_at.y + 20.0]})).unwrap();
+        h.step(&json!({"move":[px, py]})).unwrap();
+        h.frames(2);
+        let points = hover_points(&h);
+        assert!(lit(&points, i_at.x, true) && lit(&points, ring_at.x, true), "the second text lights whole: {points:?}");
+        assert!(!points.iter().any(|&(_, y)| y < 15.0), "the first text stays dark: {points:?}");
+    }
+
+    /// Extrude's Profiles list holds the letter I alone (picked with Shift), then Shift is released
+    /// and the pointer is on the I in the view. Returns the harness, the sketch, the I's profile, and
+    /// the x of the I and of the other letter, read before the dialog opens.
+    fn extrude_with_one_letter() -> (Harness, u64, usize, f64, f64) {
+        let (mut h, sid, i, ring, _) = letters();
+        let profiles = h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles.clone();
+        let (i_at, ring_at) = (profiles[i].centroid, profiles[ring].centroid);
+        h.app.session.selection.clear();
+        h.app.finish_sketch();
+        h.frames(3);
+        h.step(&json!({"start":"solid.extrude"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"world":[i_at.x, i_at.y, 0.0]},"shift":true})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, vec![Sel::Profile { sketch: sid, index: i }]);
+        h.step(&json!({"move":{"world":[i_at.x, i_at.y, 0.0]}})).unwrap();
+        h.frames(2);
+        (h, sid, i, i_at.x, ring_at.x)
+    }
+
+    /// A dialog row under the pointer lights exactly its item: the row of the one letter picked
+    /// does not light the other letter of its text.
+    #[test]
+    fn hovering_a_list_row_lights_only_that_letter() {
+        let (mut h, sketch, i, i_x, ring_x) = extrude_with_one_letter();
+        h.app.dialog.as_mut().unwrap().list_hover = Some((0, Sel::Profile { sketch, index: i }));
+        let points = hover_points(&h);
+        let near = |x: f64| points.iter().any(|&(px, _)| (px - x).abs() < 3.0);
+        assert!(near(i_x), "the row's letter is lit: {points:?}");
+        assert!(!near(ring_x), "the other letter of its text stays dark: {points:?}");
+    }
+
+    /// The pointer on a letter in the view, with the dialog open and nothing in its list, still
+    /// lights the whole text.
+    #[test]
+    fn hovering_a_letter_in_the_view_still_lights_the_whole_text_with_a_dialog_open() {
+        let (mut h, _, _, i_x, ring_x) = extrude_with_one_letter();
+        // The list is empty: a letter in it would be drawn as picked, not hovered.
+        h.app.dialog.as_mut().unwrap().inputs[0].items.clear();
+        let points = hover_points(&h);
+        let near = |x: f64| points.iter().any(|&(px, _)| (px - x).abs() < 3.0);
+        assert!(near(i_x) && near(ring_x), "the whole text is lit: {points:?}");
     }
 
     /// The style of text `link` in the active sketch.
@@ -1698,5 +1884,21 @@ mod tests {
         assert_eq!(style_of(&h, &link).path, None);
         h.step(&json!({"widget":"Cancel"})).unwrap();
         assert_eq!(style_of(&h, &link), TextStyle::default());
+    }
+
+    #[test]
+    fn indic_text_uses_fallback_without_error_in_edit_text() {
+        let (mut h, link, _) = setup();
+        h.app.start("sketch.edit_text");
+        h.frames(3);
+        replace(&mut h, "dialog:Text", "नमस्ते");
+        h.frames(3);
+        assert!(h.app.dialog.as_ref().unwrap().error.is_none());
+        ok(&mut h);
+        assert!(!editing(&h.app));
+        let sid = h.app.session.active_sketch.unwrap();
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        assert!(matches!(&sk.link(&link).unwrap().source, LinkSource::Text { text, font: None, .. } if text == "नमस्ते"));
+        assert!(!h.app.session.world_state().unwrap().sketch(sid).unwrap().profiles.is_empty());
     }
 }

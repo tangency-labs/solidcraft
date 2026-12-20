@@ -1004,9 +1004,7 @@ mod checkbox_in_use {
                 crate::dialogs_motion::window_rows(app, ui, editor);
             }),
             "appearance" => ui_kit::scope(ui, |ui| {
-                crate::dialogs::tool_body::desktop_fields(ui, |host| {
-                    crate::dialogs_appearance::rows(app, host, appearance, inputs, &mut Default::default())
-                });
+                crate::dialogs::tool_body::desktop_fields(ui, |host| crate::dialogs_appearance::rows(app, host, appearance, inputs));
             }),
             "preferences" => crate::prefs::show(app, ui.ctx()),
             "menu" => {
@@ -1400,7 +1398,7 @@ fn host_names_in(source: &str, names: &std::collections::BTreeSet<String>) -> Ve
 /// (the theme) and the kit and its components must take from the host as data.
 fn host_names() -> std::collections::BTreeSet<String> {
     let mut names: std::collections::BTreeSet<String> = crate::workspace::TAB_ACCENTS.names().map(str::to_owned).collect();
-    names.extend(solidcraft_engine::command_specs().into_iter().map(|spec| spec.id.to_owned()));
+    names.extend(solidcraft_engine_app::command_specs().into_iter().map(|spec| spec.id.to_owned()));
     names
 }
 
@@ -1856,6 +1854,8 @@ fn desktop_tool_panels_route_to_the_complete_description() {
                 call.as_str(),
                 "crate::dialogs_parts::prepare_preview"
                     | "crate::dialogs_save_mesh::prepare_images"
+                    // The Flange window's Profile Sketch choice, kept in egui's persisted memory.
+                    | "crate::dialogs_sheet::remember_profile_sketch"
                     | "crate::dialogs_motion::window_rows"
                     | "crate::material_editor::rows"
                     | "error_rows"
@@ -1872,7 +1872,7 @@ fn desktop_tool_panels_route_to_the_complete_description() {
 #[test]
 fn package_tool_description_drives_export_options_without_desktop_widgets() {
     use crate::dialogs::tool_body::{Picks, ToolBody, describe};
-    use solidcraft_panel_layout::form::{Element, Field};
+    use solidcraft_ui_intent::form::{Element, Field};
 
     struct ExportBody;
     impl ToolBody for ExportBody {
@@ -1902,7 +1902,7 @@ fn package_tool_description_drives_export_options_without_desktop_widgets() {
 }
 
 const WINDOW_BODIES: &str = "render_workspace render_ui/ drawing_workspace forms_prototype/ params_dialog params_named
-    design_properties browser_canvas browser/point_clouds";
+    design_properties browser_canvas browser/point_clouds parts_gallery";
 
 /// Each production tool source has a ceiling on direct field/layout construction. A new
 /// tool module starts at zero. Counts are per function so moving a row to a helper cannot
@@ -1918,7 +1918,7 @@ fn tool_body_source(path: &str) -> bool {
             || TOOL_HELPERS.split_ascii_whitespace().any(|prefix| stem.starts_with(prefix)))
 }
 
-const TOOL_HELPERS: &str = "plugin_menu weld_panel/ boundary_curves command_sketch cut_bodies hole_presets personal_sheet_rules sheet_rule_library op_auto
+const TOOL_HELPERS: &str = "plugin_menu weld_panel/ boundary_curves command_sketch hole_presets personal_sheet_rules sheet_rule_library op_auto
     pattern_components primitive_placement sketch_modify_ui sketch_text sketch_attachment_ui material_editor material_card_review rule_editor weld_panel_sections";
 const KIT_FIELDS: &str = "form_row row expr_row expr_row_positive text_row hint_row hint_row_positive checkbox_grid choice_row count_row step_row
     checked_row checked_expr_row dropdown checkbox segmented segmented_icons slider number_field action_row value_row range_track text_field hint_field
@@ -2049,7 +2049,7 @@ impl<'ast> Visit<'ast> for ReferenceEditors {
             {
                 self.at_output |= method.ident == "render";
                 if self.at_output && p.path.segments.iter().rev().nth(1).is_some_and(|s| s.ident == "Field") {
-                    if method.ident == "reference_card" {
+                    if named("reference reference_card", &method.ident) {
                         return;
                     }
                     self.violations += usize::from(named("expr positive step text choice segments binary numeric control toggle", &method.ident));
@@ -2069,7 +2069,7 @@ fn editable_selection_references_require_cards() {
     });
     let naked = syn::parse_quote!(overrides.iter_mut().map(|o| Field::choice("type", "Type", &mut o.kind, kinds)));
     let read_only = syn::parse_quote!(picks.iter().map(|p| Field::value(&p.key, "Body", &p.name)));
-    let card = syn::parse_quote!(picks.iter_mut().map(|p| Field::reference_card(id, title, icon, true, children)));
+    let card = syn::parse_quote!(picks.iter_mut().map(|p| Field::reference(id, title, children)));
     let host = syn::parse_quote!(for pick in &input.items {
         host.show([Field::toggle("flip", "Flip", &mut pick.flip)]);
     });
@@ -2185,7 +2185,11 @@ fn new_tool_panel_bodies_use_the_shared_renderer() {
             violations.push(format!("{name}: {count} direct layout calls (limit {allowed})"));
         }
     }
-    assert!(violations.is_empty(), "define tool fields in panel_layout::form and present them with tool_form::render:\n{}", violations.join("\n"));
+    assert!(
+        violations.is_empty(),
+        "define tool fields in solidcraft_ui_intent::form and present them with tool_form::render:\n{}",
+        violations.join("\n")
+    );
 }
 
 #[test]

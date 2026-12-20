@@ -89,7 +89,7 @@ fn catalog_world_instance_targets_map_once_and_invalid_targets_are_atomic() {
     assert_eq!(s.doc.appearances.bodies[&source], look.to_look());
     let face = &s.doc.appearances.faces[0];
     assert_eq!(face.body, source);
-    assert!(face.point.dist(solidcore_record::Vec3::new(1., 1., 2.)) < 1e-9);
+    assert!(face.point.dist(cad_values::Vec3::new(1., 1., 2.)) < 1e-9);
     assert_eq!(face.look, look.to_look());
     assert_eq!(s.undo.len(), history.0 + 1);
     let world = s.world_state().unwrap();
@@ -430,6 +430,22 @@ fn explicit_v1_export_refuses_richer_data_before_overwriting_and_scalar_v1_still
     assert!(apply_entry(&mut s, &file, &rich.entries[1], json!({"bodies":["Body1"]})).is_err());
     assert!(Arc::ptr_eq(&before, &s.doc));
     assert_eq!(history, (s.undo.len(), s.redo.len(), s.revision));
+}
+
+/// An appearance applied to a component replies as Assign Appearance does, with the component by
+/// id, and the reply matches the published output schema.
+#[test]
+fn an_appearance_applied_to_a_component_replies_as_its_schema_says() {
+    let mut s = Session::default();
+    let component = s.execute("component.create", &json!({"name":"Part"})).unwrap()["component"].as_u64().unwrap();
+    let file = File::new();
+    let c = catalog();
+    file.write(&c);
+    let reply = apply_entry(&mut s, &file, &c.entries[0], json!({"components":["Part"]})).unwrap();
+    assert_eq!(reply["result"]["components"], json!([component]), "{reply}");
+    let output = crate::find_command("library.apply").and_then(|spec| spec.output).unwrap();
+    let schema = crate::schema::published_output_schema("library.apply", output);
+    assert!(crate::schema::tests::conforms(&schema, &schema, &reply), "{reply} doesn't match {schema}");
 }
 
 #[test]
@@ -1082,4 +1098,19 @@ fn assign_finds_a_kept_library_look_by_name_and_refuses_a_shared_name() {
     s.appearance_library = Some(format!("{}.missing", file.0));
     let gone = assign(&mut s, "PETG Orange").unwrap_err().to_string();
     assert!(gone.contains("could not be read"), "{gone}");
+}
+
+#[test]
+fn appearance_assign_refuses_non_string_appearance_without_clearing_existing_look() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 10, "height": 10})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies": ["Block"], "color": "#2040c0"})).unwrap();
+    let before = s.doc.appearances.bodies.get("Block").cloned();
+    assert!(before.is_some(), "initial look should be assigned");
+
+    for bad_appearance in [json!({"color": "#2f353d", "opacity": 1}), json!(42), json!(true)] {
+        let err = s.execute("appearance.assign", &json!({"bodies": ["Block"], "appearance": bad_appearance})).unwrap_err().to_string();
+        assert!(err.contains("preset name string") && err.contains("top-level keys"), "{err}");
+        assert_eq!(s.doc.appearances.bodies.get("Block").cloned(), before, "refused call must not clear existing look");
+    }
 }

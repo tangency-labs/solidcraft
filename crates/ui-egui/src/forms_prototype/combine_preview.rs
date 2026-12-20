@@ -97,7 +97,7 @@ mod browser {
         pub const MAX_REPLY: usize = 8 * 1024 * 1024;
 
         pub(super) fn capture(session: &Session, params: serde_json::Value) -> Result<Vec<u8>, String> {
-            let spec = solidcraft_engine::find_command("form.prototype.commit").ok_or("Form commit is not registered")?;
+            let spec = solidcraft_engine_app::find_command("form.prototype.commit").ok_or("Form commit is not registered")?;
             session.check_command(spec, &params).map_err(|error| error.to_string())?;
             if !independent_form(session) || !independent_design(&session.doc) || !session.pending_moves.is_empty() || !session.exploded.is_empty() {
                 return Err(SOURCE_LIMIT.into());
@@ -219,7 +219,12 @@ pub(super) struct Preview {
 
 fn key(app: &SolveApp) -> Option<u64> {
     let form = app.session.forms_prototype.as_ref()?;
-    if !app.forms_prototype.show_combination || controls::operation(app) == 0 || form.profile.is_some() || form.has_tool_preview() {
+    if !app.forms_prototype.show_combination
+        || controls::operation(app) == 0
+        || form.profile.is_some()
+        || form.has_tool_preview()
+        || context::isolated(app)
+    {
         return None;
     }
     let mut hash = std::collections::hash_map::DefaultHasher::new();
@@ -373,6 +378,17 @@ pub(super) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Tests: wait for the combined preview (see [`super::wait_for_workers`]).
+pub(super) fn wait_for_worker(app: &mut SolveApp) {
+    if let Some(pending) = app.forms_prototype.combination.pending.as_mut() {
+        super::wait_for_answer(&mut pending.done);
+    }
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn in_flight(app: &SolveApp) -> bool {
+    app.forms_prototype.combination.pending.is_some()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,7 +422,7 @@ mod tests {
 
     #[test]
     fn browser_worker_combined_preview_matches_exact_native_result() {
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &json!({"corner":[-0.5,-0.5,-0.5],"length":1,"width":1,"height":1,"body_name":"Base"})).unwrap();
         session.execute("form.prototype.create", &json!({"size":8,"segments":[1,1,1],"levels":2})).unwrap();
         let params = json!({"operation":"join","tolerance":0.05,"targets":["Base"]});
@@ -506,7 +522,7 @@ mod tests {
     }
     #[test]
     fn combined_preview_matches_finish_and_preserves_the_editing_session() {
-        let mut session = Session::default();
+        let mut session = solidcraft_engine_app::session();
         session.execute("solid.box", &json!({"corner":[-0.5,-0.5,-0.5],"length":1,"width":1,"height":1,"body_name":"Base"})).unwrap();
         session.execute("form.prototype.create", &json!({"size":8,"segments":[1,1,1],"levels":2})).unwrap();
         let snapshot = session.doc.clone();

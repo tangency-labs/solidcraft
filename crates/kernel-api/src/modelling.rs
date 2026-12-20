@@ -3,8 +3,10 @@
 
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use solidcore_record::brep::history::FaceProv;
 
 use crate::Backend;
+use crate::assembly::Assembly;
 use crate::sweep::{Helix, PathSpan, PointPath, RailFit, SolidMotion, SweepOptions};
 
 /// Which boolean: the names are saved in designs, so they never change.
@@ -34,6 +36,22 @@ pub enum FilletTurn {
     /// Each turn swept where it is built, as [`FilletTurn::Swept`], and mitred where it is not:
     /// decided per corner before anything is built, so never refused where a mitre is made.
     Auto,
+    /// Every turn mitred, as [`FilletTurn::Mitre`]; only where that does not build, each turn as
+    /// [`FilletTurn::Auto`] turns it. Where the mitre builds it is the mitre, as fast.
+    MitreFirst,
+}
+
+/// What a lone constant-radius round bigger than a face beside its edge does at that face's far
+/// edge (#30466).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FilletOverflow {
+    /// The round keeps the far edge: the ball stays tangent to the other face and passes
+    /// through the edge, so the edge and the face beyond it stay where they are.
+    #[default]
+    KeepEdges,
+    /// The round rolls past the far edge on the face continued and is trimmed where it meets
+    /// the face beyond, swallowing the edge (how fillets were built before #30466).
+    RollPast,
 }
 
 /// The second side of an unequal chamfer: a distance along the other face, or the angle the
@@ -44,6 +62,28 @@ pub enum ChamferSide {
     Distance(f64),
     /// The angle the chamfer makes with the first face, in radians.
     Angle(f64),
+}
+
+/// The chamfer of a thread's end, as the thread knows it: the cone through the circle
+/// `distance` in from the crest's circle on the end's flat face (out from it in a `bore`) and the
+/// circle `depth` down the crest's wall. Millimetres.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EndChamfer {
+    /// The crest's circle's centre, on the end's flat face.
+    pub centre: Vec3,
+    /// The end face's outward normal: the way out of the part along the thread's axis.
+    pub axis: Vec3,
+    /// The crest's radius at the end: a shaft's major, a hole's minor.
+    pub radius: f64,
+    /// How far the chamfer's foot on the end face lies in from the crest (out from it in a bore).
+    pub distance: f64,
+    /// How far down the crest's wall the chamfer reaches from the end face.
+    pub depth: f64,
+    /// Whether the thread is a hole's (the material outside the crest), not a shaft's.
+    pub bore: bool,
+    /// How far the crest's wall runs on from the end face, along the axis (`f64::INFINITY` where
+    /// it does not matter): the cone's cut stays within it, short of a shallow hole's bottom.
+    pub wall: f64,
 }
 
 /// A primitive solid, in millimetres.
@@ -82,6 +122,19 @@ pub enum Primitive {
         major: f64,
         /// The radius of the ring's section.
         minor: f64,
+    },
+    /// The axis-aligned box `size` from `corner`, its face at y = `size.y` spanning x in `top_x`
+    /// and z in `top_z` (each `[low, high]`, from `corner`). A span past the box flares that face
+    /// outward; a collapsed span makes it an edge; both collapsed is a pyramid, refused.
+    Wedge {
+        /// The box's corner at its lowest x, y and z.
+        corner: Vec3,
+        /// The box's lengths along x, y and z.
+        size: Vec3,
+        /// The x span of the face at y = `size.y`.
+        top_x: [f64; 2],
+        /// The z span of the face at y = `size.y`.
+        top_z: [f64; 2],
     },
 }
 
@@ -128,6 +181,10 @@ pub enum RevolveSides<'a> {
     /// Each run of free-form segments the predicate calls one curve turned as that curve into
     /// one face.
     JoinFreeForm(OneCurve<'a>),
+    /// [`RevolveSides::JoinArcs`] and [`RevolveSides::JoinFreeForm`] together: contiguous pieces
+    /// of one circle joined, and each run of free-form segments the predicate calls one curve
+    /// turned as that curve into one face.
+    JoinArcsAndFreeForm(OneCurve<'a>),
 }
 
 impl std::fmt::Debug for RevolveSides<'_> {
@@ -136,6 +193,7 @@ impl std::fmt::Debug for RevolveSides<'_> {
             RevolveSides::AsDrawn => "AsDrawn",
             RevolveSides::JoinArcs => "JoinArcs",
             RevolveSides::JoinFreeForm(_) => "JoinFreeForm",
+            RevolveSides::JoinArcsAndFreeForm(_) => "JoinArcsAndFreeForm",
         })
     }
 }
@@ -157,6 +215,147 @@ pub enum DraftCorner {
 impl DraftCorner {
     /// The three rules, in the order a dialog offers them.
     pub const ALL: [DraftCorner; 3] = [DraftCorner::PreserveCurvature, DraftCorner::Tangent, DraftCorner::Round];
+}
+
+/// How Surface Offset moves picked faces that turn sharply across an edge they share
+/// (tangency-labs/solidcraft#32027).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OffsetCorners {
+    /// The faces move as one sheet: across the edge each is extended until the offsets meet, or
+    /// trimmed where they cross, so they keep sharing the edge.
+    Extended,
+    /// Each face moves on its own: across the edge the offsets come apart (or cross). Designs
+    /// saved before the choice existed build this way.
+    Apart,
+}
+
+/// Picked faces Surface Offset moved apart though [`OffsetCorners::Extended`] asked them
+/// joined (tangency-labs/solidcraft#32027): the joined offset could not be made of them (it
+/// could not be closed, would leave a face out, or the faces cannot be joined as they are: they
+/// face different ways, or three share an edge), so these faces are offset each on its own, as
+/// [`OffsetCorners::Apart`] moves them. Said with the result, never silently, and never a
+/// refusal of what the face-by-face offset builds.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OffsetKeptApart {
+    /// The picked faces moved apart, by index in the body's face order.
+    pub faces: Vec<usize>,
+    /// What the joined construction found, in its own words: a gap's kind (`CurveOffSheet`,
+    /// `EndpointMismatch`, ...), those of a step of it that failed, or
+    /// [`Self::FACE_VANISHES`] (a face its neighbours' offsets trim away, or one turned inside
+    /// out). The note's text says it in the user's.
+    pub defect: String,
+    /// The step of the construction that could not join them ("the raw offset surface (S2)",
+    /// "the arrangement (S3)", ...); none for a face it would leave nothing of.
+    pub stage: Option<String>,
+    /// The kind of the kernel error that step stopped on (`failed`, `not_converged`, ...);
+    /// none for a gap S2's closedness check found, or a face left with nothing. For
+    /// [`Self::JOIN_FAILED`], the error's own words.
+    pub cause: Option<String>,
+    /// Beside a gap S2's closedness check found: the kind of the failure that left an unmoved
+    /// copy of a face there unextended (`offset_folds`, ...). Context, not the gap's proved
+    /// cause.
+    pub unextended: Option<String>,
+    /// A face of the body beside the gap (the face trimmed away), where the construction names
+    /// one.
+    pub face: Option<usize>,
+    /// The body's edge at the gap, where the construction names one.
+    pub edge: Option<usize>,
+}
+
+impl OffsetKeptApart {
+    /// [`Self::defect`] for a face its neighbours' offsets would leave nothing of (the
+    /// construction's `SheetFaceVanishes`).
+    pub const FACE_VANISHES: &'static str = "SheetFaceVanishes";
+    /// [`Self::defect`] for neighbours that face different ways across the edge they share
+    /// ([`Self::edge`]); which of the two is turned is the user's to say, so no face is named.
+    pub const FACING_APART: &'static str = "FacesFacingApart";
+    /// [`Self::defect`] for an edge ([`Self::edge`]) three or more of the faces share (the
+    /// construction's `SheetNonManifold`), so which offsets meet across it is not decided.
+    pub const EDGE_OF_THREE: &'static str = "SheetNonManifold";
+    /// [`Self::defect`] for a closed set of the faces beside an open sheet of them (the
+    /// construction's `SheetClosedBesideOpen`): [`Self::face`] is in the closed set.
+    pub const CLOSED_BESIDE_OPEN: &'static str = "SheetClosedBesideOpen";
+    /// [`Self::defect`] for faces whose offsets would every one be trimmed away by their
+    /// neighbours' (the construction's `SheetOffsetEmpty`).
+    pub const NOTHING_LEFT: &'static str = "SheetOffsetEmpty";
+    /// [`Self::defect`] for a joined offset that stopped on an error of its own, not a stop or a
+    /// cancel: [`Self::cause`] holds the error's words.
+    pub const JOIN_FAILED: &'static str = "JoinFailed";
+}
+
+impl std::fmt::Display for OffsetKeptApart {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let faces: Vec<String> = self.faces.iter().map(ToString::to_string).collect();
+        let named = |what: &str, i: Option<usize>| i.map_or_else(|| format!("one {what}"), |i| format!("{what} {i}"));
+        write!(f, "faces {} kept apart: ", faces.join(", "))?;
+        match self.defect.as_str() {
+            Self::FACE_VANISHES => return write!(f, "joined, nothing of {}'s offset would be left", named("face", self.face)),
+            Self::FACING_APART => {
+                return match self.edge {
+                    Some(edge) => write!(f, "the faces either side of edge {edge} face different ways"),
+                    None => write!(f, "two neighbouring faces face different ways"),
+                }
+                .and_then(|()| write!(f, ", so their offsets cannot be joined there; Reverse Normal on one of them joins them"));
+            }
+            Self::EDGE_OF_THREE => {
+                return write!(f, "{} bounds three or more of them, so which offsets meet across it is not decided", named("edge", self.edge));
+            }
+            Self::CLOSED_BESIDE_OPEN => {
+                return write!(
+                    f,
+                    "{} is in a closed set of them beside an open sheet of them, which are not joined as one",
+                    named("face", self.face)
+                );
+            }
+            Self::NOTHING_LEFT => return write!(f, "joined, every face's offset would be trimmed away by its neighbours'"),
+            Self::JOIN_FAILED => {
+                return match &self.cause {
+                    Some(words) => write!(f, "the joined offset could not be made ({words})"),
+                    None => write!(f, "the joined offset could not be made"),
+                };
+            }
+            _ => {}
+        }
+        write!(f, "the joined offset could not be closed")?;
+        match (self.face, self.edge) {
+            (Some(face), Some(edge)) => write!(f, " at edge {edge} of face {face}")?,
+            (Some(face), None) => write!(f, " at face {face}")?,
+            (None, Some(edge)) => write!(f, " at edge {edge}")?,
+            (None, None) => {}
+        }
+        // the construction's own name for what it found, in the user's words where it has
+        // some, with the step, its own name and the kernel error's kind; else the step, the
+        // kernel error's kind and where it came from
+        let found = match self.defect.as_str() {
+            "CurveOffSheet" => Some("an edge could not be proved to lie on its faces"),
+            "EndpointMismatch" => Some("an edge does not reach its corner"),
+            defect if defect.contains("collapsed") => Some("a face closes to nothing there"),
+            defect if defect.contains("turns over") => Some("the neighbouring faces' offsets meet past that edge"),
+            defect if defect.contains("lamina convention") => Some("a corner at a free edge could not be solved"),
+            _ => None,
+        };
+        let stage = self.stage.as_deref().unwrap_or("the construction");
+        match (found, &self.cause) {
+            (Some(words), Some(kind)) => write!(f, ": {words} (in {stage}: {}, {kind})", self.defect)?,
+            (Some(words), None) => write!(f, ": {words} (in {stage}: {})", self.defect)?,
+            (None, Some(kind)) => write!(f, ": {stage} stopped ({kind}, in {})", self.defect)?,
+            (None, None) => write!(f, ": {stage} found {}", self.defect)?,
+        }
+        match &self.unextended {
+            Some(failure) => write!(f, "; beside it a face's unmoved copy was not extended ({failure})"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// The inner loops (holes) Untrim takes away from a face.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UntrimHoles<'a> {
+    /// Every inner loop of the face.
+    All,
+    /// The inner loops nearest these points (on or near their edges); none keeps every hole.
+    At(&'a [Vec3]),
 }
 
 /// A tapered extrusion of one region: from `from` to `to` along `dir_sign` × the plane's normal,
@@ -325,6 +524,12 @@ pub trait Modelling: Backend {
         whole: bool,
         sides: RevolveSides<'_>,
     ) -> Result<Vec<Self::Form>, Self::Error>;
+    /// Whether the material of the solids `parts`, placed in one frame, is its own mirror image
+    /// in the plane through `origin` square to `normal`, decided on their faces and edges.
+    /// `None` from a kernel that does not decide this.
+    fn mirror_symmetric(&self, _parts: &[&Self::Form], _origin: Vec3, _normal: Vec3) -> Result<Option<bool>, Self::Error> {
+        Ok(None)
+    }
     /// `a` with `b` by `op`. `None` when nothing is left.
     fn boolean(&self, a: &Self::Form, b: &Self::Form, op: BoolOp) -> Result<Option<Self::Form>, Self::Error>;
     /// Constant-radius rounds of the edges nearest `edges`, turning at side edges as `turn` says.
@@ -348,6 +553,10 @@ pub trait Modelling: Backend {
     /// An unequal chamfer: `d1` along the first face (the one facing up most, the other with
     /// `flip`), the second side by distance or angle.
     fn chamfer_sides(&self, body: &Self::Form, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Self::Form, Self::Error>;
+    /// A thread's end chamfered ([`EndChamfer`]): the same construction as an equal chamfer of a
+    /// rim a modelled thread's groove crosses, so a thread's chamfered end and a chamfer of its
+    /// rim after it are one result.
+    fn chamfer_end(&self, body: &Self::Form, end: &EndChamfer) -> Result<Self::Form, Self::Error>;
     /// [`Modelling::chamfer_sides`], carrying a flat face on as [`Modelling::chamfer_carrying_face`].
     fn chamfer_sides_carrying_face(
         &self,
@@ -382,8 +591,18 @@ pub trait Modelling: Backend {
     fn split_body_by_sheet_where_it_cuts(&self, body: &Self::Form, sheet: &Self::Form, face: usize) -> Result<Option<Vec<Self::Form>>, Self::Error>;
     /// A surface body cut where `tool` meets it, keeping what `keep` says.
     fn trim_keep(&self, body: &Self::Form, tool: &SplitTool<'_, Self::Form>, keep: TrimKeep<'_>) -> Result<Self::Form, Self::Error>;
-    /// A planar region on `plane` swept along `path` (segments end to end), as `options` say.
-    fn sweep(&self, plane: &Plane, region: &Region2, path: &[PathSpan], options: &SweepOptions) -> Result<Self::Form, Self::Error>;
+    /// A planar region on `plane` swept along `path` (segments end to end), as `options` say,
+    /// its walls following the profile's segments as `sides` says, as an extrusion's do (a
+    /// profile placed at stations along the path, by a twist, an end scale, rails or a direction,
+    /// may keep its own walls).
+    fn sweep(
+        &self,
+        plane: &Plane,
+        region: &Region2,
+        path: &[PathSpan],
+        options: &SweepOptions,
+        sides: ExtrudeSides<'_>,
+    ) -> Result<Self::Form, Self::Error>;
     /// A planar region swept along a path through 3D sketch curves, as `options` say.
     fn sweep_points(&self, plane: &Plane, region: &Region2, path: &PointPath, options: &SweepOptions) -> Result<Self::Form, Self::Error>;
     /// A planar region's outer loop swept along a helix.
@@ -397,9 +616,92 @@ pub trait Modelling: Backend {
     fn loft(&self, sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Self::Form, Self::Error>;
     /// A loft through regions with matching hole counts: the hole walls share the end caps.
     fn loft_regions(&self, sections: &[(Plane, Region2)]) -> Result<Self::Form, Self::Error>;
-    /// A solid from a planar loop to an apex off its plane, following 0 to 2 guide `rails`.
+    /// A solid from a planar loop to an apex off its plane, following 0 to 16 guide `rails`.
     fn loft_to_point(&self, plane: &Plane, section: &Loop2, apex: Vec3, rails: &[Vec<Vec3>], fit: RailFit) -> Result<Self::Form, Self::Error>;
     /// A solid from a planar loop to an apex off its plane that closes in a dome instead of a
     /// point: its walls reach the apex tangent to the plane through it parallel to the section's.
     fn loft_to_point_tangent(&self, plane: &Plane, section: &Loop2, apex: Vec3) -> Result<Self::Form, Self::Error>;
+    /// The body `assembly` builds ([`crate::assembly`]), finished into a record in canonical order:
+    /// with the history over its one operand when `from` gives it and the provenance of each of
+    /// the assembly's faces (in its face order, taken-away faces skipped), each kept edge the
+    /// operand edge it is, each re-made one the operand edges it is a piece of, and each new one
+    /// where its two faces meet; with none otherwise.
+    fn assemble(&self, assembly: &Assembly, from: Option<(&Self::Form, Vec<FaceProv>)>) -> Result<Self::Form, Self::Error>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The notes for faces the joined offset cannot take as they are (#32959: kept apart, never
+    /// refused) say why in the user's words, naming the face or edge, and point at nothing the
+    /// Surface Offset window lacks.
+    #[test]
+    fn kept_apart_notes_for_faces_that_cannot_be_joined_say_why() {
+        let note = |defect: &str, face: Option<usize>, edge: Option<usize>, cause: Option<&str>| {
+            OffsetKeptApart {
+                faces: vec![0, 1, 2],
+                defect: defect.to_owned(),
+                stage: None,
+                cause: cause.map(str::to_owned),
+                unextended: None,
+                face,
+                edge,
+            }
+            .to_string()
+        };
+        assert_eq!(
+            note(OffsetKeptApart::FACING_APART, None, Some(3), None),
+            "faces 0, 1, 2 kept apart: the faces either side of edge 3 face different ways, so their offsets cannot be joined \
+             there; Reverse Normal on one of them joins them"
+        );
+        assert_eq!(
+            note(OffsetKeptApart::EDGE_OF_THREE, None, Some(4), None),
+            "faces 0, 1, 2 kept apart: edge 4 bounds three or more of them, so which offsets meet across it is not decided"
+        );
+        assert_eq!(
+            note(OffsetKeptApart::CLOSED_BESIDE_OPEN, Some(2), None, None),
+            "faces 0, 1, 2 kept apart: face 2 is in a closed set of them beside an open sheet of them, which are not joined as one"
+        );
+        assert_eq!(
+            note(OffsetKeptApart::NOTHING_LEFT, None, None, None),
+            "faces 0, 1, 2 kept apart: joined, every face's offset would be trimmed away by its neighbours'"
+        );
+        assert_eq!(
+            note(OffsetKeptApart::JOIN_FAILED, None, None, Some("the operation failed: SMLib offset: check")),
+            "faces 0, 1, 2 kept apart: the joined offset could not be made (the operation failed: SMLib offset: check)"
+        );
+        for defect in [OffsetKeptApart::FACING_APART, OffsetKeptApart::EDGE_OF_THREE, OffsetKeptApart::CLOSED_BESIDE_OPEN] {
+            assert!(!note(defect, None, None, None).contains("apart\""), "no option the window lacks");
+        }
+    }
+
+    /// A kept-apart note the construction's defect is recognised for keeps the readable words
+    /// and adds the defect itself and the kernel error's kind (#33080: the stage and the cause
+    /// are reported), and a failure found beside the gap as context after them.
+    #[test]
+    fn a_recognised_kept_apart_note_keeps_its_defect_cause_and_context() {
+        let note = |defect: &str, cause: Option<&str>, unextended: Option<&str>| OffsetKeptApart {
+            faces: vec![0, 1],
+            defect: defect.to_owned(),
+            stage: Some("the raw offset surface (S2)".to_owned()),
+            cause: cause.map(str::to_owned),
+            unextended: unextended.map(str::to_owned),
+            face: Some(1),
+            edge: Some(4),
+        };
+        assert_eq!(
+            note("trim_curve_between_points collapsed a line onto a zero-length span", Some("failed"), None).to_string(),
+            "faces 0, 1 kept apart: the joined offset could not be closed at edge 4 of face 1: a face closes to nothing there \
+             (in the raw offset surface (S2): trim_curve_between_points collapsed a line onto a zero-length span, failed)"
+        );
+        let mut gap = note("CurveOffSheet", None, Some("offset_folds"));
+        gap.stage = Some("the closedness check (S2)".to_owned());
+        assert_eq!(
+            gap.to_string(),
+            "faces 0, 1 kept apart: the joined offset could not be closed at edge 4 of face 1: an edge could not be proved to \
+             lie on its faces (in the closedness check (S2): CurveOffSheet); beside it a face's unmoved copy was not extended \
+             (offset_folds)"
+        );
+    }
 }

@@ -8,16 +8,49 @@
 //! gathered for display, measuring and export (`world_bodies`). Commands take world coordinates
 //! and the engine maps a new feature's geometry into the active component's frame.
 
+use cad_geom::det::DetMath;
+use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcore_record::{Plane, Vec3};
 use solidcraft_geom::prelude::*;
 
+use crate::expr::without_formula_marker;
 use crate::{DocError, Document, FeatureKind, PlaneRef, Result};
 
 /// Column-major 4×4 affine transform (`m[col][row]`).
 pub type Mat = [[f64; 4]; 4];
 
 pub const IDENTITY: Mat = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+
+/// A [`Mat`] kept behind one shared pointer, the exact identity behind none: what a model body
+/// keeps of its frame (#27041). Every step of a timeline keeps its own copy of every body, so a
+/// 128-byte matrix inline in each was copied into every body of every step, and most bodies are
+/// in their definition's frame. It reads as the matrix it holds (`*m`, `&m` as `&Mat`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SharedMat(Option<std::sync::Arc<Mat>>);
+
+impl SharedMat {
+    /// The identity, which holds no matrix.
+    pub const IDENTITY: Self = Self(None);
+
+    /// `m`, holding nothing when it is exactly the identity.
+    #[must_use]
+    pub fn new(m: Mat) -> Self {
+        if m == IDENTITY { Self(None) } else { Self(Some(std::sync::Arc::new(m))) }
+    }
+}
+
+impl From<Mat> for SharedMat {
+    fn from(m: Mat) -> Self {
+        Self::new(m)
+    }
+}
+
+impl std::ops::Deref for SharedMat {
+    type Target = Mat;
+    fn deref(&self) -> &Mat {
+        self.0.as_deref().unwrap_or(&IDENTITY)
+    }
+}
 
 pub fn mat_mul(a: &Mat, b: &Mat) -> Mat {
     let mut r = [[0.0; 4]; 4];
@@ -144,6 +177,26 @@ pub fn is_placement(m: &Mat) -> bool {
         && (m[3][3] - 1.0).abs() < 1e-9
 }
 
+/// Whether `m`, a product of at most `placements` placements that each passed [`is_placement`]
+/// (a world placement down a design's nesting, say), is one: as [`is_placement`], with the
+/// rotation's deviation allowed to reach `placements` times [`ROTATION_TOLERANCE`], what that
+/// many rotations rounded within the tolerance carry together (and a hundredth more for the
+/// products of their errors). Store such a product only as [`exact_placement`] gives it.
+pub fn is_composed_placement(m: &Mat, placements: usize) -> bool {
+    rotation_deviation(m) < ROTATION_TOLERANCE * placements.max(1) as f64 * 1.01 && exact_placement(m).is_some()
+}
+
+/// `m` with its rotation replaced by the nearest exact one (the rest kept), when that is a
+/// placement ([`is_placement`]); `None` when `m` is singular, mirrored or out of range.
+pub fn exact_placement(m: &Mat) -> Option<Mat> {
+    let rotation = nearest_rotation(m)?;
+    let mut out = *m;
+    for (row, exact) in out.iter_mut().zip(rotation).take(3) {
+        row[..3].copy_from_slice(&exact[..3]);
+    }
+    is_placement(&out).then_some(out)
+}
+
 /// Whether `m` can be a box's `turn`: a placement with no translation, so a proper rotation
 /// (orthonormal axes, determinant +1, finite) within [`ROTATION_TOLERANCE`].
 pub fn is_turn(m: &Mat) -> bool {
@@ -219,7 +272,7 @@ const TURN_MESSAGE: &str =
 /// replaced by the nearest exact one; anything else (a scale, a mirror, a shear, NaN, a
 /// translation) is refused in words that name `turn`.
 pub fn normalise_box_turn(kind: &mut FeatureKind) -> Result<()> {
-    let FeatureKind::Box { turn: Some(t), .. } = kind else { return Ok(()) };
+    let (FeatureKind::Box { turn: Some(t), .. } | FeatureKind::Wedge { turn: Some(t), .. }) = kind else { return Ok(()) };
     if !is_turn(t) {
         return Err(DocError::Invalid(TURN_MESSAGE.into()));
     }
@@ -248,14 +301,18 @@ pub fn capture_sketch_plane_placement(doc: &Document, plane: &mut PlaneRef, auth
                     return Ok(());
                 }
                 let source_frame = doc.component_transform(source.component);
-                if !is_placement(frame) || !is_placement(&source_frame) {
+                // Each frame is the product of the placements down to its component, and carries
+                // their rounding; the captured placement is stored exact.
+                let placements = |component: u64| doc.component_ancestors(component).len().saturating_sub(1);
+                let (by_author, by_source) = (placements(author), placements(source.component));
+                if !is_composed_placement(frame, by_author) || !is_composed_placement(&source_frame, by_source) {
                     return Err(DocError::Invalid("invalid construction plane capture frame".into()));
                 }
                 let inverse = mat_inverse(frame).ok_or_else(|| DocError::Invalid("sketch author placement cannot be inverted".into()))?;
                 let captured = mat_mul(&inverse, &source_frame);
-                if !is_placement(&captured) {
-                    return Err(DocError::Invalid("invalid captured construction plane placement".into()));
-                }
+                let captured = exact_placement(&captured)
+                    .filter(|_| is_composed_placement(&captured, by_author + by_source))
+                    .ok_or_else(|| DocError::Invalid("invalid captured construction plane placement".into()))?;
                 *placement = Some(captured);
                 return Ok(());
             }
@@ -301,7 +358,7 @@ pub fn reframe_plane_placements(plane: &mut PlaneRef, author: &Mat, source: impl
 /// A rigid transform: rotation by `angle` about `axis` through `origin`, then a translation.
 pub fn rigid(translate: Vec3, origin: Vec3, axis: Vec3, angle: f64) -> Mat {
     let k = axis.normalized().unwrap_or(Vec3::Z);
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.det_sin_cos();
     let t = 1.0 - c;
     let r = [
         [t * k.x * k.x + c, t * k.x * k.y + s * k.z, t * k.x * k.z - s * k.y],
@@ -545,6 +602,24 @@ impl ExpressedMove {
 pub const MAX_PLACEMENT_DEPTH: usize = 64;
 pub const MAX_PLACEMENTS: usize = 100_000;
 
+impl PlaneRef {
+    /// Whether the plane is found again each time in its feature's component (#32918): a plane
+    /// the design names (an origin plane, a construction plane, a datum), one found on model
+    /// geometry, or one offset, turned about a fixed axis or flipped from such a plane. A plane
+    /// given by its place (explicit, with its origin's expressions, or a face's plane kept as it
+    /// was picked) is not: it stays where it was given ([`map_plane_ref`] moves it with a frame,
+    /// and leaves the names to their component).
+    pub fn found_in_component(&self) -> bool {
+        match self {
+            PlaneRef::Custom { .. } | PlaneRef::Placed { .. } | PlaneRef::Face { .. } => false,
+            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, line: None, pivot: None, .. } => {
+                base.found_in_component()
+            }
+            _ => true,
+        }
+    }
+}
+
 /// `p` moved by `m` (as [`FeatureKind::transform_geometry`] moves a feature's planes).
 pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
     match p {
@@ -575,7 +650,8 @@ pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
             }
         }
         // Named origin planes, construction planes and placement datums are the component's own.
-        PlaneRef::Origin { .. } | PlaneRef::Datum { .. } | PlaneRef::Construction { .. } => {}
+        // A sketch's plane is found where the sketch is.
+        PlaneRef::Origin { .. } | PlaneRef::Datum { .. } | PlaneRef::Construction { .. } | PlaneRef::Sketch { .. } => {}
         PlaneRef::Tangent { face, at, reference, .. } => {
             *at = apply_point(m, *at);
             map_geo_ref(m, face);
@@ -615,7 +691,15 @@ pub fn map_point_expr(m: &Mat, p: &mut crate::PointExpr) {
 /// dropped only when it is that small next to the numbers it came from: an axis whose only
 /// number is 1e-20 keeps it (#18822).
 fn map_exprs(m: &Mat, p: &mut crate::PointExpr, unit: &str) {
-    let num = |e: &crate::Expr| e.trim().parse::<f64>().ok().filter(|v| v.is_finite());
+    // A stored coordinate that is one number (`4`, `=4`, `2,5`, `2 1/2`) is millimetres however
+    // it is written. Left inside a larger expression it would take the design's unit.
+    let num = |e: &crate::Expr| {
+        let written = || {
+            let none = |n: &str| Err(crate::DocError::Expr(format!("unknown parameter `{n}`")));
+            crate::expr::is_bare_number(e).then(|| crate::expr::eval_with(e, &none).ok()).flatten().map(|v| v.v)
+        };
+        e.trim().parse::<f64>().ok().or_else(written).filter(|v| v.is_finite())
+    };
     if let [Some(x), Some(y), Some(z)] = [num(&p[0]), num(&p[1]), num(&p[2])] {
         *p = crate::point_expr(apply_point(m, Vec3::new(x, y, z)));
         return;
@@ -633,8 +717,8 @@ fn map_exprs(m: &Mat, p: &mut crate::PointExpr, unit: &str) {
                 Some(v) if direction || c.abs() >= 1e-12 => constant += c * v,
                 Some(_) => {}
                 None if c.abs() < 1e-12 => {}
-                None if (c - 1.0).abs() < 1e-12 => terms.push(format!("({e})")),
-                None => terms.push(format!("{c} * ({e})")),
+                None if (c - 1.0).abs() < 1e-12 => terms.push(format!("({})", without_formula_marker(e))),
+                None => terms.push(format!("{c} * ({})", without_formula_marker(e))),
             }
         }
         let kept = constant != 0.0 && constant.abs() >= 1e-12 * scale;
@@ -675,6 +759,38 @@ pub fn map_dir_expr(m: &Mat, d: &mut crate::DirExpr) {
 }
 
 impl FeatureKind {
+    /// The feature moved into another component by `m`, as [`Self::transform_geometry`] moves it,
+    /// except where its points are kept on the bodies they lie on (a Surface Extend saved since
+    /// #32918): each of those moves only with its body, by `moved(body)` for a body that moves
+    /// to the new component (re-expressed there), and stays as it is kept for one that does not.
+    /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
+    /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`.
+    pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
+        let FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } = self else {
+            return self.transform_geometry(m);
+        };
+        let sheet = moved(body);
+        if let Some(d) = sheet {
+            for e in edges.iter_mut() {
+                e.0 = apply_point(&d, e.0);
+            }
+        }
+        match up_to {
+            Some(crate::ExtendTo::Face(t)) => {
+                if let Some(d) = moved(&t.body) {
+                    t.point.0 = apply_point(&d, t.point.0);
+                }
+            }
+            Some(crate::ExtendTo::Plane(p)) if p.found_in_component() => map_plane_ref(m, p),
+            Some(crate::ExtendTo::Plane(p)) => {
+                if let Some(d) = sheet {
+                    map_plane_ref(&d, p);
+                }
+            }
+            Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
+        }
+    }
+
     /// Map the feature's world geometry (points, directions, explicit planes) by `m`.
     pub fn transform_geometry(&mut self, m: &Mat) {
         if matches!(self, FeatureKind::CapturePosition { .. }) {
@@ -692,6 +808,14 @@ impl FeatureKind {
             // An Emboss cylinder is picked in its component's frame (`EmbossFace`).
             Geo::Pinned(_) | Geo::Profiles(..) => {}
         });
+        // An Edit Face's displacements are vectors in its body's frame: they turn with the
+        // frame, as its face pick moves with it, and never shift.
+        if let FeatureKind::EditFace { field, .. } = self {
+            for v in &mut field.vectors {
+                let turned = apply_vector(m, Vec3::new(v[0], v[1], v[2]));
+                *v = [turned.x, turned.y, turned.z];
+            }
+        }
         // A box has no axis to turn: its own rotation carries the turn of the frame it moves
         // to, about its moved corner.
         if let FeatureKind::Box { corner, length, centred, turn, .. } = self
@@ -721,10 +845,47 @@ impl FeatureKind {
                         let num = |e: &crate::Expr| e.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|v| v.is_finite());
                         *e = match (num(e), num(length)) {
                             (Some(a), Some(l)) => crate::Expr::new(format!("{}", a + c * l)),
-                            _ => crate::Expr::new(format!("({e}) + {c} * ({length})")),
+                            _ => crate::Expr::new(format!("({}) + {c} * ({})", without_formula_marker(e), without_formula_marker(length))),
                         };
                     }
                 }
+                let mut flipped = turned;
+                flipped[0] = [-turned[0][0], -turned[0][1], -turned[0][2], 0.0];
+                *turn = if is_identity(&flipped) { None } else { Some(flipped) };
+            }
+        }
+        // A wedge turns as a box does, about its corner. A reflection flips its own x axis: the
+        // corner moves to the far end of x and the x span of its narrowed face is measured back
+        // from there, `[length - max, length - min]`.
+        if let FeatureKind::Wedge { corner, length, top_x_min, top_x_max, turn, .. } = self
+            && m[..3] != IDENTITY[..3]
+        {
+            let mut rotation = *m;
+            rotation[3] = [0.0, 0.0, 0.0, 1.0];
+            let product = mat_mul(&rotation, &turn.unwrap_or(IDENTITY));
+            let turned = nearest_rotation(&product).unwrap_or(product);
+            if linear_determinant(m) > 0.0 {
+                *turn = if is_identity(&turned) { None } else { Some(turned) };
+            } else {
+                let num = |e: &crate::Expr| e.trim().trim_end_matches("mm").trim().parse::<f64>().ok().filter(|v| v.is_finite());
+                let along = turned[0];
+                for (axis, e) in corner.iter_mut().enumerate() {
+                    let c = along[axis];
+                    if c.abs() < 1e-12 {
+                        continue;
+                    }
+                    *e = match (num(e), num(length)) {
+                        (Some(a), Some(l)) => crate::Expr::new(format!("{}", a + c * l)),
+                        _ => crate::Expr::new(format!("({}) + {c} * ({})", without_formula_marker(e), without_formula_marker(length))),
+                    };
+                }
+                let back = |e: &crate::Expr| match (num(length), num(e)) {
+                    (Some(l), Some(v)) => crate::Expr::new(format!("{}", l - v)),
+                    _ => crate::Expr::new(format!("({}) - ({})", without_formula_marker(length), without_formula_marker(e))),
+                };
+                let (lo, hi) = (back(top_x_max), back(top_x_min));
+                *top_x_min = lo;
+                *top_x_max = hi;
                 let mut flipped = turned;
                 flipped[0] = [-turned[0][0], -turned[0][1], -turned[0][2], 0.0];
                 *turn = if is_identity(&flipped) { None } else { Some(flipped) };
@@ -738,6 +899,18 @@ impl FeatureKind {
             map_vector_expr(m, translate);
             if linear_determinant(m) < 0.0 {
                 rotate_axis.0 = -rotate_axis.0;
+            }
+        }
+        // So does a Move of bodies: its `translate` is how far the bodies go, in the frame it is
+        // in, not a point.
+        if let FeatureKind::Move { translate, rotate_axis, .. } = self
+            && m[..3] != IDENTITY[..3]
+        {
+            map_vector_expr(m, translate);
+            if linear_determinant(m) < 0.0
+                && let Some(axis) = rotate_axis
+            {
+                axis.0 = -axis.0;
             }
         }
     }
@@ -862,9 +1035,46 @@ impl Document {
             .collect()
     }
 
+    /// The placement a pattern of components copies `component` from: the one of its `seeds`
+    /// that places it, else the component's first placement.
+    pub fn pattern_seed(&self, component: u64, seeds: &[u64]) -> Option<&Occurrence> {
+        let named = |o: &&Occurrence| o.component == component && seeds.contains(&o.id);
+        let seeded = if seeds.is_empty() { None } else { self.occurrences.iter().find(named) };
+        seeded.or_else(|| self.occurrence_of(component))
+    }
+
+    /// The placement a chained pattern (a pattern of the component patterns `features`) copies
+    /// `component` from, when the first of those patterns that places it names one in its
+    /// `seeds`: the lineage its copies' origin is read through. `None` when that pattern copies
+    /// the component from its first placement, or none places it.
+    fn chained_pattern_seed(&self, features: &[crate::FeatureId], component: u64, by_id: &std::collections::HashMap<u64, u64>) -> Option<u64> {
+        let mut stack: Vec<crate::FeatureId> = features.iter().rev().copied().collect();
+        let mut visited = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id.0) {
+                continue;
+            }
+            let Some(f) = self.feature(id.0) else { continue };
+            match &f.kind {
+                crate::FeatureKind::Pattern { components, seeds, .. } if !components.is_empty() => {
+                    if components.contains(&component) {
+                        return seeds.iter().copied().find(|seed| by_id.get(seed) == Some(&component));
+                    }
+                }
+                crate::FeatureKind::Pattern { features: inner, bodies, .. } if bodies.is_empty() && !inner.is_empty() => {
+                    stack.extend(inner.iter().rev().copied());
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Active component-pattern copies mapped to their seed occurrence id.
     /// Each copy's placement is owned by its active `FeatureKind::Pattern` feature relative to
-    /// the first placement of its component (`reconcile_component_patterns`).
+    /// its seed (`reconcile_component_patterns`): the placement its `seeds` name for its
+    /// component; for a chained pattern (no `components`, so no `seeds`), the one the component
+    /// pattern it copies names; else the first placement of its component.
     pub fn pattern_occurrence_seeds(&self) -> std::collections::BTreeMap<u64, u64> {
         if self.occurrences.is_empty() {
             return std::collections::BTreeMap::new();
@@ -881,18 +1091,46 @@ impl Document {
             if index >= marker || feature.suppressed {
                 continue;
             }
-            let crate::FeatureKind::Pattern { occurrences, .. } = &feature.kind else {
+            let crate::FeatureKind::Pattern { occurrences, seeds, components, features, .. } = &feature.kind else {
                 continue;
             };
             if !self.is_component_pattern(feature.id) {
                 continue;
             }
+            // A chained pattern's lineage is walked once per component, not once per copy.
+            let mut chained = std::collections::HashMap::new();
             for &copy_id in occurrences {
                 let Some(&comp) = by_id.get(&copy_id) else { continue };
-                let Some(&seed_id) = first_of.get(&comp) else { continue };
+                let named = seeds.iter().copied().find(|seed| by_id.get(seed) == Some(&comp));
+                // A chained pattern's copies follow the placement its source pattern copies.
+                let named = named.or_else(|| {
+                    if components.is_empty() {
+                        *chained.entry(comp).or_insert_with(|| self.chained_pattern_seed(features, comp, &by_id))
+                    } else {
+                        None
+                    }
+                });
+                let Some(seed_id) = named.or_else(|| first_of.get(&comp).copied()) else { continue };
                 if seed_id != copy_id {
                     out.entry(copy_id).or_insert(seed_id);
                 }
+            }
+        }
+        out
+    }
+
+    /// Active associative mirror images mapped to their source occurrence id.
+    /// Each image is kept at the mirror placement of its source (`assembly.mirrors`) when both
+    /// occurrences are active at the current history position.
+    pub fn mirror_occurrence_sources(&self) -> std::collections::BTreeMap<u64, u64> {
+        if self.assembly.mirrors.is_empty() || self.occurrences.is_empty() {
+            return std::collections::BTreeMap::new();
+        }
+        let present: std::collections::HashSet<u64> = self.active_occurrences().map(|o| o.id).collect();
+        let mut out = std::collections::BTreeMap::new();
+        for m in self.assembly.mirrors.iter().take(crate::occurrence_mirror::MAX_MIRRORS) {
+            if m.occurrence != m.source && present.contains(&m.occurrence) && present.contains(&m.source) {
+                out.entry(m.occurrence).or_insert(m.source);
             }
         }
         out
@@ -902,6 +1140,32 @@ impl Document {
     pub fn active_occurrences(&self) -> impl Iterator<Item = &Occurrence> {
         let inactive = self.inactive_pattern_occurrences();
         self.occurrences.iter().filter(move |o| !inactive.contains(&o.id))
+    }
+
+    /// The active occurrences another one places, each with the one it follows and how: a mirror
+    /// image kept following its source (`component.mirror`), and a component-pattern copy, placed
+    /// from its seed. Neither moves on its own, whatever its own joints leave it.
+    pub fn followed_occurrences(&self) -> std::collections::HashMap<u64, (u64, &'static str)> {
+        let mut follows = std::collections::HashMap::new();
+        for (image, source) in self.mirror_occurrence_sources() {
+            follows.entry(image).or_insert((source, "mirror"));
+        }
+        for (copy, seed) in self.pattern_occurrence_seeds() {
+            follows.entry(copy).or_insert((seed, "pattern"));
+        }
+        follows
+    }
+
+    /// The active top-level occurrences that are not grounded and that the joints leave free, in
+    /// document order, with how many degrees of freedom `dof` (a joint solve's) gives each. One
+    /// no joint reaches is missing from `dof` and has all 6. Mirror images and pattern copies are
+    /// in it too: [`Self::followed_occurrences`] tells them apart.
+    pub fn loose_occurrences(&self, dof: &std::collections::BTreeMap<u64, usize>) -> Vec<(u64, usize)> {
+        self.active_occurrences()
+            .filter(|o| o.parent == 0 && !o.grounded)
+            .map(|o| (o.id, dof.get(&o.id).copied().unwrap_or(6)))
+            .filter(|(_, left)| *left > 0)
+            .collect()
     }
 
     /// The first occurrence of a component (its placement for authoring).
@@ -1022,6 +1286,39 @@ impl Document {
         crate::occurrence_tree::OccurrenceTree::new(self).placements_with(|path, o| poses.as_ref().map_or(o.transform, |p| p.local(path, o)))
     }
 
+    /// The paths that place `component`, by walking up through its parents. The paths alone
+    /// suffice for naming a body's copies. An incomplete traversal leaves naming to the full
+    /// placement walk.
+    pub fn component_placement_paths(&self, component: u64) -> Option<Vec<Vec<u64>>> {
+        let mut parents: std::collections::HashMap<u64, Vec<_>> = std::collections::HashMap::new();
+        for occurrence in self.active_occurrences() {
+            parents.entry(occurrence.component).or_default().push(occurrence);
+        }
+        let mut paths = Vec::new();
+        let mut pending = vec![(component, Vec::new())];
+        let mut visited = 0;
+        while let Some((owner, mut path)) = pending.pop() {
+            if owner == 0 {
+                path.reverse();
+                paths.push(path);
+                continue;
+            }
+            if path.len() > MAX_PLACEMENT_DEPTH {
+                return None;
+            }
+            for occurrence in parents.get(&owner).into_iter().flatten() {
+                visited += 1;
+                if visited > MAX_PLACEMENTS || path.contains(&occurrence.id) {
+                    return None;
+                }
+                let mut next = path.clone();
+                next.push(occurrence.id);
+                pending.push((occurrence.parent, next));
+            }
+        }
+        Some(paths)
+    }
+
     /// [`Self::placements`] with every occurrence where the design has it: without the poses
     /// flexible occurrences of linked subassemblies have. What evaluation places bodies by, so
     /// that what a feature builds does not depend on where a joint stands.
@@ -1099,6 +1396,14 @@ impl Document {
         self.body_frames_with_source(st).into_iter().map(|(world, _, component, path, matrix)| (world, component, path, matrix)).collect()
     }
 
+    /// World frame of `body` when its owning component is placed at `placement`.
+    pub fn placed_body_frame(&self, body: &crate::ModelBody, placement: &Mat) -> Mat {
+        match self.model_body_offset(body) {
+            Some(o) => mat_mul(placement, o),
+            None => *placement,
+        }
+    }
+
     /// Body frames with explicit definition names; callers must not infer them from labels.
     pub fn body_frames_with_source(&self, st: &crate::ModelState) -> Vec<(String, String, u64, Vec<u64>, Mat)> {
         let mut out = Vec::new();
@@ -1111,10 +1416,7 @@ impl Document {
         for (comp, path, m) in self.placements() {
             for b in by_component.get(&comp).into_iter().flatten().copied() {
                 let name = names.name(&b.name, comp, &path);
-                let w = match self.model_body_offset(b) {
-                    Some(o) => mat_mul(&m, o),
-                    None => m,
-                };
+                let w = self.placed_body_frame(b, &m);
                 out.push((name, b.definition_name().to_string(), comp, path.clone(), w));
             }
         }
@@ -1234,9 +1536,15 @@ impl Document {
     }
 
     /// Move the occurrences as [`Document::expressed_move_shifts`] worked out.
+    /// Each occurrence is found by its id from one look through the design (the first with the
+    /// id, as a search finds it): a parameter can move every placement.
     pub fn apply_expressed_shifts(&mut self, shifts: &[ExpressedShift]) {
+        let mut at: std::collections::HashMap<u64, usize> = std::collections::HashMap::with_capacity(self.occurrences.len());
+        for (i, o) in self.occurrences.iter().enumerate() {
+            at.entry(o.id).or_insert(i);
+        }
         for s in shifts {
-            let Some(o) = self.occurrences.iter_mut().find(|o| o.id == s.occurrence) else { continue };
+            let Some(o) = at.get(&s.occurrence).and_then(|&i| self.occurrences.get_mut(i)) else { continue };
             for (i, v) in [s.shift.x, s.shift.y, s.shift.z].into_iter().enumerate() {
                 if let Some(t) = o.transform[3].get_mut(i) {
                     *t += v;
@@ -1263,8 +1571,9 @@ impl Document {
         if !is_placement(&transform) {
             return Err(DocError::Invalid("an occurrence's placement must be a rigid motion (no scaling or mirroring) within 1e9 mm".into()));
         }
-        let id = self.next_id.max(1);
-        self.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let id = self.allocate_model_id()?;
+        #[cfg(test)]
+        VISITED.with(|v| v.set(v.get() + self.occurrences.len()));
         let cname = self.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
         let next = self.occurrences.iter().filter(|o| o.component == component).count() + 1;
         // The numbers the names `{cname}:{k}` take, from one look through the names. No number
@@ -1339,8 +1648,8 @@ impl Document {
                 return Err(DocError::Invalid("too many occurrences".into()));
             }
             // The identity is a rigid motion, so the placement needs no check.
-            let id = (*next_id).max(1);
-            *next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+            // [`Document::allocate_model_id`], on the counter borrowed apart from the occurrences.
+            let id = Document::take_id(next_id, 1)?;
             let count = counts.entry(component).or_default();
             let next = *count + 1;
             *count = next;
@@ -1368,8 +1677,133 @@ impl Document {
     }
 }
 
+/// [`Document::add_occurrence`] for many in a row, with the same ids, names and errors. What each
+/// call looks for in the whole design (the components, what is placed in each, the names taken,
+/// how many occurrences a component has) is gathered once and kept up to date: [`Self::sync`]
+/// takes in what was pushed to the design meanwhile, [`Self::rename`] a name changed. Meanwhile
+/// components and occurrences are only pushed, names change only through [`Self::rename`], and the
+/// features stay as they are (they tell which occurrences are inactive).
+pub struct OccurrenceBatch {
+    /// How many occurrences and components were taken in.
+    seen_occurrences: usize,
+    seen_components: usize,
+    /// The occurrences of inactive component patterns, which place nothing.
+    inactive: std::collections::BTreeSet<u64>,
+    /// How many occurrences each component has, inactive ones included.
+    counts: std::collections::HashMap<u64, usize>,
+    /// The components the active occurrences place in each component, in document order.
+    children: std::collections::HashMap<u64, Vec<u64>>,
+    /// The name and parent of the first component with each id.
+    comps: std::collections::HashMap<u64, (String, u64)>,
+    /// How many occurrences have each name.
+    names: std::collections::HashMap<String, usize>,
+    /// Per component name, a number below which every `{name}:{k}` is taken.
+    free_from: std::collections::HashMap<String, usize>,
+}
+
+impl OccurrenceBatch {
+    pub fn new(doc: &Document) -> Self {
+        let mut batch = Self {
+            seen_occurrences: 0,
+            seen_components: 0,
+            inactive: doc.inactive_pattern_occurrences(),
+            counts: Default::default(),
+            children: Default::default(),
+            comps: Default::default(),
+            names: Default::default(),
+            free_from: Default::default(),
+        };
+        batch.sync(doc);
+        batch
+    }
+
+    /// Take in the components and occurrences pushed to `doc` since the last call.
+    pub fn sync(&mut self, doc: &Document) {
+        for c in doc.components.get(self.seen_components..).unwrap_or_default() {
+            self.comps.entry(c.id).or_insert_with(|| (c.name.clone(), c.parent));
+        }
+        for o in doc.occurrences.get(self.seen_occurrences..).unwrap_or_default() {
+            #[cfg(test)]
+            VISITED.with(|v| v.set(v.get() + 1));
+            *self.counts.entry(o.component).or_default() += 1;
+            if !self.inactive.contains(&o.id) {
+                self.children.entry(o.parent).or_default().push(o.component);
+            }
+            *self.names.entry(o.name.clone()).or_default() += 1;
+        }
+        (self.seen_occurrences, self.seen_components) = (doc.occurrences.len(), doc.components.len());
+    }
+
+    /// An occurrence taken in (see [`Self::sync`]) was renamed from `from` to `to`.
+    pub fn rename(&mut self, from: &str, to: &str) {
+        if let Some(n) = self.names.get_mut(from) {
+            *n = n.saturating_sub(1);
+            if *n == 0 {
+                self.names.remove(from);
+                // A number freed below where the search for a free one starts brings it back there.
+                let freed = from.rsplit_once(':').and_then(|(name, k)| decimal(k).map(|k| (name, k)));
+                if let Some((name, k)) = freed
+                    && let Some(f) = self.free_from.get_mut(name)
+                    && (1..*f).contains(&k)
+                {
+                    *f = k;
+                }
+            }
+        }
+        *self.names.entry(to.to_string()).or_default() += 1;
+    }
+
+    /// [`Document::add_occurrence`].
+    pub fn add(&mut self, doc: &mut Document, component: u64, parent: u64, transform: Mat) -> Result<u64> {
+        self.sync(doc);
+        let Some((cname, _)) = self.comps.get(&component).filter(|_| component != 0) else {
+            return Err(DocError::Unknown(format!("component {component}")));
+        };
+        let placed = &self.children;
+        if created_within(parent, component, |x| self.comps.get(&x).map(|c| c.1))
+            || (self.counts.contains_key(&parent) && placed_within(parent, component, move |x| placed.get(&x).into_iter().flatten().copied()))
+        {
+            return Err(DocError::Invalid("a component can't contain itself".into()));
+        }
+        if doc.occurrences.len() >= MAX_OCCURRENCES {
+            return Err(DocError::Invalid("too many occurrences".into()));
+        }
+        if !is_placement(&transform) {
+            return Err(DocError::Invalid("an occurrence's placement must be a rigid motion (no scaling or mirroring) within 1e9 mm".into()));
+        }
+        let id = doc.allocate_model_id()?;
+        let next = self.counts.get(&component).copied().unwrap_or(0) + 1;
+        let from = self.free_from.get(cname).copied().unwrap_or(1);
+        let k = occurrence_number(next, from, |k| self.names.contains_key(&format!("{cname}:{k}")));
+        if k != next {
+            self.free_from.insert(cname.clone(), k + 1);
+        }
+        let name = format!("{cname}:{k}");
+        doc.occurrences.push(crate::Occurrence {
+            id,
+            component,
+            parent,
+            name,
+            transform,
+            base_transform: None,
+            grounded: false,
+            expressed_moves: Vec::new(),
+            bom_type: None,
+        });
+        self.sync(doc);
+        Ok(id)
+    }
+}
+
+#[cfg(test)]
+thread_local!(pub(crate) static VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+
+#[cfg(test)]
+#[path = "occurrence_batch_tests.rs"]
+mod occurrence_batch_tests;
+
 /// The most occurrences a design holds.
-pub(crate) const MAX_OCCURRENCES: usize = 100_000;
+pub const MAX_OCCURRENCES: usize = 100_000;
 
 /// Is `a` inside `b` (or `b` itself), following each component up to the one it was created in?
 /// `parent_of` gives that parent, `None` for an unknown component. The walk stops after 1000
@@ -1619,8 +2053,8 @@ pub fn eval_captured_joint(
         && let Some(joint) = doc.assembly.joints.iter().find(|j| j.id == cj.joint)
     {
         let dofs = joint.kind.dofs();
-        for (i, e) in cj.exprs.iter().enumerate().take(dofs.len()) {
-            let Some(e) = e.as_deref() else { continue };
+        for (i, expr) in out.exprs.iter_mut().enumerate().take(dofs.len()) {
+            let Some(e) = expr.as_deref() else { continue };
             let kind = if joint.kind.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
             let v = crate::eval::val(vals, e, kind)?;
             if !v.is_finite() || v.abs() >= 1e9 {
@@ -1632,6 +2066,15 @@ pub fn eval_captured_joint(
             if let Some(slot) = out.values.get_mut(i) {
                 *slot = v;
             }
+            // Capture Position keeps the typed text on the feature, including literals like
+            // "1 mm". As for joint.create, only a parameter reference drives the live joint.
+            // A literal sets its pose without removing that degree of freedom (#32849).
+            if crate::expr::references(e).is_empty() {
+                *expr = None;
+            }
+        }
+        while out.exprs.last().is_some_and(Option::is_none) {
+            out.exprs.pop();
         }
     }
     if out.values.iter().any(|v| !v.is_finite() || v.abs() >= 1e9) {
@@ -1676,6 +2119,69 @@ impl<'a> WorldNames<'a> {
     /// The world name of the body `source` of `component` placed through `path`.
     pub fn name(&self, source: &str, component: u64, path: &[u64]) -> String {
         placed_name(self, source, component, path)
+    }
+}
+
+/// [`WorldNames`] that a cache can keep beside the design and model it was made from: the same
+/// indexes, holding positions in the design's occurrences and owned body names instead of
+/// references. A cache asked for one placement at a time then indexes the design once, not once
+/// for each placement it is asked for.
+pub struct WorldNameIndex {
+    /// The position of the first occurrence with each id.
+    by_id: std::collections::HashMap<u64, usize>,
+    /// The positions of the occurrences with each name, in document order.
+    by_name: std::collections::HashMap<String, Vec<usize>>,
+    /// The position of each component's first occurrence ([`Document::occurrence_of`]).
+    first_of: std::collections::HashMap<u64, usize>,
+    bodies: std::collections::HashSet<String>,
+    /// Some occurrence or body name has a slash or the fallback key's marker.
+    reserved: bool,
+}
+
+impl WorldNameIndex {
+    pub fn new(doc: &Document, st: &crate::ModelState) -> WorldNameIndex {
+        let mut by_id = std::collections::HashMap::with_capacity(doc.occurrences.len());
+        let mut by_name: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+        let mut first_of = std::collections::HashMap::new();
+        for (i, o) in doc.occurrences.iter().enumerate() {
+            by_id.entry(o.id).or_insert(i);
+            by_name.entry(o.name.clone()).or_default().push(i);
+            first_of.entry(o.component).or_insert(i);
+        }
+        let reserved =
+            doc.occurrences.iter().any(|o| o.name.contains('/') || o.name.contains("@occ[")) || st.bodies.iter().any(|b| b.name.contains("@occ["));
+        let bodies = st.bodies.iter().map(|b| b.name.clone()).collect();
+        WorldNameIndex { by_id, by_name, first_of, bodies, reserved }
+    }
+
+    /// [`WorldNames::name`]: the world name of the body `source` of `component` placed through
+    /// `path`, `doc` being the design this index was made from.
+    pub fn name(&self, doc: &Document, source: &str, component: u64, path: &[u64]) -> String {
+        placed_name(&IndexedNames { index: self, doc }, source, component, path)
+    }
+}
+
+/// A [`WorldNameIndex`] with the design it indexes.
+struct IndexedNames<'a> {
+    index: &'a WorldNameIndex,
+    doc: &'a Document,
+}
+
+impl NameLookup for IndexedNames<'_> {
+    fn occurrence(&self, id: u64) -> Option<&crate::Occurrence> {
+        self.index.by_id.get(&id).and_then(|i| self.doc.occurrences.get(*i))
+    }
+    fn each_named(&self, name: &str, f: &mut dyn FnMut(&crate::Occurrence)) {
+        self.index.by_name.get(name).into_iter().flatten().filter_map(|i| self.doc.occurrences.get(*i)).for_each(f);
+    }
+    fn first_of(&self, component: u64) -> Option<&crate::Occurrence> {
+        self.index.first_of.get(&component).and_then(|i| self.doc.occurrences.get(*i))
+    }
+    fn reserved(&self) -> bool {
+        self.index.reserved
+    }
+    fn has_body(&self, name: &str) -> bool {
+        self.index.bodies.contains(name)
     }
 }
 

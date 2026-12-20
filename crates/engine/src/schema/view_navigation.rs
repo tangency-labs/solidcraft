@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 use std::borrow::Cow;
 
 use super::check::whole;
-use solidcore_record::{Vec2, Vec3};
+use cad_values::{Vec2, Vec3};
 use solidcraft_geom::Vec3Geom;
 
 use super::types::{CameraParam, present};
@@ -215,10 +215,11 @@ pub struct StandardViewParams {
     pub camera: Option<CameraParam>,
 }
 
-/// Look straight at the first selected planar face or plane, centred on the point it was picked
-/// at (a plane: its origin); asked again while already facing it, look from the other side.
-/// Keeps the camera's distance, projection and up axis. Needs a planar face or plane in the
-/// selection. Display only: the design isn't changed and nothing is added to undo.
+/// Look straight at the first selected planar face, plane or profile of a finished sketch, centred
+/// on the point it was picked at (a plane: its origin; a profile: its centroid); asked again while
+/// already facing it, look from the other side. Keeps the camera's distance, projection and up
+/// axis. Needs one of these in the selection. Display only: the design isn't changed and nothing
+/// is added to undo.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct NormalToParams {
@@ -235,6 +236,7 @@ pub struct NormalToParams {
 pub struct CameraReply {
     /// The camera now.
     #[schemars(with = "CameraParam")]
+    #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
     pub camera: solidcraft_viewport::Camera,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -763,6 +765,8 @@ pub enum NavigateAction {
     Counterclockwise,
     /// Turn half a turn about the screen's vertical axis, retaining screen up.
     TurnAround,
+    /// Roll back to zero, keeping where the camera looks.
+    Level,
     /// The isometric view, framed on the whole model.
     Home,
     /// Frame the whole model.
@@ -894,8 +898,8 @@ pub struct NavigateParams {
     #[schemars(schema_with = "point3_schema")]
     pub direction: Option<Vec3>,
     /// A turn without `direction`: left, right, up or down turn the view `degrees`, clockwise and
-    /// counterclockwise roll it a quarter turn, home shows the isometric view framed, fit frames
-    /// the model. Turn Around turns half a turn about screen up.
+    /// counterclockwise roll it a quarter turn, level rolls it back to zero, home shows the
+    /// isometric view framed, fit frames the model. Turn Around turns half a turn about screen up.
     #[serde(default, deserialize_with = "navigate_action", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NavigateAction")]
     pub action: Option<NavigateAction>,
@@ -991,9 +995,11 @@ fn navigate_form(p: &serde_json::Map<String, Value>) -> Result<NavigateParams, s
         }
     } else if p.contains_key("direction") {
         form.direction = navigate_key(p, "direction", navigate_direction)?;
+        form.pivot = navigate_key(p, "pivot", navigate_pivot)?;
     } else {
         form.degrees = navigate_key(p, "degrees", navigate_degrees)?;
         form.action = navigate_key(p, "action", navigate_action)?;
+        form.pivot = navigate_key(p, "pivot", navigate_pivot)?;
     }
     Ok(form)
 }
@@ -1004,6 +1010,7 @@ fn navigate_form(p: &serde_json::Map<String, Value>) -> Result<NavigateParams, s
 pub struct NavigateResult {
     /// The camera now.
     #[schemars(with = "CameraParam")]
+    #[serde(serialize_with = "solidcraft_viewport::serialize_captured")]
     pub camera: solidcraft_viewport::Camera,
     /// Frame the whole model from the new direction.
     pub fit: bool,
@@ -1167,10 +1174,6 @@ pub struct RenderStageResult {
 fn stage_required(schema: &mut Schema) {
     require(schema, "stage");
 }
-
-#[cfg(test)]
-#[path = "view_navigation_tests.rs"]
-mod tests;
 
 /// Select a ground-shadow style, or retain the existing on/off/toggle request.
 #[derive(Debug, Deserialize, JsonSchema)]

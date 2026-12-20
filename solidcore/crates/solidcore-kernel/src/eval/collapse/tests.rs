@@ -527,6 +527,110 @@ fn an_iso_line_piece_within_reach_of_a_point_is_certified() {
     assert!(!iso_within(&plane, at, 1, (0.0, 1.0), centre, 0.45).unwrap());
 }
 
+#[test]
+fn a_whole_spline_boundary_refuses_an_empty_active_span() {
+    let s = EvalSurface::nurbs(
+        [2, 1],
+        [vec![0.0; 6], vec![0.0, 0.0, 1.0, 1.0]],
+        [3, 2],
+        vec![[0.0, 0.0, 0.0, 1.0]; 6],
+    );
+    let result = iso_within(&s, [0.0, 0.0], 0, (0.0, 0.0), Vec3::ZERO, 0.0);
+    assert!(matches!(result, Err(EvalError::Invalid(_))), "{result:?}");
+}
+
+#[test]
+fn a_whole_spline_boundary_uses_only_the_active_span_of_unclamped_knots() {
+    // Restricting this quadratic to [0, 1] gives Bézier x controls [0, 0, 0.75].
+    let s = EvalSurface::nurbs(
+        [2, 1],
+        [
+            vec![-2.0, -1.0, 0.0, 1.0, 2.0, 3.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        ],
+        [3, 2],
+        [0.0, 0.0, 1.5]
+            .into_iter()
+            .map(|x| [x, 0.0, 0.0, 1.0])
+            .chain([[0.0, 1.0, 0.0, 1.0]; 3])
+            .collect(),
+    );
+    assert!(iso_within(&s, [0.0, 0.0], 0, (0.0, 1.0), Vec3::ZERO, 1.0).unwrap());
+}
+
+#[test]
+fn a_whole_spline_boundary_with_nonzero_reach_is_not_certified_at_zero_reach() {
+    // The endpoint is 1e-200 from the centre, though its squared distance rounds to zero.
+    let s = EvalSurface::nurbs(
+        [1, 1],
+        [[0.0, 0.0, 1.0, 1.0]; 2].map(Vec::from),
+        [2, 2],
+        vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [1e-200, 0.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+            [0.0, 1.0, 0.0, 1.0],
+        ],
+    );
+    assert!(!iso_within(&s, [0.0, 0.0], 0, (0.0, 1.0), Vec3::ZERO, 0.0).unwrap());
+}
+
+#[test]
+fn an_iso_line_refuses_nonfinite_knots_outside_the_active_range() {
+    // At v = 0, de Boor can use the remaining knots without reading v's first knot.
+    let s = EvalSurface::nurbs(
+        [2, 2],
+        [
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            vec![f64::NEG_INFINITY, 0.0, 0.0, 1.0, 1.0, 1.0],
+        ],
+        [3, 3],
+        vec![[0.0, 0.0, 0.0, 1.0]; 9],
+    );
+    let result = iso_within(&s, [0.0, 0.0], 0, (0.0, 1.0), Vec3::ZERO, 0.0);
+    assert!(matches!(result, Err(EvalError::Invalid(_))), "{result:?}");
+}
+
+#[test]
+fn an_iso_line_refuses_a_range_with_one_nan_endpoint() {
+    let plane = EvalSurface::Plane {
+        origin: Vec3::ZERO,
+        du: Vec3::new(1.0, 0.0, 0.0),
+        dv: Vec3::new(0.0, 1.0, 0.0),
+    };
+    for range in [(f64::NAN, 0.0), (0.0, f64::NAN)] {
+        let result = iso_within(&plane, [0.0, 0.0], 0, range, Vec3::ZERO, 0.0);
+        assert!(matches!(result, Err(EvalError::Invalid(_))), "{result:?}");
+    }
+}
+
+#[test]
+fn a_whole_spline_boundary_refuses_invalid_knots_in_either_direction() {
+    let clamped = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    for bad in [
+        [0.0, f64::NAN, 0.0, 1.0, 1.0, 1.0],
+        [0.0, 0.0, 0.0, 1.0, 1.0, f64::INFINITY],
+        [0.0, 0.5, 0.0, 1.0, 1.0, 1.0],
+    ] {
+        for knots in [[clamped, bad], [bad, clamped]] {
+            // All control points are at the origin and the active ranges are still [0, 1].
+            // The whole U boundary at v = 0 would pass if only the control row were checked.
+            let s = EvalSurface::nurbs_closed(
+                [2, 2],
+                knots.map(Vec::from),
+                [3, 3],
+                vec![[0.0, 0.0, 0.0, 1.0]; 9],
+                [false; 2],
+            );
+            let result = iso_within(&s, [0.0, 0.0], 0, (0.0, 1.0), Vec3::ZERO, 0.0);
+            assert!(
+                matches!(result, Err(EvalError::Invalid(_))),
+                "{knots:?}: {result:?}"
+            );
+        }
+    }
+}
+
 /// R2-6: knots with an empty span where one is needed are malformed (Invalid), not a point off
 /// the surface; a revolution's axis must be of unit length.
 #[test]

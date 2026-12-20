@@ -24,7 +24,7 @@ use crate::math::det;
 use std::collections::BinaryHeap;
 
 use crate::blend::fillet_section::certificate::{
-    curve_derivs_over, nurbs_partials_over_box, NurbsCurve,
+    curve_derivs_over, nurbs_partials_over_box_about, nurbs_partials_over_box_centred, NurbsCurve,
 };
 use crate::blend::fillet_section::interval::{round_up, Ivl};
 use crate::blend::fillet_section::series::V3;
@@ -145,6 +145,21 @@ pub fn sides_kept_along_chains(
     edges: &[EdgeId],
     leans: &[[(FaceId, f64); 2]],
 ) -> Result<Vec<FaceId>> {
+    sides_kept_along_chains_tied(k, b, edges, leans).map(|(first, _)| first)
+}
+
+/// [`sides_kept_along_chains`], with whether each edge's face was set by a tie: no edge whose
+/// leans differ by more than [`SIDES_LEAN_APART`] set it, through its tangent chain, so the
+/// faces' order did (kept across the faces tied edges share, #25844).
+///
+/// # Errors
+/// As [`sides_kept_along_chains`].
+pub fn sides_kept_along_chains_tied(
+    k: &Kernel,
+    b: &Brep,
+    edges: &[EdgeId],
+    leans: &[[(FaceId, f64); 2]],
+) -> Result<(Vec<FaceId>, Vec<bool>)> {
     if edges.len() != leans.len() {
         return Err(invalid("one pair of leaning faces per edge"));
     }
@@ -165,10 +180,15 @@ pub fn sides_kept_along_chains(
         .filter(apart)
         .chain((0..edges.len()).filter(|i| !apart(i)));
     let mut set = vec![false; edges.len()];
+    let mut from_apart = vec![false; edges.len()];
     for root in roots {
         match set.get_mut(root) {
             Some(s) if !*s => *s = true,
             _ => continue,
+        }
+        let rooted_apart = apart(&root);
+        if let Some(slot) = from_apart.get_mut(root) {
+            *slot = rooted_apart;
         }
         let mut queue = vec![root];
         let mut next = 0;
@@ -199,7 +219,58 @@ pub fn sides_kept_along_chains(
                 if !runs_on(k, b, e, g, at, other)? {
                     continue;
                 }
-                if let (Some(f), Some(s)) = (first.get_mut(j), set.get_mut(j)) {
+                if let (Some(f), Some(s), Some(a)) =
+                    (first.get_mut(j), set.get_mut(j), from_apart.get_mut(j))
+                {
+                    *f = side;
+                    *s = true;
+                    *a = rooted_apart;
+                }
+                queue.push(j);
+            }
+        }
+    }
+    // (#25844) Tied-lean edges not already placed by a leaning tangent chain keep a consistent
+    // side across any face they share (for instance, the two vertical edges on either side of
+    // an extruded lobe or box face, whose edgeuses otherwise orient the shared face oppositely).
+    let mut tied_set = vec![false; edges.len()];
+    for root in 0..edges.len() {
+        if apart(&root) || from_apart.get(root) == Some(&true) || tied_set.get(root) != Some(&false)
+        {
+            continue;
+        }
+        if let Some(s) = tied_set.get_mut(root) {
+            *s = true;
+        }
+        let mut queue = vec![root];
+        let mut next = 0;
+        while let Some(&i) = queue.get(next) {
+            next += 1;
+            let (Some(&[(f0, _), (f1, _)]), Some(&fi)) = (leans.get(i), first.get(i)) else {
+                continue;
+            };
+            let second = if fi == f0 { f1 } else { f0 };
+            for j in 0..edges.len() {
+                if j == i
+                    || apart(&j)
+                    || from_apart.get(j) == Some(&true)
+                    || tied_set.get(j) != Some(&false)
+                {
+                    continue;
+                }
+                let Some(&[(g0, _), (g1, _)]) = leans.get(j) else {
+                    continue;
+                };
+                let side = if g0 == fi || g1 == fi {
+                    fi
+                } else if g0 == second {
+                    g1
+                } else if g1 == second {
+                    g0
+                } else {
+                    continue;
+                };
+                if let (Some(f), Some(s)) = (first.get_mut(j), tied_set.get_mut(j)) {
                     *f = side;
                     *s = true;
                 }
@@ -207,7 +278,8 @@ pub fn sides_kept_along_chains(
             }
         }
     }
-    Ok(first)
+    let tied = from_apart.iter().map(|a| !a).collect();
+    Ok((first, tied))
 }
 
 /// Whether edge `g` (ends `other`) runs on from edge `e` (ends `at`) at a vertex they share,
@@ -339,15 +411,24 @@ impl Side {
             .ok_or_else(|| invalid("a trim curve has no point"))?;
         let (u, v) = (clamped(p.x, self.u), clamped(p.y, self.v));
         let n = if let Some(c) = self.centre {
-            let partials = nurbs_partials_over_box(&self.net, u.lo, u.hi, v.lo, v.hi, 0, 0)?;
-            let s = partials.at(0, 0);
-            V3 {
-                x: s.x - Ivl::from(c.x),
-                y: s.y - Ivl::from(c.y),
-                z: s.z - Ivl::from(c.z),
-            }
+            // `S - c` taken about `c` before the rational quotient avoids coordinate
+            // amplification on a sphere far from the origin.
+            let partials = nurbs_partials_over_box_about(
+                &self.net,
+                u.lo,
+                u.hi,
+                v.lo,
+                v.hi,
+                0,
+                0,
+                [c.x, c.y, c.z],
+            )?;
+            partials.at(0, 0)
         } else {
-            let partials = nurbs_partials_over_box(&self.net, u.lo, u.hi, v.lo, v.hi, 1, 0)?;
+            // Centre each rational piece about its own middle before the quotient so
+            // `S_u` and `S_v` stay narrow far from the origin (#29954).
+            let partials =
+                nurbs_partials_over_box_centred(&self.net, u.lo, u.hi, v.lo, v.hi, 1, 0)?;
             cross(partials.at(1, 0), partials.at(0, 1))
         };
         let s = Ivl::from(self.sign);
@@ -642,6 +723,62 @@ mod tests {
         assert!(sides_kept_along_chains(&k, &b, &[top_front, upright], &[top_leans]).is_err());
     }
 
+    /// (#25844) Vertical edges on either side of the same vertical face both have tied leans
+    /// along +z, yet their blend edge uses orient the shared face oppositely. Keeping tied-lean
+    /// edges consistent across shared faces assigns the shared face to the same side on both
+    /// edges, and assigns opposite faces of a box consistently around all four vertical edges.
+    #[test]
+    fn tied_edges_sharing_a_face_keep_that_face_on_one_side() {
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Vec3::new(-10.0, 0.0, 0.0), 20.0, 10.0, 10.0).unwrap();
+        let near = |b: &Brep, p: Vec3| {
+            b.edge_list()
+                .iter()
+                .copied()
+                .find(|&e| edge_closest_point(&k, b, e, p).unwrap().closest.distance < 1e-12)
+                .unwrap()
+        };
+        let fl = near(&b, Vec3::new(-10.0, 0.0, 5.0));
+        let fr = near(&b, Vec3::new(10.0, 0.0, 5.0));
+        let br = near(&b, Vec3::new(10.0, 10.0, 5.0));
+        let bl = near(&b, Vec3::new(-10.0, 10.0, 5.0));
+        let up = Vec3::new(0.0, 0.0, 1.0);
+
+        let pair = [fl, fr];
+        let pair_leans: Vec<_> = pair
+            .iter()
+            .map(|&e| faces_along(&k, &mut b, e, up).unwrap())
+            .collect();
+        let shared = [pair_leans[0][0].0, pair_leans[0][1].0]
+            .into_iter()
+            .find(|f| *f == pair_leans[1][0].0 || *f == pair_leans[1][1].0)
+            .unwrap();
+        let pair_first = sides_kept_along_chains(&k, &b, &pair, &pair_leans).unwrap();
+        assert_eq!(
+            pair_first[0] == shared,
+            pair_first[1] == shared,
+            "shared front face must get the same chamfer distance on both vertical edges: {pair_first:?}"
+        );
+
+        let all = [fl, fr, br, bl];
+        let all_leans: Vec<_> = all
+            .iter()
+            .map(|&e| faces_along(&k, &mut b, e, up).unwrap())
+            .collect();
+        let all_first = sides_kept_along_chains(&k, &b, &all, &all_leans).unwrap();
+        let back_shared = [all_leans[2][0].0, all_leans[2][1].0]
+            .into_iter()
+            .find(|f| *f == all_leans[3][0].0 || *f == all_leans[3][1].0)
+            .unwrap();
+        assert_eq!(all_first[0] == shared, all_first[1] == shared);
+        assert_eq!(all_first[2] == back_shared, all_first[3] == back_shared);
+        assert_eq!(
+            all_first[0] == shared,
+            all_first[2] == back_shared,
+            "opposite faces of the box must stay symmetric: {all_first:?}"
+        );
+    }
+
     /// The faces of every edge of a box meet square: the wedge at its middle is a right angle.
     #[test]
     fn the_wedge_at_a_box_edge_s_middle_is_a_right_angle() {
@@ -785,6 +922,32 @@ mod tests {
             }
             rims += 1;
             assert!(w.wedge >= right && w.wedge - right < 1e-6, "{e:?}: {w:?}");
+        }
+        assert_eq!(rims, 2);
+    }
+
+    /// #29954: a cylinder standing far from the origin in both X and Y (`(100000, -200000, 50000)`)
+    /// keeps a tight right-angle `widest_wedge_bound` on both rims instead of blowing up to `PI`
+    /// from unshifted rational-quotient interval width.
+    #[test]
+    fn a_cylinder_far_from_origin_in_x_and_y_keeps_a_right_angle_widest_wedge() {
+        let mut k = Kernel::default();
+        let mut b =
+            create_cylinder(&mut k, Vec3::new(100000.0, -200000.0, 50000.0), 20.0, 30.0).unwrap();
+        let right = 0.5 * crate::math::PI;
+        let mut rims = 0;
+        for e in b.edge_list().to_vec() {
+            let Ok(w) = widest_wedge_bound(&k, &mut b, e, 1e-6) else {
+                continue;
+            };
+            if (wedge_at_middle(&k, &mut b, e).unwrap() - right).abs() > 1e-9 {
+                continue;
+            }
+            rims += 1;
+            assert!(
+                w.wedge >= right && w.wedge - right < 1e-5,
+                "{e:?}: widest_wedge_bound blew up: {w:?}"
+            );
         }
         assert_eq!(rims, 2);
     }

@@ -1490,6 +1490,65 @@ impl UnitDiff for Runner {
 mod tests {
     use super::*;
 
+    /// #18488: the `srf_srf` rows that moved when the trace turns the corner on a `C0` knot
+    /// line. Not the row's own query (a curve between two points) but the global
+    /// intersection of its two surfaces at its tolerances, replayed through the tube
+    /// certificate: each crossing curve is one whole component; before the corner turn,
+    /// one component came back in pieces split at the line.
+    #[test]
+    fn knot_corner_rows_are_certified_components() {
+        use solidcore::surface::surface::p2::TsectCurveType;
+        let rows = [
+            ("gen0005", 1),
+            ("gen0029", 1),
+            ("gen0042", 1),
+            ("gen0081", 1),
+            ("gen0097", 1),
+            ("gen0114", 2),
+            ("gen0132", 1),
+            ("gen0154", 1),
+            ("gen0176", 1),
+            ("gen0181", 1),
+            ("gen0222", 2),
+            ("gen0228", 1),
+            ("gen0240", 1),
+            ("gen0258", 1),
+            ("gen0272", 1),
+            ("gen0284", 1),
+        ];
+        for (name, curves) in rows {
+            let case = crate::case::regression_case(&Runner, name);
+            let i: Inputs = case.parse().unwrap();
+            let Query::SrfSrf { s1, s2, tol, ang, .. } = &i.query else {
+                panic!("{name}: not a srf_srf row");
+            };
+            let k = Kernel::default();
+            let a = surf(&k, s1).unwrap().unwrap();
+            let b = surf(&k, s2).unwrap().unwrap();
+            let da = a.natural_uv_domain_with_nurb(&k).unwrap();
+            let db = b.natural_uv_domain_with_nurb(&k).unwrap();
+            let r = a
+                .global_surface_intersect(&k, &da, &b, &db, [true, true], Some(*tol), Some(*ang))
+                .unwrap();
+            let crossing: Vec<[usize; 1]> = (0..r.curves_3d.len())
+                .filter(|&j| r.curve_types[j] == TsectCurveType::Crossing)
+                .map(|j| [j])
+                .collect();
+            assert_eq!(crossing.len(), curves, "{name}: {:?}", r.curve_types);
+            let chains: Vec<&[usize]> = crossing.iter().map(<[usize; 1]>::as_slice).collect();
+            crate::units::intersect_surface_intersector_p5::assert_certified_components(
+                &k,
+                [&a, &b],
+                [&da, &db],
+                &r.curves_3d,
+                [&r.surface1_uv_curves, &r.surface2_uv_curves],
+                &r.curve_types,
+                &chains,
+                &[],
+            );
+        }
+    }
+
     /// HANG-29: `--fuzz 30000` fuzz09135, `RailRail` whose original face has a control
     /// point of `-1e300` (no native result in 60 s). Both sides refuse it.
     #[test]

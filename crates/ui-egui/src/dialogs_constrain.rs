@@ -10,12 +10,13 @@ use crate::dialogs::tool_body::ToolBody;
 use crate::tool_form::{Control, Field};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
-use solidcraft_engine::doc::Document;
 use solidcraft_engine::doc::joints::{self, Constraint, RefShape};
+use solidcraft_engine::doc::{Document, expr};
 
 use crate::SolveApp;
 use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_assembly::{Asm, Hover, SNAPS, SnapKind, SnapPt, between_face_picks, picked_snap, side_pick, snap_in};
+use crate::length_input;
 use crate::selection::{PLANAR_FACES, SelInput, same_item};
 
 #[derive(Clone, Debug, Default)]
@@ -31,6 +32,9 @@ pub struct ConstrainForm {
     mode_inputs: [Option<Vec<SelInput>>; 3],
     /// A mate's or flush's gap, a distance (a length or an expression).
     pub offset: String,
+    /// The Offset a loaded constraint was shown with. While it is unchanged the constraint's own
+    /// value is sent, as the text in the design's unit may round it.
+    loaded_offset: Option<String>,
     /// An angle rule's angle.
     pub angle: String,
     /// Turn the moving part over.
@@ -48,14 +52,98 @@ pub struct ConstrainForm {
     /// How free the moving part is in the saved design, worked out once per design (the line shown
     /// while nothing is previewed): the design it is for, the occurrence, the text, a warning.
     pub saved: Option<(std::sync::Weak<Document>, u64, String, bool)>,
+    /// The last rule applied, offered first when it fits the next picks (Remember command dialog
+    /// values).
+    recalled: Option<Recalled>,
+    /// The rule shown is only the likeliest for the picks (none chosen, loaded or recalled fitted
+    /// them): new picks may still take the recalled rule.
+    fallback: bool,
 }
 
-fn start_form() -> ConstrainForm {
-    ConstrainForm { offset: "0 mm".into(), angle: "90 deg".into(), ..Default::default() }
+/// What a later Constrain reuses of an applied rule (#27345): the rule, and the gap or distance
+/// or the angle it was made with. The picks, the two parts, Flip and Center belong to the rule
+/// just made, so they are never reused.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Recalled {
+    rule: Constraint,
+    offset: Option<RecalledOffset>,
+    angle: Option<String>,
 }
 
-pub fn start(_app: &SolveApp) -> Option<(Asm, Vec<SelInput>)> {
-    Some((Asm::Constrain(Box::new(start_form())), vec![SelInput::new("Reference 1", SNAPS, false), SelInput::new("Reference 2", SNAPS, false)]))
+/// A recalled gap or distance, and what it takes to show it in a design with another unit.
+#[derive(Clone, Debug, PartialEq)]
+struct RecalledOffset {
+    /// As it was typed.
+    text: String,
+    /// The unit of the design it was typed in.
+    unit: String,
+    /// Its length, unless it names a parameter.
+    mm: Option<f64>,
+}
+
+impl RecalledOffset {
+    fn new(doc: &Document, text: &str) -> Self {
+        let mm = expr::references(text).is_empty().then(|| length_input::eval(doc, text, expr::Kind::Length).ok()).flatten();
+        Self { text: text.into(), unit: length_input::unit(doc).into(), mm }
+    }
+
+    /// As typed while the unit is the same, otherwise the same length in the design's unit.
+    fn shown(&self, doc: &Document) -> String {
+        match self.mm {
+            Some(mm) if self.unit != length_input::unit(doc) => length_input::model(doc, mm),
+            _ => self.text.clone(),
+        }
+    }
+}
+
+fn start_form(doc: &Document) -> ConstrainForm {
+    ConstrainForm { offset: length_input::in_design_unit(doc, "0"), angle: "90 deg".into(), ..Default::default() }
+}
+
+/// Whether rule `c` has a gap or a distance (the Offset row).
+fn has_offset(c: Constraint) -> bool {
+    matches!(c, Constraint::Mate | Constraint::Flush | Constraint::Distance | Constraint::Tangent)
+}
+
+/// With Remember command dialog values on, keep the rule `f` applies for the next Constrain, and
+/// return it. A change to a listed rule and the Center mode keep nothing.
+pub(crate) fn remember(app: &mut SolveApp, f: &ConstrainForm, inputs: &[SelInput]) -> Option<Recalled> {
+    if !app.preferences.remember_dialog_values || f.center || editing(f, inputs).is_some() {
+        return None;
+    }
+    let rule = f.rule?;
+    let kept = Recalled {
+        rule,
+        offset: has_offset(rule).then(|| RecalledOffset::new(&app.session.doc, &f.offset)),
+        angle: (rule == Constraint::Angle).then(|| f.angle.clone()),
+    };
+    let form = ConstrainForm { recalled: Some(kept.clone()), ..start_form(&app.session.doc) };
+    crate::dialogs::keep_applied(app, Kind::Assembly(Asm::Constrain(Box::new(form))), Default::default());
+    Some(kept)
+}
+
+/// Before a rule is chosen for new picks, take the recalled one if it fits them; otherwise the
+/// Type row starts on the likeliest rule, as it does with nothing recalled. A rule the Type row
+/// only fell back to gives way when new picks fit the recalled one; a rule chosen in the Type row
+/// stays.
+fn offer_recalled(app: &SolveApp, f: &mut ConstrainForm, fit: &[Constraint]) {
+    if (f.rule.is_some() && !f.fallback) || !app.preferences.remember_dialog_values {
+        return;
+    }
+    let Some(r) = f.recalled.as_ref().filter(|r| fit.contains(&r.rule)) else { return };
+    f.rule = Some(r.rule);
+    f.fallback = false;
+    if let Some(offset) = &r.offset {
+        f.offset = offset.shown(&app.session.doc);
+    }
+    if let Some(angle) = &r.angle {
+        f.angle.clone_from(angle);
+    }
+}
+
+pub fn start(app: &SolveApp) -> Option<(Asm, Vec<SelInput>)> {
+    let f = start_form(&app.session.doc);
+    Some((Asm::Constrain(Box::new(f)), vec![SelInput::new("Reference 1", SNAPS, false), SelInput::new("Reference 2", SNAPS, false)]))
 }
 
 /// The shape of a pick, as the engine sees the joint origin it becomes: a face centre or a datum
@@ -122,8 +210,10 @@ pub fn edit_constraint(app: &SolveApp, id: u64) -> Option<Dialog> {
 /// The two picks and their snaps.
 fn picks(app: &SolveApp, inputs: &[SelInput]) -> Option<[(Sel, SnapPt); 2]> {
     let pick = |i: usize| -> Option<(Sel, SnapPt)> {
-        let sel = inputs.get(i)?.items.first()?.clone();
-        let snap = picked_snap(app, &sel)?;
+        let input = inputs.get(i)?;
+        let sel = input.items.first()?.clone();
+        let from_centre = input.from_face.iter().any(|(x, kind, _)| x == &sel && *kind == solidcraft_engine::snap::SnapKind::Centre);
+        let snap = if from_centre { snap_in(app, input, &sel)? } else { picked_snap(app, &sel)? };
         Some((sel, snap))
     };
     Some([pick(0)?, pick(1)?])
@@ -143,7 +233,12 @@ struct Refs {
 fn refs(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput]) -> Option<Refs> {
     if let Some(id) = editing(f, inputs) {
         let j = app.session.doc.assembly.joints.iter().find(|j| j.id == id)?;
-        return Some(Refs { shapes: [RefShape::of(&j.a.snap), RefShape::of(&j.b.snap)], parts: [j.a.part(), j.b.part()], params: None });
+        let st = app.session.model.state();
+        return Some(Refs {
+            shapes: [RefShape::of_in(&st, &j.a.snap), RefShape::of_in(&st, &j.b.snap)],
+            parts: [j.a.part(), j.b.part()],
+            params: None,
+        });
     }
     let [(_, a), (_, b)] = picks(app, inputs)?;
     Some(Refs { shapes: [shape(&a), shape(&b)], parts: [part_of(&a), part_of(&b)], params: Some([a.param, b.param]) })
@@ -265,10 +360,25 @@ fn switch_inputs(app: &SolveApp, form: &mut ConstrainForm, inputs: &mut Vec<SelI
     sync_inputs(app, form, inputs, active);
 }
 
+/// Constraint `j`'s gap or distance as the Offset row shows it: an expression that names a parameter
+/// as it was typed, a number in the design's unit. A tangent's number is kept as text in mm, as its
+/// joint's own offset adds the radius.
+fn offset_text(doc: &Document, j: &joints::Joint) -> String {
+    let mm = match &j.exprs.offset {
+        None => j.offset,
+        Some(text) => match doc.eval(text, expr::Kind::Length) {
+            Ok(mm) if expr::references(text).is_empty() => mm,
+            _ => return text.clone(),
+        },
+    };
+    length_input::model(doc, mm)
+}
+
 /// Load the stored origins as picks for highlighting; keep the saved references when unchanged.
 fn load(app: &SolveApp, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, active: &mut usize, id: u64) {
     let Some(j) = app.session.doc.assembly.joints.iter().find(|j| j.id == id) else { return };
     f.rule = j.constraint;
+    f.fallback = false;
     f.mode_inputs = Default::default();
     f.center = j.constraint == Some(Constraint::Center);
     f.center_pair = false;
@@ -291,7 +401,8 @@ fn load(app: &SolveApp, f: &mut ConstrainForm, inputs: &mut Vec<SelInput>, activ
         input.from_face.clear();
     }
     *active = 0;
-    f.offset = j.exprs.offset.clone().unwrap_or_else(|| format!("{} mm", crate::dialogs_coupling::trim(j.offset)));
+    f.offset = offset_text(&app.session.doc, j);
+    f.loaded_offset = Some(f.offset.clone());
     f.angle = j.exprs.angle.clone().unwrap_or_else(|| format!("{} deg", crate::dialogs_coupling::trim(j.angle.to_degrees())));
     f.flip = false;
     f.error = None;
@@ -311,9 +422,18 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
     let now = (!f.center).then(|| refs(app, f, inputs)).flatten();
     let fit = now.as_ref().map(|r| Constraint::fitting(r.shapes[0], r.shapes[1])).unwrap_or_default();
     if !fit.is_empty() {
-        let mut pos = f.rule.and_then(|r| fit.iter().position(|c| *c == r)).unwrap_or(0);
+        offer_recalled(app, f, &fit);
+        let kept = f.rule.and_then(|r| fit.iter().position(|c| *c == r));
+        let mut pos = kept.unwrap_or(0);
         let labels: Vec<&str> = fit.iter().map(|c| label(*c)).collect();
         host.show([Field::choice("constrain_type", tr!("constrain.type"), &mut pos, &labels)]);
+        // A rule chosen in the Type row stays; one the row fell back to may give way to the
+        // recalled rule when the picks change.
+        if pos != kept.unwrap_or(0) {
+            f.fallback = false;
+        } else if kept.is_none() {
+            f.fallback = true;
+        }
         f.rule = fit.get(pos).copied();
         match f.rule {
             Some(Constraint::Angle) => enter |= host.show([Field::expr("f_angle", tr!("constrain.angle"), &mut f.angle, "")]),
@@ -324,9 +444,9 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
         }
     }
     let center = f.center;
-    let mut options = vec![Field::toggle("center", "constrain.center", &mut f.center).target("dialog:center_mode")];
+    let mut options = vec![Field::toggle("center", "constrain.center", &mut f.center).target("dialog:center_mode").reveals(&[PART, PART_FACE_1])];
     if center {
-        options.push(Field::toggle("center_pair", "constrain.center_pair", &mut f.center_pair).target("dialog:center_pair"));
+        options.push(Field::toggle("center_pair", "constrain.center_pair", &mut f.center_pair).target("dialog:center_pair").reveals(&[PART_FACE_2]));
     } else if !fit.is_empty() {
         options.push(Field::toggle("flip", "constrain.flip", &mut f.flip));
     }
@@ -346,12 +466,21 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, f: &mut ConstrainForm,
                 let (id, params) = cmds;
                 f.error = app.run(&id, params).err();
                 if f.error.is_none() {
+                    // The next rule in this window starts from the one just applied, as a new
+                    // window would; a change to a listed rule keeps what was recalled before.
+                    let recalled = remember(app, f, inputs).or_else(|| f.recalled.take());
                     for input in inputs.iter_mut() {
                         input.items.clear();
                         input.from_face.clear();
                     }
                     *active = 0;
-                    *f = ConstrainForm { pair: parts.or(f.pair), center: f.center, center_pair: f.center_pair, ..start_form() };
+                    *f = ConstrainForm {
+                        pair: parts.or(f.pair),
+                        center: f.center,
+                        center_pair: f.center_pair,
+                        recalled,
+                        ..start_form(&app.session.doc)
+                    };
                     sync_inputs(app, f, inputs, active);
                 }
             }
@@ -434,6 +563,17 @@ fn command_and_parts(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput]) -> 
     (ordinary_command(app, f, inputs, now), parts)
 }
 
+/// The gap or distance the command gets: the Offset typed, where a bare number is in the design's
+/// unit, or for a loaded constraint whose Offset is as it was shown, the value it has.
+fn offset_value(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput]) -> Value {
+    let doc = &app.session.doc;
+    let unchanged = editing(f, inputs).filter(|_| f.loaded_offset.as_ref() == Some(&f.offset));
+    match unchanged.and_then(|id| doc.assembly.joints.iter().find(|j| j.id == id)) {
+        Some(j) => j.exprs.offset.as_ref().map_or_else(|| json!(j.offset), |text| json!(text)),
+        None => json!(length_input::expression(doc, &f.offset, expr::Kind::Length)),
+    }
+}
+
 fn ordinary_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput], refs: Option<Refs>) -> Result<RuleCommand, String> {
     let r = refs.ok_or_else(|| tr!("constrain.pick_hint").to_string())?;
     // The rule chosen, or the likeliest the picks fit (as the Type row shows before it is drawn).
@@ -455,7 +595,7 @@ fn ordinary_command(app: &SolveApp, f: &ConstrainForm, inputs: &[SelInput], refs
     }
     match rule {
         Constraint::Angle => p["angle"] = json!(f.angle.trim()),
-        Constraint::Mate | Constraint::Flush | Constraint::Distance | Constraint::Tangent => p["offset"] = json!(f.offset.trim()),
+        Constraint::Mate | Constraint::Flush | Constraint::Distance | Constraint::Tangent => p["offset"] = offset_value(app, f, inputs),
         _ => {}
     }
     let id = if editing(f, inputs).is_some() { "assembly.constraint.edit" } else { "assembly.constraint.create" };

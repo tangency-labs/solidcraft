@@ -1,6 +1,6 @@
 //! Proportional transforms use authored logical adjacency and evaluated world points.
 use super::*;
-use solidcraft_kernel::services::form_transform::MAX_WEIGHT_POINTS;
+use solidcraft_kernel::form_maths::MAX_WEIGHT_POINTS;
 use solidcraft_ui_kit::BackingTooltipExt as _;
 use std::collections::BTreeMap;
 
@@ -66,25 +66,23 @@ pub(super) fn weights(
     radius: f64,
     kind: usize,
 ) -> Result<BTreeMap<usize, f64>, String> {
-    use solidcraft_kernel::services::form_transform::WeightError;
-    solidcraft_kernel::services::form_transform::weights(points, faces, seeds, editable, locked, radius, kind).map_err(|error| {
-        message(match error {
-            WeightError::InvalidRadius => "forms.soft.invalid_radius",
-            WeightError::InvalidSource => "forms.soft.invalid_source",
-            WeightError::Limit => "forms.soft.limit",
-        })
+    use solidcraft_kernel::form_maths::WeightError;
+    solidcraft_kernel::form_maths::weights(points, faces, seeds, editable, locked, radius, kind).map_err(|error| match error {
+        WeightError::InvalidRadius => message("forms.soft.invalid_radius"),
+        WeightError::InvalidSource => message("forms.soft.invalid_source"),
+        WeightError::Limit => message("forms.soft.limit"),
+        WeightError::Refused(refused) => refused.to_string(),
     })
 }
 fn capture(app: &SolveApp) -> Result<Targets, String> {
     let form = app.session.forms_prototype.as_ref().ok_or_else(|| message("forms.soft.invalid_source"))?;
-    if form.hierarchy.as_ref().is_some_and(|h| h.has_trim_wall()) {
-        return Err(message("forms.soft.trim_wall"));
-    }
     let radius = controls::number(app, &app.forms_prototype.soft.radius, solidcraft_engine::doc::expr::Kind::Length)
         .ok_or_else(|| message("forms.soft.invalid_radius"))?;
     let editable =
         form.logical.faces.iter().flatten().copied().filter(|&id| form.selectable_control(id) && live_cad::handle_available(app, id)).collect();
-    let locked = form.profile.as_ref().map(|p| p.boundary()).unwrap_or_default();
+    // Frozen points hold like the fixed rim of a Form Surface.
+    let mut locked = form.profile.as_ref().map(|p| p.boundary()).unwrap_or_default();
+    locked.extend(form.frozen.iter().copied());
     let mut influence = weights(
         &form.surface.vertices,
         &form.logical.faces,
@@ -96,27 +94,32 @@ fn capture(app: &SolveApp) -> Result<Targets, String> {
     )?;
     let mut drivers = influence.clone();
     if let Some(symmetry) = &form.symmetry {
-        // Author one target per pair: sending conflicting targets for both partners would
-        // average away the drag normal to the mirror plane in the engine's constraint step.
-        for (&id, &w) in &drivers.clone() {
-            let partner = *symmetry.partners.get(id).ok_or_else(|| message("forms.soft.invalid_source"))?;
-            let peer = drivers.get(&partner).copied().unwrap_or(0.0);
-            let weight = w.max(peer);
-            influence.insert(id, weight);
-            influence.insert(partner, weight);
-            if partner != id {
-                let keep = if w > peer
-                    || (w == peer && app.forms_prototype.selected.contains(&id) && !app.forms_prototype.selected.contains(&partner))
-                {
-                    id
-                } else if peer > w || (w == peer && app.forms_prototype.selected.contains(&partner) && !app.forms_prototype.selected.contains(&id)) {
-                    partner
-                } else {
-                    id.min(partner)
-                };
-                drivers.remove(&if keep == id { partner } else { id });
-                drivers.insert(keep, weight);
+        // Author one target per group of copies: sending conflicting targets for several of them
+        // would average away part of the drag in the engine's constraint step.
+        let selected = &app.forms_prototype.selected;
+        for &id in drivers.clone().keys() {
+            let orbit = symmetry.orbit(id).map_err(|_| message("forms.soft.invalid_source"))?;
+            let weight = |v: &usize| drivers.get(v).copied().unwrap_or(0.0);
+            let strongest = orbit.iter().map(weight).fold(0.0, f64::max);
+            let keep = orbit
+                .iter()
+                .copied()
+                .filter(|v| drivers.contains_key(v))
+                .max_by(|a, b| weight(a).total_cmp(&weight(b)).then(selected.contains(a).cmp(&selected.contains(b))).then(b.cmp(a)))
+                .unwrap_or(id);
+            for v in orbit {
+                influence.insert(v, strongest);
+                drivers.remove(&v);
             }
+            drivers.insert(keep, strongest);
+        }
+    }
+    if form.hierarchy.as_ref().is_some_and(|h| h.has_trim_wall()) {
+        // The two rim handles follow the authored skin with one shared translation.
+        // Never send them independent weighted targets or silently drop them.
+        let rim_start = form.cage.points.len();
+        if app.forms_prototype.selected.range(rim_start..).next().is_some() || influence.range(rim_start..).next().is_some() {
+            return Err(message("forms.soft.trim_wall"));
         }
     }
     if influence.len() > MAX_TARGETS {

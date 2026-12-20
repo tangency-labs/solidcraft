@@ -99,12 +99,32 @@ temporary origin shift (`merge/p1.rs`, `temporary_brep_transform`) that it undoe
 | 5 merge | copy B's kept faces into A, delete the dropped ones, set each region solid or void, find the infinite region, remove redundant edges and vertices | `make_other_faces`, `delete_faces`, `result_solid`, `boolean_post_process` (`merge/p4.rs`, `merge/p1.rs`) | kernel |
 | contract | faces left, and solid operands give a closed, outward solid (touching along edges or at vertices allowed) | `finish` (`solidcore-ops/src/body.rs`), `boolean` (`solidcore-ops/src/boolean.rs`) | ops |
 
+**Operands that touch themselves.** Before step 1, each operand that touches itself along a line
+has the copies of that line glued into one edge of four faces, the form the merge handles
+(`glue_self_touching_edges`, `boolean/api_brep.rs`; WR-754). The record format writes such a line
+as one copy per face pair, and a solid whose two shells touch along it with vertices of each
+shell's own at its ends; those end vertices are glued first, only where two copies need them
+(every two vertices one glue joins within both their tolerances, the copies' curves proved within
+the body's tolerance). The end-vertex glues are all or nothing: when the copies they were for are
+not all glued into one edge, the operand goes back to its state before them, and only the copies
+that already shared both vertices are glued. Left as copies, the other operand's edge along the
+line is related to one copy only, the face sets flood across the other, and a union filling a
+notch beside the line lost a solid to the outside (refused by the leak check of §8).
+
 **The region of a copied face.** `make_faceuse` builds a face only in a region that every edge
 it already shares with A borders. In a difference, where the region found for an unmated face of B
 is none of those (`region_cannot_take_face`, `merge/p1.rs`), it was read wrong at a single edge,
 and the face's region is looked for again among the shared ones
-(`find_brep_region_of_other_face_with_void`). A union and an intersection leave that failure to
-the radial-sector recovery in `solidcore-ops`.
+(`find_brep_region_of_other_face_with_void`, checking clear-angle mated edges at the edge before
+stepping off near-tangent ones). When the region found is shared by every mated edge but lies on
+the wrong void/solid side of the operation, `recheck_wrong_void_region` (`merge/p1.rs`) checks
+clear-angle mated edges and, if all mated edges are near-tangent, an unmated edge midpoint or an
+internal point of the face before switching to a shared region on the kept side — leaving genuine
+void-space partition faces in void. A union and an intersection leave that failure to
+the radial-sector recovery in `solidcore-ops`; there, `boolean` and each pair of `union_all` not
+proved apart unite with that lookup from the start (`boolean_union_constrained`). The lookup only
+prefers such a region: with none, the face keeps the region read at one edge. The one-by-one
+retry of `union_copies` still starts with the plain union.
 
 Between steps 2 and 3, `mark_common` (`merge/p4.rs`) closes intersection loops that end at a common
 vertex used by one common edge (`close_intersection_loop`) and, with more than one such vertex,
@@ -179,6 +199,34 @@ reads its void flag.
 
 A sector whose faces coincide is the coincident case of §5.
 
+**Two edges at one place.** An operand can hold two edges between the same two vertices, each with
+faces of its own, proved within the sum of their tolerances (`edges_beside`, `merge/p4.rs`): where
+it thins to a knife within the tolerance, or where it touches itself along edges never glued into
+one. Two edges of one face are the sides of a sliver of it and do not count. A loft that comes down
+tangent to an insert's floor meets the round of a bin's pocket corner along the edge of the insert's
+bottom and along the edge of its top, 1.66e-5 apart against 2e-5. The relation step mates the other
+operand's edge with one of them only (`mate_stands_beside`), so the radial sector read at that
+common edge holds the faces of one edge and misses those of the other: the sector of the knife's
+bottom faces put the bin's wall, which rises above the knife, in the insert's material. In a union,
+difference or intersection that radial sector classifies no face; the face is classified at another
+of its common edges, or by a point (§4.3), and stays unclassified where every point it tries is on
+the boundary. The coincident-face case of §5 at such an edge is unchanged. The edge left unmated
+lies on the other operand's boundary too, so it stops the flood as a common edge does
+(`mark_edges_beside_common`): the flood from the insert's bottom inside the bin's corner otherwise
+went on across it to the insert's top and side, outside the bin, and the union deleted them. Last,
+before the other operand's faces are copied, the faces kept on the two sides of such a place are
+joined on one edge (`remate_edges_beside`): where none of the mate's faces is copied and the edge
+beside the mate has a face that is, the common edge is mated with that edge instead; where the
+common edge keeps no face of its own operand and an edge beside it does, the mate is mated with that
+edge. A pair is mated only when `coincidence_bound` proves it within the sum of the two edges'
+tolerances, the bound by which two edges of one operand stand at one place, and the edge the copied
+faces take then covers that bound and the other edge's tolerance
+([validity-and-tolerances.md](validity-and-tolerances.md) §8). Left as it was, the insert's top was
+copied onto an edge of its own beside the bin's floor arc, where the bin's wall stayed, each edge
+with one face, and the solid leaked out through the slit between them.
+
+![A section across the bin's floor arc at its rounded pocket corner. The bin lies below its floor and beyond its corner wall; the insert sits on the floor, its top coming down to the floor past the wall in a knife. At the wall the bin's edge E43 (floor | wall) and the insert's bottom edge E42 meet at one point; the insert's top edge E45 lies just above it, 1.66e-5 from E42 against 2e-5, drawn enlarged. Before, E43 was mated with E42 only; now E45 stops the flood, the sector at E42 classifies no face, and E43 is mated with E45 before the copy.](booleans/edges-at-one-place.svg)
+
 ### 4.3 Away from the edges: a ray
 
 `classify_remaining` (`merge/p4.rs`) takes a point on an edge of the face (at 0.45678 of each edge's
@@ -194,7 +242,11 @@ interval in turn for A's faces, 0.456789 for B's) and classifies it against the 
   against the body's cache trees (`SolverOperation::Rayfire`), takes the closest hit and, among hits
   at the same distance, the one of lowest dimension (a vertex before an edge before a face), and
   classifies the start point by stepping back from the hit along the ray (`local_curve_sector`). A hit
-  closer than `EFF_ZERO (1 + max |start|)` fails that ray, and the next direction is tried.
+  closer than `EFF_ZERO (1 + max |start|)` fails that ray, and the next direction is tried. So does a
+  ray that grazes the curved edge it hits (`ray_grazes_edge`), and one that reaches the edge it hits
+  in the surface of one of the edge's faces (`QueryFailure::RayAlongFace`): stepping back from the
+  hit then runs on the boundary between two of the edge's sectors, and the edge's sectoring without
+  the force finds that face coincident instead of taking a side by rounding.
 
 **What reads S.** The hits are roots on the surfaces themselves: a procedural blend is evaluated as
 its net only for the solve's rough guess, and the local solve meets its tolerance on S
@@ -234,13 +286,16 @@ the orientation of the sector's face use does. One case differs from upstream. A
 the sheet (an edge of B lying in a face or on an edge of A) the one sector is the whole turn round
 the edge, from one side of the sheet to the other: the faces of A on both sides are found in it,
 and read from its face use both got one class, so neither part of a body cut through was closed.
-There the side is the one the face of A leaves the edge on, from the binormals at the edge
-(`edge::lamina_side_at_edge`, `topology/edge.rs`), for a flood set that holds A's faces on one side
-of the edge only (`on_one_side`, `merge/p4.rs`). Two cases have no side of the sheet to read and
-keep upstream's reading, so their results are what they were: a face leaving the edge within 10° of
-the sheet (lying back on it, or running on in its plane past the edge), and a flood set that holds
-A's faces on both sides of the edge, where the sheet touches A and parts nothing. A reading that
-fails at every point of the edge fails the slice.
+At such an edge, classify B in A's material sector (`lamina_side_classify_at_edge`,
+`query/edge.rs`). When B enters the material, each side of B borders one wall of A. The wall's
+edge use facing the material runs opposite to the edge use on that side of B, as radial partners
+do. This also decides a cut from a concave edge that leaves more than half a turn of material
+on one side. Both walls can then point into the same half-space of B's tangent plane.
+
+Without a material sector that B divides, read the half-space the face of A leaves into, as
+before. A face within 10° of B's plane gives no half-space reading. A flood set that reaches
+both walls can mean a touch from outside (`on_one_side`, `merge/p4.rs`). In either case keep
+the original sector's reading. A reading that fails at every point of the edge fails the slice.
 
 ## 5. Coincident and near-coincident faces
 
@@ -344,6 +399,20 @@ intersection tolerance of its line (`CurveClassification::classify_edge_interval
 run is coincident, not "maybe": upstream's `AreCoincidentMaybe` would remove it as mislabelled when
 it is short beside its edge, and the two edges were then never made one.
 
+**A face on the surface of the other body's face.** A tool face T that lies on the surface of
+a face B of the other body (a hole recut coaxially at the bore's own radius) meets B in a
+coincident pair, which copies B's edges onto T, and meets each neighbour F of B across an edge E
+along E itself, since T and B are one surface. The surface/surface curve of F and T then runs
+along E a few microns off it wherever E stands off the surface by its tolerance, and made a
+second edge on T beside E's copy, both related to E ("another entity is already related").
+Such a run is dropped from the pair (F, T) before any edge or vertex definition is made of it
+when B and T are proved one surface from their definitions over E's box
+(`Surface::same_analytic_surface`, coaxial cones and cylinders of equal radius, equal spheres and
+tori), the coincident pair (B, T) has a curve that is E whole on B, and every end of the run on
+an edge or vertex of T is also an end the coincident pair places there
+(`topology_intersector/coincident_copy_run.rs`, `drop_runs_along_coincident_copies`; test
+`boolean_api.rs` `a_bore_recut_coaxially_at_its_own_radius_keeps_the_block`).
+
 **One point per proto vertex.** Each body classifies a curve end within its own band, so a point
 1.4e-5 from a vertex of each body classifies onto both even when the two vertices are 2.8e-5 apart,
 beyond the 2e-5 they may differ by. `find_or_create_proto_vertex_pcs` (`proto_topology/p3.rs`)
@@ -382,6 +451,27 @@ two (an edge of tolerance 7.6e-3 running 4.5e-3 off a face: two curve ends 0.019
 their distances from the face 4e-5 apart). With two vertices for one crossing the intersection
 loop stayed open between them.
 
+**A spur on an edge in a face.** A tube's hole rim, read at a STEP file's tolerance of 0.01, runs
+within that of an M4 thread's flank over about 80° of the hole, up to 0.0095 below the flank's curve
+across the hole's wall. That curve is classified on the rim where the gap is within the rim's
+tolerance (-13° to -54° about the hole) and off the wall beyond it: the piece on the rim ends at
+-54°, where no other curve does, while the loop runs through its other end on the flank's curve
+across the tube's outside, which meets the rim at -15° and -82° only. Imprinted, it left the loop
+open. A proto edge on an edge of one body and in a face of the other, one end of which no other
+proto edge reaches while an even number of others (at least two) run through the other, is taken for
+such a spur and deleted after `ResolveOverlappingProtoEdges` (`drop_loose_edge_in_face_pieces`,
+`proto_topology/p3.rs`), where both bodies are closed and manifold. Another body's curves may end on
+its open boundary, where such a piece is the loop's own end, so there it stays (the shell an offset
+rounds an inset with). A piece with both ends loose (two bodies touching along a line) or one
+that continues a chain stays too: the merge may close the loop with it. So does a piece coincident
+with a face, the copy of an edge a coincident pair places whole on the other body's face of the same
+surface (a bore recut coaxially at its own radius, above). And so does a piece whose loose end is on
+a vertex of its edge or on the boundary of its face: the edge or the face ends there, so the piece is
+a whole line the bodies touch along, not a curve that left the edge, which ends inside both (the rig
+case `booleans/3665-join-extrude-column-on-floor-and-curved-walls`: the seam of a channel's inner
+wall lies on the line where a column standing in the channel is tangent to the wall, and the
+column's top circle touches the seam in one point, where the piece ends).
+
 **A curve end on the face's boundary.** An interval of a curve inside a face used to take an end
 the boundary intersections left unclassified for a point inside the face
 (`ClassifyFaceInterval`). Such an end is now classified by the face's trims first
@@ -392,6 +482,10 @@ there; where that edge's 3D curve lies farther from the surface than its toleran
 inside the face, became a vertex short of the edge with the loop open beside it.
 
 **A curve that runs along an edge without crossing it.** An interval between two points on a face's boundary edge that runs within the band of that edge is on the edge, not inside the face (WR-305). A curved interval runs along the edge when its ends are farther apart than the band and the whole curve over it and the edge piece between its ends' drops are proved within the band of each other on enclosures, the pair halved where the bound is too coarse (`curve_runs_along`); on a closed edge the pair may run through the edge's seam, and a piece whose ends are one point runs along it only all the way round. A curved interval with an end in the ball of one of the edge's vertices, past the band but certified within that vertex's tolerance as a whole (typically a round's arc leaving a straight edge tangentially at its end), raises the edge's tolerance to its certified distance (cascading to the edge's vertices) and is then on the edge (`EdgeToleranceRaise`). The fork read the interval's midpoint alone, which also took a curve bowing far out of the band between its ends, and a piece about as short as the band that crosses the edge (a sphere clipping a box corner by about the tolerance, whose arc on a side face cuts across the corner: taken as on the edge, the union failed to relate the operands' entities). An end the edge intersections find no crossing for (an arc 1.4e-11 from another arc, ending 2.8e-5 short of that arc's corner) used to stay unclassified, so the interval was imprinted as a second edge beside the first; now such an end counts as on the edge when it lies within the band of it and clear of its vertices, the curve is tangent to the edge (within the angle tolerance) at both ends of the interval, and the whole curve over the interval is proved within the band of the edge on control points: the curve piece's control points against the chord of its ends, those ends against the edge piece's ends, and the edge piece's control points against its own chord, rounding counted (`piece_within_band`); the end is then classified to the edge with its parameter on it (`CurveClassification::classify_edge_interval`, `intersect/curve_class/p3.rs`). Without the tangency (a curve that crosses the edge at the interval's classified end and stops a hair past it, whose short piece lies within the band whatever its angle) or the proof (another curve kind, or a curve that bows out of the band between its ends) the end stays unclassified. An interval whose ends both classify onto the edge is decided by the run test alone (a straight piece along a straight edge by its ends, a curved one by `curve_runs_along`).
+
+**An edge that weaves about a face of the other operand.** A spline edge that should lie on a face of the other operand, and strays from it by the error of its own construction (a bead swept along a fitted helix on a cylinder: 8e-3 either way, against a body tolerance of 2e-5), crosses that face several times, and the face cuts a sliver off the edge's own faces between each two crossings. Those curves leave the edge and come back to it tangentially, farther from it than the band, so the run test above leaves them inside the face; imprinted, the slivers' sides run within tolerance of the edge and the result is refused ("Face has Coincident Edges") or the merge fails. After every pair is classified, `merge_runs_beside_edges` (`boolean/topology_intersector/edge_along_face.rs`) decides once per open B-spline edge, over the curves of all the other operand's faces in the edge's faces: when every piece that grazes the edge comes from a face on an analytic surface, is proved within one distance of the edge under 500 body tolerances (on enclosures) and runs parallel to it at both its ends, and at least one of those pieces has both its ends on the edge (it leaves the edge and returns: a weave, not a curve arriving at the edge), the edge's tolerance is raised to that distance and the pieces are classified as on the edge. When one grazing piece is not (it is farther off, turns into the face, or is cut by a fitted face, against which neither is the exact one), nothing changes for that edge. An edge on a line or a conic is never raised this way. The module's docs give the argument and what it does not cover; `a_bead_whose_edges_weave_about_a_cylinder_joins_to_it` (`solidcore-ops/tests/boolean.rs`) is the case.
+
+**A tangent touch that reaches the curve's end.** Where a curve touches a boundary edge tangentially, the distance between the two grows with the square of the distance from the touch, so the curve lies within the band of the edge over a stretch much longer than the band, and the point the intersector reports is some point of that stretch (an intersection curve arriving at a face's spline outline tangent to it: reported 2.4e-9 from the edge, 2.6e-4 before the curve's end on it). When the curve also ends on the edge within that stretch, the classification had two points on the edge for one touch, and the piece between them, within the band whatever it is, was taken for a run along the edge: the edge was split at both, and the imprint left a face with no area between them (the cut for a round on a cone's flat: an invalid body at one radius, refused at another, right at a third where the intersector happened to report the end). Now a point solution at which the two curves are tangent (upstream's tangency angle, five times the angle tolerance) is moved to an end of the classified interval when the piece of the curve from it to that end is proved within the band of the edge (`piece_within_band`) and so is the piece of the same parameter length on its other side. A run along the edge starts where the curve comes into the band, so the piece before a point of it is outside the band once it is as long as the run; a touch has the band on both sides. Two curves of nearly one curvature (two arcs whose axes lie 8.4e-5 apart) stay within the band of each other over a long stretch, any piece of which is a run: the stretch is a touch only when the curve is out of the band a twentieth of the classified interval before the solution, the size below which upstream takes a run for a tangent touch. Two curves that cross at a small angle meet at the solution itself: it is on the edge, where a point of a touch is off it by half its angle to the edge times its way to the touch, so a solution nearer the edge than an eighth of that product stays. An end at a vertex of the edge is that vertex's: only an end inside the edge, clear of both its vertices by the tolerance and the vertex's own tolerance together, takes the solution. A solution within the band's length of the end is that end already and stays (`snap_tangent_touch_to_end`, `intersect/curve_class/p3.rs`).
 
 **One image for each vertex.** Where two faces of one operand that are not adjacent come within the
 tolerance of each other, as the two faces of a wedge do near its knife edge, the operand is thinner
@@ -621,6 +715,29 @@ its arcs, which reaches the corner: one point, the box and the sphere meeting th
 along a slab's edge at 5° and a rod/round curve across it at 40° end 9.3e-5 apart at 1e-5: one
 point (1e-5 / sin 5° = 1.1e-4). The two crossings of the sphere's circles by the box edge, 1.5e-4
 apart, are crossed at sines of 0.26 and more: 3.9e-5 each, two points.
+
+Two points stay two before there are proto vertices, too. A face pair's interval whose ends are two
+points (farther apart than any of their tolerances reaches, `interval_ends_are_two_points`,
+`intersect/curve_class/p3.rs`) is a curve of its own even when it is shorter than the intersector's
+tolerance, when it lies inside both objects. An end piece of that kind that is not kept (outside an
+object) is cut off at the end of an open curve instead of moving the curve's end to its far side. A
+boundary one object finds two points from the other's interval end, inside that interval, with its
+own piece between them inside it, stays a boundary of its own instead of being snapped onto that
+end, when the interval's middle has the end's class (`homogenize_boundaries`, `p6.rs`). When a face
+splits, a definition within the splitting edge's tolerance is on neither child's interior; it
+follows the new child when each of its ends has an imprinted vertex there and one of them only there
+(`final_vertices_child`, `proto_topology/p2.rs`). A plane on the flat top of a faceted body whose
+corner vertex lies 1.4e-5 below it crosses the two thin wall triangles at that corner in pieces 7e-7
+long: each piece's ends are 7e-7 apart with tolerances of 5e-7, two points. Dropped as shorter than
+the 1e-6 tolerance, they left the cut's loop open (`solidcore-ops` `split/tests.rs`,
+`a_faceted_body_cut_on_its_flat_top_splits`). Ends exactly their reach apart are one point: they
+must lie past it by a thousandth of it (#32502). Where a block's top corner lies g inside two walls of
+a box, the line its top plane crosses a wall in has an end piece g long, from the wall's corner edge
+to the corner's foot, and that end lies g from the corner: one length read twice, which rounding
+called two points at some corners and poses and one at others, and a union at g 1.9e-5 was refused
+(`a_drafted_block_less_a_box_whose_walls_its_top_stops_a_hair_inside`). Far from the origin the two
+readings differ by the rounding of the boolean's move near the origin (2.8e-11 at 1e5), which the
+margin covers.
 
 For a chart vertex on a smooth closed material edge, overlapping crossing regions can
 reach the old rim even when the new intersection lies on a different face. During lookup
@@ -929,7 +1046,57 @@ What the port does today:
   line the walls touch along (solidcore's `make_cylinder`; SolidCraft's seam lies 0.6131 rad
   off it) still fails in the intersection before the strips are classified for most of the
   band (status 1001, or a body the check fails), as it did before #24065; and the strips of
-  cones, and of one cylinder inside another, are not merged.
+  cones, and of one cylinder inside another, are not merged, except the bands all round of a
+  ball centred on a cone's or a cylinder's axis.
+  Such a ball (#29896, `band_witness`) whose radius R is a hair δ more than its centre's
+  distance from the wall crosses the wall in two circles about the axis, and the two bands
+  between them took no class in the same way; up to 2.5e-5 past touching the cut and the union
+  were not a closed solid, or the merge put a face in the wrong sector. Where a face of each
+  operand has just the same two whole circles and at most a seam for edges, each is all of its
+  surface between them, and in a plane through the axis the one is a chord c and the other the
+  arc over it, at most the sagitta R − √(R² − c²/4) = δ apart. The circles must be the same and
+  on both surfaces to half of δ (two rims a hair apart are not). Within twice the intersection
+  tolerance each band takes the class of the point a hundred intersection tolerances off its
+  middle, away from the other band. There is no lower bound: the circles are imprinted below the
+  contact tolerance too.
+  Two planes crossing at a small angle θ leave the same kind of strip where one stops a hair
+  inside the other (#32349, `plane_strip_witness`): a block's side drafted until its top edge
+  stops g inside a box's wall crosses the wall g / sin θ below that edge, and between the
+  crossing and the edge the side lies within g of the wall, the wall within g of the side. The
+  edge lies on the wall by the summed tolerances and is imprinted there, so each strip has
+  both its long edges on the other operand's boundary, and the radial sector at either,
+  stepped off within the tolerance, reads past the strip to where the planes have crossed:
+  for every g from 5e-6 to the intersection tolerance both strips were kept, four faces met
+  at the crossing line, and the merge refused (the wrong sector, or no face use of the other
+  operand). The distance to a plane is affine, so a plane face with line edges lies between
+  its vertices' distances from the other plane; a face is such a strip where every vertex lies
+  within the intersection tolerance of a plane face of the other operand that its plane
+  crosses, all on one side past the rounding (none on the other past the contact tolerance),
+  one of its edges lies on that plane to the contact tolerance (the crossing), and every
+  vertex's foot falls within that face's box. The two strips lie on opposite sides of each
+  other's planes, unlike two cylinders' strips, which each lie inside the other: each takes
+  the class of the point a hundred intersection tolerances off a point of the strip on its own
+  side. That point is the crossing's middle stepped across it, in the strip's plane, half the
+  way to the nearest other edge of the strip that line meets, and it must classify into the
+  strip and its foot into the other face, against their loops, or the strip is left to the
+  radial sector: the vertices' mean is not enough, since a U-shaped strip's lies in its notch
+  (a notch out of the top of the box's wall leaves both strips U-shaped, and at the mean, over
+  the notch, the side's strip was taken for outside the box: for every g from 1e-5 the cut was
+  no solid, the union refused, the intersection empty;
+  `a_drafted_block_less_a_notched_box_whose_strip_is_u_shaped`). A
+  cut then drops both and ends the walls at the crossing line, a union keeps the wall's strip
+  and an intersection the side's. Two parallel planes within the tolerance are the coincident
+  case of §5, not a strip, and so are two whose gap changes by no more than the intersection
+  tolerance across both faces' box, the sine of their angle times its diagonal: they part nowhere
+  either face reaches (a ring's and a tube's rib sides drawn at one angle from rounded points,
+  1.3e-7 rad apart over 80 mm, taken for strips, lost the ring's rib side from the union;
+  `a_rounded_tube_rib_root_joins_a_ring_with_the_same_ribs`). The two faces must also bound
+  their bodies on the same side (outward normals within a quarter turn), so that each body runs
+  on into the other past the strip, as
+  the block's top runs into the box: two faces facing each other across such a strip are two
+  bodies touching along a sliver within the tolerance (two cubes, one turned a few degrees,
+  `wr_619_imprint_skips_collapsed_definition`), whose overlap is under the tolerance
+  everywhere, and stay the contact of §5's near-coincident strips.
   Two more sites read the same contact where a surface intersection meets such a lens. The
   surface intersection of a curved face with a wall standing on the other face's flat (a
   ball cut flat, or a half torus, under a boss a hair past its rim) finds the lens where it
@@ -969,6 +1136,19 @@ What the port does today:
   (`solidcore-ops` `boolean.rs`, `parallel_holes_a_hair_less_than_tangent_cut_as_touching`).
   Parallel cones overlapping past the tolerance (drill points) are still met by the marching
   intersection, and so are coplanar faces bounded by such circles.
+  Two cylinders whose axes cross and whose walls overlap past touching by no more than the
+  contact tolerance, where both bound faces, touch at one point (`crossed_walls_in_contact`,
+  `surface/cone/p3.rs`): on the common perpendicular of the axes, the walls are nearest there,
+  and the point is taken midway between them, which must lie within that tolerance of both
+  walls and on both faces' domains; elsewhere they cross nowhere. A hole along a pocket wall
+  that ends in an exact round, the round's start a hair inside the hole's wall, had the
+  marching intersection trace a loop about ten micrometres long across the round, which the
+  wall's line of contact with the hole did not meet, and the merge put a face in the wrong
+  sector (`kernel-solidcore` `tests.rs`,
+  `a_hole_along_a_pocket_wall_leaning_a_hair_into_it_at_an_exact_round_cuts`, and
+  `solidcore-ops` `boolean.rs`,
+  `a_hole_whose_wall_dips_a_hair_into_a_crossing_hole_cuts_as_touching`). Walls overlapping
+  past the tolerance are still met by the marching intersection.
 - **A contact at the tolerance.** Each site decides the contact from its own copy of the two
   curves (an edge's circle, a face pair's intersection curve, an osculating circle), the same
   curves by different constructions, a few roundings of their coordinates apart. A boss placed
@@ -1034,6 +1214,18 @@ What the port does today:
   them had no vertex to end on (a plate cut by notches whose entry arcs are tangent to its
   side). The touch is taken only along an end that the requested part of the wall holds and
   where its line meets the plane's own patch; else the crossing stays.
+  A plane that leans a hair off a cylinder's axis direction, past the parallel test's angle
+  (3.6e-8 rad), is read as a cone's generator is: where a face's wall and the plane meet and
+  both ends of the wall's generator under the normal lie within the zone tolerance of the
+  plane (by `within_contact_tol`), the plane touches the wall along that generator. The
+  plane's distance is affine along the generator, so the whole of it lies within that
+  tolerance. The exact section is an ellipse of major radius r / θ (1.5e7 mm at r = 7.55 and
+  θ = 5e-7): trimmed to the face, a hairpin round the generator whose tip has a radius of
+  curvature θ r, a few millionths of a millimetre, about a sliver no deeper than the
+  tolerance, which the check refused as a cusp (a hole whose side runs along a pocket wall
+  drawn 1e-6 off parallel, `solidcore-ops` `boolean.rs`,
+  `a_cylinder_cut_along_a_pocket_wall_leaning_a_hair_into_it_at_a_fillet_is_valid`). Bare
+  surfaces keep the ellipse.
 - **A cusp swept onto a face.** A profile whose arc runs tangentially into its line at a
   corner (a cusp) has two edges there that stay within the tolerance of each other for
   `√(2rτ)` past the corner, about 0.02 mm at r = 30, and swept, two faces as close.
@@ -1043,7 +1235,7 @@ What the port does today:
   them 3e-5 to 2.5e-4 from the cusp, within the tolerance of both of the tool's edges, and
   a vertex there split one edge while the intersection ran along the other (the imprint
   failed with no vertex at an edge definition's end, or the merge with a vertex that is no
-  end of its edge; #15049). Five sites now read each such contact as one touch:
+  end of its edge; #15049). Six sites now read each such contact as one touch:
   - Two surfaces of revolution about one axis meet in one circle per meeting of their
     generators in a plane through the axis (`intersect_revolved_into`,
     `surface/surf_of_revolution/p3.rs`). Where both are faces' surfaces the generators are
@@ -1085,6 +1277,16 @@ What the port does today:
     whole stretch between them, by enclosure and not by sampling: the line's distance is
     convex, so its two ends bound it, and the circle's out-of-plane and radial deviations
     along the stretch are bounded in outward-rounded intervals (`stretch_within_circle`).
+  - In a coincident face pair a face's own edge is classified on its own face against the
+    neighbour edge it shares the cusp's vertex with, and the curve/curve solve reports the
+    stretch where the two lie within the tolerance of each other as a range that ends at
+    the vertex and as single points farther out (0.085 mm before the vertex, the edges
+    1.3e-5 apart, on the outline of the material a G2 round of 5.5 adds beside its contact
+    arc; #15417). Such a point split both edges, and the tip of the cusp became a face
+    between two coincident edges. A solution whose stretches of the two edges, from it to
+    the vertex, are proved within the tolerance of each other (`coincidence_bound`, at the
+    tolerance the solution was found at) is the contact the edges have at the vertex
+    (`contact_at_shared_vertex`, `intersect/curve_class/shared_vertex_run.rs`).
 
   Bare surfaces and curves keep upstream's zero contact.
 
@@ -1103,7 +1305,11 @@ an edge is still on S, so a trimmed face keeps its definition.
 
 **What keeps it.** A face split by an imprinted edge gets a copy of its surface from
 `Surface::copy_and_add_analytics` (`topology/brep/p9.rs`, `make_edge_in_face_with_vu_with_curve_identity`), and a face
-copied from B into A does too (`merge/p2.rs`, `make_faceuse`). That copy carries the definition
+copied from B into A does too (`merge/p2.rs`, `make_faceuse`). For a B-spline without a procedural
+definition, a vertex surrounded by that face's seams (`vertex::inside_face`) marks a pole. Its
+trim ends can have different parameters at one point. If an analytic fit opens a singular side
+into a ring, or a sphere's analytic generator fails the surface check, the copy keeps the
+original B-spline. The surface copy carries the definition
 (`surface/surface/p2.rs`, `carry_definition`): a `ProceduralBlend` is copied whole, and a
 `KeptDefinition` (an exact round, a corner, a draft) rides on the copy. A sweep's definition is kept
 only on a B-spline piece, since it is read point for point on its net. The test
@@ -1144,10 +1350,11 @@ small error.
 | faces within 10° at a common edge | the binormals do not separate the sector | stepped off the edge at growing distances; 0.5° is taken as coincident | an enclosure of the sector test |
 | coincident faces not recognised | the coincidence check is sampled off the plane | the pair goes to SSI with parallel normals | coincidence from the definitions (§5) |
 | near-coincident planar strip | a crossing fixed only to tol / sin θ, its ends unrelated | upstream's `make_faceuse` `SM_ERR`; the crossing is no event, decided before the face pair is intersected | curved strips but parallel cylinders' (§6); offsets where the crossing's distance to an event equals the tolerance |
-| an intersection loop stays open across a cut | two curve ends on an edge with a loose tolerance lie apart (each face's curve ends where its own surface meets the other face, up to tol / sin φ along the edge), or one ends inside a face; the face is not cut through and the flood crosses the gap | the two causes found are closed before the imprint: one proto vertex per crossing of an edge with a face, and a curve end classified by the face's trims (§5); with the loop still open, the radial sector is read at every common edge use of a classified face; where one the binormals decide at the edge (every candidate read clear, exactly one holding the face) gives the face the other class than its flood set's, a point of the face stepped off the edge by the edges' tolerances over sin 10°, on the face clear of its boundary's band and strictly inside a region of the other operand of the other class, refuses the boolean by name at the end of the merge, after the leak refusal and before an empty result's refutation (`LoopLeftOpenAcrossCut`, `sector_conflict` and `witness` in `merge/p4.rs`; ops `Error::LoopLeftOpen`): the edge neighbourhood is a wedge only at a radius above the tolerance (Tilove; Requicha and Voelcker); a sector not found, through coincident faces, read stepped off the edge, into a region whose side is undecided, or without a witness is no evidence; a loop still open with no such witness is classified as before. The evidence pass runs on snapshots of both operands, put back after it, and any error of its readings but a cancellation or a spent work budget is no evidence; passes of the classification that never settle give none. A conflict whose result comes out empty is not refused here: an empty result is left to ops, which refutes it where an operand's vertex shows material, as before. In a two-B-rep boolean, closing a loop along an edge where the measured gap would grow the edge's tolerance to 1000 times the result's (the operands' larger body tolerance; pointer test 59) is refused too; a tolerance the source or the edge already carries is inherited and passes. Both refusals carry one message: which a cut reaches first can hang on a discrete decision of the merge that platforms' maths libraries take differently (whether one interval is classified along an edge), and both refuse the same wrong result (`EdgeMergeOverreaches`, `intersect/curve_class/p6.rs`) | an open loop whose crossing no common edge of a classified face sees, or whose result is empty; a crossing whose piece of the edge is not proved inside the band |
+| an intersection loop stays open across a cut | two curve ends on an edge with a loose tolerance lie apart (each face's curve ends where its own surface meets the other face, up to tol / sin φ along the edge), or one ends inside a face; the face is not cut through and the flood crosses the gap | the two causes found are closed before the imprint: one proto vertex per crossing of an edge with a face, and a curve end classified by the face's trims (§5); with the loop still open, the radial sector is read at every common edge use of a classified face; where one the binormals decide at the edge (every candidate read clear, exactly one holding the face) gives the face the other class than its flood set's, a point of the face stepped off the edge by the edges' tolerances over sin 10°, on the face clear of its boundary's band and strictly inside a region of the other operand of the other class, refuses the boolean by name at the end of the merge, after the leak refusal and before an empty result's refutation (`LoopLeftOpenAcrossCut`, `sector_conflict` and `witness` in `merge/p4.rs`; ops `Error::LoopLeftOpen`): the edge neighbourhood is a wedge only at a radius above the tolerance (Tilove; Requicha and Voelcker); a sector not found, through coincident faces, read stepped off the edge, into a region whose side is undecided, or without a witness is no evidence; a loop still open with no such witness is classified as before. The evidence pass runs on snapshots of both operands, put back after it, and any error of its readings but a cancellation or a spent work budget is no evidence; passes of the classification that never settle give none. A proved conflict whose result comes out empty is refused here too (carrying `result_empty: true`): a witness strictly inside a kept region proves the result is non-empty, so `boolean_difference` never returns an empty body as success, while `solidcore-ops` still gives `EmptyRefuted` priority when an operand vertex proves material. In a two-B-rep boolean, closing a loop along an edge where the measured gap would grow the edge's tolerance to 1000 times the result's (the operands' larger body tolerance; pointer test 59) is refused too; a tolerance the source or the edge already carries is inherited and passes. Both refusals carry one message: which a cut reaches first can hang on a discrete decision of the merge that platforms' maths libraries take differently (whether one interval is classified along an edge), and both refuse the same wrong result (`EdgeMergeOverreaches`, `intersect/curve_class/p6.rs`) | an open loop whose crossing no common edge of a classified face sees; a crossing whose piece of the edge is not proved inside the band |
 | an imprint fails half way | both bodies are partly imprinted | the imprint's error is returned, not overwritten (`topology_intersector/p2.rs`) | |
 | union deletes a face between the outside and a solid | the solid merges into the infinite region | after post-processing, a union is refused with `SM_ERR` naming the face (`merge/p4.rs`) if the solid side of any such face (the uses of that solid's faces that stay) lies in no solid region, even when another solid region is left; when none of those uses is left, it is refused if no solid region is left | a leak whose solid's remaining face uses all end in solid regions is kept without a check that the union is right (no known input records one) |
 | result not a solid | an open or inward body from solid operands | ops refuses with `Error::NotSolid` under the closed contract, or `Error::NotSolidBecause` naming the test under the proved contract | |
+| a pairwise union builds a curve the check refuses | the union of two valid bodies builds a 2D curve that fails `SmBSplineCurve` Test #13 (Bad CurveCusp; #26689, the join of 14 coils) | `union_all` puts a solid result that a pair's boolean built through the validity check (pointers and `AssertValid`, no volume) under the closed contract too, and refuses it with `Error::NotSolidBecause`; `boolean` under the closed contract returns it | a kernel fix for the curve |
 | a join of many bodies fails one pairwise union | a pair the level scheme cannot classify (`compute_point_parameters` finds no single nearest point on a face's surface, `union_all`) refuses the whole join; the cause is unresolved, as for any pairing | the typed refusal (`Error::NotOneFoot`, its count carried) is retried on fresh copies one body at a time against the result so far, a mitigation that builds the join without classifying that pair; a pair that keeps failing fails the join, and any other failure keeps its own error (`core/boolean.rs`, `union_all_fifteen_chain` in `core/boolean_tests.rs`) | a kernel fix for the classification itself |
 | result empty | no faces left | ops returns `None` (`boolean`) or `Error::Empty` (`union_all`, `imprint`) | |
 

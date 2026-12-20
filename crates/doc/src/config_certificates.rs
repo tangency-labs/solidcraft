@@ -69,11 +69,11 @@ pub(crate) fn cap_key(outer: &[String], holes: &[Vec<String>]) -> String {
     }
     format!("{:x}", hash.finalize())
 }
-fn exact_region_signature(curves: &ExactSketchCurves, region: &solidcore_record::Region2) -> Option<solidcraft_kernel::CapSignature> {
+fn exact_region_signature(curves: &ExactSketchCurves, region: &cad_values::Region2) -> Option<solidcraft_kernel::CapSignature> {
     if region.outer.segs.len() + region.holes.iter().map(|hole| hole.segs.len()).sum::<usize>() > 4096 || region.holes.len() > 128 {
         return None;
     }
-    let signature = |outline: &solidcore_record::Loop2| {
+    let signature = |outline: &cad_values::Loop2| {
         let mut ids = outline.segs.iter().map(|segment| curves.find(segment)).collect::<Option<Vec<_>>>()?;
         ids.sort();
         ids.dedup();
@@ -117,7 +117,7 @@ pub(crate) fn extrude_cap_bindings(sketch: &SolvedSketch, bodies: &[solidcraft_k
     let mut counts = std::collections::BTreeMap::new();
     let mut bindings = Vec::with_capacity(bodies.len());
     for body in bodies {
-        let mut cached: Option<(&solidcore_record::Region2, Option<solidcraft_kernel::CapSignature>)> = None;
+        let mut cached: Option<(&cad_values::Region2, Option<solidcraft_kernel::CapSignature>)> = None;
         let mut values = Vec::new();
         for source in body.face_sources().into_iter().flatten() {
             let signature = if let Some(FaceSource::ExtrudeCap { region, high, .. }) = source {
@@ -658,7 +658,12 @@ fn exact_segment_contains(original: &Seg2, generated: &Seg2) -> bool {
         }
         (Seg2::Arc { center: a, radius: ar, start: os, sweep: ow }, Seg2::Arc { center: b, radius: br, start: gs, sweep: gw }) => {
             let tau = std::f64::consts::TAU;
-            let tolerance = 1e-10;
+            // The sketch solver stops when every residual is under its tolerance, so an arc's end
+            // may sit that far off its circle, and the angle read from it then differs from the
+            // generated segment's by up to that much over the radius, at either end (#32314: the
+            // same sketch solved in one step or in two gave ends 1.2e-10 rad apart, and the
+            // closer of the two was the only one whose walls kept their names).
+            let tolerance = (2. * solidcraft_sketch::SOLVE_TOLERANCE / ar.max(*br)).clamp(1e-10, 1e-7);
             let length = ow.abs();
             let generated_length = gw.abs();
             if a.dist(*b) > 1e-10 * ar.max(*br).max(1.)
@@ -786,26 +791,26 @@ impl Document {
 /// in the definition's coordinates. `moved`: the definition frame also takes the body's in-place
 /// Moves ([`ModelBody::support_frame`]), as an anchor saved by 0.52 or 0.53 was measured in
 /// ([`crate::FaceAnchor::moved_frame`]).
-pub fn lineage_frame(body: &ModelBody, plane: &solidcore_record::Plane, moved: bool) -> Option<solidcore_record::Plane> {
+pub fn lineage_frame(body: &ModelBody, plane: &cad_values::Plane, moved: bool) -> Option<cad_values::Plane> {
     let n = plane.normal();
-    let frame = if moved { body.support_frame() } else { body.source_transform };
+    let frame = if moved { body.support_frame() } else { *body.source_transform };
     let m = &frame;
     let origin = crate::apply_point(m, Vec3::ZERO);
     let axis = [Vec3::X, Vec3::Y, Vec3::Z].into_iter().filter_map(|a| crate::apply_vector(m, a).normalized()).find(|a| a.dot(n).abs() < 0.6)?;
     let x = axis - n * axis.dot(n);
     let origin = origin - n * (origin - plane.origin).dot(n);
-    solidcore_record::Plane::new(origin, x, n.cross(x))
+    cad_values::Plane::new(origin, x, n.cross(x))
 }
 
 /// Whether Split Face split `body`'s faces on `plane` (a split line lies on it).
-fn split_on_purpose(body: &ModelBody, plane: &solidcore_record::Plane) -> bool {
+fn split_on_purpose(body: &ModelBody, plane: &cad_values::Plane) -> bool {
     let tolerance = 1e-6 * (1. + body.body.size());
     let on_plane = |line: &Vec<Vec3>| !line.is_empty() && line.iter().all(|p| (*p - plane.origin).dot(plane.normal()).abs() <= tolerance);
     body.body.split_lines().is_some_and(|lines| lines.iter().any(on_plane))
 }
 
 /// Whether two exact planes are one oriented plane (pieces of one face).
-pub(crate) fn same_oriented_plane(a: &solidcore_record::Plane, b: &solidcore_record::Plane, scale: f64) -> bool {
+pub(crate) fn same_oriented_plane(a: &cad_values::Plane, b: &cad_values::Plane, scale: f64) -> bool {
     a.normal().dot(b.normal()) >= 1. - 1e-8 && (b.origin - a.origin).dot(a.normal()).abs() <= 1e-7 * (1. + scale)
 }
 
@@ -814,13 +819,7 @@ impl Document {
     /// certificate's plane, or for a [`FaceCertificate::Lineage`] face the frame what built the
     /// body gives it (a sheet's panel's: the flat pattern's, see [`ModelBody::sketch_frame`]),
     /// else its current exact plane in the [`lineage_frame`].
-    pub fn anchor_face_plane(
-        &self,
-        body: &ModelBody,
-        index: usize,
-        certificate: Option<&FaceCertificate>,
-        moved: bool,
-    ) -> Option<solidcore_record::Plane> {
+    pub fn anchor_face_plane(&self, body: &ModelBody, index: usize, certificate: Option<&FaceCertificate>, moved: bool) -> Option<cad_values::Plane> {
         match certificate {
             Some(FaceCertificate::Lineage) => {
                 body.sketch_frame(index).or_else(|| body.body.planar_face(index).and_then(|plane| lineage_frame(body, &plane, moved)))
@@ -1085,6 +1084,7 @@ mod tests {
     use crate::points::FacePick;
     use crate::{Document, FeatureKind, Model, ModelBody, Operation};
     use Vec3;
+    use cad_geom::det::DetMath;
     use serde_json::json;
 
     fn solved(mut sketch: solidcraft_sketch::Sketch) -> SolvedSketch {
@@ -1092,7 +1092,7 @@ mod tests {
         SolvedSketch {
             feature: 1,
             name: "sources".into(),
-            plane: solidcore_record::Plane::XY,
+            plane: cad_values::Plane::XY,
             sketch,
             report,
             profiles: Vec::new(),
@@ -1146,7 +1146,7 @@ mod tests {
         use Vec2;
         // x(t) = 3t(1-t) rounds to 0.75 at the trim. y(t) = 0.375t still separates it from t = 0.5.
         let span = Seg2::Cubic { p0: Vec2::ZERO, p1: Vec2::new(1., 0.125), p2: Vec2::new(1., 0.25), p3: Vec2::new(0., 0.375) };
-        let piece = span.part(0.5 + 2_f64.powi(-30), 0.875);
+        let piece = span.part(0.5 + 2_f64.det_powi(-30), 0.875);
         let sources = ExactSketchCurves { segments: vec![], free_form: vec![("s1", vec![span])] };
         assert_eq!(sources.find_free_form(&piece).as_deref(), Some("s1"));
         assert_eq!(sources.find_free_form(&piece.reversed()).as_deref(), Some("s1"));
@@ -1253,6 +1253,47 @@ mod tests {
         assert!(validate_certificate_json(&json!({"kind":"imported","payload_sha256":"a".repeat(64),"item":1,"face":2})).is_ok());
         assert!(validate_certificate_json(&json!({"kind":"extrude_side","sketch":1,"curve":"c1"})).is_ok());
     }
+    /// A certified face appearance the reader refuses is named, with what is wrong with it: Save
+    /// As answered only "invalid certified face appearance", which named no body, face, point or
+    /// look, so nobody could tell which of a design's records to fix (#29206).
+    #[test]
+    fn a_refused_certified_face_appearance_names_the_record_and_what_is_wrong() {
+        let face = json!({"body":"Block","point":[5.0,5.0,10.0],"look":{"name":"Red","color":[255,0,0]},
+            "name":"F1:+z","strict_name":true,"certificate":{"kind":"box","axis":2,"high":true}});
+        assert!(crate::config::validate_face_appearance_value(&face).is_ok());
+        let changed = |key: &str, value: Option<serde_json::Value>| {
+            let mut face = face.clone();
+            match value {
+                Some(value) => face[key] = value,
+                None => drop(face.as_object_mut().unwrap().remove(key)),
+            }
+            face
+        };
+        for (face, reason, names) in [
+            (changed("strict_name", None), "only a configuration's face appearance", ["\"Block\"", "\"F1:+z\"", "[5.0,5.0,10.0]"]),
+            (changed("body", Some(json!(""))), "body name", ["\"\"", "\"F1:+z\"", "[5.0,5.0,10.0]"]),
+            (changed("name", None), "face name", ["\"Block\"", "no face name", "[5.0,5.0,10.0]"]),
+            (changed("point", Some(json!([5.0, 5.0, 2e9]))), "point", ["\"Block\"", "\"F1:+z\"", "[5.0,5.0,2000000000.0]"]),
+        ] {
+            let error = crate::config::validate_face_appearance_value(&face).unwrap_err().to_string();
+            assert!(error.contains("invalid certified face appearance") && error.contains(reason), "{error}");
+            for name in names.iter().chain(&["\"Red\""]) {
+                assert!(error.contains(name), "names {name}: {error}");
+            }
+        }
+        // Opening the file says the same, and so does the save check that reads a design back.
+        let mut doc = Document::new("Painted");
+        doc.appearances.faces.push(crate::appearance::FaceLook {
+            body: "Block".into(),
+            point: Vec3::new(5.0, 5.0, 10.0),
+            look: crate::appearance::Look { name: "Red".into(), color: [255, 0, 0], opacity: 1.0, pbr: None },
+            name: Some("F1:+z".into()),
+            strict_name: false,
+            certificate: Some(FaceCertificate::Box { axis: 2, high: true }),
+        });
+        let error = crate::format::read(&doc.to_json()).unwrap_err().to_string();
+        assert!(error.contains("\"Block\"") && error.contains("\"F1:+z\"") && error.contains("only a configuration's face appearance"), "{error}");
+    }
     #[test]
     fn analytic_arc_interval_refuses_unsampled_gaps_and_accepts_wrap_reversal() {
         let radians = |degrees: f64| degrees.to_radians();
@@ -1264,6 +1305,12 @@ mod tests {
         assert!(exact_segment_contains(&arc(30., -40.), &arc(15., -20.)));
         assert!(!exact_segment_contains(&arc(350., 40.), &arc(345., 20.)));
         assert!(exact_segment_contains(&arc(0., 360.), &arc(20., -360.)));
+        // #32314: ends the sketch solver left within its tolerance of the circle (1e-9 mm on a
+        // 3.5 mm radius here) read 1.2e-10 rad apart; a real overhang is still refused.
+        let solved = |start: f64, sweep: f64| Seg2::Arc { center: Vec2::new(0., 0.), radius: 3.4999999991246753, start, sweep };
+        assert!(exact_segment_contains(&solved(1.7137752269631636, 5.997227506958961), &solved(1.7137752268425253, 5.9972275070795975)));
+        assert!(!exact_segment_contains(&solved(1.7137752269631636, 5.997227506958961), &solved(1.7137752268425253, 5.99722751)));
+        assert!(!exact_segment_contains(&solved(1.7137752269631636, 5.997227506958961), &solved(1.71377522, 5.997227506958961)));
     }
 
     /// Test: an offset face that has lost its Box certificate should still attach

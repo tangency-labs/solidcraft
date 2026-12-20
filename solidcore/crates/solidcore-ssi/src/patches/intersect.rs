@@ -32,11 +32,15 @@
 //! Ported from Form Studio's `src/kernel/intersect.js` (same author) as of its
 //! 2026-10-22 fixes, and grown past it since.
 
+use std::cell::OnceCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 
 use crate::patches::surface3::Surf;
 
+use crate::patch::{solver_pieces, ExactPatchSource};
 use crate::patches::algebraic::{Algebraic, Fitter, MAX_DEGREE};
+use crate::patches::bspline_coincide;
 use crate::patches::coincide::{self, Spacing};
 use crate::patches::field::Field;
 use crate::patches::field::{relate, Relation};
@@ -44,13 +48,20 @@ use crate::patches::invert::Side;
 use crate::patches::patch::Patch;
 use crate::patches::piece::{
     boxes_apart, cross, curve_at, curve_hull, dot, loop_free, norm, pieces_apart, scale,
-    slab_apart, split_curve, sub, unit, Eval, Piece, H, V3,
+    slab_apart, split_curve, sub, unit, Eval, Hull, Piece, H, V3,
 };
 use crate::patches::quadric;
 use crate::patches::small::{newton_step, solve_damped, solve_regularized, System};
 use crate::patches::trace2d;
 use crate::patches::Error;
 use solidcore::math::det;
+
+mod refusal_witness;
+
+enum PassResult {
+    Answer(Intersection),
+    RefusalWitness,
+}
 
 /// Every option [`intersect_bodies`] takes. Lengths are fractions of the bodies' size.
 #[derive(Clone, Copy, Debug)]
@@ -67,6 +78,9 @@ pub struct Options {
     pub max_turn: f64,
     /// Pairs of pieces visited before the search is refused.
     pub budget: usize,
+    /// Whether the patches' B-spline control nets are exact surface definitions (never fitted or
+    /// uncertified procedural approximations), permitting exact algebraic B-spline coincidence.
+    pub exact_nets: bool,
 }
 
 impl Default for Options {
@@ -78,6 +92,7 @@ impl Default for Options {
             max_step: 0.02,
             max_turn: 0.06,
             budget: 2_000_000,
+            exact_nets: true,
         }
     }
 }
@@ -104,13 +119,40 @@ pub struct CurvePoint {
     pub b: Param,
 }
 
+/// How the two surfaces meet along an intersection curve, recorded where the
+/// curve was proved rather than guessed later from sampled normals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CurveKind {
+    /// The surfaces cross transversally along the curve.
+    Crossing,
+    /// The surfaces are tangent along the curve (a proved valley or higher-order
+    /// contact curve).
+    Tangent,
+    /// The boundary of a region where the two surfaces coincide.
+    RegionBoundary,
+}
+
+/// One traced arc before joining, carrying the kind proved for it.
+#[derive(Clone, Debug)]
+pub(crate) struct Arc {
+    pub(crate) kind: CurveKind,
+    pub(crate) points: Vec<CurvePoint>,
+}
+
 /// An intersection curve. A closed curve does not repeat its first point.
 #[derive(Clone, Debug)]
 pub struct Curve {
     /// Whether the curve closes on itself.
     pub closed: bool,
-    /// Its points, in order along nA × nB.
+    /// How the surfaces meet along the curve.
+    pub kind: CurveKind,
+    /// Its points, in order along nA × nB (along the sweep for a tangent curve).
     pub points: Vec<CurvePoint>,
+    /// `true` ONLY for certified exact B-spline coincidence boundary polylines emitted by
+    /// `patches::bspline_coincide`: downstream adapters (`densify`, `curves::build`) MUST
+    /// preserve all certified nodes without proximity deduplication and return an explicit
+    /// error if any run cannot be represented rather than silently dropping it.
+    pub exact_certified: bool,
 }
 
 /// Counts from one run: `candidates` are the pairs of pieces whose boxes clash,
@@ -162,7 +204,10 @@ impl Ctx {
         if self.visits > self.budget {
             return Err(Error::Tangent {
                 at: None,
-                detail: format!("the surfaces {EXHAUSTED} {} pairs of pieces; they touch or coincide over a region", self.budget),
+                detail: format!(
+                    "the surfaces {EXHAUSTED} {} pairs of pieces; they touch or coincide over a region",
+                    self.budget
+                ),
             });
         }
         Ok(())
@@ -200,6 +245,19 @@ pub fn intersect_bodies(
     body_b: &[Patch],
     options: &Options,
 ) -> Result<Intersection, Error> {
+    intersect_bodies_with_exact(body_a, body_b, options, None, None)
+}
+
+/// Internal entry point used by `global_surface_intersect` to supply untouched original
+/// homogeneous B-spline nets for exact coincidence certification and certified
+/// homogeneous restrictions for the solver.
+pub(crate) fn intersect_bodies_with_exact(
+    body_a: &[Patch],
+    body_b: &[Patch],
+    options: &Options,
+    exact_a: Option<&[Option<ExactPatchSource>]>,
+    exact_b: Option<&[Option<ExactPatchSource>]>,
+) -> Result<Intersection, Error> {
     let none = |body: &[Patch]| vec![None; body.len()];
     let bspline = body_a
         .iter()
@@ -232,8 +290,11 @@ pub fn intersect_bodies(
             .collect()
     };
     let (pre_a, pre_b) = (quadric(body_a, body_b), quadric(body_b, body_a));
-    match intersect_with(body_a, body_b, &short, &pre_a, &pre_b, false) {
-        Err(refused @ Error::Tangent { .. }) => {
+    match intersect_pass(
+        body_a, body_b, &short, &pre_a, &pre_b, exact_a, exact_b, false, true,
+    ) {
+        first @ (Err(Error::Tangent { .. }) | Ok(PassResult::RefusalWitness)) => {
+            let exact_refusal = first.err();
             let (mut forms_a, mut forms_b) = (none(body_a), none(body_b));
             let mut fitters: Vec<(bool, usize, Fitter)> = body_a
                 .iter()
@@ -291,16 +352,57 @@ pub fn intersect_bodies(
             // (`trace2d::trace_local`), only once the forms are known not to
             // exist: where one does, its exact field is the better proof, and a
             // local field taken first left eight such cases wrong.
-            if forms_a.iter().chain(&forms_b).all(Option::is_none) {
-                if short.budget < options.budget && exhausted(&refused) {
-                    return intersect_with(body_a, body_b, options, &pre_a, &pre_b, true);
-                }
-                return intersect_with(body_a, body_b, options, &pre_a, &pre_b, true)
-                    .map_err(|_| refused);
+            #[cfg(test)]
+            if refusal_witness::test_mode() == 1 {
+                forms_a.fill(None);
+                forms_b.fill(None);
             }
-            intersect_with(body_a, body_b, options, &forms_a, &forms_b, true)
+            if forms_a.iter().chain(&forms_b).all(Option::is_none) {
+                // Without a fitted form, the first refusal's location and
+                // budget reason may be observable. Recover it verbatim.
+                let refused = if let Some(e) = exact_refusal {
+                    e
+                } else {
+                    #[cfg(test)]
+                    refusal_witness::count(7);
+                    match intersect_pass(
+                        body_a, body_b, &short, &pre_a, &pre_b, exact_a, exact_b, false, false,
+                    ) {
+                        Err(e @ Error::Tangent { .. }) => e,
+                        Err(e) => return Err(e),
+                        Ok(PassResult::Answer(answer)) => return Ok(answer),
+                        Ok(PassResult::RefusalWitness) => {
+                            return Err(Error::BadPatch(
+                                "unexpected repeated refusal witness".into(),
+                            ))
+                        }
+                    }
+                };
+                if short.budget < options.budget && exhausted(&refused) {
+                    return intersect_with(
+                        body_a, body_b, options, &pre_a, &pre_b, exact_a, exact_b, true,
+                    );
+                }
+                return intersect_with(
+                    body_a, body_b, options, &pre_a, &pre_b, exact_a, exact_b, true,
+                )
+                .map_err(|_| refused);
+            }
+            #[cfg(test)]
+            {
+                if exact_refusal.is_none() {
+                    refusal_witness::count(6);
+                }
+                if refusal_witness::test_mode() == 2 {
+                    return Err(Error::BadPatch("test failure from the fitted retry".into()));
+                }
+            }
+            intersect_with(
+                body_a, body_b, options, &forms_a, &forms_b, exact_a, exact_b, true,
+            )
         }
-        other => other,
+        Ok(PassResult::Answer(answer)) => Ok(answer),
+        Err(e) => Err(e),
     }
 }
 
@@ -318,14 +420,39 @@ const EXHAUSTED: &str = "could not be separated within";
 const LOCAL_REACH: f64 = 1.0 / 16.0;
 
 /// `intersect_bodies` with the patches' proved algebraic forms, where fitted.
+#[allow(clippy::too_many_arguments)]
 fn intersect_with(
     body_a: &[Patch],
     body_b: &[Patch],
     options: &Options,
     forms_a: &[Option<Algebraic>],
     forms_b: &[Option<Algebraic>],
+    exact_a: Option<&[Option<ExactPatchSource>]>,
+    exact_b: Option<&[Option<ExactPatchSource>]>,
     local: bool,
 ) -> Result<Intersection, Error> {
+    match intersect_pass(
+        body_a, body_b, options, forms_a, forms_b, exact_a, exact_b, local, false,
+    )? {
+        PassResult::Answer(answer) => Ok(answer),
+        PassResult::RefusalWitness => Err(Error::BadPatch(
+            "unexpected refusal witness outside the first pass".into(),
+        )),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn intersect_pass(
+    body_a: &[Patch],
+    body_b: &[Patch],
+    options: &Options,
+    forms_a: &[Option<Algebraic>],
+    forms_b: &[Option<Algebraic>],
+    exact_a: Option<&[Option<ExactPatchSource>]>,
+    exact_b: Option<&[Option<ExactPatchSource>]>,
+    local: bool,
+    allow_witness: bool,
+) -> Result<PassResult, Error> {
     let fields_a: Vec<Option<Field>> = body_a
         .iter()
         .zip(forms_a)
@@ -352,12 +479,24 @@ fn intersect_with(
     let sets_a: Vec<Vec<Piece>> = body_a
         .iter()
         .enumerate()
-        .map(|(i, p)| p.bezier_pieces(i))
+        .map(|(i, p)| {
+            solver_pieces(
+                p,
+                exact_a.and_then(|s| s.get(i)).and_then(Option::as_ref),
+                i,
+            )
+        })
         .collect::<Result<_, _>>()?;
     let sets_b: Vec<Vec<Piece>> = body_b
         .iter()
         .enumerate()
-        .map(|(i, p)| p.bezier_pieces(i))
+        .map(|(i, p)| {
+            solver_pieces(
+                p,
+                exact_b.and_then(|s| s.get(i)).and_then(Option::as_ref),
+                i,
+            )
+        })
         .collect::<Result<_, _>>()?;
     let pieces_a: Vec<Piece> = sets_a.iter().flatten().cloned().collect();
     let pieces_b: Vec<Piece> = sets_b.iter().flatten().cloned().collect();
@@ -443,12 +582,31 @@ fn intersect_with(
         max_turn: ctx.max_turn,
     };
     let mut coincident: Vec<(usize, usize)> = Vec::new();
-    let mut shared = Vec::new();
+    let mut shared: Vec<Arc> = Vec::new();
     let mut loops: Vec<Curve> = Vec::new();
+    let mut certified_arc_count: usize = 0;
     let mut points: Vec<CurvePoint> = Vec::new();
     let mut vertices: Vec<V3> = Vec::new();
     for (ia, ((pa, &field_a), set_a)) in body_a.iter().zip(&fields_a).zip(&sets_a).enumerate() {
         for (ib, ((pb, &field_b), set_b)) in body_b.iter().zip(&fields_b).zip(&sets_b).enumerate() {
+            let non_analytic_pair = pa.analytic.is_none() && pb.analytic.is_none();
+            let check_exact = || {
+                let require_exact = exact_a.is_some() || exact_b.is_some();
+                let ex_a = exact_a.and_then(|s| s.get(ia)).and_then(Option::as_ref);
+                let ex_b = exact_b.and_then(|s| s.get(ib)).and_then(Option::as_ref);
+                bspline_coincide::check(
+                    pa,
+                    ia,
+                    set_a,
+                    ex_a,
+                    require_exact,
+                    pb,
+                    ib,
+                    set_b,
+                    ex_b,
+                    &spacing,
+                )
+            };
             if let Some(found) =
                 quadric::pair(pa, ia, field_a, set_a, pb, ib, field_b, set_b, &closed)?
             {
@@ -463,11 +621,25 @@ fn intersect_with(
                         points.push(q);
                     }
                 }
+            } else if let Some(found) = (options.exact_nets && non_analytic_pair)
+                .then(check_exact)
+                .flatten()
+            {
+                coincident.push((ia, ib));
+                loops.extend(found.curves);
+                certified_arc_count += found.arc_count;
             } else if let Some(arcs) =
                 coincide::boundary(pa, ia, field_a, set_a, pb, ib, field_b, set_b, &spacing)?
             {
                 coincident.push((ia, ib));
                 shared.extend(arcs);
+            } else if let Some(found) = (options.exact_nets && !non_analytic_pair)
+                .then(check_exact)
+                .flatten()
+            {
+                coincident.push((ia, ib));
+                loops.extend(found.curves);
+                certified_arc_count += found.arc_count;
             } else if let Some((arcs, touches, crossings)) =
                 trace2d::trace_pair(pa, ia, field_a, set_a, pb, ib, field_b, set_b, &field)?
             {
@@ -486,6 +658,27 @@ fn intersect_with(
             }
         }
     }
+    // This is after all intersection-discovery shortcuts. In the strictly
+    // no-field, nonlocal traversal, an unresolved reachable terminal forces
+    // refusal (or an earlier budget refusal) before any deferred leaf traces.
+    if allow_witness
+        && !local
+        && coincident.is_empty()
+        && body_a.len() == 1
+        && body_b.len() == 1
+        && fields_a.iter().chain(&fields_b).all(Option::is_none)
+    {
+        #[cfg(test)]
+        let allow_witness = refusal_witness::test_enabled();
+        if allow_witness {
+            if let ([a], [b]) = (pieces_a.as_slice(), pieces_b.as_slice()) {
+                if refusal_witness::witness(a, b, &ctx) {
+                    return Ok(PassResult::RefusalWitness);
+                }
+            }
+        }
+    }
+
     // A piece that the other patch's analytic surface proves apart from it is
     // dropped from the search, whatever its box and normal cone say.
     let analytic_apart = |a: &Piece, b: &Piece| {
@@ -501,7 +694,7 @@ fn intersect_with(
 
     // B's patches for inverting a local field's points, made when first needed.
     let mut sides_b: Vec<Option<Side>> = (0..body_b.len()).map(|_| None).collect();
-    let mut local_arcs: Vec<Vec<CurvePoint>> = Vec::new();
+    let mut local_arcs: Vec<Arc> = Vec::new();
 
     // Pairs of pieces, halved until apart or loop-free; depth first, so a
     // tangency is found, and refused, before the search spreads. A pair that
@@ -509,88 +702,84 @@ fn intersect_with(
     // (`trace2d::trace_local`), the field path without an implicit form.
     let mut leaves: Vec<(&Piece, &Piece)> = Vec::new();
     let mut candidates = 0;
-    for a0 in &pieces_a {
-        for b0 in &pieces_b {
-            if coincident.contains(&(a0.patch, b0.patch))
-                || boxes_apart(a0.bounds(), b0.bounds(), ctx.pad)
-            {
+    let coarse_pairs = pieces_a.iter().flat_map(|a0| {
+        pieces_b
+            .iter()
+            .filter(|b0| !coincident.contains(&(a0.patch, b0.patch)))
+            .map(move |b0| (a0, b0))
+    });
+    for (a0, b0) in coarse_pairs {
+        if boxes_apart(a0.bounds(), b0.bounds(), ctx.pad) {
+            continue;
+        }
+        candidates += 1;
+        let mut stack = vec![(a0, b0)];
+        while let Some((a, b)) = stack.pop() {
+            if let Err(Error::Tangent { detail, .. }) = ctx.visit() {
+                let at = a.evaluate(0.5, 0.5).point;
+                return Err(Error::Tangent {
+                    at: Some(at),
+                    detail: format!(
+                        "{detail}; the last pair was {} and {}",
+                        describe(a),
+                        describe(b)
+                    ),
+                });
+            }
+            if pieces_apart(a, b, ctx.pad) {
                 continue;
             }
-            candidates += 1;
-            let mut stack = vec![(a0, b0)];
-            while let Some((a, b)) = stack.pop() {
-                if let Err(Error::Tangent { detail, .. }) = ctx.visit() {
-                    let at = a.evaluate(0.5, 0.5).point;
-                    return Err(Error::Tangent {
-                        at: Some(at),
-                        detail: format!(
-                            "{detail}; the last pair was {} and {}",
-                            describe(a),
-                            describe(b)
-                        ),
-                    });
+            if loop_free(a, b) {
+                leaves.push((a, b));
+                continue;
+            }
+            if analytic_apart(a, b) {
+                continue;
+            }
+            if local
+                && fields_a.get(a.patch).is_some_and(Option::is_none)
+                && fields_b.get(b.patch).is_some_and(Option::is_none)
+                && a.size().max(b.size()) <= LOCAL_REACH * size
+            {
+                let side = of_patch_mut(&mut sides_b, b)?;
+                if side.is_none() {
+                    *side = Some(Side::with_pieces(
+                        of_patch(body_b, b)?,
+                        b.patch,
+                        of_patch(&sets_b, b)?.clone(),
+                    )?);
                 }
-                if pieces_apart(a, b, ctx.pad) {
-                    continue;
-                }
-                if loop_free(a, b) {
-                    leaves.push((a, b));
-                    continue;
-                }
-                if analytic_apart(a, b) {
-                    continue;
-                }
-                if local
-                    && fields_a.get(a.patch).is_some_and(Option::is_none)
-                    && fields_b.get(b.patch).is_some_and(Option::is_none)
-                    && a.size().max(b.size()) <= LOCAL_REACH * size
-                {
-                    let side = of_patch_mut(&mut sides_b, b)?;
-                    if side.is_none() {
-                        *side = Some(Side::with_pieces(
-                            of_patch(body_b, b)?,
-                            b.patch,
-                            of_patch(&sets_b, b)?.clone(),
-                        )?);
-                    }
-                    if let Some(side) = side {
-                        if let Some((arcs, touches, crossings)) =
-                            trace2d::trace_local(a, b, side, &field)
-                        {
-                            local_arcs.extend(arcs);
-                            vertices.extend(crossings);
-                            for q in touches {
-                                if !points
-                                    .iter()
-                                    .any(|other| norm(sub(other.p, q.p)) < ctx.link)
-                                {
-                                    points.push(q);
-                                }
+                if let Some(side) = side {
+                    if let Some((arcs, touches, crossings)) =
+                        trace2d::trace_local(a, b, side, &field)
+                    {
+                        local_arcs.extend(arcs);
+                        vertices.extend(crossings);
+                        for q in touches {
+                            if !points
+                                .iter()
+                                .any(|other| norm(sub(other.p, q.p)) < ctx.link)
+                            {
+                                points.push(q);
                             }
-                            continue;
                         }
+                        continue;
                     }
                 }
-                let split_a = if a.size() >= b.size() {
-                    a.size() >= ctx.resolution
-                } else {
-                    b.size() < ctx.resolution
-                };
-                let piece = if split_a { a } else { b };
-                if piece.size() < ctx.resolution {
-                    let at = a.evaluate(0.5, 0.5).point;
-                    return Err(Error::Tangent {
-                        at: Some(at),
-                        detail: format!(
-                            "the surfaces touch or coincide near ({:.5}, {:.5}, {:.5})",
-                            at[0], at[1], at[2]
-                        ),
-                    });
-                }
-                let dir = usize::from(!(piece.extent(0) >= piece.extent(1)));
-                for half in piece.halves(dir) {
-                    stack.push(if split_a { (half, b) } else { (a, half) });
-                }
+            }
+            let Some((split_a, dir)) = subdivision(a, b, ctx.resolution) else {
+                let at = a.evaluate(0.5, 0.5).point;
+                return Err(Error::Tangent {
+                    at: Some(at),
+                    detail: format!(
+                        "the surfaces touch or coincide near ({:.5}, {:.5}, {:.5})",
+                        at[0], at[1], at[2]
+                    ),
+                });
+            };
+            let piece = if split_a { a } else { b };
+            for half in piece.halves(dir) {
+                stack.push(if split_a { (half, b) } else { (a, half) });
             }
         }
     }
@@ -606,7 +795,7 @@ fn intersect_with(
             &mut ctx,
         )?);
     }
-    let arc_count = arcs.len();
+    let arc_count = arcs.len() + certified_arc_count;
     let mut curves = join_arcs(arcs, &vertices, &ctx);
     curves.extend(loops);
     let mut unique_vertices: Vec<V3> = Vec::new();
@@ -615,7 +804,7 @@ fn intersect_with(
             unique_vertices.push(v);
         }
     }
-    Ok(Intersection {
+    Ok(PassResult::Answer(Intersection {
         curves,
         points,
         vertices: unique_vertices,
@@ -627,7 +816,26 @@ fn intersect_with(
             leaves: leaves.len(),
             arcs: arc_count,
         },
-    })
+    }))
+}
+
+/// Choose exactly the same side, axis and resolution stop for the reference
+/// traversal and for the refusal probe. Relational comparisons are kept as
+/// written: replacing the second comparison with a negated one treats NaN
+/// differently.
+#[inline]
+fn subdivision(a: &Piece, b: &Piece, resolution: f64) -> Option<(bool, usize)> {
+    let split_a = if a.size() >= b.size() {
+        a.size() >= resolution
+    } else {
+        b.size() < resolution
+    };
+    let piece = if split_a { a } else { b };
+    if piece.size() < resolution {
+        return None;
+    }
+    let dir = usize::from(!(piece.extent(0) >= piece.extent(1)));
+    Some((split_a, dir))
 }
 
 /// The item of a per-patch list that a piece's patch has (its patch, its
@@ -664,7 +872,15 @@ fn describe(piece: &Piece) -> String {
     let p = piece.evaluate(0.5, 0.5).point;
     format!(
         "patch {} [{:.6}, {:.6}] x [{:.6}, {:.6}] (size {:.3e}, {cone}, centre ({:.6}, {:.6}, {:.6}))",
-        piece.patch, piece.u0, piece.u1, piece.v0, piece.v1, piece.size(), p[0], p[1], p[2]
+        piece.patch,
+        piece.u0,
+        piece.u1,
+        piece.v0,
+        piece.v1,
+        piece.size(),
+        p[0],
+        p[1],
+        p[2]
     )
 }
 
@@ -693,11 +909,29 @@ fn normal(piece: &Piece, s: f64, t: f64, e: &Eval) -> V3 {
 // ---------------------------------------------------------------------------
 // Curve against surface: the seeds
 
-struct Node<'p> {
+/// A surface split changes the piece, not the curve. Both children keep
+/// the same controls and hull; a curve split starts two new segments.
+struct EdgeSegment {
     c: Vec<H>,
+    hull: OnceCell<Hull>,
+}
+
+impl EdgeSegment {
+    fn shared(c: Vec<H>) -> Rc<Self> {
+        Rc::new(Self {
+            c,
+            hull: OnceCell::new(),
+        })
+    }
+}
+
+mod edge_shadow;
+
+struct Node<'p> {
+    segment: Rc<EdgeSegment>,
     t0: f64,
     t1: f64,
-    piece: &'p Piece,
+    view: edge_shadow::View<'p>,
 }
 
 /// Every isolated point [t, s, u] where the homogeneous curve `curve` (t in
@@ -710,13 +944,18 @@ struct Node<'p> {
 /// other surface), and its roots are no seeds, so none are returned; the arc
 /// is marched from its two ends, which the neighbouring boundary curves meet
 /// transversally.
-fn curve_surface(curve: &[H], surface: &Piece, ctx: &mut Ctx) -> Result<Vec<[f64; 3]>, Error> {
+fn curve_surface(
+    curve: &[H],
+    surface: &Piece,
+    cache: &edge_shadow::Cache,
+    ctx: &mut Ctx,
+) -> Result<Vec<[f64; 3]>, Error> {
     let mut roots: Vec<([f64; 3], V3)> = Vec::new();
     let mut stack = vec![Node {
-        c: curve.to_vec(),
+        segment: EdgeSegment::shared(curve.to_vec()),
         t0: 0.0,
         t1: 1.0,
-        piece: surface,
+        view: edge_shadow::View::original(surface),
     }];
     let residual_at = |x: [f64; 3]| {
         norm(sub(
@@ -797,9 +1036,11 @@ fn curve_surface(curve: &[H], surface: &Piece, ctx: &mut Ctx) -> Result<Vec<[f64
     };
     while let Some(node) = stack.pop() {
         ctx.visit()?;
-        let hull = curve_hull(&node.c);
-        let piece = node.piece;
-        if boxes_apart(&hull.bounds, piece.bounds(), ctx.pad) {
+        let segment = node.segment;
+        let hull = segment.hull.get_or_init(|| curve_hull(&segment.c));
+        let view = node.view;
+        let piece = view.net;
+        if view.apart(surface, &hull.bounds, ctx.pad) {
             continue;
         }
         if let Some(cone) = piece.cone() {
@@ -807,7 +1048,7 @@ fn curve_surface(curve: &[H], surface: &Piece, ctx: &mut Ctx) -> Result<Vec<[f64
                 continue;
             }
         }
-        let small = hull.size < ctx.resolution && piece.size() < ctx.resolution;
+        let small = hull.size < ctx.resolution && view.size_test(surface, |x| x < ctx.resolution);
         let mut transversal = false;
         if let (Some(hc), Some(pc)) = (hull.cone, piece.cone()) {
             let theta = det::acos(dot(hc.axis, pc.axis).clamp(-1.0, 1.0));
@@ -838,29 +1079,28 @@ fn curve_surface(curve: &[H], surface: &Piece, ctx: &mut Ctx) -> Result<Vec<[f64
                 continue;
             }
         }
-        if hull.size >= piece.size() {
-            let (l, r) = split_curve(&node.c);
+        if view.size_test(surface, |x| hull.size >= x) {
+            let (l, r) = split_curve(&segment.c);
             let mid = (node.t0 + node.t1) / 2.0;
             stack.push(Node {
-                c: l,
+                segment: EdgeSegment::shared(l),
                 t0: node.t0,
                 t1: mid,
-                piece,
+                view,
             });
             stack.push(Node {
-                c: r,
+                segment: EdgeSegment::shared(r),
                 t0: mid,
                 t1: node.t1,
-                piece,
+                view,
             });
         } else {
-            let dir = usize::from(!(piece.extent(0) >= piece.extent(1)));
-            for half in piece.halves(dir) {
+            for half in view.halves(surface, cache) {
                 stack.push(Node {
-                    c: node.c.clone(),
+                    segment: Rc::clone(&segment),
                     t0: node.t0,
                     t1: node.t1,
-                    piece: half,
+                    view: half,
                 });
             }
         }
@@ -1075,12 +1315,13 @@ fn trace_leaf(
     surf_a: Option<&Surf>,
     surf_b: Option<&Surf>,
     ctx: &mut Ctx,
-) -> Result<Vec<Vec<CurvePoint>>, Error> {
+) -> Result<Vec<Arc>, Error> {
+    let (cache_a, cache_b) = (edge_shadow::Cache::new(), edge_shadow::Cache::new());
     let mut found = Vec::new();
     for e in 0..4 {
         let edge = a.edge(e);
         let roots = if edge_needs_search(&edge, surf_b) {
-            curve_surface(&edge, b, ctx)?
+            curve_surface(&edge, b, &cache_b, ctx)?
         } else {
             Vec::new()
         };
@@ -1094,7 +1335,7 @@ fn trace_leaf(
         }
         let edge = b.edge(e);
         let roots = if edge_needs_search(&edge, surf_a) {
-            curve_surface(&edge, a, ctx)?
+            curve_surface(&edge, a, &cache_a, ctx)?
         } else {
             Vec::new()
         };
@@ -1182,7 +1423,10 @@ fn trace_leaf(
                 .zip(points.last())
                 .is_some_and(|(first, last)| norm(sub(first.p, last.p)) > ctx.link)
         {
-            arcs.push(points);
+            arcs.push(Arc {
+                kind: CurveKind::Crossing,
+                points,
+            });
         }
     }
     Ok(arcs)
@@ -1541,16 +1785,18 @@ fn unfolded(arc: Vec<CurvePoint>, link: f64) -> Vec<CurvePoint> {
 
 /// Arcs joined end to start into curves; an arc traced twice (along a piece
 /// boundary, either way) is kept once. No curve runs through a vertex (where branches
-/// cross): curves end there, as the edges of the intersection's graph.
-fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
+/// cross): curves end there, as the edges of the intersection's graph. Arcs of
+/// different [`CurveKind`] are never merged into one curve.
+fn join_arcs(arcs: Vec<Arc>, vertices: &[V3], ctx: &Ctx) -> Vec<Curve> {
     let at_vertex = |p: V3| vertices.iter().any(|&v| norm(sub(v, p)) < ctx.link);
     let cell = ctx.link * 4.0;
     let key_of = |p: V3| p.map(|x| (x / cell).floor() as i64);
-    let mut unique: Vec<Vec<CurvePoint>> = Vec::new();
+    let mut unique: Vec<Arc> = Vec::new();
     for arc in arcs {
-        let arc = unfolded(arc, ctx.link);
+        let kind = arc.kind;
+        let points = unfolded(arc.points, ctx.link);
         let (Some(first), Some(last), Some(middle)) =
-            (arc.first(), arc.last(), arc.get(arc.len() >> 1))
+            (points.first(), points.last(), points.get(points.len() >> 1))
         else {
             continue;
         };
@@ -1560,9 +1806,11 @@ fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curv
         // a closed loop of twice its length (ssi-corpus
         // y23_t6_ex6_four_boundary_curves).
         let twin = unique.iter().any(|other| {
-            let (Some(o_first), Some(o_last), Some(o_middle)) =
-                (other.first(), other.last(), other.get(other.len() >> 1))
-            else {
+            let (Some(o_first), Some(o_last), Some(o_middle)) = (
+                other.points.first(),
+                other.points.last(),
+                other.points.get(other.points.len() >> 1),
+            ) else {
                 return false;
             };
             let (o_first, o_last) = (o_first.p, o_last.p);
@@ -1571,12 +1819,12 @@ fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curv
             ends && norm(sub(o_middle.p, middle)) < ctx.link * 1e3
         });
         if !twin {
-            unique.push(arc);
+            unique.push(Arc { kind, points });
         }
     }
     let mut starts: HashMap<[i64; 3], Vec<usize>> = HashMap::new();
     for (index, arc) in unique.iter().enumerate() {
-        let Some(start) = arc.first() else {
+        let Some(start) = arc.points.first() else {
             continue;
         };
         let key = key_of(start.p);
@@ -1593,7 +1841,8 @@ fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curv
     }
     let mut used = vec![false; unique.len()];
     let following = |index: usize, used: &[bool]| -> Option<usize> {
-        let end = unique.get(index)?.last()?.p;
+        let arc = unique.get(index)?;
+        let end = arc.points.last()?.p;
         if at_vertex(end) {
             return None;
         }
@@ -1603,10 +1852,13 @@ fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curv
             .copied()
             .find(|&candidate| {
                 used.get(candidate).is_some_and(|&u| !u)
-                    && unique
-                        .get(candidate)
-                        .and_then(|arc| arc.first())
-                        .is_some_and(|q| norm(sub(q.p, end)) < ctx.link)
+                    && unique.get(candidate).is_some_and(|other| {
+                        other.kind == arc.kind
+                            && other
+                                .points
+                                .first()
+                                .is_some_and(|q| norm(sub(q.p, end)) < ctx.link)
+                    })
             })
     };
     let mut curves: Vec<Curve> = Vec::new();
@@ -1615,6 +1867,9 @@ fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curv
             Some(u) if !*u => *u = true,
             _ => continue,
         }
+        let Some(kind) = unique.get(first).map(|arc| arc.kind) else {
+            continue;
+        };
         let mut chain = vec![first];
         let mut next = following(first, &used);
         while let Some(n) = next {
@@ -1627,7 +1882,7 @@ fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curv
         let mut points: Vec<CurvePoint> = Vec::new();
         for index in chain {
             let skip = usize::from(!points.is_empty());
-            if let Some(part) = unique.get(index).and_then(|arc| arc.get(skip..)) {
+            if let Some(part) = unique.get(index).and_then(|arc| arc.points.get(skip..)) {
                 points.extend_from_slice(part);
             }
         }
@@ -1638,7 +1893,12 @@ fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curv
         if closed {
             points.pop();
         }
-        curves.push(Curve { closed, points });
+        curves.push(Curve {
+            closed,
+            kind,
+            points,
+            exact_certified: false,
+        });
     }
     // An open chain may have been started in its middle: join chains whose ends meet.
     loop {
@@ -1656,6 +1916,7 @@ fn join_arcs(arcs: Vec<Vec<CurvePoint>>, vertices: &[V3], ctx: &Ctx) -> Vec<Curv
             for (j, other) in curves.iter().enumerate() {
                 if j != i
                     && !other.closed
+                    && other.kind == curve.kind
                     && other
                         .points
                         .first()
@@ -1761,7 +2022,11 @@ fn through_vertices(curves: &mut Vec<Curve>, vertices: &[V3], link: f64) {
             let away_of =
                 |i: usize, at_end: bool| curves.get(i).map_or([f64::NAN; 3], |c| away(c, at_end));
             for (a, &(i, i_end)) in ends.iter().enumerate() {
+                let kind_i = curves.get(i).map(|c| c.kind);
                 for &(j, j_end) in ends.iter().skip(a + 1) {
+                    if curves.get(j).map(|c| c.kind) != kind_i {
+                        continue;
+                    }
                     let d = dot(away_of(i, i_end), away_of(j, j_end));
                     if d < -std::f64::consts::FRAC_1_SQRT_2 && best.is_none_or(|b| d < b.0) {
                         best = Some((d, i, i_end, j, j_end));
@@ -1783,6 +2048,7 @@ fn through_vertices(curves: &mut Vec<Curve>, vertices: &[V3], link: f64) {
         let (Some(curve_i), Some(curve_j)) = (curves.get(i), curves.get(j)) else {
             break;
         };
+        let kind = curve_i.kind;
         // i's paired end last, j's paired end first.
         let mut head = curve_i.points.clone();
         if !i_end {
@@ -1797,7 +2063,9 @@ fn through_vertices(curves: &mut Vec<Curve>, vertices: &[V3], link: f64) {
         if let Some(slot) = curves.get_mut(keep) {
             *slot = Curve {
                 closed: false,
+                kind,
                 points: head,
+                exact_certified: false,
             };
         }
         curves.remove(drop);
@@ -1850,5 +2118,55 @@ mod tests {
             })
             .collect();
         assert_eq!(unfolded(arc(&circle), 1e-9).len(), circle.len());
+    }
+
+    /// Arcs of different `CurveKind` meeting end-to-end (directly or straight
+    /// through a vertex) are never merged into one curve, while matching kinds join.
+    #[test]
+    fn join_arcs_never_merges_different_curve_kinds() {
+        let ctx = Ctx {
+            tolerance: 1e-11,
+            link: 1e-7,
+            resolution: 1e-5,
+            pad: 1e-12,
+            max_step: 0.02,
+            max_turn: 0.06,
+            budget: 1000,
+            visits: 0,
+        };
+        let crossing_1 = Arc {
+            kind: CurveKind::Crossing,
+            points: arc(&[[0.0, 0.0, 0.0], [0.5, 0.0, 0.0]]),
+        };
+        let crossing_2 = Arc {
+            kind: CurveKind::Crossing,
+            points: arc(&[[0.5, 0.0, 0.0], [1.0, 0.0, 0.0]]),
+        };
+        let tangent = Arc {
+            kind: CurveKind::Tangent,
+            points: arc(&[[1.0, 0.0, 0.0], [2.0, 0.0, 0.0]]),
+        };
+
+        // Without vertex: crossing_1 + crossing_2 merge, tangent stays separate.
+        let curves = join_arcs(
+            vec![crossing_1.clone(), crossing_2.clone(), tangent.clone()],
+            &[],
+            &ctx,
+        );
+        assert_eq!(curves.len(), 2);
+        assert_eq!(curves[0].kind, CurveKind::Crossing);
+        assert_eq!(curves[0].points.len(), 3);
+        assert_eq!(curves[1].kind, CurveKind::Tangent);
+        assert_eq!(curves[1].points.len(), 2);
+
+        // Collinear through a vertex at [1, 0, 0]: crossing and tangent still stay separate.
+        let through = join_arcs(
+            vec![crossing_1, crossing_2, tangent],
+            &[[1.0, 0.0, 0.0]],
+            &ctx,
+        );
+        assert_eq!(through.len(), 2);
+        assert_eq!(through[0].kind, CurveKind::Crossing);
+        assert_eq!(through[1].kind, CurveKind::Tangent);
     }
 }

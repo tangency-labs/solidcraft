@@ -34,12 +34,31 @@ pub struct BodyLook {
     pub color: Option<String>,
 }
 
+/// Whether `tail` is the keys of a `--body` spec: at least one part between commas, and every
+/// one of them says `key=value`. A bare word is not a key, so `Bracket:2` is still read as the
+/// name `Bracket` and the key `2`, which is the error it has always been.
+fn is_key_list(tail: &str) -> bool {
+    let mut any = false;
+    for part in tail.split(',').map(str::trim).filter(|part| !part.is_empty()) {
+        if !part.contains('=') {
+            return false;
+        }
+        any = true;
+    }
+    any
+}
+
 /// `NAME:key=value[,key=value]`, or `NAME` on its own (which says nothing and is an error:
-/// a body is named here to change how it is drawn).
+/// a body is named here to change how it is drawn). A body name may hold a colon of its own
+/// (`Bracket:2`), so the keys are what says where the name ends.
 pub fn parse_body(spec: &str) -> Result<BodyLook, String> {
-    let (name, rest) = spec
-        .split_once(':')
-        .ok_or_else(|| format!("--body `{spec}` must be NAME:key=value (`Target:opacity=0.3`, `Tool:color=#cc3333`, keys separated by commas)"))?;
+    // The name is everything before the last colon that keys follow. A spec with no keys after
+    // any colon is split at the first one, which is how it has always been read and reported.
+    let at =
+        spec.match_indices(':').rev().find(|&(at, _)| is_key_list(&spec[at + 1..])).map(|(at, _)| at).or_else(|| spec.find(':')).ok_or_else(
+            || format!("--body `{spec}` must be NAME:key=value (`Target:opacity=0.3`, `Tool:color=#cc3333`, keys separated by commas)"),
+        )?;
+    let (name, rest) = (&spec[..at], &spec[at + 1..]);
     let name = name.trim();
     if name.is_empty() {
         return Err(format!("--body `{spec}` names no body"));
@@ -172,21 +191,31 @@ struct Part {
 
 /// The bodies a component draws: its own, plus those of every component placed under it. An
 /// imported STEP assembly names a component with no bodies of its own; its parts sit in the
-/// subcomponents below it. `depth` bounds the walk: components do not contain themselves, but the
-/// same component can be placed twice under one parent.
-fn component_bodies(components: &[&Value], id: u64, depth: usize) -> Vec<String> {
-    let Some(c) = components.iter().find(|c| c.get("id").and_then(Value::as_u64) == Some(id)) else { return Vec::new() };
-    let mut out: Vec<String> = c.get("bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect();
-    if depth < 16 {
-        // A child entry is a placement, which says what it places, or with `compact` an id.
-        let placed = c.get("children").and_then(Value::as_array).into_iter().flatten();
-        for child in placed.filter_map(|child| child.get("component").and_then(Value::as_u64).or_else(|| child.as_u64())) {
-            for body in component_bodies(components, child, depth + 1) {
-                if !out.contains(&body) {
-                    out.push(body);
-                }
+/// subcomponents below it. Each component is walked once: the same component can be placed twice
+/// under one parent, and a component placed under itself would otherwise never end.
+fn component_bodies(components: &[&Value], id: u64) -> Vec<String> {
+    let find = |wanted: u64| components.iter().find(|c| c.get("id").and_then(Value::as_u64) == Some(wanted));
+    let mut out: Vec<String> = Vec::new();
+    let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut below = vec![id];
+    while let Some(next) = below.pop() {
+        if !seen.insert(next) {
+            continue;
+        }
+        let Some(c) = find(next) else { continue };
+        for body in c.get("bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            if !out.iter().any(|b| b.as_str() == body) {
+                out.push(body.to_owned());
             }
         }
+        // A child entry is a placement, which says what it places, or with `compact` an id.
+        below.extend(
+            c.get("children")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|child| child.get("component").and_then(Value::as_u64).or_else(|| child.as_u64())),
+        );
     }
     out
 }
@@ -199,7 +228,7 @@ fn named_parts(s: &mut Session) -> Vec<Part> {
     let mut out = Vec::new();
     for c in components.iter().filter(|c| c.get("id").and_then(Value::as_u64).is_some_and(|id| id != 0)) {
         let Some(id) = c.get("id").and_then(Value::as_u64) else { continue };
-        let bodies = component_bodies(&components, id, 0);
+        let bodies = component_bodies(&components, id);
         if bodies.is_empty() {
             continue;
         }
@@ -252,10 +281,16 @@ pub fn apply(s: &mut Session, bodies: &[&str], tools: &[&str], section: Option<&
         for t in tools {
             if names.iter().any(|b| b == t) {
                 add(&[t.to_string()]);
-            } else if let Some(part) = parts.iter().find(|p| p.name == *t) {
-                add(&part.bodies);
-            } else {
+                continue;
+            }
+            // A part's name is not unique: `component.create` and `component.rename` take a name
+            // another part already has, so a name that matches several parts draws them all.
+            let named: Vec<&Part> = parts.iter().filter(|p| p.name == *t).collect();
+            if named.is_empty() {
                 return Err(format!("--tool: no body `{t}` in the design (it has {}; {})", body_list(s), part_list(&parts)));
+            }
+            for part in named {
+                add(&part.bodies);
             }
         }
         // Everything but the tool see-through, in the colour it already has, so the tool reads
@@ -296,6 +331,30 @@ mod tests {
         // A body name with a space in it, as the browser shows them.
         assert_eq!(look("Bracket arm:opacity=0").name, "Bracket arm");
         assert_eq!(look("A:opacity=0").opacity, Some(0.0));
+    }
+
+    /// A body name may hold a colon of its own (`Bracket:2`), so the keys are what says where
+    /// the name ends: the name is everything before the last colon that keys follow.
+    #[test]
+    fn a_body_name_may_hold_a_colon_of_its_own() {
+        let look = |s: &str| parse_body(s).unwrap();
+        assert_eq!(look("Bracket:2:opacity=0.35"), BodyLook { name: "Bracket:2".into(), opacity: Some(0.35), color: None });
+        // The name without a colon keeps reading as it always did.
+        assert_eq!(look("Plain:opacity=0.35"), BodyLook { name: "Plain".into(), opacity: Some(0.35), color: None });
+        assert_eq!(
+            look("Bracket:2:color=#CC3333,opacity=0"),
+            BodyLook { name: "Bracket:2".into(), opacity: Some(0.0), color: Some("#cc3333".into()) }
+        );
+        // A name that ends in something shaped like a key is a name when keys follow it.
+        assert_eq!(look("A:opacity=0.5:color=#cc3333"), BodyLook { name: "A:opacity=0.5".into(), opacity: None, color: Some("#cc3333".into()) });
+
+        // A bare `2` after a colon is not a key, so this is still the name `Bracket` and the
+        // key `2`, which is the error it has always been.
+        let e = parse_body("Bracket:2").err().unwrap_or_else(|| panic!("Bracket:2 was accepted"));
+        assert!(e.contains("--body Bracket: `2` must be key=value (opacity, color)"), "{e}");
+        // An unknown key is reported against the body it was asked for.
+        let e = parse_body("Bracket:2:alpha=0.3").err().unwrap_or_else(|| panic!("Bracket:2:alpha=0.3 was accepted"));
+        assert!(e.contains("--body Bracket:2: unknown key `alpha` (opacity, color)"), "{e}");
     }
 
     /// Every way of getting `--body` wrong is an error that says what it takes, never a panic
