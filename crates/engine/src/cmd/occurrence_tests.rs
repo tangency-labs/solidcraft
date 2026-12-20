@@ -380,7 +380,8 @@ fn a_copy_from_a_later_placement_takes_that_placements_marks() {
     let (parent_component, first_parent) = created(&mut s, "Parent");
     let (_, child) = created(&mut s, "Child");
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cap"}));
-    let second_parent = run(&mut s, "occurrence.copy", json!({"component": parent_component, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
+    let second_parent =
+        run(&mut s, "occurrence.copy", json!({"component": parent_component, "translate": [50, 0, 0]}))["occurrence"].as_u64().unwrap();
     let name = |s: &Session, path: &[u64]| s.occurrence_placement(path).unwrap().bodies[0].world.clone();
     let (marked, plain) = (name(&s, &[first_parent, child]), name(&s, &[second_parent, child]));
     assert_ne!(marked, plain);
