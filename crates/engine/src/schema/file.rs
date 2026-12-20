@@ -181,7 +181,8 @@ pub struct PmiWritten {
     pub tolerances: usize,
     /// Dimensions written, with their ± tolerances.
     pub dimensions: usize,
-    /// Each datum, frame or dimension not written, with why.
+    /// Each datum, frame or dimension not written, with why, and one line with how many notes
+    /// were left out (notes are not written to STEP).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_written: Vec<String>,
 }
@@ -536,6 +537,19 @@ pub struct ExportMjcfParams {
     /// applied). Default: current.
     #[serde(default)]
     pub pose: Option<RobotPose>,
+    /// The cable routes written as spatial tendons through a site at each anchor: true for every
+    /// route, or a list of route names. Default: none.
+    #[serde(default)]
+    #[schemars(schema_with = "tendons_schema")]
+    pub tendons: Option<Value>,
+}
+
+fn tendons_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"anyOf": [
+        {"type": "null"},
+        {"type": "boolean"},
+        {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1, "pattern": not_blank_pattern()}}
+    ]})
 }
 
 /// Export bodies, or the whole design, to a file. `format` names the format; without it the
@@ -687,6 +701,11 @@ pub struct ExportParams {
     /// (every joint at its zero, moved into its limits). Default: current.
     #[serde(default)]
     pub pose: Option<RobotPose>,
+    /// MJCF only: the cable routes written as spatial tendons through a site at each anchor: true
+    /// for every route, or a list of route names. Default: none.
+    #[serde(default)]
+    #[schemars(schema_with = "tendons_schema")]
+    pub tendons: Option<Value>,
     /// STEP (SolidCraft's own writer) only: add the design's provenance stamp to the header's
     /// FILE_DESCRIPTION, for `file.verify_export`. Default: false, the header as before; refused
     /// for the other formats.
@@ -907,6 +926,7 @@ impl<'de> Deserialize<'de> for ExportParams {
             kinematics: None,
             expand_linked: None,
             pose: None,
+            tendons: None,
             stamp: None,
             model_threads: None,
         };
@@ -997,8 +1017,9 @@ impl<'de> Deserialize<'de> for ExportParams {
             Some(v) => return Err(refuse(format!("`curved_faces` must be shaped or chord, not {v}"))),
         };
         if format == Format::Mjcf {
-            // MJCF reads the robot keys alone; `quality` and `objects` are not read.
+            // MJCF reads the robot keys and `tendons` alone; `quality` and `objects` are not read.
             (out.expand_linked, out.pose) = robot_keys::<D::Error>(&m)?;
+            out.tendons = m.get("tendons").filter(|v| !v.is_null()).cloned();
             return Ok(out);
         }
         if format == Format::Urdf {

@@ -6590,6 +6590,7 @@ dependencies = [
  "cad-values",
  "solidcore-numerics",
  "solidcore-par",
+ "thiserror 2.0.21",
 ]
 
 [[package]]
