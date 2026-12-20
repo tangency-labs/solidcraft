@@ -1588,10 +1588,12 @@ fn pull_back_error(e: solidcraft_smlib::Error, at: Option<Vec3>, distance: f64) 
             KernelError::Invalid(format!("{edge} cannot be pulled back {distance} mm: {because}{note}"))
         }
         solidcraft_smlib::Error::Unported(why) => KernelError::Invalid(format!("not supported yet: pulling back {edge}: {why}")),
-        solidcraft_smlib::Error::NotExact => {
-            KernelError::Invalid(format!("{edge} cannot be pulled back {distance} mm: its offset into the face can't be built within the body's tolerance"))
+        solidcraft_smlib::Error::NotExact => KernelError::Invalid(format!(
+            "{edge} cannot be pulled back {distance} mm: its offset into the face can't be built within the body's tolerance"
+        )),
+        solidcraft_smlib::Error::NoMatch { .. } => {
+            KernelError::Invalid(format!("no edge at {}", at.map_or_else(|| "a pick".to_string(), |p| p.to_string())))
         }
-        solidcraft_smlib::Error::NoMatch { .. } => KernelError::Invalid(format!("no edge at {}", at.map_or_else(|| "a pick".to_string(), |p| p.to_string()))),
         solidcraft_smlib::Error::Argument => {
             KernelError::Invalid(format!("{edge} cannot be pulled back: it is not an edge of its face's outer boundary"))
         }

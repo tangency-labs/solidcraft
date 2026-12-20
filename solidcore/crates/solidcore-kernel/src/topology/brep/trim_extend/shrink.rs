@@ -59,12 +59,11 @@ use crate::topology::loopuse::notify_ref;
 use crate::topology::{Brep, EdgeId, FaceId};
 
 use super::curved::{geodesic, grown, normal_at, offset_by_pieces, overran, winds_left, GROWTH};
+use super::{
+    build_into, is_straight, loops_of, offset, segment, Built, Grown, NewCurve, TrimExtension, Use,
+};
 use crate::surface::extend::Continuity;
 use crate::surface::side::BoxSide;
-use super::{
-    build_into, is_straight, loops_of, offset, segment, Built, Grown, NewCurve, TrimExtension,
-    Use,
-};
 
 const OP: &str = "topology::brep::trim_extend::shrink_trim";
 
@@ -151,7 +150,9 @@ pub fn shrink_trim(
     while hi - lo > stop && steps < MAX_HALVINGS {
         steps += 1;
         let mid = 0.5 * (lo + hi);
-        if all_edges(k, b, f, edges, mid)?.is_ok() {
+        // the longest that builds: a distance whose construction fails in any way does not (a
+        // face left narrower than the kernel's shortest edge fails its validity check)
+        if matches!(all_edges(k, b, f, edges, mid), Ok(Ok(_))) {
             lo = mid;
         } else {
             hi = mid;
@@ -284,7 +285,8 @@ fn cut(
     };
     let far_point = nb.curve.evaluate_point(k, far)?;
     // a cut within the tolerance of the neighbour's far end leaves nothing of it
-    let keeps = |p: Point3, t: f64| (p - far_point).length() > tol && (t - far) * (shared - far) > 0.0;
+    let keeps =
+        |p: Point3, t: f64| (p - far_point).length() > tol && (t - far) * (shared - far) > 0.0;
     let dropped = nb.curve.drop_point(
         k,
         &nb.interval,
@@ -393,7 +395,13 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
     let (on, on_dom) = if plane {
         (surf.clone(), dom)
     } else {
-        let on = grown(k, &surf, &BoxSide::ALL, Continuity::Natural, GROWTH * distance)?;
+        let on = grown(
+            k,
+            &surf,
+            &BoxSide::ALL,
+            Continuity::Natural,
+            GROWTH * distance,
+        )?;
         let on_dom = on.natural_uv_domain_with_nurb(k)?;
         (on, on_dom)
     };
@@ -429,7 +437,9 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
     // the face lies to the loop's left and the loop runs along the curve (or neither)
     let left = winds_left(k, b, f, old_same)?;
     let inward_left = left == picked.same;
-    let middle = picked.curve.evaluate_point(k, picked.interval.evaluate(0.5))?;
+    let middle = picked
+        .curve
+        .evaluate_point(k, picked.interval.evaluate(0.5))?;
     let normal = normal_at(k, &surf, &dom, middle)?;
     let straight = plane && is_straight(&picked.curve, tol)?;
     let (v0, v1) = (picked.start(k)?, picked.end(k)?);
@@ -450,7 +460,11 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
     };
     // about the continued surface's normal, which may face the other way from the face's own
     let flip = !plane && normal_at(k, &on, &on_dom, middle)?.dot(normal) < 0.0;
-    let side = if inward_left != flip { Side::Left } else { Side::Right };
+    let side = if inward_left != flip {
+        Side::Left
+    } else {
+        Side::Right
+    };
     let (moved, m0, m1, away0, away1) = if straight {
         let run = (v1 - v0)
             .unitize()
@@ -513,17 +527,8 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
             tol,
         )?;
         let end = |t: f64| {
-            geodesic_end(
-                k,
-                &on,
-                &on_dom,
-                &picked.curve,
-                t,
-                distance,
-                side,
-                0.1 * tol,
-            )
-            .map_err(overran)
+            geodesic_end(k, &on, &on_dom, &picked.curve, t, distance, side, 0.1 * tol)
+                .map_err(overran)
         };
         let sense = if picked.same { 1.0 } else { -1.0 };
         let ((p, d0), (q, d1)) = (end(t_start)?, end(t_end)?);
@@ -554,7 +559,13 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
             orientation: picked.orientation(),
         });
     } else {
-        let round: Vec<Use> = outer.iter().cycle().skip(at + 1).take(n - 1).cloned().collect();
+        let round: Vec<Use> = outer
+            .iter()
+            .cycle()
+            .skip(at + 1)
+            .take(n - 1)
+            .cloned()
+            .collect();
         // each side cut on the first edge the moved edge meets, walking round the loop away
         // from the picked edge: its neighbour, or past a neighbour shorter than the distance (a
         // chamfer or a round at the corner) the edge beyond, the edges passed dropped
@@ -562,7 +573,16 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
         let mut last_carry: Option<Curve> = None;
         let mut c0 = None;
         for (i, u) in round.iter().enumerate().rev() {
-            let found = cut(k, u, true, &moved, (m0, mt0), &mut first_carry, || carry(m0, away0), tol)?;
+            let found = cut(
+                k,
+                u,
+                true,
+                &moved,
+                (m0, mt0),
+                &mut first_carry,
+                || carry(m0, away0),
+                tol,
+            )?;
             if let Some(c) = found {
                 c0 = Some((i, c));
                 break;
@@ -573,7 +593,16 @@ fn once(k: &mut Kernel, b: &Brep, f: FaceId, e: EdgeId, distance: f64) -> Result
         };
         let mut c1 = None;
         for (i, u) in round.iter().enumerate().take(i0 + 1) {
-            let found = cut(k, u, false, &moved, (m1, mt1), &mut last_carry, || carry(m1, away1), tol)?;
+            let found = cut(
+                k,
+                u,
+                false,
+                &moved,
+                (m1, mt1),
+                &mut last_carry,
+                || carry(m1, away1),
+                tol,
+            )?;
             if let Some(c) = found {
                 c1 = Some((i, c));
                 break;

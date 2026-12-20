@@ -7187,10 +7187,7 @@ mod tests {
             assert!(e.contains("cannot be pulled back") && e.contains("it would reach the far side of the face"), "{d}: {e}");
             assert!(e.contains("it builds at a distance of -19.9999"), "{d}: {e}");
         }
-        let e = s
-            .execute("surface.extend", &json!({"body": "Sheet", "edges": [[20, 10, 0], [0, 10, 0]], "distance": -12}))
-            .unwrap_err()
-            .to_string();
+        let e = s.execute("surface.extend", &json!({"body": "Sheet", "edges": [[20, 10, 0], [0, 10, 0]], "distance": -12})).unwrap_err().to_string();
         assert!(e.contains("the edges cannot be pulled back 12 mm") && e.contains("it builds at a distance of -9.9999"), "{e}");
         assert_eq!(s.doc.features.len(), before);
         sheet(&mut s, "XY", "Other", [20.0, 0.0], [30.0, 20.0]);

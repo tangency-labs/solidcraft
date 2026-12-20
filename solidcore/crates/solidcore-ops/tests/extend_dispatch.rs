@@ -164,7 +164,12 @@ fn one_face_is_pulled_back_within_itself() {
     let bottom = edge_through(&sheet, &order, [4.5, 0.0, 0.0]);
     let out = shrink_sheet(&sheet, &order, &[bottom], DISTANCE).unwrap();
     assert_eq!(out.counts().unwrap(), [1, 4, 4]);
-    for p in [[0.0, 5.0, 0.0], [9.0, 5.0, 0.0], [0.0, 8.0, 0.0], [9.0, 8.0, 0.0]] {
+    for p in [
+        [0.0, 5.0, 0.0],
+        [9.0, 5.0, 0.0],
+        [0.0, 8.0, 0.0],
+        [9.0, 8.0, 0.0],
+    ] {
         assert!(has_vertex(&out, p), "{p:?}");
     }
     let right = edge_through(&sheet, &order, [9.0, 4.0, 0.0]);
@@ -181,8 +186,14 @@ fn one_face_is_pulled_back_within_itself() {
             other => panic!("{d}: {other:?}"),
         }
     }
-    assert_eq!(shrink_sheet(&sheet, &order, &[bottom], -1.0).err(), Some(Error::Argument));
-    assert_eq!(shrink_sheet(&sheet, &order, &[], 1.0).err(), Some(Error::Argument));
+    assert_eq!(
+        shrink_sheet(&sheet, &order, &[bottom], -1.0).err(),
+        Some(Error::Argument)
+    );
+    assert_eq!(
+        shrink_sheet(&sheet, &order, &[], 1.0).err(),
+        Some(Error::Argument)
+    );
 }
 
 #[test]
