@@ -1468,6 +1468,16 @@ impl AgentChat {
                 self.images = images;
                 self.state = Some(State::Ready);
                 self.picking = Some(false);
+                #[cfg(not(target_arch = "wasm32"))]
+                if std::mem::take(&mut self.pending_fallback_on_ready) {
+                    self.restored_from_store = false;
+                    self.pending_resume_seed = !self.items.is_empty();
+                    if self.pending_resume_seed {
+                        self.notice(tr!("ui.agent_chat_resumed_transcript"), false);
+                    }
+                } else if self.restored_from_store {
+                    self.restored_from_store = false;
+                }
                 // Keep the mode across a new chat.
                 if self.config_options.is_none()
                     && let Some(m) = self.restore_mode.take()
@@ -1485,7 +1495,7 @@ impl AgentChat {
                     self.saved_session_id = (!id.is_empty()).then_some(id);
                     self.saved_session_cwd = (!cwd.is_empty()).then_some(cwd);
                     if !self.running_id.is_empty() {
-                        self.saved_agent_id = Some(self.running_id.clone());
+                        self.saved_session_agent_id = Some(self.running_id.clone());
                     }
                     self.persist_dirty = true;
                 }
@@ -1494,16 +1504,19 @@ impl AgentChat {
             }
             Event::Resumed(outcome) => {
                 #[cfg(not(target_arch = "wasm32"))]
-                match outcome {
-                    backend::ResumeOutcome::Native => {
-                        self.restored_from_store = false;
-                        self.pending_resume_seed = false;
-                    }
-                    backend::ResumeOutcome::Fallback(reason) => {
-                        log::info!("agent_chat: native resume fell back to transcript seeding: {reason}");
-                        self.restored_from_store = false;
-                        self.pending_resume_seed = !self.items.is_empty();
-                        self.notice(tr!("ui.agent_chat_resumed_transcript"), false);
+                {
+                    self.pending_fallback_on_ready = false;
+                    match outcome {
+                        backend::ResumeOutcome::Native => {
+                            self.restored_from_store = false;
+                            self.pending_resume_seed = false;
+                        }
+                        backend::ResumeOutcome::Fallback(reason) => {
+                            log::info!("agent_chat: native resume fell back to transcript seeding: {reason}");
+                            self.restored_from_store = false;
+                            self.pending_resume_seed = !self.items.is_empty();
+                            self.notice(tr!("ui.agent_chat_resumed_transcript"), false);
+                        }
                     }
                 }
                 #[cfg(target_arch = "wasm32")]
@@ -1716,6 +1729,10 @@ impl AgentChat {
             }
             Event::Exited { tail } => {
                 self.clear_config();
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    self.pending_fallback_on_ready = false;
+                }
                 self.state = Some(if matches!(self.state(), State::Starting | State::Failed) { State::Failed } else { State::Exited });
                 self.queued = None;
                 self.steering = false;
@@ -1996,13 +2013,16 @@ pub(crate) fn connect_on(
     chat.results = acp::claude_dir().and_then(|claude| acp::claude_project_dir(&claude, &cwd));
     let start = backend::StartContext { cwd, bridge, tools: chat.tools_tx.clone(), wake: agent_wake(ctx) };
     let restoring = chat.restored_from_store && !chat.items.is_empty();
-    let same_agent = chat.saved_agent_id.as_deref().is_some_and(|id| id == entry.id);
+    let same_agent = chat.saved_session_agent_id.as_deref().is_some_and(|id| id == entry.id);
     let resume_sid = if restoring && entry.kind == agents::Kind::Acp && same_agent { chat.saved_session_id.clone() } else { None };
     let acp_fallback_now = restoring && entry.kind == agents::Kind::Acp && resume_sid.is_none();
-    let api_history = if restoring && entry.kind.is_api() { api_resume_history(&chat.items) } else { Vec::new() };
+    let queued_index = chat.queued.as_ref().and_then(|q| q.2);
+    let api_history = if restoring && entry.kind.is_api() { api_resume_history(&chat.items, queued_index) } else { Vec::new() };
     let started: Result<Box<dyn ChatBackend>, String> = match entry.kind {
         agents::Kind::Acp if entry.argv.is_empty() => Err(tr!("ui.agent_chat_none_found").to_string()),
-        agents::Kind::Acp => acp_client::AcpBackend::start_resuming(&entry.argv, start, resume_sid.clone()).map(|b| Box::new(b) as Box<dyn ChatBackend>),
+        agents::Kind::Acp => {
+            acp_client::AcpBackend::start_resuming(&entry.argv, start, resume_sid.clone()).map(|b| Box::new(b) as Box<dyn ChatBackend>)
+        }
         kind @ (agents::Kind::Api | agents::Kind::Anthropic) => match http {
             Some(http) => {
                 let protocol = if kind == agents::Kind::Anthropic { agents::Protocol::Anthropic } else { agents::Protocol::OpenAi };
@@ -2030,13 +2050,9 @@ pub(crate) fn connect_on(
     };
     match started {
         Ok(mut b) => {
-            if restoring {
-                chat.restored_from_store = false;
-                if acp_fallback_now {
-                    chat.pending_resume_seed = true;
-                    chat.notice(tr!("ui.agent_chat_resumed_transcript"), false);
-                }
-            }
+            // Keep `restored_from_store` pending until `Event::Resumed` or `Event::Ready` confirms
+            // initialization succeeded, so a startup failure preserves restoration state for retries.
+            chat.pending_fallback_on_ready = restoring && acp_fallback_now;
             b.set_instructions(&preferences.agent_instructions);
             chat.synced_instructions = Some(preferences.agent_instructions.clone());
             let tier = if chat.api_service_tier.as_ref().is_some_and(|c| c.agent_id == entry.id && c.endpoint == entry.base_url) {
@@ -2120,14 +2136,16 @@ fn connect_at_start(app: &mut SolveApp, ctx: &egui::Context) {
     if app.agent_chat.state.is_some() || !app.preferences.agent_connect_at_start {
         return;
     }
-    let last = app.preferences.agent_last.clone();
-    if !last.is_empty() {
-        if !agents::entries(app).iter().any(|e| e.id == last) {
-            app.agent_chat.notice(tr!("ui.agent_chat_last_missing", agent = &last), true);
-            app.agent_chat.state = Some(State::Failed);
-            return;
+    if app.agent_chat.agent_id.is_none() {
+        let last = app.preferences.agent_last.clone();
+        if !last.is_empty() {
+            if !agents::entries(app).iter().any(|e| e.id == last) {
+                app.agent_chat.notice(tr!("ui.agent_chat_last_missing", agent = &last), true);
+                app.agent_chat.state = Some(State::Failed);
+                return;
+            }
+            app.agent_chat.agent_id = Some(last);
         }
-        app.agent_chat.agent_id = Some(last);
     }
     connect(app, ctx);
     let primary_id = if matches!(app.agent_chat.state(), State::Starting | State::Ready | State::Busy) {
@@ -3646,7 +3664,7 @@ fn start_turn_with_on(
     #[cfg(not(target_arch = "wasm32"))]
     let resume_note: Option<String> = if std::mem::take(&mut chat.pending_resume_seed) {
         chat.check_stale_design = false;
-        build_resume_context_note(&chat.items)
+        build_resume_context_note(&chat.items, at)
     } else if std::mem::take(&mut chat.check_stale_design) {
         let current_fp = design_fingerprint(&session.doc);
         (chat.saved_fingerprint.as_deref() != Some(current_fp.as_str())).then(|| STALE_DESIGN_NOTE.to_string())
@@ -6234,8 +6252,8 @@ fn apply_loaded_chat(chat: &mut AgentChat, loaded: store::LoadedConversation) {
     chat.saved_session_cwd = loaded.session_cwd;
     chat.saved_fingerprint = loaded.design_fingerprint;
     chat.saved_config_choices = loaded.config_choices;
-    chat.saved_agent_id = chat.agent_id.clone();
     chat.pending_resume_seed = false;
+    chat.pending_fallback_on_ready = false;
     chat.check_stale_design = !chat.items.is_empty() && chat.saved_fingerprint.is_some();
     chat.input = loaded.draft.input;
     chat.input_chars = chat.input.chars().count();
@@ -6612,6 +6630,8 @@ pub(crate) fn on_design_saved(app: &mut SolveApp, document_id: &str, new_path: O
             let _ = persist_chat(&store, &old_key, &mut app.agent_chat);
             if let Err(e) = store.copy_active_to(&old_key, &new_key) {
                 log::warn!("agent_chat store: Save As copy failed: {e}");
+            } else if let Err(e) = store.clear_session_id(&old_key) {
+                log::warn!("agent_chat store: detach original Save As session id failed: {e}");
             }
         } else if previous_path.is_none() {
             let unsaved_id =
@@ -6637,6 +6657,8 @@ pub(crate) fn on_design_saved(app: &mut SolveApp, document_id: &str, new_path: O
                 let _ = persist_chat(&store, &old_key, &mut slot.agent_chat);
                 if let Err(e) = store.copy_active_to(&old_key, &new_key) {
                     log::warn!("agent_chat store: background Save As copy failed: {e}");
+                } else if let Err(e) = store.clear_session_id(&old_key) {
+                    log::warn!("agent_chat store: detach background Save As session id failed: {e}");
                 }
             } else if previous_path.is_none() {
                 let unsaved_id = slot.autosave.as_ref().map(|s| s.id.clone()).or_else(|| slot.agent_chat.fallback_unsaved_id.take());
@@ -6795,8 +6817,7 @@ pub(crate) fn delete_archive(app: &mut SolveApp, archive_id: &str) {
 /// Hidden note injected on the first turn after a restored session when the design changed
 /// outside the conversation since the last saved turn.
 #[cfg(not(target_arch = "wasm32"))]
-const STALE_DESIGN_NOTE: &str =
-    "[The design was modified outside this conversation since your last message. Inspect the current design before referencing entity, face, edge, or feature IDs.]";
+const STALE_DESIGN_NOTE: &str = "[The design was modified outside this conversation since your last message. Inspect the current design before referencing entity, face, edge, or feature IDs.]";
 
 /// Character budget for the fallback transcript-seeding context block.
 #[cfg(not(target_arch = "wasm32"))]
@@ -6845,10 +6866,14 @@ pub(crate) fn design_fingerprint(doc: &solidcraft_engine::doc::Document) -> Stri
 
 /// Build structured `(user, text)` history turns for reloading an API backend from a saved
 /// transcript, including concise tool/change summaries so the model retains CAD context.
+/// `exclude_index` skips a newly submitted live `Item::User` that will be sent via `turn()`.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn api_resume_history(items: &[Item]) -> Vec<backend::HistoryTurn> {
+pub(crate) fn api_resume_history(items: &[Item], exclude_index: Option<usize>) -> Vec<backend::HistoryTurn> {
     let mut turns = Vec::new();
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
+        if exclude_index == Some(idx) {
+            continue;
+        }
         match item {
             Item::User { text, files, .. } => {
                 let mut body = text.trim().to_string();
@@ -6881,14 +6906,18 @@ pub(crate) fn api_resume_history(items: &[Item]) -> Vec<backend::HistoryTurn> {
 
 /// Build a bounded hidden handoff note from the saved plan and recent conversation turns when an
 /// ACP agent cannot natively reload the previous session (or the user switched agents).
+/// The entire returned block is strictly bounded to [`MAX_RESUME_SEED_CHARS`].
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn build_resume_context_note(items: &[Item]) -> Option<String> {
+pub(crate) fn build_resume_context_note(items: &[Item], exclude_index: Option<usize>) -> Option<String> {
     let latest_plan = items.iter().rev().find_map(|item| match item {
         Item::Plan(entries) if !entries.is_empty() => Some(entries.as_slice()),
         _ => None,
     });
     let mut snippets: Vec<String> = Vec::new();
-    for item in items {
+    for (idx, item) in items.iter().enumerate() {
+        if exclude_index == Some(idx) {
+            continue;
+        }
         match item {
             Item::User { text, .. } => {
                 let trimmed = text.trim();
@@ -6914,31 +6943,56 @@ pub(crate) fn build_resume_context_note(items: &[Item]) -> Option<String> {
     if latest_plan.is_none() && snippets.is_empty() {
         return None;
     }
-    let mut header = String::from(
+    let mut out = String::from(
         "[Restored conversation context from an earlier SolidCraft session — the previous agent session could not be reloaded directly, so here is the saved plan and recent conversation. Inspect the current design before referencing face, edge, body, or feature IDs.]\n",
     );
     if let Some(plan) = latest_plan {
-        header.push_str("\nSaved plan:\n");
+        let plan_heading = "\nSaved plan:\n";
+        let plan_budget = MAX_RESUME_SEED_CHARS / 3;
+        let mut plan_block = String::from(plan_heading);
+        let mut plan_chars = plan_block.chars().count();
         for (step, status) in plan {
-            header.push_str(&format!("- [{status}] {}\n", clip_chars(step, 200)));
+            let line = format!("- [{}] {}\n", clip_chars(status, 32), clip_chars(step, 200));
+            let line_chars = line.chars().count();
+            if plan_chars + line_chars > plan_budget {
+                break;
+            }
+            plan_block.push_str(&line);
+            plan_chars += line_chars;
+        }
+        if plan_block.len() > plan_heading.len() && out.chars().count() + plan_chars <= MAX_RESUME_SEED_CHARS {
+            out.push_str(&plan_block);
         }
     }
-    let mut kept = Vec::new();
-    let mut used = header.chars().count();
-    for line in snippets.into_iter().rev() {
-        let len = line.chars().count() + 1;
-        if used + len > MAX_RESUME_SEED_CHARS && !kept.is_empty() {
-            break;
+    let conv_heading = "\nRecent conversation:\n";
+    let heading_chars = conv_heading.chars().count();
+    let mut used = out.chars().count();
+    if !snippets.is_empty() && used + heading_chars < MAX_RESUME_SEED_CHARS {
+        used += heading_chars;
+        let mut kept = Vec::new();
+        for line in snippets.into_iter().rev() {
+            let sep = usize::from(!kept.is_empty());
+            let line_chars = line.chars().count();
+            if used + sep + line_chars <= MAX_RESUME_SEED_CHARS {
+                used += sep + line_chars;
+                kept.push(line);
+            } else {
+                if kept.is_empty() {
+                    let avail = MAX_RESUME_SEED_CHARS.saturating_sub(used);
+                    if avail > 0 {
+                        kept.push(clip_chars(&line, avail));
+                    }
+                }
+                break;
+            }
         }
-        used += len;
-        kept.push(line);
+        kept.reverse();
+        if !kept.is_empty() {
+            out.push_str(conv_heading);
+            out.push_str(&kept.join("\n"));
+        }
     }
-    kept.reverse();
-    if !kept.is_empty() {
-        header.push_str("\nRecent conversation:\n");
-        header.push_str(&kept.join("\n"));
-    }
-    Some(header)
+    Some(out)
 }
 
 #[cfg(not(target_arch = "wasm32"))]

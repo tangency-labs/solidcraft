@@ -830,6 +830,26 @@ impl Store {
         Ok(())
     }
 
+    /// Clear persisted ACP session identity from `key`'s active `meta.json` while keeping its
+    /// transcript, plan, draft, and archives intact. Called on the source design after Save As so
+    /// the original file cannot later resume the live ACP session that continued on the new file.
+    pub(crate) fn clear_session_id(&self, key: &StoreKey) -> Result<(), String> {
+        let meta_path = key.dir(&self.root).join("active").join("meta.json");
+        if !meta_path.is_file() {
+            return Ok(());
+        }
+        let bytes = read_bounded(&meta_path, MAX_META_BYTES)?;
+        let mut meta: MetaFile = serde_json::from_slice(&bytes).map_err(|e| format!("parse meta.json: {e}"))?;
+        if meta.session_id.is_none() && meta.session_cwd.is_none() && meta.session_agent_id.is_none() {
+            return Ok(());
+        }
+        meta.session_id = None;
+        meta.session_cwd = None;
+        meta.session_agent_id = None;
+        let out = serde_json::to_vec_pretty(&meta).map_err(|e| format!("encode meta.json: {e}"))?;
+        write_private_atomic(&meta_path, &out).map_err(|e| format!("write meta.json: {e}"))
+    }
+
     /// First save of an unsaved design: move `unsaved/<id>/` (active + archives) to `designs/<key>/`.
     pub(crate) fn promote_unsaved(&self, unsaved_id: &str, design_path: &str) -> Result<(), String> {
         let Some(from) = StoreKey::unsaved(unsaved_id) else {

@@ -13044,6 +13044,13 @@ fn resume_stale_design_guard_only_injects_note_when_design_changed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn attach_script(app: &mut SolveApp) -> (Script, egui::Context) {
+    let script = Script::default();
+    app.agent_chat.backend = Some(Box::new(script.clone()));
+    app.agent_chat.state = Some(State::Ready);
+    (script, crate::fonts::test_context())
+}
+
 #[test]
 fn resume_api_history_extracts_user_assistant_and_change_summaries() {
     let items = vec![
@@ -13065,10 +13072,132 @@ fn resume_api_history_extracts_user_assistant_and_change_summaries() {
             history: Revision::of(&Arc::new(())),
             undone: false,
         },
+        Item::User {
+            text: "Live queued message".into(),
+            image: false,
+            pictures: Vec::new(),
+            context: Context::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        },
     ];
-    let turns = api_resume_history(&items, None);
+    // Excluding the live queued user message at index 4 prevents duplicating it in the first resumed turn.
+    let turns = api_resume_history(&items, Some(4));
     assert_eq!(turns.len(), 3);
     assert!(turns[0].user && turns[0].text.contains("Create a cylinder") && turns[0].text.contains("dims.csv"));
     assert!(!turns[1].user && turns[1].text == "Created the 20mm cylinder.");
     assert!(!turns[2].user && turns[2].text.contains("Added Extrude 1"));
+
+    let note = build_resume_context_note(&items, Some(4)).expect("context note");
+    assert!(!note.contains("Live queued message"), "fallback seed must exclude the live queued prompt: {note}");
+}
+
+#[test]
+fn resume_preserves_restored_state_across_startup_exit_and_tracks_session_owner() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-resume-owner-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let design_path = dir.join("owner.sc").to_string_lossy().into_owned();
+
+    // 1. Conversation runs on `antigravity` and records its session id + owner.
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.store_root = Some(dir.join("store"));
+    app.session.path = Some(design_path.clone());
+    app.agent_chat.agent_id = Some("antigravity".into());
+    app.agent_chat.running_id = "antigravity".into();
+    app.agent_chat.on_event(Event::SessionId { id: "sess-ag-1".into(), cwd: "/work".into() });
+    app.agent_chat.push(Item::User {
+        text: "Design a bracket".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    // User switches selected agent BEFORE saving: session owner must remain `antigravity`.
+    app.agent_chat.agent_id = Some("claude".into());
+    persist_active_now(&mut app);
+
+    // 2. Reopen: selected agent is `claude`, but session owner stays `antigravity`.
+    let mut reopened = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    reopened.agent_chat.store_root = Some(dir.join("store"));
+    reopened.session.path = Some(design_path.clone());
+    restore_for_path(&mut reopened, &design_path);
+    assert_eq!(reopened.agent_chat.agent_id.as_deref(), Some("claude"));
+    assert_eq!(reopened.agent_chat.saved_session_id.as_deref(), Some("sess-ag-1"));
+    assert_eq!(reopened.agent_chat.saved_session_agent_id.as_deref(), Some("antigravity"));
+    assert!(reopened.agent_chat.restored_from_store);
+
+    // 3. Startup failure (`Event::Exited` while `State::Starting`) must preserve `restored_from_store`.
+    reopened.agent_chat.state = Some(State::Starting);
+    reopened.agent_chat.pending_fallback_on_ready = true;
+    reopened.agent_chat.on_event(Event::Exited { tail: vec!["boom".into()] });
+    assert!(reopened.agent_chat.restored_from_store, "startup crash must keep restored_from_store for retry");
+    assert!(!reopened.agent_chat.pending_fallback_on_ready);
+
+    // 4. Subsequent Ready with `pending_fallback_on_ready` resolves restoration and activates seeding.
+    reopened.agent_chat.pending_fallback_on_ready = true;
+    reopened.agent_chat.on_event(Event::Ready { agent: "Claude".into(), images: false });
+    assert!(!reopened.agent_chat.restored_from_store);
+    assert!(reopened.agent_chat.pending_resume_seed);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resume_save_as_detaches_original_design_session_id() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-saveas-sid-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let v1 = dir.join("v1.sc").to_string_lossy().into_owned();
+    let v2 = dir.join("v2.sc").to_string_lossy().into_owned();
+
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.store_root = Some(dir.join("store"));
+    app.session.path = Some(v1.clone());
+    app.agent_chat.running_id = "antigravity".into();
+    app.agent_chat.on_event(Event::SessionId { id: "sess-live-1".into(), cwd: "/work".into() });
+    app.agent_chat.push(Item::User {
+        text: "Start v1".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    let doc_id = app.session.document_id.clone();
+    app.session.path = Some(v2.clone());
+    on_design_saved(&mut app, &doc_id, Some(&v2), Some(&v1));
+
+    let store = store::Store::new(dir.join("store"));
+    let v1_loaded = store.load_active(&store::StoreKey::design(&v1).unwrap()).unwrap().expect("v1 kept");
+    let v2_loaded = store.load_active(&store::StoreKey::design(&v2).unwrap()).unwrap().expect("v2 copied");
+    assert_eq!(v1_loaded.items.len(), 1);
+    assert!(v1_loaded.session_id.is_none(), "original v1 must detach live ACP session id after Save As");
+    assert_eq!(v2_loaded.session_id.as_deref(), Some("sess-live-1"), "new v2 continues the live ACP session");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resume_context_note_stays_strictly_within_char_budget_with_large_plan() {
+    let big_plan: Vec<(String, String)> = (0..64).map(|i| (format!("Step {i}: {}", "x".repeat(250)), "in_progress".into())).collect();
+    let items = vec![
+        Item::Plan(big_plan),
+        Item::User {
+            text: "a".repeat(2_000),
+            image: false,
+            pictures: Vec::new(),
+            context: Context::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+        },
+        Item::Agent { thought: false, text: "b".repeat(2_000) },
+    ];
+    let note = build_resume_context_note(&items, None).expect("note");
+    assert!(
+        note.chars().count() <= MAX_RESUME_SEED_CHARS,
+        "resume seed note ({} chars) exceeded MAX_RESUME_SEED_CHARS ({MAX_RESUME_SEED_CHARS})",
+        note.chars().count()
+    );
+    assert!(note.contains("Saved plan:"));
+    assert!(note.contains("Recent conversation:"));
 }
