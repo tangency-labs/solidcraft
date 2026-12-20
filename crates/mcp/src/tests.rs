@@ -10429,8 +10429,13 @@ fn docs_mcp_md_names_the_core_tools_and_gives_each_tool_one_row_with_every_param
     let words = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen", "fourteen"];
     let count = words.get(crate::CORE_TOOLS.len()).expect("the test knows the count in words");
     assert!(section.contains(&format!("lists {count} tools")), "the Core tools section should say it lists {count} tools:\n{section}");
+    // The names are looked for in the opening enumeration, not the whole section: `screenshot` is
+    // explained again further down, so dropping it from the list would otherwise go unseen.
+    let from = section.find(&format!("lists {count} tools")).expect("the section says how many tools it lists");
+    let enumeration =
+        &section[from..from + section[from..].find("(when connected").expect("the enumeration is followed by the note on assistant tools")];
     for name in crate::CORE_TOOLS {
-        assert!(section.contains(&format!("`{name}`")), "the Core tools section does not name `{name}`:\n{section}");
+        assert!(enumeration.contains(&format!("`{name}`")), "the Core tools enumeration does not name `{name}`:\n{enumeration}");
     }
 
     let mut s = server();
@@ -10455,7 +10460,12 @@ fn docs_mcp_md_names_the_core_tools_and_gives_each_tool_one_row_with_every_param
         let name = tool["name"].as_str().unwrap();
         let own: Vec<&str> = rows.iter().filter(|(names, _)| names.contains(&name)).map(|(_, args)| *args).collect();
         assert!(own.len() <= 1, "docs/mcp.md has {} table rows for `{name}`: a merge pasted its row twice", own.len());
-        let Some(args) = own.first() else { continue };
+        let Some(args) = own.first() else {
+            // The core tools, and the two the table gives the longest rows, must have a row; the
+            // other tools are documented in their own sections.
+            assert!(!crate::CORE_TOOLS.contains(&name) && !["export", "cancel"].contains(&name), "docs/mcp.md has no table row for `{name}`");
+            continue;
+        };
         for param in tool["inputSchema"]["properties"].as_object().into_iter().flatten().map(|(k, _)| k.as_str()) {
             // `document` is explained once for every tool that takes it, in the section on several open designs.
             if param != "document" {
