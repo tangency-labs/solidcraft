@@ -621,7 +621,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // changed (#35407). It is built in the sheet's frame, where the new body is kept only
             // when that is the feature's own.
             if notes.contains(&kernel::ExtendNote::StandsAlone) {
-                if from_feature(&mb)?.is_some() {
+                // Placed apart as the evaluation cache sees it: a move too small to change the
+                // cache key keeps the strip as a rebuild from scratch would.
+                if from_feature(&mb)?.is_some_and(|m| !crate::eval::placement_reads_as_identity(&m)) {
                     return Err(DocError::Invalid(
                         "not supported yet: a law strip off edges between two faces of a body placed apart from this feature's component".into(),
                     ));

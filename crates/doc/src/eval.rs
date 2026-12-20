@@ -8730,13 +8730,58 @@ fn path_frame(doc: &Document, path: &[u64]) -> Option<Mat> {
 /// thousandth of that for the rotation), so the same relative placement reached through
 /// different whole-assembly motions (each rounding a little differently) reads the same.
 fn hash_placement(m: &Mat, h: &mut impl Hasher) {
-    for (col, column) in m.iter().enumerate() {
+    for v in placement_on_grid(m) {
+        v.to_bits().hash(h);
+    }
+}
+
+/// A placement's entries on [`hash_placement`]'s grid, each a whole number of its step.
+fn placement_on_grid(m: &Mat) -> impl Iterator<Item = f64> + '_ {
+    m.iter().enumerate().flat_map(|(col, column)| {
         let q = if col == 3 { QUANTUM } else { QUANTUM * 1e-3 };
-        for v in column {
+        column.iter().map(move |v| {
             let r = (v / q).round();
             // -0 and 0 are the same place.
-            (if r == 0.0 { 0.0f64 } else { r }).to_bits().hash(h);
-        }
+            if r == 0.0 { 0.0f64 } else { r }
+        })
+    })
+}
+
+/// Whether placement `m` reads as no placement at all on [`hash_placement`]'s grid: where a
+/// result is kept or refused by whether a body is placed apart, the answer follows what the
+/// cache key sees, so a move too small to change the key never changes the answer (#35407).
+pub(crate) fn placement_reads_as_identity(m: &Mat) -> bool {
+    placement_on_grid(m).eq(placement_on_grid(&crate::assembly::IDENTITY))
+}
+
+#[cfg(test)]
+mod placement_grid_tests {
+    use super::placement_reads_as_identity;
+    use crate::assembly::IDENTITY;
+
+    /// No placement, and a move or turn below the grid's step, read as none; a move of a
+    /// hundredth of a millimetre or a turn of a thousandth of a radian do not.
+    #[test]
+    fn a_move_below_the_cache_grid_reads_as_no_placement() {
+        let moved = |x: f64| {
+            let mut m = IDENTITY;
+            m[3][0] = x;
+            m
+        };
+        // A small turn about z, its cosine and sine to second order.
+        let turned = |a: f64| {
+            let mut m = IDENTITY;
+            m[0][0] = 1.0 - a * a / 2.0;
+            m[0][1] = a;
+            m[1][0] = -a;
+            m[1][1] = 1.0 - a * a / 2.0;
+            m
+        };
+        assert!(placement_reads_as_identity(&IDENTITY));
+        assert!(placement_reads_as_identity(&moved(1e-7)) && placement_reads_as_identity(&moved(-1e-7)));
+        assert!(placement_reads_as_identity(&turned(1e-10)));
+        assert!(!placement_reads_as_identity(&moved(0.01)));
+        assert!(!placement_reads_as_identity(&turned(1e-3)));
     }
 }
 

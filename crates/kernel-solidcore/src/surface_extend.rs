@@ -2754,6 +2754,9 @@ fn reference_face(body: &Body, record: &brep::Brep, edges: &BTreeSet<usize>, fac
 /// edge already has its two faces. Up to a whole body is not supported yet: its stop keeps the
 /// pieces the surface's own faces lie in, and a strip alone has none.
 fn law_between(body: &Body, at: &[Vec3], record: &brep::Brep, edges: &BTreeSet<usize>, opts: &ExtendOptions) -> Result<Body> {
+    if matches!(opts.limit, ExtendLimit::Distance(_) | ExtendLimit::UpTo(_)) {
+        off_the_body(body, at, opts.angle, opts.face)?;
+    }
     match opts.limit {
         ExtendLimit::Distance(d) => law_strip(body, at, opts.angle, d, opts.face),
         ExtendLimit::UpTo(tool) => {
@@ -2769,6 +2772,29 @@ fn law_between(body: &Body, at: &[Vec3], record: &brep::Brep, edges: &BTreeSet<u
         ExtendLimit::Bounds => Err(KernelError::Invalid("only a natural extension goes back to the surface's bounds".into())),
         ExtendLimit::EachOther => Err(KernelError::Invalid("a law extension builds a new strip off the edges, never two faces at each other".into())),
     }
+}
+
+/// How far, as a share of the body's size, the strip [`off_the_body`] builds to look at reaches.
+const PROBE_REACH: f64 = 0.05;
+
+/// Refuses a law strip off edges between two faces (picked by `at`) that would lie on a face of
+/// the body itself: an angle that turns it onto the other face beside its edges (the top face
+/// the reference and -90° on a box's top edge lays it on the side face below). Such a strip is a
+/// copy of that face, not an extension, and its stop up to a target could not tell its far edge
+/// from the body's ([`keeps_far_edge`] skips edges that end on the body). A short strip is built
+/// and a point inside each of its faces asked whether it lies on the body.
+fn off_the_body(body: &Body, at: &[Vec3], angle: f64, face: Option<Vec3>) -> Result<()> {
+    let reach = body.size().max(1e-6) * PROBE_REACH;
+    let probe = law_strip(body, at, angle, reach, face)?;
+    let tol = far_tolerance(body.size(), reach);
+    for f in 0..probe.face_count() {
+        if body.face_at(probe.point_inside_face(f)?, tol).is_some() {
+            return Err(KernelError::Invalid(
+                "the law strip would lie on a face of the body beside the picked edges: use another angle or reference face".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The ruled settings of a law extension at `angle` (0: tangent) reaching `distance`: the ruled
@@ -4835,6 +4861,25 @@ mod tests {
     /// and the box is not part of it. With the back face (y = 20) the reference instead, the strip
     /// leaves away from it (+z) turned toward its normal (+y): the corners at y = 20 + 10 sin 30° =
     /// 25, z = 20 + 10 cos 30°.
+    /// The top face the reference and -90° on the box's top back edge (y = z = 20) lays the strip
+    /// down the back face (y = 20): refused by a distance and up to a plane (z = 14 + 0.4x) alike,
+    /// whose stop could not tell the strip's far edge from the box's. +90° stands it up off the
+    /// box (the back face continued, 20 × 10 = 200 mm²).
+    #[test]
+    fn a_law_strip_along_a_face_of_its_own_body_refused() {
+        let b = cube20();
+        let at = [Vec3::new(10.0, 20.0, 20.0)];
+        let top = Some(Vec3::new(10.0, 10.0, 20.0));
+        let tilted = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 14.0), Vec3::new(-0.4, 0.0, 1.0)).unwrap());
+        for limit in [ExtendLimit::Distance(10.0), ExtendLimit::UpTo(&tilted)] {
+            let e = extend_surface_noted(&b, &at, &law_from(-90.0, limit, top)).unwrap_err();
+            assert!(e.to_string().contains("would lie on a face of the body"), "{e}");
+        }
+        let (out, _) = extend_surface_noted(&b, &at, &law_from(90.0, ExtendLimit::Distance(10.0), top)).unwrap();
+        assert!(rel(area(&out), 200.0) < 1e-9, "{}", area(&out));
+        assert!(has_vertex(&out, Vec3::new(0.0, 20.0, 30.0), 1e-6));
+    }
+
     #[test]
     fn a_law_strip_off_a_solids_edge_stands_alone() {
         let b = cube20();
