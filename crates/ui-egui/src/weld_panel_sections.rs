@@ -743,7 +743,7 @@ fn section_numbers<'a>(sections: impl Iterator<Item = &'a solidcraft_engine::doc
 }
 
 /// The intermittent row's lengths set on their own (6d; English for now): the length picked in
-/// the view gets a box with its number of N, ‹ › to the one before and after, its start, length
+/// the view gets a box with its number of N, Previous and Next to the one before and after, its start, length
 /// and end shapes (none set: the weld's), and Back to the row; the edited ones are listed with
 /// Reset all sections; the Instances to skip field puts a checkbox on each length in the view.
 fn section_rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
@@ -773,8 +773,8 @@ fn section_rows(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState) {
                     "section_step",
                     Control::Actions {
                         buttons: vec![
-                            ("weld:section previous", "‹", before.is_some(), &mut previous),
-                            ("weld:section next", "›", after.is_some(), &mut next),
+                            ("weld:section previous", "Previous", before.is_some(), &mut previous),
+                            ("weld:section next", "Next", after.is_some(), &mut next),
                         ],
                     },
                 ),

@@ -1154,7 +1154,14 @@ mod tests {
         assert!(bare.unwrap().unwrap().replaced == ["Pin"], "no weld, nothing else left out");
         let gpu = on_gpu(welded_tee());
         let mut pv = MovePreview::default();
-        let key = |pv: &mut MovePreview, z: f64| pv.compute(&gpu, &lift(z), c).unwrap().unwrap().layer.unwrap().key;
+        // a Move takes the welded plate along (welded parts move as one, #24180), so the gap opens
+        // only where the stem alone is moved off its weld: as Align's eased move draws the bodies
+        // it is given, no others
+        let stem = ["Stem".to_string()];
+        let key = |pv: &mut MovePreview, z: f64| {
+            let up = rigid(Vec3::new(0.0, 0.0, z), Vec3::ZERO, Vec3::Z, 0.0);
+            pv.compute_world(&gpu, &stem, up, c).unwrap().unwrap().layer.unwrap().key
+        };
         let (fits, fits_too, red) = (key(&mut pv, 0.2), key(&mut pv, 0.3), key(&mut pv, 5.0));
         assert_eq!(fits, fits_too, "within ISO 5817 level C (1.3 mm) nothing is built again");
         assert_ne!(fits, red, "5 mm off the plate the bead is drawn red");

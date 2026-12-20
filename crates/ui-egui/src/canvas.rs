@@ -3424,16 +3424,11 @@ fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
     }
     if p.skipping {
         for &(key, a, b, skip) in &lines {
-            let rect = section_checkbox(a, b);
-            let r = crate::motion::handle(ui, rect, egui::Id::unique("sc_weld_section_skip").with(key), egui::Sense::click());
-            if r.clicked() {
-                p.section_mut(key.0, key.1).skip = !skip;
-            }
-            painter.rect_filled(rect, 2.0, t.panel);
-            painter.rect_stroke(rect, 2.0, Stroke::new(1.5, if r.hovered() { t.accent } else { t.text }), egui::StrokeKind::Inside);
-            if skip {
-                let tick = [rect.left_center() + vec2(3.0, 0.0), rect.center_bottom() - vec2(1.0, 3.0), rect.right_top() + vec2(-3.0, 3.0)];
-                painter.add(egui::Shape::line(tick.to_vec(), Stroke::new(1.8, t.text)));
+            // the kit's checkbox at the length's centre: checked, the length is left out
+            let label = if key.0 { format!("Skip section {} (other side)", key.1) } else { format!("Skip section {}", key.1) };
+            let mut skipped = skip;
+            if crate::ui_kit::checkbox_at(ui, section_checkbox(a, b), &label, &mut skipped).changed() {
+                p.section_mut(key.0, key.1).skip = skipped;
             }
         }
     }

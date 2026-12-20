@@ -1672,10 +1672,8 @@ fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.ui.show_browser = true;
-    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
-    let id = h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": {"line": [{"point": [40, 0, 30]}]}})).unwrap()["id"]
-        .as_u64()
-        .unwrap();
+    // a weld is placed on its joint (no weld placed nowhere, 18 Dec): a plate on a base
+    let [id] = plated_base(&mut h, 1, 20.0, false)[..] else { panic!("one weld") };
     h.frames(3);
     let rect = crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn");
     assert!(rect.width() > 10.0 && rect.height() > 10.0, "{rect:?}");
@@ -1814,11 +1812,13 @@ fn weld_symbols_on_the_model_follow_the_panel_and_draw_each_spot() {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
-    let points = json!({"point": [{"point": [10, 10, 30]}, {"point": [30, 10, 30]}, {"point": [50, 10, 30]}]});
-    let each = h.app.run("weld.create", json!({"weld_type": "spot", "size": {"d": "6"}, "picks": points.clone()})).unwrap()["id"].as_u64().unwrap();
-    let once = h.app.run("weld.create", json!({"weld_type": "spot", "size": {"d": "6"}, "picks": points, "spots_grouped": true})).unwrap()["id"]
-        .as_u64()
-        .unwrap();
+    let points = |y: f64| json!({"point": [{"point": [10, y, 30]}, {"point": [30, y, 30]}, {"point": [50, y, 30]}]});
+    let each = h.app.run("weld.create", json!({"weld_type": "spot", "size": {"d": "6"}, "picks": points(10.0)})).unwrap()["id"].as_u64().unwrap();
+    // a row of its own: the same spots twice are one weld already there (edit it instead)
+    let once =
+        h.app.run("weld.create", json!({"weld_type": "spot", "size": {"d": "6"}, "picks": points(30.0), "spots_grouped": true})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
     h.frames(3);
     assert_eq!(crate::model_weld_symbols::drawn_count(each), 3);
     assert_eq!(crate::model_weld_symbols::drawn_count(once), 1);
@@ -1875,13 +1875,8 @@ fn a_weld_rows_eye_hides_only_its_own_symbol() {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.ui.show_browser = true;
-    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
-    let weld = |h: &mut Harness, at: [f64; 3]| {
-        h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": {"line": [{"point": at}]}})).unwrap()["id"]
-            .as_u64()
-            .unwrap()
-    };
-    let (first, second) = (weld(&mut h, [40.0, 0.0, 30.0]), weld(&mut h, [40.0, 40.0, 30.0]));
+    // two welds each placed on a joint of its own (no weld placed nowhere, 18 Dec)
+    let [first, second] = plated_base(&mut h, 2, 40.0, false)[..] else { panic!("two welds") };
     h.frames(3);
     assert!(crate::model_weld_symbols::drawn_rect(first).is_some() && crate::model_weld_symbols::drawn_rect(second).is_some());
     let steps = h.app.session.undo.len();
@@ -1915,7 +1910,7 @@ fn plated_base(h: &mut Harness, n: usize, pitch: f64, holes: bool) -> Vec<u64> {
         h.app
             .run(
                 "solid.box",
-                json!({"length": 8, "width": 40, "height": 32, "corner": [at(i), -20, 8], "operation": "new", "body_name": format!("P{i}")}),
+                json!({"length": 8, "width": 40, "height": 32, "corner": [at(i), -20, 8], "operation": "new", "body_name": format!("P{i}"), "name": format!("p{i}")}),
             )
             .unwrap();
     }
@@ -1967,7 +1962,9 @@ fn place_direct(h: &Harness, id: u64) -> Option<Resolved> {
 
 /// A change that touches no weld, or one only of them, finds again only the joints it touches:
 /// adding a parameter finds none; moving a part finds its weld's, equal to asking the kernel
-/// directly, and undoing the move finds it once more.
+/// directly, and undoing the move finds it once more. (The part is moved by an edit of its box:
+/// a Move of it would take the base along, and with it the other plate, as welded parts move as
+/// one, #24180.)
 #[test]
 fn weld_symbols_find_again_only_the_joints_a_change_touches() {
     let mut h = Harness::new();
@@ -1981,7 +1978,7 @@ fn weld_symbols_find_again_only_the_joints_a_change_touches() {
     assert_eq!(places(&h), first, "the same places");
     assert_eq!(crate::model_weld_symbols::tie_calls(), calls, "no weld found again");
 
-    h.app.run("solid.move", json!({"bodies": ["P1"], "translate": [3, 0, 0]})).unwrap();
+    h.app.run("timeline.edit", json!({"feature": "p1", "set": {"corner": [23, -20, 8]}})).unwrap();
     let moved = places(&h);
     assert_eq!(crate::model_weld_symbols::tie_calls(), calls + 1, "only the moved part's weld");
     assert_eq!(moved[0], first[0]);
