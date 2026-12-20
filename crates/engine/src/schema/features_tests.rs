@@ -24,6 +24,7 @@ fn schemas_and_the_key_check_agree() {
             "angle",
             "axis",
             "bodies",
+            "body_features",
             "body_name",
             "body_names",
             "carry",
@@ -93,6 +94,7 @@ fn schemas_and_the_key_check_agree() {
             "symmetric_offset",
             "taper",
             "taper2",
+            "target_features",
             "targets",
             "thickness",
             "thickness2",
@@ -136,6 +138,7 @@ fn schemas_and_the_key_check_agree() {
             "profiles",
             "sketch",
             "symmetric",
+            "target_features",
             "targets",
             "to",
             "touching",
@@ -238,19 +241,20 @@ fn schemas_and_the_key_check_agree() {
             "path_body",
             "path_edges",
             "path_sketch",
+            "target_features",
             "targets",
             "wall",
         ],
     );
     assert_keys(
         input_schema_for::<BoundingSolidParams>(),
-        &["bodies", "body_name", "body_names", "component", "margin", "margins", "name", "participants"],
+        &["bodies", "body_features", "body_name", "body_names", "component", "margin", "margins", "name", "participants"],
     );
-    assert_keys(input_schema_for::<ScaleParams>(), &["about", "bodies", "factor", "factors", "name", "origin", "participants"]);
-    assert_keys(input_schema_for::<OffsetPlaneParams>(), &["base", "centred", "name", "offset", "participants", "through"]);
+    assert_keys(input_schema_for::<ScaleParams>(), &["about", "bodies", "body_features", "factor", "factors", "name", "origin", "participants"]);
+    assert_keys(input_schema_for::<OffsetPlaneParams>(), &["base", "centred", "name", "offset", "participants", "reverse", "through"]);
     assert_keys(
         input_schema_for::<PlaneAtAngleParams>(),
-        &["angle", "axis", "base", "direction_only", "name", "participants", "pivot", "through_axis"],
+        &["angle", "axis", "base", "direction_only", "name", "participants", "pivot", "reverse", "through_axis"],
     );
     assert_keys(
         input_schema_for::<MirrorParams>(),
@@ -326,6 +330,7 @@ fn combine_schema_and_the_key_check_agree() {
             "participants",
             "placement",
             "target",
+            "tool_features",
             "tools",
             "touching",
         ],
@@ -356,6 +361,7 @@ fn combine_schema_and_the_key_check_agree() {
             "participants",
             "series",
             "single_face_selection",
+            "start_on_face",
             "starts",
             "steep_flank",
             "tip",
@@ -680,6 +686,7 @@ fn sweep_schemas_and_the_key_check_agree() {
         "path_sketch",
         "profiles",
         "sketch",
+        "target_features",
         "targets",
         "touching",
         "whole_curves",
@@ -1155,7 +1162,8 @@ fn fillet_replies_match_its_output_schema() {
     );
     run(json!({"edges": boss, "radius": "1 mm", "turn": "Swept"}));
     run(json!({"edges": boss, "radius": 1, "turn": "swept", "fit": "reduce"}));
-    let reduced = run(json!({"edges": [[20, 0, 10]], "radius": 15, "fit": "reduce"}));
+    // the boss's four top edges at 6, wider than its 5 high sides and 10 wide top: reduced
+    let reduced = run(json!({"edges": [[20, 10, 15], [25, 15, 15], [20, 20, 15], [15, 15, 15]], "radius": 6, "fit": "reduce"}));
     assert!(reduced.get("radius_applied").is_some_and(Value::is_number) && reduced.get("radii_applied").is_some_and(Value::is_array), "{reduced}");
     run(json!({"edges": [[20, 0, 10]], "radius": 1, "type": "chord"}));
     run(json!({"edges": [[20, 0, 10]], "type": "two_distance", "distance": 1, "distance2": "2 mm", "flip": true}));

@@ -65,8 +65,8 @@ view.
   and right-clicking any row gives that item's menu. Right-click the design or a component and choose
   **Organize → Collapse All** to close every component, folder and group in the whole tree, at
   every level (the design row stays open, so its first level stays listed). On the design,
-  **Organize → Expand All** opens everything; on a component, folder or group, **Expand Below** and **Collapse
-  Below** open or close only the rows under it. **Expand All** (`Alt+Shift+E`) and **Collapse All** (`Alt+Shift+C`) for the whole
+  **Organize → Expand All** opens everything, and **Organize → Expand All Visible** opens only visible branches while collapsing hidden rows and folders such as Document Settings, Named Views, Origin (when hidden) and Features; on a component, folder or group, **Expand Below**, **Expand Visible Below** and **Collapse
+  Below** open or close only the rows under it. **Expand All** (`Alt+Shift+E`), **Expand All Visible** and **Collapse All** (`Alt+Shift+C`) for the whole
   tree are also in the Browser panel's **⋯** menu and can be rebound in **Preferences › Keyboard Shortcuts**. Browser search (`Ctrl+F`) matches group names too. Components start closed, so a large assembly opens as a
   short list; open one with its fold arrow, or use **Find in Browser** on a body to open the rows
   down to it (**Preferences › Interface › Components start open** opens every component from the
@@ -226,7 +226,8 @@ view.
   feature takes its sketch along. A later feature built from the same sketch gets a row that
   selects it, and while the marker sits between a sketch and its feature, or the two are in
   different folders, the sketch keeps a row of its own. The timeline along the bottom always lists
-  features in creation order.
+  features in creation order, so picking **Under their feature** while the History is only at the
+  bottom also turns on **Show History in the Browser**.
   Feature Folders can contain joints as well as features; closing a folder hides both behind one tile.
   Click the view button in the History's header, with History placed at the **Bottom**, for a multi-track
   component matrix view that maps features across their owning components, visualizes cross-component actions
