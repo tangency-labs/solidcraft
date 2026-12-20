@@ -2431,15 +2431,29 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             extend,
         } => {
             let faces = |pts: &mut dyn Iterator<Item = &Position>| -> Vec<Sel> { pts.filter_map(|p| crate::dialogs::face_sel(s, p.0)).collect() };
+            // The frame the trimmed sheet is shown in, with the moves not captured yet: Surface
+            // Trim saves its fixed plane and its points to keep in the sheet's own frame (#32940),
+            // and `surface.trim` takes what the dialog sends back out of this frame again.
+            let sheet_frame = || {
+                let frames = s.placed_document().body_frames_with_source(&s.model.state());
+                let sheet = frames.iter().find(|(world, ..)| world == body).or_else(|| frames.iter().find(|(_, source, ..)| source == body));
+                sheet.map_or(*frame, |(.., m)| *m)
+            };
             // A trim of three or more surfaces (#34049): the dialog shows the first other surface;
-            // the rest, with what to keep of each, are kept as they were and sent back with it.
+            // the rest, with what to keep of each, are kept and sent back with it, where they are
+            // shown, as the first other surface's points are.
             if with.is_some() && !with_more.is_empty() {
                 kept.insert("with_more".into(), json!(with_more.iter().map(ToString::to_string).collect::<Vec<_>>()));
+                let placed = sheet_frame();
+                let shown = |p: &Position| {
+                    let q = solidcraft_engine::doc::apply_point(&placed, p.0);
+                    json!([q.x, q.y, q.z])
+                };
                 let keeps: Vec<Value> = keep_with_more
                     .iter()
                     .map(|k| match k.as_slice() {
-                        [one] => json!([one.0.x, one.0.y, one.0.z]),
-                        many => json!(many.iter().map(|p| json!([p.0.x, p.0.y, p.0.z])).collect::<Vec<_>>()),
+                        [one] => shown(one),
+                        many => json!(many.iter().map(shown).collect::<Vec<_>>()),
                     })
                     .collect();
                 kept.insert("keep_with_more".into(), json!(keeps));
@@ -2468,11 +2482,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                             // even when a different component owns the trim (#32940). The frame
                             // is the one the sheet is shown in, with the moves not captured yet,
                             // as `surface.trim` takes the plane back out of it.
-                            let frames = s.placed_document().body_frames_with_source(&s.model.state());
-                            let sheet =
-                                frames.iter().find(|(world, ..)| world == body).or_else(|| frames.iter().find(|(_, source, ..)| source == body));
-                            let placed = sheet.map_or(frame, |(.., m)| m);
-                            kept.insert("plane".into(), crate::dialogs::fixed_plane_value(placed, plane));
+                            kept.insert("plane".into(), crate::dialogs::fixed_plane_value(&sheet_frame(), plane));
                             Vec::new()
                         }
                         _ => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
