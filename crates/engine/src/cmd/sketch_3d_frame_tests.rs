@@ -1701,16 +1701,63 @@ fn moving_a_line_and_a_lone_point_off_the_plane_keeps_the_other_lines() {
     assert!(fits.iter().any(|q| q.dist(Vec3::new(25.0, 5.0, 5.0)) < 1e-9), "{fits:?}");
 }
 
-/// What can't leave the plane says so and changes nothing: `z` on a circle is refused, the
+/// What can't leave the plane says so and changes nothing: `z` on an ellipse is refused, the
 /// doc is the same afterwards.
 #[test]
-fn move_z_refuses_a_circle_and_changes_nothing() {
+fn move_z_refuses_an_ellipse_and_changes_nothing() {
     let (mut s, _) = plane_3d_sketch();
-    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"diameter":10,"id":"c1"}));
+    let e = run(&mut s, "sketch.ellipse", json!({"center":[0,0],"major":[10,0],"minor_radius":5}))["curves"][0].as_str().unwrap().to_string();
     let before = s.doc.to_json();
-    let e = s.execute("sketch.move", &json!({"entities":["c1"],"translate":[1,0],"z":2})).unwrap_err().to_string();
-    assert!(e.contains("is a circle"), "{e}");
+    let err = s.execute("sketch.move", &json!({"entities":[e],"translate":[1,0],"z":2})).unwrap_err().to_string();
+    assert!(err.contains("is an ellipse"), "{err}");
     assert_eq!(s.doc.to_json(), before, "a refused lift changes nothing");
+}
+
+/// The exact circle `id` of `sketch`: its centre, its in-plane axes and its radius.
+fn exact_circle(s: &Session, sketch: u64, id: &str) -> (Vec3, Vec3, Vec3, f64) {
+    use solidcraft_kernel::api::record::brep::{Curve, Frame};
+    let sk = s.doc.sketch(sketch).unwrap();
+    let w = &sk.wires[sk.wire_index(id).unwrap_or_else(|| panic!("no 3D curve `{id}`: {:?}", sk.wires))];
+    assert!(w.fit.is_empty() && w.arc.is_none(), "one exact circle, not drawn arcs or a spline: {w:?}");
+    let [piece] = w.exact.as_slice() else { panic!("one exact piece: {:?}", w.exact) };
+    let Curve::Circle { frame: Frame { origin, x_axis, y_axis }, radius } = &piece.curve else { panic!("a circle: {:?}", piece.curve) };
+    let v = |a: &[f64; 3]| Vec3::new(a[0], a[1], a[2]);
+    (v(origin), v(x_axis), v(y_axis), *radius)
+}
+
+/// #35496: `z` takes a whole circle off the plane, with the in-plane turn and move before it, as
+/// one exact circle that keeps its id: its centre where the move put it, its radius, its plane
+/// parallel to the sketch's. It is a closed 3D profile, and saving and opening keeps it so.
+#[test]
+fn move_z_takes_a_circle_off_the_plane_as_one_exact_circle() {
+    let (mut s, sketch) = plane_3d_sketch();
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":50}));
+    let r = run(&mut s, "sketch.move", json!({"entities":["c1"],"angle":-10,"z":10,"translate":[-26,0],"copy":false}));
+    assert_eq!(r["curves"], json!(["c1"]), "{r}");
+    let check = |s: &mut Session| {
+        let sk = s.doc.sketch(sketch).unwrap();
+        assert!(sk.curves.is_empty(), "the plane circle went");
+        assert_eq!(sk.points.len(), 1, "only the origin is left: the circle's centre went");
+        let (centre, x, y, radius) = exact_circle(s, sketch, "c1");
+        // Turned -10 degrees about the origin (its centre stays there), moved by (-26, 0) and 10 up.
+        near(centre, Vec3::new(-26.0, 0.0, 10.0));
+        assert!((radius - 50.0).abs() < 1e-9, "{radius}");
+        // Its plane is the sketch's (XY) raised: both axes have no Z.
+        assert!(x.z.abs() < 1e-12 && y.z.abs() < 1e-12, "{x:?} {y:?}");
+        let info = run(s, "sketch.inspect", json!({"sketch": sketch}));
+        let profiles = info["profiles_3d"].as_array().unwrap();
+        assert_eq!(profiles.len(), 1, "{info}");
+        assert_eq!(profiles[0]["curves"], json!(["c1"]));
+        let area = profiles[0]["area_mm2"].as_f64().unwrap();
+        assert!((area - std::f64::consts::PI * 2500.0).abs() < 1.0, "{area}");
+        let normal = &profiles[0]["plane"]["normal"];
+        assert!((normal[2].as_f64().unwrap().abs() - 1.0).abs() < 1e-9, "{normal}");
+    };
+    check(&mut s);
+    let saved = s.doc.to_json();
+    let mut reopened = Session { doc: solidcraft_doc::format::read(&saved).unwrap().into(), ..Default::default() };
+    reopened.refresh();
+    check(&mut reopened);
 }
 
 /// `z` lifts an arc too (#24977): it becomes an exact drawn 3D arc through its start, middle
