@@ -122,7 +122,7 @@ fn an_unnamed_cylinder_limit_saved_by_0_67_1_says_it_came_out_differently() {
     let cylinder = std::f64::consts::PI * 100.0 * 100.0 * 20.0;
     let plate = 20.0 * 20.0 * 0.01;
     let saved = cylinder + plate + 2.0 * (100.4 - 90.0);
-    let rebuilt = cylinder + plate + 9999.0_f64.sqrt() + 10000.0 * 0.01_f64.asin() - 180.0;
+    let rebuilt = cylinder + plate + 9999.0_f64.sqrt() + 10000.0 * cad_geom::det::asin(0.01) - 180.0;
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-unnamed-cylinder-limit-0.67.1.sc");
     let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path}));
