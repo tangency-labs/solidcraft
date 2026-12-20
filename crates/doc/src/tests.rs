@@ -1820,6 +1820,52 @@ fn a_boundary_fill_removing_its_tools_does_not_say_the_cut_removes_them() {
     assert!(!said.contains("removes all of"), "{said:?}");
 }
 
+/// A Combine cut whose tool covers the whole target takes the target out of the design, and says
+/// so as every other cut does. Its tool, consumed by the combine, is not named; a kept tool is
+/// not either. A cut that leaves part of the target says nothing.
+#[test]
+fn a_combine_cut_that_takes_the_whole_target_says_so() {
+    let said = |tool_corner: [&str; 3], tool_size: &str, keep_tools: bool| {
+        let mut doc = Document::new("combine cut");
+        let add = |doc: &mut Document, name: &str, json: serde_json::Value| {
+            let id = doc.add_feature(serde_json::from_value(json).unwrap(), Some(name)).unwrap();
+            if let Some(f) = doc.feature_mut(id) {
+                f.body_names = vec![name.into()];
+            }
+        };
+        add(
+            &mut doc,
+            "Small",
+            serde_json::json!({"type": "box", "corner": ["2", "2", "2"], "length": "4", "width": "4", "height": "4", "operation": "new_body"}),
+        );
+        add(
+            &mut doc,
+            "Big",
+            serde_json::json!({"type": "box", "corner": tool_corner, "length": tool_size, "width": tool_size, "height": tool_size, "operation": "new_body"}),
+        );
+        let cut = doc
+            .add_feature(
+                serde_json::from_value(
+                    serde_json::json!({"type": "combine", "target": "Small", "tools": ["Big"], "operation": "cut", "keep_tools": keep_tools}),
+                )
+                .unwrap(),
+                None,
+            )
+            .unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        let r = m.result(cut).unwrap();
+        assert!(r.error.is_none(), "{:?}", r.error);
+        (r.warning.clone().unwrap_or_default(), m.state().body("Small").is_some(), m.state().body("Big").is_some())
+    };
+    // A 10 mm cube from the origin holds the 4 mm cube from (2, 2, 2).
+    assert_eq!(said(["0", "0", "0"], "10", false), ("the cut removes all of `Small`".to_string(), false, false));
+    assert_eq!(said(["0", "0", "0"], "10", true), ("the cut removes all of `Small`".to_string(), false, true));
+    // A 4 mm cube from (4, 2, 2) takes half of it, which is not the whole body.
+    let (half, small, _) = said(["4", "2", "2"], "4", false);
+    assert!(small && !half.contains("removes all of"), "{half:?}");
+}
+
 /// A parameter that drives the first feature of the timeline, with the bodies after it each cut
 /// by a combine: only the first body and its cut are recomputed, every other cut is restored.
 #[test]
