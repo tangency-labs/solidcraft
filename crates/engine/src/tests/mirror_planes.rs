@@ -158,6 +158,26 @@ fn mirror_a_blind_hole_and_its_mirror_across_the_same_plane_keeps_the_depth() {
     assert!((got - expected).abs() < 1e-6, "expected {expected}, got {got}: {report}");
 }
 
+/// A Move between the hole and its second mirror is folded into the copies' transforms, so the
+/// copies' spots are not in the model before the hole: they keep the depth they were given and
+/// start on the moved top (CodeRabbit on #35065). The block's top is at z 20 and moves to 30.
+#[test]
+fn mirror_a_hole_and_its_mirror_again_after_a_move_keeps_the_depth() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 20], "diameter": 4, "depth": 6}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Block"], "translate": [0, 0, 10]}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1", "Mirror1"], "plane": "YZ"}));
+    let report = run(&mut s, "inspect.measure", json!({}));
+    let bodies = report["bodies"].as_array().unwrap();
+    assert_eq!(bodies.len(), 1, "{report}");
+    assert_eq!(bodies[0]["closed"], json!(true), "{report}");
+    let expected = 72000.0 - 48.0 * std::f64::consts::PI;
+    let got = bodies[0]["volume_mm3"].as_f64().unwrap();
+    assert!((got - expected).abs() < 1e-6, "expected {expected}, got {got}: {report}");
+}
+
 /// Refs #4937: mirror the boss across XZ, then mirror both features across YZ.
 /// The plate is 40 * 40 * 5 and the four disjoint bosses are each 5 * 5 * 5.
 #[test]
