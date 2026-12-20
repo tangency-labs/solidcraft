@@ -27949,7 +27949,13 @@ fn with_named_face_points(doc: &Document, vals: &BTreeMap<String, Value>, state:
         };
         let body = f.kind.face_slot_body(k).or_else(|| f.kind.face_body());
         // Only a thread may find a numbered piece of a round side again as its whole face (#16602).
-        let hit = if let FeatureKind::TransformFace { body, .. } = &f.kind {
+        // A face edit in place (Transform Face, a knot edit) is found only on its own body: a name
+        // another body took over must not move the pick to a point that picks some other face of
+        // the edited body (#35419's review).
+        let hit = if let FeatureKind::TransformFace { body, .. }
+        | FeatureKind::SurfaceInsertKnot { body, .. }
+        | FeatureKind::SurfaceRemoveKnots { body, .. } = &f.kind
+        {
             crate::name_lookup::locate_owned_face(input, body, n, from)
         } else if matches!(f.kind, FeatureKind::Thread { .. }) {
             crate::name_lookup::locate_thread_face_on_body(input, body, n, from)
@@ -39998,6 +40004,35 @@ mod named_face_lookup_tests {
         assert!(crate::naming::locate_face(&st, &other, p).is_some());
         doc.feature_mut(id).unwrap().face_names = vec![other];
         assert!(with_named_face_points(&doc, &BTreeMap::new(), &st, doc.feature(id).unwrap()).is_err());
+    }
+
+    /// #35419's review: a knot edit's face, like Transform Face's, is looked for on its own body
+    /// only. Its saved name found on the body it names gives the pick back; a name only another
+    /// body has (the generic lookup would find it there) asks for the face to be picked again.
+    #[test]
+    fn a_knot_edit_will_not_follow_a_name_onto_another_body() {
+        let st = parts(2);
+        let p = Vec3::new(5.0, 5.0, 10.0);
+        let own = name_at(&st, "Part0", p);
+        let other = name_at(&st, "Part1", Vec3::new(25.0, 5.0, 10.0));
+        assert!(crate::naming::locate_face(&st, &other, p).is_some());
+        let insert =
+            FeatureKind::SurfaceInsertKnot { body: "Part0".into(), face: p.into(), direction: crate::KnotDirection::U, value: 0.5, times: 1 };
+        let remove = FeatureKind::SurfaceRemoveKnots {
+            body: "Part0".into(),
+            face: p.into(),
+            knots: Vec::new(),
+            tolerance: "0.01".into(),
+            continuity: Default::default(),
+        };
+        for kind in [insert, remove] {
+            let mut doc = Document::new("Owned knot face");
+            let id = doc.add_feature(kind, None).unwrap();
+            doc.feature_mut(id).unwrap().face_names = vec![own.clone()];
+            assert!(with_named_face_points(&doc, &BTreeMap::new(), &st, doc.feature(id).unwrap()).is_ok());
+            doc.feature_mut(id).unwrap().face_names = vec![other.clone()];
+            assert!(with_named_face_points(&doc, &BTreeMap::new(), &st, doc.feature(id).unwrap()).is_err());
+        }
     }
 
     /// A copy of a body has its source's face names. Over every body the name finds the face on
