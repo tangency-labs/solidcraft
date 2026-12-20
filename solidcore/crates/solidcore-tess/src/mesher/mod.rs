@@ -3162,7 +3162,46 @@ pub(crate) fn polygons(
                     let mut qa = *q;
                     let mut qb = *q;
                     let exact = s.pole(*q, d, 0.0);
-                    let free = |n: &[f64; 2]| !exact && s.pole(*n, d, 0.0);
+                    let other = 1 - d;
+                    let same_pole_side = |n: &[f64; 2]| {
+                        let cq = comp(q, other);
+                        let cn = comp(n, other);
+                        if !(cq.is_finite() && cn.is_finite()) {
+                            return false;
+                        }
+                        let period = dom
+                            .period
+                            .get(other)
+                            .copied()
+                            .flatten()
+                            .filter(|p| p.is_finite() && *p > 0.0);
+                        let diff = match period {
+                            Some(per) => {
+                                let delta = (cq.rem_euclid(per) - cn.rem_euclid(per)).abs();
+                                delta.min(per - delta)
+                            }
+                            None => (cq - cn).abs(),
+                        };
+                        let span = dom
+                            .range
+                            .get(other)
+                            .copied()
+                            .flatten()
+                            .map(|(lo, hi)| (hi - lo).abs())
+                            .filter(|w| w.is_finite() && *w > 0.0);
+                        let limit = match (span, period) {
+                            (Some(w), Some(per)) => 0.25 * w.min(per),
+                            (Some(w), None) => 0.25 * w,
+                            (None, Some(per)) => 0.25 * per,
+                            (None, None) => return diff == 0.0,
+                        };
+                        diff.is_finite() && diff < limit
+                    };
+                    let free = |n: &[f64; 2]| {
+                        (!exact && s.pole(*n, d, 0.0))
+                            || (!exact && s.pole(*n, d, reach) && same_pole_side(n))
+                            || (exact && s.pole(*n, d, 0.0) && same_pole_side(n))
+                    };
                     if let Some(x) = qa.get_mut(d).filter(|_| !free(&a)) {
                         *x = comp(&a, d);
                     }
