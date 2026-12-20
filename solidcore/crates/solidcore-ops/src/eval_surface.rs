@@ -259,6 +259,27 @@ pub fn extent(
     loops: &[Vec<(&Curve, [f64; 2], bool)>],
     reach: f64,
 ) -> Result<Option<[[f64; 2]; 2]>, EvalError> {
+    extent_of(label, loops, reach, false)
+}
+
+/// [`extent`] of a face whose loops are known to run the right way round, so a loop through two
+/// poles has the face on its left however wide that is: solidcore's
+/// [`solidcore::eval::form::extent_by_side`] over records.
+pub fn extent_by_side(
+    label: &Surface,
+    loops: &[Vec<(&Curve, [f64; 2], bool)>],
+    reach: f64,
+) -> Result<Option<[[f64; 2]; 2]>, EvalError> {
+    extent_of(label, loops, reach, true)
+}
+
+/// [`extent`], or with `sided` [`extent_by_side`].
+fn extent_of(
+    label: &Surface,
+    loops: &[Vec<(&Curve, [f64; 2], bool)>],
+    reach: f64,
+    sided: bool,
+) -> Result<Option<[[f64; 2]; 2]>, EvalError> {
     let invalid = |e: solidcore_record::brep::Invalid| EvalError::Invalid(e.0.to_string());
     let label = solidcore_convert::surface(label).map_err(invalid)?;
     let curves = loops
@@ -273,5 +294,9 @@ pub fn extent(
         .iter()
         .map(|l| l.iter().map(|(c, i, f)| (c, *i, *f)).collect())
         .collect();
-    solidcore::eval::form::extent(&label, &borrowed, reach)
+    if sided {
+        solidcore::eval::form::extent_by_side(&label, &borrowed, reach)
+    } else {
+        solidcore::eval::form::extent(&label, &borrowed, reach)
+    }
 }
