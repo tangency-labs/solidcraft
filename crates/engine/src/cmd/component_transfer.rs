@@ -40,7 +40,10 @@ fn body_names(s: &Session, p: &Value, cmd: &str, allow_boundary: bool) -> Result
         return Err(bad(cmd, "bodies must list 1..1000 distinct existing definition bodies"));
     }
     if s.doc.marker.is_some_and(|m| m < s.doc.features.len()) && !allow_boundary {
-        return Err(bad(cmd, "finish timeline rollback before transferring bodies"));
+        return Err(bad(
+            cmd,
+            "finish timeline rollback before transferring bodies: move the timeline marker to the end first (timeline.roll_to_end)",
+        ));
     }
     let state = s.model.state();
     for name in &names {
