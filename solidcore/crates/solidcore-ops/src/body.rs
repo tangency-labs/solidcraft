@@ -830,13 +830,15 @@ impl Body {
         if map.is_regular(REGULAR_RATIO) != Verdict::Yes {
             return Err(Error::Argument);
         }
-        // A body built from a trusted record keeps its stated tolerances (#19593, #21780), so
-        // skip `cover_moved_trims` and silent trim raises during the move while restoring the
-        // B-rep's prior `validate_only` flag on every exit path.
-        let trusted_record = self.lock().trusted_record();
+        // A body built from a trusted record keeps the tolerances it states (#19593). A
+        // similarity keeps each edge's distance to its trims, times its scale, as the tolerances
+        // are scaled: only the rounding of the moved points is left, and the move proves and
+        // raises nothing. Any other map may widen a gap by more than it scales a tolerance, so
+        // there a trusted body is covered as every body is (#21780).
+        let keeps_stated = self.lock().trusted_record() && map.is_similarity();
         with_body("SmBrep::Transform", self, |k, b| {
             let was = b.validate_only();
-            if trusted_record {
+            if keeps_stated {
                 b.set_validate_only(true);
             }
             let res = transform_matrix(k, b, matrix, true).map_err(status);
@@ -2575,6 +2577,46 @@ mod tests {
                 rays.len()
             );
         }
+    }
+
+    /// A non-uniform scale is no similarity, so it covers the trims of a trusted body as it
+    /// does any body's: its edges end at the tolerances the same body, not trusted, ends at.
+    /// The edges state far less than the rounding of the points moved 8e8 away, so the cover
+    /// raises them: a B-rep that only validates, which takes no cover, ends at others.
+    #[test]
+    fn a_trusted_body_keeps_its_trim_covers_under_a_non_uniform_scale() {
+        let mut k = Kernel::default();
+        let src =
+            Body::from_kernel(primitives::create_cylinder(&mut k, Vec3::ZERO, 4.0, 10.0).unwrap());
+        let (rec, _) = src.to_record().unwrap();
+        let stretch = [
+            [1.2, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.5, 0.0],
+            [-4.23e8, -6.05e8, 4.46e8, 1.0],
+        ];
+        let moved = |trusted: bool, validate_only: bool| -> Vec<f64> {
+            let (body, _) = Body::from_record(&rec, true).unwrap();
+            let mut guard = body.lock();
+            for e in guard.edge_list().to_vec() {
+                guard.edge_mut(e).unwrap().tolerance = 1.0e-9;
+            }
+            guard.0.trusted_record = trusted;
+            guard.set_validate_only(validate_only);
+            drop(guard);
+            body.transform(&stretch).unwrap();
+            let guard = body.lock();
+            assert_eq!(guard.trusted_record(), trusted);
+            assert_eq!(guard.validate_only(), validate_only);
+            guard
+                .edge_list()
+                .iter()
+                .map(|&e| guard.edge(e).unwrap().tolerance)
+                .collect()
+        };
+        let covered = moved(false, false);
+        assert_ne!(covered, moved(false, true), "the scale raised no edge");
+        assert_eq!(moved(true, false), covered);
     }
 
     #[test]
