@@ -83,7 +83,8 @@ pub fn object_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
 }
 
 /// The Move Type row (below Selection, above the type's own picks). Switching keeps the picks and
-/// the move made so far (`chain`), and starts the new type's values at zero. Constrained
+/// the move made so far (`chain`), and starts the new type's values at zero, except the X, Y
+/// and Z Distance Translate and an unturned Free Move share, which stay as typed. Constrained
 /// components lock Move Type to Free Move so joint-frame handles stay active.
 pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
     let move_constraint = constraint(app, d);
@@ -106,7 +107,14 @@ pub fn type_row(app: &SolveApp, d: &mut Dialog, host: &mut impl ToolBody) {
 fn switch_type(app: &SolveApp, d: &mut Dialog, m: usize) {
     // Free Move without a turn is a translation, as Translate is: its X, Y and Z go on as typed,
     // so a parameter they name still drives the move. Folded into `chain` they would be numbers.
-    let carried = if m == TRANSLATE { unturned_free_translation(app, d) } else { None };
+    // Translate to Free Move the same: Free Move's X, Y and Z Distance are the same offset, so
+    // they keep what was typed instead of going to zero (owner, 2026-12-17). A turn made after
+    // goes about the bodies as they stood, then the offset, as in Free Move from the start.
+    let carried = match (m, &d.kind) {
+        (TRANSLATE, _) => unturned_free_translation(app, d),
+        (FREE, Kind::Move { mode: TRANSLATE, x, y, z, .. }) => Some([x.clone(), y.clone(), z.clone()]),
+        _ => None,
+    };
     // A type whose picks are missing or whose values don't evaluate adds nothing.
     if carried.is_none()
         && let Ok(Step::Made(p)) = step(app, d)
@@ -1022,26 +1030,31 @@ pub(crate) fn nothing_to_run(app: &SolveApp, d: &Dialog) -> bool {
     matches!(d.kind, Kind::Move { .. }) && commands(app, d).is_ok_and(|c| c.is_empty())
 }
 
-/// Move/Copy opened on one component (from its Browser menu, the ribbon with it selected, or a
-/// pasted design: `pasted`, which offers no Create Copy), which then moves by its placement.
+/// Move/Copy opened on a single placement, including a newly pasted design.
 pub(crate) fn open_on_occurrence(app: &mut SolveApp, path: Vec<u64>, pasted: bool) {
-    if path.is_empty() {
+    open_on_occurrences(app, vec![path], pasted);
+}
+
+/// Open Move/Copy on the specified placements. The dialog owns their selection while it is open.
+pub(crate) fn open_on_occurrences(app: &mut SolveApp, paths: Vec<Vec<u64>>, pasted: bool) {
+    if paths.is_empty() || paths.iter().any(Vec::is_empty) {
         return;
     }
     crate::dialogs::cancel(app);
     app.tool = None;
     let Some(mut d) = crate::dialogs::Dialog::for_command(app, "solid.move") else { return };
     if let Some(input) = d.inputs.first_mut() {
-        input.items = vec![Sel::Occurrence { path }];
+        input.items = paths.into_iter().map(|path| Sel::Occurrence { path }).collect();
     }
-    // Selection has the focus, as when the dialog opens from the ribbon.
     d.active = 0;
     if pasted {
         d.extra.insert("pasted".into(), json!(true));
         d.extra.remove("copy");
+        let _ = app.session.execute("select.clear", &json!({}));
+    } else {
+        d.take_preselection(&mut app.session);
     }
     set_object(&mut d, OBJECT_COMPONENTS);
-    let _ = app.session.execute("select.clear", &json!({}));
     app.dialog = Some(d);
 }
 

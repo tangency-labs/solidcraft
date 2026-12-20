@@ -48,7 +48,7 @@ use crate::weld_tolerance::{Band, Deviation, Joint, Level, Sizes};
 pub enum FilletNotice {
     /// The parts stand `largest` apart (`smallest` at the joint's other end), past the silent band
     /// `band` of `standard`: both legs grew from `asked` to `legs`.
-    #[error("gap {largest:.2} mm (past {band:.2}, {standard}): legs {asked} -> {legs:.2}")]
+    #[error("the parts stand up to {largest:.2} mm apart, past the {band:.2} mm {standard} allows: the legs grow from {asked:.2} to {legs:.2} mm")]
     Gap { smallest: f64, largest: f64, band: f64, standard: &'static str, asked: f64, legs: f64 },
     /// One part reaches `by` into the other at the joint, past the silent band: the weld stands
     /// on the outer faces, its legs from where they meet.
