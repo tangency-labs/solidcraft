@@ -258,3 +258,279 @@ fn the_fade_grid_agrees_with_testing_every_pair() {
     let odd = [(egui::pos2(0.0, 0.0), f32::NAN, false), (egui::pos2(1.0, 0.0), 6.0, false)];
     assert_eq!(faded_marks(&odd), faded_marks_pairwise(&odd));
 }
+
+/// Multi-body assembly with visible joints whose bodies have not been meshed yet.
+fn cold_assembly_app() -> crate::SolveApp {
+    let mut s = solidcraft_engine_app::session();
+    s.execute("component.create", &json!({"name": "Base", "grounded": true})).unwrap();
+    s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0]})).unwrap();
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+
+    s.execute("component.create", &json!({"name": "Rotor", "grounded": false})).unwrap();
+    s.execute("solid.cylinder", &json!({"base": [40, 10, 0], "radius": 10, "height": 25})).unwrap();
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+
+    s.execute("component.create", &json!({"name": "Cover", "grounded": false})).unwrap();
+    s.execute("solid.box", &json!({"length": 15, "width": 15, "height": 8, "corner": [70, 0, 0]})).unwrap();
+    s.execute("component.activate", &json!({"component": "root"})).unwrap();
+
+    s.execute("joint.as_built", &json!({"type": "revolute", "name": "Hinge", "a": "Base:1", "b": "Rotor:1"})).unwrap();
+    s.execute("joint.as_built", &json!({"type": "rigid", "name": "CoverLock", "a": "Base:1", "b": "Cover:1"})).unwrap();
+
+    let mut app = crate::SolveApp::new(s, crate::Services::default());
+    app.home.open = false;
+    app
+}
+
+fn test_proj(app: &crate::SolveApp) -> (egui::Rect, crate::viewport::Proj) {
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
+    let proj = crate::viewport::projection(app, rect);
+    (rect, proj)
+}
+
+#[test]
+fn joint_glyph_plan_skips_cold_bodies_while_open_meshing_is_active() {
+    super::OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = None);
+    let mut app = cold_assembly_app();
+    let world = app.session.world_state().unwrap();
+    assert_eq!(world.bodies.len(), 3);
+    assert!(world.bodies.iter().all(|b| !b.mesh_in_place_made() && !b.mesh_bounds_made()), "precondition: all bodies start cold");
+
+    crate::open_meshing::without_threads(|| crate::open_meshing::start(&mut app, None));
+    assert!(crate::open_meshing::active(&app), "open meshing must be active");
+    assert!(world.bodies.iter().all(|b| !b.mesh_in_place_made() && !b.mesh_bounds_made()), "open_meshing::start must leave bodies cold");
+
+    let (rect, proj) = test_proj(&app);
+    let plan = joint_glyph_plan(&app, &proj);
+    assert!(plan.is_empty(), "joint glyphs must be deferred while open meshing is active: {plan:?}");
+
+    let ctx = crate::fonts::test_context();
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+        let painter = ui.painter().clone();
+        crate::dialogs_assembly::joint_glyphs(&app, &painter, &proj);
+    });
+    out.textures_delta.clear();
+
+    let meshed = world.bodies.iter().filter(|b| b.mesh_in_place_made()).count();
+    let bounded = world.bodies.iter().filter(|b| b.mesh_bounds_made()).count();
+    assert_eq!(meshed, 0, "joint glyph drawing must mesh 0 cold bodies while open meshing is active");
+    assert_eq!(bounded, 0, "joint glyph drawing must compute 0 mesh bounds while open meshing is active");
+
+    // Also guard the framing window before `open_meshing::start` runs (`open_meshing_next`).
+    app.open_meshing = None;
+    app.open_meshing_next = true;
+    assert!(joint_glyph_plan(&app, &proj).is_empty(), "joint glyphs must also wait while open_meshing_next is set");
+    assert!(world.bodies.iter().all(|b| !b.mesh_in_place_made() && !b.mesh_bounds_made()), "still 0 bodies meshed");
+}
+
+#[test]
+fn occurrence_sizes_uses_outline_bounds_for_cold_bodies_and_refreshes_once_meshed() {
+    super::OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = None);
+    let mut app = cold_assembly_app();
+    app.cam.distance = 20_000.0;
+    let world = app.session.world_state().unwrap();
+    assert!(world.bodies.iter().all(|b| !b.mesh_in_place_made() && !b.mesh_bounds_made()), "precondition: all bodies start cold");
+
+    // Defense in depth: calling `occurrence_sizes` directly on cold bodies must not tessellate
+    // and must not poison `OCCURRENCE_SIZES` with provisional outline bounds.
+    let cold_sizes = super::occurrence_sizes(&app.session);
+    assert!(world.bodies.iter().all(|b| !b.mesh_in_place_made()), "occurrence_sizes must not mesh cold bodies");
+    assert!(world.bodies.iter().all(|b| !b.mesh_bounds_made()), "occurrence_sizes must not compute mesh_bounds on cold bodies");
+    assert_eq!(cold_sizes.len(), 3, "every occurrence gets a provisional outline diagonal: {cold_sizes:?}");
+    assert!(cold_sizes.values().all(|d| d.is_finite() && *d > 0.0), "provisional sizes must be positive: {cold_sizes:?}");
+    assert!(super::OCCURRENCE_SIZES.with(|o| o.borrow().is_none()), "provisional outline sizes must not populate exact OCCURRENCE_SIZES cache");
+    assert_eq!(super::occurrence_sizes(&app.session), cold_sizes, "repeated provisional call keeps exact same outline sizes");
+    assert!(world.bodies.iter().all(|b| !b.mesh_in_place_made() && !b.mesh_bounds_made()), "repeated provisional call stays cold");
+
+    // Start open meshing, verify deferral, then finish background warming at the same revision.
+    let rev_before = app.session.revision;
+    crate::open_meshing::without_threads(|| crate::open_meshing::start(&mut app, None));
+    assert!(crate::open_meshing::active(&app));
+    let (_, proj_during) = test_proj(&app);
+    assert!(joint_glyph_plan(&app, &proj_during).is_empty());
+    assert!(world.bodies.iter().all(|b| !b.mesh_in_place_made() && !b.mesh_bounds_made()));
+
+    let repeated = crate::open_meshing::repeated_parts(&world);
+    let q = solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
+    for b in &world.bodies {
+        crate::open_meshing::warm(b, false, false, &repeated, q);
+    }
+    let ctx = crate::fonts::test_context();
+    crate::open_meshing::refresh(&mut app, 1e6);
+    crate::open_meshing::tick(&mut app, &ctx);
+    assert!(!crate::open_meshing::active(&app), "open meshing should now be complete");
+    assert_eq!(app.session.revision, rev_before, "completing open meshing keeps the same session revision");
+
+    app.cam.distance = 20_000.0;
+    let cam = app.cam;
+    let (_, proj) = test_proj(&app);
+    let after_plan = joint_glyph_plan(&app, &proj);
+    assert_eq!(after_plan.len(), 2, "both visible joints must appear once meshing completes: {after_plan:?}");
+
+    // Cache is now populated for this revision with exact mesh-bounds diagonals.
+    let cached = super::OCCURRENCE_SIZES
+        .with(|o| o.borrow().as_ref().filter(|(k, _)| *k == app.session.revision).map(|(_, v)| v.clone()))
+        .expect("OCCURRENCE_SIZES should be cached once every body is meshed");
+    let model = app.session.model.state();
+    let by_name = crate::preview::by_name(&world);
+    let mut expected_boxes: std::collections::HashMap<u64, solidcraft_engine::geom::Aabb3> = std::collections::HashMap::new();
+    for (name, _, path, _) in app.session.doc.body_frames(&model) {
+        let b = by_name.get(name.as_str()).unwrap();
+        let bb = b.mesh_bounds();
+        let owners: Vec<u64> = if path.is_empty() { vec![0] } else { path.clone() };
+        for o in owners {
+            let e = expected_boxes.entry(o).or_default();
+            *e = e.union(&bb);
+        }
+    }
+    for (occ, bb) in expected_boxes {
+        let got = cached.get(&occ).copied().expect("occurrence size present");
+        assert!((got - bb.diagonal()).abs() < 1e-12, "occ {occ}: got {got}, expected {}", bb.diagonal());
+    }
+
+    // Compare against a fresh assembly meshed directly without ever running the cold path.
+    super::OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = None);
+    let mut reference = cold_assembly_app();
+    let ref_world = reference.session.world_state().unwrap();
+    for b in &ref_world.bodies {
+        let _ = b.mesh_bounds();
+    }
+    reference.cam = cam;
+    let (_, ref_proj) = test_proj(&reference);
+    let reference_plan = joint_glyph_plan(&reference, &ref_proj);
+    assert_eq!(after_plan, reference_plan, "final joint glyph plan must match fresh meshed computation identically");
+}
+
+#[test]
+fn occurrence_sizes_caches_provisional_sizes_for_cold_masked_body_and_refreshes_once_meshed() {
+    super::OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = None);
+    let app = cold_assembly_app();
+    let world = app.session.world_state().unwrap();
+    assert_eq!(world.bodies.len(), 3);
+
+    // Warm all bodies except body 0 (simulating a hidden/masked cold body while others are meshed).
+    let repeated = crate::open_meshing::repeated_parts(&world);
+    let q = solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
+    for b in &world.bodies[1..] {
+        crate::open_meshing::warm(b, false, false, &repeated, q);
+    }
+    assert!(!world.bodies[0].mesh_in_place_made() && !world.bodies[0].mesh_bounds_made(), "masked body 0 starts cold");
+
+    let rev_before = app.session.revision;
+    let first = super::occurrence_sizes(&app.session);
+    for _ in 0..15 {
+        let again = super::occurrence_sizes(&app.session);
+        assert_eq!(again, first);
+    }
+    assert!(!world.bodies[0].mesh_in_place_made() && !world.bodies[0].mesh_bounds_made(), "occurrence_sizes must leave masked body 0 cold");
+    assert!(super::OCCURRENCE_SIZES.with(|o| o.borrow().is_none()), "exact OCCURRENCE_SIZES must stay empty while a body is cold");
+
+    // Once the masked body finishes meshing at the same revision, exact sizes replace provisional ones.
+    let _ = world.bodies[0].mesh_bounds();
+    let refreshed = super::occurrence_sizes(&app.session);
+    assert_eq!(app.session.revision, rev_before);
+    assert!(super::OCCURRENCE_SIZES.with(|o| o.borrow().as_ref().is_some_and(|(k, _)| *k == rev_before)));
+    assert_eq!(super::occurrence_sizes(&app.session), refreshed);
+}
+
+/// Synthetic benchmark measuring first-frame `joint_glyph_plan` and `occurrence_sizes` cost on a
+/// cold multi-part assembly with visible joints while `open_meshing::active(app)` is true.
+/// Run with:
+/// `cargo test --release -p solidcraft-ui-egui --lib -- dialogs_assembly::joint_glyph_tests::bench_joint_glyph_plan_during_open_meshing --ignored --nocapture --exact`
+#[test]
+#[ignore = "manual open-meshing joint glyph benchmark"]
+fn bench_joint_glyph_plan_during_open_meshing() {
+    const PARTS: usize = 64;
+    const SAMPLES: usize = 9;
+
+    let mut template = solidcraft_engine_app::session();
+    for i in 0..PARTS {
+        let name = format!("Part{i:02}");
+        template.execute("component.create", &json!({"name": name, "grounded": i == 0})).unwrap();
+        let x = (i % 8) as f64 * 45.0;
+        let y = (i / 8) as f64 * 45.0;
+        let radius = 10.0 + (i % 5) as f64 * 0.5;
+        template.execute("solid.cylinder", &json!({"base": [x, y, 0.0], "radius": radius, "height": 24.0})).unwrap();
+        template.execute("component.activate", &json!({"component": "root"})).unwrap();
+    }
+    for i in 1..16 {
+        let kind = if i % 2 == 0 { "rigid" } else { "revolute" };
+        template
+            .execute("joint.as_built", &json!({"type": kind, "name": format!("Joint{i:02}"), "a": "Part00:1", "b": format!("Part{i:02}:1")}))
+            .unwrap();
+    }
+    let saved_model = template.model.saved(&template.doc).expect("save template model");
+    let doc_template = (*template.doc).clone();
+
+    let mut plan_us = Vec::with_capacity(SAMPLES);
+    let mut plan_tess_ms = Vec::with_capacity(SAMPLES);
+    let mut plan_meshed_total = 0usize;
+    let mut occ_us = Vec::with_capacity(SAMPLES);
+    let mut occ_tess_ms = Vec::with_capacity(SAMPLES);
+    let mut occ_meshed_total = 0usize;
+    let mut masked100_us = Vec::with_capacity(SAMPLES);
+    let mut masked100_meshed_total = 0usize;
+
+    for _ in 0..SAMPLES {
+        super::OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = None);
+        let s = solidcraft_engine::Session::opened(doc_template.clone(), Some(&saved_model));
+        let mut app = crate::SolveApp::new(s, crate::Services::default());
+        app.home.open = false;
+        let world = app.session.world_state().unwrap();
+        assert_eq!(world.bodies.len(), PARTS);
+        assert!(world.bodies.iter().all(|b| !b.mesh_in_place_made() && !b.mesh_bounds_made()));
+        crate::open_meshing::without_threads(|| crate::open_meshing::start(&mut app, None));
+        let (_, proj) = test_proj(&app);
+
+        let t0 = std::time::Instant::now();
+        let (plan, work) = solidcraft_engine::kernel::profile::capture(|| std::hint::black_box(joint_glyph_plan(&app, &proj)));
+        let dt_us = t0.elapsed().as_secs_f64() * 1e6;
+        std::hint::black_box(plan);
+        plan_us.push(dt_us);
+        plan_tess_ms.push(work.tessellate_ms);
+        plan_meshed_total += world.bodies.iter().filter(|b| b.mesh_in_place_made()).count();
+
+        super::OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = None);
+        let s2 = solidcraft_engine::Session::opened(doc_template.clone(), Some(&saved_model));
+        let world2 = s2.world_state().unwrap();
+        assert!(world2.bodies.iter().all(|b| !b.mesh_in_place_made() && !b.mesh_bounds_made()));
+        let t1 = std::time::Instant::now();
+        let (sizes, work2) = solidcraft_engine::kernel::profile::capture(|| std::hint::black_box(super::occurrence_sizes(&s2)));
+        let dt2_us = t1.elapsed().as_secs_f64() * 1e6;
+        std::hint::black_box(sizes);
+        occ_us.push(dt2_us);
+        occ_tess_ms.push(work2.tessellate_ms);
+        occ_meshed_total += world2.bodies.iter().filter(|b| b.mesh_in_place_made()).count();
+
+        super::OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = None);
+        let s3 = solidcraft_engine::Session::opened(doc_template.clone(), Some(&saved_model));
+        let world3 = s3.world_state().unwrap();
+        let repeated3 = crate::open_meshing::repeated_parts(&world3);
+        let q3 = solidcraft_engine::doc::display_quality::DisplayQuality::Normal;
+        for b in &world3.bodies[1..] {
+            crate::open_meshing::warm(b, false, false, &repeated3, q3);
+        }
+        assert!(!world3.bodies[0].mesh_in_place_made() && !world3.bodies[0].mesh_bounds_made());
+        let t2 = std::time::Instant::now();
+        for _ in 0..100 {
+            std::hint::black_box(super::occurrence_sizes(&s3));
+        }
+        masked100_us.push(t2.elapsed().as_secs_f64() * 1e6);
+        masked100_meshed_total += usize::from(world3.bodies[0].mesh_in_place_made() || world3.bodies[0].mesh_bounds_made());
+    }
+
+    let stats = |v: &mut Vec<f64>| -> (f64, f64) {
+        v.sort_by(f64::total_cmp);
+        let med = v[v.len() / 2];
+        let p95 = v[(v.len() * 95).div_ceil(100).saturating_sub(1).min(v.len() - 1)];
+        (med, p95)
+    };
+    let (plan_med_us, plan_p95_us) = stats(&mut plan_us);
+    let (plan_tess_med, plan_tess_p95) = stats(&mut plan_tess_ms);
+    let (occ_med_us, occ_p95_us) = stats(&mut occ_us);
+    let (occ_tess_med, occ_tess_p95) = stats(&mut occ_tess_ms);
+    let (masked100_med_us, masked100_p95_us) = stats(&mut masked100_us);
+    println!(
+        "BENCH_OPENREST parts={PARTS} samples={SAMPLES} plan_med_us={plan_med_us:.1} plan_p95_us={plan_p95_us:.1} plan_tess_med_ms={plan_tess_med:.3} plan_tess_p95_ms={plan_tess_p95:.3} plan_meshed={plan_meshed_total} occ_med_us={occ_med_us:.1} occ_p95_us={occ_p95_us:.1} occ_tess_med_ms={occ_tess_med:.3} occ_tess_p95_ms={occ_tess_p95:.3} occ_meshed={occ_meshed_total} masked100_med_us={masked100_med_us:.1} masked100_p95_us={masked100_p95_us:.1} masked100_meshed={masked100_meshed_total}"
+    );
+}

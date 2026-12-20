@@ -230,6 +230,44 @@ fn a_pack_round_trips_through_json_and_csv() {
     assert!(csv.lines().nth(1).is_some_and(|l| l.starts_with("\"'=1+1")), "{csv}");
 }
 
+/// The shape of the relief beside a bend's end is a rule's own setting; a pack exported from
+/// rules with an obround or tear relief gives them back with it, in JSON and in CSV. A row that
+/// gives no shape (a pack from before the column) is rectangular, and a shape that is not one of
+/// the three is refused naming the column.
+#[test]
+fn a_rules_bend_relief_shape_survives_a_pack_round_trip() {
+    let base = standard().rules[0].clone();
+    let rules = ["obround", "tear", "rectangular"]
+        .iter()
+        .enumerate()
+        .map(|(i, shape)| {
+            let mut r = base.clone();
+            r.sources.clear();
+            r.rule.name = format!("Relief {shape} {i}");
+            r.rule.bend_relief_shape = (*shape).into();
+            r
+        })
+        .collect::<Vec<_>>();
+    let pack = RulePack { rules, ..RulePack::default() };
+    for (kind, text) in [("JSON", write_json(&pack)), ("CSV", write_csv(&pack))] {
+        let back = read(text.as_bytes()).unwrap_or_else(|e| panic!("{kind}: {e}\n{text}"));
+        let shapes = back.pack.rules.iter().map(|r| r.rule.bend_relief_shape.as_str()).collect::<Vec<_>>();
+        assert_eq!(shapes, ["obround", "tear", "rectangular"], "{kind}");
+        assert!(back.skipped.is_empty(), "{kind}: {:?}", back.skipped);
+    }
+    // Without the column or key a rule keeps the default, as every pack written before it does.
+    let old = "name,thickness,k_factor,bend_radius\nOld,2 mm,0.4,2 mm\n";
+    assert_eq!(read(old.as_bytes()).map(|r| r.pack.rules[0].rule.bend_relief_shape.clone()), Ok("rectangular".into()));
+    // A shape the rule cannot have is refused, naming the column.
+    for bad in [
+        "name,thickness,k_factor,bend_radius,bend_relief_shape\nBad,2 mm,0.4,2 mm,round\n".to_string(),
+        r#"{"format":"solidcraft-sheet-rules","rules":[{"name":"Bad","thickness":"2 mm","k_factor":"0.4","bend_radius":"2 mm","bend_relief_shape":"round"}]}"#.into(),
+    ] {
+        let error = read(bad.as_bytes()).expect_err("round is not a bend relief shape").to_string();
+        assert!(error.contains("bend_relief_shape") && error.contains("rectangular, obround or tear"), "{error}");
+    }
+}
+
 /// A pack row keeps a rule's 90° bend deduction or allowance (`unfold_method` and `unfold_value`)
 /// on export and import (#6794, #25852), alongside the K-factor it works out to (so older builds
 /// that skip those two fields still unfold the same way).
