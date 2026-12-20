@@ -3644,7 +3644,7 @@ fn finish_background_break_link_job(
     let result = match worker {
         Ok(Ok(computed)) => {
             let accepted = if req.chat_turn.is_some() {
-                let chat = shared_chat.as_deref_mut().unwrap_or(&mut slot.agent_chat);
+                let chat = shared_chat.unwrap_or(&mut slot.agent_chat);
                 let res = crate::agent_chat::with_tool_request_on(chat, &mut slot.session, req.chat_turn.as_ref(), |session| {
                     session.accept_commands(computed)
                 });
@@ -5150,9 +5150,10 @@ mod tests {
         asm.execute("file.save_as", &json!({"path": asm_path})).unwrap();
         let inserted = asm.execute("component.insert_design", &json!({"path": part_path, "name": "LinkedPart", "translate": [5, 5, 4]})).unwrap();
         let comp = inserted["component"].as_u64().expect("inserted component id");
-        let stored_link = &asm.doc.links.get(&comp).expect("link recorded").path;
-        assert!(!std::path::Path::new(stored_link).is_absolute(), "link path must be relative: {stored_link}");
         asm.execute("file.save", &json!({})).unwrap();
+        let saved_doc = solidcraft_engine::io::read_design(&std::fs::read(&asm_path).unwrap()).unwrap();
+        let stored_link = &saved_doc.links.get(&comp).expect("link recorded").path;
+        assert!(!std::path::Path::new(stored_link).is_absolute(), "link path must be relative: {stored_link}");
         (asm_path, comp)
     }
 
