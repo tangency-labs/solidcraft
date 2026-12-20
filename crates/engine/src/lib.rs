@@ -4166,6 +4166,10 @@ impl Session {
                 placed.take_kernel_forms(&mut forms);
             }
         }
+        // the welds' beads are drawn but are not in the model's state
+        if let Ok(held) = self.weld_beads.lock() {
+            held.take_kernel_forms(&mut forms);
+        }
         forms
     }
 

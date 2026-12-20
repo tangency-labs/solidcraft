@@ -69,6 +69,29 @@ pub struct WeldBeads {
     news: Vec<WeldNews>,
 }
 
+impl WeldBeads {
+    /// Let go of the kernel forms of every bead held here (CodeRabbit on #29046: a tab sent to the
+    /// background lets go of its beads' forms with its parts'; they come back when used again).
+    /// The model's state holds no bead, so the model's own release does not reach them.
+    pub(crate) fn take_kernel_forms(&self, out: &mut Vec<solidcraft_kernel::LetGoForm>) {
+        for built in self.built.values() {
+            for bead in built.beads.iter().flatten() {
+                bead.body.take_kernel_form(out);
+            }
+        }
+        if let Some((_, _, shown)) = &self.shown {
+            for b in &shown.bodies {
+                b.body.take_kernel_form(out);
+            }
+        }
+        for (_, _, beads) in [&self.previewed, &self.drafted, &self.refused].into_iter().flatten() {
+            for bead in beads {
+                bead.take_kernel_form(out);
+            }
+        }
+    }
+}
+
 /// What became of a weld placed before its beads were worked out, by its name.
 #[derive(Clone, Debug, PartialEq)]
 pub enum WeldNews {
