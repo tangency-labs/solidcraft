@@ -450,7 +450,7 @@ fn unstitch(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "surface.unstitch";
     let (body, faces) = picked_body_faces(s, p, CMD)?;
     let edges = match p.get("edges") {
-        None | Some(Value::Null) => Vec::new(),
+        None => Vec::new(),
         Some(Value::Array(list)) if !list.is_empty() && list.len() <= 10_000 && list.iter().all(|v| vec3(v).is_some()) => {
             list.iter().filter_map(vec3).collect()
         }
@@ -3770,6 +3770,7 @@ mod tests {
         assert!(both.to_string().contains(solidcraft_doc::UNSTITCH_FACES_OR_EDGES), "{both}");
         assert!(s.execute("surface.unstitch", &json!({"body": "W", "edges": [1, 2]})).is_err());
         assert!(s.execute("surface.unstitch", &json!({"body": "W", "edges": []})).is_err());
+        assert!(s.execute("surface.unstitch", &json!({"body": "W", "edges": null})).is_err());
         assert_eq!(sheets(&s).0, vec![("W".to_string(), 4, 8)]);
 
         let mut s = Session::default();

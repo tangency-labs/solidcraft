@@ -103,26 +103,6 @@ fn owner(offsets: &Offsets, part: usize, kind: usize) -> Option<(usize, usize)> 
     Some((k, part - offsets.get(k)?[kind]))
 }
 
-/// The root of `i` in the union-find `root` (halving the path).
-fn find(root: &mut [usize], mut i: usize) -> usize {
-    while let Some(&up) = root.get(i).filter(|up| **up != i) {
-        let grand = root.get(up).copied().unwrap_or(up);
-        if let Some(slot) = root.get_mut(i) {
-            *slot = grand;
-        }
-        i = up;
-    }
-    i
-}
-
-/// Joins the sets of `a` and `c` in the union-find `root`, under the lesser root.
-fn join(root: &mut [usize], a: usize, c: usize) {
-    let (a, c) = (find(root, a), find(root, c));
-    if let Some(slot) = root.get_mut(a.max(c)) {
-        *slot = a.min(c);
-    }
-}
-
 impl Parts {
     /// Every face of `records` in one set of parts, each record's faces, edges and vertices after
     /// the ones before it.
@@ -232,13 +212,19 @@ impl Parts {
     fn open(&mut self, opened: &[usize]) -> Result<Vec<usize>> {
         let mut source: Vec<usize> = (0..self.edges.len()).collect();
         let mut met = vec![false; self.edges.len()];
+        let mut cut = vec![false; self.edges.len()];
+        for &e in opened {
+            if let Some(c) = cut.get_mut(e) {
+                *c = true;
+            }
+        }
         let Parts { faces, edges, vertices, .. } = self;
         for (f, _) in faces.iter_mut() {
             for l in &mut f.loops {
                 let b::Loop::Edges { edges: uses } = l else { continue };
                 for u in uses {
                     let e = u.edge as usize;
-                    if !opened.contains(&e) {
+                    if !cut.get(e).copied().unwrap_or(false) {
                         continue;
                     }
                     let first = met.get_mut(e).ok_or_else(|| invalid("an edge reference"))?;
@@ -290,10 +276,10 @@ impl Parts {
                         continue;
                     }
                     let node = 2 * e + k;
-                    let root = find(&mut apart, node);
-                    match fans.iter_mut().find(|(r, ..)| *r == root) {
+                    let fan = root(&mut apart, node);
+                    match fans.iter_mut().find(|(r, ..)| *r == fan) {
                         Some((.., nodes)) => nodes.push(node),
-                        None => fans.push((root, find(&mut before, node), vec![node])),
+                        None => fans.push((fan, root(&mut before, node), vec![node])),
                     }
                 }
             }
@@ -1321,13 +1307,20 @@ pub fn unstitch_edges(body: &Body, at: &[Vec3]) -> Result<(Vec<Body>, Option<Bod
     let (edges, _) = crate::blend_smlib::picked_edges(body, at)?;
     let all: Vec<(usize, bool)> = (0..r.faces.len()).map(|f| (f, false)).collect();
     let mut parts = Parts::of(r, &all)?;
+    let mut uses = vec![0usize; parts.edges.len()];
+    for u in parts.faces.iter().flat_map(|(f, _)| Parts::uses_of(f)) {
+        if let Some(n) = uses.get_mut(u as usize) {
+            *n += 1;
+        }
+    }
+    let mut picked = vec![false; parts.edges.len()];
     let mut opened: Vec<usize> = Vec::new();
     for (&e, p) in edges.iter().zip(at) {
-        let uses = parts.faces.iter().flat_map(|(f, _)| Parts::uses_of(f)).filter(|u| *u as usize == e).count();
-        if uses < 2 {
+        if uses.get(e).copied().unwrap_or(0) < 2 {
             return Err(invalid(format!("the edge at ({:.3}, {:.3}, {:.3}) bounds one face only: it is open already", p.x, p.y, p.z)));
         }
-        if !opened.contains(&e) {
+        if let Some(seen) = picked.get_mut(e).filter(|seen| !**seen) {
+            *seen = true;
             opened.push(e);
         }
     }
@@ -5247,8 +5240,14 @@ mod tests {
             .collect();
         assert_eq!(cut.len(), 2);
         assert!(cut.iter().all(|l| (l - 20.0).abs() < 1e-9), "{cut:?}");
+        // Both cut edges come from the one edge of the tube at (0, 0), the others from their own.
         let kept = open.history().unwrap();
         assert!(kept.faces.iter().all(|f| f.change == Change::Kept));
+        let t = tube.record();
+        let on_axis = |r: &Brep, e: &b::Edge| e.vertices.iter().all(|&v| v3(r.vertices[v as usize].point).x.abs() < 1e-9 && v3(r.vertices[v as usize].point).y.abs() < 1e-9);
+        let axis = t.edges.iter().position(|e| on_axis(t, e)).unwrap();
+        let from: Vec<&[EdgeOrigin]> = (0..r.edges.len()).filter(|&i| on_axis(r, &r.edges[i])).map(|i| kept.edges[i].origins.as_slice()).collect();
+        assert_eq!(from, vec![[EdgeOrigin::Edge { operand: 0, edge: axis }].as_slice(); 2]);
 
         let (pieces, rest) = unstitch_edges(&tube, &[Vec3::new(0.0, 0.0, 10.0), Vec3::new(20.0, 20.0, 10.0)]).unwrap();
         let rest = rest.unwrap();
@@ -5310,21 +5309,56 @@ mod tests {
         }
     }
 
-    /// A whole turn of a 10 mm circle extruded 20 (#34051), opened along the line where it starts
-    /// and ends at (10, 0): the faces stay, the line open on each side (2 more open edges), and the
-    /// area 2π × 10 × 20 as before. The rims' ends, joined only through that line, come apart.
+    /// A whole turn of a 10 mm circle extruded 20 (#34051): one face whose seam at (10, 0) it uses
+    /// twice, its two rims closed edges each from one vertex on the seam (3 edges, 2 vertices, the
+    /// 2 rims open). Opened along the seam: the seam an edge for each use (4 edges, 2 more open),
+    /// and each rim's ends, joined only through the seam, apart (2 + 2 = 4 vertices). The area
+    /// stays 2π × 10 × 20.
     #[test]
     fn a_whole_turn_opened_along_its_seam_stays_one_sheet() {
         use solidcore_record::{Seg2, Vec2};
         let circle = vec![Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: std::f64::consts::TAU }];
         let tube = extrude_sheet(&Plane::XY, &[circle], 0.0, 20.0).unwrap();
-        let (faces, _, _, open) = counts(&tube);
+        assert_eq!(counts(&tube), (1, 3, 2, 2));
+        assert!(tube.record().edges.iter().any(|e| e.uses.len() == 2 && e.uses[0].face == e.uses[1].face));
         let (pieces, rest) = unstitch_edges(&tube, &[Vec3::new(10.0, 0.0, 10.0)]).unwrap();
         let slit = rest.unwrap();
         assert!(pieces.is_empty());
-        let (f, _, _, o) = counts(&slit);
-        assert_eq!((f, o), (faces, open + 2));
+        assert_eq!(counts(&slit), (1, 4, 4, 4));
         assert!(rel(measure(&slit).unwrap().area, std::f64::consts::TAU * 200.0) < 1e-6);
+    }
+
+    /// A solid cylinder of radius 10 and height 20 (3 faces; 3 edges: two rims and the side's
+    /// seam; 2 vertices) opened along its bottom rim (#34051), a closed edge: the rim an edge on
+    /// the cap and one on the side (4 edges, 2 open), and its vertex two, one for the cap's rim
+    /// alone and one for the side's (3 vertices). One surface body, area 2π·10² + 2π·10·20.
+    #[test]
+    fn a_cylinder_opened_along_a_rim_is_one_surface_body() {
+        use std::f64::consts::TAU;
+        let c = cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 10.0, 20.0).unwrap();
+        assert_eq!(counts(&c), (3, 3, 2, 0));
+        let (pieces, rest) = unstitch_edges(&c, &[Vec3::new(0.0, 10.0, 0.0)]).unwrap();
+        let open = rest.unwrap();
+        assert!(pieces.is_empty() && open.is_surface());
+        assert_eq!(counts(&open), (3, 4, 3, 2));
+        assert!(rel(measure(&open).unwrap().area, TAU * 100.0 + TAU * 200.0) < 1e-6);
+    }
+
+    /// Three walls 10 wide and 5 high meeting along one edge at (0, 0) (#34051): opened there,
+    /// the edge is one for each of its three uses, and its ends one vertex for each wall: three
+    /// bodies of one wall, 50 mm² each.
+    #[test]
+    fn an_edge_of_three_faces_opens_into_three() {
+        use solidcore_record::{Seg2, Vec2};
+        let arm = |x: f64, y: f64| vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::new(x, y) }];
+        let t = extrude_sheet(&Plane::XY, &[arm(10.0, 0.0), arm(-10.0, 0.0), arm(0.0, 10.0)], 0.0, 5.0).unwrap();
+        assert!(t.record().edges.iter().any(|e| e.uses.len() == 3), "the three walls share their edge");
+        let (pieces, rest) = unstitch_edges(&t, &[Vec3::new(0.0, 0.0, 2.5)]).unwrap();
+        assert_eq!(pieces.len(), 2);
+        for wall in pieces.iter().chain(rest.as_ref()) {
+            assert_eq!(counts(wall), (1, 4, 4, 4));
+            assert!(rel(measure(wall).unwrap().area, 50.0) < 1e-9);
+        }
     }
 
     /// A patch thickened along its normal grows up; turned over, the same thickness grows down.
