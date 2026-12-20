@@ -14493,6 +14493,7 @@ fn plugin_table_snapshot() -> solidcraft_engine::plugin::PanelSnapshot {
             zones: vec![DockZone::Bottom],
             initially_visible: true,
             default_height: None,
+            context_menu: Vec::new(),
             layout: solidcraft_engine::plugin::ui::Layout {
                 root: 0,
                 nodes: vec![Node {
@@ -14668,6 +14669,58 @@ fn plugin_panel_toolbar_button_receives_selected_table_row() {
             ("edit".into(), UiEvent { panel: "tools".into(), event: EventKind::Press, path: "edit".into(), row: Some("tool-0".into()), value: None }),
         ]
     );
+}
+
+#[test]
+fn plugin_panel_right_click_on_a_row_asks_for_the_panels_context_menu_only_when_it_lists_one() {
+    use solidcraft_engine::plugin::ui::*;
+    for (items, expected) in [(Vec::new(), None), (vec![MenuItem { label: "Delete".into(), entry: "remove".into() }], Some("tool-0"))] {
+        let mut panel = plugin_table_snapshot();
+        panel.panel.context_menu = items;
+        panel.panel.layout = Layout {
+            root: 0,
+            nodes: vec![Node {
+                widget: Widget::Table(TableSpec {
+                    bind: "/tools".into(),
+                    row_id: "id".into(),
+                    columns: vec![Column { key: "name".into(), label: "Tool".into(), unit: None }],
+                    select: SelectionMode::Single,
+                    on_select: Some("choose".into()),
+                    on_edit: Some("edit".into()),
+                }),
+            }],
+        };
+        let ctx = crate::fonts::test_context();
+        let mut actions = Vec::new();
+        let mut frame = |events: Vec<egui::Event>| {
+            crate::test_support::frame(
+                &ctx,
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(500.0, 300.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0),
+            )
+        };
+        frame(Vec::new());
+        let at = crate::scenario::rect_of("plugin-panel:machining:tools:row:tool-0").unwrap().center();
+        let secondary = |pressed| {
+            vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE },
+            ]
+        };
+        frame(secondary(true));
+        frame(secondary(false));
+        let request = ctx.data_mut(|data| data.get_temp::<super::plugin::RowMenuRequest>(super::plugin::row_menu_request_id()));
+        assert_eq!(request.as_ref().map(|request| request.row.as_str()), expected);
+        if let Some(request) = request {
+            assert_eq!((request.plugin.as_str(), request.panel.as_str()), ("machining", "tools"));
+            assert_eq!(request.bind, "/tools", "the request keeps which widget the row is in");
+        }
+        assert!(actions.is_empty(), "a right-click runs nothing until an item is chosen");
+    }
 }
 
 #[test]
@@ -15497,6 +15550,35 @@ fn plugin_panels_item_tree_pick_does_not_become_the_row_a_button_sends() {
     assert_eq!(actions.len(), 1, "the press reaches the tree's own entry");
     let slot = ctx.data_mut(|data| data.get_temp::<Option<String>>(super::plugin::panel_selection_id(&panel))).flatten();
     assert_eq!(slot, None, "a button's row stays the selection of the table or list picked in last, never a tree's");
+}
+
+#[test]
+fn plugin_panels_item_tree_right_click_on_a_row_asks_for_the_panels_context_menu() {
+    use solidcraft_engine::plugin::ui::*;
+    let mut panel = plugin_tree_snapshot(true);
+    panel.panel.context_menu = vec![MenuItem { label: "Delete".into(), entry: "remove".into() }];
+    let ctx = crate::fonts::test_context();
+    let mut actions = Vec::new();
+    let mut frame = |events: Vec<egui::Event>| {
+        crate::test_support::frame(
+            &ctx,
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0))), events, ..Default::default() },
+            |ui| super::plugin::draw(ui, &panel, 0, &mut actions, "in", 0),
+        )
+    };
+    frame(Vec::new());
+    let at = crate::scenario::rect_of("plugin-panel:machining:tools:tree-row:2").unwrap().center();
+    let secondary = |pressed| {
+        vec![
+            egui::Event::PointerMoved(at),
+            egui::Event::PointerButton { pos: at, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE },
+        ]
+    };
+    frame(secondary(true));
+    frame(secondary(false));
+    let request = ctx.data_mut(|data| data.get_temp::<super::plugin::RowMenuRequest>(super::plugin::row_menu_request_id()));
+    assert_eq!(request.as_ref().map(|request| request.row.as_str()), Some("2"));
+    assert!(actions.is_empty(), "a right-click runs nothing until an item is chosen");
 }
 
 #[test]

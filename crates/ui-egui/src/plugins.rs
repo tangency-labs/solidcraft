@@ -320,6 +320,7 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
 pub(crate) fn panel_entries(ui: &solidcraft_engine::plugin::ui::Declarations) -> std::collections::BTreeSet<String> {
     use solidcraft_engine::plugin::ui::Widget;
     let mut names = std::collections::BTreeSet::new();
+    names.extend(ui.panels.iter().flat_map(|panel| panel.context_menu.iter().map(|item| item.entry.clone())));
     for node in ui.panels.iter().flat_map(|panel| &panel.layout.nodes) {
         match &node.widget {
             Widget::Button(button) => {

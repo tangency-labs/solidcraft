@@ -40,6 +40,7 @@ fn declared_plugin_panel_uses_the_shared_host_and_renders_in_both_themes() {
                 zones: vec![DockZone::Bottom],
                 initially_visible: true,
                 default_height: None,
+                context_menu: Vec::new(),
                 layout: Layout {
                     root: 0,
                     nodes: vec![

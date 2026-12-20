@@ -1674,6 +1674,14 @@ numeric keys first and in number order, then the others as text, so give the row
 A tree's pick goes only to its own `on_select`: a button's `row` stays the selection of the table or item list picked in last.
 A row that leaves the data is no longer selected.
 
+A panel with tables or trees can offer a menu on a right-click of a row: `"context_menu": [{"label":
+"Delete", "entry": "remove"}]`, at most 8 items. Each `entry` names a command entry of the plugin,
+and the label is plain text. The host opens its own context menu at the pointer, the same menu
+the Browser uses, and the chosen item runs its entry as a press with the row's key in the
+event's `row`, as a toolbar button does. A right-click does not change the selection, so the entry
+should act on the `row` it is given. Without the key, a right-click on a row does nothing. The
+list lives in the manifest only: `describe` does not carry it.
+
 The phase 2 host draws groups, tabs, splits, forms, buttons, toolbars, lists, tables, trees, text,
 progress and empty states. Charts and newer widget versions show a placeholder.
 A panel can keep its layout in a separate JSON file in the package:

@@ -358,6 +358,78 @@ pub(crate) fn queue_selection(app: &crate::SolveApp, plugin: String, approval: S
     }
 }
 
+/// A right-click on a row of a panel that lists a context menu, kept in the egui context from the
+/// frame that drew it until `open_row_menu` opens the host's menu for it.
+#[derive(Clone, Default)]
+pub(super) struct RowMenuRequest {
+    /// The design the row was drawn in: a request from another design is dropped.
+    pub(super) document: String,
+    pub(super) plugin: String,
+    pub(super) approval: String,
+    pub(super) panel: String,
+    /// The bound path of the table, list or tree the row is in.
+    pub(super) bind: String,
+    pub(super) row: String,
+    pub(super) at: egui::Pos2,
+}
+/// The design a plugin panel is being drawn for, set by the host before it draws.
+fn draw_document_id() -> egui::Id {
+    egui::Id::unique("plugin-panel-draw-document")
+}
+pub(super) fn row_menu_request_id() -> egui::Id {
+    egui::Id::unique("plugin-row-menu-request")
+}
+fn request_row_menu(ui: &egui::Ui, panel: &PanelSnapshot, bind: &str, row: &str, at: egui::Pos2) {
+    if !panel.panel.context_menu.is_empty() {
+        let document = ui.ctx().data_mut(|data| data.get_temp::<String>(draw_document_id())).unwrap_or_default();
+        let request = RowMenuRequest {
+            document,
+            plugin: panel.plugin.clone(),
+            approval: panel.approval.clone(),
+            panel: panel.panel.id.clone(),
+            bind: bind.into(),
+            row: row.into(),
+            at,
+        };
+        ui.ctx().data_mut(|data| data.insert_temp(row_menu_request_id(), request));
+    }
+}
+/// Open the host's context menu for the row right-clicked this frame, if any.
+pub(super) fn open_row_menu(app: &mut crate::SolveApp, ctx: &egui::Context) {
+    let Some(request) = ctx.data_mut(|data| data.remove_temp::<RowMenuRequest>(row_menu_request_id())) else { return };
+    let RowMenuRequest { document, plugin, approval, panel, bind, row, at } = request;
+    // A design switched between the right-click and now: the row belongs to the old design.
+    if document != app.session.document_id {
+        return;
+    }
+    crate::context_menu::open_for(app, at, crate::context_menu::Target::PluginRow { plugin, approval, panel, bind, row });
+}
+/// The (label, entry) pairs a panel's manifest lists for its rows; empty for an unknown panel.
+pub(crate) fn plugin_row_menu(app: &crate::SolveApp, plugin: &str, approval: &str, panel: &str) -> Vec<(String, String)> {
+    let Some(integration) = app.panel_runtime.as_ref() else { return Vec::new() };
+    let Ok(state) = integration.plugins.0.try_borrow() else { return Vec::new() };
+    state
+        .panels
+        .values()
+        .find(|snapshot| snapshot.plugin == plugin && snapshot.approval == approval && snapshot.panel.id == panel)
+        .map(|snapshot| snapshot.panel.context_menu.iter().map(|item| (item.label.clone(), item.entry.clone())).collect())
+        .unwrap_or_default()
+}
+/// Run the chosen item as a press of its entry with the row's key, like a toolbar button.
+pub(crate) fn run_plugin_row_menu(app: &mut crate::SolveApp, params: &serde_json::Value) {
+    let text = |key: &str| params.get(key).and_then(serde_json::Value::as_str).unwrap_or_default().to_string();
+    let (plugin, approval, panel, bind, row, entry) =
+        (text("plugin"), text("approval"), text("panel"), text("bind"), text("row"), text("entry"));
+    // Only an entry the panel lists is run, whatever the params say.
+    if !plugin_row_menu(app, &plugin, &approval, &panel).iter().any(|(_, listed)| *listed == entry) {
+        return;
+    }
+    // The path is the widget's binding and the value names the item, so the choice keeps which widget the row is in.
+    let event =
+        model::UiEvent { panel, event: model::EventKind::Press, path: bind, row: Some(row), value: Some(model::UiValue::Text(entry.clone())) };
+    queue_selection(app, plugin, approval, entry, event);
+}
+
 struct PluginController {
     id: String,
     state: PluginState,
@@ -443,6 +515,8 @@ impl PanelController for PluginController {
             snapshot.dismissed.insert((panel.plugin.clone(), failure.seq));
         }
         let units = panel.units.as_str();
+        let draw_document = self.state.0.try_borrow().map(|snapshot| snapshot.document.clone()).unwrap_or_default();
+        ui.ctx().data_mut(|data| data.insert_temp(draw_document_id(), draw_document));
         let images = self.state.0.try_borrow().ok().and_then(|snapshot| snapshot.images.get(&panel.plugin).cloned());
         let mut events = Vec::new();
         ui.push_id((&context.workspace.0, &self.id), |ui| {
@@ -805,6 +879,11 @@ fn table(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TableSpec, acti
                             }
                         });
                         crate::scenario::publish_rect(&format!("plugin-panel:{}:{}:row:{row_id}", panel.plugin, panel.panel.id), response.rect);
+                        if response.secondary_clicked()
+                            && let Some(at) = ui.ctx().pointer_interact_pos()
+                        {
+                            request_row_menu(ui, panel, &spec.bind, &row_id, at);
+                        }
                         if response.double_clicked()
                             && let Some(entry) = &spec.on_edit
                         {
@@ -901,6 +980,9 @@ fn item_tree(ui: &mut egui::Ui, panel: &PanelSnapshot, spec: &model::TreeSpec, a
             }
             if response.fold {
                 folds.insert(key.clone(), !open);
+            }
+            if let Some(at) = response.secondary {
+                request_row_menu(ui, panel, &spec.bind, key, at);
             }
             if response.clicked && !response.fold {
                 selected = Some(key.clone());
