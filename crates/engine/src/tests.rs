@@ -293,7 +293,7 @@ mod weld_tests {
     fn a_weld_picked_by_an_edge_follows_its_moved_part_and_a_lost_one_is_not_converted() {
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length":200,"width":60,"height":8,"corner":[-100,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
-        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem","name":"stem"})).unwrap();
         let stem = s.world_state().unwrap().body("Stem").unwrap().body.clone();
         let (edge, _) = stem.nearest_edge([0.0, -4.0, 0.0].into(), 1e-6).unwrap().unwrap();
         s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":[{"body":"Stem","index":edge,"edge":[0,-4,0]}]}}))
@@ -310,9 +310,11 @@ mod weld_tests {
         let bead = shown.bodies[world.bodies.len()..].first().map(|b| b.body.exact_bounds().unwrap()).expect("a bead");
         assert!((bead.min.x - -40.0).abs() < 1e-6 && (bead.max.x - 60.0).abs() < 1e-6, "{bead:?}");
 
-        // lifted 10 mm off the plate: its bead is not carried up with it (the pick names the stem
-        // only), the weld says how far apart the parts are, and it is not converted
-        s.execute("solid.move", &json!({"bodies":["Stem"],"translate":[0,0,10]})).unwrap();
+        // made 10 mm higher up, off the plate: its bead is not carried up with it (the pick names
+        // the stem only), the weld says how far apart the parts are, and it is not converted. (An
+        // edit of its box, not a move: the weld ties the plate its bead touches, 18 Dec, so a move
+        // of the stem takes the plate along.)
+        s.execute("timeline.edit", &json!({"feature":"stem","set":{"corner":[-50,-4,10]}})).unwrap();
         let r = s.execute("weld.status", &json!({})).unwrap();
         let why = r["welds"][0]["why"].as_str().unwrap_or_default().to_string();
         assert!(why.contains("10.0 mm apart"), "{r}");
@@ -320,7 +322,7 @@ mod weld_tests {
         assert!(matches!(refused, Err(EngineError::BadParams { .. })), "{refused:?}");
         assert!(s.doc.weld_bodies.is_empty());
         // set down again: built
-        s.execute("solid.move", &json!({"bodies":["Stem"],"translate":[0,0,-10]})).unwrap();
+        s.execute("timeline.edit", &json!({"feature":"stem","set":{"corner":[-50,-4,0]}})).unwrap();
         assert_eq!(status(&mut s), "built");
 
         // the plate gone: no weld; its last bead stays drawn, but is not converted
