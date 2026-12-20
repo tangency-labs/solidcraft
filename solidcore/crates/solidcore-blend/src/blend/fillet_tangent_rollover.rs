@@ -814,7 +814,10 @@ fn cylinder_rollover_supports(
         tol,
     };
     let Some((centre, sine)) = offset_meet(profiles, offsets, tol) else {
-        return supports_past_unmet_strip(
+        // Rolling past the strip is a chance to build, never a new way to fail: where its
+        // queries fail the round goes on as before, with no rollover; a cancel or a spent
+        // budget still stops it.
+        return match supports_past_unmet_strip(
             k,
             target,
             &section,
@@ -823,8 +826,11 @@ fn cylinder_rollover_supports(
             profiles,
             offsets,
             tangency_tol_rad,
-        )
-        .map(Some);
+        ) {
+            Ok(supports) => Ok(Some(supports)),
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
+            Err(_) => Ok(Some(none)),
+        };
     };
     let to2 = |p: Point3| section.to2(p);
     let drift = section.drift(sine);
