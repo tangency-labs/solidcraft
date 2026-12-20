@@ -14116,7 +14116,13 @@ fn stand_on_face(
 ) {
     let s = &app.session;
     let [x, y, z] = base.clone().map(|c| c.parse::<f64>().ok());
-    if let (Some(x), Some(y), Some(z)) = (x, y, z)
+    // A base of numbers is read as saved; one with a formula (a parameter, #34880 review) as the
+    // feature reads it, so its references come back into their rows as a numeric base's do.
+    let at = match (x, y, z) {
+        (Some(x), Some(y), Some(z)) => Some(Vec3::new(x, y, z)),
+        _ => solidcraft_engine::doc::hole_reference::base_point(&s.doc, base),
+    };
+    if let Some(Vec3 { x, y, z }) = at
         && let Some(face @ Sel::Face { .. }) = face_sel(s, Vec3::new(x, y, z))
         && let Sel::Face { body, index, .. } = &face
         && let Some(now) = axis_now(s, &pt_expr(axis))
