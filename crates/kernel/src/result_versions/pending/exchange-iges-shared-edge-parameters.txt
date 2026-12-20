@@ -1,0 +1,1 @@
+exchange: IGES faces writing a shared edge with different curve parameters sew into one solid instead of separate open shells (#12194)

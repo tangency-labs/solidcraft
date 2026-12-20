@@ -1566,6 +1566,49 @@ pub fn stretch_cvs(
 mod tests {
     use super::*;
 
+    #[test]
+    fn iges_closed_direction_ignores_knot_spacing() {
+        let points = vec![
+            [1., 0., 0.],
+            [0., 1., 0.],
+            [-1., 0., 0.],
+            [0., -1., 0.],
+            [1., 0., 0.],
+        ];
+        let a = Curve::Spline {
+            knots: vec![0., 0., 0.7, 0.8, 0.9, 1., 1.],
+            points: points.clone(),
+        };
+        let b = Curve::Spline {
+            knots: vec![0., 0., 0.25, 0.5, 0.75, 1., 1.],
+            points: points.clone(),
+        };
+        assert!(closed_runs_forward(&a, [0., 1.], &b, [0., 1.]).unwrap());
+        let mut reversed = points;
+        reversed.reverse();
+        let c = Curve::Spline {
+            knots: vec![0., 0., 0.25, 0.5, 0.75, 1., 1.],
+            points: reversed,
+        };
+        assert!(!closed_runs_forward(&a, [0., 1.], &c, [0., 1.]).unwrap());
+    }
+
+    #[test]
+    fn iges_edge_samples_use_vertices_inside_longer_curves() {
+        let a = Curve::Line {
+            start: [-1., 0., 0.],
+            end: [11., 0., 0.],
+        };
+        let ends = [[0., 0., 0.], [10., 0., 0.]];
+        let samples = edge_vertex_samples(&a, [0., 1.], ends, 1e-6, &[0., 0.5, 1.]).unwrap();
+        // The bounded line is x=10t, hence its midpoint is x=5.
+        for (sample, want) in samples.iter().zip([ends[0], [5., 0., 0.], ends[1]]) {
+            for (got, expected) in sample.point.iter().zip(want) {
+                assert!((got - expected).abs() < 1e-6);
+            }
+        }
+    }
+
     /// An ellipse in the XY plane, found from its centre, the end of its major axis and the
     /// plane's normal, is as long as the record ellipse with that frame; equal radii make a
     /// circle, and a major end on the centre or a normal of no length are refused.
@@ -3392,4 +3435,50 @@ pub fn offset_on_surface_over(
             Err(Invalid(why)) => Err(Error::Record(why.to_owned())),
         })
     })?
+}
+
+/// Whether two closed curve runs with the same start traverse in the same direction.
+/// Equal arc-length stations avoid dependence on knot spacing.
+///
+/// # Errors
+/// As [`samples_at_fractions`].
+pub fn closed_runs_forward(a: &Curve, ar: [f64; 2], b: &Curve, br: [f64; 2]) -> Result<bool> {
+    let (_, ap) = samples_at_fractions(a, Some(ar), &[0.25, 0.75])?;
+    let (_, bp) = samples_at_fractions(b, Some(br), &[0.25])?;
+    let (Some(first), Some(last), Some(candidate)) = (ap.first(), ap.last(), bp.first()) else {
+        return Err(Error::Argument);
+    };
+    let first_distance = crate::measure::point_distance(first.point, candidate.point)?;
+    let last_distance = crate::measure::point_distance(last.point, candidate.point)?;
+    Ok(first_distance.value < last_distance.value)
+}
+
+/// Samples only the portion between an edge's vertices, in vertex order.
+/// Closed edges retain their supplied interval.
+///
+/// # Errors
+/// As [`closest_point_over`]; also when a vertex is off the curve.
+pub fn edge_vertex_samples(
+    curve: &Curve,
+    range: [f64; 2],
+    ends: [[f64; 3]; 2],
+    tolerance: f64,
+    fractions: &[f64],
+) -> Result<Vec<CurveSample>> {
+    let a = closest_point_over(curve, range, ends[0], tolerance)?.ok_or(Error::Argument)?;
+    let b = closest_point_over(curve, range, ends[1], tolerance)?.ok_or(Error::Argument)?;
+    if a.distance > tolerance || b.distance > tolerance {
+        return Err(Error::Argument);
+    }
+    let closed = ends[0] == ends[1];
+    let interval = if closed {
+        range
+    } else {
+        [a.parameter.min(b.parameter), a.parameter.max(b.parameter)]
+    };
+    let (_, mut samples) = samples_at_fractions(curve, Some(interval), fractions)?;
+    if !closed && a.parameter > b.parameter {
+        samples.reverse();
+    }
+    Ok(samples)
 }
