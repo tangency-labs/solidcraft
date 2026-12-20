@@ -185,6 +185,20 @@ impl Faces<'_> {
         let (q, _, _) = partials(self.k, surface, f.result_uv)?;
         Ok((self.on_face)(i, q).then_some(f.result_uv))
     }
+
+    /// The face holding `p` within `near` and its foot there: `i` first, then the faces joined to
+    /// it, then the rest. A geodesic that stays in face `i`'s parameter box can still cross its
+    /// trims onto a face that shares its surface, so the face it ends on is looked for.
+    fn holding(&self, i: usize, p: Point3, near: f64) -> Result<Option<(usize, Point2)>> {
+        let joined = self.joined.get(i).into_iter().flatten().copied();
+        let rest = (0..self.faces.len()).filter(|&g| g != i);
+        for g in std::iter::once(i).chain(joined).chain(rest) {
+            if let Some(uv) = self.foot(g, p, near)? {
+                return Ok(Some((g, uv)));
+            }
+        }
+        Ok(None)
+    }
 }
 
 /// The point at station `t` of `curve`'s offset `distance` in a straight line on `faces` (module
@@ -307,8 +321,7 @@ fn polish(
 ) -> Result<Point3> {
     let k = faces.k;
     let near = 10.0 * settle;
-    let mut face = face;
-    let mut uv = faces.foot(face, start, near)?.ok_or_else(leaves)?;
+    let (mut face, mut uv) = faces.holding(face, start, near)?.ok_or_else(leaves)?;
     for _ in 0..MAX_POLISH {
         let &(surface, _) = faces.faces.get(face).ok_or_else(leaves)?;
         let (s, su, sv) = partials(k, surface, uv)?;

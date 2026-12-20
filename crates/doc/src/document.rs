@@ -10476,6 +10476,27 @@ impl Document {
         Ok(())
     }
 
+    /// Give each offset curve of a sketch typed with its distance as an expression the distance it
+    /// comes to (in place, #34047). One that cannot be evaluated, or comes to 0 or less, keeps the
+    /// distance it had; the first such is the error, after every other has its distance.
+    pub fn apply_offset_distances(&self, vals: &std::collections::BTreeMap<String, expr::Value>, sk: &mut Sketch) -> Result<()> {
+        let mut offset_error = None;
+        for link in &mut sk.links {
+            let solidcraft_sketch::LinkSource::FaceOffset { distance, distance_expr: Some(e), .. } = &mut link.source else { continue };
+            match crate::eval::val(vals, e, Kind::Length) {
+                Ok(v) if v.is_finite() && v > 0.0 => *distance = v,
+                Ok(v) => {
+                    let why = format!("offset curve distance: `{e}` comes to {v} mm; it must be more than 0");
+                    offset_error.get_or_insert(DocError::Invalid(why));
+                }
+                Err(error) => {
+                    offset_error.get_or_insert(DocError::Expr(format!("offset curve distance: {error}")));
+                }
+            }
+        }
+        offset_error.map_or(Ok(()), Err)
+    }
+
     /// Give the texts of a sketch the numbers and words their expressions come to (in place): a
     /// text's height, place, angle and spacing that were typed as expressions, and its words built from
     /// text parameters. A text's outlines are rebuilt from them when the sketch's links are
@@ -10486,21 +10507,8 @@ impl Document {
         use crate::eval::val;
         // An offset distance that cannot be evaluated fails the sketch, after the other links
         // have their values (a caller that goes on without it still rebuilds the texts).
-        let mut offset_error = None;
+        let offset_error = self.apply_offset_distances(vals, sk).err();
         for link in &mut sk.links {
-            if let solidcraft_sketch::LinkSource::FaceOffset { distance, distance_expr: Some(e), .. } = &mut link.source {
-                match val(vals, e, Kind::Length) {
-                    Ok(v) if v.is_finite() && v > 0.0 => *distance = v,
-                    Ok(v) => {
-                        let why = format!("offset curve distance: `{e}` comes to {v} mm; it must be more than 0");
-                        offset_error.get_or_insert(DocError::Invalid(why));
-                    }
-                    Err(error) => {
-                        offset_error.get_or_insert(DocError::Expr(format!("offset curve distance: {error}")));
-                    }
-                }
-                continue;
-            }
             let solidcraft_sketch::LinkSource::Text { text, at, height, angle, style, exprs, .. } = &mut link.source else { continue };
             let number = |e: &Option<String>, kind: Kind, what: &str| -> Result<Option<f64>> {
                 match e {

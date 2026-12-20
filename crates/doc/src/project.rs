@@ -978,8 +978,13 @@ pub(crate) fn resolve_omitting_in_space(
 ) -> Result<Resolved> {
     let lookup = cache_lookup(st, plane, kind, in_space, src, skip);
     if let Some(lookup) = &lookup
-        && let Some(hit) = cache_get(lookup)
+        && let Some(mut hit) = cache_get(lookup)
     {
+        // An offset curve is cached by the distance it comes to; the expression that gives it is
+        // the asking link's, not the one that filled the cache.
+        if let (LinkSource::FaceOffset { distance_expr, .. }, LinkSource::FaceOffset { distance_expr: asked, .. }) = (&mut hit.source, src) {
+            distance_expr.clone_from(asked);
+        }
         return Ok(hit);
     }
     let r = resolve_uncached(doc, vals, st, plane, kind, src, frame, skip, in_space)?;

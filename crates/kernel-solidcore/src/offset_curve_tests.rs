@@ -394,3 +394,19 @@ fn an_offset_of_an_offset_that_runs_on_across_a_smooth_edge_runs_on_too() {
     assert!((total - (20.0 + 5.0 * PI)).abs() < 4e-3, "{total} {r:?}");
     assert!(r.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.z - 8.0).abs() < 1e-3)), "{r:?}");
 }
+
+/// A piece of an edge's tangent chain that cannot be offset is left out (the chain stops before
+/// it), but one the straight distance does not reach refuses the offset as the picked edge would
+/// (#34047): the kernel's own refusal, read from a ruling of three quarters of a cylinder R10
+/// offset 25 (its chord grows to 20 half way round, then shrinks).
+#[test]
+fn a_chained_piece_out_of_straight_reach_refuses_the_offset() {
+    let arc = Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: 1.5 * PI };
+    let body = extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 30.0).unwrap();
+    let ruling = Vec3::new(10.0, 0.0, 15.0);
+    let e = offset_on_face_measured(&body, 0, OffsetFrom::Edge(ruling), 25.0, Vec3::new(0.0, 10.0, 15.0), TOL, false, OffsetMeasure::Straight)
+        .unwrap_err();
+    assert!(!crate::offset_curve::leaves_out(true, &e), "{e}");
+    assert!(crate::offset_curve::leaves_out(true, &KernelError::Invalid("offset curve: a joined face's trims".into())));
+    assert!(!crate::offset_curve::leaves_out(false, &KernelError::Invalid("offset curve: a joined face's trims".into())));
+}

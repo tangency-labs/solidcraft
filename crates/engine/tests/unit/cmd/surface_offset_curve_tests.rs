@@ -707,6 +707,42 @@ fn offset_curve_distance_follows_a_parameter() {
     assert!(sk.text_exprs().iter().any(|(_, e)| e.contains("width")), "{:?}", sk.text_exprs());
 }
 
+/// Editing a number into an expression that comes to the same distance keeps the expression,
+/// and back again drops it: the geometry is the same, the link's distance is not.
+#[test]
+fn an_edit_to_an_expression_of_the_same_distance_keeps_it() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+    run(&mut s, "sketch.create3d", json!({"name": "C"}));
+    let id = s.active_sketch.unwrap();
+    let call = |d: Value, link: Option<&str>| {
+        let mut c = json!({"face": [10, 10, 0], "body": "Sheet", "from": {"edge": [10, 0, 0]}, "distance": d});
+        if let Some(l) = link {
+            c["link"] = json!(l);
+        }
+        c
+    };
+    let r = run(&mut s, "surface.offset_curve", call(json!(5), None));
+    let link = r["link"].as_str().unwrap().to_string();
+    let expr = |s: &Session| match the_link(s, &link) {
+        solidcraft_sketch::LinkSource::FaceOffset { distance_expr, .. } => distance_expr,
+        other => panic!("{other:?}"),
+    };
+    run(&mut s, "surface.offset_curve", call(json!("L/2"), Some(&link)));
+    assert!(expr(&s).is_some_and(|e| e.contains('L')), "{:?}", expr(&s));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "16 mm"}));
+    let pieces = sketch_wire_points(&s, id, 8);
+    assert!(pieces.len() == 1 && pieces[0].iter().all(|p| (p.y - 8.0).abs() < 1e-6), "{pieces:?}");
+    run(&mut s, "sketch.edit", json!({"sketch": "C"}));
+    run(&mut s, "surface.offset_curve", call(json!(8), Some(&link)));
+    assert_eq!(expr(&s), None);
+}
+
 /// An expression with no parameter is the number it comes to (as a text's height): nothing to
 /// follow, nothing kept. One that comes to 0 or less, or names no parameter of the design, is
 /// refused and adds nothing.
@@ -899,4 +935,27 @@ fn a_parameter_that_leaves_an_offset_curve_no_distance_is_an_error_of_its_sketch
     run(&mut s, "parameters.change", json!({"name": "L", "expression": "12 mm"}));
     assert_eq!(error(&s), None);
     assert!(sketch_wire_points(&s, id, 4)[0].iter().all(|p| (p.y - 4.0).abs() < 1e-6));
+}
+
+/// Resuming an offset curve whose distance expression no longer gives a distance says so: the
+/// link keeps its last distance and the sketch's evaluation fails on it (#34047), and while the
+/// sketch is edited the refresh reports it rather than passing it by.
+#[test]
+fn resuming_an_offset_curve_whose_distance_no_longer_evaluates_warns() {
+    let mut s = crate::session();
+    run(&mut s, "parameters.add", json!({"name": "L", "expression": "10 mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+    run(&mut s, "sketch.create3d", json!({"name": "C"}));
+    let r = run(&mut s, "surface.offset_curve", json!({"face": [10, 10, 0], "body": "Sheet", "from": {"edge": [10, 0, 0]}, "distance": "L - 8 mm"}));
+    let link = r["link"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.freeze_link", json!({"links": [link]}));
+    run(&mut s, "parameters.change", json!({"name": "L", "expression": "5 mm"}));
+    let r = run(&mut s, "sketch.resume_link", json!({"links": [link]}));
+    let warned = r["warnings"]
+        .as_array()
+        .is_some_and(|w| w.iter().any(|w| w.as_str().is_some_and(|w| w.contains("offset curve distance") && w.contains("more than 0"))));
+    assert!(warned, "{r}");
 }

@@ -6,6 +6,7 @@
 //! made-up geodesic.
 
 use super::*;
+use crate::curve::geodesic_across::geodesic_offset_across;
 use crate::curve::geodesic_offset::{geodesic_offset_measured, station_params, Side};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::crv_fit::p1::ParamMethod;
@@ -253,4 +254,53 @@ fn the_chord_search_finds_the_first_length_and_refuses_past_the_reach() {
         .unwrap_err()
         .to_string()
         .contains("turns back"));
+}
+
+/// A plane split along y = x into two faces sharing its surface and parameter box (the trims tell
+/// them apart): the line (2, 1)-(5, 1) on the lower face offset 5 in a straight line ends on the
+/// upper one, the line y = 6, as along the plane. The geodesics never leave the shared box, so
+/// the face each ends on is found from its point.
+#[test]
+fn an_offset_that_crosses_a_trim_inside_the_box_polishes_on_the_face_it_reaches() {
+    let mut k = Kernel::default();
+    let b = create_plane(&mut k, Point3::ZERO, 20.0, 10.0).unwrap();
+    let (s, dom) = face_at(&k, &b, Vec3::new(10.0, 5.0, 0.0));
+    let faces = [(&s, dom), (&s, dom)];
+    let joined = [vec![1], vec![0]];
+    let on_face = |i: usize, p: Point3| {
+        if i == 0 {
+            p.y <= p.x + 1e-9
+        } else {
+            p.y >= p.x - 1e-9
+        }
+    };
+    let line = through(5, |t| Vec3::new(2.0 + 3.0 * t, 1.0, 0.0));
+    for measure in [Measure::Surface, Measure::Straight] {
+        let o = geodesic_offset_across(
+            &k,
+            &line,
+            &line.natural_interval(),
+            &faces,
+            &joined,
+            &on_face,
+            5.0,
+            Side::Left,
+            1e-6,
+            8,
+            measure,
+        )
+        .unwrap();
+        let ivl = o.offset.curve.natural_interval();
+        for i in 0..=8 {
+            let p = o
+                .offset
+                .curve
+                .evaluate_point(&k, ivl.evaluate(f64::from(i) / 8.0))
+                .unwrap();
+            assert!(
+                (p.y - 6.0).abs() <= 1e-6 && p.z.abs() <= 1e-9,
+                "{measure:?} {p:?}"
+            );
+        }
+    }
 }

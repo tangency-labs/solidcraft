@@ -336,7 +336,7 @@ pub fn offset_on_face_measured(
         let offsets = match made {
             Ok(o) => o,
             Err(e @ KernelError::Stopped(_)) => return Err(e),
-            Err(_) if s.chained => continue,
+            Err(e) if leaves_out(s.chained, &e) => continue,
             Err(e) => return Err(e),
         };
         let before = out.curves.len();
@@ -392,6 +392,18 @@ pub(crate) fn run_ends(pieces: &[[Vec3; 2]], tol: f64) -> Vec<Vec3> {
 /// The kernel's refusal of a geodesic that runs out of the surface's parameter box.
 fn leaves_surface(e: &solidcore_ops::Error) -> bool {
     e.to_string().contains("leaves the surface")
+}
+
+/// What the kernel's straight measure says when the face does not reach the distance from the
+/// source (`solidcore::curve::straight_offset`).
+const OUT_OF_REACH: &str = "finds no point that far in a straight line";
+
+/// Whether a source's refusal `e` leaves it out of the offset (the chain stops before it) rather
+/// than refusing the offset: only for a piece of an edge's tangent chain other than the edge
+/// picked (`chained`), and never for a straight distance the face does not reach from it, which
+/// refuses the whole offset as it does from the picked edge (#34047).
+pub(crate) fn leaves_out(chained: bool, e: &KernelError) -> bool {
+    chained && !e.to_string().contains(OUT_OF_REACH)
 }
 
 /// Runs of the source probed along it.

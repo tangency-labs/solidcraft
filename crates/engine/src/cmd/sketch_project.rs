@@ -1079,6 +1079,9 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     // A text's outlines are rebuilt from its numbers: the ones its expressions give come first
     // (an expression that cannot be evaluated leaves the text as it was).
     let _ = doc.apply_text_values(&vals, sk);
+    // An offset curve whose distance expression no longer gives a distance keeps its last one: the
+    // sketch's evaluation fails on it, and while it is edited the refresh says so (#34047).
+    let offset_distance = doc.apply_offset_distances(&vals, sk).err();
     let raw = s.model.state_before(id);
     let attachment = attachment(&doc, id);
     let named = sk.linked_bodies();
@@ -1095,7 +1098,7 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
     let refreshed = solidcraft_doc::project::refresh_sketch_links(captured, &vals, placed, &st, &plane, sk, attachment, frame.as_ref(), Some(id));
     // A link whose named face or edge is gone fails the sketch when it is evaluated; while it is
     // edited, that is what the refresh says.
-    let warnings = match refreshed {
+    let mut warnings = match refreshed {
         Ok(warnings) => warnings,
         Err(e) => {
             if let solidcraft_doc::DocError::LostProjections { links, .. } = &e {
@@ -1113,6 +1116,9 @@ pub(super) fn refresh_detail(s: &Session, doc: &Document, id: u64, sk: &mut Sket
         if follows {
             *sk = solved;
         }
+    }
+    if let Some(e) = offset_distance {
+        warnings.insert(0, e.in_feature(&doc.feature(id).map(|f| f.name.clone()).unwrap_or_default()).to_string());
     }
     warnings
 }
