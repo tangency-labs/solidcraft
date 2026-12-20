@@ -539,7 +539,10 @@ fn a_single_hole_picked_near_a_sketch_point_off_the_face_under_it_goes_where_the
     // the face picked. The pick snaps to where the centre, moved along the face's normal, lands on
     // the face, and the hole follows the centre (#34771).
     // (The bottom face's sketch looks up through the block: its y runs along the world's −y.)
-    let cases = [(json!({"plane": "XY", "offset": 30}), [12.0, 9.0], 30.0, [20.0, 9.0]), (json!({"plane": {"face": [20, 15, 0]}}), [12.0, -9.0], 0.0, [20.0, -9.0])];
+    let cases = [
+        (json!({"plane": "XY", "offset": 30}), [12.0, 9.0], 30.0, [20.0, 9.0]),
+        (json!({"plane": {"face": [20, 15, 0]}}), [12.0, -9.0], 0.0, [20.0, -9.0]),
+    ];
     for (sketch, at, z, moved_to) in cases {
         let (mut h, centre) = block_and_circle_on(sketch, at);
         assert!(centre.dist(Vec3::new(12.0, 9.0, z)) < 1e-9, "{centre:?}");
@@ -603,7 +606,10 @@ fn a_single_hole_picked_near_a_sketch_point_off_the_face_stays_where_it_was_clic
     assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
     let (_, position, at_points) = hole(&h);
     assert!(!at_points, "the hole is not at the point");
-    assert!(position.dist(raw) < 1e-9 && position.dist(Vec3::new(12.0, 9.0, 20.0)) > 0.1, "it stays where it was clicked {raw:?}, not at {position:?}");
+    assert!(
+        position.dist(raw) < 1e-9 && position.dist(Vec3::new(12.0, 9.0, 20.0)) > 0.1,
+        "it stays where it was clicked {raw:?}, not at {position:?}"
+    );
 }
 
 #[test]
@@ -981,6 +987,9 @@ fn select_other_over_a_dense_cluster_off_the_face_tests_no_triangles() {
     // off the face's plane. Each is turned down without a triangle test, and the face as picked
     // is all that is offered.
     let mut c = cylinder_with_cluster(json!({"plane": "XY", "offset": 30}), [5.0, 4.0], "top");
+    // With `hole_off_face_points` on (#34771) the points are dropped onto the face and offered;
+    // this is the pick that keeps them off.
+    c.h.app.preferences.hole_off_face_points = false;
     let (many, body) = (c.many, c.body_tris);
     let (list, (lookups, tested)) = c.select_other();
     assert_eq!((rows_named(&list, "Point"), rows_named(&list, "Face")), (0, 1), "{list}");
