@@ -37,7 +37,7 @@ use solidcraft_kernel::{Body, Contour, FillOptions, KernelError};
 use crate::up_to;
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
 use crate::weld_edge::{EdgeAsked, EdgeCorner, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as};
-use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, Row, fillet_weld};
+use crate::weld_fillet::{Fillet, FilletFace, FilletNotice, FilletPick, FilletSize, FilletWeld, Row, TubeZone, fillet_weld};
 use crate::weld_fillet_apart::{fillet_weld_between, fillet_weld_between_joints};
 use crate::weld_flare::{FlareRefusal, rod_on_plate, rounds_side_by_side};
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
@@ -127,6 +127,220 @@ pub enum WeldNotice {
     SpansNotShown,
 }
 
+/// The path's sharp corner at joint `joint` by `angle` radians, in the builder's words (a seam's
+/// notice; an edge weld's [`EdgeNotice::Path`] says how its cap was built there instead).
+fn corner_words(joint: usize, angle: f64) -> String {
+    format!("the path turns a sharp corner at joint {joint} by {:.1}°: a seam wheel cannot follow it, the band is rounded there", angle.to_degrees())
+}
+
+/// Where round a tube on a tube an angle notice lies, as words after the angle (none off a tube).
+fn zone_words(zone: Option<TubeZone>) -> &'static str {
+    match zone {
+        None => "",
+        Some(TubeZone::Heel) => " (the tube joint's heel)",
+        Some(TubeZone::Side) => " (the tube joint's side)",
+        Some(TubeZone::Toe) => " (the tube joint's toe)",
+    }
+}
+
+/// What a weld's builder had to say about it, in its words: sizes in mm to two decimals, angles in
+/// degrees. The one source of these words: `weld.status` reports them (#24180 W83). The Weld panel
+/// still words its notices itself; its half of W83, showing these words, is to come.
+impl std::fmt::Display for WeldNotice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Fillet(n) => match n {
+                FilletNotice::OtherSideIsAnotherEdge { joint } => {
+                    write!(f, "joint {joint} was picked as a solid's edge: its other side is another edge, so the bead lies on the side picked")
+                }
+                FilletNotice::ConvexityPastStandard { joint, height, limit, source, half } => {
+                    let whose = match half {
+                        None => "the convex face's",
+                        Some(1) => "the first half's convex face's",
+                        Some(2) => "the second half's convex face's",
+                        Some(_) => "a half's convex face's",
+                    };
+                    write!(f, "joint {joint}: {whose} height {height:.2} mm passes {source}'s limit of {limit:.2} mm for this weld's face width")
+                }
+                FilletNotice::AngleOutsideStandard { joint, degrees, band, source, zone } => write!(
+                    f,
+                    "the faces of joint {joint} meet at {degrees:.1}°{}, outside the {:.0} to {:.0}° {source} gives for a fillet weld: \
+                     the bead builds on the real faces all the same",
+                    zone_words(*zone),
+                    band[0],
+                    band[1]
+                ),
+                FilletNotice::AngleOutsidePreparation { joint, degrees, band, source, zone } => write!(
+                    f,
+                    "the faces of joint {joint} meet at {degrees:.1}°{}, outside the {:.0} to {:.0}° {source} recommends for a T welded \
+                     from one side: advice on the preparation, not a strength problem",
+                    zone_words(*zone),
+                    band[0],
+                    band[1]
+                ),
+                FilletNotice::BranchPastPrequalified { joint, beta, limit, source } => write!(
+                    f,
+                    "joint {joint} is a branch tube on a main tube with a diameter ratio of {beta:.2}, past the {limit:.2} {source} \
+                     prequalifies a fillet weld for: the weld builds all the same"
+                ),
+                FilletNotice::StopsPastFilletAngle { joint, degrees, zone, source } => write!(
+                    f,
+                    "the bead on joint {joint} stops where the tubes' faces open past {degrees:.1}°{}: beyond it a groove weld is \
+                     needed ({source})",
+                    zone_words(Some(*zone))
+                ),
+                FilletNotice::StopsWhereLegLeavesFace { joint, degrees, zone } => write!(
+                    f,
+                    "the bead on joint {joint} stops where a leg runs off its face, the faces meeting at {degrees:.1}°{}",
+                    zone_words(Some(*zone))
+                ),
+                FilletNotice::StopsAtPartEnd { joint, length, edge_length } => write!(
+                    f,
+                    "on joint {joint} an edge runs past the end of the part it lies on: the bead stops where that part ends, \
+                     {length:.2} mm of the edge's {edge_length:.2} mm"
+                ),
+                FilletNotice::RowPastJoint { joint, length, built, saved } => write!(
+                    f,
+                    "the intermittent lengths reach past the end of joint {joint}, {length:.2} mm long: {built} of the {saved} are \
+                     built, the last one cut at the joint's end where it runs past"
+                ),
+                FilletNotice::ThroatUnderMinimum { joint, throat, minimum, source } => write!(
+                    f,
+                    "joint {joint}'s effective throat {throat:.2} mm is under the {minimum:.2} mm {source} gives for a fillet weld: \
+                     the weld builds all the same"
+                ),
+                FilletNotice::LegUnderMinimum { joint, leg, minimum, thickness, source } => write!(
+                    f,
+                    "joint {joint}'s smaller leg {leg:.2} mm is under the {minimum:.2} mm {source} gives for its thicker part \
+                     ({thickness:.2} mm): the weld builds all the same"
+                ),
+                FilletNotice::StopsAtGap { joint, stretches, length } => write!(
+                    f,
+                    "the bead on joint {joint} stops at a gap in the joint (a hole, cope or notch): built in {stretches} stretches, \
+                     {length:.2} mm in all"
+                ),
+                FilletNotice::HoleUnderToe { joint, part } => {
+                    write!(f, "a hole lies under a toe of joint {joint}'s bead in part {part}, without crossing the joint: the bead is built over it")
+                }
+                FilletNotice::ConcavityPastStandard { joint, throat, size, source } => write!(
+                    f,
+                    "joint {joint}: the concave face takes the throat to {throat:.2} mm, under the {size:.2} mm throat its legs give: \
+                     a throat short along the whole weld is a long imperfection, not permitted by {source}"
+                ),
+                FilletNotice::LegPastEdge { joint, leg, limit, thickness, source } => write!(
+                    f,
+                    "on joint {joint} the leg {leg:.2} mm runs up the edge of a plate {thickness:.2} mm thick and passes {source}'s \
+                     limit of {limit:.2} mm: the toe reaches the plate's corner, where the edge melts away"
+                ),
+            },
+            Self::FilletApart(n) => write!(f, "{n}"),
+            Self::Groove(n) => write!(f, "{}", n.text),
+            Self::Seam(n) => match n {
+                SeamNotice::Corner { joint, angle } => write!(f, "{}", corner_words(*joint, *angle)),
+            },
+            Self::Stake(n) => match n {
+                StakeNotice::Moved { by } => write!(f, "the line was moved {by:.2} mm onto the web's middle"),
+                StakeNotice::Gap { gap } => {
+                    write!(f, "the web stands {gap:.2} mm under the top sheet at the start: the zone bridges it")
+                }
+                StakeNotice::Overlap { by } => {
+                    write!(f, "the web reaches {by:.2} mm up into the top sheet at the start: the zone is cut to each part's metal, overlap and all")
+                }
+                StakeNotice::SkinUneven { piece, by } => write!(
+                    f,
+                    "under piece {piece} the top sheet is not whole and even: a pocket, a step or a hole in its underside comes \
+                     {by:.2} mm nearer its middle than half its thickness"
+                ),
+                StakeNotice::WebNotAlong { piece, by } => write!(
+                    f,
+                    "under piece {piece} the web does not run whole along the path: it turns off, ends or has a hole or a gap there, \
+                     coming {by:.2} mm nearer the path than at the start"
+                ),
+            },
+            Self::Edge(n) => match n {
+                EdgeNotice::Path(SeamNotice::Corner { joint, angle }, corner) => {
+                    let degrees = angle.to_degrees();
+                    match corner {
+                        EdgeCorner::Material => write!(
+                            f,
+                            "the path turns a corner at joint {joint} by {degrees:.1}°: the cap is mitred there, covering the plates' corner"
+                        ),
+                        EdgeCorner::Wrap => write!(
+                            f,
+                            "the path turns a corner at joint {joint} by {degrees:.1}°: the cap rounds the corner on its outer side, \
+                             leaving the plates' corner bare"
+                        ),
+                    }
+                }
+                EdgeNotice::Step { by, outside } => match outside {
+                    Some(source) => {
+                        write!(f, "the plates' ends lie {by:.2} mm apart: the cap stands on the lowest and fills the step, past {source}'s limit")
+                    }
+                    None => write!(f, "the plates' ends lie {by:.2} mm apart: the cap stands on the lowest and fills the step"),
+                },
+                EdgeNotice::Gap { by } => write!(f, "the plates stand {by:.2} mm apart: the cap bridges the gap"),
+                EdgeNotice::Overlap { by } => write!(f, "the plates reach {by:.2} mm into each other: the cap stands on the outer faces"),
+                EdgeNotice::Tilt { degrees } => {
+                    write!(f, "an end leans {degrees:.1}° off the first plate's: the cap meets each end where it is")
+                }
+                EdgeNotice::Drift { by } => {
+                    write!(f, "the stack's width changes by up to {by:.2} mm along the path: each piece takes the width at its start")
+                }
+                EdgeNotice::Wider { asked, spans } => {
+                    write!(f, "the cap was asked {asked:.2} mm wide, wider than the plates' stack: it spans the stack, {spans:.2} mm wide")
+                }
+            },
+            Self::Stud(n) => match n {
+                StudNotice::Tilted { degrees } => {
+                    write!(f, "the stud's axis leans {degrees:.1}° off the face's normal: the collar is built round the stud's axis")
+                }
+                StudNotice::Gap { by } => write!(f, "the stud's foot stands {by:.2} mm above the face: the collar bridges the gap"),
+                StudNotice::Sunk { by } => write!(f, "the stud's foot lies {by:.2} mm into the face: the collar is built round the stud's axis"),
+            },
+            Self::Surfacing(n) => match n {
+                SurfacingNotice::EdgesSquare { why } => {
+                    write!(f, "the edges asked for were refused by the kernel ({why}): they stay square")
+                }
+                SurfacingNotice::RegionSnapped { within } => {
+                    write!(f, "the region came within {within:.2} mm of the picked faces' edges all round: the whole faces were laid")
+                }
+            },
+            Self::Tack(n) => match n {
+                TackNotice::Cut { tack, length } => {
+                    write!(f, "tack {tack} ran past an end of the joint and was cut there to {length:.2} mm")
+                }
+                TackNotice::Overlap { tack } => write!(f, "tack {tack} overlaps another tack"),
+                TackNotice::Moved { tack, distance } => {
+                    write!(f, "tack {tack}'s point lay {distance:.2} mm off the joint and was moved onto it")
+                }
+                TackNotice::Gap { tack, gap } => {
+                    write!(f, "at tack {tack} the parts stand {gap:.2} mm apart: the tack bridges it")
+                }
+            },
+            Self::PlugGap { gap } => write!(f, "the part below the plug weld lies {gap:.2} mm under the hole: the gap is not filled"),
+            Self::HoleUnderToe { joint, part } => {
+                write!(f, "a hole lies under a toe of joint {joint}'s bead in {part}, without crossing the joint: the bead is built over it")
+            }
+            Self::PassesNotShown => write!(f, "the weld's passes are drawn on straight grooves only for now"),
+            Self::FitUp { part, projection, notice } => {
+                let (sheet, what) = match notice {
+                    SpotNotice::Gap { sheet, gap } => (*sheet, format!("stands {gap:.2} mm off the sheet before it")),
+                    SpotNotice::Overlap { sheet, overlap } => (*sheet, format!("is pressed {overlap:.2} mm into the sheet before it")),
+                    SpotNotice::Tilted { sheet, angle, .. } => {
+                        (*sheet, format!("has a face tilted {:.1}° off square to the line", angle.to_degrees()))
+                    }
+                };
+                let who = if part.is_empty() { format!("sheet {sheet}") } else { part.clone() };
+                match projection {
+                    Some(i) => write!(f, "{who} (projection {i}): {what}"),
+                    None => write!(f, "{who}: {what}"),
+                }
+            }
+            Self::SpansNotShown => write!(f, "the weld saves intermittent lengths, which only a fillet builds for now: it is built whole"),
+        }
+    }
+}
+
 /// A notice as the user is told it ([`WeldNotice::told`]): a stable code the panel words, and the
 /// numbers its words take, by name.
 #[derive(Debug, Clone, PartialEq)]
@@ -153,6 +367,16 @@ impl WeldNotice {
                 values: vec![("joint", *joint as f64), ("throat", *throat), ("size", *size)],
                 words: vec![("source", (*source).to_owned())],
             }),
+            // A bead round a tube on a tube stopped short of the joint's whole length (#28999): a
+            // design saved before the stop builds its weld shorter, so the panel says why.
+            WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsPastFilletAngle { joint, degrees, source, .. }) => Some(Told {
+                code: "stops_past_fillet_angle",
+                values: vec![("joint", *joint as f64), ("degrees", *degrees)],
+                words: vec![("source", (*source).to_owned())],
+            }),
+            WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsWhereLegLeavesFace { joint, degrees, .. }) => {
+                Some(Told { code: "stops_where_leg_leaves_face", values: vec![("joint", *joint as f64), ("degrees", *degrees)], words: Vec::new() })
+            }
             WeldNotice::HoleUnderToe { joint, part } => {
                 Some(Told { code: "hole_under_toe", values: vec![("joint", *joint as f64)], words: vec![("part", part.clone())] })
             }
@@ -610,7 +834,7 @@ fn flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
 /// A fillet weld, and the `start` pick its intermittent lengths chose afresh.
 fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(BuiltWeld, Option<WeldPick>)> {
     // intermittent lengths, from the end of the joint the saved start's face touches (T345)
-    let row = s.spans.as_ref().map(|r| Row { count: r.count, length: r.length_mm, pitch: r.pitch_mm });
+    let row = s.spans.as_ref().map(|r| Row { count: r.count, length: r.length_mm, pitch: r.pitch_mm, offset: 0.0 });
     let start = match row {
         Some(_) => picked(s, "start", parts)?.first().map(|p| (parts[p.part].1, p.index)),
         None => None,
@@ -685,35 +909,17 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         concavity: s.tolerances.get(crate::weld_tolerance::Deviation::Concavity.key()).copied(),
         second,
     };
+    // chain or staggered intermittent lengths on both sides of a web (#24180 W22): each of the
+    // two joints picked gets its own row
+    if let Some(row) = row
+        && s.both_sides
+        && weld.picks.len() == 2
+    {
+        return both_sides_rows(&weld, row, s.staggered, parts, &order);
+    }
     use crate::weld_fillet::FilletRefusal as R;
     match fillet_weld(&weld) {
-        Ok(f) => {
-            // the start chosen, as a face pick on its part, named when the weld follows its parts
-            let start = f.start.and_then(|st| {
-                let (name, _) = parts[*order.get(st.part)?];
-                Some(WeldPick {
-                    point: None,
-                    edge: None,
-                    face: Some(st.at),
-                    body: Some(name.to_owned()),
-                    index: Some(st.face),
-                    name: None,
-                    from_edges: None,
-                    source: None,
-                })
-            });
-            // a hole under a toe named by its part's name, as the weld knows it
-            let named = |at: usize| order.get(at).and_then(|&i| parts.get(i)).map(|(name, _)| (*name).to_owned()).unwrap_or_default();
-            let notices = f
-                .notices
-                .into_iter()
-                .map(|n| match n {
-                    crate::weld_fillet::FilletNotice::HoleUnderToe { joint, part } => WeldNotice::HoleUnderToe { joint, part: named(part) },
-                    n => WeldNotice::Fillet(n),
-                })
-                .collect();
-            Ok((BuiltWeld { bodies: vec![f.body], notices }, start))
-        }
+        Ok(f) => Ok(fillet_built(f, parts, &order)),
         // two parts apart: the fillet across the gap between them along each joint picked (flat
         // faces only for now), the joints' beads one body wrapped round the corners they meet at
         Err(e @ (R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) if order.len() == 2 => {
@@ -752,6 +958,65 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// A fillet built on one part or among parts, as the weld has it: its body and notices, and the
+/// start its row chose afresh as a face pick on its part, named when the weld follows its parts.
+/// `order` is the parts' places in `parts`, the fillet's part first.
+fn fillet_built(f: Fillet, parts: &[(&str, &Body)], order: &[usize]) -> (BuiltWeld, Option<WeldPick>) {
+    let start = f.start.and_then(|st| {
+        let (name, _) = parts.get(*order.get(st.part)?)?;
+        Some(WeldPick {
+            point: None,
+            edge: None,
+            face: Some(st.at),
+            body: Some((*name).to_owned()),
+            index: Some(st.face),
+            name: None,
+            from_edges: None,
+            source: None,
+        })
+    });
+    // a hole under a toe named by its part's name, as the weld knows it
+    let named = |at: usize| order.get(at).and_then(|&i| parts.get(i)).map(|(name, _)| (*name).to_owned()).unwrap_or_default();
+    let notices = f
+        .notices
+        .into_iter()
+        .map(|n| match n {
+            crate::weld_fillet::FilletNotice::HoleUnderToe { joint, part } => WeldNotice::HoleUnderToe { joint, part: named(part) },
+            n => WeldNotice::Fillet(n),
+        })
+        .collect();
+    (BuiltWeld { bodies: vec![f.body], notices }, start)
+}
+
+/// A fillet's intermittent lengths on both sides of a web (#24180 W22): each of `weld`'s two
+/// joints built on its own with `row`, both from the same start: chain, the lengths opposite each
+/// other, or `staggered`, the second joint's half a pitch on. Each joint's notices and refusals
+/// keep its own number.
+fn both_sides_rows(weld: &FilletWeld, row: Row, staggered: bool, parts: &[(&str, &Body)], order: &[usize]) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    let own: Vec<&Body> = std::iter::once(weld.part).chain(weld.others.iter().copied()).collect();
+    let mut start = weld.start;
+    let mut chosen = None;
+    let mut built = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
+    for (i, &pick) in weld.picks.iter().enumerate() {
+        let joint = i + 1;
+        let offset = if staggered && i > 0 { row.pitch / 2.0 } else { 0.0 };
+        let side = FilletWeld { picks: vec![pick], row: Some(Row { offset, ..row }), start, ..weld.clone() };
+        let mut f = fillet_weld(&side).map_err(|e| e.for_joint(joint))?;
+        for n in &mut f.notices {
+            *n.joint_mut() = joint;
+        }
+        // the second side starts where the first chose to
+        if let Some(st) = f.start {
+            start = own.get(st.part).map(|&part| (part, st.face));
+        }
+        let (one, picked) = fillet_built(f, parts, order);
+        chosen = chosen.or(picked);
+        built.bodies.extend(one.bodies);
+        built.notices.extend(one.notices);
+    }
+    Ok((built, chosen))
 }
 
 /// The joint of `kind` found between two parts that the picks name best: the most picked faces

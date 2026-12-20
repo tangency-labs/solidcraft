@@ -474,6 +474,9 @@ pub(super) fn graph_gk(
                    stats: &mut FillStats,
                    mut probe: Option<&mut Probe>|
      -> core::result::Result<Step, Refusal> {
+        if super::attempt_stopped() {
+            return Err(super::attempt_stop_error().into());
+        }
         let mono = monomials(d);
         let big_m = mono.len();
         // the unknowns: h's coefficients
@@ -981,6 +984,9 @@ pub(super) fn graph_gk(
                 }
             };
             return margin.map(Step::Return);
+        }
+        if super::attempt_stopped() {
+            return Err(super::attempt_stop_error().into());
         }
         let rows = sector_rows(&patches, &curvatures, &kernel, &yp, &zn, free)?;
         stats.solves += 1;
