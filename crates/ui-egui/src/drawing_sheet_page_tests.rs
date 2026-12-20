@@ -2213,10 +2213,12 @@ fn dimension_tool_pairs_a_tilted_circle_by_its_centre_with_a_straight_edge() {
 /// their centres. Ø16 cylinders 10 tall stand on the same axis, one on the ground and one 30 up,
 /// in an isometric view that draws the model's vertical upright and foreshortened by sqrt(2/3). The
 /// lower one's top rim (z = 10) is drawn closed, the upper one's bottom rim (z = 30) as an arc, its
-/// far half hidden behind the body. The arc has no centre on paper that the tool reads, so the pair
-/// measures aligned, 20 sqrt(2/3) = 16.33 between the centres: a centre guessed from three points
-/// of the arc would send the pair horizontal and measure 0.00. A rim alone measures nothing, and
-/// the status bar asks for a second pick rather than the engine's refusal.
+/// far half hidden behind the body. The arc has no centre on paper that the tool reads, so it is
+/// picked as `Shape::Ellipse(None)` (asserted: a centre guessed from three points of the arc would
+/// make it `Some`), and the pair measures aligned, 20 sqrt(2/3) = 16.33 between the centres. The
+/// text's placement alone does not tell the two apart, so the picked shape is what guards this.
+/// A rim alone measures nothing, and the status bar asks for a second pick rather than the
+/// engine's refusal.
 #[test]
 fn dimension_tool_pairs_two_tilted_circles_by_their_centres() {
     use crate::drawing_workspace::dimension::picked_shapes;
@@ -2263,6 +2265,9 @@ fn dimension_tool_pairs_two_tilted_circles_by_their_centres() {
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before.len(), "nothing is placed");
     click_paper(&mut h, high_bottom.x as f32, high_bottom.y as f32);
     assert_eq!(picked_shapes(&h.app).len(), 2, "the second rim is picked: {:?}", h.app.status);
+    let shapes = picked_shapes(&h.app);
+    assert!(matches!(shapes[0], crate::drawing_workspace::edge_pick::Shape::Ellipse(Some(_))), "a closed rim reads a centre: {shapes:?}");
+    assert!(matches!(shapes[1], crate::drawing_workspace::edge_pick::Shape::Ellipse(None)), "an arc of a rim reads none: {shapes:?}");
     click_paper(&mut h, 100.0, 150.0);
     let read = added_dimension(&mut h, &before);
     assert_eq!(read["text"], format!("{:.2}", 20.0 * (2.0f64 / 3.0).sqrt()), "{read}");

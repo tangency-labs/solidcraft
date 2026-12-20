@@ -519,8 +519,8 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
         };
         // A curve that is neither a line nor a circle on paper (a tilted circle, a spline) is
         // picked as round when the engine measures its radius all the same ([`measured_round`]),
-        // or finds its centre ([`centre_round`]); otherwise the tool says it can't be dimensioned
-        // rather than pick it.
+        // or as an ellipse when the engine finds its centre ([`centre_round`]); otherwise the tool
+        // says it can't be dimensioned rather than pick it.
         let hit = match hit {
             Some((view, picked)) if picked.shape == Shape::Other && !picked.is_outline() => match measured_round(app, view, &picked) {
                 Some(shape) => Some((view, Picked { shape, ..picked })),
