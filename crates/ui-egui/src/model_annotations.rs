@@ -24,6 +24,7 @@ use cad_values::{Vec2, Vec3};
 use egui::{Pos2, Rect, Stroke, pos2, vec2};
 use solidcraft_engine::doc::annotations::{AnnotationPlane, ModelControls};
 use solidcraft_engine::doc::drawing::dimension::Status;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{Document, ModelState};
 use solidcraft_engine::drawing_scene;
 use solidcraft_engine::geom::gdt::{self, Style};
@@ -397,7 +398,7 @@ pub(crate) fn note_shown(app: &SolveApp, note: &solidcraft_engine::doc::Note) ->
 
 /// The notes of component `component` on plane `plane` (None: on no plane of the component's,
 /// which a note whose plane is gone is), as the Browser lists them: id, label, hidden.
-fn notes_on(app: &SolveApp, component: u64, plane: Option<u64>) -> Vec<(u64, String, bool)> {
+fn notes_on(app: &SolveApp, component: u64, plane: Option<u64>) -> Vec<(ObjectId, String, bool)> {
     let annotations = &app.session.doc.annotations;
     let on = |n: &solidcraft_engine::doc::Note| n.plane.filter(|id| annotations.plane(*id).is_some_and(|p| p.component == component));
     app.session.doc.notes.iter().filter(|n| n.component == component && on(n) == plane).map(|n| (n.id, note_label(&n.text), n.hidden)).collect()
@@ -634,7 +635,7 @@ fn notes_rows(
     app: &mut SolveApp,
     rows: &mut crate::ui_kit::browser::Rows<'_>,
     component: u64,
-    notes: &[(u64, String, bool)],
+    notes: &[(ObjectId, String, bool)],
     depth: usize,
     folder_shown: bool,
 ) -> Option<(Pos2, crate::context_menu::Target)> {
@@ -675,7 +676,7 @@ fn notes_rows(
 fn note_rows(
     app: &mut SolveApp,
     rows: &mut crate::ui_kit::browser::Rows<'_>,
-    notes: &[(u64, String, bool)],
+    notes: &[(ObjectId, String, bool)],
     depth: usize,
     faded: bool,
 ) -> Option<(Pos2, crate::context_menu::Target)> {

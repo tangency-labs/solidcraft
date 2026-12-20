@@ -308,8 +308,6 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         origin_plane_names(app, ui, label_width);
         viewport_grid(app, ui, label_width);
         ui_kit::settings_section(ui, "forms", tr!(app, "prefs.forms"), |ui| {
-            let response = setting::forms_compact_editor(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_compact_editor_help"));
-            crate::scenario::publish_target("prefs:forms_compact_editor", response.rect);
             let response = setting::forms_drag_feedback(app, ui).backing_on_hover_text(tr!(app, "prefs.forms_drag_feedback_help"));
             crate::scenario::publish_target("prefs:forms_drag_feedback", response.rect);
             if cfg!(not(target_arch = "wasm32")) {
