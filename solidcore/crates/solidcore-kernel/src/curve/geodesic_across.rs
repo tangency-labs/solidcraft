@@ -24,7 +24,7 @@
 
 use super::curve::Curve;
 use super::geodesic_offset::{
-    fitted, geodesic_end, geodesic_from, station_params, unfolded, GeodesicOffset, Side,
+    fitted, geodesic_end, geodesic_leg, station_params, unfolded, GeodesicOffset, Side,
 };
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -69,6 +69,19 @@ fn invalid(reason: &'static str) -> SolidError {
 /// Whether `e` is the single-face offset's (or this one's) refusal of a geodesic leaving.
 pub fn is_leaving(e: &SolidError) -> bool {
     e.to_string().contains("leaves the surface")
+}
+
+/// Where a chain of pieces (each its two end points, in any order) stops: the ends no other end
+/// meets within `tolerance`. A run of pieces end to end stops at its two far ends, a closed run
+/// nowhere, and a run with a piece left out stops on both sides of the gap. An offset across
+/// faces from an edge reports where the chain of edges it was offset from stops so.
+#[must_use]
+pub fn chain_stops(pieces: &[[Point3; 2]], tolerance: f64) -> Vec<Point3> {
+    let all: Vec<Point3> = pieces.iter().flatten().copied().collect();
+    all.iter()
+        .filter(|&&p| all.iter().filter(|&&q| p.distance(q) <= tolerance).count() == 1)
+        .copied()
+        .collect()
 }
 
 /// An offset across faces ([`geodesic_offset_across`]).
@@ -256,36 +269,28 @@ impl Across<'_> {
                 1.0
             };
             // a geodesic that starts on the box's side moving out has run nothing on this face
-            let (ran, q, along) =
-                match geodesic_from(k, surface, domain, p, w, left, self.tolerance) {
-                    Ok(leg) => {
-                        // a leg running over its face's trims has left the faces
-                        let ivl = leg.curve.natural_interval();
-                        for i in 1..=LEG_SAMPLES {
-                            #[allow(clippy::cast_precision_loss)] // LEG_SAMPLES is small
-                            let t = ivl.min()
-                                + (ivl.max() - ivl.min()) * (i as f64 / LEG_SAMPLES as f64);
-                            let d = leg.curve.evaluate(k, t, 0, false, true)?;
-                            if !d.first().is_some_and(|&x| self.on(face, x)) {
-                                return Err(leaves());
-                            }
+            let (ran, q, along) = match geodesic_leg(k, surface, domain, p, w, left, self.tolerance)
+            {
+                Ok((leg, end, way)) => {
+                    // a leg running over its face's trims has left the faces
+                    let ivl = leg.curve.natural_interval();
+                    for i in 1..=LEG_SAMPLES {
+                        #[allow(clippy::cast_precision_loss)] // LEG_SAMPLES is small
+                        let t =
+                            ivl.min() + (ivl.max() - ivl.min()) * (i as f64 / LEG_SAMPLES as f64);
+                        let d = leg.curve.evaluate(k, t, 0, false, true)?;
+                        if !d.first().is_some_and(|&x| self.on(face, x)) {
+                            return Err(leaves());
                         }
-                        let ran = ivl.max();
-                        let d = leg.curve.evaluate(k, ran, 1, false, true)?;
-                        let (Some(&q), Some(&dq)) = (d.first(), d.get(1)) else {
-                            return Err(invalid("a geodesic's derivatives"));
-                        };
-                        (
-                            ran,
-                            q,
-                            dq.unitize()
-                                .map_err(|_| invalid("a geodesic with no direction"))?,
-                        )
                     }
-                    Err(e) if e.to_string().contains("at its start") => (0.0, p, w),
-                    Err(e) if is_leaving(&e) => return Err(leaves()),
-                    Err(e) => return Err(e),
-                };
+                    // its end and direction there as integrated, not the fit's: the next
+                    // leg starts along the geodesic's own direction
+                    (ivl.max(), end, way)
+                }
+                Err(e) if e.to_string().contains("at its start") => (0.0, p, w),
+                Err(e) if is_leaving(&e) => return Err(leaves()),
+                Err(e) => return Err(e),
+            };
             let (n1, _) = self.normal(face, q)?.ok_or_else(leaves)?;
             let out = along.cross(n1) * sign;
             if ran >= left - settle {

@@ -356,31 +356,6 @@ fn a_piece_whose_offset_leaves_everywhere_still_says_clipped() {
     assert!(r.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.y - 13.0).abs() < 1e-9)), "{r:?}");
 }
 
-/// Where an edge chain stops ([`crate::offset_curve::run_ends`]): pieces end to end stop at their
-/// two far ends, a closed ring nowhere, and a piece left out of the middle makes two runs that
-/// stop on both sides of the gap (its two ends), not at the chain's far end alone.
-#[test]
-fn a_chain_stops_at_the_ends_of_the_pieces_that_built() {
-    let v = |x: f64, y: f64| Vec3::new(x, y, 0.0);
-    let (a, b, c, d) = (v(0.0, 0.0), v(10.0, 0.0), v(20.0, 0.0), v(30.0, 0.0));
-    let has = |got: &[Vec3], want: &[Vec3]| got.len() == want.len() && want.iter().all(|w| got.iter().any(|g| g.dist(*w) < 1e-12));
-    // the whole chain a-b-c-d (one piece reversed)
-    let all = crate::offset_curve::run_ends(&[[a, b], [c, b], [c, d]], 1e-9);
-    assert!(has(&all, &[a, d]), "{all:?}");
-    // b-c left out
-    let gap = crate::offset_curve::run_ends(&[[a, b], [c, d]], 1e-9);
-    assert!(has(&gap, &[a, b, c, d]), "{gap:?}");
-    // c-d left out: the run a-b-c stops at c
-    let end = crate::offset_curve::run_ends(&[[a, b], [b, c]], 1e-9);
-    assert!(has(&end, &[a, c]), "{end:?}");
-    // a closed ring
-    let ring = crate::offset_curve::run_ends(&[[a, b], [b, c], [c, a]], 1e-9);
-    assert!(ring.is_empty(), "{ring:?}");
-    // ends within the tolerance meet
-    let near = crate::offset_curve::run_ends(&[[a, b], [v(10.0, 1e-10), c]], 1e-9);
-    assert!(has(&near, &[a, c]), "{near:?}");
-}
-
 /// The issue's sheet (#34046): a plane x in [0, 20] and a quarter cylinder R10 about (20, 10)
 /// tangent to it, 10 up z. From the cylinder's bottom arc the offset 5 up runs on along the
 /// plane's bottom edge too, but the picked edge's offset comes first, where it was before the
@@ -397,4 +372,25 @@ fn the_picked_edges_offset_comes_first_in_a_chain() {
     assert!(points(&r.curves[0], 8).iter().all(|p| p.x >= 20.0 - 1e-6 && (p.z - 5.0).abs() < 1e-3), "{r:?}");
     let total: f64 = r.curves.iter().map(length).sum();
     assert!((total - (20.0 + 5.0 * PI)).abs() < 2e-3, "{total}");
+}
+
+/// An offset of an offset across a smooth edge (#34046): on the issue's sheet the plane's bottom
+/// edge offset 5 runs on round the quarter cylinder (the line z = 5 and the quarter circle R10 at
+/// z = 5). Offset again 3 from those curves, toward (10, 0, 9) on the plane, it is the line z = 8
+/// (20) and the quarter circle at z = 8 (5 π, the cylinder's rulings its geodesics up), 20 + 5 π
+/// in all: the part of the source on the cylinder is offset from there, not refused as off the
+/// plane (a saved offset of an offset keeps building where its source now runs on).
+#[test]
+fn an_offset_of_an_offset_that_runs_on_across_a_smooth_edge_runs_on_too() {
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let body = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }, quarter]], 0.0, 10.0).unwrap();
+    let on_plane = Vec3::new(10.0, 0.0, 2.0);
+    let plane = (0..2).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(on_plane, 1e-6).is_some()).unwrap();
+    let first = offset_on_face(&body, plane, OffsetFrom::Edge(Vec3::new(10.0, 0.0, 0.0)), 5.0, on_plane, TOL).unwrap();
+    let total: f64 = first.curves.iter().map(length).sum();
+    assert!((total - (20.0 + 5.0 * PI)).abs() < 2e-3, "{total} {first:?}");
+    let r = offset_on_face(&body, plane, OffsetFrom::Curves(&first.curves), 3.0, Vec3::new(10.0, 0.0, 9.0), TOL).unwrap();
+    let total: f64 = r.curves.iter().map(length).sum();
+    assert!((total - (20.0 + 5.0 * PI)).abs() < 4e-3, "{total} {r:?}");
+    assert!(r.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.z - 8.0).abs() < 1e-3)), "{r:?}");
 }

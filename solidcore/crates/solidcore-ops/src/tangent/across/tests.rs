@@ -6,7 +6,9 @@ use solidcore::math::det;
 use solidcore_record::brep::Brep;
 use solidcore_record::Vec3;
 
-use super::{boundary_chain, offset_across_faces, offset_across_faces_legs, AcrossOffset};
+use super::{
+    boundary_chain, chain_stops, offset_across_faces, offset_across_faces_legs, AcrossOffset,
+};
 use crate::curve::{arc_length, OffsetSide};
 use crate::query::Query;
 use crate::sweep::{extrude, Curve, DraftCorner};
@@ -384,4 +386,35 @@ fn a_geodesic_past_its_legs_is_not_read_as_leaving() {
         .unwrap_or_default();
     assert!(r.is_err() && !says.contains("leaves the surface"), "{r:?}");
     assert!(says.contains("more faces"), "{says}");
+}
+
+/// Where an edge chain stops (`chain_stops`): pieces end to end stop at their two far ends, a
+/// closed ring nowhere, and a piece left out of the middle makes two runs that stop on both
+/// sides of the gap (its two ends), not at the chain's far end alone.
+#[test]
+fn a_chain_stops_at_the_ends_of_the_pieces_that_built() {
+    let v = |x: f64, y: f64| [x, y, 0.0];
+    let (a, b, c, d) = (v(0.0, 0.0), v(10.0, 0.0), v(20.0, 0.0), v(30.0, 0.0));
+    let has = |got: &[[f64; 3]], want: &[[f64; 3]]| {
+        got.len() == want.len()
+            && want.iter().all(|w| {
+                got.iter()
+                    .any(|g| g.iter().zip(w).all(|(x, y)| (x - y).abs() < 1e-12))
+            })
+    };
+    // the whole chain a-b-c-d (one piece reversed)
+    let all = chain_stops(&[[a, b], [c, b], [c, d]], 1e-9);
+    assert!(has(&all, &[a, d]), "{all:?}");
+    // b-c left out
+    let gap = chain_stops(&[[a, b], [c, d]], 1e-9);
+    assert!(has(&gap, &[a, b, c, d]), "{gap:?}");
+    // c-d left out: the run a-b-c stops at c
+    let end = chain_stops(&[[a, b], [b, c]], 1e-9);
+    assert!(has(&end, &[a, c]), "{end:?}");
+    // a closed ring
+    let ring = chain_stops(&[[a, b], [b, c], [c, a]], 1e-9);
+    assert!(ring.is_empty(), "{ring:?}");
+    // ends within the tolerance meet
+    let near = chain_stops(&[[a, b], [v(10.0, 1e-10), c]], 1e-9);
+    assert!(has(&near, &[a, c]), "{near:?}");
 }

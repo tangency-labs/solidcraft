@@ -617,3 +617,35 @@ fn offset_curve_does_not_cross_a_smooth_edge_through_a_hole() {
     let total: f64 = pts.iter().map(|p| length(p)).sum();
     assert!((6.0 - 1e-3..=6.05).contains(&total), "{total} {r}");
 }
+
+/// A hole in the picked face on the geodesics' way, the face joined to a cylinder across a smooth
+/// edge (#34046): the issue's sheet trimmed by the cylinder R2 about the line x = 4, z = 5 (along
+/// y). The plane's left edge offset 8 is the line x = 8 (z from 0 to 10, 10 long) past the hole
+/// (x from 2 to 6), as on a face alone: every geodesic ends on the plane, so none is read as
+/// crossing onto the cylinder, and the hole they run over does not cut the offset.
+#[test]
+fn offset_curve_past_a_hole_on_its_own_face_is_the_single_face_offset() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]]}));
+    let a = arc();
+    run(&mut s, a["command"].as_str().unwrap(), a["params"].clone());
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "a1"], "distance": 10, "body_name": "W"}));
+    // the XZ sketch's second axis is −z: the circle about (4, 5), the tube from y = −10 to 10
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "H", "offset": -10}));
+    run(&mut s, "sketch.circle.center", json!({"center": [4, -5], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "H", "curves": ["c1"], "distance": 20, "body_name": "T"}));
+    run(&mut s, "surface.trim", json!({"body": "W", "with": "T", "keep": [10, 0, 2], "keep_with": [4, -5, 7]}));
+    run(&mut s, "sketch.create3d", json!({"name": "C"}));
+    let r =
+        run(&mut s, "surface.offset_curve", json!({"face": [10, 0, 2], "body": "W", "from": {"edge": [0, 0, 5]}, "distance": 8, "tolerance": 1e-4}));
+    assert_eq!(r["clipped"], false, "{r}");
+    let pts = wire_points(&s, &r, 32);
+    for p in pts.iter().flatten() {
+        assert!((p.x - 8.0).abs() < 1e-4 && p.y.abs() < 1e-4, "{p:?} {r}");
+    }
+    let total: f64 = pts.iter().map(|p| length(p)).sum();
+    assert!((total - 10.0).abs() < 1e-4, "{total} {r}");
+}

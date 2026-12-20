@@ -317,6 +317,25 @@ pub fn geodesic_from(
     length: f64,
     tolerance: f64,
 ) -> Result<GeodesicOffset> {
+    geodesic_leg(k, surface, domain, from, direction, length, tolerance).map(|(g, _, _)| g)
+}
+
+/// [`geodesic_from`], with the geodesic's end and its unit direction there as integrated (not
+/// read off the fit, whose derivative at its end is only as near the geodesic's as a position
+/// fit within `tolerance` makes it): a geodesic carried on from that end along another surface
+/// (#34046, `geodesic_across`) starts along the true direction.
+///
+/// # Errors
+/// As [`geodesic_from`]; `InvalidInput` for a geodesic with no direction at its end.
+pub(crate) fn geodesic_leg(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    from: Point3,
+    direction: Vec3,
+    length: f64,
+    tolerance: f64,
+) -> Result<(GeodesicOffset, Point3, Vec3)> {
     let shoot = Shoot::new(k, surface, domain, None, length, Side::Left, tolerance)?;
     let foot = surface.drop_point::<NoObject>(k, from, domain, &DropPointOptions::default())?;
     if !foot.success {
@@ -335,9 +354,10 @@ pub fn geodesic_from(
     let start = [uv.x, uv.y, a, b];
     // the point the geodesic reaches `s` along, settled; and the length it ran where it
     // stopped at a side of the box
-    let at = |s: f64| -> Result<(Point3, Option<f64>)> {
+    // and the direction it moves along there (`S_u a + S_v b`)
+    let at = |s: f64| -> Result<(Point3, Option<f64>, Vec3)> {
         if s <= 0.0 {
-            return Ok((d.p, None));
+            return Ok((d.p, None, along));
         }
         let mut steps = FIRST_STEPS;
         let (end, _, stopped) = shoot.integrate_over(start, steps, s)?;
@@ -345,14 +365,15 @@ pub fn geodesic_from(
         while steps < MAX_STEPS {
             steps *= 2;
             let (end, (a, b), stopped) = shoot.integrate_over(start, steps, s)?;
-            let next = (shoot.derivs(end, (-a, -b))?.p, stopped);
+            let e = shoot.derivs(end, (-a, -b))?;
+            let next = (e.p, stopped);
             let same_stop = match (next.1, last.1) {
                 (None, None) => true,
                 (Some(x), Some(y)) => (x - y).abs() <= shoot.settle,
                 _ => false,
             };
             if next.0.distance(last.0) <= shoot.settle && same_stop {
-                return Ok(next);
+                return Ok((next.0, next.1, e.su * a + e.sv * b));
             }
             last = next;
         }
@@ -386,7 +407,7 @@ pub fn geodesic_from(
     }
     // a station short of the side by no more than the settling is on the geodesic to it
     let on = |s: f64| -> Result<Point3> {
-        let (p, stopped) = at(s)?;
+        let (p, stopped, _) = at(s)?;
         if stopped.is_some_and(|ran| s - ran > shoot.settle) {
             return Err(invalid(
                 "the offset leaves the surface: a geodesic runs out of its parameter box",
@@ -394,7 +415,7 @@ pub fn geodesic_from(
         }
         Ok(p)
     };
-    fitted(
+    let fit = fitted(
         k,
         |count| {
             #[allow(clippy::cast_precision_loss)] // at most MAX_STATIONS
@@ -409,7 +430,12 @@ pub fn geodesic_from(
         },
         &on,
         tolerance,
-    )
+    )?;
+    let (end, _, way) = at(run)?;
+    let way = way
+        .unitize()
+        .map_err(|_| invalid("a geodesic with no direction at its end"))?;
+    Ok((fit, end, way))
 }
 
 /// The most whole periods a periodic parameter's way may lie from a knot (2^20): past it a

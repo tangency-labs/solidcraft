@@ -1261,7 +1261,7 @@ fn resolve_uncached(
         LinkSource::FaceOffset { .. } => {
             let (found, size, offset) = face_offset(st, src)?;
             source = found;
-            (wires, exact) = joined_wires(offset.curves, size * 1e-6)?;
+            (wires, exact) = joined_wires_in_place(offset.curves, size * 1e-6)?;
             Vec::new()
         }
         LinkSource::Spun { body, origin, dir } => {
@@ -1615,6 +1615,25 @@ fn first_hits(
 /// joins again there, the second run the other way), each wire its points (for display) and its
 /// exact curves.
 fn joined_wires(curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>, tol: f64) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
+    join_wires_placed(curves, tol, false)
+}
+
+/// [`joined_wires`] with each joined wire where the earlier of the two it joins was: every wire
+/// sits where its first curve came, so the first curve's wire is the first however the others
+/// join onto it (an offset curve's picked edge, whose curve id a refresh keeps by place, #34046).
+fn joined_wires_in_place(
+    curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
+    tol: f64,
+) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
+    join_wires_placed(curves, tol, true)
+}
+
+/// [`joined_wires`]; `in_place` keeps a joined wire at the earlier slot of the two.
+fn join_wires_placed(
+    curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
+    tol: f64,
+    in_place: bool,
+) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
     let (mut wires, mut exact): (Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>) = (Vec::new(), Vec::new());
     for (curve, interval) in curves {
         let pts = crate::kernel::piece_points(&crate::kernel::PointPiece::Spans(crate::kernel::curve_path(&curve, interval)?));
@@ -1645,10 +1664,17 @@ fn joined_wires(curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 
                     w.reverse();
                     e = e.iter().rev().filter_map(reversed).collect();
                 }
-                let i = if j < i { i - 1 } else { i };
+                let earlier = j < i;
+                let i = if earlier { i - 1 } else { i };
                 if let (Some(into), Some(curves)) = (wires.get_mut(i), exact.get_mut(i)) {
                     into.extend(w.into_iter().skip(1));
                     curves.extend(e);
+                }
+                // the joined wire back where `j` was when that came first
+                if in_place && earlier && i < wires.len() {
+                    let (w, e) = (wires.remove(i), exact.remove(i));
+                    wires.insert(j, w);
+                    exact.insert(j, e);
                 }
                 continue 'join;
             }
@@ -7375,5 +7401,35 @@ mod projection_cache_tests {
             pts[0].1
         );
         assert!((pts[1].1 - mid_pt).len() < 1e-6, "construction point at t=0.25 drifted: got={:?}, expected={mid_pt:?}", pts[1].1);
+    }
+}
+
+#[cfg(test)]
+mod joined_wires_in_place_tests {
+    use super::*;
+    use solidcraft_kernel::api::record::brep::Curve;
+
+    fn line(a: [f64; 3], b: [f64; 3]) -> (Curve, [f64; 2]) {
+        (Curve::Line { start: a, end: b }, [0.0, 1.0])
+    }
+
+    /// An offset curve's picked piece P (x from 10 to 20) first, then a far continuation F
+    /// (x from 30 to 40, apart from the rest) and a near one N (x from 0 to 10, ending where P
+    /// starts), as a chain read backward gives them (#34046). N joins onto P's start: in place,
+    /// the joined wire N + P (x from 0 to 20) stays first, where P was, and F second. The plain
+    /// join puts N + P where N was, behind F.
+    #[test]
+    fn the_first_curves_wire_stays_first_when_one_joins_onto_its_start() {
+        let curves =
+            vec![line([10.0, 0.0, 0.0], [20.0, 0.0, 0.0]), line([30.0, 0.0, 0.0], [40.0, 0.0, 0.0]), line([0.0, 0.0, 0.0], [10.0, 0.0, 0.0])];
+        let xs = |w: &Vec<Vec3>| (w.first().map(|p| p.x), w.last().map(|p| p.x));
+        let (wires, exact) = joined_wires_in_place(curves.clone(), 1e-9).unwrap();
+        assert_eq!(wires.len(), 2);
+        assert_eq!(xs(&wires[0]), (Some(0.0), Some(20.0)), "{wires:?}");
+        assert_eq!(xs(&wires[1]), (Some(30.0), Some(40.0)), "{wires:?}");
+        assert_eq!(exact[0].len(), 2);
+        // the plain join (every other link's) is unchanged
+        let (plain, _) = joined_wires(curves, 1e-9).unwrap();
+        assert_eq!(xs(&plain[0]), (Some(30.0), Some(40.0)), "{plain:?}");
     }
 }

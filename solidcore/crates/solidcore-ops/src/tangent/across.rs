@@ -47,6 +47,20 @@ use crate::{Body, Error, Order, Result};
 
 pub use solidcore::curve::geodesic_across::{LEG_SAMPLES, MAX_LEGS};
 
+/// Where a chain of pieces (each its two end points, in any order) stops: the ends that no other
+/// end meets within `tolerance` (`solidcore::curve::geodesic_across::chain_stops`).
+#[must_use]
+pub fn chain_stops(pieces: &[[[f64; 3]; 2]], tolerance: f64) -> Vec<[f64; 3]> {
+    let pieces: Vec<[Point3; 2]> = pieces
+        .iter()
+        .map(|[a, b]| [Point3::from(*a), Point3::from(*b)])
+        .collect();
+    solidcore::curve::geodesic_across::chain_stops(&pieces, tolerance)
+        .into_iter()
+        .map(Point3::to_array)
+        .collect()
+}
+
 /// One edge of a [`BoundaryChain`] and the face of the region it bounds, record indices.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChainPiece {
