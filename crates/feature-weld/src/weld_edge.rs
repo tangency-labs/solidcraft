@@ -1312,11 +1312,28 @@ fn stack_at(plates: &[EdgePlate], at: [f64; 3], s: [f64; 3], n: [f64; 3], far: f
         let mut spans = Vec::new();
         let mut missing = None;
         for (i, p) in plates.iter().enumerate() {
-            let mut offsets: Vec<f64> = p.body.face_hits_by_ray(from, s)?.iter().map(|h| h.distance - far).collect();
-            offsets.sort_by(f64::total_cmp);
+            let mut hits: Vec<f64> = p.body.face_hits_by_ray(from, s)?.iter().map(|h| h.distance - far).collect();
+            hits.sort_by(f64::total_cmp);
             // (a ray along the seam of two faces, where a bend meets its leg or at a hem's fold,
-            // hits the sheet's face twice at one place: one crossing)
-            offsets.dedup_by(|a, b| (*a - *b).abs() <= tol);
+            // hits the sheet's face twice at one place: one crossing, the ray inside on one side of
+            // it only. A ray grazing an edge, in and out at one place, keeps both hits: dropping one
+            // pairs the rest wrongly, SM13's return flanges read 38 mm apart)
+            let step = (10.0 * tol).max(1e-3);
+            let inside = |d: f64| p.body.contains(add(from, scale(s, d + far)).into());
+            let mut offsets: Vec<f64> = Vec::with_capacity(hits.len());
+            let mut k = 0;
+            while k < hits.len() {
+                let mut j = k + 1;
+                while j < hits.len() && hits[j] - hits[k] <= tol {
+                    j += 1;
+                }
+                if j - k > 1 && inside(hits[k] - step) != inside(hits[j - 1] + step) {
+                    offsets.push(hits[k]);
+                } else {
+                    offsets.extend_from_slice(&hits[k..j]);
+                }
+                k = j;
+            }
             // the plate's stretch of material nearest the joint, the ray going in and out in
             // turn from beyond it (SM18: a box's far wall 118 mm across is not beside a let-in lid)
             let off = |&(a, b): &(f64, f64)| if a <= 0.0 && 0.0 <= b { 0.0 } else { a.abs().min(b.abs()) };

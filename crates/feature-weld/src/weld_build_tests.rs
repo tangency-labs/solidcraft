@@ -458,7 +458,8 @@ fn a_weld_on_the_ends_of_two_bends_at_a_relief_fills_the_corner_as_if_not_cut() 
     let want = 2.0 * (9.0_f64.det_powi(3) - 5.0_f64.det_powi(3)) / 3.0;
     for kind in ["fillet", "edge"] {
         let size: &[(&str, f64)] = if kind == "fillet" { &[("z", 4.0)] } else { &[] };
-        let s = saved(kind, size, vec![("line", vec![on_face([9.0, k, k]), on_face([k, 9.0, k])])], |_| {});
+        // Flat: the flush fill (the default face is Convex, which stands proud: below)
+        let s = saved(kind, size, vec![("line", vec![on_face([9.0, k, k]), on_face([k, 9.0, k])])], |w| w.face = "flat".into());
         let beads = built(&s, &[("tray", &tray)]);
         assert_eq!(beads.len(), 1, "{kind}: one fill");
         let volume = beads[0].volume_at(1e-9).unwrap();
@@ -880,7 +881,9 @@ fn a_square_butt_weld_on_a_box_s_mitre_fills_the_slit() {
     let parts = [("tray", &tray)];
     assert_eq!(super::weld_type_for(&parts, &[("tray", fa, false, pa)]), Some("butt"), "a click on the front return's mitre face");
     assert_eq!(super::weld_type_for(&parts, &[("tray", fb, false, pb)]), Some("butt"), "a click on the side return's mitre face");
-    let s = saved("butt", &[], vec![("groove", vec![face("tray", fa, pa), face("tray", fb, pb)])], |_| {});
+    // flat and full through the 2 mm sheet; a butt weld needs a size since 7 Dec and full
+    // penetration takes no s (`WeldSettings::validate`): h, which a flat face does not use
+    let s = saved("butt", &[("h", 1.0)], vec![("groove", vec![face("tray", fa, pa), face("tray", fb, pb)])], |w| w.face = "flat".into());
     let beads = built(&s, &parts);
     assert_eq!(beads.len(), 1, "one fill");
     let r = beads[0].exact_bounds().unwrap();
@@ -1262,7 +1265,8 @@ fn an_edge_weld_on_a_touching_mitre_builds_the_mitre_bead() {
     let (a, b) = (mitred_angle(true, 0.0), mitred_angle(false, 0.0));
     let q = [0.0, 0.0, 20.0];
     let pick = edge_pick("a", a.nearest_edge(q.into(), 1e-3).unwrap().unwrap().0, q);
-    let s = saved("edge", &[], vec![("line", vec![pick])], |_| {});
+    // Standard, as the butt below (an edge weld's face is Convex unless set)
+    let s = saved("edge", &[], vec![("line", vec![pick])], |w| w.face = "standard".into());
     let built = build_weld(&s, &[("a", &a), ("b", &b)]).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(built.bodies.len(), 1, "one bead along the seam");
     let (v, _) = volume_and_x(&built.bodies);
@@ -3602,7 +3606,7 @@ fn a_fillet_along_a_rod_lying_on_a_plate_builds_on_either_side_on_both_and_all_a
     let s = saved("fillet", &[("z", 5.0)], vec![("line", line)], |s| s.face = "flat".into());
     let told = build_weld(&s, &parts).unwrap().notices;
     assert!(!told.iter().any(|n| matches!(n, WeldNotice::LargerThanParts { .. })), "{told:?}");
-    assert_eq!(super::thinner_sheet(&super::fillet_joints(&super::picked(&s, "line", &parts).unwrap(), &parts).0, &parts), Some(8.0));
+    assert_eq!(super::thinner_sheet(&super::fillet_joints(&super::picked(&s, "line", &parts).unwrap(), &parts).0, &parts, false), Some(8.0));
     // both sides, each its own size (ISO 2553:2019 5.5.1): a leg of 5 here, of 3 on the far side
     let other = |s: &mut WeldSettings, weld_type: &str, size: (&str, f64)| {
         s.both_sides = true;

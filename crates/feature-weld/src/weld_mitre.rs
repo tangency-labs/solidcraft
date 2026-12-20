@@ -112,14 +112,38 @@ pub fn touching_mitre(a: &Body, fa: usize, b: &Body, fb: usize) -> bool {
 }
 
 /// How far apart the cut faces of a mitre stand (0 touching): both flat and parallel, facing
-/// each other, at most [`GAP_CAP`] apart, and a skin of `a` along the cut leaning off square to it.
+/// each other, at most [`GAP_CAP`] apart, and skins of `a` along the cut leaning off it both ways,
+/// one coming to a sharp edge (the outside seam) and one to a blunt one (the inside seam): a
+/// sheet's face flush against another whose top only slopes (ED26), or a hem's leg running round
+/// its bend under the panel (WS3), leans one way only and is no mitre.
 /// `None` for anything else. The butt's standard gap limit is the caller's (`within_gap`).
 #[must_use]
 pub fn mitre_gap(a: &Body, fa: usize, b: &Body, fb: usize) -> Option<f64> {
     let (na, nb, pa, pb) = (normal(a, fa)?, normal(b, fb)?, a.planar_face(fa)?, b.planar_face(fb)?);
     let gap = dot(sub(arr(pb.origin), arr(pa.origin)), na);
-    (dot(na, nb) < -1.0 + 1e-6 && gap > -TOUCH && gap <= GAP_CAP && cut_edges(a, fa, na).iter().any(|e| e.lean.abs() > OBLIQUE))
-        .then_some(gap.max(0.0))
+    let edges = cut_edges(a, fa, na);
+    let leans = |sharp: bool| edges.iter().any(|e| if sharp { e.lean < -OBLIQUE } else { e.lean > OBLIQUE });
+    (dot(na, nb) < -1.0 + 1e-6 && gap > -TOUCH && gap <= GAP_CAP && leans(true) && leans(false)).then_some(gap.max(0.0))
+}
+
+/// Which seam of the mitre cut face `fa` of `a` the face `skin` of `a` lies along: `Some(false)`
+/// the outside one (the part comes to a sharp edge there), `Some(true)` the inside one, `None`
+/// where `skin` meets the cut face square or not at all (the mitre's top or bottom edges).
+#[must_use]
+pub fn seam_of(a: &Body, fa: usize, skin: usize) -> Option<bool> {
+    let n = normal(a, fa)?;
+    let edge = cut_edges(a, fa, n).into_iter().find(|e| e.skin == skin && e.lean.abs() > OBLIQUE)?;
+    Some(edge.lean > 0.0)
+}
+
+/// [`seam_of`] for a face `skin` of `a` that meets the cut square but runs on round a bend into
+/// a seam's skin (F5, SM45: an angle's bottom top, round its bend into the upright's inner face):
+/// that seam.
+#[must_use]
+pub fn seam_round_bend(a: &Body, fa: usize, skin: usize) -> Option<bool> {
+    let n = normal(a, fa)?;
+    let chain = solidcraft_kernel::tangent_face_chain_of_faces(a, &[skin], solidcraft_geom::TANGENT_CHAIN).ok()?;
+    cut_edges(a, fa, n).into_iter().find(|e| e.lean.abs() > OBLIQUE && e.skin != skin && chain.contains(&e.skin)).map(|e| e.lean > 0.0)
 }
 
 /// The bead on the touching mitre of face `fa` of `a` and face `fb` of `b`: along the outside
@@ -137,8 +161,19 @@ pub fn mitre_weld([(a, fa), (b, fb)]: [(&Body, usize); 2], face: MitreFace, insi
         Ok(Some(body)) => body,
         Ok(None) | Err(_) => loft_regions(&mitre_sections(picks, face, inside, true)?.0)?,
     };
-    let body = boolean(&body, a, BoolOp::Cut)?.ok_or(MitreRefusal::NothingLeft)?;
-    boolean(&body, b, BoolOp::Cut)?.ok_or(MitreRefusal::NothingLeft)
+    // each part cut out of the bead where it dips in.
+    // shortcut: a cut the kernel refuses (SMLib "no radial sector" on the inside seam's lofted bead
+    // round a bend, F5) leaves the bead as lofted there, its dips into that part kept; upgrade when
+    // the kernel cuts it
+    let mut body = body;
+    for part in [a, b] {
+        match boolean(&body, part, BoolOp::Cut) {
+            Ok(Some(cut)) => body = cut,
+            Ok(None) => return Err(MitreRefusal::NothingLeft),
+            Err(_) => {}
+        }
+    }
+    Ok(body)
 }
 
 /// [`mitre_weld`]'s sections, station by station, and where each seam edge starts; `graded` as
@@ -155,7 +190,20 @@ fn mitre_sections(
     let n = normal(a, fa).ok_or(MitreRefusal::NotMitre)?;
     let edges = cut_edges(a, fa, n);
     let lean = |e: &&CutEdge| if inside { -e.lean } else { e.lean };
-    let seed = edges.iter().min_by(|x, y| lean(x).total_cmp(&lean(y))).filter(|e| lean(e) < -OBLIQUE).ok_or(MitreRefusal::NotMitre)?;
+    // of skins leaning alike (an angle's upright inner face and its bottom's free end both face
+    // the same way, F5), the longest edge: the end's edge runs only the sheet's thickness, and
+    // the kernel's edge order, which changes run to run, picked either.
+    // shortcut: the longest of tied edges is the seam's, wrong where a part's end is longer than
+    // its seam skin; upgrade to the longest tangent chain if such a mitre turns up
+    let length = |e: &CutEdge| e.pts.windows(2).map(|w| dot(sub(w[1], w[0]), sub(w[1], w[0])).sqrt()).sum::<f64>();
+    let seed = edges
+        .iter()
+        .filter(|e| lean(e) < -OBLIQUE)
+        .min_by(|x, y| {
+            let d = lean(x) - lean(y);
+            if d.abs() > 1e-9 { d.total_cmp(&0.0) } else { length(y).total_cmp(&length(x)) }
+        })
+        .ok_or(MitreRefusal::NotMitre)?;
     let skins = solidcraft_kernel::tangent_face_chain_of_faces(a, &[seed.skin], solidcraft_geom::TANGENT_CHAIN)?;
     let runs: Vec<Vec<[f64; 3]>> = edges.iter().filter(|e| e.skin == seed.skin || skins.contains(&e.skin)).map(|e| e.pts.clone()).collect();
     let m = scale(n, -1.0);

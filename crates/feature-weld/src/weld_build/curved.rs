@@ -14,7 +14,7 @@ use solidcraft_kernel::{Body, EdgeCurveKind, KernelError, map_on_threads};
 use solidcraft_weld_curved::{Cover, Ends, Finish, HOLLOW_LEFT, Joint, Refusal, Sewn, Size, fillet_sewn_ended};
 
 use super::contact::{JointRun, ModelSnapshot, WeldTask, contact_edges, joint_runs, snapshot};
-use super::{BuiltWeld, Picked, Result, TOUCH, WeldNotice, fillet_face, fillet_runs_closed, fillet_size, picked, wants_passes};
+use super::{BuiltWeld, Picked, Result, TOUCH, WeldNotice, fillet_face, fillet_in_passes, fillet_runs_closed, fillet_size, picked, wants_passes};
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_contact::{ContactEdge, Root, fillet_legs};
 use crate::weld_fillet::FilletFace;
@@ -130,8 +130,9 @@ fn takes(s: &WeldSettings) -> bool {
     if s.weld_type != "fillet" || s.both_sides || s.side == "other" || s.spans.is_some() || s.stretch.is_some() {
         return false;
     }
-    // what this builder does not have: the playground's own builders take it
-    !(s.extent.is_some() || wants_passes(s) || s.different_halves || s.last_end.as_ref().is_some_and(|end| *end != s.ends))
+    // what this builder does not have: the playground's own builders take it (passes too where
+    // the process lays them by itself, a leg past its single-pass fillet: pg2 group 5c)
+    !(s.extent.is_some() || wants_passes(s) || fillet_in_passes(s) || s.different_halves || s.last_end.as_ref().is_some_and(|end| *end != s.ends))
 }
 
 /// The shape asked for of the weld's ends.
