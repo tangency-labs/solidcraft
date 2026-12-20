@@ -5375,6 +5375,68 @@ mod probe_35351 {
 
     #[test]
     #[ignore]
+    fn probe_35351_more() {
+        // Where inside extension_pieces the quarter cylinder's 5 mm refusal comes from.
+        let c = qc();
+        let side = Vec3::new(0.0, 10.0, 10.0);
+        for d in [5.0, 15.0] {
+            eprintln!("=== split steps qc {d}");
+            let (out, _) = extend_surface_noted(&c, &[side], &opts(ExtendMode::Tangent, d)).unwrap();
+            let record = crate::native::brep_record(&c).unwrap();
+            let picked = picked_edges(&record, c.size(), &[side]).unwrap();
+            let edges: Vec<usize> = picked.iter().map(|(e, _)| *e).collect::<BTreeSet<_>>().into_iter().collect();
+            let wires = edges.iter().map(|e| crate::point_path::edge_path(&c, *e)).collect::<Result<Vec<_>>>();
+            let Ok(wires) = wires else {
+                eprintln!("  edge_path failed");
+                continue;
+            };
+            let tool = match crate::splitface::curves3d_tool(&out, &[0], wires, None) {
+                Ok(t) => t,
+                Err(e) => {
+                    eprintln!("  curves3d_tool: ERR {}", short(&e));
+                    continue;
+                }
+            };
+            let split = match crate::splitface::split_counted_if_crossed(&out, &[0], &tool) {
+                Ok(Some((s, _, _))) => s,
+                Ok(None) => {
+                    eprintln!("  split: not crossed");
+                    continue;
+                }
+                Err(e) => {
+                    eprintln!("  split: ERR {}", short(&e));
+                    continue;
+                }
+            };
+            eprintln!("  split: {} faces; split.smlib() {:?}", split.face_count(), split.smlib().map(|_| "ok").map_err(|e| short(&e)));
+            save(&format!("split-qc-{d}"), &split);
+            dump_face("split", &split);
+            let r = split.record();
+            for f in 0..split.face_count() {
+                let piece = match crate::surfaces::taken(&split, r, &[(f, false)]) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!("  taken {f}: ERR {}", short(&e));
+                        continue;
+                    }
+                };
+                save(&format!("split-qc-{d}-taken{f}"), &piece);
+                eprintln!("  taken {f}: smlib {:?}", piece.smlib().map(|_| "ok").map_err(|e| short(&e)));
+                eprintln!("  taken {f}: face_point {:?}", crate::surface_untrim::face_point(&piece, 0).map_err(|e| short(&e)));
+            }
+        }
+        // The S-shaped cubic of `tangent_runs_off_flat_where_the_surface_bends_only_past_the_edge`,
+        // untrimmed, at both ends: no crossing expected.
+        let s = s_curve();
+        for at in [Vec3::new(10.0, 5.0, 5.0), Vec3::new(-10.0, 5.0, -5.0)] {
+            for (mode, d) in [(ExtendMode::Natural, 10.0), (ExtendMode::Natural, 30.0), (ExtendMode::Curvature, 10.0), (ExtendMode::Tangent, 10.0)] {
+                case(&format!("s-curve {at:?}"), &s, at, mode, d, None);
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
     fn probe_35351_blast() {
         let c = qc();
         let side = Vec3::new(0.0, 10.0, 10.0);
