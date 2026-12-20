@@ -1444,12 +1444,19 @@ impl SurfaceIntersector<'_> {
         else {
             return Ok(());
         };
-        if d1 > tol || d2 > tol {
+        let Some(deviation) = trim_boundary_curves(
+            k,
+            &mut result,
+            [
+                (self.surface(SrfIndex::First), &mut first),
+                (self.surface(SrfIndex::Second), &mut second),
+            ],
+            max2(d1, d2),
+            tol,
+        )?
+        else {
             return Ok(());
-        }
-        if !trim_boundary_curves(k, &mut result, &mut first, &mut second)? {
-            return Ok(());
-        }
+        };
         let curve_type = compute_curve_type(
             k,
             self.surface(SrfIndex::First),
@@ -1487,7 +1494,7 @@ impl SurfaceIntersector<'_> {
         out.curves_3d.push(result);
         out.uv_curves[0].push(first);
         out.uv_curves[1].push(second);
-        out.deviations.push(max2(d1, d2));
+        out.deviations.push(deviation);
         out.curve_types.push(curve_type);
         Ok(())
     }
@@ -3828,48 +3835,86 @@ fn surface_global_curve_intersect<O: Copy + PartialEq>(
         .collect())
 }
 
-/// Each curve can snap the trim to a different knot. Resolve the common
-/// interval before changing any of the three curves.
+/// Return the deviation after trimming all three curves to the same range.
+/// Snapping can leave different end parameters even when a trim reports
+/// success. Keep the 3D parameterization and account for moving either UV.
 fn trim_boundary_curves(
     k: &Kernel,
     model: &mut Curve,
-    first: &mut Curve,
-    second: &mut Curve,
-) -> Result<bool> {
-    use crate::surface::surface::exact_pieces::{
-        common_trim_interval, trim_unsnapped, within_trim_snap,
-    };
+    projections: [(&Surface, &mut Curve); 2],
+    deviation: f64,
+    tol: f64,
+) -> Result<Option<f64>> {
+    use crate::geom::certified::next_up;
+    use crate::surface::surface::exact_pieces::{common_trim_interval, within_trim_snap};
+    if !deviation.is_finite() || deviation > tol {
+        return Ok(None);
+    }
+    let [(s1, first), (s2, second)] = projections;
     let (a, b, c) = (
         model.natural_interval(),
         first.natural_interval(),
         second.natural_interval(),
     );
     if a == b && a == c {
-        return Ok(true);
+        return Ok(Some(deviation));
     }
     let Ok(overlap) = a.intersect(&b).and_then(|ivl| ivl.intersect(&c)) else {
-        return Ok(false);
+        return Ok(None);
     };
     if overlap.is_degenerate(0.) {
-        return Ok(false);
+        return Ok(None);
     }
     let domain = common_trim_interval(k, &[model, first, second], overlap, OP_FBSP)?;
-    for curve in [model, first, second] {
-        trim_unsnapped(k, curve, domain, OP_FBSP)?;
-        // A no-op trim can report the requested interval while retaining
-        // both old end knots. Align only within the original snap range.
-        let actual = curve.natural_interval();
-        if actual != domain {
-            if !within_trim_snap(actual, domain) {
-                return Ok(false);
+    let speed = model.speed_bound(&a.union(&b).union(&c));
+    let mut cut = domain;
+    model.trim(k, &mut cut, TrimMode::Notify)?;
+    let target = model.natural_interval();
+    if !within_trim_snap(target, domain) {
+        return Ok(None);
+    }
+    let mut bound = deviation;
+    for (surface, uv) in [(s1, first), (s2, second)] {
+        let mut cut = domain;
+        uv.trim(k, &mut cut, TrimMode::Notify)?;
+        let actual = uv.natural_interval();
+        if actual == target {
+            continue;
+        }
+        if !within_trim_snap(actual, target) {
+            return Ok(None);
+        }
+        // An affine change of parameter moves farthest at an end. The
+        // original model's speed converts that shift to a distance even
+        // when the parameter interval is tiny compared with the edge.
+        let Some(speed) = speed else {
+            return Ok(None);
+        };
+        let shift = (actual.min() - target.min())
+            .abs()
+            .max((actual.max() - target.max()).abs());
+        let moved = next_up(speed * next_up(shift));
+        let adjusted = next_up(deviation + moved);
+        if !adjusted.is_finite() || adjusted > tol {
+            return Ok(None);
+        }
+        bound = bound.max(adjusted);
+        uv.edit_parameterization_exactly(k, &target)?;
+        if uv.natural_interval() != target {
+            return Ok(None);
+        }
+        // Include roundoff in the actual lifted ends as well.
+        for t in [target.min(), target.max()] {
+            let p = uv.evaluate_point(k, t)?;
+            let lifted = surface.evaluate_point(k, Point2::new(p.x, p.y))?;
+            let gap = lifted.distance(model.evaluate_point(k, t)?);
+            if !gap.is_finite() || gap > tol {
+                return Ok(None);
             }
-            curve.edit_parameterization_exactly(k, &domain)?;
-            if curve.natural_interval() != domain {
-                return Ok(false);
-            }
+            bound = bound.max(gap);
         }
     }
-    Ok(true)
+    Ok(Some(bound))
 }
 
 /// The projection on this side of the seam and its deviation. A single
@@ -4605,12 +4650,22 @@ mod tests {
     #[test]
     fn both_boundary_projections_share_the_model_interval_after_knot_snaps() {
         let k = Kernel::default();
+        let plane = |axis| {
+            Surface::from(Plane::new(
+                Vec3::ZERO,
+                Vec3::X,
+                axis,
+                Point2::new(1., 1.),
+                &Extent2d::from_bounds(-250., 0., 1250., 1.),
+            ))
+        };
+        let (xy, xz) = (plane(Vec3::Y), plane(Vec3::Z));
         // The same straight edge. The second projection is clipped inside
         // the first. Each of the other curves has a knot near a different end.
-        let line = |dim, params: &[f64]| {
+        let line = |dim, params: &[f64], origin: f64, speed: f64| {
             let points = params
                 .iter()
-                .map(|&x| CPoint::new(x, 0., 0., NOW))
+                .map(|&x| CPoint::new((x - origin) * speed, 0., 0., NOW))
                 .collect();
             let knots = [params[0]]
                 .into_iter()
@@ -4625,33 +4680,53 @@ mod tests {
         };
         // Within the knot snap range, outside the full-interval shortcut.
         let delta = 5e-11;
-        for reverse in [false, true] {
-            let mut model = line(3, &[0., 0.25 + delta, 1.]);
-            let mut a = line(2, &[0., 0.75 - delta, 1.]);
-            let mut b = line(2, &[0.25, 0.75]);
-            if reverse {
-                core::mem::swap(&mut a, &mut b);
-            }
-            assert!(trim_boundary_curves(&k, &mut model, &mut a, &mut b).unwrap());
-            let common = model.natural_interval();
-            assert!((common.min() - 0.25).abs() <= 2. * delta);
-            assert!((common.max() - 0.75).abs() <= 2. * delta);
-            assert_eq!([a.natural_interval(), b.natural_interval()], [common; 2]);
-            for t in [common.min(), common.max()] {
-                for c in [&model, &a, &b] {
-                    assert!((c.evaluate_point(&k, t).unwrap().x - t).abs() <= 2. * delta);
+        // Orthogonal planes share the X axis, so either UV point
+        // (u,0) lifts to (u,0,0). Use the same knots on a long and
+        // a short parameter interval, with the same physical length.
+        for (span, length, fits) in [(0.5, 0.5, true), (0.5, 1000., true), (0.001, 1000., false)] {
+            for reverse in [false, true] {
+                let speed = length / span;
+                let (lo, hi) = (0.25, 0.25 + span);
+                let (left, right) = (lo - span / 4., hi + span / 4.);
+                let mut model = line(3, &[left, lo + delta, right], lo, speed);
+                let mut a = line(2, &[left, hi - delta, right], lo, speed);
+                let mut b = line(2, &[lo, hi], lo, speed);
+                if reverse {
+                    core::mem::swap(&mut a, &mut b);
+                }
+                let result =
+                    trim_boundary_curves(&k, &mut model, [(&xy, &mut a), (&xz, &mut b)], 0., 1e-6)
+                        .unwrap();
+                if !fits {
+                    assert!(result.is_none());
+                    continue;
+                }
+                let bound = result.unwrap();
+                let common = model.natural_interval();
+                assert!((common.min() - lo).abs() <= 2. * delta);
+                assert!((common.max() - hi).abs() <= 2. * delta);
+                assert_eq!([a.natural_interval(), b.natural_interval()], [common; 2]);
+                for t in [common.min(), common.max()] {
+                    let x = model.evaluate_point(&k, t).unwrap().x;
+                    for uv in [&a, &b] {
+                        let u = uv.evaluate_point(&k, t).unwrap().x;
+                        assert!((x - u).abs() <= bound, "x={x} u={u} bound={bound}");
+                    }
                 }
             }
         }
-
         // A line trim can also leave the original interval intact.
         let mut a = Curve::from(
             crate::curve::line::Line::create_line_segment(2, Vec3::ZERO, Vec3::X, None).unwrap(),
         );
         let end = 1. - 2. * f64::EPSILON;
-        let mut model = line(3, &[0., 1.]);
-        let mut b = line(2, &[0., end]);
-        assert!(trim_boundary_curves(&k, &mut model, &mut a, &mut b).unwrap());
+        let mut model = line(3, &[0., 1.], 0., 1.);
+        let mut b = line(2, &[0., end], 0., 1.);
+        assert!(
+            trim_boundary_curves(&k, &mut model, [(&xy, &mut a), (&xz, &mut b)], 0., 1e-6)
+                .unwrap()
+                .is_some()
+        );
         assert_eq!(model.natural_interval(), a.natural_interval());
         assert_eq!(model.natural_interval(), b.natural_interval());
         assert_eq!(
