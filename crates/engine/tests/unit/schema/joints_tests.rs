@@ -2042,3 +2042,61 @@ fn joint_edit_keep_in_place_schema_and_contract() {
         assert!(serde_json::from_value::<EditJointParams>(invalid).is_err());
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn edge_frame_of_a_loopback_held_body_stays_on_its_edge() {
+    use solidcraft_doc::joints::{Joint, JointOrigin, Snap, edge_snap, resolve_origin, solve};
+    use solidcraft_doc::{Document, ModelBody, ModelState};
+    use solidcraft_kernel as kernel;
+
+    // Kernel choice is process-wide; keep it out of the other joint tests.
+    const CHILD: &str = "SOLIDCRAFT_EDGE_FRAME_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["edge_frame_of_a_loopback_held_body_stays_on_its_edge", "--nocapture"])
+            .env(CHILD, "1")
+            .env("SOLIDCRAFT_KERNEL", "loopback")
+            .status()
+            .unwrap();
+        assert!(status.success(), "held-body joint test failed: {status}");
+        return;
+    }
+    let mut doc = Document::default();
+    let body = kernel::box_solid(Vec3::ZERO, Vec3::new(20.0, 30.0, 40.0)).unwrap();
+    assert!(body.held_body().is_some());
+    let points: Vec<_> = kernel::query::Query::of(&body).edge_points(0, 0.001).unwrap().into_iter().map(|(_, p)| p).collect();
+    let pick = cad_geom::polyline::polyline_point_at(&points, 0.5).unwrap();
+    let mut st = ModelState::default();
+    st.bodies.push(ModelBody::new("Held".into(), body, 0));
+    let snap = edge_snap(&doc, &st, 0, pick, None, None).unwrap();
+    let component = doc.add_component(Some("Follower"), 0).unwrap();
+    let occurrence = doc.occurrence_of(component).unwrap().id;
+    let joint = Joint {
+        id: 1,
+        name: "J1".into(),
+        kind: JointKind::Revolute,
+        a: JointOrigin::new(0, snap.clone()),
+        b: JointOrigin::new(occurrence, Snap::Point { point: Vec3::ZERO, z: None, x: None }),
+        values: vec![0.0],
+        limits: vec![None],
+        flip: false,
+        offset: 0.0,
+        angle: 0.0,
+        suppressed: false,
+        exprs: Default::default(),
+        offset_xy: [0.0; 2],
+        captured: None,
+        base_values: None,
+        base_exprs: Vec::new(),
+        starts_at: None,
+        constraint: None,
+        dynamics: Vec::new(),
+    };
+    doc.assembly.joints.push(joint);
+    let solution = solve(&doc, &st);
+    assert!(solution.errors.is_empty(), "{:?}", solution.errors);
+    let m = resolve_origin(&doc, &st, &JointOrigin::new(0, snap)).unwrap();
+    let origin = Vec3::new(m[3][0], m[3][1], m[3][2]);
+    assert!(points.windows(2).any(|w| origin.dist_to_segment(w[0], w[1]) < 1e-9));
+}

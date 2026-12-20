@@ -128,6 +128,8 @@ log = { workspace = true }
 web-time = { workspace = true }
 
 [dev-dependencies]
+# Exercise held-body joint origins through the router, without naming its adapter.
+solidcraft-kernel = { workspace = true, features = ["backend-loopback"] }
 # CpuClock: a test that bounds how long work takes counts the thread's CPU time, which a busy
 # machine doesn't stretch.
 solidcraft-testkit = { workspace = true }
