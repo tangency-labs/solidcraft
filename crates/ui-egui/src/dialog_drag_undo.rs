@@ -277,6 +277,14 @@ pub(crate) fn pressed(ctx: &egui::Context, value_focus: Option<egui::Id>, mut st
     })
 }
 
+/// Whether something else holds the app's input, so a dialog's own window steps nothing and runs
+/// no command: an issue report being reviewed, the app bar being customised, a modal card, or
+/// Keyboard Shortcuts waiting for a key, which the main window's shortcuts also leave alone
+/// (#34244 review).
+pub(crate) fn input_held_elsewhere(app: &SolveApp) -> bool {
+    app.issue_report.draft.is_some() || app.toolbar_custom.app_bar_customizing || crate::ui_kit::input_blocked() || crate::keymap::capturing(app)
+}
+
 /// The keys that would step `d` back or forward now, for its own window, which reads its keyboard
 /// without the app ([`crate::dialog_window::show`]): a direction with nothing to step has none,
 /// so its keys still reach the window's fields.
@@ -288,7 +296,7 @@ pub(crate) fn chords(app: &SolveApp, d: &Dialog) -> crate::dialog_window::Chords
     let forward = sketch(false) || (free && !track.redo.is_empty());
     let keys = |on: bool, id: &str| if on { crate::keymap::keys(app, id) } else { Vec::new() };
     let commands = ["ui.dialog_ok", "ui.dialog_pop_out"].into_iter().flat_map(|id| crate::keymap::keys(app, id)).collect();
-    let blocked = app.issue_report.draft.is_some() || app.toolbar_custom.app_bar_customizing || crate::ui_kit::input_blocked();
+    let blocked = input_held_elsewhere(app);
     // A click released in the window may pick in the same batch as an Undo (Apply to N): the
     // pick is recorded before the step, so the window takes Undo then even with no step yet.
     // Only the Endplate Connector picks from its own window; in any other dialog such a release

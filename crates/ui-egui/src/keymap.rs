@@ -1723,6 +1723,18 @@ mod tests {
         SolveApp::new(solidcraft_engine::Session::default(), Default::default())
     }
 
+    /// A dialog in its own window steps and runs no key while Keyboard Shortcuts waits for one,
+    /// as the main window's shortcuts don't: the window's keys are held elsewhere then (#34244
+    /// review).
+    #[test]
+    fn a_dialog_window_runs_no_key_while_a_shortcut_is_captured() {
+        let mut a = app();
+        assert!(!crate::dialog_drag_undo::input_held_elsewhere(&a));
+        open_for(&mut a, "solid.extrude");
+        assert!(capturing(&a));
+        assert!(crate::dialog_drag_undo::input_held_elsewhere(&a));
+    }
+
     #[test]
     fn open_for_leaves_any_preferences_search_and_filters_to_the_command() {
         let mut a = app();

@@ -276,6 +276,17 @@ struct Painted {
     size: winit::dpi::PhysicalSize<u32>,
 }
 
+/// Textures are shared by every window: after a paint that uploaded some, a child window that
+/// draws the same shapes may show a texture that changed, so the other windows' pictures are
+/// forgotten and their next pass paints (#34244 review).
+fn forget_pictures_beside(viewports: &mut ViewportIdMap<Viewport>, id: ViewportId) {
+    for (other, viewport) in viewports.iter_mut() {
+        if *other != id {
+            viewport.painted = None;
+        }
+    }
+}
+
 /// Whether a child window's pass draws what its window already shows: the same shapes at the
 /// same scale and size (#34244). An immediate window (a dialog in its own window) runs in every
 /// pass of its parent, and each paint of it waits for the system's compositor to take a frame,
@@ -578,6 +589,7 @@ impl Shared {
     /// Paints `id`'s pass output and applies what it asked of the windows.
     fn finish(&mut self, id: ViewportId, output: egui::FullOutput, clear: [f32; 4], event_loop: Option<&ActiveEventLoop>) {
         let egui::FullOutput { platform_output, textures_delta, shapes, pixels_per_point, viewport_output } = output;
+        let mut uploaded = false;
         if let Some(viewport) = self.viewports.get_mut(&id) {
             viewport.info.events.clear();
             viewport.pending_delta.append(textures_delta);
@@ -603,6 +615,7 @@ impl Shared {
                     && !viewport.show_after_paint
                     && same_as_painted(viewport.painted.as_ref(), &shapes, pixels_per_point, size);
                 if !unchanged {
+                    uploaded = !viewport.pending_delta.is_empty();
                     viewport.painted = child.then(|| Painted { shapes: shapes.clone(), pixels_per_point, size });
                     let clipped = self.ctx.tessellate(shapes, pixels_per_point);
                     self.painter.paint_and_update_textures(id, pixels_per_point, clear, &clipped, &mut viewport.pending_delta, screenshots, &window);
@@ -627,6 +640,9 @@ impl Shared {
                     state.egui_input_mut().events.extend(event);
                 }
             }
+        }
+        if uploaded {
+            forget_pictures_beside(&mut self.viewports, id);
         }
         self.apply_viewport_output(viewport_output);
     }
@@ -1352,7 +1368,10 @@ mod tests {
 
     use web_time::Instant;
 
-    use super::{DueRepaint, NewSurface, Painted, due_repaint, new_surface, paints_without_redraw_request, same_as_painted, throttled_repaint_at};
+    use super::{
+        DueRepaint, NewSurface, Painted, Viewport, ViewportBuilder, ViewportClass, ViewportId, ViewportIdMap, ViewportIdPair, due_repaint,
+        forget_pictures_beside, new_surface, paints_without_redraw_request, same_as_painted, throttled_repaint_at,
+    };
 
     /// #34244: a child window's pass that draws what it already shows is not painted again; a
     /// change of a shape, of the scale or of the size is, and so is any pass with a paint
@@ -1380,6 +1399,27 @@ mod tests {
         };
         let with_callback = Painted { shapes: vec![callback.clone()], pixels_per_point: 1.5, size };
         assert!(!same_as_painted(Some(&with_callback), &[callback], 1.5, size));
+    }
+
+    /// A paint that uploads textures forgets every other window's picture, so a child window that
+    /// draws the same shapes over a changed texture is painted again, while the painting window
+    /// keeps its own (#34244 review).
+    #[test]
+    fn an_upload_makes_the_other_windows_paint_again() {
+        let picture = || Some(Painted { shapes: Vec::new(), pixels_per_point: 1.0, size: winit::dpi::PhysicalSize::new(10, 10) });
+        let child = ViewportId::from_hash_of("dialog");
+        let other = ViewportId::from_hash_of("assistant");
+        let mut viewports = ViewportIdMap::default();
+        for id in [ViewportId::ROOT, child, other] {
+            let mut viewport =
+                Viewport::new(ViewportIdPair::from_self_and_parent(id, ViewportId::ROOT), ViewportClass::Immediate, ViewportBuilder::default(), None);
+            viewport.painted = picture();
+            viewports.insert(id, viewport);
+        }
+        forget_pictures_beside(&mut viewports, child);
+        assert!(viewports[&child].painted.is_some(), "the painting window keeps its picture");
+        assert!(viewports[&ViewportId::ROOT].painted.is_none());
+        assert!(viewports[&other].painted.is_none(), "another child window paints its next pass");
     }
 
     /// A remembered window place keeps when a grabbable piece of its title bar lies on a monitor,
