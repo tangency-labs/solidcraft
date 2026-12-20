@@ -222,12 +222,8 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
     // The feature warns about the edges it was given that it skipped, and a picked face with no
     // corners; the other edges a picked face reaches (a plate's outside corners) are listed in
     // the command's reply only.
-    let warned: Vec<(Vec3, &db::Why)> = plan
-        .skipped
-        .iter()
-        .filter(|s| s.face.is_some() || s.edge.is_some_and(|e| edge_idx.contains(&e)))
-        .map(|s| (skipped_at(s), &s.why))
-        .collect();
+    let warned: Vec<(Vec3, &db::Why)> =
+        plan.skipped.iter().filter(|s| s.face.is_some() || s.edge.is_some_and(|e| edge_idx.contains(&e))).map(|s| (skipped_at(s), &s.why)).collect();
     if !warned.is_empty() {
         notes.push(skipped_note(&warned, largest));
     }

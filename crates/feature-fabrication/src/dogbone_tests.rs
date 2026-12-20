@@ -570,7 +570,9 @@ fn an_edge_relief_reads_its_walls_and_ends() {
     }
     // A corner more open than the largest angle.
     let narrow = Options { radius: R, style: Style::Normal, max_angle: 1.0 };
-    let EdgeRelief::Skipped(skip) = edge_relief(&up, &walls, [floor, top], &narrow).unwrap() else { panic!("relieved a corner more open than 1 rad") };
+    let EdgeRelief::Skipped(skip) = edge_relief(&up, &walls, [floor, top], &narrow).unwrap() else {
+        panic!("relieved a corner more open than 1 rad")
+    };
     assert!(too_open(Err::<(), _>(skip), FRAC_PI_2));
 }
 
