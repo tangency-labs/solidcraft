@@ -5962,7 +5962,7 @@ fn issue_34643_holes_overlapping_by_2e_5_far_from_origin() {
         if ok {
             let m = crate::measure(&body).unwrap();
             let rel = (m.volume - want_lin).abs() / want_lin;
-            if !body.validity().is_empty() || rel > 1e-5 {
+            if !body.validity().is_empty() || !rel.is_finite() || rel > 1e-5 {
                 failed.push(format!("lin {label}: valid={} rel={rel:.3e}", body.validity().is_empty()));
             }
         }
@@ -5993,7 +5993,7 @@ fn issue_34643_holes_overlapping_by_2e_5_far_from_origin() {
         if ok {
             let m = crate::measure(&body).unwrap();
             let rel = (m.volume - want_circ).abs() / want_circ;
-            if !body.validity().is_empty() || rel > 1e-5 {
+            if !body.validity().is_empty() || !rel.is_finite() || rel > 1e-5 {
                 failed.push(format!("circ {label}: valid={} rel={rel:.3e}", body.validity().is_empty()));
             }
         }
