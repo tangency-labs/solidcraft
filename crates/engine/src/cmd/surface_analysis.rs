@@ -987,22 +987,31 @@ fn point_faces(mesh: &solidcraft_geom::Mesh) -> Vec<u32> {
 /// spread over every face: round by round one more point of each face, each face's points in an
 /// order that halves the gaps between those taken ([`spread_order`]). Points no triangle uses are
 /// left out.
+#[cfg(test)]
 fn measuring_order(face: &[u32]) -> Vec<usize> {
-    measuring_order_range(face, 0..face.len())
+    measuring_order_interior_first(face, face.len())
 }
 
-fn measuring_order_range(face: &[u32], range: std::ops::Range<usize>) -> Vec<usize> {
-    let mut by_face: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
-    for i in range {
-        if let Some(&f) = face.get(i)
-            && f != u32::MAX
-        {
-            by_face.entry(f).or_default().push(i);
+/// Like [`measuring_order`], placing newly subdivided interior vertices (`>= orig_n`) ahead of
+/// original vertices (`< orig_n`) within each face while still taking one point from every face
+/// (subdivided or curved/original-only) in round 0 before any face takes a second sample.
+fn measuring_order_interior_first(face: &[u32], orig_n: usize) -> Vec<usize> {
+    let mut by_face: std::collections::BTreeMap<u32, (Vec<usize>, Vec<usize>)> = std::collections::BTreeMap::new();
+    for (i, &f) in face.iter().enumerate() {
+        if f == u32::MAX {
+            continue;
+        }
+        let entry = by_face.entry(f).or_default();
+        if i >= orig_n {
+            entry.0.push(i);
+        } else {
+            entry.1.push(i);
         }
     }
     let mut ranked: Vec<(usize, usize, usize)> = Vec::new();
-    for (k, at) in by_face.into_values().enumerate() {
-        ranked.extend(spread_order(at).into_iter().enumerate().map(|(round, i)| (round, k, i)));
+    for (k, (added, orig)) in by_face.into_values().enumerate() {
+        let merged = spread_order(added).into_iter().chain(spread_order(orig));
+        ranked.extend(merged.enumerate().map(|(round, i)| (round, k, i)));
     }
     ranked.sort_unstable();
     ranked.into_iter().map(|(_, _, i)| i).collect()
@@ -1150,16 +1159,7 @@ fn measure_thickness(
         let faces = b.body.face_count().max(1);
         let accept = (b.body.ray_tolerance().max(b.body.size() * 1e-9) * 10.0).max(1e-9);
         let near = accept.max(b.body.size() * 1e-6);
-        let mut order = if n > orig_n {
-            // Put newly subdivided interior vertices ahead of original boundary vertices,
-            // interleaved round-robin across every subdivided face so every face gets an
-            // interior sample before any face takes a second sample or boundary vertex.
-            let mut combined = measuring_order_range(&face, orig_n..n);
-            combined.extend(measuring_order_range(&face, 0..orig_n));
-            combined
-        } else {
-            measuring_order(&face)
-        };
+        let mut order = measuring_order_interior_first(&face, orig_n);
         if edge_margin > 0.0 {
             let sharp = q.sharp_convex_edges(SHARP_CONVEX_ANGLE_RAD, near);
             if !sharp.is_empty() {
@@ -3276,6 +3276,19 @@ mod tests {
             let thinnest = body["thinnest"]["thickness"].as_f64().unwrap();
             assert!(below_min > 0, "small 2×2×0.2 mm fin must have below_min > 0: {out}");
             assert!((thinnest - 0.2).abs() < 1e-3, "small fin thinnest must be ~0.2 mm, got {thinnest}: {out}");
+        }
+
+        // 3. Round-robin fairness: an unsubdivided curved face (only original vertices `< orig_n`)
+        // must still receive a round-0 sample before any subdivided planar face takes a second
+        // generated sample.
+        {
+            // Face 0 (planar): original verts 0..2, generated verts 4..8.
+            // Face 1 (curved): original verts 2..4, no generated verts.
+            let faces = [0, 0, 1, 1, 0, 0, 0, 0];
+            let order = super::measuring_order_interior_first(&faces, 4);
+            assert_eq!(faces[order[0]], 0, "round 0 takes planar face's first generated vertex");
+            assert!(order[0] >= 4, "planar face starts with generated interior vertex: {order:?}");
+            assert_eq!(faces[order[1]], 1, "round 0 takes curved face before planar face's second point: {order:?}");
         }
     }
 }
