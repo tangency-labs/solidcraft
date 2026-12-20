@@ -4129,6 +4129,12 @@ fn a_closed_shell_keeps_a_thin_cavity_across_scales_and_away_from_origin() {
             [60.0, 40.0, 25.0],
             "far block",
         ),
+        // solidcraft#32125, from the #32672 review: the small block placed away from the origin
+        (
+            [100.0, -70.0, 30.0],
+            [0.6, 0.4, 0.25],
+            "small block away from the origin",
+        ),
     ] {
         let body = make_box(corner, [a, b, c]).unwrap();
         let position_bound = 0.25 * body.tolerance().unwrap();
@@ -18450,6 +18456,179 @@ fn an_extruded_rounded_square_with_a_chamfered_rim_keeps_mains_shell() {
     );
 }
 
+/// #33411: drafting the +X face of a 20 x 20 x 20 mm cube inward about the top neutral plane
+/// (z = 20) swallows an adjacent 1.5 x 1.5 mm chamfer on the bottom +X edge once the angle
+/// exceeds `atan(1.5 / 20) ≈ 4.289 deg`, leaving a valid 6-face, 12-edge slanted wedge with
+/// exact closed-form volume `8000 - 0.5 * 20 * (20 * tan(angle)) * 20`.
+///
+/// Covers both:
+/// 1. A chamfered cube whose +X face plane has a tight pre-defeature domain `[1.5, 20]` (as
+///    from an extruded profile or trimmed STEP body) drafted inward 25 deg — before this fix,
+///    `move_onto_past` reused the stale pre-defeature drafted plane domain after removing the
+///    chamfer, causing `local_operation` to fold at `z = 20 - 18.5 cos(25 deg)` and roll back
+///    into `step_gaps` (`EdgeVanishes`).
+/// 2. A chamfered cube drafted inward 4.5 deg (just above `atan(1.5 / 20)`) where every vertex
+///    of the planar chamfer lies beyond the drafted plane while its AABB corner `(18.5, y, 1.5)`
+///    does not, plus a 4.0 deg control where the chamfer remains as a 7-face solid.
+#[test]
+#[allow(clippy::disallowed_methods, reason = "closed-form Draft test oracle")]
+fn issue_33411_draft_swallows_adjacent_bottom_chamfer() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+
+    all_fixes();
+
+    // Case 1: extruded 5-vertex chamfered profile (tight +X face plane domain [1.5, 20]) drafted 25 deg.
+    let profile = [
+        Curve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [18.5, 0.0, 0.0],
+        },
+        Curve::Line {
+            start: [18.5, 0.0, 0.0],
+            end: [20.0, 0.0, 1.5],
+        },
+        Curve::Line {
+            start: [20.0, 0.0, 1.5],
+            end: [20.0, 0.0, 20.0],
+        },
+        Curve::Line {
+            start: [20.0, 0.0, 20.0],
+            end: [0.0, 0.0, 20.0],
+        },
+        Curve::Line {
+            start: [0.0, 0.0, 20.0],
+            end: [0.0, 0.0, 0.0],
+        },
+    ];
+    let extruded = extrude(
+        &profile,
+        [0.0, 1.0, 0.0],
+        20.0,
+        0.0,
+        DraftCorner::Round,
+        true,
+    )
+    .expect("extruded chamfered cube");
+    assert_eq!(extruded.counts().unwrap()[0], 7);
+    let o_ext = order(&extruded);
+    let plus_x_ext = face(&extruded, &o_ext, |bx| {
+        (bx.min().x - 20.0).abs() < 1e-6 && (bx.max().x - 20.0).abs() < 1e-6
+    });
+    let angle_25 = 25.0_f64.to_radians();
+    super::draft(
+        &extruded,
+        &o_ext,
+        &[plus_x_ext],
+        [0.0, 0.0, 20.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        angle_25,
+    )
+    .unwrap_or_else(|e| panic!("issue #33411 extruded 25 deg draft failed: {e:?}"));
+    let report_ext = extruded.check(crate::CheckLevel::All).unwrap();
+    assert!(
+        report_ext.is_valid(),
+        "extruded drafted wedge invalid: {report_ext:?}"
+    );
+    assert_eq!(extruded.counts().unwrap(), [6, 12, 8]);
+    let expected_25 = 8000.0 - 0.5 * 20.0 * (20.0 * angle_25.tan()) * 20.0;
+    let vol_ext = extruded.volume(1e-9).unwrap();
+    assert!(
+        (vol_ext - expected_25).abs() < 1e-5,
+        "extruded 25 deg volume {vol_ext:.6} vs {expected_25:.6}"
+    );
+
+    // Case 2: box + 1.5 mm chamfer drafted at 4.5 deg (just past atan(1.5/20) = 4.289 deg) and 25 deg.
+    for deg in [4.5_f64, 25.0] {
+        let body = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]).unwrap();
+        let o0 = order(&body);
+        let samples = body.edge_samples(&o0, &[0.5]).unwrap();
+        let bottom_x = (0..o0.edges.len())
+            .find(|&e| {
+                let p = samples[e][0];
+                (p[0] - 20.0).abs() < 1e-6 && p[2].abs() < 1e-6
+            })
+            .expect("bottom +X edge");
+        crate::blend::blend_ordered(
+            &body,
+            &o0,
+            Blend::Chamfer,
+            &[bottom_x],
+            &[1.5],
+            &[],
+            Corners::Filled,
+            crate::BlendOptions::default(),
+        )
+        .expect("1.5 mm bottom chamfer must succeed");
+        let o = order(&body);
+        let plus_x = face(&body, &o, |bx| {
+            (bx.min().x - 20.0).abs() < 1e-6 && (bx.max().x - 20.0).abs() < 1e-6
+        });
+        let angle = deg.to_radians();
+        super::draft(
+            &body,
+            &o,
+            &[plus_x],
+            [0.0, 0.0, 20.0],
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, -1.0],
+            angle,
+        )
+        .unwrap_or_else(|e| panic!("issue #33411 box+chamfer {deg} deg draft failed: {e:?}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "{deg} deg drafted wedge invalid: {report:?}"
+        );
+        assert_eq!(body.counts().unwrap(), [6, 12, 8]);
+        let expected = 8000.0 - 0.5 * 20.0 * (20.0 * angle.tan()) * 20.0;
+        let vol = body.volume(1e-9).unwrap();
+        assert!(
+            (vol - expected).abs() < 1e-5,
+            "{deg} deg volume {vol:.6} vs {expected:.6}"
+        );
+    }
+
+    // Control: at 4.0 deg (< atan(1.5/20) = 4.289 deg), the bottom chamfer is NOT swallowed and
+    // stays as a valid 7-face solid.
+    let keep = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]).unwrap();
+    let ok0 = order(&keep);
+    let sk = keep.edge_samples(&ok0, &[0.5]).unwrap();
+    let bx_k = (0..ok0.edges.len())
+        .find(|&e| {
+            let p = sk[e][0];
+            (p[0] - 20.0).abs() < 1e-6 && p[2].abs() < 1e-6
+        })
+        .expect("bottom +X edge");
+    crate::blend::blend_ordered(
+        &keep,
+        &ok0,
+        Blend::Chamfer,
+        &[bx_k],
+        &[1.5],
+        &[],
+        Corners::Filled,
+        crate::BlendOptions::default(),
+    )
+    .unwrap();
+    let ok1 = order(&keep);
+    let px_k = face(&keep, &ok1, |bx| {
+        (bx.min().x - 20.0).abs() < 1e-6 && (bx.max().x - 20.0).abs() < 1e-6
+    });
+    super::draft(
+        &keep,
+        &ok1,
+        &[px_k],
+        [0.0, 0.0, 20.0],
+        [0.0, 0.0, -1.0],
+        [0.0, 0.0, -1.0],
+        4.0_f64.to_radians(),
+    )
+    .expect("4.0 deg draft keeping chamfer must succeed");
+    assert!(keep.check(crate::CheckLevel::All).unwrap().is_valid());
+    assert_eq!(keep.counts().unwrap()[0], 7);
+}
+
 /// #34110: offsetting the outer revolved quadratic Bezier face `(2,0)-(4,2)-(2,4)` (revolved a
 /// full turn about `y`, closed by lines through `(1,4)` and `(1,0)`) inward by `-0.25` must
 /// extend the offset surface past the original Bezier's `t = 0` and `t = 1` ends to meet the
@@ -18679,6 +18858,160 @@ fn issue_34111_g2_rounded_block_shell_past_curvature_builds_at_1_5() {
             );
         }
     }
+}
+
+/// The dumbbell plate of solidcore#3762: two 10 x 10 squares joined by a neck 4 long and 2
+/// wide, (0, 0) to (24, 10) in plan, 6 tall.
+fn dumbbell_plate() -> Body {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let pts = [
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 4.0],
+        [14.0, 4.0],
+        [14.0, 0.0],
+        [24.0, 0.0],
+        [24.0, 10.0],
+        [14.0, 10.0],
+        [14.0, 6.0],
+        [10.0, 6.0],
+        [10.0, 10.0],
+        [0.0, 10.0],
+    ];
+    let curves: Vec<Curve> = (0..pts.len())
+        .map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+            Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [b[0], b[1], 0.0],
+            }
+        })
+        .collect();
+    extrude(
+        &curves,
+        [0.0, 0.0, 1.0],
+        6.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap()
+}
+
+/// solidcore#3762: [`dumbbell_plate`] shelled 1.5 inward, sharp, open at its top. The neck,
+/// 2 wide, is narrower than two walls: every point of it is within 1.5 of its sides, so it
+/// is left solid, and each head's pocket is its square moved in by 1.5, from 1.5 to 8.5 (and
+/// 15.5 to 22.5) across and from z = 1.5 up: the walls at the neck's mouth are the heads'
+/// faces x = 10 and x = 14 moved in, as if the neck were not there. V = 6 * 208 - 2 * 4.5 *
+/// 49 = 807. It was refused ("not a manifold solid"): the bottom's inset loop ran up
+/// x = 8.5 twice and the merge dropped the face.
+#[test]
+fn a_dumbbell_shelled_thicker_than_its_neck_fills_the_neck() {
+    all_fixes();
+    let b = dumbbell_plate();
+    let o = order(&b);
+    let top = face(&b, &o, |bx| {
+        (bx.min().z - 6.0).abs() < 1e-9 && (bx.max().z - 6.0).abs() < 1e-9
+    });
+    shell(&b, &o, &[top], -1.5).unwrap_or_else(|e| panic!("{e:?}"));
+    let v = 6.0 * 208.0 - 2.0 * 4.5 * 49.0;
+    assert!(rel(volume(&b), v) < 1e-9, "{} against {v}", volume(&b));
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}
+
+/// solidcore#3762: [`dumbbell_plate`] shrunk 1.5, sharp. Its neck, 2 wide, holds no point 1.5
+/// from its sides, and each head shrinks to its square moved in by 1.5, the faces at the
+/// neck's mouth moved in with the rest of their heads' faces: two boxes 7 x 7 x 3, 294 in all.
+/// It was refused ("not a manifold solid"). Rounded, it still builds as before, the heads'
+/// insets bulging toward the neck past its mouth's corners.
+#[test]
+fn a_dumbbell_shrunk_past_its_neck_is_its_heads_shrunk() {
+    all_fixes();
+    let b = dumbbell_plate();
+    offset_solid(&b, -1.5, false).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(rel(volume(&b), 294.0) < 1e-9, "{} against 294", volume(&b));
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let rounded = dumbbell_plate();
+    offset_solid(&rounded, -1.5, true).unwrap();
+    assert!(volume(&rounded) > 294.0, "{}", volume(&rounded));
+}
+
+/// solidcore#3762 (review): [`dumbbell_plate`] with a hole of radius 1 through the first head
+/// at (5, 5), its top rim rounded 2, shrunk 1.5 sharp past its neck. The neck is cut out before
+/// the inset, and the copy cut keeps the faces' definitions, so the round is offset by its own
+/// definition, as a plain inset offsets it: it stays a round, of radius 2 - 1.5 = 0.5 on the
+/// hole grown to 2.5, not an offset of its net. The heads shrink as in
+/// [`a_dumbbell_shrunk_past_its_neck_is_its_heads_shrunk`] (294), less the hole, pi 2.5² 3,
+/// less the rim's round, by Pappus 2 pi (2.5 + c) 0.5² (1 - pi/4), the region's centroid c =
+/// 0.5 (10 - 3 pi) / (12 - 3 pi) out from the hole's wall.
+#[test]
+fn a_dumbbell_with_a_rounded_hole_shrunk_past_its_neck_keeps_the_round() {
+    use solidcore_record::brep::blend::{BlendDefinition, RadiusRecord};
+    all_fixes();
+    let plate = dumbbell_plate();
+    let hole = make_cylinder([5.0, 5.0, -1.0], 1.0, 8.0).unwrap();
+    let b = crate::boolean::boolean(plate, hole, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let rim = edge_at(&b, [5.0, 6.0, 6.0]);
+    blend(&b, Blend::Round, &[rim], &[2.0], &[], Corners::Filled).unwrap();
+    offset_solid(&b, -1.5, false).unwrap_or_else(|e| panic!("{e:?}"));
+    let (a, rho) = (2.5, 0.5);
+    let c = rho * (10.0 - 3.0 * PI) / (12.0 - 3.0 * PI);
+    let v = 294.0 - PI * a * a * 3.0 - 2.0 * PI * (a + c) * rho * rho * (1.0 - PI / 4.0);
+    assert!(rel(volume(&b), v) < 1e-9, "{} against {v}", volume(&b));
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let (record, _) = b.to_record().unwrap();
+    let mut radii = Vec::new();
+    for f in &record.faces {
+        let solidcore_record::brep::Surface::Blend { definition } = &f.surface else {
+            continue;
+        };
+        radii.push(match definition.as_ref() {
+            BlendDefinition::Procedural(d) => match &d.radius {
+                RadiusRecord::Constant { offsets } => offsets[0].abs(),
+                _ => continue,
+            },
+            BlendDefinition::ExactRound(d) => d.radius,
+            BlendDefinition::Offset(_) | BlendDefinition::BlendOffset(_) => continue,
+        });
+    }
+    assert_eq!(radii.len(), 1, "rounds kept as blends: {radii:?}");
+    assert!(
+        (radii[0] - 0.5).abs() < 1e-9,
+        "the round's radius {}",
+        radii[0]
+    );
+}
+
+/// solidcore#3762 (review): two 10 x 10 x 6 blocks 4 apart joined by a bar 2 x 2 across, a
+/// neck narrower than two walls of 1.5, shelled sharp and open at the first block's face the
+/// bar stands on (x = 10). That face's plane is a shoulder plane of the neck: cutting the bar
+/// out of the cavity's source would leave its mouth on that plane and open it too, so the neck
+/// is not cut out there (`consumed::regularize_with` keeps the openings from gaining area) and
+/// the shell is refused as it was, not built with the bar's mouth opened.
+#[test]
+fn a_bar_between_blocks_shelled_open_at_the_face_it_stands_on_keeps_its_refusal() {
+    all_fixes();
+    let a = make_box([0.0; 3], [10.0, 10.0, 6.0]).unwrap();
+    let b = make_box([14.0, 0.0, 0.0], [10.0, 10.0, 6.0]).unwrap();
+    let bar = make_box([10.0, 4.0, 2.0], [4.0, 2.0, 2.0]).unwrap();
+    let ab = crate::boolean::boolean(a, bar, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let body = crate::boolean::boolean(ab, b, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let o = order(&body);
+    let shoulder = face(&body, &o, |bx| {
+        (bx.min().x - 10.0).abs() < 1e-9 && (bx.max().x - 10.0).abs() < 1e-9
+    });
+    let before = body.to_smb(false).unwrap();
+    assert!(shell(&body, &o, &[shoulder], -1.5).is_err());
+    assert_eq!(body.to_smb(false).unwrap(), before);
 }
 
 /// The record indices of the 10 x 10 x 15 box's four vertical edges, in order.
