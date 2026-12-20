@@ -620,14 +620,25 @@ fn read_at<'a>(
         |mut solid| {
             let imported: HashSet<u64> = solid.face_origin.iter().copied().collect();
             for f in expected.into_iter().flatten() {
-                let mut source = f;
-                for _ in 0..=MAX_NESTING {
-                    let e = entity(ex, source)?;
-                    if e.name() != "ORIENTED_FACE" {
-                        break;
+                let provenance = (|| -> R<u64> {
+                    let mut source = f;
+                    for _ in 0..=MAX_NESTING {
+                        let e = entity(ex, source)?;
+                        if e.name() != "ORIENTED_FACE" {
+                            break;
+                        }
+                        source = rid(e.params().get(2), "oriented face element")?;
                     }
-                    source = rid(e.params().get(2), "oriented face element")?;
-                }
+                    Ok(source)
+                })();
+                let source = match provenance {
+                    Ok(source) => source,
+                    Err(why) if left_out.contains(&f) => {
+                        solid.notes.push(format!("face #{f} not imported: excluded while recovering the remaining faces; provenance could not be resolved: {why}"));
+                        continue;
+                    }
+                    Err(why) => return Err(why),
+                };
                 if !imported.contains(&source) {
                     let reason = if left_out.contains(&f) || left_out.contains(&source) {
                         "excluded while recovering the remaining faces"

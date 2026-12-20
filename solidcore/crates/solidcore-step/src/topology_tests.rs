@@ -3870,6 +3870,47 @@ fn a_solid_with_a_void_and_a_face_left_out_keeps_its_cavity() {
     assert_eq!(s.brep.regions[1], Region { shells: vec![1], void: true });
 }
 
+/// Five faces of a cube remain a valid open sheet when its sixth face cannot be read.
+/// Diagnostics retain the shell's id for unreadable provenance, and resolve readable wrappers.
+#[test]
+fn recovery_keeps_faces_when_excluded_face_provenance_is_unreadable() {
+    struct NoTrims;
+    impl Trims for NoTrims {
+        fn trims(&self, _: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
+            Err("no trims".into())
+        }
+    }
+    for case in 0..4 {
+        let mut w = W::default();
+        let mut faces = box_faces(&mut w, [0.0; 3], [10.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+        let original = faces[0];
+        let excluded = match case {
+            0 => 999_999, // No entity with this id.
+            1 => w.add("ORIENTED_FACE('',*,$,.T.)"),
+            2 => w.add("ORIENTED_FACE('',*,#999999,.T.)"),
+            _ => w.add(format!("ORIENTED_FACE('',*,#{original},.T.)")),
+        };
+        faces[0] = excluded;
+        let shell = closed_shell(&mut w, &faces);
+        let item = w.add(format!("MANIFOLD_SOLID_BREP('',#{shell})"));
+        let ex = w.file(&[item]);
+        if case < 3 {
+            let reads = read_faces_with(&ex, item, units::Context::default(), &NoTrims).unwrap();
+            assert!(reads.iter().any(|f| f.face == excluded && f.record.is_err()));
+        }
+        let skip = [excluded].into_iter().collect();
+        let s = read_solid_without(&ex, item, units::Context::default(), &NoTrims, &skip).unwrap();
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        assert!(s.sheet);
+        assert_eq!(s.brep.faces.len(), 5);
+        assert_eq!(s.face_origin.iter().copied().collect::<HashSet<_>>(), faces[1..].iter().copied().collect());
+        let source = if case < 3 { excluded } else { original };
+        let diagnostic = format!("face #{source} not imported: excluded while recovering the remaining faces");
+        assert!(s.notes.iter().any(|n| n.starts_with(&diagnostic)));
+        assert_eq!(s.notes.iter().any(|n| n.contains("provenance could not be resolved")), case < 3);
+    }
+}
+
 /// A solid with a void of no volume: a square at z = 5 written as two triangles on each side,
 /// all four faces round the diagonal they share, as FreeCAD writes a mesh's flat cavity
 /// (#15018's part has 242 of them). Two faces on one side of an edge in one plane have no radial
