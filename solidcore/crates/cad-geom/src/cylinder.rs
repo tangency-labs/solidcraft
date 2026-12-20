@@ -210,7 +210,9 @@ pub fn outward_way(ray: Vec3, axis: Vec3) -> Option<Vec3> {
 /// length, is longer than `tie`. False when `toward` is no direction.
 #[must_use]
 pub fn faces_a_side(toward: Vec3, axis: Vec3, tie: f64) -> bool {
-    toward.normalized().is_some_and(|t| (t - axis * t.dot(axis)).len() > tie)
+    toward
+        .normalized()
+        .is_some_and(|t| (t - axis * t.dot(axis)).len() > tie)
 }
 
 /// Which of the two outline lines of a cylinder or a cone, facing the unit-or-not `ways` (outward from
