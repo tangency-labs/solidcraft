@@ -832,6 +832,10 @@ pub fn check_kept(body: &Body) -> Result<()> {
     if body.is_mesh() {
         return Ok(());
     }
+    // A body its stitch passed as made (#32959) is kept on the stitch's verdict.
+    if body.unchecked.is_none() && body.known.lock().is_ok_and(|k| k.stitch_passed) {
+        return Ok(());
+    }
     match body.unchecked.as_deref().and_then(|u| u.take(&body.record).map(|o| (u, o))) {
         Some((u, operands)) => {
             // A stitch sets the tolerances of the edges it sewn: its kept body's check holds the
@@ -980,6 +984,13 @@ pub fn failing_check(body: &Body) -> Result<Checked> {
 pub(crate) struct Known {
     /// SMLib's check of the body ([`failing_check`]).
     pub(crate) check: Option<solidcraft_smlib::CheckReport>,
+    /// The stitch that made the body passed its own check of it (`Brep::check_stitched`, at the
+    /// stitch's scope, on the body as the stitch made it, before its export): read only by
+    /// [`check_kept`], the check of a body kept at a feature's end, which takes that verdict.
+    /// Not [`Known::check`]: the body's own record may still fail its whole check (its gaps held
+    /// to the body's tolerance, not to the zones the stitch sewed within), and every other reader
+    /// of a pass (a later blend taking its input as checked) asks that check.
+    pub(crate) stitch_passed: bool,
     /// Heals tried on this record that kept nothing.
     pub(crate) tried: Tried,
     /// Bad-gap repairs tried on this record that kept nothing: the gap (its bits), the check it

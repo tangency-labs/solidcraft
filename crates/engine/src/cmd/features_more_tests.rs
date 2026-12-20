@@ -2016,6 +2016,45 @@ fn emboss_placement_on_a_partial_cylinder_wall() {
     assert!(!in_body(&s, "Half", on_wall(0.14, 7.5)), "and narrower");
 }
 
+/// #34336, the report's own case: a D-shaped bar 20 high, its round side of radius 7.25 over a
+/// 10 chord, so 2 x 7.25 x asin(5 / 7.25) = 11.035 round. A mark from 5 to 15 up, centred on the
+/// tangent line, debosses while narrower than that; a wider one, or one moved past a side edge,
+/// clear of both ends, is refused as running past the side edge with the two widths, not as
+/// crossing a seam or an endcap, and leaves the design as it was.
+#[test]
+fn emboss_past_the_side_edge_of_a_partial_cylinder_wall_says_so() {
+    let d_bar = |x0: f64, x1: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "D"}));
+        run(&mut s, "sketch.line", json!({"points": [[20, 5], [0, 5], [0, -5], [20, -5]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [20, -5], "end": [20, 5], "through": [22, 0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "D", "distance": "20"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [22, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Mark"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x0, 5], "p1": [x1, 15]}));
+        run(&mut s, "sketch.finish", json!({}));
+        s
+    };
+    let deboss = json!({"sketch": "Mark", "face": [22, 0, 10], "mode": "deboss", "depth": "1"});
+    for half in [4.0, 5.5] {
+        let mut s = d_bar(-half, half);
+        let before = volume(&mut s);
+        run(&mut s, "solid.emboss", deboss.clone());
+        assert!(volume(&mut s) < before, "{half}");
+    }
+    for (x0, x1, fix) in [(-5.6, 5.6, "make the profile narrower"), (-6.0, 6.0, "make the profile narrower"), (2.0, 10.0, "move the profile round")] {
+        let mut s = d_bar(x0, x1);
+        let saved = s.doc.to_json();
+        let before = volume(&mut s);
+        let e = s.execute("solid.emboss", &deboss).unwrap_err().to_string();
+        let wide = format!("it is {:.2} mm wide round the wall, and the wall 11.03 mm", x1 - x0);
+        assert!(e.contains("runs past a side edge") && e.contains(&wide) && e.contains(fix), "{x0}..{x1}: {e}");
+        assert!(!e.contains("seam or endcap"), "{x0}..{x1}: {e}");
+        assert_eq!(s.doc.to_json(), saved, "{x0}..{x1}");
+        assert_eq!(volume(&mut s), before, "{x0}..{x1}");
+    }
+}
+
 #[test]
 fn cylinder_small_chord_pick_is_saved_on_the_exact_surface() {
     let mut s = Session::default();

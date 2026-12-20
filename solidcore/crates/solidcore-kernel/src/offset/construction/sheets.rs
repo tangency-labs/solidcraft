@@ -1360,6 +1360,35 @@ pub fn seam_normals_within(s: &Nurb, along_u: bool, d: f64, tol: f64) -> Result<
     patches_meet(joint_pairs(&ps, along_u, last, 0)?, along_u, d, tol, &b)
 }
 
+/// Whether every interior joint of `s` at which its net is only `C0` in its parameter (a knot
+/// of multiplicity its degree) is proved tangent continuous closely enough that the offsets of
+/// its two sides by `d` meet within half of `tol` there ([`joint_meets`], the proof
+/// [`certified_offset`] gives such a joint): then the offset of `s` is one tangent continuous
+/// surface, and a net certified for it keeps that joint as its own `C0` knot, not a crease.
+/// `true` for a net with no such joint.
+///
+/// # Errors
+///
+/// Those of the Bezier decomposition and of the proof.
+pub fn c0_joints_meet(s: &Nurb, d: f64, tol: f64) -> Result<bool> {
+    if !d.is_finite() || !positive(tol) {
+        return Ok(false);
+    }
+    let b = Binomials::new();
+    let (p, q) = s.degrees();
+    let (_, u_mults) = breakpoints(s.u_knots(), p)?;
+    let (_, v_mults) = breakpoints(s.v_knots(), q)?;
+    let (_, _, ps) = patches(s)?;
+    for (mults, deg, along_u) in [(&u_mults, p, true), (&v_mults, q, false)] {
+        for (&m, at) in mults.iter().zip(1..) {
+            if m >= deg && !joint_meets(&ps, along_u, at, d, tol, &b)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// Whether the boundary edge `side` of `s` (and when `d != 0`, its offset `S + d N`
 /// along that boundary edge) is proved to lie on `q` and on `q`'s nappe within `tol`
 /// everywhere along the boundary edge, in exact 1D Bernstein arithmetic without samples.
@@ -2739,7 +2768,40 @@ fn include_patch_bound(worst: f64, whole: f64, quarters: impl FnOnce() -> f64) -
 /// in [`MAX_ROUNDS`] rounds or [`MAX_SPANS`] spans (a pole, or a fold the regularity
 /// test let through).
 pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<CertifiedOffset> {
-    offset_net(k, s, d, tol, Judge::Proved)
+    offset_net(k, s, d, tol, Judge::Proved, false)?.ok_or_else(|| invalid("an unbudgeted net"))
+}
+
+/// The most knots [`offset_net`] inserts in a direction of the base, at `tol`, before
+/// [`certified_offset_within`] and [`sampled_offset_within`] fit the net to their coarsest
+/// tolerance instead: eight for each of the base's spans there, and never fewer than
+/// [`RELAX_AFTER_MIN`]. A fit that needs more is one a tolerance far finer than its surface
+/// asks for drives (an imported degree-12 loft's 1.2 mm offset fitted to a file's 1e-7 mm took
+/// 866 × 512 spans); every other fit is the one [`certified_offset`] makes.
+const RELAX_AFTER_PER_SPAN: usize = 8;
+/// The least [`RELAX_AFTER_PER_SPAN`] budget, in knots per direction.
+const RELAX_AFTER_MIN: usize = 256;
+
+/// [`certified_offset`] at `tol`, unless its net needs more knots than its budget
+/// ([`RELAX_AFTER_PER_SPAN`]): then fitted again from the start at `coarsest` (where that
+/// is coarser), whose bound the net states. `coarsest` no finer than `tol`.
+///
+/// # Errors
+///
+/// Those of [`certified_offset`].
+pub fn certified_offset_within(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    tol: f64,
+    coarsest: f64,
+) -> Result<CertifiedOffset> {
+    if coarsest > tol {
+        if let Some(made) = offset_net(k, s, d, tol, Judge::Proved, true)? {
+            return Ok(made);
+        }
+        return certified_offset(k, s, d, coarsest);
+    }
+    certified_offset(k, s, d, tol)
 }
 
 /// How [`offset_net`] judges each patch of a candidate net.
@@ -2772,10 +2834,190 @@ const SAMPLES: usize = 7;
 ///
 /// A cancel or an empty fuel tank; those of [`certified_offset`].
 pub fn sampled_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<(CertifiedOffset, bool)> {
-    match offset_net(k, s, d, tol, Judge::Sampled) {
+    sampled_offset_within(k, s, d, tol, tol)
+}
+
+/// Whether the offset of `s` by `d`, sampled to `tol` ([`sampled_offset`]'s net), needs more
+/// knots than its budget ([`RELAX_AFTER_PER_SPAN`]): a runaway fit, which an offset gives a
+/// coarser tolerance before it builds anything ([`certified_offset_within`]). `false` where the
+/// net cannot be made (the offset's own construction then says why).
+///
+/// # Errors
+///
+/// A cancel or an empty fuel tank.
+pub fn offset_fit_runs_away(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<bool> {
+    match remembered_sampled_net(k, s, d, tol) {
+        Ok(made) => Ok(made.is_none()),
+        Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The most sampled nets [`SampledNetMemo`] keeps; it is emptied when full, so memory stays
+/// bounded (a net is a few hundred thousand numbers at most: the knot budget's).
+const MOST_SAMPLED_NETS: usize = 64;
+
+/// Not upstream (#33805): the budgeted sampled nets [`offset_fit_runs_away`] fitted, by the
+/// content of the base, the distance and the tolerance ([`sampled_net_key`]), `None` for one
+/// that ran past its budget. An offset detects a runaway fit on every spline face before it
+/// builds anything, and its build then samples the same net again ([`sampled_offset_within`]);
+/// this keeps the first. A hit is the net the fit computes, so clearing it changes no result,
+/// only speed. Off when [`Kernel::memoize_curve_caches`] is false.
+#[derive(Debug, Default)]
+pub struct SampledNetMemo {
+    entries: std::collections::HashMap<crate::geom::content::ContentId, Sampled>,
+    hits: u64,
+    misses: u64,
+}
+
+/// How many nets the kernel's [`SampledNetMemo`] holds, and its hits and misses so far.
+#[must_use]
+pub fn sampled_net_memo_stats(k: &Kernel) -> (usize, u64, u64) {
+    with_sampled_nets(k, |memo| (memo.entries.len(), memo.hits, memo.misses))
+}
+
+/// What [`SampledNetMemo`] keeps of one budgeted sampled fit.
+#[derive(Debug, Clone)]
+enum Sampled {
+    /// The net, within its budget.
+    Net(CertifiedOffset),
+    /// The fit ran past its budget.
+    RanAway,
+}
+
+impl Sampled {
+    fn of(made: Option<CertifiedOffset>) -> Self {
+        made.map_or(Self::RanAway, Self::Net)
+    }
+
+    fn net(self) -> Option<CertifiedOffset> {
+        match self {
+            Self::Net(made) => Some(made),
+            Self::RanAway => None,
+        }
+    }
+}
+
+/// The remembered fit for `key`, counted as a hit or a miss.
+fn remembered(k: &Kernel, key: crate::geom::content::ContentId) -> Option<Sampled> {
+    with_sampled_nets(k, |memo| {
+        let found = memo.entries.get(&key).cloned();
+        if found.is_some() {
+            memo.hits += 1;
+        } else {
+            memo.misses += 1;
+        }
+        found
+    })
+}
+
+/// `f` on the kernel's [`SampledNetMemo`], made empty where the kernel holds none yet (or a
+/// memo of another kind, which it replaces: either is only speed).
+fn with_sampled_nets<R>(k: &Kernel, f: impl FnOnce(&mut SampledNetMemo) -> R) -> R {
+    let mut slot = k
+        .caches
+        .layer_memo
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !slot.as_ref().is_some_and(|m| m.is::<SampledNetMemo>()) {
+        *slot = Some(Box::new(SampledNetMemo::default()));
+    }
+    let mut fresh = SampledNetMemo::default();
+    let memo = slot
+        .as_mut()
+        .and_then(|m| m.downcast_mut::<SampledNetMemo>())
+        .unwrap_or(&mut fresh);
+    f(memo)
+}
+
+/// The digest of everything a sampled offset net reads: the base's degrees, knots and control
+/// points, the distance and the tolerance. The kernel's settings are not in it: the sampled fit
+/// reads none of them (only its stop and its workers), so a shell's executive, whose kernel
+/// context differs from the detection's, finds the net the detection fitted. `None` when the
+/// kernel keeps no memos ([`Kernel::memoize_curve_caches`]).
+fn sampled_net_key(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    tol: f64,
+) -> Option<crate::geom::content::ContentId> {
+    use crate::geom::content::{Content, Digest};
+    if !k.memoize_curve_caches {
+        return None;
+    }
+    let mut g = Digest::new();
+    g.tag(0x5A4E_7E75);
+    let (p, q) = s.degrees();
+    g.usize(p);
+    g.usize(q);
+    g.f64s(s.u_knots());
+    g.f64s(s.v_knots());
+    let rows = s.cpts();
+    g.usize(rows.len());
+    for row in &rows {
+        row.as_slice().content(&mut g)?;
+    }
+    g.f64(d);
+    g.f64(tol);
+    Some(g.finish())
+}
+
+/// [`offset_net`] sampled at `tol` with its knot budget, remembered ([`SampledNetMemo`]).
+fn remembered_sampled_net(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    tol: f64,
+) -> Result<Option<CertifiedOffset>> {
+    let key = sampled_net_key(k, s, d, tol);
+    if let Some(hit) = key.and_then(|key| remembered(k, key)) {
+        return Ok(hit.net());
+    }
+    let made = offset_net(k, s, d, tol, Judge::Sampled, true)?;
+    if let Some(key) = key {
+        let kept = Sampled::of(made.clone());
+        with_sampled_nets(k, |memo| {
+            if memo.entries.len() >= MOST_SAMPLED_NETS {
+                memo.entries.clear();
+            }
+            memo.entries.insert(key, kept);
+        });
+    }
+    Ok(made)
+}
+
+/// [`sampled_offset`] at `tol`, fitted again at `coarsest` where its net needs more knots
+/// than its budget, as [`certified_offset_within`].
+///
+/// # Errors
+///
+/// Those of [`sampled_offset`].
+pub fn sampled_offset_within(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    tol: f64,
+    coarsest: f64,
+) -> Result<(CertifiedOffset, bool)> {
+    let budgeted = coarsest > tol;
+    // the net the runaway detection sampled at `tol` before the operation built anything
+    // ([`offset_fit_runs_away`]), taken again instead of fitted twice: a budgeted fit that
+    // stays in its budget is the unbudgeted one, bit for bit
+    let first = match sampled_net_key(k, s, d, tol).and_then(|key| remembered(k, key)) {
+        Some(Sampled::Net(made)) => Ok(Some(made)),
+        Some(Sampled::RanAway) if budgeted => Ok(None),
+        _ => offset_net(k, s, d, tol, Judge::Sampled, budgeted),
+    };
+    let sampled = match first {
+        Ok(Some(made)) => Ok(made),
+        Ok(None) => offset_net(k, s, d, coarsest, Judge::Sampled, false)
+            .and_then(|made| made.ok_or_else(|| invalid("an unbudgeted net"))),
+        Err(e) => Err(e),
+    };
+    match sampled {
         Ok(made) => Ok((made, true)),
         Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
-        Err(_) => Ok((certified_offset(k, s, d, tol)?, false)),
+        Err(_) => Ok((certified_offset_within(k, s, d, tol, coarsest)?, false)),
     }
 }
 
@@ -2898,7 +3140,14 @@ type Judged = (f64, [Option<f64>; 2], Option<PatchProof>);
 
 /// [`certified_offset`] and [`sampled_offset`]: the net refined until every patch is within
 /// `tol`, judged as `judge` says.
-fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<CertifiedOffset> {
+fn offset_net(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    tol: f64,
+    judge: Judge,
+    budgeted: bool,
+) -> Result<Option<CertifiedOffset>> {
     if !positive(d.abs()) || !positive(tol) {
         return Err(invalid("a zero offset distance or tolerance"));
     }
@@ -2937,8 +3186,20 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
     }
     let mut extra_u: Vec<f64> = Vec::new();
     let mut extra_v: Vec<f64> = Vec::new();
+    // the knots each direction may take before a budgeted fit gives up at `tol`
+    let allowed = |breaks: &[f64]| {
+        breaks
+            .len()
+            .saturating_sub(1)
+            .saturating_mul(RELAX_AFTER_PER_SPAN)
+            .max(RELAX_AFTER_MIN)
+    };
+    let (allowed_u, allowed_v) = (allowed(&sub), allowed(&svb));
     for _round in 0..MAX_ROUNDS {
         k.check_cancelled(OP)?;
+        if budgeted && (extra_u.len() > allowed_u || extra_v.len() > allowed_v) {
+            return Ok(None);
+        }
         let ku = offset_knots(&sub, &sub_mults, &smooth_u, p, &extra_u)?;
         let kv = offset_knots(&svb, &svb_mults, &smooth_v, q, &extra_v)?;
         let gu = greville(&ku);
@@ -3035,11 +3296,11 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                 Judge::Proved => record_bound(&ub, &vb, &ps, &gub, &gvb, &gp, &proofs, d, &b),
                 Judge::Sampled => None,
             };
-            return Ok(CertifiedOffset {
+            return Ok(Some(CertifiedOffset {
                 surface: g,
                 bound: worst,
                 record_bound,
-            });
+            }));
         }
         for (extra, mut add) in [(&mut extra_u, split_u), (&mut extra_v, split_v)] {
             add.sort_by(f64::total_cmp);
