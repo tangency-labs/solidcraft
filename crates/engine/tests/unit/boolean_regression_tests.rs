@@ -2119,6 +2119,108 @@ fn faces_in_different_planes_extrude_each_from_the_picked_body() {
     assert_eq!(s.undo.len(), before + 1);
 }
 
+/// The two prisms share an edge, not the 10 x 20 x 10 corner (#3703).
+#[test]
+fn noncoplanar_face_extrude_keeps_the_preview_notch_on_reopen() {
+    for reverse in [false, true] {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length":25,"width":20,"height":35,"body_name":"Body1"})).unwrap();
+        let mut faces = vec![json!([8.547041440060411, 9.98612130452915, 35.0]), json!([25.0, 12.066325489179121, 19.212576173961054])];
+        if reverse {
+            faces.reverse();
+        }
+        let undo = s.undo.len();
+        s.execute("solid.extrude", &json!({"faces":faces,"face_body":"Body1","distance":"10 mm","direction":"positive","operation":"join"})).unwrap();
+        assert_eq!(s.undo.len(), undo + 1);
+        let check = |session: &Session| {
+            let state = session.model.state();
+            assert_eq!(state.bodies.len(), 1);
+            let body = state.body("Body1").unwrap();
+            let actual = solidcraft_kernel::measure(&body.body).unwrap().volume;
+            // 25*20*35 + 25*20*10 + 10*20*35 = 29,500 mm³ exactly.
+            assert!((actual - 29_500.0).abs() < 1e-6, "{actual}");
+            assert!(body.body.validity().is_empty());
+            let mesh = body.mesh();
+            assert!(!mesh.contains(cad_values::Vec3::new(30.0, 10.0, 40.0)));
+            assert!(mesh.contains(cad_values::Vec3::new(20.0, 10.0, 40.0)));
+            assert!(mesh.contains(cad_values::Vec3::new(30.0, 10.0, 30.0)));
+        };
+        check(&s);
+        let document = serde_json::from_value(serde_json::to_value(s.doc.as_ref()).unwrap()).unwrap();
+        let mut reopened = crate::unit::session_with_doc(std::sync::Arc::new(document));
+        reopened.refresh();
+        check(&reopened);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.redo", &json!({})).unwrap();
+        check(&s);
+    }
+}
+
+#[test]
+fn noncoplanar_face_extrude_review_edit_and_scope() {
+    use solidcraft_doc::{FeatureKind, Operation};
+    let base = || {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length":25,"width":20,"height":35,"body_name":"A"})).unwrap();
+        s
+    };
+    let params = json!({"faces":[[10,10,35],[25,10,15]],"face_body":"A","distance":10,"operation":"join"});
+    let volume = |s: &Session, name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().volume;
+    let mut s = base();
+    s.execute("solid.extrude", &params).unwrap();
+    let members: Vec<_> = s.doc.features.iter().filter_map(|f| matches!(f.kind, FeatureKind::Extrude { .. }).then_some(f.id)).collect();
+    assert_eq!(members.len(), 2);
+    s.execute("timeline.edit", &json!({"feature":members[0],"set":{"extent.distance":"15 mm"}})).unwrap();
+    // The top adds 25*20*5 to the original 29,500 mm³.
+    assert!((volume(&s, "A") - 32_000.).abs() < 1e-6);
+    for id in members {
+        assert!(matches!(s.doc.feature(id).unwrap().kind, FeatureKind::Extrude { operation: Operation::Join, .. }));
+    }
+    assert!(!s.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Combine { .. })));
+    for scope in ["participants", "all_bodies_touched", "targets"] {
+        let mut s = base();
+        let distant = scope == "targets";
+        s.execute("solid.box", &json!({"corner":if distant {[100,0,40]} else {[0,0,40]},"length":40,"width":20,"height":5,"body_name":"B"})).unwrap();
+        let mut p = params.clone();
+        p[scope] = match scope {
+            "participants" => json!(["B"]),
+            "targets" => json!(["A", "B"]),
+            _ => json!(true),
+        };
+        s.execute("solid.extrude", &p).unwrap();
+        if scope == "participants" {
+            assert!((volume(&s, "A") - 17_500.).abs() < 1e-6, "source A must not participate");
+            // B (z 40..45) meets only the top prism (z 35..45); the right prism (x 25..35, z 0..35)
+            // touches the top one along an edge alone, so it stays a body of its own.
+            // B + top - B/top overlap: 40*20*5 + 25*20*10 - 25*20*5 = 6,500 mm³, and the right
+            // prism 10*20*35 = 7,000 mm³: 13,500 mm³ between them.
+            let bodies: Vec<_> =
+                s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).map(|m| m.volume).ok())).collect();
+            assert!((volume(&s, "B") - 6_500.).abs() < 1e-6, "B {} bodies {bodies:?}", volume(&s, "B"));
+            let others: Vec<f64> = bodies.iter().filter(|(n, _)| n != "A" && n != "B").filter_map(|(_, v)| *v).collect();
+            assert_eq!(others.len(), 1, "{bodies:?}");
+            assert!((others.iter().sum::<f64>() - 7_000.).abs() < 1e-6, "{bodies:?}");
+        } else if distant {
+            // B is 40*20*5, and neither extrusion can reach x=100.
+            assert!((volume(&s, "B") - 4_000.).abs() < 1e-6);
+            assert!((volume(&s, "A") - 29_500.).abs() < 1e-6);
+        } else {
+            assert!(s.model.state().body("B").is_none(), "All must absorb the reached B");
+        }
+    }
+    let mut s = base();
+    let mut p = params;
+    p["to"] = json!([40, 10, 50]);
+    p["to_body_apart"] = json!(true);
+    s.execute("solid.extrude", &p).unwrap();
+    // `to_body_apart` controls the destination body, not the source Join target A.
+    // The free point gives 15 mm above z=35 and 15 mm beyond x=25.
+    // Original + top + right = 25*20*35 + 25*20*15 + 15*20*35 = 35,500 mm³.
+    assert!((volume(&s, "A") - 35_500.).abs() < 1e-6);
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!(s.model.state().body("A").unwrap().body.validity().is_empty());
+}
+
 #[test]
 fn imported_rotated_face_extrusions_preserve_other_operations_and_bodies() {
     use cad_values::Vec3;
