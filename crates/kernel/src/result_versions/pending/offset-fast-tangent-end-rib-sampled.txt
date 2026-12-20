@@ -1,0 +1,1 @@
+offset: with Certify geometry off, the rib at a fillet's tangent end is sampled (its spans' midpoints and quarter points) instead of certified, as the fast blends sample their spans; a rib that does not build that way is built certified; the Move/Offset Faces reblend put-back shares it
