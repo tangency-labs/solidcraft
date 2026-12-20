@@ -4173,6 +4173,26 @@ fn section_analysis() {
     assert!(Arc::ptr_eq(&doc, &s.doc) && !s.is_dirty());
 }
 
+/// A section plane given as `{origin, normal}` whose numbers the engine cannot read says which of
+/// the two it is and the limit, and calls a normal "non-zero" only when it is all zeros.
+#[test]
+fn section_analysis_names_the_origin_or_normal_it_cannot_read() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    let refused = |s: &mut Session, plane: Value| s.execute("inspect.section", &json!({ "plane": plane })).unwrap_err().to_string();
+    for origin in [json!([1e12, 0, 0]), json!([0, 0]), json!("x")] {
+        let why = refused(&mut s, json!({"origin": origin, "normal": [0, 0, 1]}));
+        assert!(why.contains("`origin`") && why.contains("1e9"), "origin {origin}: {why}");
+    }
+    for normal in [json!([1e12, 0, 0]), json!([0, 1]), json!("z")] {
+        let why = refused(&mut s, json!({"origin": [0, 0, 0], "normal": normal}));
+        assert!(why.contains("`normal`") && why.contains("1e9") && !why.contains("non-zero"), "normal {normal}: {why}");
+    }
+    let why = refused(&mut s, json!({"origin": [0, 0, 0], "normal": [0, 0, 0]}));
+    assert!(why.contains("non-zero"), "{why}");
+    assert!(s.section.is_empty(), "a refused plane leaves no section: {:?}", s.section);
+}
+
 /// A section's distance is positive into the part: from a face's outward plane a positive
 /// offset cuts more of the part away, a negative one moves the cut out of it, and Flip keeps the
 /// plane where it is, hiding the other side.
