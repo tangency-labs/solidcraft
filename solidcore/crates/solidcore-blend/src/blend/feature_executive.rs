@@ -489,6 +489,22 @@ pub struct Feature {
 }
 
 impl Feature {
+    fn refuse_projection(&mut self, error: SolidError) {
+        self.feat_rebuilt = false;
+        if self.use_b_patch_for_f {
+            self.base_rebuilt = false;
+        }
+        if !self.base_rebuilt {
+            self.trimmed_crossing_base_patches = false;
+            // A join is a retry. The first failure can be on any loop.
+            if self.loops.iter().all(|l| l.cause.is_none()) {
+                if let Some(first) = self.loops.first_mut() {
+                    first.cause = Some(error);
+                }
+            }
+        }
+    }
+
     /// `SetBaseExtDist(double)`: every loop's base extension distance.
     pub fn set_base_ext_dist(&mut self, ext_distance: f64) {
         for l in &mut self.loops {
@@ -1149,9 +1165,8 @@ fn keep_unported(r: Result<()>) -> Result<()> {
     }
 }
 
-/// A projection refusal can leave the Boolean operands partly edited. Stop
-/// the merge before using either body. A discarded local patch can still go
-/// through the usual kept-feature path; a join has consumed shared patches.
+/// A projection refusal can leave the Boolean operands partly edited.
+/// Propagate it so the caller can discard the affected reconstruction.
 fn check_patch_status(status: Result<()>) -> Result<()> {
     match status {
         Err(e) if refused_projection(&e) => Err(e),
@@ -1410,17 +1425,7 @@ fn build_patches(
     let crossing = feature.base_rebuilt && closed_patches_cross(k, &feature.loops, patches)?;
     match finish_patches(k, base, feature, patches, crossing) {
         Err(e) if refused_projection(&e) => {
-            feature.feat_rebuilt = false;
-            if feature.use_b_patch_for_f {
-                feature.base_rebuilt = false;
-            }
-            if !feature.base_rebuilt {
-                feature.trimmed_crossing_base_patches = false;
-                if let Some(l) = feature.loops.first_mut() {
-                    // Preserve the cause of an earlier loop limit.
-                    l.cause.get_or_insert(e);
-                }
-            }
+            feature.refuse_projection(e);
             Ok(())
         }
         Err(e) if crossing => {
@@ -2265,18 +2270,16 @@ fn join_patches(
     let mut faces: Vec<FaceId> = Vec::new();
     let mut patch = new_brep(k)?;
 
-    // A feature join can borrow the base's patches. While any slot may
-    // be empty, no error exit may let the base apply a partial set.
+    // A feature join can imprint the base's patches in place. Returning
+    // every slot is necessary but a failed merge can leave its sheet partial.
     let base_rebuilt = feature.base_rebuilt;
     if !base_loops && feature.use_b_patch_for_f {
         feature.base_rebuilt = false;
     }
-    for l in &mut feature.loops {
+    for l in &feature.loops {
         let tid = if base_loops {
-            l.use_b_patch = false;
             l.base_patch
         } else {
-            l.use_f_patch = false;
             l.feat_patch
         }
         .ok_or_else(|| defect(PATCH_GONE))?;
@@ -2285,9 +2288,9 @@ fn join_patches(
 
         // Merge the invalid patches together
         let (merged, this, stat) = piecewise_merge(k, patch, this, tol)?;
+        put_patch(patches, tid, this)?;
         stat?;
         patch = merged;
-        put_patch(patches, tid, this)?;
         // Save edges
         let edges = if base_loops {
             &l.base_edges
@@ -2330,6 +2333,14 @@ fn join_patches(
         }
     }
     if stat.is_ok() {
+        // Keep the original open loop until its replacement validates.
+        for l in &mut feature.loops {
+            if base_loops {
+                l.use_b_patch = false;
+            } else {
+                l.use_f_patch = false;
+            }
+        }
         let pid = add_patch(patches, patch);
         let first = feature
             .loops
@@ -3230,7 +3241,7 @@ fn piecewise_merge(k: &mut Kernel, a: Brep, b: Brep, tol: f64) -> Result<(Brep, 
     )?;
     let merged = model.piecewise_merge(merge, false, true);
     #[cfg(test)]
-    let merged = tests::REFUSE_PATCH.take().map_or(merged, Err);
+    let merged = tests::patch_refusal().map_or(merged, Err);
     model.delete_merge(merge);
     let stat = match merged {
         Ok(id) if id == PrimitiveModel::MAIN => Ok(()),
@@ -3282,7 +3293,70 @@ mod tests {
     use crate::primitive::api_primitives::{create_box, create_cylinder};
 
     thread_local! {
-        pub(super) static REFUSE_PATCH: std::cell::Cell<Option<SolidError>> = const { std::cell::Cell::new(None) };
+        static REFUSE_PATCH: std::cell::Cell<Option<(usize, SolidError)>> = const { std::cell::Cell::new(None) };
+    }
+
+    pub(super) fn patch_refusal() -> Option<SolidError> {
+        let (skip, error) = REFUSE_PATCH.take()?;
+        if skip == 0 {
+            return Some(error);
+        }
+        REFUSE_PATCH.set(Some((skip - 1, error)));
+        None
+    }
+
+    #[test]
+    fn a_failed_join_returns_the_sheet_and_keeps_the_original_loop_error() {
+        use crate::error::intersect::IntersectFailure::{NotSetUp, UvPolygonNotInDomain};
+        for (target, skip) in [(Side::Base, 0), (Side::Base, 1), (Side::Feature, 1)] {
+            let mut k = Kernel::default();
+            let mut base = Brep::new();
+            let mut patches = Vec::new();
+            let mut feature = Feature {
+                base_rebuilt: target == Side::Feature,
+                use_b_patch_for_f: target == Side::Feature,
+                ..Feature::default()
+            };
+            for x in [0., 2.] {
+                let sheet = create_box(&mut k, Point3::new(x, 0., 0.), 1., 1., 1.).unwrap();
+                let id = add_patch(&mut patches, sheet);
+                let mut l = FeatureLoop::new(
+                    Vec::new(),
+                    RebuildBrepType::ExtendSurface,
+                    RebuildBrepType::FromOtherBrep,
+                );
+                l.base_patch = Some(id);
+                l.feat_patch = Some(id);
+                feature.loops.push(l);
+            }
+            if target == Side::Base {
+                feature.loops[1].use_b_patch = false;
+                feature.loops[1].cause = Some(SolidError::intersect(OP, NotSetUp));
+            }
+            REFUSE_PATCH.set(Some((
+                skip,
+                SolidError::intersect(OP, UvPolygonNotInDomain),
+            )));
+            let error = join_patches(&mut k, &mut base, &mut feature, &mut patches, target, false)
+                .unwrap_err();
+            assert!(refused_projection(&error));
+            assert!(patches.iter().all(Option::is_some));
+            assert!(REFUSE_PATCH.take().is_none());
+            if target == Side::Feature {
+                assert!(!feature.base_rebuilt);
+            }
+            feature.refuse_projection(error);
+            if target == Side::Base {
+                assert!(feature.loops[0].cause.is_none());
+            }
+            let expected = if target == Side::Base {
+                NotSetUp
+            } else {
+                UvPolygonNotInDomain
+            };
+            let cause = open_loop(&feature).unwrap().cause.as_ref().unwrap();
+            assert_eq!(cause.intersect_failure(), Some(&expected));
+        }
     }
 
     #[test]
@@ -3321,7 +3395,7 @@ mod tests {
             .unwrap();
         }
         // Fail one loop after the merge has edited its operands.
-        REFUSE_PATCH.set(Some(SolidError::intersect(OP, UvPolygonNotInDomain)));
+        REFUSE_PATCH.set(Some((0, SolidError::intersect(OP, UvPolygonNotInDomain))));
         let kept = ex.do_defeature(&mut k).unwrap();
         assert_eq!(kept.len(), 1);
         assert_eq!(kept[0].feature, 0);
