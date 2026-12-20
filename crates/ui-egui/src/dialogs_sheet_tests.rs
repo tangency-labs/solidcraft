@@ -4167,7 +4167,9 @@ fn a_saved_notch_relief_survives_editing_the_flange() {
     assert_eq!(edge.stretches[0].relief.0, 0);
     edge.finish(false);
     assert_eq!(edge.list[0].relief, Some((1, "2 mm".into(), "1 mm".into())));
-    // Choosing a cut replaces it.
+    // Choosing a cut replaces it at a junction. Add a following stretch so the cut is not
+    // requested at the edge's end, where the dialog deliberately clears cuts.
+    add_segment(&mut edge.list);
     edge.stretches = edge.list.iter().enumerate().map(|(i, row)| StretchFields::new(i, row, false)).collect();
     edge.stretches[0].relief.0 = 2;
     edge.finish(false);
