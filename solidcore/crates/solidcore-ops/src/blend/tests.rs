@@ -1003,6 +1003,43 @@ fn a_selection_cannot_return_with_a_swapped_back_brep() {
     assert!((plate.volume(1e-8).unwrap() - 7200.0).abs() < 1e-8);
 }
 
+/// Keep the hook local to this test's thread and check the last report
+/// even if a private call also failed while building an alternative.
+fn check_stale_report<T>(call: &'static str, edit: impl FnOnce() -> Result<T>) -> Result<T> {
+    use std::sync::{Arc, Mutex};
+    let _turn = crate::session::tests::HOOKED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let reports = Arc::new(Mutex::new(Vec::new()));
+    let seen = reports.clone();
+    let thread = std::thread::current().id();
+    let wanted = Error::ChangedMeanwhile.failure_code(call);
+    crate::session::failure_back((Some(wanted), Some("previous".to_owned())));
+    crate::session::set_failure_hook(Some(Arc::new(move |f| {
+        if std::thread::current().id() == thread {
+            let taken = crate::session::take_failure_code();
+            let _ = crate::session::take_failure_detail();
+            seen.lock().unwrap().push((
+                f.code,
+                taken == Some(f.code)
+                    && !f.inputs.is_empty()
+                    && f.inputs.iter().all(|(_, data)| data.is_err()),
+            ));
+        }
+    })));
+    let result = edit();
+    crate::session::set_failure_hook(None);
+    let reports = reports.lock().unwrap();
+    assert_eq!(reports.last(), Some(&(wanted, true)), "{reports:?}");
+    assert_eq!(
+        reports.iter().filter(|(code, _)| *code == wanted).count(),
+        1,
+        "{reports:?}"
+    );
+    assert_eq!(crate::session::failed_so_far(), (Some(wanted), None));
+    result
+}
+
 #[test]
 fn a_refused_chamfer_does_not_retry_the_picks_on_a_moved_slot() {
     crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
@@ -1020,24 +1057,30 @@ fn a_refused_chamfer_does_not_retry_the_picks_on_a_moved_slot() {
                 TURNS_EDIT.with(|e| e.set(Some((at, moved))));
             }
             // The chamfer is larger than the slot, so a turn refuses on the copy.
-            let result = if sides {
-                chamfer_sides_facing(
-                    &slot,
-                    &edges,
-                    100.0,
-                    ChamferSecond::Distance(100.0),
-                    [0.0, 0.0, 1.0],
-                )
-            } else {
-                blend(
-                    &slot,
-                    Blend::Chamfer,
-                    &edges,
-                    &[100.0],
-                    &[],
-                    Corners::Filled,
-                )
-                .map(|_| ())
+            let ask = || {
+                if sides {
+                    chamfer_sides_facing(
+                        &slot,
+                        &edges,
+                        100.0,
+                        ChamferSecond::Distance(100.0),
+                        [0.0, 0.0, 1.0],
+                    )
+                } else {
+                    blend(
+                        &slot,
+                        Blend::Chamfer,
+                        &edges,
+                        &[100.0],
+                        &[],
+                        Corners::Filled,
+                    )
+                    .map(|_| ())
+                }
+            };
+            let result = match at {
+                Some(_) => check_stale_report(if sides { "chamfer_sides" } else { "blend" }, ask),
+                None => ask(),
             };
             assert!(
                 TURNS_EDIT.with(std::cell::Cell::take).is_none(),
@@ -1093,13 +1136,9 @@ fn the_fit_belongs_to_the_plate_that_refused_the_round() {
             matches!(ask(),Err(Error::TooLarge{size,builds:true,..}) if (size-2.999).abs()<1e-9)
         );
         TURNS_EDIT.with(|e| e.set(Some((step, moved))));
-        let got = ask();
+        let got = check_stale_report("blend", ask);
         assert!(TURNS_EDIT.with(std::cell::Cell::take).is_none());
         assert!(matches!(got, Err(Error::ChangedMeanwhile)), "{got:?}");
-        assert_eq!(
-            crate::session::failed_so_far(),
-            (Some(Error::ChangedMeanwhile.failure_code("blend")), None)
-        );
     }
 }
 

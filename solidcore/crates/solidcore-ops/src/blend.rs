@@ -3113,17 +3113,17 @@ fn blend_impl(
     corners: Corners,
     options: BlendOptions,
 ) -> Result<Blended> {
-    let prior = crate::session::failed_so_far();
     let mut op = crate::attempts::begin("ops.blend");
     if crate::attempts::enabled() {
         attempt_features::note_blend_features(
             &mut op, body, order, kind, edges, sizes, edge_turns, setbacks, corners,
         );
     }
-    let made = blend_impl_tried(
-        body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
-    );
-    report_blend_result("blend", &made, prior);
+    let made = crate::session::edit_with_probes("blend", || {
+        blend_impl_tried(
+            body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
+        )
+    });
     op.end(&made);
     made
 }
@@ -8404,12 +8404,9 @@ fn chamfer_sides_impl(
         )
     };
     match in_turn {
-        InTurn::No => {
-            let prior = crate::session::failed_so_far();
-            let result = held_or_one_offset(body, &mut selected, once);
-            report_blend_result("chamfer_sides", &result, prior);
-            result
-        }
+        InTurn::No => crate::session::edit_with_probes("chamfer_sides", || {
+            held_or_one_offset(body, &mut selected, once)
+        }),
         InTurn::Yes => once(&mut selected),
     }
 }
@@ -8481,18 +8478,6 @@ fn retry_offset<T>(
     crate::body::expecting_unchanged(body, edits, || {
         with_open_chains_one_offset(|| attempt(selected))
     })
-}
-
-/// The failure record belongs to the public operation. A cancelled
-/// operation must not leave the refusal from an intermediate attempt.
-fn report_blend_result<T>(call: &'static str, result: &Result<T>, prior: crate::session::Failed) {
-    match result {
-        Err(Error::ChangedMeanwhile) => {
-            crate::session::failure_back((Some(Error::ChangedMeanwhile.failure_code(call)), None));
-        }
-        Err(Error::Cancelled) => crate::session::failure_back(prior),
-        _ => {}
-    }
 }
 
 /// [`chamfer_sides_impl`]'s one attempt.

@@ -243,6 +243,7 @@ fn current_fixes() -> UpstreamFixes {
 
 /// Installs the failure callback (`None` removes it). It runs with no lock held; a call to ops
 /// from it is refused with [`Error::Reentered`], and a panic in it is caught and dropped.
+/// Taking a code or detail inside the callback leaves it available to the caller.
 pub fn set_failure_hook(hook: Option<Hook>) {
     *HOOK.lock().unwrap_or_else(PoisonError::into_inner) = hook;
 }
@@ -1135,19 +1136,63 @@ fn run_with<T: Answer>(
     drop(depth);
     give_back(k);
     if let Some((hook, why, code, inputs)) = report {
-        IN_HOOK.with(|h| h.set(true));
-        // A panicking callback loses nothing of the call's result.
-        let _ = catch_unwind(AssertUnwindSafe(|| {
-            hook(&Failure {
+        notify_failure(
+            &hook,
+            &Failure {
                 call,
                 why: &why,
                 code,
                 inputs,
-            });
-        }));
-        IN_HOOK.with(|h| h.set(false));
+            },
+        );
     }
     r
+}
+
+fn notify_failure(hook: &Hook, report: &Failure<'_>) {
+    let kept = failed_so_far();
+    IN_HOOK.with(|h| h.set(true));
+    // A panicking callback loses nothing of the call's result.
+    let _ = catch_unwind(AssertUnwindSafe(|| hook(report)));
+    IN_HOOK.with(|h| h.set(false));
+    failure_back(kept);
+}
+
+/// A public edit may use several kernel calls. A final check after a
+/// private probe can reject the edit outside `run_with`. Report that
+/// rejection once under the public call's name, without reading the
+/// next editor's body. A cancellation discards intermediate refusals.
+/// Set aside earlier failures so a repeated rejection gets its callback.
+pub(crate) fn edit_with_probes<T>(
+    call: &'static str,
+    edit: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let prior = (take_failure_code(), take_failure_detail());
+    let result = edit();
+    if matches!(result, Err(Error::ChangedMeanwhile)) {
+        let code = Error::ChangedMeanwhile.failure_code(call);
+        let reported = CODE.with(|c| c.replace(Some(code)) == Some(code));
+        let _ = take_failure_detail();
+        if !reported && !in_call() && !IN_HOOK.with(Cell::get) {
+            // Use the hook installed at the start of this final report.
+            let hook = HOOK.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let Some(hook) = hook {
+                let why = Error::ChangedMeanwhile.to_string();
+                notify_failure(
+                    &hook,
+                    &Failure {
+                        call,
+                        code,
+                        why: &why,
+                        inputs: vec![("brep", Err(why.clone()))],
+                    },
+                );
+            }
+        }
+    } else if matches!(result, Err(Error::Cancelled)) || CODE.with(|c| c.get().is_none()) {
+        failure_back(prior);
+    }
+    result
 }
 
 /// The failed call's inputs as `.smb` bytes, each from a consistent body: one a panic left
