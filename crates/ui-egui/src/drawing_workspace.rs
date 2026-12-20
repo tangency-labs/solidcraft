@@ -3921,6 +3921,72 @@ mod tests {
         assert_eq!(edges(&h), Some(TangentEdges::Hide));
     }
 
+    /// A drawing in `units` with one length dimension of `tolerance`, its options panel open: its id.
+    fn toleranced_dimension_open(h: &mut Harness, units: &str, tolerance: serde_json::Value) -> u64 {
+        use serde_json::json;
+        use solidcraft_engine::doc::ids;
+        h.call("ui.resize", json!({"width": 1280, "height": 1600}));
+        drawing_with_a_view(h).unwrap();
+        h.app.run("drawing.set", json!({"units": units})).unwrap();
+        let view = ids::encode(h.app.session.drawing("test").unwrap().views[0].id);
+        let kind = json!({"length": {"edge": [20, 0, 3]}});
+        h.app.run("drawing.dimension.add", json!({"view": view, "kind": kind, "tolerance": tolerance})).unwrap();
+        let id = h.app.session.drawing("test").unwrap().dimensions[0].id;
+        h.app.drawing_workspace.options = Some(Tool::Dimension(Some(id)));
+        h.frames(4);
+        id
+    }
+
+    /// Picking Basic on a dimension that has a tolerance clears the tolerance with it, in one undo
+    /// step, and that one undo brings both back.
+    #[test]
+    fn the_dimension_panels_basic_role_clears_the_tolerance_in_one_step() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::dimension::{DimensionRole, DimensionTolerance};
+        let mut h = Harness::new();
+        let id = toleranced_dimension_open(&mut h, "mm", json!({"plus": 0.1, "minus": 0.2}));
+        let now = |h: &Harness| {
+            let dimension = h.app.session.drawing("test").unwrap().dimension(id).unwrap();
+            (dimension.role, dimension.tolerance.clone())
+        };
+        let before = (DimensionRole::Normal, Some(DimensionTolerance::PlusMinus { plus: 0.1, minus: 0.2 }));
+        assert_eq!(now(&h), before);
+        let steps = h.app.session.undo.len();
+        h.step(&json!({"widget": "Normal", "near": "Role"})).unwrap();
+        h.frames(2);
+        h.step(&json!({"widget": "Basic"})).unwrap();
+        h.frames(2);
+        assert_eq!(now(&h), before, "nothing changes before OK");
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert_eq!(now(&h), (DimensionRole::Exact, None));
+        assert_eq!(h.app.session.undo.len(), steps + 1);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(now(&h), before);
+    }
+
+    /// The dimension panel shows and takes a tolerance in the drawing's units: 0.01 typed in an
+    /// inch drawing is kept as 0.254 mm, and the field left alone keeps its value.
+    #[test]
+    fn the_dimension_panel_takes_a_tolerance_in_an_inch_drawings_units() {
+        use serde_json::json;
+        use solidcraft_engine::doc::drawing::dimension::DimensionTolerance;
+        let mut h = Harness::new();
+        let id = toleranced_dimension_open(&mut h, "in", json!({"plus": 0.005, "minus": 0.002}));
+        let stored = |h: &Harness| match h.app.session.drawing("test").unwrap().dimension(id).unwrap().tolerance {
+            Some(DimensionTolerance::PlusMinus { plus, minus }) => (plus, minus),
+            ref other => panic!("not deviations: {other:?}"),
+        };
+        let close = |(plus, minus): (f64, f64), want: (f64, f64)| (plus - want.0).abs() < 1e-9 && (minus - want.1).abs() < 1e-9;
+        assert!(close(stored(&h), (0.127, 0.0508)), "{:?}", stored(&h));
+        h.step(&json!({"widget": "0.005", "near": "Plus"})).unwrap();
+        h.step(&json!({"key": "A", "cmd": true})).unwrap();
+        h.step(&json!({"text": "0.01"})).unwrap();
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        assert!(close(stored(&h), (0.254, 0.0508)), "{:?}", stored(&h));
+    }
+
     /// A template asked for as .json, or under a .scdwg drawing name, goes beside it as .scdwgt, and
     /// the status line says so.
     #[test]

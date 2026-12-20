@@ -365,8 +365,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              to edit an existing feature's field in the timeline, use execute/call_command with `timeline.edit` `{\"feature\": ..., \"set\": {...}}` after `timeline.inspect`) and re-evaluate the timeline. `value` is a number (mm) or an expression \
              (\"40 mm\", \"width * 2\", \"30 deg\"); `expression` is the same thing under the name the parameters.change command \
              uses. Give one of the two (both only when they agree). Returns the new value, the features recomputed (`recomputed`), the \
-             features whose earlier result for the same inputs was reused instead (`restored`, e.g. after setting a value back) and any \
-             features that now fail.",
+             features whose earlier result for the same inputs was reused instead (`restored`, e.g. after setting a value back), any \
+             features that now fail, and the features whose warning the change gave, changed or ended (`warnings`: [{feature, \
+             warning}], the warning now, null when it ended).",
             object(
                 json!({
                     "name": string("Parameter name"),
@@ -515,6 +516,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "render_setup": string("usd: the saved render setup whose image textures a .usdz package holds (default: none)"),
                     "purpose": {"type": "string", "enum": ["interchange", "distribution"], "description": "usd: what the file is for: interchange (exact shapes beside meshes, for CAD) or distribution (meshes only with the pictures shown on the model, for viewers and game engines); exact_brep and images override it (default interchange)"},
                     "exact_brep": {"type": "boolean", "description": "usd: write each body's exact shape beside its mesh (default: true for interchange, false for distribution)"},
+                    "tendons": {"anyOf": [{"type": "boolean"}, {"type": "array", "minItems": 1, "items": {"type": "string", "minLength": 1}}], "description": "mjcf: the cable routes written as spatial tendons through a site at each anchor: true for every route, or a list of route names (default: none)"},
                     "mimic": {"type": "boolean", "description": "urdf: write <mimic> for motion links (default false)"},
                     "name": string("sdf: the model's name (default: the folder's name)"),
                     "static": {"type": "boolean", "description": "sdf: scenery Gazebo never moves (default true; false with kinematics); false gives it the bodies' mass"},
@@ -2076,6 +2078,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "expand_linked",
                     "pose",
                     "kinematics",
+                    "tendons",
                 ],
             ),
         ),
@@ -2470,6 +2473,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "expand_linked",
                     "pose",
                     "kinematics",
+                    "tendons",
                 ],
             ),
         ),

@@ -1,0 +1,1 @@
+blend: principal curvatures read equal at an umbilic (h^2 - k at or below four ulps of the larger term is zero), not split by the square root of its rounding
