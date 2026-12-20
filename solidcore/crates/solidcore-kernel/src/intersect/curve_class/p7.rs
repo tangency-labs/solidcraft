@@ -5560,6 +5560,67 @@ mod tests {
         }
     }
 
+    /// A face on a cylinder keeps its seam side as the degree-one spline of the seam's UV
+    /// line (WR-722). Its control points share the sweep angle bit for bit, so it is the same
+    /// constant-angle line: `ruling_frame` gives it the line's exact meridian frame, on the
+    /// small far-from-origin cylinder whose sampled normals prove nothing (solidcraft#31833).
+    /// A spline that leaves the line by one ulp in the sweep angle is not that line.
+    #[test]
+    fn a_seam_trim_kept_as_a_degree_one_spline_gets_its_lines_meridian_frame() {
+        use crate::nurbs::b_spline_surface::p1::SurfParamType;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::surface::cone::Cone;
+
+        let k = Kernel::default();
+        let origin = Point3::new(99_985.0, -200_000.0, 50_000.0);
+        let x_axis = Vec3::new(1.0 / 3.0, 2.0 / 3.0, -2.0 / 3.0);
+        let y_axis = Vec3::new(2.0 / 3.0, 1.0 / 3.0, 2.0 / 3.0);
+        for swap in [false, true] {
+            let mut cyl = Cone::new_cylinder_bounded(
+                origin, x_axis, y_axis, 5.0, 0.0, 360.0, 30.0, swap, false, false,
+            );
+            cyl.make_nurb(&k).unwrap();
+            let surface = Surface::from(cyl);
+            let along = if swap {
+                SurfParamType::V
+            } else {
+                SurfParamType::U
+            };
+            let seam = surface.create_seam_curve(&k, along, true).unwrap().unwrap();
+            let uv = seam.uv_curve().clone();
+            let domain = seam.natural_interval();
+            let seam = Curve::from(seam);
+            let CurveKind::Line(uv_line) = uv.kind() else {
+                panic!("swap {swap}: the seam's UV curve is not a line");
+            };
+            let spline = uv_line.base_with_nurb().unwrap().into_owned();
+            assert_eq!(spline.degree().unwrap(), 1, "swap {swap}");
+            let of_line = ruling_frame(&k, &seam, &uv, &surface, domain).unwrap();
+            assert!(of_line.is_some(), "swap {swap}: no frame for the line");
+            let of_spline =
+                ruling_frame(&k, &seam, &Curve::from(spline.clone()), &surface, domain).unwrap();
+            assert_eq!(of_spline, of_line, "swap {swap}");
+
+            // one control point an ulp off the shared sweep angle: no longer that line
+            let net = spline.gw_nurb().unwrap();
+            let mut cpts = net.cpts().to_vec();
+            let moved = cpts.last_mut().unwrap();
+            let sweep = if swap { &mut moved.y } else { &mut moved.x };
+            *sweep = f64::from_bits((*sweep + 1.0).to_bits() + 1) - 1.0;
+            let off_line = Curve::from(BSplineCurve::from_nurb(
+                NurbCurve::new(cpts, 1, net.knots().to_vec()).unwrap(),
+                2,
+                false,
+            ));
+            assert!(
+                ruling_frame(&k, &seam, &off_line, &surface, domain)
+                    .unwrap()
+                    .is_none(),
+                "swap {swap}: a spline off the line is granted the relief"
+            );
+        }
+    }
+
     /// A full circle of radius `r` about `centre` in the plane through `centre` spanned by
     /// x and z, its seam (angle 0) at `centre + r x`: a torus's meridian.
     fn meridian(k: &Kernel, centre: Point3, r: f64, rz: f64) -> Curve {
