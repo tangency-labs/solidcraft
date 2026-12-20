@@ -578,7 +578,7 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
             if t.len() == 3
                 && t.chars().all(|c| c.is_ascii_digit())
                 && let Some(&(Tok::Num(before), ps, pe)) = out.last()
-                && let Some(prev) = s.get(ps..pe).filter(|p| (1..=3).contains(&p.len()) && p.chars().all(|c| c.is_ascii_digit()))
+                && let Some(prev) = s.get(ps..pe).filter(|p| (1..=3).contains(&p.chars().count()) && p.chars().all(|c| ascii_form(c).is_ascii_digit()))
                 && s.get(pe..at(st)).is_some_and(|gap| !gap.is_empty() && gap.chars().all(char::is_whitespace))
             {
                 return Err(DocError::Expr(format!(
@@ -2016,7 +2016,21 @@ mod tests {
     fn a_thousands_separator_is_refused_not_read_as_another_number() {
         // A space inside the digits is a product (`2 3` is 6), which reads 0 for `1 000` and 1000
         // for `2 500`; a point after a decimal comma multiplies by a fraction (`1,000.5` is 0.5).
-        for typed in ["1 000", "2 500", "12 345", "1 000 mm", "1\u{a0}000", "1\u{3000}000", "width + 1 000", "max(1 000, 5)"] {
+        // Full-width digits are the digits they look like, in either group: `２ 500` was read as a
+        // product (1000), `2 ５００` was refused.
+        for typed in [
+            "1 000",
+            "2 500",
+            "12 345",
+            "1 000 mm",
+            "1\u{a0}000",
+            "1\u{3000}000",
+            "width + 1 000",
+            "max(1 000, 5)",
+            "\u{ff12} 500",
+            "2 \u{ff15}\u{ff10}\u{ff10}",
+            "\u{ff11}\u{ff12} 345",
+        ] {
             let why = ev(typed, Kind::Unitless).unwrap_err().to_string();
             assert!(why.contains("multiplies") && why.contains("write the digits without a space"), "{typed}: {why}");
         }
