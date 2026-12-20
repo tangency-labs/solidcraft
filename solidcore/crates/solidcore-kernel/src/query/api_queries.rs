@@ -20,7 +20,7 @@
 //! | [`edge_plane_crossings`] | not upstream: where an edge, over its own interval, meets a plane |
 //! | [`edge_crossing_on_face`] | not upstream: where a curve meets an edge, solved on one of the edge's faces |
 //! | [`vertex_on_edge`] | not upstream: whether a vertex lies on an edge within the two's tolerances |
-//! | [`closest_to_members`], [`edge_curve_copy`] | not upstream: `ShapeCurveSolve`/`ShapePointSolve` minimum of a curve or point against faces and edges |
+//! | [`closest_to_members`], [`closest_to_points`], [`edge_curve_copy`] | not upstream: `ShapeCurveSolve`/`ShapePointSolve` minimum of a curve or points against faces and edges |
 //! | [`closest_between_faces`] | not upstream: selected-shape minimum on trimmed faces and their boundaries |
 //! | [`point_distance`], [`vertex_distance`], [`edge_face_gap_samples`], [`edgeuse_face_frame`] | not upstream: certified distances (the last on `SmCrvSrfGapFunction`'s samples) |
 //! | [`FacePointCandidates`] | not upstream: cached kernel face boxes for narrowing point queries |
@@ -1213,6 +1213,58 @@ pub fn closest_to_members(
             0,
         ),
     };
+    first_members_closest(k, &objects, &solutions, member, probe)
+}
+
+/// [`closest_to_members`] of each of `points` and `faces` (not upstream): the faces' shape and the
+/// search objects are made once for all the points, where a call a point makes them again each time.
+/// Each point has its own answer: an error of its solve (no closest point, a point that does not
+/// evaluate) is that point's and leaves the others measured. A stop is never a point's: it ends
+/// the call at the point it comes at, and no later point is solved.
+///
+/// # Errors
+///
+/// Those of the shape and the search objects; [`crate::SolidError::Cancelled`] (or the fuel
+/// running out) when the kernel's token stops a point's solve.
+pub fn closest_to_points(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    faces: &[FaceId],
+    points: &[Point3],
+) -> Result<Vec<Result<MembersClosest>>> {
+    let face_keys: Vec<FaceKey> = faces.iter().map(|f| (id, *f)).collect();
+    let shape = Shape::new(k, &(id, &*brep), &[], &face_keys, &[], &[])?;
+    let query = qbrep::BrepQuery::of_brep(brep);
+    let identity = query.effective_identity();
+    let objects = qbrep::LiveBrepObjects::new(brep, &identity, None)?;
+    let k = &*k;
+    let mut found = Vec::new();
+    for &point in points {
+        let options = solve_options(k, SolutionRequested::Single);
+        let one = TopologySolver::shape_point_solve(k, &objects, &shape, point, options).and_then(
+            |solutions| first_members_closest(k, &objects, &solutions, 0, Probe::Point(point)),
+        );
+        match one {
+            // (a stop is the caller's, not this point's: the points after it are not solved)
+            Err(e) if e.is_cancelled() => return Err(e),
+            one => found.push(one),
+        }
+    }
+    Ok(found)
+}
+
+/// The closest points of a probe-against-shape solve's first solution: the probe's point (the
+/// probe curve's at the solution's parameter) and the members' point, on the solution's object
+/// at slot `member` (after the probe curve's, whose one parameter comes first; a point probe
+/// has neither).
+fn first_members_closest<O: SolutionObject>(
+    k: &Kernel,
+    objects: &dyn TopologyObjects<O>,
+    solutions: &SolutionArray<O>,
+    member: usize,
+    probe: Probe<'_>,
+) -> Result<MembersClosest> {
     let solution = solutions
         .as_slice()
         .first()
@@ -1231,7 +1283,7 @@ pub fn closest_to_members(
         .flatten()
         .ok_or_else(|| SolidError::query(OP, QueryFailure::Defect { why: "a solution of the probe-against-shape solve names the probe's object (a curve probe's) and then the member's, so the member's slot is filled" }))?;
     let first_parameter = member; // the probe curve's one parameter comes first
-    let on_members = object_point(k, &objects, object, solution, first_parameter)?;
+    let on_members = object_point(k, objects, object, solution, first_parameter)?;
     let evaluated =
         |p: Point3| !p.is_undef() && p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
     if !(evaluated(on_probe) && evaluated(on_members)) {
@@ -2578,6 +2630,26 @@ pub fn face_normal_at_point(
     face_normal_at_uv(k, brep, f, uv, faceuse).map(Some)
 }
 
+/// Whether unit normals `n` and `m`, two faces' at one point, are apart by more than the
+/// angle whose cosine is `max_cos`, either way round: |n · m| < `max_cos`, so the faces pass
+/// through each other there rather than touch or lie on one another. Cosines are compared; no
+/// angle is taken.
+#[must_use]
+pub fn normals_cross(n: Vec3, m: Vec3, max_cos: f64) -> bool {
+    n.dot(m).abs() < max_cos
+}
+
+/// The least side of face `face`'s reach box ([`face_reach_box`]): a measure of the face that a
+/// long side does not raise (a tall narrow face's width, not its height).
+///
+/// # Errors
+///
+/// Those of [`face_reach_box`].
+pub fn face_reach_box_least_side(k: &Kernel, brep: &Brep, face: FaceId) -> Result<f64> {
+    let x = face_reach_box(k, brep, face)?;
+    Ok(crate::math::min3(x.x_length(), x.y_length(), x.z_length()))
+}
+
 /// Surface parameters of `point` on trimmed face `f` within `tolerance`, or `None`
 /// off the face. Shares [`face_normal_at_point`]'s membership test so a caller can
 /// establish membership before choosing a material-side face use.
@@ -3041,6 +3113,35 @@ mod tests {
     use crate::nurbs::math::CPoint;
     use crate::nurbs::srf_basic::Surface as NlSurface;
 
+    /// [`normals_cross`]: at right angles, and 2° apart either way round (2° and 178°), they
+    /// cross past 1° (cos 1° = 0.99984769515639); the same or opposite normals, and 0.5° apart,
+    /// do not.
+    /// [`face_reach_box_least_side`]: each face of the 1 × 2 × 3 block is flat across its plane,
+    /// so its least side is the tolerance its reach box is grown by, far under the block's
+    /// sides.
+    #[test]
+    fn normals_cross_past_the_angle_and_a_face_box_s_least_side_is_its_thinnest() {
+        let cos = 0.999_847_695_156_391;
+        let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        // (sin, 0, cos) of 2°, 178° and 0.5° from +Z.
+        let two = Vec3::new(0.034_899_496_702_500_97, 0.0, 0.999_390_827_019_095_8);
+        let back = Vec3::new(0.034_899_496_702_500_97, 0.0, -0.999_390_827_019_095_8);
+        let half = Vec3::new(0.008_726_535_498_373_935, 0.0, 0.999_961_923_064_171_3);
+        assert!(normals_cross(x, z, cos));
+        assert!(normals_cross(z, two, cos));
+        assert!(normals_cross(z, back, cos));
+        assert!(!normals_cross(z, z, cos));
+        assert!(!normals_cross(z, Vec3::new(0.0, 0.0, -1.0), cos));
+        assert!(!normals_cross(z, half, cos));
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+            .unwrap();
+        for f in get_faces(&b).unwrap() {
+            let least = face_reach_box_least_side(&k, &b, f).unwrap();
+            assert!((0.0..0.01).contains(&least), "face {f:?}: {least}");
+        }
+    }
+
     /// Opposite faces of a 1 × 2 × 3 block are 3 apart. Adjacent faces meet on their
     /// shared boundary; reversing the selected sets preserves the distance and ownership.
     #[test]
@@ -3076,6 +3177,73 @@ mod tests {
                 assert!(near.distance <= 1e-9, "{c:?}: {near:?}");
             }
         }
+    }
+
+    /// A 1 × 2 × 3 block measured from several points at once: off a face, an edge and a vertex,
+    /// and from inside, each in its own place and as the one-point query answers it.
+    #[test]
+    fn closest_to_points_answers_each_point_as_its_own_query() {
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+                .unwrap();
+        let faces = get_faces(&b).unwrap();
+        let id = BrepId::from_index(0);
+        let cases = [
+            (Point3::new(0.5, 1.0, 7.0), Point3::new(0.5, 1.0, 3.0), 4.0),
+            (Point3::new(4.0, 6.0, 1.5), Point3::new(1.0, 2.0, 1.5), 5.0),
+            (Point3::new(-1.0, -2.0, -2.0), Point3::ZERO, 3.0),
+            (Point3::new(0.9, 1.0, 1.5), Point3::new(1.0, 1.0, 1.5), 0.1),
+        ];
+        let points: Vec<Point3> = cases.iter().map(|c| c.0).collect();
+        let found = closest_to_points(&mut k, &mut b, id, &faces, &points).unwrap();
+        assert_eq!(found.len(), cases.len());
+        for ((point, foot, distance), found) in cases.into_iter().zip(found) {
+            let found = found.unwrap();
+            assert!((found.distance - distance).abs() <= 1e-9, "{found:?}");
+            assert!(found.on_members.distance(foot) <= 1e-9, "{found:?}");
+            let alone =
+                closest_to_members(&mut k, &mut b, id, &faces, &[], Probe::Point(point)).unwrap();
+            assert_eq!(found, alone);
+        }
+    }
+
+    /// A stop that comes while a point is solved ends the call with the stop: it is never one
+    /// point's error beside measured points, at whichever of the call's polls it comes.
+    #[test]
+    fn closest_to_points_stopped_at_a_point_is_the_calls_error() {
+        use crate::kernel::CancelToken;
+        let mut k = Kernel::default();
+        let mut b =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+                .unwrap();
+        let faces = get_faces(&b).unwrap();
+        let id = BrepId::from_index(0);
+        let points = [
+            Point3::new(0.5, 1.0, 7.0),
+            Point3::new(4.0, 6.0, 1.5),
+            Point3::new(-1.0, -2.0, -2.0),
+        ];
+        // (a token that only counts: how often the whole call polls)
+        let count = CancelToken::after_polls(u64::MAX);
+        k.set_cancel_token(count.clone());
+        let whole = closest_to_points(&mut k, &mut b, id, &faces, &points).unwrap();
+        assert!(whole.iter().all(Result::is_ok), "{whole:?}");
+        let polls = count.polls().unwrap();
+        assert!(polls >= 3, "{polls}");
+        let mut stopped = 0;
+        for n in 1..=polls {
+            k.set_cancel_token(CancelToken::after_polls(n));
+            match closest_to_points(&mut k, &mut b, id, &faces, &points) {
+                Err(e) => {
+                    assert!(e.is_cancelled(), "poll {n}: {e}");
+                    stopped += 1;
+                }
+                // (a poll that only skips optional work stops nothing: every point is measured)
+                Ok(found) => assert!(found.iter().all(Result::is_ok), "poll {n}: {found:?}"),
+            }
+        }
+        assert!(stopped >= 3, "{stopped} of {polls}");
     }
 
     /// The caller's argument and body, named at their sites with the status upstream returns:
