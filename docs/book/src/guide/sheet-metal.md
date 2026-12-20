@@ -349,7 +349,11 @@ flange stands at 90° on a square corner of the part, whatever the shorter one's
 leaning taller flange, or one at a corner that is not square, keeps its end on the mitre up to
 its tip. To have
 one flange cover the other's end at its full height instead, use Corner Join with a full
-overlap. Flanges at
+overlap. Corner Join cuts a taller flange again for its own kind and gap, on both corners of a
+panel in either order: covering, it is not cut past the shorter flange at all; under the
+shorter flange, where it steps back out as above, it stands the gap off that flange's far edge
+as well as its face, and elsewhere it stays set back to its tip.
+On a panel so short that the cuts at its two corners meet, Corner Join is refused. Flanges at
 different angles made by separate features close their corner the same way. In the Flange
 dialog, picking more than one edge shows a row per edge with an angle and a height box; an
 empty box takes the value above.
