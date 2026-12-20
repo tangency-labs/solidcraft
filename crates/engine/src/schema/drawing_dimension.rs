@@ -18,6 +18,7 @@ use solidcraft_geom::paper::annotate::EndStyle;
 
 use super::Point2;
 use super::drawing_view::{EndStyleParam, ViewIdParam};
+use super::sketch_dimension::RoleParam;
 use crate::drawing_dimension_paper::LineEnd;
 use crate::params;
 
@@ -664,6 +665,11 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ToleranceParam")]
     pub tolerance: Option<ToleranceParam>,
+    /// `normal` (the default), `auxiliary`, a reference dimension shown in parentheses, or `exact`, a
+    /// basic dimension shown in a box; not a chain's or a set's, and never with a tolerance.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "RoleParam")]
+    pub role: Option<RoleParam>,
     /// How its dimension lines end at the first thing it measures from, over its sheet's: by default
     /// as its sheet's do. A diameter's first end is the rim nearest its text.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
@@ -745,6 +751,11 @@ pub struct DimensionSet {
     /// `null` to remove it.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<Option<ToleranceParam>>,
+    /// `normal`, `auxiliary` (a reference dimension, in parentheses) or `exact` (a basic dimension,
+    /// boxed); an auxiliary or exact one takes no tolerance.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "RoleParam")]
+    pub role: Option<RoleParam>,
     /// How its dimension lines end at the first thing it measures from, or `null` to end them there
     /// as its sheet's do.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]

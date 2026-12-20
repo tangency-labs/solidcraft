@@ -13,11 +13,13 @@ pub mod matching;
 pub mod pipe_network;
 pub mod primitives;
 pub mod projection;
+pub mod pull;
 pub mod smooth;
 pub mod stable_extrusion;
 pub mod symmetry;
 pub mod topology_tools;
 
+pub use cad_geom::symmetry::MAX_SECTORS;
 pub use solidcraft_kernel::form_services::form_cage::{MAX_FACES, MAX_POINTS};
 pub const MAX_LEVELS: usize = 4;
 // CAD fitting evaluates a denser grid without exposing it as an editable cage or GPU preview.
@@ -215,11 +217,11 @@ impl Cage {
         (0..=preferred).rev().find(|&level| self.refined_budget(level).is_ok()).ok_or_else(|| bad("no supported preview level"))
     }
 
-    fn step(&self) -> Result<Cage> {
-        let t = self.topology()?;
+    /// The cage's edges and its vertices' sharpness, as the kernel's stencils take them.
+    fn step_edges(&self, t: &Topology) -> (Vec<solidcraft_kernel::form_services::form_subdivision::StepEdge>, Vec<f64>) {
         let sharp: BTreeMap<_, _> = self.edge_creases.iter().map(|c| (key(c.edge[0], c.edge[1]), c.sharpness)).collect();
         let vertex_sharp: BTreeMap<_, _> = self.vertex_creases.iter().map(|c| (c.vertex, c.sharpness)).collect();
-        let edges: Vec<_> = t
+        let edges = t
             .edges
             .iter()
             .map(|edge| solidcraft_kernel::form_services::form_subdivision::StepEdge {
@@ -228,22 +230,18 @@ impl Cage {
                 sharpness: sharp.get(&key(edge.a, edge.b)).copied().unwrap_or(0.0),
             })
             .collect();
-        let corners: Vec<_> = (0..self.points.len()).map(|vertex| vertex_sharp.get(&vertex).copied().unwrap_or(0.0)).collect();
+        (edges, (0..self.points.len()).map(|vertex| vertex_sharp.get(&vertex).copied().unwrap_or(0.0)).collect())
+    }
+
+    fn step(&self) -> Result<Cage> {
+        let t = self.topology()?;
+        let (edges, corners) = self.step_edges(&t);
         let points = solidcraft_kernel::form_services::form_subdivision::step_points(&self.points, &self.faces, &edges, &t.incident, &corners)
             .map_err(|e| bad(&e.to_string()))?;
         let edge_start = self.points.len();
-        let face_start = edge_start + t.edges.len();
-        let mut faces = Vec::with_capacity(self.faces.len() * 4);
-        for (fi, f) in self.faces.iter().enumerate() {
-            for i in 0..f.len() {
-                let v = f[i];
-                let next = f[(i + 1) % f.len()];
-                let prev = f[(i + f.len() - 1) % f.len()];
-                let a = *t.lookup.get(&key(v, next)).ok_or_else(|| bad("invalid edge"))?;
-                let b = *t.lookup.get(&key(prev, v)).ok_or_else(|| bad("invalid edge"))?;
-                faces.push(vec![v, edge_start + a, face_start + fi, edge_start + b]);
-            }
-        }
+        let edge = |a, b| t.lookup.get(&key(a, b)).copied();
+        let faces = solidcraft_kernel::form_services::form_subdivision::step_faces(&self.faces, edge_start, edges.len(), edge)
+            .map_err(|e| bad(&e.to_string()))?;
         let decay = solidcraft_kernel::form_services::form_subdivision::decay_sharpness;
         let mut edge_creases = Vec::new();
         for c in &self.edge_creases {
