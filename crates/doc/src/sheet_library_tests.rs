@@ -365,6 +365,15 @@ fn a_short_csv_pack_takes_the_default_rule_for_what_it_leaves_out() {
 }
 
 #[test]
+fn a_semicolon_separated_csv_pack_is_read_with_its_decimal_commas() {
+    let csv = "Name;Thickness;K_Factor;Bend_Radius;Material\r\nShop CRS 16;1,52 mm;0,42;\"0,8 * Thickness\";CRS\r\n";
+    let read = read(csv.as_bytes()).unwrap_or_else(|e| panic!("{e}"));
+    let rule = &read.pack.rules[0].rule;
+    assert_eq!((rule.name.as_str(), rule.material.as_str(), rule.bend_radius.as_str()), ("Shop CRS 16", "CRS", "0,8 * Thickness"));
+    assert_eq!(read.pack.rules.len(), 1);
+}
+
+#[test]
 fn a_newer_pack_is_read_for_what_this_version_knows_and_names_the_rest() {
     let text = r#"{"format":"solidcraft-sheet-rules","version":3,"shop":"x","rules":[
         {"name":"A","thickness":"2 mm","k_factor":0.4,"bend_radius":"2 mm","min_flange":"8 mm","tolerance":{"plus":"0.1 mm"}}]}"#;

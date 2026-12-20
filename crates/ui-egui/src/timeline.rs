@@ -931,6 +931,7 @@ pub(crate) fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     let find = if rule.many { json!({ "features": targets }) } else { json!({ "feature": id }) };
     v.push(Item::action("ui.findBrowser", "Find in Browser", "list").with(find));
     if !rule.many {
+        v.extend(convert_blend_items(&feature.kind, id));
         v.extend(transfer_items(&feature.kind, id));
     }
     v.extend([
@@ -1008,6 +1009,22 @@ pub(crate) fn transfer_tip(doc: &Document, kind: &FeatureKind) -> Option<String>
     let bodies = bodies.iter().map(|b| crate::i18n::tr_name(&b.0)).collect::<Vec<_>>().join(", ");
     let (from, to) = (component(*from), component(*to));
     Some(solidcraft_ui_text::format("timeline.body_transfer_moves", &[("bodies", &bodies), ("from", &from), ("to", &to)]))
+}
+
+/// In-place Fillet <-> Chamfer conversion menu item for History, Browser and 2D Timeline menus
+/// (#31985). Disabled with the engine's refusal reason when the blend does not map one-to-one.
+pub(crate) fn convert_blend_items(kind: &FeatureKind, id: u64) -> Vec<Item> {
+    let (label_key, icon, target) = match kind {
+        FeatureKind::Fillet { .. } => ("timeline.convert_to_chamfer", "chamfer", "chamfer"),
+        FeatureKind::Chamfer { .. } => ("timeline.convert_to_fillet", "fillet", "fillet"),
+        _ => return Vec::new(),
+    };
+    let refusal = solidcraft_engine::convert_blend_refusal(kind);
+    vec![
+        Item::action("solid.convert_blend", solidcraft_ui_text::tr_by_id(label_key), icon)
+            .with(json!({ "feature": id, "target": target }))
+            .off_because(refusal),
+    ]
 }
 
 /// A body transfer's menu items, in the History and in the Browser (#26732): Find in Browser for
@@ -5751,5 +5768,49 @@ mod tests {
             check(&mut h, b, "another tab's design", true, |h| parked = Some(std::mem::replace(&mut h.app.session, other)));
             check(&mut h, b, "back to the first tab", true, |h| h.app.session = parked.take().expect("the first tab"));
         }
+    }
+
+    #[test]
+    fn context_menu_converts_fillet_and_chamfer_in_place_and_explains_refusals() {
+        use crate::context_menu::{Target, items, run_item};
+
+        let mut h = Harness::new();
+        let _lang = solidcraft_ui_text::scope("en");
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length": 30, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        let box_id = h.app.session.doc.features[0].id;
+        assert!(
+            items(&h.app, &Target::Timeline { feature: box_id }).iter().all(|item| item.id != "solid.convert_blend"),
+            "non-blend features do not offer blend conversion"
+        );
+
+        let fillet_id =
+            h.app.run("solid.fillet", json!({"edges": [[15, 0, 20]], "radius": 3, "name": "EdgeTreat"})).unwrap()["feature"].as_u64().unwrap();
+        for target in [Target::Timeline { feature: fillet_id }, Target::Feature { id: fillet_id }] {
+            let entries = items(&h.app, &target);
+            let convert = entries.iter().find(|item| item.id == "solid.convert_blend").expect("Convert to Chamfer item");
+            assert_eq!(convert.label, "Convert to Chamfer");
+            assert!(convert.enabled && convert.tip.is_none());
+        }
+        let convert = items(&h.app, &Target::Timeline { feature: fillet_id }).into_iter().find(|item| item.id == "solid.convert_blend").unwrap();
+        run_item(&mut h.app, &convert, egui::pos2(0.0, 0.0));
+        assert!(matches!(h.app.session.doc.feature(fillet_id).unwrap().kind, FeatureKind::Chamfer { .. }));
+
+        let convert_back = items(&h.app, &Target::Feature { id: fillet_id })
+            .into_iter()
+            .find(|item| item.id == "solid.convert_blend")
+            .expect("Convert to Fillet item");
+        assert_eq!(convert_back.label, "Convert to Fillet");
+        assert!(convert_back.enabled && convert_back.tip.is_none());
+        run_item(&mut h.app, &convert_back, egui::pos2(0.0, 0.0));
+        assert!(matches!(h.app.session.doc.feature(fillet_id).unwrap().kind, FeatureKind::Fillet { .. }));
+
+        // Non-1:1 blends show the item disabled with the refusal reason tooltip.
+        let angle_cmd = json!({"edges": [[15, 30, 20]], "distance": 2, "angle": "30 deg", "name": "Angled"});
+        let angle_chamfer = h.app.run("solid.chamfer", angle_cmd).unwrap()["feature"].as_u64().unwrap();
+        let entries = items(&h.app, &Target::Timeline { feature: angle_chamfer });
+        let disabled = entries.iter().find(|item| item.id == "solid.convert_blend").expect("disabled Convert to Fillet item");
+        assert!(!disabled.enabled);
+        assert!(disabled.tip.as_deref().is_some_and(|tip| tip.contains("distance-and-angle")));
     }
 }
