@@ -1144,7 +1144,7 @@ pub struct ParamImportResult {
     /// its name, the occurrences it joins and how far off it is, in the design's length unit.
     /// The import itself is kept. Left out when every joint still holds.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<String>,
+    pub mate_warnings: Vec<String>,
 }
 
 /// What `expr.evaluate` takes, as the handler reads it: see [`ExprEvaluateParams`].
