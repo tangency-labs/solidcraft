@@ -1824,6 +1824,8 @@ pub struct Session {
     /// Whether a frame of the drag held by [`Session::joint_value_hold`] has pushed its undo step:
     /// the frames after it take that step's place, so the drag is one undo step.
     joint_hold_pushed: bool,
+    /// The redo steps (with their places) the drag's first frame superseded, for a release that fails.
+    joint_hold_superseded: Vec<(usize, Snapshot)>,
     /// The components a Move/Copy just moved bodies inside: the next refresh lets the joints on
     /// their occurrences keep the parts where they are before it solves them (#26624).
     hold_after_body_move: std::collections::BTreeSet<u64>,
@@ -2870,6 +2872,7 @@ impl Session {
             joint_cycle_refused: false,
             joint_release_refused: false,
             joint_hold_pushed: false,
+            joint_hold_superseded: Vec::new(),
             hold_after_body_move: std::collections::BTreeSet::new(),
             names_pinned: None,
             occurrence_visibility_cache: Default::default(),
@@ -4570,6 +4573,7 @@ impl Session {
         if frame {
             if self.joint_value_hold.is_none() && self.doc.has_joint_value_params() {
                 self.joint_hold_pushed = false;
+                self.joint_hold_superseded.clear();
                 self.joint_value_hold = Some(Arc::new(JointHold {
                     values: self.doc.joint_value_params().into_iter().map(|p| ((p.joint, p.index), p.value.v)).collect(),
                     start: self.doc.clone(),
@@ -4583,6 +4587,7 @@ impl Session {
         }
         let Some(hold) = self.joint_value_hold.take() else { return Ok(()) };
         self.joint_hold_pushed = false;
+        let superseded = std::mem::take(&mut self.joint_hold_superseded);
         self.joint_param_cycle = None;
         // A cycle found now fails the release and puts the start design back.
         self.joint_release_refused = !hold.unsettled;
@@ -4591,6 +4596,9 @@ impl Session {
         match self.joint_param_cycle.take() {
             Some(why) if !hold.unsettled => {
                 self.undo.truncate(hold.undo_len);
+                for (at, dropped) in superseded {
+                    self.redo.insert(at.min(self.redo.len()), dropped);
+                }
                 self.ids = hold.ids.clone();
                 self.design_revision = hold.design_revision.clone();
                 self.doc_generation = self.doc_generation.wrapping_add(1);
@@ -4640,6 +4648,9 @@ impl Session {
                 return None;
             }
             self.joint_hold_pushed = true;
+            let dropped = self.push_step(before, keep);
+            self.joint_hold_superseded = dropped.clone();
+            return Some(dropped);
         }
         Some(self.push_step(before, keep))
     }
@@ -6501,10 +6512,14 @@ impl Session {
                         if let Some(nets) = before_control_nets {
                             self.control_nets = nets;
                         }
+                        // No settle check runs during a hold, so a refusal never happens on frames 2..N of a drag.
+                        debug_assert!(self.joint_value_hold.is_none() || pushed_step, "a refusal during a hold comes from its first frame");
                         if pushed_step && let Some(step) = self.undo.pop() {
                             for (at, dropped) in std::mem::take(&mut superseded) {
                                 self.redo.insert(at.min(self.redo.len()), dropped);
                             }
+                            // (The hold's copy of those steps is the same ones: they are back already.)
+                            self.joint_hold_superseded.clear();
                             self.ids = ids;
                             self.design_revision = design_before;
                             self.document_id = identity_before;
@@ -7007,6 +7022,7 @@ impl Session {
             joint_cycle_refused: false,
             joint_release_refused: false,
             joint_hold_pushed: false,
+            joint_hold_superseded: Vec::new(),
             hold_after_body_move: self.hold_after_body_move.clone(),
             // Read again by the copy: handing it these references measured more peak memory on a
             // large design (the rover, evaluated ahead) for no change in what it pins.
@@ -7263,6 +7279,7 @@ impl Session {
             joint_cycle_refused: false,
             joint_release_refused: false,
             joint_hold_pushed: false,
+            joint_hold_superseded: Vec::new(),
             hold_after_body_move: std::collections::BTreeSet::new(),
             made_bodies: MadeBodies::new(),
             names_pinned: None,

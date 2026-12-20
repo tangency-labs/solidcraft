@@ -573,6 +573,28 @@ fn joint_value_release_that_finds_a_cycle_restores_the_history() {
     assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "and the design");
 }
 
+/// A failed release puts back the redo steps the drag's first frame superseded.
+#[test]
+fn joint_value_failed_release_keeps_the_redo_steps() {
+    let mut s = pier_on_the_rocker();
+    s.joint_unsettled_now = true;
+    run(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    s.joint_unsettled_now = false;
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [300, 0, 0], "body_name": "Extra"}));
+    run(&mut s, "edit.undo", json!({}));
+    let steps = (s.undo.len(), s.redo.len());
+    assert_eq!(steps.1, 1, "something to redo");
+    let joints = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
+    for v in [10, 20] {
+        run(&mut s, "joint.drive", json!({"joint": "Crank", "value": v, "continuous": true, "frame": true, "quiet": true}));
+    }
+    failure(&mut s, "joint.drive", json!({"joint": "Crank", "value": 20, "continuous": true, "quiet": true}));
+    assert_eq!((s.undo.len(), s.redo.len()), steps, "the history is as the drag found it");
+    assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "and the design");
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.doc.features.iter().any(|f| f.body_names.iter().any(|b| b == "Extra")), "redo brings the edit back");
+}
+
 /// At the undo cap the frames of a drag do not evict the oldest steps, and a failed release
 /// leaves the history as the drag found it.
 #[test]
@@ -602,12 +624,15 @@ fn joint_value_frames_of_one_drag_are_one_undo_step() {
     let mut s = pier_on_the_rocker();
     let undo = s.undo.len();
     let joints = serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default();
+    let volume_before = total_volume(&mut s);
     for i in 0..50 {
         run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 5 + i, "continuous": true, "frame": true, "quiet": true}));
     }
     assert_eq!(s.undo.len(), undo + 1, "one step for the whole drag");
     // Any command without `frame` is the release.
-    total_volume(&mut s);
+    let volume_after = total_volume(&mut s);
+    assert!(s.joint_value_hold.is_none(), "the release ended the hold");
+    assert!((volume_after - volume_before).abs() > 1e-6, "the reader rebuilt to the dragged value: {volume_before} -> {volume_after}");
     assert_eq!(s.undo.len(), undo + 1, "the release adds no step");
     assert_ne!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "the drag moved the joint");
     run(&mut s, "edit.undo", json!({}));
@@ -625,5 +650,9 @@ fn joint_value_refused_loop_evaluates_once_for_the_restore() {
     // The command's refresh evaluates twice (the build, and the settle round that finds the
     // cycle) and the restore once; the start design is not evaluated a second time by the
     // failing refresh as well (that would make four).
-    assert_eq!(s.evaluations, before + 3, "the command's refresh and the restore, no more");
+    assert_eq!(
+        s.evaluations,
+        before + 3,
+        "the command's refresh and the restore, no more: this guards the skip in `fail_unsettled_readers` when `joint_cycle_refused && depth > 0` (without it the count would be 4)"
+    );
 }
