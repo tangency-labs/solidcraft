@@ -2511,9 +2511,15 @@ impl<'target> FilletSession<'target> {
             let SolverObject::ConstantRadius(round) = solver else {
                 return Ok(None);
             };
-            if round.solver.fsg.as_ref().map(
-                crate::blend::fillet_solver::p1::FilletSurfaceGenerator::fillet_surface_generator_type
-            ) != Some(FilletSurfaceGeneratorType::Circular) { return Ok(None); }
+            if round
+                .solver
+                .fsg
+                .as_ref()
+                .map(FilletSurfaceGenerator::fillet_surface_generator_type)
+                != Some(FilletSurfaceGeneratorType::Circular)
+            {
+                return Ok(None);
+            }
             let r = round.fillet_radius(0)?;
             if r != round.fillet_radius(1)? {
                 return Ok(None);

@@ -767,7 +767,6 @@ impl ConsumedRiser {
             |b| {
                 let editing = b.editing_enabled();
                 b.set_editing_enabled(true);
-                let copies = p7::copy_faces_carrying_checked(k, &mut made, &patch, b, |_, e| e)?;
                 let mut state = p2::ArenaNotifyState::new(b);
                 state.attributes = b.take_attributes();
                 let result: Result<()> = (|| {
@@ -796,6 +795,9 @@ impl ConsumedRiser {
                 b.set_attributes(state.attributes);
                 b.set_editing_enabled(editing);
                 result?;
+                // Open the old shell before copying the replacement: its boundary
+                // vertices must belong to the infinite region used by the copy.
+                let copies = p7::copy_faces_carrying_checked(k, &mut made, &patch, b, |_, e| e)?;
                 p5::stitch_and_orient(k, b, &p5::StitchAndOrientOptions::default())?;
                 b.refresh_cached_topology();
                 if !p2::is_closed_manifold(b)? {
@@ -830,8 +832,10 @@ mod tests {
     fn fillet_session_records_consumed_riser_definitions() {
         use crate::blend::fillet_executive::session::FilletSession;
         use crate::prism::profile::{Loop2, Region2};
-        let mut k = Kernel::default();
-        k.blend_face_log = Some(Default::default());
+        let mut k = Kernel {
+            blend_face_log: Some(crate::blend::definition_check::BlendFaceLog::default()),
+            ..Kernel::default()
+        };
         let frame = Frame {
             origin: [0.0; 3],
             x_axis: [1.0, 0.0, 0.0],
