@@ -518,7 +518,6 @@ fn a_recorded_feature_that_does_not_fit_is_refused_and_changes_nothing() {
     assert!(s.doc.feature(r["feature"].as_u64().unwrap()).is_some_and(|f| !f.param_names.is_empty()), "its inputs get parameter names");
 }
 
-/// #10748: `timeline.inspect` reports a feature's design variant name in `type` and display name
 /// #34880 review: a hole on the design's origin added by `timeline.add` without names (as a
 /// hand-written script has it) names no edge for its origin reference, as `solid.hole` does. The
 /// lookup by points alone took the origin's point for an edge's and named the plate's edge
@@ -537,7 +536,9 @@ fn a_hole_on_the_origin_added_from_a_script_names_no_edge_for_it() {
     def.as_object_mut().unwrap().remove("edge_names");
     let mut t = Session::default();
     plate(&mut t);
-    run(&mut t, "timeline.add", json!({"feature": def}));
+    // a feature that fails to build is still added, its failure in the reply's `error`
+    let reply = run(&mut t, "timeline.add", json!({"feature": def}));
+    assert!(reply.get("error").is_none_or(Value::is_null), "{reply}");
     let g = t.doc.features.last().unwrap();
     assert!(
         matches!(&g.kind, solidcraft_doc::FeatureKind::Hole { references, .. } if references.len() == 1 && references[0].datum.is_some()),
@@ -547,6 +548,7 @@ fn a_hole_on_the_origin_added_from_a_script_names_no_edge_for_it() {
     assert!(g.edge_names.iter().all(String::is_empty), "the origin is no edge: {:?}", g.edge_names);
 }
 
+/// #10748: `timeline.inspect` reports a feature's design variant name in `type` and display name
 /// in `type_name`; `timeline.add` accepts `timeline.inspect` results and inspect type names.
 #[test]
 fn timeline_add_accepts_inspect_result_and_type_names() {

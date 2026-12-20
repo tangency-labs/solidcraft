@@ -5595,7 +5595,9 @@ pub struct HoleReference {
 }
 
 /// The design's own datums a hole (or a cylinder's base) can be placed from instead of an edge
-/// (#33236), so a part can be laid out about its origin without any geometry to measure from.
+/// (#33236), so a part can be laid out about its origin without an edge to measure from. The hole
+/// or base still stands on a flat face of a body, as with edges; a base in empty space needs
+/// no reference, its own point being measured from the origin.
 /// The origin places the centre on it, as a reference circle does, moved by the reference's
 /// offset (with `circle`). An axis places it at the reference's distance from the axis's line,
 /// as a straight edge does. Both are taken onto the plane of the face the hole goes into.

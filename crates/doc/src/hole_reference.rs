@@ -196,7 +196,11 @@ pub fn origin_frame(st: &ModelState, at: Vec3, dir: Vec3, carry: Option<&crate::
     if !at.is_finite() {
         return Err(DocError::Invalid("the origin reference needs a finite hole point".into()));
     }
-    let b = body_for(st, at, &[])?.ok_or_else(|| DocError::Invalid("no body at the hole for its origin reference".into()))?;
+    let b = body_for(st, at, &[])?.ok_or_else(|| {
+        DocError::Invalid(
+            "the origin reference places a hole, or a cylinder's or cone's base, on a flat face, and no body is there: a base in empty space is placed from the origin by its own point".into(),
+        )
+    })?;
     // (a hole replayed in its own opening finds no face at `at` at all, while a point on a face
     // the drill runs along finds that face but no flat face it enters: that one is refused)
     let square = || DocError::Invalid("the origin reference needs the drill square to the face: tilt the hole or pick edges instead".into());
