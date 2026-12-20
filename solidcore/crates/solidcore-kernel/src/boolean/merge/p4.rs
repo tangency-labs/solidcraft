@@ -1550,56 +1550,7 @@ fn classify_edge_faces(
             "an edge use that is not a shell edge use has no face, though only shell edge \
              uses lie outside a face",
         )?;
-        // Read every long screw-wall contact before skipping an already classified
-        // face or flooding a strip. Neither shortcut proves that the other
-        // common edges of that face have classifiable radial sectors.
-        let (partner_b, partner_edge) = if reverse {
-            (&*primary, edge_id)
-        } else {
-            (&*other, other_edge)
-        };
-        for partner_use in edge::edgeuses(partner_b, partner_edge, None, None)? {
-            if let Some(partner_face) = eu::face(partner_b, partner_use)? {
-                if reverse
-                    && p1::faces_coincide(
-                        kernels.primary,
-                        primary,
-                        partner_face,
-                        other,
-                        source_face,
-                    )?
-                {
-                    crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
-                        kernels.primary,
-                        primary,
-                        partner_face,
-                        other,
-                        source_face,
-                        intersector.approx_tol_3d(),
-                    )?;
-                } else if !reverse
-                    && p1::faces_coincide(
-                        kernels.primary,
-                        primary,
-                        source_face,
-                        other,
-                        partner_face,
-                    )?
-                {
-                    crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
-                        kernels.primary,
-                        primary,
-                        source_face,
-                        other,
-                        partner_face,
-                        intersector.approx_tol_3d(),
-                    )?;
-                }
-            }
-        }
-        if source_marks.is_marked(source_k, Entity::Face(source_face), mark) {
-            continue;
-        }
+        let source_marked = source_marks.is_marked(source_k, Entity::Face(source_face), mark);
         // Not upstream (#18235): a strip of a wall crossing a parallel wall of the other
         // operand by a hair past the contact tolerance meets it at this edge at an angle
         // of about the strip's width over the radius, and the radial sector, stepped off the
@@ -1624,6 +1575,9 @@ fn classify_edge_faces(
             )?
         };
         if let Some(r) = strip {
+            if source_marked {
+                continue;
+            }
             let (source, source_marks, source_k, opposite) = if reverse {
                 (&*other, &mut state.other_marks, kernels.other(), &*primary)
             } else {
@@ -1686,8 +1640,60 @@ fn classify_edge_faces(
             ))?
         };
         let Some(sector) = sector else {
+            // No radial sector can classify this contact. Keep the named screw-wall
+            // refusal here, after the strip classification, rather than refusing
+            // contacts whose non-coincident sectors build a valid cut.
+            let (partner_b, partner_edge) = if reverse {
+                (&*primary, edge_id)
+            } else {
+                (&*other, other_edge)
+            };
+            for partner_use in edge::edgeuses(partner_b, partner_edge, None, None)? {
+                if let Some(partner_face) = eu::face(partner_b, partner_use)? {
+                    if reverse
+                        && p1::faces_coincide(
+                            kernels.primary,
+                            primary,
+                            partner_face,
+                            other,
+                            source_face,
+                        )?
+                    {
+                        crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
+                            kernels.primary,
+                            primary,
+                            partner_face,
+                            other,
+                            source_face,
+                            intersector.approx_tol_3d(),
+                        )?;
+                    } else if !reverse
+                        && p1::faces_coincide(
+                            kernels.primary,
+                            primary,
+                            source_face,
+                            other,
+                            partner_face,
+                        )?
+                    {
+                        crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
+                            kernels.primary,
+                            primary,
+                            source_face,
+                            other,
+                            partner_face,
+                            intersector.approx_tol_3d(),
+                        )?;
+                    }
+                }
+            }
             continue;
         };
+        // A flood mark does not prove that every contact has a radial sector.
+        // Check missing sectors above even for faces classified at another edge.
+        if source_marked {
+            continue;
+        }
         if let Some(found) = sector.coincident_faceuse {
             let source_fu = linked(
                 eu::faceuse(if reverse { other } else { primary }, edgeuse)?,
