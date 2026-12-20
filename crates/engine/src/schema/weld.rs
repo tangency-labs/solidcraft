@@ -160,6 +160,46 @@ mod tests {
         let schema = serde_json::to_value(output_schema_for::<WeldDeleted>()).unwrap();
         assert!(conforms(&schema, &schema, &reply));
     }
+    /// W55 (#24180): the design's weld sequence is set, read in order, kept when set again (no
+    /// undo step), undone, left by a deleted weld, cleared and saved only when set; an unknown or
+    /// repeated weld is refused.
+    #[test]
+    fn weld_sequence_is_set_read_undone_and_left_by_a_deleted_weld() {
+        let mut s = Session::default();
+        let saved = |s: &Session| serde_json::from_str::<serde_json::Value>(&s.doc.to_json()).unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldSequence>()).unwrap();
+        assert_keys(input_schema_for::<WeldSequenceParams>(), &["clear", "order"]);
+        let ids: Vec<u64> = (0..3).map(|_| s.execute("weld.create", &json!({"weld_type":"fillet"})).unwrap()["id"].as_u64().unwrap()).collect();
+        let r = s.execute("weld.sequence", &json!({})).unwrap();
+        assert_eq!(r["sequence"], json!([]), "{r}");
+        assert!(saved(&s).get("weld_sequence").is_none(), "not saved while unset");
+        let r = s.execute("weld.sequence", &json!({"order":[ids[2], ids[0]]})).unwrap();
+        assert!(conforms(&schema, &schema, &r), "{r}");
+        assert_eq!(r["sequence"], json!([{"step":1,"id":ids[2],"weld":"W3"},{"step":2,"id":ids[0],"weld":"W1"}]), "{r}");
+        assert_eq!(saved(&s)["weld_sequence"], json!([ids[2], ids[0]]));
+        let back = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
+        assert_eq!(back.weld_sequence, [ids[2], ids[0]], "read back");
+        let undo = s.undo.len();
+        s.execute("weld.sequence", &json!({"order":[ids[2], ids[0]]})).unwrap();
+        s.execute("weld.sequence", &json!({})).unwrap();
+        assert_eq!(s.undo.len(), undo, "setting the order it has, or reading it, adds no undo step");
+        s.execute("weld.sequence", &json!({"order":[ids[1]]})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.doc.weld_sequence, [ids[2], ids[0]], "undone");
+        for wrong in
+            [json!({"order":[ids[0], ids[0]]}), json!({"order":[999_999]}), json!({"order":[ids[0]],"clear":true}), json!({"welds":[ids[0]]})]
+        {
+            assert!(s.execute("weld.sequence", &wrong).is_err(), "{wrong}");
+        }
+        assert_eq!(s.doc.weld_sequence, [ids[2], ids[0]], "a refused order changes nothing");
+        // a deleted weld leaves the sequence; the next moves up
+        s.execute("weld.delete", &json!({"id":ids[2]})).unwrap();
+        let r = s.execute("weld.sequence", &json!({})).unwrap();
+        assert_eq!(r["sequence"], json!([{"step":1,"id":ids[0],"weld":"W1"}]), "{r}");
+        let r = s.execute("weld.sequence", &json!({"clear":true})).unwrap();
+        assert_eq!(r["sequence"], json!([]), "{r}");
+        assert!(saved(&s).get("weld_sequence").is_none());
+    }
     /// W65 (#24180): weld.edit sets and clears the manufacturing data of several welds in one undo
     /// step; a refused value leaves every weld as it was; a symbol built from the settings follows
     /// them, one a weld was given stays.
@@ -308,7 +348,10 @@ mod tests {
         let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
         let side = web.face_hits_by_ray([20.0, 0.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
         let top = base.face_hits_by_ray([8.0, 0.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
-        let weld = json!({"weld_type":"fillet","size":{"z":4},"picks":{"line":[
+        // z:5, not 4: a 4 mm leg's throat (2.83 mm) sits under EN 1993-1-8's 3 mm minimum and the
+        // builder now says so in a notice; this test is about where a weld stands, and notices are
+        // W83's business in weld_status_tells_a_built_welds_notices.
+        let weld = json!({"weld_type":"fillet","size":{"z":5},"picks":{"line":[
             {"face":side.point,"body":"Web","index":side.face},
             {"face":top.point,"body":"Base","index":top.face}
         ]}});
@@ -340,6 +383,40 @@ mod tests {
         s.param_check = ParamCheck::Off;
         assert!(matches!(s.execute("weld.status", &json!({"idd":id})), Err(crate::EngineError::BadParams { .. })));
         assert_eq!(s.execute("weld.status", &json!({})).unwrap()["welds"].as_array().map(Vec::len), Some(1));
+    }
+    /// W83: a built weld's notices reach weld.status in the builder's words: a spot on two sheets
+    /// 0.5 mm apart builds and says the sheet before the lower one ends 0.50 mm short of it.
+    #[test]
+    fn weld_status_tells_a_built_welds_notices() {
+        let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
+        s.execute("solid.box", &json!({"length":40,"width":40,"height":1.5,"corner":[-20,-20,0],"operation":"new","body_name":"Lower"})).unwrap();
+        s.execute("solid.box", &json!({"length":40,"width":40,"height":1,"corner":[-20,-20,2],"operation":"new","body_name":"Upper"})).unwrap();
+        let state = s.model.state();
+        let top_at = |name: &str, z: f64| {
+            state
+                .body(name)
+                .unwrap()
+                .body
+                .face_hits_by_ray([0.0, 0.0, 10.0], [0.0, 0.0, -1.0])
+                .unwrap()
+                .into_iter()
+                .find(|h| (h.point[2] - z).abs() < 1e-6)
+                .unwrap()
+        };
+        let (upper_top, lower_top) = (top_at("Upper", 3.0), top_at("Lower", 1.5));
+        let weld = json!({"weld_type":"spot","size":{"d":5},"picks":{
+            "point":[{"face":upper_top.point,"body":"Upper","index":upper_top.face}],
+            "area":[{"face":lower_top.point,"body":"Lower","index":lower_top.face}]
+        }});
+        let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+        let schema = serde_json::to_value(output_schema_for::<WeldStatuses>()).unwrap();
+        let reply = s.execute("weld.status", &json!({})).unwrap();
+        assert!(conforms(&schema, &schema, &reply), "{reply}");
+        let entry = &reply["welds"][0];
+        assert_eq!(entry["status"], "built", "{reply}");
+        let notices = entry["notices"].as_array().unwrap_or_else(|| panic!("no notices: {reply}"));
+        assert!(notices.iter().any(|n| n.as_str().is_some_and(|t| t.contains("0.50 mm") && t.contains("off the sheet before it"))), "{reply}");
+        assert_eq!(s.execute("weld.status", &json!({"id":id})).unwrap()["welds"][0]["notices"].as_array().map(Vec::len), Some(notices.len()));
     }
     /// #24180 W19: a built weld's notices the panel words come back as notes, a code and its
     /// numbers: a slot through the base under the web's foot (y from -5 to 5) splits the fillet
@@ -788,6 +865,37 @@ pub struct WeldDeleted {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+/// Set, clear or read the design's weld sequence (#24180 W55).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct WeldSequenceParams {
+    /// Weld identities (from weld.create), each once, first made first. Welds left out have no
+    /// place in the sequence; an empty list removes it.
+    #[serde(default)]
+    #[schemars(length(max = 1000))]
+    pub order: Option<Vec<u64>>,
+    /// True: remove the sequence. Without order or clear it is only read.
+    #[serde(default)]
+    pub clear: Option<bool>,
+}
+/// The design's weld sequence after the command, in order.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldSequence {
+    pub sequence: Vec<WeldSequenceStep>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+/// One weld's place in the sequence.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct WeldSequenceStep {
+    /// 1 for the weld made first.
+    pub step: u32,
+    /// Weld identity.
+    pub id: u64,
+    /// What the weld is shown as: its label, else W<number>.
+    pub weld: String,
+}
 /// Edit the manufacturing data of several welds at once (#24180 W65).
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -950,6 +1058,10 @@ pub struct WeldStatusEntry {
     /// Why, in the builder's words: for every status but built.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub why: Option<String>,
+    /// Built: what the weld's builder had to say about it, in the builder's words (a gap bridged,
+    /// a leg cut short), empty when it had nothing to say.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notices: Vec<String>,
     /// no_longer_fits: the size that fits, its name among the weld's sizes (d, w, …).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub size: Option<String>,
