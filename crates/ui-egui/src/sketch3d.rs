@@ -107,7 +107,7 @@ fn control_tool(cmd: &str) -> bool {
     lifts(cmd) || cmd == "sketch.spline3d.control_point"
 }
 
-/// Whether the curve `cmd`'s tool is drawing has left the plane: its points are in the chain.
+/// Whether `cmd` has points in the 3D chain, including a planar tool that has left the plane.
 fn lifted(cmd: &str) -> bool {
     CHAIN.with(|c| {
         let c = c.borrow();
@@ -230,6 +230,12 @@ fn on_plane(app: &SolveApp, p: Vec3) -> Option<Vec2> {
 
 fn chain() -> Vec<Vec3> {
     CHAIN.with(|c| c.borrow().1.clone())
+}
+
+/// Forget the points of a 3D curve being drawn. They belong to the design that was open, so
+/// switching designs drops them, and Undo in the next design cannot take one back.
+pub fn clear_chain() {
+    set_chain(None, Vec::new());
 }
 
 fn set_chain(cmd: Option<&'static str>, pts: Vec<Vec3>) {
@@ -422,6 +428,27 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
         }
     }
     true
+}
+
+/// A pending 3D spline point belongs to the spline tool in the open 3D sketch.
+pub(crate) fn has_pending_spline_point(app: &SolveApp) -> bool {
+    let Some(tool) = app.tool.as_ref() else { return false };
+    if !matches!(
+        tool.cmd,
+        "sketch.spline3d"
+            | "sketch.spline3d.control_point"
+            | "sketch.spline.fit_point"
+            | "sketch.spline.control_point"
+            | "sketch.spline.control_point_5"
+    ) {
+        return false;
+    }
+    lifted(tool.cmd) && active(app)
+}
+
+/// Take back the last pending point of a 3D spline. Lines and arcs commit each segment as drawn.
+pub fn undo_spline_point(app: &SolveApp) -> bool {
+    has_pending_spline_point(app) && CHAIN.with(|chain| chain.borrow_mut().1.pop().is_some())
 }
 
 /// Is `p` the point the chain already ends at? The same click gives the very same point.

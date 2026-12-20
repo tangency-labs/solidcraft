@@ -2271,7 +2271,7 @@ fn ball_is_regular_scan(
             }
             i += 1;
         }
-        if lo > 0.0 && at.check == BallCheck::NotEnclosed && s_lo.fits < BIG_DOUBLE {
+        if at.check == BallCheck::NotEnclosed && lo > 0.0 && s_lo.fits < BIG_DOUBLE {
             lo = s_lo.fits;
         }
         Ok(lo)
@@ -3276,7 +3276,7 @@ mod tests {
             .unwrap()
             .into();
         let ivl = Extent1d::from_min_max(0.0, 360.0);
-        let e = edge_support(k, &curve, ivl, normals, 0.0, 10.0)
+        let e = edge_support(k, &curve, ivl, normals, 0.0, 10.0, 1e-9)
             .unwrap()
             .unwrap();
         let base = e.surface.clone();

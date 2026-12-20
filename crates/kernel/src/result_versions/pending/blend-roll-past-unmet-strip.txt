@@ -1,0 +1,1 @@
+blend: a convex round whose ball no longer fits on a narrow tangent strip rolls onto the face beyond the strip instead of failing (#34471)

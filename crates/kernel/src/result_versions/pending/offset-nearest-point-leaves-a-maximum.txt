@@ -1,0 +1,1 @@
+offset: a face's nearest point that stops on a maximum or saddle of the distance goes on along the direction of negative curvature to a nearer point, so a Midsurface wall search that used to settle on the far side of a seam finds the near foot (#30531)
