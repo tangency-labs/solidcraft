@@ -3014,7 +3014,7 @@ fn an_inch_design_saved_by_0_62_with_a_plane_offset_beside_a_parameter_says_it_c
 }
 
 /// #34710: `scale-about-cap-face-before-34710.sc`, saved with its model by a build of main from
-/// before the change (d04502470bd). `Stock` is read from STEP (no make-family result before the
+/// before the change (da0f968e064). `Stock` is read from STEP (no make-family result before the
 /// Scale): a cylinder of radius 10 from z = 0 to 5 with a through bore of radius 2 at x = 3,
 /// scaled by 10 about a pick on its top cap. That build took the cap's centre from its mesh; the
 /// cap's area centroid is x = -(4 pi * 3) / (96 pi) = -0.125, z = 5, so the scaled body runs from
