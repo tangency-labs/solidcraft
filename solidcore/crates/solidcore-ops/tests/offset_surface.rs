@@ -591,6 +591,101 @@ fn issue_32347_shell_chamfered_cylinder_far_from_origin() {
     );
 }
 
+/// A wall just below the chamfer's collapse leaves a narrow conical band: its radial
+/// width is (6000 - 5999.99) / 2 = 0.005 mm. Moving the part far from the origin must keep
+/// that face (seven faces, as at the origin), a valid body, and the volume of the outer
+/// cylinder and frustum less its inset cavity.
+#[test]
+fn issue_34135_shell_thin_chamfer_far_from_origin() {
+    use solidcore_ops::{chamfer_sides_facing, pick, shell, ChamferSecond, CheckLevel};
+    all_fixes();
+
+    let pi = PI;
+    let exact_vol = |s: f64, t: f64| -> f64 {
+        let (r, h, d1, d2) = (20.0 * s, 30.0 * s, 3.0 * s, 4.0 * s);
+        let r_top_out = r - d1;
+        let v_out = pi * r * r * (h - d2)
+            + (pi * d2 / 3.0) * (r * r + r * r_top_out + r_top_out * r_top_out);
+        let (r_in, z_in) = (r - t, h - t);
+        let v_in = if t >= 6.0 * s {
+            pi * r_in * r_in * z_in
+        } else {
+            let hyp = d1.hypot(d2);
+            let r_top_in = r - d1 + (d1 - hyp) * t / d2;
+            let z_side_in = h - d2 + (d2 - hyp) * t / d1;
+            let d2_in = z_in - z_side_in;
+            pi * r_in * r_in * z_side_in
+                + (pi * d2_in / 3.0) * (r_in * r_in + r_in * r_top_in + r_top_in * r_top_in)
+        };
+        v_out - v_in
+    };
+
+    // Sanity-check the closed-form formula against the issue's exact values.
+    assert!((exact_vol(1.0, 6.0) - 7068.0 * pi).abs() < 1e-10);
+    assert!((exact_vol(1.0, 6.5) - 7489.125 * pi).abs() < 1e-10);
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    let far = [100_000.0, -200_000.0, 50_000.0];
+    let cases: &[(&str, [f64; 3], f64, &[f64])] = &[
+        ("s=1000 origin", [0.0; 3], 1000.0, &[5999.99]),
+        ("s=1000 far", far, 1000.0, &[5999.99]),
+    ];
+
+    let mut failures = Vec::new();
+    for &(label, base, s, walls) in cases {
+        let (r, h, d1, d2) = (20.0 * s, 30.0 * s, 3.0 * s, 4.0 * s);
+        for &t in walls {
+            let want = exact_vol(s, t);
+            let body = make_cylinder(base, r, h).unwrap();
+            let top_rim = [base[0], base[1] + r, base[2] + h];
+            let rim_edges = pick::edges(&body, &[top_rim], 1e-3 * r).unwrap().unwrap();
+            chamfer_sides_facing(
+                &body,
+                &rim_edges,
+                d1,
+                ChamferSecond::Distance(d2),
+                [0.0, 0.0, 1.0],
+            )
+            .unwrap_or_else(|e| panic!("{label} t={t}: chamfer failed: {e:?}"));
+            let body = rt(&body);
+            let bottom = pick::faces(&body, &[base], 1e-3 * r).unwrap().unwrap();
+            let order = body.own_order();
+            match shell(&body, &order, &bottom, -t) {
+                Ok(()) => {
+                    let body = rt(&body);
+                    let report = body.check(CheckLevel::All).unwrap();
+                    if report.is_valid() {
+                        let [got_faces, _, _] = body.counts().unwrap();
+                        // The 0.005 mm conical band is #34135's case: it must stay, so the
+                        // shell keeps all seven faces at the origin and far from it.
+                        if got_faces != 7 {
+                            failures.push(format!("{label} t={t}: unexpected faces={got_faces}"));
+                        }
+                        let got = body.volume(1e-7).unwrap();
+                        if !got.is_finite() || (got - want).abs() > 1e-6 * want {
+                            failures.push(format!("{label} t={t}: vol={got:.9} vs want={want:.9}"));
+                        }
+                    } else {
+                        failures.push(format!("{label} t={t}: invalid: {}", report.text));
+                    }
+                }
+                Err(e) => failures.push(format!("{label} t={t}: shell failed: {e:?}")),
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "thin chamfer shell failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// SolidCraft #32528: moving the flat face of a cut sphere (by +1 or -1) must succeed with
 /// the exact closed-form cut-sphere volume regardless of which axis direction the flat face
 /// points along (`±X`, `±Y`, `±Z`) and whether less or more than a hemisphere remains.
@@ -1946,4 +2041,87 @@ fn fuselage_thickens_inward_by_its_exact_offset(nu: usize, nv: usize) {
 #[test]
 fn a_fuselage_loft_whose_offset_net_is_past_the_old_cap_thickens_inward_by_its_exact_offset() {
     fuselage_thickens_inward_by_its_exact_offset(300, 240);
+}
+
+/// A loft through five elliptical sections, as an imported fuselage skin is often held: one
+/// face of degree 12 round the section and 4 along the length, on 13 × 5 points (one span each
+/// way), the half ellipse from its keel to its crown, 1.2 m long, its sections swelling and
+/// rising mid-length; its file states a tolerance of 1e-7 mm. Its natural normal points out.
+fn elliptic_loft_sheet() -> Record {
+    // (station, half width, half height, rise)
+    let stations = [
+        (-100.0, 300.0, 355.0, 0.0),
+        (250.0, 330.0, 370.0, 20.0),
+        (600.0, 360.0, 400.0, 60.0),
+        (950.0, 320.0, 360.0, 10.0),
+        (1100.0, 290.0, 330.0, 0.0),
+    ];
+    let homogeneous: Vec<Vec<[f64; 4]>> = (0..13)
+        .map(|i| {
+            let th = -PI / 2.0 + PI * f64::from(i) / 12.0;
+            stations
+                .iter()
+                .map(|&(x, a, b, c)| [x, a * th.sin(), b * th.cos() + c, 1.0])
+                .collect()
+        })
+        .collect();
+    let bezier = |p: usize| {
+        let mut k = vec![0.0; p + 1];
+        k.extend(vec![1.0; p + 1]);
+        k
+    };
+    net_sheet(homogeneous, bezier(12), bezier(4))
+}
+
+/// The elliptical loft of [`elliptic_loft_sheet`] thickened 1.2 mm inward stays compact: its
+/// offset is fitted within a ten-thousandth of the wall, up to 250 of the body's tolerances
+/// (2.5e-5 mm here), not a quarter of the file's 1e-7 mm, so the inner skin's net has under a
+/// tenth of the 157,491 points (307 × 513) the finer fit took; an imported loft of this kind
+/// took ten minutes to an 869 × 515 net its pcurves refused. Every
+/// point of the inner skin, sampled 101 × 101, is 1.2 ± 1e-3 mm from the loft (its exact nearest
+/// point), the body is a valid solid, and each face states a tolerance covering its net's bound.
+#[test]
+fn an_elliptical_loft_of_degree_12_thickens_inward_with_a_compact_offset() {
+    use solidcore_ops::check::CheckLevel;
+    use solidcore_ops::offset::thicken;
+    all_fixes();
+    let t = 1.2;
+    let rec = elliptic_loft_sheet();
+    let sheet = Body::from_record(&rec, true).unwrap().0;
+    let report = sheet.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "the sheet: {}", report.text);
+    let started = std::time::Instant::now();
+    thicken(&sheet, -t, false).unwrap();
+    let took = started.elapsed();
+    let report = sheet.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let (made, _) = sheet.to_record().unwrap();
+    let points = |f: &Face| match f.parameters() {
+        Surface::Spline { points, .. } => points.len() * points[0].len(),
+        Surface::RationalSpline { homogeneous, .. } => homogeneous.len() * homogeneous[0].len(),
+        _ => 0,
+    };
+    let inner = made
+        .faces
+        .iter()
+        .max_by(|a, b| {
+            distances_from_base(&rec, a, 2)
+                .0
+                .total_cmp(&distances_from_base(&rec, b, 2).0)
+        })
+        .unwrap();
+    assert!(
+        points(inner) <= 157_491 / 10,
+        "the inner skin's net has {} points",
+        points(inner)
+    );
+    let (least, largest, mean) = distances_from_base(&rec, inner, 100);
+    eprintln!(
+        "elliptical loft: inner net {} points, thickness least {least:.9}, largest {largest:.9}, mean {mean:.9} mm, thickened in {took:?}",
+        points(inner)
+    );
+    assert!(
+        (least - t).abs() <= 1e-3 && (largest - t).abs() <= 1e-3,
+        "the inner skin lies {least} to {largest} from the loft, not {t} ± 1e-3"
+    );
 }
