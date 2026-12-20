@@ -313,11 +313,13 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
                 _ => body.size().max(1e-6) * REACH,
             };
             let grown = |notes: &mut Vec<ExtendNote>| match opts.limit {
-                ExtendLimit::Distance(d) => continued(body, at, &picked, d, ExtendMode::Natural, true).map_err(KernelError::from).and_then(|(out, _, free, said)| {
-                    crosses_nothing_now(&out, &free)?;
-                    notes.extend(said);
-                    Ok(alone(out))
-                }),
+                ExtendLimit::Distance(d) => {
+                    continued(body, at, &picked, d, ExtendMode::Natural, true).map_err(KernelError::from).and_then(|(out, _, free, said)| {
+                        crosses_nothing_now(&out, &free)?;
+                        notes.extend(said);
+                        Ok(alone(out))
+                    })
+                }
                 ExtendLimit::UpTo(tool) => up_to(body, at, &picked, tool, ExtendMode::Natural).map(alone),
                 _ => Err(KernelError::Invalid(m.clone())),
             };
@@ -4826,11 +4828,6 @@ mod tests {
         ExtendOptions { face, ..law(angle_deg, limit) }
     }
 
-    /// Whether `b` has a vertex within 1e-6 of `p`.
-    fn has_vertex(b: &Body, p: Vec3) -> bool {
-        b.record().vertices.iter().any(|v| Vec3::new(v.point[0], v.point[1], v.point[2]).dist(p) < 1e-6)
-    }
-
     /// The issue's case 1: the box's top back edge (y = z = 20), the top face the reference, 30°,
     /// 10 mm. The strip leaves the edge away from the top face (+y) turned 30° toward its normal
     /// (+z): the plane rectangle 20 × 10 = 200 mm², its far corners at x = 0 and 20,
@@ -4849,13 +4846,13 @@ mod tests {
         assert_eq!(out.face_count(), 1);
         assert!(rel(area(&out), 200.0) < 1e-9, "{}", area(&out));
         for x in [0.0, 20.0] {
-            assert!(has_vertex(&out, Vec3::new(x, 20.0 + c, 20.0 + s)), "top reference, x = {x}");
-            assert!(has_vertex(&out, Vec3::new(x, 20.0, 20.0)), "on the edge, x = {x}");
+            assert!(has_vertex(&out, Vec3::new(x, 20.0 + c, 20.0 + s), 1e-6), "top reference, x = {x}");
+            assert!(has_vertex(&out, Vec3::new(x, 20.0, 20.0), 1e-6), "on the edge, x = {x}");
         }
         let (out, _) = extend_surface_noted(&b, &at, &law_from(30.0, ExtendLimit::Distance(10.0), Some(Vec3::new(10.0, 20.0, 10.0)))).unwrap();
         assert!(rel(area(&out), 200.0) < 1e-9, "{}", area(&out));
         for x in [0.0, 20.0] {
-            assert!(has_vertex(&out, Vec3::new(x, 20.0 + s, 20.0 + c)), "back reference, x = {x}");
+            assert!(has_vertex(&out, Vec3::new(x, 20.0 + s, 20.0 + c), 1e-6), "back reference, x = {x}");
         }
     }
 
@@ -4869,8 +4866,8 @@ mod tests {
         let (out, notes) = extend_surface_noted(&cube20(), &at, &law(0.0, ExtendLimit::Distance(10.0))).unwrap();
         assert_eq!(notes, vec![ExtendNote::StandsAlone]);
         assert!(rel(area(&out), 500.0) < 1e-9, "{}", area(&out));
-        assert!(has_vertex(&out, Vec3::new(30.0, 30.0, 20.0)));
-        assert!(has_vertex(&out, Vec3::new(0.0, 30.0, 20.0)) && has_vertex(&out, Vec3::new(30.0, 0.0, 20.0)));
+        assert!(has_vertex(&out, Vec3::new(30.0, 30.0, 20.0), 1e-6));
+        assert!(has_vertex(&out, Vec3::new(0.0, 30.0, 20.0), 1e-6) && has_vertex(&out, Vec3::new(30.0, 0.0, 20.0), 1e-6));
     }
 
     /// The issue's case 2: a floor (z = 0, 0…20 square) and a wall on its back edge (y = 20,
@@ -4886,12 +4883,12 @@ mod tests {
         let (out, notes) = extend_surface_noted(&sheet, &at, &law_from(0.0, ExtendLimit::Distance(10.0), Some(Vec3::new(10.0, 20.0, 5.0)))).unwrap();
         assert_eq!(notes, vec![ExtendNote::StandsAlone]);
         assert!(rel(area(&out), 200.0) < 1e-9, "{}", area(&out));
-        assert!(has_vertex(&out, Vec3::new(0.0, 20.0, -10.0)) && has_vertex(&out, Vec3::new(20.0, 20.0, -10.0)));
+        assert!(has_vertex(&out, Vec3::new(0.0, 20.0, -10.0), 1e-6) && has_vertex(&out, Vec3::new(20.0, 20.0, -10.0), 1e-6));
         let c = 10.0 * 30f64.to_radians().det_cos();
         let (out, _) = extend_surface_noted(&sheet, &at, &law_from(30.0, ExtendLimit::Distance(10.0), Some(Vec3::new(10.0, 10.0, 0.0)))).unwrap();
         assert!(rel(area(&out), 200.0) < 1e-9, "{}", area(&out));
-        let up = has_vertex(&out, Vec3::new(0.0, 20.0 + c, 5.0)) && has_vertex(&out, Vec3::new(20.0, 20.0 + c, 5.0));
-        let down = has_vertex(&out, Vec3::new(0.0, 20.0 + c, -5.0)) && has_vertex(&out, Vec3::new(20.0, 20.0 + c, -5.0));
+        let up = has_vertex(&out, Vec3::new(0.0, 20.0 + c, 5.0), 1e-6) && has_vertex(&out, Vec3::new(20.0, 20.0 + c, 5.0), 1e-6);
+        let down = has_vertex(&out, Vec3::new(0.0, 20.0 + c, -5.0), 1e-6) && has_vertex(&out, Vec3::new(20.0, 20.0 + c, -5.0), 1e-6);
         assert!(up != down, "up {up}, down {down}");
         // The side the floor's normal points to, as the sheet keeps it.
         let f = crate::surfaces::picked_face(&sheet, Vec3::new(10.0, 10.0, 0.0)).unwrap();
@@ -4910,7 +4907,7 @@ mod tests {
         let (out, notes) = extend_surface_noted(&cube20(), &[Vec3::new(10.0, 20.0, 20.0)], &law_from(0.0, ExtendLimit::UpTo(&to), face)).unwrap();
         assert_eq!(notes, vec![ExtendNote::StandsAlone]);
         assert!(rel(area(&out), 120.0) < 1e-9, "{}", area(&out));
-        assert!(has_vertex(&out, Vec3::new(0.0, 26.0, 20.0)) && has_vertex(&out, Vec3::new(20.0, 26.0, 20.0)));
+        assert!(has_vertex(&out, Vec3::new(0.0, 26.0, 20.0), 1e-6) && has_vertex(&out, Vec3::new(20.0, 26.0, 20.0), 1e-6));
     }
 
     /// A solid cylinder's top rim (radius 10 at z = 20), between the top disc and the wall, the
@@ -4942,7 +4939,7 @@ mod tests {
         let (out, notes) = extend_surface_noted(&sheet, &[Vec3::new(10.0, 20.0, 0.0)], &law_from(0.0, ExtendLimit::UpTo(&to), wall_face)).unwrap();
         assert_eq!(notes, vec![ExtendNote::StandsAlone]);
         assert!(rel(area(&out), 120.0) < 1e-9, "{}", area(&out));
-        assert!(has_vertex(&out, Vec3::new(0.0, 20.0, -6.0)) && has_vertex(&out, Vec3::new(20.0, 20.0, -6.0)));
+        assert!(has_vertex(&out, Vec3::new(0.0, 20.0, -6.0), 1e-6) && has_vertex(&out, Vec3::new(20.0, 20.0, -6.0), 1e-6));
     }
 
     /// On boundary edges the reference face is the only face there: given, the strip is the same
