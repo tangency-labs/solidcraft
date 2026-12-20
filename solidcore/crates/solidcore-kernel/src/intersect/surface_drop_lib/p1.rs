@@ -1317,48 +1317,54 @@ impl SolutionObject for TraceCacheObj {
     }
 }
 
-/// The outputs of `SmSurfaceDropCurve::DoTrace` used by `DropAndTrimCurve`.
-struct Trace {
-    uv_curves: Vec<Curve>,
-    max_drop_dists: Vec<f64>,
-    deviations: Vec<f64>,
-}
+impl SurfaceDropCurve<'_> {
+    /// Trace once and keep the UV trims with their two measured errors.
+    pub(in crate::intersect) fn trim_trace<C: SolutionObject>(
+        &mut self,
+        k: &Kernel,
+        cache: Option<&mut SurfaceCache<C>>,
+        approx_tol_3d: f64,
+        keep_all_drop_curves: bool,
+        context: Option<DropSolveContext<'_, C>>,
+    ) -> Result<DropAndTrim> {
+        let tol = (approx_tol_3d != 0.).then_some(approx_tol_3d);
+        // get and checkout surface cache (NER)
+        let trace = if let Some(cache) = cache {
+            self.drop_trace(k, cache, tol, None, context)?
+        } else {
+            let mut cache = tracer_surface_cache::<TraceCacheObj>(k, &self.base)?;
+            self.drop_trace(k, &mut cache, tol, None, None)?
+        };
+        // init outputs
+        let mut out = DropAndTrim {
+            max_drop_to_surf: 0.0,
+            max_approx_dev: 0.0,
+            uv_curves: Vec::new(),
+        };
+        for ((uv, &max_drop), &dev) in trace
+            .uv_curves
+            .into_iter()
+            .zip(&trace.max_drop_dists)
+            .zip(&trace.deviations)
+        {
+            // skip curves too far from Surface when bKeepAllDropCurves is FALSE
+            if !keep_all_drop_curves && max_drop > approx_tol_3d {
+                continue;
+            }
+            // SM_CAST_PTR(SmBSplineCurve, sUVCurves[ii]): a null cast is not usable
+            // a curve kind the trim cannot take (rule 8), keeping the null cast's status
+            if !is_bspline_kind(&uv) {
+                return Err(Failure::new(OP_TRIM, IntersectFailure::CurveNotBSpline)
+                    .with_status(SM_ERR_NULL_POINTER)
+                    .into_error());
+            }
+            out.uv_curves.push(uv);
+            out.max_drop_to_surf = max2(out.max_drop_to_surf, max_drop);
+            out.max_approx_dev = max2(out.max_approx_dev, dev);
+        }
 
-/// `SmSurfaceDropCurve sDrop(this, domain, curve, interval);
-/// sDrop.SetCurveIsOnSurface(on_surface); sDrop.DoTrace(ctx, tol, NULL, NULL, ...)`
-/// on the surface's cache (`smsurf_GetSurfaceCache` inside `DoTrace`).
-///
-/// `cache` is the surface's cache when the caller holds it (upstream's
-/// `smsurf_GetSurfaceCache` hands every caller the one cache of the surface); `None`
-/// builds one.
-#[allow(clippy::too_many_arguments)]
-fn drop_curve_trace<C: SolutionObject>(
-    k: &Kernel,
-    surface: &Surface,
-    cache: Option<&mut SurfaceCache<C>>,
-    uv_domain: &Extent2d,
-    curve: &Curve,
-    interval: &Extent1d,
-    curve_is_on_surface: bool,
-    approx_tol_3d: Option<f64>,
-    context: Option<DropSolveContext<'_, C>>,
-) -> Result<Trace> {
-    // prepare the SurfaceDropCurve operation object
-    let mut drop = SurfaceDropCurve::new(k, surface, uv_domain, curve, interval)?;
-    drop.set_curve_is_on_surface(curve_is_on_surface);
-
-    // get and checkout surface cache (NER)
-    let out = if let Some(cache) = cache {
-        drop.drop_trace(k, cache, approx_tol_3d, None, context)?
-    } else {
-        let mut cache = tracer_surface_cache::<TraceCacheObj>(k, &drop.base)?;
-        drop.drop_trace(k, &mut cache, approx_tol_3d, None, None)?
-    };
-    Ok(Trace {
-        uv_curves: out.uv_curves,
-        max_drop_dists: out.max_drop_dists,
-        deviations: out.deviations,
-    })
+        Ok(out)
+    }
 }
 
 /// `SM_CAST_PTR(SmBSplineCurve, pCurve) != NULL`: the curve is of a B-spline kind
@@ -1396,6 +1402,14 @@ pub struct IsoDrop {
 }
 
 impl IsoDrop {
+    /// A boundary intersection spends one spatial tolerance on both components.
+    pub(in crate::intersect) fn fits(&self, combined: bool, tol: f64) -> bool {
+        self.successful
+            && (!combined
+                || super::p3::projection_gap(self.max_drop_to_surf, self.max_approx_dev)
+                    .is_some_and(|gap| gap <= tol))
+    }
+
     const fn none() -> Self {
         Self {
             successful: false,
@@ -1502,54 +1516,12 @@ impl Surface {
         mut record: Option<DropFailRecord<'_, O>>,
         context: Option<DropSolveContext<'_, C>>,
     ) -> Result<DropAndTrim> {
-        // init outputs
-        let mut out = DropAndTrim {
-            max_drop_to_surf: 0.0,
-            max_approx_dev: 0.0,
-            uv_curves: Vec::new(),
-        };
         if let Some(r) = record.as_mut() {
             r.fail.un_init();
         }
-
-        // trace out a UVTrimCurve by projecting cr3dCurve points onto Surface
-        let trace = drop_curve_trace(
-            k,
-            self,
-            cache,
-            uv_domain,
-            curve,
-            interval,
-            curve_is_on_surface,
-            if approx_tol_3d == 0.0 {
-                None
-            } else {
-                Some(approx_tol_3d)
-            },
-            context,
-        )?;
-
-        for ((uv, &max_drop), &dev) in trace
-            .uv_curves
-            .into_iter()
-            .zip(&trace.max_drop_dists)
-            .zip(&trace.deviations)
-        {
-            // skip curves too far from Surface when bKeepAllDropCurves is FALSE
-            if !keep_all_drop_curves && max_drop > approx_tol_3d {
-                continue;
-            }
-            // SM_CAST_PTR(SmBSplineCurve, sUVCurves[ii]): a null cast is not usable
-            // a curve kind the trim cannot take (rule 8), keeping the null cast's status
-            if !is_bspline_kind(&uv) {
-                return Err(Failure::new(OP_TRIM, IntersectFailure::CurveNotBSpline)
-                    .with_status(SM_ERR_NULL_POINTER)
-                    .into_error());
-            }
-            out.uv_curves.push(uv);
-            out.max_drop_to_surf = max2(out.max_drop_to_surf, max_drop);
-            out.max_approx_dev = max2(out.max_approx_dev, dev);
-        }
+        let mut drop = SurfaceDropCurve::new(k, self, uv_domain, curve, interval)?;
+        drop.set_curve_is_on_surface(curve_is_on_surface);
+        let out = drop.trim_trace(k, cache, approx_tol_3d, keep_all_drop_curves, context)?;
 
         // capture the output for debug and heal purposes
         if let Some(r) = record {

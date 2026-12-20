@@ -141,7 +141,7 @@
 //!   entire polynomial stays there; otherwise the construction fails. Intermediate
 //!   flushes obey the same rule. The trace's existing accuracy checks are retained.
 //! - **Closed-face seam crossings.** Not upstream: through
-//!   [`Surface::drop_curve_splitting_seams`] (called by
+//!   [`Surface::drop_trace_interval`] (called by
 //!   `SurfaceDropCurve::interior_curves_in` for [`Surface::drop_and_trim_curve`]), when the
 //!   drop domain spans the full natural range of a closed parameter direction (both seam
 //!   sides lie on the domain boundary), a curve whose normal drop crosses the seam is split
@@ -1631,6 +1631,26 @@ fn default_path<O>(record: &mut Option<DropFailRecord<'_, O>>, path: CreateUvTri
     }
 }
 
+#[derive(Clone, Copy, Default)]
+pub(in crate::intersect) struct TraceOptions {
+    /// Interior drops continue from the opposite side of a closed seam.
+    pub split_at_seams: bool,
+    /// Only intersection trims have one shared spatial error limit.
+    pub combined_error: bool,
+}
+
+// The normal and transverse maxima may occur at different points.
+// Their norm covers both even when the intervals already agree.
+pub(in crate::intersect) fn projection_gap(normal: f64, lateral: f64) -> Option<f64> {
+    if !normal.is_finite() || !lateral.is_finite() {
+        return None;
+    }
+    if normal == 0. || lateral == 0. {
+        return Some(normal.abs().max(lateral.abs()));
+    }
+    crate::nurbs::crv_deviation::norm_up(normal, lateral, 0.)
+}
+
 /// `SmCrvOnSurf(*pBSC, *this, NULL, 0).SurfaceCurveMaxDistanceBetween(ivl, curve,
 /// ivl.min, ivl.max, 20, tol, NULL, ..)` (status ignored: `0.0, 0.0` after a failure).
 fn uv_curve_gap(
@@ -1661,9 +1681,55 @@ fn uv_curve_gap(
     Ok(gap.map_or((0.0, 0.0), |g| (g.max_dist, g.max_dev)))
 }
 
-/// Prove a proposed near-pole edit using the exact input curve, including the
+/// The two component maxima can come from different spans. When their
+/// norm is inconclusive, enclose the gap on the actual emitted cubics.
+/// Check the raw knots: grouping nearby knots could change the polynomial.
+pub(in crate::intersect) fn trace_gap(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    domain: &Extent2d,
+    uv: &Curve,
+    tol: f64,
+) -> Result<Option<f64>> {
+    let crate::curve::curve::CurveKind::BSpline(spline) = uv.kind() else {
+        return Ok(None);
+    };
+    let Some(net) = spline.gw_nurb() else {
+        return Ok(None);
+    };
+    if net.degree() != 3
+        || net.is_rational()
+        || net.cpts().len() < 4
+        || net.n() % 3 != 0
+        || net.knots().len() != net.cpts().len() + 4
+    {
+        return Ok(None);
+    }
+    // Successive cubics share one control point. Each active interval
+    // must have multiplicity at least three at both ends.
+    let mut gap = 0f64;
+    let spans = net.knots().windows(8).zip(net.cpts().windows(4)).step_by(3);
+    for (knots, points) in spans {
+        let ([_, a, b, lo, hi, c, d, _], [p, q, r, s]) = (knots, points) else {
+            return Ok(None);
+        };
+        if a != lo || b != lo || c != hi || d != hi {
+            return Ok(None);
+        }
+        let polygon = [p, q, r, s].map(|pt| Point2::new(pt.x, pt.y));
+        let Some(bound) = contained_span_gap(k, surface, curve, domain, polygon, (*lo, *hi), tol)?
+        else {
+            return Ok(None);
+        };
+        gap = gap.max(bound);
+    }
+    Ok(Some(gap))
+}
+
+/// Prove a cubic span against the exact input curve, including the
 /// ends. The control hull must lie in the domain for the gap enclosure to apply.
-fn pole_span_gap(
+fn contained_span_gap(
     k: &Kernel,
     surface: &Surface,
     curve: &Curve,
@@ -1713,7 +1779,7 @@ fn pole_tail_gap(
     if surface.evaluate_point(k, polygon[3])?.distance(curve_end) >= tol {
         return Ok(None);
     }
-    pole_span_gap(k, surface, curve, domain, polygon, range, tol)
+    contained_span_gap(k, surface, curve, domain, polygon, range, tol)
 }
 
 /// Not upstream: whether, on an analytic sphere, the surface image of the UV Hermite span
@@ -1887,7 +1953,7 @@ impl Surface {
             record,
             None,
             None,
-            false,
+            TraceOptions::default(),
         )
     }
 
@@ -1918,7 +1984,7 @@ impl Surface {
             record,
             Some(classify),
             None,
-            false,
+            TraceOptions::default(),
         )
     }
 
@@ -1951,21 +2017,18 @@ impl Surface {
             record,
             None,
             Some(context),
-            false,
+            TraceOptions::default(),
         )
     }
 
-    /// Multi-piece drop for [`Surface::drop_and_trim_curve`] (`SurfaceDropCurve::interior_curves_in`):
-    /// when a closed face's seam is interior to `uv_domain`, splits the traced curve at each
-    /// seam crossing and continues on the opposite seam side. Single-piece callers of
-    /// [`Surface::drop_curve`] / [`Surface::drop_curve_base`] keep `split_at_seams = false`
-    /// because they assume every returned UV curve spans the whole `interval`.
-    ///
+    /// Trace a trim interval under the caller's face context. For an interior
+    /// trace, continue across a closed seam, splitting the UV curve there.
+    /// A boundary trace returns only curves that span its entire interval.
     /// # Errors
     ///
     /// As [`Surface::drop_curve`], and those of `context`.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn drop_curve_splitting_seams<O: SolutionObject>(
+    pub(in crate::intersect) fn drop_trace_interval<O: SolutionObject>(
         &self,
         k: &Kernel,
         uv_domain: &Extent2d,
@@ -1974,6 +2037,7 @@ impl Surface {
         approx_tol_3d: f64,
         keep_all_drop_curves: bool,
         context: Option<DropSolveContext<'_, O>>,
+        options: TraceOptions,
     ) -> Result<PlaneDropCurve> {
         if let SurfaceKind::Plane(p) = self.kind() {
             return match context {
@@ -1984,7 +2048,7 @@ impl Surface {
                     interval,
                     approx_tol_3d,
                     keep_all_drop_curves,
-                    false,
+                    !options.split_at_seams,
                     self,
                     Some(ctx),
                 ),
@@ -1995,7 +2059,7 @@ impl Surface {
                     interval,
                     approx_tol_3d,
                     keep_all_drop_curves,
-                    false,
+                    !options.split_at_seams,
                     self,
                     None,
                 ),
@@ -2009,9 +2073,11 @@ impl Surface {
             approx_tol_3d,
             keep_all_drop_curves,
             None,
-            None,
+            // The boundary trace without a face context has a face
+            // test with no classifier. An interior drop leaves it off.
+            (!options.split_at_seams && context.is_none()).then_some(None),
             context,
-            true,
+            options,
         )?;
         Ok(PlaneDropCurve {
             max_drop_to_surf: d.max_drop_to_surf,
@@ -2114,7 +2180,7 @@ impl Surface {
             record,
             Some(classify),
             None,
-            false,
+            TraceOptions::default(),
         )?;
         Ok(PlaneDropCurve {
             max_drop_to_surf: d.max_drop_to_surf,
@@ -2137,8 +2203,12 @@ impl Surface {
         mut record: Option<DropFailRecord<'_, O>>,
         face_test: Option<FaceTest<'_>>,
         context: Option<DropSolveContext<'_, O>>,
-        split_at_seams: bool,
+        options: TraceOptions,
     ) -> Result<DropCurveOut> {
+        let TraceOptions {
+            split_at_seams,
+            combined_error,
+        } = options;
         // `SmApproxTol3d sApproxTol3d`: the constructor maps SM_USE_DEFAULT to zone/2
         // and stores fabs (SmTol.cpp:109, SmTol.h:167-168), so upstream runs with |tol|.
         let approx_tol_3d = approx_tol3d(k, approx_tol_3d);
@@ -2699,21 +2769,19 @@ impl Surface {
                 start.uv_pd[0],
                 approx_tol_3d,
             )?;
-            start.drop_to_surf = iso.max_drop_to_surf;
-            start.approx_dev = iso.max_approx_dev;
-            if iso.successful {
+            if iso.fits(combined_error, approx_tol_3d) {
                 if let Some(c) = iso.iso_uv_curve {
                     out.uv_curves.push(c);
                 }
-                if max_drop_to_surf < start.drop_to_surf {
-                    max_drop_to_surf = start.drop_to_surf;
-                }
-                if max_approx_dev < start.approx_dev {
-                    max_approx_dev = start.approx_dev;
-                }
+                max_drop_to_surf = iso.max_drop_to_surf.max(max_drop_to_surf);
+                max_approx_dev = iso.max_approx_dev.max(max_approx_dev);
                 continue;
             }
 
+            // This start may reuse storage from an abandoned trace. A rejected
+            // shortcut contributes neither its residuals nor earlier ones.
+            start.drop_to_surf = 0.;
+            start.approx_dev = 0.;
             // the UV curve being built
             let mut ctrl_poly: Vec<Point3> = Vec::new();
             let mut knots: Vec<f64> = Vec::new();
@@ -3403,7 +3471,7 @@ impl Surface {
                         };
                         let (span_passes, drop_to_surf, approx_dev) =
                             if let Some(polygon) = pole_polygon {
-                                match pole_span_gap(
+                                match contained_span_gap(
                                     k,
                                     this,
                                     curve,
@@ -3428,7 +3496,14 @@ impl Surface {
                                     uv_tol_y,
                                     true,
                                 )?;
-                                let mut span_passes = acc.passes;
+                                // Refine the same trace while a smaller span can
+                                // still fit the space left by the normal offset.
+                                let normal = max_drop_to_surf.max(acc.max_drop_to_surf);
+                                let mut span_passes = acc.passes
+                                    && (!combined_error
+                                        || normal >= approx_tol_3d
+                                        || projection_gap(normal, acc.max_approx_dev)
+                                            .is_some_and(|g| g <= approx_tol_3d));
                                 let drop_to_surf = acc.max_drop_to_surf;
                                 let approx_dev = acc.max_approx_dev;
 
@@ -5031,7 +5106,10 @@ mod tests {
                 }),
                 None,
                 None,
-                true,
+                TraceOptions {
+                    split_at_seams: true,
+                    ..TraceOptions::default()
+                },
             );
             assert_eq!(super::super::p2::REFUSE_AFTER_PIECE.take(), None);
             let err = refused.err().unwrap();
@@ -6043,7 +6121,7 @@ mod tests {
             .unwrap();
         assert_eq!(candidate.map(|p| p.y), [0.5, 0.4, 0.4, 0.5]);
         assert!(
-            pole_span_gap(&k, &surface, &curve, &domain, candidate, (0.0, 1.0), tol)
+            contained_span_gap(&k, &surface, &curve, &domain, candidate, (0.0, 1.0), tol)
                 .unwrap()
                 .is_none()
         );
