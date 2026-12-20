@@ -13,8 +13,12 @@
 //! - Its `feature` is the weld's id, which no feature has (welds and features draw their ids from
 //!   the one counter).
 //! - It is shown in [`BEAD_COLOR`].
-//! - A weld that does not build (lost, failed, its part suppressed) has no bead; `weld.status`
-//!   says why.
+//! - A weld that built and then does not (refused, lost, ambiguous, its part suppressed) keeps its
+//!   last good shape until it builds again (#24180 W67). The bead is the one it last built; what
+//!   draws the Welds folder shows it in the theme's error colour, asking
+//!   [`crate::Model::weld_shows_last_good`] with the bead's `feature` (the weld's id). `weld.status`
+//!   says why, and that its bead is that last good shape. Only for the session: a weld that does
+//!   not build when the design is opened has no bead.
 //! - A built weld's notices are kept with its beads ([`Beads::notices`]), so the weld panel reads
 //!   them without building the weld again (#24180 W19).
 //! - A weld is built again only when its settings or one of the parts its picks name change; a
@@ -61,6 +65,8 @@ struct Built {
     beads: Arc<[Body]>,
     /// What the weld's builder said of it; none when it does not build.
     notices: Option<Arc<[WeldNotice]>>,
+    /// When it does not build: its beads as it last built, in [`BEAD_COLOR`], if it ever did.
+    last_good: Option<Arc<[Body]>>,
 }
 
 impl Beads {
@@ -76,9 +82,30 @@ impl Beads {
         self.laid.as_ref().filter(|l| Arc::ptr_eq(&l.base, base)).map(|l| l.drawn.clone())
     }
 
+    /// Takes the kernel forms of the beads and of the parts each weld was built from, for a
+    /// design in a background tab ([`crate::Model::release_background_forms`]): the beads are not
+    /// in the model's state, so its release does not reach them. They are built again when used.
+    pub(crate) fn take_kernel_forms(&self, out: &mut Vec<solidcraft_kernel::LetGoForm>) {
+        for built in self.built.values() {
+            for body in built.beads.iter().chain(&built.parts) {
+                body.take_kernel_form(out);
+            }
+        }
+        if let Some(laid) = &self.laid {
+            for bead in laid.beads.iter() {
+                bead.body.take_kernel_form(out);
+            }
+        }
+    }
+
     /// The beads of the welds on `base`, when they were built on it.
     pub(crate) fn on(&self, base: &Arc<ModelState>) -> Option<Arc<[ModelBody]>> {
         self.laid.as_ref().filter(|l| Arc::ptr_eq(&l.base, base)).map(|l| l.beads.clone())
+    }
+
+    /// Whether the weld `id` does not build and shows its last good shape instead (W67).
+    pub(crate) fn shows_last_good(&self, id: u64) -> bool {
+        self.built.get(&id).is_some_and(|b| b.beads.is_empty() && b.last_good.is_some())
     }
 
     /// Builds the beads of `doc`'s welds on `base`, the model's final state. Nothing is built when
@@ -107,18 +134,32 @@ impl Beads {
                     _ => true,
                 })
             };
-            let kept = self.built.remove(&record.id).filter(|b| b.settings == record.settings && same_parts(&b.parts, &read) && named(b));
-            let (beads, notices) = match kept {
-                Some(b) => (b.beads, b.notices),
-                None => build(record, &parts),
+            let before = self.built.remove(&record.id);
+            let (beads, notices, last_good) = match before {
+                Some(b) if b.settings == record.settings && same_parts(&b.parts, &read) && named(&b) => (b.beads, b.notices, b.last_good),
+                before => {
+                    let (beads, notices) = build(record, &parts);
+                    // a weld that does not build keeps the beads it last built (W67)
+                    let last_good = match before {
+                        _ if !beads.is_empty() => None,
+                        Some(b) if !b.beads.is_empty() => Some(b.beads),
+                        Some(b) => b.last_good,
+                        None => None,
+                    };
+                    (beads, notices, last_good)
+                }
             };
             let stem = format!("{} bead", record.label.clone().unwrap_or_else(|| format!("W{}", record.number)));
-            for bead in beads.iter() {
+            let on_show: &[Body] = match &last_good {
+                Some(good) if beads.is_empty() => good,
+                _ => &beads,
+            };
+            for bead in on_show {
                 let name = free_name(&stem, &taken);
                 taken.insert(name.clone());
                 shown.push(ModelBody::new(name, bead.clone(), record.id));
             }
-            built.insert(record.id, Built { settings: record.settings.clone(), parts: read, beads, notices });
+            built.insert(record.id, Built { settings: record.settings.clone(), parts: read, beads, notices, last_good });
         }
         self.built = built;
         // Made once per lay, so a viewport that keys its meshes on the state's identity meshes

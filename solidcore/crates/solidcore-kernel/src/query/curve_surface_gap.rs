@@ -5048,10 +5048,12 @@ pub(crate) fn composed_trim_gap_bound_with(
         (wn, bezier_chain(&wn.u, wn.p, wn.n)),
     ];
     let [curve, trim] = &chains;
-    let mut breaks: Vec<f64> = curve.iter().chain(trim).copied().collect();
     let [lo, hi] = range;
-    // (#17740: on the near path the spans are cut to the range, which the chains cover)
-    if refine.is_some() {
+    let same_ends = curve.first() == trim.first() && curve.last() == trim.last();
+    let mut breaks: Vec<f64> = curve.iter().chain(trim).copied().collect();
+    // (for unequal outer domains, which both cover `range`, and on the near path (#17740),
+    // the spans are cut to `[lo, hi]`; for equal ones, the spans meeting `range` are kept)
+    if refine.is_some() || !same_ends {
         breaks.retain(|&x| lo < x && x < hi);
         breaks.extend([lo, hi]);
     }
@@ -5063,7 +5065,7 @@ pub(crate) fn composed_trim_gap_bound_with(
         let &[a, b] = ends else {
             return Ok(None);
         };
-        // (only the spans that meet `range`)
+        // (only the spans that meet `range`: after a cut, every one)
         if !(a < hi && lo < b) {
             continue;
         }
@@ -5082,10 +5084,10 @@ pub(crate) fn composed_trim_gap_bound_with(
 type BreakpointPair = [Vec<f64>; 2];
 
 /// The structure [`composed_trim_gap_bound`] asks of its data: the curve's breakpoints and
-/// the trim's, over the same range, and the net's distinct knots in `u` and `v`, or `None`
-/// where it does not apply. With `any_spline` (#17740) a curve or a trim that is not a chain
-/// of Bézier segments is taken too ([`clamped`], [`bezier_segment`] works out its segments),
-/// and one that runs past the range on either side.
+/// the trim's, sharing endpoints or both covering `[lo, hi]`, and the net's distinct knots in
+/// `u` and `v`, or `None` where it does not apply. With `any_spline` (#17740) a curve or a
+/// trim that is not a chain of Bézier segments is taken too ([`clamped`], [`bezier_segment`]
+/// works out its segments), and both must cover `[lo, hi]`.
 fn composed_inputs(
     cn: &NurbsCurve,
     wn: &NurbsCurve,
@@ -5115,16 +5117,14 @@ fn composed_inputs(
         return None;
     }
     let (curve, trim) = (distinct_knots(&cn.u), distinct_knots(&wn.u));
-    // (#17740: with `any_spline`, each need only cover `[lo, hi]`: an edge on part of its
-    // arc's NURBS, whose trim runs over the edge's range only; the spans are then cut to the
-    // range, [`composed_trim_gap_bound_with`])
+    // (#17740: with `any_spline`, each must cover `[lo, hi]`: an edge on part of its arc's
+    // NURBS, whose trim runs over the edge's range only; the spans are then cut to the range,
+    // [`composed_trim_gap_bound_with`])
     let covers =
-        |b: &[f64]| b.first().is_some_and(|&a| a <= lo) && b.last().is_some_and(|&z| hi <= z);
-    if any_spline {
-        if !(covers(&curve) && covers(&trim)) {
-            return None;
-        }
-    } else if curve.first() != trim.first() || curve.last() != trim.last() {
+        |b: &[f64]| matches!((b.first(), b.last()), (Some(&d0), Some(&d1)) if d0 <= lo && hi <= d1);
+    let covered = covers(&curve) && covers(&trim);
+    let same_ends = curve.first() == trim.first() && curve.last() == trim.last();
+    if !(covered || (same_ends && !any_spline)) {
         return None;
     }
     let positive = |pw: &[f64]| {
@@ -8054,7 +8054,7 @@ impl MovedTrimPair {
             any_within_enough,
             false,
             true,
-            false,
+            true,
             &self.before,
         )
     }
@@ -13412,6 +13412,112 @@ mod tests {
         assert_eq!(g, None);
     }
 
+    #[test]
+    fn composed_trim_gap_bound_covers_unequal_domains_over_shared_range() {
+        let k = Kernel::default();
+        let chain = |ts: &[f64], pts: &[[f64; 4]]| {
+            let mut u = vec![ts[0]];
+            u.extend_from_slice(ts);
+            u.push(ts[ts.len() - 1]);
+            let mut pw = Vec::with_capacity(4 * pts.len());
+            for p in pts {
+                pw.extend_from_slice(p);
+            }
+            NurbsCurve {
+                p: 1,
+                n: pts.len(),
+                u,
+                pw,
+            }
+        };
+        let plane = Nurbs {
+            p: 1,
+            q: 1,
+            nu: 2,
+            nv: 2,
+            u: vec![0.0, 0.0, 10.0, 10.0],
+            v: vec![0.0, 0.0, 10.0, 10.0],
+            pw: vec![
+                0.0, 0.0, 0.0, 1.0, //
+                0.0, 10.0, 0.0, 1.0, //
+                0.0, 0.0, 10.0, 1.0, //
+                0.0, 10.0, 10.0, 1.0, //
+            ],
+        };
+        // Multi-span chains with unequal outer endpoints crossing interior knots, plus a
+        // range `[0.15, 0.85]` strictly inside both spans.
+        let z_of = |t: f64| 1.0 + 4.0 * t;
+        let curve = chain(
+            &[0.0, 0.5, 1.0],
+            &[
+                [0.0, 1.5, z_of(0.0), 1.0], // 0.5 away from trim's v=1.0 outside range
+                [0.0, 1.0, z_of(0.5), 1.0],
+                [0.0, 1.0, z_of(1.0), 1.0],
+            ],
+        );
+        let trim_exact = chain(
+            &[0.1, 0.4, 0.9],
+            &[0.1, 0.4, 0.9].map(|t| [z_of(t), 1.0, 0.0, 1.0]),
+        );
+        let sub = [0.15, 0.85];
+        let g = composed_trim_gap_bound(&k, &curve, &trim_exact, &plane, sub)
+            .unwrap()
+            .expect("both chains cover [0.15, 0.85]");
+        let seen = sampled_data_gap(&curve, &trim_exact, &plane, sub, 500);
+        // At t = 0.15 the curve's linear y interpolates 1.5 -> 1.0 across [0, 0.5]:
+        // y(0.15) = 1.35, so the gap over [0.15, 0.85] is 0.35 (not 0.5 from t = 0).
+        assert!(
+            g >= seen && (0.35 - 1e-9..=0.35 + 1e-9).contains(&g),
+            "{g:e} against {seen:e}"
+        );
+        // Reject when either chain fails to cover the requested range.
+        assert_eq!(
+            composed_trim_gap_bound(&k, &curve, &trim_exact, &plane, [0.05, 0.85]).unwrap(),
+            None
+        );
+        assert_eq!(
+            composed_trim_gap_bound(&k, &curve, &trim_exact, &plane, [0.15, 0.95]).unwrap(),
+            None
+        );
+
+        // Partial rational quadratic quarter-circle arc on [0, 1], with its UV trim clipped
+        // to [0, 0.7] and exact endpoints matching on `plane` (z = u, y = v).
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let arc_pts = [
+            [0.0, 1.0, 2.0, 1.0],
+            [0.0, 2.0 * w, 2.0 * w, w],
+            [0.0, 2.0, 1.0, 1.0],
+        ];
+        let arc = NurbsCurve {
+            p: 2,
+            n: 3,
+            u: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            pw: arc_pts.iter().flatten().copied().collect(),
+        };
+        let s = 0.7;
+        let lerp = |a: [f64; 4], b: [f64; 4]| [0, 1, 2, 3].map(|i| (1.0 - s) * a[i] + s * b[i]);
+        let q0 = arc_pts[0];
+        let q1 = lerp(arc_pts[0], arc_pts[1]);
+        let r1 = lerp(arc_pts[1], arc_pts[2]);
+        let q2 = lerp(q1, r1);
+        let to_uv = |p: [f64; 4]| [p[2], p[1], 0.0, p[3]];
+        let trim_arc = NurbsCurve {
+            p: 2,
+            n: 3,
+            u: vec![0.0, 0.0, 0.0, s, s, s],
+            pw: [to_uv(q0), to_uv(q1), to_uv(q2)]
+                .iter()
+                .flatten()
+                .copied()
+                .collect(),
+        };
+        let ga = composed_trim_gap_bound(&k, &arc, &trim_arc, &plane, [0.0, s])
+            .unwrap()
+            .expect("clipped rational arc should be bounded");
+        let seen_a = sampled_data_gap(&arc, &trim_arc, &plane, [0.0, s], 500);
+        assert!(ga >= seen_a && ga <= 1e-12, "{ga:e} against {seen_a:e}");
+    }
+
     /// #20373: the extrudes' other side trims run against the side's `u` (from its end to an
     /// ulp from its start), with the circle running the row backwards: still bounded by the
     /// control points at once, and a trim backwards against a curve forwards still shows its
@@ -13524,9 +13630,10 @@ mod tests {
 
     /// #17740: an edge on part of its circle's NURBS (a STEP turned part's arc: the curve's
     /// knots run past the edge's range), its trim the iso line over that part only, as a line
-    /// and as a cubic with simple knots along it. [`composed_inputs`] turns the pair down, the
-    /// curve and the trim not ending together, so [`trim_same_parameter_gap_bound_within`]
-    /// bisects it near `enough`; [`trim_same_parameter_gap_bound_near`] bounds it through the
+    /// and as a cubic with simple knots along it. The line, a Bézier chain like the curve,
+    /// both covering the range, is taken by [`composed_inputs`] as it is; the cubic, not a
+    /// chain of Bézier segments, is turned down, so [`trim_same_parameter_gap_bound_within`]
+    /// bisects it near `enough`. [`trim_same_parameter_gap_bound_near`] bounds both through the
     /// composed case at once (the cubic cut into its Bézier segments, [`bezier_segment`]),
     /// at most the structured cap and at least the gap sampled at equal parameters. A cubic
     /// trim that runs past the range on both sides and leaves the iso line (its points `δ`
@@ -13566,10 +13673,10 @@ mod tests {
             })
             .collect();
         let cubic = NurbCurve::new(cubic, 3, knots).unwrap();
-        for trim in [line, cubic] {
+        for (trim, chain) in [(line, true), (cubic, false)] {
             let trim = Curve::from(BSplineCurve::from_nurb(trim, 2, false));
             let (cn, wn, n) = trim_data(&k, &s, &row, &trim, range);
-            assert!(composed_inputs(&cn, &wn, &n, range, false).is_none());
+            assert_eq!(composed_inputs(&cn, &wn, &n, range, false).is_some(), chain);
             let before = k.work_counters.same_parameter_bisections();
             let g =
                 trim_same_parameter_gap_bound_near(&k, &s, &row, &trim, range, 1e-8, [1e-5, 0.5])
@@ -13596,7 +13703,11 @@ mod tests {
             .unwrap()
             .unwrap();
             assert!(within >= sampled && within <= 1e-5, "{within:e}");
-            assert!(k.work_counters.same_parameter_bisections() > before);
+            assert_eq!(
+                k.work_counters.same_parameter_bisections() > before,
+                !chain,
+                "{within:e}"
+            );
         }
         // (the cubic off the iso line, its knots past the range: the trim's `u` is still `t`,
         // so the gap is the net's height times the trim's distance below `v1` at `t`)
@@ -16104,6 +16215,75 @@ mod tests {
         assert!(past > 5 && within > 5, "{past} past, {within} within");
         assert_eq!(pieces[1], 0, "pieces before {}", pieces[0]);
         assert!(pieces[0] > 0);
+    }
+
+    #[test]
+    fn bound_before_past_over_returns_exceeds_without_bisecting() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::Vec3;
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        use crate::surface::sphere::Sphere;
+
+        let k = Kernel::default();
+        let place = Axis2Placement::new(Point3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+        let sphere = Sphere::create_canonical(&k, &place, 4.0).unwrap();
+        let curve = sphere
+            .create_iso_parametric_curve(&k, SurfParamType::V, 0.5, None, true)
+            .unwrap()
+            .curve;
+        let surface = Surface::from(sphere);
+        let points = [[0.0, 0.5], [0.5, 0.5 + 1e-4], [1.0, 0.5]];
+        let uv = Curve::from(
+            BSplineCurve::from_data(
+                2,
+                2,
+                5,
+                2,
+                &points.map(|[u, v]| CPoint::new(u, v, 0.0, NOW)),
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let id = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let moved = moved_pair_data(
+            &k,
+            (&surface, &curve, &uv),
+            (&surface, &curve, &uv),
+            [0.0, 1.0],
+            id,
+        )
+        .unwrap()
+        .expect("sphere iso trim yields moved pair");
+        // Strictly past `over = 1e-7`: early-exits with `ExceedsOver` and zero bisection pieces.
+        let k_past = Kernel::default();
+        let out = moved
+            .bound_before(
+                &k_past,
+                &surface,
+                &curve,
+                &uv,
+                1e-9,
+                [1e-7, 1e-7],
+                Some(128),
+                true,
+            )
+            .unwrap();
+        assert_eq!(out, TrimBoundOutcome::ExceedsOver);
+        assert_eq!(k_past.work_counters.move_trim_bisection_pieces(), 0);
+        // Well within `over = 1e-2`: still matches `trim_image_gap_bound_within_any`.
+        let k_in = Kernel::default();
+        let within = moved
+            .bound_before(&k_in, &surface, &curve, &uv, 1e-9, [1e-2, 1e-2], None, true)
+            .unwrap();
+        assert!(
+            matches!(within, TrimBoundOutcome::Proved(b) if b <= 1e-2),
+            "{within:?}"
+        );
     }
 
     /// [`gap_shown_past`] polls the kernel's cancel token before each parameter it looks at, and

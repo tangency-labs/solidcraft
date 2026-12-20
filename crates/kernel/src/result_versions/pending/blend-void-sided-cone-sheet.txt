@@ -1,0 +1,1 @@
+blend: remove geometrically proved void-sided cone sheets from solid boolean merges inside fillet or chamfer operations (#2963).
