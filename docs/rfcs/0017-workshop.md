@@ -314,7 +314,7 @@ We remove content that breaks the site rules and restrict accounts that repeated
 
 ## 10. Offline use
 
-- **Installed items need no network.** A package is a folder in the plugins directory; its approval is on disk. Opening a design, running a plugin, using a theme, a generator or a material library never touches the network.
+- **Installed items need no network.** A package is a folder in the plugins directory; its approval is on disk. Opening a design, using a theme, a generator or a material library, and running a plugin that holds no `net` grant never touch the network. A plugin with an approved origin (RFC 0002 section 2a) reaches only that origin, and only while it is running; everything else it does works offline, and a request it makes offline fails with a message the plugin can show.
 - **The index is cached on disk** with its issue time and sequence number. Browse works offline from the cache and says "as of <date>". Search runs on the cache.
 - **Installing offline** works from a `.zip` file (as today), and from the cache of a package the user already downloaded. There is no way to download a package offline; the button says why.
 - **Pictures and long descriptions** are fetched when the user opens an item's page, from the author's repository over `https` (or, in mirror mode, from the mirror: the mirror serves them at the URLs its signed snapshot names, with hashes), and cached with a size cap. A missing picture never blocks anything. The app draws everything itself: text from the listing and README is shown as plain text, with no links that run, and no remote content is rendered as markup. This keeps the page from being a way to put anything on screen.

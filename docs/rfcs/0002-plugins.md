@@ -88,7 +88,7 @@ This section is the proposal for `net`. It follows the plugin-network discussion
 1. **SolidCraft makes every request.** The plugin calls the host's `fetch`; it never opens a socket, and the linker gives it no way to.
 2. **Only to approved origins.** A request to any other origin is refused before it leaves the machine, with an error naming the origin.
 3. **A change to the origins stops the plugin.** A manifest that adds, removes or changes an origin runs only after the user approves it again, like any other change to what was approved.
-4. **A request log per plugin.** The Plugins panel lists each plugin's requests: when, the origin and path, the method, the sizes sent and received, and the result. The user can see what a plugin sent without a separate tool.
+4. **A request log per plugin.** The Plugins panel lists each plugin's requests: when, the origin and path, the method, the sizes sent and received, and the result. The user can see where a plugin sent requests and how much it sent and received, without a separate tool; the log holds no request or response content.
 5. **A plugin can send only what it can already read.** Network access adds no read access: the plugin sends what its folder grants and the open design already give it, and nothing else.
 
 **Origins the user types.** A plugin for a self-hosted server (a PDM or PLM system in the user's own building, as in #17343) cannot name that server in its manifest. Its manifest declares that it takes a user-entered origin, and the user types the address on the approval screen. The address is shown in the approval and the request log like a named origin, and the same rules apply to it. Changing it is a new approval.
