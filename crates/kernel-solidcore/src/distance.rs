@@ -565,10 +565,13 @@ impl Body {
         let (Some(boxes_a), Some(boxes_b)) = (self.face_boxes(), other.face_boxes()) else { return Ok(None) };
         let mut pairs = Vec::new();
         for (a, ba) in boxes_a.iter().enumerate() {
-            let expanded = ba.inflated(tol);
             for (b, bb) in boxes_b.iter().enumerate() {
-                if expanded.meets(bb) {
-                    pairs.push((ba.distance_to_box(bb), a, b));
+                // The Euclidean box gap is a lower bound on the exact face gap.
+                // Inflating by tol on each axis also admits diagonal gaps greater
+                // than tol, needlessly copying and solving both B-reps.
+                let gap = ba.distance_to_box(bb);
+                if gap <= tol {
+                    pairs.push((gap, a, b));
                 }
             }
         }
