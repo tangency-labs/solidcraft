@@ -247,7 +247,15 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let FeatureKind::Sketch { plane, sketch } = &mut kind {
             // Same-design pasted sketch links keep referring to their original definitions.
-            solidcraft_doc::project::reframe_link_sketch_placements(sketch, &m, |_| solidcraft_doc::IDENTITY)?;
+            // A copy in the root reads them live, like any root sketch. Only the border of a face
+            // that was copied too is read from the copy (below).
+            if comp == 0 {
+                solidcraft_doc::project::release_link_sketch_placements(sketch, &m, |link| {
+                    link.auto_face && matches!(&link.source, solidcraft_sketch::LinkSource::Face { body, .. } if bodies.contains_key(body))
+                });
+            } else {
+                solidcraft_doc::project::reframe_link_sketch_placements(sketch, &m, |_| solidcraft_doc::IDENTITY)?;
+            }
             // Construction planes copied earlier in the selection have already been remapped.
             // Their definitions move too, unlike the external sources of sketch links.
             solidcraft_doc::reframe_plane_placements(plane, &m, |id| {
@@ -277,6 +285,14 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                     && let Some(anchor) = super::sketch::face::anchor_mut(plane)
                 {
                     anchors.apply(anchor, "trim", &mut notices)?;
+                }
+            }
+        }
+        // So are a joint plate's faces, one per joint: the copy sits on the pasted members.
+        if let FeatureKind::FrameJointPlate { joints, .. } = &mut kind {
+            for joint in joints {
+                if let Some(anchor) = super::sketch::face::anchor_mut(&mut joint.plane) {
+                    anchors.apply(anchor, "joint plate", &mut notices)?;
                 }
             }
         }
@@ -333,9 +349,13 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         // copies are found by the shown names; the stored ones only name the copies.
         let shown = if built.len() == outputs.len() { built } else { outputs.clone() };
         // Each copy is named after the body as shown, numbered: `Aa` → `Aa (2)`, `Aa (2)` → `Aa (2)(2)`.
+        // A slot left empty (a joint plate's far plate, not built) names no body: it stays empty.
         let copied_names: Vec<_> = shown
             .iter()
             .map(|shown| {
+                if shown.trim().is_empty() {
+                    return String::new();
+                }
                 let name = solidcraft_doc::copy_name(shown, |n| used.contains(n));
                 used.insert(name.clone());
                 bodies.insert(shown.clone(), name.clone());
@@ -400,6 +420,12 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.plain_face_names = false;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;
+            // A copied Frame Member names its faces as its original does (by line), so a face
+            // picked on the original's is found on the copy's.
+            nf.section_face_order = f.section_face_order;
+            // A pasted cut chooses anew which piece keeps a body's name (#29302): the original's
+            // record names faces after the original.
+            nf.name_kept_by = solidcraft_doc::names_pieces_by_size(nf).then(Vec::new);
             // It keeps its own settings: a cut keeps the material it removes, a join its touching
             // pieces as it did, and a suppressed feature stays suppressed, as a copy from another
             // design and Paste New keep them.

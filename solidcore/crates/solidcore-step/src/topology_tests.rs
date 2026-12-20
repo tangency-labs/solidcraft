@@ -4805,6 +4805,29 @@ fn step_conformance_parts() {
     }
 }
 
+/// #17740: the conformance parts' NURBS cylinder and dome, whose spline circles their faces'
+/// frames take about 1e-16 rad past a quarter line. Each circle's form ends on its knots (its
+/// interval whole quarters, not 5.55e-17 past one), so the kernel proves its pcurves' gaps
+/// from their spans, and every edge, the seams too, keeps the file's 1e-7 mm.
+#[test]
+fn spline_circles_a_rounding_past_a_quarter_line_end_on_it() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../tests/step-conformance");
+    if !dir.is_dir() {
+        return;
+    }
+    for (name, circles) in [("cylinder_nurbs", 2), ("dome_nurbs", 2)] {
+        let r = read_solids(&p21::parse(&std::fs::read_to_string(dir.join(format!("{name}.step"))).unwrap()).unwrap());
+        assert!(r.failures.is_empty() && r.solids.len() == 1, "{name}: {:?}", r.failures);
+        let b = &r.solids[0].brep;
+        let on_grid: Vec<_> = b.edges.iter().filter(|e| e.nurbs.is_some()).map(|e| e.interval).collect();
+        assert_eq!(on_grid.len(), circles, "{name}: {on_grid:?}");
+        assert!(on_grid.iter().flatten().all(|t| t.fract() == 0.0), "{name}: {on_grid:?}");
+        for e in &b.edges {
+            assert_eq!(e.tolerance, 1e-7, "{name}: {e:?}");
+        }
+    }
+}
+
 /// Every solid of every STEP file in `SOLIDCRAFT_STEP_CORPUS` (the tangency-labs/models files)
 /// read into schema 4: solids read and refused (by reason), faces, edges, time. Run with
 /// `--ignored --nocapture`.
@@ -4867,8 +4890,13 @@ fn same_surface(data: &str, us: (f64, f64), vs: (f64, f64)) -> BSurface {
     let grid: Vec<(f64, f64)> = (0..=n)
         .flat_map(|i| (0..=n).map(move |j| (us.0 + (us.1 - us.0) * i as f64 / n as f64, vs.0 + (vs.1 - vs.0) * j as f64 / n as f64)))
         .collect();
-    let ext = swept::Extent { points: grid.iter().map(|&(u, v)| v3(s.point(u, v).unwrap())).collect(), seam: Vec::new(), walks: Vec::new() };
-    let (record, reversed) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+    let ext = swept::Extent {
+        points: grid.iter().map(|&(u, v)| v3(s.point(u, v).unwrap())).collect(),
+        seam: Vec::new(),
+        walks: Vec::new(),
+        curves: Vec::new(),
+    };
+    let (record, reversed) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
     let _ = solidcore_ops::label::surface_natural(&record);
     let eval = SurfaceEval::new(&record).unwrap();
     for &(u, v) in &grid {
@@ -4950,7 +4978,8 @@ fn swept_and_offset_surfaces_are_the_files_own() {
         same_surface(&two, (0.1, 2.0), (0.1, 1.2));
     }
     // Refused: offsets that collapse or of other kinds, an extrusion in its profile's plane.
-    let ext = swept::Extent { points: vec![Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 1.0)], seam: Vec::new(), walks: Vec::new() };
+    let ext =
+        swept::Extent { points: vec![Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 1.0)], seam: Vec::new(), walks: Vec::new(), curves: Vec::new() };
     for (data, why) in [
         ("#11=CYLINDRICAL_SURFACE('',#4,5.);#10=OFFSET_SURFACE('',#11,-5.,.F.);", "collapses"),
         ("#11=TOROIDAL_SURFACE('',#4,10.,2.);#10=OFFSET_SURFACE('',#11,9.,.F.);", "meets its axis"),
@@ -4961,9 +4990,176 @@ fn swept_and_offset_surfaces_are_the_files_own() {
             "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
         ));
         let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
-        let e = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap_err();
+        let e = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap_err();
         assert!(e.contains(why), "{data}: {e}");
     }
+}
+
+/// #33823: a cone whose semi-angle is a rounding error from zero is read as the cylinder it is
+/// within the file's tolerance — the same frame and radius, with STEP's normal — while a cone
+/// whose taper over the face exceeds the tolerance is kept as the cone it is written as.
+#[test]
+fn a_cone_rounding_error_from_a_cylinder_reads_as_the_cylinder_it_is() {
+    // 3.49e-14 rad (the issue's face): over the 5 mm of height the radial taper is 1.7e-13 mm.
+    let round = same_surface("#10=CONICAL_SURFACE('',#4,5.,3.49e-14);", (0.0, TAU), (0.0, 5.0));
+    assert!(matches!(round, BSurface::Cylinder { radius: 5.0, .. }), "{round:?}");
+    // A negative semi-angle tapers the same way; the cylinder is the same one.
+    let neg = same_surface("#10=CONICAL_SURFACE('',#4,5.,-3.49e-14);", (0.0, TAU), (0.0, 5.0));
+    assert!(matches!(neg, BSurface::Cylinder { radius: 5.0, .. }), "{neg:?}");
+    // A taper of 0.3 rad over 1 mm is 0.31 mm — far over any tolerance: kept as the cone.
+    let kept = same_surface("#10=CONICAL_SURFACE('',#4,5.,0.3);", (0.0, TAU), (0.0, 1.0));
+    assert!(matches!(kept, BSurface::Cone { .. }), "{kept:?}");
+    // The tolerance boundary itself: a taper of half the file's tolerance over the face's
+    // 10 mm reads as the cylinder, twice it is kept as the cone.
+    let ext =
+        swept::Extent { points: vec![Vec3::new(5.0, 0.0, 0.0), Vec3::new(5.0, 0.0, 10.0)], seam: Vec::new(), walks: Vec::new(), curves: Vec::new() };
+    for (angle, want_cylinder) in [(0.5e-4, true), (2e-4, false)] {
+        let data = format!("#10=CONICAL_SURFACE('',#4,5.,{angle:?});");
+        let exch = parse(&format!(
+            "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
+        ));
+        let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+        let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
+        let is_cylinder = matches!(record, BSurface::Cylinder { radius: 5.0, .. });
+        assert_eq!(is_cylinder, want_cylinder, "{data}: {record:?}");
+    }
+}
+
+/// #33823 review: an OFFSET_SURFACE of a cone is its cylinder only once the offset has composed.
+/// The offset shifts a cone's reference radius by d / cos a — a shift the basis cone's taper over
+/// the face cannot see — so the composed geometry, not the basis, is what the cylinder test reads.
+#[test]
+fn an_offset_cone_is_its_cylinder_only_once_composed() {
+    // tan of the semi-angle, over boundary heights ±0.01: at 0.01 the basis taper is 0.0001,
+    // within the file's 0.001 tolerance, but offset by 100 the reference radius shifts by
+    // 100 (sec a − 1) ≈ 0.005 more — the cylinder is the composed one, radius 1 + 100/cos a.
+    // At 0.15 the composed cone's own taper over the heights is 0.0015, over the tolerance:
+    // kept as the composed cone, at its composed reference radius.
+    for (tan, want_cylinder) in [(0.01_f64, true), (0.15, false)] {
+        let angle = det::atan(tan);
+        let r_top = 1.0 + 0.01 * tan;
+        let ext = swept::Extent {
+            points: vec![Vec3::new(r_top, 0.0, 0.01), Vec3::new(2.0 - r_top, 0.0, -0.01)],
+            seam: Vec::new(),
+            walks: Vec::new(),
+            curves: Vec::new(),
+        };
+        let data = format!("#11=CONICAL_SURFACE('',#4,1.,{angle:?});#10=OFFSET_SURFACE('',#11,100.,.F.);");
+        let exch = parse(&format!(
+            "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
+        ));
+        let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+        let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
+        let composed = 1.0 + 100.0 / det::cos(angle);
+        if want_cylinder {
+            assert!(matches!(record, BSurface::Cylinder { radius, .. } if (radius - composed).abs() < 1e-12), "{data}: {record:?}");
+        } else {
+            assert!(
+                matches!(record, BSurface::Cone { radius_at_origin, half_angle, .. }
+                    if (radius_at_origin - composed).abs() < 1e-12 && (half_angle - angle).abs() < 1e-15),
+                "{data}: {record:?}"
+            );
+        }
+    }
+}
+
+/// #33823 review: the cone guards' deviation test reads each boundary curve's support, not only
+/// its nine samples. An oblique boundary circle rises 0.3/√2 above the origin — a deviation of
+/// 0.00212 over the taper, past the file's 0.001 — while the samples at heights ±0.01 alone read
+/// the cylinder: the cone is kept. The line through the same samples is exact at its ends, so
+/// it still reads as the cylinder.
+#[test]
+fn a_cone_is_kept_when_its_boundary_curve_rises_past_its_samples() {
+    let angle = det::atan(0.01);
+    let data = format!("#10=CONICAL_SURFACE('',#4,5.,{angle:?});");
+    let exch = parse(&format!(
+        "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
+    ));
+    let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+    let points = vec![Vec3::new(5.0, 0.0, 0.01), Vec3::new(5.0, 0.0, -0.01)];
+    // The circle at 45° to the axis: its height rises 0.3·(1/√2) ≈ 0.212 over the origin, so
+    // its support's deviation is 0.00212, over the tolerance.
+    let half = det::sqrt(0.5);
+    let oblique = BCurve::Circle { frame: Frame { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, half, half] }, radius: 0.3 };
+    let ext = swept::Extent { points: points.clone(), seam: Vec::new(), walks: Vec::new(), curves: vec![(oblique, [0.0, 1.0])] };
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
+    assert!(matches!(record, BSurface::Cone { .. }), "{data}: {record:?}");
+    // The line through the same two samples: exact at its ends, and the cone reads as the cylinder.
+    let line = BCurve::Line { start: [5.0, 0.0, 0.01], end: [5.0, 0.0, -0.01] };
+    let ext = swept::Extent { points, seam: Vec::new(), walks: Vec::new(), curves: vec![(line, [0.0, 1.0])] };
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
+    assert!(matches!(record, BSurface::Cylinder { radius, .. } if radius == 5.0), "{data}: {record:?}");
+}
+
+/// #33823 review: a face of one loop is read as the cylinder only when its bound winds nothing
+/// round the axis. A loop winding once round bounds a cap running to the apex, where the
+/// deviation is the radius however small the angle: the cap's bare circle keeps the cone it is,
+/// every sample of it lying within tolerance, and so does the same circle with its seam out to
+/// the apex and back. A loop that winds nothing — the split shaft's half wall, two half circles
+/// and the two rulings between them — lies clear of the apex, within the boundary heights, and
+/// reads as the cylinder.
+#[test]
+fn a_one_loop_cone_face_reads_as_a_cylinder_only_when_its_bound_clears_the_apex() {
+    let data = "#10=CONICAL_SURFACE('',#4,5.,3.49e-14);";
+    let exch = parse(&format!(
+        "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
+    ));
+    let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+    let at = |a: f64, z: f64| Vec3::new(5.0 * det::cos(a), 5.0 * det::sin(a), z);
+    let quarter = std::f64::consts::PI / 4.0;
+    // The half wall's bound, walked as the reader walks a loop: the lower half circle from angle
+    // 0 to π, the ruling up at angle π, the upper half circle back from π to 0, and the ruling
+    // down at angle 0 — winding nothing round the axis, its heights within 0 to 10 mm.
+    let mut half_wall = Vec::new();
+    for k in 0..=4 {
+        half_wall.push(at(quarter * f64::from(k), 0.0));
+    }
+    for k in 1..=4 {
+        half_wall.push(Vec3::new(-5.0, 0.0, 2.5 * f64::from(k)));
+    }
+    for k in (0..=4).rev() {
+        half_wall.push(at(quarter * f64::from(k), 10.0));
+    }
+    for k in (1..=4).rev() {
+        half_wall.push(Vec3::new(5.0, 0.0, 10.0 - 2.5 * f64::from(k)));
+    }
+    half_wall.push(at(0.0, 0.0));
+    let ext = swept::Extent { points: half_wall.clone(), seam: Vec::new(), walks: vec![half_wall], curves: Vec::new() };
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
+    assert!(matches!(record, BSurface::Cylinder { radius: 5.0, .. }), "{data}: {record:?}");
+    // The same face read as a record: the cylinder reading is a file reader's, and a record
+    // keeps the cone it is stored as (#33823's CADIR round trip).
+    let (kept, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, false).unwrap();
+    assert!(matches!(kept, BSurface::Cone { .. }), "{data}: {kept:?}");
+    // The cap's bare circle: every sample at height 0, the deviation nil — yet the loop winds
+    // once round the axis, so the face is the cap running to the apex and stays the cone.
+    let mut bare = Vec::new();
+    for k in 0..8 {
+        bare.push(at(quarter * f64::from(k), 0.0));
+    }
+    bare.push(at(0.0, 0.0));
+    let ext = swept::Extent { points: bare.clone(), seam: Vec::new(), walks: vec![bare], curves: Vec::new() };
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
+    assert!(matches!(record, BSurface::Cone { .. }), "{data}: {record:?}");
+    // The same circle with its seam out to the apex and back (as #5193's turned pin writes it):
+    // the seam reaches the apex, where the deviation is the radius, and the loop winds once.
+    let apex = -5.0 / 3.49e-14;
+    let mut seamed = Vec::new();
+    for k in 0..8 {
+        seamed.push(at(quarter * f64::from(k), 0.0));
+    }
+    for k in 1..=8 {
+        let t = f64::from(k) / 8.0;
+        seamed.push(Vec3::new(5.0 * (1.0 - t), 0.0, apex * t));
+    }
+    for k in (1..=8).rev() {
+        let t = f64::from(k) / 8.0;
+        seamed.push(Vec3::new(5.0 * (1.0 - t), 0.0, apex * t));
+    }
+    seamed.push(at(0.0, 0.0));
+    let ext = swept::Extent { points: seamed.clone(), seam: Vec::new(), walks: vec![seamed], curves: Vec::new() };
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
+    assert!(matches!(record, BSurface::Cone { .. }), "{data}: {record:?}");
 }
 
 /// An OFFSET_SURFACE of a B-spline (a lofted sheet thickened in MitCad, written by OpenCascade:
@@ -5006,8 +5202,13 @@ fn offset_of_a_spline_is_its_certified_offset() {
             let grid: Vec<(f64, f64)> = (0..=n)
                 .flat_map(|i| (0..=n).map(move |j| (us.0 + (us.1 - us.0) * i as f64 / n as f64, vs.0 + (vs.1 - vs.0) * j as f64 / n as f64)))
                 .collect();
-            let ext = swept::Extent { points: grid.iter().map(|&(u, v)| v3(s.point(u, v).unwrap())).collect(), seam: Vec::new(), walks: Vec::new() };
-            let (record, reversed) = swept::map_surface(&s, &ext, TOL).unwrap_or_else(|e| panic!("offset {d}: {e}"));
+            let ext = swept::Extent {
+                points: grid.iter().map(|&(u, v)| v3(s.point(u, v).unwrap())).collect(),
+                seam: Vec::new(),
+                walks: Vec::new(),
+                curves: Vec::new(),
+            };
+            let (record, reversed) = swept::map_surface(&s, &ext, TOL, true).unwrap_or_else(|e| panic!("offset {d}: {e}"));
             assert!(matches!(record, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "offset {d}: {record:?}");
             let eval = SurfaceEval::new(&record).unwrap();
             for &(u, v) in &grid {
@@ -7236,10 +7437,30 @@ fn a_measured_gap_smaller_than_source_uncertainty_keeps_its_pcurve_allowance() {
 /// its middle, so the loop has five uses and the proof of a whole patch (three or four sides,
 /// `measure_boundary_edges`) is not asked: every gap is the kernel's.
 fn shifted_trims_patch(shift: f64) -> (Result<crate::assembly::Solid, String>, usize) {
+    trims_patch(UNTURNED, |knots, points| Curve2::Spline {
+        knots: knots.to_vec(),
+        points: points.iter().map(|p| [p[0] / 10.0 + shift, p[1] / 10.0]).collect(),
+    })
+}
+
+/// The identity, for [`trims_patch`] in its own axes.
+const UNTURNED: [[f64; 3]; 3] = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+
+/// The rotation of the unit quaternion (1, 2, 3, 4) / sqrt(30): every entry a multiple of 1/30, no
+/// axis on a coordinate axis.
+const TURNED: [[f64; 3]; 3] =
+    [[-20.0 / 30.0, 4.0 / 30.0, 22.0 / 30.0], [20.0 / 30.0, -10.0 / 30.0, 20.0 / 30.0], [10.0 / 30.0, 28.0 / 30.0, 4.0 / 30.0]];
+
+/// The patch of [`shifted_trims_patch`] turned by `rotation` (orthonormal rows), with the kernel's
+/// pcurve of each side made by `pcurve` from the side's knots and its points turned back; the
+/// second value counts the pcurves made.
+fn trims_patch(rotation: [[f64; 3]; 3], pcurve: impl Fn(&[f64], &[[f64; 3]]) -> Curve2) -> (Result<crate::assembly::Solid, String>, usize) {
     use crate::assembly::{Assembly, Bound, Kind};
     use std::sync::atomic::{AtomicUsize, Ordering};
-    struct Shifted(AtomicUsize, f64);
-    impl Trims for Shifted {
+    let turn = move |p: [f64; 3]| -> [f64; 3] { std::array::from_fn(|i| (0..3).map(|j| rotation[i][j] * p[j]).sum()) };
+    let back = move |p: &[f64; 3]| -> [f64; 3] { std::array::from_fn(|i| (0..3).map(|j| rotation[j][i] * p[j]).sum()) };
+    struct Made<F, B>(AtomicUsize, F, B);
+    impl<F: Fn(&[f64], &[[f64; 3]]) -> Curve2, B: Fn(&[f64; 3]) -> [f64; 3]> Trims for Made<F, B> {
         fn trims(&self, face: &TrimFace<'_>) -> std::result::Result<Vec<Vec<Curve2>>, String> {
             let mut out = Vec::new();
             for l in &face.loops {
@@ -7252,30 +7473,30 @@ fn shifted_trims_patch(shift: f64) -> (Result<crate::assembly::Solid, String>, u
                     self.0.fetch_add(1, Ordering::Relaxed);
                     let e = face.edges.get(u.edge as usize).ok_or("edge")?;
                     let BCurve::Spline { knots, points } = e.curve else { return Err(format!("{:?}", e.curve)) };
-                    let points = points.iter().map(|p| [p[0] / 10.0 + self.1, p[1] / 10.0]).collect();
-                    pcs.push(Curve2::Spline { knots: knots.clone(), points });
+                    let points: Vec<[f64; 3]> = points.iter().map(&self.2).collect();
+                    pcs.push((self.1)(knots, &points));
                 }
                 out.push(pcs);
             }
             Ok(out)
         }
     }
-    let trims = Shifted(AtomicUsize::new(0), shift);
+    let trims = Made(AtomicUsize::new(0), pcurve, back);
     let mut a = Assembly::new(1e-5, Some(&trims));
     let points = [[0.0, 0.0, 0.0], [5.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 1.0], [0.0, 10.0, 0.0]];
-    let vs: Vec<u32> = points.iter().map(|&p| a.add_vertex(p).unwrap()).collect();
+    let vs: Vec<u32> = points.iter().map(|&p| a.add_vertex(turn(p)).unwrap()).collect();
     let mut edges = Vec::new();
     for k in 0..5 {
         let next = (k + 1) % 5;
         let [p, q] = [points[k], points[next]];
         let quarter = std::array::from_fn(|i| p[i] + 0.25 * (q[i] - p[i]));
-        let side = BCurve::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![p, quarter, q] };
+        let side = BCurve::Spline { knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], points: vec![turn(p), turn(quarter), turn(q)] };
         edges.push(a.add_edge(k as u64, side, [0.0, 1.0], [vs[k], vs[next]]).unwrap());
     }
     let patch = BSurface::Spline {
         u_knots: vec![0.0, 0.0, 1.0, 1.0],
         v_knots: vec![0.0, 0.0, 1.0, 1.0],
-        points: vec![vec![points[0], points[4]], vec![points[2], points[3]]],
+        points: vec![vec![turn(points[0]), turn(points[4])], vec![turn(points[2]), turn(points[3])]],
     };
     let f = a.add_face(1, patch, vec![Bound::Edges(edges)], Some(0), true).unwrap();
     let s = a.finish(1, "shifted trims".into(), vec![vec![(f, true)]], Kind::Model);
@@ -7310,7 +7531,9 @@ fn an_edge_tolerance_raised_over_its_pcurve_gap_passes_the_record_check() {
 
 /// solidcore#3388: a gap past a third of [`MAX_TOLERANCE`](crate::assembly::MAX_TOLERANCE), which
 /// the full margin would take past it, still reads, with the margin it had: the same patch with
-/// its kernel-made pcurves 0.04 along u, about 0.4 mm off.
+/// its kernel-made pcurves 0.04 along u, about 0.4 mm off. #17740: twice the proved gap would pass
+/// 1000 times the body's 1e-5 mm, which the record check lets an edge hold
+/// ([`EDGE_GROWTH_RATIO`](crate::assembly::EDGE_GROWTH_RATIO)), so the gap is measured as before.
 #[test]
 fn an_edge_gap_the_full_margin_would_refuse_still_reads() {
     let (s, made) = shifted_trims_patch(0.04);
@@ -7319,6 +7542,62 @@ fn an_edge_gap_the_full_margin_would_refuse_still_reads() {
     for e in &s.brep.edges {
         assert!(e.tolerance > 0.39 * 1.5 && e.tolerance <= 1.0, "1.5 times the gap: {}", e.tolerance);
     }
+}
+
+/// #17740: the reader measured an edge's pcurve gap at 17 evenly spaced parameters (multiples of
+/// 1/16), so a pcurve that strays only between two of them kept the file's tolerance. The patch
+/// of [`shifted_trims_patch`] with each side's exact pcurve given knots at 1/64, 2/64 and 3/64
+/// (inserted on the side, then mapped as the exact pcurve is) and its third control point moved
+/// 1e-4 along u. That point's basis function is 0 outside (0, 3/64), so the pcurve is exact at
+/// every sample, and 3/4 at 1.5/64 = 24/1024. The patch is linear in u with dS/du = (10, 0, v), so
+/// there the pcurve's image is 7.5e-4 sqrt(1 + v^2 / 100) >= 7.5e-4 mm off its edge, 75 times the
+/// 1e-5 mm the file states. The same holds with the patch turned off the coordinate axes.
+#[test]
+fn an_edge_tolerance_covers_a_pcurve_gap_between_its_samples() {
+    for rotation in [UNTURNED, TURNED] {
+        pcurve_gap_between_samples_is_covered(rotation);
+    }
+}
+
+fn pcurve_gap_between_samples_is_covered(rotation: [[f64; 3]; 3]) {
+    let (s, made) = trims_patch(rotation, |knots, points| {
+        let mut side = BCurve::Spline { knots: knots.to_vec(), points: points.to_vec() };
+        for t in [1.0, 2.0, 3.0] {
+            side = solidcore_ops::curve_knots::insert_knot(&side, t / 64.0).unwrap();
+        }
+        let BCurve::Spline { knots, points } = side else { panic!("a spline") };
+        let mut points: Vec<[f64; 2]> = points.iter().map(|p| [p[0] / 10.0, p[1] / 10.0]).collect();
+        points[2][0] += 1e-4;
+        Curve2::Spline { knots, points }
+    });
+    let s = s.unwrap();
+    assert_eq!(made, 5, "the kernel makes every pcurve");
+    assert_eq!([s.brep.shells.len(), s.brep.faces.len(), s.brep.edges.len(), s.brep.vertices.len()], [1, 1, 5, 5]);
+    // The proof closes a piece at a thousandth of its end values or at its floor, a hundredth of
+    // the file's 1e-5 mm (`GAP_PROOF_FLOOR`, written out so this test builds on main), and the
+    // largest gap is at most 7.5e-4 sqrt(1.01) mm (v <= 1): twice that is the most the tolerance
+    // may be.
+    let most = 2.0 * (7.5e-4 * 1.01f64.sqrt() * (1.0 + 1e-3) + 1e-2 * 1e-5);
+    let f = &s.brep.faces[0];
+    let surface = SurfaceEval::new(f.parameters()).unwrap();
+    let Loop::Edges { edges } = &f.loops[0] else { panic!("edge loop") };
+    for u in edges {
+        let e = &s.brep.edges[u.edge as usize];
+        assert!(e.tolerance <= most, "the tolerance {} is twice the proved gap, at most {most}", e.tolerance);
+        let curve = CurveEval::new(e.parameters()).unwrap();
+        let gap = |t: f64| {
+            let q = solidcore_ops::pcurve::eval(&u.pcurve, t).unwrap();
+            surface.point(q).unwrap().dist(curve.point(t).unwrap())
+        };
+        let sampled = (0..=16).map(|k| gap(f64::from(k) / 16.0)).fold(0.0, f64::max);
+        assert!(sampled < 1e-12, "the pcurve is exact at the samples: {sampled}");
+        let worst = (0..=1024).map(|k| gap(f64::from(k) / 1024.0)).fold(0.0, f64::max);
+        assert!(worst >= 7.5e-4 * (1.0 - 1e-9), "the pcurve is as made: {worst}");
+        assert!(0.5 * e.tolerance >= worst, "the zone tolerance {} covers the gap {worst}", 0.5 * e.tolerance);
+    }
+    let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+    let report = body.check(solidcore_ops::check::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
 }
 
 /// A cubic rational spline with 101 control points 10 mm apart along a 1000 mm line, weights
@@ -7723,7 +8002,8 @@ fn a_patch_that_does_not_qualify_is_read_as_before() {
     assert!(!read_solids(&far).failures.is_empty(), "no kernel, no pcurves");
 
     // A rational patch, as a polynomial one (the same surface) 20 micrometres off the edges: no
-    // closed form takes the line at the file's tolerance, and nothing proves it.
+    // closed form takes the line at the file's tolerance, so the kernel makes the pcurves, and
+    // the raise proves their gap (#17740).
     let rational = block_under_a_patch([2e-5; 4], [false; 4], true);
     let kernel = OnPatch(Default::default());
     let r = read_solids_with(&rational, &kernel);
@@ -7733,9 +8013,13 @@ fn a_patch_that_does_not_qualify_is_read_as_before() {
     assert_eq!(patch_lines(&s.brep).0.len(), 4);
     let top: Vec<f64> = s.brep.edges.iter().filter(|e| e.tolerance > 2e-5).map(|e| e.tolerance).collect();
     assert_eq!(top.len(), 4);
-    // solidcore#3388: the kernel's 20 micrometre gap is past half the file's 10, so it is covered
-    // three times over, as a proof's is, and the record check, which takes half, passes.
-    assert!(top.iter().all(|t| (t - 6e-5).abs() < 1e-8), "{top:?}: 3 times the 20 micrometres the pcurves are measured off");
+    // solidcore#3388: the kernel's 20 micrometre gap is past half the file's 10, so it is covered,
+    // and the record check, which takes half, passes. #17740: the gap is proved at every
+    // parameter, so the tolerance is twice the bound: at least twice the gap, and at most twice
+    // the gap with the bisection's closing allowance (a thousandth of it, plus its floor, a
+    // hundredth of the file's 1e-5 mm, `GAP_PROOF_FLOOR`).
+    let most = 2.0 * (2e-5 * (1.0 + 1e-3) + 1e-2 * 1e-5);
+    assert!(top.iter().all(|t| (4e-5..=most).contains(t)), "{top:?}: twice the 20 micrometres the pcurves are proved off");
     assert!(!read_solids(&rational).failures.is_empty(), "no kernel, no pcurves");
     // The same gap on a polynomial patch is proved: no kernel, and 3 times the gap.
     let proved = block_under_a_patch([2e-5; 4], [false; 4], false);
@@ -8927,10 +9211,10 @@ fn rational_bspline_revolution_halves_recognise_cylinder_torus_and_barrel() {
     let mut r = crate::read::Reader::new(&ex, crate::read::Units::default());
     let s0 = r.surface(off0).unwrap();
     let s1 = r.surface(off1).unwrap();
-    let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new() };
-    let (m0, _) = swept::map_surface(&s0, &ext, 1e-3).unwrap();
+    let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new(), curves: Vec::new() };
+    let (m0, _) = swept::map_surface(&s0, &ext, 1e-3, true).unwrap();
     assert!(matches!(m0, BSurface::PlacedRevolution { .. }), "{m0:?}");
-    let (m1, _) = swept::map_surface(&s1, &ext, 1e-3).unwrap();
+    let (m1, _) = swept::map_surface(&s1, &ext, 1e-3, true).unwrap();
     assert!(matches!(m1, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "{m1:?}");
 }
 
@@ -9792,4 +10076,316 @@ fn a_trimmed_torus_sector_across_its_seam_imports_closed() {
     let expected = 2.0 * angle * major * minor * (PI + 2.0) + PI * minor * minor;
     let area = body.area(1e-7).unwrap();
     assert!((area - expected).abs() < 1e-6 * expected, "{area} versus {expected}");
+}
+
+/// #32903: a shelled 270-degree revolve with a sphere cut exported to STEP and imported back
+/// through the kernel trim dropper must keep every edge's pcurve within the edge's tolerance
+/// on every face it bounds (edge 23 on the spherical face used to drift 8.4e-5 mm off its
+/// 3D curve at t ~= 0.478 while its tolerance was 3.9e-5 mm).
+#[test]
+fn shelled_revolve_with_sphere_cut_step_round_trip_pcurves_stay_within_edge_tolerance() {
+    use solidcore::kernel::Kernel;
+    use solidcore_ops::Body;
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_ops::offset::shell;
+    use solidcore_ops::pcurve::{TrimFace, Trims};
+    use solidcore_ops::pick;
+    use solidcore_ops::sweep::{Curve, revolve};
+    use solidcore_record::brep::{self as b, EdgeUseRef, Loop, OrientedEdge, OrientedFace, Region, Shell, Vertex};
+
+    struct KernelTrims;
+    impl Trims for KernelTrims {
+        fn trims(&self, face: &TrimFace<'_>) -> Result<Vec<Vec<Curve2>>, String> {
+            let mut edges: Vec<b::Edge> = face
+                .edges
+                .iter()
+                .map(|e| b::Edge {
+                    curve: e.curve.clone(),
+                    nurbs: e.nurbs.cloned(),
+                    interval: e.interval,
+                    vertices: e.vertices,
+                    tolerance: e.tolerance,
+                    uses: Vec::new(),
+                })
+                .collect();
+            let mut bare = Vec::new();
+            let mut loops = Vec::new();
+            for (li, l) in face.loops.iter().enumerate() {
+                let mut uses = Vec::new();
+                for (p, u) in l.iter().enumerate() {
+                    edges[u.edge as usize].uses.push(EdgeUseRef { face: 0, r#loop: li as u32, position: p as u32, upper: !u.forward });
+                    let pcurve = match &u.pcurve {
+                        Some(pc) => pc.clone(),
+                        None => {
+                            bare.push((0u32, li as u32, p as u32));
+                            Curve2::Spline {
+                                knots: vec![edges[u.edge as usize].interval[0]; 2]
+                                    .into_iter()
+                                    .chain(vec![edges[u.edge as usize].interval[1]; 2])
+                                    .collect(),
+                                points: vec![[0.0; 2]; 2],
+                            }
+                        }
+                    };
+                    uses.push(OrientedEdge { edge: u.edge, forward: u.forward, pcurve });
+                }
+                loops.push(Loop::Edges { edges: uses });
+            }
+            let vertices = face.vertices.iter().map(|&point| Vertex { point, tolerance: face.tolerance }).collect();
+            let record = b::Brep {
+                version: b::VERSION,
+                tolerance: face.tolerance,
+                regions: vec![Region { shells: vec![0], void: false }],
+                shells: vec![Shell::Faces { faces: vec![OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
+                faces: vec![b::Face { surface: face.surface.clone(), nurbs: face.nurbs.cloned(), domain: face.domain, loops }],
+                edges,
+                vertices,
+            };
+            let mut k = Kernel::default();
+            let (mut brep, order_in) =
+                solidcore_convert::brep::to_kernel_with_bare_uses(&mut k, &record, true, &bare).map_err(|e| format!("{e:?}"))?;
+            let (out, order_out) = k.with_sampled_trim_raise(|k| solidcore_convert::brep::to_record(k, &mut brep)).map_err(|e| format!("{e:?}"))?;
+            let made = &out.faces[0];
+            let made_uses: Vec<&OrientedEdge> = made
+                .loops
+                .iter()
+                .flat_map(|l| match l {
+                    Loop::Edges { edges } => edges.as_slice(),
+                    Loop::Vertex { .. } => &[],
+                })
+                .collect();
+            let edge_of = |u: u32| order_out.edges.iter().position(|&id| id == order_in.edges[u as usize]).unwrap();
+            let ours = face.loops.iter().flatten();
+            let once = ours.clone().find(|u| ours.clone().filter(|v| v.edge == u.edge).count() == 1).unwrap();
+            let at = edge_of(once.edge);
+            let reversed = made_uses.iter().find(|m| m.edge as usize == at).unwrap().forward != once.forward;
+            let mut result = Vec::new();
+            for l in &face.loops {
+                let mut pcs = Vec::new();
+                for u in l {
+                    let e = edge_of(u.edge);
+                    let found = made_uses.iter().find(|m| m.edge as usize == e && m.forward == (u.forward != reversed)).unwrap();
+                    pcs.push(found.pcurve.clone());
+                }
+                result.push(pcs);
+            }
+            Ok(result)
+        }
+    }
+
+    let pts = [[5.0, 0.0, 0.0], [25.0, 0.0, 0.0], [25.0, 0.0, -5.0], [5.0, 0.0, -5.0]];
+    let loop_curves: Vec<Curve> = (0..4).map(|i| Curve::Line { start: pts[i], end: pts[(i + 1) % 4] }).collect();
+    let rev = revolve(&loop_curves, [0.0; 3], [0.0, 0.0, 1.0], 1.5 * PI, true).unwrap();
+    let (rev_rec, _) = rev.to_record().unwrap();
+    let (rev, _) = Body::from_record(&rev_rec, true).unwrap();
+    let sphere = solidcore_ops::make_sphere([-2.5, 5.0, -2.5], 10.0).unwrap();
+    let (sph_rec, _) = sphere.to_record().unwrap();
+    let (sphere, _) = Body::from_record(&sph_rec, true).unwrap();
+    let cut = boolean(rev, sphere, BooleanOp::Subtract).unwrap().unwrap();
+    let (cut_rec, _) = cut.to_record().unwrap();
+    let (cut, _) = Body::from_record(&cut_rec, true).unwrap();
+    let open = pick::faces(&cut, &[[0.0, -15.0, -2.5]], 1e-2).unwrap().unwrap();
+    let order = cut.own_order();
+    shell(&cut, &order, &open, -1.0).unwrap();
+    let (rec, _) = cut.to_record().unwrap();
+
+    let body = crate::write::product::ExportBody {
+        name: "shelled".into(),
+        record: &rec,
+        color: None,
+        faces: Vec::new(),
+        layer: String::new(),
+        material: None,
+    };
+    let text = crate::write::product::bodies(vec![body], &crate::write::product::Header::default()).unwrap();
+    let ex = p21::parse(&text).unwrap();
+    let imported = read_solids_with(&ex, &KernelTrims);
+    assert!(imported.failures.is_empty(), "{:?}", imported.failures);
+    assert_eq!(imported.solids.len(), 1);
+    let back = &imported.solids[0].brep;
+
+    for (ei, e) in back.edges.iter().enumerate() {
+        let curve = solidcore_ops::eval_curve::ExactCurve::read(e.nurbs.as_ref().unwrap_or(&e.curve)).unwrap();
+        let [t0, t1] = e.interval;
+        for u in &e.uses {
+            let f = &back.faces[u.face as usize];
+            let surf = SurfaceEval::new(f.nurbs.as_ref().unwrap_or(&f.surface)).unwrap();
+            let Loop::Edges { edges } = &f.loops[u.r#loop as usize] else { continue };
+            let used = &edges[u.position as usize];
+            let mut smax = 0.0_f64;
+            let mut worst_frac = 0.0_f64;
+            for i in 0..=2000 {
+                let frac = i as f64 / 2000.0;
+                let t = t0 + (t1 - t0) * frac;
+                if let (Some(p), Some(uv)) = (curve.point(t), solidcore_ops::pcurve::eval(&used.pcurve, t))
+                    && let Some(ps) = surf.point(uv)
+                {
+                    let d = p.dist(ps);
+                    if d > smax {
+                        smax = d;
+                        worst_frac = frac;
+                    }
+                }
+            }
+            assert!(
+                smax <= e.tolerance,
+                "edge {ei} on face {}: pcurve gap {smax:.4e} at frac {worst_frac:.3} exceeds edge tolerance {:.4e}",
+                u.face,
+                e.tolerance,
+            );
+        }
+    }
+}
+
+/// STEP `RECTANGULAR_TRIMMED_SURFACE` flips its basis normal iff `usense != vsense`
+/// (ISO 10303-42 §4.4.129). Covers surface mapping, `Surface::normal`, nested
+/// `OFFSET_SURFACE` / `SURFACE_OF_LINEAR_EXTRUSION` / nested trims, an open cylinder band
+/// whose two circle loops do not uniquely pick the normal side, and a closed cylinder.
+#[test]
+fn issue_33643_rectangular_trimmed_surface_honours_senses() {
+    let step_bool = |b: bool| if b { ".T." } else { ".F." };
+
+    // 1. Direct surface mapping, eval::Surface::normal, and nested OFFSET_SURFACE / extrusion.
+    for (usense, vsense) in [(true, true), (false, true), (true, false), (false, false)] {
+        let flipped = usense != vsense;
+        let (us, vs) = (step_bool(usense), step_bool(vsense));
+
+        // Trimmed plane (basis normal +z).
+        let plane = format!("#11=PLANE('',#4);#10=RECTANGULAR_TRIMMED_SURFACE('',#11,0.,10.,0.,10.,{us},{vs});");
+        same_surface(&plane, (1.0, 9.0), (1.0, 9.0));
+        let ex = parse(&format!(
+            "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{plane}\n"
+        ));
+        let s = crate::read::Reader::new(&ex, crate::read::Units::default()).surface(10).unwrap();
+        let n = v3(s.normal(5.0, 5.0).unwrap());
+        let expected_z = if flipped { -1.0 } else { 1.0 };
+        assert!((n.z - expected_z).abs() < 1e-9, "plane ({us},{vs}): normal {n:?}");
+        let ext = swept::Extent { points: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0)], ..Default::default() };
+        let (_, rev) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
+        assert_eq!(rev, flipped, "plane ({us},{vs}): reversed");
+
+        // Trimmed cylinder (basis normal outward +r) and an OFFSET_SURFACE(+1) over it.
+        let cyl = format!("#11=CYLINDRICAL_SURFACE('',#4,5.);#10=RECTANGULAR_TRIMMED_SURFACE('',#11,0.,6.283185307179586,0.,10.,{us},{vs});");
+        same_surface(&cyl, (0.2, 6.0), (1.0, 9.0));
+        let off = format!(
+            "#12=CYLINDRICAL_SURFACE('',#4,5.);#11=RECTANGULAR_TRIMMED_SURFACE('',#12,0.,6.283185307179586,0.,10.,{us},{vs});#10=OFFSET_SURFACE('',#11,1.,.F.);"
+        );
+        let want_r = if flipped { 4.0 } else { 6.0 };
+        assert!(
+            matches!(same_surface(&off, (0.2, 6.0), (1.0, 9.0)), BSurface::Cylinder { radius, .. } if (radius - want_r).abs() < 1e-12),
+            "offset(trimmed cyl) ({us},{vs}): want radius {want_r}"
+        );
+
+        // Trimmed extrusion of a circle along -z (canonical() already flips basis normal to inward).
+        let ext_cyl = format!(
+            "#7=DIRECTION('',(0.,0.,-1.));#8=CIRCLE('',#4,5.);#9=VECTOR('',#7,3.);#11=SURFACE_OF_LINEAR_EXTRUSION('',#8,#9);#10=RECTANGULAR_TRIMMED_SURFACE('',#11,0.,6.283185307179586,0.,3.,{us},{vs});"
+        );
+        same_surface(&ext_cyl, (0.2, 6.0), (0.2, 2.8));
+        let ext_off = ext_cyl.replace("#10=RECTANGULAR", "#12=RECTANGULAR") + "#10=OFFSET_SURFACE('',#12,1.,.F.);";
+        let want_ext_r = if flipped { 6.0 } else { 4.0 };
+        assert!(
+            matches!(same_surface(&ext_off, (0.2, 6.0), (0.2, 2.8)), BSurface::Cylinder { radius, .. } if (radius - want_ext_r).abs() < 1e-12),
+            "offset(trimmed -z extrusion) ({us},{vs}): want radius {want_ext_r}"
+        );
+    }
+
+    // Double-nested trimmed surfaces: two flips cancel back to the basis normal.
+    let double_off = "#13=CYLINDRICAL_SURFACE('',#4,5.);\
+#12=RECTANGULAR_TRIMMED_SURFACE('',#13,0.,6.283185307179586,0.,10.,.F.,.T.);\
+#11=RECTANGULAR_TRIMMED_SURFACE('',#12,0.,6.283185307179586,0.,10.,.T.,.F.);\
+#10=OFFSET_SURFACE('',#11,1.,.F.);";
+    assert!(matches!(same_surface(double_off, (0.2, 6.0), (1.0, 9.0)), BSurface::Cylinder { radius, .. } if (radius - 6.0).abs() < 1e-12));
+
+    // 2. Open cylinder band (two full circle loops, no seam edge): loops do not decide the side.
+    for outward in [true, false] {
+        for (usense, vsense) in [(true, true), (false, true), (true, false), (false, false)] {
+            let flipped = usense != vsense;
+            let (us, vs) = (step_bool(usense), step_bool(vsense));
+            let mut w = W::default();
+            let c = cylinder(&mut w, [0.0, 0.0], 5.0, [0.0, 10.0]);
+            let trimmed = w.add(format!("RECTANGULAR_TRIMMED_SURFACE('',#{},0.,6.283185307179586,0.,10.,{us},{vs})", c.surface));
+            // Outward normal (+r): bottom circle CCW (+u), top circle CW (-u).
+            let ob = w.oe(c.circles[0], outward);
+            let ot = w.oe(c.circles[1], !outward);
+            let b0 = w.bound(&[ob], true, true);
+            let b1 = w.bound(&[ot], false, true);
+            let same_sense = outward != flipped;
+            let face = w.face(&[b0, b1], trimmed, same_sense);
+            let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+            let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('band',(#{open}))"));
+            let s = one_solid(&w.file(&[model]));
+            assert!(s.sheet, "outward={outward} ({us},{vs})");
+            assert!(!s.notes.iter().any(|n| n.contains("turned over")), "outward={outward} ({us},{vs}): unexpected notes {:?}", s.notes);
+            let Shell::Faces { faces, .. } = &s.brep.shells[0] else { panic!("expected face shell") };
+            assert_eq!(faces.len(), 1);
+            let eval = SurfaceEval::new(&s.brep.faces[faces[0].face as usize].surface).unwrap();
+            let uv = eval.project(Vec3::new(5.0, 0.0, 5.0), None, f64::INFINITY).unwrap();
+            let (_, su, sv) = eval.derivs(uv[0], uv[1]).unwrap();
+            let nat = su.cross(sv).normalized().unwrap();
+            let face_n = if faces[0].forward { nat } else { -nat };
+            let want_x = if outward { 1.0 } else { -1.0 };
+            assert!(
+                (face_n.x - want_x).abs() < 1e-9 && face_n.y.abs() < 1e-9 && face_n.z.abs() < 1e-9,
+                "outward={outward} ({us},{vs}): got normal {face_n:?}, want ({want_x}, 0, 0)"
+            );
+        }
+    }
+
+    // 3. Closed cylinder whose side uses RECTANGULAR_TRIMMED_SURFACE(.F., .T.) with same_sense=.F.:
+    // reads closed with exact volume and zero "faces turned over" notes.
+    {
+        let mut w = W::default();
+        let c = cylinder(&mut w, [0.0, 0.0], 5.0, [0.0, 10.0]);
+        let trimmed = w.add(format!("RECTANGULAR_TRIMMED_SURFACE('',#{},0.,6.283185307179586,0.,10.,.F.,.T.)", c.surface));
+        let ring = [(c.circles[0], true), (c.seam, true), (c.circles[1], false), (c.seam, false)];
+        let oes: Vec<u64> = ring.iter().map(|&(e, o)| w.oe(e, o)).collect();
+        let side_bound = w.bound(&oes, true, true);
+        let side_face = w.face(&[side_bound], trimmed, false);
+        let ob = w.oe(c.circles[0], false);
+        let bottom_bound = w.bound(&[ob], true, true);
+        let bottom_plane = w.plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let bottom = w.face(&[bottom_bound], bottom_plane, false);
+        let ot = w.oe(c.circles[1], true);
+        let top_bound = w.bound(&[ot], true, true);
+        let top_plane = w.plane([0.0, 0.0, 10.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let top = w.face(&[top_bound], top_plane, true);
+        let shell = closed_shell(&mut w, &[bottom, side_face, top]);
+        let solid = w.add(format!("MANIFOLD_SOLID_BREP('trimmed cyl',#{shell})"));
+        let s = one_solid(&w.file(&[solid]));
+        assert!(!s.sheet);
+        assert!(s.notes.is_empty(), "unexpected notes {:?}", s.notes);
+        let (body, _) = solidcore_ops::Body::from_record(&s.brep, false).unwrap();
+        let check = body.check(solidcore_ops::CheckLevel::All).unwrap();
+        assert_eq!(check.failures, 0, "{check:?}");
+        let expected_vol = PI * 25.0 * 10.0;
+        let vol = body.volume(1e-7).unwrap();
+        assert!((vol - expected_vol).abs() < 1e-6 * expected_vol, "{vol} vs {expected_vol}");
+    }
+
+    // 4. Open cylinder band on OFFSET_SURFACE(RECTANGULAR_TRIMMED_SURFACE(CYL(R=5), .F., .T.), 1.0):
+    // offset moves inward along the trimmed surface's flipped normal to radius 4.0.
+    {
+        let mut w = W::default();
+        let band_edges = cylinder(&mut w, [0.0, 0.0], 4.0, [0.0, 10.0]);
+        let base_a = w.axis([0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0]);
+        let base_cyl = w.add(format!("CYLINDRICAL_SURFACE('',#{base_a},5.)"));
+        let trimmed = w.add(format!("RECTANGULAR_TRIMMED_SURFACE('',#{base_cyl},0.,6.283185307179586,0.,10.,.F.,.T.)"));
+        let off = w.add(format!("OFFSET_SURFACE('',#{trimmed},1.,.F.)"));
+        let ob = w.oe(band_edges.circles[0], true);
+        let ot = w.oe(band_edges.circles[1], false);
+        let b0 = w.bound(&[ob], true, true);
+        let b1 = w.bound(&[ot], false, true);
+        let face = w.face(&[b0, b1], off, false);
+        let open = w.add(format!("OPEN_SHELL('',(#{face}))"));
+        let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('offset trimmed band',(#{open}))"));
+        let s = one_solid(&w.file(&[model]));
+        assert!(s.sheet);
+        assert!(!s.notes.iter().any(|n| n.contains("turned over")), "unexpected notes {:?}", s.notes);
+        let BSurface::Cylinder { radius, .. } = s.brep.faces[0].surface else {
+            panic!("expected cylinder, got {:?}", s.brep.faces[0].surface);
+        };
+        assert!((radius - 4.0).abs() < 1e-12, "radius {radius}");
+        let Shell::Faces { faces, .. } = &s.brep.shells[0] else { panic!("expected face shell") };
+        assert!(faces[0].forward, "expected outward face normal");
+    }
 }
