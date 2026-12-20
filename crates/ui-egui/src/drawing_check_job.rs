@@ -168,8 +168,8 @@ fn say(app: &mut SolveApp, reply: Result<Value, String>) {
         Err(why) => app.set_status(why, true),
         Ok(answer) => {
             let text = match answer["findings"].as_array().map_or(0, Vec::len) {
-                0 => app.tr("ui.drawing_ribbon.check_clean").to_string(),
-                n => app.tr("ui.drawing_ribbon.check_found").replace("{count}", &n.to_string()),
+                0 => tr!(app, "ui.drawing_ribbon.check_clean").to_string(),
+                n => tr!(app, "ui.drawing_ribbon.check_found", count = &n.to_string()),
             };
             app.set_status(text, false);
         }
@@ -206,7 +206,7 @@ pub(crate) fn tick(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(check) = app.drawing_check.take() else { return };
     match checked {
         None => {
-            let why = app.tr("ui.drawing_check.stopped").to_string();
+            let why = tr!(app, "ui.drawing_check.stopped").to_string();
             ended(app, &key(&check), Outcome::Failed(why.clone()));
             app.set_status(why, true);
         }

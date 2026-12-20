@@ -3857,7 +3857,7 @@ mod tests {
         let expected = |h: &mut Harness| {
             let found = h.app.run("drawing.check", json!({})).unwrap()["findings"].as_array().map_or(0, Vec::len);
             assert!(found > 0, "the title block has empty fields");
-            h.app.tr("ui.drawing_ribbon.check_found").replace("{count}", &found.to_string())
+            tr!(h.app, "ui.drawing_ribbon.check_found", count = &found.to_string())
         };
         let click = |h: &mut Harness| {
             h.app.status = None;
