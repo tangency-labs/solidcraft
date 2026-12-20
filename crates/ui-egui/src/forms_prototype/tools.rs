@@ -295,10 +295,12 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
             let ends = h.seam_endpoints(face, key.2).ok()?;
             let (_, curve) = candidate.surface.boundaries.iter().find(|(edge, _)| edge.contains(&ends[0]) && edge.contains(&ends[1]))?;
             let mut curves = vec![curve.clone()];
-            if let Some(symmetry) = &form.symmetry {
-                let reflected: Vec<_> = curve.iter().map(|p| form.world_point(symmetry.reflect(form.placement.local_point(*p)))).collect();
-                if curve.iter().zip(&reflected).any(|(a, b)| a.dist(*b) > 1e-9) {
-                    curves.push(reflected);
+            if let Some(map) = form.symmetry.as_ref().and_then(|symmetry| symmetry.map().ok()) {
+                for steps in 1..map.order() {
+                    let reflected: Vec<_> = curve.iter().map(|p| form.world_point(map.point(form.placement.local_point(*p), steps))).collect();
+                    if curve.iter().zip(&reflected).any(|(a, b)| a.dist(*b) > 1e-9) {
+                        curves.push(reflected);
+                    }
                 }
             }
             Some(curves)
@@ -337,6 +339,14 @@ pub(super) fn point_count_for_test(app: &SolveApp) -> usize {
     app.forms_prototype.tools.chain.len()
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn wait_for_worker(app: &mut SolveApp) {
+    loop_preview::wait_for_worker(app);
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn in_flight(app: &SolveApp) -> bool {
+    loop_preview::in_flight(app)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -655,6 +665,24 @@ mod tests {
         panic!("timed out waiting for {what}");
     }
 
+    /// Frames until `done`, each drawn once the Form's workers have answered: how many it takes does not
+    /// depend on how loaded the machine is.
+    fn settled_until(h: &mut crate::scenario::Harness, what: &str, done: impl Fn(&SolveApp) -> bool) {
+        for _ in 0..600 {
+            if done(&h.app) {
+                return;
+            }
+            crate::forms_prototype::wait_for_workers(&mut h.app);
+            h.frame();
+        }
+        panic!("{what} did not come in 600 frames");
+    }
+    /// Click a panel handle once the Form's workers have answered and the panel holds still.
+    fn settled_click(h: &mut crate::scenario::Harness, handle: &str) {
+        crate::forms_prototype::settle(h);
+        crate::test_support::click(h, handle);
+    }
+
     fn look_down(h: &mut crate::scenario::Harness) {
         h.app.cam.yaw = 0.0;
         h.app.cam.pitch = std::f64::consts::FRAC_PI_2;
@@ -675,26 +703,27 @@ mod tests {
 
     #[test]
     fn a_loop_at_the_cursor_is_chosen_previewed_and_inserted_in_the_panel_and_the_view() {
-        for (compact, refined) in [(true, false), (true, true), (false, false)] {
+        for refined in [false, true] {
             let mut h = crate::scenario::Harness::new();
             // Tall enough that the full panel shows the tool's options without scrolling.
             h.call("ui.resize", json!({"width":1600,"height":1400}));
-            h.app.preferences.forms_compact_editor = compact;
             h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
             h.app.run("form.prototype.symmetry", json!({"axis":0})).unwrap();
             if refined {
                 h.app.run("form.prototype.refine", json!({"faces":[0,1],"counts":[2,2]})).unwrap();
             }
             look_down(&mut h);
-            crate::test_support::click(&mut h, "forms_insert_edge");
-            crate::test_support::click(&mut h, "forms_insert_whole_loop");
+            settled_click(&mut h, "forms_insert_edge");
+            settled_click(&mut h, "forms_insert_whole_loop");
             assert!(edge_pick(&h.app).is_some(), "Middle is the default");
+            crate::forms_prototype::settle(&mut h);
             h.step(&json!({"widget":"Middle"})).unwrap();
+            crate::forms_prototype::settle(&mut h);
             h.step(&json!({"widget":"At cursor"})).unwrap();
-            h.frames(2);
+            crate::forms_prototype::settle(&mut h);
             assert!(loop_position::at_cursor(&h.app) && edge_pick(&h.app).is_none());
             assert_eq!(shown(&h, "moves the surface"), !refined, "a plain split lands beside the chosen place");
-            until(&mut h, "the edge curves", curves::current);
+            settled_until(&mut h, "the edge curves", curves::current);
 
             // The edge on the plus side whose middle lies furthest out along -Y.
             let form = h.app.session.forms_prototype.as_ref().unwrap();
@@ -708,7 +737,7 @@ mod tests {
                 assert!(!refined || !loop_preview::has_pending_for_test(&h.app), "no costly preview while the cursor moves on");
                 assert!(!refined || !shown(&h, "Updating preview"), "nothing is computed yet");
             }
-            until(&mut h, "the preview", |app| loop_preview::has_ready_for_test(app) && app.forms_prototype.tools.preview.is_some());
+            settled_until(&mut h, "the preview", |app| loop_preview::has_ready_for_test(app) && app.forms_prototype.tools.preview.is_some());
             h.frames(1);
             assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().definition(), before, "a preview changes nothing");
             assert!(shown(&h, "30%"), "the cursor shows the position");
@@ -718,7 +747,7 @@ mod tests {
 
             h.frame_with(crate::test_support::pointer(pos, true));
             h.frame_with(crate::test_support::pointer(pos, false));
-            until(&mut h, "the insert", |app| app.session.forms_prototype.as_ref().unwrap().inspect()["undo"] == undo + 1);
+            settled_until(&mut h, "the insert", |app| app.session.forms_prototype.as_ref().unwrap().inspect()["undo"] == undo + 1);
             let form = h.app.session.forms_prototype.as_ref().unwrap();
             let added: Vec<_> = form.surface.vertices[old..].to_vec();
             for end in preview.iter().flat_map(|seam| [seam[0], *seam.last().unwrap()]) {
@@ -752,7 +781,6 @@ mod tests {
             ([1, 2, 1], true, -14.0, "lands at 4.00 mm"),
         ] {
             let mut h = crate::scenario::Harness::new();
-            h.app.preferences.forms_compact_editor = true;
             let width = 15 * segments[0];
             h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[width,30,1],"segments":segments,"levels":1})).unwrap();
             if symmetric {
@@ -776,7 +804,6 @@ mod tests {
     #[test]
     fn a_loop_position_the_form_cannot_take_says_why_and_changes_nothing() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.forms_compact_editor = true;
         h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
         h.app.run("form.prototype.refine", json!({"faces":[1],"counts":[2,2]})).unwrap();
         look_down(&mut h);
@@ -821,7 +848,6 @@ mod tests {
     #[test]
     fn a_click_while_the_edge_curves_are_prepared_inserts_its_loop_once_when_they_are_ready() {
         let mut h = crate::scenario::Harness::new();
-        h.app.preferences.forms_compact_editor = true;
         h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[40,20,1],"segments":[2,1,1],"levels":1})).unwrap();
         look_down(&mut h);
         crate::test_support::click(&mut h, "forms_insert_edge");

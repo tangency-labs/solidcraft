@@ -1704,13 +1704,16 @@ pub(crate) fn circles_whole(app: &SolveApp, tool: Option<&Tool>, mut hits: Vec<H
 
 /// Take back a pending spline point before undo or Backspace reaches the sketch.
 pub fn undo_spline_point(app: &mut SolveApp) -> bool {
-    let Some(t) = app.tool.as_mut() else { return false };
-    if !matches!(t.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5") || t.pts.is_empty() {
-        return false;
+    if let Some(t) = app.tool.as_mut()
+        && matches!(t.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5")
+        && !t.pts.is_empty()
+    {
+        t.pts.pop();
+        crate::sketch_dims::reset(t);
+        return true;
     }
-    t.pts.pop();
-    crate::sketch_dims::reset(t);
-    true
+    // A spline placed in a 3D sketch keeps its points in the 3D sketch's own chain.
+    crate::sketch3d::undo_spline_point(app)
 }
 
 /// Whether a right-click now offers the radius/diameter switch: the Dimension tool on a circle or
