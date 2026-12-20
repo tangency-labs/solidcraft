@@ -290,6 +290,8 @@ mod app_plugins;
 mod apply_off_thread_tests;
 #[cfg(test)]
 mod copy_read_audit_tests;
+#[cfg(test)]
+mod edit_value_selected_tests;
 mod export_name;
 mod expression_complete;
 #[cfg(test)]
