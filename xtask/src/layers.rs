@@ -64,6 +64,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("design-preview", Class::Standalone),
     // a picture file's header and EXIF orientation, for doc and render alike (no workspace dependencies)
     ("image-orientation", Class::Standalone),
+    // the Interspace verifier boundary: a portable evidence schema replayed on candidates from
+    // independent producers, naming no kernel (#35417, following #35380 and #35378)
+    ("interspace", Class::Standalone),
     ("sketch", Class::Layer(1)),
     // one crate a feature area: SolidCraft's own code on plain values and the shared maths, reaching the
     // kernel only through the adapter's router (above it in the same layer, INTRA_LAYER_ORDER)

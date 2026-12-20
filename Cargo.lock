@@ -7236,6 +7236,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-interspace"
+version = "0.68.0"
+dependencies = [
+ "sha2 0.10.9",
+]
+
+[[package]]
 name = "solidcraft-io"
 version = "0.68.0"
 dependencies = [

@@ -1,0 +1,14 @@
+[package]
+name = "solidcraft-interspace"
+description = "The Interspace verifier boundary (#35417): a portable evidence schema and verifier that replay one mount profile on candidates from independent producers, without naming a kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# The content digest that binds a report to bytes. Keyed authentication is built on the same
+# primitive, so the boundary stays free of any one kernel or crypto stack.
+sha2 = { workspace = true }
