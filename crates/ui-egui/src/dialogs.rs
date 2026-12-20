@@ -15397,9 +15397,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 copied.iter().enumerate().map(|(k, name)| Sel::Body { name: world(k, name) }).collect()
             };
             // Each component as the placement the pattern copies it from (each of a component's,
-            // when it copies two of them, #34451).
+            // when it copies two of them, #34451), by its path from the root: one inside a
+            // subassembly (#35218) is found from the root when the edit is sent.
             let component_sels: Vec<Sel> = (0..components.len())
-                .filter_map(|listing| s.doc.pattern_seed_at(components, seeds, listing).map(|o| Sel::Occurrence { path: vec![o.id] }))
+                .filter_map(|listing| s.doc.pattern_seed_at(components, seeds, listing))
+                .map(|o| Sel::Occurrence { path: s.doc.occurrence_path(o.id).unwrap_or_else(|| vec![o.id]) })
                 .collect();
             let mut d = match pattern {
                 PatternKind::Rectangular {
