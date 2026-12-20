@@ -4435,9 +4435,7 @@ fn given_group_name(p: &serde_json::Map<String, Value>, line: &str) -> Option<St
 /// follows it (#31602). A rename `body.rename` refuses is left to the redefinition as before.
 /// Gives the document as it was before a rename it made, for a refused redefinition to restore.
 fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value) -> Option<Arc<Document>> {
-    let Some(name) = params.get("body_name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else {
-        return None;
-    };
+    let name = params.get("body_name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty())?;
     let f = s.doc.feature(id)?;
     if f.keep_removed || matches!(f.kind, FeatureKind::Pattern { .. } | FeatureKind::FrameMember { .. }) {
         return None;
