@@ -314,7 +314,8 @@ fn a_top_loop_of_rounds_with_sharp_corners_follows_the_drafted_walls() {
         let (v, ..) = measure(&mut s);
         let (area, moment, width) = edge_round_cut(3.0, 3f64.to_radians(), 10.0);
         let along = |half: f64| 2.0 * (2.0 * (half + g) * area - 2.0 * k * moment);
-        let corners = 4.0 * integrate(|z| width(z).det_powi(2), 10.0 - 3.0, 10.0);
+        // ∫ width² dz over the round's height, with z = 10 − u² (smooth where the arc meets the top)
+        let corners = 4.0 * integrate(|u| 2.0 * u * width(10.0 - u * u).det_powi(2), 0.0, 3f64.sqrt());
         let want = 2.0 * integrate(|h| section(g - h * k), 0.0, 10.0) - along(20.0) - along(15.0) + corners;
         assert!((v - want).abs() < 1e-3, "{method}: {v} against {want}");
         assert_eq!(cylinder_radii(&mut s, "Part").iter().filter(|r| (*r - 3.0).abs() < 1e-9).count(), 4, "{method}: the rounds keep their radius");
@@ -401,6 +402,64 @@ fn rounds_that_meet_other_rounds_are_still_refused() {
     assert_eq!(group.move_before, vec!["TopRound".to_string()], "{group:?}");
     assert_eq!(s.doc.features.len(), features, "nothing was added");
     assert_eq!(measure(&mut s).0, before);
+}
+
+/// A chain of rounds (a top round carried round two corners rounded first) and, on the same
+/// side, a post with a top round of its own: the chain is refused before the draft, read from
+/// the body's edges, so the list names only the chain's Fillet; the post's round, which would
+/// follow on its own, isn't listed (after a failed draft every round sent on the side would be).
+#[test]
+fn only_the_rounds_that_meet_other_rounds_are_listed() {
+    let mut s = block(-10.0, 10.0);
+    // the post first, so no feature that shapes the body comes after the Fillets
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 4, "height": 5, "base": [-8, 0, 10], "axis": "Z", "operation": "join", "targets": ["Part"], "name": "Post"}),
+    );
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 15, 0], [20, -15, 0]], "radius": 5, "name": "Corners"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 15, 10]], "radius": 2, "name": "TopRound"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[-4, 0, 15]], "radius": 1, "name": "PostRound"}));
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "3 deg"})).expect_err("refused");
+    let group = group_of(&e, solidcraft_doc::RefusedWhy::TooLittle);
+    assert!(!group.faces.is_empty() && group.faces.iter().all(|f| f.feature.as_deref() == Some("TopRound")), "{group:?}");
+    assert_eq!(group.move_before, vec!["TopRound".to_string()], "{group:?}");
+}
+
+/// The Ell plate of the hole-group test with its wall left to the draft: the inside round drawn
+/// as an arc in the profile goes to the kernel's draft now, so the hole group lists only the
+/// hole drawn as a whole circle. Without that hole, the draft runs; on this kernel it can't put
+/// the drawn arc back (a corner drawn in the profile, the C32 kernel change), so the arc is
+/// listed as a round that can't follow, with its advice to draw the corner square.
+#[test]
+fn a_profile_arc_beside_a_drafted_wall_goes_to_the_kernel_s_draft() {
+    use solidcraft_doc::{RefusedKind, RefusedWhy};
+    for hole in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Ell"}));
+        run(&mut s, "sketch.line", json!({"points": [[-5, 5], [20, 5], [20, 0], [-20, 0], [-20, 20], [-10, 20], [-10, 10]]}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [-5, 10], "start": [-10, 10], "end": [-5, 5]}));
+        if hole {
+            run(&mut s, "sketch.circle.center", json!({"center": [-15, 14], "radius": 2}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"profiles": [{"point": [10, 2]}], "distance": 30, "direction": "symmetric", "name": "Plate", "operation": "new"}),
+        );
+        let r = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1}));
+        if hole {
+            let e = r.expect_err("refused");
+            let group = group_of(&e, RefusedWhy::HoleAcross);
+            assert!(!group.faces.is_empty() && group.faces.iter().all(|f| f.kind == RefusedKind::HoleWall), "{group:?}");
+        } else {
+            let e = r.expect_err("refused after the draft");
+            let group = group_of(&e, RefusedWhy::TooLittle);
+            assert!(group.faces.len() == 1 && group.faces.iter().all(|f| f.feature.as_deref() == Some("Plate")), "{group:?}");
+            assert_eq!(group.draw_square, vec!["Plate".to_string()], "{group:?}");
+        }
+    }
 }
 
 /// Rounds let through to the kernel's draft that it can't put back (a top loop with two rounds

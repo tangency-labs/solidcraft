@@ -499,11 +499,14 @@ through doesn't follow: the side whose walls would lean over it is refused as an
 Neither does one with a hole through its top that is wider than the new round would be; it is
 refused by name, with that reason.
 A round made by a Fillet across the pull, between a drafted wall and a top, an end or another
-wall, follows the drafted wall too: it is rebuilt at its own radius against it. That includes
-a round along a top edge, a loop of top rounds meeting at sharp corners, a root round where a
-rib meets a plate, and a boss's top round. Rounds that meet other rounds, such as a top round
-carried round corners that were rounded first, or the corners where three rounded edges meet,
-can't follow yet, and are refused as before.
+wall, follows the drafted wall too where the kernel's draft can rebuild it: at its own radius
+against the drafted wall. That includes a round along a top edge, a loop of top rounds meeting
+at sharp corners, a root round where a rib meets a plate, and a boss's top round. Where the
+draft can't rebuild them, the rounds are refused as before. An inside corner drawn as an arc
+in the sketch goes to the draft the same way, and if it can't follow, the refusal says to draw
+the corner square and round it after the draft. Rounds that meet other rounds, such
+as a top round carried round corners that were rounded first, or the corners where three
+rounded edges meet, can't follow yet, and are refused as before.
 Certain shapes are refused, including a face that leans back
 toward the parting plane (an undercut), a hole or inside round not square to the parting plane,
 and a round that can't follow the drafted walls. The refusal, shown in the dialog, names the faces
