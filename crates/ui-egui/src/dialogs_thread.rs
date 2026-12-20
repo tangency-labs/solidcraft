@@ -1198,6 +1198,10 @@ pub(crate) fn rows(
         *suggested = None;
     }
     cosmetic_only_note(host, s, *modeled);
+    // A class is a class of a size: with the size automatic (no designation) the command refuses one.
+    if designation.trim().is_empty() {
+        o.class = None;
+    }
     if let Some(internal) = internal.filter(|_| !custom) {
         let had_class = o.class.is_some();
         class_rows(host, &evaluated_designation(doc, designation), &mut o.class, internal);

@@ -1492,6 +1492,22 @@ fn the_thread_dialog_offers_a_bsw_size_and_its_classes() {
     assert!(params(&h).get("class").is_none());
 }
 
+/// A class chosen for a size is dropped when the size goes back to automatic: the command takes a
+/// class only with its designation, so the dialog must not send one without (#35314).
+#[test]
+fn a_class_is_not_sent_once_the_size_is_automatic_again() {
+    let mut h = shaft();
+    choose_listed(&mut h, "thread.series", "thread.series.unc");
+    click(&mut h, &["dialog:Automatic size"]);
+    choose_listed(&mut h, "Size", "1/4-20 UNC");
+    click(&mut h, &["dialog:thread.class"]);
+    click(&mut h, &["dialog:thread.class:2A"]);
+    assert_eq!(params(&h)["class"], "2A");
+    click(&mut h, &["dialog:Automatic size"]);
+    let p = params(&h);
+    assert!(p.get("designation").is_none() && p.get("class").is_none(), "{p}");
+}
+
 /// The Hole dialog offers the Pg series for a tapped hole and its sizes: Pg 9 (DIN 40430, 15.2 mm,
 /// 18 threads per inch, an 80° rounded thread) is drilled with the Pg rule's drill, its minor
 /// diameter 13.86 mm rounded half up to 0.1 mm: 13.9 mm. A pipe and sealing thread's size names no
