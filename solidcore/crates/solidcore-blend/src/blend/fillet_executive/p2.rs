@@ -1729,9 +1729,10 @@ impl<O: ClassObject + SolutionObject + Ord> TemporaryRadiusChange<O> {
     }
 
     /// `SetUp`: for a variable-radius solver whose offset radii can change and whose
-    /// law is linear or B-spline, finds the end of the edge the side edge meets (the
-    /// start for a closed edge; flipped for a reversed law) and, when the law's edge
-    /// map ends there, makes the law constant at its radius there.
+    /// law is linear or B-spline, finds the end of the edge the side edge meets (flipped
+    /// for a reversed law) and, when the law's edge
+    /// map ends there, makes the law constant at its radius there. Closed edges have
+    /// no free end and retain their law at the seam.
     ///
     /// # Errors
     ///
@@ -1779,8 +1780,9 @@ impl<O: ClassObject + SolutionObject + Ord> TemporaryRadiusChange<O> {
         let (side_v1, side_v2) = access.edge_vertices(side_edge)?;
 
         if edge_v1 == edge_v2 {
-            // Shouldn't matter: the fillet is closed.
-            at_start = 1;
+            // A closed edge has a seam, not a free end. Flattening the law here
+            // gives the seam rail a different section from the varying round.
+            return Ok(());
         } else {
             // non-closed edge
             if edge_v1 == side_v1 || edge_v1 == side_v2 {
@@ -1791,6 +1793,9 @@ impl<O: ClassObject + SolutionObject + Ord> TemporaryRadiusChange<O> {
             }
         }
 
+        if at_start == crate::topology::brep_data::UNSURE {
+            return Ok(());
+        }
         if law_orientation {
             at_start = i32::from(at_start == 0);
         }
@@ -2019,7 +2024,8 @@ impl DirectTemporaryRadiusChange {
         };
 
         if edge_v1 == edge_v2 {
-            at_start = 1;
+            // The shared vertex is a seam, not an end to extend at constant radius.
+            return Ok(());
         } else {
             if edge_v1 == side_v1 || edge_v1 == side_v2 {
                 at_start = 1;
@@ -2029,6 +2035,9 @@ impl DirectTemporaryRadiusChange {
             }
         }
 
+        if at_start == crate::topology::brep_data::UNSURE {
+            return Ok(());
+        }
         if law_orientation {
             at_start = i32::from(at_start == 0);
         }

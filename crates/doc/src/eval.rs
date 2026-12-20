@@ -1597,7 +1597,7 @@ fn law_by_law(
         }
         let chain = kernel::tangent_chain_edges(&input.body, &[*p])?;
         let closed = kernel::tangent_chain_closes(&input.body, *p)?;
-        let along = chain.len() > 1 || closed;
+        let along = (chain.len() > 1 || closed) && (!closed || law.radii.first() == law.radii.last());
         let picked = kernel::pick_edges(&input.body, &[kernel::EdgePick::Point(*p)])?;
         picks.push((*p, along, closed, chain, picked));
     }
