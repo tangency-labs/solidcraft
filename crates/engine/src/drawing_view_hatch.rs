@@ -200,7 +200,14 @@ pub fn hatches(set: &ShownSet, cut: &Cut, frame: &ViewFrame, group: LineGroup) -
             (shown, regions, angle, spacing_mm, tolerance_mm)
         })
         .collect();
+    // Opt in on native drawing sessions. The standard thin-part convention and
+    // the common phase of an offset section remain untouched otherwise.
+    let thin_lines = !cfg!(target_arch = "wasm32") && !offset && std::env::var("SOLIDCRAFT_THIN_SECTION_HATCH").as_deref() == Ok("1");
     let hatched = solidcraft_kernel::map_on_threads(&jobs, crate::mesh_lines::WORKERS, |(_, regions, angle, spacing_mm, _)| {
+        if thin_lines && regions.iter().any(|region| thin(region, *spacing_mm)) {
+            let lines = thin_face_lines(regions, *angle, *spacing_mm).ok_or_else(|| "no reliable thin-section hatch could be drawn".to_string());
+            return (false, lines);
+        }
         let filled = regions.iter().all(|r| thin(r, *spacing_mm));
         let strokes = if filled { Ok(Vec::new()) } else { lines_across(regions, *angle, *spacing_mm, offset) };
         (filled, strokes)
@@ -252,11 +259,44 @@ fn close_fill_loop(ring: &mut Loop2, tolerance_mm: f64) {
 fn lines_across(regions: &[Region2], angle: f64, spacing_mm: f64, offset: bool) -> std::result::Result<Vec<Seg2>, String> {
     let polygons: Vec<_> = regions.iter().map(polygonal).collect();
     let origin = if offset { offset_hatch_origin(&polygons, angle, spacing_mm) } else { Vec2::ZERO };
+    polygon_lines(&polygons, angle, spacing_mm, origin)
+}
+
+/// A small island can fit entirely in a gap of the global pattern. Centre
+/// the pattern on that island only when no stroke crosses it. Clipping is
+/// still done by the regular hatcher, including interior holes.
+fn thin_face_lines(regions: &[Region2], angle: f64, spacing_mm: f64) -> Option<Vec<Seg2>> {
+    let mut all = Vec::new();
+    for region in regions {
+        if region.loops().any(|ring| !ring.is_closed(EPS)) {
+            return None;
+        }
+        let polygon = polygonal(region);
+        let mut lines = polygon_lines(std::slice::from_ref(&polygon), angle, spacing_mm, Vec2::ZERO).ok()?;
+        if lines.is_empty() {
+            let mut vertices = polygon.outer.segs.iter().map(|seg| seg.start());
+            let first = vertices.next()?;
+            let (mut lo, mut hi) = (first, first);
+            for p in vertices {
+                lo = Vec2::new(lo.x.min(p.x), lo.y.min(p.y));
+                hi = Vec2::new(hi.x.max(p.x), hi.y.max(p.y));
+            }
+            lines = polygon_lines(std::slice::from_ref(&polygon), angle, spacing_mm, (lo + hi) * 0.5).ok()?;
+        }
+        if lines.is_empty() {
+            return None;
+        }
+        all.extend(lines);
+    }
+    (!all.is_empty()).then_some(all)
+}
+
+fn polygon_lines(polygons: &[Region2], angle: f64, spacing_mm: f64, origin: Vec2) -> std::result::Result<Vec<Seg2>, String> {
     let family = LineFamily { angle, origin, delta_x: 0.0, delta_y: spacing_mm, dashes: Vec::new() };
     let pattern = Pattern { name: "SECTION".into(), description: "A section's plain hatch lines".into(), families: vec![family] };
     let mut out = Vec::new();
     for polygon in polygons {
-        let marks = pattern.marks(&polygon).map_err(|e| e.to_string())?;
+        let marks = pattern.marks(polygon).map_err(|e| e.to_string())?;
         out.extend(marks.into_iter().filter_map(|mark| match mark {
             Mark::Line { a, b } => Some(Seg2::Line { a, b }),
             Mark::Dot { .. } => None,
@@ -681,6 +721,21 @@ mod tests {
     use solidcraft_kernel::{BoolOp, boolean, box_solid, half_space};
 
     use super::*;
+
+    #[test]
+    fn thin_section_hatches_cross_strips_and_small_islands() {
+        let region = |x, y, w, h| Region2 {
+            outer: Loop2::polygon(&[Vec2::new(x, y), Vec2::new(x + w, y), Vec2::new(x + w, y + h), Vec2::new(x, y + h)]),
+            holes: Vec::new(),
+        };
+        let strip = region(0.0, 0.0, 0.8, 18.0);
+        let island = region(7.0, 1.0, 0.35, 0.35);
+        assert!(thin(&strip, 2.5) && thin(&island, 2.5));
+        let lines = thin_face_lines(&[strip, island], std::f64::consts::FRAC_PI_4, 2.5).unwrap();
+        assert!(lines.iter().filter(|s| s.start().x < 1.0).count() >= 4);
+        assert!(lines.iter().any(|s| s.start().x > 6.9 && s.end().x > 6.9));
+        assert!(lines.iter().all(|s| s.start().dist(s.end()) > EPS));
+    }
 
     #[test]
     fn a_solid_hatch_closes_only_gaps_within_the_projection_tolerance() {
