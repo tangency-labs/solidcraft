@@ -1546,24 +1546,12 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
 
                 // Not upstream: the pieces of the two edges that hold the overlap, after the
                 // splits made so far (see `pieces1`). With no split made, the edges as before.
-                // An overlap across a split point, held by no one piece, is left to the
-                // caller's later pairs of the pieces.
-                let pe1 = match (
-                    pieces1.len(),
-                    self.piece_holding(&pieces1, t11, t12, EFF_ZERO),
-                ) {
-                    (1, _) => pe1,
-                    (_, Some(p)) => p,
-                    (_, None) => continue,
-                };
-                let pe2 = match (
-                    pieces2.len(),
-                    self.piece_holding(&pieces2, t21, t22, EFF_ZERO),
-                ) {
-                    (1, _) => pe2,
-                    (_, Some(p)) => p,
-                    (_, None) => continue,
-                };
+                // An overlap no one piece holds (across a split point, or past the edge) is
+                // taken against the edge as on main, which refuses one across a split
+                // (`OverlapBelowSplitResolution`) rather than leave two coincident pieces
+                // uncombined.
+                let pe1 = self.piece_holding(&pieces1, t11, t12, EFF_ZERO).unwrap_or(pe1);
+                let pe2 = self.piece_holding(&pieces2, t21, t22, EFF_ZERO).unwrap_or(pe2);
 
                 let collapses = self.overlap_collapses_to_an_end(k, &*geometry, pe1, t11, t12)?
                     || self.overlap_collapses_to_an_end(k, &*geometry, pe2, t21, t22)?;
@@ -4795,6 +4783,110 @@ mod tests {
             m.proto_edge(overlap[0]).unwrap().edge_definitions().len(),
             2
         );
+    }
+
+    /// A polyline that crosses a line twice, at `x = 2` and at `x = 4` (a zigzag from
+    /// (1, -1) up through (3, 1) and down to (5, -1)). The first crossing splits both edges,
+    /// each keeping the piece before it and handing the rest to a new proto edge; the second
+    /// lies past that split, on the new pieces. It is split there too: the line is cut at
+    /// 0, 2, 4 and 10, each crossing is an end of two pieces of the line and two of the
+    /// polyline, and there are six pieces. Taken against the shortened edges, the second crossing lay past their
+    /// ends and was left unsplit, so neither edge had an end at `x = 4`.
+    #[test]
+    fn a_second_crossing_past_a_split_splits_both_edges() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        let k = Kernel::default();
+        let mut pool = Pool::new();
+        let corners = [
+            Vec3::new(1.0, -1.0, 0.0),
+            Vec3::new(3.0, 1.0, 0.0),
+            Vec3::new(5.0, -1.0, 0.0),
+        ];
+        let mut legs: Vec<BSplineCurve> = corners
+            .windows(2)
+            .map(|w| BSplineCurve::create_line_segment(3, w[0], w[1]).unwrap())
+            .collect();
+        pool.curves.push(Curve::from(
+            BSplineCurve::create_by_joining(&mut legs, None).unwrap(),
+        ));
+        let (b1, b2) = (
+            H(100, ClassObjectKind::Other),
+            H(101, ClassObjectKind::Other),
+        );
+        let (e1, e2) = (Brep::new(), Brep::new());
+        let mut m =
+            ProtoTopologyManager::new(&k, (b1, &e1), (b2, &e2), b1, 1e-5, 1e-3, -1.0).unwrap();
+        let mut edge = |m: &mut ProtoTopologyManager<H>, ci: usize, from: Vec3, to: Vec3| {
+            let ivl = pool.curves[ci].natural_interval();
+            let s = m.new_proto_vertex(from, 1e-5).unwrap();
+            let t = m.new_proto_vertex(to, 1e-5).unwrap();
+            m.add_proto_vertex(s);
+            m.add_proto_vertex(t);
+            let pe = m.new_proto_edge(&k, Some(s), Some(t), ivl).unwrap();
+            m.add_proto_edge(pe);
+            for pv in [s, t] {
+                m.proto_vertex_mut(pv).unwrap().add_proto_edge(pe);
+            }
+            let curve = H(ci, ClassObjectKind::Curve);
+            let ed = EdgeDefinition::new(
+                Some(curve),
+                ivl,
+                edg(2 * ci),
+                edg(2 * ci + 1),
+                1e-5,
+                None,
+                None,
+                None,
+            );
+            let ed = m.insert_edge_definition(ed).unwrap();
+            m.add_edge_definition(&k, &mut pool, pe, ed).unwrap();
+            pe
+        };
+        let line = edge(
+            &mut m,
+            0,
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(10.0, 0.0, 0.0),
+        );
+        let poly = edge(&mut m, 1, corners[0], corners[2]);
+
+        m.split_intersecting_proto_edges(&k, &mut pool, line, poly)
+            .unwrap();
+
+        let ends = |m: &ProtoTopologyManager<H>, pe: ProtoEdgeId| {
+            let p = m.proto_edge(pe).unwrap();
+            let at = |v: Option<ProtoVertexId>| m.proto_vertex(v.unwrap()).unwrap().position();
+            (at(p.start_proto_vertex()), at(p.end_proto_vertex()))
+        };
+        // the pieces whose two ends lie on the x axis: the line's, and the polyline's middle
+        let mut cuts: Vec<f64> = m
+            .proto_edges()
+            .iter()
+            .map(|&pe| ends(&m, pe))
+            .filter(|(s, t)| s.y.abs() < 1e-9 && t.y.abs() < 1e-9)
+            .flat_map(|(s, t)| [s.x, t.x])
+            .collect();
+        cuts.sort_by(f64::total_cmp);
+        cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+        assert_eq!(cuts.len(), 4, "{cuts:?}");
+        for (x, want) in cuts.iter().zip([0.0, 2.0, 4.0, 10.0]) {
+            assert!((x - want).abs() < 1e-6, "{cuts:?}");
+        }
+        // each crossing is an end of four pieces, two of the line and two of the polyline
+        // (the polyline's middle piece runs from one crossing to the other)
+        for x in [2.0, 4.0] {
+            let at = Vec3::new(x, 0.0, 0.0);
+            let ends_there: usize = m
+                .proto_edges()
+                .iter()
+                .map(|&pe| {
+                    let (s, t) = ends(&m, pe);
+                    usize::from(s.distance(at) < 1e-6) + usize::from(t.distance(at) < 1e-6)
+                })
+                .sum();
+            assert_eq!(ends_there, 4, "x = {x}: {:?}", m.proto_edges());
+        }
+        assert_eq!(m.proto_edges().len(), 6, "{:?}", m.proto_edges());
     }
 
     /// An interval whose end proto vertices exist but whose `CreateProtoEdge` fails (its
