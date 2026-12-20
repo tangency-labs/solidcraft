@@ -16,7 +16,7 @@ use solidcraft_doc::{Document, ModelState};
 use solidcraft_geom::Aabb3;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, direction3, num, str_, unique_reference, vec3};
+use crate::params::{bad, bool_, direction3, num, num_any, str_, unique_reference, vec3};
 use crate::schema::joints::{
     AsBuiltJointParams, BudgetStop, CamLift, CamParams, CamResult, ConflictJoint, ConflictOccurrence, ConflictOrigin, ContactStop, CouplingResult,
     CreateJointParams, DeleteJointParams, DeleteJointResult, DriveJointParams, DriveJointResult, EditJointResult, FloatingChain, GearParams,
@@ -2244,7 +2244,7 @@ fn datum_sided(j: &Joint) -> bool {
 /// Adds joint `j` to the design and solves, for `joint.create` and the other commands that make
 /// a joint. Its sides and its starting values are settled here, and the reply is
 /// `joint.create`'s whichever command made it.
-fn add_joint(s: &mut Session, mut j: Joint, p: &Value) -> Result<Value> {
+fn add_joint(s: &mut Session, mut j: Joint, p: &Value, cmd: &str) -> Result<Value> {
     if s.doc.assembly.joints.len() >= 10_000 {
         return Err(EngineError::Other("too many joints".into()));
     }
@@ -2252,10 +2252,10 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value) -> Result<Value> {
     // occurrence: the occurrence inside is every occurrence's of the subassembly.
     j.a = s.doc.through_subassembly(&j.a);
     j.b = s.doc.through_subassembly(&j.b);
-    check_sides(s, &j.a, &j.b, "joint.create")?;
+    check_sides(s, &j.a, &j.b, cmd)?;
     // A mirror places its occurrence after the joints are solved, so a joint to one would not hold.
     for side in [&j.a, &j.b] {
-        not_placed_by_mirror(s, side, "joint.create")?;
+        not_placed_by_mirror(s, side, cmd)?;
     }
     // Relations, constraints and loop-closing typed joints start where their parts are. A typed joint in
     // an open chain keeps its usual initial values; explicitly supplied values also keep theirs.
@@ -2330,7 +2330,7 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value) -> Result<Value> {
         .collect();
     let marker =
         if !moved.is_empty() && bool_(p, "capture").unwrap_or(false) { super::component::capture_now(s, &moved, &[id], &[id])? } else { None };
-    reply("joint.create", JointAddedResult { solved: solve_report(&sol, p), joint: id, name, marker, warnings, param_warnings: Vec::new() })
+    reply(cmd, JointAddedResult { solved: solve_report(&sol, p), joint: id, name, marker, warnings, param_warnings: Vec::new() })
 }
 
 /// Sets of angle values a new loop-closing joint tries a half turn round, at most.
@@ -2585,7 +2585,7 @@ fn joint(s: &mut Session, p: &Value) -> Result<Value> {
     let a = alignment_param(s, origin_param(s, p.get("a"), cmd)?, p.get("a_alignment"), cmd)?;
     let b = alignment_param(s, origin_param(s, p.get("b"), cmd)?, p.get("b_alignment"), cmd)?;
     let j = new_joint(s, p, kind, a, b, cmd)?;
-    add_joint(s, j, p)
+    add_joint(s, j, p, cmd)
 }
 
 /// A joint of `kind` between origins `a` and `b`, with the values, limits, flip, offset, angle and
@@ -2707,7 +2707,7 @@ fn as_built(s: &mut Session, p: &Value) -> Result<Value> {
         constraint: None,
         dynamics: Vec::new(),
     };
-    add_joint(s, j, p)
+    add_joint(s, j, p, cmd)
 }
 
 /// For an as-built joint whose round origin, at world frame `w`, is on the other side: the round
@@ -3499,7 +3499,7 @@ fn body_centre(s: &Session, occ: u64) -> Vec3 {
 /// `key` as the index of a value or a motion link, counted from zero: left out or negative, 0.
 /// A fraction names nothing, so it is refused rather than cut to the whole number below it.
 fn whole_index(p: &Value, key: &str, cmd: &str) -> Result<usize> {
-    let n = num(p, key).unwrap_or(0.0);
+    let n = num_any(p, key).unwrap_or(0.0);
     if n > 0.0 && n.fract() != 0.0 {
         return Err(bad(cmd, format!("`{key}` must be a whole number")));
     }
@@ -4694,7 +4694,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
             DeleteJointResult { deleted: JointDeleted::Origin { deleted_origin: name.to_string(), joints: used }, param_warnings: Vec::new() },
         );
     }
-    if num(p, "link").is_some() {
+    if num_any(p, "link").is_some() {
         let i = whole_index(p, "link", cmd)?;
         let Some((a, b)) = s.doc.assembly.links.get(i).map(|link| (link.a, link.b)) else { return Err(bad(cmd, "no such motion link")) };
         if let Some(why) = super::component_link::linked_coupling_refusal(s, a, b) {
@@ -4805,8 +4805,9 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 /// units, a coupling's definition (and why it can't be worked out), a cam's lift in place of a ratio.
 fn link_info(s: &Session, st: &solidcraft_doc::ModelState, l: &MotionLink) -> LinkInfo {
     let angle = is_angle(s, l.b, l.ib);
-    let offset = if angle { l.offset.to_degrees() } else { l.offset };
-    let ratio = l.ratio / ratio_scale(s, l.a, l.ia, l.b, l.ib);
+    // Rounded for reading, as the joints' values are: a 30 degree offset reads 30.
+    let offset = expr::round_reported(if angle { l.offset.to_degrees() } else { l.offset });
+    let ratio = expr::round_reported(l.ratio / ratio_scale(s, l.a, l.ia, l.b, l.ib));
     // A cam's follower follows its table, not a ratio: its travel instead.
     let cam = l.is_cam();
     LinkInfo {
