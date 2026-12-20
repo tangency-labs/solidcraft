@@ -997,6 +997,19 @@ impl Document {
         picker.edge(pick).and_then(|(body, edge)| picker.round(body, edge)).is_ok()
     }
 
+    /// Whether an edge whose stroke is a chord or an ellipse is an open model arc a centre
+    /// tool can mark. Read the placed curve directly: a hover need not name or mesh any edges.
+    pub fn can_mark_open_arc(&self, model: &Model, body: &str, index: usize, path: &[u64], basis: &Plane) -> bool {
+        let state = model.state();
+        let mut placed = state
+            .bodies
+            .iter()
+            .filter(|b| b.name == body && !b.body.is_mesh())
+            .filter_map(|b| self.body_frame_at(b, path).ok().map(|frame| (&b.body, frame)));
+        let Some((body, frame)) = placed.next() else { return false };
+        placed.next().is_none() && edge_circle(body, index).is_some_and(|arc| open_arc_for_mark(&arc, &frame, basis))
+    }
+
     /// The two round edges (circles or arcs, as [`Document::edge_is_round`] reads them) that bound
     /// the face `pick` names, by their index among its body's edges: a whole cylinder's two rims, or
     /// a rounded corner's two end arcs. The length that face's outline shows runs between their
@@ -2369,13 +2382,30 @@ impl<'a> Lookup<'a> {
     /// circles are listed, and none is chosen.
     pub(super) fn whole_arc(&mut self, edge: &ModelEdge, basis: &Plane) -> std::result::Result<(f64, [Vec3; 4], bool), Status> {
         let found = self.edges(edge)?;
+        self.face_on_arc(edge, basis, &found)
+    }
+
+    /// A mark needs only the model centre. It projects to the centre of the ellipse even if a
+    /// split leaves a piece too short to determine a circle from its stroke. Radial dimensions
+    /// and pitch circles still need the face-on reading in [`Lookup::whole_arc`].
+    pub(super) fn mark_circle(&mut self, edge: &ModelEdge, basis: &Plane) -> std::result::Result<(f64, Vec3, bool), Status> {
+        let found = self.edges(edge)?;
+        if let Some(arc) = self.shared_circle(&found)
+            && open_arc_for_mark(&arc, &found.frame, basis)
+        {
+            return Ok((arc.radius, apply_point(&found.frame, arc.center), found.exact));
+        }
+        self.face_on_arc(edge, basis, &found).map(|(radius, points, exact)| (radius, points[0], exact))
+    }
+
+    fn face_on_arc(&self, edge: &ModelEdge, basis: &Plane, found: &Edges) -> std::result::Result<(f64, [Vec3; 4], bool), Status> {
         if !found.whole && one_circle(&found.pieces).is_none() {
-            return Err(Status::Ambiguous(edge_candidates(&edge.body, &found)));
+            return Err(Status::Ambiguous(edge_candidates(&edge.body, found)));
         }
         let length = |line: &[Vec3]| line.windows(2).map(|w| w.first().zip(w.last()).map_or(0.0, |(a, b)| a.dist(*b))).sum::<f64>();
         let longest = found.pieces.iter().max_by(|a, b| length(&a.1).total_cmp(&length(&b.1)));
         let not_found = || Status::lost(format!("edge `{}` no longer exists", edge.name));
-        let (radius, points) = self.arc(edge, &found, longest.ok_or_else(not_found)?, basis)?;
+        let (radius, points) = self.arc(edge, found, longest.ok_or_else(not_found)?, basis)?;
         Ok((radius, points, found.exact))
     }
 
@@ -2739,14 +2769,10 @@ impl<'a> Lookup<'a> {
         }
     }
 
-    /// The centre `point` names: of the circle or arc its one named edge is, or the one circle its
-    /// pieces lie on, read from the exact curve ([`edge_circle`]) when it is one, else as
-    /// construction geometry finds a round edge's ([`as_circle`]).
-    fn centre(&mut self, point: &BodyPoint) -> std::result::Result<(Vec3, bool), Status> {
-        let name = point.edges.first().ok_or_else(|| Status::lost("its centre names no edge"))?;
-        let edge = ModelEdge { body: point.body.clone(), origin_feature: point.origin_feature, name: name.clone(), path: point.path.clone() };
-        let found = self.edges(&edge)?;
-        let exact_centre = self.state.bodies.get(found.body).and_then(|body| {
+    /// The first piece's exact arc in the body's frame, only when every piece lies on
+    /// the same circle. Reversed pieces have opposite axes.
+    fn shared_circle(&self, found: &Edges) -> Option<EdgeCircle> {
+        self.state.bodies.get(found.body).and_then(|body| {
             let (first, rest) = found.pieces.split_first()?;
             let circle = edge_circle(&body.body, first.0)?;
             let tol = surface_tolerance(body);
@@ -2759,8 +2785,18 @@ impl<'a> Lookup<'a> {
                         && (axis.dist(p_axis) <= 1e-5 || axis.dist(-p_axis) <= 1e-5)
                 })
             });
-            same.then(|| apply_point(&found.frame, circle.center))
-        });
+            same.then_some(circle)
+        })
+    }
+
+    /// The centre `point` names: of the circle or arc its one named edge is, or the one circle its
+    /// pieces lie on, read from the exact curve ([`edge_circle`]) when it is one, else as
+    /// construction geometry finds a round edge's ([`as_circle`]).
+    fn centre(&mut self, point: &BodyPoint) -> std::result::Result<(Vec3, bool), Status> {
+        let name = point.edges.first().ok_or_else(|| Status::lost("its centre names no edge"))?;
+        let edge = ModelEdge { body: point.body.clone(), origin_feature: point.origin_feature, name: name.clone(), path: point.path.clone() };
+        let found = self.edges(&edge)?;
+        let exact_centre = self.shared_circle(&found).map(|circle| apply_point(&found.frame, circle.center));
         match exact_centre.or_else(|| one_circle(&found.pieces)) {
             Some(centre) => Ok((centre, found.exact)),
             None if found.whole => Err(Status::Unmeasurable(format!("edge `{name}` isn't a circle or an arc"))),
@@ -3103,6 +3139,14 @@ const SAME_ANGLE: f64 = 1e-9;
 /// edge-on: its ellipse is then under a millionth of its diameter wide, which the Dimension tool's
 /// pick already reads as a line on the sheet.
 const EDGE_ON: f64 = 1e-6;
+
+/// An open arc may be foreshortened but must not collapse to a line. A full rim keeps
+/// the existing face-on rule, even if only part of it is visible.
+fn open_arc_for_mark(arc: &EdgeCircle, frame: &Mat, basis: &Plane) -> bool {
+    let axis = apply_vector(frame, Vec3::from(arc.axis));
+    (SAME_ANGLE..TAU - SAME_ANGLE).contains(&arc.angle)
+        && solidcraft_kernel::direction_cosine(axis.into(), basis.normal().into()).is_some_and(|cosine| cosine.abs() > EDGE_ON)
+}
 
 /// The longest arc of `sphere`'s contour on the view `seen` (both in `b`'s own frame) that lies on
 /// `faces` of `b`: its start angle and its sweep, or `None` when none does. The contour is cut where

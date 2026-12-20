@@ -137,6 +137,66 @@ fn centre_mark_follows_a_rim_split_into_pieces_on_the_same_circle() {
     assert!((resolved["radius_mm"].as_f64().unwrap() - 6.0).abs() < 1e-6);
 }
 
+/// The slot removes the middle of the left semicircle. Each remaining arc still belongs to
+/// the cylinder at (30, 0, 20), even when its projection is only part of an ellipse.
+#[test]
+fn centre_marks_and_lines_use_split_arc_centres_but_radial_dimensions_stay_face_on() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Plate"}));
+    for x in [30, 50, 70] {
+        let cut = json!({"radius": 6, "height": 52, "base": [x, -1, 20], "axis": "Y", "operation": "cut", "targets": ["Plate"]});
+        run(&mut s, "solid.cylinder", cut);
+    }
+    let slot = json!({"corner": [29, -1, 12], "length": 2, "width": 52, "height": 10, "operation": "cut", "targets": ["Plate"]});
+    run(&mut s, "solid.box", slot);
+    let state = s.model.state();
+    let plate = &state.body("Plate").unwrap().body;
+    let centre = |x| Vec3::new(x, 0.0, 20.0);
+    let rims = |x| {
+        (0..plate.edge_count())
+            .filter(|&i| solidcraft_kernel::edge_circle(plate, i).is_some_and(|arc| arc.center.dist(centre(x)) < 1e-7))
+            .collect::<Vec<_>>()
+    };
+    let split = rims(30.0);
+    assert_eq!(split.len(), 2);
+    let (middle, right) = (rims(50.0)[0], rims(70.0)[0]);
+    run(&mut s, "drawing.create", json!({}));
+    let mut view = |name: &str| {
+        let reply = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": name, "scale": "1:1"}));
+        ids::decode(reply["view"].as_str().unwrap()).unwrap()
+    };
+    let (front, iso, top) = (view("front"), view("iso"), view("top"));
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(iso), "set": {"rotation": 37}}));
+    let point = |p: &Value| Vec3::new(p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap());
+    for left in split {
+        let picked = json!({"body": "Plate", "index": left});
+        let pair = run(&mut s, FROM_HOLES, circle_params(iso, &[left, right]));
+        let mark = run(&mut s, INSPECT, json!({"mark": pair["marks"][0]}));
+        assert!(point(&mark["centre"]).dist(centre(30.0)) < 1e-7, "{mark}");
+        assert!((mark["radius_mm"].as_f64().unwrap() - 6.0).abs() < 1e-7, "{mark}");
+        let line = run(&mut s, "drawing.center_line.inspect", json!({"line": pair["lines"][0]}));
+        for (i, x) in [30.0, 70.0].into_iter().enumerate() {
+            assert!(point(&line["points"][i]).dist(centre(x)) < 1e-7, "{line}");
+        }
+        let drawing = s.drawing("test").unwrap();
+        let markable = |id| s.doc.can_mark_open_arc(&s.model, "Plate", left, &[], &drawing.resolve_view(id).unwrap().basis);
+        assert!(markable(front) && markable(iso) && !markable(top));
+        let edges = [left, middle, right].map(|index| {
+            let pick = solidcraft_doc::drawing::dimension::EdgePick::Index { body: "Plate".into(), index };
+            s.doc.edge_reference(&s.model, &pick, &[]).unwrap()
+        });
+        let fit = s.doc.hole_centres_fit(&s.model, drawing, iso, &edges);
+        assert!(matches!(fit, Some(solidcraft_doc::drawing::centre_circle::HoleFit::Line([0, 2] | [2, 0]))));
+        let radial = |id| json!({"view": ids::encode(id), "kind": {"radial": {"edge": picked, "diameter": false}}});
+        let measured = run(&mut s, "drawing.dimension.add", radial(front));
+        assert!((measured["value"].as_f64().unwrap() - 6.0).abs() < 1e-7, "{measured}");
+        let before = s.undo.len();
+        assert!(s.execute("drawing.dimension.add", &radial(iso)).is_err());
+        assert!(s.execute(ADD, &json!({"view": ids::encode(top), "edge": picked, "overshoot_mm": 2.0})).is_err());
+        assert_eq!(s.undo.len(), before);
+    }
+}
+
 #[test]
 fn refuses_straight_edge_and_invalid_overshoot_without_mutation() {
     let (mut s, view, edge) = fixture();

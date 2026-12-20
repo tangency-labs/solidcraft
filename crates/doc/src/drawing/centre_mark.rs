@@ -84,7 +84,7 @@ pub struct Resolved {
 }
 
 impl Document {
-    /// Resolve marks through the same named-edge and face-on arc rules as radial dimensions.
+    /// Resolve a named rim or open arc, including an oblique projection of the arc's centre.
     pub fn resolve_centre_marks(&self, model: &Model, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<Resolved>> {
         let mut lookup = Lookup::new(self, model);
         wanted
@@ -92,7 +92,7 @@ impl Document {
             .map(|id| {
                 let mark = drawing.centre_mark(*id).ok_or_else(|| DocError::Unknown(format!("centre mark {}", ids::encode(*id))))?;
                 let basis = drawing.resolve_view(mark.view)?.basis;
-                let found = lookup.whole_arc(&mark.edge, &basis).map(|(radius, points, exact)| (radius, points[0], exact));
+                let found = lookup.mark_circle(&mark.edge, &basis);
                 Ok(match found {
                     Ok((radius, centre, exact)) => Resolved { status: Status::Ok, centre: Some(centre), radius_mm: Some(radius), exact },
                     Err(status) => Resolved { status, centre: None, radius_mm: None, exact: false },
