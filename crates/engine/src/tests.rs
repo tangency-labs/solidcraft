@@ -293,7 +293,8 @@ mod weld_tests {
     fn a_weld_picked_by_an_edge_follows_its_moved_part_and_a_lost_one_is_not_converted() {
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length":200,"width":60,"height":8,"corner":[-100,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
-        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem","name":"stem"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem","name":"stem"}))
+            .unwrap();
         let stem = s.world_state().unwrap().body("Stem").unwrap().body.clone();
         let (edge, _) = stem.nearest_edge([0.0, -4.0, 0.0].into(), 1e-6).unwrap().unwrap();
         s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":[{"body":"Stem","index":edge,"edge":[0,-4,0]}]}}))
