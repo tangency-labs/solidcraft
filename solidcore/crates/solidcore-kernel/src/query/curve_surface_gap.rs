@@ -7824,7 +7824,7 @@ impl MovedTrimPair {
             any_within_enough,
             false,
             true,
-            false,
+            true,
             &self.before,
         )
     }
@@ -15599,6 +15599,75 @@ mod tests {
         assert!(past > 5 && within > 5, "{past} past, {within} within");
         assert_eq!(pieces[1], 0, "pieces before {}", pieces[0]);
         assert!(pieces[0] > 0);
+    }
+
+    #[test]
+    fn bound_before_past_over_returns_exceeds_without_bisecting() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::math::Vec3;
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        use crate::surface::sphere::Sphere;
+
+        let k = Kernel::default();
+        let place = Axis2Placement::new(Point3::new(0.0, 0.0, 0.0), Vec3::X, Vec3::Y);
+        let sphere = Sphere::create_canonical(&k, &place, 4.0).unwrap();
+        let curve = sphere
+            .create_iso_parametric_curve(&k, SurfParamType::V, 0.5, None, true)
+            .unwrap()
+            .curve;
+        let surface = Surface::from(sphere);
+        let points = [[0.0, 0.5], [0.5, 0.5 + 1e-4], [1.0, 0.5]];
+        let uv = Curve::from(
+            BSplineCurve::from_data(
+                2,
+                2,
+                5,
+                2,
+                &points.map(|[u, v]| CPoint::new(u, v, 0.0, NOW)),
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let id = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let moved = moved_pair_data(
+            &k,
+            (&surface, &curve, &uv),
+            (&surface, &curve, &uv),
+            [0.0, 1.0],
+            id,
+        )
+        .unwrap()
+        .expect("sphere iso trim yields moved pair");
+        // Strictly past `over = 1e-7`: early-exits with `ExceedsOver` and zero bisection pieces.
+        let k_past = Kernel::default();
+        let out = moved
+            .bound_before(
+                &k_past,
+                &surface,
+                &curve,
+                &uv,
+                1e-9,
+                [1e-7, 1e-7],
+                Some(128),
+                true,
+            )
+            .unwrap();
+        assert_eq!(out, TrimBoundOutcome::ExceedsOver);
+        assert_eq!(k_past.work_counters.move_trim_bisection_pieces(), 0);
+        // Well within `over = 1e-2`: still matches `trim_image_gap_bound_within_any`.
+        let k_in = Kernel::default();
+        let within = moved
+            .bound_before(&k_in, &surface, &curve, &uv, 1e-9, [1e-2, 1e-2], None, true)
+            .unwrap();
+        assert!(
+            matches!(within, TrimBoundOutcome::Proved(b) if b <= 1e-2),
+            "{within:?}"
+        );
     }
 
     /// [`gap_shown_past`] polls the kernel's cancel token before each parameter it looks at, and
