@@ -19,7 +19,7 @@
 //! faces in the same two planes, at one size, carry one prism and are planned
 //! (tangency-labs/solidcraft#12316). One connected piece can cover several picked spans.
 //! A bore or a rib can also connect the piece to an unpicked span. Keep the extension
-//! on a side only if that span remains sharp ([`RunOut::stopped_extent`]).
+//! on a side only if that span remains sharp ([`RunOut::preserves_stops`]).
 //!
 //! [`plan_past_swallowed_edges`] plans a convex chain whose mitred bands swallow a short edge of
 //! it, the prisms cut together from the part as it was ([`RunOut::cut_together`]): the mitre of
@@ -986,6 +986,7 @@ fn plan_ending(
 /// Where to end the prism if its connected piece removes the next straight edge.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct Stop {
+    probe: Point3,
     end: f64,
     keep: [f64; 2],
 }
@@ -1050,18 +1051,22 @@ fn bound_run(
         else {
             continue;
         };
+        let Some(probe) = edge_midpoint(k, b, e)? else {
+            continue;
+        };
+        let stop = |end| {
+            Some(Stop {
+                probe,
+                end,
+                keep: [a, z],
+            })
+        };
         if z <= p.tolerance && z > before {
             before = z;
-            p.stops[0] = Some(Stop {
-                end: 0.0,
-                keep: [a, z],
-            });
+            p.stops[0] = stop(0.);
         } else if a >= length - p.tolerance && a < after {
             after = a;
-            p.stops[1] = Some(Stop {
-                end: length,
-                keep: [a, z],
-            });
+            p.stops[1] = stop(length);
         }
     }
     let mut earlier = true;
@@ -1104,50 +1109,96 @@ impl RunOut {
         self.inside + along * (end - mid)
     }
 
-    /// The shorter prism extent if the run has taken part of a protected span.
-    /// Check the full straight edges: the candidate may cover only one end.
-    /// A disconnected piece in a groove leaves the far edge intact, so the
-    /// blend can run past the pick and end naturally on the wall.
+    /// Limit a side only when the picked component reaches the span
+    /// beyond it. An opening may have split the material in two.
     ///
     /// # Errors
-    /// The kernel's errors reading the edges of the result.
-    pub fn stopped_extent(&self, k: &Kernel, b: &Brep) -> Result<Option<[f64; 2]>> {
-        let along = self.x.cross(self.y);
-        let mut spans = Vec::new();
-        for e in b.edge_list().to_vec() {
-            if let Some(span) =
-                line_span(Span::Certified, k, b, e, self.origin, along, self.tolerance)?
-            {
-                spans.push(span);
+    /// The caller's errors classifying the protected spans.
+    pub fn extent_for<E>(
+        &self,
+        mut reaches: impl FnMut(Point3) -> std::result::Result<bool, E>,
+    ) -> std::result::Result<[f64; 2], E> {
+        let mut ends = [self.from, self.to];
+        for (limit, stop) in ends.iter_mut().zip(self.stops) {
+            if let Some(stop) = stop {
+                if reaches(stop.probe)? {
+                    *limit = stop.end;
+                }
             }
         }
-        // A cut may insert vertices without removing any of the edge. Walk
-        // the pieces in line order. Only the original ends get the tolerance:
-        // consecutive pieces share a vertex, so no interior gap is bridged.
+        Ok(ends)
+    }
+
+    /// Keep each protected span as it was immediately before this cut.
+    /// A neighbouring mitre can already have trimmed its far end. For
+    /// curves that only sampled as straight, require the same definition.
+    ///
+    /// # Errors
+    /// The kernel's errors reading the two bodies.
+    pub fn preserves_stops(&self, k: &Kernel, original: &Brep, b: &Brep) -> Result<bool> {
+        let along = self.x.cross(self.y);
+        let span =
+            |need, body: &Brep, e| line_span(need, k, body, e, self.origin, along, self.tolerance);
+        let mut spans = Vec::new();
+        for &e in b.edge_list() {
+            if let Some(extent) = span(Span::Certified, b, e)? {
+                spans.push(extent);
+            }
+        }
+        // A cut may insert a vertex but must not open a gap. Only
+        // the original ends get the tolerance.
         spans.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
-        let lost = |stop: &Stop| {
-            let [u, v] = stop.keep;
-            let mut through = u + self.tolerance;
+        let covered = |u: f64, v: f64| {
+            let mut through = u;
             for &[a, z] in &spans {
                 if a > through {
                     break;
                 }
-                if z >= v - self.tolerance {
-                    return false;
+                if z >= v {
+                    return true;
                 }
                 through = through.max(z);
             }
-            true
+            false
         };
-        let [lo, hi] = self.stops.map(|stop| stop.filter(lost));
-        Ok(if lo.is_none() && hi.is_none() {
-            None
-        } else {
-            Some([
-                lo.map_or(self.from, |s| s.end),
-                hi.map_or(self.to, |s| s.end),
-            ])
-        })
+        'edge: for &e in original.edge_list() {
+            let Some([a, z]) = span(Span::Obstacle, original, e)? else {
+                continue;
+            };
+            for stop in self.stops.iter().flatten() {
+                let [u, v] = stop.keep;
+                if z <= u || a >= v {
+                    continue;
+                }
+                let Some(curve) = edge::curve(original, e)? else {
+                    return Ok(false);
+                };
+                if straight_along(curve, self.origin, along, self.tolerance)? {
+                    // Keep even a piece lying wholly in an end's tolerance zone.
+                    let (lo, hi) = (a.max(u + self.tolerance), z.min(v - self.tolerance));
+                    let kept = if lo < hi {
+                        covered(lo, hi)
+                    } else {
+                        covered(a.max(u), z.min(v))
+                    };
+                    if !kept {
+                        return Ok(false);
+                    }
+                } else {
+                    let interval = edge::interval(original, e)?;
+                    for &other in b.edge_list() {
+                        k.check_cancelled("run_out")?;
+                        if edge::curve(b, other)?.is_some_and(|c| curve.same_definition(c))
+                            && edge::interval(b, other)? == interval
+                        {
+                            continue 'edge;
+                        }
+                    }
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
     }
 }
 

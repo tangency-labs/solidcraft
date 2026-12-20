@@ -7115,8 +7115,8 @@ fn a_run_out_accepts_a_split_protected_span_but_not_a_gap() {
     assert!(p.has_stops());
     let lost = |body: &Body| {
         assert!(body.check(CheckLevel::All).unwrap().is_valid());
-        let (k, solid) = kernel_copy(body);
-        p.stopped_extent(&k, &solid).unwrap().is_some()
+        let (k, after) = kernel_copy(body);
+        !p.preserves_stops(&k, &solid, &after).unwrap()
     };
     // A second bore removes part of the unpicked edge. Splitting it adds only a vertex.
     assert!(!lost(&b));
@@ -7128,6 +7128,53 @@ fn a_run_out_accepts_a_split_protected_span_but_not_a_gap() {
         !lost(&cut),
         "a vertex alone did not remove the protected span"
     );
+}
+
+/// The unpicked edge bows by 0.75 of the tolerance, but its quadratic
+/// control point is twice that far off the line. Requiring a straight
+/// control polygon after the cut refused the round even with the edge intact.
+#[test]
+fn a_round_beside_a_shallow_spline_keeps_the_other_side_of_the_bore() {
+    use solidcore::blend::run_out::{plan, RunOutKind};
+    use solidcore::curve::curve::Curve;
+    use solidcore::nurbs::b_spline_curve::BSplineCurve;
+    use solidcore::nurbs::crv_basic::Curve as NurbCurve;
+    use solidcore::nurbs::math::{CPoint, NOW};
+    all_fixes();
+    let b = bored_step(false, &[20.]);
+    let (k, mut solid) = kernel_copy(&b);
+    let pick = solid.edge_list()[edge_at(&b, [25., 6., 12.])];
+    let keep = solid.edge_list()[edge_at(&b, [25., 33., 12.])];
+    let plans = plan(&k, &mut solid, &[pick], RunOutKind::Round, &[1.5])
+        .unwrap()
+        .unwrap();
+    let p = &plans[0];
+    let iv = edge::interval(&solid, keep).unwrap();
+    let line = edge::curve(&solid, keep).unwrap().unwrap();
+    let points = [0., 0.5, 1.].map(|t| {
+        let mut v = line.evaluate_point(&k, iv.evaluate(t)).unwrap();
+        if t == 0.5 {
+            v.x += 1.5 * p.tolerance;
+        }
+        CPoint::new(v.x, v.y, v.z, NOW)
+    });
+    let (a, z) = (iv.min(), iv.max());
+    let spline = NurbCurve::new(points.to_vec(), 2, vec![a, a, a, z, z, z]).unwrap();
+    solid.edge_mut(keep).unwrap().curve =
+        Some(Curve::from(BSplineCurve::from_nurb(spline, 3, false)));
+    let (_, straight) = kernel_copy(&b);
+    assert!(!p.preserves_stops(&k, &solid, &straight).unwrap());
+    let b = built(|_| Ok(solid));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let (_, before) = kernel_copy(&b);
+    let e = edge_at(&b, [25., 6., 12.]);
+    let made = blend(&b, Blend::Round, &[e], &[1.5], &[], Corners::Filled)
+        .unwrap()
+        .made;
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(made.len(), 2);
+    let (k, after) = kernel_copy(&b);
+    assert!(p.preserves_stops(&k, &before, &after).unwrap());
 }
 
 /// With a bore at each end, check the two stops on the built solid one

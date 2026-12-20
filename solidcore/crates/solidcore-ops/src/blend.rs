@@ -7281,12 +7281,12 @@ pub fn rolled_off_other_face(
 /// span, the section ends at the last picked end on that side. On a
 /// convex edge, of the body's material within the prism, the pieces that hold the plan's point
 /// inside the blend are cut away, any other piece the prism meets further
-/// along its line kept ([`cut_running_out`]); on a concave edge the like pieces of the air
+/// along its line kept ([`blend_pieces`]); on a concave edge the like pieces of the air
 /// within it are added, as far as one of the edge's faces, moved out, stands behind them
-/// ([`fill_running_out`]). `which` names the plan: after the kernel refused, or before the
+/// ([`backed_fill`]). `which` names the plan: after the kernel refused, or before the
 /// executives where an edge ends on a narrow flat face turning into a curved one, or where a
 /// convex chain's mitred bands swallow a short edge of it; that chain's pieces are all found in
-/// the part as it was, before any is cut ([`cut_pieces_of`]). The plan, the build and the
+/// the part as it was, before any is cut. The plan, the build and the
 /// result's checks all read one copy of `body`, taken once: under `contract` the result is held
 /// to what the blend's own passes hold theirs to ([`Contract::Proved`]: no blend face crosses
 /// its own boundary, `rounds_cross`, and the result proved a solid as `body` is;
@@ -7372,55 +7372,68 @@ fn blend_running_out(
                 continue;
             }
         }
-        let build = |out: &Body, prism: &Prism| {
-            if p.cut_together {
-                // a chain cut together finds its pieces in the part as it was, before any is
-                // cut: `snapshot`, which no step of the build changes
-                cut_pieces_of(out, &snapshot, prism, p)
-            } else if p.concave {
-                // On a split line an earlier fill may have changed the backing
-                // face even across a span that has to stay sharp.
-                let backing = if p.has_stops() || p.shared {
-                    &snapshot
-                } else {
-                    out
-                };
-                fill_running_out(backing, out, prism, p)
-            } else {
-                cut_running_out(out, prism, p)
-            }
+        // Mitred cuts use the original material. A previous fill can
+        // change the backing face of a split straight edge as well.
+        let source = if p.cut_together || (p.concave && (p.has_stops() || p.shared)) {
+            &snapshot
+        } else {
+            out
         };
-        // An earlier member of the chain may have trimmed the far end
-        // of a protected span. Judge this cut alone on the same body
-        // used to find its pieces, then apply those pieces to the result.
-        let isolated = p.cut_together && p.has_stops() && built.is_some();
-        let base = if isolated { &snapshot } else { out };
         let mut prism = Prism::of(p);
-        let Some(mut blended) = build(base, &prism)? else {
+        let within = if p.concave {
+            backed_fill(source, &prism, p)?
+        } else {
+            crate::boolean::boolean(source.copy()?, prism.body(p)?, crate::BooleanOp::Intersect)?
+        };
+        let Some(within) = within else {
             return Ok(None);
         };
+        let mut pieces = blend_pieces(&within, p)?;
         if p.has_stops() {
-            // The full run tells us whether an opening separated the pieces.
-            // Shorten only a side that actually took an unpicked edge.
-            let lost =
-                |body: &Body| read_body("blend_running_out", body, |k, b| p.stopped_extent(k, b));
-            if let Some([from, to]) = lost(&blended)? {
-                prism.from = from;
-                prism.to = to;
-                let Some(stopped) = build(base, &prism)? else {
+            let ends = p.extent_for(|at| {
+                for piece in &pieces {
+                    if piece.classify_point([at.x, at.y, at.z])? != crate::PointClass::Outside {
+                        return Ok::<_, Error>(true);
+                    }
+                }
+                Ok(false)
+            })?;
+            if ends != [p.from, p.to] {
+                [prism.from, prism.to] = ends;
+                let Some(limited) =
+                    crate::boolean::boolean(within, prism.body(p)?, crate::BooleanOp::Intersect)?
+                else {
                     return Ok(None);
                 };
-                if lost(&stopped)?.is_some() {
-                    return Ok(None);
-                }
-                blended = stopped;
+                pieces = blend_pieces(&limited, p)?;
             }
         }
-        if isolated {
-            let Some(applied) = build(out, &prism)? else {
+        if pieces.is_empty() {
+            return Ok(None);
+        }
+        let op = if p.concave {
+            crate::BooleanOp::Union
+        } else {
+            crate::BooleanOp::Subtract
+        };
+        let mut blended = out.copy()?;
+        for piece in pieces {
+            let Some(next) = crate::boolean::boolean(blended, piece, op)? else {
                 return Ok(None);
             };
-            blended = applied;
+            blended = next;
+        }
+        if p.has_stops()
+            && !crate::session::run_on(
+                "blend_running_out",
+                &[("before", out), ("after", &blended)],
+                |k| {
+                    let (before, after) = Body::lock_pair(out, &blended);
+                    p.preserves_stops(k, &before, &after)
+                },
+            )?
+        {
+            return Ok(None);
         }
         built = Some(blended);
     }
@@ -7693,101 +7706,31 @@ fn blend_pieces(within: &Body, p: &solidcore::blend::run_out::RunOut) -> Result<
     Ok(pieces)
 }
 
-/// [`blend_running_out`]'s cut of one convex edge: `out` less the pieces of its material
-/// within `prism` that hold the run-out `p`'s inside point. `None` where there is no such
-/// piece or a boolean gives nothing.
+/// The air behind the fill, before selecting its connected pieces.
+/// Use a uniform slab where available. Otherwise move the edge's two
+/// faces out to find their backing.
 ///
 /// # Errors
-/// The kernel's errors from the prism, the booleans and the classification.
-fn cut_running_out(
-    out: &Body,
-    prism: &Prism,
-    p: &solidcore::blend::run_out::RunOut,
-) -> Result<Option<Body>> {
-    cut_pieces_of(out, out, prism, p)
-}
-
-/// `out` less the pieces of `of`'s material within `prism` that hold the run-out `p`'s inside
-/// point: [`cut_running_out`] with the pieces found in `of`, for a chain cut together
-/// ([`solidcore::blend::run_out::RunOut::cut_together`]: `of` is the part before any of the
-/// chain's cuts, so a piece a neighbour's cut already took part of is found whole, and cutting
-/// it again takes only what is left of it). `None` where there is no such piece or a boolean
-/// gives nothing.
-///
-/// # Errors
-/// The kernel's errors from the prism, the booleans and the classification.
-fn cut_pieces_of(
-    out: &Body,
-    of: &Body,
-    prism: &Prism,
-    p: &solidcore::blend::run_out::RunOut,
-) -> Result<Option<Body>> {
-    let within = crate::boolean::boolean(of.copy()?, prism.body(p)?, crate::BooleanOp::Intersect)?;
-    let Some(within) = within else {
-        return Ok(None);
-    };
-    let pieces = blend_pieces(&within, p)?;
-    if pieces.is_empty() {
-        return Ok(None);
-    }
-    let mut result = out.copy()?;
-    for piece in pieces {
-        let Some(cut) = crate::boolean::boolean(result, piece, crate::BooleanOp::Subtract)? else {
-            return Ok(None);
-        };
-        result = cut;
-    }
-    Ok(Some(result))
-}
-
-/// [`blend_running_out`]'s fill of one concave edge: `out` with the pieces of the air within
-/// `prism` that hold the run-out `p`'s inside point added, the air counted only where the part,
-/// with the faces at the edge's ends carried on, stands behind it. Which backing gives that is
-/// decided from the geometry first, and only that one is built: where the part behind one of
-/// the edge's faces is a uniform prism along that face's normal ([`prism_slab`]), that slab
-/// moved past the face ([`slab_fill`]); else, or where that fill fails, the part with each of
-/// the edge's faces moved the section's reach out along its normal, the faces around it
-/// extended or trimmed to meet it ([`moved_faces_fill`]). The fill so ends where the faces
-/// beside the edge's ends, carried on, close it. `None` where there is no such piece or a
-/// boolean gives nothing.
-///
-/// # Errors
-/// The kernel's errors from the moved faces, the prism, the booleans and the classification;
-/// [`Error::Cancelled`] and [`Error::OutOfFuel`] from any step.
-fn fill_running_out(
+/// Cancellation and fuel exhaustion pass through. Other slab failures
+/// leave the result to the moved faces.
+fn backed_fill(
     original: &Body,
-    out: &Body,
     prism: &Prism,
     p: &solidcore::blend::run_out::RunOut,
 ) -> Result<Option<Body>> {
-    let fill = match prism_slab(original, p)? {
+    match prism_slab(original, p)? {
         // a slab fill that fails is no backing: the faces moved out are, as where there is no
         // such slab, unless the work was stopped
         Some((slab, behind)) => match slab_fill(prism, &slab, behind, p) {
-            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            Err(_) => moved_faces_fill(original, prism, p)?,
-            Ok(fill) => fill,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+            Err(_) => moved_faces_fill(original, prism, p),
+            Ok(fill) => Ok(fill),
         },
-        None => moved_faces_fill(original, prism, p)?,
-    };
-    let Some(fill) = fill else {
-        return Ok(None);
-    };
-    let pieces = blend_pieces(&fill, p)?;
-    if pieces.is_empty() {
-        return Ok(None);
+        None => moved_faces_fill(original, prism, p),
     }
-    let mut result = out.copy()?;
-    for piece in pieces {
-        let Some(joined) = crate::boolean::boolean(result, piece, crate::BooleanOp::Union)? else {
-            return Ok(None);
-        };
-        result = joined;
-    }
-    Ok(Some(result))
 }
 
-/// [`fill_running_out`]'s air within `prism` backed by each of the edge's faces moved out
+/// [`backed_fill`]'s air within `prism` backed by each of the edge's faces moved out
 /// ([`offset_face_at`]), united: `None` where neither face could be moved or a boolean gives
 /// nothing.
 ///
@@ -7817,7 +7760,7 @@ fn moved_faces_fill(
     Ok(fill)
 }
 
-/// Not upstream (tangency-labs/solidcraft#22821): the slab of [`fill_running_out`]'s part
+/// Not upstream (tangency-labs/solidcraft#22821): the slab of [`backed_fill`]'s part
 /// behind the first of the concave edge's two faces where that slab is a uniform prism along
 /// the face's outward normal `d`, with the part within it. The slab
 /// ([`solidcore::blend::run_out::BackingSlab`]) is twice the section's reach deep, just behind
@@ -7871,7 +7814,7 @@ fn prism_slab(
     Ok(None)
 }
 
-/// Not upstream (tangency-labs/solidcraft#22821): [`fill_running_out`]'s air within `prism`
+/// Not upstream (tangency-labs/solidcraft#22821): [`backed_fill`]'s air within `prism`
 /// backed by `behind`, the part within `slab` ([`prism_slab`]), moved along the face's normal by
 /// the slab's own depth: the part with the faces at the edge's ends carried on past the face,
 /// as far as the blend reaches, each within the part's tolerance of the face it carries on. The
