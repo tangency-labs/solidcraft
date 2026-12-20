@@ -2590,6 +2590,15 @@ impl Body {
         Some(boxes.into_iter().map(|[lo, hi]| Aabb3 { min: v3(lo), max: v3(hi) }).collect())
     }
 
+    /// Face indices whose exact B-rep boxes can come within `tol` of `other`'s
+    /// exact body box. A discarded face cannot touch the other body within that tolerance.
+    /// `None` when either bound is unavailable; callers must then keep every face.
+    #[must_use]
+    pub fn faces_near_body_box(&self, other: &Body, tol: f64) -> Option<Vec<usize>> {
+        let other_box = other.exact_bounds().ok()?.inflated(tol);
+        Some(self.face_boxes()?.iter().enumerate().filter_map(|(i, b)| b.meets(&other_box).then_some(i)).collect())
+    }
+
     /// For each face, in face order, whether its box ([`Body::face_boxes`]) lies within `tol`
     /// plus the body's largest vertex or edge band of `p`. [`Body::point_lies_on_face`] also
     /// takes a surface foot within a vertex's or an edge's band (the larger of `tol`, the

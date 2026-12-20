@@ -16119,9 +16119,14 @@ fn unrecorded_touches(pieces: &[Body], touches: &[Vec<usize>]) -> Result<Vec<[us
             continue;
         }
         let (Some(pa), Some(pb)) = (pieces.get(a), pieces.get(b)) else { continue };
-        let faces_a: Vec<usize> = (0..pa.face_count()).collect();
-        let faces_b: Vec<usize> = (0..pb.face_count()).collect();
         let tol = pa.tolerance().max(pb.tolerance());
+        // Exact face boxes reject only faces too far from the other piece to touch.
+        // Unavailable bounds retain the original full exact solve.
+        let faces_a = pa.faces_near_body_box(pb, tol).unwrap_or_else(|| (0..pa.face_count()).collect());
+        let faces_b = pb.faces_near_body_box(pa, tol).unwrap_or_else(|| (0..pb.face_count()).collect());
+        if faces_a.is_empty() || faces_b.is_empty() {
+            continue;
+        }
         if kernel::faces_closest(pa, &faces_a, pb, &faces_b)?.is_some_and(|d| d.exact && d.distance <= tol) {
             out.push([a, b]);
         }
@@ -39434,6 +39439,18 @@ mod kept_refused_tests {
         let pieces = [a, b];
         assert_eq!(unrecorded_touches(&pieces, &[vec![], vec![]]).unwrap(), vec![[0, 1]]);
         assert_eq!(unrecorded_touches(&pieces, &[vec![1], vec![0]]).unwrap(), Vec::<[usize; 2]>::new());
+    }
+
+    #[test]
+    fn unrecorded_touches_rejects_separated_faces_with_overlapping_boxes() {
+        let a = kernel::sphere(Vec3::ZERO, 5.0).unwrap();
+        let apart = kernel::sphere(Vec3::new(8.0, 8.0, 0.0), 5.0).unwrap();
+        let touching = kernel::sphere(Vec3::new(-6.0, -8.0, 0.0), 5.0).unwrap();
+        // The first two boxes overlap by 2 mm in x and y, but their surfaces
+        // are sqrt(128) - 10 > 1 mm apart. The third sphere is exactly 10 mm
+        // from the first centre, so their radius-5 surfaces touch.
+        assert!(a.exact_bounds().unwrap().meets(&apart.exact_bounds().unwrap()));
+        assert_eq!(unrecorded_touches(&[a, apart, touching], &[vec![], vec![], vec![]]).unwrap(), vec![[0, 2]]);
     }
 
     #[test]
