@@ -21139,7 +21139,7 @@ fn exact_face_lookup_salt_rejects_saved_hole_results_once() {
     assert!(Model::adopt(&doc, &rebuilt.saved(&doc).unwrap()).is_ok());
 }
 
-/// Both sides of an extrude and an object-limited revolve carry the salt. Distance-only,
+/// Both sides of an extrude, its From Object start and an object-limited revolve carry the salt. Distance-only,
 /// suppressed and rolled-back features retain their old fingerprint.
 #[test]
 fn exact_face_lookup_salt_covers_object_limits_only_when_active() {
@@ -21153,13 +21153,18 @@ fn exact_face_lookup_salt_covers_object_limits_only_when_active() {
     let components = super::FeatureComponents::new(&doc);
     let mut feature = doc.feature(id).unwrap().clone();
     let extrude = feature.kind.clone();
-    for side in 0..4 {
+    for side in 0..5 {
         feature.kind = extrude.clone();
         if let FeatureKind::Extrude { extent, .. } = &mut feature.kind {
+            // The fixture starts From the plate; side 0 is the Distance-only extrude.
+            extent.from = None;
             if side == 1 {
                 extent.to = Some(FacePick(Vec3::new(5.0, 5.0, 4.0)));
             } else if side == 2 {
                 extent.to2 = Some(FacePick(Vec3::new(5.0, 5.0, 4.0)));
+            } else if side == 4 {
+                // A From Object start face comes from the same exact lookup.
+                extent.from = Some(FacePick(Vec3::new(5.0, 5.0, 4.0)));
             }
         }
         if side == 3 {

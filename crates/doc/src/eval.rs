@@ -5895,7 +5895,7 @@ fn chain_fingerprint(
     // results once rather than retaining the face or depth chosen from the display mesh.
     let exact_pick = match &f.kind {
         FeatureKind::Hole { .. } => true,
-        FeatureKind::Extrude { extent, .. } => extent.to.is_some() || extent.to2.is_some(),
+        FeatureKind::Extrude { extent, .. } => extent.to.is_some() || extent.from.is_some() || extent.to2.is_some(),
         FeatureKind::Revolve { to, .. } => to.is_some(),
         _ => false,
     };
