@@ -2549,7 +2549,6 @@ crates/ui-egui/src/viewport.rs:build_block triangles=1
 crates/ui-egui/src/viewport.rs:build_shared_tris triangles=1
 crates/ui-egui/src/viewport.rs:build_sketch_scene cross=2,dot=5
 crates/ui-egui/src/viewport.rs:current_face dot=2
-crates/ui-egui/src/viewport.rs:feature_parts triangles=1
 crates/ui-egui/src/viewport.rs:first_triangle_point triangles=1
 crates/ui-egui/src/viewport.rs:framed_in_paint components=2
 crates/ui-egui/src/viewport.rs:grid_centre dot=2
