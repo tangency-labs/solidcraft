@@ -9,6 +9,7 @@ use serde_json::json;
 use crate::context_menu::{self, Target};
 use crate::scenario::Harness;
 use crate::test_support::click;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::weld_symbol_place::{Resolved, weld_tie};
 use solidcraft_engine::kernel::Body;
 
@@ -1570,7 +1571,7 @@ fn a_right_click_on_an_annotation_opens_its_menu_and_delete_removes_it() {
         .unwrap();
     let entities = json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}]);
     h.app.run("sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "vertical", "text_at": [-20, 15]})).unwrap();
-    let note = h.app.run("note.add", json!({"anchor": [40, 20, 30], "text": "Deburr"})).unwrap()["note"].as_u64().unwrap();
+    let note = ObjectId::from_json(&h.app.run("note.add", json!({"anchor": [40, 20, 30], "text": "Deburr"})).unwrap()["note"]).unwrap();
     h.frames(3);
 
     let row = |name: &str| crate::scenario::handle_at(&format!("row:{name}")).unwrap_or_else(|| panic!("no row {name}"));
@@ -1613,7 +1614,7 @@ fn a_note_written_in_annotate_mode_lies_on_its_plane() {
     let cmds = crate::model_notes::commands(&h.app, &draft, &[]).unwrap();
     assert_eq!(cmds[0].1["plane"], json!(plane), "on the mode's plane");
     h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
-    let loose = h.app.run("note.add", json!({"anchor": [0, 0, 30], "text": "Loose note"})).unwrap()["note"].as_u64().unwrap();
+    let loose = ObjectId::from_json(&h.app.run("note.add", json!({"anchor": [0, 0, 30], "text": "Loose note"})).unwrap()["note"]).unwrap();
     let note = &h.app.session.doc.notes[0];
     assert_eq!((note.component, note.plane), (0, Some(plane)));
     h.frames(3);
@@ -1623,8 +1624,9 @@ fn a_note_written_in_annotate_mode_lies_on_its_plane() {
     assert!(at("Notes") < at("Loose note"), "a note on no plane stays in Notes");
     // Hiding the plane hides its note; the loose one stays.
     h.app.run("annotation.plane.edit", json!({"plane": plane, "set": {"hidden": true}})).unwrap();
-    let shown =
-        |h: &Harness, id: u64| h.app.session.doc.notes.iter().find(|n| n.id == id).is_some_and(|n| crate::model_annotations::note_shown(&h.app, n));
+    let shown = |h: &Harness, id: ObjectId| {
+        h.app.session.doc.notes.iter().find(|n| n.id == id).is_some_and(|n| crate::model_annotations::note_shown(&h.app, n))
+    };
     let first = h.app.session.doc.notes[0].id;
     assert!(!shown(&h, first) && shown(&h, loose));
     // Deleting the plane takes its note, one step that Undo brings back.
@@ -2034,7 +2036,7 @@ fn the_rings_delete_is_on_for_a_joint_picked_in_the_browser() {
 fn delete_after_picking_a_joint_leaves_the_note_that_was_selected() {
     let mut h = harness();
     let hinge = id(&h, "Hinge");
-    let note = h.app.run("note.add", json!({"anchor": [0, 0, 10], "text": "Keep me"})).unwrap()["note"].as_u64().unwrap();
+    let note = ObjectId::from_json(&h.app.run("note.add", json!({"anchor": [0, 0, 10], "text": "Keep me"})).unwrap()["note"]).unwrap();
     h.frames(3);
     crate::model_notes::select(&mut h.app, Some(note));
     h.frames(2);
