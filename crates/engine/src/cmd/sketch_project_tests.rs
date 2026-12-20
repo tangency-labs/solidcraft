@@ -3008,7 +3008,8 @@ fn project_to_surface_along_the_face_normal_and_from_a_3d_curve() {
 /// on a 40 x 40 x 10 plate with a hole of diameter 10 in its top at (20, 20), a circle of radius 3
 /// at z = 15 over the hole drops onto the top's plane inside the hole, off the face, and is
 /// refused; a circle of radius 8 about the same centre drops onto the top around the hole, at
-/// z = 10, and is kept.
+/// z = 10, and is kept. A line from x = 12 to 39 at y = 20 has its ends and middle (x = 25.5) on
+/// the top but crosses the hole from x = 15 to 25, so it is refused, not kept across the hole.
 #[test]
 fn project_to_surface_along_the_face_normal_keeps_to_the_face() {
     let mut s = Session::default();
@@ -3017,8 +3018,17 @@ fn project_to_surface_along_the_face_normal_keeps_to_the_face() {
     let source = run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "Over"}))["sketch"].as_u64().unwrap();
     run(&mut s, "sketch.circle.center", json!({"center": [20, 20], "radius": 3, "id": "inside"}));
     run(&mut s, "sketch.circle.center", json!({"center": [20, 20], "radius": 8, "id": "around"}));
+    run(&mut s, "sketch.line", json!({"points": [[12, 20], [39, 20]], "ids": ["across"]}));
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "sketch.create3d", json!({"name": "P"}));
+    let error = s
+        .execute(
+            "sketch.project_to_surface",
+            &json!({"curves": [{"sketch": source, "curve": "across"}], "face": [5, 5, 10], "body": "Plate", "direction": "face_normal"}),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("runs off the face's edge"), "{error}");
     let error = s
         .execute(
             "sketch.project_to_surface",

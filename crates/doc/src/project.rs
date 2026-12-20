@@ -1606,11 +1606,14 @@ fn dropped_wires(
 }
 
 /// Of the curves dropped onto the surface of face `face` of `target`, the ones on the face
-/// itself: each piece whose ends and middle lie on the face, decided exactly on its surface and
-/// trims (the kernel's `point_lies_on_face`), within a few millionths of the body's
-/// size `size`. A piece in a hole or past the face's edge is left out. A piece with its middle
-/// on the face and an end off it crosses the face's edge, which the drop does not cut at; it is
-/// refused rather than kept running off the face.
+/// itself, decided exactly on its surface and trims (the kernel's `point_lies_on_face`) within a
+/// few millionths of the body's size `size`. Each piece is cut where it crosses the curve of an
+/// edge bounding the face (the kernel's exact `crossings`), so each part between two cuts lies on
+/// the face or off it throughout, and its middle says which. A piece with every part off the face
+/// (in a hole, past the face's edge) is left out. A piece with some parts on the face and some off
+/// it, or an end off it, crosses the face's edge, which the drop does not cut at: it is refused
+/// rather than kept running off the face or across a hole. An edge whose crossings the kernel
+/// does not give (an intersection curve it cannot meet with this one) cuts nothing.
 fn on_face(
     target: &crate::ModelBody,
     face: u32,
@@ -1621,14 +1624,34 @@ fn on_face(
     let lies_on = |p: Vec3| -> Result<bool> {
         Ok(target.body.point_lies_on_face(face as usize, p, tolerance).map_err(|e| DocError::Invalid(format!("dropped curve: {e}")))?.is_some())
     };
+    let record = crate::kernel::brep_record(&target.body).map_err(|e| DocError::Invalid(format!("dropped curve: {e}")))?;
+    let boundary: Vec<&solidcraft_kernel::api::record::brep::Curve> = solidcraft_kernel::face_edge_indices(&target.body, face as usize)
+        .into_iter()
+        .filter_map(|e| record.edges.get(e))
+        .map(solidcraft_kernel::api::record::brep::Edge::parameters)
+        .collect();
     let mut kept = Vec::with_capacity(curves.len());
     for (curve, interval) in curves {
         let eval = solidcraft_kernel::record_eval().curve(&curve).map_err(|e| DocError::Invalid(format!("dropped curve: {e}")))?;
         let point = |t: f64| eval.point(t).ok_or_else(|| DocError::Invalid("dropped curve: a point it does not give".into()));
-        if !lies_on(point(0.5 * (interval[0] + interval[1]))?)? {
+        let (lo, hi) = (interval[0].min(interval[1]), interval[0].max(interval[1]));
+        let mut cuts = vec![lo, hi];
+        for edge in &boundary {
+            if let Ok(hits) = solidcraft_kernel::curves::crossings(&curve, edge, None, tolerance) {
+                cuts.extend(hits.iter().map(|hit| hit.a).filter(|t| *t > lo && *t < hi));
+            }
+        }
+        cuts.sort_by(f64::total_cmp);
+        let apart = 1e-12 * (hi - lo).max(1.0);
+        cuts.dedup_by(|a, b| (*a - *b).abs() <= apart);
+        let mut parts_on = Vec::with_capacity(cuts.len());
+        for pair in cuts.windows(2) {
+            parts_on.push(lies_on(point(0.5 * (pair[0] + pair[1]))?)?);
+        }
+        if !parts_on.iter().any(|on| *on) {
             continue;
         }
-        if !(lies_on(point(interval[0])?)? && lies_on(point(interval[1])?)?) {
+        if !(parts_on.iter().all(|on| *on) && lies_on(point(lo)?)? && lies_on(point(hi)?)?) {
             return Err(DocError::Invalid(
                 "the curve dropped along the face's normal runs off the face's edge; project it along a direction, or pick a face it lies over"
                     .into(),
