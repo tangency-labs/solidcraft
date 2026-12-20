@@ -8429,6 +8429,16 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
     if let [r] = references
         && let Some(o) = &r.circle
     {
+        // The base itself must lie on the face the origin is measured on: the face is looked
+        // up at the base, which may pick a face it is off, and the centre alone would pass
+        // (#34880 review), as an off-face hole position is refused.
+        // (A hole's position is checked, and snapped, before this.)
+        if r.datum == Some(solidcraft_doc::HoleDatum::Origin)
+            && cmd != "solid.hole"
+            && solidcraft_doc::hole_reference::on_origin_face(&st, at, dir, at).map_err(|e| bad(cmd, e.to_string()))? == Some(false)
+        {
+            return Err(bad(cmd, format!("`base` [{}, {}, {}] lies off the face the origin reference is measured on", at.x, at.y, at.z)));
+        }
         let mut offset = [0.0; 2];
         for (v, e) in offset.iter_mut().zip([&o.x, &o.y]) {
             *v = built_length(s, &s.doc.with_design_unit(e, Kind::Length)).map_err(|e| bad(cmd, format!("`references`: {e}")))?;

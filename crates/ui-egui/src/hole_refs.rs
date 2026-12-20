@@ -801,8 +801,15 @@ fn keep_up(s: &Session, d: &mut Dialog) {
 /// A saved reference as `solid.hole` (or `solid.cylinder`) takes it: the origin with its offset,
 /// an axis with its distance, a circle with its offset, else an edge (a point on it) with its
 /// distance.
+///
+/// A saved bare number is a length in millimetres, as the feature reads it; it is written with
+/// `mm`, so a design in other units does not read it in its own unit when the command checks it
+/// (#34880 review). An expression is sent as saved.
 pub(crate) fn reference_param(r: &HoleReference) -> Value {
-    let offset = |o: &solidcraft_engine::doc::CircleOffset| json!([o.x.to_string(), o.y.to_string()]);
+    let mm = |e: &str| {
+        if solidcraft_engine::doc::expr::is_bare_number(e) { format!("{} mm", e.trim()) } else { e.to_string() }
+    };
+    let offset = |o: &solidcraft_engine::doc::CircleOffset| json!([mm(o.x.as_ref()), mm(o.y.as_ref())]);
     let p = r.edge.0;
     match (r.datum, &r.circle) {
         (Some(solidcraft_engine::doc::HoleDatum::Origin), Some(o)) => json!({"origin": true, "offset": offset(o)}),
@@ -813,10 +820,10 @@ pub(crate) fn reference_param(r: &HoleReference) -> Value {
                 solidcraft_engine::doc::HoleDatum::Y => "y",
                 _ => "z",
             };
-            json!({"axis": axis, "distance": r.distance.to_string()})
+            json!({"axis": axis, "distance": mm(r.distance.as_ref())})
         }
         (None, Some(o)) => json!({"circle": [p.x, p.y, p.z], "offset": offset(o)}),
-        (None, None) => json!({"edge": [p.x, p.y, p.z], "distance": r.distance.to_string()}),
+        (None, None) => json!({"edge": [p.x, p.y, p.z], "distance": mm(r.distance.as_ref())}),
     }
 }
 

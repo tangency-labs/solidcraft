@@ -12331,7 +12331,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                         p.insert("corner".into(), box_corner(s, fields, point, normal));
                     }
                     "solid.cylinder" | "solid.coil" | "solid.cone" => {
-                        p.insert("base".into(), pt(point));
+                        // A saved base of formulas that still gives this point (the face and the
+                        // place not picked again) is sent as written, so it goes on following its
+                        // parameters (#34880 review).
+                        let written = d.extra.get("base").filter(|b| saved_base_is(s, b, point)).cloned();
+                        p.insert("base".into(), written.unwrap_or_else(|| pt(point)));
                         if let Some(n) = normal.filter(|_| *cmd != "solid.coil" || !d.extra.contains_key("axis")) {
                             // An axis of expressions (#18822) that still points along the face's
                             // normal is kept as written, so it goes on following its parameters.
@@ -14089,6 +14093,27 @@ pub(crate) fn op_index(o: &Operation) -> usize {
         Operation::Cut => 2,
         Operation::Intersect => 3,
     }
+}
+
+/// Whether the saved base `b` (three expressions, as `pt_expr` writes them) holds a formula and
+/// evaluates to `point`.
+fn saved_base_is(s: &Session, b: &Value, point: Vec3) -> bool {
+    let Some([x, y, z]) = b.as_array().and_then(|a| <&[Value; 3]>::try_from(a.as_slice()).ok()) else {
+        return false;
+    };
+    let expr = |v: &Value| match v {
+        Value::String(e) => Some(e.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    };
+    let (Some(x), Some(y), Some(z)) = (expr(x), expr(y), expr(z)) else {
+        return false;
+    };
+    if [&x, &y, &z].iter().all(|e| e.parse::<f64>().is_ok()) {
+        return false;
+    }
+    let base: solidcraft_engine::doc::PointExpr = [x.into(), y.into(), z.into()];
+    solidcraft_engine::doc::hole_reference::base_point(&s.doc, &base).is_some_and(|q| (q - point).len() < 1e-9)
 }
 
 /// The origin axis a unit direction runs along (either way), if any.

@@ -705,6 +705,48 @@ fn an_edge_selected_before_an_edit_leaves_the_holes_origin_reference() {
     assert!(!solid_at(&h, Vec3::new(5.0, 5.0, 8.0)) && solid_at(&h, Vec3::new(25.0, 3.0, 8.0)), "the hole is still at (5, 5)");
 }
 
+/// #34880 review: a saved origin offset of bare numbers is in millimetres, and Edit Feature then
+/// OK unchanged sends it that way after the design is switched to inches. A hole 5, 5 mm from the
+/// origin of the 50 × 40 mm plate stays there; sent bare, the check read 5 in (127 mm), past the
+/// plate, and refused the OK with "the origin reference's offset puts the hole off its face".
+#[test]
+fn a_saved_bare_origin_offset_stays_in_millimetres_in_an_inch_design() {
+    let mut h = plate();
+    h.app.run("solid.hole", json!({"position": [5, 5, 10], "diameter": 2, "depth": 4, "references": [{"origin": true, "offset": [5, 5]}]})).unwrap();
+    h.app.run("document.units", json!({"units": "in"})).unwrap();
+    h.settle();
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert!(!solid_at(&h, Vec3::new(5.0, 5.0, 8.0)) && solid_at(&h, Vec3::new(25.0, 3.0, 8.0)), "the hole is still at (5, 5) mm");
+}
+
+/// #34880 review: a Cylinder whose base holds parameters, edited on its face and OK'd unchanged,
+/// keeps the base as written, so a later change of the parameter still moves it. The peg at
+/// (bx, by) = (20, 15) on the plate moves to (30, 15) when bx becomes 30 mm; sent as the
+/// evaluated point, the base was frozen at (20, 15).
+#[test]
+fn a_cylinder_whose_base_holds_parameters_keeps_them_when_edited() {
+    let mut h = plate();
+    h.app.run("parameters.add", json!({"name": "bx", "expression": "20 mm"})).unwrap();
+    h.app.run("parameters.add", json!({"name": "by", "expression": "15 mm"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base": ["bx", "by", 10], "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join"})).unwrap();
+    h.settle();
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let g = h.app.session.doc.features.iter().find(|g| g.id == f.id).unwrap();
+    let FeatureKind::Cylinder { base, .. } = &g.kind else { panic!("a cylinder") };
+    assert_eq!(base[0].as_str(), "bx", "the base keeps its parameter: {base:?}");
+    h.app.run("parameters.change", json!({"name": "bx", "expression": "30 mm"})).unwrap();
+    h.settle();
+    assert!(solid_at(&h, Vec3::new(30.0, 15.0, 12.5)) && !solid_at(&h, Vec3::new(20.0, 15.0, 12.5)), "the peg follows bx");
+}
+
 #[test]
 fn a_saved_circle_offset_keeps_its_exact_value_when_edited() {
     let mut h = plate();

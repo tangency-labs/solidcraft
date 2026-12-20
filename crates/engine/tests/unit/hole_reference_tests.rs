@@ -568,6 +568,24 @@ fn a_datum_reference_that_cannot_place_a_hole_is_refused() {
     }
 }
 
+/// #34880 review: a cylinder placed from the origin whose `base` lies off the plate is refused,
+/// naming the base, though its offset (25, 20) puts the centre on the top: the face looked up at
+/// the base took the top (the only face at that height) and the base at x = -5 was dropped. The
+/// same cylinder with its base on the top builds there, and the refused one adds nothing.
+#[test]
+fn a_cylinder_on_the_origin_whose_base_is_off_its_face_is_refused() {
+    let mut s = plate();
+    let before = s.doc.features.len();
+    let cylinder = |base: Value| json!({"base": base, "axis": [0, 0, 1], "radius": 2, "height": 5, "operation": "join", "references": [{"origin": true, "offset": [25, 20]}]});
+    match s.execute("solid.cylinder", &cylinder(json!([-5, 20, 10]))) {
+        Err(e) => assert!(e.to_string().contains("`base` [-5, 20, 10] lies off the face"), "{e}"),
+        Ok(_) => panic!("a base off the plate is refused"),
+    }
+    assert_eq!(s.doc.features.len(), before, "nothing was added");
+    run(&mut s, "solid.cylinder", cylinder(json!([10, 8, 10])));
+    assert!(solid_at(&s, Vec3::new(25.0, 20.0, 12.5)), "the cylinder stands at the offset's centre");
+}
+
 /// #34880 review: an offset from the design's origin that takes the hole's centre off the face it
 /// was picked on is refused with that reason, as reference edges' distances are, and adds nothing.
 /// The plate's top is 50 x 40 from the origin: (80, 5) is off it, (45, 35) on it.
