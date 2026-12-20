@@ -2704,3 +2704,25 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
 }
+
+/// Two equal circles, one sized by its radius and the other by its diameter (#34270 review):
+/// the refusal names the diameter but does not tell the person to set it to the radius, which
+/// would still conflict (the diameter needs twice it).
+#[test]
+fn a_diameter_held_by_a_radius_is_not_told_to_equal_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 10}));
+    let (c1, c2) = ("c1", "c2");
+    run(&mut s, "sketch.dimension", json!({"entities": [c1], "type": "radius", "value": 10}));
+    run(&mut s, "sketch.dimension", json!({"entities": [c2], "type": "diameter", "value": 20}));
+    run(&mut s, "sketch.constraint.equal", json!({"a": c1, "b": c2}));
+    let sk = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.clone();
+    let params: Vec<String> = sk.constraints.iter().filter_map(|c| c.param.clone()).collect();
+    let [r, d] = params.as_slice() else { panic!("two dimensions: {params:?}") };
+    run(&mut s, "sketch.finish", json!({}));
+    let e = err(&mut s, "parameters.change", json!({"name": r, "expression": "12"}));
+    assert!(e.contains(&format!("`{r}` is already set by `{d}`")), "{e}: names the diameter");
+    assert!(!e.contains("to keep them equal"), "{e}: a diameter is not kept equal to a radius");
+}

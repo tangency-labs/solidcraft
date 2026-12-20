@@ -4102,10 +4102,10 @@ pub(crate) fn dimensions_holding(sk: &Sketch, changed: &[String], conflict: &[St
             Some(e) if e != p && is_name(&e) => format!("`{p}` (`{e}`)"),
             _ => format!("`{p}`"),
         };
-        Some((format!("`{p}`"), label))
+        Some((format!("`{p}`"), label, std::mem::discriminant(&c.kind)))
     };
-    let mut own: Vec<(String, String)> = Vec::new();
-    let mut others: Vec<(String, String)> = Vec::new();
+    let mut own: Vec<(String, String, std::mem::Discriminant<solidcraft_sketch::ConstraintKind>)> = Vec::new();
+    let mut others: Vec<(String, String, std::mem::Discriminant<solidcraft_sketch::ConstraintKind>)> = Vec::new();
     for c in &sk.constraints {
         let Some(p) = param(c) else { continue };
         let list = if changed.contains(&c.id) {
@@ -4122,22 +4122,28 @@ pub(crate) fn dimensions_holding(sk: &Sketch, changed: &[String], conflict: &[St
     if own.is_empty() || others.is_empty() {
         return None;
     }
-    let and = |names: &[(String, String)]| {
-        let labels: Vec<&str> = names.iter().map(|(_, l)| l.as_str()).collect();
+    let and = |names: &[(String, String, std::mem::Discriminant<solidcraft_sketch::ConstraintKind>)]| {
+        let labels: Vec<&str> = names.iter().map(|(_, l, _)| l.as_str()).collect();
         match labels.split_last() {
             Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
             _ => labels.concat(),
         }
     };
-    let (is, them) = if own.len() == 1 { ("is", "it") } else { ("are", "them") };
+    // Equal values keep the two in step only when both measure the same kind of size: a
+    // diameter held by a radius needs twice it, not it.
     let keep_equal = match (own.as_slice(), others.as_slice()) {
-        ([(a, _)], [(b, _)]) => format!(" (set {b} to the expression {a} to keep {them} equal)"),
+        ([(a, _, ka)], [(b, _, kb)]) if ka == kb => format!(" (set {b} to the expression {a} to keep them equal)"),
         _ => String::new(),
     };
+    // With several changed dimensions, not each need be held by the others: say only that the
+    // change meets them.
+    let held = if own.len() == 1 {
+        format!("{} is already set by {}", and(&own), and(&others))
+    } else {
+        format!("changing {} conflicts with {}", and(&own), and(&others))
+    };
     Some(format!(
-        "{} {is} already set by {} through the other constraints listed; change {} as well{keep_equal}, or make one of these dimensions driven (reference)",
-        and(&own),
-        and(&others),
+        "{held} through the other constraints listed; change {} as well{keep_equal}, or make one of these dimensions driven (reference)",
         and(&others),
     ))
 }
