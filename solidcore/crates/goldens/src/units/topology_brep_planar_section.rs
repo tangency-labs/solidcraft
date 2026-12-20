@@ -538,6 +538,7 @@ impl UnitDiff for Runner {
                     faces: i.want_faces,
                 },
                 force_uv_classify: i.force_uv_classify,
+                subset_faces: None,
             };
             create_planar_section_curves(&k, &mut b, point, normal, &opts)
                 .and_then(|s| section_record(&k, &b, &s))
@@ -755,6 +756,7 @@ mod section_certificate {
             // the 3D curves are traced whether or not the row records them
             outputs: SectionOutputs { curves_3d: true, uv_curves: i.want_uv, faces: i.want_faces },
             force_uv_classify: i.force_uv_classify,
+            subset_faces: None,
         };
         let s = create_planar_section_curves(k, b, point, normal, &opts)?;
         Ok(s.curves_3d.unwrap_or_default().into_iter().map(|c| (c, None)).collect())
