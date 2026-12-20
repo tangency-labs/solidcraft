@@ -264,6 +264,39 @@ struct Viewport {
     /// A child window's pointer button that came after typing in one input batch, with the events
     /// after it, held for the next pass ([`hold_click_after_typing`]).
     held: Vec<egui::Event>,
+    /// What a child window's last paint showed; a pass that draws the same is not painted
+    /// ([`same_as_painted`]). `None` until it paints, and again when its picture must be redone.
+    painted: Option<Painted>,
+}
+
+/// What a child window's last paint showed ([`Viewport::painted`]).
+struct Painted {
+    shapes: Vec<egui::epaint::ClippedShape>,
+    pixels_per_point: f32,
+    size: winit::dpi::PhysicalSize<u32>,
+}
+
+/// Whether a child window's pass draws what its window already shows: the same shapes at the
+/// same scale and size (#34244). An immediate window (a dialog in its own window) runs in every
+/// pass of its parent, and each paint of it waits for the system's compositor to take a frame,
+/// about 12 ms on Windows, so the main window, orbited beside an unchanged dialog, took 15 ms a
+/// frame instead of 2. A paint callback draws what its shape does not show (the frosted
+/// backdrop), so a pass with one is always painted.
+fn same_as_painted(
+    painted: Option<&Painted>,
+    shapes: &[egui::epaint::ClippedShape],
+    pixels_per_point: f32,
+    size: winit::dpi::PhysicalSize<u32>,
+) -> bool {
+    fn calls_back(shape: &egui::Shape) -> bool {
+        match shape {
+            egui::Shape::Callback(_) => true,
+            egui::Shape::Vec(shapes) => shapes.iter().any(calls_back),
+            _ => false,
+        }
+    }
+    painted.is_some_and(|p| p.pixels_per_point.to_bits() == pixels_per_point.to_bits() && p.size == size && p.shapes == shapes)
+        && !shapes.iter().any(|s| calls_back(&s.shape))
 }
 
 /// The pointer a window's widgets asked for: an icon, or a picture of its own.
@@ -308,6 +341,7 @@ impl Viewport {
             show_after_paint: false,
             pointer: Pointer::default(),
             held: Vec::new(),
+            painted: None,
         }
     }
 
@@ -514,6 +548,7 @@ impl Shared {
             viewport.state = None;
             // Input held for the old window's next pass is not the new window's.
             viewport.held.clear();
+            viewport.painted = None;
             // Until the window is made again it has no scale, so no caller takes it for open.
             viewport.info.native_pixels_per_point = None;
         }
@@ -552,7 +587,6 @@ impl Shared {
                     Some(event_loop) => state.handle_platform_output_with_event_loop(&window, event_loop, platform_output),
                     None => state.handle_platform_output(&window, platform_output),
                 }
-                let clipped = self.ctx.tessellate(shapes, pixels_per_point);
                 let mut screenshots = Vec::new();
                 viewport.actions.retain(|action| match action {
                     egui_winit::ActionRequested::Screenshot(callback) => {
@@ -561,7 +595,18 @@ impl Shared {
                     }
                     _ => true,
                 });
-                self.painter.paint_and_update_textures(id, pixels_per_point, clear, &clipped, &mut viewport.pending_delta, screenshots, &window);
+                let size = window.inner_size();
+                let child = id != ViewportId::ROOT;
+                let unchanged = child
+                    && screenshots.is_empty()
+                    && viewport.pending_delta.is_empty()
+                    && !viewport.show_after_paint
+                    && same_as_painted(viewport.painted.as_ref(), &shapes, pixels_per_point, size);
+                if !unchanged {
+                    viewport.painted = child.then(|| Painted { shapes: shapes.clone(), pixels_per_point, size });
+                    let clipped = self.ctx.tessellate(shapes, pixels_per_point);
+                    self.painter.paint_and_update_textures(id, pixels_per_point, clear, &clipped, &mut viewport.pending_delta, screenshots, &window);
+                }
                 if std::mem::take(&mut viewport.show_after_paint) {
                     let settings = if id == ViewportId::ROOT { self.shown_settings.take() } else { None };
                     if let Some(settings) = &settings {
@@ -862,6 +907,9 @@ impl Runner<'_> {
     fn recover_device(&mut self) {
         let Some(request) = self.reset.take() else { return };
         let render_state = self.shared.borrow_mut().remake_device(request);
+        for viewport in self.shared.borrow_mut().viewports.values_mut() {
+            viewport.painted = None;
+        }
         let ctx = self.shared.borrow().ctx.clone();
         if let Some(app) = self.app.as_mut() {
             app.device_recreated(&ctx, render_state.as_ref());
@@ -1026,6 +1074,11 @@ impl ApplicationHandler<UserEvent> for Runner<'_> {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, window_id: WindowId, event: WindowEvent) {
         let Some(id) = self.shared.borrow().by_window.get(&window_id).copied() else { return };
         if matches!(event, WindowEvent::RedrawRequested) {
+            // The system may want the picture again (a window uncovered or restored): it is
+            // painted even when its pass draws the same.
+            if let Some(viewport) = self.shared.borrow_mut().viewports.get_mut(&id) {
+                viewport.painted = None;
+            }
             self.paint(event_loop, id);
             return;
         }
@@ -1299,7 +1352,35 @@ mod tests {
 
     use web_time::Instant;
 
-    use super::{DueRepaint, NewSurface, due_repaint, new_surface, paints_without_redraw_request, throttled_repaint_at};
+    use super::{DueRepaint, NewSurface, Painted, due_repaint, new_surface, paints_without_redraw_request, same_as_painted, throttled_repaint_at};
+
+    /// #34244: a child window's pass that draws what it already shows is not painted again; a
+    /// change of a shape, of the scale or of the size is, and so is any pass with a paint
+    /// callback (the frosted backdrop draws what its shape does not show), and the first pass.
+    #[test]
+    fn a_child_window_is_painted_again_only_when_its_picture_changes() {
+        let rect = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(40.0, 30.0));
+        let dot = |x: f32| egui::epaint::ClippedShape {
+            clip_rect: rect,
+            shape: egui::Shape::circle_filled(egui::pos2(x, 5.0), 2.0, egui::Color32::RED),
+            transform_after_tessellation: egui::emath::TSTransform::IDENTITY,
+        };
+        let size = winit::dpi::PhysicalSize::new(100, 80);
+        let painted = Painted { shapes: vec![dot(5.0)], pixels_per_point: 1.5, size };
+        assert!(same_as_painted(Some(&painted), &[dot(5.0)], 1.5, size));
+        assert!(!same_as_painted(None, &[dot(5.0)], 1.5, size));
+        assert!(!same_as_painted(Some(&painted), &[dot(6.0)], 1.5, size));
+        assert!(!same_as_painted(Some(&painted), &[dot(5.0), dot(6.0)], 1.5, size));
+        assert!(!same_as_painted(Some(&painted), &[dot(5.0)], 2.0, size));
+        assert!(!same_as_painted(Some(&painted), &[dot(5.0)], 1.5, winit::dpi::PhysicalSize::new(101, 80)));
+        let callback = egui::epaint::ClippedShape {
+            clip_rect: rect,
+            shape: egui::Shape::Vec(vec![egui::Shape::Callback(egui::epaint::PaintCallback { rect, callback: std::sync::Arc::new(0_u8) })]),
+            transform_after_tessellation: egui::emath::TSTransform::IDENTITY,
+        };
+        let with_callback = Painted { shapes: vec![callback.clone()], pixels_per_point: 1.5, size };
+        assert!(!same_as_painted(Some(&with_callback), &[callback], 1.5, size));
+    }
 
     /// A remembered window place keeps when a grabbable piece of its title bar lies on a monitor,
     /// even with its corner off the screen (an Assistant window saved at x = -10), and is dropped
