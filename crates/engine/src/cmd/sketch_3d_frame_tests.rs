@@ -2192,10 +2192,28 @@ fn move_drawn_curve_that_breaks_a_3d_constraint_is_refused() {
     let (mut s, _) = plane_3d_sketch();
     let line = run(&mut s, "sketch.line3d", json!({"points":[[0,0,5],[10,0,5]]}))["curves"][0].as_str().unwrap().to_string();
     run(&mut s, "sketch.constraint.along_axis", json!({"line": line, "axis": "x"}));
+    // Both ends are fixed, so no pose of the line is free to move towards a quarter turn.
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{line}.start")}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{line}.end")}));
     let before = s.doc.to_json();
     let e = s.execute("sketch.move", &json!({"entities":[line],"angle":90})).unwrap_err().to_string();
     assert!(e.contains("cannot hold"), "{e}");
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// A line held along X asked for a quarter turn about the origin: its ends are asked to (0, 0, 5)
+/// and (0, 10, 5). The nearest pose along X with its 10 mm has the same midpoint as the targets,
+/// (0, 5, 5), so the line lies from (-5, 5, 5) to (5, 5, 5): moved as far as the constraint
+/// allows, as one piece, and not reshaped.
+#[test]
+fn move_drawn_curve_turned_against_an_axis_constraint_takes_the_nearest_pose() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[0,0,5],[10,0,5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.along_axis", json!({"line": line, "axis": "x"}));
+    run(&mut s, "sketch.move", json!({"entities":[line.clone()],"angle":90}));
+    let after = stored_wire(&s, sketch, &line);
+    assert!((after.fit[0] - Vec3::new(-5.0, 5.0, 5.0)).len() < 1e-4, "{:?}", after.fit[0]);
+    assert!((after.fit[1] - Vec3::new(5.0, 5.0, 5.0)).len() < 1e-4, "{:?}", after.fit[1]);
 }
 
 /// `z` lifts drawn picks along the sketch normal, drawn-only: a drawn point and a whole drawn
