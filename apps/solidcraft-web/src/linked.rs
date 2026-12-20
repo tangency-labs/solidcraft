@@ -108,14 +108,14 @@ impl Download {
     /// Release the downloaded file once the loader has finished with it.
     fn opened(&mut self, app: &mut SolveApp) {
         let Some((rx, _)) = &self.opening else { return };
-        let (ok, cancelled) = match rx.try_recv() {
-            Ok(reply) => (reply["ok"].as_bool() == Some(true), reply["error"].as_str().is_some_and(|e| e.contains("cancelled"))),
+        let reply = match rx.try_recv() {
+            Ok(reply) => reply,
             Err(std::sync::mpsc::TryRecvError::Empty) => return,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => (false, false),
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => serde_json::Value::Null,
         };
         let Some((_, path)) = self.opening.take() else { return };
-        if !ok && !cancelled && solidcraft_engine::io::is_design_ext(path.rsplit('.').next().unwrap_or_default()) {
-            app.set_status("Could not open design link: the downloaded file is not a valid SolidCraft design", true);
+        if let Some(message) = crate::linked_open_error(&reply, &path) {
+            app.set_status(message, true);
         }
         let _ = vfs::remove(&path);
     }

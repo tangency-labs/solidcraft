@@ -124,6 +124,20 @@ impl Launch {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+fn linked_open_error(reply: &serde_json::Value, path: &str) -> Option<String> {
+    let error = reply["error"].as_str().unwrap_or("the file could not be opened");
+    if reply["ok"].as_bool() == Some(true) || error.contains("cancelled") {
+        return None;
+    }
+    let message = if solidcraft_engine::io::is_design_ext(path.rsplit('.').next().unwrap_or_default()) {
+        "the downloaded file is not a valid SolidCraft design"
+    } else {
+        error
+    };
+    Some(format!("Could not open design link: {message}"))
+}
+
 /// Choose the display name and loader extension from the URL path, never its query.
 #[cfg(any(target_arch = "wasm32", test))]
 fn linked_file(url: &url::Url) -> (String, String) {
@@ -2054,6 +2068,54 @@ mod tests {
         ] {
             assert_eq!(linked_file(&url::Url::parse(url).unwrap()), (name.into(), extension.into()));
         }
+    }
+
+    #[test]
+    fn linked_import_errors_reach_the_status() {
+        for path in ["/linked/part.igs", "/linked/part.stl"] {
+            let reply = serde_json::json!({"ok": false, "error": "invalid imported data"});
+            assert_eq!(linked_open_error(&reply, path).as_deref(), Some("Could not open design link: invalid imported data"));
+            assert!(linked_open_error(&serde_json::json!({"ok": false, "error": "cancelled"}), path).is_none());
+            assert!(linked_open_error(&serde_json::json!({"ok": true}), path).is_none());
+        }
+        assert_eq!(
+            linked_open_error(&serde_json::Value::Null, "/linked/part.igs").as_deref(),
+            Some("Could not open design link: the file could not be opened")
+        );
+        assert_eq!(
+            linked_open_error(&serde_json::Value::Null, "/linked/part.sc").as_deref(),
+            Some("Could not open design link: the downloaded file is not a valid SolidCraft design")
+        );
+    }
+
+    #[test]
+    fn linked_synchronous_imports_are_clean_named_copies() {
+        let path = "/linked/a_b.stl";
+        let bytes = b"solid triangle\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid triangle\n";
+        solidcraft_engine::io::vfs::insert(path, bytes.to_vec());
+        let mut app = solidcraft_ui_egui::SolveApp::new(solidcraft_engine_app::session(), Default::default());
+        app.open_linked_path_with(path, &Default::default(), "a/b".into()).unwrap();
+        assert_eq!(app.session.doc.name, "a/b");
+        assert!(app.session.path.is_none());
+        assert!(!app.session.is_dirty());
+        app.session.doc_mut().name = "edited".into();
+        assert!(app.session.is_dirty());
+        let _ = solidcraft_engine::io::vfs::remove(path);
+    }
+
+    #[test]
+    fn linked_synchronous_reuse_keeps_unsaved_edits() {
+        let path = "/linked/reused.sc";
+        solidcraft_engine::io::vfs::insert(path, Vec::new());
+        let mut app = solidcraft_ui_egui::SolveApp::new(solidcraft_engine_app::session(), Default::default());
+        app.session.path = Some(path.into());
+        app.session.doc_mut().name = "unsaved edits".into();
+        assert!(app.session.is_dirty());
+        app.open_linked_path_with(path, &Default::default(), "replacement".into()).unwrap();
+        assert_eq!(app.session.doc.name, "unsaved edits");
+        assert!(app.session.is_dirty());
+        assert_eq!(app.session.path.as_deref(), Some(path));
+        let _ = solidcraft_engine::io::vfs::remove(path);
     }
 
     /// The frames that compare the settings: those with input, the frame after each, and every
