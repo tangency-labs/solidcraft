@@ -859,7 +859,7 @@ mod tests {
         use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
         use solidcraft_smlib::Error as Sm;
         let sheet = tangent_sheet();
-        let (sm, _) = crate::native::smlib_record_ordered(sheet.record(), false).unwrap();
+        let (sm, _) = crate::native::smlib_record_ordered(sheet.record()).unwrap();
         match sm.offset_sheet_joined(&[2.0, 4.0]).err() {
             Some(Sm::Refused(refusal) | Sm::RefusedWithDiagnostic { refusal, .. }) => match refusal {
                 Ops::OffsetRefused { why: Why::SheetNotJoined { defect, edge, .. }, .. } => {
