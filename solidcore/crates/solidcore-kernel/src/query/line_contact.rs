@@ -49,8 +49,10 @@ fn finite_point(p: Point3) -> bool {
 }
 
 fn collect_faces(k: &Kernel, body: &Brep) -> Result<Vec<RuledFace>> {
-    let Ok(faces) = get_faces(body) else {
-        return Ok(Vec::new());
+    let faces = match get_faces(body) {
+        Ok(faces) => faces,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(Vec::new()),
     };
     let body_tol = body.tolerance();
     let mut out = Vec::new();
@@ -90,8 +92,10 @@ fn collect_faces(k: &Kernel, body: &Brep) -> Result<Vec<RuledFace>> {
             }
             _ => continue,
         };
-        let Ok(bbox) = face_bounding_box(k, body, f, true) else {
-            continue;
+        let bbox = match face_bounding_box(k, body, f, true) {
+            Ok(bbox) => bbox,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => continue,
         };
         if !bbox.is_defined() {
             continue;
@@ -348,6 +352,75 @@ fn record_active_interval(
 
 #[allow(
     clippy::too_many_arguments,
+    reason = "shared exact generator break/clip/classify walker takes both bodies, face ids, generator segments, and clip closure"
+)]
+fn walk_generator_contact(
+    k: &Kernel,
+    body_a: &mut Brep,
+    fa: FaceId,
+    body_b: &mut Brep,
+    fb: FaceId,
+    a_seg: (Point3, Point3),
+    b_seg: (Point3, Point3),
+    t_min: f64,
+    t_max: f64,
+    tol: f64,
+    mut clip_and_points: impl FnMut(f64, f64, f64) -> ([Option<(f64, f64)>; 2], Point3, Point3),
+) -> Result<bool> {
+    let mut breaks = Vec::new();
+    collect_line_face_breaks(
+        k,
+        body_a,
+        fa,
+        a_seg.0,
+        a_seg.1,
+        t_min,
+        t_max,
+        tol,
+        &mut breaks,
+    )?;
+    collect_line_face_breaks(
+        k,
+        body_b,
+        fb,
+        b_seg.0,
+        b_seg.1,
+        t_min,
+        t_max,
+        tol,
+        &mut breaks,
+    )?;
+    dedup_breaks(&mut breaks, t_max - t_min);
+    if breaks.len() < 2 {
+        return Ok(false);
+    }
+
+    let join_eps = 1e-8 * (t_max - t_min).max(1.0);
+    let mut run: Option<(f64, f64)> = None;
+
+    for (&a, &b) in breaks.iter().zip(breaks.iter().skip(1)) {
+        k.check_cancelled(OP)?;
+        let mid_t = 0.5 * (a + b);
+        let ([p0, p1], qa, qb) = clip_and_points(a, b, mid_t);
+        if p0.is_none() && p1.is_none() {
+            run = None;
+            continue;
+        }
+        if point_on_face(k, body_a, fa, qa, tol)? && point_on_face(k, body_b, fb, qb, tol)? {
+            for piece in [p0, p1].into_iter().flatten() {
+                if record_active_interval(&mut run, piece.0, piece.1, tol, join_eps) {
+                    return Ok(true);
+                }
+            }
+        } else {
+            run = None;
+        }
+    }
+    Ok(false)
+}
+
+#[allow(
+    clippy::too_many_arguments,
     reason = "exact cylinder-cylinder generator contact check passes both cylinders and their trimmed face ids"
 )]
 fn cylinders_touch_along_line(
@@ -404,73 +477,38 @@ fn cylinders_touch_along_line(
     let pad = tol.max(1e-3);
     let t_min = lo - pad;
     let t_max = hi + pad;
-    let mut breaks = Vec::new();
-    collect_line_face_breaks(
-        k,
-        body_a,
-        fa.face,
-        p_a0 + ua * t_min,
-        p_a0 + ua * t_max,
-        t_min,
-        t_max,
-        tol,
-        &mut breaks,
-    )?;
     let ub_dir = if ua.dot(ub) >= 0.0 { ub } else { -ub };
-    collect_line_face_breaks(
-        k,
-        body_b,
-        fb.face,
-        p_b_base + ub_dir * t_min,
-        p_b_base + ub_dir * t_max,
-        t_min,
-        t_max,
-        tol,
-        &mut breaks,
-    )?;
-    dedup_breaks(&mut breaks, t_max - t_min);
-    if breaks.len() < 2 {
-        return Ok(false);
-    }
-
     // Radial offset of generator point `p_a0 + t * ua` from cylinder B's axis is linear in `t`:
     // `w(t) = w0 + t * w1`.
     let w0 = (p_a0 - pb) - ub * (p_a0 - pb).dot(ub);
     let w1 = ua - ub * ua.dot(ub);
-    let join_eps = 1e-8 * (t_max - t_min).max(1.0);
-    let mut run: Option<(f64, f64)> = None;
 
-    for (&a, &b) in breaks.iter().zip(breaks.iter().skip(1)) {
-        k.check_cancelled(OP)?;
-        let mid_t = 0.5 * (a + b);
-        let qa = p_a0 + ua * mid_t;
-        let qsize = qa.max_dimension().max(size);
-        let limit = tol + gamma(32) * qsize.abs();
-        let [p0, p1] = clip_cylinder_radial_band(a, b, w0, w1, rb, limit);
-        if p0.is_none() && p1.is_none() {
-            run = None;
-            continue;
-        }
-        let v = qa - pb;
-        let axial = v.dot(ub);
-        let v_perp = v - ub * axial;
-        let qb = match v_perp.unitize() {
-            Ok(u_perp) => pb + ub * axial + u_perp * rb,
-            Err(_) => p_b_base + ub_dir * mid_t,
-        };
-        if point_on_face(k, body_a, fa.face, qa, tol)?
-            && point_on_face(k, body_b, fb.face, qb, tol)?
-        {
-            for piece in [p0, p1].into_iter().flatten() {
-                if record_active_interval(&mut run, piece.0, piece.1, tol, join_eps) {
-                    return Ok(true);
-                }
-            }
-        } else {
-            run = None;
-        }
-    }
-    Ok(false)
+    walk_generator_contact(
+        k,
+        body_a,
+        fa.face,
+        body_b,
+        fb.face,
+        (p_a0 + ua * t_min, p_a0 + ua * t_max),
+        (p_b_base + ub_dir * t_min, p_b_base + ub_dir * t_max),
+        t_min,
+        t_max,
+        tol,
+        |a, b, mid_t| {
+            let qa = p_a0 + ua * mid_t;
+            let qsize = qa.max_dimension().max(size);
+            let limit = tol + gamma(32) * qsize.abs();
+            let pieces = clip_cylinder_radial_band(a, b, w0, w1, rb, limit);
+            let v = qa - pb;
+            let axial = v.dot(ub);
+            let v_perp = v - ub * axial;
+            let qb = match v_perp.unitize() {
+                Ok(u_perp) => pb + ub * axial + u_perp * rb,
+                Err(_) => p_b_base + ub_dir * mid_t,
+            };
+            (pieces, qa, qb)
+        },
+    )
 }
 
 #[allow(
@@ -513,63 +551,30 @@ fn cylinder_and_plane_touch_along_line(
     let c_end = p_c0 + uc * t_max;
     let p_start = c_start - np * (c_start - pp).dot(np);
     let p_end = c_end - np * (c_end - pp).dot(np);
+    let d0 = (p_c0 - pp).dot(np);
+    let d1 = uc.dot(np);
 
-    let mut breaks = Vec::new();
-    collect_line_face_breaks(
+    walk_generator_contact(
         k,
         body_c,
         fc.face,
-        c_start,
-        c_end,
-        t_min,
-        t_max,
-        tol,
-        &mut breaks,
-    )?;
-    collect_line_face_breaks(
-        k,
         body_p,
         fp.face,
-        p_start,
-        p_end,
+        (c_start, c_end),
+        (p_start, p_end),
         t_min,
         t_max,
         tol,
-        &mut breaks,
-    )?;
-    dedup_breaks(&mut breaks, t_max - t_min);
-    if breaks.len() < 2 {
-        return Ok(false);
-    }
-
-    let d0 = (p_c0 - pp).dot(np);
-    let d1 = uc.dot(np);
-    let join_eps = 1e-8 * (t_max - t_min).max(1.0);
-    let mut run: Option<(f64, f64)> = None;
-
-    for (&a, &b) in breaks.iter().zip(breaks.iter().skip(1)) {
-        k.check_cancelled(OP)?;
-        let mid_t = 0.5 * (a + b);
-        let qc = p_c0 + uc * mid_t;
-        let qsize = qc.max_dimension().max(size);
-        let limit = tol + gamma(32) * qsize.abs();
-        let Some((sub_lo, sub_hi)) = clip_linear_band(a, b, d0, d1, limit) else {
-            run = None;
-            continue;
-        };
-        let dist_to_plane = (qc - pp).dot(np);
-        let qp = qc - np * dist_to_plane;
-        if point_on_face(k, body_c, fc.face, qc, tol)?
-            && point_on_face(k, body_p, fp.face, qp, tol)?
-        {
-            if record_active_interval(&mut run, sub_lo, sub_hi, tol, join_eps) {
-                return Ok(true);
-            }
-        } else {
-            run = None;
-        }
-    }
-    Ok(false)
+        |a, b, mid_t| {
+            let qc = p_c0 + uc * mid_t;
+            let qsize = qc.max_dimension().max(size);
+            let limit = tol + gamma(32) * qsize.abs();
+            let piece = clip_linear_band(a, b, d0, d1, limit);
+            let dist_to_plane = (qc - pp).dot(np);
+            let qp = qc - np * dist_to_plane;
+            ([piece, None], qc, qp)
+        },
+    )
 }
 
 /// Whether `a` and `b` have a pair of analytic faces (two parallel cylinders, or a cylinder and a
@@ -591,9 +596,15 @@ pub fn bodies_touch_along_line(
         });
     }
     k.check_cancelled(OP)?;
-    let (Ok(box_a), Ok(box_b)) = (brep_bounding_box(k, a, true), brep_bounding_box(k, b, true))
-    else {
-        return Ok(false);
+    let box_a = match brep_bounding_box(k, a, true) {
+        Ok(bbox) => bbox,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(false),
+    };
+    let box_b = match brep_bounding_box(k, b, true) {
+        Ok(bbox) => bbox,
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => return Ok(false),
     };
     if !box_a.is_defined() || !box_b.is_defined() {
         return Ok(false);
@@ -715,4 +726,62 @@ pub fn bodies_touch_along_line(
         }
     }
     Ok(false)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::kernel::CancelToken;
+    use crate::primitive::api_primitives::create_cylinder;
+    use crate::topology::brep::p3::brep_copy;
+
+    #[test]
+    fn cancelled_or_out_of_fuel_query_propagates_error_instead_of_false() {
+        let mut setup = Kernel::default();
+        let base_a = create_cylinder(&mut setup, Point3::new(0.0, 0.0, 0.0), 5.0, 20.0).unwrap();
+        let base_b = create_cylinder(&mut setup, Point3::new(10.0, 0.0, 0.0), 5.0, 20.0).unwrap();
+
+        // Sanity check: uncancelled query succeeds with true.
+        let mut a = brep_copy(&mut setup, &base_a).unwrap();
+        let mut b = brep_copy(&mut setup, &base_b).unwrap();
+        assert!(bodies_touch_along_line(&mut setup, &mut a, &mut b, 1e-5).unwrap());
+
+        // Every poll budget before completion (covering entry, brep_bounding_box, collect_faces,
+        // face_bounding_box, and the generator walker) must return Cancelled, never Ok(false).
+        let mut saw_cancelled = false;
+        for polls in 0..=40 {
+            let mut k = Kernel::default();
+            let mut a = brep_copy(&mut k, &base_a).unwrap();
+            let mut b = brep_copy(&mut k, &base_b).unwrap();
+            k.cancel = Some(CancelToken::after_polls(polls));
+            match bodies_touch_along_line(&mut k, &mut a, &mut b, 1e-5) {
+                Err(SolidError::Cancelled { .. }) => saw_cancelled = true,
+                Ok(true) => break,
+                other => panic!("polls={polls}: expected Cancelled or Ok(true), got {other:?}"),
+            }
+        }
+        assert!(
+            saw_cancelled,
+            "must have exercised cancellation at least once"
+        );
+
+        // Same guarantee for OutOfFuel across every fuel budget before completion.
+        let mut saw_out_of_fuel = false;
+        for fuel in 0..=40 {
+            let mut k = Kernel::default();
+            let mut a = brep_copy(&mut k, &base_a).unwrap();
+            let mut b = brep_copy(&mut k, &base_b).unwrap();
+            k.cancel = Some(CancelToken::with_fuel(fuel));
+            match bodies_touch_along_line(&mut k, &mut a, &mut b, 1e-5) {
+                Err(SolidError::OutOfFuel { .. }) => saw_out_of_fuel = true,
+                Ok(true) => break,
+                other => panic!("fuel={fuel}: expected OutOfFuel or Ok(true), got {other:?}"),
+            }
+        }
+        assert!(
+            saw_out_of_fuel,
+            "must have exercised out-of-fuel at least once"
+        );
+    }
 }
