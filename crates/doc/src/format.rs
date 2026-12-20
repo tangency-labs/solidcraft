@@ -1093,6 +1093,12 @@ fn finish_decode(
                 d.load_warnings.push(format!("{}: {note}", feature.name));
             }
         }
+        // A circular symmetry that is not the cage's own is turned off: the Form opens without it.
+        if let crate::FeatureKind::Form { definition, .. } = &mut feature.kind
+            && let Some(note) = definition.turn_off_mismatched_symmetry()
+        {
+            d.load_warnings.push(format!("{}: {note}", feature.name));
+        }
     }
     for feature in &d.features {
         if let crate::FeatureKind::Sketch { sketch, .. } = &feature.kind {
@@ -2180,6 +2186,7 @@ mod tests {
             plane: crate::PlaneRef::Offset { base: Box::new(crate::PlaneRef::Origin { name: "XY".into() }), distance: "qqlb * 2".into() },
             center: cad_values::Vec2::ZERO,
             width: 40.0,
+            height: None,
             angle: 0.0,
             opacity: 0.5,
             flip: false,
@@ -2602,6 +2609,7 @@ mod tests {
             .add_feature(
                 FeatureKind::Extrude {
                     thin: None,
+                    target_features: Vec::new(),
                     sketch: crate::SketchId(sketch),
                     profiles: ProfileSel::All,
                     extent: Extent {
@@ -3939,6 +3947,9 @@ mod tests {
                     "plane": {"type": "origin", "name": "XY"}, "center": [0, 0], "width": 10,
                     "angle": 0, "opacity": 0.5, "flip": false, "visible": true}),
             ),
+            ("point_clouds", json!({"id": 100, "name": "Scan", "origin": [0, 0, 0], "points": ""})),
+            ("notes", json!({"id": 100, "anchor": [0, 0, 0], "text": "Note"})),
+            ("bend_notes", json!({"id": 100, "face": {"body": "Sheet1", "origin_feature": 3, "name": "f3:bend1:in"}})),
             ("joints", json!({"id": 100, "name": "Joint", "kind": "rigid", "a": origin, "b": origin})),
             ("contact_sets", json!({"id": 100, "name": "Contact", "occurrences": []})),
             ("studies", json!({"id": 100, "name": "Study", "steps": 10, "keys": []})),
@@ -3948,7 +3959,7 @@ mod tests {
         for (field, item) in cases {
             let json = edited(&Document::new("Legacy IDs"), |v| {
                 v.as_object_mut().unwrap().remove("next_id");
-                if matches!(field, "browser_groups" | "timeline_groups" | "canvases") {
+                if matches!(field, "browser_groups" | "timeline_groups" | "canvases" | "point_clouds" | "notes" | "bend_notes") {
                     v[field] = json!([item]);
                 } else if field == "configs" {
                     v[field] = item;
@@ -3958,17 +3969,21 @@ mod tests {
             });
             let mut back = read(&json).unwrap_or_else(|e| panic!("{field}: {e}"));
             assert_eq!(back.next_id, 101, "{field}");
-            if field == "canvases" {
-                // A canvas's id saves as the number it loaded as (#1017), and a text id does not load.
+            if matches!(field, "canvases" | "point_clouds" | "notes" | "bend_notes") {
+                // A canvas's, point cloud's, note's or bend note's id saves as the number it
+                // loaded as (#1017), and a text id does not load.
                 let saved: Value = serde_json::from_str(&back.to_json()).unwrap();
-                assert_eq!(saved["canvases"][0]["id"], json!(100));
+                assert_eq!(saved[field][0]["id"], json!(100), "{field}");
                 let text = json.replace("\"id\":100", "\"id\":\"00000000000000000000000034\"");
-                assert_ne!(text, json, "the canvas's id is in the file");
-                assert!(read(&text).is_err(), "a canvas's text id is refused");
+                assert_ne!(text, json, "{field}: the id is in the file");
+                assert!(read(&text).is_err(), "{field}: a text id is refused");
             }
             back.browser_groups.clear();
             back.timeline_groups.clear();
             back.canvases.clear();
+            back.point_clouds.clear();
+            back.notes.clear();
+            back.bend_notes.clear();
             back.assembly = Default::default();
             back.configs = Default::default();
             let mut reopened = read(&back.to_json()).unwrap();

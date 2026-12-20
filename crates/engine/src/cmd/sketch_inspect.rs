@@ -7,7 +7,7 @@ use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, num, string_list, vec3};
+use crate::params::{bad, bool_, num, num_any, string_list, vec3};
 use crate::schema::sketch_inspect::{
     AnalysisCleared, BodyCenter, CenterOfMassParams, CentersOfMass, Comb, CurvatureCombParams, CurvatureCombReply, CurvatureCombs, IsoFace,
     IsocurveParams, IsocurveReply, Isocurves, MAX_ISO_FACES, MinimumRadii, MinimumRadiusParams, RadiusItem, SkippedBody,
@@ -180,7 +180,7 @@ fn curvature_comb(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let add = bool_(p, "add").unwrap_or(false);
     let shown = if add { s.comb.clone() } else { None };
-    let density = num(p, "density")
+    let density = num_any(p, "density")
         .filter(|d| d.is_finite())
         .map(|d| d.clamp(crate::kernel::MIN_COMB_TEETH as f64, crate::kernel::MAX_COMB_TEETH as f64) as usize)
         .unwrap_or(shown.as_ref().map_or(40, |v| v.density));
@@ -190,7 +190,7 @@ fn curvature_comb(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let fixed_scale = match p.get("scale") {
         None | Some(Value::Null) => shown.as_ref().and_then(|v| v.fixed_scale),
-        Some(_) => num(p, "scale").filter(|x| x.is_finite() && *x > 0.0),
+        Some(_) => num_any(p, "scale").filter(|x| x.is_finite() && *x > 0.0),
     };
     let mut picks: Vec<CombPick> = Vec::new();
     let curves = string_list(cmd, p, "curves")?;
@@ -448,7 +448,9 @@ fn face_within<'a>(s: &Session, st: &'a solidcraft_doc::ModelState, at: Vec3, fl
         .iter()
         .filter(|b| s.body_visible(&b.name))
         .filter_map(|b| {
-            let (d, f) = solidcraft_doc::appearance::nearest_face(b, at)?;
+            // A B-rep body's face is found by exact distance: a curved face's display mesh lies
+            // inside its surface, so another body's mesh can lie nearer a point on the face.
+            let (d, f) = if b.body.is_mesh() { solidcraft_doc::appearance::nearest_face(b, at)? } else { b.body.nearest_face(at)? };
             (d <= solidcraft_doc::appearance::pick_tolerance(b).max(floor)).then_some((d, b, f))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -601,6 +603,26 @@ mod tests {
     use solidcraft_geom::prelude::*;
 
     use crate::Session;
+
+    /// A comb density of 1e9 or more is brought inside the range, as 5000 is, not replaced by the
+    /// default of 40; a fixed scale of any size is used.
+    #[test]
+    fn a_huge_comb_density_is_brought_inside_the_range_and_a_huge_scale_is_used() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let c = s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": 5})).unwrap()["curves"][0].clone();
+        let teeth = |s: &mut Session, density: Value| {
+            s.execute("inspect.curvature_comb", &json!({"curves": [c], "density": density})).unwrap()["combs"][0]["teeth"].as_array().map(Vec::len)
+        };
+        let (most, fewest) = (teeth(&mut s, json!(5000)), teeth(&mut s, json!(-5)));
+        assert_ne!(most, fewest);
+        for huge in [json!(1e9), json!(1e12), json!(1e300)] {
+            assert_eq!(teeth(&mut s, huge.clone()), most, "density {huge}");
+        }
+        assert_eq!(teeth(&mut s, json!(-1e12)), fewest, "density -1e12");
+        let r = s.execute("inspect.curvature_comb", &json!({"curves": [c], "scale": 1e12})).unwrap();
+        assert_eq!(r["scale"], 1e12, "{r}");
+    }
 
     #[test]
     fn curvature_combs() {
