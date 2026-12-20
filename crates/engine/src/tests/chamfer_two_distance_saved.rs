@@ -134,8 +134,8 @@ fn root_round_on_a_conic_outline(s: &mut Session) {
 /// 1/3, 15; the outline is 185 and the upright 6 x 185 = 1110. The round adds, along the
 /// root edge's 20, the section between the two walls and its arc, (1 - pi/4) r^2 = 4 - pi,
 /// at each point: both ends are closed by flat walls (x = -10, and the short wall at x = 10 the
-/// conic one runs on from), so nothing is lost at the ends. Where the fill beside the conic wall
-/// was built from the plate's face alone, or its ends fell short, this would not hold.
+/// conic one runs on from), so nothing is lost at the ends. This checks the planar backing
+/// faces; it does not exercise the net/net reach arm.
 #[test]
 fn a_root_round_run_out_beside_a_conic_outline_wall_fills_the_corner_exactly() {
     let want = 14400.0 + 6.0 * 185.0 + 20.0 * (4.0 - std::f64::consts::PI);
@@ -167,4 +167,30 @@ fn a_root_round_on_a_conic_outline_saved_by_0_67_1_opens_and_rechecks_as_saved()
     let said = opened.settle_recheck(true).join(" ");
     assert!(!said.contains("came out differently"), "{said}");
     assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "kept: {}", volume(&mut opened));
+}
+
+/// The two parabolas enclose area 400/3, hence the plate and upright have
+/// volume 14400 + 6 * 400/3 = 15200. A root round only adds material.
+/// Its added material lies in the outward parallel strip of width r = 2,
+/// up to height r. Each parabola has speed at most sqrt(2) when parametrised
+/// by x, so the whole outline has perimeter at most 40 sqrt(2). The outer
+/// parallel region of this convex outline has area P*r + pi*r^2 (Steiner),
+/// giving the upper bound r^2*40*sqrt(2) + pi*r^3, including both ends.
+#[test]
+fn a_root_round_on_one_of_two_conic_walls_is_one_valid_shell() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, -4], "length": 60, "width": 60, "height": 4}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lens"}));
+    for (start, apex, end) in [([-10, 0], [0, 10], [10, 0]), ([10, 0], [0, -10], [-10, 0])] {
+        run(&mut s, "sketch.conic", json!({"start": start, "apex": apex, "end": end, "rho": 0.5, "connect": false}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Lens", "distance": 6, "operation": "join"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 5, 0]], "radius": 2}));
+    let vol = volume(&mut s);
+    assert!(vol > 15200.0 && vol < 15200.0 + 160.0 * 2.0_f64.sqrt() + 8.0 * std::f64::consts::PI, "{vol}");
+    let state = s.model.state();
+    let b = &state.body("Body1").unwrap().body;
+    assert_eq!(b.shell_count(), 1);
+    assert!(b.validity().is_empty(), "{:?}", b.validity());
 }

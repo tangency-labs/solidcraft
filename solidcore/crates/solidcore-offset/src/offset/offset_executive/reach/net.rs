@@ -2695,12 +2695,7 @@ impl Net {
                         && ka.len() == kb.len()
                         && pa.len() == pb.len()
                         && [false, true].into_iter().any(|reversed| {
-                            same_row(
-                                (ka, pa.as_slice()),
-                                (kb, pb.as_slice()),
-                                reversed,
-                                tolerance,
-                            )
+                            same_row((ka, pa.as_slice()), (kb, pb.as_slice()), reversed)
                         })
                 })
             })
@@ -2708,7 +2703,7 @@ impl Net {
     }
 }
 
-/// Whether the rows `(knots, homogeneous points)` are one curve within `tolerance`, the
+/// Whether the rows `(knots, homogeneous points)` are identically one curve, the
 /// second taken `reversed` or not ([`Net::shared_rows`]).
 // Identity is required here, including on the polynomial continuation beyond the
 // stored knot interval. A tolerance-sized gap on that interval need not stay small
@@ -2719,7 +2714,6 @@ fn same_row(
     (ka, pa): (&[f64], &[[f64; 4]]),
     (kb, pb): (&[f64], &[[f64; 4]]),
     reversed: bool,
-    _tolerance: f64,
 ) -> bool {
     if ka.len() != kb.len() || pa.len() != pb.len() || pa.is_empty() {
         return false;
@@ -3057,8 +3051,8 @@ mod tests {
         // 2^-30, a weight change far below the tolerance.
         let w = 1.0 + 1.0 / 1_073_741_824.0;
         b[1] = [0.0, 1e6 * w, 0.0, w];
-        assert!(!same_row((&knots, &a), (&knots, &b), false, 1e-6));
-        assert!(same_row((&knots, &a), (&knots, &a), false, 1e-6));
+        assert!(!same_row((&knots, &a), (&knots, &b), false));
+        assert!(same_row((&knots, &a), (&knots, &a), false));
     }
 
     #[test]
@@ -3066,9 +3060,9 @@ mod tests {
         let knots = [0.0, 0.0, 1.0, 1.0];
         let a = [[0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]];
         let b = [[0.0, 0.0, 0.0, 1.0], [0.0, 0.75e-6, 1.0, 1.0]];
-        assert!(!same_row((&knots, &a), (&knots, &b), false, 1e-6));
+        assert!(!same_row((&knots, &a), (&knots, &b), false));
         let reversed = [a[1], a[0]];
-        assert!(same_row((&knots, &a), (&knots, &reversed), true, 1e-6));
+        assert!(same_row((&knots, &a), (&knots, &reversed), true));
     }
 
     #[test]
