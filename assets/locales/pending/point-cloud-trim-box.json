@@ -1,34 +1,34 @@
 {
   "en": {
     "ui.point_cloud_trim": "Trim to Box",
-    "ui.point_cloud_trim_hint": "Drag the handles on the box's faces in the view. Shift moves the opposite face too."
+    "ui.point_cloud_trim_hint": "Drag its faces in the view."
   },
   "ar": {
     "ui.point_cloud_trim": "قص إلى صندوق",
-    "ui.point_cloud_trim_hint": "اسحب المقابض على أوجه الصندوق في العرض. مع Shift يتحرك الوجه المقابل أيضًا."
+    "ui.point_cloud_trim_hint": "اسحب أوجهه في العرض."
   },
   "de": {
     "ui.point_cloud_trim": "Auf Quader zuschneiden",
-    "ui.point_cloud_trim_hint": "Ziehen Sie die Griffe auf den Seiten des Quaders in der Ansicht. Mit Umschalt bewegt sich die gegenüberliegende Seite mit."
+    "ui.point_cloud_trim_hint": "Seiten in der Ansicht ziehen."
   },
   "he": {
     "ui.point_cloud_trim": "חיתוך לתיבה",
-    "ui.point_cloud_trim_hint": "גררו את הידיות שעל פאות התיבה בתצוגה. עם Shift גם הפאה הנגדית זזה."
+    "ui.point_cloud_trim_hint": "גררו את הפאות בתצוגה."
   },
   "ja": {
     "ui.point_cloud_trim": "ボックスでトリム",
-    "ui.point_cloud_trim_hint": "ビューでボックスの面のハンドルをドラッグします。Shift を押すと反対側の面も動きます。"
+    "ui.point_cloud_trim_hint": "ビューで面をドラッグします。"
   },
   "ko": {
     "ui.point_cloud_trim": "상자로 자르기",
-    "ui.point_cloud_trim_hint": "뷰에서 상자 면의 핸들을 드래그하세요. Shift를 누르면 반대쪽 면도 함께 움직입니다."
+    "ui.point_cloud_trim_hint": "뷰에서 면을 드래그하세요."
   },
   "vi": {
     "ui.point_cloud_trim": "Cắt theo hộp",
-    "ui.point_cloud_trim_hint": "Kéo các tay nắm trên các mặt của hộp trong khung nhìn. Giữ Shift để mặt đối diện cũng di chuyển."
+    "ui.point_cloud_trim_hint": "Kéo các mặt trong khung nhìn."
   },
   "zh": {
     "ui.point_cloud_trim": "按方框裁剪",
-    "ui.point_cloud_trim_hint": "在视图中拖动方框各面上的手柄。按住 Shift 时对面也会一起移动。"
+    "ui.point_cloud_trim_hint": "在视图中拖动各面。"
   }
 }

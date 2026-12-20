@@ -634,6 +634,11 @@ mod tests {
         // A box from x = 0.5 to 2.5 keeps the middle two.
         s.execute("pointcloud.edit", &json!({"cloud": id, "trim": [[0.5, -1, -1], [2.5, 5, 5]]})).unwrap();
         assert_eq!(kept(&s), [1, 2]);
+        // Fit frames what is shown: the points' box cut down to the trim box's x.
+        let framed = crate::view::bounds(&s).unwrap();
+        assert_eq!([framed.min.x, framed.max.x], [0.5, 2.5], "{framed:?}");
+        // The cloud's own bounds stay those of all its points.
+        assert_eq!(s.execute("pointcloud.list", &json!({})).unwrap()["clouds"][0]["bounds"], json!([[0.0, 0.0, 0.0], [3.0, 2.0, 1.0]]));
         // In centimetres the points are ten times as far apart, and so is the box: the same two.
         s.execute("pointcloud.edit", &json!({"cloud": id, "units": "cm"})).unwrap();
         assert_eq!(trim(&mut s), json!([[5.0, -10.0, -10.0], [25.0, 50.0, 50.0]]));

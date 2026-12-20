@@ -510,10 +510,20 @@ impl PointCloud {
     /// The corners of the box around the points, placed in the design (mm).
     pub fn world_corners(&self) -> Option<[Vec3; 8]> {
         let (lo, hi) = self.local_bounds()?;
-        Some(std::array::from_fn(|i| {
-            let q = Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z });
-            crate::apply_point(&self.transform, q)
-        }))
+        Some(corners_placed(&self.transform, lo, hi))
+    }
+    /// The corners of the box around the points within the trim box, placed in the design (mm):
+    /// what the view frames. `None` for an empty cloud or a trim box that misses the points' box.
+    pub fn shown_world_corners(&self) -> Option<[Vec3; 8]> {
+        let (mut lo, mut hi) = self.local_bounds()?;
+        if let Some(t) = self.trim {
+            lo = Vec3::new(lo.x.max(t.min[0]), lo.y.max(t.min[1]), lo.z.max(t.min[2]));
+            hi = Vec3::new(hi.x.min(t.max[0]), hi.y.min(t.max[1]), hi.z.min(t.max[2]));
+            if lo.x > hi.x || lo.y > hi.y || lo.z > hi.z {
+                return None;
+            }
+        }
+        Some(corners_placed(&self.transform, lo, hi))
     }
     /// The cloud is whole: as many colours as points, finite coordinates within range, a size
     /// on screen in range and a rigid placement.
@@ -574,6 +584,14 @@ impl PointCloud {
         }
         Ok(())
     }
+}
+
+/// The eight corners of the box from `lo` to `hi`, placed by `m`.
+fn corners_placed(m: &Mat, lo: Vec3, hi: Vec3) -> [Vec3; 8] {
+    std::array::from_fn(|i| {
+        let q = Vec3::new(if i & 1 == 0 { lo.x } else { hi.x }, if i & 2 == 0 { lo.y } else { hi.y }, if i & 4 == 0 { lo.z } else { hi.z });
+        crate::apply_point(m, q)
+    })
 }
 
 /// A rotation and a translation within range (no scale, shear or mirror).
