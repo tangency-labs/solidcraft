@@ -6565,14 +6565,20 @@ fn closed_loft_refuses_two_sections_and_a_fold_at_the_close() {
         vec![circle([0.0; 3], Z, x, 1.0)],
         vec![circle([0.0, 0.0, 10.0], Z, x, 1.0)],
     ];
+    let _ = solidcore_ops::session::take_failure_code();
     refused(
         loft_with_ends(&two, true, [LoftEnd::Closed; 2]),
         "three sections",
     );
+    // the refusal keeps the kernel's code, not ops' own
+    let code = solidcore_ops::session::take_failure_code().unwrap();
+    assert_ne!(code.kind, solidcore_ops::FailureCode::OPS, "{code}");
     refused(
         loft_sheet_with_ends(&two, [LoftEnd::Closed; 2]).map(|(b, _)| b),
         "three sections",
     );
+    let code = solidcore_ops::session::take_failure_code().unwrap();
+    assert_ne!(code.kind, solidcore_ops::FailureCode::OPS, "{code}");
     let folds = vec![
         vec![circle([0.0; 3], x, y, 1.0)],
         vec![circle([10.0, 0.0, 0.0], x, y, 1.0)],

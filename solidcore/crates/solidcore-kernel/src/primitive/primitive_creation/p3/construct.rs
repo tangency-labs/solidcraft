@@ -1205,11 +1205,23 @@ impl PrimitiveCreation {
         // but the first section is paired with the second as given, so a last section that
         // faces back from it would fold the skin where it closes.
         if closed {
-            if let (Some((last, last_normal)), Some(Some((first, first_normal)))) =
+            if let (Some((mut last, last_normal)), Some(Some((mut first, first_normal)))) =
                 (previous_section, section_planes.first().copied())
             {
-                let step = first - last;
-                let (before, after) = (last_normal.dot(step), first_normal.dot(step));
+                let mut step = first - last;
+                let (mut before, mut after) = (last_normal.dot(step), first_normal.dot(step));
+                // (as each step) a side either centroid's enclosure leaves open: both
+                // centroids integrated
+                let margin = section_radii.first().copied().unwrap_or(0.0)
+                    + section_radii.last().copied().unwrap_or(0.0);
+                if margin > 0.0 && !(before.abs() > margin && after.abs() > margin) {
+                    if let (Some(&first_face), Some(&last_face)) = (faces.first(), faces.last()) {
+                        first = integrated_centroid(a, first_face)?;
+                        last = integrated_centroid(a, last_face)?;
+                        step = first - last;
+                        (before, after) = (last_normal.dot(step), first_normal.dot(step));
+                    }
+                }
                 if (before < 0.0 && after > 0.0) || (before > 0.0 && after < 0.0) {
                     return Err(SolidError::sweep(OP, SweepFailure::LoftClosedFacesBack));
                 }

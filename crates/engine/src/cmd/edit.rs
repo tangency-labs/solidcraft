@@ -4433,15 +4433,14 @@ fn given_group_name(p: &serde_json::Map<String, Value>, line: &str) -> Option<St
 /// A feature that makes one body and is redefined with a new `body_name` renames that body as
 /// `body.rename` does first, so what names it (a sketch on its face, a later cut's target)
 /// follows it (#31602). A rename `body.rename` refuses is left to the redefinition as before.
-fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value) {
+/// Gives the document as it was before a rename it made, for a refused redefinition to restore.
+fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value) -> Option<Arc<Document>> {
     let Some(name) = params.get("body_name").and_then(Value::as_str).map(str::trim).filter(|n| !n.is_empty()) else {
-        return;
+        return None;
     };
-    let Some(f) = s.doc.feature(id) else {
-        return;
-    };
+    let f = s.doc.feature(id)?;
     if f.keep_removed || matches!(f.kind, FeatureKind::Pattern { .. } | FeatureKind::FrameMember { .. }) {
-        return;
+        return None;
     }
     let made: Vec<String> = s
         .model
@@ -4456,11 +4455,31 @@ fn rename_the_one_body_first(s: &mut Session, cmd: &str, id: u64, params: &Value
         let before = s.doc.clone();
         if super::browser::rename_one(s, cmd, body, name, false).is_err() {
             s.doc = before;
+            return None;
         }
+        return Some(before);
     }
+    None
 }
 
 fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
+    // A redefinition refused before it is taken leaves the design as it was, its body's name
+    // included.
+    let mut before_rename = None;
+    let result = redefine_renaming(s, p, &mut before_rename);
+    if result.is_err()
+        && let Some(before) = before_rename
+    {
+        // (the model follows the name back, as an undone rename)
+        let renamed = std::mem::replace(&mut s.doc, before);
+        s.refresh_from(&renamed, false);
+    }
+    result
+}
+
+/// [`redefine`], with the document as it was before the body's rename in `before_rename` until
+/// the redefinition is taken.
+fn redefine_renaming(s: &mut Session, p: &Value, before_rename: &mut Option<Arc<Document>>) -> Result<Value> {
     let cmd = "timeline.redefine";
     let id = feature_id(s, p.get("feature"), cmd)?;
     let cid = str_(p, "command").ok_or_else(|| bad(cmd, "`command` must name the feature's command"))?;
@@ -4518,7 +4537,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, format!("`{cid}` does not make a feature")));
     }
     let mut params = p.get("params").cloned().unwrap_or_else(|| json!({}));
-    rename_the_one_body_first(s, cmd, id, &params);
+    *before_rename = rename_the_one_body_first(s, cmd, id, &params);
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     let old = s.doc.feature(id).cloned().ok_or_else(|| bad(cmd, "feature"))?;
     // What the edit does to the component an extrude belongs to (New Component).
@@ -5662,6 +5681,8 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     s.pending_move_records = trial.pending_move_records;
     s.pending_joint_bases = trial.pending_joint_bases;
     s.last_capture_state = trial.last_capture_state;
+    // (taken: the rename is part of it now)
+    *before_rename = None;
     s.doc = trial.doc;
     // The component left behind may have been the active one, and gone with the edit.
     if let super::extrude_component::Change::Leave { from, to } = &ownership

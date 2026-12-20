@@ -2480,10 +2480,14 @@ fn leave_refused(e: &SolidError) -> Option<Error> {
         }
         _ => return None,
     };
-    Some(Error::Refused {
-        operation: "loft",
-        reason,
-    })
+    // (the refusal keeps the kernel's failure code)
+    Some(crate::session::noted(
+        e,
+        Error::Refused {
+            operation: "loft",
+            reason,
+        },
+    ))
 }
 
 /// [`loft`] through sections matched and started alike
