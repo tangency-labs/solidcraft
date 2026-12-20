@@ -167,8 +167,8 @@ pub struct EditJointParams {
     /// Shift b relative to a by this vector `[dx, dy, dz]`, in mm in WORLD coordinates (#24112),
     /// including off the joint's offset axis: the joint's `offset` and `offset_x` / `offset_y`
     /// change by the vector's parts along a's frame. A plain rigid joint only; not with `a`, `b`,
-    /// `type`, `offset`, `offset_x` or `offset_y`. An offset that followed an expression becomes
-    /// the number.
+    /// `type`, `offset`, `offset_x` or `offset_y`. An offset that follows an expression keeps it,
+    /// with the shift added to it (`(expression) + 5 mm`).
     #[serde(default, deserialize_with = "present")]
     pub translate_world: Option<Point3>,
     /// Keep both occurrences at their current world placements when changing `a`, `b`,
@@ -306,6 +306,11 @@ pub struct EditJointResult {
     pub dof: Option<Vec<OccurrenceDof>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fixed: Option<Vec<u64>>,
+    /// Both sides moved to other faces with `flip` left out while the joint has `flip: true`: that
+    /// flip was set for the old faces and may turn b over on the new ones. Left out when there is
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

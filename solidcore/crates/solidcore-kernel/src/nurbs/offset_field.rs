@@ -14,17 +14,27 @@
 //! order vanish on that side, and the surface keeps its boundary curve and its continuity with the
 //! faces beyond it. A move of a locked point is refused, never silently dropped.
 //!
-//! Rational surfaces are refused: a sum of a rational surface and a displacement is not one
-//! rational B-spline on the same weights.
+//! A rational surface (a plane, cylinder, cone, sphere or torus face on its exact NURBS form, as
+//! Edit Face puts one when asked) takes the field on the net it was made on: each vector moves
+//! its control point, the weight kept, which is exactly the control-point edit the field was made
+//! of. The sum `S(u, v) + D(u, v)` is not one rational B-spline on the same weights, so a field
+//! is not carried onto a rational surface whose net is another (its counts, degrees or knots
+//! changed): that is refused.
 
 use crate::error::{Result, SolidError};
 use crate::math::Vec3;
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW};
 use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_tool::{p1::insert_knots, p2::elevate_degree};
 
 const OP_FROM_MOVES: &str = "nurbs::offset_field::from_moves";
 const OP_APPLY: &str = "nurbs::offset_field::apply";
+const OP_MOVED_SIDES: &str = "nurbs::offset_field::moved_sides";
+
+/// How far, relative to the coordinates, a point of a still side may read off where it was: the
+/// rounding of the knot insertion and degree raising the field's sum is made with.
+const SIDE_ROUNDING: f64 = 1e-12;
 
 /// Relative tolerance under which two knots, mapped onto one parameter box, are one knot.
 const KNOT_TOL: f64 = 1e-12;
@@ -194,6 +204,89 @@ fn knots_of(sur: &Surface, dir: Direction) -> Result<Vec<f64>> {
         .ok_or_else(|| invalid(OP_APPLY, "a knot vector is shorter than its index"))
 }
 
+/// The stations along `dir` of `sur` that decide whether two of its curves are one: `degree + 1`
+/// evenly spread parameters on each span of its box, ends included. Two polynomials of that
+/// degree that agree there agree all along the span.
+fn stations(sur: &Surface, dir: Direction) -> Result<Vec<f64>> {
+    let knots = knots_of(sur, dir)?;
+    let degree = if dir == Direction::U {
+        sur.p()
+    } else {
+        sur.q()
+    };
+    let count = if dir == Direction::U {
+        sur.n()
+    } else {
+        sur.m()
+    } + 1;
+    let inner = knots
+        .get(degree..=count)
+        .ok_or_else(|| invalid(OP_MOVED_SIDES, "a knot vector is shorter than its net"))?;
+    let steps = u32::try_from(degree.max(1))
+        .map_err(|_| invalid(OP_MOVED_SIDES, "a degree past the kernel's"))?;
+    let mut out = Vec::new();
+    for w in inner.windows(2) {
+        if let [a, b] = *w {
+            if b > a {
+                for k in 0..=steps {
+                    out.push(a + (b - a) * f64::from(k) / f64::from(steps));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Which sides of the box of `base` moved in `displaced`, the surface [`OffsetField::apply`]
+/// made of it (`[u_min, u_max, v_min, v_max]`, as [`Locks`] names them): each side's boundary
+/// curve read on both at the stations of `displaced`'s knots (which hold `base`'s, at least at
+/// its degrees), and a side still where every station lies within a rounding of where it was.
+/// The field's own rows are not read: a field whose knots are not clamped moves a side whose
+/// row is zero.
+///
+/// # Errors
+/// The surfaces on different boxes, or an evaluation the kernel refuses.
+pub fn moved_sides(base: &Surface, displaced: &Surface) -> Result<[bool; 4]> {
+    let (bb, db) = (base.parameter_bounds(), displaced.parameter_bounds());
+    if bb != db {
+        return Err(invalid(OP_MOVED_SIDES, "the surfaces are not on one box"));
+    }
+    let (su, sv) = (
+        stations(displaced, Direction::U)?,
+        stations(displaced, Direction::V)?,
+    );
+    let (Some(&u0), Some(&u1), Some(&v0), Some(&v1)) =
+        (su.first(), su.last(), sv.first(), sv.last())
+    else {
+        return Err(invalid(OP_MOVED_SIDES, "a surface with an empty box"));
+    };
+    // the high end is read from its own span
+    let side_of = |t: f64, end: f64| if t >= end { Side::Right } else { Side::Left };
+    let moved = |uvs: &mut dyn Iterator<Item = (f64, f64)>| -> Result<bool> {
+        for (u, v) in uvs {
+            let (fu, fv) = (side_of(u, u1), side_of(v, v1));
+            let (p, q) = (base.eval(u, v, fu, fv)?, displaced.eval(u, v, fu, fv)?);
+            let scale = [p.x, p.y, p.z, q.x, q.y, q.z]
+                .iter()
+                .fold(1.0_f64, |m, c| m.max(c.abs()));
+            let off = (p.x - q.x)
+                .abs()
+                .max((p.y - q.y).abs())
+                .max((p.z - q.z).abs());
+            if off > SIDE_ROUNDING * scale {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    Ok([
+        moved(&mut sv.iter().map(|&v| (u0, v)))?,
+        moved(&mut sv.iter().map(|&v| (u1, v)))?,
+        moved(&mut su.iter().map(|&u| (u, v0)))?,
+        moved(&mut su.iter().map(|&u| (u, v1)))?,
+    ])
+}
+
 /// `sur` refined in `dir` with `knots`, unchanged when there are none.
 fn refined(sur: Surface, knots: &[f64], dir: Direction) -> Result<Surface> {
     if knots.is_empty() {
@@ -219,19 +312,14 @@ fn raised(sur: Surface, degree: usize, dir: Direction) -> Result<Surface> {
 
 impl OffsetField {
     /// The field of control points of `base` moved by `moves` (net index, displacement), every
-    /// other point still. Refused for a rational `base`, a point outside the net, a move that is
-    /// not finite, or a move of a point a lock holds.
+    /// other point still: on `base`'s own basis, so [`OffsetField::apply`] to `base` gives exactly
+    /// the moved net (a rational `base` its points moved, their weights kept). Refused for a
+    /// point outside the net, a move that is not finite, or a move of a point a lock holds.
     pub fn from_moves(
         base: &Surface,
         moves: &[((usize, usize), Vec3)],
         locks: Locks,
     ) -> Result<Self> {
-        if base.is_rational() {
-            return Err(invalid(
-                OP_FROM_MOVES,
-                "a rational surface has no offset field",
-            ));
-        }
         let (rows, cols) = (base.n() + 1, base.m() + 1);
         let mut vectors = vec![vec![Vec3::new(0.0, 0.0, 0.0); cols]; rows];
         for &((i, j), by) in moves {
@@ -277,6 +365,53 @@ impl OffsetField {
             .all(|v| v.x == 0.0 && v.y == 0.0 && v.z == 0.0)
     }
 
+    /// Whether the field is on `base`'s own net: the same degrees, the same counts and the same
+    /// knots, mapped onto `[0, 1]` (within a rounding of the box).
+    #[must_use]
+    pub fn on_net(&self, base: &Surface) -> bool {
+        let same = |a: &[f64], b: Option<Vec<f64>>| {
+            b.is_some_and(|b| {
+                a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= KNOT_TOL)
+            })
+        };
+        self.degrees == base.degrees()
+            && self.vectors.len() == base.n() + 1
+            && self.vectors.iter().all(|row| row.len() == base.m() + 1)
+            && same(
+                &self.u_knots,
+                base.u_knots().get(..=base.r()).and_then(normalised),
+            )
+            && same(
+                &self.v_knots,
+                base.v_knots().get(..=base.s()).and_then(normalised),
+            )
+    }
+
+    /// `base`'s control points each moved by the field's vector at its index, the weights kept:
+    /// [`Self::apply`] on a rational surface. Refused unless the field is on `base`'s net.
+    fn moved_points(&self, base: &Surface) -> Result<Surface> {
+        if !self.on_net(base) {
+            return Err(invalid(
+                OP_APPLY,
+                "a rational surface takes the field only on the net it was made on",
+            ));
+        }
+        let mut out = base.clone();
+        for (i, row) in self.vectors.iter().enumerate() {
+            for (j, d) in row.iter().enumerate() {
+                let c = out.cpt_mut(i, j)?;
+                let w = c.w;
+                let at = if w == NOW {
+                    Vec3::new(c.x, c.y, c.z)
+                } else {
+                    Vec3::new(c.x / w, c.y / w, c.z / w)
+                };
+                *c = CPoint::weighted(at + *d, w);
+            }
+        }
+        Ok(out)
+    }
+
     /// The field as a non-rational surface over `[a, b] x [c, d]`: its points the displacements.
     fn surface_over(&self, u: [f64; 2], v: [f64; 2]) -> Result<Surface> {
         let net = self
@@ -298,14 +433,13 @@ impl OffsetField {
     }
 
     /// `base` displaced by the field over its own parameter box: exactly `S(u, v) + D(u, v)`, as
-    /// one B-spline surface on the union of both knot vectors at the higher of both degrees.
-    /// Refused for a rational `base` or a field whose net does not match its own knots.
+    /// one B-spline surface on the union of both knot vectors at the higher of both degrees. A
+    /// rational `base` takes the field only on the net it was made on ([`Self::on_net`]): each
+    /// control point moved by its vector, its weight kept. Refused for a field whose net does not
+    /// match its own knots, or a rational `base` on another net.
     pub fn apply(&self, base: &Surface) -> Result<Surface> {
         if base.is_rational() {
-            return Err(invalid(
-                OP_APPLY,
-                "a rational surface takes no offset field",
-            ));
+            return self.moved_points(base);
         }
         let (rows, cols) = (self.vectors.len(), self.vectors.first().map_or(0, Vec::len));
         if rows == 0
