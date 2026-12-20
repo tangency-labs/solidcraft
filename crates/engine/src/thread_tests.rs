@@ -1308,19 +1308,10 @@ fn modelled_external_threads_m3_to_m20() {
         let turn = 2.0 * PI * (root * f * h + (root * k + f) * h * h / 2.0 + k * h.det_powi(3) / 3.0);
         let want = turn * len / p;
         // The start runs past the free end; the other end is inside the shaft, with
-        // no runout. At radius r the section spans [-w/2,w/2]. A terminal half-section
-        // contributes at most ∫[0,w/2] z dz = w²/8 of axial/section area, hence
-        // E = (2π/P)∫root^major r*w(r)²/8 dr. The free-end and terminal wedges
-        // cancel for the symmetric ideal sweep; conservatively allow one wedge without
-        // relying on that cancellation. Here w(major)=7P/8, so its half-width is
-        // below P (the free-end extension) and below 2 mm (the remaining shaft).
-        let end_bound = PI / (4.0 * p)
-            * (root * f * f * h
-                + (f * f + 2.0 * root * f * k) * h * h / 2.0
-                + (2.0 * f * k + root * k * k) * h.det_powi(3) / 3.0
-                + k * k * h.det_powi(4) / 4.0);
+        // no runout. The free-end and terminal half-sections of the symmetric sweep
+        // cancel exactly, so the removed volume is the ISO integral over the length.
         let got = before - exact_volume(&s, "Shaft");
-        assert!((got - want).abs() <= end_bound, "M{d}: removed {got}, ISO profile {want}, end bound {end_bound}");
+        assert!((got - want).abs() <= 1e-9 * want, "M{d}: removed {got}, ISO profile {want}");
     }
 }
 
