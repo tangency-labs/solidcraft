@@ -11,6 +11,8 @@ mod check_drawing;
 mod cli_ergonomics;
 #[path = "commands_output.rs"]
 mod commands_output;
+#[path = "compare_designs.rs"]
+mod compare_designs;
 #[path = "design_corpus.rs"]
 mod design_corpus;
 #[path = "designs_in_git.rs"]
