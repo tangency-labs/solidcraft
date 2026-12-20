@@ -66,30 +66,36 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                     ui.add_enabled_ui(!busy, |ui| {
                         selection(app, ui);
                         controls::transform_mode(app, ui);
+                        if let Some(form) = app.session.forms_prototype.as_ref()
+                            && (form.isolated || !app.session.model.state().bodies.is_empty() || !form.parts.is_empty())
+                        {
+                            let mut isolated = form.isolated;
+                            let r = ui_kit::checkbox(ui, tr!(app, "forms.prototype.isolate"), &mut isolated);
+                            crate::scenario::publish_handle("forms_isolate", r.rect.center());
+                            if r.changed() {
+                                run(app, "form.prototype.isolate", json!({"isolated":isolated}));
+                            }
+                        }
                         if compact && !profile {
                             tools::show_switches(app, ui, true);
                         }
                     });
                 }
                 header_status(app, ui);
-                if !compact || !modal {
+                if !modal {
                     diagnostics::show_status(app, ui);
                 }
-                if !compact {
+                if !compact && !modal {
                     diagnostics::show_legacy_details(app, ui);
                 }
                 ui.separator();
                 ui.add_enabled_ui(!busy, |ui| {
-                    let scroll = match (compact, modal) {
-                        (true, true) => "forms_active_tool_scroll",
-                        (true, false) => "forms_compact_panel_scroll",
-                        _ => "forms_panel_scroll",
-                    };
+                    if modal {
+                        tool_panel::show(app, ui);
+                        return;
+                    }
+                    let scroll = if compact { "forms_compact_panel_scroll" } else { "forms_panel_scroll" };
                     egui::ScrollArea::vertical().id_salt(scroll).auto_shrink([false, false]).show(ui, |ui| {
-                        if tool_panel::active(app) {
-                            tool_panel::show(app, ui);
-                            return;
-                        }
                         if app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some()) {
                             repair_settings(app, ui);
                             return;
@@ -130,6 +136,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                                 selection::expand(app, true);
                             }
                         });
+                        freeze(app, ui);
                         ui.separator();
                         soft_selection::show(app, ui);
                         controls::transform_frame(app, ui);
@@ -224,12 +231,8 @@ fn repair_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 fn header_actions(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
-        let busy = app.forms_prototype.pending.is_some()
-            || app.forms_prototype.interchange.is_some()
-            || tool_panel::active(app)
-            || extrusion::active(app)
-            || transform_job::active(app)
-            || app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some());
+        // The same Finish and Cancel as the FORM tab's, as the sketch panel repeats SKETCH's.
+        let busy = finish_waits(app);
         let r = ui.add_enabled_ui(!busy, |ui| ui_kit::button(ui, tr!(app, "forms.prototype.finish"), ui_kit::Button::Primary)).inner;
         crate::scenario::publish_handle("forms_finish", r.rect.center());
         if r.clicked() {
@@ -238,10 +241,7 @@ fn header_actions(app: &mut SolveApp, ui: &mut egui::Ui) {
         let r = crate::ui_kit::button(ui, tr!(app, "cmd.form.prototype.close"), crate::ui_kit::Button::Normal);
         crate::scenario::publish_handle("forms_cancel", r.rect.center());
         if r.clicked() {
-            app.forms_prototype.pending = None;
-            app.forms_prototype.interchange = None;
-            app.forms_prototype.tool_panel = None;
-            run(app, "form.prototype.close", json!({}));
+            cancel_form(app);
         }
     });
 }
@@ -295,12 +295,17 @@ pub(super) fn selection_summary(app: &SolveApp) -> String {
         ("forms.selection.face_one", "forms.selection.faces"),
         ("forms.selection.surface_one", "forms.selection.surfaces"),
     ];
-    let parts: Vec<_> = counts
+    let mut parts: Vec<_> = counts
         .into_iter()
         .zip(messages)
         .filter(|(count, _)| *count > 0)
         .map(|(count, (one, many))| locale.format(if count == 1 { one } else { many }, &[("count", &count.to_string())]))
         .collect();
+    let frozen =
+        app.session.forms_prototype.as_ref().map_or(0, |form| app.forms_prototype.selected.iter().filter(|id| form.frozen.contains(id)).count());
+    if frozen > 0 {
+        parts.push(locale.format("forms.selection.frozen", &[("count", &frozen.to_string())]));
+    }
     if parts.is_empty() {
         locale.text("forms.selection.none").to_owned()
     } else {
@@ -346,6 +351,36 @@ fn selection(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
     });
+}
+/// Freeze and Unfreeze the selected points, or Unfreeze all.
+fn freeze(app: &mut SolveApp, ui: &mut egui::Ui) {
+    let picked = !app.forms_prototype.selected.is_empty();
+    let frozen = app.session.forms_prototype.as_ref().map(|form| &form.frozen);
+    let picked_frozen = frozen.is_some_and(|frozen| app.forms_prototype.selected.iter().any(|id| frozen.contains(id)));
+    let frozen = frozen.is_some_and(|frozen| !frozen.is_empty());
+    let mut request = None;
+    ui.horizontal_wrapped(|ui| {
+        for (key, handle, enabled, freeze, all) in [
+            ("forms.freeze.freeze", "forms_freeze", picked, true, false),
+            ("forms.freeze.unfreeze", "forms_unfreeze", picked_frozen, false, false),
+            ("forms.freeze.unfreeze_all", "forms_unfreeze_all", frozen, false, true),
+        ] {
+            let r =
+                crate::ui_kit::button(ui, app.tr_by_id(key), crate::ui_kit::Button::Enabled(enabled)).on_hover_text(tr!(app, "forms.freeze.help"));
+            crate::scenario::publish_handle(handle, r.rect.center());
+            if r.clicked() {
+                request = Some((freeze, all));
+            }
+        }
+    });
+    if let Some((freeze, all)) = request {
+        let params = if all {
+            json!({"all":true,"freeze":false})
+        } else {
+            json!({"vertices":app.forms_prototype.selected.iter().collect::<Vec<_>>(),"freeze":freeze})
+        };
+        run(app, "form.prototype.freeze", params);
+    }
 }
 fn primitive(app: &mut SolveApp, ui: &mut egui::Ui) {
     let options: Vec<_> = PRIMITIVES.iter().map(|(_, key)| app.tr_by_id(key).to_owned()).collect();
@@ -419,6 +454,12 @@ fn surface_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::scenario::publish_handle("forms_surface_settings", r.rect.center());
     if r.clicked() {
         tool_panel::start(app, tool_panel::Mode::Surface);
+    }
+    let detach = ui_kit::button(ui, tr!(app, "forms.prototype.detach_surface"), ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_detach_surface", detach.rect.center());
+    ui.add(egui::Label::new(tr!(app, "forms.prototype.detach_surface_help")).wrap());
+    if detach.clicked() {
+        run(app, "form.prototype.detach_surface", json!({}));
     }
 }
 fn display(app: &mut SolveApp, ui: &mut egui::Ui) {

@@ -379,7 +379,75 @@ impl std::ops::DerefMut for BodyGuard<'_> {
     }
 }
 
+// Not upstream: a body this thread's next change of it must find as it was, and how
+// many times its B-rep had been open to change then (`expecting_unchanged`).
+thread_local! {
+    static EXPECT_UNCHANGED: std::cell::Cell<Option<(usize, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+fn body_key(body: &Body) -> usize {
+    std::ptr::from_ref(body) as usize
+}
+
+/// `f`, during which the first change of `body` this thread keeps ([`with_body`] and its kin
+/// committing, [`Body::take_from_unchanged`] installing) is kept only where the body is as it
+/// was when it had been open to change `edits` times: a retry of an operation that failed on
+/// `body` (whose rollback left that count, [`BodyGuard::reset_edits`]) never installs a result
+/// on a body another call changed meanwhile, as its picks, indices into the body's lists, may
+/// name other entities there. Where it was changed, that change is not kept and the call
+/// answers [`Error::ChangedMeanwhile`].
+pub(crate) fn expecting_unchanged<T>(body: &Body, edits: u64, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<(usize, u64)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            EXPECT_UNCHANGED.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(EXPECT_UNCHANGED.with(|c| c.replace(Some((body_key(body), edits)))));
+    f()
+}
+
+/// Whether `body`, its lock held with the count `edits`, is not as [`expecting_unchanged`]
+/// expects it on this thread. False where nothing is expected of it.
+pub(crate) fn changed_since_expected(body: &Body, edits: u64) -> bool {
+    EXPECT_UNCHANGED.with(|c| {
+        c.get()
+            .is_some_and(|(key, want)| key == body_key(body) && want != edits)
+    })
+}
+
+/// A change of `body` was kept: what [`expecting_unchanged`] expected of it is answered.
+pub(crate) fn expected_change_kept(body: &Body) {
+    EXPECT_UNCHANGED.with(|c| {
+        if c.get().is_some_and(|(key, _)| key == body_key(body)) {
+            c.set(None);
+        }
+    });
+}
+
+impl Body {
+    /// How many times this body's B-rep has been open to change ([`Held::edits`]).
+    pub(crate) fn edits_now(&self) -> u64 {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner).edits
+    }
+}
+
 impl BodyGuard<'_> {
+    /// How many times the B-rep has been open to change ([`Held::edits`]).
+    pub(crate) fn edits(&self) -> u64 {
+        self.0.edits
+    }
+
+    /// Not upstream: after an edit that was rolled back, the B-rep exactly as it was
+    /// when the lock was taken with the count `edits`: the count as it was, so a copy or an
+    /// expectation read before the edit still finds the body unchanged. The proof and the kept
+    /// ray structure the edit dropped stay dropped.
+    pub(crate) fn reset_edits(&mut self, edits: u64) {
+        self.0.edits = edits;
+    }
+
     /// A copy of the proof and template the body holds beside its B-rep, for an operation that
     /// works on a copy of the B-rep (the same content, so the same proof stands for it, as
     /// [`Body::copy_counted`]'s copy keeps it): [`Expect::of_held`] then reads it instead of
@@ -568,9 +636,10 @@ impl Body {
     /// body stays and the result built on the older one is not installed.
     pub(crate) fn take_from_unchanged(&self, other: &Body, seen: u64) -> bool {
         let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.edits != seen {
+        if held.edits != seen || changed_since_expected(self, held.edits) {
             return false;
         }
+        expected_change_kept(self);
         let (brep, proof) = other.take_held();
         held.brep = brep;
         held.outward = proof.outward;
@@ -1797,6 +1866,97 @@ mod tests {
         assert!(!body.take_from_unchanged(&stale, seen));
         assert_eq!(faces(&body), built_faces);
         assert_eq!(faces(&stale), 6);
+    }
+
+    /// An edit that is rolled back leaves the body's count of changes as it was: a result built
+    /// on a copy counted before it, on another thread, is still installed. An edit that is kept
+    /// moves the count, and such a result is refused.
+    #[test]
+    fn a_rolled_back_edit_on_another_thread_leaves_a_copy_installable() {
+        let mut k = Kernel::default();
+        let faces = |b: &Body| b.lock().face_list().len();
+        let body = Body::from_kernel(
+            primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap(),
+        );
+        let before = body.edits_now();
+        let (_, seen) = body.copy_counted().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                // the B-rep lent to the edit (open to change), which refuses: rolled back
+                let r: Result<()> = with_body("on purpose: refused", &body, |_, _| {
+                    Err(SolidError::invalid_input("test", "refused"))
+                });
+                assert!(r.is_err());
+            })
+            .join()
+            .unwrap();
+        });
+        assert_eq!(body.edits_now(), before, "rolled back: the count as it was");
+        let built = Body::from_kernel(united(&mut k));
+        let built_faces = faces(&built);
+        assert!(body.take_from_unchanged(&built, seen));
+        assert_eq!(faces(&body), built_faces);
+
+        // a kept edit on another thread: the count moves, a result on the older copy is refused
+        let (_, seen) = body.copy_counted().unwrap();
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let r: Result<()> = with_body("kept", &body, |_, _| Ok(()));
+                assert!(r.is_ok());
+            })
+            .join()
+            .unwrap();
+        });
+        let stale =
+            Body::from_kernel(primitives::create_box(&mut k, Vec3::ZERO, 1.0, 1.0, 1.0).unwrap());
+        assert!(!body.take_from_unchanged(&stale, seen));
+        assert_eq!(faces(&body), built_faces);
+    }
+
+    /// Under [`expecting_unchanged`], an edit of a body another call changed since the count
+    /// expected is not kept and answers [`Error::ChangedMeanwhile`], the body as the other call
+    /// left it; on the body as expected it is kept, and once kept nothing more is expected.
+    #[test]
+    fn an_edit_expecting_an_unchanged_body_answers_changed_meanwhile_after_another_edit() {
+        let mut k = Kernel::default();
+        let body = Body::from_kernel(
+            primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap(),
+        );
+        let expected = body.edits_now();
+        // another thread changes the body (a kept edit)
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let r: Result<()> = with_body("the other edit", &body, |_, _| Ok(()));
+                assert!(r.is_ok());
+            })
+            .join()
+            .unwrap();
+        });
+        let after_other = body.edits_now();
+        assert_ne!(after_other, expected);
+        let r: Result<()> = expecting_unchanged(&body, expected, || {
+            with_body("the retry", &body, |_, _| Ok(()))
+        });
+        assert_eq!(r, Err(Error::ChangedMeanwhile));
+        assert_eq!(
+            body.edits_now(),
+            after_other,
+            "not kept: the body as the other call left it"
+        );
+        // a result built on a copy is not installed either
+        let (_, seen) = body.copy_counted().unwrap();
+        let other =
+            Body::from_kernel(primitives::create_box(&mut k, Vec3::ZERO, 1.0, 1.0, 1.0).unwrap());
+        assert!(!expecting_unchanged(&body, expected, || body.take_from_unchanged(&other, seen)));
+        assert_eq!(body.lock().face_list().len(), 6);
+
+        // on the body as expected: kept, and nothing more is expected after the first kept edit
+        let now = body.edits_now();
+        let r: Result<()> = expecting_unchanged(&body, now, || {
+            with_body("first", &body, |_, _| Ok(()))?;
+            with_body("second", &body, |_, _| Ok(()))
+        });
+        assert_eq!(r, Ok(()));
     }
 
     /// The faces of `b` without their UV trims.
