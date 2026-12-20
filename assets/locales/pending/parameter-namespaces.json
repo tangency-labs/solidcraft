@@ -1,8 +1,8 @@
 {
   "ar": {
     "parameters.hierarchy.child": "مجموعة فرعية جديدة",
-    "parameters.hierarchy.choose_group": "أُزيلت مجموعة المسودة. اختر إضافة معلمة في مجموعة أخرى للمتابعة.",
-    "parameters.hierarchy.finish_draft": "أكمل مسودة المعلمة الحالية أو تجاهلها أولاً.",
+    "parameters.hierarchy.choose_group": "أُزيلت مجموعة المسودة. اختر إضافة معامل في مجموعة أخرى للمتابعة.",
+    "parameters.hierarchy.finish_draft": "أكمل مسودة المعامل الحالية أو تجاهلها أولًا.",
     "parameters.hierarchy.move": "نقل المجموعة إلى",
     "parameters.hierarchy.namespace": "استخدام اسم المجموعة في التعبيرات",
     "parameters.hierarchy.namespace_kind": "نطاق الأسماء",
