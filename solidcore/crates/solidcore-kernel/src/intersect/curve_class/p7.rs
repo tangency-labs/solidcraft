@@ -3988,25 +3988,42 @@ fn interval_dot(a: [Ivl; 3], b: [Ivl; 3]) -> Ivl {
         .fold(Ivl::from(0.0), |sum, (a, b)| sum + a * b)
 }
 
-/// Whether `uv_seam` is, exactly, a line of constant sweep angle on the cone or
-/// cylinder: a native line whose direction has no component in the sweep parameter
-/// (`u` normally, `v` when `swap_uv` is set). Read from the line's stored point and
-/// vector, as [`same_iso_support`] reads a constant coordinate; no station is sampled.
-fn constant_angle_uv_line(uv_seam: &Curve, swap_uv: bool) -> bool {
-    let CurveKind::Line(line) = uv_seam.kind() else {
-        return false;
+/// The sweep parameter of `uv_seam` where it is, exactly, a line of constant sweep angle on
+/// the cone or cylinder (`u` normally, `v` when `swap_uv` is set): a native line whose
+/// direction has no component in the sweep parameter, or a clamped polynomial spline whose
+/// control points all share the sweep parameter bit for bit (a face's natural seam side is
+/// kept as its line's degree-one spline; the curve lies in its control points' hull, which
+/// is that line). Read from the stored point and vector or control points, as
+/// [`same_iso_support`] reads a constant coordinate; no station is sampled. `None` for any
+/// other curve, and for one that does not run along the line.
+fn constant_sweep_parameter(uv_seam: &Curve, swap_uv: bool) -> Option<f64> {
+    let sweep = |x: f64, y: f64| if swap_uv { y } else { x };
+    let along = |x: f64, y: f64| if swap_uv { x } else { y };
+    let (at, run) = match uv_seam.kind() {
+        CurveKind::Line(line) => {
+            let (point, vector) = (line.line_point(), line.line_vector());
+            if sweep(vector.x, vector.y) != 0.0 || !along(point.x, point.y).is_finite() {
+                return None;
+            }
+            (sweep(point.x, point.y), along(vector.x, vector.y))
+        }
+        CurveKind::BSpline(spline) => {
+            let cpts = convex_native_net(spline)?.cpts();
+            let (first, last) = (cpts.first()?, cpts.last()?);
+            let at = sweep(first.x, first.y);
+            let polynomial_on_the_line = cpts.iter().all(|p| {
+                (p.w == crate::nurbs::math::NOW || p.w == 1.0)
+                    && sweep(p.x, p.y) == at
+                    && along(p.x, p.y).is_finite()
+            });
+            if !polynomial_on_the_line {
+                return None;
+            }
+            (at, along(last.x, last.y) - along(first.x, first.y))
+        }
+        _ => return None,
     };
-    let (point, vector) = (line.line_point(), line.line_vector());
-    let (const_dir, run_dir) = if swap_uv {
-        (vector.y, vector.x)
-    } else {
-        (vector.x, vector.y)
-    };
-    const_dir == 0.0
-        && run_dir != 0.0
-        && run_dir.is_finite()
-        && point.x.is_finite()
-        && point.y.is_finite()
+    (at.is_finite() && run != 0.0 && run.is_finite()).then_some(at)
 }
 
 /// The origin and across-seam direction of a cone's or cylinder's seam over `domain`,
@@ -4014,7 +4031,7 @@ fn constant_angle_uv_line(uv_seam: &Curve, swap_uv: bool) -> bool {
 /// ruling, a straight line along which the surface normal is constant, so the
 /// across-seam direction `n x t` is one vector for the whole seam. The relief is
 /// granted only on proof: the classified curve is a native line, or its UV curve is an
-/// exact constant-angle line on the analytic cone ([`constant_angle_uv_line`]).
+/// exact constant-angle line on the analytic cone ([`constant_sweep_parameter`]).
 /// Agreement at a few stations proves nothing between them, so it never grants the
 /// relief; the stations only derive the frame (a point, the line's direction and a
 /// normal perpendicular to it) of a seam already proven straight. The values are
@@ -4032,8 +4049,7 @@ fn ruling_frame(
     let SurfaceKind::Cone(cone) = surface.kind() else {
         return Ok(None);
     };
-    let swap_uv = cone.rev.swap_uv();
-    let const_angle = constant_angle_uv_line(uv_seam, swap_uv);
+    let const_angle = constant_sweep_parameter(uv_seam, cone.rev.swap_uv()).is_some();
     if !(matches!(seam.kind(), CurveKind::Line(_)) || const_angle) {
         return Ok(None);
     }
@@ -4118,6 +4134,10 @@ fn analytic_cone_meridian_frame(
     if !(finite_vec(r_o) && finite_vec(r_x) && finite_vec(r_y) && finite_vec(s_z)) {
         return Ok(None);
     }
+    let swap_uv = cone.rev.swap_uv();
+    let Some(sweep) = constant_sweep_parameter(uv_seam, swap_uv) else {
+        return Ok(None);
+    };
     let mut step_angles = [0.0_f64; 3];
     for (slot, t) in step_angles
         .iter_mut()
@@ -4126,9 +4146,14 @@ fn analytic_cone_meridian_frame(
         let Some(uv) = ignored(uv_seam.evaluate_point(k, t))? else {
             return Ok(None);
         };
-        let Some(step_uv) =
-            ignored(cone.convert_uv_from_nurbs_to_step(k, Point2::new(uv.x, uv.y)))?
-        else {
+        // (the sweep parameter is the line's own: a spline's evaluated point can round an
+        // ulp off the value all its control points share)
+        let uv = if swap_uv {
+            Point2::new(uv.x, sweep)
+        } else {
+            Point2::new(sweep, uv.y)
+        };
+        let Some(step_uv) = ignored(cone.convert_uv_from_nurbs_to_step(k, uv))? else {
             return Ok(None);
         };
         if !step_uv.x.is_finite() {
