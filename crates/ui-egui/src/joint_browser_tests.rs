@@ -450,6 +450,98 @@ fn the_menu_and_the_v_key_hide_and_show_picked_joints() {
     assert!(h.app.session.joint_visible(hinge) && h.app.session.joint_visible(glue));
 }
 
+/// #32824: even a design with no joints has a row for each named joint origin.
+#[test]
+fn joint_origin_browser_eyes_selection_delete_and_undo() {
+    use crate::dialogs_assembly::origin_drawn;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":10,"body_name":"Plate"})).unwrap();
+    h.app.run("joint.origin", json!({"face":[10,10,10]})).unwrap();
+    h.app.run("joint.origin", json!({"face":[10,10,0],"name":"Base"})).unwrap();
+    h.frames(3);
+    let name = "Joint Origin1";
+    assert!(origin_drawn(&h.app.session, name));
+    click(&mut h, "eye:Joint Origin1");
+    assert!(!origin_drawn(&h.app.session, name));
+    assert!(origin_drawn(&h.app.session, "Base"));
+    click(&mut h, "eye:Joints");
+    assert!(!origin_drawn(&h.app.session, "Base"));
+    click(&mut h, "eye:Joints");
+    assert!(origin_drawn(&h.app.session, "Base"));
+    assert!(!origin_drawn(&h.app.session, name), "the folder keeps each eye's state");
+
+    h.app.run("select.set", json!({"items":[{"type":"body","name":"Plate"}]})).unwrap();
+    click(&mut h, "row:Joint Origin1");
+    assert_eq!(h.app.session.selection, [solidcraft_engine::Sel::JointOrigin { name: name.into() }]);
+    h.step(&json!({"key":"V"})).unwrap();
+    assert!(origin_drawn(&h.app.session, name));
+    h.step(&json!({"key":"Delete"})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("row:Joint Origin1").is_none());
+    assert!(h.app.session.model.state().body("Plate").is_some(), "the body selected before the row was clicked is not deleted");
+    assert!(origin_drawn(&h.app.session, "Base"));
+    assert_eq!(h.app.session.doc.assembly.origins.len(), 1);
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("row:Joint Origin1").is_some());
+    assert!(origin_drawn(&h.app.session, name));
+}
+
+#[test]
+fn joint_origin_browser_menu_leaves_a_joint_of_the_same_name_alone() {
+    let mut h = harness();
+    let hinge = id(&h, "Hinge");
+    h.app.run("joint.origin", json!({"name":"Hinge","occurrence":"A:1","face":[10,10,10]})).unwrap();
+    let target = Target::JointOrigin { name: "Hinge".into() };
+    for action in ["browser.visibility", "ui.delete"] {
+        let items = context_menu::items(&h.app, &target);
+        let item = items.iter().find(|i| i.id == action).unwrap();
+        context_menu::run_item(&mut h.app, item, pos2(0.0, 0.0));
+        if action == "browser.visibility" {
+            assert!(!h.app.session.joint_origin_visible("Hinge"));
+        }
+        assert!(h.app.session.joint_visible(hinge));
+        assert_eq!(id(&h, "Hinge"), hinge);
+    }
+    assert!(h.app.session.doc.assembly.origins.is_empty());
+}
+
+/// The badges after each placement's name, by its label ("A:1" → ["pin"]), as drawn this frame.
+fn row_badges() -> std::collections::BTreeMap<String, Vec<String>> {
+    let mut out: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+    for (name, _) in solidcraft_ui_registry::rects("row_badge:") {
+        if let Some((badge, row)) = name.trim_start_matches("row_badge:").split_once(':') {
+            out.entry(row.to_string()).or_default().push(badge.to_string());
+        }
+    }
+    out
+}
+
+/// A placement that can still move shows the free badge where a grounded one shows its pin
+/// (#33827): the hinged part can turn, the glued one and the grounded one can't, and a part
+/// with no joint at all is free. Grounding the hinged part swaps its badge for the pin.
+#[test]
+fn a_placement_that_can_still_move_shows_the_free_badge() {
+    let mut h = harness();
+    let badges = |h: &mut Harness| {
+        h.frames(2);
+        let all = row_badges();
+        ["A:1", "B:1", "C:1", "D:1"].map(|row| all.get(row).cloned().unwrap_or_default())
+    };
+    let none: Vec<String> = Vec::new();
+    assert_eq!(badges(&mut h), [vec!["pin".to_string()], vec!["free".to_string()], none.clone(), none]);
+    assert_eq!(crate::joint_symbols::free_placements(&h.app.session).get(&occurrence(&h, "B:1")), Some(&1), "a hinge leaves one turn");
+
+    crate::test_support::grounded_boxes(&[("D", 90)], |id, p| h.app.run(id, p).unwrap());
+    assert_eq!(badges(&mut h)[3], ["free"], "a placement with no joint is free");
+    assert_eq!(crate::joint_symbols::free_placements(&h.app.session).get(&occurrence(&h, "D:1")), Some(&6));
+
+    h.app.run("occurrence.ground", json!({"occurrence": "B:1", "grounded": true})).unwrap();
+    assert_eq!(badges(&mut h)[1], ["pin"], "grounding the hinged part swaps its badge for the pin");
+}
+
 /// Each placement has a Joints folder listing the joints that attach it, beside the placement
 /// each joins it to (#9130). Its rows are the root folder's joints: a click picks, the eye
 /// hides, a double-click edits and the menu acts on the same joint.
@@ -534,8 +626,9 @@ fn each_placement_lists_the_joints_that_attach_it() {
 }
 
 /// A subassembly lists the joints between its own parts in a Joints row of its own, and the
-/// design's Joints row lists only the design's: a joint from the design to a part inside the
-/// subassembly is the design's, and the part lists each in a folder named after its assembly.
+/// design's Joints row lists only the design's. Each placement lists the joints of the assembly
+/// it is placed in, one level up: a joint from the design to a part inside the subassembly is the
+/// design's and attaches the subassembly's placement, not the part; the part lists S's joint.
 #[test]
 fn a_subassembly_lists_its_own_joints_apart_from_the_designs() {
     let mut h = harness();
@@ -566,11 +659,14 @@ fn a_subassembly_lists_its_own_joints_apart_from_the_designs() {
         assert!(crate::dialogs_assembly::design_owns_joint(&doc, id(&h, joint)), "{joint} is the design's");
     }
     assert!(!crate::dialogs_assembly::design_owns_joint(&doc, id(&h, "Slide")), "Slide is S's");
-    let owned: Vec<String> = crate::dialogs_assembly::owned_joints(&doc, &[s_occurrence], s_component).into_iter().map(|j| j.name).collect();
-    assert_eq!(owned, ["Slide"]);
-    let at_p: Vec<String> = crate::dialogs_assembly::placement_joints(&doc, &[s_occurrence, p]).iter().map(|j| j.name.clone()).collect();
-    assert_eq!(at_p, ["Slide", "Bolt"], "P's folders list the joints that attach it, from S and from the design");
-    // One folder for each: "Joints in S" and "Joints in" the open design.
+    let named = |list: Vec<crate::dialogs_assembly::PlacementJoint>| list.into_iter().map(|j| (j.name, j.other)).collect::<Vec<_>>();
+    let pair = |name: &str, other: &str| (name.to_string(), other.to_string());
+    // S's own row names both parts each joint joins.
+    assert_eq!(named(crate::dialogs_assembly::owned_joints(&doc, &[s_occurrence], s_component)), [pair("Slide", "P:1 – Q:1")]);
+    // P lists S's joint, one level up; the design's Bolt attaches S, two levels up from P.
+    assert_eq!(named(crate::dialogs_assembly::placement_joints(&doc, &[s_occurrence, p]).to_vec()), [pair("Slide", "Q:1")]);
+    assert_eq!(named(crate::dialogs_assembly::placement_joints(&doc, &[s_occurrence]).to_vec()), [pair("Bolt", "C:1")]);
+    assert_eq!(crate::dialogs_assembly::joined_names(&doc, id(&h, "Bolt")), "C:1 – S:1", "the design's row names Bolt's placements");
     let labels: Vec<String> = crate::browser::drawn_rows().into_iter().map(|r| r.0).collect();
     let design = format!("Joints in {}", crate::documents::tab_name(&h.app, &h.app.session));
     assert!(labels.iter().any(|l| l == "Joints in S") && labels.contains(&design), "{labels:?}");
@@ -589,6 +685,67 @@ fn a_subassembly_lists_its_own_joints_apart_from_the_designs() {
     let order: Vec<String> = crate::browser::drawn_rows().into_iter().map(|r| r.0).collect();
     let slide = order.iter().position(|l| l == "Slide").unwrap();
     assert_eq!((order[slide - 1].as_str(), order[slide + 1].as_str()), ("Joints", "Origin"), "{order:?}");
+}
+
+/// An assembly in an assembly: each placement lists only the joints of the assembly it is placed
+/// in, one level up. XY, between X and Y inside A2 (inside A1), is A2's: X and Y list it. Bolt,
+/// from the design's C to X, is the design's: it attaches A1, and neither A2 nor X lists it.
+#[test]
+fn a_nested_subassembly_lists_joints_one_level_deep() {
+    let mut h = harness();
+    let mut run = |id: &str, p: serde_json::Value| h.app.run(id, p).unwrap();
+    run("component.activate", json!({"component": "root"}));
+    run("component.create", json!({"name": "A1"}));
+    let a2 = run("component.create", json!({"name": "A2"}));
+    let a2_component = a2["component"].as_u64().unwrap();
+    run("component.create", json!({"name": "X"}));
+    run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0]}));
+    run("component.activate", json!({"component": a2_component}));
+    run("component.create", json!({"name": "Y"}));
+    run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 10]}));
+    run("component.activate", json!({"component": "root"}));
+    run(
+        "joint.create",
+        json!({"type": "rigid", "name": "XY", "a": {"occurrence": "X:1", "face": [105, 5, 10]}, "b": {"occurrence": "Y:1", "face": [105, 5, 10]}}),
+    );
+    run(
+        "joint.create",
+        json!({"type": "rigid", "name": "Bolt", "a": {"occurrence": "C:1", "face": [70, 20, 5]}, "b": {"occurrence": "X:1", "face": [105, 5, 0]}}),
+    );
+    h.frames(3);
+
+    let doc = h.app.session.doc.clone();
+    let (a1, a2, x, y) = (occurrence(&h, "A1:1"), occurrence(&h, "A2:1"), occurrence(&h, "X:1"), occurrence(&h, "Y:1"));
+    let names =
+        |path: &[u64]| crate::dialogs_assembly::placement_joints(&doc, path).iter().map(|j| (j.name.clone(), j.other.clone())).collect::<Vec<_>>();
+    let pair = |name: &str, other: &str| (name.to_string(), other.to_string());
+    let owned: Vec<String> = crate::dialogs_assembly::owned_joints(&doc, &[a1, a2], a2_component).into_iter().map(|j| j.name).collect();
+    assert_eq!(owned, ["XY"], "A2 owns XY");
+    assert_eq!(names(&[a1]), [pair("Bolt", "C:1")], "the design's Bolt attaches A1, placed in the design");
+    assert!(names(&[a1, a2]).is_empty(), "A2 is placed in A1, which owns no joint");
+    assert_eq!(names(&[a1, a2, x]), [pair("XY", "Y:1")], "X lists A2's joint, not the design's Bolt");
+    assert_eq!(names(&[a1, a2, y]), [pair("XY", "X:1")]);
+    assert_eq!(crate::dialogs_assembly::joined_names(&doc, id(&h, "Bolt")), "C:1 – A1:1");
+    // The top Joints row lists the design's own joints (A2's own row starts closed).
+    let rows = |label: &str| crate::browser::drawn_rows().into_iter().filter(|r| r.0 == label).count();
+    assert_eq!((rows("Hinge"), rows("XY")), (1, 0));
+
+    // Editing A2 in place, or a part inside it, the top Joints row lists A2's joints instead.
+    for (component, path) in [("A2", vec![a1, a2]), ("X", vec![a1, a2, x])] {
+        h.app.run("component.activate", json!({"component": component, "occurrence": path.last(), "path": path})).unwrap();
+        h.frames(3);
+        assert_eq!((rows("Hinge"), rows("XY")), (0, 1), "editing {component} in place");
+    }
+    // A link to the design's Bolt (an assistant's answer) still shows its row while X is edited
+    // in place: in A1's "Joints in <design>" folder, as the top row lists A2's joints.
+    assert_eq!(rows("Bolt"), 0);
+    let bolt = id(&h, "Bolt");
+    crate::browser::reveal_joint(&mut h.app, bolt);
+    h.frames(3);
+    assert_eq!((rows("Bolt"), rows("XY")), (1, 1), "the link shows Bolt; the top row still lists A2's XY");
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.frames(3);
+    assert_eq!((rows("Hinge"), rows("XY")), (1, 0), "back in the design");
 }
 
 /// A joint lights the faces it was picked on (#27919): each side's face on its own placement's
@@ -1530,6 +1687,36 @@ fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     assert_eq!(h.app.session.undo.len(), steps + 1);
 }
 
+/// #24180 W18: each weld's row under Weld Symbols has its own eye. It hides that weld's symbol
+/// only, one undo step, and the row stays (faded) so the symbol comes back from it.
+#[test]
+fn a_weld_rows_eye_hides_only_its_own_symbol() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
+    let weld = |h: &mut Harness, at: [f64; 3]| {
+        h.app.run("weld.create", json!({"weld_type": "fillet", "size": {"a": "4"}, "picks": {"line": [{"point": at}]}})).unwrap()["id"]
+            .as_u64()
+            .unwrap()
+    };
+    let (first, second) = (weld(&mut h, [40.0, 0.0, 30.0]), weld(&mut h, [40.0, 40.0, 30.0]));
+    h.frames(3);
+    assert!(crate::model_weld_symbols::drawn_rect(first).is_some() && crate::model_weld_symbols::drawn_rect(second).is_some());
+    let steps = h.app.session.undo.len();
+    click(&mut h, "eye:W2");
+    h.frames(2);
+    assert!(h.app.session.visibility.hidden_weld_symbols.contains(&second), "W2's own symbol is hidden");
+    assert!(crate::model_weld_symbols::drawn_rect(second).is_none(), "W2's symbol is not drawn");
+    assert!(crate::model_weld_symbols::drawn_rect(first).is_some(), "W1's still is");
+    assert!(crate::model_weld_symbols::shown(&h.app), "the group stays shown");
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+    assert!(crate::scenario::handle_at("row:W2").is_some(), "its row stays, to bring it back");
+    click(&mut h, "eye:W2");
+    h.frames(2);
+    assert!(crate::model_weld_symbols::drawn_rect(second).is_some(), "the row's eye shows it again");
+}
+
 /// `n` plates standing on a base `pitch` mm apart, a fillet weld on each (`holes`: the base is also
 /// drilled in the gaps): the weld ids, in the plates' order.
 fn plated_base(h: &mut Harness, n: usize, pitch: f64, holes: bool) -> Vec<u64> {
@@ -1782,6 +1969,46 @@ fn a_plane_dimension_fades_edge_on_and_its_text_drags_on_its_plane() {
     h.settle();
     h.frames(3);
     assert!(crate::dim_view::model_drawn().iter().all(|d| d.0 != plane), "{:?}", crate::dim_view::model_drawn());
+}
+
+/// The arrow keys reach joints (#27402 follow-up): a joint's row is an item, so Down and Up pick
+/// the joints in turn, Up from the first stops on the Joints folder without changing the pick,
+/// and a key back onto the joint picked alone keeps it picked, where a second plain click would
+/// unpick it. Left goes out to the folder and closes it; Enter on a joint edits it.
+#[test]
+fn the_arrow_keys_pick_joints_and_stop_on_their_folder() {
+    let mut h = harness();
+    let (hinge, glue) = (id(&h, "Hinge"), id(&h, "Glue"));
+    let key = |h: &mut Harness, key: &str| {
+        h.step(&json!({"key": key})).unwrap();
+        h.frames(2);
+    };
+    click(&mut h, "row:Hinge");
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    // A motion link picked as well is let go: the joint a key moves onto is the pick alone.
+    h.app.tree.picked_links = vec![0];
+    key(&mut h, "ArrowDown");
+    assert_eq!(h.app.tree.picked_joints, [glue], "Down picks the next joint");
+    assert!(h.app.tree.picked_links.is_empty(), "alone: the link is let go");
+    key(&mut h, "ArrowUp");
+    assert_eq!(h.app.tree.picked_joints, [hinge]);
+    key(&mut h, "ArrowUp");
+    assert_eq!(h.app.tree.picked_joints, [hinge], "on the Joints folder the pick stays");
+    key(&mut h, "ArrowDown");
+    assert_eq!(h.app.tree.picked_joints, [hinge], "back onto the joint picked alone: still picked");
+    key(&mut h, "ArrowLeft");
+    assert_eq!(h.app.tree.picked_joints, [hinge], "out to the folder");
+    key(&mut h, "ArrowLeft");
+    assert!(crate::scenario::handle_at("row:Hinge").is_none(), "Left again closes the folder");
+    key(&mut h, "ArrowRight");
+    key(&mut h, "ArrowRight");
+    assert_eq!(h.app.tree.picked_joints, [hinge], "Right opens it and goes in to Hinge");
+    key(&mut h, "Enter");
+    let editing = match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f))) => f.editing,
+        _ => None,
+    };
+    assert_eq!(editing, Some(hinge), "Enter edits the joint, as a double click does");
 }
 
 /// A joint picked in the browser is no part of the view's selection, yet Delete takes it: the

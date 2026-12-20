@@ -760,19 +760,7 @@ impl Extent3d {
     /// the farthest of its eight corners, which on each axis is the bound farther from `p`.
     #[must_use]
     pub fn max_distance_to_point(&self, p: Point3) -> f64 {
-        let far = |lo: f64, hi: f64, x: f64| {
-            if (x - lo).abs() >= (hi - x).abs() {
-                x - lo
-            } else {
-                hi - x
-            }
-        };
-        Vec3::new(
-            far(self.min.x, self.max.x, p.x),
-            far(self.min.y, self.max.y, p.y),
-            far(self.min.z, self.max.z, p.z),
-        )
-        .length()
+        cad_geom::vector::box_far_distance(self.min.to_array(), self.max.to_array(), p.to_array())
     }
 
     /// (not upstream) How far the box reaches from `origin` along `direction`, `[low, high]`:
