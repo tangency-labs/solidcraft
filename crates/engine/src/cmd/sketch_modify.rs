@@ -5789,6 +5789,28 @@ fn offset_ladder(
     Ok((sides, sources))
 }
 
+fn unknown_curve_error(doc: &solidcraft_doc::Document, cmd: &str, id: &str) -> crate::EngineError {
+    let mut others: Vec<&str> = doc
+        .features
+        .iter()
+        .filter_map(|f| match &f.kind {
+            solidcraft_doc::FeatureKind::Sketch { sketch, .. } if sketch.curve_index(id).is_some() => Some(f.name.as_str()),
+            _ => None,
+        })
+        .collect();
+    others.truncate(3);
+    match others.as_slice() {
+        [] => bad(cmd, format!("unknown curve `{id}`")),
+        [one] => {
+            bad(cmd, format!("unknown curve `{id}` in the sketch being edited (belongs to `{one}`; edit that sketch or project the curve first)"))
+        }
+        many => {
+            let names = many.iter().map(|name| format!("`{name}`")).collect::<Vec<_>>().join(", ");
+            bad(cmd, format!("unknown curve `{id}` in the sketch being edited (found in {names}; edit that sketch or project the curve first)"))
+        }
+    }
+}
+
 fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.offset";
     let ids = string_list(cmd, p, "curves")?;
@@ -5836,6 +5858,11 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     let ((sides, param, param2), info) = edit(s, p, cmd, true, |sk, doc| {
         super::sketch_group::refuse_members(sk, &ids, cmd)?;
         sk.refresh_offsets()?;
+        for id in &ids {
+            if sk.curve_index(id).is_none() {
+                return Err(unknown_curve_error(doc, cmd, id));
+            }
+        }
         let rep = solve_current(sk, doc)?;
         if !rep.keeps_orientation() {
             return Err(bad(cmd, rep.failure(|_| "solve existing constraints before offsetting".into())));

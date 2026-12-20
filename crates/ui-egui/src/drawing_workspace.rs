@@ -577,6 +577,17 @@ pub fn close_panel(app: &mut SolveApp) -> bool {
     open
 }
 
+/// Finish, from a placing tool's card or a right-click on the sheet (D08): the tool in hand keeps
+/// what it made and is put away. Center Line with a line or circle started keeps it and stays in
+/// hand for the next one ([`centre_line::finish_set`]). Only Cancel (Escape, the card's close
+/// button) drops picks. Whether a panel closed.
+pub(crate) fn finish_tool(app: &mut SolveApp) -> bool {
+    if placing_centre_line(app) && centre_line::finish_set(app) {
+        return false;
+    }
+    close_panel(app)
+}
+
 /// Esc with the panel open: a tool's or a double-click's panel closes (true), and the selection
 /// stays for the next Esc. The panel that shows the selected object's options is not a step of its
 /// own: Esc clears the selection, as in a sketch, and the panel goes with it. With no panel open,
@@ -657,6 +668,19 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         if let Err(error) = app.run("select.all", serde_json::json!({"sheet": sheet})) {
             app.set_status(error, true);
         }
+        return true;
+    }
+    // Revision Table puts the drawing's revision table on the sheet shown.
+    if id == "drawing.revision_table" && active(app) && app.session.open_drawing.is_some() {
+        let sheet = active_sheet(app).map(solidcraft_engine::doc::ids::encode);
+        if let Err(error) = app.run(id, serde_json::json!({"sheet": sheet})) {
+            app.set_status(error, true);
+        }
+        return true;
+    }
+    // Add Drawing Revision asks for the row's texts first.
+    if id == "drawing.revision" && active(app) && app.session.open_drawing.is_some() {
+        crate::revision_dialog::open(app);
         return true;
     }
     // Print works on the open drawing from any workspace: its key pressed in Design, with a drawing
