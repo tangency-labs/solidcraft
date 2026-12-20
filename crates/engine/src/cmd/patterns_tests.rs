@@ -11650,6 +11650,56 @@ fn a_pattern_of_two_placements_of_one_part_is_one_feature_copying_each() {
     assert_eq!(pattern_copies(&s.doc, feature), copies[2..]);
 }
 
+/// #34451: a pattern of components naming one part twice and picking no placement (`components:
+/// ["Part", "Part"]` from a script) copies both listings from the part's first placement, as
+/// 0.68.0 did and saved it (no `seeds`): its copies stay through a quantity change and through
+/// saving and opening again, and a design 0.68.0 saved so opens with all of them. Before, the
+/// second listing copied no placement, so reconciling removed its copies and its listing.
+#[test]
+fn a_pattern_naming_a_part_twice_with_no_placement_picked_keeps_both_listings_copies() {
+    let listed = |s: &Session, feature: u64| match s.doc.feature(feature).map(|f| &f.kind) {
+        Some(solidcraft_doc::FeatureKind::Pattern { components, occurrences, .. }) => (components.clone(), occurrences.len()),
+        _ => (Vec::new(), 0),
+    };
+    let mut s = Session::default();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}))["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let r = run(
+        &mut s,
+        "solid.pattern.rectangular",
+        json!({"components": ["Part", "Part"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 20, "name": "Row"}),
+    );
+    let feature = r["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {r}"));
+    assert!(pattern_seeds_of(&s.doc, feature).is_empty());
+    assert_eq!(listed(&s, feature), (vec![part, part], 4), "{r}");
+    run(&mut s, "timeline.edit", json!({"feature": feature, "set": {"pattern.count1": 4}}));
+    assert_eq!(listed(&s, feature), (vec![part, part], 6), "a quantity change keeps both listings");
+    let s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).expect("saved design"));
+    assert_eq!(listed(&s, feature), (vec![part, part], 6), "saved and opened again");
+
+    // The same pattern as 0.68.0 saved it: two listings of part 1, no seeds, a block of two
+    // copies for each.
+    let identity = "[[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[0.0,0.0,0.0,1.0]]";
+    let placed = |id: u64, n: u64, y: u64| {
+        format!(
+            r#"{{"component":1,"grounded":false,"id":{id},"name":"Part:{n}","parent":0,"transform":[[1.0,0.0,0.0,0.0],[0.0,1.0,0.0,0.0],[0.0,0.0,1.0,0.0],[0.0,{y}.0,0.0,1.0]]}}"#
+        )
+    };
+    let saved = format!(
+        r#"{{"components":[{{"id":1,"identification_color_index":0,"name":"Part","parent":0}}],"features":[{{"body_names":["Body1"],"component":1,"corner":[0.0,0.0,0.0],"height":"4","id":3,"length":"4","name":"Box1","operation":"new_body","param_names":["d1","d2","d3"],"suppressed":false,"type":"box","width":"4"}},{{"blend_copies_together":true,"components":[1,1],"features":[],"id":4,"name":"RectangularPattern1","occurrences":[5,6,7,8],"param_names":["d4","d5"],"pattern":{{"count1":"3","dir1":[0.0,1.0,0.0],"spacing1":"20","type":"rectangular"}},"suppressed":false,"type":"pattern"}}],"format":"solidcraft/97","name":"main","next_component_color_index":1,"next_id":9,"occurrences":[{{"component":1,"grounded":false,"id":2,"name":"Part:1","parent":0,"transform":{identity}}},{},{},{},{}],"params":[],"reserved_body_names":["Body1"],"units":"mm"}}"#,
+        placed(5, 2, 20),
+        placed(6, 3, 40),
+        placed(7, 4, 20),
+        placed(8, 5, 40),
+    );
+    let mut s = Session::new(solidcraft_doc::Document::from_json(&saved).expect("a design 0.68.0 saved"));
+    assert_eq!(listed(&s, 4), (vec![1, 1], 4), "opened");
+    assert_eq!(pattern_copies(&s.doc, 4), [5, 6, 7, 8]);
+    run(&mut s, "timeline.edit", json!({"feature": 4, "set": {"pattern.count1": 4}}));
+    assert_eq!(listed(&s, 4), (vec![1, 1], 6), "a quantity change keeps both listings");
+}
+
 /// A pattern of a pattern that copies a later placement (a chained pattern, with no seeds of its
 /// own) follows that placement in the joint solve too: with the first placement grounded and the
 /// second on the slider, the chained copies have the second's one degree of freedom and move with
