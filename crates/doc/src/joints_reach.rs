@@ -12,9 +12,9 @@ use cad_values::Vec3;
 use solidcraft_sketch::linalg;
 
 use super::{
-    Assembly, Held, JointKind, MAX_CLOSING, MAX_LOOP_VALUES, MAX_LOOP_WORK, MAX_LOOPS, Sloped, Solution, Tree, Values, apply_links, bounded_step,
-    build, close_within_by, jacobian, joint_values, largest, limit_bounds, link_chains, loop_groups, loop_scale, loose_gap, sloped_jacobian,
-    sloped_values, unknowns,
+    Assembly, Held, JointKind, MAX_CLOSING, MAX_LOOP_VALUES, MAX_LOOP_WORK, MAX_LOOPS, SharedLayout, Sloped, Solution, Tree, Values, apply_links,
+    bounded_step, build, close_within_by, jacobian, joint_values, largest, limit_bounds, link_chains, loop_groups, loop_scale, loose_gap,
+    sloped_jacobian, sloped_values, unknowns,
 };
 use crate::{Document, ModelState, apply_point, apply_vector, mat_mul};
 
@@ -136,7 +136,13 @@ impl Default for FrameCarry {
 /// through the start of their link chain; the other values of the loops they are in follow. An
 /// error says why nothing can move.
 pub fn reach(doc: &Document, st: &ModelState, r: &Reach) -> Result<Reached, String> {
-    reach_with(doc, st, r, None)
+    reach_with(doc, st, r, None, None)
+}
+
+/// [`reach`] on the joint graph `layout` laid out for this step, where it serves the design
+/// ([`SharedLayout`]): the same reach, the graph laid out once for the step's solves and reaches.
+pub fn reach_on(doc: &Document, st: &ModelState, r: &Reach, layout: &mut SharedLayout) -> Result<Reached, String> {
+    reach_with(doc, st, r, None, Some(layout))
 }
 
 /// [`reach`] for one frame of a drag: as near as a frame's [`FRAME`] effort gets, without working
@@ -144,13 +150,27 @@ pub fn reach(doc: &Document, st: &ModelState, r: &Reach) -> Result<Reached, Stri
 /// slider's line misses on every frame, and a frame only shows where the part got to. `carry` is
 /// the drag's, from frame to frame (a new drag starts with its default).
 pub fn reach_frame(doc: &Document, st: &ModelState, r: &Reach, carry: &mut FrameCarry) -> Result<Reached, String> {
-    reach_with(doc, st, r, Some(carry))
+    reach_with(doc, st, r, Some(carry), None)
+}
+
+/// [`reach_frame`] on the joint graph `layout` laid out for this step, as [`reach_on`].
+pub fn reach_frame_on(doc: &Document, st: &ModelState, r: &Reach, carry: &mut FrameCarry, layout: &mut SharedLayout) -> Result<Reached, String> {
+    reach_with(doc, st, r, Some(carry), Some(layout))
 }
 
 /// [`reach`] (no `frame`: the nearest pose there is, with what stopped it short) or
-/// [`reach_frame`] (a frame's effort from what the drag carries, nothing explained).
-fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut FrameCarry>) -> Result<Reached, String> {
+/// [`reach_frame`] (a frame's effort from what the drag carries, nothing explained); laid out by
+/// `layout` where it is given and serves the design.
+fn reach_with(
+    doc: &Document,
+    st: &ModelState,
+    r: &Reach,
+    frame: Option<&mut FrameCarry>,
+    layout: Option<&mut SharedLayout>,
+) -> Result<Reached, String> {
     let active = doc.active_assembly();
+    // A layout is kept for the design's own assembly only.
+    let layout = layout.filter(|_| matches!(active, std::borrow::Cow::Borrowed(_)));
     let doc = &*active;
     let explain = frame.is_none();
     // In a design with linked subassemblies the joints as the solver takes them, and what it
@@ -175,7 +195,11 @@ fn reach_with(doc: &Document, st: &ModelState, r: &Reach, frame: Option<&mut Fra
     let collapsed = super::rigid_pairs::collapse(doc, asm, st, &Held::new(), &held_contents);
     let asm = collapsed.as_ref().map_or(asm, |c| &c.assembly);
     let vals = joint_values(asm);
-    let built = build(doc, asm, st, &held_contents, &vals, &mut Solution::default(), start);
+    let built = match layout {
+        // `asm` is the design's own assembly where nothing was expanded or collapsed.
+        Some(layout) if expanded.is_none() && collapsed.is_none() => layout.built(doc, st, &held_contents, &vals, &mut Solution::default()),
+        _ => build(doc, asm, st, &held_contents, &vals, &mut Solution::default(), start),
+    };
     let tree = &built.tree;
     if tree.fixed.contains_key(&r.occurrence) {
         return Err("it is fixed in place (grounded, or the part its joints are placed from)".into());
