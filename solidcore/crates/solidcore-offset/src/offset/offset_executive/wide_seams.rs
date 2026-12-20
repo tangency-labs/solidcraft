@@ -97,6 +97,12 @@ pub(super) fn mate_wide_seams(
         // (#34749 review)
         let margin = REACH * tolerance;
         kernel.check_cancelled("offset::offset_executive::wide_seams")?;
+        // the rollback restores the B-rep only: the notification stores are kept beside it and
+        // put back with it, so a seam left as it was leaves no record of the edit (#34749 review)
+        let stores = (
+            notifications.records.clone(),
+            notifications.attributes.clone(),
+        );
         let mated = b.with_rollback(
             |b| {
                 mate_seam(
@@ -111,6 +117,9 @@ pub(super) fn mate_wide_seams(
             },
             |kept| matches!(kept, Ok(Some(_))),
         );
+        if !matches!(mated, Ok(Some(_))) {
+            (*notifications.records, *notifications.attributes) = stores;
+        }
         // a seam this pass cannot mate keeps the stitch's result, which is what `main` gives: a
         // refusal of the geometry leaves the seam as it was, so the optional repair never fails
         // the offset; a stop and a kernel defect are passed on (#34749 review)
@@ -133,10 +142,19 @@ pub(super) fn mate_wide_seams(
     }
     for v in ends {
         kernel.check_cancelled("offset::offset_executive::wide_seams")?;
+        // as for a seam: a vertex left where it was leaves no record of the move, on any path,
+        // an error of the gap measure included (#34749 review)
+        let stores = (
+            notifications.records.clone(),
+            notifications.attributes.clone(),
+        );
         let moved = b.with_rollback(
             |b| recentre_vertex(kernel, b, v, limit, notifications),
             |kept| matches!(kept, Ok(true)),
         );
+        if !matches!(moved, Ok(true)) {
+            (*notifications.records, *notifications.attributes) = stores;
+        }
         if let Err(e) = moved {
             if e.is_cancelled() || e.is_defect() {
                 return Err(e);
@@ -275,10 +293,12 @@ fn mate_seam(
             continue;
         }
         eu::delete_uv_trim_curve(b, u)?;
-        if eu3::get_or_create_uv_trim_curve(k, b, u, false, false, true)?
-            .status
-            .is_err()
-        {
+        // a fit the geometry refuses leaves the seam as it was; a stop and a kernel defect are
+        // passed on, as from the first fit above (#34749 review)
+        if let Err(e) = eu3::get_or_create_uv_trim_curve(k, b, u, false, false, true)?.status {
+            if e.is_cancelled() || e.is_defect() {
+                return Err(e);
+            }
             return Ok(None);
         }
         let now = edge::tolerance(b, e)?;
@@ -392,7 +412,6 @@ fn recentre_vertex(
     limit: f64,
     notifications: &mut OffsetNotifications<'_>,
 ) -> Result<bool> {
-    let at = b.vertex(v)?.point;
     let mut lo: Option<Point3> = None;
     let mut hi: Option<Point3> = None;
     let mut edge_tol = b.tolerance();
@@ -452,9 +471,6 @@ fn recentre_vertex(
     // (#34749 review)
     let tolerance = (VERTEX_COVER * gap).max(edge_tol);
     if !(gap.is_finite() && tolerance < limit) {
-        // (#34749 review) the caller's rollback restores the B-rep only: the notification
-        // stores are given the vertex's own point back here, so they hold what the body keeps
-        place(b, at)?;
         return Ok(false);
     }
     vertex::set_tolerance(b, v, tolerance, false, false)?;

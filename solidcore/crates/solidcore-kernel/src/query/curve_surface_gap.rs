@@ -795,23 +795,8 @@ impl<'d> NetSurface<'d> {
     fn onto_knot_lines(&self, [w0, w1]: [Point2; 2]) -> [Point2; 2] {
         let n = &self.net;
         let (du, dv) = self.domain();
-        // a coordinate is moved only where both ends lie within a billionth of the range of one
-        // knot and do not lie on one side of it: there the piece's box would cross the line by
-        // rounding alone; a piece on one side keeps its feet, so its bound is not loosened
-        // (#34749 review)
-        let snap = |a: f64, z: f64, knots: &[f64], d: Ivl| {
-            let near = 1e-9 * (d.hi - d.lo);
-            let (lo, hi) = if a <= z { (a, z) } else { (z, a) };
-            knots
-                .iter()
-                .copied()
-                .find(|&k| {
-                    lo <= k && k <= hi && k - lo <= near && hi - k <= near && d.lo <= k && k <= d.hi
-                })
-                .map_or((a, z), |k| (k, k))
-        };
-        let (u0, u1) = snap(w0.x, w1.x, &n.u, du);
-        let (v0, v1) = snap(w0.y, w1.y, &n.v, dv);
+        let (u0, u1) = snap_onto_knot(w0.x, w1.x, &n.u, du);
+        let (v0, v1) = snap_onto_knot(w0.y, w1.y, &n.v, dv);
         [Point2::new(u0, v0), Point2::new(u1, v1)]
     }
 
@@ -6430,6 +6415,36 @@ fn along(t: Ivl, [lo, hi]: [f64; 2], [w0, w1]: [f64; 2]) -> Ivl {
 /// [`along`]'s slope, enclosed.
 fn slope([lo, hi]: [f64; 2], [w0, w1]: [f64; 2]) -> Ivl {
     (Ivl::from(w1) - Ivl::from(w0)) / (Ivl::from(hi) - Ivl::from(lo))
+}
+
+/// [`NetSurface::onto_knot_lines`] in one coordinate: ends `a` and `z` are taken onto a knot
+/// `k` of the domain `d` only where both lie within a billionth of `d`'s range of it and not on
+/// one side of it: there the piece's box would cross the line by rounding alone. A piece on one
+/// side keeps its feet, so its bound is not loosened (#34749 review). So does a piece with
+/// another knot that near: knots that close bound a whole knot span, whose ends can lie far
+/// apart in space, so moving both ends onto one of them would measure the wrong points
+/// (#34749 review).
+fn snap_onto_knot(a: f64, z: f64, knots: &[f64], d: Ivl) -> (f64, f64) {
+    let near = 1e-9 * (d.hi - d.lo);
+    let (lo, hi) = if a <= z { (a, z) } else { (z, a) };
+    let mut close = knots
+        .iter()
+        .copied()
+        .filter(|&k| lo - near <= k && k <= hi + near);
+    match close.next() {
+        Some(k)
+            if lo <= k
+                && k <= hi
+                && k - lo <= near
+                && hi - k <= near
+                && d.lo <= k
+                && k <= d.hi
+                && close.all(|j| j == k) =>
+        {
+            (k, k)
+        }
+        _ => (a, z),
+    }
 }
 
 /// `x` cut to `[a, b]` (both ends of `x` past it become its ends): the map's exact values lie
@@ -14416,6 +14431,26 @@ mod tests {
         ];
         assert_eq!(net.onto_knot_lines(side), side);
         assert_eq!(net.onto_knot_lines(ends), [Point2::new(1.0, 1.0); 2]);
+    }
+
+    /// The knot snap moves a piece's ends onto a knot line only when that line is the one knot
+    /// near them (#34749 review): with knots `2^-32` apart around `1/2`, ends `2^-33` either side
+    /// of it bound two whole knot spans, which can lie a unit apart in space, so they keep their
+    /// feet; the same ends beside one lone knot are taken onto it, and a repeated knot counts
+    /// once. Without the check, the first pair was moved onto `1/2`.
+    #[test]
+    fn the_knot_snap_needs_one_knot_near_the_ends() {
+        let d = Ivl::new(0.0, 1.0);
+        let e = 1.0 / 4_294_967_296.0;
+        let h = e / 2.0;
+        let crowded = [0.0, 0.5 - e, 0.5, 0.5 + e, 1.0];
+        assert_eq!(
+            snap_onto_knot(0.5 - h, 0.5 + h, &crowded, d),
+            (0.5 - h, 0.5 + h)
+        );
+        let lone = [0.0, 0.0, 0.5, 0.5, 1.0, 1.0];
+        assert_eq!(snap_onto_knot(0.5 - h, 0.5 + h, &lone, d), (0.5, 0.5));
+        assert_eq!(snap_onto_knot(0.5 + h, 0.5 - h, &lone, d), (0.5, 0.5));
     }
 
     /// The bound is to the image `S(W)` itself, not only to the surface's closure (#18219
