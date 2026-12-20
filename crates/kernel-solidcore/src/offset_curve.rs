@@ -248,11 +248,12 @@ pub fn offset_on_face_to(
             }
             let mut out = Vec::new();
             for (curve, range) in curves {
-                check_on_faces(&ons, curve, *range)?;
+                check_on_faces(&ons, curve, *range, tolerance)?;
                 // each part on the face it lies on (the picked face first): a curve that runs on
                 // across a smooth edge (an offset curve's own wire) is offset from each face
                 for (i, f) in region.faces.iter().copied().enumerate() {
-                    let first = |p: Vec3| ons.get(i).is_some_and(|o| o.inside(p)) && !ons.iter().take(i).any(|o| o.inside(p));
+                    let first =
+                        |p: Vec3| ons.get(i).is_some_and(|o| o.inside_near(p, tolerance)) && !ons.iter().take(i).any(|o| o.inside_near(p, tolerance));
                     let (runs, _) = cut(&first, curve, *range)?;
                     for run in runs {
                         let side = if f == face {
@@ -557,8 +558,9 @@ impl OnFace<'_> {
     }
 }
 
-/// Refused unless the curve lies on one of the faces (`ons`) at every sample.
-fn check_on_faces(ons: &[OnFace<'_>], curve: &brep::Curve, [a, b]: [f64; 2]) -> Result<()> {
+/// Refused unless the curve lies on one of the faces (`ons`) at every sample, off its surface by
+/// up to `tolerance` too (a fitted curve, an offset curve's own, lies within its tolerance of it).
+fn check_on_faces(ons: &[OnFace<'_>], curve: &brep::Curve, [a, b]: [f64; 2], tolerance: f64) -> Result<()> {
     let c = ExactCurve::read(curve).map_err(|e| KernelError::Invalid(format!("offset curve: {e}")))?;
     if !(a.is_finite() && b.is_finite() && b > a) {
         return Err(KernelError::Invalid("offset curve: the curve's interval is empty".into()));
@@ -567,7 +569,7 @@ fn check_on_faces(ons: &[OnFace<'_>], curve: &brep::Curve, [a, b]: [f64; 2]) -> 
         let p = c
             .point(a + (b - a) * k as f64 / SAMPLES as f64)
             .ok_or_else(|| KernelError::Failed("offset curve: the curve does not evaluate".into()))?;
-        if !ons.iter().any(|o| o.inside(p)) {
+        if !ons.iter().any(|o| o.inside_near(p, tolerance)) {
             return Err(KernelError::Invalid(format!("offset curve: the curve is not on the face (at {:.4}, {:.4}, {:.4})", p.x, p.y, p.z)));
         }
     }
