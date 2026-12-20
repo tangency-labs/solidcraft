@@ -206,7 +206,7 @@ feature IDs stay in `sourceIds` for reference. The pattern uses the rebuilt hole
 its seed. SolidCraft assigns fresh IDs, file names and bookkeeping such as reserved
 body names. A box with `keepCorner` keeps its lower corner fixed during timeline edits.
 
-This first exporter accepts millimetre designs (formats 95 and 96) with three root
+This first exporter accepts millimetre designs (formats 95 through 97) with three root
 features in order. It needs a single new box, a simple hole drilled along −Z from
 the top, and a rectangular pattern of that hole along X, Y or both.
 Dimensions may be decimal literals or direct references to numeric user parameters

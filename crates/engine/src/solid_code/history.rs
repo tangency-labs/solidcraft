@@ -86,6 +86,25 @@ fn without_visibility(mut value: Value) -> Value {
     value
 }
 
+// The native reader stamps the current format even for an unchanged model.
+// These are the only two fields we can carry across a version boundary.
+fn copy_format(from: &Value, to: &mut Value) {
+    for key in ["format", "format_pending"] {
+        if let Some(value) = from.get(key) {
+            to[key] = value.clone();
+        } else if let Some(fields) = to.as_object_mut() {
+            fields.remove(key);
+        }
+    }
+}
+
+pub(super) fn original_format(text: &str, native: &mut Value) -> bool {
+    let Ok(source) = parse(text) else { return false };
+    let previous = without_visibility(source.document);
+    copy_format(&previous, native);
+    *native == previous
+}
+
 pub(super) fn matches(text: &str, native: &Value) -> Result<(), String> {
     if without_visibility(parse(text)?.document) != *native {
         return Err("History source and native design differ".into());
@@ -203,6 +222,14 @@ fn build(s: &mut Session, options: Apply) -> Result<(), String> {
     let canonical = serde_json::to_value(&next).map_err(|e| e.to_string())?;
     // A new declaration need not spell out generated dimension names or
     // bookkeeping. Compare every explicit field, including imported metadata.
+    // Accept the reader's current stamp. Any migration that changed a model
+    // field still fails the strict comparison below.
+    if input["format"] != canonical["format"] || input["format_pending"] != canonical["format_pending"] {
+        if crate::doc::format::says_newer(&raw) {
+            return Err("Use a version of SolidCraft that understands this History format".into());
+        }
+        copy_format(&canonical, &mut input);
+    }
     fill_generated(&mut input, &canonical);
     if let Some(path) = difference(&input, &canonical, "history") {
         return Err(format!("Unsupported or noncanonical value at {path}. No changes were applied."));
@@ -295,6 +322,40 @@ mod tests {
         run(&mut clean, "code.apply", json!({"source":annotated,"revision":changed["revision"]}));
         assert_eq!(model(&clean.doc).unwrap(), model_before);
         assert_eq!(clean.doc.features[1].edge_names, refs);
+    }
+
+    #[test]
+    fn old_history_requires_an_intact_pair_and_only_the_file_stamp_may_change() {
+        let mut s = blank();
+        run(&mut s, "code.enable", json!({}));
+        let current = model(&s.doc).unwrap();
+        let mut old = current.clone();
+        old["format"] = json!("solidcraft/96");
+        old["format_pending"] = json!(["canvas-height"]);
+        assert_ne!(old, current);
+        let text = format!("/* keep */\n{}", rewrite(source(&s.doc).unwrap(), &old).unwrap());
+        let data = metadata(&old, &text).unwrap();
+        s.doc_mut().container_generator = Some(data.clone());
+        let read = run(&mut s, "code.source", json!({}));
+        assert_eq!(read["source"], text);
+        let mut wrong = s.doc.as_ref().clone();
+        wrong.next_id += 1;
+        assert!(super::super::verified(&wrong).is_err());
+        s.doc_mut().container_generator.as_mut().unwrap()["sha256"] = json!("stale");
+        assert!(s.execute("code.source", &json!({})).is_err());
+        s.doc_mut().container_generator = Some(data);
+        let draft = text.replace("radius=\"4\"", "radius=\"3\"");
+        run(&mut s, "code.apply", json!({"source":draft,"revision":read["revision"]}));
+        let applied = run(&mut s, "code.source", json!({}));
+        let next = applied["source"].as_str().unwrap();
+        assert!(next.contains("/* keep */"));
+        assert_eq!(parse(next).unwrap().document["format"], current["format"]);
+        assert_eq!(parse(next).unwrap().document["features"][1]["radius"], "3");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(run(&mut s, "code.source", json!({})), read);
+        run(&mut s, "timeline.edit", json!({"feature":2,"set":{"radius":"2 mm"}}));
+        let next = run(&mut s, "code.source", json!({}));
+        assert!(next["source"].as_str().unwrap().contains("/* keep */"));
     }
 
     #[test]

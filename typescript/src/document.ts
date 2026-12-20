@@ -62,7 +62,7 @@ function single(value: unknown, expected: unknown): boolean {
 /** Read a plate history without evaluating expressions or producing code. */
 export function readPlate(input: unknown) {
   const doc = fields(input, "document", "format format_pending name units params features next_id next_component_color_index reserved_body_names");
-  check(doc.format === "solidcraft/95" || doc.format === "solidcraft/96", "expected a current SolidCraft document");
+  check(doc.format === "solidcraft/95" || doc.format === "solidcraft/96" || doc.format === "solidcraft/97", "expected a current SolidCraft document");
   check(doc.units === "mm", "only millimetre documents are supported");
   const schema = parameters(doc.params);
   check(Array.isArray(doc.features) && doc.features.length === 3, "expected a box, a hole and a rectangular pattern");

@@ -83,11 +83,16 @@ fn signature(model: &Value, text: &str) -> Result<String, String> {
 
 fn checked(doc: &Document) -> Result<(&str, Value), String> {
     let text = source(doc).ok_or(UNSUPPORTED)?;
-    let value = model(doc)?;
-    if doc.container_generator.as_ref().and_then(|g| g.get("sha256")).and_then(Value::as_str) != Some(signature(&value, text)?.as_str()) {
-        return Err("Code and native document differ. Reopen a verified pair or build a separate design.".into());
+    let mut value = model(doc)?;
+    let stored = doc.container_generator.as_ref().and_then(|g| g.get("sha256")).and_then(Value::as_str);
+    // An older file may have been restamped by the native loader. Verify the
+    // original pair exactly, keeping its revision until the first real edit.
+    if stored == Some(signature(&value, text)?.as_str())
+        || (is_history(text) && history::original_format(text, &mut value) && stored == Some(signature(&value, text)?.as_str()))
+    {
+        return Ok((text, value));
     }
-    Ok((text, value))
+    Err("Code and native document differ. Reopen a verified pair or build a separate design.".into())
 }
 
 pub fn verified(doc: &Document) -> Result<&str, String> {

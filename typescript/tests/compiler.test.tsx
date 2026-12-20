@@ -402,6 +402,8 @@ test("native TSX export checks seed identity, quotes labels and refuses lossy ch
   const row = { type: "pattern", id: 80, name: "Row", features: [42], pattern };
   const doc = { format: "solidcraft/95", name: "plate", units: "mm", params: [], features: [box, hole, row] };
   const source = documentToTsx(doc);
+  expect(documentToTsx({ ...doc, format: "solidcraft/97" })).toBe(source);
+  expect(() => documentToTsx({ ...doc, format: "solidcraft/999" })).toThrow("current SolidCraft document");
   expect(source).toContain('center at={[0, 0, 0]}');
   expect(source).toContain(`name={${JSON.stringify(hole.name)}}`);
   expect(source).toContain("depth={2}");
