@@ -1102,7 +1102,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             leave,
             sampled_ends,
             sampled_sections,
-            closed,
+            closed: closed_loft,
         } => {
             use kernel::Continuity::{G0, G1};
             let in_space = sections.iter().any(|s| section_in_space(st, s));
@@ -1110,7 +1110,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let planar = !in_space && sketch_only;
             // A closed loft (#34056) is solidcore's closed skin through planar sketch sections; it
             // has no ends, so no end condition.
-            if *closed {
+            if *closed_loft {
                 if !planar {
                     return Err(DocError::Invalid("not supported yet: a closed surface loft through 3D sketch curves or a body's edges".into()));
                 }
@@ -1272,7 +1272,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let fit = crate::eval::kernel_rail_fit(*rail_fit);
                 let shaped: Vec<super::loft_shape::ShapeSection> =
                     sketches.iter().zip(&secs).map(|(ss, (_, chain))| super::loft_shape::ShapeSection { ss, segs: chain.as_slice() }).collect();
-                let shape = kernel::LoftShape { closed: *closed, ..super::loft_shape::kernel_shape(connectors, leave, &shaped)? };
+                let shape = kernel::LoftShape { closed: *closed_loft, ..super::loft_shape::kernel_shape(connectors, leave, &shaped)? };
                 // The pieces of one drawn curve are one curve for the loft (#17014); with `faced`
                 // off, each wall along its skinned surface's normal, as designs saved before it.
                 kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?

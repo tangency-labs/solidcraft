@@ -6437,8 +6437,8 @@ fn ring_spline(n: usize, u: f64) -> ([f64; 2], [f64; 2]) {
 /// π R r² · 2 A`, `A` the area the curve `(a, b)` encloses (the exact torus, `A = π`, gives
 /// `2π² R r²`); `A` is a polynomial of degree 5 on each span, so three Gauss points a span
 /// integrate it exactly. The area is `∫∫ ρ √(z'² (a'² + b'²) + ρ'² (a' b − a b')²) dφ du`, by
-/// Gauss–Legendre on every span and on 64 pieces of the circle (smooth integrands: far below the
-/// tests' tolerance).
+/// Gauss–Legendre on 16 pieces of every span and on 64 pieces of the circle (smooth integrands:
+/// below 1e-9 relative, far under the tests' tolerance).
 fn ring_area_volume(n: usize, big_r: f64, r: f64) -> (f64, f64) {
     let gauss = |f: &mut dyn FnMut(f64, f64), lo: f64, hi: f64| {
         let g = [
@@ -6464,7 +6464,8 @@ fn ring_area_volume(n: usize, big_r: f64, r: f64) -> (f64, f64) {
     let volume = PI * big_r * r * r * 2.0 * enclosed;
     let pieces = 64;
     let mut area = 0.0;
-    for span in 0..n {
+    // (the square root is not a polynomial in u: 16 pieces a span)
+    for piece_u in 0..n * 16 {
         gauss(
             &mut |u, wu| {
                 let (p, d) = ring_spline(n, u);
@@ -6490,8 +6491,8 @@ fn ring_area_volume(n: usize, big_r: f64, r: f64) -> (f64, f64) {
                     );
                 }
             },
-            span as f64,
-            span as f64 + 1.0,
+            piece_u as f64 / 16.0,
+            (piece_u + 1) as f64 / 16.0,
         );
     }
     (area, volume)
@@ -6600,4 +6601,23 @@ fn closed_loft_refuses_two_sections_and_a_fold_at_the_close() {
         loft_with_ends(&folds, true, [LoftEnd::Closed; 2]),
         "faces back",
     );
+}
+
+/// #34056: a closed loft through sections with holes closes every loop: four rings of R5 round a
+/// hole of R2, round a ring of radius 50, make a hollow ring with no free edge whose volume is
+/// the outer skin's less the inner's. Both are [`ring_area_volume`]'s skins, each `π R r² · 2A`
+/// with the same `A = 61/20` (four sections), so the volume is `π · 50 · (25 − 4) · 2 · 61/20 =
+/// 6405π`.
+#[test]
+fn closed_loft_through_sections_with_holes_closes_every_loop() {
+    let sections: Vec<Vec<Curve>> = ring_sections(4, 50.0, 5.0)
+        .into_iter()
+        .zip(ring_sections(4, 50.0, 2.0))
+        .map(|(outer, inner)| outer.into_iter().chain(inner).collect())
+        .collect();
+    let ring = loft_with_ends(&sections, true, [LoftEnd::Closed; 2]).unwrap();
+    let want = 6405.0 * PI;
+    let v = ring.volume(1e-10).unwrap();
+    assert!(rel(v, want) < 1e-6, "{v} (want {want})");
+    assert!(solidcore_ops::stitch::open_edges(&ring).unwrap().is_empty());
 }

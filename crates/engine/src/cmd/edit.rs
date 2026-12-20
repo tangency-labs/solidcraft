@@ -4702,6 +4702,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("faced").or_insert_with(|| json!(faced));
     }
+    // A redefine that does not say `closed` keeps a closed loft closed (#34056).
+    let stored_closed = match &old.kind {
+        FeatureKind::Loft { closed, .. } if cid == "solid.loft" => *closed,
+        FeatureKind::SurfaceLoft { closed, .. } if cid == "surface.loft" => *closed,
+        _ => false,
+    };
+    if stored_closed && let Some(parameters) = params.as_object_mut() {
+        parameters.entry("closed").or_insert_with(|| json!(true));
+    }
     // A redefine that names no end continuity keeps the stored one (#20545): it does not depend on
     // the sections, so it carries over whatever they become.
     let stored_continuity = match &old.kind {

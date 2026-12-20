@@ -9641,8 +9641,8 @@ fn a_closed_loft_through_four_circles_is_a_ring() {
     let mut s = Session::default();
     closed_loft_ring(&mut s);
     let sections = json!([{"sketch": "C0"}, {"sketch": "C1"}, {"sketch": "C2"}, {"sketch": "C3"}]);
-    run(&mut s, "solid.loft", json!({"sections": sections, "closed": true, "body_name": "Ring"}));
-    run(&mut s, "surface.loft", json!({"sections": sections, "closed": true, "body_name": "Sheet"}));
+    run(&mut s, "solid.loft", json!({"sections": sections, "closed": true, "body_name": "Ring", "name": "RingLoft"}));
+    run(&mut s, "surface.loft", json!({"sections": sections, "closed": true, "body_name": "Sheet", "name": "SheetLoft"}));
     let want = 7625.0 * std::f64::consts::PI;
     let v = body_volume(&s, "Ring");
     assert!((v - want).abs() < 1e-6 * want, "{v} (want {want})");
@@ -9652,8 +9652,20 @@ fn a_closed_loft_through_four_circles_is_a_ring() {
     let area = |b: &solidcraft_doc::kernel::Body| solidcraft_kernel::measure(b).unwrap().area;
     assert!((area(&sheet.body) - area(&ring.body)).abs() < 1e-9 * area(&ring.body));
     // saved only when set: an open loft's feature has no `closed`
-    let saved = serde_json::to_value(&s.doc.find_feature("Loft").unwrap().kind).unwrap();
+    let saved = serde_json::to_value(&s.doc.find_feature("RingLoft").unwrap().kind).unwrap();
     assert_eq!(saved["closed"], json!(true), "{saved}");
+    // Edit Feature that does not say `closed` keeps the loft closed; `closed: false` opens it
+    for (cmd, feature) in [("solid.loft", "RingLoft"), ("surface.loft", "SheetLoft")] {
+        let p = json!({"feature": feature, "command": cmd, "params": {"sections": sections}});
+        run(&mut s, "timeline.redefine", p);
+        let kind = serde_json::to_value(&s.doc.find_feature(feature).unwrap().kind).unwrap();
+        assert_eq!(kind["closed"], json!(true), "{feature}: {kind}");
+    }
+    assert!((body_volume(&s, "Ring") - want).abs() < 1e-6 * want);
+    let p = json!({"feature": "RingLoft", "command": "solid.loft", "params": {"sections": sections, "closed": false}});
+    run(&mut s, "timeline.redefine", p);
+    let kind = serde_json::to_value(&s.doc.find_feature("RingLoft").unwrap().kind).unwrap();
+    assert!(kind.get("closed").is_none(), "{kind}");
 }
 
 /// #34056: what a closed loft refuses, each by name, and nothing is added: two sections (solidcore:

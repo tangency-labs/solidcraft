@@ -2775,7 +2775,7 @@ pub fn loft_sheet_leaving(
 }
 
 /// [`loft_sheet_leaving`] with how it leaves its first section and arrives at its last given
-/// as [`loft_with_ends`] takes them (at least one [`LoftEnd::Square`]): the sheet of
+/// as [`loft_with_ends`] takes them (at least one [`LoftEnd::Square`], or both closed): the sheet of
 /// [`loft_with_ends`]'s skin, uncapped, cubic across the sections (quartic for an end of
 /// order 3), with the sources [`loft_sheet`] gives. Every section must lie in a plane for a
 /// square end, as there.
@@ -2783,6 +2783,8 @@ pub fn loft_sheet_leaving(
 /// # Errors
 /// As [`loft_sheet`]; [`Error::Argument`] for no square end, a weight that is not a number above
 /// 0 or an order outside 1 to [`LOFT_END_MOST_ORDER`].
+/// With both ends [`LoftEnd::Closed`] the sheet closes back onto its first section;
+/// [`Error::Refused`] as [`loft_with_ends`] refuses a closed loft.
 pub fn loft_sheet_with_ends(
     sections: &[Vec<Curve>],
     ends: [LoftEnd; 2],
@@ -3211,6 +3213,9 @@ pub const LOFT_END_MOST_ORDER: usize = solidcore::sweep::skin_ends::SQUARE_MOST_
 /// number above 0 and an order outside 1 to [`LOFT_END_MOST_ORDER`]; the kernel's status
 /// (sections that are not closed planar loops, an end whose next section's centre lies in its
 /// plane); [`Error::Empty`], [`Error::NotSolid`].
+/// [`Error::Refused`] for a closed loft ([`LoftEnd::Closed`]) of fewer than three sections, with a
+/// closed end beside another end, whose last section faces back from its first, or whose
+/// interpolated weights are not all above 0.
 pub fn loft_with_ends(sections: &[Vec<Curve>], cap: bool, ends: [LoftEnd; 2]) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES {
         return Err(Error::Argument);

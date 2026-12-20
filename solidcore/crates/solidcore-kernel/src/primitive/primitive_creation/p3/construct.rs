@@ -96,7 +96,7 @@ use crate::sweep::skin_ends::{
     end_tangents_of, leave_regular, leaves_of, skinned_surface_leaving,
     skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
 };
-use crate::sweep::skin_closed::skinned_surface_closed;
+use crate::sweep::skin_closed::{skinned_surface_closed, CLOSED_SKIN_FEWEST_SECTIONS};
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
 
@@ -1021,6 +1021,14 @@ impl PrimitiveCreation {
         let closed = ends.contains(&SkinEnd::Closed);
         if closed && ends != [SkinEnd::Closed; 2] {
             return Err(SolidError::sweep(OP, SweepFailure::LoftClosedWithEnds));
+        }
+        // (said before any section is read: two sections close only onto themselves)
+        let sections = if faces.is_empty() { profiles.len() } else { faces.len() };
+        if closed && sections < CLOSED_SKIN_FEWEST_SECTIONS {
+            return Err(SolidError::sweep(
+                OP,
+                SweepFailure::LoftClosedSections { sections },
+            ));
         }
         let mut skin_curves = Vec::new();
         let mut layers = Vec::new();
