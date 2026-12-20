@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+#[cfg(not(unix))]
 use solidcraft_engine::io::safe_write::write_atomic;
 
 use super::acp::{PermissionOption, ToolStatus};
@@ -56,10 +57,7 @@ pub(crate) fn new_conversation_id() -> String {
 }
 
 pub(crate) fn unix_ms_now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
-        .unwrap_or(0)
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)).unwrap_or(0)
 }
 
 /// Identifies which storage bucket a conversation belongs to.
@@ -127,15 +125,14 @@ fn normalize_path_for_key(raw: &str) -> String {
     let p = Path::new(raw);
     let resolved = fs::canonicalize(p).unwrap_or_else(|_| lexical_normalize(p));
     let mut s = resolved.to_string_lossy().to_string();
-    if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
-        s = format!(r"\\{stripped}");
-    } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
-        s = stripped.to_string();
-    }
-    if cfg!(windows) {
+    #[cfg(windows)]
+    {
+        if let Some(stripped) = s.strip_prefix(r"\\?\UNC\") {
+            s = format!(r"\\{stripped}");
+        } else if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            s = stripped.to_string();
+        }
         s = s.replace('\\', "/").to_lowercase();
-    } else {
-        s = s.replace('\\', "/");
     }
     while s.len() > 1 && s.ends_with('/') && !(cfg!(windows) && s.len() == 3 && s.as_bytes().get(1) == Some(&b':')) {
         s.pop();
@@ -178,8 +175,21 @@ pub(crate) struct ArchiveSummary {
     pub model: String,
 }
 
+/// Queued follow-up message persisted in `draft.json` (carries its non-sensitive `Context` and
+/// `QuotePill` markers, excluding live selection handles and file-read grants).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredPending {
+    pub text: String,
+    #[serde(default)]
+    pub image: bool,
+    #[serde(default)]
+    pub context: StoredContext,
+    #[serde(default)]
+    pub quotes: Vec<StoredQuotePill>,
+}
+
 /// Draft and queued composer state persisted alongside the transcript.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct StoredDraft {
     #[serde(default)]
     pub input: String,
@@ -191,6 +201,21 @@ pub(crate) struct StoredDraft {
     pub quotes: Vec<StoredQuotePill>,
     #[serde(default)]
     pub pending_texts: Vec<String>,
+    #[serde(default)]
+    pub pending_messages: Vec<StoredPending>,
+}
+
+impl Default for StoredDraft {
+    fn default() -> Self {
+        Self {
+            input: String::new(),
+            attach_view: false,
+            attach_selection: true,
+            quotes: Vec::new(),
+            pending_texts: Vec::new(),
+            pending_messages: Vec::new(),
+        }
+    }
 }
 
 fn default_true() -> bool {
@@ -199,7 +224,12 @@ fn default_true() -> bool {
 
 impl StoredDraft {
     pub(crate) fn is_empty(&self) -> bool {
-        self.input.trim().is_empty() && self.pending_texts.is_empty() && self.quotes.is_empty()
+        self.input.trim().is_empty()
+            && self.pending_texts.is_empty()
+            && self.pending_messages.is_empty()
+            && self.quotes.is_empty()
+            && !self.attach_view
+            && self.attach_selection
     }
 }
 
@@ -215,6 +245,7 @@ pub(crate) struct ConversationSnapshot {
     pub config_choices: BTreeMap<String, String>,
     pub session_id: Option<String>,
     pub session_cwd: Option<String>,
+    pub session_agent_id: Option<String>,
     pub design_fingerprint: Option<String>,
     pub items: Vec<Item>,
     pub times: Vec<Stamp>,
@@ -264,6 +295,7 @@ pub(crate) struct LoadedConversation {
     pub config_choices: BTreeMap<String, String>,
     pub session_id: Option<String>,
     pub session_cwd: Option<String>,
+    pub session_agent_id: Option<String>,
     pub design_fingerprint: Option<String>,
     pub items: Vec<Item>,
     pub times: Vec<Stamp>,
@@ -305,6 +337,8 @@ struct MetaFile {
     session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     session_cwd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     design_fingerprint: Option<String>,
 }
@@ -357,9 +391,9 @@ struct StoredPicture {
     view: bool,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum StoredContextKind {
+pub(crate) enum StoredContextKind {
     Element,
     Feature,
     Body,
@@ -388,32 +422,32 @@ impl From<StoredContextKind> for ContextKind {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct StoredContextEntry {
-    kind: StoredContextKind,
-    label: String,
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredContextEntry {
+    pub kind: StoredContextKind,
+    pub label: String,
     #[serde(default)]
-    detail: String,
+    pub detail: String,
     #[serde(default)]
-    names: Vec<String>,
+    pub names: Vec<String>,
     #[serde(default)]
-    group: u32,
+    pub group: u32,
     #[serde(default)]
-    attached: bool,
+    pub attached: bool,
 }
 
-#[derive(Default, Serialize, Deserialize)]
-struct StoredContext {
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct StoredContext {
     #[serde(default)]
-    items: Vec<StoredContextEntry>,
+    pub items: Vec<StoredContextEntry>,
     #[serde(default)]
-    omitted: usize,
+    pub omitted: usize,
     #[serde(default)]
-    groups: Vec<(u32, String)>,
+    pub groups: Vec<(u32, String)>,
 }
 
 impl StoredContext {
-    fn from_context(ctx: &Context) -> Self {
+    pub(crate) fn from_context(ctx: &Context) -> Self {
         Self {
             items: ctx
                 .items
@@ -432,7 +466,7 @@ impl StoredContext {
         }
     }
 
-    fn into_context(self) -> Context {
+    pub(crate) fn into_context(self) -> Context {
         Context {
             items: self
                 .items
@@ -576,22 +610,57 @@ impl Store {
 
     /// Persist the active conversation for `key`. An empty snapshot is a no-op so an unhydrated or
     /// blank tab can never overwrite a previously saved conversation on disk; clearing `active/`
-    /// happens only via explicit [`Self::archive_active`] (New chat).
+    /// happens only via explicit [`Self::archive_active`] (New chat) or [`Self::clear_active_draft`].
     pub(crate) fn save_active(&self, key: &StoreKey, snapshot: &ConversationSnapshot) -> Result<(), String> {
         if snapshot.is_empty() {
             return Ok(());
         }
         let key_dir = key.dir(&self.root);
+        create_private_dir_all(&key_dir).map_err(|e| format!("could not create chat folder: {e}"))?;
         let active_dir = key_dir.join("active");
-        write_conversation_dir(&active_dir, snapshot, true)?;
+        let staged_dir = key_dir.join(format!(".active-save-tmp-{}-{}", std::process::id(), NEXT_CONV_SEQ.fetch_add(1, Ordering::Relaxed)));
+        if staged_dir.exists() {
+            let _ = fs::remove_dir_all(&staged_dir);
+        }
+        if let Err(e) = write_conversation_dir(&staged_dir, snapshot, true) {
+            let _ = fs::remove_dir_all(&staged_dir);
+            return Err(e);
+        }
+        replace_dir_staged(&staged_dir, &active_dir)?;
         self.write_context(&key_dir, key, Some(&snapshot.id), snapshot.updated_at)?;
+        Ok(())
+    }
+
+    /// Remove a previously persisted draft-only `active/` snapshot when the user explicitly clears
+    /// the draft before sending any message.
+    pub(crate) fn clear_active_draft(&self, key: &StoreKey) -> Result<(), String> {
+        let key_dir = key.dir(&self.root);
+        let active_dir = key_dir.join("active");
+        if !active_dir.is_dir() {
+            return Ok(());
+        }
+        let draft_path = active_dir.join("draft.json");
+        if draft_path.is_file() {
+            let _ = fs::remove_file(&draft_path);
+        }
+        let transcript_empty = fs::metadata(active_dir.join("transcript.jsonl")).map(|m| m.len() == 0).unwrap_or(true);
+        if transcript_empty {
+            let _ = fs::remove_dir_all(&active_dir);
+            self.write_context(&key_dir, key, None, unix_ms_now())?;
+        }
         Ok(())
     }
 
     /// Load the active conversation for `key`, if one exists on disk.
     pub(crate) fn load_active(&self, key: &StoreKey) -> Result<Option<LoadedConversation>, String> {
-        let active_dir = key.dir(&self.root).join("active");
+        let key_dir = key.dir(&self.root);
+        let active_dir = key_dir.join("active");
         if !active_dir.is_dir() {
+            // Recover from a crash right between moving `active` aside and moving the new stage in.
+            let prev_dir = key_dir.join(".active-prev");
+            if prev_dir.is_dir() && fs::rename(&prev_dir, &active_dir).is_ok() {
+                return read_conversation_dir(&active_dir, true).map(Some);
+            }
             return Ok(None);
         }
         read_conversation_dir(&active_dir, true).map(Some)
@@ -609,11 +678,24 @@ impl Store {
             return Ok(None);
         }
         let archive_id = if is_safe_segment(&snapshot.id) { snapshot.id.clone() } else { new_conversation_id() };
-        let archive_dir = unique_archive_dir(&key_dir.join("archive"), &archive_id);
+        let archive_root = key_dir.join("archive");
+        create_private_dir_all(&archive_root).map_err(|e| format!("create archive folder: {e}"))?;
+        let archive_dir = unique_archive_dir(&archive_root, &archive_id);
         let final_id = archive_dir.file_name().and_then(|n| n.to_str()).unwrap_or(&archive_id).to_string();
         let mut archived = snapshot.clone();
         archived.id = final_id.clone();
-        write_conversation_dir(&archive_dir, &archived, false)?;
+        let staged = archive_root.join(format!(".archive-tmp-{}-{}", std::process::id(), NEXT_CONV_SEQ.fetch_add(1, Ordering::Relaxed)));
+        if staged.exists() {
+            let _ = fs::remove_dir_all(&staged);
+        }
+        if let Err(e) = write_conversation_dir(&staged, &archived, true) {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&staged, &archive_dir) {
+            let _ = fs::remove_dir_all(&staged);
+            return Err(format!("could not commit archive folder: {e}"));
+        }
         if active_dir.exists() {
             let _ = fs::remove_dir_all(&active_dir);
         }
@@ -681,19 +763,23 @@ impl Store {
         if !src_dir.is_dir() {
             return Ok(None);
         }
-        let loaded = read_conversation_dir(&src_dir, false)?;
+        let loaded = read_conversation_dir(&src_dir, true)?;
         if let Some(cur) = current
             && cur.has_transcript()
         {
             let _ = self.archive_active(key, cur)?;
         }
         let active_dir = key_dir.join("active");
-        if active_dir.exists() {
-            let _ = fs::remove_dir_all(&active_dir);
+        let staged_dir = key_dir.join(".active-restore-tmp");
+        if staged_dir.exists() {
+            let _ = fs::remove_dir_all(&staged_dir);
         }
-        copy_dir_recursive(&src_dir, &active_dir)?;
-        let _ = fs::remove_dir_all(&src_dir);
+        copy_dir_recursive(&src_dir, &staged_dir)?;
+        replace_dir_staged(&staged_dir, &active_dir)?;
+        // Commit context.json BEFORE removing the source archive so a write failure never loses
+        // the selected archive from both active storage and history.
         self.write_context(&key_dir, key, Some(&loaded.id), unix_ms_now())?;
+        let _ = fs::remove_dir_all(&src_dir);
         Ok(Some(loaded))
     }
 
@@ -710,7 +796,8 @@ impl Store {
     }
 
     /// Save As (`v1.sc` -> `v2.sc`): copy only the active conversation to `to`, keeping `from`'s
-    /// active conversation and archived past chats untouched.
+    /// active conversation and archived past chats untouched. If `to` already had a saved active
+    /// conversation, archive it under `to/archive/` before replacing it so prior history is never lost.
     pub(crate) fn copy_active_to(&self, from: &StoreKey, to: &StoreKey) -> Result<(), String> {
         if from == to {
             return Ok(());
@@ -721,10 +808,13 @@ impl Store {
         }
         let dst_dir = to.dir(&self.root);
         let dst_active = dst_dir.join("active");
-        if dst_active.exists() {
-            let _ = fs::remove_dir_all(&dst_active);
+        preserve_existing_active_to_archive(&dst_dir)?;
+        let staged = dst_dir.join(".active-copy-tmp");
+        if staged.exists() {
+            let _ = fs::remove_dir_all(&staged);
         }
-        copy_dir_recursive(&src_active, &dst_active)?;
+        copy_dir_recursive(&src_active, &staged)?;
+        replace_dir_staged(&staged, &dst_active)?;
         let active_id = read_meta_id(&dst_active);
         self.write_context(&dst_dir, to, active_id.as_deref(), unix_ms_now())?;
         Ok(())
@@ -799,7 +889,7 @@ impl Store {
     }
 
     fn write_context(&self, key_dir: &Path, key: &StoreKey, active_id: Option<&str>, updated_at: u64) -> Result<(), String> {
-        fs::create_dir_all(key_dir).map_err(|e| format!("could not create chat folder: {e}"))?;
+        create_private_dir_all(key_dir).map_err(|e| format!("could not create chat folder: {e}"))?;
         let context = ContextFile {
             version: STORE_VERSION,
             kind: key.kind_label().to_string(),
@@ -808,28 +898,104 @@ impl Store {
             updated_at,
         };
         let bytes = serde_json::to_vec_pretty(&context).map_err(|e| format!("encode context.json: {e}"))?;
-        write_atomic(&key_dir.join("context.json"), &bytes, false).map_err(|e| format!("write context.json: {e}"))
+        write_private_atomic(&key_dir.join("context.json"), &bytes).map_err(|e| format!("write context.json: {e}"))
     }
 }
 
+fn create_private_dir_all(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+fn write_private_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        create_private_dir_all(parent)?;
+    }
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let parent = path.parent().unwrap_or_else(|| Path::new("."));
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("file");
+        let pid = std::process::id();
+        let seq = NEXT_CONV_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = parent.join(format!(".{name}.{pid}.{seq}.tmp"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        let mut file = opts.open(&tmp)?;
+        if let Err(e) = file.write_all(bytes) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        drop(file);
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600))?;
+        if let Err(e) = fs::rename(&tmp, path) {
+            let _ = fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        write_atomic(path, bytes, false)
+    }
+}
+
+/// Swap a fully-written staged conversation directory into `target` so an interrupted save never
+/// mixes files from two different save generations.
+fn replace_dir_staged(staged: &Path, target: &Path) -> Result<(), String> {
+    let Some(parent) = target.parent() else {
+        return Err("invalid conversation target path".into());
+    };
+    let backup = parent.join(".active-prev");
+    if backup.exists() {
+        let _ = fs::remove_dir_all(&backup);
+    }
+    let had_target = target.exists();
+    if had_target && let Err(e) = fs::rename(target, &backup) {
+        let _ = fs::remove_dir_all(staged);
+        return Err(format!("could not rotate previous conversation folder: {e}"));
+    }
+    if let Err(e) = fs::rename(staged, target) {
+        if had_target && backup.exists() {
+            let _ = fs::rename(&backup, target);
+        }
+        let _ = fs::remove_dir_all(staged);
+        return Err(format!("could not commit conversation folder: {e}"));
+    }
+    if backup.exists() {
+        let _ = fs::remove_dir_all(&backup);
+    }
+    Ok(())
+}
+
 fn write_conversation_dir(dir: &Path, snapshot: &ConversationSnapshot, include_draft: bool) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|e| format!("create conversation folder: {e}"))?;
+    create_private_dir_all(dir).map_err(|e| format!("create conversation folder: {e}"))?;
     let assets_dir = dir.join("assets");
-    let mut lines = Vec::new();
+    let mut encoded_lines: Vec<Vec<u8>> = Vec::with_capacity(snapshot.items.len());
     for (idx, item) in snapshot.items.iter().enumerate() {
         let stored_item = item_to_stored(item, &assets_dir)?;
         let stamp = snapshot.times.get(idx).filter(|s| s.known()).map(|s| StoredStamp { at: s.at, took: s.took });
         let line = TranscriptLine { item: stored_item, stamp };
         let mut encoded = serde_json::to_vec(&line).map_err(|e| format!("encode transcript line: {e}"))?;
         encoded.push(b'\n');
-        lines.extend_from_slice(&encoded);
+        encoded_lines.push(encoded);
     }
-    write_atomic(&dir.join("transcript.jsonl"), &lines, false).map_err(|e| format!("write transcript.jsonl: {e}"))?;
+    // Enforce the reader's `MAX_TRANSCRIPT_BYTES` cap by keeping the newest suffix that fits so a
+    // saved snapshot is always readable on reopen.
+    let limit = usize::try_from(MAX_TRANSCRIPT_BYTES).unwrap_or(usize::MAX);
+    let lines = bound_encoded_lines(&encoded_lines, limit);
+    write_private_atomic(&dir.join("transcript.jsonl"), &lines).map_err(|e| format!("write transcript.jsonl: {e}"))?;
 
     if let Some(entries) = snapshot.latest_plan() {
         let plan = PlanFile { version: STORE_VERSION, entries: entries.to_vec() };
         let bytes = serde_json::to_vec_pretty(&plan).map_err(|e| format!("encode plan.json: {e}"))?;
-        write_atomic(&dir.join("plan.json"), &bytes, false).map_err(|e| format!("write plan.json: {e}"))?;
+        write_private_atomic(&dir.join("plan.json"), &bytes).map_err(|e| format!("write plan.json: {e}"))?;
     } else {
         let plan_path = dir.join("plan.json");
         if plan_path.exists() {
@@ -840,7 +1006,7 @@ fn write_conversation_dir(dir: &Path, snapshot: &ConversationSnapshot, include_d
     let draft_path = dir.join("draft.json");
     if include_draft && !snapshot.draft.is_empty() {
         let bytes = serde_json::to_vec_pretty(&snapshot.draft).map_err(|e| format!("encode draft.json: {e}"))?;
-        write_atomic(&draft_path, &bytes, false).map_err(|e| format!("write draft.json: {e}"))?;
+        write_private_atomic(&draft_path, &bytes).map_err(|e| format!("write draft.json: {e}"))?;
     } else if draft_path.exists() {
         let _ = fs::remove_file(&draft_path);
     }
@@ -858,11 +1024,29 @@ fn write_conversation_dir(dir: &Path, snapshot: &ConversationSnapshot, include_d
         config_choices: snapshot.config_choices.clone(),
         session_id: snapshot.session_id.clone(),
         session_cwd: snapshot.session_cwd.clone(),
+        session_agent_id: snapshot.session_agent_id.clone(),
         design_fingerprint: snapshot.design_fingerprint.clone(),
     };
     let meta_bytes = serde_json::to_vec_pretty(&meta).map_err(|e| format!("encode meta.json: {e}"))?;
-    write_atomic(&dir.join("meta.json"), &meta_bytes, false).map_err(|e| format!("write meta.json: {e}"))?;
+    write_private_atomic(&dir.join("meta.json"), &meta_bytes).map_err(|e| format!("write meta.json: {e}"))?;
     Ok(())
+}
+
+fn bound_encoded_lines(encoded_lines: &[Vec<u8>], limit: usize) -> Vec<u8> {
+    let mut kept_bytes = 0usize;
+    let mut start_idx = encoded_lines.len();
+    for (idx, line) in encoded_lines.iter().enumerate().rev() {
+        if kept_bytes.saturating_add(line.len()) > limit {
+            break;
+        }
+        kept_bytes += line.len();
+        start_idx = idx;
+    }
+    let mut lines = Vec::with_capacity(kept_bytes);
+    for line in encoded_lines.get(start_idx..).unwrap_or_default() {
+        lines.extend_from_slice(line);
+    }
+    lines
 }
 
 fn read_conversation_dir(dir: &Path, include_draft: bool) -> Result<LoadedConversation, String> {
@@ -905,10 +1089,7 @@ fn read_conversation_dir(dir: &Path, include_draft: bool) -> Result<LoadedConver
     let draft = if include_draft {
         let draft_path = dir.join("draft.json");
         if draft_path.is_file() {
-            read_bounded(&draft_path, MAX_META_BYTES)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<StoredDraft>(&bytes).ok())
-                .unwrap_or_default()
+            read_bounded(&draft_path, MAX_META_BYTES).ok().and_then(|bytes| serde_json::from_slice::<StoredDraft>(&bytes).ok()).unwrap_or_default()
         } else {
             StoredDraft::default()
         }
@@ -925,6 +1106,7 @@ fn read_conversation_dir(dir: &Path, include_draft: bool) -> Result<LoadedConver
         config_choices: meta.config_choices,
         session_id: meta.session_id,
         session_cwd: meta.session_cwd,
+        session_agent_id: meta.session_agent_id,
         design_fingerprint: meta.design_fingerprint,
         items,
         times,
@@ -1038,7 +1220,7 @@ fn persist_asset(assets_dir: &Path, bytes: &[u8]) -> Result<Option<String>, Stri
     if bytes.is_empty() || bytes.len() > MAX_PICTURE_BYTES {
         return Ok(None);
     }
-    fs::create_dir_all(assets_dir).map_err(|e| format!("create assets folder: {e}"))?;
+    create_private_dir_all(assets_dir).map_err(|e| format!("create assets folder: {e}"))?;
     let digest = Sha256::digest(bytes);
     let mut name = String::with_capacity(36);
     for byte in digest.iter().take(16) {
@@ -1049,7 +1231,7 @@ fn persist_asset(assets_dir: &Path, bytes: &[u8]) -> Result<Option<String>, Stri
     name.push_str(sniff_image_ext(bytes));
     let target = assets_dir.join(&name);
     if !target.is_file() {
-        write_atomic(&target, bytes, false).map_err(|e| format!("write asset {name}: {e}"))?;
+        write_private_atomic(&target, bytes).map_err(|e| format!("write asset {name}: {e}"))?;
     }
     Ok(Some(name))
 }
@@ -1096,28 +1278,46 @@ fn unique_archive_dir(archive_root: &Path, base_id: &str) -> PathBuf {
     archive_root.join(new_conversation_id())
 }
 
+fn preserve_existing_active_to_archive(key_dir: &Path) -> Result<(), String> {
+    let existing_active = key_dir.join("active");
+    if !existing_active.is_dir() {
+        return Ok(());
+    }
+    let has_transcript = fs::metadata(existing_active.join("transcript.jsonl")).map(|m| m.len() > 0).unwrap_or(false);
+    if !has_transcript {
+        return Ok(());
+    }
+    let archive_id = read_meta_id(&existing_active).unwrap_or_else(new_conversation_id);
+    let target = unique_archive_dir(&key_dir.join("archive"), &archive_id);
+    copy_dir_recursive(&existing_active, &target)
+}
+
 fn merge_key_dir_move(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
     if !dst_dir.exists() {
         if let Some(parent) = dst_dir.parent() {
-            fs::create_dir_all(parent).map_err(|e| format!("create parent folder: {e}"))?;
+            create_private_dir_all(parent).map_err(|e| format!("create parent folder: {e}"))?;
         }
         if fs::rename(src_dir, dst_dir).is_ok() {
             return Ok(());
         }
     }
-    // Destination already exists or rename crossed filesystems: merge active & archives safely.
+    // Destination already exists or rename crossed filesystems: archive any prior active chat at
+    // `dst_dir` before merging incoming active & archives so prior history is never lost.
     let src_active = src_dir.join("active");
     if src_active.is_dir() {
+        preserve_existing_active_to_archive(dst_dir)?;
         let dst_active = dst_dir.join("active");
-        if dst_active.exists() {
-            let _ = fs::remove_dir_all(&dst_active);
+        let staged = dst_dir.join(".active-merge-tmp");
+        if staged.exists() {
+            let _ = fs::remove_dir_all(&staged);
         }
-        copy_dir_recursive(&src_active, &dst_active)?;
+        copy_dir_recursive(&src_active, &staged)?;
+        replace_dir_staged(&staged, &dst_active)?;
     }
     let src_archive = src_dir.join("archive");
     if src_archive.is_dir() {
         let dst_archive = dst_dir.join("archive");
-        fs::create_dir_all(&dst_archive).map_err(|e| format!("create archive folder: {e}"))?;
+        create_private_dir_all(&dst_archive).map_err(|e| format!("create archive folder: {e}"))?;
         if let Ok(entries) = fs::read_dir(&src_archive) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -1140,7 +1340,7 @@ fn merge_key_dir_move(src_dir: &Path, dst_dir: &Path) -> Result<(), String> {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
-    fs::create_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
+    create_private_dir_all(dst).map_err(|e| format!("create {}: {e}", dst.display()))?;
     let entries = fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("dir entry: {e}"))?;
@@ -1151,7 +1351,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<(), String> {
             copy_dir_recursive(&src_path, &dst_path)?;
         } else if file_type.is_file() {
             let bytes = fs::read(&src_path).map_err(|e| format!("read {}: {e}", src_path.display()))?;
-            write_atomic(&dst_path, &bytes, false).map_err(|e| format!("copy {}: {e}", dst_path.display()))?;
+            write_private_atomic(&dst_path, &bytes).map_err(|e| format!("copy {}: {e}", dst_path.display()))?;
         }
     }
     Ok(())
@@ -1210,6 +1410,7 @@ mod tests {
             config_choices,
             session_id: Some("sess-123".into()),
             session_cwd: Some("/work".into()),
+            session_agent_id: Some("antigravity".into()),
             design_fingerprint: Some("fp-abc".into()),
             items: vec![
                 Item::User {
@@ -1268,6 +1469,23 @@ mod tests {
                 attach_selection: false,
                 quotes: vec![StoredQuotePill { id: 2, label: "q2".into(), full_text: "quoted draft".into() }],
                 pending_texts: vec!["queued follow-up".into()],
+                pending_messages: vec![StoredPending {
+                    text: "queued follow-up".into(),
+                    image: true,
+                    context: StoredContext {
+                        items: vec![StoredContextEntry {
+                            kind: StoredContextKind::Element,
+                            label: "Bottom face".into(),
+                            detail: "Planar".into(),
+                            names: vec!["face:2".into()],
+                            group: 1,
+                            attached: true,
+                        }],
+                        omitted: 0,
+                        groups: vec![(1, "Bottom face".into())],
+                    },
+                    quotes: vec![StoredQuotePill { id: 3, label: "q3".into(), full_text: "quoted pending".into() }],
+                }],
             },
         }
     }
@@ -1421,6 +1639,87 @@ mod tests {
         assert!(StoreKey::unsaved("a/b").is_none());
         let (store, dir) = temp_store("unsafe");
         assert!(store.delete_archive(&StoreKey::Shared, "../escape").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn draft_defaults_and_non_default_toggles_are_preserved() {
+        let def = StoredDraft::default();
+        assert!(def.attach_selection);
+        assert!(!def.attach_view);
+        assert!(def.is_empty());
+
+        let (store, dir) = temp_store("draft-toggles");
+        let key = StoreKey::design("/tmp/toggles.sc").unwrap();
+        let mut snap = sample_snapshot("conv-t", "Hello", 1000);
+        snap.items.clear();
+        snap.times.clear();
+        snap.draft = StoredDraft { attach_view: true, attach_selection: false, ..StoredDraft::default() };
+        assert!(!snap.draft.is_empty());
+        store.save_active(&key, &snap).unwrap();
+
+        let loaded = store.load_active(&key).unwrap().expect("draft-only toggles loaded");
+        assert!(loaded.draft.attach_view);
+        assert!(!loaded.draft.attach_selection);
+
+        store.clear_active_draft(&key).unwrap();
+        assert!(store.load_active(&key).unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_as_copy_archives_existing_destination_active_chat() {
+        let (store, dir) = temp_store("save-as-preserve");
+        let v1 = StoreKey::design("/tmp/v1-preserve.sc").unwrap();
+        let v2 = StoreKey::design("/tmp/v2-preserve.sc").unwrap();
+
+        let src = sample_snapshot("conv-v1", "From v1", 1000);
+        let existing_dst = sample_snapshot("conv-v2-old", "Prior v2 chat", 900);
+        store.save_active(&v1, &src).unwrap();
+        store.save_active(&v2, &existing_dst).unwrap();
+
+        store.copy_active_to(&v1, &v2).unwrap();
+        let v2_active = store.load_active(&v2).unwrap().expect("v2 active");
+        assert_eq!(v2_active.id, "conv-v1");
+        let v2_archives = store.list_archives(&v2);
+        assert_eq!(v2_archives.len(), 1);
+        assert_eq!(v2_archives[0].id, "conv-v2-old");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bound_encoded_lines_keeps_newest_suffix_within_limit() {
+        let lines = vec![b"line-1\n".to_vec(), b"line-2\n".to_vec(), b"line-3\n".to_vec()];
+        let bounded = bound_encoded_lines(&lines, 14);
+        assert_eq!(bounded, b"line-2\nline-3\n");
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn unix_paths_with_literal_backslashes_do_not_collide() {
+        let a = StoreKey::design("/tmp/a\\b.sc").unwrap();
+        let b = StoreKey::design("/tmp/a/b.sc").unwrap();
+        assert_ne!(a, b);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_conversation_files_and_dirs_are_user_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let (store, dir) = temp_store("unix-perms");
+        let key = StoreKey::design("/tmp/private.sc").unwrap();
+        let snap = sample_snapshot("conv-priv", "Secret CAD notes", 1000);
+        store.save_active(&key, &snap).unwrap();
+        let key_dir = key.dir(&dir);
+        let active_dir = key_dir.join("active");
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&key_dir), 0o700);
+        assert_eq!(mode(&active_dir), 0o700);
+        assert_eq!(mode(&key_dir.join("context.json")), 0o600);
+        assert_eq!(mode(&active_dir.join("meta.json")), 0o600);
+        assert_eq!(mode(&active_dir.join("transcript.jsonl")), 0o600);
+        assert_eq!(mode(&active_dir.join("plan.json")), 0o600);
+        assert_eq!(mode(&active_dir.join("draft.json")), 0o600);
         let _ = fs::remove_dir_all(&dir);
     }
 }

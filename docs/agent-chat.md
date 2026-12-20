@@ -238,7 +238,7 @@ A new tab starts with an empty chat and a session of its own; a sign-in the chat
 tab still counts in the others, so a new tab doesn't mark the agent as signed out. Switching to
 another tab keeps a running chat going in the background on its own design, and several tabs can
 run independent chats at the same time; each tab's edits and undo history stay isolated to its own
-design, and returning shows its progress or completed reply. Only **Stop**, **New chat**, closing
+design, and returning shows its progress or completed reply. Only **Stop**, **New chat**, opening a chat from **Chat history**, closing
 the design tab, or replacing the design stops a running turn.
 
 Each design's conversation (messages, tool calls, plan, pictures, and unsent draft) is saved

@@ -376,7 +376,7 @@ pub struct Documents {
     /// The active tab's own parked conversation while `agent_shared_session` is enabled, so
     /// switching tabs never hands one tab's parked chat to another tab's slot. Boxed so
     /// `Documents` / `SolveApp` does not double its inline stack footprint with a second `AgentChat`.
-    parked_agent_chat: Option<Box<crate::agent_chat::AgentChat>>,
+    pub(crate) parked_agent_chat: Option<Box<crate::agent_chat::AgentChat>>,
     /// The last design closed: its picture on the GPU is let go of at the end of the frame
     /// ([`SolveApp::retain_view_pictures`]).
     pub(crate) last_closed: bool,
@@ -817,7 +817,9 @@ fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> Doc
         slot.agent_chat
     } else {
         #[cfg(not(target_arch = "wasm32"))]
-        crate::agent_chat::persist_active_now(app);
+        if !presenting {
+            crate::agent_chat::persist_active_now(app);
+        }
         app.docs.parked_agent_chat = None;
         app.agent_chat.swap_document(&mut slot.agent_chat);
         slot.agent_chat
@@ -3577,7 +3579,7 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
     };
     remember_views(app, i);
     #[cfg(not(target_arch = "wasm32"))]
-    crate::agent_chat::on_tab_closing(app, i, true);
+    crate::agent_chat::on_tab_closing(app, i, n <= 1);
     if let Some(uid) = closing_uid {
         crate::render_workspace::prepare::document_closing(app, uid);
         crate::plugin_menu::document_closing(&mut app.plugin_menu, uid);
@@ -3654,6 +3656,8 @@ fn close_with_next(app: &mut SolveApp, i: usize, force: bool, discard: bool, nex
         slot.agent_chat.disconnect_document(&mut slot.session, false);
         slot.jobs.chat_jobs.cancel_all();
         slot.session.release_for_close();
+        #[cfg(not(target_arch = "wasm32"))]
+        crate::agent_chat::on_slot_discarded(app.agent_chat.store_root.as_deref(), app.preferences.agent_shared_session, &slot);
         if let Some(a) = slot.autosave {
             a.discard();
         }

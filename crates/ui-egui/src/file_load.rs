@@ -1460,17 +1460,22 @@ fn reoffer(app: &mut SolveApp, id: &str, dir: Option<&str>) {
     }
 }
 
-/// A recovered design is ours now: autosave it under this app's entry before the old one goes.
+/// A recovered design is ours now: autosave it under this app's entry and transfer its saved chat
+/// before the old recovery entry goes.
 fn recovered(app: &mut SolveApp, request: &Request) {
     let Kind::Recover { id, dir } = &request.kind else { return };
     let kept = app.autosave.as_mut().map(|a| a.save(&app.session));
-    if let Some(Ok(_)) = kept {
-        let _ = app.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
-    }
     #[cfg(not(target_arch = "wasm32"))]
-    {
+    let chat_transferred = {
         let new_id = app.autosave.as_ref().and_then(|a| a.active.as_ref()).map(|s| s.id.clone());
-        crate::agent_chat::on_design_recovered(app, app.session.uid, id, new_id.as_deref());
+        crate::agent_chat::on_design_recovered(app, app.session.uid, id, new_id.as_deref())
+    };
+    #[cfg(target_arch = "wasm32")]
+    let chat_transferred = true;
+    if let Some(Ok(_)) = kept
+        && chat_transferred
+    {
+        let _ = app.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
     }
     app.set_localized_status(format!("recovered {}: save it to keep it", request.path), false);
     app.say_newer_file();
@@ -1478,19 +1483,24 @@ fn recovered(app: &mut SolveApp, request: &Request) {
 }
 
 /// A recovered design that landed in a background tab: save it under that tab's own autosaver
-/// first, then discard the recovery entry it came from. [`recovered`] saves the shown design, so
-/// it cannot be used here; until this runs a crash would offer the old (stale) entry again.
+/// and transfer its saved chat first, then discard the recovery entry it came from. [`recovered`]
+/// saves the shown design, so it cannot be used here; until this runs a crash would offer the old
+/// (stale) entry again.
 fn recovered_behind(app: &mut SolveApp, uid: u64, id: &str, dir: Option<&str>) {
     let (autosave, docs) = (&mut app.autosave, &mut app.docs);
     let Some(slot) = docs.background_slot_mut(uid) else { return };
     let kept = autosave.as_mut().map(|a| a.save_background(slot));
-    if let Some(Ok(_)) = kept {
-        let _ = slot.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
-    }
     #[cfg(not(target_arch = "wasm32"))]
+    let new_id = slot.autosave.as_ref().map(|s| s.id.clone());
+    #[cfg(not(target_arch = "wasm32"))]
+    let chat_transferred = crate::agent_chat::on_design_recovered(app, uid, id, new_id.as_deref());
+    #[cfg(target_arch = "wasm32")]
+    let chat_transferred = true;
+    if let Some(Ok(_)) = kept
+        && chat_transferred
+        && let Some(slot) = app.docs.background_slot_mut(uid)
     {
-        let new_id = slot.autosave.as_ref().map(|s| s.id.clone());
-        crate::agent_chat::on_design_recovered(app, uid, id, new_id.as_deref());
+        let _ = slot.session.execute("doc.recovery_discard", &json!({"id": id, "dir": dir}));
     }
 }
 

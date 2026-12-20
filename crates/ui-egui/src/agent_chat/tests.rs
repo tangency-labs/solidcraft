@@ -12697,3 +12697,148 @@ fn persistence_adopting_saved_design_over_blank_tab_restores_without_wiping_disk
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn persistence_unsaved_without_autosaver_archives_promotes_and_clears_draft() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-no-autosave-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store_dir = dir.join("store");
+
+    // 1. Unsaved tab with no autosaver (`app.autosave == None`) still archives on New chat.
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.store_root = Some(store_dir.clone());
+    app.agent_chat.push(Item::User {
+        text: "Chat before first CAD edit".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    new_chat(&mut app);
+    request_history(&mut app);
+    assert_eq!(app.agent_chat.history_entries.len(), 1);
+    assert_eq!(app.agent_chat.history_entries[0].title, "Chat before first CAD edit");
+
+    // 2. First save promotes the fallback unsaved bucket (including its archives) to the saved design.
+    let saved_path = dir.join("promoted.sc").to_string_lossy().into_owned();
+    app.session.path = Some(saved_path.clone());
+    let doc_id = app.session.document_id.clone();
+    on_design_saved(&mut app, &doc_id, Some(&saved_path), None);
+    request_history(&mut app);
+    assert_eq!(app.agent_chat.history_entries.len(), 1);
+
+    // 3. Draft-only save followed by explicit draft clear removes draft.json on disk.
+    app.agent_chat.input = "temporary draft".into();
+    persist_active_now(&mut app);
+    app.agent_chat.input.clear();
+    persist_active_now(&mut app);
+
+    let mut reopened = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    reopened.agent_chat.store_root = Some(store_dir.clone());
+    reopened.session.path = Some(saved_path.clone());
+    restore_for_path(&mut reopened, &saved_path);
+    assert!(reopened.agent_chat.input.is_empty(), "cleared draft must not reappear on reopen");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistence_restore_archive_retires_outgoing_queued_and_preserves_pending_metadata() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-queue-meta-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let design_path = dir.join("queued.sc").to_string_lossy().into_owned();
+
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.store_root = Some(dir.join("store"));
+    app.session.path = Some(design_path.clone());
+    app.agent_chat.push(Item::User {
+        text: "Original thread".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    app.agent_chat.pending.push(Pending {
+        text: "Follow up on [q1]".into(),
+        image: true,
+        context: Context {
+            items: vec![context::Entry {
+                kind: context::Kind::Element,
+                label: "Top face".into(),
+                detail: "Planar".into(),
+                sels: Vec::new(),
+                names: vec!["face:1".into()],
+                group: 1,
+                attached: true,
+            }],
+            omitted: 0,
+            groups: vec![(1, "Top face".into())],
+        },
+        files: Vec::new(),
+        quotes: vec![QuotePill { id: 1, label: "q1".into(), full_text: "quoted reply".into() }],
+    });
+    new_chat(&mut app);
+    request_history(&mut app);
+    let archive_id = app.agent_chat.history_entries[0].id.clone();
+
+    // Simulate an outgoing queued prompt before restoring the archive.
+    app.agent_chat.queued = Some(("stale prompt".into(), false, None, Vec::new()));
+    restore_archive(&mut app, &archive_id);
+
+    assert!(app.agent_chat.queued.is_none(), "restoring an archive must retire any outgoing queued prompt");
+    assert_eq!(app.agent_chat.pending.len(), 1);
+    assert!(app.agent_chat.pending[0].image);
+    assert_eq!(app.agent_chat.pending[0].context.items.len(), 1);
+    assert_eq!(app.agent_chat.pending[0].context.items[0].label, "Top face");
+    assert_eq!(app.agent_chat.pending[0].quotes.len(), 1);
+    assert_eq!(app.agent_chat.pending[0].quotes[0].full_text, "quoted reply");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistence_shared_session_toggle_flushes_old_bucket_before_loading_new_bucket() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-chat-shared-toggle-{}-{}", std::process::id(), store::new_conversation_id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let store_dir = dir.join("store");
+    let design_path = dir.join("part.sc").to_string_lossy().into_owned();
+
+    // Seed shared bucket with its own conversation.
+    let mut seed = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    seed.agent_chat.store_root = Some(store_dir.clone());
+    seed.preferences.agent_shared_session = true;
+    seed.agent_chat.push(Item::User {
+        text: "Shared conversation".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    persist_active_now(&mut seed);
+
+    // Active per-design chat switches to shared mode: per-design chat is flushed first and shared chat loads.
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.store_root = Some(store_dir.clone());
+    app.session.path = Some(design_path.clone());
+    app.agent_chat.push(Item::User {
+        text: "Per-design conversation".into(),
+        image: false,
+        pictures: Vec::new(),
+        context: Context::default(),
+        files: Vec::new(),
+        quotes: Vec::new(),
+    });
+    app.preferences.agent_shared_session = true;
+    on_shared_session_changed(&mut app, false);
+    assert!(matches!(&app.agent_chat.items[..], [Item::User { text, .. }] if text == "Shared conversation"));
+
+    // Toggle back to per-design mode: the per-design conversation reloads intact.
+    app.preferences.agent_shared_session = false;
+    on_shared_session_changed(&mut app, true);
+    assert!(matches!(&app.agent_chat.items[..], [Item::User { text, .. }] if text == "Per-design conversation"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

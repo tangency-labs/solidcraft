@@ -784,8 +784,12 @@ fn panel_section(app: &mut SolveApp, ui: &mut egui::Ui) {
                     .backing_on_hover_text(tr!("ui.agent_shared_session_note"));
                 solidcraft_ui_registry::publish_target("prefs:agent_shared_session", response.rect);
                 solidcraft_ui_registry::publish_handle("prefs:agent_shared_session", response.rect.center());
-                if !was && app.preferences.agent_shared_session {
-                    crate::documents::disconnect_background_chats(app, false);
+                if was != app.preferences.agent_shared_session {
+                    #[cfg(not(target_arch = "wasm32"))]
+                    super::on_shared_session_changed(app, was);
+                    if !was && app.preferences.agent_shared_session {
+                        crate::documents::disconnect_background_chats(app, false);
+                    }
                 }
             });
             ui_kit::row(ui, "", |ui| {

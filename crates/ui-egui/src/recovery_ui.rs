@@ -348,13 +348,7 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
         #[cfg(not(target_arch = "wasm32"))]
         {
             let unsaved_id = a.active.as_ref().map(|s| s.id.as_str());
-            crate::agent_chat::flush_chat_with_key(
-                store_root.as_deref(),
-                shared_chat,
-                app.session.path.as_deref(),
-                unsaved_id,
-                &mut app.agent_chat,
-            );
+            crate::agent_chat::flush_chat_with_key(store_root.as_deref(), shared_chat, app.session.path.as_deref(), unsaved_id, &mut app.agent_chat);
         }
         if let Some(saver) = a.active.take() {
             saver.close(&app.session);
