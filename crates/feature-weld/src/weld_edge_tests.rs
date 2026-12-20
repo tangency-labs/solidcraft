@@ -160,7 +160,7 @@ fn a_sharp_corner_runs_the_cap_on_to_its_mitre() {
             let round = edge_weld_cornered(&weld, [EdgeEnd::Square; 2], EdgeCorner::Round).unwrap();
             check(&round.body, "rounded corner");
             assert_eq!(round.body.lumps().unwrap().len(), 1);
-            assert_eq!(round.notices, wrap.notices);
+            assert_eq!(turns(&round, EdgeCorner::Round), turns(&wrap, EdgeCorner::Wrap));
             assert!(volume(&round.body) < volume(&wrap.body) - 1e-3, "rounded against wrap");
             if square {
                 // the next piece (along +x, its toes at y 27 and 33) is met, not passed

@@ -9,6 +9,7 @@ mod tests {
             tests::{assert_keys, conforms},
         },
     };
+    use cad_geom::det::DetMath;
     use serde_json::json;
     #[test]
     fn weld_named_settings_spans_and_type_sizes() {
@@ -727,9 +728,9 @@ mod tests {
         assert!(near(tie.run[0], [0.0; 3]) && near(tie.run[1], [40.0, 0.0, 0.0]) && near(tie.side, [0.0, 0.0, 1.0]), "{:?}", tie.run);
         // legs 6 at 60° below the sketch: ½ · 6 · 6 · sin 60° × 40; a V groove (ISO 9692-1 Table
         // 1 ref. 1.3, α 50°, b 2, c 1) in plates 6 thick: (2 + (4 + 10 tan 25°) / 2 · 5) × 40
-        let v_groove = 2.0 + (4.0 + 10.0 * 25f64.to_radians().tan()) / 2.0 * 5.0;
+        let v_groove = 2.0 + (4.0 + 10.0 * 25f64.to_radians().det_tan()) / 2.0 * 5.0;
         for (weld, area) in [
-            (json!({"weld_type":"fillet","size":{"z":6},"face":"flat","angle":60,"flip_up":true,"path":path}), 18.0 * 60f64.to_radians().sin()),
+            (json!({"weld_type":"fillet","size":{"z":6},"face":"flat","angle":60,"flip_up":true,"path":path}), 18.0 * 60f64.to_radians().det_sin()),
             (json!({"weld_type":"butt","groove":"v","size":{"t":6},"path":path}), v_groove),
         ] {
             let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
@@ -887,10 +888,12 @@ mod tests {
     #[test]
     fn weld_symbol_visibility() {
         let mut s = Session { param_check: ParamCheck::Strict, ..Default::default() };
-        let weld = |s: &mut Session| {
-            s.execute("weld.create", &json!({"weld_type":"fillet","picks":{"line":[{"point":[1,2,3]}]}})).unwrap()["id"].as_u64().unwrap()
+        // each on a T joint of its own (a weld needs picks it can be built on, 18 Dec)
+        let weld = |s: &mut Session, n: u32| {
+            let p = crate::tests::tee_weld(s, n, json!({}));
+            s.execute("weld.create", &p).unwrap()["id"].as_u64().unwrap()
         };
-        let (a, b) = (weld(&mut s), weld(&mut s));
+        let (a, b) = (weld(&mut s, 0), weld(&mut s, 1));
         let shown = |s: &Session| s.doc.welds.iter().map(|w| !s.visibility.hidden_weld_symbols.contains(&w.id)).collect::<Vec<_>>();
         let saved = |s: &Session| crate::as_saved(&s.doc, &s.visibility, &s.dimension_values).to_json();
         assert_eq!(shown(&s), [true, true], "a new weld's symbol shows");

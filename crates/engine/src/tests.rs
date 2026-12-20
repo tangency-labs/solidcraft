@@ -342,7 +342,7 @@ mod weld_tests {
         let world = s.world_state().unwrap();
         let rod = world.bodies.iter().find(|b| b.name != "Plate").expect("the rod");
         let (name, chord) = (rod.name.clone(), rod.display_tol());
-        let (c, n) = (30f64.to_radians().cos(), 30f64.to_radians().sin());
+        let (c, n) = (30f64.to_radians().det_cos(), 30f64.to_radians().det_sin());
         let (rim, _) = rod.body.nearest_edge([20.0 * c, 20.0 * n, 0.0].into(), 1e-6).unwrap().unwrap();
         let weld = |r: f64| json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":[{"body":name,"index":rim,"edge":[r * c, r * n, 0.0]}]}});
         let before = s.doc.clone();
