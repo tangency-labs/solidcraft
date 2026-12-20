@@ -70,13 +70,17 @@ fn invalid(reason: &'static str) -> SolidError {
 /// point there the tube about the curve only grazes): what is checked, not that the face has no
 /// such point farther on.
 fn no_reach() -> SolidError {
-    invalid("the offset finds no point that far in a straight line: along the straightest path on the face leaving the curve, the face turns back before the straight distance reaches it")
+    invalid(
+        "the offset finds no point that far in a straight line: along the straightest path on the face leaving the curve, the face turns back before the straight distance reaches it",
+    )
 }
 
 /// The refusal of a polish that steps off the faces: the surface measure's word, so a caller
 /// cuts the offset there as it cuts a geodesic leaving.
 fn leaves() -> SolidError {
-    invalid("the offset leaves the surface: its point the distance away in a straight line lies off the faces")
+    invalid(
+        "the offset leaves the surface: its point the distance away in a straight line lies off the faces",
+    )
 }
 
 /// The point and first partial derivatives of `surface` at `uv`, read as the geodesics read them
@@ -154,6 +158,16 @@ impl Faces<'_> {
     /// `uv` in face `i`'s box, wrapped across a periodic seam; `None` outside it.
     fn inside(&self, i: usize, uv: Point2) -> Option<Point2> {
         let (&(_, domain), &(pu, pv)) = (self.faces.get(i)?, self.periods.get(i)?);
+        // into one period from the box's start first: the box check keeps a value a hair past
+        // the seam as it is, where the surface reads as the seam itself and Newton stalls
+        let wrap = |x: f64, lo: f64, period: f64| {
+            if period > 0.0 {
+                lo + (x - lo).rem_euclid(period)
+            } else {
+                x
+            }
+        };
+        let uv = Point2::new(wrap(uv.x, domain.min.x, pu), wrap(uv.y, domain.min.y, pv));
         let (inside, at) = domain.contains_periodic_point(uv, pu, pv, 0.0);
         inside.then_some(at)
     }
