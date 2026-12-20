@@ -209,17 +209,25 @@ path = "tests/integration.rs"
 [[test]]
 name = "weld_timing"
 path = "tests/weld_timing.rs"
+# solidcore's bodies (SMLib, meshing): not in the stub kernel build
+required-features = ["solidcore"]
 
 # the curved weld bead builder on the app's models (moved from crates/weld-curved, which may not
 # depend on doc or io)
 [[test]]
 name = "weld_curved_app_joint"
 path = "tests/weld_curved_app_joint.rs"
+# solidcore's bodies (SMLib, meshing): not in the stub kernel build
+required-features = ["solidcore"]
 
 [[test]]
 name = "weld_curved_frame_times"
 path = "tests/weld_curved_frame_times.rs"
+# solidcore's bodies (SMLib, meshing): not in the stub kernel build
+required-features = ["solidcore"]
 
 [[test]]
 name = "weld_curved_frame_upper"
 path = "tests/weld_curved_frame_upper.rs"
+# solidcore's bodies (SMLib, meshing): not in the stub kernel build
+required-features = ["solidcore"]

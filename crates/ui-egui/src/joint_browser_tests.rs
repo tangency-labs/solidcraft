@@ -1783,7 +1783,7 @@ fn dragging_a_weld_symbols_arrow_slides_it_along_the_joint_in_one_step() {
     let face = |h: &Harness, body: &str, n: [f64; 3]| {
         let state = h.app.session.model.state();
         let b = &state.body(body).unwrap().body;
-        (0..b.record().faces.len())
+        (0..b.face_count())
             .find(|&f| b.planar_face(f).and_then(|p| p.x.cross(p.y).normalized()).is_some_and(|m| m.dot(cad_values::Vec3::from(n)) > 1.0 - 1e-9))
             .unwrap()
     };
