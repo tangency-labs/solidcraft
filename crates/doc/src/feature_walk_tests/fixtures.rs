@@ -68,6 +68,13 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "parameters":{"kind":"face","dimensions":[10,10,10],"segments":[1,1,1]}},"tolerance":"form.tolerance","targets":["B"]}),
         ),
         (
+            "surface_tspline",
+            json!({"type":"surface_tspline","definition":{
+                "placement":{"origin":[2,3,4],"axes":[[1,0,0],[0,1,0],[0,0,1]]},
+                "degree":[1,1],"s":[0,1],"t":[0,1],"runs":[{"column":[0,0,1]},{"column":[1,0,1]},{"row":[0,0,1]},{"row":[1,0,1]}],
+                "points":[[0,0,0],[10,0,0],[0,10,0],[10,10,0]],"weights":[1,1,1,1]}}),
+        ),
+        (
             "dogbone",
             json!({"type": "dogbone", "edges": [o], "faces": [o], "diameter": "dogbone.diameter", "style": "minimal", "gap": "dogbone.gap",
                 "max_angle": "dogbone.max_angle", "along": [0, 0, 1]}),
@@ -400,6 +407,13 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "tolerance": "srebuild.tolerance"}),
         ),
         (
+            "edit_face",
+            json!({"type": "edit_face", "body": "B", "face": o,
+                "field": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]},
+                    "vectors": [[0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]},
+                "made_on": {"degree": {"u": 3, "v": 3}, "count": {"u": 4, "v": 4}, "same_sense": true}, "freeform": true}),
+        ),
+        (
             "surface_morph",
             json!({"type": "surface_morph", "body": "B", "faces": [o], "base": "B", "base_face": o,
                 "control": "B", "control_face": o, "projection": {"kind": "direction", "dir": [1.0, 0.0, 0.0]},
@@ -471,7 +485,7 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
             json!({"targets": ["B"], "target_features": [7]})
         }
         "thicken" => json!({"body_features": [7], "targets": ["B"], "target_features": [8]}),
-        "living_hinge" => json!({"targets": ["B"]}),
+        "living_hinge" => json!({"targets": ["B"], "target_features": [7]}),
         "fillet_constant" | "fillet_chord" | "fillet_curvature" | "fillet_variable" | "fillet_spline" | "chamfer" | "vertex_chamfer" | "shell"
         | "dome" | "draft" | "offset_face" | "delete_face" | "replace_face" | "sheet_flange" | "sheet_hem" | "sheet_perforate" | "sheet_path"
         | "sheet_tab" | "sheet_unfold" | "boss" | "lip" | "snap_fit" | "rest" | "surface_offset" | "surface_midsurface" => {
@@ -490,7 +504,8 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
             json!({"sections": [{"sketch": 4, "profiles": {"type": "all"}}, {"sketch": 5, "profiles": {"type": "all"}}], "targets": ["B"], "target_features": [7],
             "rails": [{"sketch": 6, "curves": ["l1"]}], "centerline": {"sketch": 7, "curves": ["l2"]}})
         }
-        "split" | "surface_trim" => json!({"tool": tool}),
+        "split" => json!({"tool": tool, "tool_body_features": [7]}),
+        "surface_trim" => json!({"tool": tool}),
         "split_line" => json!({"sketch": 6, "line": "l1"}),
         "surface_loft" => json!({"sections": [{"sketch": 4}, {"sketch": 5}], "rails": [{"sketch": 6, "curves": ["l1"]}]}),
         "split_face" => json!({"body": "B", "tool": tool, "sketch": 6}),
