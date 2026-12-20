@@ -572,3 +572,26 @@ fn joint_value_release_that_finds_a_cycle_restores_the_history() {
     assert_eq!((s.undo.len(), &s.design_revision), (undo, &revision), "the history is as the drag found it");
     assert_eq!(serde_json::to_value(&s.doc.assembly.joints).unwrap_or_default(), joints, "and the design");
 }
+
+/// At the undo cap the frames of a drag do not evict the oldest steps, and a failed release
+/// leaves the history as the drag found it.
+#[test]
+fn joint_value_failed_release_at_the_undo_cap_keeps_the_history() {
+    let mut s = pier_on_the_rocker();
+    s.joint_unsettled_now = true;
+    run(&mut s, "joint.edit", json!({"joint": "Rocker", "a": {"occurrence": "Ground", "face": [40, 0, 0]}}));
+    s.joint_unsettled_now = false;
+    while s.undo.len() < crate::MAX_UNDO {
+        let step = crate::Snapshot::of(&s, "filler");
+        s.undo.push(step);
+    }
+    s.trim_undo_history();
+    let (oldest, newest) = (s.undo.first().map(|x| x.doc.clone()), s.undo.last().map(|x| x.doc.clone()));
+    for v in [10, 20] {
+        run(&mut s, "joint.drive", json!({"joint": "Crank", "value": v, "continuous": true, "frame": true, "quiet": true}));
+    }
+    failure(&mut s, "joint.drive", json!({"joint": "Crank", "value": 20, "continuous": true, "quiet": true}));
+    assert_eq!(s.undo.len(), crate::MAX_UNDO);
+    assert!(s.undo.first().map(|x| &x.doc).zip(oldest.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)), "the oldest step is kept");
+    assert!(s.undo.last().map(|x| &x.doc).zip(newest.as_ref()).is_some_and(|(a, b)| Arc::ptr_eq(a, b)), "and no step of the drag");
+}
