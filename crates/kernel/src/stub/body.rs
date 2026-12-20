@@ -1331,6 +1331,14 @@ impl Body {
         refused("the face within reach of a point")
     }
 
+    /// Whether each of `points` has a face within `reach`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn points_within_faces(&self, _points: &[Vec3], _reach: f64) -> Result<Vec<bool>> {
+        refused("the faces within reach of points")
+    }
+
     /// The direction from edge `edge` into face `face`.
     ///
     /// # Errors
