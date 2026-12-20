@@ -1992,7 +1992,8 @@ fn sweep_pieces(
     Ok(faces)
 }
 
-/// A closed circular section square to the axis has a free seam. Put it on the
+/// A closed circular section square to the axis has a free seam. If its original
+/// corner is flat under the surface validity check, put it on the
 /// tangential side of the circle: its profile tangent is radial relative to the centre,
 /// transverse to the screw velocity. At the radial extrema the angle is only atan(pitch / TAU r),
 /// which can fail the surface corner check even though the wall is regular.
@@ -2086,6 +2087,22 @@ fn section_seam(k: &Kernel, profile: &[Curve], m: &Screw) -> Result<Vec<Curve>> 
     let radial = offset - m.k * offset.dot(m.k);
     let reach = radial.length();
     if !(reach > 0.0) {
+        return Ok(section);
+    }
+    // A radial law has a different velocity. Leave its chart alone here.
+    if !m.offsets.is_empty() {
+        return Ok(section);
+    }
+    // At the seam the quadratic's first pole gives the profile tangent. The
+    // other surface derivative is the screw velocity per radian. Use the same
+    // angular criterion as Surface's flat-corner validity check; a regular
+    // original corner keeps its parameterisation (and its Boolean contacts).
+    let Some(&pole) = points.get(1) else {
+        return Ok(section);
+    };
+    let tangent = pole - a;
+    let velocity = m.k.cross(a - m.o) + m.k * (m.pitch / TAU);
+    if !tangent.is_parallel_to(velocity, crate::geom::tol::ANG_TOL_DEG) {
         return Ok(section);
     }
     let x = normal.cross(radial * (1.0 / reach));
@@ -2296,6 +2313,37 @@ fn solid(brep: Brep) -> Result<Brep> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_transverse_disc_keeps_its_seam_when_the_corner_is_valid() {
+        use crate::nurbs::b_spline_curve::NurbCircleParam;
+
+        let k = Kernel::default();
+        let circle = BSplineCurve::create_circle_segment(
+            3,
+            &Axis2Placement::new(Point3::new(10.0, 0.0, 0.0), Vec3::X, Vec3::Y),
+            1.0,
+            0.0,
+            360.0,
+            NurbCircleParam::Quadratic,
+        )
+        .unwrap();
+        let original = circle.control_points().unwrap().to_vec();
+        for lead in [4.0, -4.0] {
+            let m = screw_of(Point3::ZERO, Vec3::Z, lead, 0.75, 1e-4).unwrap();
+            let section = section_seam(&k, &[Curve::from(circle.clone())], &m).unwrap();
+            assert_eq!(
+                bspline_of(&section[0]).unwrap().control_points().unwrap(),
+                original
+            );
+        }
+        let m = screw_of(Point3::ZERO, Vec3::Z, 0.5, 0.75, 1e-4).unwrap();
+        let section = section_seam(&k, &[Curve::from(circle)], &m).unwrap();
+        assert_ne!(
+            bspline_of(&section[0]).unwrap().control_points().unwrap()[0],
+            original[0]
+        );
+    }
 
     /// An ellipse has area pi*a*b, hence screw volume pi*a*b*lead*turns.
     /// Even below recognition tolerance its poles must survive exactly: the
