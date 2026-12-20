@@ -209,6 +209,43 @@ mod tests {
         assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 1, "{text}");
     }
 
+    /// A surface body with a closed skin beside an open sheet (a can's side and both lids, and a
+    /// flat ring round it at r 20 to 25, revolved together and made a surface) is written as one
+    /// SHELL_BASED_SURFACE_MODEL of a CLOSED_SHELL and an OPEN_SHELL, and read back from our own
+    /// file as that one surface body, the can's skin kept: area pi r^2 for each lid, 2 pi r h for
+    /// the side and pi (25^2 - 20^2) for the ring. Another system's file still reads the closed
+    /// shell as the solid it encloses, beside the ring.
+    #[test]
+    fn a_closed_skin_beside_an_open_sheet_is_read_back_as_one_surface() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let p = |x: f64, y: f64| Vec2::new(x, y);
+        let can = vec![
+            Seg2::Line { a: p(0.0, 0.0), b: p(5.0, 0.0) },
+            Seg2::Line { a: p(5.0, 0.0), b: p(5.0, 10.0) },
+            Seg2::Line { a: p(5.0, 10.0), b: p(0.0, 10.0) },
+        ];
+        let ring = vec![Seg2::Line { a: p(20.0, 0.0), b: p(25.0, 0.0) }];
+        let both = crate::revolve_sheet(&Plane::XZ, &[can, ring], Vec2::ZERO, Vec2::Y, 0.0, std::f64::consts::TAU).unwrap();
+        let skins = crate::as_surface(&both).unwrap();
+        assert!(skins.is_surface());
+        let text = crate::step_export(&[&skins], "test").unwrap();
+        assert_eq!(text.matches("MANIFOLD_SOLID_BREP(").count(), 0, "{text}");
+        assert_eq!(text.matches("SHELL_BASED_SURFACE_MODEL(").count(), 1, "{text}");
+        assert_eq!(text.matches("CLOSED_SHELL(").count(), 1, "{text}");
+        assert_eq!(text.matches("OPEN_SHELL(").count(), 1, "{text}");
+        let pi = std::f64::consts::PI;
+        let read = crate::step_import(&text).unwrap();
+        assert_eq!(read.bodies.len(), 1, "{:?}", read.warnings);
+        assert!(read.bodies[0].body.is_surface(), "the can read back as a solid: {:?}", read.warnings);
+        let want = pi * (2.0 * 25.0 + 2.0 * 5.0 * 10.0) + pi * (25.0 * 25.0 - 20.0 * 20.0);
+        let area = crate::measure(&read.bodies[0].body).unwrap().area;
+        assert!((area - want).abs() < 1e-6 * want, "{area} vs {want}");
+        let foreign = text.replacen("'SolidCraft','SolidCraft'", "'Other','Other'", 1);
+        let read = crate::step_import(&foreign).unwrap();
+        assert_eq!(read.bodies.len(), 2, "{:?}", read.warnings);
+        assert_eq!(read.bodies.iter().filter(|b| b.body.is_surface()).count(), 1, "another system's closed shell is a solid");
+    }
+
     #[test]
     fn islands_are_solids_of_their_own_not_voids() {
         use solidcore_record::{Loop2, Plane, Region2, Vec2};

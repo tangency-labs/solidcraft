@@ -685,9 +685,12 @@ pub fn items(ex: &Exchange, item: u64) -> Vec<u64> {
         _ => Vec::new(),
     };
     let (closed, open) = model_shells(ex, &shells);
-    if closed.is_empty() || open.is_empty() {
+    if closed.is_empty() || open.is_empty() || own_file(ex) {
         // A model of open shells only (even one whose shell is geometrically closed) is the
-        // model's one body, as before; so is a model of closed shells only.
+        // model's one body, as before; so is a model of closed shells only, and any model in a
+        // file SolidCraft wrote ([`own_file`]), which writes a solid as a solid, never as a
+        // model's closed shell: its closed shells are closed surfaces of the one surface body
+        // the model is, beside its open ones ([`item_shells`]).
         return vec![item];
     }
     // A closed shell beside open ones: each closed shell is a solid body and each open shell a
@@ -720,10 +723,12 @@ fn item_shells(ex: &Exchange, item: u64) -> R<(Vec<u64>, Kind)> {
             // Its closed shells, where it has open ones too, are items of their own ([`items`]).
             // A model of closed shells only is the solid it encloses, as other systems read it,
             // but in a file SolidCraft wrote ([`own_file`]) it is a closed surface: what its
-            // shells enclose is empty, so it reads back the surface it was (#35269).
+            // shells enclose is empty, so it reads back the surface it was (#35269). So is one
+            // with open shells beside its closed ones there: one surface body, its closed skins
+            // kept as surfaces, not split off as solids.
             let (closed, open) = model_shells(ex, &ids);
             match (closed.is_empty(), open.is_empty()) {
-                (false, true) if own_file(ex) => Ok((ids, Kind::Surface)),
+                (false, _) if own_file(ex) => Ok((ids, Kind::Surface)),
                 (_, true) | (true, _) => Ok((ids, Kind::Model)),
                 (false, false) => Ok((open, Kind::Model)),
             }

@@ -3746,6 +3746,31 @@ fn a_surface_model_of_a_closed_shell_is_a_closed_surface_only_in_our_own_file() 
     assert!(s.brep.regions[1].void, "our closed surface's inside is empty: {:?}", s.brep.regions);
 }
 
+/// A surface model of a closed shell (a unit box's six faces) beside an open one (a box at x = 3
+/// with its top left off, five faces): another system's file reads as two bodies, the closed
+/// shell the solid it encloses and the open one a sheet; ours ([`super::own_file`]) as the one
+/// surface body it was written from, both shells kept, the box's inside empty.
+#[test]
+fn a_surface_model_of_closed_and_open_shells_is_one_surface_in_our_own_file() {
+    let mut w = W::default();
+    let faces = box_faces(&mut w, [0.0; 3], [1.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let closed = closed_shell(&mut w, &faces);
+    let tray = box_faces(&mut w, [3.0, 0.0, 0.0], [4.0, 1.0, 1.0], BoxStyle::default(), &mut |_, _| Vec::new());
+    let open = w.add(format!("OPEN_SHELL('',({}))", list(&tray[..5])));
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('skins',(#{closed},#{open}))"));
+    let foreign = w.file(&[model]);
+    let r = read_solids(&foreign);
+    assert!(r.failures.is_empty(), "{:?}", r.failures);
+    assert_eq!(r.solids.len(), 2);
+    assert_eq!(r.solids.iter().filter(|s| s.sheet).count(), 1, "another system's closed shell is a solid");
+    let mut own = foreign.clone();
+    own.preprocessor = crate::write::product::PREPROCESSOR.into();
+    let s = one_solid(&own);
+    assert_eq!(counts(&s.brep), [2, 2, 11, 12 + 12, 8 + 8]);
+    assert!(s.brep.regions[1].void, "our closed surface's inside is empty: {:?}", s.brep.regions);
+    assert!(!s.brep.regions[0].void);
+}
+
 /// A box written with every edge twice (one EDGE_CURVE for each face that uses it, on the same
 /// LINE) reads as the box with 12 edges: the twins are one edge each, the solid closes, and the
 /// reader says so.
