@@ -897,6 +897,51 @@ fn unequal_rounds_are_refused_at_the_cylindrical_spring_trim_limit() {
 }
 
 #[test]
+fn unequal_rounds_build_with_a_refined_incident_edge() {
+    use solidcore::blend::blend_corner::on_face::{bezier_spans, PAIRS};
+    use solidcore::curve::curve::CurveKind;
+
+    let (mut k, mut body, edges, case) = d_prism_case();
+    let upright = edges[1];
+    let interval = edge::interval(&body, upright).unwrap();
+    let curve = body.edge_mut(upright).unwrap().curve.as_mut().unwrap();
+    let starts_below_corner = curve.evaluate_point(&k, interval.min()).unwrap().z < case.v.z / 2.0;
+    let CurveKind::Line(line) = curve.kind_mut() else {
+        panic!("the D prism's upright edge is a line");
+    };
+    line.make_nurb().unwrap();
+    // Refine the bottom of the upright without moving the line. The whole
+    // edge exceeds the spring clearance budget, while the piece removed by
+    // the Setback at the top ends before the refined part.
+    let subdivisions = u32::try_from(PAIRS).unwrap() + 1;
+    let mut knots: Vec<_> = (1..=subdivisions)
+        .map(|i| {
+            let from_bottom = 0.1 + 0.1 * f64::from(i) / f64::from(subdivisions + 1);
+            interval.evaluate(if starts_below_corner {
+                from_bottom
+            } else {
+                1.0 - from_bottom
+            })
+        })
+        .collect();
+    knots.sort_by(f64::total_cmp);
+    line.base_mut().insert_knots(&knots).unwrap();
+    assert!(bezier_spans(&k, curve).unwrap().unwrap().len() > PAIRS);
+
+    let rounded = round_each(&mut k, &mut body, &edges, &[2.0, 2.5, 3.0], case.v);
+    assert_eq!(rounded.event, Some(BlendCornerEvent::Setback));
+    assert!(rounded.ok, "{}", rounded.reason);
+    assert_eq!(brep1::shells(&mut k, &body, None).unwrap().len(), 2);
+    assert_eq!(get_faces(&body).unwrap().len(), case.faces_want);
+    assert_eq!(get_edges(&body).unwrap().len(), 30);
+    assert_eq!(brep1::vertices(&body, None).unwrap().len(), 19);
+    let issues = check_brep(&mut k, &mut body, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(issues.is_empty(), "{issues:?}");
+}
+
+#[test]
 fn a_symmetric_cylindrical_spring_keeps_its_reflection_plane() {
     use solidcore::blend::blend_setback::{spring_curve, Face, FaceKind};
 
