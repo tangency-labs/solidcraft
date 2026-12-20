@@ -114,6 +114,10 @@ pub enum Target {
     Joint {
         id: u64,
     },
+    /// A named origin in the Joints folder.
+    JointOrigin {
+        name: String,
+    },
     /// A motion link under the browser's Joints folder, as `joint.list` numbers them (#6825).
     Link {
         index: usize,
@@ -164,7 +168,7 @@ pub enum Target {
     },
     /// A point cloud.
     PointCloud {
-        id: u64,
+        id: solidcraft_engine::doc::ids::ObjectId,
     },
     /// A plane of the Section Analysis in the browser's Analysis folder (its id).
     Section {
@@ -180,6 +184,8 @@ pub enum Target {
     FrameTubes,
     /// A section's outline in the Loft or Surface Loft dialog: Add Connector (#16528).
     LoftOutline,
+    /// The cage of the T-spline Surface being edited: Split in Four, Finish, Cancel (#446).
+    TsplineCage,
     /// A component's Bodies, Sketches or Construction folder, under the design (`scope` `c0`)
     /// or a placement (`o:<path>`).
     Folder {
@@ -873,7 +879,9 @@ pub fn items(app: &SolveApp, target: &Target) -> Vec<Item> {
         Target::SavedSection { name } => crate::browser::saved_section_items(app, name),
         Target::FrameTubes => crate::dialogs_frame::menu_items(app),
         Target::LoftOutline => crate::loft_handles::menu_items(app),
+        Target::TsplineCage => crate::tspline_edit::menu_items(app),
         Target::Joint { id } => joint_items(app, *id),
+        Target::JointOrigin { name } => joint_origin_items(app, name),
         Target::Link { index } => link_items(app, *index),
         Target::ToolbarCommand { id } => crate::toolbar_custom::command_items(app, id),
         Target::Toolbar => crate::toolbar_custom::toolbar_items(app),
@@ -1139,7 +1147,11 @@ fn picked_face_feature(app: &SolveApp) -> Option<u64> {
 
 /// The feature that made face `index` of this placed body.
 pub(crate) fn face_feature(app: &SolveApp, body: &ModelBody, index: usize) -> Option<u64> {
-    let names = solidcraft_engine::doc::naming::face_names(body);
+    face_feature_named(app, body, index, &solidcraft_engine::doc::naming::face_names(body))
+}
+
+/// [`face_feature`] with the face names of `body` already in hand.
+pub(crate) fn face_feature_named(app: &SolveApp, body: &ModelBody, index: usize, names: &[String]) -> Option<u64> {
     let name = names.get(index)?;
     let id = solidcraft_engine::doc::persistent_name::made_by(name)?;
     let owner = app.session.doc.feature(body.feature)?;
@@ -1224,8 +1236,9 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
         zoom_item(vec![Sel::Feature { id }], exists),
         act("ui.findTimeline", "Find in Timeline", "rollback").with(find).on(exists),
     ]);
-    // A body transfer leads back to where its bodies came from (#26732).
+    // In-place Fillet <-> Chamfer conversion (#31985) and body transfer links (#26732).
     if let Some(f) = feature.filter(|_| !rule.many) {
+        items.extend(crate::timeline::convert_blend_items(&f.kind, id));
         items.extend(crate::timeline::transfer_items(&f.kind, id));
     }
     // With the history in the browser its rows put features in timeline folders, as the
@@ -1656,6 +1669,10 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // a sketch curve, so the sketch can be edited or moved to another plane from here
         // (#22106). Its whole-sketch Extrude and Revolve are left out: the profile's ones
         // replace them.
+        if app.preferences.nav == "solidworks" {
+            v.push(cmd(app, "view.normal_to", "Normal to Selection").with(json!({"camera": app.cam})));
+            v.push(Item::sep());
+        }
         v.push(cmd(app, "solid.extrude", "Extrude"));
         v.push(cmd(app, "solid.revolve", "Revolve"));
         v.extend(sketch_items(app, sketch, true).into_iter().filter(|i| i.id != "ui.extrudeSketch" && i.id != "ui.revolveSketch"));
@@ -1923,6 +1940,11 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         act("ui.revolveSketch", "Revolve", "revolve").with(json!({ "sketch": id })).on(has_profiles && !editing),
         Item::sep(),
         rule.one(act("ui.editSketch", "Edit Sketch", "sketch").with(json!({ "sketch": id })).on(!editing)),
+        rule.one(
+            act("ui.editSketchInPlace", tr!(app, "sketch.edit_in_place"), "sketch")
+                .with(json!({ "sketch": id }))
+                .on(app.can_edit_sketch_in_place(id)),
+        ),
         // Near the top, so its list has room beside it in a small window.
         used_by_item(app, id),
         draw,
@@ -2102,6 +2124,32 @@ fn joint_items(app: &SolveApp, id: u64) -> Vec<Item> {
     ]
 }
 
+fn selected_joint_origins(app: &SolveApp) -> Vec<&str> {
+    app.session
+        .selection
+        .iter()
+        .filter_map(|s| match s {
+            Sel::JointOrigin { name } => Some(name.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Origin names can also name joints, so always tell Show/Hide which one the row means.
+fn joint_origin_items(app: &SolveApp, name: &str) -> Vec<Item> {
+    let mut names = selected_joint_origins(app);
+    if !names.contains(&name) {
+        names = vec![name];
+    }
+    let show = !names.iter().any(|name| app.session.joint_origin_visible(name));
+    let joints: Vec<Value> = names.iter().map(|name| json!({"origin": name})).collect();
+    let items: Vec<Sel> = names.into_iter().map(|name| Sel::JointOrigin { name: name.to_string() }).collect();
+    vec![
+        act("ui.delete", "Delete", "delete").key("Del").with(json!({"items":items})),
+        act("browser.visibility", "Show/Hide", "eye").key("V").with(json!({"joints":joints,"visible":show})),
+    ]
+}
+
 /// The menu of a motion link's browser row: the Edit dialog opens on the link's kind with its
 /// current values, and Delete runs `joint.delete` with the link's number (#6825).
 fn link_items(app: &SolveApp, index: usize) -> Vec<Item> {
@@ -2164,7 +2212,7 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
         }
         "ui.moveOccurrence" => {
             item.params = Some(json!({"occurrence": placement.occurrence, "path": path}));
-            item.enabled = movable;
+            item.enabled = movable || selected_paths.len() > 1;
         }
         "ui.properties" => item.params = Some(json!({"occurrence": placement.occurrence, "path": path})),
         "ui.turnUpAxis" => item.enabled = movable,
@@ -2212,9 +2260,11 @@ fn occurrence_items(app: &SolveApp, path: &[u64]) -> Vec<Item> {
         // A flyout's row is on while any of its entries is, as `group` made it; the entries
         // above may have changed (each row is visited after its entries).
         id if id.starts_with("ui.group.") && !item.children.is_empty() => item.enabled = item.children.iter().any(|c| c.enabled),
-        // Expand Below and Collapse Below fold this placement's branch; Collapse All keeps the
-        // whole tree.
-        "browser.expand_all" | "browser.collapse_all" if item.params.as_ref().is_some_and(|p| p.get("component").is_some()) => {
+        // Expand Below, Expand Visible Below and Collapse Below fold this placement's branch;
+        // Collapse All keeps the whole tree.
+        "browser.expand_all" | "browser.expand_visible" | "browser.collapse_all"
+            if item.params.as_ref().is_some_and(|p| p.get("component").is_some()) =>
+        {
             item.params = Some(json!({"path": path}))
         }
         _ => {}
@@ -2565,11 +2615,13 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     organize.push(Item::sep());
     if id == 0 {
         organize.push(cmd(app, "browser.expand_all", "Expand All").with(json!({ "component": id })));
+        organize.push(cmd(app, "browser.expand_visible", "Expand All Visible").with(json!({ "component": id })));
         organize.push(cmd(app, "browser.collapse_all", "Collapse All").with(json!({ "component": id })));
     } else {
         // A component folds its own branch; Collapse All still rolls up the whole tree, every
         // placement at every level, as it does from the design row (#11866).
         organize.push(cmd(app, "browser.expand_all", "Expand Below").with(json!({ "component": id })));
+        organize.push(cmd(app, "browser.expand_visible", "Expand Visible Below").with(json!({ "component": id })));
         organize.push(cmd(app, "browser.collapse_all", "Collapse Below").with(json!({ "component": id })));
         organize.push(cmd(app, "browser.collapse_all", "Collapse All").with(json!({})));
     }
@@ -2837,6 +2889,10 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
     // An offset curve is a link of the sketch (#22414): its dialog reopens with the link's values.
     if let Some(link) = crate::dialogs_offset_curve::selected(app) {
         v.push(act("ui.editOffsetCurve", "Edit Offset Curve", "surface_offset_curve").with(json!({ "link": link })));
+    }
+    // A helix is a link of the sketch too: its dialog reopens with the link's values.
+    if let Some(link) = crate::dialogs_helix::selected(app) {
+        v.push(act("ui.editHelix", "ui.edit_helix", "helix").with(json!({ "link": link })));
     }
     v.push(cmd(app, "sketch.move", "Move/Copy"));
     v.push(cmd(app, "sketch.transform", "Transform").key("G"));
@@ -3217,6 +3273,9 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
                 app.set_status(error, true);
             }
         }
+        "solid.convert_blend" => {
+            let _ = app.run_heavy("solid.convert_blend", p);
+        }
         id if item.params.is_some() => {
             let _ = app.run(id, p);
         }
@@ -3334,7 +3393,8 @@ fn construction_visibility_item(app: &SolveApp, id: u64, name: &str) -> Item {
 
 /// Show/Hide (the V key): what is selected in the viewport or picked in the browser flips its
 /// visibility (bodies, faces' and edges' bodies, sketches and profiles' sketches, construction and origin planes and
-/// axes, components' bodies, canvases, joints' glyphs). When some are shown and some hidden, all are hidden.
+/// axes, components' bodies, canvases, joints' glyphs, named joint origins' triads). When some are shown and
+/// some hidden, all are hidden.
 /// A clicked folder takes precedence, and toggles its own visibility without changing its items.
 pub fn toggle_visibility(app: &mut SolveApp) {
     use solidcraft_engine::doc::FeatureKind;
@@ -3390,13 +3450,16 @@ pub fn toggle_visibility(app: &mut SolveApp) {
     sketches.dedup();
     let origin = selected_origin_names(app);
     let canvases = app.tree.picked_canvases.clone();
-    let joints = app.tree.picked_joints.clone();
+    let joint_origins = selected_joint_origins(app);
     let any_visible = bodies.iter().any(|b| !app.session.visibility.hidden_bodies.contains(b))
-        || joints.iter().any(|j| app.session.joint_visible(*j))
+        || app.tree.picked_joints.iter().any(|j| app.session.joint_visible(*j))
+        || joint_origins.iter().any(|name| app.session.joint_origin_visible(name))
         || sketches.iter().any(|s| crate::browser::sketch_visible(app, *s))
         || origin.iter().any(|o| !app.session.visibility.hidden_origin.contains(o))
         || app.session.doc.canvases.iter().any(|c| canvases.contains(&c.id) && c.visible);
     let hide = any_visible;
+    let mut joints: Vec<Value> = app.tree.picked_joints.iter().map(|id| json!(id)).collect();
+    joints.extend(joint_origins.into_iter().map(|name| json!({"origin":name})));
     // One command for the picked bodies, construction items and sketches: the same step the
     // menus run, so hiding from the viewport (V) is undone like any other hide (#2219).
     let mut items: Vec<Value> = bodies.iter().map(|b| json!(b)).collect();
@@ -3926,6 +3989,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
                 && crate::browser::scope_shows(app, scope, *id)
         }
         Target::Joint { id } => doc.assembly.joints.iter().any(|j| j.id == *id),
+        Target::JointOrigin { name } => doc.assembly.origins.iter().any(|o| o.name == *name),
         Target::Link { index } => *index < doc.assembly.links.len(),
         Target::ToolbarCommand { id } => solidcraft_engine::find_command(id).is_some(),
         Target::NamedView { name } => {
@@ -3944,6 +4008,7 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
         // The list is the one selected view's: it goes with that selection.
         Target::ViewToSheet { .. } => crate::drawing_sheet_page::selected_drawing_view(app).is_some(),
         Target::LoftOutline => crate::loft_handles::menu_valid(app),
+        Target::TsplineCage => crate::tspline_edit::active(app),
     };
     if found {
         return Ok(());
@@ -5247,6 +5312,30 @@ mod tests {
         assert!(h.app.cam.back().dist(flat.plane_normal.unwrap()) < 2e-6);
         h.app.session.selection = vec![Sel::Face { body: body.name.clone(), index: curved.index, point: curved.centroid }];
         assert!(!items(&h.app, &Target::Viewport).iter().any(|i| i.id == "view.normal_to"));
+    }
+
+    /// A sketch over a face takes the click, so its profile's menu offers what the face's does
+    /// (#33732).
+    #[test]
+    fn solidworks_profile_menu_runs_normal_to_selection() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.look_at_anim = false;
+        h.app.run("sketch.create", json!({"plane":"XZ"})).unwrap();
+        let sketch = h.app.session.active_sketch.unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,20]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+        assert!(items(&h.app, &Target::Viewport).iter().all(|i| i.id != "view.normal_to"));
+        h.app.preferences.nav = "solidworks".into();
+        h.settle();
+        open_for(&mut h.app, pos2(800.0, 400.0), Target::Viewport);
+        h.settle();
+        assert!(items(&h.app, &Target::Viewport).iter().any(|i| i.id == "view.normal_to" && i.enabled));
+        h.step(&json!({"click":{"handle":"menu:view.normal_to"}})).unwrap();
+        h.settle();
+        let normal = crate::open_meshing::session_world(&h.app.session).sketch(sketch).unwrap().plane.normal();
+        assert!(h.app.cam.back().dist(normal) < 2e-6, "{:?}", h.app.cam.back());
     }
 
     #[test]

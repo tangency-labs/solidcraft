@@ -22,7 +22,7 @@ use crate::geom::geom_utility::p2::{intersect_two_planes, PlanesIntersection};
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use crate::surface::implicit::{curve_lies_on, AnalyticSupport};
+use crate::surface::implicit::{curve_lies_on, curve_off_bound, AnalyticSupport};
 use crate::topology::brep::validation;
 use crate::topology::{edge, face, vertex, Brep, EdgeId, FaceId, VertexId};
 
@@ -760,28 +760,36 @@ impl Band {
             }
             other => return Err(refused(R::UnsupportedSharpSpine(other))),
         };
-        // Prove the entire new trim lies on both supports, including a long arc
-        // across the parameter seam. A pair of accepted endpoints is insufficient.
-        let net = own(
-            bspline_part_with_nurb(&sharp)?,
-            "a line or circle just made has a B-spline part",
-        )?;
-        for s in surfaces {
-            let support =
-                AnalyticSupport::of(s).ok_or_else(|| refused(R::TangentSurfacesDoNotMeet))?;
-            if !curve_lies_on(&net, &support.implicit())? {
-                return Err(refused(R::TangentSurfacesDoNotMeet));
-            }
-        }
         let [first, second] = self.rails;
         let budgets = [edge::tolerance(b, first)?, edge::tolerance(b, second)?];
         if !budgets.iter().all(|t| t.is_finite() && *t >= 0.0) {
             return Err(refused(R::RailTrimOutsideTolerance));
         }
+        // Prove the entire new trim lies on both supports, including a long arc
+        // across the parameter seam. A pair of accepted endpoints is insufficient. On a
+        // support exactly (to rounding), or within the budget its trims must fit (the tighter
+        // rail's tolerance) by a certified bound: the corners are worked out on the supports'
+        // quadrics, which for an imported part stand off its faces' own surfaces by roundings
+        // far inside that budget.
+        let net = own(
+            bspline_part_with_nurb(&sharp)?,
+            "a line or circle just made has a B-spline part",
+        )?;
+        let budget = budgets[0].min(budgets[1]);
+        for s in surfaces {
+            let support =
+                AnalyticSupport::of(s).ok_or_else(|| refused(R::TangentSurfacesDoNotMeet))?;
+            let implicit = support.implicit();
+            let on = curve_lies_on(&net, &implicit)?
+                || curve_off_bound(&net, &implicit)?.is_some_and(|d| d <= budget);
+            if !on {
+                return Err(refused(R::TangentSurfacesDoNotMeet));
+            }
+        }
         Ok(Section {
             face: id,
             rails: self.rails,
-            rail_tolerance: budgets[0].min(budgets[1]),
+            rail_tolerance: budget,
             sharp,
             rail_orientation: orientation,
         })
