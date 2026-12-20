@@ -30985,8 +30985,8 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
     assert_eq!(volume(&b), before, "cancelled, yet changed");
 }
 
-/// The stadium has six faces and twelve edges. A round vanishing at both
-/// ends preserves its vertices and replaces one edge by two rails: F=7, E=13.
+/// The stadium has six faces and twelve edges. A positive round on one edge
+/// replaces it by two rails and adds two end ribs: F=7, E=12-1+2+2=15.
 /// Propagating a positive constant law round all four rim edges adds four
 /// faces, four rails and four cross-rib edges: F=10, E=20.
 #[test]
@@ -31009,7 +31009,7 @@ fn variable_round_respects_explicit_tangent_propagation() {
                 &[0.0, 0.0, 1.0, 1.0],
                 &[0.25, 0.25],
             )
-            .unwrap();
+            .expect("propagated variable round");
         } else {
             // Without propagation only the selected edge is rounded: the same
             // 0.25 law, here on that one edge, stops where its tangent neighbours begin.
@@ -31021,7 +31021,7 @@ fn variable_round_respects_explicit_tangent_propagation() {
                 &[0.0, 0.0, 1.0, 1.0],
                 &[0.25, 0.25],
             )
-            .unwrap();
+            .expect("unpropagated variable round");
         }
         b.check_solid().unwrap();
         let (_, result) = kernel_copy(&b);
