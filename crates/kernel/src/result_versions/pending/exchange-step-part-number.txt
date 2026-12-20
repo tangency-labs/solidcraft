@@ -1,0 +1,1 @@
+exchange: STEP export writes PRODUCT.id as the part number (or '' when there is none), the revision in PRODUCT_DEFINITION_FORMATION.id, an explicit part number as a part_number property, and tabs and line breaks in strings encoded as \X2\; STEP import no longer reads PRODUCT_DEFINITION.id as a part number. Geometry is unchanged (#30172)
