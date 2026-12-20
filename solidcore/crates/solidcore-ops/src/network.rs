@@ -6,7 +6,7 @@
 //! with the faces beside them, or a point. Ops checks the counts, converts, hands the kernel its
 //! tolerances and passes on its refusals.
 
-pub mod guide;
+pub use cad_geom::guide;
 
 pub use solidcore::nurbs::network::sources::SourceRefusal;
 pub use solidcore::nurbs::network::{

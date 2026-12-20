@@ -1,6 +1,6 @@
 //! Guide alignment and crossing geometry for a loft through boundary curves.
-use cad_geom::vec_geom::Vec3Geom;
-use solidcore_record::Vec3;
+use crate::vec_geom::Vec3Geom;
+use cad_values::Vec3;
 
 /// Direction of a non-degenerate straight guide.
 pub struct StraightGuide(Vec3);

@@ -35,6 +35,7 @@ pub mod exact;
 pub mod extrude;
 pub mod forms;
 pub mod frame;
+pub mod guide;
 pub mod hash;
 pub mod helix;
 pub mod interval;
