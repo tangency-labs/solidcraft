@@ -308,6 +308,11 @@ pub(crate) const DIAMETER_SIGN: &str = "Ø";
 /// model annotations and drawing dimensions share (RFC 0025, §4.3), saved as drawings always saved it.
 pub use solidcraft_sketch::DimensionTolerance;
 
+/// What a dimension is beside its value (#23559): a normal one, an auxiliary (reference) one, its
+/// text in parentheses, or an exact (basic) one, its text in a box; the one type sketch dimensions
+/// use. Auxiliary and exact dimensions take no tolerance.
+pub use solidcraft_sketch::DimensionRole;
+
 /// One dimension of a drawing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -339,6 +344,9 @@ pub struct Dimension {
     /// Tolerance or ISO 286 fit code on this dimension.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<DimensionTolerance>,
+    /// Normal, auxiliary (in parentheses) or exact (boxed); a chain or a set is always normal.
+    #[serde(default, skip_serializing_if = "DimensionRole::is_normal")]
+    pub role: DimensionRole,
     /// What it last read (model millimetres, or radians for an angle), as of the last save.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_good: Option<f64>,
@@ -571,6 +579,7 @@ impl Drawing {
                 let instead = || "a chain shows its members' numbers, never a text instead".into();
                 require(d.override_text.is_none(), instead)?;
                 require(d.tolerance.is_none(), || "a chain shows its members' numbers, never a tolerance".into())?;
+                require(d.role.is_normal(), || "a chain's members are normal dimensions, never auxiliary or exact".into())?;
             }
             DimensionKind::Baseline { origin, targets, direction } | DimensionKind::Ordinate { origin, targets, direction } => {
                 d.kind.set().map_or(Ok(()), |set| check_set_targets(set, targets.len()))?;
@@ -579,6 +588,7 @@ impl Drawing {
                 let instead = || "a set shows each target's number, never a text instead".into();
                 require(d.override_text.is_none(), instead)?;
                 require(d.tolerance.is_none(), || "a set shows each target's number, never a tolerance".into())?;
+                require(d.role.is_normal(), || "a set's numbers are normal dimensions, never auxiliary or exact".into())?;
             }
             DimensionKind::Cylinder { face } | DimensionKind::Sphere { face } | DimensionKind::Cone { face } | DimensionKind::Torus { face } => {
                 check_face(face)?
@@ -637,9 +647,7 @@ impl Drawing {
         require(d.from_model.as_ref().is_none_or(name_fits), || {
             format!("the model dimension it shows is named in 1 to {MAX_MODEL_NAME_BYTES} bytes, without control characters")
         })?;
-        if let Some(tolerance) = &d.tolerance {
-            tolerance.validate(d.kind.is_angle()).map_err(DocError::Invalid)?;
-        }
+        solidcraft_sketch::tolerance::check_annotation(d.role, d.tolerance.as_ref(), None, d.kind.is_angle()).map_err(DocError::Invalid)?;
         match &d.override_text {
             Some(text) => {
                 require(!text.is_empty() && text.len() <= MAX_TEXT_BYTES, || {
@@ -840,10 +848,10 @@ pub struct Resolved {
     /// other). Empty unless measured.
     pub points: Vec<Vec3>,
     /// Optional 3D segments `[start, end]` in the design's frame for a linear dimension's two
-    /// endpoints when an endpoint is the centre of a circular or arc edge seen edge-on in the view:
-    /// extension lines then start a gap past the rim instead of from the centre inside the part.
-    /// `[None, None]` for all other dimensions.
-    pub reach: [Option<[Vec3; 2]>; 2],
+    /// endpoints: an edge-on circular/arc rim for a centre endpoint, or straight/edge-on incident
+    /// edges meeting at a corner endpoint, so extension lines start a gap past the nearest end of
+    /// the edge or rim instead of running across the part. Empty for all other dimensions.
+    pub reach: [Vec<[Vec3; 2]>; 2],
 }
 
 /// One of a chain's members as the model has it now.
@@ -1973,7 +1981,7 @@ struct Found {
     measured: Measured,
     members: Vec<Measured>,
     points: Vec<Vec3>,
-    reach: [Option<[Vec3; 2]>; 2],
+    reach: [Vec<[Vec3; 2]>; 2],
     exact: bool,
     /// What its number is, where the kind alone doesn't say: a sphere's SØ or SR.
     label: Option<LabelKind>,
@@ -1982,7 +1990,7 @@ struct Found {
 impl Found {
     /// One measurement, no chain, whose kind says what its number is.
     fn new(measured: Measured, points: Vec<Vec3>, exact: bool) -> Found {
-        Found { measured, members: Vec::new(), points, reach: [None, None], exact, label: None }
+        Found { measured, members: Vec::new(), points, reach: [Vec::new(), Vec::new()], exact, label: None }
     }
 }
 
@@ -2096,7 +2104,7 @@ impl<'a> Lookup<'a> {
         let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units, format);
         Resolved {
             status,
-            text,
+            text: text.map(|text| in_role(d.role, text)),
             number,
             label,
             tolerance,
@@ -2145,7 +2153,7 @@ impl<'a> Lookup<'a> {
                 if !a.in_3d || !b.in_3d {
                     measured.foreshortened = true;
                 }
-                let reach = [self.edge_on_reach(a_ref, basis), self.edge_on_reach(b_ref, basis)];
+                let reach = [self.point_reach(a_ref, basis), self.point_reach(b_ref, basis)];
                 Ok(Found { reach, ..Found::new(measured, vec![a.at, b.at], a.exact && b.exact) })
             }
             DimensionKind::Length { edge, direction, reading } => {
@@ -2536,18 +2544,31 @@ impl<'a> Lookup<'a> {
         Some([end(lo), end(hi)])
     }
 
-    /// The edge-on projected segment `[start, end]` in the design's frame when `point` is the
-    /// centre of a circular or arc edge seen edge-on in `basis`, so linear extension lines can
-    /// start a gap past the rim instead of from the centre inside the part.
-    fn edge_on_reach(&mut self, point: &ModelPoint, basis: &Plane) -> Option<[Vec3; 2]> {
-        let ModelPoint::Body(bp) = point else { return None };
-        if !bp.centre {
-            return None;
+    /// 3D segments `[start, end]` in the design's frame along which a linear dimension's extension
+    /// line from `point` can reach before starting its gap:
+    /// - For a circle/arc centre (`centre == true`), the rim's edge-on projected segment in `basis`.
+    /// - For a corner (`centre == false`), each straight or edge-on incident edge named by the
+    ///   corner, so a dimension placed on the far side of an edge starts a gap past the edge's
+    ///   nearest end instead of running back over the edge.
+    fn point_reach(&mut self, point: &ModelPoint, basis: &Plane) -> Vec<[Vec3; 2]> {
+        let ModelPoint::Body(bp) = point else { return Vec::new() };
+        if bp.centre {
+            let Some(name) = bp.edges.first() else { return Vec::new() };
+            let edge = ModelEdge { body: bp.body.clone(), origin_feature: bp.origin_feature, name: name.clone(), path: bp.path.clone() };
+            return self.edges(&edge).ok().and_then(|found| self.edge_on(&found, basis)).into_iter().collect();
         }
-        let name = bp.edges.first()?;
-        let edge = ModelEdge { body: bp.body.clone(), origin_feature: bp.origin_feature, name: name.clone(), path: bp.path.clone() };
-        let found = self.edges(&edge).ok()?;
-        self.edge_on(&found, basis)
+        let mut out = Vec::new();
+        for name in &bp.edges {
+            let edge = ModelEdge { body: bp.body.clone(), origin_feature: bp.origin_feature, name: name.clone(), path: bp.path.clone() };
+            let Ok(found) = self.edges(&edge) else { continue };
+            if !found.whole {
+                continue;
+            }
+            if let Some(ends) = found.pieces.first().and_then(|(_, line)| straight(line)).or_else(|| self.edge_on(&found, basis)) {
+                out.push(ends);
+            }
+        }
+        out
     }
 
     /// The point `point` names, in the design's frame: a body corner/centre, the virtual sharp
@@ -3272,6 +3293,15 @@ fn split_single_value_template(text: &str) -> Option<(String, String)> {
             .collect()
     };
     Some((collect(&pieces[..pos]), collect(&pieces[pos + 1..])))
+}
+
+/// `text` as a dimension in `role` shows it: an auxiliary one in parentheses (ISO 129-1); an exact
+/// one's box is drawn round it on paper.
+pub fn in_role(role: DimensionRole, text: String) -> String {
+    match role {
+        DimensionRole::Auxiliary => format!("({text})"),
+        DimensionRole::Normal | DimensionRole::Exact => text,
+    }
 }
 
 /// Formats `d`'s displayed text, optional structured ISO 129-1 tolerance layout, and any warnings

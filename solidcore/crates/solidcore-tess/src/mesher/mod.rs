@@ -1221,8 +1221,9 @@ fn boundary(
         segments: Vec::with_capacity(face.loops.len()),
         reach,
     };
-    // Each vertex's parameters, from the first edge use of the face to start there.
-    let mut at_vertex: HashMap<u32, [f64; 2]> = HashMap::new();
+    // Each vertex's parameters, from the first edge use of the face to start there, then any
+    // other place of the face a later use puts it (the other side of a seam through it).
+    let mut at_vertex: HashMap<u32, Vec<[f64; 2]>> = HashMap::new();
     // The face's vertices placed so far, by cell of a grid as fine as the chord tolerance: the
     // nearness below is never farther than that, so the vertex's own cell and its neighbours hold
     // every candidate (a face of 100,000 vertices is not searched once per vertex).
@@ -1347,14 +1348,19 @@ fn boundary(
             if let (Some(&v), Some(q)) =
                 (edge.vertices.get(usize::from(!oe.forward)), eq.first_mut())
             {
-                match at_vertex.get(&v) {
-                    Some(first) => {
-                        if first
-                            .iter()
-                            .zip(q.iter())
-                            .all(|(f, x)| (f - x).abs() <= 1e-9 * f.abs().max(x.abs()).max(1.0))
-                        {
-                            *q = *first;
+                match at_vertex.get_mut(&v) {
+                    // Agreeing with any earlier pass, not only the first: a vertex on a seam is
+                    // first met on one side of it, and two later passes on the other side
+                    // (a hole's loop touching the seam there) are one point too.
+                    Some(passes) => {
+                        let agrees = |f: &[f64; 2]| {
+                            f.iter()
+                                .zip(q.iter())
+                                .all(|(f, x)| (f - x).abs() <= 1e-9 * f.abs().max(x.abs()).max(1.0))
+                        };
+                        match passes.iter().find(|f| agrees(f)) {
+                            Some(f) => *q = *f,
+                            None => passes.push(*q),
                         }
                     }
                     None => {
@@ -1379,7 +1385,7 @@ fn boundary(
                                     (d <= tv.max(tw).min(rules.tol)).then_some((d, *w))
                                 })
                                 .min_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)))
-                                .and_then(|(_, w)| at_vertex.get(&w).copied())
+                                .and_then(|(_, w)| at_vertex.get(&w).and_then(|passes| passes.first()).copied())
                         });
                         if let Some(mut w) =
                             same.filter(|w| !(0..2).any(|d| pole_along(*w, d) || pole_along(*q, d)))
@@ -1391,7 +1397,7 @@ fn boundary(
                             }
                             *q = w;
                         }
-                        at_vertex.insert(v, *q);
+                        at_vertex.insert(v, vec![*q]);
                         if let Some((p, _)) = vertex_point(v) {
                             placed.entry(key(p)).or_default().push(v);
                         }
@@ -3156,7 +3162,46 @@ pub(crate) fn polygons(
                     let mut qa = *q;
                     let mut qb = *q;
                     let exact = s.pole(*q, d, 0.0);
-                    let free = |n: &[f64; 2]| !exact && s.pole(*n, d, 0.0);
+                    let other = 1 - d;
+                    let same_pole_side = |n: &[f64; 2]| {
+                        let cq = comp(q, other);
+                        let cn = comp(n, other);
+                        if !(cq.is_finite() && cn.is_finite()) {
+                            return false;
+                        }
+                        let period = dom
+                            .period
+                            .get(other)
+                            .copied()
+                            .flatten()
+                            .filter(|p| p.is_finite() && *p > 0.0);
+                        let diff = match period {
+                            Some(per) => {
+                                let delta = (cq.rem_euclid(per) - cn.rem_euclid(per)).abs();
+                                delta.min(per - delta)
+                            }
+                            None => (cq - cn).abs(),
+                        };
+                        let span = dom
+                            .range
+                            .get(other)
+                            .copied()
+                            .flatten()
+                            .map(|(lo, hi)| (hi - lo).abs())
+                            .filter(|w| w.is_finite() && *w > 0.0);
+                        let limit = match (span, period) {
+                            (Some(w), Some(per)) => 0.25 * w.min(per),
+                            (Some(w), None) => 0.25 * w,
+                            (None, Some(per)) => 0.25 * per,
+                            (None, None) => return diff == 0.0,
+                        };
+                        diff.is_finite() && diff < limit
+                    };
+                    let free = |n: &[f64; 2]| {
+                        (!exact && s.pole(*n, d, 0.0))
+                            || (!exact && s.pole(*n, d, reach) && same_pole_side(n))
+                            || (exact && s.pole(*n, d, 0.0) && same_pole_side(n))
+                    };
                     if let Some(x) = qa.get_mut(d).filter(|_| !free(&a)) {
                         *x = comp(&a, d);
                     }
