@@ -677,50 +677,11 @@ impl IntersectorBrepP2<FilletObject> for InsertionGeometry<'_> {
         same(r, a)?;
         self.with_edit(r, |b, env| {
             let mut edge = None;
-            // The curve classification can already have placed one end of
-            // a fillet's short side cut on the other (#14073). Recover its
-            // span before combining the vertices, or the zero chord makes
-            // the cut look like a long closed edge. Only an open lamina
-            // edge contained in the two vertex zones can disappear this way.
-            if r == InsertionBody::Intermediate && b.vertex(s)?.point == b.vertex(d)?.point {
-                let tol = b.vertex(s)?.tolerance + b.vertex(d)?.tolerance;
-                for e in vertex::edges(b, s, None)? {
-                    if edge::other_vertex(b, e, Some(s))? != Some(d) || !edge::is_lamina(b, e)? {
-                        continue;
-                    }
-                    let rec = b.edge(e)?;
-                    let Some(c) = &rec.curve else { continue };
-                    let a = c.evaluate_point(k, rec.interval.min())?;
-                    let z = c.evaluate_point(k, rec.interval.max())?;
-                    let at = b.vertex(s)?.point;
-                    let (u, v) = if edge::start_vertex(b, e)? == Some(s) {
-                        (s, d)
-                    } else {
-                        (d, s)
-                    };
-                    let (id, p) = match (
-                        at.distance(a) <= rec.tolerance,
-                        at.distance(z) <= rec.tolerance,
-                    ) {
-                        (true, false) => (v, z),
-                        (false, true) => (u, a),
-                        _ => continue,
-                    };
-                    if !(at.distance(p) <= tol
-                        && c.length_with_zone_tol(
-                            k,
-                            &rec.interval,
-                            rec.tolerance,
-                            Some(rec.tolerance),
-                        )? <= tol)
-                    {
-                        continue;
-                    }
-                    b.vertex_mut(id)?.point = p;
-                    break;
-                }
+            if r == InsertionBody::Intermediate {
+                brep::p5::combine_imprinted_vertices(k, b, s, d, &mut edge, env)?;
+            } else {
+                brep::p5::combine_with_notifications(k, b, s, d, &mut edge, Some(env))?;
             }
-            brep::p5::combine_with_notifications(k, b, s, d, &mut edge, Some(env))?;
             Ok(edge.map(|e| Self::handle(r, EntityRef::Edge(e))))
         })
     }

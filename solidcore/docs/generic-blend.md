@@ -767,9 +767,10 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   between them. The fitted curve is accepted only when the trim gap is bounded along
   its whole length on both exact rounds.
   Inserting such a corner can place both ends of a short one-sided cut at the same
-  point before stitching. When exactly one curve endpoint still matches that point and
-  the cut fits within the two vertex tolerances, insertion recovers the displaced
-  endpoint for the existing edge-length test. The regression is
+  point before stitching. When exactly one curve endpoint still matches that point,
+  an upper bound on the curve's length plus its matching endpoint's gap encloses the
+  cut in the existing vertex and edge zones. This permits squeezing the cut at the
+  point chosen during imprinting. The regression is
   `a_round_along_a_chamfer_round_a_drafted_rounded_tray_builds` in the blend ops tests.
 - **Swept.** Each round ends on its own section in the plane through the side edge square to its
   edge; the section is revolved about the side edge through the corner's turn. Between planes at a
