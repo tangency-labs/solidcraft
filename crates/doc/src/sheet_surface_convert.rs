@@ -1924,8 +1924,31 @@ fn read_surfaces(
             if sheet.is_none() {
                 return side;
             }
-            let more: Vec<usize> =
-                side.iter().copied().filter(|g| *g != from && side.iter().any(|k| k != g && thick(*k) && touches(*k, *g) && rim(*k, *g))).collect();
+            // A rim broken by a chamfer or a bevel is the sheet's rim in two or more faces: the
+            // one that touches the face behind, and the faces between it and the sheet's face.
+            // The first is no rim by touching the sheet's face, the others are none by touching
+            // the face behind, so they are read from the rim faces already found (#35291).
+            let more: Vec<usize> = side
+                .iter()
+                .copied()
+                .filter(|g| {
+                    *g != from
+                        && side.iter().any(|k| {
+                            if *k == *g || !thick(*k) {
+                                return false;
+                            }
+                            if touches(*k, *g) && rim(*k, *g) {
+                                return true;
+                            }
+                            // A face that is no sheet face, standing between a rim and the sheet's face.
+                            !thick(*g)
+                                && ((!touches(*k, *g)
+                                    && rim(*k, *g)
+                                    && side.iter().any(|c| c != g && c != k && !thick(*c) && touches(*c, *g) && touches(*k, *c)))
+                                    || (touches(*k, *g) && rims.iter().any(|r| touches(*g, *r) && rim(*k, *r))))
+                        })
+                })
+                .collect();
             if more.is_empty() {
                 return side;
             }
@@ -1948,8 +1971,14 @@ fn read_surfaces(
     // Recognizing, every face of the side has its other side the sheet's thickness behind it, or
     // none: a body of walls of two thicknesses is no one sheet.
     if let (true, Some(d)) = (recognizing, sheet) {
-        let mut found: Vec<f64> =
-            side.iter().filter_map(|g| behind(*g)).filter(|(e, _, back)| *back && (e - d).abs() > tol * 10.0).map(|(e, ..)| e).collect();
+        // A distance counts as a thickness only where `thin` would read it: small against the
+        // face, as a sheet's is. Two rim faces of a plate 100 apart are not a second wall (#35291).
+        let mut found: Vec<f64> = side
+            .iter()
+            .filter_map(|g| behind(*g).map(|b| (*g, b)))
+            .filter(|(g, (e, _, back))| *back && e * 6.0 <= extent(*g) && (e - d).abs() > tol * 10.0)
+            .map(|(_, (e, ..))| e)
+            .collect();
         if !found.is_empty() {
             found.push(d);
             found.sort_by(f64::total_cmp);

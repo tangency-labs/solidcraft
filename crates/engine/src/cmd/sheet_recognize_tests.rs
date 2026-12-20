@@ -1056,3 +1056,16 @@ fn a_helical_seam_of_a_rolled_tube_unrolls_to_straight_lines() {
     let slope = std::f64::consts::TAU * 148.5 / 1500.0;
     assert!(slanted.len() == 2 && slanted.iter().all(|k| (k - slope).abs() < 1e-3), "{slanted:?} against {slope}");
 }
+
+/// #35291: a 200 x 100 x 8 plate with a 2 mm chamfer on one top edge is recognized with an 8 mm
+/// rule. Its two end faces 100 apart face back at each other, and were read as a second wall
+/// thickness: "walls 8.000 and 100.000 mm thick: not one sheet". A distance that large against
+/// the faces is no thickness.
+#[test]
+fn rim_faces_far_apart_are_not_a_second_thickness_of_a_chamfered_plate() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "T8", "thickness": 8, "k_factor": 0.504, "bend_radius": 8, "active": true}));
+    run(&mut s, "solid.box", json!({"length": 200, "width": 100, "height": 8}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[100, 0, 8]], "distance": 2}));
+    run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "T8"}));
+}
