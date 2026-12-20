@@ -35,7 +35,7 @@
 //! Deviations: none (not a port). Bounded work: at most [`MAX_LEVEL`] halvings of
 //! [`SPANS_0`] spans, each span enclosed on [`BOXES`] boxes; no recursion.
 
-use crate::blend::fillet_section::interval::{Ivl, round_up};
+use crate::blend::fillet_section::interval::{round_up, Ivl};
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 
