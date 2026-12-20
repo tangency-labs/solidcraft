@@ -4125,7 +4125,7 @@ impl ModelState {
     pub fn warm_meshes(&self, go_on: impl Fn() -> bool + Sync) {
         // Only bodies without a mesh: starting threads just to find every mesh made costs more
         // than looking (most bodies are unchanged from one command to the next).
-        let cold: Vec<_> = self.bodies.iter().filter(|b| b.mesh.get().is_none()).collect();
+        let cold = one_copy_per_solid_first(self.bodies.iter().filter(|b| b.mesh.get().is_none()).collect());
         kernel::for_each_on_threads(&cold, 16, |b| {
             if go_on() {
                 let _ = b.mesh();
@@ -4137,7 +4137,7 @@ impl ModelState {
     pub fn warm_display(&self) {
         let q = crate::display_quality::current();
         let planned = |b: &ModelBody| b.plan.get(q.index()).is_none_or(|cell| cell.get().is_some());
-        let cold: Vec<_> = self.bodies.iter().filter(|b| b.mesh.get().is_none() || !planned(b)).collect();
+        let cold = one_copy_per_solid_first(self.bodies.iter().filter(|b| b.mesh.get().is_none() || !planned(b)).collect());
         kernel::for_each_on_threads(&cold, 16, |b| {
             b.warm_plan_in_place(q);
             let _ = b.mesh();
@@ -4149,7 +4149,7 @@ impl ModelState {
     /// requested quality. The first viewport frame then consumes initialized caches only.
     pub fn warm_display_at(&self, quality: crate::display_quality::DisplayQuality, go_on: impl Fn() -> bool + Sync) {
         let plan_ready = |b: &ModelBody| b.plan_mesh.get(quality.index()).is_none_or(|cell| cell.get().is_some());
-        let cold: Vec<_> = self.bodies.iter().filter(|b| b.mesh.get().is_none() || !plan_ready(b)).collect();
+        let cold = one_copy_per_solid_first(self.bodies.iter().filter(|b| b.mesh.get().is_none() || !plan_ready(b)).collect());
         kernel::for_each_on_threads(&cold, 16, |body| {
             if go_on() {
                 body.warm_plan_in_place(quality);
@@ -4175,6 +4175,21 @@ impl ModelState {
         let at = ss.plane.to_world(ss.sketch.point(ss.sketch.resolve_point(id)?)?);
         Some((crate::apply_point(&copy.delta, at), crate::apply_vector(&copy.delta, ss.plane.normal())))
     }
+}
+
+/// `cold` in the order the threads of [`ModelState::warm_display`] (and the other warm-ups) should
+/// take it: first one body per solid, then the rest, each part in body order. A solid is the
+/// display cells a body is drawn from ([`ModelBody::solid_id`]): its own, or for a placed copy its
+/// definition's, shared by every copy. The copies of one part sit side by side in a world state's
+/// bodies: in body order every thread took a copy of the same part and waited on its definition's
+/// plan and mesh while one thread made them, so the parts were planned one after another (as the
+/// bounds were before `cold_cells_first`, #28853). The order changes only who waits: every cell is
+/// filled with what it was, and each copy is its definition's, moved.
+fn one_copy_per_solid_first(cold: Vec<&ModelBody>) -> Vec<&ModelBody> {
+    let mut seen = std::collections::HashSet::with_capacity(cold.len());
+    let (mut first, mut rest): (Vec<_>, Vec<_>) = cold.into_iter().partition(|b| seen.insert(b.solid_id()));
+    first.append(&mut rest);
+    first
 }
 
 /// Evaluation result of one feature.
@@ -4570,6 +4585,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved stitches in a design with placed bodies, which sewed a body of another, moved
         // component where it is modelled rather than where it is shown, rebuild once.
         "stitch-shown-frame".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SheetConvert { .. } | FeatureKind::SheetSurfaceConvert { .. } | FeatureKind::SheetRecognize { .. }) {
+        // Saved converted sheets predating panels keyed by the names of the faces they were, not
+        // the faces' places in the body (#7990), rebuild once with the features after them.
+        "sheet-converted-keys-by-name".hash(&mut h);
     }
     if matches!(
         f.kind,
@@ -9410,7 +9430,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
     };
     // A cable's body reads its route (anchors, lengths, diameter), which lives beside the
     // timeline, and every anchor's placement.
-    if let FeatureKind::CableBody { route } = &f.kind {
+    if let FeatureKind::CableBody { route, .. } = &f.kind {
         "cable route".hash(&mut h);
         match doc.cable_routes.iter().find(|r| r.id == *route) {
             Some(r) => {
@@ -17325,8 +17345,17 @@ fn edge_within_reach(b: &ModelBody, p: Vec3) -> Option<f64> {
 /// when `allow_nearest` is set (an unnamed blend pinned to an explicit target body, or when its
 /// body is the only solid body), a pick with a unique nearest edge within a quarter of the body
 /// diagonal follows it with a warning. Otherwise points with no matching edge are skipped with a
-/// warning, never moved onto an unrelated edge.
-fn resolve_edges(b: &Body, pts: &[Vec3], refs: &[Option<&EdgeRef>], allow_nearest: bool, warning: &mut Option<String>) -> Result<Vec<(usize, Vec3)>> {
+/// warning, never moved onto an unrelated edge. `near` takes the index in `pts` of each pick that
+/// lies on no edge and was carried to the nearest one by distance alone (not found on its edge, nor
+/// by the place it had in the body's box).
+fn resolve_edges(
+    b: &Body,
+    pts: &[Vec3],
+    refs: &[Option<&EdgeRef>],
+    allow_nearest: bool,
+    warning: &mut Option<String>,
+    near: &mut Vec<usize>,
+) -> Result<Vec<(usize, Vec3)>> {
     let size = b.size();
     let edges = b.edges((size * 1e-3).max(1e-3))?;
     let tight = (size * 2e-3).max(1e-3);
@@ -17376,9 +17405,13 @@ fn resolve_edges(b: &Body, pts: &[Vec3], refs: &[Option<&EdgeRef>], allow_neares
             }
         }
         match best {
-            Some((d, mid)) if d <= reach => out.push((k, mid)),
+            Some((d, mid)) if d <= reach => {
+                out.push((k, mid));
+                near.push(k);
+            }
             Some((d, mid)) if allow_nearest && d <= size * 0.25 && d + tight < second => {
                 out.push((k, mid));
+                near.push(k);
                 moved += 1;
             }
             _ => lost += 1,
@@ -17793,6 +17826,8 @@ pub(crate) struct ResolvedBlendEdges {
     pub(crate) unnamed_lost: usize,
     /// With `collect_lost`: every pick (index in `edges`) that finds no edge, named or not.
     pub(crate) lost: Vec<usize>,
+    /// The picks (index in `edges`) that lie on no edge and took the nearest one by distance alone.
+    pub(crate) by_proximity: Vec<usize>,
 }
 
 /// The edges `idx` of blend `f` found on body `mb`: by name, where the edge was stored with one.
@@ -17822,17 +17857,20 @@ pub(crate) fn blend_edges_on(
         let pts: Vec<Vec3> = idx.iter().map(|i| pick(*i)).collect();
         let refs: Vec<Option<&EdgeRef>> = idx.iter().map(|i| f.edge_refs.get(*i)).collect();
         let mut warning = None;
+        let mut near = Vec::new();
         let points: Vec<(usize, Vec3)> =
-            resolve_edges(&mb.body, &pts, &refs, allow_nearest, &mut warning)?.into_iter().map(|(k, p)| (idx[k], p)).collect();
+            resolve_edges(&mb.body, &pts, &refs, allow_nearest, &mut warning, &mut near)?.into_iter().map(|(k, p)| (idx[k], p)).collect();
+        let by_proximity = near.iter().filter_map(|k| idx.get(*k).copied()).collect();
         let unnamed_lost = idx.len().saturating_sub(points.len());
         let lost = if collect_lost { idx.iter().copied().filter(|i| !points.iter().any(|(k, _)| k == i)).collect() } else { Vec::new() };
-        return Ok(ResolvedBlendEdges { points, warning, suppressed_makers: Vec::new(), suppressed_count: 0, unnamed_lost, lost });
+        return Ok(ResolvedBlendEdges { points, warning, suppressed_makers: Vec::new(), suppressed_count: 0, unnamed_lost, lost, by_proximity });
     }
     let (mut out, mut notes) = (Vec::new(), Vec::new());
     let mut suppressed_makers = Vec::new();
     let mut suppressed_count = 0usize;
     let mut unnamed_lost = 0usize;
     let mut lost = Vec::new();
+    let mut by_proximity = Vec::new();
     // The edges lost names were moved to (see `replaced_blend_edge`), and what each name finds,
     // looked up once for all the lost names.
     let mut replaced: Vec<usize> = Vec::new();
@@ -17843,13 +17881,17 @@ pub(crate) fn blend_edges_on(
             // An edge picked without a name: by its point. A pick on the axis of a round must not
             // fall through to the tangency seam (#775).
             let mut w = None;
+            let mut near_here = Vec::new();
             let refs = [f.edge_refs.get(i)];
             let skipped = "edge `?` no longer exists and was skipped";
             if pick_lies_on_a_round_axis(&mb.body, p) {
                 unnamed_lost += 1;
                 lost.push(i);
                 notes.push(skipped.into());
-            } else if let Ok(q) = resolve_edges(&mb.body, &[p], &refs, allow_nearest, &mut w) {
+            } else if let Ok(q) = resolve_edges(&mb.body, &[p], &refs, allow_nearest, &mut w, &mut near_here) {
+                if !near_here.is_empty() {
+                    by_proximity.push(i);
+                }
                 out.extend(q.into_iter().map(|(_, pt)| (i, pt)));
                 notes.push("an edge reference without a name was found by its point".into());
             } else {
@@ -17941,7 +17983,7 @@ pub(crate) fn blend_edges_on(
     }
     let warning = (!notes.is_empty()).then(|| notes.join("; "));
     let lost = if collect_lost { lost } else { Vec::new() };
-    Ok(ResolvedBlendEdges { points: out, warning, suppressed_makers, suppressed_count, unnamed_lost, lost })
+    Ok(ResolvedBlendEdges { points: out, warning, suppressed_makers, suppressed_count, unnamed_lost, lost, by_proximity })
 }
 
 /// The picks of blend `f` (indices into its saved `edges`) that no longer find an edge on the
@@ -18132,6 +18174,34 @@ fn with_propagation_hint(e: DocError) -> DocError {
     }
 }
 
+/// How many moved picks [`with_moved_picks_hint`] lists; the others are counted.
+const MOVED_PICKS_SHOWN: usize = 5;
+
+/// A blend's refusal when some of its picks lie on no edge now and were carried to the nearest one
+/// by distance alone ([`ResolvedBlendEdges::by_proximity`]): it names them and
+/// the edge each was carried to, since the refusal itself names no edge when each pick builds alone
+/// and only the set fails.
+fn with_moved_picks_hint(e: DocError, moved: &[(Vec3, Vec3)]) -> DocError {
+    if moved.is_empty() {
+        return e;
+    }
+    let at = |p: &Vec3| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z);
+    let list = moved.iter().take(MOVED_PICKS_SHOWN).map(|(p, q)| format!("{} went to the edge at {}", at(p), at(q))).collect::<Vec<_>>().join("; ");
+    let more = if moved.len() > MOVED_PICKS_SHOWN { format!(" and {} more", moved.len() - MOVED_PICKS_SHOWN) } else { String::new() };
+    let hint = format!(
+        " ({} pick(s) lie on no edge of the body now, as an earlier change moved or removed their edge, and were carried to the nearest one, \
+         which may be what fails: {list}{more}; pick those edges again, or remove the picks)",
+        moved.len()
+    );
+    match e {
+        DocError::Kernel(kernel::KernelError::TooLarge(m)) => DocError::Kernel(kernel::KernelError::TooLarge(m + &hint)),
+        DocError::Kernel(kernel::KernelError::Invalid(m)) => DocError::Kernel(kernel::KernelError::Invalid(m + &hint)),
+        DocError::Kernel(e @ (kernel::KernelError::Failed(_) | kernel::KernelError::Wrapper { .. })) => DocError::Kernel(e.failed_and(&hint)),
+        DocError::Invalid(m) => DocError::Invalid(m + &hint),
+        e => e,
+    }
+}
+
 /// Parses an edge coordinate reported in a blend failure message (`"at the edge at (x, y, z)"`).
 fn parse_edge_point(msg: &str) -> Option<Vec3> {
     const MARKER: &str = "at the edge at (";
@@ -18308,6 +18378,9 @@ fn with_failing_edge_hint(
 /// How many points along each edge [`left_sharp_note`] checks.
 const LEFT_SHARP_SAMPLES: usize = 7;
 
+/// How many of the edges [`left_sharp_note`] gives a point on; the others are counted.
+const LEFT_SHARP_SHOWN: usize = 8;
+
 /// Points along each edge that `picks` run on into tangentially beyond the picked edges
 /// themselves ([`kernel::tangent_chain_beyond_points`]), on `body` before the blend: the edges a
 /// blend with tangent propagation would take with them, [`LEFT_SHARP_SAMPLES`] points each.
@@ -18359,22 +18432,31 @@ fn left_sharp_note(blended: &Body, beyond: &kernel::Result<Vec<Vec<Vec3>>>, pick
         Ok(classes) => classes,
         Err(e) => return Some(unchecked(&e)),
     };
+    // For each edge still sharp, the point of it on the result's boundary nearest the middle of its
+    // samples (the samples at its ends are the ones next to a vertex, where other edges are as
+    // near): the way to pick it in another blend without reading the whole topology.
     let mut start = 0;
-    let n = beyond
-        .iter()
-        .filter(|edge| {
-            let end = start + edge.len();
-            let points = classes.get(start..end).unwrap_or_default();
-            start = end;
-            points.iter().any(|c| matches!(c, kernel::PointClass::OnBoundary))
-        })
-        .count();
+    let mut sharp: Vec<Vec3> = Vec::new();
+    for edge in beyond {
+        let end = start + edge.len();
+        let on_edge = classes.get(start..end).unwrap_or_default();
+        start = end;
+        let middle = edge.len() / 2;
+        let sharp_at = edge.iter().zip(on_edge).enumerate().filter(|(_, (_, c))| matches!(c, kernel::PointClass::OnBoundary));
+        if let Some((_, (at, _))) = sharp_at.min_by_key(|(k, _)| k.abs_diff(middle)) {
+            sharp.push(*at);
+        }
+    }
+    let n = sharp.len();
     if n == 0 {
         return None;
     }
-    let (edges, are, them) = if n == 1 { ("1 edge".to_string(), "is", "it") } else { (format!("{n} edges"), "are", "them") };
+    let (edges, are, them, each) = if n == 1 { ("1 edge".to_string(), "is", "it", "it") } else { (format!("{n} edges"), "are", "them", "each") };
+    let shown: Vec<String> = sharp.iter().take(LEFT_SHARP_SHOWN).map(|p| format!("({:.3}, {:.3}, {:.3})", p.x, p.y, p.z)).collect();
+    let more = if n > LEFT_SHARP_SHOWN { format!(" and {} more", n - LEFT_SHARP_SHOWN) } else { String::new() };
     Some(format!(
-        "{edges} that {from} on into smoothly {are} still sharp because {why} (to blend {them} too, pick {them} in another {feature}, which may fail where the edges meet)"
+        "{edges} that {from} on into smoothly {are} still sharp because {why} (to blend {them} too, pick {them} in another {feature}, which may fail where the edges meet); a point on {each}: {}{more}",
+        shown.join("; ")
     ))
 }
 
@@ -25344,8 +25426,10 @@ fn pattern_bodies(
             copy_sheet(st, &p.mb.name, &name, &local);
             let mut mb = ModelBody::traced_new(name, copy, f.id);
             // A copy is its source moved: it is drawn from the source's triangles and display plans,
-            // moved, rather than meshed and planned again for every copy.
+            // moved, rather than meshed and planned again for every copy. Its measure is the
+            // source's one measure moved (the copy's own exact box).
             mb.mesh_placement = placed_mesh::PlacedMesh::new(&p.mb, &local).map(Arc::new);
+            mb.measure_placement = placed_mesh::PlacedMeasure::new(&p.mb, &mb.body, &local).map(Arc::new);
             if let Some(c) = p.component.filter(|c| *c != f.component) {
                 // Kept in that component as a moved body is (and through later features).
                 mb.component = c;
@@ -31429,6 +31513,8 @@ pub use more::{align_motion, edge_flange_cut_salt};
 mod ancestry;
 #[path = "eval_cell_grid.rs"]
 pub mod cell_grid;
+#[path = "eval_edit_face.rs"]
+mod edit_face;
 #[path = "eval_form_offset.rs"]
 mod form_offset;
 #[path = "eval_frame.rs"]
@@ -34086,6 +34172,7 @@ fn eval_feature_kind(
         | FeatureKind::SurfaceBlend { .. }
         | FeatureKind::SurfaceBoundary { .. }
         | FeatureKind::SurfaceNetwork { .. }
+        | FeatureKind::SurfaceTspline { .. }
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceMorph { .. }
@@ -34094,13 +34181,16 @@ fn eval_feature_kind(
         | FeatureKind::SurfaceRuled { .. }
         | FeatureKind::SurfaceUntrim { .. } => surface::eval(doc, vals, f, st, warning),
         FeatureKind::SurfaceRebuild { .. } => net_edit::eval(vals, f, st, warning),
+        FeatureKind::EditFace { .. } => edit_face::eval(f, st, warning),
         FeatureKind::Emboss { .. }
         | FeatureKind::Rib { .. }
         | FeatureKind::ReplaceFace { .. }
         | FeatureKind::Align { .. }
         | FeatureKind::Remove { .. } => more::eval(doc, vals, f, st, warning),
         FeatureKind::Sketch { plane, sketch } => eval_sketch(doc, vals, f, plane, sketch, st, warning, crate::project::LostNames::Fail),
-        FeatureKind::CableBody { route } => apply_traced(doc, st, f, vec![cable_body::tool(doc, f, *route)?], Operation::NewBody, &[]),
+        FeatureKind::CableBody { route, corner_radius } => {
+            apply_traced(doc, st, f, vec![cable_body::tool(doc, f, *route, *corner_radius, warning)?], Operation::NewBody, &[])
+        }
         FeatureKind::Extrude { operation, targets, target_features, .. }
         | FeatureKind::Pipe { operation, targets, target_features, .. }
         | FeatureKind::Revolve { operation, targets, target_features, .. }
@@ -35478,6 +35568,9 @@ fn eval_feature_kind(
                 _ => false,
             };
             let mut picks: Vec<(usize, Vec<Vec3>)> = Vec::with_capacity(groups.len());
+            // Each pick carried to the nearest edge by distance alone: (body, the pick as saved, the
+            // point on the edge it went to).
+            let mut resolved_picks: Vec<(usize, Vec3, Vec3)> = Vec::new();
             // Per-edge radii: each resolved edge point, on its body, keyed (exactly) to its pick and
             // radius. The smooth-edge filter below only drops picks, so the keys survive it.
             let key = |ti: usize, p: &Vec3| (ti, [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
@@ -35514,6 +35607,8 @@ fn eval_feature_kind(
                         radius_of.insert(key(*ti, &p), (i, all.get(i).copied().unwrap_or(r)));
                     }
                 }
+                let carried = res.points.iter().filter(|(i, _)| res.by_proximity.contains(i));
+                resolved_picks.extend(carried.filter_map(|&(i, q)| Some((*ti, edges.get(i)?.0, q))));
                 picks.push((*ti, res.points.into_iter().map(|(_, p)| p).collect()));
             }
             // Face picks retain their intent: cuts earlier in the timeline can add new
@@ -35626,6 +35721,8 @@ fn eval_feature_kind(
                 let started = now();
                 let (nb, used, tapered) = blend_body(vals, f, mb, &edges, r, each.as_deref(), &mut note).map_err(|e| {
                     let e = with_failing_edge_hint(e, vals, f, &mb.body, picked_edges, chain, r, each.is_some(), started.elapsed());
+                    let here: Vec<(Vec3, Vec3)> = resolved_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, p, q)| (p, q)).collect();
+                    let e = with_moved_picks_hint(e, &here);
                     if propagated { with_propagation_hint(e) } else { e }
                 })?;
                 let mut group_notes = Vec::new();
@@ -38267,6 +38364,186 @@ mod display_preparation_tests {
         assert!(body.plan.iter().all(|slot| slot.get().is_none()));
         assert!(body.plan_mesh.iter().all(|slot| slot.get().is_none()));
     }
+
+    /// `copies` placements of `part` side by side, as a pattern's copies or a placed component's
+    /// sit in a world state: each drawn from `part`'s display cells, moved.
+    fn copies_of(part: &ModelBody, copies: usize, row: f64) -> Vec<ModelBody> {
+        (0..copies)
+            .map(|k| {
+                let m = crate::rigid(Vec3::new(150.0 * k as f64, row, 0.0), Vec3::ZERO, Vec3::Z, 0.1 * k as f64);
+                let mut copy = ModelBody::new(format!("{} ({})", part.name, k + 1), kernel::transform_matrix(&part.body, m).unwrap(), 1);
+                copy.mesh_placement = Some(Arc::new(placed_mesh::PlacedMesh::new(part, &m).unwrap()));
+                copy
+            })
+            .collect()
+    }
+
+    /// A scene as a design opens: `parts` plates with `holes` holes cut through each (curved faces,
+    /// slow to plan), each placed `copies` times side by side, then `simple` boxes, cylinders and
+    /// spheres drawn from cells of their own. Every call makes records of its own, so no scene finds
+    /// another's meshes in the kernel's recent meshes.
+    fn open_scene(parts: usize, holes: usize, copies: usize, simple: usize) -> ModelState {
+        let mut bodies = Vec::new();
+        for p in 0..parts {
+            let rows = holes.div_ceil(5).max(1);
+            let mut plate = kernel::box_solid(Vec3::ZERO, Vec3::new(120.0, 18.0 * rows as f64 + 8.0, 10.0)).unwrap();
+            for h in 0..holes {
+                let at = Vec3::new(15.0 + 22.5 * (h % 5) as f64, 13.0 + 18.0 * (h / 5) as f64, -1.0);
+                let hole = kernel::cylinder(at, Vec3::Z, 3.0 + 0.1 * (p % 10) as f64, 12.0).unwrap();
+                plate = kernel::boolean(&plate, &hole, BoolOp::Cut).unwrap().unwrap();
+            }
+            let part = ModelBody::new(format!("Plate{}", p + 1), plate, 1);
+            bodies.extend(copies_of(&part, copies, 100.0 * p as f64));
+        }
+        for i in 0..simple {
+            let (at, size) = (Vec3::new(10.0 * i as f64, -200.0, 0.0), 2.0 + (i % 7) as f64);
+            let body = match i % 3 {
+                0 => kernel::box_solid(at, at + Vec3::new(size, size, size)),
+                1 => kernel::cylinder(at, Vec3::Z, size / 2.0, size),
+                _ => kernel::sphere(at, size / 2.0),
+            };
+            bodies.push(ModelBody::new(format!("Simple{}", i + 1), body.unwrap(), 1));
+        }
+        ModelState { bodies, ..Default::default() }
+    }
+
+    /// [`ModelState::warm_display`] before the copies were spread: the cold bodies in body order.
+    fn warm_display_in_body_order(state: &ModelState) {
+        let q = crate::display_quality::current();
+        let planned = |b: &ModelBody| b.plan.get(q.index()).is_none_or(|cell| cell.get().is_some());
+        let cold: Vec<_> = state.bodies.iter().filter(|b| b.mesh.get().is_none() || !planned(b)).collect();
+        kernel::for_each_on_threads(&cold, 16, |b| {
+            b.warm_plan_in_place(q);
+            let _ = b.mesh();
+            let _ = b.display_plan();
+        });
+    }
+
+    /// [`ModelState::warm_display_at`] (never stopped) before the copies were spread.
+    fn warm_display_at_in_body_order(state: &ModelState, quality: crate::display_quality::DisplayQuality) {
+        let plan_ready = |b: &ModelBody| b.plan_mesh.get(quality.index()).is_none_or(|cell| cell.get().is_some());
+        let cold: Vec<_> = state.bodies.iter().filter(|b| b.mesh.get().is_none() || !plan_ready(b)).collect();
+        kernel::for_each_on_threads(&cold, 16, |body| {
+            body.warm_plan_in_place(quality);
+            let _ = body.mesh();
+            let _ = body.plan_mesh_at(quality);
+        });
+    }
+
+    /// [`ModelState::warm_meshes`] (never stopped) before the copies were spread.
+    fn warm_meshes_in_body_order(state: &ModelState) {
+        let cold: Vec<_> = state.bodies.iter().filter(|b| b.mesh.get().is_none()).collect();
+        kernel::for_each_on_threads(&cold, 16, |b| {
+            let _ = b.mesh();
+        });
+    }
+
+    fn warm_display_now(state: &ModelState) {
+        state.warm_display();
+    }
+
+    /// The warm-ups give their threads one body per solid first: the first copy of each part and a
+    /// body drawn from cells of its own, before any second copy; the rest follow in body order,
+    /// a later copy of the first part among them.
+    #[test]
+    fn warm_ups_take_one_copy_of_each_part_first() {
+        let part = |name: &str, size: f64| ModelBody::new(name.into(), kernel::box_solid(Vec3::ZERO, Vec3::new(size, size, size)).unwrap(), 1);
+        let (a, b) = (part("A", 1.0), part("B", 2.0));
+        let mut bodies = copies_of(&a, 3, 0.0);
+        bodies.extend(copies_of(&b, 3, 100.0));
+        bodies.push(part("C", 3.0));
+        bodies.extend(copies_of(&a, 1, 200.0));
+        assert!(bodies[..3].iter().chain(&bodies[7..]).all(|c| c.solid_id() == bodies[0].solid_id()), "the copies of A share A's cells");
+        let order = one_copy_per_solid_first(bodies.iter().collect());
+        let at: Vec<usize> = order.iter().map(|o| bodies.iter().position(|b| std::ptr::eq(b, *o)).unwrap()).collect();
+        assert_eq!(at, [0, 3, 6, 1, 2, 4, 5, 7]);
+    }
+
+    /// Each warm-up leaves the meshes and plan meshes warming in body order left, to the bit: two
+    /// scenes made alike, one warmed each way.
+    #[test]
+    fn warm_ups_in_the_new_order_leave_the_same_meshes() {
+        use crate::display_quality::{DisplayQuality, current};
+        let fine = DisplayQuality::Fine;
+        let warm: [(fn(&ModelState), fn(&ModelState)); 3] = [
+            (warm_display_now, warm_display_in_body_order),
+            (
+                |s: &ModelState| s.warm_display_at(DisplayQuality::Fine, || true),
+                |s: &ModelState| warm_display_at_in_body_order(s, DisplayQuality::Fine),
+            ),
+            (|s: &ModelState| s.warm_meshes(|| true), warm_meshes_in_body_order),
+        ];
+        for (new, old) in warm {
+            let (now, before) = (open_scene(3, 2, 4, 6), open_scene(3, 2, 4, 6));
+            new(&now);
+            old(&before);
+            assert!(now.bodies.iter().all(|b| b.mesh.get().is_some()), "every body warmed");
+            for (a, b) in now.bodies.iter().zip(&before.bodies) {
+                let bits = cost_tests::plan_mesh_once_tests::bits;
+                assert_eq!(bits(&a.mesh()), bits(&b.mesh()), "{}", a.name);
+                for q in [current(), fine] {
+                    assert_eq!(a.plan_mesh_at(q).map(|m| bits(&m)), b.plan_mesh_at(q).map(|m| bits(&m)), "{} {q:?}", a.name);
+                }
+            }
+        }
+    }
+
+    /// The time [`ModelState::warm_display`] takes on a scene as a design opens:
+    /// `SOLIDCRAFT_SCALE_PARTS` plates with `SOLIDCRAFT_SCALE_HOLES` holes (default 10 plates, 20 holes), each placed
+    /// `SOLIDCRAFT_SCALE_COPIES` times side by side (default 30), and `SOLIDCRAFT_SCALE_SIMPLE`
+    /// simple parts (default 150). Before: the cold bodies in body order; after: one copy of each
+    /// part first. `SOLIDCRAFT_WARM_ORDER=old` or `new` times one side only, else both, alternated,
+    /// `SOLIDCRAFT_SCALE_PASSES` times each (default 5). Every pass warms a scene of its own,
+    /// built before the clock starts.
+    /// `cargo test --release -p solidcraft-doc --lib eval::display_preparation_tests::bench_warm_display_with_copies -- --ignored --nocapture`
+    #[test]
+    #[ignore = "bench: prints the time warm_display takes, before and after one copy of each part goes first"]
+    fn bench_warm_display_with_copies() {
+        let var = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
+        let (parts, copies, simple) = (var("SOLIDCRAFT_SCALE_PARTS", 10), var("SOLIDCRAFT_SCALE_COPIES", 30), var("SOLIDCRAFT_SCALE_SIMPLE", 150));
+        let holes = var("SOLIDCRAFT_SCALE_HOLES", 20);
+        let passes = var("SOLIDCRAFT_SCALE_PASSES", 5).max(1);
+        let (old, new): (fn(&ModelState), fn(&ModelState)) = (warm_display_in_body_order, warm_display_now);
+        let sides = match std::env::var("SOLIDCRAFT_WARM_ORDER").unwrap_or_default().trim() {
+            "old" => vec![("before", old)],
+            "new" => vec![("after", new)],
+            _ => vec![("before", old), ("after", new)],
+        };
+        let mut times = vec![Vec::new(); sides.len()];
+        for pass in 0..passes {
+            let mut turn: Vec<usize> = (0..sides.len()).collect();
+            if pass % 2 == 1 {
+                turn.reverse();
+            }
+            for side in turn {
+                let (name, warm) = sides[side];
+                let scene = open_scene(parts, holes, copies, simple);
+                let started = std::time::Instant::now();
+                warm(&scene);
+                let ms = started.elapsed().as_secs_f64() * 1e3;
+                assert!(scene.bodies.iter().all(|b| b.mesh.get().is_some()), "every body warmed");
+                println!("pass {} {name}: warm_display {ms:.1} ms", pass + 1);
+                times[side].push(ms);
+            }
+        }
+        let median = |v: &[f64]| {
+            let mut v = v.to_vec();
+            v.sort_by(f64::total_cmp);
+            v[v.len() / 2]
+        };
+        let threads = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+        let bodies = parts * copies + simple;
+        println!(
+            "| Scene: {parts} parts x {copies} copies + {simple} simple parts ({bodies} bodies), {threads} threads | warm_display, ms (median of {passes}) |"
+        );
+        println!("|---|---|");
+        for ((name, _), t) in sides.iter().zip(&times) {
+            println!("| {name} | {:.1} |", median(t));
+        }
+        if let [before, after] = times.as_slice() {
+            println!("speedup: {:.2}x", median(before) / median(after));
+        }
+    }
 }
 
 #[cfg(test)]
@@ -38862,6 +39139,88 @@ mod chain_tests {
         assert!(error.contains("is smooth"), "{error}");
     }
 
+    /// A 40 × 40 × 10 plate chamfered 30 at two picks, one on its front top edge and one 1 mm off its
+    /// back top edge, which is where an edge an earlier change moved leaves a saved pick: the pick
+    /// is carried to the back edge. The chamfer is too large and is refused, and the refusal names
+    /// the pick that lies on no edge and the edge it went to, not only the size. A pick on its edge
+    /// is not named.
+    #[test]
+    fn a_refused_blend_names_the_picks_that_lie_on_no_edge_now() {
+        let build = |picks: Vec<Vec3>| {
+            let mut doc = Document::new("T");
+            let plate = FeatureKind::Box {
+                corner: crate::point_expr(Vec3::ZERO),
+                length: "40".into(),
+                width: "40".into(),
+                height: "10".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            };
+            doc.add_feature(plate, None).unwrap();
+            let chamfer = FeatureKind::Chamfer {
+                edges: picks.into_iter().map(crate::Position).collect(),
+                distance: "30".into(),
+                distance2: None,
+                angle: None,
+                flip: false,
+                body: None,
+                tangent_chain: false,
+                measure: crate::ChamferMeasure::NEW,
+            };
+            let last = doc.add_feature(chamfer, None).unwrap();
+            let mut m = Model::new();
+            m.evaluate(&doc);
+            m.result(last).and_then(|r| r.error.clone()).unwrap_or_default()
+        };
+        let error = build(vec![Vec3::new(20.0, 0.0, 10.0), Vec3::new(20.0, 39.0, 10.0)]);
+        assert!(error.contains("1 pick(s) lie on no edge of the body now"), "{error}");
+        assert!(error.contains("(20.000, 39.000, 10.000) went to the edge at (20.000, 40.000, 10.000)"), "{error}");
+        assert!(!error.contains("(20.000, 0.000, 10.000) went"), "{error}");
+        // Both picks on their edges: the refusal is the size's alone.
+        let error = build(vec![Vec3::new(20.0, 0.0, 10.0), Vec3::new(20.0, 40.0, 10.0)]);
+        assert!(!error.is_empty() && !error.contains("lie on no edge"), "{error}");
+    }
+
+    /// The same plate, 40 deep through a parameter `w`, chamfered 45 at a pick on its front top edge
+    /// and one on its back top edge, with the box the body had when they were picked saved beside
+    /// them. Widened to 60 deep, the back pick lies 20 from every edge, but its place in the body's
+    /// box follows the edge: it is found again, not carried by distance. The chamfer is too large
+    /// and is refused, and the refusal does not accuse a pick that was followed.
+    #[test]
+    fn a_refused_blend_does_not_name_a_pick_followed_by_the_bodys_box() {
+        let mut doc = Document::new("T");
+        doc.set_param("w", "40", Some("mm"), None).unwrap();
+        let plate = FeatureKind::Box {
+            corner: crate::point_expr(Vec3::ZERO),
+            length: "40".into(),
+            width: "w".into(),
+            height: "10".into(),
+            operation: Operation::NewBody,
+            centred: false,
+            turn: None,
+        };
+        doc.add_feature(plate, None).unwrap();
+        let chamfer = FeatureKind::Chamfer {
+            edges: [Vec3::new(20.0, 0.0, 10.0), Vec3::new(20.0, 40.0, 10.0)].into_iter().map(crate::Position).collect(),
+            distance: "45".into(),
+            distance2: None,
+            angle: None,
+            flip: false,
+            body: None,
+            tangent_chain: false,
+            measure: crate::ChamferMeasure::NEW,
+        };
+        let last = doc.add_feature(chamfer, None).unwrap();
+        let saved = EdgeRef { dir: Vec3::X, min: Vec3::ZERO, max: Vec3::new(40.0, 40.0, 10.0) };
+        doc.feature_mut(last).unwrap().edge_refs = vec![saved.clone(), saved];
+        doc.change_param("w", "60", Some("mm"), None).unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        let error = m.result(last).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(!error.is_empty() && !error.contains("lie on no edge"), "{error}");
+    }
+
     /// A 40 × 40 × 10 plate with a ball socket: a sphere of radius 3 cut from its front face
     /// (y 0), centred on it at (20, 0, 5). The body stores the socket's rim as three arcs, a
     /// quarter, a half and a quarter. A round or a chamfer of the rim with tangent_chain: false,
@@ -38899,13 +39258,21 @@ mod chain_tests {
         let socket = (Vec3::new(20.0, 0.0, 5.0), Operation::Cut);
         let quarter = Vec3::new(20.0 + 3.0 * FRAC_1_SQRT_2, 0.0, 5.0 - 3.0 * FRAC_1_SQRT_2);
         let (warning, removed) = build(socket, fillet(quarter, "0.5", false));
+        let warning = warning.unwrap_or_default();
+        let (note, points) = warning.split_once("; a point on each: ").unwrap_or((warning.as_str(), ""));
         assert_eq!(
-            warning.as_deref(),
-            Some(
-                "2 edges that the picked edge runs on into smoothly are still sharp because tangent_chain: false rounds only the \
-                 picked edges (to blend them too, pick them in another fillet, which may fail where the edges meet)"
-            )
+            note,
+            "2 edges that the picked edge runs on into smoothly are still sharp because tangent_chain: false rounds only the \
+             picked edges (to blend them too, pick them in another fillet, which may fail where the edges meet)"
         );
+        // A point on each edge left sharp, on the socket's rim (radius 3 about (20, 0, 5), in the plane y = 0), to pick it by.
+        let points: Vec<Vec<f64>> =
+            points.split("; ").map(|p| p.trim_matches(['(', ')']).split(", ").filter_map(|v| v.parse().ok()).collect()).collect();
+        assert_eq!(points.len(), 2, "{warning}");
+        for p in &points {
+            assert_eq!(p.len(), 3, "{warning}");
+            assert!(p[1].abs() < 1e-3 && ((p[0] - 20.0).det_hypot(p[2] - 5.0) - 3.0).abs() < 5e-3, "{p:?} is not on the rim: {warning}");
+        }
         // A quarter of the rim rounded: about a quarter of the 1.05 mm³ the whole rim's round takes.
         assert!(removed < -0.15 && removed > -0.4, "{removed}");
         let bevel = FeatureKind::Chamfer {
@@ -38921,6 +39288,7 @@ mod chain_tests {
         let warning = build(socket, bevel).0.unwrap_or_default();
         assert!(warning.starts_with("2 edges that the picked edge runs on into smoothly are still sharp"), "{warning}");
         assert!(warning.contains("tangent_chain: false chamfers only the picked edges") && warning.contains("in another chamfer"), "{warning}");
+        assert!(warning.contains("; a point on each: ("), "{warning}");
         let ball = (Vec3::new(20.0, 20.0, 10.0), Operation::Join);
         let (warning, added) = build(ball, fillet(Vec3::new(20.0 + 3.0 * FRAC_1_SQRT_2, 20.0 + 3.0 * FRAC_1_SQRT_2, 10.0), "0.5", false));
         assert_eq!(warning, None);
@@ -38982,6 +39350,7 @@ mod chain_tests {
         };
         let warning = variable(false);
         assert!(warning.starts_with("7 edges that the picked edge runs on into smoothly are still sharp because tangent_chain: false"), "{warning}");
+        assert!(warning.contains("; a point on each: ("), "{warning}");
         let warning = variable(true);
         assert!(warning.starts_with("7 edges that the picked edge runs on into smoothly are still sharp"), "{warning}");
         assert!(warning.contains("takes its picked edge alone where the tangent chain closes on itself"), "{warning}");
@@ -40151,23 +40520,23 @@ mod blend_reference_hardening_tests {
         let mut warn = None;
         // Midpoint of the right face is 5 mm from the top/bottom edges (within old 0.25 * size
         // and equidistant between two edges): refused both without and with `allow_nearest`.
-        assert!(resolve_edges(&solid, &[Vec3::new(40.0, 15.0, 5.0)], &[], false, &mut warn).is_err());
-        assert!(resolve_edges(&solid, &[Vec3::new(40.0, 15.0, 5.0)], &[], true, &mut warn).is_err());
+        assert!(resolve_edges(&solid, &[Vec3::new(40.0, 15.0, 5.0)], &[], false, &mut warn, &mut Vec::new()).is_err());
+        assert!(resolve_edges(&solid, &[Vec3::new(40.0, 15.0, 5.0)], &[], true, &mut warn, &mut Vec::new()).is_err());
 
         // An EdgeRef recorded on a disjoint body at x = 500..540 must not remap onto x = 0..40.
         let disjoint = EdgeRef { dir: Vec3::Y, min: Vec3::new(500.0, 0.0, 0.0), max: Vec3::new(540.0, 30.0, 10.0) };
-        assert!(resolve_edges(&solid, &[Vec3::new(540.0, 15.0, 10.0)], &[Some(&disjoint)], false, &mut warn).is_err());
-        assert!(resolve_edges(&solid, &[Vec3::new(540.0, 15.0, 10.0)], &[Some(&disjoint)], true, &mut warn).is_err());
+        assert!(resolve_edges(&solid, &[Vec3::new(540.0, 15.0, 10.0)], &[Some(&disjoint)], false, &mut warn, &mut Vec::new()).is_err());
+        assert!(resolve_edges(&solid, &[Vec3::new(540.0, 15.0, 10.0)], &[Some(&disjoint)], true, &mut warn, &mut Vec::new()).is_err());
 
         // An edge pick actually on the body still resolves cleanly.
-        let hit = resolve_edges(&solid, &[Vec3::new(40.0, 15.0, 10.0)], &[], false, &mut warn).unwrap();
+        let hit = resolve_edges(&solid, &[Vec3::new(40.0, 15.0, 10.0)], &[], false, &mut warn, &mut Vec::new()).unwrap();
         assert_eq!(hit, vec![(0, Vec3::new(40.0, 15.0, 10.0))]);
         assert_eq!(warn, None);
 
         // A pick 4 mm past x = 40 (outside reach 2.55 mm) is refused without `allow_nearest`,
         // but follows the unique nearest edge when `allow_nearest` is set (explicit target body).
-        assert!(resolve_edges(&solid, &[Vec3::new(44.0, 15.0, 10.0)], &[], false, &mut warn).is_err());
-        let moved = resolve_edges(&solid, &[Vec3::new(44.0, 15.0, 10.0)], &[], true, &mut warn).unwrap();
+        assert!(resolve_edges(&solid, &[Vec3::new(44.0, 15.0, 10.0)], &[], false, &mut warn, &mut Vec::new()).is_err());
+        let moved = resolve_edges(&solid, &[Vec3::new(44.0, 15.0, 10.0)], &[], true, &mut warn, &mut Vec::new()).unwrap();
         assert_eq!(moved, vec![(0, Vec3::new(40.0, 15.0, 10.0))]);
         assert!(warn.as_deref().is_some_and(|w| w.contains("re-found on the nearest edge")), "{warn:?}");
     }

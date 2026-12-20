@@ -6485,7 +6485,20 @@ fn export_urdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
 /// The assembly as an MJCF and its meshes next to it (docs/mjcf.md): the design as the URDF export
 /// takes it ([`jointed_document`]), the meshes first and the `.xml` last.
 fn export_mjcf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
-    let options = solidcraft_io::MjcfOptions { robot: robot_options(s, cmd, p)? };
+    let tendons = match p.get("tendons") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => None,
+        Some(Value::Bool(true)) => Some(Vec::new()),
+        Some(Value::Array(names)) => Some(
+            names
+                .iter()
+                .map(|n| n.as_str().filter(|n| !n.trim().is_empty()).map(str::to_string))
+                .collect::<Option<Vec<_>>>()
+                .filter(|n| !n.is_empty())
+                .ok_or_else(|| bad(cmd, "`tendons` must be true, false or a list of route names"))?,
+        ),
+        Some(_) => return Err(bad(cmd, "`tendons` must be true, false or a list of route names")),
+    };
+    let options = solidcraft_io::MjcfOptions { robot: robot_options(s, cmd, p)?, tendons };
     let stem = std::path::Path::new(path).file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_else(|| s.doc.name.clone());
     let st = s.model.state();
     let (doc, held) = jointed_document(s);

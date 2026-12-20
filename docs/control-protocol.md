@@ -999,6 +999,20 @@ lines then also carries `changes`:
   `pick_names` holds the names the feature follows its picked edges and faces by: `edge_names`,
   `edge_refs` and `face_names`, as the design file stores them. A key is left out when the
   feature stores none of that kind, and `pick_names` is left out when the feature stores none.
+- To read several features in one call, give `timeline.inspect` a list of feature ids as
+  `features`, or `"all"` for every feature in timeline order. The reply is
+  `{document_id, revision, features, missing}`. `document_id` and `revision` are the ones
+  `document.revision` gives, read in the same call, so every feature in the reply comes from that
+  revision. Each item in `features` is what `timeline.inspect {feature}` gives for that feature,
+  plus `component`: the id of the feature's component, 0 for the root. `missing` lists the ids
+  that name no feature, such as a feature deleted since; the call does not fail for them.
+  `features` takes ids only, not names, because a name is looked up in the active component.
+  It takes up to 10000 ids, and it is not given together with `feature` or `group`.
+
+  ```text
+  {"id":2,"method":"engine.execute","params":{"command":"timeline.inspect","params":{"features":[7,9]}},"token":"…"}
+  → {"id":2,"ok":true,"result":{"document_id":"18f3a0c2d4e5b6a7-1","revision":4,"features":[{"id":7,"component":0,"name":"Extrude1","type":"extrude",…}],"missing":[9]}}
+  ```
 - Each entry is `{id, component}`. `component` is the id of the component the feature is in, 0
   for the root. A deleted feature carries the component it was in.
 - A feature is changed when its definition changed, or a parameter value it reads. A feature
@@ -1568,7 +1582,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `step_values` (default false: Up/Down step a focused plain-number value field, and the wheel steps a focused or hovered plain-number value field)
 - `tab_double_click_renames` (default true: a double-click on the selected design's tab edits its name in the tab, handle `tab:rename`; Enter or a click elsewhere keeps the name through `component.rename` with `component: 0`, Esc cancels, and a name left as it was or blank changes nothing. A double-click on a view's sub-tab (`tab:view:<n>`) shows the view and edits its name in the sub-tab the same way, as the view's Rename row and F2 do, kept through `tab.view.rename`; false: a double-click on a tab maximizes the window, as the bar's empty space does, and one on a sub-tab only shows the view, as before; either way a tab's right-click menu offers Rename, handle `tab_menu:ui.renameTab`, which shows that design and edits its name the same way)
 - `theme` (`dark`, `light`, `system` or a theme file's id: a built-in one such as `gruvbox-dark`, or an imported one; the reply's `theme_ids` lists them)
-- `theme_export: true` (the reply's `theme_file` is the active theme, including a followed file; themes with options retain their authored definitions, defaults and overlays, while older themes keep the complete snapshot shape; saved option values are excluded; see [colour themes](book/src/guide/ui-tour.md#colour-themes))
+- `theme_export: true` (the reply's `theme_file` is the active theme, including a followed file; themes with options retain their authored definitions, defaults and overlays, while older themes keep the complete snapshot shape; saved option values are excluded; see [colour themes](book/src/guide/window-reference.md#colour-themes))
 - `theme_follow` (desktop only, default `""`: a `solidcraft-theme/1` file's path to follow as the theme, reloaded within about a second whenever it changes and when the window gains the focus; the file is read at once, and a file that doesn't read keeps the last good theme; `""` stops following, as does setting `theme`; in the browser it is an error; the launch flag `--theme-file PATH` follows a file for one run without saving it; the reply's `theme_followed` is the path followed now or null, and `theme_follow_error` why its last read was not applied, or null)
 - `theme_import` (a `solidcraft-theme/1` file's JSON or text: adds the theme and turns it on; the reply's `theme_imported` is its id)
 - `theme_options` (default `{}`): a map of theme id to option-id/value map, merged per theme; `{"theme_options":{"my-theme":{"enabled":true,"amount":5}}}` changes those options, `null` resets one option, and an empty map resets that theme. Unknown themes or option ids, wrong types, unknown choices and out-of-range numbers refuse the entire call and name the key, before imports, removals, dialogs or other preference effects occur.
