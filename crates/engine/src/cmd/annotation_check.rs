@@ -91,7 +91,7 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some((kind, why)) = kind_of(status, "its bend") {
             findings.push(CheckFinding {
                 kind,
-                object: CheckedRecord { kind: "bend_note".into(), id: note.id.into() },
+                object: CheckedRecord { kind: "bend_note".into(), id: serde_json::json!(note.id) },
                 plane: note.plane,
                 component: note.component,
                 why,

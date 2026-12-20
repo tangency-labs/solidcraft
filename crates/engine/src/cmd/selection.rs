@@ -19,6 +19,7 @@ const CONTRACT: TypedContract<SelectionGetParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("selection.get", "Get Selection", crate::checked!("selection.get", selection_get))
     .icon("select")
     .noundo()
+    .read_only()
     .contract(&CONTRACT)
     .output(output_schema_for::<SelectionGetResult>)
     .params(

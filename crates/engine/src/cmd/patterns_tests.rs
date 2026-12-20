@@ -3054,6 +3054,23 @@ fn patterns_of_a_sketch_point_hole_below_the_box_drill_every_copy() {
     assert!((six - 6.0 * one).abs() < 1e-3 * one, "{six} vs 6 × {one}");
 }
 
+/// #33764: a Mirror of a fillet alone, whose edge was made by a feature not mirrored with it, is
+/// refused naming the fillet, saying the point is its edge's mirrored position, and what to
+/// select; mirrored with the box that makes the edge, it builds.
+#[test]
+fn a_mirrored_fillet_with_no_edge_there_names_the_fillet_and_what_to_add() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": "40", "width": "20", "height": "10", "corner": [0, 10, 0]}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 30, 10]], "radius": "3"}));
+    let why = s.execute("solid.mirror", &json!({"features": ["Fillet1"], "plane": "XZ"})).unwrap_err().to_string();
+    for part in
+        ["Fillet1 has no edge at (20.000, -30.000, 10.000) to round", "the mirrored position of its edge", "select the feature that makes that edge"]
+    {
+        assert!(why.contains(part), "{part}: {why}");
+    }
+    run(&mut s, "solid.mirror", json!({"features": ["Box1", "Fillet1"], "plane": "XZ"}));
+}
+
 /// Feature patterns and mirrors reference features by id (#1134): a rename leaves the
 /// references alone, and they keep pointing at the same feature (#401).
 #[test]
@@ -10957,7 +10974,7 @@ mod combine_placement_reads {
             let text = format!(
                 "`{from}` was one of several placements of a part. Combining it made it independent: a copy at its placement, `{to}`, unlinked from the part. The other placements keep their link and places."
             );
-            let id = s.doc_mut().allocate_id()?;
+            let id = s.doc_mut().new_object_id()?;
             s.doc_mut().notes.push(solidcraft_doc::notes::Note { id, anchor: *anchor, text, hidden: false, component: 0, plane: None });
         }
         Ok((target, tools, done))
