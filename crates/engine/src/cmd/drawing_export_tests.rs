@@ -2267,6 +2267,59 @@ fn a_shaded_view_is_embedded_in_the_pdf() {
     assert_eq!(exported(&mut s, json!({"sheet": ids::encode(sheet), "format": "pdf"})), bytes, "the same bytes twice");
 }
 
+/// The width and height of each image XObject in a PDF (a picture, or its soft mask), in file order.
+fn pdf_image_sizes(bytes: &[u8]) -> Vec<[u32; 2]> {
+    // ASCII only: the dictionaries are, and a stream's bytes are never read.
+    let text: String = bytes.iter().map(|&b| if b.is_ascii() { b as char } else { '?' }).collect();
+    let number = |dict: &str, key: &str| -> u32 {
+        let at = dict.find(key).unwrap_or_else(|| panic!("{key} in {dict}")) + key.len();
+        dict[at..].split_whitespace().next().unwrap().trim_end_matches(|c: char| !c.is_ascii_digit()).parse().unwrap()
+    };
+    text.split(" 0 obj")
+        .skip(1)
+        .filter_map(|object| {
+            let dict = &object[..object.find("stream").unwrap_or(object.len())];
+            dict.contains("/Subtype /Image").then(|| [number(dict, "/Width "), number(dict, "/Height ")])
+        })
+        .collect()
+}
+
+/// A sheet's shaded views are embedded in its PDF at the sheet's own dpi (#34586), not always at
+/// 300. The issue's view: a 50.8 by 25.4 mm front face at 1:1 is a picture exactly 2 by 1 inches,
+/// so its grid ([`solidcraft_geom::paper::Picture::grid`]) is 2 × dpi by dpi pixels. Main passed
+/// `DEFAULT_DPI` (300) for every page, so each export below held a 600 × 300 image. A sheet finer
+/// than a picture is ever drawn (2400 dpi, which the sheet takes) is embedded at that finest,
+/// 1200, as `drawing.view.snapshot` reports it, never refused. Each page of a PDF of several
+/// sheets has its own sheet's.
+#[test]
+fn a_pdfs_shaded_views_are_embedded_at_their_sheets_dpi() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50.8, "width": 30, "height": 25.4}));
+    run(&mut s, "drawing.create", json!({"name": "Sampling", "template": "iso-a4-part"}));
+    let first = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let base = |s: &mut Session, sheet: &str, at: [f64; 2]| {
+        let view = json!({"sheet": sheet, "view": "front", "position_mm": at, "scale": "1:1", "visual_style": "shaded"});
+        run(s, "drawing.view.base", view);
+    };
+    base(&mut s, &first, [120.0, 130.0]);
+    for (dpi, pixels) in [(150.0, [300, 150]), (300.0, [600, 300]), (600.0, [1200, 600]), (2400.0, [2400, 1200])] {
+        run(&mut s, "drawing.sheet.set", json!({"sheet": first, "dpi": dpi}));
+        let bytes = exported(&mut s, json!({"sheet": first, "format": "pdf", "stamp": false}));
+        let sizes = pdf_image_sizes(&bytes);
+        assert!(!sizes.is_empty() && sizes.iter().all(|size| *size == pixels), "{dpi} dpi: {sizes:?}, not {pixels:?}");
+    }
+    // Two sheets, each at its own: the 600 dpi sheet's page first, then the 150 dpi sheet's.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": first, "dpi": 600}));
+    let added = run(&mut s, "drawing.sheet.add", json!({"size": {"standard": "a4"}, "orientation": "portrait"}));
+    let second = added["sheet"].as_str().unwrap().to_owned();
+    base(&mut s, &second, [105.0, 150.0]);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": second, "dpi": 150}));
+    let bytes = exported(&mut s, json!({"sheets": [first, second], "format": "pdf", "stamp": false}));
+    let sizes = pdf_image_sizes(&bytes);
+    assert!(sizes.contains(&[1200, 600]) && sizes.contains(&[300, 150]), "{sizes:?}");
+    assert!(sizes.iter().all(|size| [[1200, 600], [300, 150]].contains(size)), "{sizes:?}");
+}
+
 /// A DXF read back: each entity's type, its layer (group 8) and its own weight (group 370), in
 /// file order, and each layer's name, linetype and weight from the LAYER table.
 fn dxf_entities(text: &str) -> (Vec<(String, String, Option<i32>)>, Vec<(String, String, i32)>) {
