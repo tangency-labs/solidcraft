@@ -3012,11 +3012,10 @@ pub fn read_stl_counting(bytes: &[u8]) -> Result<(Vec<[[f32; 3]; 3]>, StlLeftOut
                     }
                     cur.clear();
                 }
-                // A facet that starts again before it ended has lost its end.
-                Some("facet") if !cur.is_empty() => {
-                    left_out.unusable += 1;
-                    cur.clear();
-                }
+                // A facet that starts again before it ended has lost its end and is left out; its
+                // vertices stay in `cur`, so the facet that follows is left out with it, as the
+                // reader has always read it (no triangle of a saved import changes).
+                Some("facet") if !cur.is_empty() => left_out.unusable += 1,
                 _ => {}
             }
             if tris.len() > MAX_STL_TRIANGLES {
