@@ -16,7 +16,7 @@ use solidcraft_doc::{Document, ModelState};
 use solidcraft_geom::Aabb3;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, direction3, num, str_, unique_reference, vec3};
+use crate::params::{bad, bool_, direction3, num, num_any, str_, unique_reference, vec3};
 use crate::schema::joints::{
     AsBuiltJointParams, BudgetStop, CamLift, CamParams, CamResult, ConflictJoint, ConflictOccurrence, ConflictOrigin, ContactStop, CouplingResult,
     CreateJointParams, DeleteJointParams, DeleteJointResult, DriveJointParams, DriveJointResult, EditJointResult, FloatingChain, GearParams,
@@ -3499,7 +3499,7 @@ fn body_centre(s: &Session, occ: u64) -> Vec3 {
 /// `key` as the index of a value or a motion link, counted from zero: left out or negative, 0.
 /// A fraction names nothing, so it is refused rather than cut to the whole number below it.
 fn whole_index(p: &Value, key: &str, cmd: &str) -> Result<usize> {
-    let n = num(p, key).unwrap_or(0.0);
+    let n = num_any(p, key).unwrap_or(0.0);
     if n > 0.0 && n.fract() != 0.0 {
         return Err(bad(cmd, format!("`{key}` must be a whole number")));
     }
@@ -4694,7 +4694,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
             DeleteJointResult { deleted: JointDeleted::Origin { deleted_origin: name.to_string(), joints: used }, param_warnings: Vec::new() },
         );
     }
-    if num(p, "link").is_some() {
+    if num_any(p, "link").is_some() {
         let i = whole_index(p, "link", cmd)?;
         let Some((a, b)) = s.doc.assembly.links.get(i).map(|link| (link.a, link.b)) else { return Err(bad(cmd, "no such motion link")) };
         if let Some(why) = super::component_link::linked_coupling_refusal(s, a, b) {
