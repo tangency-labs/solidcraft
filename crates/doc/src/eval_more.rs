@@ -1245,6 +1245,26 @@ fn convert_rule(rv: &crate::sheet::RuleValues) -> crate::ConvertRule {
     }
 }
 
+/// The model's names for the faces of the body Convert reads, by their places in it: `mb`, or
+/// `plain`, `mb` with its threaded holes made plain, and the lineage of its faces from `mb`'s. A
+/// face of `plain` is named as the face of `mb` it was; one the plain holes made, by `plain`'s
+/// own name for it.
+fn converted_face_names(mb: &ModelBody, plain: Option<&(ModelBody, crate::lineage::Lineage)>) -> Vec<String> {
+    use solidcraft_kernel::history::FaceOrigin;
+    let names = crate::naming::face_names(mb);
+    let Some((plain, lineage)) = plain else { return names.to_vec() };
+    let own = crate::naming::face_names(plain);
+    (0..plain.body.face_count())
+        .map(|i| {
+            let was = lineage.history.faces.get(i).and_then(|prov| match prov.origins.as_slice() {
+                [FaceOrigin::Face { face, .. }] => names.get(*face).cloned(),
+                _ => None,
+            });
+            was.or_else(|| own.get(i).cloned()).unwrap_or_default()
+        })
+        .collect()
+}
+
 /// Converts the body `body` to sheet metal from its surfaces (#6748), its `faces` as Convert or
 /// Recognize chooses them, the faces at `engrave` engravings of Convert's panels, and the model
 /// keeps the sheet. The sheet is the rule's: its thickness and bends are, whatever the body's.
@@ -1287,7 +1307,8 @@ fn convert_to_sheet(
         },
         None => mb.name.clone(),
     };
-    let (sheet, solid) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &conversion, f.id)?;
+    let names = converted_face_names(&mb, plain.as_ref());
+    let (sheet, solid) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &conversion, f.id, &names)?;
     // Recognizing, a shell's or a plate's recesses are the sheet's, from either face: read where
     // the body has its own thickness, and kept, each as deep from its face, at the rule's.
     // Converting, the body has none of its own: only the engravings the user picked are kept,
@@ -2834,7 +2855,7 @@ pub(super) fn sheet_eval(
         FeatureKind::SheetUnfold { body, refold, fixed } => {
             let i = surface_sheet_for(st, body, |s| s.unfolded == *refold).ok_or_else(|| match body {
                 Some(_) => no_sheet(body),
-                None => DocError::Invalid(if *refold { "no unfolded sheet to refold".into() } else { "no sheet metal body to unfold".into() }),
+                None => DocError::Invalid(if *refold { sheet::no_unfolded_sheet() } else { "no sheet metal body to unfold".into() }),
             })?;
             if let Some(sk) = st.surface_sheets.get_mut(i) {
                 // The panel at `fixed` stays where it is: the flat lies in its plane from now on.
@@ -3565,8 +3586,9 @@ const MAX_CONE_SIZE: f64 = 1e7;
 
 /// A cone or truncated cone (#5641): the base circle of `radius` centred on `base`, the top circle
 /// of `top_radius` `height` along `axis` (a negative height goes the other way). A top radius of
-/// 0 (or below a micrometre) makes a full cone ending in an apex. Built, as the torus is, by
-/// revolving its half section, a trapezoid (a triangle for a full cone) with an edge on the axis.
+/// 0 (or below a micrometre) makes a full cone ending in an apex; so does a base radius of 0, the
+/// apex then at the base (#34610). Built, as the torus is, by revolving its half section, a
+/// trapezoid (a triangle for a full cone) with an edge on the axis.
 /// Its faces are named `bottom`, `side` and `top` ([`crate::lineage::cone_roles`]).
 pub(super) fn cone(base: Vec3, axis: Vec3, radius: f64, top_radius: f64, height: f64) -> Result<Traced> {
     let in_range = |v: f64| v.is_finite() && v.abs() <= MAX_CONE_SIZE;
@@ -3576,7 +3598,8 @@ pub(super) fn cone(base: Vec3, axis: Vec3, radius: f64, top_radius: f64, height:
     if !(in_range(radius) && in_range(top_radius) && in_range(height)) {
         return Err(DocError::Invalid(format!("cone sizes must be finite and within {MAX_CONE_SIZE} mm")));
     }
-    if !(radius > 1e-6) {
+    // Either end may be the apex (#34610); a cone with no radius at either end is no solid.
+    if radius < 0.0 || !(radius.max(top_radius) > 1e-6) {
         return Err(DocError::Invalid("the cone's radius must be positive".into()));
     }
     if top_radius < 0.0 {
@@ -3587,6 +3610,10 @@ pub(super) fn cone(base: Vec3, axis: Vec3, radius: f64, top_radius: f64, height:
     }
     let dir = axis.normalized().ok_or_else(|| DocError::Invalid("the cone's axis has no direction".into()))?;
     let (dir, h) = if height < 0.0 { (-dir, -height) } else { (dir, height) };
+    // A base radius of 0 (or below a micrometre) puts the apex at the base: the same cone turned
+    // over, built from its top circle back down the axis, its flat face named `top`.
+    let flipped = !(radius > 1e-6);
+    let (base, dir, radius, top_radius) = if flipped { (base + dir * h, -dir, top_radius, 0.0) } else { (base, dir, radius, top_radius) };
     // The half section in the XZ plane, the axis along +Z through the origin, revolved there
     // (where an apex on the axis comes out exact; built in a slanted frame directly, its side
     // surface measured too large) and then moved into place.
@@ -3603,7 +3630,14 @@ pub(super) fn cone(base: Vec3, axis: Vec3, radius: f64, top_radius: f64, height:
         _ => return Err(DocError::Invalid("the cone could not be built".into())),
     };
     // Read off the revolve's own history; moving the body keeps its faces' order.
-    let roles = crate::lineage::cone_roles(&body);
+    let mut roles = crate::lineage::cone_roles(&body);
+    if flipped {
+        for role in roles.iter_mut().flatten().flatten() {
+            if *role == "bottom" {
+                *role = "top".to_string();
+            }
+        }
+    }
     if (dir - Vec3::Z).len() < 1e-12 && base.len() == 0.0 {
         return Ok(Traced::made(body, roles));
     }
@@ -3988,7 +4022,7 @@ pub(super) fn plastic_eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &F
                 let i = st.bodies.iter().position(|b| b.name == target).ok_or_else(|| DocError::Invalid("boss body".into()))?;
                 let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("boss body".into())) };
                 let mut warn = None;
-                let edges: Vec<Vec3> = resolve_edges(&mb.body, &root, &[], false, &mut warn)?.into_iter().map(|(_, p)| p).collect();
+                let edges: Vec<Vec3> = resolve_edges(&mb.body, &root, &[], false, &mut warn, &mut Vec::new())?.into_iter().map(|(_, p)| p).collect();
                 let nb = mb.traced().then(kernel::fillet(&mb.body, &edges, rf)?);
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(nb);
