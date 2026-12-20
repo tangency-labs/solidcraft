@@ -287,7 +287,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(guard) = &p.form_guard {
         let entry = match package.manifest.runtime.as_ref() {
-            Some(rt) => plugin::declared_entry(rt, &p.entry)?,
+            // A bad entry name is a bad parameter here, as it was before the entry's name was told.
+            Some(rt) => plugin::declared_entry(rt, &p.entry).map_err(|e| bad("plugin.run", e.to_string()))?,
             None => return Err(bad("plugin.run", "the plugin has no runtime, so no entries to run")),
         };
         let revision = s.design_revision();
