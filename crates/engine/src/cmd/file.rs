@@ -358,7 +358,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "static?: bool (default true; false gives the link the bodies' mass and inertia); ",
             "gravity?: bool (default true; false writes <gravity>false</gravity> on every link, so Gazebo does not pull them down; File > Export SDF Model asks, unticked by default); ",
             "mesh_uris?: relative|model|file|both (how model.sdf names its meshes and images; default relative: relative to model.sdf; model: model://<folder>/<file>, as Gazebo finds a model through its resource path; file: file:// and the model folder's full path, as RViz reads them; both: model.sdf with model:// and model_file_uris.sdf beside it with file://); ",
-            "model_uris?: bool (older: true is mesh_uris: model); ",
+            "model_uris?: bool (older: true is mesh_uris: model, false relative; refused when it disagrees with mesh_uris); ",
             "simple_collisions?: bool (with kinematics; default false: each closed body collides as its mesh; true: each closed body whose collision shape is Automatic collides as the box, cylinder or sphere of least volume round it, fitted along its principal axes or the component's axes; a body given a shape keeps it); ",
             "bodies?: [names] (default: every body; ",
             "quality?: standard|fine|finest; ",
@@ -6057,15 +6057,16 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
     let is_static = flag("static", !kinematic)?;
     // Every link under gravity unless told otherwise, as before; File > Export SDF Model asks.
     let gravity = flag("gravity", true)?;
-    // How model.sdf names its files: `mesh_uris`, or the older `model_uris` (true: model://).
-    let model_uris = flag("model_uris", false)?;
+    // How model.sdf names its files: `mesh_uris`, or the older `model_uris` (true: model://,
+    // false: relative), refused when it says otherwise than a given `mesh_uris`.
+    let legacy = if flag("model_uris", false)? { "model" } else { "relative" };
     let mesh_uris = match p.get("mesh_uris") {
-        None | Some(Value::Null) => if model_uris { "model" } else { "relative" },
+        None | Some(Value::Null) => legacy,
         Some(Value::String(v)) if matches!(v.as_str(), "relative" | "model" | "file" | "both") => v.as_str(),
         Some(v) => return Err(bad(cmd, format!("`mesh_uris` must be relative, model, file or both, not {v}"))),
     };
     let given = |key: &str| p.get(key).is_some_and(|v| !v.is_null());
-    if given("model_uris") && given("mesh_uris") && model_uris != (mesh_uris == "model") {
+    if given("model_uris") && given("mesh_uris") && mesh_uris != legacy {
         return Err(bad(cmd, "`model_uris` and `mesh_uris` disagree: give `mesh_uris` alone"));
     }
     // Simple collision shapes stand in for the meshes of a model's links (#35273).
@@ -6074,11 +6075,16 @@ fn export_sdf(s: &Session, cmd: &str, path: &str, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`simple_collisions` needs `kinematics: true` (or `expand_linked: true`): the shapes are written for a model's links"));
     }
     let folder = sdf_folder(path);
-    // A file:// URI names the model folder by its full path, which a browser's storage has none of.
+    // A file:// URI names the model folder by its full path, with the links among the folders
+    // already there followed, as the writes below follow them (a `..` after a link goes up from
+    // where the link points). A browser's storage has no full path.
     let full_folder = || {
-        let full = super::design_link::absolute(&folder);
+        let full = match (super::design_link::parent_dir(&folder), folder.file_name()) {
+            (Some(dir), Some(name)) => dir.join(name),
+            _ => super::design_link::absolute(&folder),
+        };
         let text = full.to_string_lossy().to_string();
-        if full.is_absolute() && !text.contains("://") {
+        if !cfg!(target_arch = "wasm32") && full.is_absolute() && !text.contains("://") {
             Ok(text)
         } else {
             Err(bad(cmd, format!("`mesh_uris: {mesh_uris}` names the files by the model folder's full path, and {} has none", folder.display())))

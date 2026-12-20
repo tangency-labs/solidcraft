@@ -27,7 +27,7 @@ fn base_dir(path: Option<&str>) -> Option<PathBuf> {
 
 /// Resolve directory aliases before comparing folders or working out `..`. Keep the final
 /// filename: a missing source or a file symlink must keep the name the user linked.
-fn parent_dir(path: &Path) -> Option<PathBuf> {
+pub(super) fn parent_dir(path: &Path) -> Option<PathBuf> {
     #[cfg(unix)]
     if let Some(shown) = path.to_str()
         && !shown.contains("://")

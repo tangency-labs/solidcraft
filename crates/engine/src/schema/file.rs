@@ -703,7 +703,8 @@ pub struct ExportParams {
     /// and `model_file_uris.sdf` with `file://`). Default: relative.
     #[serde(default)]
     pub mesh_uris: Option<MeshUrisParam>,
-    /// SDF only, older: true is `mesh_uris: model`. Default: false.
+    /// SDF only, older: true is `mesh_uris: model`, false `relative`; refused when it says
+    /// otherwise than a given `mesh_uris`. Default: false.
     #[serde(default)]
     pub model_uris: Option<bool>,
     /// SDF with `kinematics` only: each closed body whose collision shape is Automatic collides as

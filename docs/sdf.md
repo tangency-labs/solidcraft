@@ -81,18 +81,24 @@ its folder:
 |---|---|---|---|
 | `relative` (default) | Relative to model.sdf | `meshes/Body1.stl` | Gazebo Sim, which resolves it against the file's folder |
 | `model` | model:// (Gazebo) | `model://Panel/meshes/Body1.stl` | tools that resolve only model paths: Gazebo finds the model through `GZ_SIM_RESOURCE_PATH` |
-| `file` | file:// (RViz) | `file:///home/me/models/Panel/meshes/Body1.stl` | RViz, which reads a `file://` URI and not `model://` |
+| `file` | file:// (RViz) | `file:///home/me/models/Panel/meshes/Body1.stl` | RViz, which reads a `file://` URI and not `model://` (see below) |
 | `both` | model:// and file:// | `model://…` in `model.sdf`, `file://…` in `model_file_uris.sdf` | one folder for both: Gazebo reads `model.sdf`, RViz `model_file_uris.sdf` |
 
 - A `file://` URI holds the model folder's full path, so a model moved to another folder or
   another computer needs exporting again. A Windows path is written `file:///C:/Users/…`, a
   network share `file://server/share/…`. A character other than a letter, a digit or `-._~/:` is
-  written `%XX` (a space is `%20`).
+  written `%XX` (a space is `%20`, and a `\` in a folder's name on Linux or macOS `%5C`). A
+  folder reached through a link is named by where the link points.
+- RViz's Robot Model display reads its robot description as URDF. It reads an SDF model only
+  with the ROS 2 package `sdformat_urdf` installed, which adds an SDF parser to it. Without that
+  package, give RViz a [URDF export](urdf.md) of the design instead.
 - With `both`, `model.config` still names `model.sdf`: `model_file_uris.sdf` is the same model
-  with its files named the other way.
+  with its files named the other way. A later export into the same folder with another choice
+  leaves an earlier `model_file_uris.sdf` there, as it leaves every file it does not write
+  ([The folder](#the-folder)): delete it, or export into a new folder.
 - `file` and `both` are refused for a folder with no full path, as a browser's storage has.
-- `model_uris: true`, the older parameter, is `mesh_uris: "model"`. Give `mesh_uris` alone; the
-  export refuses the two when they disagree.
+- `model_uris`, the older parameter, is `mesh_uris: "model"` when true and `"relative"` when
+  false. Give `mesh_uris` alone; the export refuses the two when they disagree.
 
 ## Simple collision shapes
 

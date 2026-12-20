@@ -376,8 +376,11 @@ fn bad_calls_say_what_is_wrong_and_write_nothing() {
         let e = s.execute("file.export_sdf", &json!({"path": model, key: value})).unwrap_err().to_string();
         assert!(e.contains(key), "{key}: {e}");
     }
-    let e = s.execute("file.export_sdf", &json!({"path": model, "model_uris": true, "mesh_uris": "file"})).unwrap_err().to_string();
-    assert!(e.contains("disagree"), "{e}");
+    // The older `model_uris` is `mesh_uris: model` when true and `relative` when false.
+    for (model_uris, mesh_uris) in [(true, "file"), (false, "file"), (false, "model"), (true, "relative")] {
+        let e = s.execute("file.export_sdf", &json!({"path": model, "model_uris": model_uris, "mesh_uris": mesh_uris})).unwrap_err().to_string();
+        assert!(e.contains("disagree"), "{model_uris} {mesh_uris}: {e}");
+    }
     assert_eq!(std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0), 0, "nothing written");
     let _ = std::fs::remove_dir_all(&dir);
 }
