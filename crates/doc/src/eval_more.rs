@@ -1121,9 +1121,12 @@ fn exact_rib_band(ss: &SolvedSketch, ids: &[String], left: f64, right: f64) -> O
         .collect::<Option<Vec<_>>>()?;
     // Orient the first curve along the chain (matching `chain_points`) so `left`/`right`
     // place `thickness_side` on the same side as the sampled band when curve 0 was drawn
-    // backward from its join with curve 1.
+    // backward from its join with curve 1. Only for a wall to one side: a centred wall is the
+    // same band either way, and turning its first curve would swap that curve's two walls'
+    // names on a rib saved before the thickness side.
     let ends = |segs: &[Seg2]| segs.first().map(Seg2::start).zip(segs.last().map(Seg2::end));
-    if let (Some((start, _)), Some((s, e))) = (curves.first().and_then(|c| ends(c)), curves.get(1).and_then(|c| ends(c)))
+    if (left - right).abs() > 1e-12
+        && let (Some((start, _)), Some((s, e))) = (curves.first().and_then(|c| ends(c)), curves.get(1).and_then(|c| ends(c)))
         && (start.dist(s) < 1e-6 || start.dist(e) < 1e-6)
         && let Some(first) = curves.first_mut()
     {
