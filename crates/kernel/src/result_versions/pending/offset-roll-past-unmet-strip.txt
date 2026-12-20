@@ -1,0 +1,1 @@
+offset: the put-back reblend also runs roll_over_tangent_edges, so a convex round whose ball no longer fits on a narrow tangent strip rolls onto the face beyond it there too (blend-roll-past-unmet-strip) (#34471)

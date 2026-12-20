@@ -1,0 +1,38 @@
+{
+  "en": {
+    "ui.drawing_centre_line_tool.long_line": "{count} holes in line: a center mark on each and a center line through them.",
+    "ui.drawing_centre_line_tool.on_neither": "This hole is on neither the center line nor the pitch circle. Finish this one to start another."
+  },
+  "ar": {
+    "ui.drawing_centre_line_tool.long_line": "{count} ثقوب على خط واحد: علامة مركز على كل منها وخط مركز يمر بها.",
+    "ui.drawing_centre_line_tool.on_neither": "هذا الثقب ليس على خط المركز ولا على دائرة الخطوة. أنهِ هذا لتبدأ آخر."
+  },
+  "he": {
+    "ui.drawing_centre_line_tool.long_line": "{count} חורים בקו אחד: סימן מרכז על כל אחד וקו מרכז שעובר דרכם.",
+    "ui.drawing_centre_line_tool.on_neither": "החור הזה אינו על קו המרכז ואינו על מעגל הקידוח. סיימו את זה כדי להתחיל חדש."
+  },
+  "ja": {
+    "ui.drawing_centre_line_tool.long_line": "一直線上の穴{count}個: それぞれに中心マーク、それらを通る中心線。",
+    "ui.drawing_centre_line_tool.on_neither": "この穴は中心線上にもピッチ円上にもありません。新しく始めるには、まずこれを完了してください。"
+  },
+  "vi": {
+    "ui.drawing_centre_line_tool.long_line": "{count} lỗ thẳng hàng: một dấu tâm trên mỗi lỗ và một đường tâm đi qua chúng.",
+    "ui.drawing_centre_line_tool.on_neither": "Lỗ này không nằm trên đường tâm cũng không nằm trên vòng tròn bước. Hãy hoàn tất cái này để bắt đầu cái khác."
+  },
+  "zh": {
+    "ui.drawing_centre_line_tool.long_line": "{count} 个共线的孔：每个孔一个中心标记，一条穿过它们的中心线。",
+    "ui.drawing_centre_line_tool.on_neither": "此孔既不在中心线上，也不在节圆上。请先完成当前这个，再开始新的。"
+  },
+  "en-GB": {
+    "ui.drawing_centre_line_tool.long_line": "{count} holes in line: a centre mark on each and a centre line through them.",
+    "ui.drawing_centre_line_tool.on_neither": "This hole is on neither the centre line nor the pitch circle. Finish this one to start another."
+  },
+  "de": {
+    "ui.drawing_centre_line_tool.long_line": "{count} Bohrungen auf einer Linie: je ein Mittelpunktkreuz und eine Mittellinie durch sie.",
+    "ui.drawing_centre_line_tool.on_neither": "Diese Bohrung liegt weder auf der Mittellinie noch auf dem Lochkreis. Schließen Sie diese ab, um eine neue zu beginnen."
+  },
+  "ko": {
+    "ui.drawing_centre_line_tool.long_line": "한 줄 위의 구멍 {count}개: 각 구멍에 중심 표시, 구멍을 지나는 중심선.",
+    "ui.drawing_centre_line_tool.on_neither": "이 구멍은 중심선 위에도 피치원 위에도 없습니다. 새로 시작하려면 먼저 이것을 마치세요."
+  }
+}
