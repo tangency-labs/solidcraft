@@ -179,6 +179,14 @@ pub(super) struct ThreadAsk<'a> {
     /// ([`ThreadOn::narrow`]), a tapped hole is cut from its drill, and a face too far off the
     /// thread is refused naming the size to make it ([`thread_grooves`]).
     pub face_as_drawn: bool,
+    /// A Thread saved with `start_on_face`: a modelled groove starts on the frame the face's
+    /// cylinder was built on ([`kernel::cylinder_start_at`]), round the axis on its y axis and along
+    /// the axis at the end its own axis starts from, turning with the part; not where the axis
+    /// crossed with a world axis points ([`thread_grooves`]). Only on a face whose making the
+    /// document knows ([`face_seam`]); any other keeps the world start.
+    pub start_on_face: bool,
+    /// The document, where [`face_seam`] reads how a face was made. `None`: no face's is known.
+    pub doc: Option<&'a Document>,
 }
 
 /// How one end of a thread's length meets its face.
@@ -236,6 +244,10 @@ pub(super) struct ThreadOn {
     /// A shoulder keeps the square stop because the kernel couldn't check whether it stays beyond
     /// the face's end.
     shoulder_unchecked: bool,
+    /// Where a modelled groove starts, round the axis and along it, from the face's own cylinder
+    /// ([`ThreadAsk::start_on_face`]); None: on the world axes, from the lower end of its axis, as
+    /// older designs' threads do.
+    start: Option<kernel::CylinderStart>,
 }
 
 /// The size a modelled thread sets its face to ([`ThreadOn::size`]): the point the face was picked
@@ -328,6 +340,28 @@ pub(super) fn thread_on(st: &ModelState, feature: u64, p: Vec3, ask: &ThreadAsk)
     thread_on_in(st, feature, None, p, ask)
 }
 
+/// The angle the circle a cylindrical face named `name` was made from starts at, round from the x
+/// axis of the plane it was made on: the angle its cylinder's record frame is turned by
+/// ([`kernel::cylinder_start_at`]). Known for the side of a Cylinder ([`kernel::SEAM_ANGLE`]) and
+/// for the side of a sketch circle's Extrude (0: a sketch circle starts on its sketch's x axis).
+/// `None` for any other face, such as one imported or revolved, or a hole's wall:
+/// its thread starts on the world axes, as before (#16875). A record cylinder's frame alone cannot
+/// tell: an imported Cylinder's is turned as a Cylinder's is, an imported sketch circle's is not.
+fn face_seam(doc: &Document, name: &str) -> Option<f64> {
+    let (id, role) = name.strip_prefix('F')?.split_once(':')?;
+    let id: u64 = id.parse().ok()?;
+    match &doc.feature(id)?.kind {
+        FeatureKind::Cylinder { .. } if role == "side" => Some(kernel::SEAM_ANGLE),
+        FeatureKind::Extrude { sketch, thin: None, .. } => {
+            let curve = role.strip_prefix("side:")?;
+            let sk = doc.sketch(sketch.0).ok()?;
+            let circle = sk.curves.get(sk.curve_index(curve)?).is_some_and(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Circle { .. }));
+            circle.then_some(0.0)
+        }
+        _ => None,
+    }
+}
+
 /// [`thread_on`] for a feature of `component`: a cylindrical face of one of that component's own
 /// bodies is the one meant, when it has one at `p`. Bodies of other components are in their own
 /// coordinates, so two parts built alike (two screws of one size) each have a face at the same
@@ -358,7 +392,24 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
             let dist = |c: &kernel::CylinderFace| ((p - c.axis_point - c.axis * (p - c.axis_point).dot(c.axis)).len() - c.radius).abs();
             dist(&a.1).total_cmp(&dist(&b.1))
         })
-        .ok_or_else(|| DocError::Invalid(NO_CYLINDER.into()))?;
+        .ok_or_else(|| {
+            // Classify the failed pick against exact trimmed faces, not display triangles.
+            // A tapped Hole supplies a guessed wall point when no bore remains.
+            // Keep its no-cylinder result so Hole can explain its missing wall.
+            let flat = !ask.tapped
+                && st.bodies.iter().filter(|b| !b.body.is_mesh()).any(|b| {
+                    let tol = b.body.tolerance().max(1e-9);
+                    (0..b.body.face_count()).any(|fi| {
+                        b.body.planar_face(fi).is_some_and(|plane| plane.height(p).abs() <= tol)
+                            && matches!(b.body.point_lies_on_face(fi, p, tol), Ok(Some(_)))
+                    })
+                });
+            DocError::Invalid(if flat {
+                "Thread needs the round wall of a hole or shaft; for a threaded hole in this face, use Hole with a thread.".into()
+            } else {
+                NO_CYLINDER.into()
+            })
+        })?;
     let mb = st.bodies.get(bi).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
     // A bore that a cut across it split (a cross hole) is one cylinder in pieces: a Thread runs
     // along all of them, as it does when it was made before the cut (#23507), and a pick on any
@@ -767,6 +818,13 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
     // (`solidcraft_kernel::threads::groove_start_major`): an internal one at its gauge diameter, at
     // its face; an external one at its small end's, its gauge length before the gauge plane.
     let taper_start = groove.filter(|_| taper).map(|g| kernel::threads::groove_start_major(&g));
+    let start = match ask.doc.filter(|_| ask.start_on_face && ask.modeled) {
+        Some(doc) => {
+            let names = crate::naming::face_names(mb);
+            kernel::cylinder_start_at(&mb.body, p, &cyl, |face| names.get(face).and_then(|name| face_seam(doc, name)))
+        }
+        None => None,
+    };
     Ok(ThreadOn {
         info,
         thread,
@@ -781,6 +839,7 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
         narrow,
         shift,
         shoulder_unchecked: unchecked,
+        start,
     })
 }
 
@@ -1016,7 +1075,22 @@ fn thread_grooves(
     steep: SteepFlank,
     ease: [f64; 2],
     taper: Option<(f64, usize)>,
+    start: Option<kernel::CylinderStart>,
 ) -> Result<Vec<GrooveShape>> {
+    // The groove starts at the end of the face its cylinder's frame starts at: with the frame's
+    // axis against `t.axis` (a part turned end over end, #16875), it is built along the reversed
+    // axis, every place and end along it read from the other end, so the start lies at the same
+    // place on the part, and its phase with it. The steep flank keeps the way it faces.
+    if let Some(start) = start.filter(|s| s.reversed) {
+        let back = ThreadInfo { axis: -t.axis, start: -t.end, end: -t.start, ..t.clone() };
+        let steep = match steep {
+            SteepFlank::Start => SteepFlank::End,
+            SteepFlank::End => SteepFlank::Start,
+        };
+        let taper = taper.map(|(d0, from)| (d0, 1 - from.min(1)));
+        let start = kernel::CylinderStart { reversed: false, ..start };
+        return thread_grooves(&back, groove, drill, radius, (-face.1, -face.0), [ends[1], ends[0]], steep, [ease[1], ease[0]], taper, Some(start));
+    }
     let (p, base) = (t.pitch, 2.0 * kernel::threads::groove_major_r(groove));
     let lead = p * f64::from(t.starts.max(1));
     let len = t.end - t.start;
@@ -1181,7 +1255,10 @@ fn thread_grooves(
         }
     }
     let k = *t.axis;
-    let u = k.cross(if k.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) });
+    // Where the groove starts round the axis: on the y axis of the frame the face's cylinder was
+    // built on, which turns with the part (#16875); an older design's thread, saved without
+    // `start_on_face`, keeps the axis crossed with world X (world Y for an axis near X).
+    let u = start.map(|s| s.across).unwrap_or_else(|| k.cross(if k.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) }));
     let u = u.normalized().ok_or_else(|| DocError::Invalid("thread axis".into()))?;
     let base = t.axis_point + k * s0;
     let hands: &[f64] = match t.hand {
@@ -1243,10 +1320,18 @@ fn with_taper(law: &[(f64, f64)], turns: f64, rate: f64) -> Vec<(f64, f64)> {
 /// the face (`radius`, the face as the thread sets it) by the groove's reach; `groove` is the
 /// thread's, on its side, whose taper the cones follow (half of it in radius along the axis). None
 /// when the cone misses the material.
-fn taper_envelope(t: &ThreadInfo, groove: &ThreadGroove, radius: f64, ends: [End; 2], (d0, from): (f64, usize)) -> Result<Option<Body>> {
+fn taper_envelope(
+    t: &ThreadInfo,
+    groove: &ThreadGroove,
+    radius: f64,
+    ends: [End; 2],
+    (d0, from): (f64, usize),
+    start: Option<Vec3>,
+) -> Result<Option<Body>> {
     let p = t.pitch;
     let k = *t.axis;
-    let u = k.cross(if k.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) });
+    // Its seam where the groove starts ([`thread_grooves`]).
+    let u = start.unwrap_or_else(|| k.cross(if k.x.abs() < 0.9 { Vec3::new(1.0, 0.0, 0.0) } else { Vec3::new(0.0, 1.0, 0.0) }));
     let u = u.normalized().ok_or_else(|| DocError::Invalid("thread axis".into()))?;
     let (at, into) = if from == 0 { (t.start, k) } else { (t.end, -k) };
     let far = 1 - from.min(1);
@@ -1329,6 +1414,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         modeled,
         continuous_flanks,
         cone_tip,
+        start_on_face,
         from,
         up_to,
         series,
@@ -1403,6 +1489,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
         tapped: false,
         old_auto_size: *old_auto_size,
         face_as_drawn: *face_as_drawn,
+        start_on_face: *start_on_face,
+        doc: Some(doc),
     };
     if ease_out.is_some() && !*modeled {
         return Err(DocError::Invalid("a runout is cut only on a modelled thread".into()));
@@ -1508,14 +1596,15 @@ fn groove_tool(
     radius: f64,
     taper: Option<(f64, usize)>,
     continuous_flanks: bool,
+    start: Option<kernel::CylinderStart>,
 ) -> Result<Body> {
     let mut grooves = Vec::new();
-    for g in thread_grooves(t, groove, drill, radius, (cyl.start, cyl.end), ends, steep, ease, taper)? {
+    for g in thread_grooves(t, groove, drill, radius, (cyl.start, cyl.end), ends, steep, ease, taper, start)? {
         let section = Region2 { outer: cad_values::Loop2::polygon(&g.section), holes: Vec::new() };
         grooves.push(kernel::sweep_helix_radial(&g.plane, &section, g.base, g.axis, g.pitch, g.turns, &g.law, continuous_flanks)?);
     }
     if let Some(taper) = taper
-        && let Some(envelope) = taper_envelope(t, groove, radius, ends, taper)?
+        && let Some(envelope) = taper_envelope(t, groove, radius, ends, taper, start.map(|s| s.across))?
     {
         grooves.push(envelope);
     }
@@ -1548,7 +1637,9 @@ fn cut_grouped(st: &ModelState, selected: &[ThreadOn], continuous_flanks: bool) 
         let tools = group
             .iter()
             .zip(&radii)
-            .map(|(on, r)| groove_tool(&on.info, &modelled_groove(on)?, None, on.cyl, on.ends, on.steep, on.ease, *r, None, continuous_flanks))
+            .map(|(on, r)| {
+                groove_tool(&on.info, &modelled_groove(on)?, None, on.cyl, on.ends, on.steep, on.ease, *r, None, continuous_flanks, on.start)
+            })
             .collect::<Result<Vec<_>>>()?;
         let tool = match tools.as_slice() {
             [one] => one.clone(),
@@ -1645,7 +1736,7 @@ pub(super) fn cut_apart_taps(st: &ModelState, ons: &[ThreadOn], continuous_flank
         for (on, radius) in group.iter().zip(radii) {
             // The service's drill, which a refusal of the groove advises, as `cut` gives it.
             let drill = on.thread.tap_drill().ok();
-            match groove_tool(&on.info, &modelled_groove(on)?, drill, on.cyl, on.ends, on.steep, on.ease, radius, None, continuous_flanks) {
+            match groove_tool(&on.info, &modelled_groove(on)?, drill, on.cyl, on.ends, on.steep, on.ease, radius, None, continuous_flanks, on.start) {
                 Ok(tool) => tools.push(tool),
                 Err(DocError::Kernel(_)) => return Ok(None),
                 Err(error) => return Err(error),
@@ -1875,8 +1966,22 @@ pub(super) fn cut_with_flanks(
     cone_tip: bool,
 ) -> Result<Option<String>> {
     let groove = modelled_groove(&on)?;
-    let ThreadOn { info: t, thread, groove: _, taper: taper_start, cyl, ends, steep, ease, from: from_side, size, narrow, shift, shoulder_unchecked } =
-        on;
+    let ThreadOn {
+        info: t,
+        thread,
+        groove: _,
+        taper: taper_start,
+        cyl,
+        ends,
+        steep,
+        ease,
+        from: from_side,
+        size,
+        narrow,
+        shift,
+        shoulder_unchecked,
+        start,
+    } = on;
     // The service's drill, which a refusal of an internal thread advises.
     let drill = if t.internal { thread.tap_drill().ok() } else { None };
     let i = st.bodies.iter().position(|b| b.name == t.body).ok_or_else(|| DocError::Invalid("threaded body".into()))?;
@@ -1911,7 +2016,7 @@ pub(super) fn cut_with_flanks(
         input = if cone_tip { chamfer_ends(input, &t, radius, true, &tips)? } else { legacy_chamfer_ends(input, &t, &groove, radius, &tips)? };
     }
     let cut_grooves = |ends: [End; 2]| -> Result<(Option<Body>, Body, Option<Body>)> {
-        let tool = groove_tool(&t, &groove, drill, cyl, ends, steep, ease, radius, taper, continuous_flanks)?;
+        let tool = groove_tool(&t, &groove, drill, cyl, ends, steep, ease, radius, taper, continuous_flanks, start)?;
         #[cfg(test)]
         super::cost_tests::count(|c| c.thread_cuts += 1);
         let cut = kernel::boolean(&input.body, &tool, BoolOp::Cut)?;
@@ -2294,6 +2399,8 @@ mod tests {
             tapped: false,
             old_auto_size: false,
             face_as_drawn: false,
+            start_on_face: false,
+            doc: None,
         }
     }
 
