@@ -200,6 +200,63 @@ fn defect(op: &'static str, why: &'static str) -> SolidError {
     SolidError::blend(op, BlendFailure::Defect { why })
 }
 
+/// At a smooth seam the rail can stay within the modelling tolerance
+/// of the other round for longer than the entire side cut. Start one
+/// rail separation into the retained side, away from the near touch,
+/// and solve there to the intersection solver's scaled arithmetic zero.
+fn tangent_rail_crossing(
+    k: &Kernel,
+    rail: &Curve,
+    surface: &Surface,
+    at: Point3,
+    span: f64,
+    forward: bool,
+    tol: f64,
+) -> Result<Option<(f64, Point3)>> {
+    let full = rail.natural_interval();
+    let seam = rail.drop_point(k, &full, at, None, tol, None, SolverOperation::Minimize)?;
+    if !seam.success || seam.distance > tol {
+        return Ok(None);
+    }
+    let t = seam.parameter;
+    let derivs = rail.evaluate(k, t, 1, true, true)?;
+    let Some(speed) = derivs.get(1).map(|d| d.length()).filter(|s| *s > 0.0) else {
+        return Ok(None);
+    };
+    let (interval, guess) = if forward {
+        (Extent1d::from_min_max(t, full.max()), t + span / speed)
+    } else {
+        (Extent1d::from_min_max(full.min(), t), t - span / speed)
+    };
+    if !(interval.min()..=interval.max()).contains(&guess) {
+        return Ok(None);
+    }
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let foot = surface.drop_point::<crate::surface::surface::p4::NoObject>(
+        k,
+        rail.evaluate_point(k, guess)?,
+        &domain,
+        &crate::surface::surface::p5::DropPointOptions::default(),
+    )?;
+    if !foot.success {
+        return Ok(None);
+    }
+    let zero = EFF_ZERO * (1.0 + at.max_dimension());
+    let Some(hit) = surface.local_curve_intersect(
+        k,
+        &domain,
+        rail,
+        &interval,
+        tol.min(zero),
+        foot.result_uv,
+        guess,
+    )?
+    else {
+        return Ok(None);
+    };
+    Ok(Some((hit.t, rail.evaluate_point(k, hit.t)?)))
+}
+
 /// The drop of a processed end vertex onto its rail that found no point: the last
 /// attempt's error, where it returned one, kept as the cause of
 /// [`BlendFailure::RailEndNotDropped`] (rule 6, its class deciding); a drop that found no
@@ -1013,17 +1070,21 @@ impl FilletBrep {
         Ok((rail, own))
     }
 
-    /// The side cut at this split end starts where a rail crosses a smooth seam.
-    fn split_at_tangent_seam(&self, v: VertexId) -> Result<bool> {
+    /// If this side cut starts at a smooth seam, its other end gives the
+    /// distance between the two rails at the seam.
+    fn tangent_seam_span(&self, v: VertexId) -> Result<Option<f64>> {
         for side in vertex::edges(self.brep(), v, None)? {
             if self.fillet_edge(side)?.fillet_edge_type() == FilletEdgeType::FilletXSideFace {
                 let (a, b) = self.edge_ends(side, OP_INT_FILLET)?;
-                return Ok(self
-                    .fillet_vertex(if a == v { b } else { a })?
-                    .is_tangent_end());
+                let far = if a == v { b } else { a };
+                if self.fillet_vertex(far)?.is_tangent_end() {
+                    return Ok(Some(
+                        self.vertex_point(far)?.distance(self.vertex_point(v)?),
+                    ));
+                }
             }
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// The curved face a split end of a side edge sits on: the face the side curve
@@ -1120,10 +1181,6 @@ impl FilletBrep {
         let mut section_on_second = None;
         for (v, point) in [start, end].into_iter().zip(points.iter_mut()) {
             let (rail, own) = self.split_end_rail(v, target)?;
-            if self.split_at_tangent_seam(v)? {
-                // Use the sections of the round cut by the face across the seam.
-                section_on_second = Some(own == g1);
-            }
             let opposite = if own == g1 {
                 &s2
             } else if own == g2 {
@@ -1138,7 +1195,17 @@ impl FilletBrep {
             };
             // an empty search: the rail may not reach the opposite fillet surface on its face
             let mut nearest: Option<(f64, Point3)> = None;
-            for (_, crossing) in super::p4::rail_crossings(k, curve, opposite, tol)? {
+            let crossings = if let Some(span) = self.tangent_seam_span(v)? {
+                // Use the sections of the round cut by the face across the seam.
+                section_on_second = Some(own == g1);
+                let forward = edge::start_vertex(self.brep(), rail)? == Some(v);
+                tangent_rail_crossing(k, curve, opposite, *point, span, forward, tol)?
+                    .into_iter()
+                    .collect()
+            } else {
+                super::p4::rail_crossings(k, curve, opposite, tol)?
+            };
+            for (_, crossing) in crossings {
                 let gap = crossing.distance(*point);
                 if nearest.is_some_and(|(best, _)| best <= gap)
                     || crate::query::face::p1::point_on_face(k, target, face, crossing, tol)?
