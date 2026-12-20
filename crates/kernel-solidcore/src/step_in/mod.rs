@@ -14,6 +14,8 @@ mod pmi;
 pub mod records;
 mod store;
 mod tessellated;
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+mod worker;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
@@ -2192,6 +2194,25 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
         let imp = with_file_time_stamp(Arc::new(imp), text);
         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
         return Ok(imp);
+    }
+    // Only a cold, whole, default native read may use an optional helper. Keep nested
+    // worker budgets, selected bodies, the incremental API and other rigor settings local.
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    if body_index.is_none()
+        && heal
+        && workers == parallel::workers()
+        && crate::rigor::rigor() == crate::rigor::Rigor::Certified
+        && let Some((store, stored_key)) = &stored
+    {
+        let imported = worker::read(text, store.as_ref(), stored_key);
+        if crate::watch::cancelled() {
+            return Err(crate::watch::cancelled_error("STEP import"));
+        }
+        if let Some(imp) = imported {
+            let imp = with_file_time_stamp(Arc::new(imp), text);
+            remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
+            return Ok(imp);
+        }
     }
     LiveReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index, Some(key), stored)?.finish_shared()
 }

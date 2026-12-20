@@ -13139,3 +13139,36 @@ fn benchmark_structure_read() {
     solidcraft_profile::set_enabled(false);
     println!("STEP_BENCH structure_read entities={entities} best_structure_less_parse_ms={best:.1}");
 }
+
+/// Run explicitly with a pinned worker alongside this test binary on a compatible CPU.
+#[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+#[test]
+#[ignore = "requires a local CPU-specific worker and a matching build-time pin"]
+fn step_worker_restores_a_checked_assembly_and_its_cached_copy() {
+    let mut text = two_instance_assembly();
+    text.push_str(&" ".repeat(64 * 1024));
+    let storage = Arc::new(MemoryStore::default());
+    let comparison = step_import(&text).unwrap();
+    let (_, key) = with_import_store(storage.clone(), || store::find(&pinned_text(&text), None, true)).unwrap();
+    let from_worker = worker::read(&text, storage.as_ref(), &key).expect("the pinned helper must run");
+    let cached = store::load(storage.as_ref(), &key).unwrap();
+    assert_eq!(import_fingerprint(&comparison), import_fingerprint(&settled(from_worker).unwrap()));
+    assert_eq!(import_fingerprint(&comparison), import_fingerprint(&settled(cached).unwrap()));
+
+    // Also exercise the public entry point. A persisted hit must skip worker dispatch.
+    let storage = Arc::new(MemoryStore::default());
+    let open = || {
+        forget_recent_step_imports();
+        let mark = solidcraft_profile::mark();
+        let imp = with_import_store(storage.clone(), || step_import_shared(&text)).unwrap();
+        let worker_calls = mark.report().rows.iter().filter(|row| row.name == "step.worker").count();
+        assert_eq!(import_fingerprint(&comparison), import_fingerprint(&imp));
+        worker_calls
+    };
+    solidcraft_profile::set_enabled(true);
+    let first = open();
+    let next = open();
+    solidcraft_profile::set_enabled(false);
+    assert_eq!((first, next), (1, 0));
+    assert_eq!(storage.hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
