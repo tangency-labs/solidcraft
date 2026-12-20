@@ -122,7 +122,7 @@ pub(super) fn add_geometry(sk: &mut Sketch, geom: &[Geom2], f: &dyn Fn(Vec2) -> 
 /// well but the sketch would not take them (a radius or extent beyond its range, or no room left
 /// for curves).
 #[derive(Default)]
-struct Dropped {
+pub(super) struct Dropped {
     empty: std::collections::BTreeMap<&'static str, usize>,
     refused: std::collections::BTreeMap<&'static str, usize>,
 }
