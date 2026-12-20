@@ -1296,6 +1296,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
 fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
+        body_name_log: _,
         newer_file: _,
         render,
         format,

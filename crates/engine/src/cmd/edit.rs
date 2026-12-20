@@ -566,15 +566,22 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     // And the step's own, offered to the evaluation that takes the session there (`execute`
     // takes the offer back once it has run).
     let offered = if snap.part.is_none() { snap.evaluated.take() } else { None };
+    let is_model_step = snap.part.is_none();
+    let old_s_doc = s.doc.clone();
+    let explicit_renames = match snap.part {
+        Some(_) => snap.doc.body_renames_to(&s.doc),
+        None => s.doc.body_renames_to(&snap.doc),
+    };
+    let explicit_refs: Vec<(&str, &str)> = explicit_renames.iter().map(|(a, b)| (a.as_str(), b.as_str())).collect();
     let mut snap = match snap.part {
         Some(id) => Snapshot {
-            doc: drawing_from(&s.doc, &snap.doc, id),
+            doc: drawing_from(&s.doc, &snap.doc, id, &explicit_refs),
             active_sheet_sketch: snap.active_sheet_sketch.clone(),
             section: snap.section.clone(),
             ..was.clone()
         },
         // A sheet sketch being edited stays as it is: the model's steps never end or start one.
-        None => Snapshot { doc: drawings_from(snap.doc, &s.doc), active_sheet_sketch: s.active_sheet_sketch.clone(), ..snap },
+        None => Snapshot { doc: drawings_from(snap.doc, &s.doc, &explicit_refs), active_sheet_sketch: s.active_sheet_sketch.clone(), ..snap },
     };
     snap.sketching_view = s.historical_sketch_owner(snap.active_sketch, snap.sketching_view);
     if s.checked_sheet_sketch_owner(&s.view_context, snap.active_sheet_sketch.as_deref(), &snap.doc).is_err() {
@@ -609,6 +616,10 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
         s.set_section_state(section);
     }
     s.doc = snap.doc;
+    if is_model_step {
+        let before_model = s.model.state();
+        s.remap_control_nets(&old_s_doc, &before_model, &explicit_renames);
+    }
     s.active_sketch = snap.active_sketch;
     s.sketching_view = snap.sketching_view;
     // Keep the current edit's boundary while Undo stays in that sketch. An
@@ -643,11 +654,11 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
 }
 
 /// `doc` with its drawing `id` as `step` has it.
-fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64) -> Arc<Document> {
+fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64, explicit: &[(&str, &str)]) -> Arc<Document> {
     let mut doc = doc.clone();
     if let Some(then) = step.drawing(id) {
         // Bodies renamed since the step keep their references.
-        let then = step.drawing_as_named_in(then, &doc).map_or_else(|| then.clone(), Arc::new);
+        let then = step.drawing_as_named_in_with(then, &doc, explicit).map_or_else(|| then.clone(), Arc::new);
         if !doc.drawing(id).is_some_and(|now| Arc::ptr_eq(&then, now)) {
             Arc::make_mut(&mut doc).put_drawing(then);
         }
@@ -657,10 +668,10 @@ fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64) -> Arc<Document> 
 
 /// The model's step `step` with each of its drawings as `now` has it, naming the bodies as the
 /// step does.
-fn drawings_from(mut step: Arc<Document>, now: &Document) -> Arc<Document> {
+fn drawings_from(mut step: Arc<Document>, now: &Document, explicit: &[(&str, &str)]) -> Arc<Document> {
     let current = |d: &Arc<Drawing>| {
         let n = now.drawing(d.id).filter(|n| !Arc::ptr_eq(d, n))?;
-        match now.drawing_as_named_in(n, &step) {
+        match now.drawing_as_named_in_with(n, &step, explicit) {
             // The step's own `Arc` when only the rename differs, so the step's design is reused.
             Some(renamed) => (renamed != **d).then(|| Arc::new(renamed)),
             None => Some(n.clone()),
@@ -1463,6 +1474,64 @@ fn counted_names_from(s: &Session, ids: &[u64]) -> Vec<BodyNamePins> {
         .collect()
 }
 
+/// The sheet metal changes a later feature drops, as (feature that made the change, feature that
+/// drops it) over the results in history order: a sheet's mark (`SurfaceSheet::altered_by`) turns
+/// on at the feature that made the change and off at the one that rebuilds the body from its sheet.
+fn dropped_sheet_changes(results: &[solidcraft_doc::FeatureResult]) -> Vec<(u64, String)> {
+    let mut marks: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+    let mut dropped = Vec::new();
+    for r in results {
+        for sheet in &r.state.surface_sheets {
+            match (sheet.altered_by.is_some(), marks.contains_key(&sheet.body)) {
+                (true, false) => {
+                    marks.insert(sheet.body.clone(), r.id);
+                }
+                (false, true) => {
+                    if let Some(made) = marks.remove(&sheet.body) {
+                        dropped.push((made, r.name.clone()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    dropped
+}
+
+/// Whether a feature that is coming back (`back`) has a change a later sheet metal feature would
+/// drop (#34081): its name and the dropping feature's. The whole history is built without the
+/// timeline marker, so a marker rolled back before the later feature does not hide it. A sheet
+/// records only the first change it cannot hold, so a change already lost by the design
+/// (`back` aside) is taken out of the copy in turn, to show the next one.
+fn unsuppressed_but_lost(s: &Session, back: &[u64]) -> Option<(String, String)> {
+    if back.is_empty() || !s.doc.features.iter().any(|f| !f.suppressed && f.kind.is_sheet()) {
+        return None;
+    }
+    let mut doc = (*s.doc).clone();
+    doc.marker = None;
+    let mut model = s.model.clone();
+    model.keep(s.model.kept());
+    for _ in 0..=doc.features.len() {
+        model.evaluate(&doc);
+        let dropped = dropped_sheet_changes(&model.results);
+        if let Some((made, later)) = dropped.iter().find(|(made, _)| back.contains(made)) {
+            let name = doc.feature(*made).map(|f| f.name.clone()).unwrap_or_default();
+            return Some((name, later.clone()));
+        }
+        let mut more = false;
+        for (made, _) in &dropped {
+            if let Some(f) = doc.feature_mut(*made).filter(|f| !f.suppressed) {
+                f.suppressed = true;
+                more = true;
+            }
+        }
+        if !more {
+            return None;
+        }
+    }
+    None
+}
+
 fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.suppress";
     let groups = group_ids(s, p, false, cmd)?;
@@ -1495,11 +1564,24 @@ fn suppress(s: &mut Session, p: &Value) -> Result<Value> {
             f.pin_body_names(made, left_out, layout.as_ref());
         }
     }
+    let was_suppressed: Vec<u64> = ids.iter().copied().filter(|id| doc.feature(*id).is_some_and(|f| f.suppressed)).collect();
     for id in &ids {
         let f = doc.feature_mut(*id).ok_or_else(|| bad(cmd, format!("no feature {id}")))?;
         f.suppressed = want;
     }
     super::joints::suppress_joints(s.doc_mut(), &joints, want);
+    if !want {
+        let back: Vec<u64> = ids.iter().copied().filter(|id| was_suppressed.contains(id)).collect();
+        if let Some((name, later)) = unsuppressed_but_lost(s, &back) {
+            return Err(bad(
+                cmd,
+                format!(
+                    "{later} rebuilds its body from the sheet metal features, which would lose what {name} changed (not supported yet): \
+                     keep {name} suppressed, or suppress {later} too"
+                ),
+            ));
+        }
+    }
     let changed = match ids.as_slice() {
         [id] if groups.is_empty() && p.get("features").is_none_or(Value::is_null) => SuppressChanged::One { feature: *id, suppressed: want },
         _ if groups.is_empty() => SuppressChanged::Features { features: ids, suppressed: want },
