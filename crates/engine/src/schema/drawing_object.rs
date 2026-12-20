@@ -32,8 +32,9 @@ pub struct MoveResult {
     /// What moved, by id: each one asked for, the views lined up with a moved view, and the labels
     /// asked for by their views' ids.
     pub moved: Vec<String>,
-    /// What stayed: a centre mark or line sits on what it marks, a sheet sketch or fill moves by its
-    /// sketch, a chain dimension's texts sit on its members, a thing that goes with a view moved too.
+    /// What stayed: a centre mark or line sits on what it marks, a sheet sketch, fill or sheet-format
+    /// note is part of the sheet's format, a chain dimension's texts sit on its members, a thing that
+    /// goes with a view moved too.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub not_moved: Vec<NotMoved>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

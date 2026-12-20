@@ -138,11 +138,16 @@ fn in_tool(app: &SolveApp, hit: &drawing_scene::Hit, point: Vec2, band: f64) -> 
     hit.kind != ObjectKind::Dimension || texts.is_some_and(|(.., texts)| texts.iter().any(|text| text.inflated(band).contains(point)))
 }
 
+/// Whether `id` is a sheet-format note: the template's text is fixed, as the frame's line work is.
+fn format_note(app: &SolveApp, id: u64) -> bool {
+    app.session.drawing("drawing.object.move").ok().and_then(|drawing| drawing.notes.by_id(id)).is_some_and(|note| note.format)
+}
+
 /// Whether `kind` is placed on a sheet by a place of its own, so a drag moves it by itself
 /// (`drawing.object.move`): a dimension's text, a note (hole and hardware callouts are notes), a
 /// balloon, a GD&T frame or datum feature, a table, a revision tag, an image and a view's label. A
 /// view drags by its own drag, which snaps; a centre mark or line sits on what it marks; a sheet
-/// sketch moves by editing it; the sheet's borders and title block stay put.
+/// sketch moves by editing it; the sheet's borders, title block and format notes stay put.
 pub(super) fn placed(kind: ObjectKind) -> bool {
     matches!(
         kind,
@@ -197,6 +202,9 @@ fn selected_origin(app: &SolveApp, response: &egui::Response, at: OnScreen, obje
     }
     let pointer = at.paper(screen);
     let hit = drawing_scene::hit(objects, pointer, HOVER_BAND / at.scale)?;
+    if hit.kind == ObjectKind::Note && format_note(app, hit.object) {
+        return None;
+    }
     let chosen = app.session.selection.iter().any(|s| matches!(s, Sel::Drawing { object, .. } if *object == hit.object));
     chosen.then_some((hit.object, pointer))
 }
@@ -209,6 +217,9 @@ fn placed_origin(app: &SolveApp, response: &egui::Response, at: OnScreen, object
     }
     let pointer = at.paper(screen);
     let hit = drawing_scene::hit(objects, pointer, HOVER_BAND / at.scale).filter(|hit| placed(hit.kind))?;
+    if hit.kind == ObjectKind::Note && format_note(app, hit.object) {
+        return None;
+    }
     Some((hit, pointer))
 }
 
@@ -509,7 +520,11 @@ impl Canvas<'_> {
     /// The selection as the shared drag moves it: each selected thing of the drawing, each moving its
     /// own place by `drawing.object.move`, which takes what sits on a selected view along with it once.
     fn group(&self, app: &SolveApp) -> Vec<(crate::dim_view::Dragged, Vec2)> {
-        selected(app, self.drawing.id).into_iter().map(|id| (crate::dim_view::Dragged::Drawing(id), Vec2::ZERO)).collect()
+        selected(app, self.drawing.id)
+            .into_iter()
+            .filter(|id| !format_note(app, *id))
+            .map(|id| (crate::dim_view::Dragged::Drawing(id), Vec2::ZERO))
+            .collect()
     }
 
     fn snap(&self, selected: u64, point: Vec2) -> Vec2 {
