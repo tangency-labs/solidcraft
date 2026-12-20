@@ -4892,6 +4892,15 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
     {
         "press-in-hardware-length-in-design-unit-30852".hash(&mut h);
     }
+    if matches!(&f.kind, FeatureKind::Scale { about: Some(ScaleAbout::Pick { at: crate::construct::GeoRef::Face { .. } }), .. } | FeatureKind::FramePlate { .. })
+        || matches!(&f.kind, FeatureKind::SurfaceMatch { faces, .. } if faces.is_empty())
+    {
+        // A Scale about a flat face's middle, a mounting plate centred on its support face and a
+        // Match with no pick (taken at its body's first face) read a face's area centroid, which
+        // was its mesh's before #34710 and moved with the chord on a face with a curved rim. No
+        // kernel family numbers them: saved ones rebuild once.
+        "face-area-centroid-exact-34710".hash(&mut h);
+    }
     let owned;
     let names: &[String] = match &cached {
         Some(entry) => &entry.2,
