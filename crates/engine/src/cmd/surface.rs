@@ -13,7 +13,7 @@ use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
 use super::features::{add_feature, axis_param, built_length, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id};
-use crate::params::{bad, bool_, direction3, expr, expr_problem, num, str_, string_list, vec3};
+use crate::params::{bad, bool_, direction3, expr, expr_problem, num_any, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
     FairParams, OffsetParams, PatchParams, PatchResult, ReverseNormalParams, StitchParams, SurfaceExtendParams, SurfaceLoftParams, SurfaceTrimParams,
@@ -1660,11 +1660,11 @@ fn fair(s: &mut Session, p: &Value) -> Result<Value> {
         let Some(mb) = state.body(&body) else { return Err(bad(cmd, format!("no body `{body}`"))) };
         mb.body.size()
     };
-    let strength = num(p, "strength").unwrap_or(1.0);
+    let strength = num_any(p, "strength").unwrap_or(1.0);
     if !(strength.is_finite() && strength > 0.0 && strength <= 1.0) {
         return Err(bad(cmd, "`strength` must be greater than 0 and at most 1 (the whole fairing step)"));
     }
-    let steps = num(p, "iterations").unwrap_or(1.0);
+    let steps = num_any(p, "iterations").unwrap_or(1.0);
     if !(steps.is_finite() && (1.0..=1000.0).contains(&steps)) {
         return Err(bad(cmd, "`iterations` must be 1 to 1000"));
     }
@@ -1699,6 +1699,20 @@ mod tests {
 
     fn area(s: &Session, name: &str) -> f64 {
         solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().area
+    }
+
+    /// A number of 1e9 or more for the strength or the iteration count meets the range check, as
+    /// 2 and 1001 do, instead of being replaced by the default of 1.
+    #[test]
+    fn a_huge_fair_strength_or_iteration_count_is_refused_not_replaced_by_the_default() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "B"}));
+        for (key, message) in [("strength", "`strength` must be greater than 0 and at most 1"), ("iterations", "`iterations` must be 1 to 1000")] {
+            for huge in [json!(1e9), json!(1e12), json!(1e300), json!(-1e12)] {
+                let e = s.execute("surface.fair", &json!({"body": "B", "faces": [[5, 5, 10]], key: huge})).unwrap_err().to_string();
+                assert!(e.contains(message), "{key} {huge}: {e}");
+            }
+        }
     }
 
     /// Surface Fillet (#769): two crossing sheets are cut at their seam, sewn into the first
@@ -2777,6 +2791,33 @@ mod tests {
             let e = offset(&mut s, distance, "Past").unwrap_err();
             assert!(e.contains(why) && e.contains("below 4.8 mm"), "{distance}: {e}");
             assert!(!e.contains("status") && !e.contains("SMLib"), "{distance}: {e}");
+        }
+    }
+
+    /// The sibling of #32051 for a face the kernel offsets in closed form: a cylinder of radius 5
+    /// offset inwards by 4 builds, and by 5 (its axis) or 8 (past it), or a sphere of radius 5 by
+    /// 5 (its centre) or 8, the offset leaves no surface. The refusal says so and names the
+    /// distance, not "SMLib returned an empty body". Outwards both build at any distance.
+    #[test]
+    fn an_offset_of_a_cylinder_or_sphere_face_to_its_axis_or_past_says_it_leaves_no_surface() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "C"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "C", "distance": 10, "body_name": "Skin", "name": "Skin"}));
+        run(&mut s, "solid.sphere", json!({"radius": 5, "center": [100, 0, 0], "body_name": "Ball"}));
+        let offset = |s: &mut Session, body: &str, at: [f64; 3], distance: f64| {
+            s.execute("surface.offset", &json!({"faces": [at], "body": body, "distance": distance})).map(|_| ()).map_err(|e| e.to_string())
+        };
+        for (body, at) in [("Skin", [5.0, 0.0, 5.0]), ("Ball", [105.0, 0.0, 0.0])] {
+            offset(&mut s, body, at, -4.0).unwrap();
+            offset(&mut s, body, at, 8.0).unwrap();
+            for distance in [-5.0, -8.0] {
+                let e = offset(&mut s, body, at, distance).unwrap_err();
+                assert!(e.contains("leaves no surface") && e.contains("radius of curvature"), "{body} {distance}: {e}");
+                assert!(e.contains(&format!("{} mm", distance.abs())), "{body} {distance}: {e}");
+                assert!(!e.contains("SMLib") && !e.contains("empty body"), "{body} {distance}: {e}");
+            }
         }
     }
 

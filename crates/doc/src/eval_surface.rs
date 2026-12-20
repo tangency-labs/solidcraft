@@ -191,7 +191,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     .collect::<Result<_>>()?;
                 let refs: Vec<&kernel::Body> =
                     idx.iter().zip(&placed).filter_map(|(&i, p)| p.as_ref().or_else(|| st.bodies.get(i).map(|b| &b.body))).collect();
-                kernel::stitch(&refs, tol)?
+                kernel::stitch_at_requested_tolerance(&refs, tol)?
             };
             let mut consumed = vec![false; st.bodies.len()];
             for &i in &idx {
@@ -668,6 +668,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 kernel::boundary_patch(&boundaries, *crown, *samples)?
             };
             push_sheet(st, f, numbered(body));
+            Ok(())
+        }
+        FeatureKind::SurfaceTspline { definition } => {
+            // The saved T-spline is checked as it is read (the file is untrusted), then built
+            // exactly as one face: its grid lines carried across give one tensor B-spline.
+            push_sheet(st, f, numbered(definition.sheet()?));
             Ok(())
         }
         FeatureKind::SurfaceNetwork { u, v, operation } => {
@@ -2631,8 +2637,8 @@ fn middle_only(n: &kernel::ExtendNote, d: f64) -> Option<String> {
 /// What Surface Extend says about an extension that could not be checked for running back
 /// through the face it extends ([`kernel::ExtendNote::SelfCrossingUnchecked`], #34464): it is
 /// built as asked, and the user is told it was not checked and what to do. The kernel's reason
-/// is not the user's: it goes to the log ([`say_distance_notes`], #35352). Nothing for another
-/// note.
+/// (an SMLib check's text) is not the user's: it goes to the log ([`say_distance_notes`],
+/// #35352, #35483). Nothing for another note.
 fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
     match n {
         kernel::ExtendNote::SelfCrossingUnchecked { .. } => Some(

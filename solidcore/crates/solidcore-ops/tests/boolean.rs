@@ -14734,6 +14734,80 @@ fn issue_31831_viviani_cylinder_breakout_near_sphere_pole() {
     );
 }
 
+/// #2963, the comment's ring and symmetric twenty-degree revolve cut.
+/// Integrate pi*(outer^2-inner^2) dy; a linear radius from a to b over h
+/// contributes h*(a*a+a*b+b*b)/3. The tool occupies 1/18 of a revolution.
+#[allow(clippy::disallowed_methods)] // the test's operands and checks, not ops computing geometry
+#[test]
+fn cone_slot_cut_has_no_void_sided_sheet() {
+    fn turned(points: &[[f64; 2]], angle: f64) -> Body {
+        let half = if angle == TAU { 0.0 } else { angle / 2.0 };
+        let point = |p: [f64; 2]| [p[0] * det::cos(half), p[1], p[0] * det::sin(half)];
+        let profile: Vec<_> = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .map(|(&a, &b)| Curve::Line {
+                start: point(a),
+                end: point(b),
+            })
+            .collect();
+        revolve(&profile, [0.0; 3], [0.0, 1.0, 0.0], angle, true).unwrap()
+    }
+    all_fixes();
+    let square_integral = |a: f64, b: f64, h: f64| h * (a * a + a * b + b * b) / 3.0;
+    let stock = PI
+        * (4.0 * (35.0 * 35.0 - 30.0 * 30.0) + square_integral(35.0, 32.5, 2.5)
+            - 2.5 * 30.0 * 30.0
+            + 3.5 * (32.5 * 32.5 - 30.0 * 30.0));
+    for end in [32.5, 32.49885] {
+        let ring = turned(
+            &[
+                [30.0, 0.0],
+                [35.0, 0.0],
+                [35.0, 4.0],
+                [32.5, 6.5],
+                [32.5, 10.0],
+                [30.0, 10.0],
+            ],
+            TAU,
+        );
+        let tool = turned(
+            &[[32.5, 0.0], [35.0, 0.0], [35.0, 4.0], [end, 6.5]],
+            TAU / 18.0,
+        );
+        let result = boolean(ring, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let removed = PI / 18.0
+            * (4.0 * 35.0 * 35.0 + square_integral(35.0, end, 2.5)
+                - square_integral(32.5, end, 6.5));
+        assert!(result.is_manifold_solid().unwrap());
+        assert_eq!(result.solid_count().unwrap(), 1);
+        assert!(
+            near(volume(&result), stock - removed),
+            "volume {}, expected {}",
+            volume(&result),
+            stock - removed
+        );
+        for point in [[33.75, 5.3, 0.0], [33.75, 5.2, 0.0]] {
+            assert_eq!(
+                result.classify_point(point).unwrap(),
+                PointClass::Outside,
+                "{point:?}"
+            );
+        }
+        // At y=5.25 the stock radius is 33.75. The tool's outer radius is
+        // (35+end)/2: equal for the coincident tool, but 33.749425 for the
+        // perturbed tool. That leaves real stock up to its conical boundary.
+        assert_eq!(
+            result.classify_point([33.75, 5.25, 0.0]).unwrap(),
+            if end == 32.5 {
+                PointClass::Outside
+            } else {
+                PointClass::OnBoundary
+            }
+        );
+    }
+}
+
 /// A circular loft with its tangent tip just off centre cuts a blind pocket into a box.
 /// The loft's wall meets its whole tip row at one vertex. Its radius at height y in [0, 1]
 /// is sqrt(1 - y²), independent of the tip's lateral shift, so it removes 2π/3 mm³.
