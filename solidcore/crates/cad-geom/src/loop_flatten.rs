@@ -62,7 +62,11 @@ fn signed_distance(p: Vec3, c: Vec3, n: Vec3) -> f64 {
 }
 
 fn key(p: Vec3) -> Key {
-    [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
+    [
+        (p.x + 0.0).to_bits(),
+        (p.y + 0.0).to_bits(),
+        (p.z + 0.0).to_bits(),
+    ]
 }
 
 /// A loop that is flat within the tolerance: its corners (by the key of their measured place),

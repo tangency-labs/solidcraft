@@ -106,11 +106,14 @@ pub fn closed_surface_volume<P: Copy + Into<[f64; 3]>>(
         })
     };
     let origin = corners().next()?[0];
-    let key = |p: [f64; 3]| p.map(f64::to_bits);
+    let key = |p: [f64; 3]| p.map(|v| (v + 0.0).to_bits());
     let mut edges: HashMap<([u64; 3], [u64; 3]), i64> = HashMap::new();
     let mut six = 0.0;
     let mut first = [0.0; 3];
     for [a, b, c] in corners() {
+        if !a.iter().chain(&b).chain(&c).all(|v| v.is_finite()) {
+            return None;
+        }
         for (p, q) in [(a, b), (b, c), (c, a)] {
             *edges.entry((key(p), key(q))).or_default() += 1;
             *edges.entry((key(q), key(p))).or_default() -= 1;
@@ -124,7 +127,15 @@ pub fn closed_surface_volume<P: Copy + Into<[f64; 3]>>(
     if !volume.is_finite() || edges.values().any(|&n| n != 0) {
         return None;
     }
-    let centroid = (six.abs() > 1e-12).then(|| add(origin, first.map(|f| f / (4.0 * six))));
+    let centroid = if six.abs() > 1e-12 {
+        let c = add(origin, first.map(|f| f / (4.0 * six)));
+        if !c.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        Some(c)
+    } else {
+        None
+    };
     Some((volume, centroid))
 }
 
@@ -239,7 +250,13 @@ mod tests {
         // the computed centroid is non-finite and must be refused.
         let huge_points: Vec<[f64; 3]> = base_points
             .iter()
-            .map(|p| [(p[0] - 1.0) * 1e100, (p[1] - 2.0) * 1e100, (p[2] - 3.0) * 1e100])
+            .map(|p| {
+                [
+                    (p[0] - 1.0) * 1e100,
+                    (p[1] - 2.0) * 1e100,
+                    (p[2] - 3.0) * 1e100,
+                ]
+            })
             .collect();
         assert_eq!(closed_surface_volume(&huge_points, &triangles), None);
 
