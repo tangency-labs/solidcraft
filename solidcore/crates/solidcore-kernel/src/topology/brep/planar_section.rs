@@ -419,12 +419,20 @@ pub fn create_planar_section_curves(
     // get all faces
     let faces = brep1::faces(b, None)?;
 
+    // the faces asked for, sorted once so each face's check is a binary search, keeping a
+    // whole-body section linear in the number of faces
+    let subset: Option<Vec<FaceId>> = opts.subset_faces.as_ref().map(|selected| {
+        let mut sorted = selected.clone();
+        sorted.sort_unstable();
+        sorted.dedup();
+        sorted
+    });
+
     // for every face
     for f in faces {
-        if opts
-            .subset_faces
+        if subset
             .as_ref()
-            .is_some_and(|selected| !selected.contains(&f))
+            .is_some_and(|selected| selected.binary_search(&f).is_err())
         {
             continue;
         }
