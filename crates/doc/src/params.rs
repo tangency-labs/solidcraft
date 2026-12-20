@@ -2698,7 +2698,8 @@ impl Document {
             if let FeatureKind::Coil { sizing: Some(sizing), .. } = &mut f.kind
                 && let Some(h) = &mut sizing.height
             {
-                let r = rename(h, old, new);
+                let r = numeric(h);
+                check_rewritten_len(old, new, h, &r, &format!("feature `{}` coil height", f.name))?;
                 if r != *h {
                     *h = r.into();
                     n += 1;
