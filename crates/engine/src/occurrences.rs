@@ -65,6 +65,9 @@ pub(crate) struct VisibilityIndex {
     joints_at: ListId,
     /// The hidden joint ids.
     joint_ids: std::collections::HashSet<u64>,
+    /// The hidden joint origins, in their own namespace.
+    joint_origins_at: ListId,
+    joint_origin_names: std::collections::HashSet<String>,
     /// Where the hidden folders were when the sets were built.
     folders_at: ListId,
     /// The hidden folder keys.
@@ -77,6 +80,7 @@ pub(crate) struct VisibilityIndex {
     /// compared with these to tell a change of the view from a change of the design alone
     /// (the design changes far more often than the view does).
     joints: Vec<u64>,
+    joint_origins: Vec<String>,
     folders: Vec<String>,
     bodies: Vec<String>,
 }
@@ -101,18 +105,22 @@ impl VisibilityIndex {
     /// The sets of the hidden joints and folders of a view.
     fn new(revision: u64, v: &Visibility) -> VisibilityIndex {
         let joint_ids: std::collections::HashSet<u64> = v.hidden_joints.iter().copied().collect();
+        let joint_origin_names: std::collections::HashSet<String> = v.hidden_joint_origins.iter().cloned().collect();
         let folder_keys: std::collections::HashSet<String> = v.hidden_folders.iter().cloned().collect();
         let body_names: std::collections::HashSet<String> = v.hidden_bodies.iter().cloned().collect();
-        visibility_work::built(joint_ids.len() as u64 + folder_keys.len() as u64 + body_names.len() as u64);
+        visibility_work::built(joint_ids.len() as u64 + joint_origin_names.len() as u64 + folder_keys.len() as u64 + body_names.len() as u64);
         VisibilityIndex {
             revision,
             joints_at: ListId::of(&v.hidden_joints),
             joint_ids,
+            joint_origins_at: ListId::of(&v.hidden_joint_origins),
+            joint_origin_names,
             folders_at: ListId::of(&v.hidden_folders),
             folder_keys,
             bodies_at: ListId::of(&v.hidden_bodies),
             body_names,
             joints: v.hidden_joints.clone(),
+            joint_origins: v.hidden_joint_origins.clone(),
             folders: v.hidden_folders.clone(),
             bodies: v.hidden_bodies.clone(),
         }
@@ -127,6 +135,9 @@ impl VisibilityIndex {
     fn matches(&self, revision: u64, v: &Visibility) -> bool {
         self.revision == revision
             && self.joints_at == ListId::of(&v.hidden_joints)
+            && self.joint_origins_at == ListId::of(&v.hidden_joint_origins)
+            && self.joint_origins.first() == v.hidden_joint_origins.first()
+            && self.joint_origins.last() == v.hidden_joint_origins.last()
             && self.folders_at == ListId::of(&v.hidden_folders)
             && self.joints.first() == v.hidden_joints.first()
             && self.joints.last() == v.hidden_joints.last()
@@ -140,13 +151,17 @@ impl VisibilityIndex {
     /// Are the hidden joints and folders the ones the sets were built from? A design that
     /// changed without touching the view leaves the sets alone.
     fn same_lists(&self, v: &Visibility) -> bool {
-        self.joints == v.hidden_joints && self.folders == v.hidden_folders && self.bodies == v.hidden_bodies
+        self.joints == v.hidden_joints
+            && self.joint_origins == v.hidden_joint_origins
+            && self.folders == v.hidden_folders
+            && self.bodies == v.hidden_bodies
     }
 
     /// The lists are the ones the sets were built from, at another revision.
     fn restamp(&mut self, revision: u64, v: &Visibility) {
         self.revision = revision;
         self.joints_at = ListId::of(&v.hidden_joints);
+        self.joint_origins_at = ListId::of(&v.hidden_joint_origins);
         self.folders_at = ListId::of(&v.hidden_folders);
         self.bodies_at = ListId::of(&v.hidden_bodies);
     }
@@ -510,47 +525,63 @@ impl Session {
         self.refresh_display();
     }
 
-    /// Hidden names and the bodies the selection names follow the same body and exact
-    /// occurrence path through a rename (#9737: a selected body stays selected under its new
-    /// name, so Delete hits the body the user actually selected, never one that later takes
-    /// the old name). Undo history restores visibility separately. Never parse display labels:
-    /// ambiguous labels and names containing slashes use the document's canonical naming.
-    pub(crate) fn remap_hidden_bodies(
+    /// Simultaneous batch variant for `rename_import_bodies_batch`: updates hidden/isolated bodies,
+    /// opacity, selection, locked bodies, and control-net faces by placed world name in a single
+    /// pass so chains and cycles never clobber or swap entries.
+    pub(crate) fn follow_body_renames_batch(
         &mut self,
         previous: &solidcraft_doc::Document,
         state: &solidcraft_doc::ModelState,
-        rename: Option<(&str, &str)>,
+        renames: &std::collections::BTreeMap<String, String>,
     ) {
-        let selected: std::collections::BTreeSet<&str> = self.selection.iter().filter_map(|s| s.body_name()).collect();
-        // The bodies Unisolate will hide again follow renames too (#8120).
-        let before_isolate = self.visibility.before_isolate.as_ref().map_or(&[][..], |before| before.hidden_bodies.as_slice());
-        let shown_before = self.visibility.before_isolate.as_ref().map(|before| &before.shown_bodies);
-        if self.visibility.hidden_bodies.is_empty()
-            && before_isolate.is_empty()
-            && shown_before.is_none_or(|s| s.is_empty())
-            && selected.is_empty()
-            && self.visibility.opacity.bodies().is_empty()
-            && self.opacity_base.bodies().is_empty()
-        {
+        if renames.is_empty() {
             return;
         }
-        if rename.is_none() {
+        self.remap_hidden_bodies_map(previous, state, renames);
+    }
+
+    pub(crate) fn remap_control_nets(
+        &mut self,
+        previous: &solidcraft_doc::Document,
+        state: &solidcraft_doc::ModelState,
+        renames: &std::collections::BTreeMap<String, String>,
+    ) {
+        if self.control_nets.is_empty() {
+            return;
+        }
+        let wanted: std::collections::BTreeSet<&str> = self.control_nets.iter().map(|k| k.body.as_str()).collect();
+        let (names, _) = self.placed_body_renames(previous, state, renames, &wanted);
+        for k in &mut self.control_nets {
+            if let Some(new) = names.get(k.body.as_str()) {
+                k.body.clone_from(new);
+            }
+        }
+    }
+
+    fn placed_body_renames(
+        &self,
+        previous: &solidcraft_doc::Document,
+        state: &solidcraft_doc::ModelState,
+        renames: &std::collections::BTreeMap<String, String>,
+        wanted: &std::collections::BTreeSet<&str>,
+    ) -> (std::collections::BTreeMap<String, String>, std::collections::BTreeSet<String>) {
+        if renames.is_empty() {
             if previous.occurrences == self.doc.occurrences {
-                return;
+                return (std::collections::BTreeMap::new(), std::collections::BTreeSet::new());
             }
             let old_names: std::collections::BTreeMap<_, _> = previous.occurrences.iter().map(|o| (o.id, &o.name)).collect();
             if !self.doc.occurrences.iter().any(|o| old_names.get(&o.id).is_some_and(|name| **name != o.name)) {
-                return;
+                return (std::collections::BTreeMap::new(), std::collections::BTreeSet::new());
             }
         }
         let mut renamed = state.clone();
-        if let Some((old, new)) = rename {
-            for body in renamed.bodies.iter_mut().filter(|body| body.name == old) {
-                body.name = new.to_string();
+        if !renames.is_empty() {
+            for body in &mut renamed.bodies {
+                if let Some(new) = renames.get(body.name.as_str()) {
+                    body.name.clone_from(new);
+                }
             }
         }
-        let hidden: std::collections::BTreeSet<_> =
-            self.visibility.hidden_bodies.iter().chain(before_isolate).chain(shown_before.into_iter().flatten()).map(String::as_str).collect();
         let mut names = std::collections::BTreeMap::new();
         let mut destinations = std::collections::BTreeSet::new();
         let (before, after) = (solidcraft_doc::WorldNames::new(previous, state), solidcraft_doc::WorldNames::new(&self.doc, &renamed));
@@ -562,19 +593,53 @@ impl Session {
         for (component, path, _) in previous.placements() {
             for body in by_component.get(&component).into_iter().flatten().copied() {
                 let old = before.name(&body.name, component, &path);
-                let source = rename.filter(|(old, _)| *old == body.name).map_or(body.name.as_str(), |(_, new)| new);
+                let source = renames.get(body.name.as_str()).map_or(body.name.as_str(), String::as_str);
                 let new = after.name(source, component, &path);
                 if old != new {
                     destinations.insert(new.clone());
                 }
-                if hidden.contains(old.as_str())
-                    || selected.contains(old.as_str())
-                    || self.visibility.opacity.bodies().contains_key(&old)
-                    || self.opacity_base.bodies().contains_key(&old)
-                {
+                if wanted.contains(old.as_str()) {
                     names.insert(old, new);
                 }
             }
+        }
+        (names, destinations)
+    }
+
+    /// Hidden names and the bodies the selection names follow the same body and exact
+    /// occurrence path through a rename (#9737: a selected body stays selected under its new
+    /// name, so Delete hits the body the user actually selected, never one that later takes
+    /// the old name). Undo history restores visibility separately. Never parse display labels:
+    /// ambiguous labels and names containing slashes use the document's canonical naming.
+    pub(crate) fn remap_hidden_bodies_map(
+        &mut self,
+        previous: &solidcraft_doc::Document,
+        state: &solidcraft_doc::ModelState,
+        renames: &std::collections::BTreeMap<String, String>,
+    ) {
+        let selected: std::collections::BTreeSet<&str> = self.selection.iter().filter_map(|s| s.body_name()).collect();
+        // The bodies Unisolate will hide again follow renames too (#8120).
+        let before_isolate = self.visibility.before_isolate.as_ref().map_or(&[][..], |before| before.hidden_bodies.as_slice());
+        let shown_before = self.visibility.before_isolate.as_ref().map(|before| &before.shown_bodies);
+        let mut wanted: std::collections::BTreeSet<&str> = self
+            .visibility
+            .hidden_bodies
+            .iter()
+            .chain(before_isolate)
+            .chain(shown_before.into_iter().flatten())
+            .chain(self.visibility.opacity.bodies().keys())
+            .chain(self.opacity_base.bodies().keys())
+            .chain(self.visibility.locked_bodies.iter())
+            .chain(self.control_nets.iter().map(|k| &k.body))
+            .map(String::as_str)
+            .collect();
+        wanted.extend(selected);
+        if wanted.is_empty() {
+            return;
+        }
+        let (names, destinations) = self.placed_body_renames(previous, state, renames, &wanted);
+        if names.is_empty() && destinations.is_empty() {
+            return;
         }
         let remap = |hidden: &mut String| {
             if let Some(new) = names.get(hidden) {
@@ -587,6 +652,7 @@ impl Session {
             }
         };
         self.visibility.hidden_bodies.retain_mut(remap);
+        self.visibility.locked_bodies.retain_mut(remap);
         if let Some(before) = self.visibility.before_isolate.as_mut() {
             before.hidden_bodies.retain_mut(remap);
             let mut shown: Vec<String> = std::mem::take(&mut before.shown_bodies).into_iter().collect();
@@ -608,6 +674,11 @@ impl Session {
             };
             if let Some(new) = names.get(name.as_str()) {
                 name.clone_from(new);
+            }
+        }
+        for k in &mut self.control_nets {
+            if let Some(new) = names.get(k.body.as_str()) {
+                k.body.clone_from(new);
             }
         }
     }
@@ -1252,9 +1323,36 @@ impl Session {
         !self.visibility.hidden_joints.contains(&id)
     }
 
+    /// The eye on a named joint origin. Its placement and folders may still hide the triad.
+    pub fn joint_origin_visible(&self, name: &str) -> bool {
+        if let Some(cache) = self.visibility_index() {
+            return cache.as_ref().is_none_or(|c| !c.joint_origin_names.contains(name));
+        }
+        visibility_work::add(self.visibility.hidden_joint_origins.len() as u64);
+        !self.visibility.hidden_joint_origins.iter().any(|hidden| hidden == name)
+    }
+
     /// Is the joint's glyph drawn: shown itself, in a shown Joints folder?
     pub fn joint_drawn(&self, id: u64) -> bool {
         self.joint_visible(id) && !self.folder_hidden("c0/joints")
+    }
+
+    /// Is a named joint origin's triad drawn: shown itself, its occurrence shown (with its
+    /// parents), and the Joints folder shown in the design and on that placement? Hidden hardware
+    /// keeps no triad.
+    pub fn joint_origin_drawn(&self, name: &str) -> bool {
+        let Some(o) = self.doc.assembly.origins.iter().find(|o| o.name == name) else { return false };
+        if !self.joint_origin_visible(name) || self.folder_hidden("c0/joints") {
+            return false;
+        }
+        if o.origin.occurrence == 0 {
+            return true;
+        }
+        let Some(occ) = self.doc.occurrences.iter().find(|x| x.id == o.origin.occurrence) else { return false };
+        // The origin's own placement, not its component's first one (copies hide separately).
+        let mut path = self.doc.first_path(occ.parent);
+        path.push(occ.id);
+        self.occurrence_visible(&path) && !self.folder_hidden(&format!("{}/joints", Session::folder_scope(&path)))
     }
 
     /// The scope of a placement's browser folders and groups: `c0` for the design (an empty
@@ -1598,8 +1696,8 @@ impl Session {
         cache.as_ref().is_some_and(|c| c.bodies.contains(name))
     }
 
-    /// The names (as shown in the world) of the bodies that features from `marker` on remove,
-    /// leaving out the bodies `sketch` is built on.
+    /// The names (as shown in the world) of the bodies that features from `marker` on remove
+    /// without a later feature building them again, leaving out the bodies `sketch` is built on.
     fn removed_later_bodies(&self, sketch: u64, marker: usize) -> std::collections::BTreeSet<String> {
         let none = std::collections::BTreeSet::new();
         let Some(FeatureKind::Sketch { plane, sketch: made }) = self.doc.feature(sketch).map(|f| &f.kind) else { return none };
@@ -1626,14 +1724,40 @@ impl Session {
         }
         let shown = self.model.state();
         let mut removed = std::collections::BTreeSet::new();
+        // A feature from `marker` on takes a body away with a Remove, or with a Combine that does
+        // not keep its tools.
+        let takes_away = |name: &str, removed: &mut std::collections::BTreeSet<String>| {
+            if !kept.contains(name) && shown.body(name).is_some() {
+                removed.insert(name.to_string());
+            }
+        };
         for feature in self.doc.features.iter().skip(marker).filter(|f| !f.suppressed) {
-            if let FeatureKind::Remove { bodies, body_features } = &feature.kind {
-                removed.extend(bodies.iter().filter(|b| !kept.contains(b.0.as_str()) && shown.body(&b.0).is_some()).map(|b| b.0.clone()));
-                for fid in body_features {
-                    if self.doc.feature(fid.0).is_some_and(|f| f.suppressed) {
-                        continue;
+            match &feature.kind {
+                FeatureKind::Remove { bodies, body_features } => {
+                    bodies.iter().for_each(|b| takes_away(&b.0, &mut removed));
+                    for fid in body_features {
+                        if self.doc.feature(fid.0).is_some_and(|f| f.suppressed) {
+                            continue;
+                        }
+                        removed.extend(shown.feature_body_names(fid.0).into_iter().filter(|name| !kept.contains(name)).map(str::to_string));
                     }
-                    removed.extend(shown.feature_body_names(fid.0).into_iter().filter(|name| !kept.contains(name)).map(str::to_string));
+                }
+                FeatureKind::Combine { tools, keep_tools: false, .. } => tools.iter().for_each(|b| takes_away(&b.0, &mut removed)),
+                _ => {
+                    // A feature that builds a body again after a Remove took it away — Remove
+                    // History's base import does, right after its Remove — leaves the body in
+                    // the design at the end of the timeline, so it is not removed later and stays
+                    // shown. An import's `skip` names the bodies it does not build: those stay
+                    // removed.
+                    let skip: &[u64] = match &feature.kind {
+                        FeatureKind::Import { skip, .. } => skip,
+                        _ => &[],
+                    };
+                    for (index, name) in feature.body_names.iter().enumerate() {
+                        if !name.is_empty() && !skip.contains(&(index as u64)) {
+                            removed.remove(name);
+                        }
+                    }
                 }
             }
         }

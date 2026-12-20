@@ -166,15 +166,8 @@ pub(crate) fn ref_form(v: &Value) -> std::result::Result<RefForm<'_>, String> {
 /// body (#20504). No body with an edge there: none, and the design decides as before.
 fn edge_owner(st: &solidcraft_doc::ModelState, at: Vec3) -> Result<String> {
     let mut near: Vec<(f64, &str)> = Vec::new();
-    for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
-        let reach = super::features::edge_reach(b.body.size());
-        let Ok(bb) = b.body.exact_bounds() else { continue };
-        let off = |lo: f64, v: f64, hi: f64| v < lo - reach || v > hi + reach;
-        if off(bb.min.x, at.x, bb.max.x) || off(bb.min.y, at.y, bb.max.y) || off(bb.min.z, at.z, bb.max.z) {
-            continue;
-        }
-        let d = (0..b.body.edge_count()).filter_map(|i| super::features::edge_foot(&b.body, i, at).map(|(d, _)| d)).fold(f64::INFINITY, f64::min);
-        if d <= reach {
+    for b in &st.bodies {
+        if let Some(d) = edge_distance(b, at) {
             near.push((d, b.name.as_str()));
         }
     }
@@ -371,6 +364,97 @@ fn world_body(s: &Session, name: &str, path: Option<&[u64]>) -> Option<WorldBody
         .map(|(_, own, component, path, frame)| WorldBody { own, component, path, frame })
 }
 
+/// The world name of the further placement ("Body1 (Pack:2)") whose body has a vertex at
+/// `world`, a point picked without a body (#33715). `None` when a body as the sketch reads it
+/// without a name (a first placement, or the root's) has a vertex there, or none does: the pick
+/// then goes on as before.
+fn vertex_owner(s: &Session, id: u64, world: Vec3) -> Option<String> {
+    further_owner(s, id, world, |b, p| solidcraft_doc::naming::vertex_near(b, p).map(|(_, d)| d))
+}
+
+/// [`vertex_owner`] for a point on an edge: the further placement whose body has the nearest
+/// edge through `world`, on the exact curves within Fillet's reach (#33715).
+fn edge_owner_placed(s: &Session, id: u64, world: Vec3) -> Option<String> {
+    further_owner(s, id, world, edge_distance)
+}
+
+/// How far `at` is from the nearest edge of `b` (in its own frame), on the exact curves, when
+/// that is within Fillet's reach ([`super::features::edge_reach`]); `None` for a mesh body or
+/// one with no edge that near. What [`edge_owner`] and [`edge_owner_placed`] rank bodies by.
+fn edge_distance(b: &solidcraft_doc::ModelBody, at: Vec3) -> Option<f64> {
+    if b.body.is_mesh() {
+        return None;
+    }
+    let reach = super::features::edge_reach(b.body.size());
+    let bb = b.body.exact_bounds().ok()?;
+    let off = |lo: f64, v: f64, hi: f64| v < lo - reach || v > hi + reach;
+    if off(bb.min.x, at.x, bb.max.x) || off(bb.min.y, at.y, bb.max.y) || off(bb.min.z, at.z, bb.max.z) {
+        return None;
+    }
+    let d = (0..b.body.edge_count()).filter_map(|i| super::features::edge_foot(&b.body, i, at).map(|(d, _)| d)).fold(f64::INFINITY, f64::min);
+    (d <= reach).then_some(d)
+}
+
+/// The world name of the further placement whose body is the one nearest `world` by `near` (a
+/// distance in the body's own frame, `None` when it has nothing there), among the bodies sketch
+/// `id` reads: the model before it, as [`resolve_new_placed`] reads it, also while the sketch is
+/// edited with the timeline left in place. `None` when that is a body the sketch reads without a
+/// name, when more than one body is as near, or when none is.
+fn further_owner(s: &Session, id: u64, world: Vec3, near: impl Fn(&solidcraft_doc::ModelBody, Vec3) -> Option<f64>) -> Option<String> {
+    if s.doc.occurrences.is_empty() {
+        return None;
+    }
+    let state = s.model.state_before(id);
+    let placed = s.placed_document();
+    let mut hits: Vec<(f64, String)> = Vec::new();
+    for (name, own, component, _, frame) in placed.body_frames_with_source(&state) {
+        let Some(b) = state.bodies.iter().find(|b| b.definition_name() == own && placed.model_body_component(b) == component) else { continue };
+        let Some(inverse) = solidcraft_doc::mat_inverse(&frame) else { continue };
+        if let Some(d) = near(b, solidcraft_doc::apply_point(&inverse, world)) {
+            hits.push((d, name));
+        }
+    }
+    // Grouped as `edge_owner` groups them: more than one body there is left to the design to
+    // decide (or refuse) as before.
+    let d_min = hits.iter().map(|(d, _)| *d).fold(f64::INFINITY, f64::min);
+    let mut there = hits.into_iter().filter(|(d, _)| *d <= 2.0 * d_min + 1e-3).map(|(_, name)| name);
+    let name = there.next()?;
+    if there.any(|other| other != name) || state.body(&name).is_some() {
+        return None;
+    }
+    Some(name)
+}
+
+/// Which frame a point given to [`pick`] was taken into out of the world: `frames` takes
+/// Project's and Repair Link's picks into the sketch's component frame (the active placement
+/// when that component is active); a snap while drawing, and a constraint's or dimension's
+/// operand, into the frame the sketch's links resolve in ([`world_to_sketch`], a face sketch's
+/// captured author placement).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PickedIn {
+    Component,
+    Sketch,
+}
+
+/// A point picked for sketch `id`, given in the frame `from` says, back in the world.
+fn picked_world(s: &Session, doc: &Document, id: u64, at: Vec3, from: PickedIn) -> Vec3 {
+    if !crate::frames::placed(s) {
+        return at;
+    }
+    let frame = match from {
+        // No frame (its placement gone): [`world_to_sketch`] left the point in the world.
+        PickedIn::Sketch => match sketch_frame(s, &placed_candidate(s, doc), id) {
+            Some((_, frame)) => frame,
+            None => return at,
+        },
+        PickedIn::Component => {
+            let receiver = doc.sketch_component(id);
+            if receiver == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(receiver) }
+        }
+    };
+    solidcraft_doc::apply_point(&frame, at)
+}
+
 /// An occurrence path parameter: 0..64 occurrence ids from the root.
 fn path_param(v: &Value, cmd: &str) -> Result<Vec<u64>> {
     let path: Vec<u64> = v
@@ -539,10 +623,22 @@ pub(super) fn pick(
     v: &Value,
     cmd: &str,
     strict: bool,
+    from: PickedIn,
 ) -> Result<(LinkSource, Option<LinkPlacement>)> {
     let explicit = v.get("path").map(|p| path_param(p, cmd)).transpose()?;
     let mut src = source_into(s, v, cmd, Some(id))?;
     let legacy = src.clone();
+    // A vertex or edge picked without a body is the one there, on whichever placement it is (#33715).
+    if explicit.is_none() {
+        let owner = match &src {
+            LinkSource::Vertex { body, at } if body.is_empty() => vertex_owner(s, id, picked_world(s, doc, id, *at, from)),
+            LinkSource::Edge { body, at } if body.is_empty() => edge_owner_placed(s, id, picked_world(s, doc, id, *at, from)),
+            _ => None,
+        };
+        if let (Some(owner), LinkSource::Vertex { body, .. } | LinkSource::Edge { body, .. }) = (owner, &mut src) {
+            *body = owner;
+        }
+    }
     let receiver = doc.sketch_component(id);
     let inside_other = |path: &[u64], author: &[u64]| {
         let inside = path.iter().any(|o| doc.occurrences.iter().any(|x| x.id == *o && x.component == receiver));
@@ -577,7 +673,9 @@ pub(super) fn pick(
             if is_singly_placed(doc, found.component) {
                 return Ok((src, None));
             }
-            *at = body_point(s, receiver, &found, *at, cmd)?;
+            // The pick is in the frame `from` names: back in the world, then into the body's own.
+            let inverse = solidcraft_doc::mat_inverse(&found.frame).ok_or_else(|| bad(cmd, "the body's placement is singular"))?;
+            *at = solidcraft_doc::apply_point(&inverse, picked_world(s, doc, id, *at, from));
             Ok((src, Some(LinkPlacement { source: found.path, author, seen: None })))
         }
         LinkSource::Body { body } => {
@@ -697,6 +795,7 @@ fn link_source_needs_params(src: &LinkSource) -> bool {
             | LinkSource::Vertex { .. }
             | LinkSource::OnSurface { .. }
             | LinkSource::Iso { .. }
+            | LinkSource::Helix { .. }
             | LinkSource::Spun { .. }
             | LinkSource::Origin
     )
@@ -867,6 +966,7 @@ fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap
         | LinkSource::Vertex { body, .. }
         | LinkSource::OnSurface { body, .. }
         | LinkSource::Iso { body, .. }
+        | LinkSource::Helix { body, .. }
         | LinkSource::Spun { body, .. } => {
             if let Some(new) = renames.get(body.as_str()) {
                 body.clone_from(new);
@@ -1144,11 +1244,23 @@ pub(super) fn add_link(
     src: LinkSource,
     placement: Option<LinkPlacement>,
 ) -> Result<String> {
-    add_link_unless_present(s, doc, id, sk, kind, src, placement, false).map(|l| l.unwrap_or_default())
+    add_link_unless_present(s, doc, id, sk, kind, src, placement, false).map(|added| match added {
+        Added::Link(link) => link,
+        Added::Present(_) => String::new(),
+    })
 }
 
-/// [`add_link`], or `None` (nothing added) when `skip_present` and everything `src` resolves to
-/// is linked into the sketch already.
+/// What [`add_link_unless_present`] did.
+enum Added {
+    /// A new link, by id.
+    Link(String),
+    /// Nothing: everything the reference resolves to is in the sketch already, shown by these
+    /// links (see [`Sketch::links_showing`]).
+    Present(Vec<String>),
+}
+
+/// [`add_link`], or [`Added::Present`] (nothing added) when `skip_present` and everything `src`
+/// resolves to is linked into the sketch already.
 fn add_link_unless_present(
     s: &Session,
     doc: &Document,
@@ -1158,7 +1270,7 @@ fn add_link_unless_present(
     src: LinkSource,
     placement: Option<LinkPlacement>,
     skip_present: bool,
-) -> Result<Option<String>> {
+) -> Result<Added> {
     if let Some(placement) = placement {
         let new = resolve_new_placed(s, doc, id, kind, &src, &placement)?;
         let r = new.resolved;
@@ -1167,7 +1279,7 @@ fn add_link_unless_present(
             _ => sk.link_geometry_present(&r.geom),
         };
         if skip_present && r.wires.is_empty() && present {
-            return Ok(None);
+            return Ok(Added::Present(sk.links_showing(&r.geom, kind)));
         }
         let link = sk.add_link_with_wires(kind, r.source, &r.geom, &r.wires)?;
         sk.set_link_curve_edges(&link, &r.geom, &r.edge_names);
@@ -1177,7 +1289,7 @@ fn add_link_unless_present(
             l.edge_name = new.edge_name;
             l.placement = Some(LinkPlacement { seen: Some(new.seen), ..placement });
         }
-        return Ok(Some(link));
+        return Ok(Added::Link(link));
     }
     let doc = placed_candidate(s, doc);
     let vals = if sketch_plane_needs_params(&doc, id) || link_source_needs_params(&src) {
@@ -1200,7 +1312,7 @@ fn add_link_unless_present(
         _ => sk.link_geometry_present(&r.geom),
     };
     if skip_present && r.wires.is_empty() && present {
-        return Ok(None);
+        return Ok(Added::Present(sk.links_showing(&r.geom, kind)));
     }
     // A mesh body is one face whose name says nothing of the flat patch picked: the link keeps
     // the point instead (#13464), as an edge of a mesh body keeps no name.
@@ -1235,7 +1347,7 @@ fn add_link_unless_present(
         l.vertex_name = vertex_name;
         l.sketch_placements = sketch_placements;
     }
-    Ok(Some(link))
+    Ok(Added::Link(link))
 }
 
 /// Make the curves of `link` construction geometry: references to draw against, left out of
@@ -1293,17 +1405,20 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
     // `sketch` names the sketch (an annotation plane's too, RFC 0025); else the one being edited.
     let id = sketch_store::target(s, p, cmd)?;
     let (out, present) = sketch_store::update(s, id, |s, doc, sk| {
-        let picks: Vec<(LinkSource, Option<LinkPlacement>)> = refs.iter().map(|v| pick(s, doc, id, sk, v, cmd, strict)).collect::<Result<_>>()?;
+        let picks: Vec<(LinkSource, Option<LinkPlacement>)> =
+            refs.iter().map(|v| pick(s, doc, id, sk, v, cmd, strict, PickedIn::Component)).collect::<Result<_>>()?;
         refresh(s, doc, id, sk);
         let mut out = Vec::new();
         // Projecting what the sketch already shows (the border of the face it is on, an edge
         // projected before), or intersecting what was intersected before, would lay a second copy
         // over the first: those references are skipped.
         let mut present = Vec::new();
+        // The same, each with the references that already show it, for the refusal (#34593).
+        let mut shown = Vec::new();
         for (src, placement) in picks {
             let what = src.describe();
             match add_link_unless_present(s, doc, id, sk, kind, src, placement, matches!(kind, LinkKind::Project | LinkKind::Intersect)) {
-                Ok(Some(l)) => {
+                Ok(Added::Link(l)) => {
                     let (curves, points) = link_parts(sk, &l);
                     if construction {
                         mark_construction(sk, &l);
@@ -1315,18 +1430,44 @@ fn run_links(s: &mut Session, p: &Value, cmd: &str, kind: LinkKind, projection_l
                     }
                     out.push(result);
                 }
-                Ok(None) => present.push(what),
+                Ok(Added::Present(links)) => {
+                    shown.push(shown_as(sk, &what, &links));
+                    present.push(what);
+                }
                 Err(e) => return Err(bad(cmd, format!("{what}: {e}"))),
             }
         }
         // Nothing new: the sketch is kept as it was.
         if out.is_empty() {
             let verb = if kind == LinkKind::Intersect { "intersected" } else { "projected" };
-            return Err(bad(cmd, format!("already {verb} into this sketch: {}", present.join(", "))));
+            return Err(bad(cmd, format!("already {verb} into this sketch: {}", shown.join(", "))));
         }
         Ok((out, present))
     })?;
     reply(cmd, ProjectResult { links: out, already_projected: present, created: None, param_warnings: Vec::new() })
+}
+
+/// `what`, a reference refused as already in `sk`, with the links that show it there, so the
+/// user finds the outline in the sketch and sees no fault (#34593): "face of Body1 (in this sketch
+/// as projected reference j1 from face of Body1)". `what` alone when no link's curves show it.
+fn shown_as(sk: &Sketch, what: &str, links: &[String]) -> String {
+    let named: Vec<String> = links
+        .iter()
+        .filter_map(|id| sk.link(id))
+        .map(|l| {
+            let kind = match l.kind {
+                LinkKind::Project => "projected",
+                LinkKind::Include => "included",
+                LinkKind::Intersect => "intersected",
+                LinkKind::Text => "text",
+            };
+            format!("{kind} reference {} from {}", l.id, l.source.describe())
+        })
+        .collect();
+    if named.is_empty() {
+        return what.to_string();
+    }
+    format!("{what} (in this sketch as {})", named.join(" and "))
 }
 
 fn project_cmd(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1437,7 +1578,7 @@ fn project_ref(s: &Session, doc: &Document, id: u64, sk: &mut Sketch, v: &Value,
     }
     let v = &framed;
     // An edge of another component's copy follows that copy, as Project does.
-    let (src, placement) = pick(s, doc, id, sk, v, cmd, false)?;
+    let (src, placement) = pick(s, doc, id, sk, v, cmd, false, PickedIn::Sketch)?;
     let what = src.describe();
     let link = add_link(s, doc, id, sk, kind, src, placement).map_err(|e| bad(cmd, format!("{what}: {e}")))?;
     if kind == LinkKind::Include
@@ -1707,8 +1848,11 @@ fn fit_section(s: &mut Session, p: &Value) -> Result<Value> {
     let id = sketch_store::active(s).ok_or_else(|| EngineError::Other("no sketch is being edited".into()))?;
     let curves = sketch_store::update(s, id, |s, doc, sk| {
         // A further placement is read where it is, as Intersect reads one.
-        let (src, placement) =
-            if further { pick(s, doc, id, sk, &json!({"body": body}), cmd, false)? } else { (LinkSource::Body { body: body.clone() }, None) };
+        let (src, placement) = if further {
+            pick(s, doc, id, sk, &json!({"body": body}), cmd, false, PickedIn::Component)?
+        } else {
+            (LinkSource::Body { body: body.clone() }, None)
+        };
         let l = add_link(s, doc, id, sk, LinkKind::Intersect, src, placement).map_err(|e| bad(cmd, e.to_string()))?;
         let curves: Vec<String> = sk.link_curves(&l).iter().filter_map(|c| sk.curves.get(*c).map(|c| c.id.clone())).collect();
         sk.break_link(&l)?;
@@ -1876,15 +2020,26 @@ pub(super) fn snap_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Value
             sk.add_constraint(ConstraintKind::Midpoint { p: pi, l }, None)?;
             sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
         } else if let Some(point) = vertex {
+            // A further placement's vertex follows that placement, as Project's does (#33715).
+            let at = in_sketch_frame(point);
+            let mut picked = json!({"vertex": [at.x, at.y, at.z], "body": body});
+            if let (Some(path), Some(o)) = (v.get("path"), picked.as_object_mut()) {
+                o.insert("path".into(), path.clone());
+            }
+            let (src, placement) = pick(s, d, id, sk, &picked, cmd, false, PickedIn::Sketch)?;
             check_vertex_snap(s, id, &body, point, cmd)?;
-            let src = LinkSource::Vertex { body, at: in_sketch_frame(point) };
-            let l = add_link(s, d, id, sk, LinkKind::Project, src, None).map_err(|e| bad(cmd, format!("vertex: {e}")))?;
+            let l = add_link(s, d, id, sk, LinkKind::Project, src, placement).map_err(|e| bad(cmd, format!("vertex: {e}")))?;
             let pi = sk.link_points(&l).first().copied().ok_or_else(|| bad(cmd, "vertex projects to nothing"))?;
             sk.points.get(pi).map(|q| q.id.clone()).unwrap_or_default()
         } else if let Some(at) = edge {
-            let src = LinkSource::Edge { body, at };
-            check_link_source(s, id, &src, cmd)?;
-            let l = add_link(s, d, id, sk, LinkKind::Project, src, None).map_err(|e| bad(cmd, format!("edge: {e}")))?;
+            // A further placement's edge follows that placement, as the vertex does (#33715).
+            let mut picked = json!({"edge": [at.x, at.y, at.z], "body": body});
+            if let (Some(path), Some(o)) = (v.get("path"), picked.as_object_mut()) {
+                o.insert("path".into(), path.clone());
+            }
+            let (src, placement) = pick(s, d, id, sk, &picked, cmd, false, PickedIn::Sketch)?;
+            check_link_source(s, id, &LinkSource::Edge { body, at }, cmd)?;
+            let l = add_link(s, d, id, sk, LinkKind::Project, src, placement).map_err(|e| bad(cmd, format!("edge: {e}")))?;
             let before = s.model.state_before(id);
             let plane = sketch_plane(d, id, &*state_for_sketch(s, d, id, &before, &[])?)?;
             let q = plane.to_local(at);

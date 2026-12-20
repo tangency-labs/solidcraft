@@ -1,1 +1,0 @@
-blend: four or more chamfers meeting at a vertex, asked for the mitre, close in the facet where their crossings lie in one plane, as with no corner type asked; before, refused (tangency-labs/solidcore#2345)
