@@ -95,6 +95,41 @@ fn judged_as_kept(result: Body) -> Option<bool> {
     kept.check_owned(crate::CheckLevel::All).ok().map(|c| c.is_valid())
 }
 
+thread_local! {
+    /// The body whose check its caller passed, as it was then ([`input_checked_within`]),
+    /// until the blend of that body takes it.
+    static INPUT_CHECKED: std::cell::RefCell<Option<solidcore_ops::body::BodyStamp>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` with `body`, as it is now, told checked: SMLib's whole check of it passed (the
+/// caller's own check of the same body). The first blend `f` makes of that body, unchanged,
+/// takes it as checked instead of checking it again (`solidcore_ops::BlendOptions::input_checked`);
+/// any other blend, of any other body or of this one changed, checks its input as before.
+pub(crate) fn input_checked_within<R>(body: &Body, f: impl FnOnce() -> R) -> R {
+    struct Restore(Option<solidcore_ops::body::BodyStamp>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let previous = self.0.take();
+            INPUT_CHECKED.with(|c| *c.borrow_mut() = previous);
+        }
+    }
+    let _restore = Restore(INPUT_CHECKED.with(|c| c.replace(Some(body.stamp()))));
+    f()
+}
+
+/// Whether `body`, as it is, is the one its caller told checked ([`input_checked_within`]):
+/// taken, so it serves one blend.
+fn take_input_checked(body: &Body) -> bool {
+    INPUT_CHECKED.with(|c| {
+        let mut c = c.borrow_mut();
+        let mine = c.as_ref().is_some_and(|s| *s == body.stamp());
+        if mine {
+            *c = None;
+        }
+        mine
+    })
+}
+
 /// Runs `f`, a step of the entry point `call` on solidcore-ops, for `body`, the entry point's
 /// input ([`super::call::ops_as`]: the session's fixes, the stop token, the profiler span, the
 /// call running now, and `body` left in the dump folder should it fail), its refusal as
@@ -395,6 +430,8 @@ fn blend_call(
         return Err(Error::Unsupported);
     }
     const CALL: &str = "blend_call";
+    // the caller's pass of this body's check, for this body as it is ([`input_checked_within`])
+    let input_checked = take_input_checked(body);
     let w = copy(CALL, body)?;
     let picked = resolve_edges(CALL, &w, edges)?;
     let each: Vec<f64> = picked.first.iter().map(|&i| sizes.get(if one_size { 0 } else { i }).copied().unwrap_or(0.0)).collect();
@@ -438,6 +475,7 @@ fn blend_call(
     let options = solidcore_ops::BlendOptions {
         turn: map_turn(turn),
         judge: Some(solidcore_ops::body::FinishJudge(judged_as_kept)),
+        input_checked,
         edge_overflow: match crate::overflow() {
             crate::Overflow::KeepEdges => solidcore_ops::EdgeOverflow::KeepEdges,
             crate::Overflow::RollPast => solidcore_ops::EdgeOverflow::RollPast,

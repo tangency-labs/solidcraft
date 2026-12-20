@@ -256,6 +256,49 @@ fn a_mesh_kept_by_record_is_the_mesh_made_afresh() {
     assert!(same_mesh(&other.mesh(&ot).unwrap(), &other.mesh_of(&other.mesh_plan(&ot).unwrap()).unwrap()));
 }
 
+/// `Body::faces` reads the triangles of `Body::mesh` at its tolerance, to the bit, without the
+/// display edges' flags: its areas and centroids are those of the flagged mesh, the unflagged
+/// triangles kept by record never stand in for a mesh (the next `mesh` is the flagged one made
+/// afresh), and a flagged mesh kept first is read as it is.
+#[test]
+fn face_centres_read_the_meshes_triangles_without_its_edge_flags() {
+    let faces_of = |m: &Mesh, n: usize| -> Vec<(u64, [u64; 3])> {
+        let mut acc = vec![(0.0_f64, Vec3::ZERO); n];
+        for (t, f) in m.triangles.iter().zip(&m.tri_face) {
+            let [a, b, c] = m.tri(t).unwrap();
+            let ar = (b - a).cross(c - a).len() * 0.5;
+            let slot = &mut acc[*f as usize];
+            slot.0 += ar;
+            slot.1 += (a + b + c) * (ar / 3.0);
+        }
+        acc.into_iter()
+            .map(|(ar, c)| {
+                let c = if ar > 0.0 { c / ar } else { Vec3::ZERO };
+                (ar.to_bits(), [c.x.to_bits(), c.y.to_bits(), c.z.to_bits()])
+            })
+            .collect()
+    };
+    let bits = |fs: &[FaceInfo]| -> Vec<(u64, [u64; 3])> {
+        fs.iter().map(|f| (f.area.to_bits(), [f.centroid.x.to_bits(), f.centroid.y.to_bits(), f.centroid.z.to_bits()])).collect()
+    };
+    let tol = 0.01;
+    let t = crate::MeshTolerance::chord(tol);
+    // Unflagged first: the faces of the flagged mesh made afresh.
+    let body = plate();
+    let fresh = body.mesh_of(&body.mesh_plan(&t).unwrap()).unwrap();
+    let faces = body.faces(tol).unwrap();
+    assert_eq!(bits(&faces), faces_of(&fresh, body.face_count()));
+    // The triangles kept for the record are not given for a mesh: that is flagged, as made afresh.
+    assert!(same_mesh(&body.mesh(&t).unwrap(), &fresh));
+    // Flagged first (now kept): the same faces again.
+    assert_eq!(bits(&body.faces(tol).unwrap()), bits(&faces));
+    // A body made anew, meshed before its faces are asked for.
+    let other = plate();
+    let mesh = other.mesh(&t).unwrap();
+    assert_eq!(bits(&other.faces(tol).unwrap()), faces_of(&mesh, other.face_count()));
+    assert!(same_mesh(&other.mesh(&t).unwrap(), &mesh));
+}
+
 /// #24520: the export of the issue's 20 x 10 x 5 box with its flat faces compact is the 12
 /// triangles of its six rectangles; `export_mesh` is `export_mesh_with` shaped, bit for bit, and
 /// gives more.

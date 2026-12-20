@@ -1,1 +1,0 @@
-boolean: an exact spline-face coincidence check stops at the first unequal span and within a work limit, so near-identical lofts join through the tolerance checks instead of hanging

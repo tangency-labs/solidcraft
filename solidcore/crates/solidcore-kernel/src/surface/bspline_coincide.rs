@@ -1110,7 +1110,12 @@ fn certify_bspline_coincidence_inner(
         if raw_p8_pair.is_some_and(|(ra, rb)| {
             raw_map_has_point_mismatch(ra, rb, cand, &dom_a_ex, &dom_b_ex, witness_knots)
                 == Some(true)
-        }) {
+        }) || (p8_whole_surface.is_some()
+            && fp_boxes.is_some()
+            && cand
+                .to_f64_map()
+                .is_some_and(|m| fp_map_has_point_mismatch(a, b, m, pad)))
+        {
             deferred.push((cand.clone(), false));
             return None;
         }
@@ -1241,6 +1246,50 @@ fn fp_map_definitely_not_identical(
         }
     }
     true
+}
+
+/// Whether `map` provably fails exact identity at one point of the overlap: a few probes of
+/// `a` and of `b` through `map`, evaluated on the Bezier pieces in floating point, at least one
+/// farther apart than [`fp_map_definitely_not_identical`]'s conservative tolerance. Exact
+/// identity on the overlap puts every probe pair within rounding of each other, so a pair past
+/// that tolerance excludes whole identity (not partial identity: the caller defers the map as it
+/// does for [`raw_map_has_point_mismatch`]). Unlike that witness it has no knot or degree limit,
+/// so a densely knotted fitted surface (a loft through scanned sections) is excluded here
+/// instead of costing the exact grid. `false` when nothing could be compared.
+fn fp_map_has_point_mismatch(a: &SurfaceNet, b: &SurfaceNet, map: AffineMap, pad: f64) -> bool {
+    let Some(rect_b) = map.pullback_rect(b.domain) else {
+        return false;
+    };
+    let u0 = a.domain[0].max(rect_b[0]);
+    let u1 = a.domain[1].min(rect_b[1]);
+    let v0 = a.domain[2].max(rect_b[2]);
+    let v1 = a.domain[3].min(rect_b[3]);
+    if !(u0 < u1 && v0 < v1) {
+        return false;
+    }
+    let b_remapped: Option<Vec<BezCell>> = b.pieces.iter().map(|p| map.remap_piece_b(p)).collect();
+    let Some(b_remapped) = b_remapped else {
+        return false;
+    };
+    let probes = [(0.5, 0.5), (0.25, 0.75), (0.75, 0.25), (0.375, 0.125)];
+    probes.into_iter().any(|(fu, fv)| {
+        let u = u0 + fu * (u1 - u0);
+        let v = v0 + fv * (v1 - v0);
+        let (Some(pa), Some(pb)) = (
+            find_piece_at(&a.pieces, u, v),
+            find_piece_at(&b_remapped, u, v),
+        ) else {
+            return false;
+        };
+        let (Some((_, ma)), Some((_, mb))) = (cell_bounds(pa), cell_bounds(pb)) else {
+            return false;
+        };
+        let (Some(qa), Some(qb)) = (eval_cell_at_uv(pa, u, v), eval_cell_at_uv(pb, u, v)) else {
+            return false;
+        };
+        let tol = 1e-6 * ma.max(mb).max(1.0) + pad;
+        norm3(sub3(qa, qb)) > tol
+    })
 }
 
 /// Whether the common-grid cell around `(um, vm)` (a point inside it, in `A`'s chart) is
@@ -3825,6 +3874,59 @@ mod tests {
     use super::*;
     use crate::math::det;
     use crate::nurbs::math::CPoint;
+
+    /// Two bilinear sheets over the unit square with 300 u-spans (past the raw witness's 256
+    /// knots): A flat at z = 0, B a zigzag whose interior rows stand at z = +-1, so their boxes
+    /// overlap. At the probe (0.5, 0.5) A is at z = 0 and B is at z = +-1 (u = 0.5 is the knot
+    /// of row 150, at +1), 1.0 apart against a tolerance of about 1e-6: the float probe excludes
+    /// whole identity, and full coincidence is refused. A against itself has every probe pair at
+    /// distance 0, so the probe excludes nothing and the exact path still certifies it.
+    #[test]
+    fn densely_knotted_sheets_apart_at_a_probe_are_not_whole_identity() {
+        let n = 300;
+        let mut uk = vec![0.0];
+        uk.extend((0..=n).map(|i| i as f64 / n as f64));
+        uk.push(1.0);
+        let vk = vec![0.0, 0.0, 1.0, 1.0];
+        let sheet = |z: &dyn Fn(usize) -> f64| {
+            let rows = (0..=n)
+                .map(|i| {
+                    let x = i as f64 / n as f64;
+                    vec![[x, 0.0, z(i)], [x, 1.0, z(i)]]
+                })
+                .collect();
+            make_nurb(1, 1, uk.clone(), vk.clone(), rows)
+        };
+        let flat = sheet(&|_| 0.0);
+        let zigzag = sheet(&|i| {
+            if i == 0 || i == n {
+                0.0
+            } else if i % 2 == 0 {
+                1.0
+            } else {
+                -1.0
+            }
+        });
+        let (a, b) = (
+            SurfaceNet::from_nurb(&flat).unwrap(),
+            SurfaceNet::from_nurb(&zigzag).unwrap(),
+        );
+        let identity = AffineMap {
+            swap_uv: false,
+            au: 1.0,
+            bu: 0.0,
+            av: 1.0,
+            bv: 0.0,
+        };
+        let pad = 1024.0 * f64::EPSILON;
+        assert!(fp_map_has_point_mismatch(&a, &b, identity, pad));
+        assert!(!fp_map_has_point_mismatch(&a, &a, identity, pad));
+        assert_eq!(certify_nurbs_full_coincidence(&flat, &zigzag, true), None);
+        assert_eq!(
+            certify_nurbs_full_coincidence(&flat, &flat, true),
+            Some(true)
+        );
+    }
 
     #[test]
     fn cached_proposal_boxes_preserve_affine_candidate_order() {
