@@ -209,7 +209,7 @@ pub enum Target {
     },
     /// A note's callout in the view (#1631).
     Note {
-        id: u64,
+        id: solidcraft_engine::doc::ids::ObjectId,
     },
     /// A frame's or datum's box on the model (RFC 0025).
     Annotation {
@@ -1543,6 +1543,11 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         }
         if matches!(sel, [Sel::Face { .. }]) {
             v.push(cmd(app, "solid.transform_face", "Transform Face"));
+        }
+        // Convert to freeform, asked for: the face's control net opens in Form mode (Edit Face),
+        // an analytic face on its exact NURBS form. Never done without this pick.
+        if matches!(sel, [Sel::Face { .. }]) {
+            v.push(cmd(app, "form.edit_face", "Convert to Freeform").on(app.session.forms_prototype.is_none()));
         }
         v.push(cmd(app, "solid.shell", "Shell"));
         v.push(cmd(app, "solid.dome", "Dome"));
