@@ -1058,6 +1058,22 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             if index >= kind.dofs().len() {
                 return Err(bad(cmd, format!("joint {joint} has no moving value {index}")));
             }
+            // Two keys for one joint value would have the later one win without a word.
+            if let Some(first) = keys.iter().position(|o: &StudyKey| o.joint == joint && o.index == index) {
+                let joint_name = s.doc.assembly.joints.iter().find(|j| j.id == joint).map_or_else(|| joint.to_string(), |j| j.name.clone());
+                let study_name = str_(p, "name")
+                    .map(str::to_string)
+                    .or_else(|| existing.and_then(|i| s.doc.assembly.studies.get(i)).map(|m| m.name.clone()))
+                    .unwrap_or_else(|| "a new study".into());
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "motion study `{study_name}`: keys {} and {} both drive value {index} of joint `{joint_name}`; give each joint value one key",
+                        first + 1,
+                        keys.len() + 1
+                    ),
+                ));
+            }
             let pts = k.get("points").and_then(Value::as_array).ok_or_else(|| bad(cmd, "each key needs `points`: [[step, value], …]"))?;
             if pts.is_empty() || pts.len() > 10_000 {
                 return Err(bad(cmd, "a key needs 1…10000 points"));

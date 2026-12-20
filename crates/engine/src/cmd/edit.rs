@@ -14,13 +14,14 @@ use solidcraft_kernel::api::topology::TopoLoop;
 use super::CommandSpec;
 use crate::params::{bad, bool_, name_or_id_values, num, str_};
 use crate::schema::edit::{
-    BrokenFeature, FeatureInfo, FeatureInput, Inspected, OmittedField, PickNames, SelectModeParams, SelectModeResult, SuppressChanged,
-    TimelineComputeAllParams, TimelineComputeAllResult, TimelineDeleteParams, TimelineDeleteResult, TimelineDependentsParams,
-    TimelineDependentsResult, TimelineEditParams, TimelineEditResult, TimelineGroupMade, TimelineGroupParams, TimelineGroupRenamed,
-    TimelineInspectParams, TimelineInspectResult, TimelineMarkerResult, TimelineMoveManyParams, TimelineMoveToGroupParams, TimelineMoved,
-    TimelineMovedToGroup, TimelineRedefineParams, TimelineRedefined, TimelineRenameGroupParams, TimelineRenameParams, TimelineRenameResult,
-    TimelineReorderManyParams, TimelineReorderParams, TimelineReordered, TimelineReorderedMany, TimelineRollToParams, TimelineRollbackParams,
-    TimelineStepParams, TimelineSuppressParams, TimelineSuppressResult, TimelineUngroupParams, TimelineUngrouped,
+    BrokenFeature, FeatureInfo, FeatureInput, INSPECT_FEATURES_ALONE, InspectFeatures, Inspected, ListedFeature, OmittedField, PickNames,
+    SelectModeParams, SelectModeResult, SuppressChanged, TimelineComputeAllParams, TimelineComputeAllResult, TimelineDeleteParams,
+    TimelineDeleteResult, TimelineDependentsParams, TimelineDependentsResult, TimelineEditParams, TimelineEditResult, TimelineGroupMade,
+    TimelineGroupParams, TimelineGroupRenamed, TimelineInspectParams, TimelineInspectResult, TimelineMarkerResult, TimelineMoveManyParams,
+    TimelineMoveToGroupParams, TimelineMoved, TimelineMovedToGroup, TimelineRedefineParams, TimelineRedefined, TimelineRenameGroupParams,
+    TimelineRenameParams, TimelineRenameResult, TimelineReorderManyParams, TimelineReorderParams, TimelineReordered, TimelineReorderedMany,
+    TimelineRollToParams, TimelineRollbackParams, TimelineStepParams, TimelineSuppressParams, TimelineSuppressResult, TimelineUngroupParams,
+    TimelineUngrouped,
 };
 use crate::schema::edit::{DimensionsOnClick, DimensionsOnClickParams};
 use crate::schema::select::{
@@ -272,7 +273,10 @@ pub static COMMANDS: &[CommandSpec] = &[
          pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
          as the design file stores them and timeline.export_script writes them; left out when it stores none), \
          inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning, \
-         report? (what the last build counted, for features that keep it: Living Hinge's slots to band_width_mm)",
+         report? (what the last build counted, for features that keep it: Living Hinge's slots to band_width_mm); \
+         or features: \"all\" (every feature, in timeline order) or [ids] (up to 10000; ids only, not names), without feature and group \
+         → document_id, revision (both as document.revision gives them, read in the same call), features: [what feature gives for each, plus component: \
+         its component's id, 0 for the root], missing: [the ids that name no feature]",
     ),
     CommandSpec::new("select.set", "Select", crate::checked!("select.set", select_set)).any_part().icon("select")
         .noundo()
@@ -1914,6 +1918,8 @@ fn heavy_fields(kind: &FeatureKind) -> &'static [(&'static str, &'static str)] {
             ("components", "the imported product tree"),
             ("body_index", "the selected STEP body (choose it when importing)"),
             ("records", "the imported B-rep records (a linked design's bodies)"),
+            ("link_faces", "the names a linked design gives its bodies' faces, by body (Update Links keeps them)"),
+            ("link_threads", "the cosmetic threads carried with a linked design's bodies"),
         ],
         FeatureKind::MeshImport { .. } => &[("meshes", "the imported meshes")],
         _ => &[],
@@ -1931,6 +1937,13 @@ fn feature_report(s: &Session, kind: &FeatureKind, id: u64) -> Option<Value> {
 
 fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "timeline.inspect";
+    if let Some(features) = p.get("features") {
+        if p.get("feature").is_some() || p.get("group").is_some() {
+            return Err(bad(cmd, INSPECT_FEATURES_ALONE));
+        }
+        let features = InspectFeatures::read(features).map_err(|e| bad(cmd, e))?;
+        return reply(cmd, TimelineInspectResult { inspected: inspect_features(s, &features)?, param_warnings: Vec::new() });
+    }
     if p.get("group").is_some() {
         let id = timeline_group_id(s, p, cmd)?;
         let group = s.doc.timeline_groups.iter().find(|group| group.id == id).ok_or_else(|| bad(cmd, "folder"))?;
@@ -1944,20 +1957,95 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, TimelineInspectResult { inspected, param_warnings: Vec::new() });
     }
     let id = feature_id(s, p.get("feature"), cmd)?;
-    let f = s.doc.feature(id).ok_or_else(|| bad(cmd, "feature"))?;
-    // An import's B-rep records (a linked design's bodies) are its whole geometry: hundreds of MB
-    // as JSON for a large linked assembly. They are taken out before serialising, not after.
-    let without_records = match &f.kind {
-        FeatureKind::Import { records: Some(_), .. } => {
-            let mut light = f.clone();
-            if let FeatureKind::Import { records, .. } = &mut light.kind {
-                *records = None;
+    let i = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
+    let marker = s.doc.marker.unwrap_or(usize::MAX);
+    let info = feature_info(s, &s.doc.features[i], i >= marker)?;
+    reply(cmd, TimelineInspectResult { inspected: Inspected::Feature(Box::new(info)), param_warnings: Vec::new() })
+}
+
+/// `timeline.inspect {features}`: each feature asked for as the read of one gives it, with its
+/// component, and the design's revision, all from the design as it is now. An id that names no
+/// feature goes to `missing`. Each feature's place in the timeline is looked up once.
+fn inspect_features(s: &mut Session, features: &InspectFeatures) -> Result<Inspected> {
+    let revision = s.design_revision();
+    let s = &*s;
+    let in_order = s.doc.features.iter().enumerate();
+    let (found, missing): (Vec<(usize, &Feature)>, Vec<u64>) = match features {
+        InspectFeatures::All => (in_order.collect(), Vec::new()),
+        InspectFeatures::Ids(ids) => {
+            let by_id: std::collections::HashMap<u64, (usize, &Feature)> = in_order.map(|(i, f)| (f.id, (i, f))).collect();
+            let mut seen = std::collections::HashSet::new();
+            let (mut found, mut missing) = (Vec::new(), Vec::new());
+            for &id in ids.iter().filter(|id| seen.insert(**id)) {
+                match by_id.get(&id) {
+                    Some(&at) => found.push(at),
+                    None => missing.push(id),
+                }
             }
-            Some(light)
+            (found, missing)
         }
-        _ => None,
     };
-    let mut def = serde_json::to_value(without_records.as_ref().unwrap_or(f)).map_err(|e| EngineError::Other(e.to_string()))?;
+    let marker = s.doc.marker.unwrap_or(usize::MAX);
+    let features = found
+        .into_iter()
+        .map(|(i, f)| Ok(ListedFeature { info: feature_info(s, f, i >= marker)?, component: f.component }))
+        .collect::<Result<_>>()?;
+    Ok(Inspected::Features { document_id: s.document_id.clone(), revision, features, missing })
+}
+
+/// Empties the payloads of `kind` that [`heavy_fields`] leaves out for their size, so that a
+/// definition is serialised without them instead of serialised and then cut (#31216): a
+/// sketch's geometry, an import's STEP text, product tree and B-rep records, and imported meshes.
+/// Returns the fields it emptied that held something, so that `omitted` still names them when
+/// the emptied field is no longer serialised at all.
+fn empty_payloads(kind: &mut FeatureKind) -> Vec<&'static str> {
+    let mut emptied = Vec::new();
+    match kind {
+        FeatureKind::Sketch { sketch, .. } => {
+            *sketch = Default::default();
+            emptied.push("sketch");
+        }
+        FeatureKind::Import { step, components, records, .. } => {
+            *step = Arc::from("");
+            emptied.push("step");
+            if !std::mem::take(components).is_empty() {
+                emptied.push("components");
+            }
+            if records.take().is_some() {
+                emptied.push("records");
+            }
+        }
+        FeatureKind::MeshImport { meshes, .. } => {
+            meshes.clear();
+            emptied.push("meshes");
+        }
+        _ => {}
+    }
+    emptied
+}
+
+/// One feature as `timeline.inspect` describes it: the same for the read of one feature and for
+/// the read of a list. `rolled_back`: whether the feature is at or after the history marker.
+fn feature_info(s: &Session, f: &Feature, rolled_back: bool) -> Result<FeatureInfo> {
+    // A copy is made only of a feature with payloads, whose shared parts (STEP text, records,
+    // meshes) it does not copy.
+    let light = (!heavy_fields(&f.kind).is_empty()).then(|| {
+        let mut light = f.clone();
+        let mut emptied = empty_payloads(&mut light.kind);
+        // A linked design's face names and threads grow with its faces: tens of thousands of
+        // names for a few bodies.
+        if matches!(f.kind, FeatureKind::Import { .. }) {
+            if !std::mem::take(&mut light.link_faces).is_empty() {
+                emptied.push("link_faces");
+            }
+            if !std::mem::take(&mut light.link_threads).is_empty() {
+                emptied.push("link_threads");
+            }
+        }
+        (light, emptied)
+    });
+    let emptied = light.as_ref().map_or(&[][..], |(_, emptied)| emptied.as_slice());
+    let mut def = serde_json::to_value(light.as_ref().map_or(f, |(light, _)| light)).map_err(|e| EngineError::Other(e.to_string()))?;
     let mut omitted = Vec::new();
     let mut pick_names = PickNames::default();
     if let Some(o) = def.as_object_mut() {
@@ -1971,7 +2059,7 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
             o.remove(*k);
         }
         for (k, why) in heavy_fields(&f.kind) {
-            if o.remove(*k).is_some() || (*k == "records" && without_records.is_some()) {
+            if o.remove(*k).is_some() || emptied.contains(k) {
                 omitted.push(OmittedField { field: k.to_string(), what: why.to_string() });
             }
         }
@@ -1993,13 +2081,11 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
             unit: k.default_unit().to_string(),
         })
         .collect();
-    let marker = s.doc.marker.unwrap_or(usize::MAX);
-    let rolled_back = s.doc.features.iter().position(|x| x.id == id).is_some_and(|i| i >= marker);
-    let r = s.model.result(id);
+    let r = s.model.result(f.id);
     // A hole that follows parameters or a sketch point is drilled where they put it now; its
     // stored `position` is the point it was made at.
     let position_now = s.doc.hole_position_now(&s.model.state(), f).map(|p| [p.x, p.y, p.z]);
-    let info = FeatureInfo {
+    Ok(FeatureInfo {
         id: f.id,
         name: f.name.clone(),
         kind: f.kind.kind_key().to_string(),
@@ -2015,9 +2101,8 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
         error_code: r.and_then(|r| r.error_code.as_ref()).map(Into::into),
         warning: r.and_then(|r| r.warning.clone()),
         note: r.and_then(solidcraft_doc::FeatureResult::info_note),
-        report: feature_report(s, &f.kind, id),
-    };
-    reply(cmd, TimelineInspectResult { inspected: Inspected::Feature(Box::new(info)), param_warnings: Vec::new() })
+        report: feature_report(s, &f.kind, f.id),
+    })
 }
 
 /// `direction: null` on a hole feature (#24113) clears its direction, back to its face's normal: the

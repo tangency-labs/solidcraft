@@ -38,6 +38,18 @@ fn rel(a: f64, b: f64) -> f64 {
     (a - b).abs() / b.abs().max(1e-12)
 }
 
+/// The exact volume of the sheet's body, from its B-rep (not its facets).
+fn exact_volume(s: &Session) -> f64 {
+    s.model.state().bodies.first().map_or(f64::NAN, |b| solidcraft_kernel::measure_mass(&b.body).map_or(f64::NAN, |m| m.volume))
+}
+
+/// Simpson's rule for `f` over `a` to `b` in `n` (even) steps.
+fn simpson(f: impl Fn(f64) -> f64, a: f64, b: f64, n: usize) -> f64 {
+    let h = (b - a) / n as f64;
+    let inner: f64 = (1..n).map(|i| f(a + h * i as f64) * if i % 2 == 1 { 4.0 } else { 2.0 }).sum();
+    (f(a) + f(b) + inner) * h / 3.0
+}
+
 fn flat(s: &mut Session) -> Value {
     run(s, "sheet.flat_pattern", json!({}))
 }
@@ -93,6 +105,19 @@ fn plain_solid_sheet_operations_explain_how_to_start_sheet_metal() {
     }
     run(&mut s, "sheet.recognize", json!({"body": body}));
     run(&mut s, "sheet.unfold", json!({"body": body}));
+}
+
+#[test]
+fn refold_with_no_unfolded_sheet_says_what_folds_a_sheet_and_what_bends_an_edge() {
+    // #34334: a design that holds only a sketch has no sheet to fold back, so the refusal says
+    // what Refold is for and what bends an edge instead of reading as the bending tool.
+    let mut s = Session::default();
+    rectangle_tool(&mut s, "Base", [0.0, 0.0], [100.0, 60.0]);
+    let before = s.doc.to_json();
+    let error = s.execute("sheet.refold", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("Refold folds back a sheet that Unfold laid flat"), "{error}");
+    assert!(error.contains("to bend an edge, start a sheet with Flange"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
 }
 
 #[test]
@@ -7365,9 +7390,11 @@ fn round_cut_out_crosses_a_fold_across_slanted_edges(name: &str, draw: (&str, Va
 }
 
 /// #296: two bends meeting at an open corner relief touch only along an edge, so the folded
-/// material the machining guard checks must not be sewn into one solid.
+/// material the machining guard checks must not be sewn into one solid. A hole beside them cuts.
+/// A hole whose circle runs across the second flange's bend and out past the sheet's edge is
+/// closed along the flat's outline (#21032) and takes its shadow from the bend and the flange.
 #[test]
-fn hole_beside_two_adjacent_edge_flanges_cuts_and_bends_stay_guarded() {
+fn hole_beside_two_adjacent_edge_flanges_cuts_and_one_across_a_bend_to_the_edge_closes() {
     let build = |s: &mut Session| {
         base(s, 80.0, 40.0);
         run(s, "sheet.flange", json!({"edges":[[40.0, 0.0, 2.5]],"height":30,"angle":90}));
@@ -7394,10 +7421,40 @@ fn hole_beside_two_adjacent_edge_flanges_cuts_and_bends_stay_guarded() {
     }
     let after = volume(&mut s);
     assert!((before - after - 9.0 * PI * 2.5).abs() < 0.05, "{before} -> {after}");
-    let mut bend = Session::default();
-    build(&mut bend);
-    let error = hole(&mut bend, "Bend", [78.5, 20.0]).unwrap_err().to_string();
-    assert!(error.contains("bend"), "{error}");
+    // The hole of R 3 at (78.5, 20) runs across the second flange's bend (tangent line x = 75, the
+    // flange's metal x 77.5 to 80, its leg 15 - (R + T) = 10 long) and out past the sheet's edge
+    // x = 80 (the circle reaches x = 81.5), so it takes its shadow, as the drill of
+    // `a_hole_cut_down_through_a_base_flange_into_its_bend_and_flange_is_cut_from_each`:
+    // - the plate: nothing, the circle starts at x = 75.5, past the tangent line;
+    // - the flange: the centre lies 3.5 from the tangent line, within the metal (2.5 to 5), so the
+    //   chord is the whole diameter 6, over the leg: 6 x 10 x 2.5 = 150 mm³;
+    // - the bend: the fibre turned phi from the flange lies 2.5 to 5 from the axis, x - 75 = rho cos(phi),
+    //   and the hole meets it with its chord at the fibre's nearest point to the centre: 6 up to
+    //   cos(phi) = 0.7, then 2 sqrt(9 - (3.5 - 5 cos(phi))^2) down to cos(phi) = 0.1, none past it,
+    //   times (5^2 - 2.5^2) / 2 per radian: 75.206 mm³ (by Simpson, the sqrt ends the only roughness).
+    // Together 225.206 mm³, 1e-5 of it as in that test: the curves in the bend are put through points.
+    let mut across = Session::default();
+    build(&mut across);
+    let v0 = exact_volume(&across);
+    if let Err(e) = hole(&mut across, "Bend", [78.5, 20.0]) {
+        panic!("hole across the bend to the sheet's edge: {e}");
+    }
+    let (r, centre, t): (f64, f64, f64) = (3.0, 3.5, 2.5);
+    let chord = |phi: f64| {
+        let (near, far) = (2.5 * phi.det_cos() - centre, 5.0 * phi.det_cos() - centre);
+        let gap = if near <= 0.0 && far >= 0.0 { 0.0 } else { near.abs().min(far.abs()) };
+        2.0 * (r * r - gap * gap).max(0.0).sqrt()
+    };
+    let bend_removed = simpson(chord, 0.0, FRAC_PI_2, 200_000) * (5.0 * 5.0 - 2.5 * 2.5) / 2.0;
+    let removed = 2.0 * r * 10.0 * t + bend_removed;
+    assert!(((v0 - exact_volume(&across)) - removed).abs() < 1e-5 * removed, "removed {} vs {removed}", v0 - exact_volume(&across));
+    let m = run(&mut across, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    run(&mut across, "sheet.unfold", json!({}));
+    run(&mut across, "sheet.refold", json!({}));
+    let refolded = exact_volume(&across);
+    assert!((refolded - (v0 - removed)).abs() < 1e-4 * v0, "after refold: {refolded} vs {}", v0 - removed);
 }
 
 /// The guard of #296 sews every bend on its own. A bend that carries a folded round cut-out
@@ -9644,18 +9701,29 @@ fn a_box_cut_straight_through_a_flat_sheet_is_a_cutout_like_the_extrude_cut() {
     let f = flat(&mut s);
     assert_eq!(f["pockets"].as_array().map(Vec::len), Some(1));
     assert_eq!(f["pockets"][0]["depth_mm"], 1.0);
-    // A box across a folded bend, or a cylinder lying in the sheet, is still 3D machining
-    // and still refused atomically.
+    // A box across a folded bend that reaches the sheet's edge is a notch, closed along the flat's
+    // outline (#21032). The flange runs the whole edge y = 0, so the sheet's section is the same all
+    // along x: the plate from y = 5 (the tangent line, R + T in from the edge) to 60, a quarter
+    // annulus of radii 2.5 and 5 for the bend, and a leg 20 - (R + T) = 15 long, all 2.5 thick.
     let mut tilted = Session::default();
     base(&mut tilted, 100.0, 60.0);
     run(&mut tilted, "sheet.flange", json!({"edges": [[50, 0, 2.5]], "height": 20}));
-    let before = tilted.doc.to_json();
-    let error = tilted
-        .execute("solid.box", &json!({"corner": [40, -10, -5], "length": 20, "width": 20, "height": 40, "operation": "cut"}))
-        .unwrap_err()
-        .to_string();
-    assert!(error.contains("bend") || error.contains("preserv"), "{error}");
-    assert_eq!(tilted.doc.to_json(), before);
+    let (bend, leg) = (PI / 4.0 * (5.0 * 5.0 - 2.5 * 2.5), 15.0 * 2.5);
+    let v0 = exact_volume(&tilted);
+    assert!((v0 - 100.0 * (55.0 * 2.5 + bend + leg)).abs() < 1e-6 * v0, "the sheet: {v0}");
+    // The box x 40 to 60, y -10 to 10, z -5 to 35 takes 20 mm of the section for y < 10: the bend,
+    // the whole leg, and the plate from y = 5 to 10: 20 x (14.726 + 37.5 + 12.5) = 1294.524 mm³.
+    run(&mut tilted, "solid.box", json!({"corner": [40, -10, -5], "length": 20, "width": 20, "height": 40, "operation": "cut"}));
+    let removed = 20.0 * (bend + leg + 5.0 * 2.5);
+    let v1 = exact_volume(&tilted);
+    assert!(((v0 - v1) - removed).abs() < 1e-6 * v0, "removed {} vs {removed}", v0 - v1);
+    let m = run(&mut tilted, "inspect.measure", json!({}));
+    assert_eq!(m["body_count"], 1, "{m}");
+    assert_eq!(m["bodies"][0]["closed"], json!(true), "{m}");
+    run(&mut tilted, "sheet.unfold", json!({}));
+    run(&mut tilted, "sheet.refold", json!({}));
+    assert!((exact_volume(&tilted) - v1).abs() < 1e-4 * v1, "after refold: {} vs {v1}", exact_volume(&tilted));
+    // A cylinder lying in the sheet is still 3D machining, refused atomically.
     let error = s
         .execute("solid.cylinder", &json!({"base": [10, 50, 1.25], "axis": "X", "radius": 1, "height": 20, "operation": "cut"}))
         .unwrap_err()

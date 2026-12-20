@@ -1113,6 +1113,23 @@ fn a_study_leaves_a_suppressed_joint_as_it_was() {
     assert!((b_x(&s) - 40.0).abs() < 1e-6, "{}", b_x(&s));
 }
 
+/// Two keys for one joint value used to be taken, the later winning without a word, however the
+/// joint was named. The refusal names the study and the two keys, and a saved study stays as it was.
+#[test]
+fn a_study_refuses_two_keys_for_one_joint_value() {
+    let mut s = rail();
+    let id = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").map(|j| j.id).unwrap_or(0);
+    let keys = json!([{"joint": "Rail", "points": [[0, 10], [10, 30]]}, {"joint": id, "index": 0, "points": [[0, 0], [10, 5]]}]);
+    let e = s.execute("motion.study", &json!({"name": "Push", "steps": 10, "keys": keys.clone()})).unwrap_err().to_string();
+    assert!(e.contains("`Push`") && e.contains("keys 1 and 2") && e.contains("`Rail`"), "{e}");
+    assert!(s.doc.assembly.studies.is_empty(), "a refused study is not saved");
+    // Editing a saved study names it too, and leaves it as it was.
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 10, "keys": [{"joint": "Rail", "points": [[0, 10], [10, 30]]}]}));
+    let e = s.execute("motion.study", &json!({"study": "Push", "keys": keys})).unwrap_err().to_string();
+    assert!(e.contains("`Push`") && e.contains("keys 1 and 2"), "{e}");
+    assert_eq!(s.doc.assembly.studies.first().map(|m| m.keys.len()), Some(1));
+}
+
 /// A part kept at the mirror image of a moving part follows it through a study wherever the study
 /// is sampled, as it does when the study is played. B slides 20 mm along x, and its mirror image
 /// across XZ slides with it: exported, traced, plotted and previewed, it used to stay put.
@@ -3698,6 +3715,83 @@ fn arm() -> Session {
 }
 
 #[test]
+fn route_check_current_pose_measures_a_saved_cable_without_a_joint() {
+    let mut s = Session::default();
+    for (name, x) in [("A", 0), ("B", 60)] {
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "body_name": name}));
+    }
+    run(&mut s, "component.from_bodies", json!({"bodies": ["A", "B"]}));
+    let anchors = json!([{"occurrence": "A", "point": [10, 5, 5]}, {"occurrence": "B", "point": [60, 5, 5]}]);
+    run(&mut s, "route.create", json!({"name": "Cable", "od": 2, "anchors": anchors}));
+    run(&mut s, "route.body", json!({"route": "Cable", "body_name": "Wire"}));
+    let (doc, undo, redo) = (s.doc.clone(), s.undo.len(), s.redo.len());
+    let checked = run(&mut s, "route.check", json!({"route": "Cable", "current_pose": true}));
+    assert_eq!(checked["samples"], 1);
+    assert_eq!(checked["lengths_mm"], json!([50.0]));
+    assert_eq!(checked["routed_mm"], json!([50.0]));
+    assert_eq!(checked["length"], json!({"min_mm": 50.0, "max_mm": 50.0, "swing_mm": 0.0}));
+    assert_eq!(checked["worst"]["sample"], 0);
+    assert_eq!(checked["shortest"]["sample"], 0);
+    assert!(checked["stopped_at"].is_null());
+    assert!(checked.get("clearance").is_none() && checked.get("solved_interference").is_none());
+    assert_eq!((&*s.doc, s.undo.len(), s.redo.len()), (&*doc, undo, redo));
+}
+
+#[test]
+fn route_check_current_pose_rounds_an_ad_hoc_bend_and_refuses_motion_inputs() {
+    let mut s = Session::default();
+    let anchors = json!([
+        {"occurrence": "root", "point": [0, 0, 0]},
+        {"occurrence": "root", "point": [10, 0, 0], "round": true, "radius": 5},
+        {"occurrence": "root", "point": [10, 10, 0]}
+    ]);
+    let call = json!({"anchors": anchors, "current_pose": true});
+    let checked = run(&mut s, "route.check", call.clone());
+    assert_eq!(checked["lengths_mm"], json!([20.0]));
+    assert_eq!(checked["turns"][0]["at_sample"], 0);
+    assert_eq!(checked["rounded"]["samples"][0]["result"], "fits");
+    // A quarter circle replaces 5 mm of each leg.
+    let length = 10.0 + 5.0 * std::f64::consts::FRAC_PI_2;
+    assert!((checked["routed_mm"][0].as_f64().unwrap() - length).abs() < 1e-9, "{checked}");
+    for (key, value) in
+        [("study", json!("Scan")), ("joint", json!("Turn")), ("from", json!(0)), ("to", json!(90)), ("index", json!(0)), ("samples", json!(2))]
+    {
+        let mut mixed = call.clone();
+        mixed[key] = value;
+        let error = s.execute("route.check", &mixed).unwrap_err().to_string();
+        assert!(error.contains("current_pose") && error.contains(key), "{error}");
+    }
+    assert!(s.execute("route.check", &json!({"anchors": anchors, "current_pose": false})).is_err());
+    assert!(s.execute("route.check", &json!({"anchors": anchors, "current_pose": "true"})).is_err());
+}
+
+#[test]
+fn route_check_current_pose_reports_solved_overlap_and_unreachable_cable() {
+    let mut s = r20_hinge(0.0);
+    let call = json!({"route": "Hinge cable", "current_pose": true, "solved_against": ["Reserved block:1"]});
+    let checked = run(&mut s, "route.check", call.clone());
+    // At rest the R20 quarter circle runs through the block.
+    assert!((checked["routed_mm"][0].as_f64().unwrap() - 10.0 * std::f64::consts::PI).abs() < 1e-6, "{checked}");
+    assert_eq!(checked["shape"]["tightest"]["sample"], 0);
+    assert_eq!(checked["shape"].get("self_contact"), Some(&Value::Null));
+    let sample = &checked["solved_interference"]["samples"][0];
+    assert_eq!(sample["requested"], json!([]));
+    assert_eq!(sample["reached"], json!([]));
+    assert_eq!(sample["parts"][0]["result"], "overlap");
+    // At -15 degrees the anchors are farther apart than the cable can reach.
+    run(&mut s, "joint.drive", json!({"joint": "Turn", "value": -15}));
+    let turned = s.doc.clone();
+    let short = run(&mut s, "route.check", call);
+    assert_eq!(short["routed_mm"], json!([null]));
+    assert_eq!(short["shape"]["samples"][0]["result"], "too_short");
+    let overlap = &short["solved_interference"];
+    assert_eq!(overlap["undecided"], 1);
+    assert!(overlap["samples"][0]["unbuilt"].as_str().is_some_and(|why| why.contains("too short")));
+    assert_eq!(overlap["samples"][0]["parts"], json!([]));
+    assert_eq!(*s.doc, *turned);
+}
+
+#[test]
 fn route_check_reports_the_length_envelope_over_a_full_turn() {
     let mut s = arm();
     let checked = run(
@@ -5840,7 +5934,7 @@ fn a_cable_body_follows_its_route_as_the_hinge_turns_and_keeps_its_length() {
     assert!((longer - std::f64::consts::PI * 4.0 * 72.2).abs() < 0.01 * tube, "volume {longer} after the edit");
     // Saved and opened again, the body is rebuilt the same.
     let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
-    assert!(reopened.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { route } if route == id)));
+    assert!(reopened.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { route, .. } if route == id)));
 }
 
 #[test]
@@ -5910,7 +6004,7 @@ fn a_cable_body_without_lengths_rounds_its_corners_and_refuses_a_sharp_one() {
         Err(e) => e.to_string(),
         Ok(_) => s.doc.features.last().and_then(|f| s.model.result(f.id)).and_then(|r| r.error.as_ref().map(ToString::to_string)).unwrap_or_default(),
     };
-    assert!(error.contains("anchor 2") && error.contains("without rounding"), "{error}");
+    assert!(error.contains("anchor 2") && error.contains("without rounding") && error.contains("corner_radius"), "{error}");
     let made = run(&mut s, "route.create", json!({"name": "Round", "anchors": anchors(true), "od": 3}));
     run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable"}));
     // Two 22 mm straights and an R8 quarter circle: 44 + 4π mm of a 3 mm tube.
@@ -6082,6 +6176,62 @@ fn a_ribbons_held_stretch_keeps_its_section_beside_a_short_twist() {
     let reach_y = middle.iter().map(|p| p.y.abs()).fold(0.0, f64::max);
     let reach_z = middle.iter().map(|p| p.z.abs()).fold(0.0, f64::max);
     assert!(!middle.is_empty() && (reach_y - 2.0).abs() < 0.02 && (reach_z - 0.5).abs() < 0.02, "{reach_y} {reach_z}");
+}
+
+#[test]
+fn a_cable_body_rounds_a_sharp_routes_corners_at_its_corner_radius() {
+    let mut s = lid();
+    // The sharp route of the test above, 30 mm in X then 30 mm in Y: the body rounds its turn at
+    // R8 without the route changing, the same 44 + 4π mm of 3 mm tube as the rounded route.
+    let anchors = json!([
+        {"occurrence": "Base", "point": [-20, -50, -6]},
+        {"occurrence": "Base", "point": [10, -50, -6]},
+        {"occurrence": "Base", "point": [10, -20, -6]}
+    ]);
+    let made = run(&mut s, "route.create", json!({"name": "Sharp", "anchors": anchors, "od": 3}));
+    let before = serde_json::to_value(&s.doc.cable_routes[0]).unwrap();
+    let body = run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable", "corner_radius": 8}));
+    assert_eq!(body["warning"], Value::Null, "{body}");
+    assert_eq!(serde_json::to_value(&s.doc.cable_routes[0]).unwrap(), before);
+    let tube = |length: f64| std::f64::consts::PI * 1.5 * 1.5 * length;
+    let (volume, _) = cable_measure(&s);
+    let want = tube(44.0 + 4.0 * std::f64::consts::PI);
+    assert!((volume - want).abs() < 1e-3 * want, "volume {volume} against {want}");
+    // R40 takes more than the 30 mm spans hold: the corner is rounded at the 30 mm that fits, a
+    // quarter circle with no straight left (15π mm), and the warning names it.
+    let feature = s.doc.features.last().map(|f| f.id.to_string()).unwrap();
+    run(&mut s, "timeline.delete", json!({"feature": feature}));
+    let body = run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable", "corner_radius": 40}));
+    let warning = body["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("anchor 2 at 30.00 mm"), "{body}");
+    let (volume, _) = cable_measure(&s);
+    let want = tube(15.0 * std::f64::consts::PI);
+    assert!((volume - want).abs() < 1e-3 * want, "volume {volume} against {want}");
+    // Not a radius, and not for a route whose body is its cable's solved shape.
+    let e = s.execute("route.body", &json!({"route": made["route"], "corner_radius": 0})).unwrap_err().to_string();
+    assert!(e.contains("corner_radius"), "{e}");
+    run(&mut s, "route.edit", json!({"route": made["route"], "lengths": [31, 31]}));
+    let e = s.execute("route.body", &json!({"route": made["route"], "corner_radius": 8})).unwrap_err().to_string();
+    assert!(e.contains("lengths"), "{e}");
+}
+
+#[test]
+fn a_ribbons_body_rounds_its_sharp_corners_at_the_corner_radius() {
+    let mut s = lid();
+    // The flat cable of `ribbon_route` with its corner left sharp: the body rounds it at R8 and
+    // lies flat round it, 16 × 0.1 along the same 44 + 4π mm as the route rounded at R8.
+    let anchors = json!([
+        {"occurrence": "Base", "point": [-20, -50, -6], "normal": [0, 1, 0]},
+        {"occurrence": "Base", "point": [10, -50, -6]},
+        {"occurrence": "Base", "point": [10, -20, -6]}
+    ]);
+    let ribbon = json!({"kind": "ribbon", "width": 16, "thickness": 0.1});
+    let made = run(&mut s, "route.create", json!({"name": "Sharp ribbon", "anchors": anchors, "section": ribbon}));
+    let body = run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable", "corner_radius": 8}));
+    assert_eq!(body["warning"], Value::Null, "{body}");
+    let length = 44.0 + 4.0 * std::f64::consts::PI;
+    let (volume, _) = cable_measure(&s);
+    assert!((volume - 1.6 * length).abs() < 1e-3 * 1.6 * length, "volume {volume} against {}", 1.6 * length);
 }
 
 #[test]
