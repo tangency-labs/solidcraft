@@ -996,6 +996,21 @@ pub fn transform_face_with(
 /// where the events show no edge that closes, or a read fails: the refusal then keeps its
 /// plain words.
 fn edge_closes(body: &Body, order: &Order, face: usize, motion: Motion) -> Option<EdgeCloses> {
+    // the reads below are calls of their own: one that fails must not leave its failure code and
+    // words in place of the refusal's, which the application reports
+    let failed = crate::session::failed_so_far();
+    let closes = edge_closes_read(body, order, face, motion);
+    crate::session::failure_back(failed);
+    closes
+}
+
+/// [`edge_closes`]'s reads.
+fn edge_closes_read(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    motion: Motion,
+) -> Option<EdgeCloses> {
     let found = local_events(body, order, &[face], motion).ok()?;
     let (edge, at) = found.events.iter().find_map(|e| match e.kind {
         EventKind::EdgeVanishes { edge } => Some((edge, e.t)),

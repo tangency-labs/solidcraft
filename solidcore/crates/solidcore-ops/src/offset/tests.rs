@@ -19052,6 +19052,7 @@ fn transform_face_names_the_edge_that_closes_and_where() {
     let b = make_box([0.0; 3], [10.0, 10.0, 15.0]).unwrap();
     let o = order(&b);
     let top = through(&b, &o, [5.0, 5.0, 15.0]);
+    let _ = session::take_failure_code();
     let refused = transform_face(
         &b,
         &o,
@@ -19062,6 +19063,10 @@ fn transform_face_names_the_edge_that_closes_and_where() {
         0.0,
     )
     .expect_err("the top moved past the bottom");
+    // the failure the application reports is the move's own, not one of the reads that name
+    // the edge
+    let code = session::take_failure_code().expect("the refusal's failure code");
+    assert_eq!(code.call, "TransformFace", "{code:?}");
     let Error::OffsetRefused {
         why: OffsetRefusal::EdgeVanishes { closes: Some(c) },
         ..

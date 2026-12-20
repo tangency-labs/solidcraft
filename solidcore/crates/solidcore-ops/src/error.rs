@@ -1323,7 +1323,7 @@ impl std::fmt::Display for EdgeCloses {
         if self.distance > 0.0 {
             parts.push(format!(
                 "{} mm of its {} mm",
-                Length(self.moved),
+                length_down(self.moved),
                 Length(self.distance)
             ));
         }
@@ -2204,6 +2204,17 @@ impl std::fmt::Display for Length {
         };
         f.write_str(s)
     }
+}
+
+/// A limit in mm as [`Length`] words it, but rounded down to its six decimals: the limit says
+/// what fits, so a value just under it must not read as one past it (as [`degrees_down`]). A
+/// sliver of float noise is allowed, so an exact 15 still reads `15`.
+#[allow(
+    clippy::float_arithmetic,
+    reason = "message text: a rounding for display, not geometry (as `degrees_down`, #3145)"
+)]
+fn length_down(mm: f64) -> String {
+    Length(((mm + 1e-9) * 1e6).floor() / 1e6).to_string()
 }
 
 /// An operation's result.
@@ -3908,6 +3919,15 @@ mod chamfer_angle_message_tests {
                 .contains("reaches 17.18° of its 22.92° turn;"),
             "{}",
             why(closes(0.0, 0.0))
+        );
+        // the limit rounded down to the micrometre, so it never reads past where the edge
+        // closes: 15.1234567 reads 15.123456, not 15.123457; the whole move as it is
+        assert!(
+            why(closes(20.5, 15.123_456_7))
+                .to_string()
+                .contains("reaches 15.123456 mm of its 20.5 mm and"),
+            "{}",
+            why(closes(20.5, 15.123_456_7))
         );
     }
 }
