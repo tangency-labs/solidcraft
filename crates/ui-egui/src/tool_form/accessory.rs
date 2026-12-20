@@ -74,7 +74,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             return egui::ScrollArea::vertical()
                 .id_salt(id)
                 .max_height(kit::row_height() * visible_rows as f32)
-                .show(ui, |ui| render(ui, children))
+                .show(ui, |ui| super::render_fields(ui, children, None))
                 .inner;
         }
 
@@ -212,7 +212,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             }
         }
         Accessory::Managed { locked, children } => {
-            return kit::settings_locked_below(ui, locked, |ui| render(ui, children));
+            return kit::settings_locked_below(ui, locked, |ui| super::render_fields(ui, children, None));
         }
         Accessory::ColorWheel { label, rgb, activated } => {
             let size = egui::Vec2::splat(solidcraft_theme::Tokens::get().control_height);
@@ -333,7 +333,7 @@ pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Accessory<'_>, control_
             });
         }
         Accessory::CountedSection { label, expanded, count, children } => {
-            return kit::section_count(ui, id, label, expanded, Some(count), |ui| render(ui, children)).unwrap_or(false);
+            return kit::section_count(ui, id, label, expanded, Some(count), |ui| super::render_fields(ui, children, None)).unwrap_or(false);
         }
     }
     false
