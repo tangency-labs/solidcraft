@@ -129,7 +129,7 @@ pub use stub::query;
 pub use stub::validation::{KeptCheck, check_kept, detach_kept, failing_check, kept_check_intact, not_recordable, validating, validating_recorded};
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
-    behind_planes, boundary_join, boundary_patch, boundary_surface, draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended,
+    behind_planes, boundary_join, boundary_patch, boundary_surface, crown_loop_sheet, draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended,
     face_split_if_on_face, faceted_boolean, fair_faces, half_space, half_space_body_sized, intersect_prism, loft_along_centerline, loft_blend,
     loft_regions_shaped, loft_sheet_planar_g1, loft_sheet_shaped, loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides,
     loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face, offset_tool, patch_region,

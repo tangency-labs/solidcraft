@@ -4244,6 +4244,8 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         orders: Vec<Continuity>,
         /// How full the middle is: 0 the plain construction, up to 3 fuller, down to -0.9 flatter.
+        /// On a loop of three or four curves it is Patch's crown: the middle raised along the
+        /// loop plane's normal by `crown` times the loop's size, the edges kept (#34060).
         #[serde(default)]
         crown: f64,
         /// The stations every boundary carries.

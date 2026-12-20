@@ -114,6 +114,12 @@ pub fn boundary_patch(boundaries: &[Boundary], crown: f64, samples: usize) -> Re
     solidcraft_kernel_solidcore::boundary_patch(boundaries, crown, samples)
 }
 
+/// [`solidcraft_kernel_solidcore::crown_loop_sheet`], marking the Loft operation's family used.
+pub fn crown_loop_sheet(sheet: &Body, crown: f64) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::crown_loop_sheet(sheet, crown)
+}
+
 /// [`solidcraft_kernel_solidcore::boundary_surface`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body> {
