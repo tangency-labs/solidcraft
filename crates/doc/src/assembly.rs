@@ -989,12 +989,14 @@ impl Document {
     /// component listed once is copied from [`Document::pattern_seed`]'s. One listed more than once
     /// (two placements of it picked for one pattern, #34451) has every picked placement in `seeds`,
     /// in the order it is listed: its `k`th listing copies the `k`th of those still placed, the
-    /// first listing its first placement when none is.
+    /// first listing its first placement when none is. A pattern with no `seeds` (a component named
+    /// twice by a script, as releases before #34451 kept it) copies every listing from the
+    /// component's first placement, as those releases did.
     pub fn pattern_seed_at(&self, components: &[u64], seeds: &[u64], index: usize) -> Option<&Occurrence> {
         let component = *components.get(index)?;
         let before = components.iter().take(index).filter(|c| **c == component).count();
         let after = components.iter().skip(index.saturating_add(1)).any(|c| *c == component);
-        if before == 0 && !after {
+        if seeds.is_empty() || (before == 0 && !after) {
             return self.pattern_seed(component, seeds);
         }
         let mut picked = seeds.iter().filter_map(|id| self.occurrences.iter().find(|o| o.id == *id && o.component == component));
