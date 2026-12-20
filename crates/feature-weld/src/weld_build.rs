@@ -326,6 +326,9 @@ impl std::fmt::Display for WeldNotice {
                 }
             },
             Self::PlugGap { gap } => write!(f, "the part below the plug weld lies {gap:.2} mm under the hole: the gap is not filled"),
+            Self::CapHeight { wanted, got } => {
+                write!(f, "the cap height was taken down from its default {wanted:.2} mm to {got:.2} mm, the most the joint allows")
+            }
             Self::HoleUnderToe { joint, part } => {
                 write!(f, "a hole lies under a toe of joint {joint}'s bead in {part}, without crossing the joint: the bead is built over it")
             }
