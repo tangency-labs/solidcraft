@@ -16,20 +16,22 @@ fn a_window_drawn_before_the_main_windows_modal_card_is_held_by_it() {
         raw.viewport_id = viewport.ids.this;
         raw.viewports.insert(viewport.ids.this, egui::ViewportInfo::default());
         let mut draw = viewport.viewport_ui_cb;
-        let _ = ctx.run_ui(raw, |ui| draw(ui));
+        let mut out = ctx.run_ui(raw, |ui| draw(ui));
+        out.textures_delta.clear();
     });
     let ctx = crate::test_support::context();
     ctx.set_embed_viewports(false);
     let window = egui::ViewportId::from_hash_of("dialog window");
     let mut held = Vec::new();
     for _ in 0..3 {
-        let _ = ctx.run_ui(raw_input(), |ui| {
+        let mut out = ctx.run_ui(raw_input(), |ui| {
             let ctx = ui.ctx().clone();
             ctx.show_viewport_immediate(window, egui::ViewportBuilder::default(), |ui, _| {
                 held.push(Container::modal_input_blocked_here_or_root(ui.ctx()));
             });
             Container::new(&ctx, Surface::Window).modal(Id::unique("save changes")).show(&ctx, |ui| ui.label("Save changes?"));
         });
+        out.textures_delta.clear();
     }
     assert_eq!(held, [false, true, true], "no card before the first pass; the card holds the window after it");
 }
