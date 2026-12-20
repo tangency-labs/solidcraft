@@ -154,12 +154,81 @@ impl BodySetup {
     }
 }
 
-/// Tessellate `body` for contact checks and measure how thin it is.
-fn contact_mesh(body: &solidcraft_doc::ModelBody, setup: BodySetup) -> Result<ContactMesh> {
+/// Most vertices plus four per triangle in one body's contact mesh.
+const MAX_MESH_SIZE: usize = 200_000;
+
+/// Words every refusal of a body too finely meshed to check starts its reason with, after the
+/// body's name and place; the callers that add their own advice leave these alone, since the
+/// message already says what to change on that body.
+pub(super) const TOO_FINELY_MESHED: &str = "is too finely meshed for a ";
+
+#[cfg(test)]
+thread_local! {
+    /// The triangle limit, lowered by tests to refuse a small body.
+    static TRIANGLE_LIMIT: Cell<usize> = const { Cell::new(MAX_TRIANGLES) };
+}
+
+/// Lowers the triangle limit on this thread for `f`.
+#[cfg(test)]
+pub(super) fn with_triangle_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
+    let old = TRIANGLE_LIMIT.with(|l| l.replace(limit));
+    let out = f();
+    TRIANGLE_LIMIT.with(|l| l.set(old));
+    out
+}
+
+fn triangle_limit() -> usize {
+    #[cfg(test)]
+    return TRIANGLE_LIMIT.with(Cell::get);
+    #[cfg(not(test))]
+    MAX_TRIANGLES
+}
+
+/// Most faces a too-finely-meshed refusal names.
+const NAMED_FACES: usize = 3;
+
+/// A body's contact mesh past the limits: its triangle and vertex counts, and its faces with
+/// the most triangles (face index, triangles), most first.
+struct MeshCounts {
+    triangles: usize,
+    vertices: usize,
+    faces: Vec<(u32, usize)>,
+}
+
+/// Why body `name` (placed at `place`), meshed to `chord`, is too big to check, naming its
+/// counts, the limits and the faces with the most triangles.
+fn too_finely_meshed(setup: BodySetup, name: &str, place: &str, counts: &MeshCounts, chord: f64, limit: usize) -> crate::EngineError {
+    let MeshCounts { triangles, vertices, faces } = counts;
+    let size = vertices.saturating_add(triangles.saturating_mul(4));
+    let faces = faces.iter().map(|(face, n)| format!("face {face}: {n}")).collect::<Vec<_>>().join(", ");
+    let faces = if faces.is_empty() { String::new() } else { format!("; most triangles on {faces}") };
+    let what = match setup {
+        BodySetup::Sweep => "contact sweep",
+        BodySetup::Route => "route check",
+    };
+    let msg = format!(
+        "body `{name}` in {place} {TOO_FINELY_MESHED}{what}: meshed to a chord of {chord:.4} mm it has {triangles} triangles (at most {limit}) and {vertices} vertices (vertices plus 4 per triangle: {size}, at most {MAX_MESH_SIZE}){faces}. A sliver or very small feature on this body is the usual cause, such as a part poking a fraction of a millimetre through a face: make it flush or cut it back, or leave this part out of the {what}"
+    );
+    setup.refused(&msg, &msg)
+}
+
+/// Tessellate `body` (placed at `place`, for messages) for contact checks and measure how thin
+/// it is.
+fn contact_mesh(body: &solidcraft_doc::ModelBody, setup: BodySetup, place: &dyn Fn() -> String) -> Result<ContactMesh> {
     let tolerance = (body.body.size() * 1e-3).max(1e-3);
     let mesh = body.body.mesh(&solidcraft_kernel::MeshTolerance::chord(tolerance))?;
-    if mesh.triangles.len() > MAX_TRIANGLES || mesh.positions.len().saturating_add(mesh.triangles.len().saturating_mul(4)) > 200_000 {
-        return Err(setup.refused("body exceeds contact sweep tessellation budget", "body exceeds the route check tessellation budget"));
+    let limit = triangle_limit();
+    let (triangles, vertices) = (mesh.triangles.len(), mesh.positions.len());
+    if triangles > limit || vertices.saturating_add(triangles.saturating_mul(4)) > MAX_MESH_SIZE {
+        let mut per_face: BTreeMap<u32, usize> = BTreeMap::new();
+        for face in &mesh.tri_face {
+            *per_face.entry(*face).or_default() += 1;
+        }
+        let mut faces: Vec<(u32, usize)> = per_face.into_iter().collect();
+        faces.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
+        faces.truncate(NAMED_FACES);
+        let counts = MeshCounts { triangles, vertices, faces };
+        return Err(too_finely_meshed(setup, &body.name, &place(), &counts, tolerance, limit));
     }
     let extent = mesh.bounds().size();
     // Whole-body widths along bounded distinct facet normals catch tilted
@@ -310,7 +379,7 @@ impl<'g> Placed<'g> {
 /// A box that holds `body`'s contact mesh placed by `frame`: its exact box placed there, grown by how
 /// far the mesh may be off it: twice the record's tolerance, as [`solidcraft_kernel::apart`] grows
 /// it, the mesh's chord, and for rounding a quarter of the least tolerance a pair's boxes are tested
-/// to, as [`super::apart_by_exact_boxes`] does. Where two such boxes are apart, so are the meshes'.
+/// to. Where two such boxes are apart, so are the meshes'.
 /// The whole space where that cannot be told (a box that is empty or not finite).
 fn reach_box(body: &CachedBody, frame: &Mat) -> Aabb3 {
     let off = 2.0 * body.body.tolerance() + body.chord + 0.25 * 1e-4 * body.size.max(1.0);
@@ -385,7 +454,12 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
                 return Err(setup.mesh_refused(&body.name));
             }
             if bodies.len() >= MAX_BODIES {
-                return Err(setup.refused("too many bodies for a contact sweep", "too many bodies for a route check"));
+                return Err(setup.refused(
+                    "too many bodies for a contact sweep",
+                    &format!(
+                        "the parts listed hold more than {MAX_BODIES} bodies, everything under them counted; a route check measures at most {MAX_BODIES}: list the parts near the cable, not the assemblies holding them"
+                    ),
+                ));
             }
             let (mesh, chord, outlines) = if let Some(cached) = meshes.get(&body.name) {
                 cached.clone()
@@ -395,7 +469,11 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
                 let made = match known {
                     Some(made) => made,
                     None => {
-                        let made = contact_mesh(body, setup)?;
+                        let place = || match path.as_slice() {
+                            [] => "the root component".to_string(),
+                            path => format!("`{}`", solidcraft_doc::project::path_label(&doc, path)),
+                        };
+                        let made = contact_mesh(body, setup, &place)?;
                         if let (Some(k), Ok(mut cache)) = (key, s.contact_meshes.lock()) {
                             if cache.0.len() >= MAX_CACHED_MESHES {
                                 cache.0.clear();
@@ -466,6 +544,24 @@ pub(super) fn against_bodies(s: &Session, occurrences: &[u64]) -> Result<Vec<Aga
             exact_box: b.exact_box,
         })
         .collect())
+}
+
+/// The exact volume bodies `a` and `b` share, each placed by its frame: one intersection, 0 when
+/// they share none.
+pub(super) fn intersection_volume(
+    (a, fa): (&solidcraft_kernel::Body, Mat),
+    (b, fb): (&solidcraft_kernel::Body, Mat),
+) -> solidcraft_kernel::Result<f64> {
+    let (pa, pb) = (solidcraft_kernel::transform_matrix(a, fa)?, solidcraft_kernel::transform_matrix(b, fb)?);
+    // SMLib's check of the shared part runs here: a part it refuses is not measured.
+    let shared = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
+        solidcraft_kernel::boolean(&pa, &pb, solidcraft_kernel::BoolOp::Intersect)
+    })
+    .0;
+    match shared? {
+        Some(shared) => Ok(solidcraft_kernel::measure(&shared)?.volume),
+        None => Ok(0.0),
+    }
 }
 
 /// A body's exact box where `frame` places it: its eight corners carried there, the least box
@@ -1058,20 +1154,8 @@ impl ContactGeometry {
             return Ok(0.0);
         }
         *booleans = booleans.checked_sub(1).ok_or_else(|| format!("the check's {max_booleans} body intersections ran out"))?;
-        let failed = |e: &dyn std::fmt::Display| format!("the intersection of {} and {} could not be made ({e})", ba.name, bb.name);
-        let (pa, pb) = (
-            solidcraft_kernel::transform_matrix(&ba.body, fa).map_err(|e| failed(&e))?,
-            solidcraft_kernel::transform_matrix(&bb.body, fb).map_err(|e| failed(&e))?,
-        );
-        // SMLib's check of the shared part runs here: a part it refuses is not measured.
-        let shared = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
-            solidcraft_kernel::boolean(&pa, &pb, solidcraft_kernel::BoolOp::Intersect)
-        })
-        .0;
-        match shared.map_err(|e| failed(&e))? {
-            Some(shared) => Ok(solidcraft_kernel::measure(&shared).map_err(|e| failed(&e))?.volume),
-            None => Ok(0.0),
-        }
+        intersection_volume((&ba.body, fa), (&bb.body, fb))
+            .map_err(|e| format!("the intersection of {} and {} could not be made ({e})", ba.name, bb.name))
     }
 
     /// Bracket the depth of the bodies of pair `i` in the given placement. A

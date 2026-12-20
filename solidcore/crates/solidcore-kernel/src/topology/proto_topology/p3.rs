@@ -178,7 +178,7 @@ use crate::query::face::p2 as face_p2;
 use crate::surface::implicit::AnalyticSupport;
 use crate::surface::surface::p6::COINCIDENT_TANGENT_SINE;
 
-use super::p1::proto::{can_imprint, find_position_from_pcs, topo_dimension};
+use super::p1::proto::{are_connected, can_imprint, find_position_from_pcs, topo_dimension};
 use super::p1::DeclaredContact;
 use super::p1::{
     EdgeDefId, ProtoEdgeId, ProtoFaceId, ProtoTopologyManager, ProtoVertexId, VertexDefId,
@@ -897,6 +897,33 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let tol_3d = zone_tol3d(k, tol);
         let mut pc1 = geometry.brep_point_3d_classify(k, brep1, crv_pt, tol_3d, true)?;
         let mut pc2 = geometry.brep_point_3d_classify(k, brep2, crv_pt, tol_3d, true)?;
+        // Not upstream (#34101): the whole B-rep's lowest dimensional object at the point
+        // may belong to another shell touching the definition's own face or edge there
+        // (two solids of a union touching along a line). A vertex definition on it is not
+        // connected to the definition's source, so no imprint finds its vertex there
+        // (`NoFinalVertexAtEnd`) and both halves of the split curve were dropped
+        // unreported. The point is classified on the source itself instead.
+        for (which, pc) in [(1, &mut pc1), (2, &mut pc2)] {
+            let src = self
+                .edge_def(ed)
+                .ok_or(dangling("edge definition is deleted"))?
+                .src_topo(which);
+            if let Some(src) = src {
+                let on_boundary = matches!(
+                    pc.point_class(),
+                    PointClassType::Vertex | PointClassType::Edge | PointClassType::Face
+                );
+                if on_boundary && pc.object() != Some(src) {
+                    if let Some(on_src) =
+                        geometry.source_point_3d_classify(k, src, pc.object(), crv_pt, tol_3d)?
+                    {
+                        if !are_connected(&*geometry, Some(src), pc.object())? {
+                            *pc = on_src;
+                        }
+                    }
+                }
+            }
+        }
 
         let mid_pv = mid_pv.ok_or(dangling("mid proto vertex is null"))?;
         // The definition's failure (upstream reads it only as a null result) is passed

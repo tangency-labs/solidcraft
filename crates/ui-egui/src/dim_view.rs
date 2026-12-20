@@ -2421,6 +2421,7 @@ fn insert_reference(ctx: &egui::Context, edit: &mut Edit, name: &str, selection:
     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(start + name.chars().count()))));
     edit.selection = state.cursor.char_range();
     state.store(ctx, id);
+    crate::ui_kit::keep_caret(ctx, id);
     ctx.memory_mut(|m| m.request_focus(id));
     edit.fresh = FRESH - 1;
     edit.owned = true;
@@ -2805,6 +2806,11 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         // caret before it); from then on the caret is the person's.
                         let focused = ui.memory(|m| m.has_focus(id));
                         e.owned = focused && ui.input(|i| i.events.iter().any(|ev| matches!(ev, egui::Event::Key { pressed: true, .. })));
+                    }
+                    if e.owned {
+                        // The caret is the person's: the keyboard coming back (after a name
+                        // prompt, say) leaves it where it was.
+                        crate::ui_kit::keep_caret(ui.ctx(), id);
                     }
                     let prefix = radial_prefix(app, &e);
                     let r = if let Some(prefix) = prefix {
