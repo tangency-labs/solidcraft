@@ -1005,12 +1005,7 @@ fn edge_closes(body: &Body, order: &Order, face: usize, motion: Motion) -> Optio
 }
 
 /// [`edge_closes`]'s reads.
-fn edge_closes_read(
-    body: &Body,
-    order: &Order,
-    face: usize,
-    motion: Motion,
-) -> Option<EdgeCloses> {
+fn edge_closes_read(body: &Body, order: &Order, face: usize, motion: Motion) -> Option<EdgeCloses> {
     let found = local_events(body, order, &[face], motion).ok()?;
     let (edge, at) = found.events.iter().find_map(|e| match e.kind {
         EventKind::EdgeVanishes { edge } => Some((edge, e.t)),
