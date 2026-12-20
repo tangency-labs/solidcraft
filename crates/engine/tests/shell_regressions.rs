@@ -738,11 +738,12 @@ fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
 /// #20595: shells of a loft from a circle to a rounded rectangle whose neighbouring side faces
 /// are tangent only within the tangency tolerance (a few tenths of a degree apart along their
 /// long edges; `tests/step-regressions/shell_ruled_loft_circle_to_slot.step`). Every wall from 1
-/// to 4.5 mm must build one closed sound body whose volume lies within the wall times the
+/// to 5 mm must build one closed sound body whose volume lies within the wall times the
 /// outside it lines (the walls narrow inward, so a little less); 2.5 and 3 mm were refused
 /// (edge tolerance over the B-rep's), 3.8 and 4 mm as an ambiguous bridge because the surface
-/// intersector returned one section twice (#34749), and 2 mm must not break while they are
-/// fixed. A 30 mm wall, wider than the circle's radius of 25 mm, cannot fit: it is refused as
+/// intersector returned one section twice (#34749), 5 mm by SMLib's test #13 on two offset trims
+/// bent within their tolerance and then on the merge of two planar faces after it (#34749), and
+/// 2 mm must not break while they are fixed. A 30 mm wall, wider than the circle's radius of 25 mm, cannot fit: it is refused as
 /// too thick, and a thinner wall the refusal names must build. No wall is refused
 /// for an edge or vertex tolerance past the B-rep's (SMLib's tests #59 and #82), which the
 /// second try with mated tangent edges is for. Every case is run and every failure listed
@@ -781,7 +782,7 @@ fn shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall() {
         }
     };
     let mut failures = Vec::new();
-    for t in [1.0, 2.0, 2.5, 3.0, 3.5, 3.8, 4.0, 4.5] {
+    for t in [1.0, 2.0, 2.5, 3.0, 3.5, 3.8, 4.0, 4.5, 5.0] {
         let (s, outside) = match shell(t) {
             Ok(done) => done,
             Err(e) => {

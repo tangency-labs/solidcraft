@@ -791,12 +791,26 @@ impl<'d> NetSurface<'d> {
     /// refuses, so the bound of a curve lying 1e-8 off the surface was not enclosed and the
     /// shell was refused. Any point of the surface is a witness of the bound (`dist(C(t), S) <=
     /// |C(t) - S(w)|`, as [`plane_face_gap_bound`] says), so the bound stays sound.
-    /// Pinned by `a_piece_across_a_corner_of_two_knot_lines_by_rounding_is_bounded`.
+    /// Only a line [`Self::partials_with`] refuses to straddle is a target ([`Self::low_lines`],
+    /// or the domain's end): across a line the surface is C^1 across, the box is enclosed as it
+    /// is, and a snap there could move a witness far in space on a steeply scaled surface and
+    /// loosen a bound that held (#34749 review).
+    /// Pinned by `a_piece_across_a_corner_of_two_knot_lines_by_rounding_is_bounded` and
+    /// `a_piece_across_a_smooth_knot_line_keeps_its_feet`.
     fn onto_knot_lines(&self, [w0, w1]: [Point2; 2]) -> [Point2; 2] {
         let n = &self.net;
         let (du, dv) = self.domain();
-        let (u0, u1) = snap_onto_knot(w0.x, w1.x, &n.u, du);
-        let (v0, v1) = snap_onto_knot(w0.y, w1.y, &n.v, dv);
+        let (lu, lv) = self.low_lines(du, dv);
+        // a snap onto `k` stands where `k` is a low line or an end of the domain
+        let target = |(a, z): (f64, f64), k: (f64, f64), low: &[f64], d: Ivl| {
+            if k.0 == k.1 && (low.contains(&k.0) || k.0 == d.lo || k.0 == d.hi) {
+                k
+            } else {
+                (a, z)
+            }
+        };
+        let (u0, u1) = target((w0.x, w1.x), snap_onto_knot(w0.x, w1.x, &n.u, du), &lu, du);
+        let (v0, v1) = target((w0.y, w1.y), snap_onto_knot(w0.y, w1.y, &n.v, dv), &lv, dv);
         [Point2::new(u0, v0), Point2::new(u1, v1)]
     }
 
@@ -14431,6 +14445,44 @@ mod tests {
         ];
         assert_eq!(net.onto_knot_lines(side), side);
         assert_eq!(net.onto_knot_lines(ends), [Point2::new(1.0, 1.0); 2]);
+    }
+
+    /// A piece whose ends straddle a knot line by rounding keeps its feet where the surface is
+    /// smooth across that line (#34749 review): a quadratic net's single interior knot at
+    /// `u = 1/2` is C^1, so [`NetSurface::partials_with`] encloses a box across it and nothing
+    /// needs the snap, which on a steeply scaled surface would move a witness far in space and
+    /// loosen a bound that held. Before, the ends were moved onto `u = 1/2`.
+    #[test]
+    fn a_piece_across_a_smooth_knot_line_keeps_its_feet() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let k = Kernel::default();
+        let net: Vec<Vec<CPoint>> = [0.0, 0.3, 0.7, 1.0]
+            .iter()
+            .map(|&x| {
+                [0.0, 1.0]
+                    .iter()
+                    .map(|&y| CPoint::new(x, y, 0.1 * x * x, NOW))
+                    .collect()
+            })
+            .collect();
+        let base = NurbSurface::new(
+            net,
+            2,
+            1,
+            vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let surface = Surface::from(BSplineSurface::from_nurb(base, false));
+        let net = NetSurface::of_exact(&k, &surface, &[Point2::new(0.5, 0.5)])
+            .unwrap()
+            .unwrap();
+        let ends = [
+            Point2::new(0.5 - 1.0e-13, 0.3),
+            Point2::new(0.5 + 1.0e-13, 0.4),
+        ];
+        assert_eq!(net.onto_knot_lines(ends), ends);
     }
 
     /// The knot snap moves a piece's ends onto a knot line only when that line is the one knot

@@ -214,6 +214,9 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     if step == Step::Check
         && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {name}"), body.kernel_record())?
     {
+        if let Some(healed) = cusps_healed(name, &body, &detail)? {
+            return Ok((healed, history));
+        }
         // on a copy, as the boolean checks its operands: `sb` is the body's kept form, which later operations share
         let input = sb.try_clone().and_then(|c| c.check(CheckLevel::All));
         // With its history, so what the step carried over untouched may keep the warnings its
@@ -227,6 +230,29 @@ fn finish_run(name: &str, b: &Body, sb: &Brep, ob: Option<Order>, r: Brep) -> Re
     }
     let body = if step == Step::Defer { body.left_unchecked(&format!("SMLib {name}"), &[b]) } else { body };
     Ok((body, history))
+}
+
+/// (#34749) The shell's result rebuilt by the certified cusp heal STEP import uses
+/// ([`crate::tolerance_heal::heal_curve_cusps`]), where SMLib's check refused it for a curve bent
+/// too sharply (its tests #13 and #14). The heal rebuilds a trim or edge curve only within its
+/// edge's own tolerance, raises no tolerance, and keeps the body only when SMLib's check then
+/// accepts it. An offset trim fitted across its face's knot line a few micrometres short of its
+/// end vertex, where a mated seam put that vertex just past the face's edge, bends so (the
+/// #20595 loft at 5 mm, by 7e-6 to 1e-5 mm). Only a heal that splits no edge is taken, so the
+/// result's numbering, and the step's history read from it, stay as the shell made them. `None`
+/// for another operation or refusal, or where the heal keeps nothing; a heal that cannot run
+/// leaves the refusal as it was.
+/// Pinned by `shells_of_a_loft_with_nearly_tangent_sides_build_at_every_wall` (5 mm): without it
+/// that wall is refused by test #13.
+fn cusps_healed(name: &str, body: &Body, detail: &str) -> Result<Option<Body>> {
+    if name != "shell" || !detail.contains("Bad CurveCusp") {
+        return Ok(None);
+    }
+    match crate::tolerance_heal::heal_curve_cusps(body) {
+        Ok(healed) => Ok(healed.filter(|(_, heal)| heal.split_edges == 0 && heal.check.is_none()).map(|(healed, _)| healed)),
+        Err(KernelError::Heal(crate::tolerance_heal::HealFailure::CouldNotRun(_))) => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// (#34749) Whether SMLib's check refused a result for an edge or vertex tolerance past what the
