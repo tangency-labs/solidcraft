@@ -259,4 +259,44 @@ mod tests {
             "{angle}"
         );
     }
+
+    /// When the joint collapses onto an endpoint — collinear opposing tangents along the chord
+    /// (both head-on and tail-on), near-collinear opposing tangents, or orthogonal tangents
+    /// whose equal-tangent joint falls on an endpoint — `biarc` returns `None` instead of a
+    /// zero-length line with a reversed tangent. Non-collinear opposing tangents (a semicircle)
+    /// still build a valid tangent-continuous biarc.
+    #[test]
+    fn biarc_refuses_collapsed_joint_and_keeps_semicircle() {
+        let o = Vec3::ZERO;
+        let e = v(10.0, 0.0, 0.0);
+        let x = v(1.0, 0.0, 0.0);
+        let y = v(0.0, 1.0, 0.0);
+
+        // Collinear anti-parallel tangents: joint collapses onto p1 or p0.
+        assert_eq!(biarc(o, x, e, x * -1.0), None);
+        assert_eq!(biarc(o, x * -1.0, e, x), None);
+
+        // Near-collinear anti-parallel tangents within the collapse tolerance.
+        let nearly_neg_x = v(-1.0, 1e-12, 0.0).normalized().unwrap();
+        assert_eq!(biarc(o, x, e, nearly_neg_x), None);
+        assert_eq!(biarc(o, nearly_neg_x, e, x), None);
+
+        // Non-antiparallel tangents whose equal-tangent joint still collapses onto p0 or p1.
+        assert_eq!(biarc(o, y, v(10.0, -10.0, 0.0), x), None);
+        assert_eq!(biarc(o, y, v(-10.0, 10.0, 0.0), x), None);
+
+        // Control: perpendicular anti-parallel tangents form a valid semicircle biarc.
+        let [first, second] = biarc(o, y, e, y * -1.0).unwrap();
+        let (leaving, at_joint) = first.tangents().unwrap();
+        let (from_joint, arriving) = second.tangents().unwrap();
+        assert!(close(first.start(), o) && close(leaving, y), "{first:?}");
+        assert!(
+            close(first.end(), second.start()) && close(at_joint, from_joint),
+            "{first:?} {second:?}"
+        );
+        assert!(
+            close(second.end(), e) && close(arriving, y * -1.0),
+            "{second:?}"
+        );
+    }
 }
