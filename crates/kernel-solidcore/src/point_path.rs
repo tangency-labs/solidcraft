@@ -281,9 +281,6 @@ pub fn curve_path(c: &brep::Curve, [t0, t1]: [f64; 2]) -> Result<Vec<PathSeg>> {
             spline_spans(knots, &ctrl, t0, t1)?
         }
         brep::Curve::RationalSpline { knots, homogeneous } => {
-            if let Some((a, center, axis, angle)) = solidcore_ops::eval_curve::spline_circle(knots, homogeneous, t0, t1) {
-                return Ok(vec![PathSeg::Arc { a: a.into(), center: center.into(), axis: axis.into(), angle }]);
-            }
             let ctrl: Vec<HPoint> = homogeneous.iter().map(|q| HPoint { x: q[0], y: q[1], z: q[2], w: q[3] }).collect();
             spline_spans(knots, &ctrl, t0, t1)?
         }
@@ -292,6 +289,14 @@ pub fn curve_path(c: &brep::Curve, [t0, t1]: [f64; 2]) -> Result<Vec<PathSeg>> {
         }
     };
     Ok(out)
+}
+
+/// A certified circular form for a sweep bend. Ordinary path readers retain the
+/// spline's pieces and parameterisation; only a sweep reaching the axis needs this form.
+pub(crate) fn circular_bend(seg: &PathSeg) -> Option<PathSeg> {
+    let (brep::Curve::RationalSpline { knots, homogeneous }, [t0, t1]) = record_curve(seg).ok()? else { return None };
+    let (a, center, axis, angle) = solidcore_ops::eval_curve::spline_circle(&knots, &homogeneous, t0, t1)?;
+    Some(PathSeg::Arc { a: a.into(), center: center.into(), axis: axis.into(), angle })
 }
 
 /// An edge that runs along one straight line: kernel-api's value, so every build names it.
@@ -393,7 +398,7 @@ mod circle_tests {
     use super::*;
 
     #[test]
-    fn rational_circle_and_reverse_are_one_arc_but_ellipse_is_not() {
+    fn circular_bends_preserve_direction_but_path_readers_keep_spline_pieces() {
         let w = cad_geom::det::sqrt(0.5);
         let knots = vec![0., 0., 0., 1., 1., 1.];
         let h = vec![[1., 0., 0., 1.], [w, w, 0., w], [0., 1., 0., 1.]];
@@ -403,16 +408,16 @@ mod circle_tests {
                 homogeneous.reverse();
             }
             let c = brep::Curve::RationalSpline { knots: knots.clone(), homogeneous };
-            let mut path = curve_path(&c, [0., 1.]).unwrap();
+            let mut path: Vec<_> = curve_path(&c, [0., 1.]).unwrap().iter().filter_map(circular_bend).collect();
             assert_eq!(path.len(), 1);
             let PathSeg::Arc { a, center, axis, angle } = path.remove(0) else { panic!("circle became a spline") };
             assert!(center.len() < 1e-12);
             assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-12);
             assert!((axis.z - if reverse { -1. } else { 1. }).abs() < 1e-12);
             assert!((a - if reverse { Vec3::new(0., 1., 0.) } else { Vec3::new(1., 0., 0.) }).len() < 1e-12);
-            assert!(matches!(curve_path(&c, [0.2, 0.8]).unwrap().as_slice(), [PathSeg::Arc { .. }]));
+            assert!(curve_path(&c, [0.2, 0.8]).unwrap().iter().all(|s| circular_bend(s).is_some()));
         }
-        // Four exact quadratic spans of the same circle must remain one full turn.
+        // A full circle retains all four joints for closed-path rotation and naming.
         let full = vec![
             [1., 0., 0., 1.],
             [w, w, 0., w],
@@ -426,8 +431,8 @@ mod circle_tests {
         ];
         let circle = brep::Curve::RationalSpline { knots: vec![0., 0., 0., 1., 1., 2., 2., 3., 3., 4., 4., 4.], homogeneous: full };
         let full_path = curve_path(&circle, [0., 4.]).unwrap();
-        assert!(matches!(full_path.as_slice(), [PathSeg::Arc { angle, .. }]
-            if (*angle - std::f64::consts::TAU).abs() < 1e-12));
+        assert_eq!(full_path.len(), 4);
+        assert!(full_path.iter().all(|s| matches!(s, PathSeg::Bezier(_))));
         let homogeneous = h.into_iter().map(|[x, y, z, w]| [2. * x, y, z, w]).collect();
         let c = brep::Curve::RationalSpline { knots, homogeneous };
         assert!(matches!(curve_path(&c, [0., 1.]).unwrap().as_slice(), [PathSeg::Bezier(_)]));

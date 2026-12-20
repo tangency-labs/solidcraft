@@ -1556,7 +1556,7 @@ mod imp {
     /// whole. The section's place at each arc is exact past lines and arcs ([`carried_along`]);
     /// past another curve it is unknown, and an arc there counts as reached when the profile
     /// reaches further than its radius from the route's start in any direction.
-    fn bends_reached(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg]) -> Vec<bool> {
+    fn bends_reached(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg], touching: bool) -> Vec<bool> {
         let start = route.first().map(crate::PathSeg::start).unwrap_or(plane.origin);
         let reach = pieces
             .iter()
@@ -1570,7 +1570,7 @@ mod imp {
                 let reached = match *s {
                     crate::PathSeg::Arc { a, center, .. } => {
                         let radius = a.dist(center);
-                        let tol = 1e-9 * (1.0 + radius);
+                        let tol = 1e-9 * (1.0 + radius) * if touching { -1.0 } else { 1.0 };
                         match ((center - a).normalized(), carried_along(route, along)) {
                             (Some(u), Some(m)) => {
                                 let pl = placed(plane, &m);
@@ -1667,7 +1667,12 @@ mod imp {
     /// then the stretches join one another. The sweep along a closed path whose sides meet comes
     /// out filled. Moved only (`translate`), the profile never turns about a bend.
     fn swept_run(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg], translate: bool) -> Result<(Brep, [Affine; 3])> {
-        let reached = if translate { Vec::new() } else { bends_reached(plane, pieces, route) };
+        // Keep the original spline pieces unless the profile reaches a circular
+        // bend's axis. Recognising every path changes seams and saved face names.
+        let circular: Vec<_> = route.iter().map(|s| crate::point_path::circular_bend(s).unwrap_or_else(|| s.clone())).collect();
+        let touches = if translate { Vec::new() } else { bends_reached(plane, pieces, &circular, true) };
+        let route = if touches.iter().any(|r| *r) { circular.as_slice() } else { route };
+        let reached = if translate { Vec::new() } else { bends_reached(plane, pieces, route, false) };
         if !reached.iter().any(|r| *r) {
             return swept(plane, pieces, route, translate);
         }
