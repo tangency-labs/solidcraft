@@ -270,7 +270,8 @@ pub struct ExtrudeParams {
     /// Upstream features whose live created bodies take part in a join, cut or intersect.
     #[serde(default)]
     pub target_features: Option<super::types::FeatureRefList>,
-    /// What a join makes of pieces that share no face. Default: separate.
+    /// For new profile bodies, one_body unites all profiles under body_name; separate
+    /// keeps one body per profile. For joins, controls pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
     /// A cut only: each body the cut takes material from also gives a new body of that
@@ -415,7 +416,8 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
-    /// What a join makes of pieces that share no face. Default: separate.
+    /// For new profile bodies, one_body unites all profiles under body_name; separate
+    /// keeps one body per profile. For joins, controls pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
     /// A cut only: each body the cut takes material from also gives a new body of that
@@ -849,7 +851,8 @@ pub struct SweepParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
-    /// What a join makes of pieces that share no face. Default: separate.
+    /// For new profile bodies, one_body unites all profiles under body_name; separate
+    /// keeps one body per profile. For joins, controls pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
     /// A cut only: each body the cut takes material from also gives a new body of that
@@ -2605,6 +2608,10 @@ fn cone_tip<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     thread_bool(d, "cone_tip")
 }
 
+fn start_on_face<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    thread_bool(d, "start_on_face")
+}
+
 /// Thread's `to_bottom`: true or false, and `null` is left out, with the handler's message.
 fn thread_to_bottom<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
     match Value::deserialize(d)? {
@@ -2815,6 +2822,14 @@ pub struct ThreadParams {
     #[serde(default, deserialize_with = "cone_tip", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub cone_tip: Option<bool>,
+    /// False keeps the start older designs' modelled grooves have, on the world axes; true starts
+    /// the groove on the side of a Cylinder or of an extruded sketch circle on the frame that
+    /// cylinder was built on, round the axis on its y axis and along it at the end its axis starts
+    /// from, so it turns with the part. Any other face, such as an imported one, keeps the start
+    /// on the world axes. Default: true.
+    #[serde(default, deserialize_with = "start_on_face", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub start_on_face: Option<bool>,
     /// A modelled internal thread only (`modeled: true`): at a blind hole's bottom the groove
     /// runs down to the bottom, its last turn trimmed at the bottom's plane, instead of stopping
     /// clear of it. A square end only: not with `ease_out`. Default: false.
