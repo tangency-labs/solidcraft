@@ -164,7 +164,8 @@ fn a_root_round_run_out_with_a_remote_tangent_conic_glyph_fills_the_corner_exact
     let mut s = Session::default();
     conic_outline_on_a_plate(&mut s);
     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Glyph"}));
-    let arcs = [([10, -17], [10, -7], [0, -7]), ([0, -7], [-10, -7], [-10, -17]), ([-10, -17], [-10, -27], [0, -27]), ([0, -27], [10, -27], [10, -17])];
+    let arcs =
+        [([10, -17], [10, -7], [0, -7]), ([0, -7], [-10, -7], [-10, -17]), ([-10, -17], [-10, -27], [0, -27]), ([0, -27], [10, -27], [10, -17])];
     for (start, apex, end) in arcs {
         run(&mut s, "sketch.conic", json!({"start": start, "apex": apex, "end": end, "rho": 0.5, "connect": false}));
     }
