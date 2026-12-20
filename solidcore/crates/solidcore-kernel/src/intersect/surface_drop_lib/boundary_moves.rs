@@ -60,15 +60,14 @@
 //!    interior knot point's handle is shortened towards the knot point along itself, so the
 //!    stored tangent must keep its direction. A change to either axis can tighten the
 //!    bend at the opposite end of the span. All other points are clamped;
-//! 6. the polygon's total move is bounded span by span against the polygon as traced; a
-//!    span that moved and whose bound is not proved or does not fit the budget (which is
-//!    negative where the trace accepted a short span over the tolerance; an unmoved span
-//!    needs nothing proved) refuses the curve. There is one fallback when the
-//!    proposed edit cannot preserve the curve's shape inside the domain. If all the original spans
-//!    are proved inside, keep them without charging for the rejected edit.
-//!    A contained proposal still has to meet the budget. The largest accepted span
-//!    bound is reported ([`MoveBound::spent`]) for the drop to add to the deviation it
-//!    returns.
+//! 6. prove the total move against the traced polygon span by span.
+//!    Every accepted edit must fit the budget. A negative budget signals
+//!    that the trace accepted a short span over tolerance. When neither
+//!    repair succeeds, keep the original only if every traced span is
+//!    proved inside and the shared proposal either failed its geometry
+//!    check or only shortened steep crossings. An unchanged span costs
+//!    nothing. The drop adds the largest accepted bound ([`MoveBound::spent`])
+//!    to the deviation it returns.
 //!
 //! **The bound.** Moving control point `P_j` of a cubic Bezier span by `delta_j` moves its
 //! UV point at `t` by at most `sum_j b_j |delta_j|`, `b_j = max B_j` (1 for the ends, 4/9
@@ -1137,7 +1136,7 @@ fn handle_into_domain(p: Point3, k_pt: Point3, dom: &Extent2d) -> (Point3, bool)
 /// [`super::p1::fix_boundary_curves`]) or a breakpoint count other than its knot points';
 /// [`IntersectFailure::UvPolygonNotInDomain`] if neither repair nor the trace
 /// itself can preserve the shape inside the domain, [`IntersectFailure::MoveNotProved`]
-/// when a valid repair exceeds the budget or lacks a displacement proof.
+/// when a required repair exceeds the budget or lacks a displacement proof.
 /// These refusals and invalid numeric inputs set [`MoveBound::refused`].
 /// [`SolidError::Cancelled`] when the kernel's cancel token fires (polled between spans and
 /// before each enclosure).
@@ -1193,8 +1192,7 @@ pub fn fix_boundary_curves_bounded(
     // S-bend; the largest of those bounds is counted (module docs). `valid_repair` proves
     // every span of it inside, not only those about a crossing the guards kept.
     let mut upstream = traced.clone();
-    let upstream_changed =
-        propose_boundary_curves(&mut upstream, &traced, uv_domain, uv_tol_x, uv_tol_y)?;
+    let proposal = propose_boundary_curves(&mut upstream, &traced, uv_domain, uv_tol_x, uv_tol_y)?;
     let limit = if bound.proved_span.get() {
         bound.budget.max(0.0)
     } else if bound.budget < 0.0 {
@@ -1204,12 +1202,12 @@ pub fn fix_boundary_curves_bounded(
     };
     let uv_tol = (uv_tol_x, uv_tol_y);
     let valid = |candidate: &[Point3]| valid_repair(Some(k), &traced, candidate, uv_domain, uv_tol);
-    let proposal_valid = match upstream_changed {
+    let proposal_valid = match proposal {
         Some(edited) if valid(&upstream)? => {
             if let Some(spent) = polygon_bound(k, bound, &traced, &upstream, uv_domain, limit)? {
                 ctrl_poly.copy_from_slice(&upstream);
                 bound.spent.set(bound.spent.get().max(spent));
-                return Ok(edited);
+                return Ok(edited.changed);
             }
             true
         }
@@ -1316,9 +1314,11 @@ pub fn fix_boundary_curves_bounded(
             return Ok(changed);
         }
     }
-    // Undo an invalid shared proposal only if the bounded repair also
-    // failed and the untouched curve is certified over every span.
-    if !proposal_valid && polygon_inside(Some(k), &traced, uv_domain)? {
+    // A valid proposal that needs a projection or an end clamp
+    // must pass the movement proof. A steep crossing can stay as traced.
+    if (!proposal_valid || proposal.is_some_and(|p| !p.required))
+        && polygon_inside(Some(k), &traced, uv_domain)?
+    {
         return Ok(false);
     }
     // If either curve was geometrically usable, the reason for
@@ -1350,9 +1350,8 @@ fn same_direction(before: Point3, knot: Point3, after: Point3) -> bool {
     turn.min(core::f64::consts::TAU - turn) < EFF_ZERO_RAD
 }
 
-/// Validate the final polygon, including a handle restored by a neighbouring
-/// knot. A leg must not vanish. Moving an interior handle on either axis
-/// can tighten the bend at the other end, even at a terminal knot.
+/// Check both ends of every stored cubic, including a one-span trim.
+/// A clamp can change the terminal tangent even when the next pole stays put.
 pub(super) fn valid_repair(
     k: Option<&Kernel>,
     before: &[Point3],
@@ -1360,23 +1359,14 @@ pub(super) fn valid_repair(
     dom: &Extent2d,
     uv_tol: (f64, f64),
 ) -> Result<bool> {
-    let stationary = |leg: &[Point3]| matches!(leg,[a,b] if (a.x,a.y)==(b.x,b.y));
-    for (i, (old, new)) in before.windows(2).zip(after.windows(2)).enumerate() {
-        if i % 3 != 1 && stationary(new) && !stationary(old) {
+    let spans = after.len() / 3;
+    for i in 0..spans {
+        let (Some([a, b, c, d]), Some([p, q, r, s])) = (span_of(before, i), span_of(after, i))
+        else {
             return Ok(false);
-        }
-    }
-    for (i, (old, new)) in before
-        .windows(7)
-        .zip(after.windows(7))
-        .step_by(3)
-        .enumerate()
-    {
-        let ([_, _, c, _, d, _, _], [p, q, r, _, s, t, u]) = (old, new) else {
-            break;
         };
-        if bends_far_end([*p, *q], (*c, *r), i == 0, dom, uv_tol)
-            || bends_far_end([*u, *t], (*d, *s), 3 * i + 7 == after.len(), dom, uv_tol)
+        if invalid_end([a, b, c], [p, q, r], i == 0, dom, uv_tol)
+            || invalid_end([d, c, b], [s, r, q], i + 1 == spans, dom, uv_tol)
         {
             return Ok(false);
         }
@@ -1552,27 +1542,10 @@ fn collapses_leg(handle: Point3, k_pt: Point3, axis: Axis, c: f64) -> bool {
 /// 3 |d|² / (2 h), where h is C's distance from that tangent line.
 /// Measure one leg in the existing U and V cusp scales so that the
 /// axis-aligned cases reduce to the same test as `bends_tightly`.
-fn bends_far_end(
-    [a, b]: [Point3; 2],
-    (old, new): (Point3, Point3),
-    terminal: bool,
-    dom: &Extent2d,
-    uv_tol: (f64, f64),
-) -> bool {
+/// Return the cusp scale divided by the end radius. Values above one
+/// indicate tight bends. A stationary end is checked separately.
+fn end_bend([a, b, c]: [Point3; 3], dom: &Extent2d, uv_tol: (f64, f64)) -> f64 {
     use crate::math::det;
-    if old == new {
-        return false;
-    }
-    let (x, y) = (b.x - a.x, b.y - a.y);
-    let len = det::hypot(x, y);
-    if len == 0. {
-        return false;
-    }
-    let height = |c: Point3| ((x / len) * (c.y - a.y) - (y / len) * (c.x - a.x)).abs();
-    let (prior, h) = (height(old), height(new));
-    if h <= prior {
-        return false;
-    }
     let scaled = |axis, d: f64| {
         if d == 0. {
             0.
@@ -1580,12 +1553,42 @@ fn bends_far_end(
             cusp_scale(axis, dom, uv_tol).map_or(f64::INFINITY, |s| d / s)
         }
     };
-    let limit = 1.5 * det::hypot(scaled(Axis::V, x), scaled(Axis::U, y));
-    // Two neighbouring crossings can both have to shorten. An
-    // oblique interior leg may already bend tightly with the old
-    // control. Keep that crossing, but never tighten a flat or terminal end.
-    let crossing = !terminal && x != 0.0 && y != 0.0;
-    h / len > limit && (!crossing || prior / len <= limit)
+    let (x, y) = (b.x - a.x, b.y - a.y);
+    let len = det::hypot(x, y);
+    if len == 0. {
+        return 0.;
+    }
+    let height = ((x / len) * (c.y - a.y) - (y / len) * (c.x - a.x)).abs();
+    (height / len) / (1.5 * det::hypot(scaled(Axis::V, x), scaled(Axis::U, y)))
+}
+
+fn invalid_end(
+    before: [Point3; 3],
+    after: [Point3; 3],
+    terminal: bool,
+    dom: &Extent2d,
+    uv_tol: (f64, f64),
+) -> bool {
+    if before == after {
+        return false;
+    }
+    let [a, b, _] = after;
+    if (b.x, b.y) == (a.x, a.y) {
+        return (before[0].x, before[0].y) != (before[1].x, before[1].y);
+    }
+    let bend = |points| end_bend(points, dom, uv_tol);
+    let next = bend(after);
+    if next <= 1.0 {
+        return false;
+    }
+    // Terminal clamps can change the tangent itself.
+    // Where two interior crossings both need shortening, isolate
+    // the effect of the opposite pole on the final leg instead.
+    if terminal {
+        return next > bend(before);
+    }
+    let prior = bend([a, b, before[2]]);
+    next > prior && (a.x == b.x || a.y == b.y || prior <= 1.0)
 }
 
 /// The next knot can move the far handle of a span we just flattened.
@@ -1766,32 +1769,51 @@ fn fix_interior(
     let new_a = kc - (b - kc) * (h_prev / h_next);
     // the spacing is the polygon's own only where it is C1 at the knot: a move that would
     // make it turn more through the knot than it does is not one towards collinearity; nor
-    // may a move leave a span no derivative at the knot or bend its far end into a cusp
+    // may a move leave a span no derivative at the knot or introduce a cusp at either end
     let now = turn_through(a_pt, k_pt, b_pt);
     // Apply step 5 to the far handle before choosing a spacing edit.
     // Interior handles shorten towards their knot before the clamp.
-    let bends = |[k, p]: [Point3; 2], old: Point3, v: f64, end: bool| {
-        let p = if end {
-            p
+    let bends = |[start, outer, inner, join]: [Point3; 4],
+                 [far, handle, moved]: [Point3; 3],
+                 terminal: bool| {
+        let handle = if terminal {
+            handle
         } else {
-            handle_into_domain(p, k, dom).0
+            handle_into_domain(handle, far, dom).0
         };
-        let q = Point3::new(
-            dom.u_interval().clamp_value(p.x),
-            dom.v_interval().clamp_value(p.y),
-            p.z,
+        let clipped = Point3::new(
+            dom.u_interval().clamp_value(handle.x),
+            dom.v_interval().clamp_value(handle.y),
+            handle.z,
         );
-        bends_far_end([k, q], (old, with_coord(old, axis, v)), end, dom, uv_tol)
+        // A spacing edit can restore a shallow arrival that already
+        // bends tightly. Never create a tight bend or tighten one
+        // by shortening its leg. Only the across coordinate changes.
+        let next = end_bend([k_pt, moved, clipped], dom, uv_tol);
+        if next > 1. {
+            let prior = end_bend([join, inner, outer], dom, uv_tol);
+            let shorter =
+                (coord(moved, axis) - kc).abs() < (coord(inner, axis) - coord(join, axis)).abs();
+            if prior <= 1. || (shorter && next > prior) {
+                return true;
+            }
+        }
+        invalid_end(
+            [start, outer, inner],
+            [far, clipped, moved],
+            terminal,
+            dom,
+            uv_tol,
+        )
     };
     let move_b = if inside(new_b)
         && inside(a)
         && !turns_more(turn_through(a_pt, k_pt, with_coord(b_pt, axis, new_b)), now)
         && !collapses_leg(b_pt, k_pt, axis, new_b)
         && !bends(
-            [k_next, p_next],
-            b_pt,
-            new_b,
-            this_pt + 4 == ctrl_poly.len(),
+            [old_next[3], old_next[2], old_next[1], old_next[0]],
+            [k_next, p_next, with_coord(b_pt, axis, new_b)],
+            ii + 1 == ctrl_poly.len() / 3,
         ) {
         fits(old_next, with(next_span, 1, new_b))?
     } else {
@@ -1801,8 +1823,11 @@ fn fix_interior(
         && inside(b)
         && !turns_more(turn_through(with_coord(a_pt, axis, new_a), k_pt, b_pt), now)
         && !collapses_leg(a_pt, k_pt, axis, new_a)
-        && !bends([k_prev, p_prev], a_pt, new_a, ii == 1)
-    {
+        && !bends(
+            old_prev,
+            [k_prev, p_prev, with_coord(a_pt, axis, new_a)],
+            ii == 1,
+        ) {
         fits(old_prev, with(prev_span, 2, new_a))?
     } else {
         None
@@ -2201,6 +2226,36 @@ mod tests {
         assert!(b.refused());
     }
 
+    #[test]
+    fn a_steep_contained_crossing_needs_no_budget() {
+        // V ordinates on the second span are (1,-1,16,16)/64.
+        // Splitting at one half gives two nonnegative control hulls.
+        let mut p = poly(
+            0,
+            (31. / 64., 3. / 64.),
+            (0.5, 1. / 64.),
+            (33. / 64., -1. / 64.),
+        );
+        p[5].y = 0.25;
+        p[6].y = 0.25;
+        let original = p.clone();
+        let zero = plane(1., 1., 0.);
+        let tol = 1. / 32.;
+        let result = fix_boundary_curves_bounded(
+            &Kernel::default(),
+            &mut p,
+            &[0., 1., 2.],
+            &DOM,
+            tol,
+            tol,
+            &zero,
+        );
+        assert!(matches!(result, Ok(false)), "{result:?} {p:?}");
+        assert_eq!(p, original);
+        assert!(!zero.refused());
+        assert_eq!(zero.spent(), 0.);
+    }
+
     /// A neighbour outside the domain never stays there: with the budget for upstream's
     /// flatten, it is made as upstream makes it, its bound counted; without, the curve is
     /// refused. On every side.
@@ -2362,6 +2417,7 @@ mod tests {
 
     // Both paths must reject a bad clip atomically, in either curve order.
     fn refuses_shortening(mut original: Vec<Point3>) {
+        let knots: Vec<_> = (0..=original.len() / 3).map(|i| i as f64).collect();
         for _ in 0..2 {
             let mut curve = original.clone();
             let cause = &IntersectFailure::UvPolygonNotInDomain;
@@ -2374,7 +2430,7 @@ mod tests {
             assert_eq!(curve, original);
             let budget = plane(1., 1., 1.);
             assert_eq!(
-                bounded(&mut curve, &[0., 1., 2.], &DOM, &budget)
+                bounded(&mut curve, &knots, &DOM, &budget)
                     .unwrap_err()
                     .intersect_failure(),
                 Some(cause)
@@ -2493,6 +2549,42 @@ mod tests {
         original[1].y = 0.24;
         assert!(fix_boundary_curves(&mut original, &DOM, TOL, TOL).unwrap());
         assert_eq!(original[2].y, 0.);
+    }
+
+    #[test]
+    fn clamping_only_the_first_handle_can_tighten_the_end() {
+        // With the third pole fixed, the clipped vertical leg gives
+        // radius 2.4e-5 for length 0.002, and 0.00146 for length 1/64.
+        let curve = |dy| {
+            [
+                (0., 0.5),
+                (-0.01, 0.5 + dy),
+                (0.25, 0.6),
+                (0.5, 0.7),
+                (0.75, 0.8),
+                (0.85, 0.85),
+                (0.9, 0.9),
+            ]
+            .map(|(x, y)| map(0, x, y))
+        };
+        for n in [4, 7] {
+            refuses_shortening(curve(0.002)[..n].to_vec());
+            let mut original = curve(1. / 64.)[..n].to_vec();
+            for _ in 0..2 {
+                let mut shared = original.clone();
+                let mut limited = original.clone();
+                let budget = plane(1., 1., 1.);
+                assert!(fix_boundary_curves(&mut shared, &DOM, TOL, TOL).unwrap());
+                assert!(fix(&mut limited, &[0., 1., 2.][..=n / 3], &budget));
+                let mut clipped = original.clone();
+                for p in &mut clipped {
+                    p.x = p.x.max(0.);
+                }
+                assert_eq!(shared, clipped);
+                assert_eq!(limited, clipped);
+                original.reverse();
+            }
+        }
     }
 
     #[test]
@@ -2797,10 +2889,19 @@ mod tests {
         let b = plane(1., 1., 0.01);
         fix_boundary_curves_bounded(&k, &mut p, &knots, &DOM, 0.01, 0.01, &b).unwrap();
         assert_eq!(p, original);
-        // Here the curve itself exits near the start. Bringing its first
-        // handle inside fits the budget and must preserve the crossing.
+        // A clip into the widened V direction would put the end
+        // below its directional cusp scale. A longer leg is safe.
         p[0].x = 1e-5;
         p[1].x = -0.01;
+        let original = p.clone();
+        let err = fix_boundary_curves_bounded(&k, &mut p, &knots, &DOM, TOL, 0.01, &b).unwrap_err();
+        assert_eq!(
+            err.intersect_failure(),
+            Some(&IntersectFailure::UvPolygonNotInDomain)
+        );
+        assert_eq!(p, original);
+        p[0].y = 0.85;
+        let b = plane(1., 1., 0.01);
         fix_boundary_curves_bounded(&k, &mut p, &knots, &DOM, TOL, 0.01, &b).unwrap();
         assert_eq!(p[1].x, 0.);
         assert_eq!((p[2].y, p[4].y), (0.001, 0.009));
@@ -3273,6 +3374,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn spacing_cannot_create_a_cusp_at_the_edited_knot() {
+        // The last span needs clipping. Re-aiming the first incoming
+        // handle would reduce its end radius from 7.2e-4 to 1.7e-6,
+        // or tighten an existing bend from 5.2e-6 to 1.6e-10.
+        for (dx, y) in [(0.001, 0.01), (0.00001, 0.001)] {
+            let mut original = [
+                (0.1, 0.9),
+                (0.2, 0.9),
+                (0.5 - dx, y),
+                (0.5, 5e-7),
+                (0.5 + dx, 9e-7),
+                (0.7, 0.2),
+                (0.9, 0.5),
+                (0.95, 0.5),
+                (1.006, 0.5),
+                (0.99999, 0.5),
+            ]
+            .map(|(x, y)| map(0, x, y));
+            for reverse in [false, true] {
+                let mut p = original;
+                let bound = plane(1., 1., 0.01);
+                assert!(fix(&mut p, &[0., 1., 2., 3.], &bound));
+                let (edit, clip) = if reverse { (7, 1) } else { (2, 8) };
+                assert_eq!(p[clip].x, 1.);
+                assert_eq!(p[edit], original[edit]);
+                original.reverse();
+            }
+        }
+    }
+
     /// The outside first handle forces the bounded rule. At K2 (v = 6e-7) the cheaper spacing
     /// edit moves its previous handle from v = 9e-7 to 6.5e-7: the far inner control point of
     /// the span that leaves K1 flat (its handle, as traced, on K1's v, 3e-6 along). That
@@ -3282,7 +3414,7 @@ mod tests {
     #[test]
     fn a_spacing_edit_does_not_bend_the_flat_far_end_of_its_span() {
         for (d, v) in [(3e-6, 9e-7), (1e-6, 8.5e-7)] {
-            let traced = [
+            let mut traced = [
                 (1.0 / 65536.0, 0.25),
                 (-1.0 / 128.0, 0.25),
                 (0.4 - d, 9e-7),
@@ -3295,11 +3427,15 @@ mod tests {
                 (0.8, 0.25),
             ]
             .map(|(x, y)| Point3::new(x, y, 0.0));
+            // A horizontal clip to length 1/65536 would already
+            // create an unsafe terminal bend. Give that leg room
+            // while keeping the same compulsory clip.
+            refuses_shortening(traced.to_vec());
+            traced[0].y = 0.85;
             let mut p = traced;
             let b = plane(1.0, 1.0, 0.01);
             assert!(fix(&mut p, &[0.0, 1.0, 2.0, 4.0], &b));
             assert!(!b.refused());
-            // the bounded rule ran: the outside first handle was brought in
             assert_eq!(p[1].x, 0.0);
             assert_eq!(p[2..=5], traced[2..=5]);
             // Catch the same move during the final polygon check,
@@ -3318,7 +3454,7 @@ mod tests {
     fn a_spacing_edit_does_not_collapse_a_tangent() {
         for (start, slope, rise, inside, expected_v) in [
             (1.0 / 65536.0, 0., 9., false, 8.),
-            // The same clamp permits an edit that eases the bend.
+            // The same short leg permits an edit that eases the bend.
             (1.0 / 65536.0, 0., 7., false, 10.),
             (0.004025, 0., 9., true, 8.),
             (0.006, 0., 9., true, 6.),
@@ -3329,7 +3465,7 @@ mod tests {
             (0.0028, 0.25, 9., true, 6.),
         ] {
             let expected_v = expected_v / 1024.;
-            let traced = [
+            let mut traced = [
                 (start, 0.25),
                 (-1.0 / 128.0, 0.25 + start * slope),
                 (31.0 / 64.0, 1.0 / 128.0),
@@ -3339,16 +3475,16 @@ mod tests {
                 (0.9, 0.25),
             ]
             .map(|(x, y)| Point3::new(x, y, 0.0));
+            if !inside {
+                refuses_shortening(traced.to_vec());
+                traced[1].x = 0.;
+            }
             let k = Kernel::default();
             let b = plane(1.0, 1.0, 0.01);
             let mut p = traced;
             fix_boundary_curves_bounded(&k, &mut p, &[0., 2., 3.], &DOM, 1e-6, 0.01, &b)
                 .expect("fix");
-            if inside {
-                assert_eq!(p, traced);
-            } else {
-                assert_eq!(p[1].x, 0.);
-            }
+            assert_eq!(p, traced);
             assert_ne!(p[4], p[3]);
 
             // A third span really leaves the domain, forcing the spacing

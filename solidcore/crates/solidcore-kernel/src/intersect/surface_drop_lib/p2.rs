@@ -2027,9 +2027,9 @@ mod tests {
     /// #35013 through the bounded fix-up, on the plane `(u, v, 0)` (both partials of length
     /// 1): the review's handle shortened onto v = 0 moves by (0.00175, 0.007), a span bound of
     /// 4/9 0.00875 = 0.0039. Within a 0.01 budget the curve is stored with its tangent and
-    /// that bound counted. Within 0.0035, under that bound but over the 4/9 0.007 = 0.0031 of
-    /// clamping v alone (which stored the 17 degree corner), the curve is refused: nothing is
-    /// stored and the breakpoints are kept.
+    /// that bound counted. With 0.0035 left, keep the contained original,
+    /// even though clamping V alone would fit and create a 17 degree corner.
+    /// A lower crossing leaves the face and needs a proved repair.
     #[test]
     fn a_bounded_flush_shortens_a_crossing_handle_or_refuses_the_curve() {
         use crate::nurbs::b_spline_surface::p1::BSplineSurface;
@@ -2059,6 +2059,18 @@ mod tests {
 
         let short = plane(0.0035);
         let (r, curves, changed, left) = flush_about(a, k, b, knots, Some(&short));
+        r.unwrap();
+        assert!(!changed && left.is_empty() && !short.refused());
+        assert_eq!(short.spent(), 0.);
+        let (p, _) = curves[0].control_polygon().unwrap();
+        assert_eq!((p[2].x, p[2].y), a);
+        assert_eq!((p[4].x, p[4].y), b);
+
+        // At t = 0.98 the first span of the lower crossing is below V = 0.
+        let lower = |(x, y): (f64, f64)| (x, y - 0.0049);
+        let short = plane(0.0035);
+        let (r, curves, changed, left) =
+            flush_about(lower(a), lower(k), lower(b), knots, Some(&short));
         assert_eq!(
             r.unwrap_err().intersect_failure(),
             Some(&IntersectFailure::MoveNotProved { budget: 0.0035 })

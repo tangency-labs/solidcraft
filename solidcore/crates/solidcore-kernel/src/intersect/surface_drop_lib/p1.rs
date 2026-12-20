@@ -1068,11 +1068,10 @@ pub fn fix_boundary_curves(
         return Ok(false);
     }
     let traced = ctrl_poly.to_vec();
-    if let Some(changed) =
-        propose_boundary_curves(ctrl_poly, &traced, uv_domain, uv_tol_x, uv_tol_y)?
+    if let Some(edit) = propose_boundary_curves(ctrl_poly, &traced, uv_domain, uv_tol_x, uv_tol_y)?
     {
         if valid_repair(None, &traced, ctrl_poly, uv_domain, (uv_tol_x, uv_tol_y))? {
-            return Ok(changed);
+            return Ok(edit.changed);
         }
     }
     ctrl_poly.copy_from_slice(&traced);
@@ -1084,6 +1083,16 @@ pub fn fix_boundary_curves(
     ))
 }
 
+/// A steep crossing can have a handle outside while its whole cubic
+/// stays inside. Shortening that handle alone is optional. A moved
+/// terminal handle or a move at a boundary contact or shallow arrival
+/// is required, even when the cusp check rules out a full projection.
+#[derive(Clone, Copy, Default)]
+pub(super) struct BoundaryEdit {
+    pub(super) changed: bool,
+    pub(super) required: bool,
+}
+
 /// Shared proposal before proof. The bounded caller checks the whole polygon
 /// and can retry with a different repair.
 /// `None` if a shortened handle lost its direction.
@@ -1093,16 +1102,17 @@ pub(super) fn propose_boundary_curves(
     uv_domain: &Extent2d,
     uv_tol_x: f64,
     uv_tol_y: f64,
-) -> Result<Option<bool>> {
+) -> Result<Option<BoundaryEdit>> {
     use super::boundary_moves::{
         coord, flattening_would_cusp, handle_into, runs_along, with_coord, Axis,
     };
 
+    let mut edit = BoundaryEdit::default();
     let num_pts = ctrl_poly.len();
 
     // curve is expected to have at least one piecewise cubic segment
     if num_pts < 4 {
-        return Ok(Some(false));
+        return Ok(Some(edit));
     }
 
     // span count
@@ -1122,7 +1132,6 @@ pub(super) fn propose_boundary_curves(
     let v_ivl = uv_domain.v_interval();
 
     let bad = || SolidError::invalid_input(OP_FIX_CURVES, "control point index");
-    let mut changed = false;
     // for every curve knot
     for ii in 0..=num_spans {
         let this_pt = 3 * ii;
@@ -1193,7 +1202,8 @@ pub(super) fn propose_boundary_curves(
                         preserves &= kept;
                         clipped
                     };
-                    changed |= flatten || new != *p;
+                    edit.changed |= flatten || new != *p;
+                    edit.required |= projects && new != *p;
                     *p = new;
                 }
             }
@@ -1206,26 +1216,30 @@ pub(super) fn propose_boundary_curves(
             // make sure its neighbour is in/on the boundary so the start 1stDeriv
             // does not go out of the domain
             let next = ctrl_poly.get_mut(this_pt + 1).ok_or_else(bad)?;
+            let original = *next;
             if knot.x < u0 + uv_tol_x || knot.x > u1 - uv_tol_x {
                 next.x = u_ivl.clamp_value(next.x);
-                changed = true;
+                edit.changed = true;
             }
             if knot.y < v0 + uv_tol_y || knot.y > v1 - uv_tol_y {
                 next.y = v_ivl.clamp_value(next.y);
-                changed = true;
+                edit.changed = true;
             }
+            edit.required |= *next != original;
         } else if ii == num_spans {
             // make sure its neighbour is in/on the boundary so the end -1stDeriv
             // does not go out of the domain
             let prev = ctrl_poly.get_mut(this_pt - 1).ok_or_else(bad)?;
+            let original = *prev;
             if knot.x < u0 + uv_tol_x || knot.x > u1 - uv_tol_x {
                 prev.x = u_ivl.clamp_value(prev.x);
-                changed = true;
+                edit.changed = true;
             }
             if knot.y < v0 + uv_tol_y || knot.y > v1 - uv_tol_y {
                 prev.y = v_ivl.clamp_value(prev.y);
-                changed = true;
+                edit.changed = true;
             }
+            edit.required |= *prev != original;
         }
     }
 
@@ -1236,7 +1250,7 @@ pub(super) fn propose_boundary_curves(
             uv_domain,
             (uv_tol_x, uv_tol_y),
         )
-        .then_some(changed),
+        .then_some(edit),
     )
 }
 
