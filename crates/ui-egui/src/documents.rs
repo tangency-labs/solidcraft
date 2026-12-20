@@ -2271,6 +2271,11 @@ fn view_command_local(app: &mut SolveApp, command: &str, mut v: Value) -> Result
             None
         }
         "tab.view.beside" => {
+            // A view that is in no window is missing, whatever else is asked of it. One in another
+            // window is not missing: it is refused below as it always was, for this strip's layout.
+            if v.get("id").and_then(Value::as_u64).is_some_and(|id| app.docs.views.get(id).is_none() && app.docs.views.window_of(id).is_none()) {
+                return Err("no_such_view".into());
+            }
             let id = if let Some(placement) = v.get("placement") {
                 let placement = serde_json::from_value::<solidcraft_engine::schema::tab_views::TabViewPlacement>(placement.clone())
                     .map_err(|error| error.to_string())?;
@@ -2286,9 +2291,6 @@ fn view_command_local(app: &mut SolveApp, command: &str, mut v: Value) -> Result
                     _ => solidcraft_views::Edge::Right,
                 };
                 let asked = v.get("id").and_then(Value::as_u64);
-                if asked.is_some_and(|id| app.docs.views.get(id).is_none()) {
-                    return Err("no_such_view".into());
-                }
                 view_beside(app, asked, edge).ok_or_else(|| tr!(app, "sheet_views.cannot_tile").to_owned())?
             };
             v["shown"] = json!(app.docs.views.tiles().map_or(1, solidcraft_views::Tiles::len));
@@ -5669,6 +5671,7 @@ mod tests {
         let before = shown(&mut app);
         let refused = [
             app.run("tab.view.beside", json!({"id":999})).unwrap_err(),
+            app.run("tab.view.beside", json!({"id":999,"placement":{"kind":"empty","index":0}})).unwrap_err(),
             app.run("tab.window.rename", json!({"window":0,"name":"Main"})).unwrap_err(),
             app.run("tab.window.options", json!({"window":0})).unwrap_err(),
             app.run("tab.window.set_options", json!({"window":0,"keep_on_top":true})).unwrap_err(),
@@ -5678,6 +5681,7 @@ mod tests {
         assert_eq!(
             refused,
             [
+                "no_such_view",
                 "no_such_view",
                 "cannot_rename_main_window",
                 "main_window_has_no_options",
@@ -5692,6 +5696,9 @@ mod tests {
         let window = app.run("tab.view.move_to_window", json!({"view":extra})).unwrap()["window"].clone();
         assert_eq!(app.run("tab.window.rename", json!({"window":window,"name":"Main"})).unwrap()["name"], "Main", "a pop-out takes the name");
         assert_eq!(app.run("tab.window.options", json!({"window":window})).unwrap()["window"], window);
+        // A view that is in a pop-out exists: asking to show it beside is not "no such view".
+        let beside = app.run("tab.view.beside", json!({"id":extra}));
+        assert!(beside.as_ref().err().is_none_or(|e| e != "no_such_view"), "{beside:?}");
     }
 
     #[cfg(not(target_arch = "wasm32"))]
