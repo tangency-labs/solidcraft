@@ -144,10 +144,10 @@ fn required(schema: &mut Schema) {
     require(schema, "from");
     require(schema, "distance");
     // The tolerance is more than 0, as the handler checks (the distance's schema says so itself).
-    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut) {
-        if let Some(p) = props.get_mut("tolerance").and_then(Value::as_object_mut) {
-            p.insert("exclusiveMinimum".into(), Value::from(0.0));
-        }
+    if let Some(props) = schema.get_mut("properties").and_then(Value::as_object_mut)
+        && let Some(p) = props.get_mut("tolerance").and_then(Value::as_object_mut)
+    {
+        p.insert("exclusiveMinimum".into(), Value::from(0.0));
     }
 }
 

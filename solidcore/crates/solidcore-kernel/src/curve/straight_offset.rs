@@ -107,10 +107,11 @@ fn partials(k: &Kernel, surface: &Surface, uv: Point2) -> Result<(Point3, Vec3, 
 }
 
 /// The faces a station's point may lie on: each a surface and its parameter box, which faces
-/// each is joined to (indices into `faces`), and whether a point lies on a face within its trims.
+/// each is joined to (indices into `surfaces`), and whether a point lies on a face within its
+/// trims.
 pub(crate) struct Faces<'a> {
     k: &'a Kernel,
-    faces: &'a [(&'a Surface, Extent2d)],
+    surfaces: &'a [(&'a Surface, Extent2d)],
     joined: &'a [Vec<usize>],
     on_face: &'a dyn Fn(usize, Point3) -> bool,
     /// Each face's periods along u and v over its box (0: not periodic), read once.
@@ -146,7 +147,7 @@ impl<'a> Faces<'a> {
         }
         Ok(Faces {
             k,
-            faces,
+            surfaces: faces,
             joined,
             on_face,
             periods,
@@ -157,7 +158,7 @@ impl<'a> Faces<'a> {
 impl Faces<'_> {
     /// `uv` in face `i`'s box, wrapped across a periodic seam; `None` outside it.
     fn inside(&self, i: usize, uv: Point2) -> Option<Point2> {
-        let (&(_, domain), &(pu, pv)) = (self.faces.get(i)?, self.periods.get(i)?);
+        let (&(_, domain), &(pu, pv)) = (self.surfaces.get(i)?, self.periods.get(i)?);
         // into one period from the box's start first: the box check keeps a value a hair past
         // the seam as it is, where the surface reads as the seam itself and Newton stalls
         let wrap = |x: f64, lo: f64, period: f64| {
@@ -175,7 +176,7 @@ impl Faces<'_> {
     /// The foot on face `i` of `p` when its surface holds `p` within `near` and its trims hold
     /// the foot.
     fn foot(&self, i: usize, p: Point3, near: f64) -> Result<Option<Point2>> {
-        let Some(&(surface, domain)) = self.faces.get(i) else {
+        let Some(&(surface, domain)) = self.surfaces.get(i) else {
             return Ok(None);
         };
         let f = surface.drop_point::<NoObject>(self.k, p, &domain, &DropPointOptions::default())?;
@@ -191,7 +192,7 @@ impl Faces<'_> {
     /// trims onto a face that shares its surface, so the face it ends on is looked for.
     fn holding(&self, i: usize, p: Point3, near: f64) -> Result<Option<(usize, Point2)>> {
         let joined = self.joined.get(i).into_iter().flatten().copied();
-        let rest = (0..self.faces.len()).filter(|&g| g != i);
+        let rest = (0..self.surfaces.len()).filter(|&g| g != i);
         for g in std::iter::once(i).chain(joined).chain(rest) {
             if let Some(uv) = self.foot(g, p, near)? {
                 return Ok(Some((g, uv)));
@@ -323,7 +324,7 @@ fn polish(
     let near = 10.0 * settle;
     let (mut face, mut uv) = faces.holding(face, start, near)?.ok_or_else(leaves)?;
     for _ in 0..MAX_POLISH {
-        let &(surface, _) = faces.faces.get(face).ok_or_else(leaves)?;
+        let &(surface, _) = faces.surfaces.get(face).ok_or_else(leaves)?;
         let (s, su, sv) = partials(k, surface, uv)?;
         let r = s - p;
         let f1 = r.dot(r) - distance * distance;
@@ -367,7 +368,7 @@ fn polish(
             (face, uv) = (g, w);
         }
         if len * cut <= settle {
-            let &(surface, _) = faces.faces.get(face).ok_or_else(leaves)?;
+            let &(surface, _) = faces.surfaces.get(face).ok_or_else(leaves)?;
             let (q, _, _) = partials(k, surface, uv)?;
             if !(faces.on_face)(face, q) {
                 return Err(leaves());
