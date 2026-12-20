@@ -416,18 +416,32 @@ impl JointForm {
         }
     }
 
-    fn select_kind(&mut self, kind: usize) {
+    fn select_kind(&mut self, kind: usize, doc: &solidcraft_engine::doc::Document) {
         if self.kind == kind {
             return;
         }
         (self.search, self.found_note, self.searched) = (None, None, None);
         self.found.clear();
+        let (old, old_index) = (self.joint_kind(), self.kind);
         let draft = JointValueDraft { limits: std::mem::take(&mut self.limits), dynamics: std::mem::take(&mut self.dynamics) };
-        self.value_drafts.insert(self.kind, draft);
         let saved = self.value_drafts.remove(&kind).unwrap_or_default();
         self.limits = saved.limits;
         self.dynamics = saved.dynamics;
         self.kind = kind;
+        self.fit_limits(doc);
+        // A value both types have under the same name (a Revolute's and a Cylindrical's angle, a
+        // Slider's and a Cylindrical's distance) means the same thing in both: the limits and
+        // dynamics typed for it stay (owner, 2026-12-17). An angle never becomes a length.
+        for (i, name) in self.joint_kind().dofs().iter().enumerate() {
+            let Some(from) = old.dofs().iter().position(|n| n == name) else { continue };
+            if let Some(row) = draft.limits.get(from).filter(|row| row.0) {
+                self.limits[i] = row.clone();
+            }
+            if let Some(row) = draft.dynamics.get(from).filter(|row| row.iter().any(|v| !v.trim().is_empty())) {
+                self.dynamics[i] = row.clone();
+            }
+        }
+        self.value_drafts.insert(old_index, draft);
     }
 
     pub(crate) fn length_fields(&mut self) -> Vec<&mut String> {
@@ -2160,7 +2174,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             let mut selected = f.kind;
             host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS)]);
             kind_icons(host, &mut selected);
-            f.select_kind(selected);
+            f.select_kind(selected, &app.session.doc);
             let hint = default_joint_name(&app.session.doc, f.joint_kind());
             enter |= host.show([Field::text("name", "Name", &mut f.name, &hint)]);
             f.fit_limits(&app.session.doc);
@@ -5191,21 +5205,30 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     let mut joints: Vec<(u64, String, JointKind, bool, Option<Constraint>)> =
         app.session.doc.assembly.joints.iter().map(|j| (j.id, j.name.clone(), j.kind, j.suppressed, j.constraint)).collect();
+    let mut origins: Vec<String> = app.session.doc.assembly.origins.iter().map(|o| o.name.clone()).collect();
     app.tree.picked_joints.retain(|p| joints.iter().any(|j| j.0 == *p));
     // A search keeps the joints that match (the folder's eye stays the folder's own), from every
     // level: the subassemblies' Joints rows aren't drawn while searching.
     let searching = app.tree.search.on();
     if let Some(hits) = app.tree.search.hits() {
         joints.retain(|j| hits.joint(j.0));
+        origins.retain(|name| hits.joint_origin(name));
     }
-    if joints.is_empty() {
+    if joints.is_empty() && origins.is_empty() {
         return None;
     }
-    // Otherwise it lists the design's own joints; a subassembly lists the joints inside it. The
-    // row stays while any joint has a glyph, for its eye, which hides them all.
+    // Otherwise it lists the joints of the assembly being edited: the design's own, or while a
+    // subassembly is edited in place, that subassembly's. Each subassembly lists its own joints
+    // in its own row. The row stays while any joint has a glyph, for its eye, which hides them all.
     if !searching {
         let doc = app.session.doc.clone();
-        joints.retain(|j| design_owns_joint(&doc, j.0));
+        match edited_assembly(&app.session) {
+            Some((path, component)) => {
+                let owned: HashSet<u64> = owned_joints(&doc, &path, component).into_iter().map(|j| j.id).collect();
+                joints.retain(|j| owned.contains(&j.0));
+            }
+            None => joints.retain(|j| design_owns_joint(&doc, j.0)),
+        }
     }
     // Drawn like every other browser node (its fold, eye and rows publish `fold:Joints`,
     // `eye:Joints`, `row:<name>`). The folder's eye is its own: hiding it hides every joint's
@@ -5244,6 +5267,8 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     let mut dialog: Option<Dialog> = None;
     let mut hovered = None;
     let hidden = joint_eye_note(folder_shown);
+    // A match on an origin alone does not bring unrelated motion links into the search.
+    let links = if searching && joints.is_empty() { Vec::new() } else { link_rows(&app.session) };
     for (id, name, kind, suppressed, constraint) in joints {
         let visible = app.session.joint_visible(id);
         let selected = app.tree.picked_joints.contains(&id);
@@ -5251,6 +5276,8 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let emphasis = app.tree.search.hits().and_then(|h| h.span(&name));
         let (icon, tip) = joint_look(kind, constraint);
         let status_tip = joint_status_tip(app, id, &name, &tip, "");
+        // The two placements it joins, as the placements' own folders name them.
+        let joined = joined_names(&app.session.doc, id);
         let r = node_row(
             rows,
             Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
@@ -5259,6 +5286,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
                 eye: Some(visible),
                 icon,
                 label: &name,
+                secondary: &joined,
                 name: true,
                 rename: true,
                 selected,
@@ -5302,9 +5330,9 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             crate::context_menu::open_for(app, at, crate::context_menu::Target::Joint { id });
         }
     }
+    crate::browser::joint_origin_rows(app, rows, depth + 1, origins, hidden.as_deref());
     // Then a row per motion link (Motion Link, Gear, Rack and Pinion, Screw and Cam): the links
     // were only ever in `joint.list`, so they could not be seen, changed or deleted here (#6825).
-    let links = link_rows(&app.session);
     let n = app.session.doc.assembly.links.len();
     app.tree.picked_links.retain(|i| *i < n);
     for (index, label, icon, tip) in links {
@@ -5666,6 +5694,21 @@ pub(crate) fn owned_joints(doc: &std::sync::Arc<solidcraft_engine::doc::Document
     .unwrap_or_default()
 }
 
+/// The subassembly being edited in place, as its placement path and component: the active
+/// component when it places parts of its own, else the nearest assembly above it (a part edited
+/// in place inside a subassembly is in that subassembly). `None` when that is the design itself.
+pub(crate) fn edited_assembly(s: &Session) -> Option<(Vec<u64>, u64)> {
+    let doc = &s.doc;
+    if s.active_component == 0 {
+        return None;
+    }
+    let path = s.active_occurrence_path.clone().unwrap_or_else(|| doc.first_path(s.active_component));
+    (1..=path.len()).rev().find_map(|depth| {
+        let component = doc.occurrences.iter().find(|o| o.id == path[depth - 1])?.component;
+        doc.occurrences.iter().any(|o| o.parent == component).then(|| (path[..depth].to_vec(), component))
+    })
+}
+
 /// Whether joint `id` belongs to the design itself rather than to a subassembly inside it
 /// (one of its sides is a placement of the design's own, or a part reached through one).
 pub(crate) fn design_owns_joint(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, id: u64) -> bool {
@@ -5704,6 +5747,14 @@ struct JointIndex {
     design: std::collections::HashSet<u64>,
     /// The name of each subassembly placement that owns a joint, for its "Joints in …" folders.
     owner_names: std::collections::HashMap<u64, String>,
+    /// Per joint: the two placements it joins, one level below its owner ("Base:1 – Arm:1"),
+    /// shown beside it in its owner's Joints row.
+    joined: std::collections::HashMap<u64, String>,
+}
+
+/// The two placements joint `id` joins in the assembly that owns it ("Base:1 – Arm:1").
+pub(crate) fn joined_names(doc: &std::sync::Arc<solidcraft_engine::doc::Document>, id: u64) -> String {
+    with_joint_index(doc, |index| index.joined.get(&id).cloned()).unwrap_or_default()
 }
 
 /// The name of the subassembly placed at `owner`, which owns some of the design's joints.
@@ -5727,7 +5778,12 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
     let mut index = JointIndex::default();
     let mut attach: HashMap<u64, Vec<PlacementJoint>> = HashMap::new();
     for (order, j) in doc.assembly.joints.iter().enumerate() {
-        let owner = j.owner(doc);
+        // A joint attaches, on each side, the placement one level below the assembly that owns
+        // it: a part or subassembly placed in that assembly. A part deeper down lists only the
+        // joints of the assembly it is placed in, never those of an assembly further up. A side
+        // on the owner's own bodies attaches nothing, and is named after the owner's placement.
+        let (owned_at, at_a, at_b) = j.attaches(doc);
+        let owner = owned_at.last().copied().unwrap_or(0);
         if owner != 0 && !index.owner_names.contains_key(&owner) {
             let name = component_of.get(&owner).and_then(|c| component_names.get(c)).map(|n| (*n).to_string()).unwrap_or_default();
             index.owner_names.insert(owner, name);
@@ -5741,19 +5797,23 @@ fn placement_joint_index(doc: &solidcraft_engine::doc::Document) -> JointIndex {
             other: other.to_string(),
             owner,
         };
+        let (name_a, name_b) = (name_of(at_a.unwrap_or(j.a.occurrence)), name_of(at_b.unwrap_or(j.b.occurrence)));
+        // The assembly's own rows name both placements the joint joins, as a placement's folder
+        // names the one it joins that placement to.
+        let joined = [name_a.as_str(), name_b.as_str()].into_iter().filter(|n| !n.is_empty()).collect::<Vec<_>>().join(" – ");
         if owner == 0 {
             index.design.insert(j.id);
         } else if linked.contains(&j.id) {
-            index.owned_by_occurrence.entry(owner).or_default().push((order, joint("")));
+            index.owned_by_occurrence.entry(owner).or_default().push((order, joint(&joined)));
         } else if let Some(component) = component_of.get(&owner) {
-            index.owned_by_component.entry(*component).or_default().push((order, joint("")));
+            index.owned_by_component.entry(*component).or_default().push((order, joint(&joined)));
         }
-        // The folders of the joints that attach a placement leave out those it owns itself.
-        if j.a.occurrence != owner {
-            attach.entry(j.a.occurrence).or_default().push(joint(&name_of(j.b.occurrence)));
+        index.joined.insert(j.id, joined);
+        if let Some(at) = at_a {
+            attach.entry(at).or_default().push(joint(&name_b));
         }
-        if j.b.occurrence != j.a.occurrence && j.b.occurrence != owner {
-            attach.entry(j.b.occurrence).or_default().push(joint(&name_of(j.a.occurrence)));
+        if let Some(at) = at_b.filter(|b| Some(*b) != at_a) {
+            attach.entry(at).or_default().push(joint(&name_a));
         }
     }
     index.attach = attach.into_iter().map(|(o, list)| (o, list.into())).collect();
@@ -5771,18 +5831,7 @@ mod pick_tests;
 /// Is a named joint origin's triad drawn: its occurrence shown (with its parents), and the
 /// Joints folder shown in the design and on that placement. Hidden hardware keeps no triad.
 pub fn origin_drawn(s: &Session, name: &str) -> bool {
-    let Some(o) = s.doc.assembly.origins.iter().find(|o| o.name == name) else { return false };
-    if s.folder_hidden("c0/joints") {
-        return false;
-    }
-    if o.origin.occurrence == 0 {
-        return true;
-    }
-    let Some(occ) = s.doc.occurrences.iter().find(|x| x.id == o.origin.occurrence) else { return false };
-    // The origin's own placement, not its component's first one (copies hide separately).
-    let mut path = s.doc.first_path(occ.parent);
-    path.push(occ.id);
-    s.occurrence_visible(&path) && !s.folder_hidden(&format!("{}/joints", Session::folder_scope(&path)))
+    s.joint_origin_drawn(name)
 }
 
 /// Named joint origins in the viewport: a small triad where each sits.
@@ -5800,7 +5849,9 @@ pub fn origins(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                 painter.line_segment([c, tip], Stroke::new(2.0, col));
             }
         }
-        painter.circle(c, 4.5, t.panel, Stroke::new(1.5, t.text));
+        let picked = app.session.selection.iter().any(|s| matches!(s, Sel::JointOrigin { name: n } if *n == name));
+        let rim = if picked { Stroke::new(2.5, t.sel_edge) } else { Stroke::new(1.5, t.text) };
+        painter.circle(c, 4.5, t.panel, rim);
     }
 }
 
@@ -5825,9 +5876,25 @@ pub fn drawn_joints(app: &SolveApp) -> Vec<(u64, bool)> {
         .collect()
 }
 
+struct ProvisionalOccurrenceSizes {
+    rev: u64,
+    world: std::sync::Weak<solidcraft_engine::doc::ModelState>,
+    cold_indices: Vec<usize>,
+    sizes: std::collections::HashMap<u64, f64>,
+}
+
 thread_local! {
     /// The size (box diagonal) of each occurrence's bodies, for the design revision it was found in.
     static OCCURRENCE_SIZES: std::cell::RefCell<Option<(u64, std::collections::HashMap<u64, f64>)>> = const { std::cell::RefCell::new(None) };
+    /// Provisional outline-backed occurrence sizes for a revision that still has cold bodies,
+    /// reused across frames at the same revision as long as none of those cold bodies became meshed.
+    static PROVISIONAL_OCCURRENCE_SIZES: std::cell::RefCell<Option<ProvisionalOccurrenceSizes>> = const { std::cell::RefCell::new(None) };
+    #[cfg(test)]
+    static OCCURRENCE_SIZES_COMPUTES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn body_is_meshed(b: &solidcraft_engine::doc::ModelBody) -> bool {
+    b.mesh_bounds_made() || b.mesh_in_place_made() || b.cached_mesh().is_some()
 }
 
 /// The size (box diagonal, mm) of each occurrence's bodies, including those of the occurrences
@@ -5838,23 +5905,55 @@ fn occurrence_sizes(s: &Session) -> std::collections::HashMap<u64, f64> {
     if let Some(v) = OCCURRENCE_SIZES.with(|o| o.borrow().as_ref().filter(|(k, _)| *k == rev).map(|(_, v)| v.clone())) {
         return v;
     }
-    let model = s.model.state();
     let Ok(world) = s.world_state() else { return std::collections::HashMap::new() };
-    let bodies = crate::preview::by_name(&world);
+    if let Some(v) = PROVISIONAL_OCCURRENCE_SIZES.with(|p| {
+        let borrow = p.borrow();
+        let cached = borrow.as_ref()?;
+        let same_world = cached.world.upgrade().is_some_and(|w| std::sync::Arc::ptr_eq(&w, &world));
+        if cached.rev == rev && same_world && cached.cold_indices.iter().all(|&idx| world.bodies.get(idx).is_some_and(|b| !body_is_meshed(b))) {
+            Some(cached.sizes.clone())
+        } else {
+            None
+        }
+    }) {
+        return v;
+    }
+    #[cfg(test)]
+    OCCURRENCE_SIZES_COMPUTES.with(|c| c.set(c.get() + 1));
+    let model = s.model.state();
+    let bodies: std::collections::HashMap<&str, (usize, &solidcraft_engine::doc::ModelBody)> =
+        world.bodies.iter().enumerate().rev().map(|(i, b)| (b.name.as_str(), (i, b))).collect();
     let mut boxes: std::collections::HashMap<u64, Aabb3> = std::collections::HashMap::new();
+    let mut cold_indices: Vec<usize> = Vec::new();
     for (name, _, path, _) in s.doc.body_frames(&model) {
-        let Some(b) = bodies.get(name.as_str()) else { continue };
+        let Some(&(idx, b)) = bodies.get(name.as_str()) else { continue };
         // The box the body keeps: a placed copy's mesh is its part's every triangle moved, and
-        // this runs while a frame is drawn, after each click.
-        let bb = b.mesh_bounds();
+        // this runs while a frame is drawn, after each click. Never trigger cold tessellation on
+        // the window thread: fall back to outline bounds until the body is meshed, and keep a
+        // provisional cache keyed by revision + cold body indices until any of them meshes.
+        let bb = if body_is_meshed(b) {
+            b.mesh_bounds()
+        } else {
+            cold_indices.push(idx);
+            b.outline_bounds()
+        };
         let owners: Vec<u64> = if path.is_empty() { vec![0] } else { path.clone() };
         for o in owners {
             let e = boxes.entry(o).or_default();
             *e = e.union(&bb);
         }
     }
+    cold_indices.sort_unstable();
+    cold_indices.dedup();
     let v: std::collections::HashMap<u64, f64> = boxes.into_iter().filter(|(_, b)| !b.is_empty()).map(|(o, b)| (o, b.diagonal())).collect();
-    OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = Some((rev, v.clone())));
+    if cold_indices.is_empty() {
+        OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = Some((rev, v.clone())));
+        PROVISIONAL_OCCURRENCE_SIZES.with(|p| *p.borrow_mut() = None);
+    } else {
+        PROVISIONAL_OCCURRENCE_SIZES.with(|p| {
+            *p.borrow_mut() = Some(ProvisionalOccurrenceSizes { rev, world: std::sync::Arc::downgrade(&world), cold_indices, sizes: v.clone() });
+        });
+    }
     v
 }
 
@@ -5884,16 +5983,73 @@ pub(crate) struct JointGlyph {
 /// ones. Each is sized to the view and to the parts it joins; one whose centre falls inside a
 /// glyph planned before it is faded, unless it is picked. A badge style
 /// (`joint_symbols`) reaches as far as its badge, the same wherever the joint sits.
+///
+/// The pick, the paint and the quiet-motion check each ask for the plan in one frame, with the
+/// same projection and joints (#31636): the last plan is kept with what it was made from, and
+/// handed out again while all of that is unchanged.
 pub(crate) fn joint_glyph_plan(app: &SolveApp, proj: &Proj) -> Vec<JointGlyph> {
     // Sizing joint markers needs the bounds of every occurrence. Wait until
-    // the editable design lands so this draw never tessellates pending parts.
-    if crate::file_load::browser_preview(app) {
+    // the editable design lands and background open meshing finishes so this
+    // draw never tessellates pending parts on the window thread.
+    if crate::file_load::browser_preview(app) || crate::open_meshing::framing(app) {
         return Vec::new();
     }
     let drawn = drawn_joints(app);
     if drawn.is_empty() {
         return Vec::new();
     }
+    let s = &app.session;
+    let key = GlyphPlanKey {
+        revision: s.revision,
+        design: std::sync::Arc::as_ptr(&s.doc),
+        model: std::sync::Arc::as_ptr(&s.model.state()),
+        pending: s.pending_moves.clone(),
+        drag: s.drag_moves().clone(),
+        vp: proj.vp,
+        rect: proj.rect,
+        half_height: app.cam.half_height(),
+        badge: crate::joint_symbols::badge_reach(app.preferences.joint_symbols),
+        drawn,
+    };
+    if let Some(plan) = GLYPH_PLAN.with_borrow(|kept| kept.as_ref().filter(|(k, _)| *k == key).map(|(_, plan)| plan.clone())) {
+        return plan;
+    }
+    #[cfg(test)]
+    GLYPH_PLANS_MADE.with(|n| n.set(n.get() + 1));
+    let plan = plan_joint_glyphs(app, proj, key.drawn.clone());
+    GLYPH_PLAN.set(Some((key, plan.clone())));
+    plan
+}
+
+/// What a joint glyph plan is made from ([`joint_glyph_plan`]): the design and its revision, the
+/// moves shown, the projection, the view's height, the mark style and the joints drawn.
+#[derive(PartialEq)]
+struct GlyphPlanKey {
+    revision: u64,
+    design: *const solidcraft_engine::doc::Document,
+    model: *const solidcraft_engine::doc::ModelState,
+    pending: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
+    drag: std::collections::BTreeMap<u64, solidcraft_engine::doc::Mat>,
+    vp: solidcraft_viewport::Mat4,
+    rect: egui::Rect,
+    half_height: f64,
+    badge: Option<f32>,
+    drawn: Vec<(u64, bool)>,
+}
+
+thread_local! {
+    /// The last joint glyph plan, with what it was made from.
+    static GLYPH_PLAN: std::cell::RefCell<Option<(GlyphPlanKey, Vec<JointGlyph>)>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many joint glyph plans were made, not handed out again.
+    pub(crate) static GLYPH_PLANS_MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// [`joint_glyph_plan`] made afresh, for the joints `drawn`.
+fn plan_joint_glyphs(app: &SolveApp, proj: &Proj, drawn: Vec<(u64, bool)>) -> Vec<JointGlyph> {
     let frames = joint_frames_world(&app.session);
     let sizes = occurrence_sizes(&app.session);
     let view_len = app.cam.half_height() * 2.0 * GLYPH_VIEW_SHARE;
@@ -6182,3 +6338,46 @@ mod joint_glyph_tests;
 #[cfg(test)]
 #[path = "joint_browser_tests.rs"]
 mod joint_browser_tests;
+
+#[cfg(test)]
+mod provisional_occurrence_tests {
+    use super::*;
+
+    #[test]
+    fn provisional_occurrence_sizes_cached_without_recompute_until_cold_body_meshes() {
+        OCCURRENCE_SIZES.with(|o| *o.borrow_mut() = None);
+        PROVISIONAL_OCCURRENCE_SIZES.with(|p| *p.borrow_mut() = None);
+        let mut s = solidcraft_engine_app::session();
+        s.execute("component.create", &serde_json::json!({"name": "Masked", "grounded": true})).unwrap();
+        s.execute("solid.box", &serde_json::json!({"length": 12.0, "width": 8.0, "height": 6.0})).unwrap();
+        s.execute("component.activate", &serde_json::json!({"component": "root"})).unwrap();
+        s.execute("component.create", &serde_json::json!({"name": "Visible"})).unwrap();
+        s.execute("solid.cylinder", &serde_json::json!({"base": [40.0, 0.0, 0.0], "radius": 5.0, "height": 10.0})).unwrap();
+        s.execute("component.activate", &serde_json::json!({"component": "root"})).unwrap();
+        let doc = (*s.doc).clone();
+        let saved = s.model.saved(&s.doc).unwrap();
+        let cold = Session::opened(doc, Some(&saved));
+        let world = cold.world_state().unwrap();
+        assert_eq!(world.bodies.len(), 2);
+        let _ = world.bodies[1].mesh_bounds();
+        assert!(!body_is_meshed(&world.bodies[0]), "masked body must remain cold");
+
+        OCCURRENCE_SIZES_COMPUTES.with(|c| c.set(0));
+        let first = occurrence_sizes(&cold);
+        for _ in 0..9 {
+            let next = occurrence_sizes(&cold);
+            assert_eq!(next, first);
+        }
+        assert_eq!(OCCURRENCE_SIZES_COMPUTES.with(|c| c.get()), 1, "provisional cache must avoid recomputes while cold body stays unmeshed");
+        assert!(!body_is_meshed(&world.bodies[0]), "occurrence_sizes must never mesh cold bodies");
+
+        // Warming the lone cold body invalidates the provisional entry and promotes to exact OCCURRENCE_SIZES.
+        let _ = world.bodies[0].mesh_bounds();
+        let exact = occurrence_sizes(&cold);
+        assert_eq!(OCCURRENCE_SIZES_COMPUTES.with(|c| c.get()), 2);
+        assert!(OCCURRENCE_SIZES.with(|o| o.borrow().as_ref().is_some_and(|(r, _)| *r == cold.revision)));
+        let exact_cached = occurrence_sizes(&cold);
+        assert_eq!(exact, exact_cached);
+        assert_eq!(OCCURRENCE_SIZES_COMPUTES.with(|c| c.get()), 2);
+    }
+}
