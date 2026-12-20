@@ -4711,8 +4711,8 @@ const LABEL_REFIT_ULPS: f64 = 1024.0;
 /// (4.99999999998545 for a round of 5 at 2.2e5), and a blend meeting that cylinder in a ball of
 /// the label's radius saw its rail as a tiny arc, or past the axis, and refused it.
 ///
-/// The label is that cylinder where its radius, its origin's distance from the found axis and
-/// its axis's tilt over the form's reach from the found origin are each within
+/// The label is that cylinder where its radius, the found origin's distance from the label's
+/// axis and that axis's tilt over the form's reach from the found origin are each within
 /// [`LABEL_REFIT_ULPS`] `u` times the form's largest coordinate (at least 1). `None` where it is
 /// not, where the radii are already equal, where `found` is not a cylinder, and where the
 /// cylinder made is not `found` in all but its radius.
@@ -4743,8 +4743,15 @@ pub fn found_cylinder_with_label_radius(
     let at = &c.rev.position;
     let (origin, axis) = (at.origin(), at.z_axis());
     let reach = points().fold(0.0_f64, |m, p| m.max((*p - origin).length()));
-    let off_axis = (label_placement.origin() - origin).cross(axis).length();
-    let tilt = label_placement.z_axis().cross(axis).length() * reach;
+    // The found origin's distance from the label's own axis, not the label origin's from the
+    // found axis: a label origin far along a slightly tilted axis lies on the found axis while
+    // its axis passes the form far off. A label moved along an unchanged axis is still that
+    // cylinder.
+    let label_axis = label_placement.z_axis();
+    let off_axis = (origin - label_placement.origin())
+        .cross(label_axis)
+        .length();
+    let tilt = label_axis.cross(axis).length() * reach;
     if !((label_radius - c.base_radius).abs() <= tol && off_axis <= tol && tilt <= tol) {
         return Ok(None);
     }

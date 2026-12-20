@@ -1099,12 +1099,24 @@ fn a_rounds_cylinders_far_from_the_origin_read_back_with_their_written_radius() 
         assert_eq!(read_cyl, written_cyl, "at {o:?}: a round's cylinder came back with another radius");
         assert!(read_cyl.iter().all(|(_, r)| r.to_bits() == 5.0_f64.to_bits()), "at {o:?}: {read_cyl:?}");
         // a written radius, or axis, off the form: the radius found in the form, not the label's
-        for (what, change) in [("radius 5.001", 0), ("axis moved 0.01", 1)] {
+        // the third: a label origin 1e8 along the axis with the axis tilted 1e-9, so the label's
+        // origin is on the found axis within rounding while its axis passes the form 0.1 away
+        for (what, change) in [("radius 5.001", 0), ("axis moved 0.01", 1), ("origin far along a tilted axis", 2)] {
             let mut rec = written.clone();
             for (face, _) in &written_cyl {
                 match (&mut rec.faces[*face].surface, change) {
                     (b::Surface::Cylinder { radius, .. }, 0) => *radius = 5.001,
-                    (b::Surface::Cylinder { frame, .. }, _) => frame.origin[0] += 0.01,
+                    (b::Surface::Cylinder { frame, .. }, 1) => frame.origin[0] += 0.01,
+                    (b::Surface::Cylinder { frame, .. }, _) => {
+                        let (x, y) = (frame.x_axis, frame.y_axis);
+                        let z = [x[1] * y[2] - x[2] * y[1], x[2] * y[0] - x[0] * y[2], x[0] * y[1] - x[1] * y[0]];
+                        for (o, z) in frame.origin.iter_mut().zip(z) {
+                            *o += 1e8 * z;
+                        }
+                        for (x, z) in frame.x_axis.iter_mut().zip(z) {
+                            *x -= 1e-9 * z;
+                        }
+                    }
                     _ => panic!("{what}: face {face} is not a cylinder"),
                 }
             }
