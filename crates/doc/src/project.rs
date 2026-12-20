@@ -250,6 +250,23 @@ pub struct Resolved {
     pub edge_names: Vec<String>,
 }
 
+impl Default for Resolved {
+    fn default() -> Self {
+        Self {
+            section_mesh_faces: 0,
+            geom: Vec::new(),
+            wires: Vec::new(),
+            exact: Vec::new(),
+            source: LinkSource::Body { body: String::new() },
+            moved: false,
+            face_index: None,
+            edge_index: None,
+            vertex_index: None,
+            edge_names: Vec::new(),
+        }
+    }
+}
+
 /// Resolutions of body-based references, keyed by the query, the sketch plane, and the O(1)
 /// identity of only the 1-2 referenced bodies (without tessellating or scanning unrelated
 /// bodies): re-resolving an unchanged model (every sketch edit does) is O(1).
@@ -1050,7 +1067,10 @@ fn resolve_uncached(
             match kind {
                 LinkKind::Intersect => match st.bodies.get(bi).map(|b| exact_face_section(b, plane, f)).transpose()?.flatten() {
                     Some(exact) => exact,
-                    None => section(plane, &mesh, Some(f), st.bodies.get(bi).is_some_and(shaded_flat)),
+                    None => {
+                        section_mesh_faces = usize::from(st.bodies.get(bi).is_some_and(|b| !b.body.is_mesh()));
+                        section(plane, &mesh, Some(f), st.bodies.get(bi).is_some_and(shaded_flat))
+                    }
                 },
                 _ => {
                     let target = st.bodies.get(bi).ok_or_else(|| lost("the projection body"))?;
@@ -2630,18 +2650,7 @@ fn resolve_named_edge(st: &ModelState, plane: &Plane, kind: LinkKind, body: &str
         return Err(DocError::Invalid("named edge projects to nothing on this sketch plane".into()));
     }
     let source = LinkSource::Edge { body: body.into(), at };
-    let resolved = Resolved {
-        section_mesh_faces: 0,
-        geom: merge_split_circles(geom),
-        wires,
-        exact,
-        source,
-        moved: false,
-        face_index: None,
-        edge_index: Some(index),
-        vertex_index: None,
-        edge_names: Vec::new(),
-    };
+    let resolved = Resolved { geom: merge_split_circles(geom), wires, exact, source, edge_index: Some(index), ..Default::default() };
     cache_insert(&lookup, resolved.clone());
     Ok(resolved)
 }
@@ -2653,18 +2662,7 @@ fn resolve_named_vertex(plane: &Plane, kind: LinkKind, body: &str, index: usize,
     }
     let (mut wires, mut exact) = (Vec::new(), Vec::new());
     let geom = include_point(plane, kind, at, in_space, &mut wires, &mut exact);
-    Ok(Resolved {
-        section_mesh_faces: 0,
-        geom,
-        wires,
-        exact,
-        source: LinkSource::Vertex { body: body.into(), at },
-        moved: false,
-        face_index: None,
-        edge_index: None,
-        vertex_index: Some(index),
-        edge_names: Vec::new(),
-    })
+    Ok(Resolved { geom, wires, exact, source: LinkSource::Vertex { body: body.into(), at }, vertex_index: Some(index), ..Default::default() })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2696,13 +2694,17 @@ fn resolve_named_face(
     }
     let face_index = Some(index);
     let index = u32::try_from(index).map_err(|_| DocError::Invalid("named projection face index exceeds limit".into()))?;
+    let mut section_mesh_faces = 0;
     let mut edge_names = Vec::new();
     let mut wires = Vec::new();
     let mut exact = Vec::new();
     let geom = if kind == LinkKind::Intersect {
         match exact_face_section(target, plane, index)? {
             Some(exact) => exact,
-            None => section(plane, &mesh, Some(index), shaded_flat(target)),
+            None => {
+                section_mesh_faces = usize::from(!target.body.is_mesh());
+                section(plane, &mesh, Some(index), shaded_flat(target))
+            }
         }
     } else {
         let edges: Vec<usize> = projection_face_edges(target, &mesh, index, plane)?.into_iter().filter(|e| !skip.contains(e)).collect();
@@ -2726,16 +2728,14 @@ fn resolve_named_face(
         return Err(DocError::Invalid("named face projects to nothing on this sketch plane".into()));
     }
     let resolved = Resolved {
-        section_mesh_faces: 0,
+        section_mesh_faces,
         geom,
         wires,
         exact,
         source: LinkSource::Face { body: body.into(), at },
-        moved: false,
         face_index,
-        edge_index: None,
-        vertex_index: None,
         edge_names,
+        ..Default::default()
     };
     cache_insert(&lookup, resolved.clone());
     Ok(resolved)
@@ -3680,18 +3680,7 @@ pub(crate) fn refresh_sketch_links_with(
                             .map(|w| format!("{}: {w}", source.describe_with(&|id| doc.feature_label(id)))),
                     );
                 }
-                Ok(Resolved {
-                    section_mesh_faces: 0,
-                    geom: out.geom,
-                    wires: Vec::new(),
-                    exact: Vec::new(),
-                    source: source.clone(),
-                    moved: false,
-                    face_index: None,
-                    edge_index: None,
-                    vertex_index: None,
-                    edge_names: Vec::new(),
-                })
+                Ok(Resolved { geom: out.geom, source: source.clone(), ..Default::default() })
             })
         } else if l.auto_face {
             anchor
@@ -5531,6 +5520,10 @@ fn exact_face_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Resu
 /// joined. The body is sectioned once for all the faces that need the kernel's curves. A face
 /// whose exact section fails is `None`, never an error, so a link main drew is not refused.
 fn exact_face_sections(body: &crate::ModelBody, plane: &Plane, faces: &[u32]) -> Result<Vec<Option<Vec<LinkGeom>>>> {
+    #[cfg(test)]
+    if projection_cache_tests::FAIL_EXACT_SECTION.get() {
+        return Ok(vec![None; faces.len()]);
+    }
     if body.body.is_mesh() {
         return Ok(vec![None; faces.len()]);
     }
@@ -6878,6 +6871,55 @@ mod projection_cache_tests {
     use super::*;
     use std::collections::BTreeSet;
 
+    thread_local! {
+        pub(super) static FAIL_EXACT_SECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    #[test]
+    fn single_face_section_fallback_note_reaches_link_refresh() {
+        struct Reset;
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                FAIL_EXACT_SECTION.set(false);
+            }
+        }
+        let mut doc = Document::new("single face section fallback warning");
+        doc.add_feature(box_feature(Vec3::ZERO, "10", "10", "10"), Some("Box")).unwrap();
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let state = model.state();
+        let source = LinkSource::Face { body: "Body1".into(), at: Vec3::new(0., 5., 5.) };
+        let plane = Plane { origin: Vec3::new(0., 0., 5.), ..Plane::XY };
+        let values = BTreeMap::new();
+        // Reuse the box from the cache-warning test; force section failure independently of
+        // kernel algorithms, but let the point pick, triangle cut and refresh run normally.
+        FAIL_EXACT_SECTION.set(true);
+        let _reset = Reset;
+        cache_test_hooks::without_cache(|| {
+            let resolved = resolve(&doc, &values, &state, &plane, LinkKind::Intersect, &source).unwrap();
+            assert_eq!(resolved.section_mesh_faces, 1);
+            let named = resolve_named_face(
+                &state,
+                &plane,
+                LinkKind::Intersect,
+                "Body1",
+                resolved.face_index.unwrap(),
+                Vec3::new(0., 5., 5.),
+                &BTreeSet::new(),
+                false,
+            )
+            .unwrap();
+            assert_eq!(named.section_mesh_faces, 1);
+            let mut sketch = Sketch::new();
+            sketch.add_link(LinkKind::Intersect, source.clone(), &resolved.geom).unwrap();
+            let expected = format!(
+                "projected {}: 1 faces were cut from the display mesh because their exact section could not be made",
+                source.describe_with(&|id| doc.feature_label(id))
+            );
+            assert_eq!(refresh_links(&doc, &values, &state, &plane, &mut sketch).unwrap(), vec![expected]);
+        });
+    }
+
     #[test]
     fn section_fallback_note_survives_cache_and_reaches_link_refresh() {
         let mut doc = Document::new("section fallback warning");
@@ -7401,16 +7443,10 @@ mod projection_cache_tests {
         let live_body = live_state.body("Body1").unwrap();
 
         let make_resolved = |wire_pts: usize, tag: f64| Resolved {
-            section_mesh_faces: 0,
             geom: vec![LinkGeom::Line(Vec2::ZERO, Vec2::new(tag, 0.0))],
             wires: vec![vec![Vec3::new(tag, 0.0, 0.0); wire_pts]],
-            exact: Vec::new(),
             source: LinkSource::Body { body: "Body1".into() },
-            moved: false,
-            face_index: None,
-            edge_index: None,
-            vertex_index: None,
-            edge_names: Vec::new(),
+            ..Default::default()
         };
 
         let sample = make_resolved(128, 1.0);
