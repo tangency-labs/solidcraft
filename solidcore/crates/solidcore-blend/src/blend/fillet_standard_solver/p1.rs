@@ -3442,11 +3442,11 @@ fn section_placement(
     Ok((placement, angle, z_vec))
 }
 
-/// Moving an end pole invalidates the circle's sagitta. Split each
-/// rational quadratic in half in homogeneous coordinates. The new
-/// middle control is between the two adjacent half controls, so
-/// enclosing those and the ends in the convex chord tube suffices.
-fn edited_arc_fits_chord(arc: &BSplineCurve, a: Point3, b: Point3, tol: f64) -> Result<bool> {
+/// A change to an end pole or a replacement cubic invalidates the
+/// circle's sagitta. Bound the stored poles of each half span in the
+/// convex tube around the chord. The common midpoint lies between
+/// the two innermost half controls.
+fn section_fits_chord(arc: &BSplineCurve, a: Point3, b: Point3, tol: f64) -> Result<bool> {
     use crate::blend::fillet_section::interval::{box3, Ivl};
     let origin = box3::boxed([a.x, a.y, a.z]);
     let chord = box3::subtract(box3::boxed([b.x, b.y, b.z]), origin);
@@ -3462,6 +3462,19 @@ fn edited_arc_fits_chord(arc: &BSplineCurve, a: Point3, b: Point3, tol: f64) -> 
         distance.is_finite() && distance.hi <= tol
     };
     let curve = arc.nurb_ref()?;
+    if curve.degree() == 3 && !curve.is_rational() {
+        let [a, p, q, b] = curve.cpts() else {
+            return Err(defect(
+                OP_CIRC,
+                "the two-point interpolant is one polynomial cubic",
+            ));
+        };
+        let [a, p, q, b] =
+            [a, p, q, b].map(|h| box3::subtract(box3::boxed([h.x, h.y, h.z]), origin));
+        let half = |x, y| box3::scale(box3::add(x, y), Ivl::from(0.5));
+        let (u, w, v) = (half(a, p), half(p, q), half(q, b));
+        return Ok([a, u, half(u, w), half(w, v), v, b].into_iter().all(inside));
+    }
     let invalid = || {
         defect(
             OP_CIRC,
@@ -3496,9 +3509,71 @@ fn edited_arc_fits_chord(arc: &BSplineCurve, a: Point3, b: Point3, tol: f64) -> 
     Ok(true)
 }
 
-fn moved_arc_fits_chord(a: Point3, b: Point3, center: Point3, tol: f64) -> Result<bool> {
+/// Sample a section the same way for refinement and construction.
+/// On a rational rail the point-only evaluator can round differently.
+fn section_sample(values: &[Vec3]) -> Result<(Point3, Vec3)> {
+    match *values {
+        [p, d, ..] => Ok((p, d)),
+        _ => Err(defect(OP_CIRC, ONE_DERIVATIVE)),
+    }
+}
+
+fn rail_sample(rail: &BSplineCurve, t: f64) -> Result<(Point3, Vec3)> {
+    section_sample(&rail.evaluate(t, 1, true, false)?)
+}
+
+fn center_sample(k: &Kernel, center: &Curve, t: f64) -> Result<(Point3, Vec3)> {
+    section_sample(&center.evaluate(k, t, 1, true, false)?)
+}
+
+/// Use the same tangent evaluations and rounded interpolation poles
+/// for the chord bound as for the section passed to the skin.
+fn fit_section_to_rails(
+    a: &mut BSplineCurve,
+    p1: Point3,
+    p2: Point3,
+    keep_arc: bool,
+) -> Result<()> {
+    if keep_arc {
+        // move the arc endPoints to lie directly on the rail curves
+        a.edit_end_point(p1, true, None)?;
+        a.edit_end_point(p2, false, None)?;
+    } else {
+        let ivl = a.natural_interval();
+        let start_tan = tangent_at(a, ivl.min(), OP_CIRC)?;
+        let end_tan = tangent_at(a, ivl.max(), OP_CIRC)?;
+        let points = [p1, p2];
+        let mut vectors = [start_tan, end_tan];
+
+        BSplineCurve::fair_blend_curve_derivatives(&points, &mut vectors, None, false)?;
+        *a = BSplineCurve::create_interpolating_curve(
+            ParamMethod::Uniform,
+            3,
+            3,
+            &points,
+            &vectors,
+            None,
+            true,
+        )?;
+    }
+    Ok(())
+}
+
+fn mirror_plane(a: Point3, b: Point3, normal: Vec3) -> Result<Axis2Placement> {
+    let mut plane = Axis2Placement::default();
+    plane.set_canonical(a, (b - a).unitize()?, normal.unitize()?)?;
+    Ok(plane)
+}
+
+fn adjusted_section_fits(
+    a: Point3,
+    b: Point3,
+    center: Point3,
+    tol: f64,
+    mirror: bool,
+) -> Result<bool> {
     let (r, s) = (a - center, b - center);
-    let (placement, angle, _) = section_placement(center, r, s, false)?;
+    let (placement, angle, normal) = section_placement(center, r, s, false)?;
     let mut arc = BSplineCurve::create_circle_segment(
         3,
         &placement,
@@ -3507,34 +3582,16 @@ fn moved_arc_fits_chord(a: Point3, b: Point3, center: Point3, tol: f64) -> Resul
         angle * 180. / PI,
         NurbCircleParam::Quadratic,
     )?;
-    arc.edit_end_point(a, true, None)?;
-    arc.edit_end_point(b, false, None)?;
-    edited_arc_fits_chord(&arc, a, b, tol)
-}
-
-/// A section whose radii differ can be a cubic interpolant. The
-/// circular sagitta does not bound it. Use the same endpoint directions
-/// and fairing as the generator, then bound the two half Bezier hulls
-/// by the tube around the chord. The common midpoint is the average
-/// of the two innermost controls.
-fn cubic_fits_chord(a: Point3, b: Point3, r: Vec3, s: Vec3, tol: f64) -> Result<bool> {
-    // A single rational quadratic arc on [0,1] has endpoint speed
-    // 2R sin(sweep/2). Fairing can leave both derivatives unchanged.
-    let (x, y) = (r.unitize()?, s.unitize()?);
-    let speed = r.length() * (x - y).length();
-    let plane = x.cross(y).unitize()?;
-    let mut derivatives = [plane.cross(x) * speed, plane.cross(y) * speed];
-    BSplineCurve::fair_blend_curve_derivatives(&[a, b], &mut derivatives, None, false)?;
-    let chord = b - a;
-    let [da, db] = derivatives;
-    let (p, q) = (da / 3., chord - db / 3.);
-    let (u, v) = (p / 2., (q + chord) / 2.);
-    let mid = (p + q) / 2.;
-    let axis = chord.unitize()?;
-    Ok([u, (u + mid) / 2., (mid + v) / 2., v].into_iter().all(|x| {
-        let nearest = axis * x.dot(axis).clamp(0., chord.length());
-        (x - nearest).length() <= tol
-    }))
+    fit_section_to_rails(
+        &mut arc,
+        a,
+        b,
+        retains_arc((r.length() - s.length()).abs(), tol),
+    )?;
+    if mirror {
+        arc = arc.create_mirror_curve(&mirror_plane(a, b, normal)?)?;
+    }
+    section_fits_chord(&arc, a, b, tol)
 }
 
 /// At most one station per halving on each rail at either end.
@@ -3569,12 +3626,13 @@ fn refine_point_span(
     repair_passes: &mut usize,
     center_line: &Curve,
     tol: f64,
+    mirror: bool,
 ) -> Result<()> {
     let ivl = rail1.natural_interval();
     let tip = if at_start { ivl.min() } else { ivl.max() };
-    let radius = rail1
-        .evaluate_point(tip)?
-        .distance(center_line.evaluate_point(k, tip)?);
+    let radius = rail_sample(rail1, tip)?
+        .0
+        .distance(center_sample(k, center_line, tip)?.0);
     if radius <= tol {
         return Ok(());
     }
@@ -3602,7 +3660,7 @@ fn refine_point_span(
             sub(n, offset + 1, OP_CIRC)?
         };
         let t = knot(knots, near, OP_CIRC)?;
-        let (a, b) = (rail1.evaluate_point(t)?, rail2.evaluate_point(t)?);
+        let (a, b) = (rail_sample(rail1, t)?.0, rail_sample(rail2, t)?.0);
         let width = a.distance(b);
         if width < tol {
             if offset == n - 1 {
@@ -3615,7 +3673,7 @@ fn refine_point_span(
         let mut held_arc = false;
         let mut angular = radius * tangent;
         if width <= position {
-            let center = center_line.evaluate_point(k, t)?;
+            let center = center_sample(k, center_line, t)?.0;
             let (r, s) = (a - center, b - center);
             let local = radius.min(r.length()).min(s.length());
             angular = local * tangent;
@@ -3623,20 +3681,20 @@ fn refine_point_span(
                 let gap = (r.length() - s.length()).abs();
                 if retains_arc(gap, tol) {
                     held_arc = width <= positional(local)
-                        && (gap <= ANALYTIC_TOL || moved_arc_fits_chord(a, b, center, tol)?);
+                        && (gap <= ANALYTIC_TOL
+                            || adjusted_section_fits(a, b, center, tol, mirror)?);
                     if held_arc && width <= angular {
                         return Ok(());
                     }
-                } else if width <= angular && cubic_fits_chord(a, b, r, s, tol)? {
+                } else if width <= angular && adjusted_section_fits(a, b, center, tol, mirror)? {
                     return Ok(());
                 }
             }
         }
         let outer = skipped.unwrap_or(t);
         let mid = f64::midpoint(inner, outer);
-        let p = rail1.evaluate_point(mid)?;
-        let q = rail2.evaluate_point(mid)?;
-        let center = center_line.evaluate_point(k, mid)?;
+        let (p, q) = (rail_sample(rail1, mid)?.0, rail_sample(rail2, mid)?.0);
+        let center = center_sample(k, center_line, mid)?.0;
         let (r, s) = (p - center, q - center);
         // Unequal radii can converge toward the tip. Continue the
         // bisection without installing an omitted section as a knot.
@@ -4155,11 +4213,11 @@ impl CircularCrossSectionFsg {
         // skinning then refuses the second rail for missing it (by more than `MODEL_TOL`)
         // or keeps a near pole. Ends closer than the tolerance are one point to that
         // tolerance: their midpoint lies within half of it of both.
-        for end in 0..2 {
+        let mut point_ends = [false; 2];
+        for (end, point_end) in point_ends.iter_mut().enumerate() {
             let ivl = rail1.natural_interval();
             let t = if end == 0 { ivl.min() } else { ivl.max() };
-            let end1 = rail1.evaluate_point(t)?;
-            let end2 = rail2.evaluate_point(t)?;
+            let (end1, end2) = (rail_sample(rail1, t)?.0, rail_sample(rail2, t)?.0);
             let one_point = end1.distance(end2) < approx_tol_3d;
             if !one_point {
                 continue;
@@ -4178,18 +4236,30 @@ impl CircularCrossSectionFsg {
                 let (_, w) = rail.control_point(ControlPointForm::EuclideanRational, idx)?;
                 rail.set_control_point(ControlPointForm::EuclideanRational, idx, meet, w)?;
             }
-            if !ball_radius_varies && !self.approximate_arcs && !self.complement {
-                refine_point_span(
-                    k,
-                    [rail1, rail2],
-                    &mut knots,
-                    end == 0,
-                    &mut repair_passes,
-                    center_line,
-                    approx_tol_3d,
-                )?;
-            }
+            *point_end = !ball_radius_varies && !self.approximate_arcs && !self.complement;
         }
+        let refine_ends = |left: &mut BSplineCurve,
+                           right: &mut BSplineCurve,
+                           stations: &mut Vec<f64>,
+                           passes: &mut usize|
+         -> Result<()> {
+            for (end, point) in point_ends.into_iter().enumerate() {
+                if point {
+                    refine_point_span(
+                        k,
+                        [left, right],
+                        stations,
+                        end == 0,
+                        passes,
+                        center_line,
+                        approx_tol_3d,
+                        self.mirror,
+                    )?;
+                }
+            }
+            Ok(())
+        };
+        refine_ends(rail1, rail2, &mut knots, &mut repair_passes)?;
 
         // when center, rail1, and rail2 curves are parallel lines - NewSurf = RuledSurface
         // when center, rail1, and rail2 curves are arcs           - NewSurf = SurfaceOfRevolution
@@ -4255,6 +4325,9 @@ impl CircularCrossSectionFsg {
                 rail_for_skin(k, original.1, &mut repair_passes)?,
             );
             knots = work.0.knots(None)?.0;
+            // Knot repair can move the first non-point section. Check
+            // the actual working rails against the same chord limits.
+            refine_ends(&mut work.0, &mut work.1, &mut knots, &mut repair_passes)?;
             (&mut work.0, &mut work.1)
         } else {
             (&mut *original.0, &mut *original.1)
@@ -4503,18 +4576,9 @@ impl CircularCrossSectionFsg {
             // Compute the knot index
             let knot_index = if jj == 0 && ii == 1 { 0 } else { ii };
 
-            // get center, rail1, rail2 points for dT
-            let cent_pv = center_line.evaluate(k, t, 1, true, false)?;
-            // the fork's `CircleSurfaceFromCurves` (WR-685): the rails' points and tangents,
-            // and the section the circle along which the balls' envelope touches the ball,
-            // square to the centre line
-            let tangent = |pv: &[Vec3]| match *pv {
-                [p, d, ..] => Ok((p, d)),
-                _ => Err(defect(OP, ONE_DERIVATIVE)),
-            };
-            let (mut cent, cent_d) = tangent(&cent_pv)?;
-            let (p1, d1) = tangent(&rail1.evaluate(t, 1, true, false)?)?;
-            let (p2, d2) = tangent(&rail2.evaluate(t, 1, true, false)?)?;
+            let (mut cent, cent_d) = center_sample(k, center_line, t)?;
+            let (p1, d1) = rail_sample(rail1, t)?;
+            let (p2, d2) = rail_sample(rail2, t)?;
             let mut v1 = p1 - cent;
             let mut v2 = p2 - cent;
             let speed = cent_d.length();
@@ -4698,8 +4762,7 @@ impl CircularCrossSectionFsg {
                     a.edit_end_point(p2, false, None)?;
                 }
                 if self.mirror {
-                    let mut mirror = Axis2Placement::default();
-                    mirror.set_canonical(p1, (p2 - p1).unitize()?, z_vec.unitize()?)?;
+                    let mirror = mirror_plane(p1, p2, z_vec)?;
                     a = a.create_mirror_curve(&mirror)?;
                 }
                 *slot = Some(a);
@@ -4711,39 +4774,17 @@ impl CircularCrossSectionFsg {
                 let a = arc.as_mut().ok_or_else(|| defect(OP, FIRST_PASS_ARC))?;
                 // Tweak arc or create a blend curve using railPoints and current pArc tangents
                 // to interpolate the railCurve sample points
-                let ivl = a.natural_interval();
-                let start_tan = tangent_at(a, ivl.min(), OP)?;
-                let end_tan = tangent_at(a, ivl.max(), OP)?;
-                let points = [p1, p2];
-                let mut vectors = [start_tan, end_tan];
-
-                // Here either tweak the arc a little by moving the ends or
-                // create an interpolating curve.
-                if retains_arc((radius1 - radius2).abs(), approx_tol_3d) {
-                    // move the arc endPoints to lie directly on the rail curves
-                    a.edit_end_point(p1, true, None)?;
-                    a.edit_end_point(p2, false, None)?;
-                } else {
-                    // replace the circular arc with an interpolating curve
-                    BSplineCurve::fair_blend_curve_derivatives(&points, &mut vectors, None, false)?;
-                    arc = Some(BSplineCurve::create_interpolating_curve(
-                        ParamMethod::Uniform,
-                        3,
-                        3,
-                        &points,
-                        &vectors,
-                        None,
-                        true,
-                    )?);
-                }
+                fit_section_to_rails(
+                    a,
+                    p1,
+                    p2,
+                    retains_arc((radius1 - radius2).abs(), approx_tol_3d),
+                )?;
             }
 
             // When asked - mirror the cross section
             if self.mirror {
-                let mirror_x_axis = (p2 - p1).unitize()?;
-                let z_vec = z_vec.unitize()?;
-                let mut mirror = Axis2Placement::default();
-                mirror.set_canonical(p1, mirror_x_axis, z_vec)?;
+                let mirror = mirror_plane(p1, p2, z_vec)?;
                 if kkk == 1 {
                     let slot = section_mut(cross_sections, knot_index, OP)?;
                     let current = slot
@@ -4831,6 +4872,119 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_cubic_chord_uses_the_stored_half_hulls() {
+        // Translate the retained 1/128 section. Its tangent-based
+        // reconstruction bounds the first half by 0.0006489403052,
+        // but the stored half control is 0.0006489403105 from the chord.
+        let a = p(0., 1024., 1024.);
+        let b = a + Vec3::new(0., 0.66 / 128., 0.75 / 128.);
+        let center = a + Vec3::Z;
+        for (tol, fits) in [(0.000_648_940_308, false), (0.000_648_941, true)] {
+            assert_eq!(
+                adjusted_section_fits(a, b, center, tol, false).unwrap(),
+                fits
+            );
+        }
+    }
+
+    #[test]
+    fn a_weighted_station_uses_the_section_builders_samples() {
+        let t = 1. / 128.;
+        let start = p(-1., 1024., 1024.);
+        let at = start + Vec3::X;
+        let end = at + Vec3::X;
+        let mut a = bent(t, [start, at, end]);
+        let centre = Curve::from(bent(t, [start, at, end].map(|p| p + Vec3::Z)));
+        let w = 1.9;
+        let poles = vec![
+            CPoint::new(-1., start.y, start.z, 1.),
+            CPoint::new(0., w * (at.y + 0.66 * t), w * (at.z + 0.75 * t), w),
+            CPoint::new(1., end.y + 0.66, end.z + 0.75, 1.),
+        ];
+        let mut b = BSplineCurve::from_nurb(
+            NurbCurve::new(poles, 1, vec![0., 0., t, 1., 1.]).unwrap(),
+            3,
+            false,
+        );
+        let mut knots = a.knots(None).unwrap().0;
+        let mut passes = POINT_REPAIR_PASSES;
+        let tol = 0.000_648_940_310_504;
+        // The rational point differs by one ulp between point-only
+        // evaluation and evaluation with the tangent used for skinning.
+        let sample = b.evaluate(t, 1, true, false).unwrap()[0];
+        let point = b.evaluate_point(t).unwrap();
+        assert_ne!(point, sample);
+        assert!(!adjusted_section_fits(at, point, at + Vec3::Z, tol, false).unwrap());
+        assert!(adjusted_section_fits(at, sample, at + Vec3::Z, tol, false).unwrap());
+        refine_point_span(
+            &Kernel::default(),
+            [&mut a, &mut b],
+            &mut knots,
+            true,
+            &mut passes,
+            &centre,
+            tol,
+            false,
+        )
+        .unwrap();
+        assert_eq!(knots, [0., t, 1.]);
+    }
+
+    /// Repair moves the first station from 1.199e-8 to 1.212e-8.
+    /// The new chord can exceed the angular limit even though the
+    /// displacement of the fitted rail stays within tolerance.
+    #[test]
+    fn a_moved_first_station_must_still_fit_the_point_end() {
+        let first = 1.199e-8;
+        let r = 0.03;
+        let width = 2. * r * det::sin(crate::geom::tol::ANG_TOL_RAD);
+        let z = width * width / (2. * r);
+        let y = (width * width - z * z).sqrt();
+        let make = |points: [Point3; 4]| {
+            let poles = points.map(|p| CPoint::new(p.x, p.y, p.z, NOW)).to_vec();
+            let knots = vec![0., 0., first, 0.5, 1., 1.];
+            BSplineCurve::from_nurb(NurbCurve::new(poles, 1, knots).unwrap(), 3, false)
+        };
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        for (inset, fits) in [(1e-6, true), (1e-13, false)] {
+            let at = [0., first, 0.5, 1.];
+            let mut a = make(at.map(|x| p(x, 0., 0.)));
+            let mut b = make([
+                p(0., 0., 0.),
+                p(first, y - inset, z),
+                p(0.5, r * 0.1, r * (1. - 0.99f64.sqrt())),
+                p(1., r * 0.2, r * (1. - 0.96f64.sqrt())),
+            ]);
+            let mut c = Curve::from(make(at.map(|x| p(x, 0., r))));
+            let result = fsg.create_surface_from_curves(
+                &Kernel::default(),
+                &mut c,
+                &mut a,
+                &mut b,
+                1e-5,
+                false,
+            );
+            if fits {
+                result.unwrap();
+            } else {
+                // The required half station is too close to the tip.
+                assert_eq!(
+                    result.unwrap_err(),
+                    SolidError::blend_trace(
+                        OP_CIRC,
+                        TraceFailure::KnotUnionTooClose {
+                            knots: [0., EFF_ZERO_PARAM * 1.01 / 2.]
+                        }
+                    )
+                );
+            }
+        }
+    }
+
     /// Both chords fit the tip circle, but the rails require a cubic.
     /// The wider hull leaves the chord tube. The next one fits, so
     /// further stations would perturb a span the skin already resolves.
@@ -4854,7 +5008,9 @@ mod tests {
             let (x, y) = (a.evaluate_point(t).unwrap(), b.evaluate_point(t).unwrap());
             let c = x + Vec3::Z;
             assert!(!retains_arc((1. - y.distance(c)).abs(), 1e-3));
-            assert_eq!(cubic_fits_chord(x, y, x - c, y - c, 1e-3).unwrap(), fits);
+            for mirror in [false, true] {
+                assert_eq!(adjusted_section_fits(x, y, c, 1e-3, mirror).unwrap(), fits);
+            }
         }
     }
 
@@ -4875,6 +5031,7 @@ mod tests {
             &mut budget,
             &centre,
             1e-5,
+            false,
         )
         .unwrap();
         assert_eq!(knots, [0., 1.]);
@@ -4950,6 +5107,12 @@ mod tests {
                 .unwrap();
                 let arc = sections[0].as_ref().unwrap();
                 assert_eq!(ArcCounts::arcs_of(arc).unwrap(), Some(1 + pass));
+                if pass == 0 {
+                    assert_eq!(
+                        adjusted_section_fits(x, y, x + Vec3::Z, 1e-5, mirror).unwrap(),
+                        section_fits_chord(arc, x, y, 1e-5).unwrap()
+                    );
+                }
                 let Some(before) = first.as_ref() else {
                     first = Some(arc.clone_exact());
                     continue;
@@ -5098,6 +5261,7 @@ mod tests {
             &mut passes,
             &Curve::from(centre),
             tol,
+            false,
         )
     }
 
@@ -5164,6 +5328,7 @@ mod tests {
                 &mut passes,
                 &centre,
                 1.5e-5,
+                false,
             )
             .unwrap();
             assert_eq!(knots, [0., expected, 1.]);
@@ -6647,6 +6812,7 @@ mod tests {
             &mut passes,
             &centre,
             1e-5,
+            false,
         )
         .unwrap_err();
         assert!(matches!(
@@ -6667,6 +6833,7 @@ mod tests {
             &mut passes,
             &centre,
             1e-5,
+            false,
         )
         .unwrap();
         assert!(passes < POINT_REPAIR_PASSES - 2);
