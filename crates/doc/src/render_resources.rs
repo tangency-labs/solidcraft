@@ -383,7 +383,15 @@ pub(crate) fn check_json_budget(text: &str) -> Result<()> {
         #[serde(default)]
         render: Render,
     }
-    let Design { render: Render { resources: () } } = serde_json::from_str(text).map_err(|e| unreadable_or(e, "HDR resource admission"))?;
+    let Design { render: Render { resources: () } } = serde_json::from_str(text).map_err(|e| {
+        // A text cut short can fail the typed read on an earlier value (`{"render":null`: null is no
+        // render) before the parser reaches the missing end: that is still no JSON at all, not a
+        // refusal of the resource budgets.
+        match serde_json::from_str::<serde::de::IgnoredAny>(text) {
+            Err(syntax) if e.is_data() => unreadable_or(syntax, "HDR resource admission"),
+            _ => unreadable_or(e, "HDR resource admission"),
+        }
+    })?;
     Ok(())
 }
 
