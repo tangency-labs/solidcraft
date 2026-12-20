@@ -1934,3 +1934,34 @@ fn a_fillet_by_point_names_the_projected_line_it_left_out() {
     let f = run(&mut s, "sketch.fillet", json!({"points": [corner], "radius": "3 mm"}));
     assert_eq!(curves(&f).len(), 1, "{f}");
 }
+
+#[test]
+fn a_corner_given_by_a_missing_or_repeated_curve_says_so() {
+    let mut s = new_sketch();
+    let c = curves(&run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})));
+    let before = s.doc.to_json();
+    // A curve that is not in the sketch is named; it used to be reported as "must be a line".
+    // The same curve twice used to be reported as "the lines are parallel".
+    for command in ["sketch.fillet", "sketch.chamfer.equal_distance"] {
+        let size = if command == "sketch.fillet" { json!({"radius": 2}) } else { json!({"distance": 2}) };
+        let mut ask = |a: &str, b: &str| {
+            let mut p = size.clone();
+            p["a"] = json!(a);
+            p["b"] = json!(b);
+            s.execute(command, &p).unwrap_err().to_string()
+        };
+        let e = ask(&c[0], "l99");
+        assert!(e.contains("unknown curve `l99`"), "{command}: {e}");
+        let e = ask("l99", &c[1]);
+        assert!(e.contains("unknown curve `l99`"), "{command}: {e}");
+        let e = ask(&c[0], &c[0]);
+        assert!(e.contains("two different curves") && !e.contains("parallel"), "{command}: {e}");
+        // A side left out is still asked for.
+        let mut p = size.clone();
+        p["a"] = json!(c[0]);
+        let e = s.execute(command, &p).unwrap_err().to_string();
+        assert!(e.contains("`b` must be a line"), "{command}: {e}");
+        assert_eq!(s.doc.to_json(), before, "{command}: a refusal changes nothing");
+    }
+    run(&mut s, "sketch.fillet", json!({"a": c[0], "b": c[1], "radius": 2}));
+}

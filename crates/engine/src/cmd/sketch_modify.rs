@@ -3635,6 +3635,31 @@ fn corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<(usize, usize, usize, usi
     Ok((la, lb, shared, fa, fb))
 }
 
+/// A corner given as `{a, b}` names two curves of the sketch, and two different ones. Said before
+/// the corner is worked out, so a curve that is not there, or the same curve twice, is not
+/// reported as a line that "must be a line", lines that are "parallel" or a radius that "does not fit".
+fn check_corner_curves(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
+    if str_(p, "point").is_some() {
+        return Ok(());
+    }
+    let mut found = Vec::new();
+    for key in ["a", "b"] {
+        if let Some(id) = str_(p, key) {
+            // 3D and linked curves have their own refusals.
+            if sk.is_spatial_corner_curve(id) {
+                return Ok(());
+            }
+            found.push(sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?);
+        }
+    }
+    if let [a, b] = found[..]
+        && a == b
+    {
+        return Err(bad(cmd, "`a` and `b` must be two different curves"));
+    }
+    Ok(())
+}
+
 /// Replace the corner end of line `l` with point `np`.
 fn reattach(sk: &mut Sketch, l: usize, corner: usize, np: usize) {
     if let Some(Curve { kind: CurveKind::Line { a, b }, .. }) = sk.curves.get_mut(l) {
@@ -3986,6 +4011,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let on_sheet = s.sheet_sketching();
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         for q in &corners {
+            check_corner_curves(sk, q, cmd)?;
             refuse_group_corner(sk, q, cmd)?;
         }
         let r =
@@ -4645,6 +4671,7 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
 /// Cut one corner (`point` or `a`, `b`) of two lines and dimension its inputs from the sharp
 /// corner: the new line and what became of the corner.
 fn chamfer_corner(sk: &mut Sketch, p: &Value, cmd: &str, distance: f64, second: ChamferSecond, params: &[String; 2]) -> Result<(usize, CornerKept)> {
+    check_corner_curves(sk, p, cmd)?;
     prepare_corner(sk, p, cmd)?;
     let (la, lb, c, fa, fb) = corner(sk, p, cmd)?;
     let (pc, pa, pb) = (sk.point(c).unwrap_or_default(), sk.point(fa).unwrap_or_default(), sk.point(fb).unwrap_or_default());
