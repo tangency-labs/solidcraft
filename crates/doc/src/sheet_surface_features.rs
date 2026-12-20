@@ -7563,4 +7563,45 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn a_flat_cut_across_curved_bend_end_keeps_bend_on_refold() {
+        let rule = crate::ConvertRule {
+            thickness: 5.0,
+            k_factor: 0.44,
+            bend_radius: 20.0,
+            gap: 0.1,
+            corner_relief: crate::sheet::ReliefShape::Notch,
+            corner_relief_size: 0.0,
+            relief_width: 0.0,
+            relief_depth: 0.0,
+            bend_relief: crate::sheet::BendReliefShape::Rectangular,
+        };
+        let v = Vec2::new;
+        let base = Loop2::polygon(&[v(0.0, 0.0), v(-720.0, 0.0), v(-720.0, 1290.3076), v(-420.0, 1290.3076)]).ccw();
+        let (mut s, _) = crate::SurfaceSheet::base("Body1", "S5", &rule, cad_values::Plane::XY, Region2 { outer: base, holes: vec![] }, &[], 1).unwrap();
+        s.add_flange(Vec3::new(-210.0, 645.1538, 5.0), 200.0, 89.3_f64.to_radians(), 20.0, "material_outside", HeightFrom::Outer, false).unwrap();
+        let _folded = s.build().unwrap();
+        assert_eq!(s.bend_infos().len(), 1);
+        s.unfolded = true;
+        let flat_body = s.build().unwrap();
+        let cut_loop = Loop2::polygon(&[
+            v(-25.0, -2.0),
+            v(14.1144, 4.5943),
+            v(40.4511, 13.167),
+            v(155.4013, 54.9992),
+            v(600.0, 200.0),
+            v(600.0, -200.0),
+            v(-25.0, -200.0),
+        ])
+        .ccw();
+        let tool = solidcraft_kernel::extrude_planar_regions(&cad_values::Plane::XY, &[Region2 { outer: cut_loop, holes: vec![] }], -25.0, 25.0).unwrap();
+        let cut_body = solidcraft_kernel::boolean(&flat_body, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+        let (mut s, _) = crate::sheet_surface_cuts::cut(&s, &flat_body, &cut_body, true, None).unwrap();
+        s.unfolded = false;
+        let refolded = s.build().unwrap();
+        assert_eq!(s.bend_infos().len(), 1, "refold must preserve the 89.3 deg R20 bend");
+        assert_eq!(refolded.shell_count(), 1, "refolded sheet must be one closed shell");
+        assert!(refolded.validity().is_empty(), "refolded sheet must be valid: {:?}", refolded.validity());
+    }
 }
