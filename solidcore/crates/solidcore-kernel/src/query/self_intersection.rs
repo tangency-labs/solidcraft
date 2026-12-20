@@ -181,7 +181,7 @@ pub fn find_non_adjacent_crossing(
             Err(e) if e.is_cancelled() => return Err(e),
             Ok(_) | Err(_) => continue,
         };
-        let mut edges = match face::p4::edges(brep, f, false, None) {
+        let mut edges = match face::p4::edges(brep, f, None, false, None) {
             Ok(es) => es,
             Err(e) if e.is_cancelled() => return Err(e),
             Err(_) => continue,
@@ -730,11 +730,11 @@ mod tests {
     use crate::topology::brep::p3::new_brep;
     use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
     use crate::topology::brep_cache::{arena_identity, CacheObject};
-    use crate::topology::topology::Marks;
+    use crate::topology::topology_traverser::Marks;
 
     #[test]
     fn clean_block_and_cylinder_have_no_self_intersection() {
-        let mut k = Kernel::new();
+        let mut k = Kernel::default();
         let mut block = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 8.0, 6.0).unwrap();
         assert_eq!(
             find_non_adjacent_crossing(&k, &mut block, &SelfIntersectionProbeOptions::default())
@@ -752,7 +752,7 @@ mod tests {
 
     #[test]
     fn crossing_non_adjacent_planar_faces_are_reported_and_respect_budget_and_slot_cap() {
-        let mut k = Kernel::new();
+        let mut k = Kernel::default();
         let mut brep = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
         let p1 = Plane::from_normal(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
         let p2 = Plane::from_normal(Point3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0));
