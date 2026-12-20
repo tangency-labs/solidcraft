@@ -206,7 +206,8 @@ fn card_report(card: &MaterialCard, report: &Value) -> Vec<Report> {
 /// as "Tensile strength (z, typical)".
 fn property_section(card: &MaterialCard, property: &Property) -> Report {
     let label = property.label();
-    let name = tr_by_id(&format!("ui.material_review.{}", property.data.kind()));
+    let id = format!("ui.material_review.{}", property.data.kind());
+    let name = tr_by_id(&id);
     let qualifiers: Vec<&str> = label.split(':').skip(1).collect();
     let title = if qualifiers.is_empty() { name.to_string() } else { format!("{name} ({})", qualifiers.join(", ")) };
     let mut rows = Vec::new();
