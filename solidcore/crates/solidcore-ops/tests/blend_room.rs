@@ -848,60 +848,68 @@ fn pocket_with_round_corners_at(scale: f64, corner: f64) -> Body {
 #[test]
 fn a_pocket_floor_round_meets_corner_rounds_a_hair_wider_than_it() {
     all_fixes();
-    let pi = std::f64::consts::PI;
-    let k = 1.0 - pi / 4.0;
     let rows: [(f64, &[f64]); 3] = [
         (1.0, &[4.0, 4.00002, 4.00005, 4.0001]),
         (0.1, &[0.4, 0.40002, 0.4001]),
         (0.01, &[0.04, 0.04002, 0.04003, 0.04005, 0.0401]),
     ];
     for (s, corners) in rows {
-        let r = 4.0 * s;
         for &corner in corners {
-            let b = pocket_with_round_corners_at(s, corner);
-            let d = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
-            let floor: Vec<usize> = [
-                [40.0 * s, 15.0 * s],
-                [40.0 * s, 45.0 * s],
-                [15.0 * s, 30.0 * s],
-                [65.0 * s, 30.0 * s],
-                [15.0 * s + d, 15.0 * s + d],
-                [15.0 * s + d, 45.0 * s - d],
-                [65.0 * s - d, 15.0 * s + d],
-                [65.0 * s - d, 45.0 * s - d],
-            ]
-            .iter()
-            .map(|&[x, y]| {
-                // the corner arcs' middles lie at corner (1 - 1/sqrt 2) in from both walls
-                let (x, y) = if (x - 40.0 * s).abs() < s || (y - 30.0 * s).abs() < s {
-                    (x, y)
-                } else {
-                    let e = corner * (1.0 - std::f64::consts::FRAC_1_SQRT_2) - d;
-                    (
-                        x + if x < 40.0 * s { e } else { -e },
-                        y + if y < 30.0 * s { e } else { -e },
-                    )
-                };
-                edge_at(&b, [x, y, 12.0 * s])
-            })
-            .collect();
-            blend(&b, Blend::Round, &floor, &[r], &[], Corners::Filled)
-                .unwrap_or_else(|e| panic!("scale {s} corner {corner}: {e}"));
-            let want = (80.0 * 60.0 * 30.0 - 50.0 * 30.0 * 18.0) * s * s * s
-                + 4.0 * k * corner * corner * 18.0 * s
-                + k * r * r * (2.0 * (50.0 * s - 2.0 * corner) + 2.0 * (30.0 * s - 2.0 * corner))
-                + 4.0 * (pi / 2.0) * r * r * (k * corner - r * (5.0 / 6.0 - pi / 4.0));
-            let v = volume(&b);
-            assert!(
-                (v - want).abs() < 1e-6 * s * s * s,
-                "scale {s} corner {corner}: {v} vs {want}"
-            );
-            assert!(
-                b.check(CheckLevel::All).unwrap().is_valid(),
-                "scale {s} corner {corner}: the rounded body is valid"
-            );
+            assert_floor_round_builds(s, corner, 0.0);
         }
     }
+}
+
+/// The floor round of `4 scale` on the pocket with its corners rounded to `corner` builds, is
+/// valid and has the volume by hand of
+/// [`a_pocket_floor_round_meets_corner_rounds_a_hair_wider_than_it`], to 1e-6 scale^3 and
+/// `closed`.
+fn assert_floor_round_builds(s: f64, corner: f64, closed: f64) {
+    let pi = std::f64::consts::PI;
+    let k = 1.0 - pi / 4.0;
+    let r = 4.0 * s;
+    let b = pocket_with_round_corners_at(s, corner);
+    let d = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let floor: Vec<usize> = [
+        [40.0 * s, 15.0 * s],
+        [40.0 * s, 45.0 * s],
+        [15.0 * s, 30.0 * s],
+        [65.0 * s, 30.0 * s],
+        [15.0 * s + d, 15.0 * s + d],
+        [15.0 * s + d, 45.0 * s - d],
+        [65.0 * s - d, 15.0 * s + d],
+        [65.0 * s - d, 45.0 * s - d],
+    ]
+    .iter()
+    .map(|&[x, y]| {
+        // the corner arcs' middles lie at corner (1 - 1/sqrt 2) in from both walls
+        let (x, y) = if (x - 40.0 * s).abs() < s || (y - 30.0 * s).abs() < s {
+            (x, y)
+        } else {
+            let e = corner * (1.0 - std::f64::consts::FRAC_1_SQRT_2) - d;
+            (
+                x + if x < 40.0 * s { e } else { -e },
+                y + if y < 30.0 * s { e } else { -e },
+            )
+        };
+        edge_at(&b, [x, y, 12.0 * s])
+    })
+    .collect();
+    blend(&b, Blend::Round, &floor, &[r], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("scale {s} corner {corner}: {e}"));
+    let want = (80.0 * 60.0 * 30.0 - 50.0 * 30.0 * 18.0) * s * s * s
+        + 4.0 * k * corner * corner * 18.0 * s
+        + k * r * r * (2.0 * (50.0 * s - 2.0 * corner) + 2.0 * (30.0 * s - 2.0 * corner))
+        + 4.0 * (pi / 2.0) * r * r * (k * corner - r * (5.0 / 6.0 - pi / 4.0));
+    let v = volume(&b);
+    assert!(
+        (v - want).abs() < 1e-6 * s * s * s + closed,
+        "scale {s} corner {corner}: {v} vs {want}"
+    );
+    assert!(
+        b.check(CheckLevel::All).unwrap().is_valid(),
+        "scale {s} corner {corner}: the rounded body is valid"
+    );
 }
 
 /// The floor edges of [`pocket_with_round_corners`]: its four sides and four corner arcs.
@@ -976,29 +984,21 @@ fn a_pocket_floor_round_cancelled_while_its_refusal_is_held_is_cancelled() {
     );
 }
 
-/// #29989: closer still, the floor round's rail round a corner of radius c has its ends
+/// #31946: closer still, the floor round's rail round a corner of radius c has its ends
 /// sqrt(2) (c - r) apart, within the part's resolution of two tolerances (2e-5) once c - r is
-/// under 1.4e-5: its two end vertices would be one. The round is refused as too large, as
-/// before #29989, and the body is left as it was.
+/// under 1.4e-5: its two end vertices are one, the rail the point on the corner's axis, and
+/// the round builds there as it does at c = r. It was refused as too large. Rows on both sides
+/// of that limit, at seven sizes of the part. Wanted: the volume of
+/// [`a_pocket_floor_round_meets_corner_rounds_a_hair_wider_than_it`], within its bound and what
+/// closing the rail moves: the arc's centre by e^2 / 2r, e = c - r, over the corners' four
+/// quarter-ball patches of 2 pi r^2 in all.
 #[test]
-fn a_pocket_floor_round_whose_corner_rail_the_part_cannot_resolve_is_refused() {
+fn a_pocket_floor_round_whose_corner_rail_is_a_point_to_the_part_builds() {
     all_fixes();
-    for corner in [4.000005, 4.000001] {
-        let b = pocket_with_round_corners(corner);
-        let before = volume(&b);
-        let floor = floor_edges(&b, corner);
-        let made = blend(&b, Blend::Round, &floor, &[4.0], &[], Corners::Filled);
-        assert!(
-            matches!(
-                made,
-                Err(Error::TooLarge {
-                    kind: FitKind::Radius,
-                    ..
-                })
-            ),
-            "corner {corner}: not the sized refusal: {made:?}"
-        );
-        assert_eq!(volume(&b).to_bits(), before.to_bits(), "corner {corner}");
+    for s in [0.005, 0.01, 0.05, 0.1, 0.5, 1.0, 10.0] {
+        for e in [1e-7, 3e-7, 1e-6, 5e-6, 1e-5, 1.4e-5, 1.5e-5, 1.8e-5, 2e-5] {
+            assert_floor_round_builds(s, 4.0 * s + e, std::f64::consts::PI * e * e * 4.0 * s);
+        }
     }
 }
 
@@ -1653,12 +1653,18 @@ fn issue_32352_equal_radius_corner_rounds_far_from_origin() {
         }
     }
 
-    // 4. Negative controls far from origin: a second-stage round genuinely below resolution
-    //    (r_top = 0.04999 on r_upright = 0.05) or wider than the block allows (r_top = 0.2 on a
-    //    0.4 mm wide block) is still refused. (r_top = 0.051 builds as a valid tight-corner
-    //    bridge at every position; see `issue_33211_over_radius_crown_rounds_far_from_origin`.)
-    for (tag, r_top) in [("below-resolution", 0.04999), ("oversize", 0.2)] {
-        let ([x, y, z], a, b, c, r) = ([100_000.0, -200_000.0, 50_000.0], 0.6, 0.4, 0.25, 0.05);
+    // 4. A second-stage round a hair under the uprights' radius (r_top = 0.04999 on
+    //    r_upright = 0.05): each upright's rail is a circle of radius 0.00001, inside the
+    //    part's resolution, and the round builds, far from the origin and at it. A top round
+    //    wider than the 0.4 side allows with the uprights (r_top = 0.2) is refused at both.
+    //    Top rounds just past the uprights' radius are
+    //    `issue_33211_over_radius_crown_rounds_far_from_origin`.
+    let pi4 = 1.0 - 0.25 * pi;
+    let far = [100_000.0, -200_000.0, 50_000.0];
+    let origin = [0.0, 0.0, 0.0];
+    for ([x, y, z], r_top) in [(far, 0.04999), (far, 0.2), (origin, 0.04999), (origin, 0.2)] {
+        let (a, b, c, r) = (0.6, 0.4, 0.25, 0.05);
+        let label = format!("top rounds r_top={r_top} on r={r} at ({x}, {y}, {z})");
         let body = make_box([x, y, z], [a, b, c]).unwrap();
         let uprights = [
             [x, y, z + 0.5 * c],
@@ -1681,18 +1687,41 @@ fn issue_32352_equal_radius_corner_rounds_far_from_origin() {
             [x + a - k, y + b - k, z + c],
         ];
         let t_edges = pick::edges(&body, &tops, 1e-3 * r).unwrap().unwrap();
-        match blend(
+        let made = blend(
             &body,
             Blend::Round,
             &t_edges,
             &[r_top; 8],
             &[],
             Corners::Filled,
-        ) {
-            Err(Error::TooLarge { .. }) => {}
-            other => failures.push(format!(
-                "negative control {tag} (r_top={r_top}): expected TooLarge, got {other:?}"
-            )),
+        );
+        if r_top > r {
+            if !matches!(made, Err(Error::TooLarge { .. })) {
+                failures.push(format!("{label}: expected TooLarge, got {made:?}"));
+            }
+            continue;
+        }
+        if let Err(e) = made {
+            failures.push(format!("{label}: expected a body, got {e:?}"));
+            continue;
+        }
+        let body = rt(&body);
+        let report = body.check(CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            failures.push(format!("{label}: invalid: {}", report.text));
+            continue;
+        }
+        // By hand: the block, less the uprights' rounds, less the top round along the
+        // eight edges: its straight runs (2(a + b) - 8r long) and the four quarter turns
+        // round the uprights, a whole turn of the same section about an axis r - r_top
+        // from its corner (Pappus: its area times the turn of its centroid).
+        let t = r_top;
+        let straight = pi4 * t * t * (2.0 * (a + b) - 8.0 * r);
+        let turned = 2.0 * pi * ((r - t) * pi4 * t * t + t * t * t / 6.0);
+        let want = a * b * c - c * (4.0 - pi) * r * r - straight - turned;
+        let got = body.volume(1e-7).unwrap();
+        if !got.is_finite() || (got - want).abs() > 1e-6 * (straight + turned) {
+            failures.push(format!("{label}: vol={got:.12} vs want={want:.12}"));
         }
     }
 
