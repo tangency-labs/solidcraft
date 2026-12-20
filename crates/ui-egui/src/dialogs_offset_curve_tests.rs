@@ -314,7 +314,7 @@ fn a_new_offset_curve_after_an_edit_adds_a_curve_and_keeps_the_edited_one() {
 /// A distance typed as an expression of a parameter (#34047): an offset curve made with `L / 2`
 /// (L = 12 mm) in a straight line from the line x = 20, toward x = 30, is the line x = 26. Edit
 /// shows the expression, OK sends it as typed (the curve keeps following L) and no `measure`, and
-/// the link stays straight. After L = 16 mm the curve is the line x = 28.
+/// the link stays straight. With the sketch finished and L = 16 mm the curve is the line x = 28.
 #[test]
 fn edit_keeps_a_distance_expression_and_the_measure() {
     let (mut h, mark, line) = plate();
@@ -346,7 +346,13 @@ fn edit_keeps_a_distance_expression_and_the_measure() {
         &links(&h)[0].1,
         LinkSource::FaceOffset { distance_expr: Some(e), measure: solidcraft_engine::sketch::FaceOffsetMeasure::Straight, .. } if *e == expr
     ));
+    // the sketch finished, the model rebuilt with L = 16 mm
+    let sid = h.app.session.active_sketch.unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
     h.app.run("parameters.change", json!({"name": "L", "expression": "16 mm"})).unwrap();
     h.settle();
-    assert!(wire_points(&h, &wire).iter().all(|q| (q.x - 28.0).abs() < 1e-9), "{:?}", wire_points(&h, &wire));
+    let st = h.app.session.model.state();
+    let sk = &st.sketch(sid).unwrap().sketch;
+    let pts = &sk.wires[sk.wire_index(&wire).unwrap()].pts;
+    assert!(!pts.is_empty() && pts.iter().all(|q| (q.x - 28.0).abs() < 1e-9), "{pts:?}");
 }
