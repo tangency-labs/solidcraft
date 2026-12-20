@@ -6165,11 +6165,13 @@ mod importers {
 
     #[test]
     fn importer_user_settings_are_read_on_the_next_successful_import_and_private_to_the_plugin() {
-        // Empty options require an absent key. A later run with options requires the saved 42.
+        // Only host locale metadata requires an absent key; adding `again` requires the saved 42.
+        // Derive the first payload length from its JSON encoding, including the host language.
+        let first_options_len = json!({"$ui_locale":solidcraft_ui_text::language()}).to_string().len();
         let code = format!(
             "i32.const 512 i32.const 5 i32.const 128 call $get
              i32.const 128 i32.load if unreachable end
-             local.get 6 i32.const 2 i32.eq
+             local.get 6 i32.const {first_options_len} i32.eq
              if
                i32.const 132 i32.load if unreachable end
              else
