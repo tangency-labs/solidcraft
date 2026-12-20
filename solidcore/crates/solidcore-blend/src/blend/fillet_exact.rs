@@ -3522,9 +3522,9 @@ mod tests {
         let k = Kernel::default();
         let noise = 1e-15;
         let row = |i: usize| -> Vec<CPoint> {
-            (0..3)
+            (0..3_i32)
                 .map(|j| {
-                    let jf = j as f64;
+                    let jf = f64::from(j);
                     match i {
                         0 => CPoint::new(0.0, noise * jf, noise * jf * jf, NOW),
                         1 => CPoint::new(5.0, -5.0 + 5.0 * jf, if j == 1 { 3.0 } else { 1.0 }, NOW),
