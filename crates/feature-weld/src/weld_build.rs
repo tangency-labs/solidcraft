@@ -329,6 +329,11 @@ impl std::fmt::Display for WeldNotice {
                 }
             },
             Self::PlugGap { gap } => write!(f, "the part below the plug weld lies {gap:.2} mm under the hole: the gap is not filled"),
+            Self::Clash { part, volume, at, .. } => write!(
+                f,
+                "the bead runs into {part}, a part this weld does not join: {volume:.2} mm³ of it, around [{:.2}, {:.2}, {:.2}]",
+                at[0], at[1], at[2]
+            ),
             Self::HoleUnderToe { joint, part } => {
                 write!(f, "a hole lies under a toe of joint {joint}'s bead in {part}, without crossing the joint: the bead is built over it")
             }
