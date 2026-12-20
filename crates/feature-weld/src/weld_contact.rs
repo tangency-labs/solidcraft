@@ -1442,7 +1442,7 @@ fn post_section(parts: &[&Body], at: &Node, z: [f64; 2], also: &[usize], up: Vec
         let from = top + x * u;
         seats
             .iter()
-            .filter_map(|&i| parts[i].fire_ray(from, -up).ok().flatten())
+            .filter_map(|&i| parts.get(i)?.fire_ray(from, -up).ok().flatten())
             .filter(|h| h.normal.dot(up) > 0.0)
             .min_by(|a, b| a.depth.total_cmp(&b.depth))
     };

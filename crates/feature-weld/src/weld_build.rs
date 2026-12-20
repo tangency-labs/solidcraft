@@ -2120,15 +2120,27 @@ fn facing_across(body: &Body, faces: &[usize], q: [f64; 3], reach: f64) -> Optio
     best
 }
 
-/// [`build_with`] once a weld on both sides apart is split: the weld on `parts` as they are.
+/// [`build_with`] once a weld on both sides apart is split: the weld on `parts` as they are. The
+/// joints [`curved::chosen`] gives the curved bead builder go to it first (chosen up front from the
+/// picks); where it refuses one, the builders before it build it as they did, so a weld they built
+/// is not refused now (it takes planes and cylinders only). Where they refuse it too, its refusal
+/// is told. With `curved` (tests) only the curved builder builds what it takes.
 fn build_parts(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>, curved: bool) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let s = settings;
-    // chosen up front from the picks: never the current builder first and then this one
     if (curved || curved::chosen(s, parts))
         && let Some(joint) = curved::joint(s, parts, task)
     {
-        return Ok((curved::build(s, parts, &joint, task)?, None));
+        match curved::build(s, parts, &joint, task) {
+            Ok(built) => return Ok((built, None)),
+            Err(refused) if curved => return Err(refused),
+            Err(refused) => return build_current(s, parts).map_err(|_| refused),
+        }
     }
+    build_current(s, parts)
+}
+
+/// [`build_parts`] by the builders of each weld type, the curved bead builder aside.
+fn build_current(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let level = level(s);
     let mut start = None;
     // a weld whose passes are drawn (or told why not) has no "not shown" notice
@@ -7880,7 +7892,9 @@ fn spot_stack(top: usize, face: usize, named_sheets: &[usize], at: [f64; 3], par
         let inward = [-out.x, -out.y, -out.z];
         let mut hits: Vec<(f64, usize)> = Vec::new();
         for i in (0..parts.len()).filter(|&i| i != top) {
-            let near = parts[i].1.face_hits_by_ray(at, inward)?.into_iter().map(|h| h.distance).min_by(f64::total_cmp);
+            // a part the kernel casts no ray through (a mesh body) is no sheet of the stack
+            let Ok(hits) = parts[i].1.face_hits_by_ray(at, inward) else { continue };
+            let near = hits.into_iter().map(|h| h.distance).min_by(f64::total_cmp);
             if let Some(d) = near
                 && d <= STACK_REACH
             {
@@ -9511,7 +9525,8 @@ fn edge_on_pick(s: &WeldSettings, parts: &[(&str, &Body)], asked: &EdgeAsked, fl
         for depth in [OFF_JOINT, reach] {
             let from = vsub(vsub(q, vscale(n, depth)), vscale(m, OFF_JOINT / 2.0));
             for (i, (_, other)) in parts.iter().enumerate().filter(|(i, _)| *i != p.part) {
-                let hits = other.face_hits_by_ray(from, m).ok()?;
+                // a part the kernel casts no ray through (a mesh body) stands across nothing
+                let Ok(hits) = other.face_hits_by_ray(from, m) else { continue };
                 if let Some(hit) = hits.first().filter(|h| h.distance <= reach + OFF_JOINT / 2.0) {
                     across = Some((i, own as usize, n, m, hit.distance - OFF_JOINT / 2.0));
                     break 'look;

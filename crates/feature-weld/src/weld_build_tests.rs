@@ -5651,6 +5651,23 @@ fn a_spot_from_one_click_on_the_top_sheet_builds_from_its_record() {
     same_moved(&build(false), &build(true), "spot from one click");
 }
 
+/// A mesh part in the model (an imported scan) does not stop a one-click spot finding the sheet
+/// under it: the kernel casts no ray through a mesh body, and that part is passed over, not the
+/// whole search ended with the kernel's error.
+#[test]
+fn a_mesh_part_in_the_model_does_not_stop_a_one_click_spot_finding_its_sheet() {
+    use solidcraft_kernel::api::Vec3;
+    let [lower, upper] = sheets(false);
+    let p = [2.0, 3.0, 2.5];
+    let s = saved("spot", &[("d", 5.0)], vec![("point", vec![face("upper", face_at(&upper, UP, p), p)])], |_| ());
+    let corners = [Vec3::new(500.0, 0.0, 0.0), Vec3::new(510.0, 0.0, 0.0), Vec3::new(500.0, 10.0, 0.0), Vec3::new(500.0, 0.0, 10.0)];
+    let mesh = solidcraft_kernel::mesh_body(&corners, &[[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]]).unwrap();
+    assert!(mesh.face_hits_by_ray([505.0, 2.0, 20.0], [0.0, 0.0, -1.0]).is_err(), "the kernel casts no ray through a mesh body");
+    let alone = volume_of(&built(&s, &[("lower", &lower), ("upper", &upper)]));
+    let with_mesh = volume_of(&built(&s, &[("scan", &mesh), ("lower", &lower), ("upper", &upper)]));
+    assert!((alone - with_mesh).abs() <= 1e-9 * alone, "{with_mesh} beside {alone}");
+}
+
 /// A click more on the top sheet: the spot it adds, built alone, with the beads built before, is
 /// the weld built whole ([`super::spots_added`]); a click on another sheet, a changed earlier
 /// click or another size builds the whole weld again.
@@ -6761,6 +6778,9 @@ fn the_curved_builder_is_chosen_from_the_picks_curvedchosen() {
         assert!(!picks.is_empty(), "{degrees}: no foot");
         let s = saved("fillet", &[("a", 3.0)], vec![("line", picks)], |_| ());
         assert!(super::curved::chosen(&s, &[("rod", &rod), ("tube", &tube)]), "{degrees}°: a cope's foot is curved");
+        // and it still gets its bead (the 90° cope the builders before it built, tubepast135)
+        let bead = volume_of(&built(&s, &[("rod", &rod), ("tube", &tube)]));
+        assert!(bead > 0.0, "{degrees}°: no bead");
     }
     let plate = block([-20.0, -20.0, -8.0], [20.0, 20.0, 0.0]);
     let rod = solidcraft_kernel::cylinder([0.0; 3].into(), [0.0, 0.0, 1.0].into(), 6.0, 30.0).unwrap();

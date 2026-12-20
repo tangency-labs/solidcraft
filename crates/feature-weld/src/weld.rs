@@ -1261,12 +1261,12 @@ pub fn place_taken<'a>(welds: &'a [WeldRecord], settings: &WeldSettings) -> Opti
         (false, false) => [true, false],
     };
     let mine = sides(settings);
-    // along the joint: the whole of it, or a From/To from the same start; two footprints overlap
-    // where the clearance between them, c = d − (a + b), is below zero (d between their middles,
-    // a and b their half lengths)
+    // along the joint: the whole of it, or a From/To from the same start, saved as [start, length];
+    // two footprints overlap where the clearance between them, c = d − (a + b), is below zero (d
+    // between their middles, start + length / 2, a and b their half lengths)
     let overlap = |w: &WeldSettings| match (w.extent, settings.extent) {
         (Some(p), Some(q)) => {
-            let (d, a, b) = (((p[0] + p[1]) - (q[0] + q[1])).abs() / 2.0, (p[1] - p[0]).abs() / 2.0, (q[1] - q[0]).abs() / 2.0);
+            let (d, a, b) = (((p[0] + p[1] / 2.0) - (q[0] + q[1] / 2.0)).abs(), p[1].abs() / 2.0, q[1].abs() / 2.0);
             w.picks.get("start") == settings.picks.get("start") && d - (a + b) < 0.0
         }
         _ => true,

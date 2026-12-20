@@ -256,8 +256,9 @@ fn a_region_within_the_tolerance_of_the_face_s_edges_lays_the_whole_face() {
 }
 
 /// A pick beside an edge of a long face takes the face the point lies on, the plate's top, not the
-/// wall across the edge (weld playground: the kernel's `nearest_face` reads picks by the exact
-/// distance; main still takes the wall, so saved welds there keep their face).
+/// wall across the edge: the kernel's `nearest_face` reads picks by the exact distance. Before, it
+/// took the wall; a saved weld picked so is built on the top when opened, a `make` result change
+/// (result_versions/pending/make-welds-shared-fixes.txt).
 #[test]
 fn a_pick_beside_an_edge_of_a_long_face_takes_the_face_it_lies_on() {
     let plate = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(100.0, 100.0, 1.0)).unwrap();
