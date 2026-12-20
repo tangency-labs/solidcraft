@@ -7440,6 +7440,7 @@ mod tests {
             round: false,
             direction: None,
             slides: false,
+            normal: None,
             sources: vec![],
         };
         doc.cable_routes.push(CableRoute {
@@ -7448,6 +7449,7 @@ mod tests {
             anchors: vec![anchor(Vec3::ZERO), anchor(Vec3::new(25.0, 0.0, 0.0))],
             od: Some(3.0),
             lengths: None,
+            section: None,
             accepted: None,
         });
         let plain = crate::write_design(&doc).unwrap();
