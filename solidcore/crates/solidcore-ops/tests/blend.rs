@@ -21761,6 +21761,7 @@ fn a_step_corner_blend_judges_the_combined_solid() {
 /// [`Error::ChangedMeanwhile`].
 #[test]
 fn a_step_corner_blend_leaves_a_body_changed_while_it_was_built() {
+    use solidcore_ops::affine::rotation;
     use solidcore_ops::body::FinishJudge;
     use std::sync::{Arc, Mutex};
 
