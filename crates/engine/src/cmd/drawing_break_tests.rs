@@ -259,6 +259,65 @@ fn editing_a_legacy_hidden_dimension_refuses_atomically() {
     assert_eq!((s.undo.len(), s.revision), (undo, revision));
 }
 
+/// A 200 mm by 50 mm rail with a 40 mm mitre at its right-hand top edge, seen from the front at 1:2:
+/// the mitre runs from (160, 0, 50) to (200, 0, 10), the long top edge from x = 0 to 160.
+fn mitred_rail() -> (crate::Session, serde_json::Value) {
+    let mut s = crate::Session::default();
+    s.execute("solid.box", &json!({"length":200,"width":20,"height":50,"body_name":"Rail"})).unwrap();
+    s.execute("solid.chamfer", &json!({"edges":[[200,10,50]],"distance":40,"body":"Rail"})).unwrap();
+    s.execute("drawing.create", &json!({})).unwrap();
+    let view = s.execute("drawing.view.base", &json!({"sheet":"Sheet 1","view":"front","scale":"1:2"})).unwrap()["view"].clone();
+    (s, view)
+}
+
+/// The angle between the mitre and the long top edge, or with `other_side` its supplement.
+fn mitre_angle(view: &serde_json::Value, other_side: bool) -> serde_json::Value {
+    json!({"view":view,"kind":{"angle":{"a":[180,0,30],"b":[80,0,50],"other_side":other_side}}})
+}
+
+/// An angle and a break on one view (#34337): the break across the straight middle leaves the
+/// mitre whole and slides the long top edge along itself, so both stay on the view in their own
+/// directions. The angle is kept when the break comes after it, can be added after the break,
+/// reads as modelled, is drawn, and saves and reads back.
+#[test]
+fn an_angle_dimension_and_a_break_clear_of_its_edges_share_a_view_in_either_order() {
+    let (mut s, view) = mitred_rail();
+    let first = s.execute("drawing.dimension.add", &mitre_angle(&view, false)).unwrap()["dimension"].clone();
+    s.execute(super::SAVE, &cut_middle(&view, 60.0, 140.0)).unwrap();
+    let measured = s.execute("drawing.dimension.inspect", &json!({"dimension":first})).unwrap();
+    assert_eq!(measured["text"], "45.00°", "{measured}");
+    assert!((measured["value"].as_f64().unwrap() - 45.0).abs() < 1e-9, "{measured}");
+    assert!(measured["layout"].is_object(), "the angle is drawn on the broken view: {measured}");
+    let second = s.execute("drawing.dimension.add", &mitre_angle(&view, true)).unwrap()["dimension"].clone();
+    let measured = s.execute("drawing.dimension.inspect", &json!({"dimension":second})).unwrap();
+    assert_eq!(measured["text"], "135.00°", "{measured}");
+    assert!(measured["layout"].is_object(), "{measured}");
+    let saved = (**s.drawing("test").unwrap()).clone();
+    assert_eq!(saved.dimensions.len(), 2);
+    assert_eq!(solidcraft_doc::drawing::Drawing::from_json(&saved.to_json().unwrap()).unwrap(), saved);
+}
+
+/// A break across the mitre itself would draw it turned, so the angle can't be shown: refused in
+/// either order, naming why, with the drawing and the undo history as they were.
+#[test]
+fn an_angle_dimension_is_refused_with_a_break_across_its_edge_at_a_slant() {
+    let (mut s, view) = mitred_rail();
+    s.execute("drawing.dimension.add", &mitre_angle(&view, false)).unwrap();
+    let (before, undo, revision) = (s.drawing("test").unwrap().clone(), s.undo.len(), s.revision);
+    let why = s.execute(super::SAVE, &cut_middle(&view, 170.0, 190.0)).unwrap_err().to_string();
+    assert!(why.contains("crosses a break at a slant"), "{why}");
+    assert_eq!(s.drawing("test").unwrap(), &before);
+    assert_eq!((s.undo.len(), s.revision), (undo, revision));
+
+    let (mut s, view) = mitred_rail();
+    s.execute(super::SAVE, &cut_middle(&view, 170.0, 190.0)).unwrap();
+    let (before, undo, revision) = (s.drawing("test").unwrap().clone(), s.undo.len(), s.revision);
+    let why = s.execute("drawing.dimension.add", &mitre_angle(&view, false)).unwrap_err().to_string();
+    assert!(why.contains("crosses a break at a slant"), "{why}");
+    assert_eq!(s.drawing("test").unwrap(), &before);
+    assert_eq!((s.undo.len(), s.revision), (undo, revision));
+}
+
 /// A shaft along X from x = 0 to 900, seen from the front at 1:5 with the given visual style, and
 /// `parts` more cylinders joined or cut on it as [diameter, from x, to x, operation].
 fn round_shaft(diameter: f64, parts: &[(f64, f64, f64, &str)], style: &str) -> (crate::Session, serde_json::Value) {
