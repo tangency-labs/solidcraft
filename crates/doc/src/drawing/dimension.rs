@@ -1536,8 +1536,9 @@ impl Document {
                 if let Err(refused) = picker.round(body, edge) {
                     // Not a circle in the model, but the view may draw it as one, as `radial` reads
                     // it: where a cross hole meets a cylinder, seen along the hole (#35510).
-                    let (name, feature, names) = picker.names(body, &[edge])?;
-                    let seen = view.zip(names.into_iter().next()).is_some_and(|(view, name_of_edge)| {
+                    let Some(view) = view else { return Err(refused) };
+                    let (name, feature, names) = picker.names(body, &[edge]).map_err(|_| refused.clone())?;
+                    let seen = names.into_iter().next().is_some_and(|name_of_edge| {
                         let edge = ModelEdge { body: name, origin_feature: feature, name: name_of_edge, path: path.to_vec() };
                         Lookup::new(self, model).whole_arc(&edge, &view.basis).is_ok()
                     });
@@ -2149,7 +2150,7 @@ impl<'a> Lookup<'a> {
                 }
                 if *reading == Reading::True && (!a.in_3d || !b.in_3d) {
                     return Err(Status::Unmeasurable(
-                        "a true length needs 3D points: an intersection of skew lines only meets in this view's projection".into(),
+                        "a true length needs 3D points: an intersection of skew lines, or the centre of an edge only this view reads as a circle, has a place only in this view's projection".into(),
                     ));
                 }
                 let mut measured = measure::linear(basis, a.at, b.at, *direction, *reading).map_err(unmeasurable)?;
@@ -2586,6 +2587,7 @@ impl<'a> Lookup<'a> {
         match point {
             ModelPoint::Body(body_point) => {
                 let mut found = self.corner(body_point);
+                let mut in_3d = true;
                 // A centre of an edge the view draws as a circle, though the model's curve isn't
                 // one: the centre of the circle the view reads (#35510).
                 if let (Err(Status::Unmeasurable(_)), true, Some(basis), Some(name)) = (&found, body_point.centre, basis, body_point.edges.first()) {
@@ -2597,9 +2599,12 @@ impl<'a> Lookup<'a> {
                     };
                     if let Ok((_, [centre, ..], exact)) = self.whole_arc(&edge, basis) {
                         found = Ok((centre, exact));
+                        // The circle is read in a plane through where the edge starts: its depth
+                        // along the view means nothing, as a skew intersection's.
+                        in_3d = false;
                     }
                 }
-                found.map(|(at, exact)| ResolvedPoint { at, exact, in_3d: true })
+                found.map(|(at, exact)| ResolvedPoint { at, exact, in_3d })
             }
             ModelPoint::Intersection(int) => self.intersection(&int.intersection, basis),
             ModelPoint::Crossing(crossing) => self.crossing(&crossing.crossing, section).map(|(at, exact)| ResolvedPoint { at, exact, in_3d: true }),

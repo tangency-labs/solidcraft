@@ -805,6 +805,34 @@ fn a_centre_of_an_edge_round_in_the_view_though_not_in_the_model_is_measured_fro
     reads(&up, 15.0, "15.00");
 }
 
+/// The same post and cross hole: the rim's centre as the front view reads it has no depth of its
+/// own (it is where the kernel starts the edge, about y = -10 to -9.54), so a true (aligned) length
+/// from the foot's centre (0, 0, 0) to it would read about 17.9 from an arbitrary depth. It is
+/// refused as needing 3D points (#35510); on the top view the rim is no circle at all, and its
+/// `{centre}` stays refused as before.
+#[test]
+fn a_centre_read_only_in_the_view_has_no_true_length_and_none_where_the_view_sees_no_circle() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [0, 0, 0], "body_name": "Box"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [0, -15, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+    let (mut s, view) = drawn_from(s, NamedView::Front);
+    let rim = json!([3.0, -(91f64).sqrt(), 15.0]);
+    let foot = json!({"centre": {"body": "Box", "index": round_index(&s, [0.0, 0.0, 0.0], 10.0)}});
+    let aligned = json!({"view": ids::encode(view), "kind": {"linear": {"a": foot, "b": {"centre": rim}, "reading": "true"}}});
+    match s.execute(ADD, &aligned) {
+        Err(e) => assert!(e.to_string().contains("3D points"), "{e}"),
+        Ok(reply) => assert_ne!(reply["status"].as_str(), Some("ok"), "an arbitrary depth was read as true: {reply}"),
+    }
+    let (mut s, top) = {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 30, "base": [0, 0, 0], "body_name": "Box"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 30, "base": [0, -15, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]}));
+        drawn_from(s, NamedView::Top)
+    };
+    let e = refused(&mut s, json!({"view": ids::encode(top), "kind": {"linear": {"a": [0, 0, 0], "b": {"centre": rim}}}}));
+    assert!(e.contains("isn't a circle or an arc"), "{e}");
+}
+
 /// A chain from the box's bottom front corner through the centres of holes at 10, 30 and 60 along
 /// it reads 10, 20 and 30, adding up to its overall 60 within 1e-9, and shows its members' numbers,
 /// not one of its own. Its direction is its one setting. It keeps its rules: its points in order
