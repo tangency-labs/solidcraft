@@ -1267,3 +1267,54 @@ fn a_flanged_turned_plate_saved_by_0_62_0_says_it_came_out_differently() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!((at(&mut s, 2.25), at(&mut s, -0.25)), ("outside".into(), "inside".into()), "rebuilt");
 }
+
+/// #35292: `sheet.recognize` without an explicit face must pick the drilled face pair on a
+/// square bar (`160 x 20 x 20` with through-holes along Z or Y) and on a perforated plate
+/// whose cutouts pull its net area below its un-drilled side face, keeping all through-holes
+/// in the flat pattern rather than silently dropping them.
+#[test]
+fn a_drilled_square_bar_recognizes_the_drilled_face_and_keeps_its_holes() {
+    use std::f64::consts::PI;
+
+    let check_square_bar = |plane: &str, name: &str| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "T20", "thickness": "20 mm", "k_factor": 0.504, "bend_radius": "31.25 mm", "active": true}));
+        run(&mut s, "solid.box", json!({"length": 160, "width": 20, "height": 20}));
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "Holes"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [20, 10], "radius": 3.3}));
+        run(&mut s, "sketch.circle.center", json!({"center": [140, 10], "radius": 3.3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": "Holes", "distance": "20 mm", "operation": "cut"}));
+        run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "T20"}));
+        let fp = run(&mut s, "sheet.flat_pattern", json!({"body": "Body1"}));
+        let blank = fp["blank_size_mm"].as_array().unwrap();
+        let bw = blank[0].as_f64().unwrap();
+        let bh = blank[1].as_f64().unwrap();
+        let (lo, hi) = (bw.min(bh), bw.max(bh));
+        assert!((hi - 160.0).abs() < 1e-3 && (lo - 20.0).abs() < 1e-3, "{name}: blank={blank:?}");
+        let cutouts = fp["cutouts"].as_array().map_or(0, Vec::len);
+        assert_eq!(cutouts, 2, "{name}: expected 2 circular cutouts, got {fp}");
+        let got_area = area(&recognize(&s, "Body1", ConvertRule { thickness: 20.0, k_factor: 0.504, bend_radius: 31.25 }, &[], &[]).unwrap());
+        let want_area = 160.0 * 20.0 - 2.0 * PI * 3.3 * 3.3;
+        assert!((got_area - want_area).abs() < 0.1, "{name}: area={got_area} vs want={want_area}");
+    };
+    check_square_bar("XY", "square bar holes along Z");
+    check_square_bar("XZ", "square bar holes along Y");
+
+    // Perforated plate 160 x 22 x 20 whose 6 x R=4.5 holes cut its net area (3138.3 mm^2)
+    // below its un-drilled 160 x 20 side face (3200 mm^2), while its outer outline area
+    // (3520 mm^2) is strictly larger.
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name": "T20", "thickness": "20 mm", "k_factor": 0.504, "bend_radius": "31.25 mm", "active": true}));
+    run(&mut s, "solid.box", json!({"length": 160, "width": 22, "height": 20}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Perf"}));
+    for x in [20.0, 44.0, 68.0, 92.0, 116.0, 140.0] {
+        run(&mut s, "sketch.circle.center", json!({"center": [x, 11.0], "radius": 4.5}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Perf", "distance": "20 mm", "operation": "cut"}));
+    run(&mut s, "sheet.recognize", json!({"body": "Body1", "rule": "T20"}));
+    let fp = run(&mut s, "sheet.flat_pattern", json!({"body": "Body1"}));
+    let cutouts = fp["cutouts"].as_array().map_or(0, Vec::len);
+    assert_eq!(cutouts, 6, "perforated plate: expected 6 cutouts, got {fp}");
+}
