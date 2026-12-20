@@ -1047,7 +1047,10 @@ fn simplify_cusped_projection(
     } else {
         tol
     };
-    let bend_tol = tol.min(zone.max(error * 10.0));
+    let bend_tol = tol.min(zone);
+    if !(bend_tol > error) {
+        return PlanarPiece::Spline(spline);
+    }
     let d = Vec2::new(chord.x / length, chord.y / length);
     let mut max_t = f64::NEG_INFINITY;
     let mut has_collapsed_leg = false;

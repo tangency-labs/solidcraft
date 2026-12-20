@@ -836,5 +836,54 @@ mod tests {
             "extruded solid must pass full check without Bad CurveCusp: {}",
             fixed_check.text
         );
+
+        // 7. Control: at large coordinates where rounding exceeds zone_tol_3d, straightness
+        // tolerance stays capped at min(tol, zone) and never widens to flatten a bent spline.
+        let far = 1.0e8_f64;
+        let far_plane = Plane {
+            origin: Vec3::new(far, 0.0, 0.0),
+            x: Vec3::X,
+            y: Vec3::Y,
+        };
+        let far_cubic = Brep {
+            version: 1,
+            tolerance: 1e-6,
+            regions: Vec::new(),
+            shells: Vec::new(),
+            faces: Vec::new(),
+            edges: vec![Edge {
+                curve: Curve::Spline {
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    points: vec![
+                        [far, 0.0, 0.0],
+                        [far, 0.0, 0.5],
+                        [far + 0.5, 5e-5, 0.5],
+                        [far + 1.0, 0.0, 1.0],
+                    ],
+                },
+                nurbs: None,
+                interval: [0.0, 1.0],
+                vertices: [0, 1],
+                tolerance: 1e-3,
+                uses: Vec::new(),
+            }],
+            vertices: vec![
+                Vertex {
+                    point: [far, 0.0, 0.0],
+                    tolerance: 1e-6,
+                },
+                Vertex {
+                    point: [far + 1.0, 0.0, 1.0],
+                    tolerance: 1e-6,
+                },
+            ],
+        };
+        let far_proj = projected_edge(&far_cubic, &far_plane, 0, 1e-3, 64, 1e9)
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(far_proj.as_slice(), [Projection::Spline { .. }]),
+            "large-coordinate bent spline must not widen past zone_tol_3d: {far_proj:?}"
+        );
     }
 }
