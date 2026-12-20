@@ -172,7 +172,6 @@
 //!   points, `outer` and `in_place`) is also first saved in 21; 0.11.0 asks for an update
 //!   instead of meeting a feature it can't read.
 //!   (Untrim's `full`, with `outer`, is pending: `format/pending/untrim-full-outer.rs`.)
-//!   (Untrim's `additional_faces` is pending: `format/pending/untrim-several-faces.rs`.)
 //!   A `SurfaceRuled` feature (Ruled Surface: `body`, `edges` points, `distance`, optional
 //!   `mode`, `angle`, `direction`, `flip`, `corners` and `face`) is also first saved in 21;
 //!   0.11.0 asks for an update instead of meeting a feature it can't read.

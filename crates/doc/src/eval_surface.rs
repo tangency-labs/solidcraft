@@ -1439,9 +1439,9 @@ struct UntrimAsk {
 
 /// Untrim's faces `picks` (its `face`, then its `additional_faces`, #34052), each untrimmed as
 /// [`UntrimAsk`] says. A surface body's faces are untrimmed where they are when asked, one after
-/// another on the body (each found again by its point on the body as untrimmed so far), and the
-/// body replaced once; any other face is copied out as a new surface body of its own, named in
-/// pick order. A pick on a face already picked untrims it once, said so. Every result is made
+/// another on the body (each found again by its name, else its point, on the body as untrimmed
+/// so far), and the body replaced once; any other face is copied out as a new surface body of
+/// its own, named in pick order. A pick on a face already picked untrims it once, said so. Every result is made
 /// before the model changes: a face that can't be untrimmed fails the feature, named, and
 /// nothing of it is kept.
 fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&FaceAt], ask: &UntrimAsk, warning: &mut Option<String>) -> Result<()> {
@@ -1549,15 +1549,13 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
         remade.push((*i, current));
     }
     // Copied out: new sheets made in this feature's frame, in pick order.
-    let made: Vec<(usize, Traced)> = if copied.is_empty() {
+    let made: Vec<Traced> = if copied.is_empty() {
         Vec::new()
     } else {
         from_shown(doc, st, f, ask.shown_pick, |st| {
             let mut seen: Vec<(&str, usize)> = Vec::new();
             let mut made = Vec::new();
-            // Each copy takes the name of its pick's place among the copies, so a repeat pick
-            // leaves the names after it where they were.
-            for (k, &pick) in copied.iter().enumerate() {
+            for &pick in &copied {
                 let mb = st.body(&pick.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", pick.body)))?;
                 let fi = find(mb, pick).map_err(|e| named(pick, e))?;
                 if seen.contains(&(pick.body.as_ref(), fi)) {
@@ -1565,7 +1563,7 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
                     continue;
                 }
                 seen.push((pick.body.as_ref(), fi));
-                made.push((k, one(mb, fi, pick, false).map_err(|e| named(pick, e))?));
+                made.push(one(mb, fi, pick, false).map_err(|e| named(pick, e))?);
             }
             Ok(made)
         })?
@@ -1575,7 +1573,9 @@ fn untrim_faces(doc: &Document, st: &mut ModelState, f: &Feature, picks: &[&Face
             *slot = body;
         }
     }
-    for (k, made) in made {
+    // Named in the order made, as the session pins the names of a feature's bodies: a repeat
+    // pick makes no body and takes no name.
+    for (k, made) in made.into_iter().enumerate() {
         let name = new_name(st, f, k);
         st.bodies.push(ModelBody::traced_new(name, made, f.id));
     }

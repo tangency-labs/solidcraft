@@ -2470,11 +2470,14 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             };
             (
                 Surf::Untrim { holes: index, outer: *outer, in_place: *in_place, full: *full },
+                // Every saved face or none: a face not found again leaves the box empty, to be
+                // picked again, rather than an edit that quietly drops it.
                 vec![
                     std::iter::once(face)
                         .chain(additional_faces)
-                        .filter_map(|face| crate::dialogs::saved_face_sel(s, Some(face.body.as_ref()), face.point.0))
-                        .collect(),
+                        .map(|face| crate::dialogs::saved_face_sel(s, Some(face.body.as_ref()), face.point.0))
+                        .collect::<Option<Vec<_>>>()
+                        .unwrap_or_default(),
                     picked,
                 ],
             )

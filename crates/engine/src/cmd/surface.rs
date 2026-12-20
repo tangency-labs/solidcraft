@@ -6437,7 +6437,8 @@ mod tests {
     }
 
     /// Two picks on one face untrim it once and say so: two points on sheet A's face, in place,
-    /// leave A the whole 400; two on the plate's top make one copy (800), not two.
+    /// leave A the whole 400; two on the plate's top make one copy (800), not two; with A's face
+    /// too, two copies, whose names the reopened design keeps.
     #[test]
     fn untrim_two_picks_on_one_face_untrim_it_once() {
         let mut s = Session::default();
@@ -6459,6 +6460,15 @@ mod tests {
         assert!(reply["warning"].as_str().is_some_and(|w| w.contains("already picked")), "{reply}");
         assert_eq!(s.world_state().unwrap().bodies.len(), bodies + 1, "one copy");
         assert!((area(&s, "Top") - 800.0).abs() < 1e-6, "{}", area(&s, "Top"));
+        // Copies with a repeat pick and no names given: the two bodies made keep their names
+        // when the design is reopened (named in the order made, as the session pins them).
+        let names = |s: &Session| -> Vec<String> { s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect() };
+        let plate = |x: f64| json!({"body": "Plate", "point": [x, 5, 2]});
+        run(&mut s, "surface.untrim", json!({"faces": [plate(5.0), plate(35.0), {"body": "A", "point": [2, 2, -10]}], "outer": true}));
+        let made = names(&s);
+        assert_eq!(made.len(), bodies + 3, "{made:?}");
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(names(&cold), made);
     }
 
     /// A face that can't be untrimmed refuses the whole feature, naming it: sheet C has no hole
