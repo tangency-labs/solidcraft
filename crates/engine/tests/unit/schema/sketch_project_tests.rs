@@ -487,7 +487,8 @@ fn a_misspelt_key_is_reported_in_warn_and_refused_in_strict() {
         assert!(error.contains("unknown key"), "{id}: {error}");
     }
     let r = scene(ParamCheck::Warn).execute("sketch.auto_project", &json!({"vlaue": false})).unwrap_or_default();
-    assert_eq!(r["param_warnings"], json!(["unknown key `vlaue`"]), "{r}");
+    // `vlaue` is `value` with two neighbours swapped: one edit, so the check names it.
+    assert_eq!(r["param_warnings"], json!(["unknown key `vlaue`; did you mean `value`?"]), "{r}");
     // The reply with its warnings still matches its schema.
     let schema = output_schema_for::<AutoProjectResult>();
     assert!(conforms(schema.as_value(), schema.as_value(), &r), "{r}");

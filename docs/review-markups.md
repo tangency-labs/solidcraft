@@ -40,7 +40,7 @@ Which face a point lies on is decided with exact geometry, the B-rep's own faces
 - `gone`: what made it was deleted or replaced; `why` says what it was, in words that name no id.
 - `unchecked`: it could not be measured.
 
-A body renamed since is found again by the feature that made it.
+A body renamed since is found again by the feature that made it, and a face or an edge by its name among that feature's bodies, or where it was marked once its body is joined into another. A body another feature made, given a deleted body's name, does not take over its markups.
 
 ## Commands
 

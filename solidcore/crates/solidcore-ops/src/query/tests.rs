@@ -789,6 +789,79 @@ fn a_tubes_outline_across_its_axis_is_its_rims_near_halves() {
     }
 }
 
+/// On an unfilleted T-junction (2 mm plate + 2 mm rib), the shrinking ball from `(0, 0, 0)` on
+/// the bottom face settles at exact radius `r = 1.25 mm` (diameter `2.50 mm`), touching the two
+/// concave root edges `(±1, 0, 2)`.
+#[test]
+fn t_junction_shrinking_ball_reaches_exact_2_50mm() {
+    let plate = crate::make_box([-15.0, -10.0, 0.0], [30.0, 20.0, 2.0]).unwrap();
+    let rib = crate::make_box([-1.0, -10.0, 2.0], [2.0, 20.0, 8.0]).unwrap();
+    let body = crate::boolean::boolean(plate, rib, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let rec = body.to_record().unwrap().0;
+    let q = Query::new(&rec);
+    for (f, face) in rec.faces.iter().enumerate() {
+        let ok = matches!(
+            face.surface,
+            Surface::Plane { .. } | Surface::PlaneThrough { .. }
+        );
+        assert!(ok, "face {f} surface is not Plane: {:?}", face.surface);
+    }
+    let p = Vec3::new(0.0, 0.0, 0.0);
+    let n = Vec3::new(0.0, 0.0, 1.0);
+    let accept = 1e-6;
+    let (hits, untested) = q.ray_known(p, n, accept, f64::INFINITY);
+    assert!(untested.is_none(), "hits={hits:?} untested={untested:?}");
+    let ray_t = hits[0].0;
+    assert!((ray_t - 10.0).abs() < 1e-6, "ray_t={ray_t}, hits={hits:?}");
+    // Also test a point on x = -15 (left end) and y = -10 (T-shaped front face).
+    for (pt, dir) in [
+        (Vec3::new(-15.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 0.0)),
+        (Vec3::new(0.0, -10.0, 1.0), Vec3::new(0.0, 1.0, 0.0)),
+        (Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0)),
+    ] {
+        let (h, u) = q.ray_known(pt, dir, accept, f64::INFINITY);
+        assert!(
+            u.is_none(),
+            "ray from {pt:?} along {dir:?}: hits={h:?} untested={u:?}"
+        );
+        let r0 = 0.5 * h[0].0;
+        let c0 = Vec3::new(pt.x + dir.x * r0, pt.y + dir.y * r0, pt.z + dir.z * r0);
+        let (b0, bu) = q.closest_in_ball_known(c0, r0, accept);
+        assert!(
+            bu.is_empty(),
+            "ball from {pt:?} r={r0}: best={b0:?} untested={bu:?}"
+        );
+    }
+    let shrink = |q_pt: Vec3, r: f64| -> Option<f64> {
+        let (dx, dy, dz) = (q_pt.x - p.x, q_pt.y - p.y, q_pt.z - p.z);
+        let d2 = dx * dx + dy * dy + dz * dz;
+        let proj = n.x * dx + n.y * dy + n.z * dz;
+        if !(d2 > accept * accept && proj > accept) {
+            return None;
+        }
+        let next = d2 / (2.0 * proj);
+        (next.is_finite() && next > 0.0 && next < r).then_some(next)
+    };
+    let mut r = 0.5 * ray_t;
+    for _ in 0..32 {
+        let tol = (1e-4 * r).max(1e-5);
+        let c = Vec3::new(p.x + n.x * r, p.y + n.y * r, p.z + n.z * r);
+        let (best, u) = q.closest_in_ball_known(c, r, accept);
+        assert!(u.is_empty(), "r={r} best={best:?} untested={u:?}");
+        let Some((d, _, pt)) = best else { break };
+        if d >= r - tol {
+            break;
+        }
+        let Some(r_next) = shrink(pt, r) else {
+            break;
+        };
+        r = r_next;
+    }
+    assert!((2.0 * r - 2.5).abs() < 1e-3, "diameter = {}", 2.0 * r);
+}
+
 /// On the tube's cylinder face (frame origin at z = 3, rims at z = 3 and z = 8, standard
 /// angle-in-u NURBS), `cylinder_angle_in_v` is `Some(false)` and `cylinder_axial_extent` reports
 /// `[0.0, 5.0]` from the frame origin within tolerance.

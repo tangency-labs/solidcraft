@@ -824,7 +824,7 @@ fn an_edge_saved_with_faces_named_by_index_in_its_qualifiers_is_found_at_its_pic
     // replaces the edge with two plus one across each end, and splits each end's vertex in two.
     let state = saved.state();
     let after = state.body("Body1").unwrap();
-    let (rb, ra) = (before.body.record(), after.body.record());
+    let (rb, ra) = (before.body.try_record().unwrap(), after.body.try_record().unwrap());
     assert_eq!(
         (ra.faces.len(), ra.edges.len(), ra.vertices.len()),
         (rb.faces.len() + 1, rb.edges.len() + 3, rb.vertices.len() + 2),
@@ -1377,7 +1377,7 @@ fn lens_body(radius: f64, height: f64) -> ModelBody {
 fn vertex_names_disambiguate_shared_incident_faces_with_tilde() {
     let body = lens_body(12.0, 5.0);
     let names = crate::naming::vertex_names(&body);
-    let record = body.body.record();
+    let record = body.body.try_record().unwrap();
     let numbered: Vec<(usize, &str)> = names.iter().enumerate().filter(|(_, n)| n.contains('~')).map(|(i, n)| (i, n.as_str())).collect();
     assert_eq!(numbered.len(), 4, "two top and two bottom vertices share identical face sets: {names:?}");
     for &(i, name) in &numbered {
@@ -1765,6 +1765,6 @@ fn a_planar_pick_checks_face_trims_before_testing_plane_ambiguity() {
     assert_eq!(body, "L");
     assert!((plane.origin.z - 10.0).abs() < 1e-9 && plane.normal().z.abs() > 1.0 - 1e-9);
     let (index, _) = crate::naming::face_on_body(&state.bodies[0], &name, pick).unwrap();
-    assert!(solidcraft_kernel::query::Query::new(state.bodies[0].body.record()).face_contains(index, pick, 1e-6));
+    assert!(solidcraft_kernel::query::Query::new(state.bodies[0].body.try_record().unwrap()).face_contains(index, pick, 1e-6));
     assert!(crate::project::pick_planar_face(&state, Some("L"), Vec3::new(20.0, 15.0, 10.0)).unwrap_err().contains("different planes meet"));
 }

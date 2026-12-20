@@ -1,0 +1,1 @@
+offset: Surface Match keeps the matched face's holes, each cut again where it was on the rebuilt surface, or refuses one that no longer fits (#34058)

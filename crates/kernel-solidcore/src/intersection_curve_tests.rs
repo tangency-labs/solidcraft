@@ -127,6 +127,43 @@ fn a_spline_wall_of_several_spans_meets_a_crossing_wall() {
     assert!(lo < 0.5 && hi > 51.5, "x {lo}..{hi}");
 }
 
+/// A cylindrical sheet cut by a radial plane gives one straight line bounded by the shorter
+/// sheet. The curved faces' display facets subdivide the line, but the line itself needs only its
+/// ends at either chord tolerance and orientation.
+#[test]
+fn crossing_sheets_give_the_trimmed_line_at_its_two_ends() {
+    use solidcore_record::{Plane, Seg2, Vec2, Vec3};
+    use solidcraft_geom::prelude::*;
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4};
+
+    let mut point_counts = Vec::new();
+    for x in [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.6, 0.0, 0.8)] {
+        let frame = Plane { origin: Vec3::new(4.0, 6.0, 8.0), x, y: Vec3::new(0.0, 1.0, 0.0) };
+        let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: -FRAC_PI_4, sweep: FRAC_PI_2 };
+        let line = Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) };
+        let a = crate::extrude_sheet(&frame, &[vec![arc]], -10.0, 10.0).unwrap();
+        let b = crate::extrude_sheet(&frame, &[vec![line]], -25.0, 25.0).unwrap();
+        let axis = frame.normal();
+        let middle = frame.origin + x * 10.0;
+        let low = middle - axis * 10.0;
+        let high = middle + axis * 10.0;
+        for chord in [0.01, 0.0001] {
+            let edges = crate::intersection::meeting_edges(&a, Some(&[0]), &b, None, chord).unwrap();
+            assert_eq!(edges.len(), 1, "{x:?}, chord {chord}");
+            let edge = &edges[0];
+            assert!(matches!(edge.curve, Curve::Line { .. }), "{:?}", edge.curve);
+            let [p, q] = [*edge.points.first().unwrap(), *edge.points.last().unwrap()];
+            let curve = solidcore_ops::eval_curve::ExactCurve::read(&edge.curve).unwrap();
+            for (t, point) in edge.interval.into_iter().zip([p, q]) {
+                assert!(curve.point(t).unwrap().dist(point) < 1e-10, "{t}: {point:?}");
+            }
+            assert!(p.dist(low).max(q.dist(high)).min(p.dist(high).max(q.dist(low))) < 1e-8, "{p:?} to {q:?}");
+            point_counts.push(edge.points.len());
+        }
+    }
+    assert_eq!(point_counts, [2, 2, 2, 2], "only curve ends, for each chord and orientation");
+}
+
 /// #29324: an edge solved off a sparse leader can bow far out of the leader's box. A plane
 /// z = 0.5 cut by a cylinder about (0.5, 0.25) of radius sqrt(0.3125) through the first two
 /// corners, its leader the straight line between them: the edge sags to y = 0.25 - sqrt(0.3125)

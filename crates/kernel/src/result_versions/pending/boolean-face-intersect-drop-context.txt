@@ -1,1 +1,0 @@
-boolean: thread face context through cap and tangent-band point drops in face_intersect_breps_cached (#32310)

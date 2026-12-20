@@ -1,1 +1,0 @@
-exchange: a STEP sphere face bounded by its seam and one more bound keeps its sphere's axis, so a ball touching another body at one point, or with one round hole whose axis is that of the seam's circle, is read (#31933)

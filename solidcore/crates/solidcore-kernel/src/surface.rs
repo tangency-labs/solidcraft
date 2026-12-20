@@ -31,6 +31,7 @@ pub mod mid_sheet;
 pub mod normal_cone;
 pub mod offset_definition;
 pub mod offset_surface;
+pub mod offset_wall;
 pub mod plane;
 pub mod procedural_blend;
 pub mod procedural_sweep;

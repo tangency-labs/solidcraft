@@ -125,6 +125,14 @@ not (
 [profile.ci-merge.junit]
 path = "junit.xml"
 
+# ci.yml's feature-gated test step (the kernel's loopback tests): the `ci` filter, with its own
+# junit report, so the main test step's report (the timings upload) is not overwritten.
+[profile.ci-features]
+inherits = "ci"
+
+[profile.ci-features.junit]
+path = "junit.xml"
+
 # Bound the whole test process, including Vulkan host initialization and teardown.
 # Cold runs can warm multiple pipelines before the first image starts rendering.
 [[profile.ci.overrides]]

@@ -311,9 +311,11 @@ mod tests {
     }
 
     /// With no kernel active, an order is checked against the kernel we ship, by its name; a build
-    /// without one refuses every order and offers what a kernel that says nothing builds.
+    /// without one refuses every order and offers what a kernel that says nothing builds. It holds
+    /// the route's lock, so a test in `asked` that installs a kernel cannot make one active meanwhile.
     #[test]
     fn with_no_kernel_active_the_shipped_kernel_answers() {
+        let _routing = crate::asked::routing();
         let shipped = Some(Shipped { kernel: "shipped", levels: ContinuityLevels::new(Continuity::G0, Continuity::G2) });
         assert_eq!(Continuity::G2.built_by(Construction::Network, shipped), Ok(Continuity::G2));
         let e = Continuity::G3.built_by(Construction::Network, shipped).err().map(|e| e.0).unwrap_or_default();
