@@ -253,8 +253,8 @@ fn swapping_two_body_names_swaps_their_manufacturing_intent() {
     spare_item.target.body = "Spare".into();
     spare_item.id = format!("{}:Spare:{}", spare_item.kind, spare_item.target.faces[0]);
     spare_item.visible = false;
-    s.doc.manufacturing_intent.items.push(spare_item.clone());
-    s.doc.rename_body_keys_batch(&[("Plate".into(), "Spare".into()), ("Spare".into(), "Plate".into())]);
+    s.doc_mut().manufacturing_intent.items.push(spare_item.clone());
+    s.doc_mut().rename_body_keys_batch(&[("Plate".into(), "Spare".into()), ("Spare".into(), "Plate".into())]);
     let intent = &s.doc.manufacturing_intent;
     assert_eq!(intent.setups[0].target, solidcraft_doc::SetupTarget::Design);
     assert_eq!(intent.setups[1].target, solidcraft_doc::SetupTarget::Body { body: "Spare".into() });
