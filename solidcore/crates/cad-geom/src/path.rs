@@ -164,9 +164,10 @@ impl PathSpan {
             } => {
                 let k = unit3(axis)?;
                 let end = rotate_about(a, center, k, angle);
+                let sign = angle.signum();
                 Some((
-                    unit3(cross3(k, a - center))?,
-                    unit3(cross3(k, end - center))?,
+                    unit3(cross3(k, a - center) * sign)?,
+                    unit3(cross3(k, end - center) * sign)?,
                 ))
             }
             PathSpan::Curve { plane, seg } => Some((
