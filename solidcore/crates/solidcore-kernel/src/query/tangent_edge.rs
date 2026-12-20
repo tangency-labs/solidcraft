@@ -1648,11 +1648,13 @@ fn bernstein_halves(c: &[f64]) -> (Vec<f64>, Vec<f64>) {
 }
 
 /// The roots in `[lo, hi]` of the polynomial with Bernstein coefficients `c` there, as places
-/// in `[0, 1]`: none where the coefficients keep one sign, exactly one where they change sign
-/// once (found by bisection to rounding), otherwise those of each half. Out of depth or work,
-/// the piece's two ends stand for the roots it holds, and the result is `false`: the roots were
-/// not all isolated (a root of even multiplicity, or roots closer than the depth resolves).
-/// Crate-visible for `sweep::stations`' rail crossings.
+/// in `[0, 1]`, each once and in rising order: none where the coefficients keep one sign,
+/// exactly one where they change sign once (found by bisection to rounding), otherwise those of
+/// each half. A root on an end of the range, or on a point a piece is split at, is that point
+/// itself, given once (it used to come back from each piece that ends there, #33570). Out of
+/// depth or work, the piece's two ends stand for the roots it holds, and the result is `false`:
+/// the roots were not all isolated (a root of even multiplicity, or roots closer than the depth
+/// resolves). Crate-visible for `sweep::stations`' rail crossings.
 pub fn bernstein_roots(
     c: &[f64],
     lo: f64,
@@ -1667,9 +1669,27 @@ pub fn bernstein_roots(
     if first == 0.0 {
         out.push(lo);
     }
+    let isolated = bernstein_roots_between(c, lo, hi, depth, work, out);
     if last == 0.0 {
         out.push(hi);
     }
+    isolated
+}
+
+/// [`bernstein_roots`] without the two ends of the range: the roots strictly between `lo` and
+/// `hi`. A root on the point the piece is split at is the end of both halves, so it is given
+/// here, between theirs.
+fn bernstein_roots_between(
+    c: &[f64],
+    lo: f64,
+    hi: f64,
+    depth: u32,
+    work: &mut usize,
+    out: &mut Vec<f64>,
+) -> bool {
+    let (Some(&first), Some(&last)) = (c.first(), c.last()) else {
+        return true;
+    };
     let signs: Vec<bool> = c.iter().filter(|x| **x != 0.0).map(|x| *x > 0.0).collect();
     let changes = signs
         .windows(2)
@@ -1704,8 +1724,11 @@ pub fn bernstein_roots(
     *work -= 1;
     let mid = 0.5 * (lo + hi);
     let (l, r) = bernstein_halves(c);
-    let left = bernstein_roots(&l, lo, mid, depth - 1, work, out);
-    let right = bernstein_roots(&r, mid, hi, depth - 1, work, out);
+    let left = bernstein_roots_between(&l, lo, mid, depth - 1, work, out);
+    if l.last().is_some_and(|x| *x == 0.0) {
+        out.push(mid);
+    }
+    let right = bernstein_roots_between(&r, mid, hi, depth - 1, work, out);
     left && right
 }
 
@@ -5087,6 +5110,32 @@ mod tests {
             &mut touch,
         );
         assert!(touch.iter().all(|&x| x == 0.5), "{touch:?}");
+    }
+
+    /// #33570: a root on a point a piece is split at came back from each piece that ends there:
+    /// (s - 1/2)(s - 3/4) gave 0.5 three times and 0.75 twice. Each root is given once, in rising
+    /// order; so are roots on the ends of the range.
+    #[test]
+    fn a_bernstein_root_on_a_split_point_is_given_once() {
+        let find = |c: &[f64]| {
+            let (mut roots, mut work) = (Vec::new(), MAX_SUBDIVISIONS);
+            let isolated = bernstein_roots(c, 0.0, 1.0, MAX_DEPTH, &mut work, &mut roots);
+            (isolated, roots)
+        };
+        // s^2 - (5/4) s + 3/8: 3/8, 3/8 - 5/8, 3/8 - 5/4 + 1
+        assert_eq!(find(&[0.375, -0.25, 0.125]), (true, vec![0.5, 0.75]));
+        // s (s - 1/2)(s - 1), roots on both ends and on the first split: 0, 1/6, -1/6, 0
+        assert_eq!(
+            find(&[0.0, 1.0 / 6.0, -1.0 / 6.0, 0.0]),
+            (true, vec![0.0, 0.5, 1.0])
+        );
+        // (s - 1/4)(s - 3/4), as before: neither root on the first split
+        assert_eq!(
+            find(&[0.1875, 0.1875 - 0.5, 0.1875]),
+            (true, vec![0.25, 0.75])
+        );
+        // the double root at 1/2: once
+        assert_eq!(find(&[0.25, -0.25, 0.25]).1, vec![0.5]);
     }
 
     /// `P(t) = -1 + (8/3) t^2` along one direction, `Q = 1`: at the 3 Chebyshev points of

@@ -4075,10 +4075,42 @@ pub fn transform_with_notifications(
     notifications: Option<&mut EditNotifyEnv<'_>>,
 ) -> Result<()> {
     if let Some(env) = notifications {
-        transform_in(k, b, placement, scale, scale_tolerances, env, None)
+        transform_in(k, b, placement, scale, scale_tolerances, env, None, true)
     } else {
         plain_edit(k, b, |k, b, env| {
-            transform_in(k, b, placement, scale, scale_tolerances, env, None)
+            transform_in(k, b, placement, scale, scale_tolerances, env, None, true)
+        })
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#34228): [`transform_with_notifications`] for a step
+/// of a matrix's transform that a mirror follows
+/// ([`crate::topology::brep::mirror::transform_matrix`], which takes a reflection apart into
+/// rigid moves and mirrors). The mirror replaces every face's surface and removes and makes
+/// again every UV trim (`RemoveUVTrimCurves`, `CreateUVTrimCurves`), so the trims this step
+/// moves are gone before anything reads them. A rigid move proves each of its trims covered
+/// again ([`crate::topology::edgeuse::p3::cover_moved_trims`]); here that proof would be of
+/// trims about to be dropped, and it was most of the time a reflection took on a body with
+/// many curved faces (an imported part: seconds for each mirror). This step skips it; the
+/// trims the mirror makes raise their edges as any new trim does, and the step after the last
+/// mirror proves them as any rigid move does. Otherwise as [`transform_with_notifications`].
+///
+/// # Errors
+///
+/// As [`transform_with_notifications`].
+pub(crate) fn transform_ahead_of_mirror(
+    k: &mut Kernel,
+    b: &mut Brep,
+    placement: &Axis2Placement,
+    scale: Option<Vec3>,
+    scale_tolerances: bool,
+    notifications: Option<&mut EditNotifyEnv<'_>>,
+) -> Result<()> {
+    if let Some(env) = notifications {
+        transform_in(k, b, placement, scale, scale_tolerances, env, None, false)
+    } else {
+        plain_edit(k, b, |k, b, env| {
+            transform_in(k, b, placement, scale, scale_tolerances, env, None, false)
         })
     }
 }
@@ -4107,7 +4139,16 @@ pub fn transform_temporarily(
     kept: &mut crate::topology::edgeuse::p3::TemporaryMove,
 ) -> Result<()> {
     if let Some(env) = notifications {
-        transform_in(k, b, placement, scale, scale_tolerances, env, Some(kept))
+        transform_in(
+            k,
+            b,
+            placement,
+            scale,
+            scale_tolerances,
+            env,
+            Some(kept),
+            true,
+        )
     } else {
         plain_edit(k, b, |k, b, env| {
             transform_in(
@@ -4118,6 +4159,7 @@ pub fn transform_temporarily(
                 scale_tolerances,
                 env,
                 Some(&mut *kept),
+                true,
             )
         })
     }
@@ -4229,6 +4271,7 @@ fn same_bits(a: Vec3, b: Vec3) -> bool {
         && a.z.to_bits() == b.z.to_bits()
 }
 
+#[allow(clippy::too_many_arguments)] // `prove_trims`: #34228
 fn transform_in(
     k: &mut Kernel,
     b: &mut Brep,
@@ -4237,6 +4280,7 @@ fn transform_in(
     scale_tolerances: bool,
     env: &mut EditNotifyEnv<'_>,
     kept: Option<&mut crate::topology::edgeuse::p3::TemporaryMove>,
+    prove_trims: bool,
 ) -> Result<()> {
     let owner_keys = env.key_of;
     let mut notifications = Some(env);
@@ -4279,7 +4323,11 @@ fn transform_in(
             )?);
             None
         }
-        _ if rigid => crate::topology::edgeuse::p3::trims_before_move(k, b, &brep_edges(b)?)?,
+        // (#34228: not ahead of a mirror, which makes every trim again: `prove_trims` false,
+        // [`transform_ahead_of_mirror`])
+        _ if rigid && prove_trims => {
+            crate::topology::edgeuse::p3::trims_before_move(k, b, &brep_edges(b)?)?
+        }
         _ => None,
     };
     let vertices = brep_vertices(b)?;
@@ -4675,8 +4723,8 @@ mod tests {
             .expect("box")
     }
 
-    /// Two straight wire edges meet exactly at the origin. Extending the longer one along
-    /// the x axis misses the shorter one's far end (1, gap, 0) by at least `gap`. The
+    /// Two collinear straight wire edges meet at the origin while the shorter edge's far
+    /// vertex sits at `(1, gap, 0)`, off the joined line's far end `(1, 0, 0)` by `gap`. The
     /// middle vertex allows the join; the surviving edge and far vertex have their own
     /// budgets, respectively the gap and twice the gap.
     #[test]
@@ -4718,7 +4766,7 @@ mod tests {
             let survivor = create_wire_edge_from_curve(&mut k, &mut b, long, interval).unwrap();
             let middle = edge::end_vertex(&b, survivor).unwrap().unwrap();
             let far = Point3::new(1.0, gap, 0.0);
-            let short = line(Point3::ZERO, far);
+            let short = line(Point3::ZERO, Point3::new(1.0, 0.0, 0.0));
             let short_interval = short.natural_interval();
             let region = b.infinite_region().unwrap();
             let (other, end) = plain_edit(&mut k, &mut b, |k, b, env| {

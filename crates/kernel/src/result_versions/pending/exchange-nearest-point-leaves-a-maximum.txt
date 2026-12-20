@@ -1,0 +1,1 @@
+exchange: a face's nearest point (face_evaluation::nearest, which a STEP import's surface intersection seeds) that stops on a maximum or saddle of the distance goes on along the direction of negative curvature to a nearer point (#30531)
