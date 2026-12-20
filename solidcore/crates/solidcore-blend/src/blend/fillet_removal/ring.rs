@@ -1178,7 +1178,10 @@ impl RingFilletRemoval {
             let Some(at) = pieces.iter().position(|&(_, f)| f == across) else {
                 return Ok(false);
             };
-            let (piece, _) = pieces.swap_remove(at);
+            let Some(&(piece, _)) = pieces.get(at) else {
+                return Ok(false);
+            };
+            pieces.retain(|&(e, _)| e != piece);
             if split_pair(b, a, piece)?.is_none() {
                 return Ok(false);
             }
@@ -1585,10 +1588,11 @@ impl RingFilletRemoval {
                 }
                 Ok(true)
             };
-            let (join, keep) = if only_ring(ends[0])? {
-                (ends[0], ends[1])
-            } else if only_ring(ends[1])? {
-                (ends[1], ends[0])
+            let [p, q] = ends;
+            let (join, keep) = if only_ring(p)? {
+                (p, q)
+            } else if only_ring(q)? {
+                (q, p)
             } else {
                 return Err(refused(R::RailVertexHasOtherEdges));
             };
