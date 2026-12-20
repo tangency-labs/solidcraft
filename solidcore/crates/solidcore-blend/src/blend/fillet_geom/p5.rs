@@ -279,11 +279,12 @@ fn tangent_rail_crossings(
 /// accepts none and `or_nearest` is set, the nearest of all, the crossing
 /// [`super::p4::rail_crossing_nearest`] takes: a rail-limited pair off a tangent seam
 /// then builds as it did before the face's own crossing was asked for (#14073). Where the
-/// nearest of all is accepted, both answers are that crossing.
+/// nearest of all is accepted, both answers are that crossing. With `or_nearest` a face
+/// test that fails reads as "not on the face", since that pair never asked it before.
 ///
 /// # Errors
 ///
-/// Those of `on_face`; cancellation.
+/// Those of `on_face` without `or_nearest`; cancellation.
 fn nearest_crossing_on_face(
     k: &Kernel,
     crossings: Vec<(f64, Point3)>,
@@ -299,7 +300,14 @@ fn nearest_crossing_on_face(
         if nearest.is_none_or(|(best, _)| gap < best) {
             nearest = Some((gap, crossing));
         }
-        if accepted.is_some_and(|(best, _)| best <= gap) || !on_face(crossing)? {
+        if accepted.is_some_and(|(best, _)| best <= gap) {
+            continue;
+        }
+        let on = match on_face(crossing) {
+            Err(e) if or_nearest && !e.is_cancelled() => false,
+            on => on?,
+        };
+        if !on {
             continue;
         }
         accepted = Some((gap, crossing));
@@ -4613,12 +4621,28 @@ mod tests {
             nearest_crossing_on_face(&k, Vec::new(), near, true, |_| Ok(true)).unwrap(),
             None
         );
-        // a failed face test is the pick's error, not a skipped crossing
-        let e = nearest_crossing_on_face(&k, crossings(), near, true, |_| {
-            Err(SolidError::invalid_input(OP_INT_FILLET, "face test"))
-        })
-        .unwrap_err();
+        // off a tangent seam a failed face test reads as off the face, so the pick is
+        // main's; on the seam's own search it is the pick's error; a cancel always stops
+        let failed = |or_nearest: bool, on: Option<f64>| {
+            nearest_crossing_on_face(&k, crossings(), near, or_nearest, |q| {
+                if on == Some(q.x) {
+                    Ok(true)
+                } else {
+                    Err(SolidError::invalid_input(OP_INT_FILLET, "face test"))
+                }
+            })
+        };
+        assert_eq!(failed(true, None).unwrap(), Some(at(1.0)));
+        assert_eq!(failed(true, Some(3.0)).unwrap(), Some(at(3.0)));
+        let e = failed(false, None).unwrap_err();
         assert!(!e.is_cancelled(), "{e:?}");
+        for or_nearest in [true, false] {
+            let e = nearest_crossing_on_face(&k, crossings(), near, or_nearest, |_| {
+                Err(SolidError::cancelled(OP_INT_FILLET))
+            })
+            .unwrap_err();
+            assert!(e.is_cancelled(), "{e:?}");
+        }
     }
 
     fn fb_with_points(k: &Kernel, pts: &[Point3]) -> (FilletBrep, Vec<VertexId>) {
