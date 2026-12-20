@@ -507,6 +507,10 @@ pub enum NetEditRefused {
     /// its own, a trimmed face, periodic or unclamped knots, a body with no exact faces.
     #[error("face {face}: {why}")]
     Net { face: usize, why: NetRefused },
+    /// The face is on a rational surface, which the edit does not take yet: an Edit Face field
+    /// that is not on the rational net's own. Rebuild Surface takes rational faces.
+    #[error("face {face} is on a rational surface, which this edit does not take yet")]
+    Rational { face: usize },
     /// The kernel could not certify the face's refit within the tolerance: `bound` is its
     /// certified bound of how far the face moved, an upper bound (the largest distance between
     /// matching Bézier control points, or for a face on a rational surface the farthest Bézier
@@ -572,6 +576,7 @@ impl NetEditRefused {
     pub const fn code(&self) -> &'static str {
         match self {
             NetEditRefused::Net { why, .. } => why.code(),
+            NetEditRefused::Rational { .. } => "rational",
             NetEditRefused::PastTolerance { .. } => "past_tolerance",
             NetEditRefused::SpansDiffer { .. } => "spans_differ",
             NetEditRefused::HeldEdge { .. } => "held_edge",
@@ -718,6 +723,7 @@ mod tests {
     #[test]
     fn edit_refusals_and_edge_kinds_have_their_own_codes() {
         let all = [
+            NetEditRefused::Rational { face: 0 },
             NetEditRefused::PastTolerance { face: 0, bound: 0.5 },
             NetEditRefused::SpansDiffer { edge: 1, faces: [0, 2] },
             NetEditRefused::NetChanged { face: 4 },
