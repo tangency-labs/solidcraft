@@ -256,20 +256,23 @@ pub fn offset_on_face_to(
                         |p: Vec3| ons.get(i).is_some_and(|o| o.inside_near(p, tolerance)) && !ons.iter().take(i).any(|o| o.inside_near(p, tolerance));
                     let (runs, _) = cut(&first, curve, *range)?;
                     for run in runs {
-                        let side = if f == face {
-                            curve_side(curve, run, sheet.record(), toward, distance, size, on.accept)
+                        // a part of a curve that runs on across a smooth edge (a part on a
+                        // joined face, or one of its parts on this face) that cannot be sided is
+                        // left out; a curve wholly on this face is sided or refused as before
+                        let whole = f == face && run == *range;
+                        let side = if whole {
+                            curve_side(curve, run, sheet.record(), toward, distance, size, on.accept)?
                         } else {
-                            // a part on a joined face that cannot be sided is left out
-                            let Ok(other) = crate::surfaces::face_sheet(body, f) else { continue };
-                            let Ok(side) = curve_side(curve, run, other.record(), toward, distance, size, on.accept) else { continue };
-                            Ok(side)
-                        }?;
+                            let Ok(part) = crate::surfaces::face_sheet(body, f) else { continue };
+                            let Ok(side) = curve_side(curve, run, part.record(), toward, distance, size, on.accept) else { continue };
+                            side
+                        };
                         let side = match (flip, side) {
                             (false, side) => side,
                             (true, OffsetSide::Left) => OffsetSide::Right,
                             (true, OffsetSide::Right) => OffsetSide::Left,
                         };
-                        out.push(Source { curve: curve.clone(), range: run, face: f, side, chained: f != face });
+                        out.push(Source { curve: curve.clone(), range: run, face: f, side, chained: !whole });
                     }
                 }
             }
