@@ -498,6 +498,12 @@ tangent to both drafted walls, with its top where it was. A full round the parti
 through doesn't follow: the side whose walls would lean over it is refused as an undercut.
 Neither does one with a hole through its top that is wider than the new round would be; it is
 refused by name, with that reason.
+A round made by a Fillet across the pull, between a drafted wall and a top, an end or another
+wall, follows the drafted wall too: it is rebuilt at its own radius against it. That includes
+a round along a top edge, a loop of top rounds meeting at sharp corners, a root round where a
+rib meets a plate, and a boss's top round. Rounds that meet other rounds, such as a top round
+carried round corners that were rounded first, or the corners where three rounded edges meet,
+can't follow yet, and are refused as before.
 Certain shapes are refused, including a face that leans back
 toward the parting plane (an undercut), a hole or inside round not square to the parting plane,
 and a round that can't follow the drafted walls. The refusal, shown in the dialog, names the faces

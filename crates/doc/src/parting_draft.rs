@@ -16,6 +16,12 @@
 //! - a full round between two walls the side drafts follows them when the kernel's draft gives
 //!   it a new round tangent to both ([`kernel::draft_full_rounds`], read before drafting), unless
 //!   the parting plane cuts it; one a hole through its top holds is refused with that reason;
+//! - any other round across the pull (a cylinder or a torus, a Fillet's round) that meets a wall
+//!   the side drafts along an edge, and meets no other round along one, is left to the kernel's
+//!   draft, which takes it off and puts it back at its radius against the drafted walls
+//!   ([`follows_drafted_wall`]); where that draft fails, those rounds are listed as rounds that
+//!   can't follow, as before. Rounds that meet other rounds (a chain through tori, vertex
+//!   spheres) are refused before the draft, as before;
 //! - refused, grouped by why and by the feature that made them: faces that lean back toward the
 //!   parting plane by more than 0.01° (undercuts; less is taken as a drawing artefact), holes and inside rounds across the pull or at a slant to it, planes and wall cones
 //!   that lean away by less than the angle (drafted before at a smaller angle), and faces with
@@ -111,6 +117,10 @@ enum Done {
     /// A full round between two walls drafted on its side that the kernel's draft gives a new
     /// cylinder tangent to both drafted walls, its tip kept ([`Rounds`]).
     Follows,
+    /// A round across the pull beside a wall drafted here ([`follows_drafted_wall`]): left to the
+    /// kernel's draft, which takes it off and puts it back at its radius against the drafted
+    /// walls. Where that draft fails, it is listed as a round that can't follow.
+    FollowsWall,
     /// Already has the angle's draft: kept as it was.
     KeptTaper,
     /// A round cut through its axis by the plane: natural draft.
@@ -169,6 +179,32 @@ fn rides_drafted_planes(facts: &[FaceFacts], i: usize, angle: f64, hi: Option<f6
     planes.len() >= 2
 }
 
+/// Whether face `i` is a round the kernel's draft makes follow the walls this side drafts: a
+/// cylinder or a torus (a Fillet's round: along an edge, or a boss's top round) that is not a
+/// full round (the kernel's full-round read decides those, [`Rounds`]), meets at least one wall
+/// drafted here along an edge (along the pull, not `kept`, not already tapered by `angle`), and
+/// meets no other round along an edge. The kernel's draft takes such a round off, drafts the
+/// walls and puts it back at its radius against them, as solidcore's `OffsetFacesExecutive`
+/// follow does for a single round, a concave root round, a boss's top round and a mitred loop
+/// with sharp corners. Rounds that meet other rounds (a chain through tori, vertex spheres) it
+/// can't take off yet, so they are refused before the draft as before.
+fn follows_drafted_wall(facts: &[FaceFacts], i: usize, angle: f64, kept: &BTreeSet<usize>) -> bool {
+    let Some(f) = facts.get(i).filter(|f| !f.full_round && matches!(f.shape, Shape::Cylinder | Shape::Torus)) else {
+        return false;
+    };
+    let drafted = |k: usize| facts.get(k).is_some_and(|g| g.lie == Lie::Along) && !kept.contains(&k) && !has_draft(facts, k, angle);
+    // a round, not a wall or a flat face: another blend the kernel would have to take off with it
+    let round = |k: usize| facts.get(k).is_some_and(|g| g.lie != Lie::Along && g.shape != Shape::Plane);
+    let mut beside_a_wall = false;
+    for t in f.tangent.iter().filter(|t| t.shares_edge) {
+        if round(t.face) {
+            return false;
+        }
+        beside_a_wall |= drafted(t.face);
+    }
+    beside_a_wall
+}
+
 /// What the kernel's draft does with one side's full rounds, read before drafting
 /// ([`kernel::draft_full_rounds`]), as faces of that side: those that follow the drafted walls
 /// (a new round tangent to both, its top kept), and those a hole through their top holds
@@ -186,8 +222,10 @@ struct Rounds {
 /// leans away by less than the angle; a ring cut through its axis beside a drafted plane; a
 /// plane across the pull that hangs over material; and any face that is neither a wall, left
 /// alone nor cut through its axis, unless it already has the angle's draft everywhere (a
-/// tapered plane, a cone, a dome), is a round riding drafted planes, or is a full round the
-/// kernel's draft makes follow the drafted walls (`rounds`, whose held rounds are refused).
+/// tapered plane, a cone, a dome), is a round riding drafted planes, is a full round the
+/// kernel's draft makes follow the drafted walls (`rounds`, whose held rounds are refused), or is
+/// a round beside a drafted wall that meets no other round ([`follows_drafted_wall`], left to the
+/// kernel's draft unless it leans back toward the plane).
 fn sort_side(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>, rounds: &Rounds) -> Sorted {
     use std::f64::consts::FRAC_PI_2;
     let lie = |i: usize| facts.get(i).map_or(Lie::Other, |f| f.lie);
@@ -241,6 +279,13 @@ fn sort_side(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>, rounds: &R
                     Why::DraftedLess
                 } else if f.shape == Shape::Plane && f.normals.is_some_and(|[lo, hi]| (0.5 * (lo + hi) - FRAC_PI_2).abs() < UNDERCUT_SLACK) {
                     Why::NearlySquare
+                } else if f.catch != Catch::FacesBack
+                    && hi.is_none_or(|hi| hi <= FRAC_PI_2 + UNDERCUT_SLACK)
+                    && follows_drafted_wall(facts, i, angle, kept)
+                {
+                    // a round the kernel's draft puts back against the drafted walls (a concave
+                    // root round too, read as an inside round): left to it
+                    continue;
                 } else if f.catch == Catch::Hole {
                     Why::HoleAcross
                 } else if f.catch == Catch::FacesBack || hi.is_some_and(|hi| hi > FRAC_PI_2 + UNDERCUT_SLACK) {
@@ -272,6 +317,14 @@ fn sort_side(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>, rounds: &R
             Lie::Across => Done::LeftAlone,
             // the kernel's draft gives it a new round, however this side read it
             Lie::RoundAcross | Lie::Other if rounds.following.contains(&i) => Done::Follows,
+            // left to the kernel's draft past the refusals above, unless it already has the angle
+            Lie::RoundAcross | Lie::Other
+                if !f.normals.is_some_and(|[_, hi]| has_angle(hi, angle))
+                    && !rides_drafted_planes(facts, i, angle, f.normals.map(|[_, hi]| hi))
+                    && follows_drafted_wall(facts, i, angle, kept) =>
+            {
+                Done::FollowsWall
+            }
             // past the refusals: it already has the angle's draft (a tapered plane, a dome, a
             // round riding drafted planes)
             Lie::RoundAcross | Lie::Other => Done::KeptTaper,
@@ -791,7 +844,7 @@ fn report(mb: &ModelBody, done: &BTreeMap<usize, Done>) -> PartingDraftReport {
         match d {
             Done::Kept => r.kept.push(name),
             Done::Drafted => r.drafted.push(name),
-            Done::Follows => r.followed.push(name),
+            Done::Follows | Done::FollowsWall => r.followed.push(name),
             Done::KeptTaper => r.kept_taper.push(name),
             Done::NaturalDraft => r.natural_draft.push(name),
             Done::LeftAlone => r.left_alone.push(name),
@@ -1099,7 +1152,18 @@ pub(crate) fn evaluate(
                 Err(_) => Rounds::default(),
             }
         };
-        Ok(sort_side(&facts, a, kept, &rounds))
+        let sorted = sort_side(&facts, a, kept, &rounds);
+        // A round left to the kernel's draft that the parting plane cuts has an edge in the
+        // plane, where the draft can't take it off: refused as a round that can't follow, as
+        // before.
+        let cut_rounds: Vec<(usize, Why)> = sorted
+            .done
+            .iter()
+            .enumerate()
+            .filter(|&(k, d)| *d == Done::FollowsWall && cut_here.contains(&k))
+            .map(|(k, _)| (k, Why::TooLittle))
+            .collect();
+        Ok(if cut_rounds.is_empty() { sorted } else { Sorted { refused: cut_rounds, done: Vec::new() } })
     };
     // The walls of `cut` that `done` (its faces' treatment) drafts: not kept as drawn (Keep
     // undrafted), and not a cone that already leans away by the angle (it keeps its taper).
@@ -1110,6 +1174,23 @@ pub(crate) fn evaluate(
             return Ok(Side { drafted: cut.clone(), cut, did_draft: false });
         }
         let drafted = kernel::draft_faces(&cut.body, &walls, &neutral(side), n * side, a).map_err(|e| {
+            // Rounds left to the kernel's draft ([`Done::FollowsWall`]) that it couldn't put
+            // back: whatever its words, they are listed as rounds that can't follow the drafted
+            // walls, as before this side let them through, rather than as a cause of the walls'
+            // own (which would point at the method or the angle). A stop or the kernel's own
+            // fault is passed on.
+            let sent: Vec<(usize, Why)> = done
+                .iter()
+                .enumerate()
+                .filter(|(_, d)| **d == Done::FollowsWall)
+                .filter_map(|(k, _)| if whole { Some(k) } else { from_face(cut.body.history(), k, 0) })
+                .map(|k| (k, Why::TooLittle))
+                .collect::<BTreeMap<usize, Why>>()
+                .into_iter()
+                .collect();
+            if !sent.is_empty() && !matches!(e, kernel::KernelError::Stopped(_) | kernel::KernelError::Internal(_)) {
+                return refusal_error(doc, &mb, &sent, a, &mb_facts);
+            }
             // Enlarge's walls running into each other: listed, with the face whose moved
             // outline crossed where the kernel names one (of `cut`: the body's own face for a
             // whole body, traced back to it for a cut piece), and with none where it doesn't.
