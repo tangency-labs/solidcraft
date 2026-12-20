@@ -42,7 +42,7 @@ page in Preferences has an on/off switch, a speed control and, for each of the c
 invert switch and a speed for the 3D mouse. The cap's zoom direction comes from its own invert
 switch; **Reverse zoom direction** under Wheel and trackpad reverses the wheel only (#8993). The web app reads
 it too, through the browser; Firefox needs a 3DxWare setting first (see
-[Getting started › 3D mouse in the browser](book/src/guide/getting-started.md#3d-mouse-in-the-browser)).
+[Getting started › 3D mouse in the browser](book/src/guide/install-reference.md#3d-mouse-in-the-browser)).
 
 With 3DxWare on Windows, SolidCraft follows 3DxWare's profile for it when there is one, and
 3DxWare's object mode (tilt to roll, twist to spin) until there is. The mouse-wheel turns that
