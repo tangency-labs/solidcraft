@@ -57,6 +57,7 @@
 //! | [`definition_box`] | `sm_GnDefPiece`, `sm_GnDefFace`, `sm_GnDefs`, `sm_DefinitionEnclosable`, `sm_GnDefFaceOf`, `sm_DefPieceAt`, `sm_BernTaylorOver`, `sm_DefinitionPartialsNaive`, `sm_DefinitionPartialsOverBox` (c5b6bb7) |
 //! | [`station::feet_on_knots`] | `sm_FeetOnKnots` (c5b6bb7) |
 //! | [`setback_station`] | (not the fork's: the station of a chamfer of setbacks held at every station) |
+//! | [`shared_profile`] | (not the fork's: the station between two supports of one height profile, regular where their normals agree) |
 //!
 //! Deviations:
 //! - **The equal area thumbweight.** Resolved at every station (the fork's 7102bc5), so
@@ -131,6 +132,7 @@ pub mod recertify;
 pub mod section;
 pub mod series;
 pub mod setback_station;
+pub mod shared_profile;
 pub mod smooth_interior;
 pub mod smooth_interior_plan;
 pub mod station;
