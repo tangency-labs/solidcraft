@@ -275,6 +275,31 @@ fn tangent_rail_crossings(
     Ok(crossings)
 }
 
+/// A rail-limited pair's ends, their fillets' geometries and surfaces, the ends' points
+/// before the pair is solved, and the fillets' tolerances.
+struct RailLimitedPair<'s> {
+    ends: [VertexId; 2],
+    geoms: [FilletGeomId; 2],
+    surfaces: [&'s Surface; 2],
+    from: [Point3; 2],
+    tol: f64,
+    angle_tol: f64,
+}
+
+impl RailLimitedPair<'_> {
+    /// The tangent ends of the side cuts that start at either end on a tangent seam: the
+    /// split Turn's (#14073).
+    fn seam_ends(&self, fb: &FilletBrep, k: &Kernel) -> Result<Vec<VertexId>> {
+        let mut out = Vec::new();
+        for v in self.ends {
+            if let Some((_, far)) = fb.tangent_seam_span(k, v)? {
+                out.push(far);
+            }
+        }
+        Ok(out)
+    }
+}
+
 /// The crossing nearest `near` that `on_face` accepts (the first of equals). Where it
 /// accepts none and `or_nearest` is set, the nearest of all, the crossing
 /// [`super::p4::rail_crossing_nearest`] takes: a rail-limited pair off a tangent seam
@@ -1133,8 +1158,8 @@ impl FilletBrep {
     }
 
     /// If this side cut starts at a smooth seam, its other end gives the
-    /// distance between the two rails at the seam.
-    fn tangent_seam_span(&self, k: &Kernel, v: VertexId) -> Result<Option<f64>> {
+    /// distance between the two rails at the seam; with that end, the tangent end.
+    fn tangent_seam_span(&self, k: &Kernel, v: VertexId) -> Result<Option<(f64, VertexId)>> {
         k.check_cancelled(OP_INT_FILLET)?;
         for side in vertex::edges(self.brep(), v, None)? {
             k.check_cancelled(OP_INT_FILLET)?;
@@ -1142,9 +1167,10 @@ impl FilletBrep {
                 let (a, b) = self.edge_ends(side, OP_INT_FILLET)?;
                 let far = if a == v { b } else { a };
                 if self.fillet_vertex(far)?.is_tangent_end() {
-                    return Ok(Some(
+                    return Ok(Some((
                         self.vertex_point(far)?.distance(self.vertex_point(v)?),
-                    ));
+                        far,
+                    )));
                 }
             }
         }
@@ -1241,65 +1267,26 @@ impl FilletBrep {
         )?;
         let tol = smin(fs1.approx_tol_3d, fs2.approx_tol_3d);
         let angle_tol = smin(fs1.ang_tol_rad, fs2.ang_tol_rad);
-        let mut points = [self.vertex_point(start)?, self.vertex_point(end)?];
-        let mut section_on_second = None;
-        for (v, point) in [start, end].into_iter().zip(points.iter_mut()) {
-            let (rail, own) = self.split_end_rail(v, target)?;
-            let opposite = if own == g1 {
-                &s2
-            } else if own == g2 {
-                &s1
-            } else {
-                return Err(broken_link(OP_INT_FILLET, SPLIT_END_OTHER_GEOM));
-            };
-            let curve = edge::curve(self.brep(), rail)?
-                .ok_or_else(|| broken_link(OP_INT_FILLET, RAIL_NO_CURVE))?;
-            let Some(EntityRef::Face(face)) = self.fillet_vertex(v)?.point_class_object() else {
-                return Err(broken_link(OP_INT_FILLET, SPLIT_END_OFF_FACE));
-            };
-            // an empty search: the rail may not reach the opposite fillet surface
-            let (crossings, or_nearest) = if let Some(span) = self.tangent_seam_span(k, v)? {
-                // Use the sections of the round cut by the face across the seam.
-                section_on_second = Some(own == g1);
-                let forward = edge::start_vertex(self.brep(), rail)? == Some(v);
-                let crossings =
-                    tangent_rail_crossings(k, curve, opposite, *point, span, forward, tol)?;
-                (crossings, false)
-            } else {
-                (super::p4::rail_crossings(k, curve, opposite, tol)?, true)
-            };
-            let crossing = nearest_crossing_on_face(k, crossings, *point, or_nearest, |q| {
-                Ok(crate::query::face::p1::point_on_face(k, target, face, q, tol)?.is_some())
-            })?
-            .ok_or_else(|| {
-                SolidError::blend(
-                    OP_INT_FILLET,
-                    BlendFailure::SplitEndRailMissesFillet { tolerance: tol },
-                )
-            })?;
-            *point = crossing;
-        }
-        let [p, q] = points;
-        set_vertex_point(self.brep_mut(), start, p)?;
-        set_vertex_point(self.brep_mut(), end, q)?;
-        let curves = if let Some(second) = section_on_second {
-            super::tangent_end_rib::split_mitre(k, [&s1, &s2], points, second, tol)?
-        } else {
-            let mut direction = q - p;
-            srf_srf_intersection(
-                k,
-                self,
-                Some(start),
-                Some(end),
-                Some(&mut direction),
-                None,
-                &s1,
-                &s2,
-                tol,
-                angle_tol,
-                true,
-                None,
-            )?
+        let pair = RailLimitedPair {
+            ends: [start, end],
+            geoms: [g1, g2],
+            surfaces: [&s1, &s2],
+            from: [self.vertex_point(start)?, self.vertex_point(end)?],
+            tol,
+            angle_tol,
+        };
+        // Not upstream (#14073): where the split Turn's route at a tangent seam is refused,
+        // the pair is built as before it: each end the nearest crossing, the fillets
+        // intersected between them, and the side cut's end at the seam no tangent end
+        let seam = pair.seam_ends(self, k)?;
+        let curves = match self.rail_limited_section(k, &pair, target, true) {
+            Err(err) if !seam.is_empty() && !err.is_unported_or_cancelled() => {
+                for &far in &seam {
+                    self.fillet_vertex_mut(far)?.set_tangent_end(false);
+                }
+                self.rail_limited_section(k, &pair, target, false)?
+            }
+            curves => curves?,
         };
         let curve = curves
             .curve_3d
@@ -1314,6 +1301,88 @@ impl FilletBrep {
             self.fillet_vertex_mut(v)?.set_status(FilStatus::Processed);
         }
         Ok(())
+    }
+
+    /// The ends and the curve of a rail-limited pair: each end its rail's crossing with
+    /// the opposite fillet, the fillets intersected between them. With `split_turn`, an
+    /// end at a tangent seam takes its crossing on its own face and the pair the split
+    /// mitre (#14073), and an end off the seam the crossing on its face where there is one;
+    /// without, each end the nearest crossing and the fillets' intersection, as before.
+    fn rail_limited_section(
+        &mut self,
+        k: &Kernel,
+        pair: &RailLimitedPair<'_>,
+        target: &mut Brep,
+        split_turn: bool,
+    ) -> Result<SrfSrfCurves> {
+        let [start, end] = pair.ends;
+        let [g1, g2] = pair.geoms;
+        let [s1, s2] = pair.surfaces;
+        let tol = pair.tol;
+        let mut points = pair.from;
+        let mut section_on_second = None;
+        for (v, point) in [start, end].into_iter().zip(points.iter_mut()) {
+            let (rail, own) = self.split_end_rail(v, target)?;
+            let opposite = if own == g1 {
+                s2
+            } else if own == g2 {
+                s1
+            } else {
+                return Err(broken_link(OP_INT_FILLET, SPLIT_END_OTHER_GEOM));
+            };
+            let curve = edge::curve(self.brep(), rail)?
+                .ok_or_else(|| broken_link(OP_INT_FILLET, RAIL_NO_CURVE))?;
+            let Some(EntityRef::Face(face)) = self.fillet_vertex(v)?.point_class_object() else {
+                return Err(broken_link(OP_INT_FILLET, SPLIT_END_OFF_FACE));
+            };
+            // an empty search: the rail may not reach the opposite fillet surface
+            let found = if split_turn {
+                let (crossings, or_nearest) =
+                    if let Some((span, _)) = self.tangent_seam_span(k, v)? {
+                        // Use the sections of the round cut by the face across the seam.
+                        section_on_second = Some(own == g1);
+                        let forward = edge::start_vertex(self.brep(), rail)? == Some(v);
+                        let crossings =
+                            tangent_rail_crossings(k, curve, opposite, *point, span, forward, tol)?;
+                        (crossings, false)
+                    } else {
+                        (super::p4::rail_crossings(k, curve, opposite, tol)?, true)
+                    };
+                nearest_crossing_on_face(k, crossings, *point, or_nearest, |q| {
+                    Ok(crate::query::face::p1::point_on_face(k, target, face, q, tol)?.is_some())
+                })?
+            } else {
+                super::p4::rail_crossing_nearest(k, curve, opposite, *point, tol)?
+                    .map(|(_, crossing)| crossing)
+            };
+            *point = found.ok_or_else(|| {
+                SolidError::blend(
+                    OP_INT_FILLET,
+                    BlendFailure::SplitEndRailMissesFillet { tolerance: tol },
+                )
+            })?;
+        }
+        let [p, q] = points;
+        set_vertex_point(self.brep_mut(), start, p)?;
+        set_vertex_point(self.brep_mut(), end, q)?;
+        if let Some(second) = section_on_second {
+            return super::tangent_end_rib::split_mitre(k, [s1, s2], points, second, tol);
+        }
+        let mut direction = q - p;
+        srf_srf_intersection(
+            k,
+            self,
+            Some(start),
+            Some(end),
+            Some(&mut direction),
+            None,
+            s1,
+            s2,
+            tol,
+            pair.angle_tol,
+            true,
+            None,
+        )
     }
 
     /// `SmFilletVertex::CalcFilletIntFillet`: the vertex at the end of the
