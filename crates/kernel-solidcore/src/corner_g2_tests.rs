@@ -539,6 +539,70 @@ fn a_box_with_every_edge_a_curvature_round_has_eight_g2_corners() {
     assert!(n > 0 && clear <= EXACT_JUMP, "{clear} over {n} stations");
 }
 
+/// Runs `f` with solidcore's setback attempt alone (`crate::blend::setback_attempt`) given
+/// `fuel`, everything else with the fuel it has outside; the attempt's own fuel taken away after,
+/// also on a panic.
+fn with_attempt_fuel<R>(fuel: solidcore_ops::fuel::Fuel, f: impl FnOnce() -> R) -> R {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::blend::SETBACK_ATTEMPT_FUEL.with(|c| c.set(None));
+        }
+    }
+    crate::blend::SETBACK_ATTEMPT_FUEL.with(|c| c.set(Some(fuel)));
+    let _restore = Restore;
+    f()
+}
+
+/// solidcore's setback attempt run out of its fuel (one work unit; tangency-labs/solidcraft#34784's
+/// review) is no refusal of the corner: each ops call fills a tank of its own, so the fitted
+/// patch tried after it, as main tries it, has all of its own and builds the box corner between
+/// curvature rounds as main does ([`curvature_rounds_meet_at_a_g2_corner`]): one closed valid
+/// solid, G2 within the patch's tolerance (`CURVATURE_SHARE / r`) across every seam round the
+/// corner clear of the hole's corners, and not solidcore's exact fill (jumps above
+/// [`EXACT_JUMP`]). The attempt alone, given that fuel, gives up for want of it.
+#[test]
+fn a_setback_attempt_out_of_fuel_falls_back_to_the_fitted_patch() {
+    use solidcore_ops::fuel::Fuel;
+    let (body, edges) = box_corner();
+    let set_back = [(Vec3::new(60.0, 40.0, 20.0), crate::corner_g2::DEFAULT_SETBACK_FACTOR * 5.0)];
+    let alone = solidcore_ops::fuel::within(Fuel::Limit(1), || crate::blend_smlib::fillet_g2_setback(&body, &edges, 5.0, &set_back));
+    eprintln!("setback attempt with one work unit: {alone:?}");
+    assert!(alone.as_ref().is_err_and(|e| format!("{e:?}").contains("work units")), "{alone:?}");
+    let g2 = with_attempt_fuel(Fuel::Limit(1), || fillet_g2_with_g2_corners(&body, &edges, 5.0, &[])).unwrap();
+    assert!(g2.validity().is_empty(), "{:?}", g2.validity());
+    let v = crate::validity::validity(&g2);
+    assert!(v.ok(), "{v:?}");
+    let (_, clear, n) = corner_seams(&g2, 0.15);
+    eprintln!("curvature corner, attempt out of fuel: jump clear of the corners {clear:.3e} ({n} stations)");
+    assert!(n > 0 && clear > EXACT_JUMP && clear <= CURVATURE_SHARE / 5.0, "{clear} over {n} stations");
+}
+
+/// A cancel is passed on, never read as the setback attempt's answer nor followed by the fitted
+/// patch: under a stopped stop token the G2 corner is a stop; with the caller's watch cancelled
+/// and the attempt out of its fuel (which alone falls back to the patch,
+/// [`a_setback_attempt_out_of_fuel_falls_back_to_the_fitted_patch`]), the fillet is cancelled
+/// rather than built.
+#[test]
+fn a_cancel_during_the_setback_attempt_is_passed_on() {
+    let (body, edges) = box_corner();
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    let stopped = stop.within(|| fillet_g2_with_g2_corners(&body, &edges, 5.0, &[]));
+    assert!(matches!(&stopped, Err(KernelError::Stopped(m)) if m.contains("cancelled")), "{stopped:?}");
+    struct Cancelled;
+    impl crate::watch::Watch for Cancelled {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+    let watched = crate::watch::watching(std::sync::Arc::new(Cancelled), || {
+        with_attempt_fuel(solidcore_ops::fuel::Fuel::Limit(1), || fillet_g2_with_g2_corners(&body, &edges, 5.0, &[]))
+    });
+    assert!(watched.as_ref().is_err_and(|e| e.to_string().contains("fillet cancelled")), "{watched:?}");
+}
+
 /// fillets/every-box-corner-three-edges-r3-curvature-setback-3-5 (tangency-labs/solidcraft#13913):
 /// the 40 x 30 x 20 box's corner (40, 30, 20), its three edges rounded r3, set back 3.5. The
 /// refusal carries the same fill setback as the plain path, but the G2 patch replaces that

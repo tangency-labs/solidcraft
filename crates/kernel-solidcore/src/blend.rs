@@ -977,10 +977,12 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
     // rounds, the faces and its own parts, its conditions met exactly (the setback split,
     // solidcore#2310, tangency-labs/smlib#104), where the patch fitted below meets curvature
     // only as closely as a least-squares fit comes. Where solidcore builds no such fill, the
-    // fitted patch is tried as before; work stopped (cancelled, out of fuel) is passed on, never
-    // read as solidcore's answer.
+    // fitted patch is tried as before. A cancel is passed on at once, never read as solidcore's
+    // answer. Any other stop is the attempt's own call out of its fuel: each ops call fills a
+    // tank of its own (`solidcore_ops::fuel`, a tank per session call), so the attempt spends
+    // none of the patch's, and the patch is tried as main tries it.
     if curvature {
-        match crate::blend_smlib::fillet_g2_setback(body, edges, radius, &set_back).and_then(|b| closed(body, b)) {
+        match setback_attempt(body, edges, radius, &set_back) {
             Ok(made) => {
                 let g2 = set_back_corners_are_g2(&made, radius, &set_back);
                 // A measurement stopped by a cancel is no verdict on the corner.
@@ -991,7 +993,7 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
                     return Ok(made);
                 }
             }
-            Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+            Err(stopped @ KernelError::Stopped(_)) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => return Err(stopped),
             Err(_) if crate::watch::cancelled() => return Err(crate::watch::cancelled_error("fillet")),
             Err(_) => {}
         }
@@ -1013,6 +1015,23 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
     }
     let history = corner_history(&sewn, body, &open.sheet, &patches);
     closed(body, sewn.with_checked_history(history, &crate::record::counts(&[body])))
+}
+
+/// solidcore's setback corner for curvature sections ([`g2_corners`]), closed.
+fn setback_attempt(body: &Body, edges: &[Vec3], radius: f64, set_back: &[(Vec3, f64)]) -> Result<Body> {
+    let attempt = || crate::blend_smlib::fillet_g2_setback(body, edges, radius, set_back).and_then(|b| closed(body, b));
+    #[cfg(test)]
+    if let Some(fuel) = SETBACK_ATTEMPT_FUEL.with(std::cell::Cell::get) {
+        return solidcore_ops::fuel::within(fuel, attempt);
+    }
+    attempt()
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only: the fuel [`setback_attempt`] alone runs with on this thread, so a test can run
+    /// it out of fuel while the patch after it runs with the fuel it has outside.
+    pub(crate) static SETBACK_ATTEMPT_FUEL: std::cell::Cell<Option<solidcore_ops::fuel::Fuel>> = const { std::cell::Cell::new(None) };
 }
 
 /// Whether every seam at the set-back corners of `made` is curvature-continuous: each edge both
