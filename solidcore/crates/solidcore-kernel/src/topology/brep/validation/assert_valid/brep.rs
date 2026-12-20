@@ -417,7 +417,22 @@ pub(super) fn try_certify_vertex_face_gap(
     if !(limit.is_finite() && limit >= 0.0) {
         return Ok(None);
     }
-    if let Some(&upper) = net_gaps.certified_vertex_face.get(&(v, f)) {
+    if b.vertexuse(vu)?.vertex_face_gap.is_init() {
+        return Ok(None);
+    }
+    // Never certify read-only when any sibling vertexuse of `v` on face `f` already carries
+    // a cached `vertex_face_gap`: in the reference path, computing an uncached sibling
+    // overwrites every sibling on `(v, f)`, so falling back preserves exact parity.
+    for &sib in &b.vertex(v)?.vertexuses {
+        if sib != vu
+            && tvu::faceuse(b, sib)?.and_then(|fu| b.faceuse(fu).ok().and_then(|r| r.face))
+                == Some(f)
+            && b.vertexuse(sib)?.vertex_face_gap.is_init()
+        {
+            return Ok(None);
+        }
+    }
+    if let Some(&upper) = net_gaps.certified_vertex_face.get(&vu) {
         if upper <= limit {
             return Ok(Some(upper));
         }
@@ -442,7 +457,7 @@ pub(super) fn try_certify_vertex_face_gap(
         }
         net_gaps
             .certified_vertex_face
-            .entry((v, f))
+            .entry(vu)
             .and_modify(|u| *u = u.min(upper))
             .or_insert(upper);
         return Ok(Some(upper));
@@ -482,7 +497,7 @@ pub(super) fn try_certify_vertex_face_gap(
     };
     net_gaps
         .certified_vertex_face
-        .entry((v, f))
+        .entry(vu)
         .and_modify(|u| *u = u.min(upper))
         .or_insert(upper);
     Ok(Some(upper))
@@ -516,6 +531,15 @@ fn try_certify_vertex_edge_gap(
     }
     if b.vertexuse(vu)?.vertex_edge_gap.is_init() {
         return Ok(None);
+    }
+    for &sib in &b.vertex(v)?.vertexuses {
+        if sib != vu
+            && tvu::edgeuse(b, sib)?.and_then(|s_eu| b.edgeuse(s_eu).ok().and_then(|r| r.edge))
+                == Some(e)
+            && b.vertexuse(sib)?.vertex_edge_gap.is_init()
+        {
+            return Ok(None);
+        }
     }
     let edge = b.edge(e)?;
     let ivl = edge.interval;
@@ -853,25 +877,19 @@ fn validate_and_update_body(
                 && !b.vertexuse(start_vu)?.vertex_face_gap.is_init()
                 && b.vertexuse(start_vu)?.vertex_face_gap.gap_3d == -UNDEF_DOUBLE
                 && b.vertexuse(end_vu)?.vertex_face_gap.is_init();
-            // On a closed edge, if `start_vu` already carries a cached gap that was not
-            // certified read-only, let `end_vu` run the exact calculation so sibling
-            // overwrite/reset side effects on `start_vu` match `check_brep_full`.
-            let closed_start_edge_cached =
-                closed_edge && b.vertexuse(start_vu)?.vertex_edge_gap.is_init();
-            let closed_start_face_cached =
-                closed_edge && b.vertexuse(start_vu)?.vertex_face_gap.is_init();
+            // Resolve start_vu before deciding whether to certify end_vu: on a closed edge,
+            // when start_vu falls back to the reference lookup it publishes its computed gap
+            // onto sibling uses (including end_vu), so resolving start_vu first ensures end_vu
+            // sees that published gap instead of shadowing it with a separate certificate.
             let mut cert_start_edge: Option<f64> = None;
-            let mut cert_end_edge: Option<f64> = None;
             let mut cert_start_face: Option<f64> = None;
-            let mut cert_end_face: Option<f64> = None;
             if let Some(gaps) = net_gaps.as_deref_mut() {
                 let start_lim = b.vertex(start_v)?.tolerance / 2.0;
                 cert_start_edge =
                     try_certify_vertex_edge_gap(k, b, start_v, start_vu, eu, start_lim, gaps)?;
                 if !closed_end_face_cached
                     && tvu::has_vertex_face_gap(b, start_vu)?
-                    && (gaps.certified_vertex_face.contains_key(&(start_v, f))
-                        || !b.vertexuse(start_vu)?.vertex_face_gap.is_init())
+                    && !b.vertexuse(start_vu)?.vertex_face_gap.is_init()
                 {
                     cert_start_face = try_certify_vertex_face_gap(
                         k,
@@ -881,27 +899,6 @@ fn validate_and_update_body(
                         start_vu,
                         Some(eu),
                         start_lim,
-                        gaps,
-                    )?;
-                }
-                let end_lim = b.vertex(end_v)?.tolerance / 2.0;
-                if !(closed_start_edge_cached && cert_start_edge.is_none()) {
-                    cert_end_edge =
-                        try_certify_vertex_edge_gap(k, b, end_v, end_vu, mate, end_lim, gaps)?;
-                }
-                if !(closed_start_face_cached && cert_start_face.is_none())
-                    && tvu::has_vertex_face_gap(b, end_vu)?
-                    && (gaps.certified_vertex_face.contains_key(&(end_v, f))
-                        || !b.vertexuse(end_vu)?.vertex_face_gap.is_init())
-                {
-                    cert_end_face = try_certify_vertex_face_gap(
-                        k,
-                        b,
-                        f,
-                        end_v,
-                        end_vu,
-                        Some(mate),
-                        end_lim,
                         gaps,
                     )?;
                 }
@@ -916,6 +913,31 @@ fn validate_and_update_body(
             } else {
                 tvu::vertex_face_gap(k, b, start_vu, false)?.is_some()
             };
+
+            let mut cert_end_edge: Option<f64> = None;
+            let mut cert_end_face: Option<f64> = None;
+            if let Some(gaps) = net_gaps.as_deref_mut() {
+                let end_lim = b.vertex(end_v)?.tolerance / 2.0;
+                if !(closed_edge && cert_start_edge.is_none()) {
+                    cert_end_edge =
+                        try_certify_vertex_edge_gap(k, b, end_v, end_vu, mate, end_lim, gaps)?;
+                }
+                if !(closed_edge && cert_start_face.is_none())
+                    && tvu::has_vertex_face_gap(b, end_vu)?
+                    && !b.vertexuse(end_vu)?.vertex_face_gap.is_init()
+                {
+                    cert_end_face = try_certify_vertex_face_gap(
+                        k,
+                        b,
+                        f,
+                        end_v,
+                        end_vu,
+                        Some(mate),
+                        end_lim,
+                        gaps,
+                    )?;
+                }
+            }
             let end_edge_gap = if cert_end_edge.is_some() {
                 true
             } else {

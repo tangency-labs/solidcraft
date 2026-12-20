@@ -693,7 +693,8 @@ pub(super) fn partially_coincident(
     i2: &Extent1d,
     t: f64,
 ) -> Result<bool> {
-    if lines_not_partially_coincident(c1, i1, c2, i2, t) {
+    if k.memoize_curve_caches && lines_not_partially_coincident(c1, i1, c2, i2, t) {
+        k.check_cancelled("topology::brep::validation::assert_valid::face::partially_coincident")?;
         return Ok(false);
     }
     let Some(found) = crate::error::ignored(
@@ -908,6 +909,26 @@ mod tests {
             );
             assert_eq!(actual, expect_coinc, "{name}: expected coincidence");
         }
+
+        // Full mode (`memoize_curve_caches = false`) bypasses the line shortcut and matches.
+        let k_full = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let (c1, i1) = line_seg(Point3::new(0.0, 0.0, 0.0), Point3::new(10.0, 0.0, 0.0));
+        let (c2, i2) = line_seg(Point3::new(0.0, 0.0, 0.0), Point3::new(0.0, 10.0, 0.0));
+        assert!(!partially_coincident(&k_full, &c1, &i1, &c2, &i2, tol).unwrap());
+
+        // Cancellation is propagated even when `lines_not_partially_coincident` holds.
+        let mut k_cancel = Kernel::default();
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k_cancel.set_cancel_token(token);
+        assert!(matches!(
+            partially_coincident(&k_cancel, &c1, &i1, &c2, &i2, tol),
+            Err(crate::error::SolidError::Cancelled { .. })
+        ));
+
         // Ensure Vec3 import used cleanly
         let _ = Vec3::ZERO;
     }

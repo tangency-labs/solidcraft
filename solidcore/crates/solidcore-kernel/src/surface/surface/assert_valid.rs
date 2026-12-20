@@ -2048,7 +2048,8 @@ fn clean_plane_with_nurb_valid(k: &Kernel, s: &Surface, p: &Plane) -> Result<boo
 /// `SmPlane::AssertValid`.
 fn plane_assert_valid(k: &Kernel, s: &Surface, r: &mut Reporter<'_>) -> Result<bool> {
     let p = plane_of(s)?;
-    if r.bases() && clean_plane_with_nurb_valid(k, s, p)? {
+    if k.memoize_curve_caches && r.bases() && clean_plane_with_nurb_valid(k, s, p)? {
+        k.check_cancelled("surface::surface::assert_valid")?;
         if let Some(l) = r.list.as_deref_mut() {
             l.set_last_add(false);
         }
@@ -4921,7 +4922,8 @@ mod curve_bounded_tests {
             Surface::from(p)
         };
 
-        // 1. Clean plane with NURB: fast path certifies valid and clears last_add.
+        // 1. Clean plane with NURB: fast path certifies valid, clears last_add, and matches
+        //    the reference validator (`memoize_curve_caches = false`) in verdict and reports.
         let clean = make_plane(10.0, true);
         let SurfaceKind::Plane(clean_p) = clean.kind() else {
             panic!("expected plane");
@@ -4929,11 +4931,37 @@ mod curve_bounded_tests {
         assert!(clean_plane_with_nurb_valid(&k, &clean, clean_p).unwrap());
         let mut list = AssertArray::new();
         list.set_last_add(true);
-        assert!(clean
+        let fast_ok = clean
             .assert_valid(&k, Some(&mut list), 2, ObjectKey(1))
-            .unwrap());
+            .unwrap();
+        let k_full = Kernel {
+            memoize_curve_caches: false,
+            ..Kernel::default()
+        };
+        let mut full_list = AssertArray::new();
+        full_list.set_last_add(true);
+        let full_ok = clean
+            .assert_valid(&k_full, Some(&mut full_list), 2, ObjectKey(1))
+            .unwrap();
+        assert!(fast_ok);
+        assert_eq!(fast_ok, full_ok);
         assert!(list.is_empty());
+        assert_eq!(list.len(), full_list.len());
         assert!(!list.last_add());
+        assert_eq!(list.last_add(), full_list.last_add());
+
+        // 1b. Cancellation is propagated before clearing last_add or returning valid.
+        let mut k_cancel = Kernel::default();
+        let cancel = crate::kernel::CancelToken::new();
+        cancel.cancel();
+        k_cancel.set_cancel_token(cancel);
+        let mut cancel_list = AssertArray::new();
+        cancel_list.set_last_add(true);
+        assert!(matches!(
+            clean.assert_valid(&k_cancel, Some(&mut cancel_list), 2, ObjectKey(1)),
+            Err(SolidError::Cancelled { .. })
+        ));
+        assert!(cancel_list.last_add());
 
         // 2. Plane without NURB: fast path declines so lazy NURB creation still runs.
         let no_nurb = make_plane(10.0, false);

@@ -1074,14 +1074,16 @@ pub fn curve_assert_valid(
 /// exact procedural definitions `S` need not be solved when the net triangle inequality
 /// already bounds the check.
 ///
-/// `certified_vertex_face` holds exact single-point proofs (`|V - N(uv)| + bound`).
+/// `certified_vertex_face` holds exact single-point proofs (`|V - N(uv)| + bound`) keyed per
+/// vertex use so one use's certificate never masks another use's cached or uncached gap on
+/// the same `(vertex, face)`.
 /// `sampled_edge_face` holds sampled measurements over the same 20 sample parameters as
 /// `GapFunction::crv_srf_gap`, bounded per sample via `N` + `bound` — it is NOT a full-span
 /// curve-to-surface certificate (`docs/validity-and-tolerances.md` §10).
 #[derive(Default)]
 pub(super) struct NetGapCache {
     pub(super) sampled_edge_face: BTreeMap<crate::topology::EdgeuseId, f64>,
-    pub(super) certified_vertex_face: BTreeMap<(crate::topology::VertexId, FaceId), f64>,
+    pub(super) certified_vertex_face: BTreeMap<crate::topology::VertexuseId, f64>,
     pub(super) certified_vertex_edge:
         BTreeMap<(crate::topology::VertexId, crate::topology::EdgeId), f64>,
 }
@@ -2502,5 +2504,46 @@ mod tests {
             before,
             "Plane gap certification + read-only curve check must keep write_stamps unchanged so check_with_keys_counted skips the second Stars::of"
         );
+    }
+
+    #[test]
+    fn closed_edge_bad_start_preserves_end_report_parity_with_full_check() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::topology::edge;
+
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Point3::ZERO, 5.0, 10.0).unwrap();
+        // Find a closed circular edge (same start and end vertex) and shorten its interval
+        // min so the start endpoint moves past `vertex.tolerance / 2` while the end stays at
+        // the vertex. Neither vertexuse carries a cached vertex_edge_gap.
+        let closed_e = b
+            .edge_list()
+            .iter()
+            .copied()
+            .find(|&e| {
+                let (v0, v1) = edge::start_end_vertices(&b, e).unwrap();
+                v0.is_some() && v0 == v1
+            })
+            .expect("cylinder should have a closed circular edge");
+        let ivl = b.edge(closed_e).unwrap().interval;
+        b.edge_mut(closed_e).unwrap().interval =
+            Extent1d::from_min_max(ivl.min() + 0.05, ivl.max());
+        for eu in b.edge(closed_e).unwrap().edgeuses.clone() {
+            if let Some(vu) = b.edgeuse(eu).unwrap().vertexuse {
+                b.vertexuse_mut(vu).unwrap().vertex_edge_gap.reset();
+                b.vertexuse_mut(vu).unwrap().vertex_face_gap.reset();
+            }
+        }
+        let mut b_fast = b.clone_standing_for_self().unwrap();
+        let mut b_full = b;
+        let fast = check_brep_scoped(&mut k, &mut b_fast, CheckLevel::Level2, ValidityScope::Body)
+            .unwrap();
+        let full =
+            check_brep_full(&mut k, &mut b_full, CheckLevel::Level2, ValidityScope::Body).unwrap();
+        assert!(!fast.is_valid());
+        assert_eq!(fast.is_valid(), full.is_valid());
+        assert_eq!(fast.lines(), full.lines());
+        assert_eq!(fast.reports.len(), full.reports.len());
     }
 }
