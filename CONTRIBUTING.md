@@ -264,6 +264,20 @@ an edge, and two builds name its faces and edges alike
 [docs/mutation-testing.md](docs/mutation-testing.md) shows how to find kernel behaviour these
 black-box suites miss.
 
+**Area test binaries vs. Cargo test targets.** Several large crates set `autotests = false`
+(`crates/engine`, `crates/ui-egui`, `apps/solidcraft-cli`, `solidcore/crates/solidcore`, and
+`solidcore/crates/solidcore-ops`) so their integration tests link once per area binary instead of
+once per file. Put a small regression test in its area's existing test file rather than adding a
+per-bug file. When a focused test suite merits its own source file under `tests/`, register it with
+a sorted `#[path = "..."] mod <name>;` line in the existing area binary (`tests/integration.rs`,
+`solidcore/crates/solidcore/tests/<area>/main.rs`, or `solidcore/crates/solidcore-ops/tests/ops/main.rs`)
+instead of adding a new `[[test]]` Cargo target (`every_test_file_is_built` fails if a `tests/*.rs`
+file is left unregistered). Reserve new `[[test]]` targets for process-isolated tests (such as
+`panic_fuzz` or `session::set_fixes` tests) or dedicated runners (`kernel_cases`), and run one
+focused module with `--test <area> <module>::`. For splitting SolidCore implementation and unit-test
+modules within their layer, see
+[solidcore/docs/agent-style.md](solidcore/docs/agent-style.md#splitting-implementation-and-test-modules).
+
 **UI scenarios** drive the real app headless: start a tool, click a plane or a sketch point,
 press keys, then assert on the result.
 
