@@ -3269,7 +3269,9 @@ const MAX_HALVINGS: usize = 256;
 /// largest distance between paired control points plus the rounding of the move into the
 /// curves' own frame ([`same_curve_within`]), the extraction, the refinement and the subtraction
 /// (`γ` of `8 p + 17` operations plus four per inserted control point, of the coordinates' size
-/// in that frame). `None` where the two cannot be brought to one basis.
+/// in that frame: the source curves' poles as well as the pieces', since the extraction and the
+/// refinement round at the size of the poles they combine, which can be far larger than the
+/// pieces they give, #34749 review). `None` where the two cannot be brought to one basis.
 ///
 /// # Errors
 ///
@@ -3301,7 +3303,9 @@ fn piece_bound(
     let inserted = (2 * pa.cpts().len()).saturating_sub(before);
     let ops = 8 * pa.degree() + 17 + 4 * inserted;
     let mut worst = 0.0_f64;
-    let mut size = 0.0_f64;
+    let mut size = a.cpts().iter().chain(b.cpts()).fold(0.0_f64, |m, p| {
+        m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+    });
     for (p, q) in pa.cpts().iter().zip(pb.cpts()) {
         let (dx, dy, dz) = (p.x - q.x, p.y - q.y, p.z - q.z);
         worst = worst.max((dx * dx + dy * dy + dz * dz).sqrt());
