@@ -2786,3 +2786,14 @@ fn a_face_worked_out_on_its_own_names_the_touch_its_loops_are_left_at() {
         assert_eq!(spec.loops_left_touching, serial.loops_left_touching, "right first: {right_first}");
     }
 }
+
+#[test]
+fn among_workers_keeps_step_workers_out_of_kernel_beside_pool() {
+    let k = solidcore::Kernel::default();
+    if solidcore::works_alone(&k) {
+        return;
+    }
+    let alone = solidcore::among_workers(|| solidcore::works_alone(&k) && solidcore::work_out_beside(&k, 8, |_, i| i).is_none());
+    assert!(alone);
+    assert!(!solidcore::works_alone(&k));
+}
