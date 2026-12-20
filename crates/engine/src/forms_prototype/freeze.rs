@@ -183,7 +183,8 @@ impl Form {
     }
 
     /// Freeze or unfreeze the points of the given vertices, edges and logical faces, or all of
-    /// them. With symmetry on, the mirror partners follow. One undo step when the set changes.
+    /// them. With symmetry on, the mirror partners or turned copies follow. One undo step when the
+    /// set changes.
     pub fn freeze_points(&mut self, vertices: &[usize], edges: &[[usize; 2]], faces: &[usize], freeze: bool, all: bool) -> Result<()> {
         let picked = !vertices.is_empty() || !edges.is_empty() || !faces.is_empty();
         if all && picked {
