@@ -577,8 +577,8 @@ fn split_outside_quotes(text: &str, separator: char) -> impl Iterator<Item = &st
     })
 }
 
-fn csv_fields(record: &str, line: usize) -> Result<Vec<String>, PackError> {
-    split_outside_quotes(record.trim_end_matches('\r'), ',')
+fn csv_fields(record: &str, line: usize, separator: char) -> Result<Vec<String>, PackError> {
+    split_outside_quotes(record.trim_end_matches('\r'), separator)
         .map(|raw| {
             let field = raw.trim();
             if !field.contains('"') {
@@ -597,7 +597,8 @@ fn csv_fields(record: &str, line: usize) -> Result<Vec<String>, PackError> {
 fn read_csv(text: &str) -> Result<ReadPack, PackError> {
     let mut records = split_outside_quotes(text, '\n').enumerate().filter(|(_, r)| !r.trim().is_empty());
     let Some((line, header)) = records.next() else { return Err(PackError::Empty) };
-    let header = csv_fields(header, line + 1)?;
+    let separator = crate::csv::separator(header);
+    let header = csv_fields(header, line + 1, separator)?;
     for column in REQUIRED {
         if !header.iter().any(|h| h.eq_ignore_ascii_case(column)) {
             return Err(PackError::MissingColumn(column));
@@ -609,7 +610,7 @@ fn read_csv(text: &str) -> Result<ReadPack, PackError> {
         if row >= MAX_RULES {
             return Err(PackError::TooManyRules);
         }
-        let cells = csv_fields(record, line + 1)?;
+        let cells = csv_fields(record, line + 1, separator)?;
         if cells.len() > header.len() {
             let name = cells.first().map_or("", String::as_str);
             return Err(row_error(
