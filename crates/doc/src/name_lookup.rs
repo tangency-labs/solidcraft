@@ -132,6 +132,7 @@ impl BodyEdges {
 /// [`resuffixed_edge`]).
 /// `Err` explains when there is none: no such edge, the named edge split into several, one of
 /// several edges whose faces now bound one edge elsewhere, or a name saved before format 14.
+/// It also reports an exact distance query that was stopped.
 pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
     if legacy_name(name).is_some() {
         return Err(format!("edge `{name}` was named by a build before format 14"));
@@ -144,13 +145,13 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
         lookup.faces_of(i).is_some_and(|fs| fs.iter().all(|f| faces.verified(*f as usize)))
             && edges.names.get(i).is_some_and(|n| strip_edge_number(n).len() == n.len())
     };
-    let exact = |i: usize| -> Result<EdgeHit, String> {
-        let on = lookup.near(i, near);
+    let on_edge = |i| lookup.near(i, near).map_err(|e| e.to_string());
+    let exact = |i: usize, on| -> Result<EdgeHit, String> {
         let point = if on { Some(near) } else { lookup.middle(i) };
         point.map(|point| EdgeHit { edge: i, point, verified: verified(i), on_point: on }).ok_or_else(|| "edge".into())
     };
     if let Some(i) = edges.find_exact(name) {
-        return exact(i);
+        return exact(i, on_edge(i)?);
     }
     // By the faces it separates: the best way any edge matches.
     let wanted = strip_edge_number(name);
@@ -188,10 +189,13 @@ pub fn locate_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, Str
     // When the faces of several numbered edges bound one edge now, every one of their names
     // finds the faces of that edge: taking it for each would put them all on one edge (#13332).
     match cands.as_slice() {
-        [i] if numbered && !lookup.near(*i, near) => {
-            Err(format!("edge `{name}` was one of several between its faces, and the one left is elsewhere"))
+        [i] => {
+            let on = on_edge(*i)?;
+            if numbered && !on {
+                return Err(format!("edge `{name}` was one of several between its faces, and the one left is elsewhere"));
+            }
+            exact(*i, on)
         }
-        [i] => exact(*i),
         _ => resuffixed_edge(b, lookup.faces(), &faces, wanted, near, false)
             .map(resuffixed)
             .or_else(|| numbered.then(|| retied_piece(b, &faces, &edges.names, &cands, wanted, near)).flatten().map(|i| Ok(at_pick(i))))
@@ -1403,15 +1407,22 @@ impl<'a> LookupEdges<'a> {
     /// Whether the picked point `near` lies on edge `i`, within a pick's reach ([`pick_reach`]):
     /// on a B-rep, of its exact curve as [`solidcraft_kernel::edge_distance`] measures it, and of
     /// its display polyline if the kernel gives no distance or refuses the query
-    /// ([`unmeasured_edge_near`]); on a mesh body, of its polyline. Then a reference keeps it.
-    fn near(&self, i: usize, near: Vec3) -> bool {
+    /// ([`unmeasured_edge_near`]); on a mesh body, of its polyline. A stopped query ends the lookup.
+    fn near(&self, i: usize, near: Vec3) -> solidcraft_kernel::Result<bool> {
         match &self.mesh_body {
-            Some(m) => edge_near(self.b, m, i, near),
+            Some(m) => Ok(edge_near(self.b, m, i, near)),
             None => match solidcraft_kernel::edge_distance(&self.b.body, i, near) {
-                Ok(Some(d)) => d < pick_reach(self.b),
-                Err(solidcraft_kernel::KernelError::Stopped(_)) => false,
-                Err(_) if solidcraft_kernel::stop_token().is_some_and(|token| token.is_cancelled()) => false,
-                Ok(None) | Err(_) => unmeasured_edge_near(self.b, i, near),
+                Ok(Some(d)) => Ok(d < pick_reach(self.b)),
+                Err(e @ solidcraft_kernel::KernelError::Stopped(_)) => Err(e),
+                Ok(None) | Err(_) => {
+                    if solidcraft_kernel::stop_token().is_some_and(|token| token.is_cancelled())
+                        || solidcraft_kernel::watch::cancelled()
+                        || crate::progress::cancelled()
+                    {
+                        return Err(solidcraft_kernel::KernelError::Stopped("edge lookup cancelled".into()));
+                    }
+                    Ok(unmeasured_edge_near(self.b, i, near))
+                }
             },
         }
     }
