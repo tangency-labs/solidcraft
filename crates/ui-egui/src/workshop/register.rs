@@ -5,7 +5,7 @@
 //! portable build registers nothing, so Preferences › General › Workshop links writes the same
 //! values under `HKCU\Software\Classes\solidcraft`, never under HKLM. Windows merges both into
 //! `HKCR`, the current user's key winning, which is the order [`LinkRegistry::command`] reads.
-//! Other platforms keep their packaging's registration and show nothing.
+//! Other platforms keep their packaging's registration; Preferences says so in a note.
 //!
 //! The registry sits behind [`LinkRegistry`] so the states and the button are tested with a fake.
 
@@ -28,7 +28,7 @@ pub enum LinkState {
 
 /// The registry's `solidcraft` handler.
 pub trait LinkRegistry: Send {
-    /// Whether this platform registers the scheme from the app; false shows no row.
+    /// Whether this platform registers the scheme from the app; false shows a note that the package does.
     fn supported(&self) -> bool;
     /// The effective handler's `shell\open\command` default value (the current user's, else the
     /// machine's), or None without one.
@@ -222,8 +222,8 @@ impl Links {
     }
 }
 
-/// Preferences › General › Workshop links. Draws nothing where the app does not register the
-/// scheme.
+/// Preferences › General › Workshop links. Where the app does not register the scheme, a note
+/// says the package does.
 pub(crate) fn prefs_section(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !app.workshop.links.registry.supported() {
         ui_kit::settings_section(ui, "workshop_links", tr!(app, "workshop.links_title"), |ui| {

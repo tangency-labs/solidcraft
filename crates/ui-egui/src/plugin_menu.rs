@@ -1354,6 +1354,14 @@ pub(crate) fn ribbon_pin_rows(app: &SolveApp) -> Vec<ui_kit::Item> {
     items
 }
 
+/// [`ribbon_pin_rows`] for the Model ribbon's menu, whose picks go through `choose` (no window
+/// context), so rows that need one (Open Workshop) are left to the Plugins popup and Help menu.
+pub(crate) fn ribbon_menu_rows(app: &SolveApp) -> Vec<ui_kit::Item> {
+    let mut items = ribbon_pin_rows(app);
+    items.retain(|item| item.id != OPEN_WORKSHOP);
+    items
+}
+
 /// Dispatch a pin without running its plugin command. Recheck that the
 /// command is still eligible (the plugin may have changed while open).
 pub(crate) fn choose_pin(app: &mut SolveApp, id: &str) -> bool {

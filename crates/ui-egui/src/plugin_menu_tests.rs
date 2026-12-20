@@ -6468,3 +6468,14 @@ fn open_workshop_follows_install_and_opens_the_site() {
     assert_eq!(opened.as_deref(), Some("https://workshop.solidcraft.io"));
     assert_eq!(solidcraft_ui_text::tr_by_id("workshop.open_site"), "Open Workshop");
 }
+
+/// The Model ribbon's plugin menu picks through `choose`, which has no window context, so it
+/// does not list Open Workshop (a row that would do nothing); the Plugins popup keeps it.
+#[test]
+fn the_ribbon_menu_leaves_out_open_workshop() {
+    crate::i18n::install();
+    let h = Harness::new();
+    assert!(rows(&h.app).iter().any(|row| row.id == "open_workshop"));
+    assert!(ribbon_pin_rows(&h.app).iter().any(|row| row.id == "open_workshop"));
+    assert!(ribbon_menu_rows(&h.app).iter().all(|row| row.id != "open_workshop"));
+}
