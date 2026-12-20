@@ -4144,4 +4144,374 @@ mod tests {
             }
         }
     }
+
+    /// #34786 review ask: a saved feature pick naming a bare numbered split piece (`stem#k`, no
+    /// neighbour qualifier) must never silently jump to an arbitrary sibling piece after an
+    /// upstream edit renumbers or removes pieces.
+    ///
+    /// - A saved `Fillet` whose edge names a bare numbered piece (`F2:side:c1#4|F2:top`) resolves
+    ///   while `#4` exists (4 split cylinder pieces) and **refuses** once an upstream edit removes
+    ///   one split line so only 2 pieces (`#1`, `#2`) remain, rather than silently filleting a
+    ///   surviving sibling. Refusing is right because a bare `#k` carries no neighbour qualifier
+    ///   to identify which surviving piece it named once `#k` is gone.
+    /// - By contrast, a saved `Fillet` whose edge names a neighbour-qualified piece of the same
+    ///   split cylinder (`F2:side:c1#[...]`) recovers the intended edge at its saved point via
+    ///   `resuffixed_edge` after the edit (filleting only that side, never the opposite sibling),
+    ///   and refuses when the saved point is off all surviving rims.
+    /// - A saved `Sketch` on a bare numbered planar piece (`PlaneRef::Face { name: Some("F2:top#4"),
+    ///   anchor: None, .. }`) resolves cleanly while `#4` exists (4 split top pieces). Once an
+    ///   upstream edit removes one split line so only 2 pieces remain (`#4` is gone), `locate_face`
+    ///   refuses to match sibling `#1`/`#2`: if the face stayed on the exact saved plane,
+    ///   `face_plane`'s same-plane fallback keeps the sketch there with a warning; if the face
+    ///   also moved, the sketch refuses (`Reselect`) rather than silently attaching to a sibling.
+    /// - Finally, on a body where only a single sibling (`F2:top#1`) survives — the exact case
+    ///   where `main`'s `matches_read` vacuously returned `Match::Piece` and silently built on
+    ///   sibling `#1` — both `locate_in` and `locate_edge` still match exact `#1` and refuse `#2`.
+    #[test]
+    fn a_bare_numbered_piece_pick_never_jumps_to_a_sibling_after_renumbering() {
+        use crate::history_names::FaceInfo;
+        use crate::{Document, FacePick, Model, PlaneRef, Position, ProfileSel, SketchId};
+        use solidcraft_kernel::{Members, point_closest};
+
+        let make_split_sketch = |extra_line: bool| {
+            let mut sk = solidcraft_sketch::Sketch::new();
+            let p_left = sk.add_point(cad_values::Vec2::new(-6.0, 0.0), None).unwrap();
+            let p_right = sk.add_point(cad_values::Vec2::new(6.0, 0.0), None).unwrap();
+            sk.add_line_pts(p_left, p_right, None).unwrap();
+            if extra_line {
+                let p_mid = sk.add_point(cad_values::Vec2::new(0.0, 0.0), None).unwrap();
+                let p_top = sk.add_point(cad_values::Vec2::new(0.0, 6.0), None).unwrap();
+                sk.add_line_pts(p_mid, p_top, None).unwrap();
+            }
+            sk
+        };
+
+        // 1. Cylinder (r = 4, h = 20) split by a 2-line sketch into 3 pieces (`former` = #1..#3);
+        //    removing the second line reduces it to 2 pieces (`#1`, `#2`) so `#3` disappears.
+        let mut doc = Document::default();
+        let mut sk = solidcraft_sketch::Sketch::new();
+        sk.add_circle(cad_values::Vec2::ZERO, 4.0, None, None).unwrap();
+        let sk_id = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: sk }, None).unwrap();
+        let extent20 = serde_json::from_value(serde_json::json!({"distance": "20"})).unwrap();
+        let ext_id = doc
+            .add_feature(
+                FeatureKind::Extrude {
+                    thin: None,
+                    sketch: SketchId(sk_id),
+                    profiles: ProfileSel::All,
+                    extent: extent20,
+                    operation: Operation::NewBody,
+                    targets: Vec::new(),
+                    target_features: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let split_sk_id = doc
+            .add_feature(
+                FeatureKind::Sketch {
+                    plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: crate::Expr::new("20") },
+                    sketch: make_split_sketch(true),
+                },
+                None,
+            )
+            .unwrap();
+        let split_id = doc
+            .add_feature(
+                FeatureKind::SplitFace {
+                    faces: vec![FacePick(Vec3::new(4.0, 0.0, 10.0))],
+                    body: Some("Body1".into()),
+                    face_bodies: Vec::new(),
+                    plane: PlaneRef::Origin { name: "XY".into() },
+                    tool: None,
+                    sketch: Some(SketchId(split_sk_id)),
+                    loops: true,
+                    wires: Vec::new(),
+                    direction: None,
+                    drawn_polylines: false,
+                },
+                None,
+            )
+            .unwrap();
+
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.result(split_id).and_then(|r| r.error.as_ref()).is_none(), "split: {:?}", model.result(split_id));
+        let b3 = &model.state().bodies[0];
+        let names3 = crate::naming::names(b3);
+        let picked_top_face = b3.body.face_at_point(Vec3::new(0.0, 0.0, 20.0)).unwrap().unwrap();
+        let picked_top_name = names3.faces[picked_top_face].clone();
+        let side_prefix = format!("F{ext_id}:side:");
+
+        // Find the 3rd split cylinder piece (`#3` bare former name) so editing `split_sk_id` to
+        // 1 line genuinely eliminates `#3` while leaving 2 sibling pieces (`#1`, `#2`).
+        let mut side_pieces: Vec<(usize, String, String)> = names3
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.starts_with(&side_prefix))
+            .filter_map(|(i, n)| Some((i, n.clone(), names3.info.get(i)?.former.clone()?)))
+            .collect();
+        assert_eq!(side_pieces.len(), 4, "expected 4 split cylinder pieces, got {side_pieces:?}");
+        side_pieces.sort_by(|a, b| a.2.cmp(&b.2));
+        let (last_face, last_live_name, last_bare_name) = side_pieces.pop().unwrap();
+        assert!(last_bare_name.ends_with("#4"), "expected #4 bare former name: {last_bare_name}");
+        assert!(!last_bare_name.contains("#["), "expected bare numbered name without qualifier: {last_bare_name}");
+
+        let last_centre = crate::naming::face_centres(b3).unwrap()[last_face];
+        let radial = Vec3::new(last_centre.x, last_centre.y, 0.0);
+        let dir = radial * (1.0 / radial.len());
+        let top_rim_pick = Vec3::new(4.0 * dir.x, 4.0 * dir.y, 20.0);
+        let opposite_rim_pick = Vec3::new(-4.0 * dir.x, -4.0 * dir.y, 20.0);
+
+        // 1a. Saved Fillet using the bare numbered piece name (`F2:side:c1#3|F2:top`):
+        //     succeeds while 3 pieces exist, and refuses once the upstream edit leaves only 2
+        //     pieces (`#1`, `#2`) and `#3` no longer exists.
+        let bare_edge_name = format!("{last_bare_name}|{picked_top_name}");
+        let mut bare_doc = doc.clone();
+        let bare_fillet = bare_doc
+            .add_feature(
+                FeatureKind::Fillet {
+                    faces: Vec::new(),
+                    edges: vec![Position(top_rim_pick)],
+                    radius: "0.5".into(),
+                    body: None,
+                    style: Default::default(),
+                    fit: Default::default(),
+                    corner: Default::default(),
+                    setbacks: Vec::new(),
+                    turn: Default::default(),
+                    tangent_chain: false,
+                    edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
+                },
+                None,
+            )
+            .unwrap();
+        bare_doc.feature_mut(bare_fillet).unwrap().edge_names = vec![bare_edge_name.clone()];
+        let mut bare_model = Model::new();
+        bare_model.evaluate(&bare_doc);
+        assert!(
+            bare_model.result(bare_fillet).and_then(|r| r.error.as_ref()).is_none(),
+            "bare numbered fillet must succeed while `{last_bare_name}` exists: {:?}",
+            bare_model.result(bare_fillet)
+        );
+        // Upstream edit: remove the second split line so the cylinder has only 2 pieces (#1, #2).
+        if let FeatureKind::Sketch { sketch, .. } = &mut bare_doc.feature_mut(split_sk_id).unwrap().kind {
+            *sketch = make_split_sketch(false);
+        }
+        bare_model.evaluate(&bare_doc);
+        assert!(
+            bare_model.result(bare_fillet).and_then(|r| r.error.as_ref()).is_some(),
+            "bare numbered fillet `{bare_edge_name}` must refuse once `#3` is gone rather than jumping to a sibling"
+        );
+
+        // 1b. Saved Fillet using the neighbour-qualified live name (`F2:side:c1#[...]|F2:top`):
+        //     after the same upstream edit, `resuffixed_edge` recovers the intended rim at
+        //     `top_rim_pick` (rounding ONLY that side, never the opposite sibling), and refuses
+        //     when `near` is off all surviving rims.
+        let qualified_edge_name = format!("{last_live_name}|{picked_top_name}");
+        let qual_fillet = doc
+            .add_feature(
+                FeatureKind::Fillet {
+                    faces: Vec::new(),
+                    edges: vec![Position(top_rim_pick)],
+                    radius: "0.5".into(),
+                    body: None,
+                    style: Default::default(),
+                    fit: Default::default(),
+                    corner: Default::default(),
+                    setbacks: Vec::new(),
+                    turn: Default::default(),
+                    tangent_chain: false,
+                    edge_radii: Vec::new(),
+                    overflow: crate::FilletOverflow::RollPast,
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(qual_fillet).unwrap().edge_names = vec![qualified_edge_name.clone()];
+        model.evaluate(&doc);
+        assert!(model.result(qual_fillet).and_then(|r| r.error.as_ref()).is_none(), "initial qualified fillet: {:?}", model.result(qual_fillet));
+        if let FeatureKind::Sketch { sketch, .. } = &mut doc.feature_mut(split_sk_id).unwrap().kind {
+            *sketch = make_split_sketch(false);
+        }
+        model.evaluate(&doc);
+        assert!(
+            model.result(qual_fillet).and_then(|r| r.error.as_ref()).is_none(),
+            "qualified fillet must recover the intended edge at its saved point: {:?}",
+            model.result(qual_fillet)
+        );
+        let after_renumber = &model.state().bodies[0];
+        let all_faces: Vec<usize> = (0..after_renumber.body.topology().face_count()).collect();
+        let dist_intended = point_closest(top_rim_pick, &after_renumber.body, Members::Faces(&all_faces)).unwrap().unwrap().distance;
+        let dist_opposite = point_closest(opposite_rim_pick, &after_renumber.body, Members::Faces(&all_faces)).unwrap().unwrap().distance;
+        assert!(dist_intended > 0.1, "intended rim must be filleted (dist={dist_intended})");
+        assert!(dist_opposite < 1e-4, "opposite sibling rim must stay sharp (dist={dist_opposite})");
+
+        let mut doc_two_pieces = doc.clone();
+        doc_two_pieces.delete_feature(qual_fillet).unwrap();
+        let mut m_split = Model::new();
+        m_split.evaluate(&doc_two_pieces);
+        let b2 = &m_split.state().bodies[0];
+        let b2_side_count = crate::naming::names(b2).faces.iter().filter(|n| n.starts_with(&side_prefix)).count();
+        assert_eq!(b2_side_count, 2, "expected 2 surviving cylinder pieces after upstream edit");
+        assert!(
+            locate_edge(b2, &bare_edge_name, top_rim_pick).is_err(),
+            "missing bare numbered edge `{bare_edge_name}` must refuse on 2-piece renumbered body"
+        );
+        let hit = locate_edge(b2, &qualified_edge_name, top_rim_pick).expect("qualified edge recovers intended edge at saved point");
+        assert!(hit.on_point, "recovered qualified edge must lie on the saved point");
+        assert!(
+            locate_edge(b2, &qualified_edge_name, Vec3::new(0.0, 0.0, 50.0)).is_err(),
+            "qualified edge away from saved point must refuse, not silently jump to a sibling edge"
+        );
+
+        // 2. Saved Sketch feature on a bare numbered planar piece (`PlaneRef::Face` with
+        //    `name: Some("F2:top#4")`, `anchor: None`): split a cylinder's planar top face with a
+        //    2-line sketch into 4 quarters (all 4 share the same neighbour `F2:side:c1`, so their
+        //    bare `former` names are `F2:top#1`..`#4`), verify the sketch resolves while `#4`
+        //    exists, then remove the second split line so only 2 halves remain (`#4` is gone).
+        //    The sketch must refuse rather than silently moving onto a surviving sibling piece.
+        let mut sdoc = Document::default();
+        let mut disc = solidcraft_sketch::Sketch::new();
+        disc.add_circle(cad_values::Vec2::ZERO, 5.0, None, None).unwrap();
+        let r_sk = sdoc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch: disc }, None).unwrap();
+        let extent10 = serde_json::from_value(serde_json::json!({"distance": "10"})).unwrap();
+        let r_ext = sdoc
+            .add_feature(
+                FeatureKind::Extrude {
+                    thin: None,
+                    sketch: SketchId(r_sk),
+                    profiles: ProfileSel::All,
+                    extent: extent10,
+                    operation: Operation::NewBody,
+                    targets: Vec::new(),
+                    target_features: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let top_split_sk = sdoc
+            .add_feature(
+                FeatureKind::Sketch {
+                    plane: PlaneRef::Offset { base: Box::new(PlaneRef::Origin { name: "XY".into() }), distance: crate::Expr::new("10") },
+                    sketch: make_split_sketch(true),
+                },
+                None,
+            )
+            .unwrap();
+        let top_split = sdoc
+            .add_feature(
+                FeatureKind::SplitFace {
+                    faces: vec![FacePick(Vec3::new(0.0, 0.0, 10.0))],
+                    body: Some("Body1".into()),
+                    face_bodies: Vec::new(),
+                    plane: PlaneRef::Origin { name: "XY".into() },
+                    tool: None,
+                    sketch: Some(SketchId(top_split_sk)),
+                    loops: true,
+                    wires: Vec::new(),
+                    direction: None,
+                    drawn_polylines: false,
+                },
+                None,
+            )
+            .unwrap();
+        let mut smodel = Model::new();
+        smodel.evaluate(&sdoc);
+        assert!(smodel.result(top_split).and_then(|r| r.error.as_ref()).is_none(), "top_split: {:?}", smodel.result(top_split));
+        let box_body = &smodel.state().bodies[0];
+        let box_names = crate::naming::names(box_body);
+        let top_prefix = format!("F{r_ext}:top");
+        let mut top_pieces: Vec<(usize, String)> = box_names
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.starts_with(&top_prefix))
+            .filter_map(|(i, _)| Some((i, box_names.info.get(i)?.former.clone()?)))
+            .collect();
+        assert_eq!(top_pieces.len(), 4, "expected 4 split top pieces, got {top_pieces:?}");
+        top_pieces.sort_by(|a, b| a.1.cmp(&b.1));
+        let (q_face, bare_top_name) = top_pieces.pop().unwrap();
+        assert!(bare_top_name.ends_with("#4"), "expected #4 bare top former name: {bare_top_name}");
+        let q_pt = crate::naming::face_centres(box_body).unwrap()[q_face];
+        let q_plane = cad_values::Plane::new(q_pt, Vec3::X, Vec3::Y).unwrap();
+        let on_piece_sk = sdoc
+            .add_feature(
+                FeatureKind::Sketch {
+                    plane: PlaneRef::Face { plane: q_plane, at: q_pt, name: Some(bare_top_name.clone()), anchor: None, centred: false },
+                    sketch: solidcraft_sketch::Sketch::new(),
+                },
+                None,
+            )
+            .unwrap();
+        smodel.evaluate(&sdoc);
+        let sk_before = smodel.result(on_piece_sk).unwrap();
+        assert!(sk_before.error.is_none(), "sketch on bare numbered planar piece `{bare_top_name}` must succeed while it exists: {sk_before:?}");
+        assert!(sk_before.warning.is_none(), "exact match while `{bare_top_name}` exists should have no warning: {:?}", sk_before.warning);
+        // Upstream edit 1: remove the second split line so only 2 top pieces remain (`#4` is gone)
+        // at the same z = 10 plane. `locate_face` refuses to match sibling `#1`/`#2`, so
+        // `face_plane` falls back to the saved plane with its explicit warning.
+        if let FeatureKind::Sketch { sketch, .. } = &mut sdoc.feature_mut(top_split_sk).unwrap().kind {
+            *sketch = make_split_sketch(false);
+        }
+        smodel.evaluate(&sdoc);
+        let sk_same_plane = smodel.result(on_piece_sk).unwrap();
+        assert!(sk_same_plane.error.is_none(), "coplanar fallback should keep sketch on exact saved plane: {sk_same_plane:?}");
+        assert!(
+            sk_same_plane.warning.as_deref().is_some_and(|w| w.contains("has a new name") && w.contains("stays on the same plane")),
+            "expected same-plane fallback warning proving `{bare_top_name}` did not match a sibling: {:?}",
+            sk_same_plane.warning
+        );
+        // Upstream edit 2: move the top face (height 10 -> 12) while `#4` is gone. Without a
+        // same-plane witness, the sketch must refuse rather than attaching to a sibling piece.
+        if let FeatureKind::Extrude { extent, .. } = &mut sdoc.feature_mut(r_ext).unwrap().kind {
+            *extent = serde_json::from_value(serde_json::json!({"distance": "12"})).unwrap();
+        }
+        if let FeatureKind::Sketch { plane: PlaneRef::Offset { distance, .. }, .. } = &mut sdoc.feature_mut(top_split_sk).unwrap().kind {
+            *distance = crate::Expr::new("12");
+        }
+        smodel.evaluate(&sdoc);
+        let sk_err = smodel.result(on_piece_sk).and_then(|r| r.error.as_deref());
+        assert!(
+            sk_err.is_some(),
+            "sketch on missing moved bare numbered planar piece `{bare_top_name}` must refuse rather than silently attaching to a sibling piece"
+        );
+
+        // 3. Single-surviving-sibling control (the exact case where `main` silently built on the
+        //    wrong sibling): when only `F2:top#1` survives, exact `#1` still matches for both face
+        //    and edge lookups, while missing `#2` refuses instead of jumping onto `#1`.
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 6., 4.)).unwrap();
+        let mut body = ModelBody::new("Block".into(), solid, 1);
+        let faces = body.body.faces(0.01).unwrap();
+        let mut names = Names::default();
+        names.info.resize(faces.len(), FaceInfo::default());
+        let nf = Arc::make_mut(&mut names.faces);
+        nf.resize(faces.len(), String::new());
+        let mut top_face = 0usize;
+        for f in &faces {
+            let n = f.plane_normal.unwrap();
+            if n.z > 0.9 {
+                nf[f.index] = "F2:top#1".to_string();
+                names.info[f.index] = FaceInfo { verified: true, ..FaceInfo::default() };
+                top_face = f.index;
+            } else if n.x > 0.9 {
+                nf[f.index] = "F2:side:l1".to_string();
+                names.info[f.index] = FaceInfo { verified: true, ..FaceInfo::default() };
+            }
+        }
+        body.names = NameCell::saved(Arc::new(names), None);
+        let hit_exact = locate_in(std::iter::once((0, &body)), "F2:top#1", Some(Vec3::new(5., 3., 4.))).expect("exact #1 match");
+        assert_eq!(hit_exact.face, top_face);
+        assert!(
+            locate_in(std::iter::once((0, &body)), "F2:top#2", Some(Vec3::new(5., 3., 4.))).is_err(),
+            "missing bare numbered face #2 must refuse rather than jumping to sole sibling #1"
+        );
+        assert!(locate_edge(&body, "F2:side:l1|F2:top#1", Vec3::new(10., 3., 4.)).is_ok(), "exact #1 edge match");
+        assert!(
+            locate_edge(&body, "F2:side:l1|F2:top#2", Vec3::new(10., 3., 4.)).is_err(),
+            "missing bare numbered edge #2 must refuse rather than jumping to sole sibling #1"
+        );
+    }
 }
