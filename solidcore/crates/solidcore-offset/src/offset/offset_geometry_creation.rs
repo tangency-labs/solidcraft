@@ -11037,6 +11037,7 @@ impl OffsetGeometryCreation {
             p1,
             p2,
             tol,
+            meet_tol,
             matched,
             margin1,
             margin2,
@@ -11094,8 +11095,17 @@ impl OffsetGeometryCreation {
             side.margin1,
             side.margin2,
         )?;
-        let uv =
-            Self::drop_curve_onto_extended_face(k, brep, executive, side.off_eu, &curve, side.tol)?;
+        // Fitted within the edge's tolerance; its lift certified within the meeting tolerance
+        // its ends are matched within, before `Fix_TolSizes` sizes the edge to its trims.
+        let uv = Self::drop_curve_onto_extended_face(
+            k,
+            brep,
+            executive,
+            side.off_eu,
+            &curve,
+            side.tol,
+            side.meet_tol,
+        )?;
         Ok(ShellTangentRebuilt {
             curve,
             uv,
@@ -11290,8 +11300,15 @@ impl OffsetGeometryCreation {
 
     /// Projects `c3` onto the extended surface of `eu`'s owning face within `tol`
     /// (`executive.get_create_extended_surface` + `Surface::drop_curve`), requiring a
-    /// certified 3D bound `<= tol` on `||ext_s(uvc(t)) - c3(t)||` over `c3`'s full interval
-    /// ([`crate::surface::surface::exact_pieces::certified_lift`]).
+    /// certified 3D bound `<= lift_tol` on `||ext_s(uvc(t)) - c3(t)||` over `c3`'s full
+    /// interval ([`crate::surface::surface::exact_pieces::certified_lift`]).
+    ///
+    /// `lift_tol` is the side's pre-`Fix_TolSizes` meeting tolerance
+    /// ([`ShellTangentPrepared::meet_tol`]), not `tol`: the fit's samples are within `tol`, but
+    /// a bound proved over the whole interval can pass it between them (#18923: a cut capsule's
+    /// rail on its placed sphere, sampled 1.31e-5 from the surface against an edge tolerance of
+    /// 1.32e-5). The edge is sized to cover its trims afterwards, as every offset edge is.
+    #[allow(clippy::too_many_arguments)]
     fn drop_curve_onto_extended_face<O: ClassObject + SolutionObject>(
         k: &Kernel,
         brep: &mut impl OffsetBrep<O>,
@@ -11299,6 +11316,7 @@ impl OffsetGeometryCreation {
         eu: O,
         c3: &Curve,
         tol: f64,
+        lift_tol: f64,
     ) -> Result<Curve> {
         if !(tol.is_finite() && tol > 0.0) {
             return Err(SolidError::Unsupported {
@@ -11384,7 +11402,9 @@ impl OffsetGeometryCreation {
                 best.ok_or_else(unmatched)?
             }
         };
-        crate::surface::surface::exact_pieces::certified_lift(k, &ext_s, &uvc, c3, c3_ivl, tol)?;
+        crate::surface::surface::exact_pieces::certified_lift(
+            k, &ext_s, &uvc, c3, c3_ivl, lift_tol,
+        )?;
         Ok(uvc)
     }
 
@@ -11467,6 +11487,9 @@ struct ShellTangentPrepared<O> {
     p1: Point3,
     p2: Point3,
     tol: f64,
+    /// The pre-`Fix_TolSizes` offset edge meeting tolerance `10 * max(tau_e,
+    /// this_approx_tol_3d)` that floors the margins.
+    meet_tol: f64,
     matched: bool,
     margin1: f64,
     margin2: f64,
