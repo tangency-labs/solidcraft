@@ -5062,6 +5062,60 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// #35637: entries written by earlier SolidCraft versions can never match `ImportCache::key`
+    /// again and must be dropped when a new entry is written instead of waiting for the 512 MiB
+    /// size budget to evict them.
+    #[test]
+    fn import_cache_drops_earlier_build_entries_before_budget_is_full() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-import-stale-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cache = ImportCache::new(dir.clone());
+        let body = native_geometry().bodies.remove(0);
+        let text = solidcraft_kernel::step_export_bodies(
+            &[solidcraft_kernel::ExportBody { body: &body, name: "Box".into(), color: None }],
+            &solidcraft_kernel::StepHeader::default(),
+        )
+        .unwrap();
+        let mut doc = Document::new("Box");
+        doc.add_feature(crate::step_import_feature(text.as_bytes(), "box.step").unwrap().kind, None).unwrap();
+        let mut model = solidcraft_doc::Model::new();
+        model.evaluate(&doc);
+        let saved = model.saved(&doc).unwrap();
+        let reply = json!({"content_sha256": digest(text.as_bytes())});
+
+        // Write a real entry, then rewrite its manifest to look like an earlier SolidCraft version
+        // (0.66.0, different commit & evaluation source, no `identity` in cache/import.json).
+        let old_key = "1".repeat(64);
+        cache.write(&old_key, &doc, &saved, &reply).unwrap();
+        let old_path = dir.join(format!("{old_key}.sc"));
+        let mut entries = parts(&std::fs::read(&old_path).unwrap());
+        let mut manifest: Value = serde_json::from_slice(&entries["cache/model.json"]).unwrap();
+        manifest["app"] = json!("0.66.0");
+        manifest["build"] = json!("0000000000000000000000000000000000000000/x86_64-linux");
+        manifest["evaluation"] = json!(format!("{}/x86_64-linux", "0".repeat(64)));
+        entries.insert("cache/model.json".into(), serde_json::to_vec(&manifest).unwrap());
+        let mut binding: Value = serde_json::from_slice(&entries["cache/import.json"]).unwrap();
+        if let Some(obj) = binding.as_object_mut() {
+            obj.remove("identity");
+            obj.remove("evaluation");
+        }
+        entries.insert("cache/import.json".into(), serde_json::to_vec(&binding).unwrap());
+        std::fs::write(&old_path, package(&entries)).unwrap();
+
+        // Keep an unrelated file alongside the cache entries.
+        let unrelated = dir.join("my-design.sc");
+        std::fs::write(&unrelated, b"leave me").unwrap();
+
+        // Write a current-build entry with plenty of budget left (default 512 MiB).
+        let current_key = ImportCache::key(text.as_bytes(), "box.step", &json!({}));
+        cache.write(&current_key, &doc, &saved, &reply).unwrap();
+
+        assert!(!old_path.exists(), "earlier-version entry must be dropped when a new entry is written");
+        assert!(cache.read(&current_key).is_some(), "current-build entry must remain readable");
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"leave me", "unrelated files must stay untouched");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #17697 review: a pending import-cache write stays visible to every reader until it is
     /// done, so a second reader that comes while the first waits waits too and reads the entry.
     #[test]
