@@ -2313,10 +2313,20 @@ impl FilletBrep {
                         standoff_tol,
                         continued_seam,
                     )
-                    .map(|rib| SrfSrfCurves {
-                        curve_3d: Some(Curve::from(rib.curve_3d)),
-                        uv_curve1: Some(Curve::from(rib.fillet_uv)),
-                        uv_curve2: Some(Curve::from(rib.end_uv)),
+                    .and_then(|rib| {
+                        if bevel_split {
+                            super::tangent_end_rib::prove_rib_trims(
+                                k,
+                                &rib,
+                                [&fillet_surface1, surface],
+                                [approx_tol; 2],
+                            )?;
+                        }
+                        Ok(SrfSrfCurves {
+                            curve_3d: Some(Curve::from(rib.curve_3d)),
+                            uv_curve1: Some(Curve::from(rib.fillet_uv)),
+                            uv_curve2: Some(Curve::from(rib.end_uv)),
+                        })
                     }),
                     // NER(pEnd)
                     None => Err(broken_link(OP_SIDE, END_FACE_NO_SURFACE)),

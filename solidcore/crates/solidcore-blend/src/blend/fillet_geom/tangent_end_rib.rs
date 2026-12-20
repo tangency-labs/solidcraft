@@ -822,35 +822,12 @@ pub(super) fn tangent_end_rib_at_seam(
             Some(standoff),
             &core::cell::Cell::new(false),
         )?;
-        // A rib on a cone or cylinder claims no bound (`TangentEndRib::bound`).
-        // Prove the finished trim on each surface as it is, in its own chart.
-        let edge = Curve::from(rib.curve_3d.clone());
-        let interval = edge.natural_interval();
-        for (face, uv, tol) in [
-            (fillet, &rib.fillet_uv, approx_tol),
-            (end, &rib.end_uv, standoff_tol.max(approx_tol)),
-        ] {
-            let uv = Curve::from(uv.clone());
-            let gap = trim_same_parameter_gap_bound_within(
-                k,
-                face,
-                &edge,
-                &uv,
-                [interval.min(), interval.max()],
-                0.0,
-                [tol, tol],
-                None,
-            )?;
-            if !gap.is_some_and(|gap| gap <= tol) {
-                return Err(SolidError::blend(
-                    OP_RIB,
-                    BlendFailure::NotCertified {
-                        halvings: 0,
-                        stations: rib.curve_3d.number_control_points()?,
-                    },
-                ));
-            }
-        }
+        prove_rib_trims(
+            k,
+            &rib,
+            [fillet, end],
+            [approx_tol, standoff_tol.max(approx_tol)],
+        )?;
         return Ok(rib);
     }
     // whether the rib of the surfaces as they are found no certified rib on enclosed faces:
@@ -888,6 +865,44 @@ pub(super) fn tangent_end_rib_at_seam(
         Some(standoff),
         &core::cell::Cell::new(false),
     )
+}
+
+/// Prove each finished trim in its surface's own chart. The rib's solution
+/// certificate does not enclose every surface kind, including cones and cylinders.
+pub(super) fn prove_rib_trims(
+    k: &Kernel,
+    rib: &TangentEndRib,
+    [fillet, end]: [&Surface; 2],
+    [fillet_tol, end_tol]: [f64; 2],
+) -> Result<()> {
+    let edge = Curve::from(rib.curve_3d.clone());
+    let interval = edge.natural_interval();
+    for (face, uv, tol) in [
+        (fillet, &rib.fillet_uv, fillet_tol),
+        (end, &rib.end_uv, end_tol),
+    ] {
+        let uv = Curve::from(uv.clone());
+        let gap = trim_same_parameter_gap_bound_within(
+            k,
+            face,
+            &edge,
+            &uv,
+            [interval.min(), interval.max()],
+            0.0,
+            [tol, tol],
+            None,
+        )?;
+        if !gap.is_some_and(|gap| gap <= tol) {
+            return Err(SolidError::blend(
+                OP_RIB,
+                BlendFailure::NotCertified {
+                    halvings: 0,
+                    stations: rib.curve_3d.number_control_points()?,
+                },
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// [`tangent_end_rib`]'s rib: of the surfaces as they are, or with `standoff` of the end
