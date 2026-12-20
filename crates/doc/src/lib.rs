@@ -17,6 +17,7 @@ pub mod bom;
 mod browser_tree;
 pub mod newer_file;
 pub mod pbr_appearance;
+pub mod procedural_appearance;
 pub use body_transfer::valid_transfer_matrix;
 pub use body_transfer::validate_body_transfer;
 pub mod canvas;

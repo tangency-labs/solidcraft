@@ -1089,3 +1089,68 @@ fn deleting_a_component_from_an_imported_step_assembly_prunes_its_appearances() 
         assert_eq!(chain["active"], "body", "{name}: {chain}");
     }
 }
+
+/// A look's procedural pattern reaches the model scene as assigned, and survives undo, redo,
+/// saving and reopening, copy and paste; a hostile one is refused and changes nothing, and a
+/// design without one opens and saves as it was.
+#[test]
+fn a_procedural_pattern_survives_undo_save_reopen_and_copy_paste() {
+    let mut s = fixture();
+    s.execute("solid.box", &json!({"body_name":"Other","length":40,"width":10,"height":5,"corner":[0,40,0]})).unwrap();
+    let plain = s.doc.to_json();
+    let given = json!({"field":"rings","period_mm":5.5,"seed":42,"direction":[0.0,2.0,0.0],"scale":1.25,
+        "stops":[{"color":[200,160,110],"at":0.0},{"color":[120,80,40],"at":1.0}]});
+    s.execute("appearance.assign", &json!({"bodies":["Specimen"],"color":"#a07850","pattern":given})).unwrap();
+    let pattern = s.doc.appearances.bodies["Specimen"].pattern.clone().unwrap();
+    assert_eq!(serde_json::to_value(&pattern).unwrap()["period_mm"], 5.5);
+    let listed = s.execute("appearance.list", &json!({})).unwrap();
+    assert_eq!(listed["bodies"]["Specimen"]["pattern"]["field"], "rings", "{listed}");
+    // The model scene's pattern follows the settings: the seed, the period, and the pattern's
+    // own x along the model's Y (scaled by 1/1.25).
+    let st = s.model.state();
+    let body = st.bodies.iter().find(|b| b.name == "Specimen").unwrap();
+    let shade = s.doc.model_body_pattern(body).unwrap();
+    assert_eq!(shade.pattern.seed, 42);
+    assert!((shade.pattern.period_mm - 5.5).abs() < 1e-6);
+    assert!((shade.to_pattern[0][1] - 0.8).abs() < 1e-5, "{:?}", shade.to_pattern);
+    let other = st.bodies.iter().find(|b| b.name == "Other").unwrap();
+    assert!(s.doc.model_body_pattern(other).is_none());
+    let saved = s.doc.to_json();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert!(!s.doc.appearances.bodies.contains_key("Specimen"));
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.doc.appearances.bodies["Specimen"].pattern.as_ref(), Some(&pattern));
+    let mut reopened = Session::new(crate::doc::Document::from_json(&saved).unwrap());
+    assert_eq!(reopened.doc.appearances.bodies["Specimen"].pattern.as_ref(), Some(&pattern));
+    let reopened_state = reopened.model.state();
+    let reopened_body = reopened_state.bodies.iter().find(|b| b.name == "Specimen").unwrap();
+    assert_eq!(reopened.doc.model_body_pattern(reopened_body), Some(shade));
+    // Copy and paste carry the pattern to another body; `pattern: null` removes it.
+    reopened.execute("appearance.copy", &json!({"target":{"body":"Specimen"}})).unwrap();
+    reopened.execute("appearance.paste", &json!({"bodies":["Other"]})).unwrap();
+    assert_eq!(reopened.doc.appearances.bodies["Other"].pattern.as_ref(), Some(&pattern));
+    reopened.execute("appearance.assign", &json!({"bodies":["Other"],"color":"#a07850","pattern":null})).unwrap();
+    assert!(reopened.doc.appearances.bodies["Other"].pattern.is_none());
+    // Refusals change nothing.
+    let stops = json!([{"color":[1,2,3],"at":0.0}]);
+    for bad in [
+        json!(true),
+        json!({"field":"rings","period_mm":5.0}),
+        json!({"field":"swirls","period_mm":5.0,"stops":stops}),
+        json!({"field":"rings","period_mm":0.0,"stops":stops}),
+        json!({"field":"rings","period_mm":1e300,"stops":stops}),
+        json!({"field":"rings","period_mm":5.0,"stops":stops,"direction":[0,0,0]}),
+        json!({"field":"rings","period_mm":5.0,"stops":stops,"seed":-1}),
+        json!({"field":"rings","period_mm":5.0,"stops":stops,"unknown":1}),
+    ] {
+        let history = (s.undo.len(), s.revision);
+        assert!(s.execute("appearance.assign", &json!({"bodies":["Specimen"],"color":"#a07850","pattern":bad})).is_err(), "{bad}");
+        assert_eq!((s.undo.len(), s.revision), history);
+    }
+    // A pattern needs a look to sit on.
+    assert!(s.execute("appearance.assign", &json!({"bodies":["Other"],"pattern":given})).is_err());
+    // A design from before patterns opens without one and saves the same.
+    let old = crate::doc::Document::from_json(&plain).unwrap();
+    assert!(old.appearances.bodies.values().all(|l| l.pattern.is_none()));
+    assert_eq!(old.to_json(), plain);
+}

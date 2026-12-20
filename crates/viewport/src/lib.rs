@@ -22,6 +22,7 @@ pub mod flakes;
 mod footprint;
 pub mod grid;
 pub mod hatch;
+pub mod pattern;
 mod pick;
 pub mod point_snap;
 mod raster;

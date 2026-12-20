@@ -815,4 +815,7 @@ fn pack(plans: &[&dyn DisplayPlan]) -> Result<PackedPlans> {
 }
 
 #[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
+mod pattern_tests;
+#[cfg(test)]
 mod tests;
