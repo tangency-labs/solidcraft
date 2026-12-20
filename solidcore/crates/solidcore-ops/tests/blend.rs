@@ -17184,11 +17184,12 @@ fn chamfered_drafted_tray(draft: f64) -> (Body, Vec<usize>) {
 /// The body before: 18 faces, 40 edges, 24 vertices. Each round adds its face and its two
 /// rails in place of its edge (8 faces, 8 edges). Without the draft each joint is a Join: its
 /// vertex becomes the two ends of one section edge (8 edges, 8 vertices), 26 faces, 56 edges
-/// and 32 vertices. With it each joint is a Turn whose rails cross both side edges apart, the
-/// chamfer's seam and the wall's: on each, the larger round's rail ends on the side edge and
-/// the smaller's on the side face, where the larger round's cut by that face meets it, so the
-/// joint has four vertices and three edges (the two cuts and the mitre between them), 26
-/// faces, 72 edges and 48 vertices. The rounds on the four straight runs, between planes, are
+/// and 32 vertices. With the draft each joint is a Turn. The straight run's rail on
+/// the chamfer meets the mitre within the seam's zone: the two chamfer rails and the
+/// mitre end at that seam. On the wall the mitre ends inside the upright round, so
+/// a side cut joins it to the wall seam. Each old joint becomes three vertices with
+/// two edges between them (26 faces, 64 edges, 40 vertices). Check all eight four-way
+/// vertices against the straight runs below. The rounds between the planes are
 /// exact cylinders; those round the corners are exact tori without the draft and carry their
 /// round's definition with it.
 ///
@@ -17232,7 +17233,7 @@ fn a_round_along_a_chamfer_round_a_drafted_rounded_tray_builds() {
             let counts = if draft == 0.0 {
                 [26, 56, 32]
             } else {
-                [26, 72, 48]
+                [26, 64, 40]
             };
             assert_eq!(body.counts().unwrap(), counts, "{case}");
             assert_eq!(made.made.len(), 8, "{case}");
@@ -17272,6 +17273,32 @@ fn a_round_along_a_chamfer_round_a_drafted_rounded_tray_builds() {
                     "{case}: {removed} {expected}"
                 );
             } else {
+                // The upright R10 axis leans with the walls. Its tangent line is
+                // 10 cos(draft) in from the corner. The chamfer climbs 3 along
+                // the wall, then the round sets back r tan(a/2) along the
+                // chamfer, whose slope and angle to the wall are both a.
+                let d = draft.to_radians();
+                let a = (PI / 2.0 - d) / 2.0;
+                let setback = r * det::tan(a / 2.0);
+                let along = 3.0 * det::sin(d) - 10.0 * det::cos(d);
+                let across = 3.0 * det::sin(d) - setback * det::cos(a);
+                let z = 3.0 * det::cos(d) - setback * det::sin(a);
+                for (u, v) in [(along, across), (across, along)] {
+                    for (sx, sy) in [(1.0, 1.0), (-1.0, 1.0), (1.0, -1.0), (-1.0, -1.0)] {
+                        let p = Vec3::new(sx * (50.0 + u), sy * (35.0 + v), z);
+                        let corner = brep
+                            .vertex_list()
+                            .iter()
+                            .copied()
+                            .find(|&id| {
+                                brep.vertex(id).unwrap().point.distance(p) <= brep.tolerance()
+                            })
+                            .unwrap_or_else(|| panic!("{case}: missing chamfer joint at {p:?}"));
+                        let edges =
+                            solidcore::topology::vertex::edges(&brep, corner, None).unwrap();
+                        assert_eq!(edges.len(), 4, "{case}: chamfer joint at {p:?}");
+                    }
+                }
                 assert!(removed > 0.0, "{case}: {removed}");
             }
         }
