@@ -360,6 +360,47 @@ fn other_face_of_edge(b: &Brep, e: EdgeId, shared: FaceId) -> Result<Option<Face
     Ok(faces.into_iter().find(|&f| f != shared))
 }
 
+/// Perpendicular distance from the rolling-ball rail on `f_common` to a wall face whose
+/// outward normal makes angle `turn` with `f_common`'s outward normal:
+/// `r * (1 - cos(turn))` (`r` at 90°, `0.5 r` at 120° dihedral, `1.5 r` at 60° dihedral,
+/// for both convex and concave edges). `None` for non-positive or non-finite inputs.
+fn wall_band_reach_from_normals(n0: Vec3, n1: Vec3, radius: f64) -> Result<Option<f64>> {
+    if !(radius.is_finite() && radius > 0.0) {
+        return Ok(None);
+    }
+    let turn = n0.angle_between(n1)?;
+    let reach = radius * (1.0 - det::cos(turn));
+    Ok((reach.is_finite() && reach > 0.0).then_some(reach))
+}
+
+/// Wall-band reach of a round of `radius` along `e` at its arriving vertex `vertex`.
+fn wall_band_reach(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    vertex: VertexId,
+    radius: f64,
+) -> Result<Option<f64>> {
+    let Some(eu) = edge::blend_edgeuse(k, b, e)? else {
+        return Ok(None);
+    };
+    let Some(other) = eu1::radial(b, eu)? else {
+        return Ok(None);
+    };
+    let interval = edge::interval(b, e)?;
+    let t = if edge::start_vertex(b, e)? == Some(vertex) {
+        interval.min()
+    } else if edge::end_vertex(b, e)? == Some(vertex) {
+        interval.max()
+    } else {
+        return Ok(None);
+    };
+    let options = BinormalOptions::default();
+    let n0 = evaluate_binormal(k, b, eu, t, false, &options)?.face_normal;
+    let n1 = evaluate_binormal(k, b, other, t, false, &options)?.face_normal;
+    wall_band_reach_from_normals(n0, n1, radius)
+}
+
 /// Unpicked edges that tangentially bridge two distinct picked edges of `edges` at matching
 /// radii `radii`, where both picked edges' blends run out past their vertices into the bridge
 /// (`run_on_leaves_the_part`) and the entire bridge curve (certified via its positive-weight
@@ -470,8 +511,14 @@ pub fn swallowed_tangent_bridges(
         let Some(pts) = edge_control_polygon(k, b, cand, tol)? else {
             continue;
         };
-        if hull_within_wall_band(k, &pts, &s_wall_0, a0.radius, tol)?
-            && hull_within_wall_band(k, &pts, &s_wall_1, a1.radius, tol)?
+        let (Some(reach_0), Some(reach_1)) = (
+            wall_band_reach(k, b, a0.edge, a0.vertex, a0.radius)?,
+            wall_band_reach(k, b, a1.edge, a1.vertex, a1.radius)?,
+        ) else {
+            continue;
+        };
+        if hull_within_wall_band(k, &pts, &s_wall_0, reach_0, tol)?
+            && hull_within_wall_band(k, &pts, &s_wall_1, reach_1, tol)?
         {
             bridges.push((cand, a0.radius));
         }
@@ -751,5 +798,58 @@ mod tests {
         assert!(hull_within_wall_band(&k, &contained, &plane, 5.0, 1e-5).unwrap());
         // Same polygon at r = 2.0 (< 3.3): rejected.
         assert!(!hull_within_wall_band(&k, &contained, &plane, 2.0, 1e-5).unwrap());
+    }
+
+    #[test]
+    fn wall_band_reach_follows_dihedral_angle_not_radius() {
+        let k = Kernel::new(&crate::kernel::KernelOptions::default());
+        let n_common = Vec3::new(0.0, 0.0, 1.0);
+        let radius = 10.0;
+
+        // 90° dihedral (normal turn = 90°): reach == r.
+        let reach_90 = wall_band_reach_from_normals(n_common, Vec3::new(0.0, 1.0, 0.0), radius)
+            .unwrap()
+            .unwrap();
+        assert!((reach_90 - 10.0).abs() < 1e-12, "{reach_90}");
+
+        // 120° obtuse dihedral (normal turn = 60°): reach == 0.5 * r.
+        let n_obtuse = Vec3::new(
+            0.0,
+            60.0_f64.to_radians().sin(),
+            60.0_f64.to_radians().cos(),
+        );
+        let reach_120 = wall_band_reach_from_normals(n_common, n_obtuse, radius)
+            .unwrap()
+            .unwrap();
+        assert!((reach_120 - 5.0).abs() < 1e-12, "{reach_120}");
+
+        // 60° acute dihedral (normal turn = 120°): reach == 1.5 * r.
+        let n_acute = Vec3::new(
+            0.0,
+            120.0_f64.to_radians().sin(),
+            120.0_f64.to_radians().cos(),
+        );
+        let reach_60 = wall_band_reach_from_normals(n_common, n_acute, radius)
+            .unwrap()
+            .unwrap();
+        assert!((reach_60 - 15.0).abs() < 1e-12, "{reach_60}");
+
+        // Tangent edge (normal turn = 0°): no positive band reach.
+        assert_eq!(
+            wall_band_reach_from_normals(n_common, n_common, radius).unwrap(),
+            None
+        );
+
+        // Plane y = 0 representing the wall face.
+        let wall = Surface::from(Plane::from_normal(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+        ));
+        // On a 120° obtuse wall (reach = 5.0), a bridge at distance 8.0 (0.8 * r) is outside.
+        let at_8 = [Point3::new(0.0, 8.0, 0.0), Point3::new(1.0, 8.0, 0.0)];
+        assert!(!hull_within_wall_band(&k, &at_8, &wall, reach_120, 1e-5).unwrap());
+        // On a 60° acute wall (reach = 15.0), a bridge at distance 12.0 (1.2 * r) is inside.
+        let at_12 = [Point3::new(0.0, 12.0, 0.0), Point3::new(1.0, 12.0, 0.0)];
+        assert!(hull_within_wall_band(&k, &at_12, &wall, reach_60, 1e-5).unwrap());
     }
 }
