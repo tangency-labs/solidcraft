@@ -353,7 +353,12 @@ taller one's top. A hem made on the taller flange's top after the shorter flange
 that flange's side with a leg that comes down past where the taller one runs out again, or past
 the shorter flange's top, ends at the cut-back and not at the corner, so it stays clear of the
 shorter flange; otherwise it runs the whole edge. To have one flange cover the other's end at
-its full height instead, use Corner Join with a full overlap. Flanges at
+its full height instead, use Corner Join with a full overlap. Corner Join cuts a taller flange
+again for its own kind and gap, on both corners of a
+panel in either order: covering, it is not cut past the shorter flange at all; under the
+shorter flange, where it steps back out as above, it stands the gap off that flange's far edge
+as well as its face, and elsewhere it stays set back to its tip.
+On a panel so short that the cuts at its two corners meet, Corner Join is refused. Flanges at
 different angles made by separate features close their corner the same way. In the Flange
 dialog, picking more than one edge shows a row per edge with an angle and a height box; an
 empty box takes the value above.
