@@ -912,6 +912,21 @@ fn offset_curve_straight_runs_on_across_a_smooth_edge() {
     }
 }
 
+/// Across a smooth edge onto three quarters of a cylinder (the plane y = 0 from x = 0 to 20, then
+/// R10 about (20, 10) round to (10, 10)), offset from x = 0 by 35 in a straight line: the chord
+/// from (0, 0) to (20 + 10 sin θ, 10 − 10 cos θ) is √(600 + 400 sin θ − 200 cos θ), at most
+/// √(600 + 200√5) = 32.4 (tan θ = −2), so the distance is never reached and the offset is refused
+/// as turning back, not cut as if it ran off the plane.
+#[test]
+fn offset_curve_straight_turning_back_across_a_smooth_edge_is_refused() {
+    let mut s = crate::session();
+    let round = json!({"command": "sketch.arc.center_point", "params": {"center": [20, 10], "start": [20, 0], "end": [10, 10]}});
+    tangent_sheet(&mut s, &[round]);
+    let call = json!({"face": [10, 0, 2], "body": "W", "from": {"edge": [0, 0, 5]}, "distance": 35, "measure": "straight"});
+    let e = s.execute("surface.offset_curve", &call).unwrap_err().to_string();
+    assert!(e.contains("turns back"), "{e}");
+}
+
 /// A parameter that leaves an offset curve's distance at 0 or less is an error of its sketch, not
 /// a crash: `L - 8 mm` with L = 10 mm is 2 (the line y = 2); with L = 5 mm it comes to −3 and the
 /// sketch reports it; back at L = 12 mm it builds again, the line y = 4.

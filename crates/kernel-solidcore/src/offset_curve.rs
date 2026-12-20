@@ -137,6 +137,9 @@ impl Region<'_> {
         ) {
             Ok(o) => Ok((o.curve, o.deviation)),
             Err(e) if leaves_surface(&e) || crate::body::ops_stopped(&e) => Err(e),
+            // a straight distance the faces do not reach is refused, not tried again on the
+            // source's face alone (where its geodesic would only leave the face)
+            Err(e) if self.measure == OffsetMeasure::Straight && e.to_string().contains(OUT_OF_REACH) => Err(e),
             Err(_) => self.alone(s, range, distance, probe.unwrap_or(tolerance)),
         }
     }
@@ -336,7 +339,7 @@ pub fn offset_on_face_measured(
         let offsets = match made {
             Ok(o) => o,
             Err(e @ KernelError::Stopped(_)) => return Err(e),
-            Err(e) if leaves_out(s.chained, &e) => continue,
+            Err(e) if leaves_out(s.chained, region.measure == OffsetMeasure::Straight, &e) => continue,
             Err(e) => return Err(e),
         };
         let before = out.curves.len();
@@ -400,10 +403,11 @@ const OUT_OF_REACH: &str = "finds no point that far in a straight line";
 
 /// Whether a source's refusal `e` leaves it out of the offset (the chain stops before it) rather
 /// than refusing the offset: only for a piece of an edge's tangent chain other than the edge
-/// picked (`chained`), and never for a straight distance the face does not reach from it, which
-/// refuses the whole offset as it does from the picked edge (#34047).
-pub(crate) fn leaves_out(chained: bool, e: &KernelError) -> bool {
-    chained && !e.to_string().contains(OUT_OF_REACH)
+/// picked (`chained`). Measured `straight`, only where its points leave the faces (the outline
+/// cuts them, as along the face): a station the straight distance does not reach, or one the
+/// polish does not settle, refuses the whole offset as it does from the picked edge (#34047).
+pub(crate) fn leaves_out(chained: bool, straight: bool, e: &KernelError) -> bool {
+    chained && (!straight || e.to_string().contains("leaves the surface"))
 }
 
 /// Runs of the source probed along it.
