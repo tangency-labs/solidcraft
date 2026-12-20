@@ -232,6 +232,11 @@ pub fn z_frame(z: [f64; 3], x: Option<[f64; 3]>) -> Result<[[f64; 3]; 3], ZFrame
     ])
 }
 
+/// Vector from an origin towards a face reference point.
+pub fn toward(origin: cad_values::Vec3, reference: cad_values::Vec3) -> cad_values::Vec3 {
+    reference - origin
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

@@ -28,6 +28,46 @@ fn tol(b: &ModelBody) -> f64 {
     (b.body.exact_bounds().map(|bounds| bounds.diagonal()).unwrap_or(0.0) * 2e-3).max(1e-3)
 }
 
+/// Unavailable measurements may use the saved-origin fallback; interrupted work may not.
+fn available<T>(answer: kernel::Result<T>) -> Result<Option<T>> {
+    match answer {
+        Ok(value) => Ok(Some(value)),
+        Err(e @ kernel::KernelError::Stopped(_)) => Err(e.into()),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Ask the owning kernel before using the existing display-edge allowance.
+fn points(b: &ModelBody, i: usize) -> Option<Vec<Vec3>> {
+    kernel::query::Query::of(&b.body)
+        .edge_points(i, tol(b))
+        .map(|ps| ps.into_iter().map(|(_, p)| p).collect())
+        .filter(|ps: &Vec<Vec3>| ps.len() >= 2)
+        .or_else(|| crate::name_lookup::BodyEdges::new(b).mesh.edges.get(i).cloned())
+}
+
+fn half_length(b: &ModelBody, i: usize) -> Result<Option<(Vec3, Vec3, Vec3)>> {
+    if let Some(value) = available(kernel::edge_half_length(&b.body, i))?.flatten() {
+        return Ok(Some(value));
+    }
+    Ok(points(b, i).and_then(|ps| cad_geom::polyline::polyline_middle_frame(&ps)))
+}
+
+fn ends(b: &ModelBody) -> Result<Vec<[Vec3; 2]>> {
+    if let Some(ends) = available(b.body.edge_ends(0.0))? {
+        return Ok(ends);
+    }
+    (0..b.body.edge_count())
+        .map(|i| {
+            let ps = points(b, i).ok_or_else(|| DocError::Invalid("joint origin: edge has no points".into()))?;
+            Ok([
+                *ps.first().ok_or_else(|| DocError::Invalid("empty edge".into()))?,
+                *ps.last().ok_or_else(|| DocError::Invalid("empty edge".into()))?,
+            ])
+        })
+        .collect()
+}
+
 /// The edge of `b` nearest `p`, and how far it is.
 pub(super) fn nearest_edge(b: &ModelBody, p: Vec3) -> Option<(usize, f64)> {
     (0..b.body.edge_count())
@@ -67,7 +107,15 @@ fn face_of(b: &ModelBody, i: usize, name: Option<&str>, pick: Vec3) -> Result<(u
     let need_area = name.is_none() && candidates.len() > 1;
     let mut infos = Vec::new();
     for f in candidates {
-        let (normal, area) = b.planar_joint_face(f, need_area)?;
+        let measured = available(b.planar_joint_face(f, need_area))?;
+        let (normal, area) = match measured {
+            Some((Some(n), a)) if !need_area || a.is_some() => (Some(n), a),
+            _ => {
+                let faces = b.joint_faces()?;
+                let info = faces.iter().find(|info| info.index == f);
+                (info.and_then(|info| info.plane_normal), info.map(|info| info.area))
+            }
+        };
         if let Some(n) = normal
             && (!need_area || area.is_some())
         {
@@ -82,7 +130,7 @@ fn face_of(b: &ModelBody, i: usize, name: Option<&str>, pick: Vec3) -> Result<(u
 }
 
 /// An edge's end at `p` (within `tol`) and the direction it leaves the end in.
-fn leaving(b: &ModelBody, i: usize, p: Vec3, tol: f64) -> Option<Vec3> {
+fn exact_leaving(b: &ModelBody, i: usize, p: Vec3, tol: f64) -> Option<Vec3> {
     let curve = b.body.edge_curve(i)?;
     let [a, z] = curve.interval();
     if curve.point(a)?.dist(p) <= tol {
@@ -92,6 +140,10 @@ fn leaving(b: &ModelBody, i: usize, p: Vec3, tol: f64) -> Option<Vec3> {
     } else {
         None
     }
+}
+
+fn leaving(b: &ModelBody, i: usize, p: Vec3, tolerance: f64) -> Option<Vec3> {
+    exact_leaving(b, i, p, tolerance).or_else(|| cad_geom::polyline::polyline_leaving(&points(b, i)?, p, tolerance))
 }
 
 /// The frame of an edge snap in its component's coordinates.
@@ -108,14 +160,20 @@ pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap
         Some(n) => gone(&format!("the edge `{n}`")),
         None => DocError::Invalid("joint origin: no edge there".into()),
     })?;
-    let ends = b.body.edge_ends(0.0)?;
+    let ends = ends(b)?;
     let e = ends.get(i).ok_or_else(bad)?;
     let (face_index, z) = face_of(b, i, face.as_deref(), pick)?;
     let local = match corner {
         None => {
-            let (mid, along, reference) = kernel::edge_half_length(&b.body, i)?.ok_or_else(bad)?;
-            let inward = b.body.edge_inward(i, face_index)?;
-            let inward = Vec3::new(inward[0], inward[1], inward[2]);
+            let (mid, along, reference) = half_length(b, i)?.ok_or_else(bad)?;
+            let inward = match available(b.body.edge_inward(i, face_index))? {
+                Some(v) => Vec3::new(v[0], v[1], v[2]),
+                None => {
+                    let faces = b.joint_faces()?;
+                    let centroid = faces.iter().find(|f| f.index == face_index).ok_or_else(bad)?.centroid;
+                    cad_geom::frame::toward(mid, centroid)
+                }
+            };
             let x = cad_geom::frame::planar_edge_x(along, z, reference, inward).ok_or_else(bad)?;
             frame(mid, z, Some(x)).ok_or_else(bad)
         }
@@ -147,7 +205,7 @@ pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap
                 // The edge's run, the way `want` points.
                 EdgeAxis::Along(_) => {
                     let run = match corner {
-                        None => kernel::edge_half_length(&b.body, i)?.map(|(_, tangent, _)| tangent),
+                        None => half_length(b, i)?.map(|(_, tangent, _)| tangent),
                         Some(_) => leaving(b, i, at, tol(b)),
                     }
                     .ok_or_else(bad)?;
@@ -194,7 +252,7 @@ pub fn edge_snap(doc: &Document, st: &ModelState, comp: u64, pick: Vec3, on: Opt
     let corner = match corner {
         None => None,
         Some(c) => {
-            let ends = b.body.edge_ends(0.0)?;
+            let ends = ends(b)?;
             let e = ends.get(i).ok_or_else(|| DocError::Invalid("joint origin: that edge has no ends".into()))?;
             let t = tol(b);
             let end = [e.first().copied(), e.last().copied()]
@@ -231,4 +289,18 @@ pub fn edge_axis(doc: &Document, st: &ModelState, comp: u64, snap: Snap, z: Vec3
     let runs =
         edge_frame(doc, st, comp, &along).is_ok_and(|m| z.normalized().is_some_and(|z| Vec3::new(m[2][0], m[2][1], m[2][2]).dot(z) > 1.0 - 1e-9));
     if runs { along } else { with(EdgeAxis::Fixed(z)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_frame_fallback_keeps_stopped_work_as_an_error() {
+        for reason in ["cancelled", "out of fuel"] {
+            assert!(available::<()>(Err(kernel::KernelError::Stopped(reason.into()))).is_err());
+        }
+        assert!(available::<()>(Err(kernel::KernelError::Failed("unavailable".into()))).unwrap().is_none());
+        assert!(available(Ok(None::<()>)).unwrap().is_some());
+    }
 }

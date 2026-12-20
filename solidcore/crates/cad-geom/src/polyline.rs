@@ -16,6 +16,10 @@ fn pieces(line: &[Vec3]) -> impl Iterator<Item = (Vec3, Vec3)> + '_ {
 /// for a line of no length.
 #[must_use]
 pub fn polyline_point_at(line: &[Vec3], t: f64) -> Option<Vec3> {
+    point_and_tangent_at(line, t).map(|(p, _)| p)
+}
+
+fn point_and_tangent_at(line: &[Vec3], t: f64) -> Option<(Vec3, Vec3)> {
     let total: f64 = pieces(line).map(|(a, b)| a.dist(b)).sum();
     if !(total > 0.0 && t.is_finite()) {
         return None;
@@ -25,11 +29,11 @@ pub fn polyline_point_at(line: &[Vec3], t: f64) -> Option<Vec3> {
     for (a, b) in pieces(line) {
         let l = a.dist(b);
         if l > 0.0 && acc + l >= goal {
-            return Some(a + (b - a) * ((goal - acc) / l));
+            return Some((a + (b - a) * ((goal - acc) / l), (b - a) / l));
         }
         acc += l;
     }
-    line.last().copied()
+    None
 }
 
 /// How far along polyline `line` its point nearest `at` lies, as a part of its length (0 to 1);
@@ -56,6 +60,24 @@ pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
         acc += l;
     }
     best.map(|(_, f)| f.clamp(0.0, 1.0))
+}
+
+/// Half-length point, its segment direction, and the reference direction at that point.
+pub fn polyline_middle_frame(line: &[Vec3]) -> Option<(Vec3, Vec3, Vec3)> {
+    let (mid, tangent) = point_and_tangent_at(line, 0.5)?;
+    Some((mid, tangent, tangent))
+}
+
+/// Direction away from the end at `p`, ignoring repeated samples at that end.
+pub fn polyline_leaving(line: &[Vec3], p: Vec3, tolerance: f64) -> Option<Vec3> {
+    let (first, last) = (*line.first()?, *line.last()?);
+    if first.dist(p) <= tolerance {
+        (*line.iter().find(|q| q.dist(first) > tolerance * 0.5)? - first).normalized()
+    } else if last.dist(p) <= tolerance {
+        (*line.iter().rev().find(|q| q.dist(last) > tolerance * 0.5)? - last).normalized()
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]

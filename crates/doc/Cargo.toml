@@ -58,6 +58,7 @@ web-time = { workspace = true }
 getrandom = { version = "0.2", features = ["js"] }
 
 [dev-dependencies]
+solidcraft-kernel-solidcore = { workspace = true, features = ["backend-loopback"] }
 # CpuClock: a test that bounds how long work takes counts the thread's CPU time, which a busy
 # machine doesn't stretch.
 solidcraft-testkit = { workspace = true }

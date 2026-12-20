@@ -6862,6 +6862,7 @@ dependencies = [
  "solidcraft-geom",
  "solidcraft-image-orientation",
  "solidcraft-kernel",
+ "solidcraft-kernel-solidcore",
  "solidcraft-profile",
  "solidcraft-render",
  "solidcraft-sketch",

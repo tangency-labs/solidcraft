@@ -5493,6 +5493,31 @@ mod tests {
     use std::cell::Cell;
 
     #[test]
+    fn edge_frame_of_a_loopback_held_body_stays_on_its_edge() {
+        use crate::kernel;
+        let mut doc = Document::default();
+        let body = kernel::box_solid(Vec3::ZERO, Vec3::new(20.0, 30.0, 40.0)).unwrap();
+        let body = solidcraft_kernel_solidcore::loopback::hold(body);
+        assert!(body.held_body().is_some());
+        let points: Vec<_> = kernel::query::Query::of(&body).edge_points(0, 0.001).unwrap().into_iter().map(|(_, p)| p).collect();
+        let pick = cad_geom::polyline::polyline_point_at(&points, 0.5).unwrap();
+        let mut st = ModelState::default();
+        st.bodies.push(crate::ModelBody::new("Held".into(), body, 0));
+        let snap = edge_snap(&doc, &st, 0, pick, None, None).unwrap();
+        let component = doc.add_component(Some("Follower"), 0).unwrap();
+        let occurrence = doc.occurrence_of(component).unwrap().id;
+        let mut joint = chain(1, 0.0).joints.remove(0);
+        joint.a = JointOrigin::new(0, snap.clone());
+        joint.b = JointOrigin::new(occurrence, Snap::Point { point: Vec3::ZERO, z: None, x: None });
+        doc.assembly.joints.push(joint);
+        let solution = solve(&doc, &st);
+        assert!(solution.errors.is_empty(), "{:?}", solution.errors);
+        let m = edge::edge_frame(&doc, &st, 0, &snap).unwrap();
+        let origin = Vec3::new(m[3][0], m[3][1], m[3][2]);
+        assert!(points.windows(2).any(|w| origin.dist_to_segment(w[0], w[1]) < 1e-9));
+    }
+
+    #[test]
     fn edge_joints_measure_the_circle_instead_of_display_chords() {
         let doc = Document::default();
         let body = crate::kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
