@@ -1305,7 +1305,7 @@ fn modelled_external_threads_m3_to_m20() {
         let h = 5.0 * p * 3f64.sqrt() / 16.0;
         let root = d / 2.0 - h;
         let (f, k) = (p / 4.0, 2.0 * slope);
-        let turn = 2.0 * PI * (root * f * h + (root * k + f) * h * h / 2.0 + k * h.powi(3) / 3.0);
+        let turn = 2.0 * PI * (root * f * h + (root * k + f) * h * h / 2.0 + k * h.det_powi(3) / 3.0);
         let want = turn * len / p;
         // The start runs past the free end; the other end is inside the shaft, with
         // no runout. At radius r the section spans [-w/2,w/2]. A terminal half-section
@@ -1317,8 +1317,8 @@ fn modelled_external_threads_m3_to_m20() {
         let end_bound = PI / (4.0 * p)
             * (root * f * f * h
                 + (f * f + 2.0 * root * f * k) * h * h / 2.0
-                + (2.0 * f * k + root * k * k) * h.powi(3) / 3.0
-                + k * k * h.powi(4) / 4.0);
+                + (2.0 * f * k + root * k * k) * h.det_powi(3) / 3.0
+                + k * k * h.det_powi(4) / 4.0);
         let got = before - exact_volume(&s, "Shaft");
         assert!((got - want).abs() <= end_bound, "M{d}: removed {got}, ISO profile {want}, end bound {end_bound}");
     }
