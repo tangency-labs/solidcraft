@@ -252,7 +252,7 @@ fn a_pitch_circles_holes_follow_a_body_rename() {
     let hole = |body: &str, name: &str| ModelEdge { body: body.into(), origin_feature: 1, name: name.into(), path: vec![7] };
     let holes = vec![hole("Part", "rim-a"), hole("Part", "rim-b"), hole("Other", "rim-c")];
     d.add_centre_circles([Arc::new(CentreCircle { id, view: d.views[0].id, holes, overshoot_mm: 2.0 })]);
-    d.rename_body("Part", "Plate");
+    d.rename_bodies(&std::collections::HashMap::from([("Part", "Plate")]));
     let bodies: Vec<&str> = d.centre_circle(id).unwrap().holes.iter().map(|h| h.body.as_str()).collect();
     assert_eq!(bodies, ["Plate", "Plate", "Other"], "only the renamed body's holes");
 }
@@ -449,7 +449,7 @@ fn a_centre_line_between_edges_round_trips_and_old_lines_save_as_before() {
     Arc::make_mut(&mut unnamed.centre_lines[index]).runs = LineEnds::Between { a: edge("left"), b: edge("") };
     assert!(unnamed.validate().is_err());
 
-    d.rename_body("Part", "Plate");
+    d.rename_bodies(&std::collections::HashMap::from([("Part", "Plate")]));
     let LineEnds::Between { a, b } = &d.centre_line(between).unwrap().runs else { panic!("still a line between edges") };
     assert_eq!((a.body.as_str(), b.body.as_str()), ("Plate", "Plate"));
 }
@@ -561,7 +561,7 @@ fn an_aligned_mark_round_trips_and_unaligned_saves_as_before() {
     assert!(unnamed.validate().is_err(), "an edge with no name");
 
     let mut renamed = d.clone();
-    renamed.rename_body("Part", "Plate");
+    renamed.rename_bodies(&std::collections::HashMap::from([("Part", "Plate")]));
     let mark = renamed.centre_mark(id).unwrap();
     assert_eq!((mark.edge.body.as_str(), mark.along.as_ref().map(|edge| edge.body.as_str())), ("Plate", Some("Plate")));
 

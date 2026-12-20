@@ -1029,18 +1029,33 @@ impl Joint {
 
     /// The placement path down to [`Joint::owner`]: empty for a joint of the design itself.
     pub fn owner_path(&self, doc: &Document) -> Vec<u64> {
+        self.attaches(doc).0
+    }
+
+    /// [`Joint::owner_path`], and on each side the placement one level below the owner that the
+    /// joint attaches: a part or subassembly placed in the owning assembly. `None` for a side on
+    /// the owner's own bodies.
+    pub fn attaches(&self, doc: &Document) -> (Vec<u64>, Option<u64>, Option<u64>) {
+        let (mut a, b) = self.side_paths(doc);
+        let mut shared = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        if shared == a.len() && shared == b.len() {
+            shared = shared.saturating_sub(1);
+        }
+        let (at_a, at_b) = (a.get(shared).copied(), b.get(shared).copied());
+        a.truncate(shared);
+        (a, at_a, at_b)
+    }
+
+    /// Each side's way down from the design, as [`Joint::owner_path`] reads it: its occurrence's
+    /// parent placements (each through its component's first placement), then the occurrences
+    /// the side names. Empty for a side on the design's own bodies.
+    fn side_paths(&self, doc: &Document) -> (Vec<u64>, Vec<u64>) {
         let way = |side: &JointOrigin| -> Vec<u64> {
             let mut path = doc.occurrences.iter().find(|o| o.id == side.occurrence).map(|o| doc.first_path(o.parent)).unwrap_or_default();
             path.extend(side.occurrences().filter(|o| *o != 0));
             path
         };
-        let (mut a, b) = (way(&self.a), way(&self.b));
-        let mut shared = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-        if shared == a.len() && shared == b.len() {
-            shared = shared.saturating_sub(1);
-        }
-        a.truncate(shared);
-        a
+        (way(&self.a), way(&self.b))
     }
 
     /// Whether either side of the joint refers to one of these occurrences.
@@ -4268,15 +4283,15 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
     let collapsed = rigid_pairs::collapse(doc, asm, st, held, &held_contents);
     let asm = collapsed.as_ref().map_or(asm, |c| &c.assembly);
     let mut vals = joint_values(asm);
-    let Built { mut tree, mut placed, closing, mut dof, afloat, pattern_placed } = build(doc, asm, st, &held_contents, &vals, &mut sol, start);
+    let Built { mut tree, mut placed, closing, mut dof, afloat, driven_placed } = build(doc, asm, st, &held_contents, &vals, &mut sol, start);
     let mut stuck = BTreeSet::new();
     if !closing.is_empty() {
         (sol.values, stuck, sol.loop_work_ran_out) = close_loops(&tree, &closing, asm, held, &mut vals);
         if !sol.values.is_empty() {
             placed = tree.place(&vals);
-            if !pattern_placed.is_empty() {
+            if !driven_placed.is_empty() {
                 let index = OccurrenceIndex::new(doc);
-                let mut ordered: Vec<u64> = pattern_placed.iter().map(|&(copy, _)| copy).collect();
+                let mut ordered: Vec<u64> = driven_placed.iter().map(|&(copy, _)| copy).collect();
                 ordered.sort_by_key(|&copy| (index.depth(copy), copy));
                 // Refresh pattern copies parent-first and re-place downstream joints until no copy
                 // moves, so copies contained inside joint-dependent descendants of earlier copies
@@ -4342,13 +4357,14 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
     if analysis != Analysis::Placement {
         if !closing.is_empty() {
             let recomputed = loop_dof(&tree, &closing, asm, &vals, &mut dof);
-            if !pattern_placed.is_empty() {
-                // Reconcile pattern copies and propagate deltas to unrecomputed descendants to a
-                // fixed point so chained copies inherit their seed's final DOF without
-                // double-subtracting from counts that `loop_dof` measured independently.
-                for _ in 0..=pattern_placed.len() {
+            if !driven_placed.is_empty() {
+                // Reconcile pattern copies and associative mirror images and propagate deltas to
+                // unrecomputed descendants to a fixed point so chained copies/mirrors inherit their
+                // source's final DOF without double-subtracting from counts that `loop_dof`
+                // measured independently.
+                for _ in 0..=driven_placed.len() {
                     let mut delta: BTreeMap<u64, isize> = BTreeMap::new();
-                    for &(copy, seed) in &pattern_placed {
+                    for &(copy, seed) in &driven_placed {
                         if let (Some(&old_dof), Some(&seed_dof)) = (dof.get(&copy), dof.get(&seed))
                             && old_dof != seed_dof
                         {
@@ -4413,14 +4429,15 @@ fn solve_as_given(doc: &Document, asm: &Assembly, st: &ModelState, held: &Held, 
 
 /// The joint graph laid out for a solve: the tree, where it places each occurrence for the
 /// values it was built with, the joints that close loops, each occurrence's degrees of
-/// freedom along the tree, and component-pattern copies placed from their seeds.
+/// freedom along the tree, and component-pattern copies and associative mirror images placed from
+/// their sources.
 struct Built<'a> {
     tree: Tree<'a>,
     placed: BTreeMap<u64, Mat>,
     closing: Vec<u64>,
     dof: BTreeMap<u64, usize>,
     afloat: BTreeSet<u64>,
-    pattern_placed: Vec<(u64, u64)>,
+    driven_placed: Vec<(u64, u64)>,
 }
 
 /// Reusable index of `Document::occurrences` by occurrence id and first occurrence per component,
@@ -4589,7 +4606,10 @@ fn build<'a>(
     // nothing, #26373), but nothing fixed reaches it, so what asks whether driving it moves
     // anything still answers as it did. A group left without a hold solves nothing: its joints
     // say so instead.
-    let pattern_seeds = doc.pattern_occurrence_seeds();
+    let mut driven_seeds = doc.pattern_occurrence_seeds();
+    for (image, source) in doc.mirror_occurrence_sources() {
+        driven_seeds.entry(image).or_insert(source);
+    }
     let keep_first = !joints.iter().flat_map(|j| [j.a.occurrence, j.b.occurrence]).any(|o| placed.contains_key(&o));
     let mut joined: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
     for j in &joints {
@@ -4616,9 +4636,10 @@ fn build<'a>(
         if group.iter().any(|occ| placed.contains_key(occ)) {
             continue;
         }
-        // A group a component-pattern copy belongs to is placed from the copy, its pattern
-        // placing it from its seed; holding another of its own would cut it off from that.
-        if group.iter().any(|occ| pattern_seeds.contains_key(occ)) {
+        // A group a component-pattern copy or associative mirror image belongs to is placed from
+        // that occurrence, which follows its source; holding another of its own would cut it off
+        // from that.
+        if group.iter().any(|occ| driven_seeds.contains_key(occ)) {
             continue;
         }
         // Every joint end before `from` (end `nth`, two to a joint) is in a group walked before
@@ -4761,14 +4782,14 @@ fn build<'a>(
         }
     }
 
-    // Active component-pattern copies inherit placement and DOF from their seed occurrence
-    // when no explicit joint already places them. Any explicit joints attached downstream of
-    // a placed copy then continue the spanning tree from it.
-    let mut pattern_placed: Vec<(u64, u64)> = Vec::new();
-    if !pattern_seeds.is_empty() {
+    // Active component-pattern copies and associative mirror images inherit placement and DOF from
+    // their source occurrence when no explicit joint already places them. Any explicit joints
+    // attached downstream of a placed occurrence then continue the spanning tree from it.
+    let mut driven_placed: Vec<(u64, u64)> = Vec::new();
+    if !driven_seeds.is_empty() {
         let occ_index = OccurrenceIndex::new(doc);
         loop {
-            let newly_placed: Vec<(u64, u64)> = pattern_seeds
+            let newly_placed: Vec<(u64, u64)> = driven_seeds
                 .iter()
                 .filter(|(copy, seed)| !placed.contains_key(copy) && placed.contains_key(seed))
                 .map(|(&copy, &seed)| (copy, seed))
@@ -4792,7 +4813,7 @@ fn build<'a>(
                 if let Some(seed_moved) = moved_by.get(&seed).cloned() {
                     moved_by.insert(copy, seed_moved);
                 }
-                pattern_placed.push((copy, seed));
+                driven_placed.push((copy, seed));
                 let next_depth = seed_depth + 1;
                 for &(idx, next_j) in at.get(&copy).map(Vec::as_slice).unwrap_or_default() {
                     if used.contains(&next_j.id) || !tree.frames.contains_key(&next_j.id) {
@@ -4879,7 +4900,7 @@ fn build<'a>(
             sol.errors.push((j.id, j.name.clone(), "nothing fixed or held reaches its parts, so the joint places neither".into()));
         }
     }
-    Built { tree, placed, closing, dof, afloat, pattern_placed }
+    Built { tree, placed, closing, dof, afloat, driven_placed }
 }
 
 /// Where a solution is written: the design itself, or a copy of a design that is shared, made
@@ -5130,7 +5151,6 @@ pub fn values_holding_poses_at(doc: &Document, st: &ModelState, j: &Joint, place
 pub fn frame_of(o: Vec3, z: Vec3, x: Option<Vec3>) -> Option<Mat> {
     frame(o, z, x)
 }
-
 /// How far two placements differ: (translation mm, rotation rad).
 pub fn transform_mismatch(a: &Mat, b: &Mat) -> (f64, f64) {
     mismatch(a, b)
