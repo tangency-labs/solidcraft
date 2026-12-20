@@ -329,6 +329,24 @@ fn face_list_keeps_the_facets_of_an_imported_mesh() {
     assert_eq!(faces[0].plane_normal, None);
 }
 
+/// A mesh body is one face, as before #34710: `face_count` is 1 and its display mesh names face 0
+/// on every triangle, so a pick or highlight that reads a face index from the mesh finds the one
+/// entry of the face list, the whole surface (a 2 mm cube: area 24, centroid at its centre).
+#[test]
+fn a_mesh_bodys_picked_face_index_is_its_one_listed_face() {
+    let corners: Vec<Vec3> = (0..8).map(|i| Vec3::new((i & 1) as f64 * 2.0, (i >> 1 & 1) as f64 * 2.0, (i >> 2 & 1) as f64 * 2.0)).collect();
+    let cube = [[0, 2, 1], [1, 2, 3], [4, 5, 6], [5, 7, 6], [0, 1, 4], [1, 5, 4], [2, 6, 3], [3, 6, 7], [0, 4, 2], [2, 4, 6], [1, 3, 5], [3, 7, 5]];
+    let body = crate::mesh_body(&corners, &cube).unwrap();
+    assert!(body.is_closed_mesh());
+    let mesh = body.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
+    assert_eq!((body.face_count(), mesh.triangles.len()), (1, 12));
+    assert!(mesh.tri_face.iter().all(|f| *f == 0), "{:?}", mesh.tri_face);
+    let faces = body.faces(0.01).unwrap();
+    assert_eq!(faces.len(), body.face_count());
+    assert_eq!((faces[0].index, faces[0].plane_normal), (0, None));
+    assert!((faces[0].area - 24.0).abs() < 1e-12 && faces[0].centroid.dist(Vec3::new(1.0, 1.0, 1.0)) < 1e-12, "{:?}", faces[0]);
+}
+
 /// #24520: the export of the issue's 20 x 10 x 5 box with its flat faces compact is the 12
 /// triangles of its six rectangles; `export_mesh` is `export_mesh_with` shaped, bit for bit, and
 /// gives more.
