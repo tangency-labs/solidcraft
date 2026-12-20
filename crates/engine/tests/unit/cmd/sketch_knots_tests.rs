@@ -253,8 +253,8 @@ fn refused_knots_and_weights_name_the_parameter_and_what_it_needs() {
             "`weights` has 2 values, but one for each of the 3 points is needed".into(),
         ),
         (
-            json!({"points": p3, "degree": 2, "knots": [0, 0, 0, 1, 1, 1], "weights": [1, 1e13, 1]}),
-            "`weights` differ too much: the largest (10000000000000) is more than 1e12 times the smallest (1)".into(),
+            json!({"points": p3, "degree": 2, "knots": [0, 0, 0, 1, 1, 1], "weights": [1, 1e-13, 1]}),
+            "`weights` differ too much: the largest (1) is more than 1e12 times the smallest (0.0000000000001)".into(),
         ),
     ];
     for (params, said) in cases {

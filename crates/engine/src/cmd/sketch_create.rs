@@ -1048,8 +1048,10 @@ fn spline(s: &mut Session, p: &Value, cmd: &str, control: bool, degree: u8, nurb
         let points = pts.len();
         let c = sk.add_curve(CurveKind::Spline { pts, control, degree, periodic, nurbs: nurbs.clone(), handles: Vec::new() }, None).map_err(|e| {
             match &nurbs {
-                Some(nurbs) => knots_refused(cmd, &e.to_string(), degree, points, nurbs),
-                None => EngineError::from(e),
+                // Only a refusal of the values themselves is put in the knots' words; a full sketch
+                // or a taken id is not about them.
+                Some(nurbs) if matches!(e, solidcraft_sketch::SketchError::Invalid(_)) => knots_refused(cmd, &e.to_string(), degree, points, nurbs),
+                _ => EngineError::from(e),
             }
         })?;
         mark_construction(sk, &[c], p);
