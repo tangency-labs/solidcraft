@@ -2243,6 +2243,22 @@ fn an_arc_length_of_nothing_is_refused_like_a_radius_of_nothing() {
     }
 }
 
+/// An arc that is a hair long (0.0004 mm, a radius of 4 mm) still loses its radius to nothing as
+/// any arc does: its radius is judged against its own size before, not against its length.
+#[test]
+fn a_radius_of_nothing_is_refused_on_an_arc_a_hair_long() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let made = run(&mut s, "sketch.arc.center_point", json!({"center": [50, 30], "start": [54, 30], "end": [54.0 - 2e-8, 30.0004]}));
+    let arc = ids(&made["curves"])[0].clone();
+    let before = sketch(&s);
+    let undo = s.undo.len();
+    let e = s.execute("sketch.dimension", &json!({"entities": [&arc], "type": "radius", "value": 1e-7})).unwrap_err().to_string();
+    assert!(e.contains("shrink") && e.contains("to a point"), "{e}");
+    assert_eq!(sketch(&s), before);
+    assert_eq!(s.undo.len(), undo);
+}
+
 #[test]
 fn coincident_circles_lie_on_each_other() {
     let mut s = new_sketch();
