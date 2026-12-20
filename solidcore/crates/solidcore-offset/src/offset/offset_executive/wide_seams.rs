@@ -28,6 +28,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use super::p2::OffsetNotifications;
 use crate::curve::curve::Curve;
 use crate::error::{EntityRef, Result};
+use crate::geom::context::Context;
 use crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
@@ -98,21 +99,28 @@ pub(super) fn mate_wide_seams(
         let margin = REACH * tolerance;
         kernel.check_cancelled("offset::offset_executive::wide_seams")?;
         // the rollback restores the B-rep only: the notification stores are kept beside it and
-        // put back with it, so a seam left as it was leaves no record of the edit (#34749 review)
+        // put back with it, and the attempt's observer calls wait for its outcome, so a seam
+        // left as it was leaves no record of the edit and reaches no observer (#34749 review)
         let stores = (
             notifications.records.clone(),
             notifications.attributes.clone(),
         );
-        let mated = b.with_rollback(
-            |b| {
-                mate_seam(
-                    kernel,
-                    b,
-                    e,
-                    (limit, margin),
-                    &extended,
-                    exact_offset,
-                    notifications,
+        let mated = Context::with_notifications_kept_if(
+            kernel,
+            |kernel| {
+                b.with_rollback(
+                    |b| {
+                        mate_seam(
+                            kernel,
+                            b,
+                            e,
+                            (limit, margin),
+                            &extended,
+                            exact_offset,
+                            notifications,
+                        )
+                    },
+                    |kept| matches!(kept, Ok(Some(_))),
                 )
             },
             |kept| matches!(kept, Ok(Some(_))),
@@ -148,8 +156,14 @@ pub(super) fn mate_wide_seams(
             notifications.records.clone(),
             notifications.attributes.clone(),
         );
-        let moved = b.with_rollback(
-            |b| recentre_vertex(kernel, b, v, limit, notifications),
+        let moved = Context::with_notifications_kept_if(
+            kernel,
+            |kernel| {
+                b.with_rollback(
+                    |b| recentre_vertex(kernel, b, v, limit, notifications),
+                    |kept| matches!(kept, Ok(true)),
+                )
+            },
             |kept| matches!(kept, Ok(true)),
         );
         if !matches!(moved, Ok(true)) {
