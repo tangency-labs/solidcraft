@@ -26,6 +26,8 @@
   "prefs.browser_eye_left_note": "Browser rows show their show/hide eye next to the fold arrow, as before, instead of in a column at the right end of the rows.",
   "prefs.browser_rows_start_closed": "Browser rows start closed",
   "prefs.browser_rows_start_closed_note": "Placements and folders in the Browser start closed, so a design with many components shows its top-level rows. Each opens with its arrow, Expand All, Find in Browser or a pick in the 3D view, which opens just the rows down to what it picked. When off, folders start open and placements start as Components start open says.",
+  "prefs.browser_select_unfolds": "A pick in the view unfolds the Browser",
+  "prefs.browser_select_unfolds_note": "Clicking a body or component in the 3D view opens the Browser rows down to what it picked, as Find in Browser does. When off, a pick only highlights it and scrolls to the deepest row already open, and the tree stays as it is; Find in Browser still unfolds.",
   "prefs.built_in": "Built in",
   "prefs.button_left": "Left drag",
   "prefs.button_middle": "Middle drag",
