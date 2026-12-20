@@ -1293,7 +1293,8 @@ fn reuse_open(app: &mut SolveApp, request: &Request) -> Option<Result<(), String
             };
             let s = crate::documents::session_at(app, &design).unwrap_or(&app.session);
             let path = s.path.as_deref().unwrap_or(&request.path);
-            let mut reply = match crate::documents::reused_open_reply(s, path) {
+            let asked = request.options.get("read_only").and_then(Value::as_bool) == Some(true);
+            let mut reply = match crate::documents::reused_open_reply(s, path, asked) {
                 Ok(reply) => reply,
                 Err(e) => {
                     request.answer(Err(e.clone()));
@@ -4512,6 +4513,46 @@ M30
         crate::documents::switch(&mut h.app, 0);
         assert!(h.app.session.is_dirty() && !h.app.session.read_only, "dirty tab keeps its unsaved edits and writable state");
         assert_eq!(h.app.session.doc.features.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A clean tab whose file became read-only on disk after it opened turns read-only when the
+    /// design is opened again, and the reply says the disk is why; asked for read-only, it doesn't
+    /// (#35308).
+    #[test]
+    fn doc_open_of_a_tab_whose_file_became_read_only_reuses_it_read_only() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-read-only-on-disk-reuse-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("checked-in.sc").to_string_lossy().into_owned();
+        let mut part = solidcraft_engine_app::session();
+        part.execute("solid.box", &json!({"length": 3, "width": 4, "height": 5})).unwrap();
+        part.execute("file.save_as", &json!({"path": file})).unwrap();
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions.clone()).unwrap();
+
+        for (asked, on_disk) in [(json!(null), json!(true)), (json!(true), json!(null))] {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            app.session.path = Some(file.clone());
+            crate::documents::new_tab(&mut app);
+            let (req, rx) = crate::control::ControlRequest::new(
+                "engine.execute",
+                json!({"command": "doc.open", "params": {"path": file, "new_tab": false, "read_only": asked}}),
+            );
+            assert!(control(&mut app, req).is_none());
+            tick(&mut app, &egui::Context::default());
+            let reply = rx.try_recv().unwrap();
+            assert_eq!(reply["result"]["already_open"], true, "{reply}");
+            assert_eq!(reply["result"]["read_only"], true, "{reply}");
+            assert_eq!(reply["result"].get("read_only_on_disk").cloned().unwrap_or(Value::Null), on_disk, "{reply}");
+            assert_eq!((app.docs.count(), app.docs.active), (2, 0));
+            assert!(app.session.read_only);
+        }
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&file, permissions).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 

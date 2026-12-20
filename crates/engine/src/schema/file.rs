@@ -1677,6 +1677,10 @@ pub struct ReusedDesign {
     /// True when the tab is read-only. Left out otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// True when the tab is read-only because its file is read-only on disk, not because the open
+    /// asked for it. Left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only_on_disk: bool,
 }
 
 /// What `doc.open` returns when it loads a design from its file.
