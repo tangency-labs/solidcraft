@@ -8896,12 +8896,6 @@ fn step_ends_on_original(
     let Some(places) = native_places(&snapshot, mapped.as_ref(), asked.edges)? else {
         return Ok(None);
     };
-    // what the result must be, as the input says: the blend's own contract and judge
-    let expect = with_body("blend_step_ends", &snapshot, |k, b| {
-        Ok(Ok::<_, Error>(
-            blend_expect(k, b, options.contract)?.judged_by(options.judge),
-        ))
-    })??;
     let plan = measure_body("blend_step_ends", &snapshot, |k, b| {
         let picked: Option<Vec<EdgeId>> = places
             .iter()
@@ -8925,6 +8919,12 @@ fn step_ends_on_original(
     let Some(plan) = plan else {
         return Ok(None);
     };
+    // what the result must be, as the input says: the blend's own contract and judge
+    let expect = with_body("blend_step_ends", &snapshot, |k, b| {
+        Ok(Ok::<_, Error>(
+            blend_expect(k, b, options.contract)?.judged_by(options.judge),
+        ))
+    })??;
     let mut out = None;
     let mut dropped = vec![false; asked.edges.len()];
     for group in plan.groups {
@@ -8975,7 +8975,9 @@ fn step_ends_on_original(
     let out = out.ok_or(Error::Empty)?;
     // the combined solid meets the blend's contract as a single End's does, before its faces
     // are read and before anything is installed
-    with_body("blend_step_ends", &out, |k, b| done(k, b, expect, options.contract))??;
+    with_body("blend_step_ends", &out, |k, b| {
+        done(k, b, expect, options.contract)
+    })??;
     let made = take_step_end_faces(&out)?;
     if !body.take_from_unchanged(&out, seen) {
         return Err(Error::ChangedMeanwhile);

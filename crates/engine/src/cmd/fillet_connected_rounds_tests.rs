@@ -244,6 +244,26 @@ fn two_rounds_side_by_side_at_a_pocket_floor_corner_build_a_closed_step() {
         let listed = run(&mut s, "model.faces", json!({"body": "Plate"}));
         let faces = listed["faces"].as_array().unwrap();
         assert_eq!(faces.iter().filter(|f| f["surface_type"] == "cylinder").count(), 2);
+        // Centres are intersections of the inward support offsets by r.
+        // Below: y = 150-r; above: x = 300-r. The shared sloping
+        // support is y = 0.075*x + 127.5, offset by r*sqrt(1+0.075²).
+        let slope = 15.0_f64 / 200.0;
+        let offset = 1.5 * (1.0 + slope * slope).sqrt();
+        let mut centres: Vec<_> = faces
+            .iter()
+            .filter(|f| f["surface_type"] == "cylinder")
+            .map(|f| {
+                let origin = &f["cylinder"]["origin"];
+                [origin[0].as_f64().unwrap(), origin[1].as_f64().unwrap()]
+            })
+            .collect();
+        centres.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        let expected_centres = [[298.5, slope * 298.5 + 127.5 - offset], [(148.5 - 127.5 + offset) / slope, 148.5]];
+        for (actual, expected) in centres.iter().zip(expected_centres) {
+            for i in 0..2 {
+                assert!((actual[i] - expected[i]).abs() < 1e-8, "{actual:?} vs {expected:?}");
+            }
+        }
         for face in faces {
             match face["surface_type"].as_str().unwrap() {
                 "plane" => {}
