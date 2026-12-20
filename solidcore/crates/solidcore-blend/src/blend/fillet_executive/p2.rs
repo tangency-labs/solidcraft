@@ -1783,14 +1783,12 @@ impl<O: ClassObject + SolutionObject + Ord> TemporaryRadiusChange<O> {
             // A closed edge has a seam, not a free end. Flattening the law here
             // gives the seam rail a different section from the varying round.
             return Ok(());
-        } else {
-            // non-closed edge
-            if edge_v1 == side_v1 || edge_v1 == side_v2 {
-                at_start = 1;
-            }
-            if edge_v2 == side_v1 || edge_v2 == side_v2 {
-                at_start = 0;
-            }
+        }
+        if edge_v1 == side_v1 || edge_v1 == side_v2 {
+            at_start = 1;
+        }
+        if edge_v2 == side_v1 || edge_v2 == side_v2 {
+            at_start = 0;
         }
 
         if at_start == crate::topology::brep_data::UNSURE {
@@ -2026,13 +2024,12 @@ impl DirectTemporaryRadiusChange {
         if edge_v1 == edge_v2 {
             // The shared vertex is a seam, not an end to extend at constant radius.
             return Ok(());
-        } else {
-            if edge_v1 == side_v1 || edge_v1 == side_v2 {
-                at_start = 1;
-            }
-            if edge_v2 == side_v1 || edge_v2 == side_v2 {
-                at_start = 0;
-            }
+        }
+        if edge_v1 == side_v1 || edge_v1 == side_v2 {
+            at_start = 1;
+        }
+        if edge_v2 == side_v1 || edge_v2 == side_v2 {
+            at_start = 0;
         }
 
         if at_start == crate::topology::brep_data::UNSURE {
