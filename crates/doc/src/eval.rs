@@ -4571,6 +4571,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // component where it is modelled rather than where it is shown, rebuild once.
         "stitch-shown-frame".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SheetConvert { .. } | FeatureKind::SheetSurfaceConvert { .. } | FeatureKind::SheetRecognize { .. }) {
+        // Saved converted sheets predating panels keyed by the names of the faces they were, not
+        // the faces' places in the body (#7990), rebuild once with the features after them.
+        "sheet-converted-keys-by-name".hash(&mut h);
+    }
     if matches!(
         f.kind,
         FeatureKind::SheetConvert { .. }
@@ -9410,7 +9415,7 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
     };
     // A cable's body reads its route (anchors, lengths, diameter), which lives beside the
     // timeline, and every anchor's placement.
-    if let FeatureKind::CableBody { route } = &f.kind {
+    if let FeatureKind::CableBody { route, .. } = &f.kind {
         "cable route".hash(&mut h);
         match doc.cable_routes.iter().find(|r| r.id == *route) {
             Some(r) => {
@@ -25344,8 +25349,10 @@ fn pattern_bodies(
             copy_sheet(st, &p.mb.name, &name, &local);
             let mut mb = ModelBody::traced_new(name, copy, f.id);
             // A copy is its source moved: it is drawn from the source's triangles and display plans,
-            // moved, rather than meshed and planned again for every copy.
+            // moved, rather than meshed and planned again for every copy. Its measure is the
+            // source's one measure moved (the copy's own exact box).
             mb.mesh_placement = placed_mesh::PlacedMesh::new(&p.mb, &local).map(Arc::new);
+            mb.measure_placement = placed_mesh::PlacedMeasure::new(&p.mb, &mb.body, &local).map(Arc::new);
             if let Some(c) = p.component.filter(|c| *c != f.component) {
                 // Kept in that component as a moved body is (and through later features).
                 mb.component = c;
@@ -31429,6 +31436,8 @@ pub use more::{align_motion, edge_flange_cut_salt};
 mod ancestry;
 #[path = "eval_cell_grid.rs"]
 pub mod cell_grid;
+#[path = "eval_edit_face.rs"]
+mod edit_face;
 #[path = "eval_form_offset.rs"]
 mod form_offset;
 #[path = "eval_frame.rs"]
@@ -34086,6 +34095,7 @@ fn eval_feature_kind(
         | FeatureKind::SurfaceBlend { .. }
         | FeatureKind::SurfaceBoundary { .. }
         | FeatureKind::SurfaceNetwork { .. }
+        | FeatureKind::SurfaceTspline { .. }
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
         | FeatureKind::SurfaceMorph { .. }
@@ -34094,13 +34104,16 @@ fn eval_feature_kind(
         | FeatureKind::SurfaceRuled { .. }
         | FeatureKind::SurfaceUntrim { .. } => surface::eval(doc, vals, f, st, warning),
         FeatureKind::SurfaceRebuild { .. } => net_edit::eval(vals, f, st, warning),
+        FeatureKind::EditFace { .. } => edit_face::eval(f, st, warning),
         FeatureKind::Emboss { .. }
         | FeatureKind::Rib { .. }
         | FeatureKind::ReplaceFace { .. }
         | FeatureKind::Align { .. }
         | FeatureKind::Remove { .. } => more::eval(doc, vals, f, st, warning),
         FeatureKind::Sketch { plane, sketch } => eval_sketch(doc, vals, f, plane, sketch, st, warning, crate::project::LostNames::Fail),
-        FeatureKind::CableBody { route } => apply_traced(doc, st, f, vec![cable_body::tool(doc, f, *route)?], Operation::NewBody, &[]),
+        FeatureKind::CableBody { route, corner_radius } => {
+            apply_traced(doc, st, f, vec![cable_body::tool(doc, f, *route, *corner_radius, warning)?], Operation::NewBody, &[])
+        }
         FeatureKind::Extrude { operation, targets, target_features, .. }
         | FeatureKind::Pipe { operation, targets, target_features, .. }
         | FeatureKind::Revolve { operation, targets, target_features, .. }

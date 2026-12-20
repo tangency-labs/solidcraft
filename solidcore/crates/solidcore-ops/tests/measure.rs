@@ -79,6 +79,65 @@ fn a_notched_rim_chamfered_body_measures_the_same_moved_far_from_the_origin() {
     }
 }
 
+/// #33013: a ring 30000 across cut out of a cone base, 0.001 and 0.00002 wide, has the same
+/// volume and centroid turned off its axis as on it. Measured along z, a turned ring's face
+/// volumes are its extent times its area and cancel to its volume: 5% of it was lost, and a
+/// thinner ring could not be measured (a negative volume).
+#[test]
+fn a_thin_ring_measures_the_same_turned_off_its_axis() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_cone, BooleanOp};
+    all_fixes();
+    let turns: [[[f64; 3]; 3]; 3] = [
+        [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+        [[1.0, 0.0, 0.0], [0.0, 0.6, -0.8], [0.0, 0.8, 0.6]],
+        [
+            [0.6, -0.224, 0.768],
+            [0.8, 0.168, -0.576],
+            [0.0, 0.96, 0.28],
+        ],
+    ];
+    for d in [0.001, 0.00002] {
+        // pi times the integral of (30000 - 3z/4)^2 - r^2 for z up to 4d/3, r = 30000 - d: with
+        // s = d - 3z/4 the integrand is s (2r + s), whose integral is 4 r d^2 / 3 + 4 d^3 / 9
+        let r = 30000.0 - d;
+        let exact = PI * (4.0 * r * d * d / 3.0 + 4.0 * d * d * d / 9.0);
+        let mut on_axis = None;
+        for rows in turns {
+            let cone = make_cone([0.0, 0.0, 0.0], 30000.0, 0.0, 40000.0).unwrap();
+            let cut = make_cylinder([0.0, 0.0, -10000.0], r, 60000.0).unwrap();
+            let ring = boolean(cone, cut, BooleanOp::Subtract).unwrap().unwrap();
+            let [a, b, c] = rows;
+            ring.transform(&[
+                [a[0], a[1], a[2], 0.0],
+                [b[0], b[1], b[2], 0.0],
+                [c[0], c[1], c[2], 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+            let m = ring
+                .mass_properties(1e-8)
+                .unwrap_or_else(|e| panic!("d {d} turned {rows:?}: {e:?}"));
+            // (relative to the volume itself: `near` floors its scale at 1, which for the
+            // smaller ring, 5e-5, would let a percent through)
+            assert!(
+                (m.volume - exact).abs() <= 1e-6 * exact,
+                "d {d} turned {rows:?}: volume {} where it is {exact}",
+                m.volume
+            );
+            // the centroid's height along the axis, z's image `c` (across the ring its place
+            // is the small difference of points 30000 apart, as far off on the axis)
+            let height = m.centroid[0] * c[0] + m.centroid[1] * c[1] + m.centroid[2] * c[2];
+            let &mut on = on_axis.get_or_insert(height);
+            assert!(
+                (height - on).abs() <= 1e-3 * on,
+                "d {d} turned {rows:?}: centroid {:?}, {height} up the axis where it is {on}",
+                m.centroid
+            );
+        }
+    }
+}
+
 #[test]
 fn a_box_mass_properties_are_its_closed_form() {
     all_fixes();
