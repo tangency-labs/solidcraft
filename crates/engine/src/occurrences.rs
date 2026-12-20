@@ -652,6 +652,7 @@ impl Session {
             }
         };
         self.visibility.hidden_bodies.retain_mut(remap);
+        self.visibility.locked_bodies.retain_mut(remap);
         if let Some(before) = self.visibility.before_isolate.as_mut() {
             before.hidden_bodies.retain_mut(remap);
             let mut shown: Vec<String> = std::mem::take(&mut before.shown_bodies).into_iter().collect();
@@ -673,11 +674,6 @@ impl Session {
             };
             if let Some(new) = names.get(name.as_str()) {
                 name.clone_from(new);
-            }
-        }
-        for b in &mut self.visibility.locked_bodies {
-            if let Some(new) = names.get(b.as_str()) {
-                b.clone_from(new);
             }
         }
         for k in &mut self.control_nets {
