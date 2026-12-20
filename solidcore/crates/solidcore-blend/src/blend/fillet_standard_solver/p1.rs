@@ -74,7 +74,8 @@
 //!   each circle of fewer arcs again with the most (`ArcCounts`), as the approximated
 //!   arcs' second pass does with knots; and each point section takes the nearest
 //!   circle's arcs, with the limiting weights at a constant-radius tip
-//!   (`collapse_point_sections`).
+//!   (`collapse_point_sections`). When the rail moved an end pole of a minor
+//!   arc, a double knot splits that adjusted quadratic without redrawing it.
 //! - **Mirrored sections mirrored once.** (WR-21288, not upstream) With mirrored
 //!   approximated arcs of equal radii, the second pass keeps a section that already has
 //!   the most knots as the first pass mirrored it; upstream mirrors it a second time,
@@ -3225,7 +3226,7 @@ impl ArcCounts {
         }
     }
 
-    /// The arcs of a section that is a rational quadratic circle (degree 2, one arc
+    /// The arcs of a rational quadratic section, including an edited end (one arc
     /// per span), `None` for another section (a point, an interpolating cubic).
     fn arcs_of(section: &BSplineCurve) -> Result<Option<usize>> {
         if section.degree()? != 2 {
@@ -3383,6 +3384,134 @@ fn section_sweep(r: Vec3, s: Vec3) -> Result<Option<f64>> {
     Ok(Some(r.unitize()?.angle_between(s.unitize()?)?))
 }
 
+/// Use the same frame and oriented sweep for a proposed end section
+/// and for the arc that is actually passed to the skin.
+fn section_placement(
+    cent: Point3,
+    v1: Vec3,
+    v2: Vec3,
+    complement: bool,
+) -> Result<(Axis2Placement, f64, Vec3)> {
+    const OP: &str = OP_CIRC;
+    // get the CCW angle from sV1 to sV2
+    let v1 = v1.unitize()?;
+    let v2 = v2.unitize()?;
+    let mut z_vec = v1.cross(v2).unitize()?;
+    let angle = z_vec.ccw_angle_between(v1, v2)?;
+
+    // quit for zero and 180 angles
+    if angle.abs() < EFF_ZERO_SQRT || angle.abs() > PI - EFF_ZERO_SQRT {
+        // Tangent or Degenerate Angle for cross-section curve
+        let failure = if angle.abs() < EFF_ZERO_SQRT {
+            SolverFailure::SweepAngleTooSmall { angle }
+        } else {
+            SolverFailure::SweepAngleNearHalfTurn { angle }
+        };
+        return Err(SolidError::blend_solver(OP, failure));
+    }
+
+    // negate normal for neg angles and recompute CCW angle
+    if angle < 0.0 {
+        z_vec = -z_vec;
+    }
+    let mut angle = z_vec.ccw_angle_between(v1, v2)?;
+    if angle < EFF_ZERO {
+        // Can't happen ??
+        return Err(SolidError::blend_solver(
+            OP,
+            SolverFailure::SweepAngleTooSmall { angle },
+        ));
+    }
+
+    // make unitNormal coordinate system
+    let mut y_vec = z_vec.cross(v1);
+    let x_vec = y_vec.cross(z_vec);
+
+    // when asked - make complementary circle
+    if complement {
+        y_vec = -y_vec;
+        angle = 2.0 * PI - angle;
+    }
+
+    // make coordinate system object
+    let x_vec = x_vec.unitize()?;
+    let y_vec = y_vec.unitize()?;
+    let mut placement = Axis2Placement::default();
+    placement.set_canonical(cent, x_vec, y_vec)?;
+
+    Ok((placement, angle, z_vec))
+}
+
+/// Moving an end pole invalidates the circle's sagitta. Split each
+/// rational quadratic in half in homogeneous coordinates. The new
+/// middle control is between the two adjacent half controls, so
+/// enclosing those and the ends in the convex chord tube suffices.
+fn edited_arc_fits_chord(arc: &BSplineCurve, a: Point3, b: Point3, tol: f64) -> Result<bool> {
+    use crate::blend::fillet_section::interval::{box3, Ivl};
+    let origin = box3::boxed([a.x, a.y, a.z]);
+    let chord = box3::subtract(box3::boxed([b.x, b.y, b.z]), origin);
+    let len2 = box3::norm_squared(chord);
+    if len2.lo <= 0. || !len2.is_finite() {
+        return Ok(false);
+    }
+    let inside = |v| {
+        // Any parameter in [0,1] gives a witness. Enclose its distance
+        // using the stored homogeneous pole and the actual endpoints.
+        let t = (box3::dot(v, chord) / len2).mid().clamp(0., 1.);
+        let distance = box3::norm(box3::subtract(v, box3::scale(chord, Ivl::from(t))));
+        distance.is_finite() && distance.hi <= tol
+    };
+    let curve = arc.nurb_ref()?;
+    let invalid = || {
+        defect(
+            OP_CIRC,
+            "the circle builder returns positive quadratic spans with unit end weights",
+        )
+    };
+    let poles = curve.cpts();
+    if curve.degree() != 2 || poles.len() < 3 || poles.len() % 2 == 0 {
+        return Err(invalid());
+    }
+    for span in poles.windows(3).step_by(2) {
+        let [left, middle, right] = span else {
+            return Err(invalid());
+        };
+        if !(middle.w > 0. && middle.w.is_finite()) {
+            return Err(invalid());
+        }
+        let mid = box3::boxed([middle.x, middle.y, middle.z]);
+        let weight = Ivl::from(middle.w);
+        let rel = box3::subtract(mid, box3::scale(origin, weight));
+        for end in [left, right] {
+            if end.w.to_bits() != 1_f64.to_bits() {
+                return Err(invalid());
+            }
+            let v = box3::subtract(box3::boxed([end.x, end.y, end.z]), origin);
+            let half = box3::add(v, rel).map(|x| x / (Ivl::from(1.) + weight));
+            if !inside(v) || !inside(half) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+fn moved_arc_fits_chord(a: Point3, b: Point3, center: Point3, tol: f64) -> Result<bool> {
+    let (r, s) = (a - center, b - center);
+    let (placement, angle, _) = section_placement(center, r, s, false)?;
+    let mut arc = BSplineCurve::create_circle_segment(
+        3,
+        &placement,
+        r.length(),
+        0.,
+        angle * 180. / PI,
+        NurbCircleParam::Quadratic,
+    )?;
+    arc.edit_end_point(a, true, None)?;
+    arc.edit_end_point(b, false, None)?;
+    edited_arc_fits_chord(&arc, a, b, tol)
+}
+
 /// A section whose radii differ can be a cubic interpolant. The
 /// circular sagitta does not bound it. Use the same endpoint directions
 /// and fairing as the generator, then bound the two half Bezier hulls
@@ -3491,8 +3620,10 @@ fn refine_point_span(
             let local = radius.min(r.length()).min(s.length());
             angular = local * tangent;
             if usable_section(r, s)? {
-                if retains_arc((r.length() - s.length()).abs(), tol) {
-                    held_arc = width <= positional(local);
+                let gap = (r.length() - s.length()).abs();
+                if retains_arc(gap, tol) {
+                    held_arc = width <= positional(local)
+                        && (gap <= ANALYTIC_TOL || moved_arc_fits_chord(a, b, center, tol)?);
                     if held_arc && width <= angular {
                         return Ok(());
                     }
@@ -3529,7 +3660,9 @@ fn refine_point_span(
         // A point midpoint does not rule out an angular arc farther
         // out. Only fall back there if every chord meeting the angular
         // bound would itself be classified as a point.
-        if held_arc && (unusable || (point && angular < tol)) {
+        // Even a positionally acceptable arc cannot span a radial
+        // gap with no section plane. Keep it only for an opening.
+        if held_arc && (wider || (point && angular < tol)) {
             return Ok(());
         }
         if exhausted || (unusable && !wider) {
@@ -3635,15 +3768,32 @@ fn insert_end_span_knots(
     // fork 66b02de passes this on (SER)
     let knts = rail1.knots(None)?.0;
     let n = knts.len();
-    let start_knot_mid = (knot(&knts, 0, op)? + knot(&knts, 1, op)?) / 2.0;
-    let end_knot_mid = (knot(&knts, sub(n, 2, op)?, op)? + knot(&knts, sub(n, 1, op)?, op)?) / 2.0;
-    // The knot needed for the end derivative can itself make a new
-    // short pair. Keep both inputs if either insertion fails.
+    let spans = [
+        [knot(&knts, 0, op)?, knot(&knts, 1, op)?],
+        [
+            knot(&knts, sub(n, 2, op)?, op)?,
+            knot(&knts, sub(n, 1, op)?, op)?,
+        ],
+    ];
+    // Insertion already repairs the knot vector. A lost midpoint can
+    // leave a vector that looks stable but has an extra end knot.
+    let mids = spans.map(|[lo, hi]| f64::midpoint(lo, hi));
     let mut next = [rail1.clone_exact(), rail2.clone_exact()];
     for rail in &mut next {
-        rail.insert_one_knot(start_knot_mid, 1)?;
-        rail.insert_one_knot(end_knot_mid, 1)?;
-        if let Some(knots) = knots_fixup_would_move(rail.nurb_ref()?.knots(), EFF_ZERO_PARAM) {
+        for mid in mids {
+            rail.insert_one_knot(mid, 1)?;
+        }
+        let held = rail.nurb_ref()?.knots();
+        for (i, ([lo, hi], mid)) in spans.into_iter().zip(mids).enumerate() {
+            if !(lo < mid && mid < hi && held.contains(&mid)) {
+                let knots = if i == 0 { [lo, mid] } else { [mid, hi] };
+                return Err(SolidError::blend_trace(
+                    op,
+                    TraceFailure::KnotUnionTooClose { knots },
+                ));
+            }
+        }
+        if let Some(knots) = knots_fixup_would_move(held, EFF_ZERO_PARAM) {
             return Err(SolidError::blend_trace(
                 op,
                 TraceFailure::KnotUnionTooClose { knots },
@@ -4449,52 +4599,7 @@ impl CircularCrossSectionFsg {
                 continue;
             }
 
-            // get the CCW angle from sV1 to sV2
-            let v1 = v1.unitize()?;
-            let v2 = v2.unitize()?;
-            let mut z_vec = v1.cross(v2).unitize()?;
-            let angle = z_vec.ccw_angle_between(v1, v2)?;
-
-            // quit for zero and 180 angles
-            if angle.abs() < EFF_ZERO_SQRT || angle.abs() > PI - EFF_ZERO_SQRT {
-                // Tangent or Degenerate Angle for cross-section curve
-                let failure = if angle.abs() < EFF_ZERO_SQRT {
-                    SolverFailure::SweepAngleTooSmall { angle }
-                } else {
-                    SolverFailure::SweepAngleNearHalfTurn { angle }
-                };
-                return Err(SolidError::blend_solver(OP, failure));
-            }
-
-            // negate normal for neg angles and recompute CCW angle
-            if angle < 0.0 {
-                z_vec = -z_vec;
-            }
-            let mut angle = z_vec.ccw_angle_between(v1, v2)?;
-            if angle < EFF_ZERO {
-                // Can't happen ??
-                return Err(SolidError::blend_solver(
-                    OP,
-                    SolverFailure::SweepAngleTooSmall { angle },
-                ));
-            }
-
-            // make unitNormal coordinate system
-            let mut y_vec = z_vec.cross(v1);
-            let x_vec = y_vec.cross(z_vec);
-
-            // when asked - make complementary circle
-            if self.complement {
-                y_vec = -y_vec;
-                angle = 2.0 * PI - angle;
-            }
-
-            // make coordinate system object
-            let x_vec = x_vec.unitize()?;
-            let y_vec = y_vec.unitize()?;
-            let mut placement = Axis2Placement::default();
-            placement.set_canonical(cent, x_vec, y_vec)?;
-
+            let (placement, angle, z_vec) = section_placement(cent, v1, v2, self.complement)?;
             let mut arc: Option<BSplineCurve> = None;
             // when approximating arcs
             if self.approximate_arcs {
@@ -4563,14 +4668,20 @@ impl CircularCrossSectionFsg {
                     NurbCircleParam::Quadratic,
                 )?);
             } else {
-                // 2nd pass of exact circles (WR-711): a circle of fewer arcs than the
-                // most is built again as that many equal arcs, tweaked and mirrored as
-                // on the 1st pass
+                // Second pass of exact circles (WR-711). Keep the
+                // sections compatible with the largest arc count.
                 let slot = section_mut(cross_sections, knot_index, OP)?;
-                let Some(current) = slot.as_ref() else {
+                let Some(current) = slot.as_mut() else {
                     continue;
                 };
                 if ArcCounts::arcs_of(current)?.is_none_or(|n| n >= arcs.most) {
+                    continue;
+                }
+                // A minor section needs at most two arcs. Once an
+                // endpoint moves, split the existing quadratic. This
+                // preserves its shape and tangents, including a mirror.
+                if !self.complement && arcs.most == 2 && (radius1 - radius2).abs() > ANALYTIC_TOL {
+                    current.insert_one_knot(current.natural_interval().evaluate(0.5), 2)?;
                     continue;
                 }
                 let mut a = BSplineCurve::create_circle_segment_min_arcs(
@@ -4767,6 +4878,177 @@ mod tests {
         )
         .unwrap();
         assert_eq!(knots, [0., 1.]);
+    }
+
+    /// The ideal circle at the wider station fits. Moving its last pole
+    /// onto the rail can put the middle of the arc outside the same tube.
+    #[test]
+    fn a_point_end_checks_the_adjusted_arc_against_the_chord() {
+        use crate::math::det;
+        let angle = 0.0088;
+        for (r, first) in [(1., 1.), (0.99997, 0.5)] {
+            let mut a = line(p(0., 0., 0.), p(1., 0., 0.));
+            let mut b = line(
+                p(0., 0., 0.),
+                p(1., r * det::sin(angle), 1. - r * det::cos(angle)),
+            );
+            let mut knots = a.knots(None).unwrap().0;
+            refine_test_span(
+                &Kernel::default(),
+                &mut a,
+                &mut b,
+                &mut knots,
+                true,
+                1.,
+                1e-5,
+            )
+            .unwrap();
+            assert_eq!(knots[1], first);
+        }
+    }
+
+    /// Rebuilding the edited arc as two circular pieces would put
+    /// its join outside the chord tube. A knot preserves the shape.
+    #[test]
+    fn compatible_arc_counts_keep_the_adjusted_section() {
+        use crate::math::det;
+        let r = 0.99998;
+        for (angle, mirror) in [(0.004, false), (0.004, true), (PI / 2., false)] {
+            let x = p(1., 0., 0.);
+            let y = p(1., r * det::sin(angle), 1. - r * det::cos(angle));
+            let a = opening(0.5, 0.);
+            let b = bent(0.5, [p(0., 0., 0.), y, p(2., 0.8, 1.6)]);
+            let centre = Curve::from(bent(0.5, [p(0., 0., 1.), p(1., 0., 1.), p(2., 0., 1.)]));
+            let k = Kernel::default();
+
+            let fsg = CircularCrossSectionFsg {
+                approximate_arcs: false,
+                mirror,
+                ..Default::default()
+            };
+            let (mut sections, mut params) = (Vec::new(), Vec::new());
+            let (mut most, mut fewest) = (0, usize::MAX);
+            let mut arcs = ArcCounts::new(true);
+            let mut first: Option<BSplineCurve> = None;
+            for pass in 0..2 {
+                fsg.cross_section_at(
+                    &k,
+                    pass,
+                    1,
+                    &[0.5, 1.],
+                    &centre,
+                    &a,
+                    &b,
+                    1e-5,
+                    false,
+                    &mut sections,
+                    &mut params,
+                    &mut most,
+                    &mut fewest,
+                    &mut arcs,
+                )
+                .unwrap();
+                let arc = sections[0].as_ref().unwrap();
+                assert_eq!(ArcCounts::arcs_of(arc).unwrap(), Some(1 + pass));
+                let Some(before) = first.as_ref() else {
+                    first = Some(arc.clone_exact());
+                    continue;
+                };
+                assert_eq!(
+                    arc.nurb_ref().unwrap().knots(),
+                    sections[1].as_ref().unwrap().nurb_ref().unwrap().knots()
+                );
+                for share in [0., 0.25, 0.5, 0.75, 1.] {
+                    let t = arc.natural_interval().evaluate(share);
+                    let m = arc.evaluate_point(t).unwrap();
+                    assert!(m.distance(before.evaluate_point(t).unwrap()) < 1e-12);
+                    assert!(
+                        tangent_at(arc, t, OP_CIRC)
+                            .unwrap()
+                            .distance(tangent_at(before, t, OP_CIRC).unwrap())
+                            < 1e-12
+                    );
+                    if angle < PI / 2. {
+                        let off = (m - x).cross((y - x).unitize().unwrap()).length();
+                        assert!(off < 1e-5, "distance {off}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The held arc meets the position limit alone. The midpoint of
+    /// its span has a radial gap and the rails switch sides there.
+    #[test]
+    fn a_held_arc_cannot_cover_a_radial_crossing() {
+        let mut a = line(p(0., 0., 0.), p(1., 0., 0.));
+        let pw = vec![
+            CPoint::new(0., 0., 0., NOW),
+            CPoint::new(0.5, -0.0004, 0.00048, NOW),
+            CPoint::new(1., 0.0056, 0.00096, NOW),
+        ];
+        let mut b = BSplineCurve::from_nurb(
+            NurbCurve::new(pw, 2, vec![0., 0., 0., 1., 1., 1.]).unwrap(),
+            3,
+            false,
+        );
+        for rail in [&mut a, &mut b] {
+            rail.insert_one_knot(0.25, 1).unwrap();
+        }
+        let mut knots = a.knots(None).unwrap().0;
+        let e = refine_test_span(
+            &Kernel::default(),
+            &mut a,
+            &mut b,
+            &mut knots,
+            true,
+            0.01,
+            1e-4,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            e.blend_failure(),
+            Some(crate::error::blend::BlendFailure::NotCertified { .. })
+        ));
+        assert_eq!(knots, [0., 0.25, 1.]);
+    }
+
+    /// A valid end span can be too short to hold its midpoint after
+    /// the knot repair scaled by the full rail parameter range.
+    #[test]
+    fn the_end_derivative_needs_a_retained_midpoint() {
+        for (first, kept) in [(0.0004, true), (0.00015, false)] {
+            let pw = vec![
+                CPoint::new(0., 0., 0., NOW),
+                CPoint::new(0.5, 1., 0., NOW),
+                CPoint::new(1., 0., 0., NOW),
+            ];
+            let mut a = BSplineCurve::from_nurb(
+                NurbCurve::new(pw, 1, vec![0., 0., first, 1e8, 1e8]).unwrap(),
+                3,
+                false,
+            );
+            let mut b = a.clone_exact();
+            let original = a.nurb_ref().unwrap().clone();
+            let result = insert_end_span_knots(&mut a, &mut b, OP_CIRC);
+            if kept {
+                result.unwrap();
+                assert!(a.knots(None).unwrap().0.contains(&(first / 2.)));
+            } else {
+                let err = result.unwrap_err();
+                assert_eq!(
+                    err,
+                    SolidError::blend_trace(
+                        OP_CIRC,
+                        TraceFailure::KnotUnionTooClose {
+                            knots: [0., first / 2.]
+                        }
+                    )
+                );
+                assert_eq!(a.nurb_ref().unwrap(), &original);
+                assert_eq!(b.nurb_ref().unwrap(), &original);
+            }
+        }
     }
 
     #[test]
