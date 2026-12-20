@@ -94,10 +94,14 @@ same crate:
   fixtures: `#[cfg(test)] mod kernel_tests;` in `crates/solidcore-blend/src/lib.rs` (a lower
   crate cannot dev-depend on a higher layer).
 - In `crates/solidcore-kernel/src/`, `cargo xtask layers` (`crates/xtask/src/layers/scan.rs`)
-  skips inline `#[cfg(test)] mod ... { ... }` blocks, out-of-line `#[cfg(test)] mod <name>;` /
-  `#[cfg(all(test, ...))] mod <name>;` declarations matching `<name>.rs`, and any file whose
-  module name is `tests`, ends with `_tests`, or starts with `test_`. Naming split unit-test
-  files `tests.rs` or `<name>_tests.rs` guarantees the scanner excludes them even with `#[path]`.
+  skips out-of-line `#[cfg(test)] mod <name>;` / `#[cfg(all(test, ...))] mod <name>;` declarations
+  whose file matches `<name>.rs`, and any file whose module name is `tests`, ends with `_tests`, or
+  starts with `test_`. Naming split unit-test files `tests.rs` or `<name>_tests.rs` guarantees the
+  scanner excludes them even with `#[path]`.
+- An inline `#[cfg(test)]` block ends the scan of its file: `cargo xtask layers` ignores every
+  reference after the first `{`-delimited `#[cfg(test)]` (or `#[cfg(all(test, ...))]`) block, not
+  only the references inside it. Put inline test modules last in a file so production code is never
+  skipped.
 
 **Integration test modules vs. Cargo `[[test]]` targets in `tests/`.** Distinguish a new test
 source file from a new Cargo test target:
@@ -110,8 +114,8 @@ source file from a new Cargo test target:
 - For a small regression test, add a `#[test]` function to the area's existing topic file rather
   than creating a one-off per-bug file.
 - When a focused test suite merits its own source file (for example, a cohesive subsystem or
-  profiling harness), add `tests/<topic>.rs` and register one sorted entry
-  `#[path = "../<topic>.rs"] mod <topic>;` in the existing area binary's `tests/<area>/main.rs`
+  profiling harness), add `tests/<topic>.rs` and register one sorted two-line entry (`#[path = "../<topic>.rs"]`
+  followed by `mod <topic>;` on the next line) in the existing area binary's `tests/<area>/main.rs`
   (or `crates/solidcore-ops/tests/ops/main.rs`). That adds a module inside the existing area
   binary without creating a new Cargo `[[test]]` target or extra link step.
 - Add a new `[[test]]` entry in `Cargo.toml` only when process-level isolation or a dedicated
