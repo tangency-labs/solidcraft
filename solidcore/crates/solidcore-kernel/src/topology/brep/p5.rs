@@ -515,8 +515,14 @@ fn combine_vertices(
             && !edges
                 .iter()
                 .any(|other| *other != e && edges2.contains(other))
-            && crate::topology::edge::is_lamina(b, e)?
-            && imprinted_edge_in_vertex_zone(k, curve, &record.interval, record.tolerance, target)?;
+            && keep_edge_on_error(crate::topology::edge::is_lamina(b, e))?
+            && keep_edge_on_error(imprinted_edge_in_vertex_zone(
+                k,
+                curve,
+                &record.interval,
+                record.tolerance,
+                target,
+            ))?;
         if length > target.minimum_edge_length && !short_imprint {
             // Retain a long common edge; GlueVertices will close it.
             common = None;
@@ -598,6 +604,17 @@ fn combine_vertices(
     crate::topology::brep::p1::update_vertex_edge_intervals(k, b, env, survivor)
 }
 
+/// A check of the imprinted squeeze that fails answers "do not squeeze": the edge is
+/// kept, as the ordinary combine keeps it, so the squeeze adds no failure. A
+/// cancellation still stops.
+fn keep_edge_on_error(check: Result<bool>) -> Result<bool> {
+    match check {
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(false),
+        ok => ok,
+    }
+}
+
 /// Enclose the imprinted curve from its closer endpoint. Squeezing this edge
 /// keeps both preflight vertex positions, which now coincide, and their zone.
 /// The exact endpoint lies within its evaluation rounding of the evaluated one
@@ -627,11 +644,7 @@ fn imprinted_edge_in_vertex_zone(
     if !(zone.is_finite() && zone > 0.0) {
         return Ok(false);
     }
-    let length = match curve.length_bound(k, interval, edge_tolerance) {
-        Ok(length) => length.upper,
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => return Ok(false),
-    };
+    let length = curve.length_bound(k, interval, edge_tolerance)?.upper;
     let reach = next_up(length + next_up(next_up(anchor + rounding) * (1.0 + gamma(8))));
     Ok(reach <= zone)
 }
@@ -4802,6 +4815,16 @@ fn set_face_tolerance(
 mod tests {
     use super::*;
     use crate::topology::Vertex;
+
+    #[test]
+    fn a_failed_imprinted_squeeze_check_keeps_the_edge_and_a_cancel_stops() {
+        assert!(!keep_edge_on_error(Err(SolidError::invalid_input(OP, "check"))).unwrap());
+        assert!(!keep_edge_on_error(Err(SolidError::unported(OP, "check"))).unwrap());
+        assert!(keep_edge_on_error(Ok(true)).unwrap());
+        assert!(!keep_edge_on_error(Ok(false)).unwrap());
+        let e = keep_edge_on_error(Err(SolidError::cancelled(OP))).unwrap_err();
+        assert!(e.is_cancelled(), "{e:?}");
+    }
 
     /// A closed 1 x 2 x 3 box (stitched, no lamina edges).
     fn status_box(k: &mut Kernel) -> Brep {
