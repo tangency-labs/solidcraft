@@ -140,10 +140,11 @@ pub fn derivatives(
         return None;
     }
     // hd[j] = the j-th derivative of the homogeneous curve at t (zero past the degree), the
-    // controls taken about the first: a move leaves every derivative from the first on as it
-    // is, and coordinates far from the origin would cancel in the differences where the weights
-    // lie far apart (#34064).
-    let anchor = p.first().copied().unwrap_or(Vec2::ZERO);
+    // controls taken about the end nearer t: a move leaves every derivative from the first on
+    // as it is, and coordinates far from that end would cancel in the differences where the
+    // weights lie far apart (#34064).
+    let end = if t < 0.5 { 0 } else { degree(n) };
+    let anchor = p.get(end).copied().unwrap_or(Vec2::ZERO);
     let mut c = homogeneous(n, &p.map(|q| q - anchor), w);
     let mut hd = Vec::new();
     for _ in 0..=order {
@@ -1194,9 +1195,27 @@ mod tests {
     /// #34064 (review): the cubic over (x, 0), (x + 1, 0), (x, 1), (x + 2, 0) with weights 10⁶,
     /// 10⁻⁶, 10⁻⁶, 1 leaves its start at `3 (w₁ / w₀) (p₁ − p₀) = (3·10⁻¹², 0)` for every x: a
     /// move leaves the derivative as it is. Taken about the origin, its homogeneous differences
-    /// at x = 10⁶ cancelled to (0, 0).
+    /// at x = 10⁶ cancelled to (0, 0). The cubic over (x − 10⁶, 0), (x − 10⁶, 1), (x − 1, 0),
+    /// (x, 0) with weights 1, 10⁻⁶, 10⁻⁶, 10⁶ reaches its end at `3 (w₂ / w₃) (p₃ − p₂) =
+    /// (3·10⁻¹², 0)` for every x: taken about its first control, 10⁶ from its end, that
+    /// cancelled too (the review's case is x = 0).
     #[test]
     fn the_derivative_is_the_same_wherever_the_piece_lies() {
+        for x in [0.0, -1e6, 1e3, 1e6] {
+            let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+            p[..4].copy_from_slice(&[
+                Vec2::new(x - 1e6, 0.0),
+                Vec2::new(x - 1e6, 1.0),
+                Vec2::new(x - 1.0, 0.0),
+                Vec2::new(x, 0.0),
+            ]);
+            w[..4].copy_from_slice(&[1.0, 1e-6, 1e-6, 1e6]);
+            let d = derivatives(3, &p, &w, 1.0, 1).unwrap();
+            assert!(
+                (d[0].x - 3e-12).abs() <= 1e-9 * 3e-12 && d[0].y.abs() <= 1e-9 * 3e-12,
+                "end at {x}: {d:?}"
+            );
+        }
         for x in [0.0, 1e3, 1e6] {
             let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
             p[..4].copy_from_slice(&[

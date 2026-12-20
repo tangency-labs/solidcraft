@@ -1963,8 +1963,8 @@ fn record_curve(s: &Seg2) -> Option<(Curve, [f64; 2])> {
             [0.0, 1.0],
         ),
         Seg2::Rational { n, p, w } => {
+            let homogeneous: Vec<[f64; 4]> = cad_geom::rational_piece::homogeneous(n, &p, &w).into_iter().map(|[x, y, k]| [x, y, 0.0, k]).collect();
             let n = usize::from(n);
-            let homogeneous: Vec<[f64; 4]> = p.iter().zip(&w).take(n + 1).map(|(q, k)| [q.x * k, q.y * k, 0.0, *k]).collect();
             if homogeneous.len() != n + 1 {
                 return None;
             }
