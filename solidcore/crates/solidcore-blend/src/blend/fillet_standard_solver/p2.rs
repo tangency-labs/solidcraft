@@ -6206,8 +6206,8 @@ mod tests {
         let tolerance = 4e-5;
         let radius = 2.0;
         let mut centre = line(p(0.0, 0.0, 0.0), p(0.0, 0.0, 1.0));
-        let mut left = line(p(1.0, 0.0, 0.0), p(1.0, 0.0, 1.0));
-        let mut right = line(p(1.0, 0.0, 0.0), p(0.0, 1.0, 1.0));
+        let mut left = line(p(1.0, 0.0, 0.0), p(1.0, -0.1, 1.0));
+        let mut right = line(p(1.0, 0.0, 0.0), p(1.0, 0.1, 1.0));
         let mut original_centre = centre.copy();
         let original = fsg
             .create_surface(
@@ -6239,6 +6239,32 @@ mod tests {
         );
         assert!(result.is_err_and(|e| e.is_not_certified()));
         assert_eq!(snapshot([&centre, &left, &right]), before);
+    }
+
+    /// The first chord of these unequal rails used to be a cubic,
+    /// leaving the normal scan blind near the tip. With the circular
+    /// station the normal limit fails before the radius can be certified.
+    #[test]
+    fn a_cubic_at_a_collapsed_end_cannot_hide_a_bad_normal() {
+        let k = Kernel::default();
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        let mut centre = line(p(0., 0., 0.), p(0., 0., 1.));
+        let mut left = line(p(1., 0., 0.), p(1., 0., 1.));
+        let mut right = line(p(1., 0., 0.), p(0., 1., 1.));
+        let before = [&centre, &left, &right].map(|c| c.nurb_ref().unwrap().clone());
+        let err = fsg
+            .create_radius_checked_skin(&k, 4e-5, 2., &mut centre, [&mut left, &mut right])
+            .unwrap_err();
+        assert!(
+            matches!(err.blend_failure(),Some(BlendFailure::SkinNormalPastStationCap{asked,reached,..}) if reached>asked)
+        );
+        assert_eq!(
+            [&centre, &left, &right].map(|c| c.nurb_ref().unwrap().clone()),
+            before
+        );
     }
 
     /// A rolling-ball corner: z = 0 (normal +z, offset up) and y = 0 (normal -y,
