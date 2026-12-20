@@ -939,18 +939,24 @@ struct ManifestIdentity {
 /// Whether a model cache manifest stream (`cache/model.json`) matches this running build's
 /// import-cache identity (format, producer, app version, build commit/target, evaluation source,
 /// and persistent kernel). Deserializes only the small identity fields so large `bodies`/`model`
-/// sections are skipped without allocating a full JSON tree.
-pub(super) fn manifest_matches_import_build(reader: impl std::io::Read) -> bool {
-    let Some(kernel) = solidcraft_kernel::persistent_cache_kernel() else { return false };
-    let Ok(manifest) = serde_json::from_reader::<_, ManifestIdentity>(std::io::BufReader::new(reader)) else {
-        return false;
+/// sections are skipped without allocating a full JSON tree. Returns `None` when persistent
+/// kernel caching is disabled or reading hits a transient I/O error (indeterminate), and
+/// `Some(false)` on confirmed corruption or mismatched identity.
+pub(super) fn manifest_matches_import_build(reader: impl std::io::Read) -> Option<bool> {
+    let kernel = solidcraft_kernel::persistent_cache_kernel()?;
+    let manifest = match serde_json::from_reader::<_, ManifestIdentity>(std::io::BufReader::new(reader)) {
+        Ok(manifest) => manifest,
+        Err(e) if e.is_io() => return None,
+        Err(_) => return Some(false),
     };
-    manifest.format.as_deref() == Some(FORMAT)
-        && manifest.producer.as_deref() == Some(PRODUCER)
-        && manifest.app.as_deref() == Some(env!("CARGO_PKG_VERSION"))
-        && manifest.build.as_deref() == Some(build().as_str())
-        && manifest.evaluation.as_deref() == Some(evaluation().as_str())
-        && manifest.kernel.as_deref() == Some(kernel.as_str())
+    Some(
+        manifest.format.as_deref() == Some(FORMAT)
+            && manifest.producer.as_deref() == Some(PRODUCER)
+            && manifest.app.as_deref() == Some(env!("CARGO_PKG_VERSION"))
+            && manifest.build.as_deref() == Some(build().as_str())
+            && manifest.evaluation.as_deref() == Some(evaluation().as_str())
+            && manifest.kernel.as_deref() == Some(kernel.as_str()),
+    )
 }
 
 /// A build whose evaluation source could not be hashed (`"unknown"`) never trusts a cache,

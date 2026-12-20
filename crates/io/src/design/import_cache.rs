@@ -202,7 +202,7 @@ impl ImportCache {
             return None;
         }
         let mut file = std::fs::File::open(&path).ok()?;
-        if read_stored_identity(&mut file)? != identity.as_bytes() {
+        if read_stored_identity(&mut file).ok().flatten()? != identity.as_bytes() {
             return None;
         }
         let limit = max_expanded().saturating_mul(4) as u64;
@@ -455,7 +455,11 @@ impl ImportCache {
             if file_meta.len() > self.budget {
                 return Some(false);
             }
-            return Some(read_stored_identity(&mut file).is_some_and(|id| id == current_id.as_bytes()));
+            return match read_stored_identity(&mut file) {
+                Ok(Some(id)) => Some(id == current_id.as_bytes()),
+                Ok(None) => Some(false),
+                Err(_) => None,
+            };
         }
         if ext != "sc" {
             return None;
@@ -473,18 +477,24 @@ impl ImportCache {
         if file_meta.len() > self.budget.min(max_design() as u64) {
             return Some(false);
         }
-        let Ok(mut archive) = zip::ZipArchive::new(file) else {
-            return Some(false);
+        let mut archive = match zip::ZipArchive::new(file) {
+            Ok(archive) => archive,
+            Err(zip::result::ZipError::Io(_)) => return None,
+            Err(_) => return Some(false),
         };
         let binding_bytes = {
-            let Ok(entry) = archive.by_name(BINDING) else {
-                return Some(false);
+            let entry = match archive.by_name(BINDING) {
+                Ok(entry) => entry,
+                Err(zip::result::ZipError::Io(_)) => return None,
+                Err(_) => return Some(false),
             };
             let mut buf = Vec::new();
-            if entry.take((MAX_BINDING as u64).saturating_add(1)).read_to_end(&mut buf).is_err() || buf.len() > MAX_BINDING {
-                return Some(false);
+            match entry.take((MAX_BINDING as u64).saturating_add(1)).read_to_end(&mut buf) {
+                Ok(_) if buf.len() <= MAX_BINDING => buf,
+                Ok(_) => return Some(false),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::InvalidData | std::io::ErrorKind::UnexpectedEof) => return Some(false),
+                Err(_) => return None,
             }
-            buf
         };
         let Ok(binding) = serde_json::from_slice::<Value>(&binding_bytes) else {
             return Some(false);
@@ -495,11 +505,13 @@ impl ImportCache {
         }
         // Entries written by earlier versions without `"identity"` in `cache/import.json`: check
         // the identity fields of `cache/model.json` directly by streaming.
-        let Ok(manifest_entry) = archive.by_name(native_cache::ENTRIES[0]) else {
-            return Some(false);
+        let manifest_entry = match archive.by_name(native_cache::ENTRIES[0]) {
+            Ok(entry) => entry,
+            Err(zip::result::ZipError::Io(_)) => return None,
+            Err(_) => return Some(false),
         };
         let limit = (native_cache::max_manifest() as u64).saturating_add(1);
-        Some(native_cache::manifest_matches_import_build(manifest_entry.take(limit)))
+        native_cache::manifest_matches_import_build(manifest_entry.take(limit))
     }
 
     fn remove_entry(path: &Path) -> Result<bool> {
@@ -564,20 +576,32 @@ impl ImportCache {
 
 /// Read the identity header prefixed to a framed `.step-import` file (`STORED_MAGIC` + u32 LE
 /// length + UTF-8 identity bytes), advancing `file` to the start of the Deflate payload.
-fn read_stored_identity(file: &mut std::fs::File) -> Option<Vec<u8>> {
+/// Returns `Ok(None)` for unframed/legacy/truncated headers and `Err(_)` for transient I/O errors.
+fn read_stored_identity(file: &mut std::fs::File) -> std::io::Result<Option<Vec<u8>>> {
     let mut prefix = [0u8; 12];
-    file.read_exact(&mut prefix).ok()?;
-    if prefix.get(..8) != Some(STORED_MAGIC.as_slice()) {
-        return None;
+    match file.read_exact(&mut prefix) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
     }
-    let len_bytes: [u8; 4] = prefix.get(8..12)?.try_into().ok()?;
-    let id_len = usize::try_from(u32::from_le_bytes(len_bytes)).ok()?;
+    if prefix.get(..8) != Some(STORED_MAGIC.as_slice()) {
+        return Ok(None);
+    }
+    let Some(len_bytes) = prefix.get(8..12).and_then(|s| <[u8; 4]>::try_from(s).ok()) else {
+        return Ok(None);
+    };
+    let Ok(id_len) = usize::try_from(u32::from_le_bytes(len_bytes)) else {
+        return Ok(None);
+    };
     if id_len > MAX_STORED_IDENTITY {
-        return None;
+        return Ok(None);
     }
     let mut id = vec![0u8; id_len];
-    file.read_exact(&mut id).ok()?;
-    Some(id)
+    match file.read_exact(&mut id) {
+        Ok(()) => Ok(Some(id)),
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// [`ImportCache::step_store`]: the kernel's converted imports, in the cache's folder.
