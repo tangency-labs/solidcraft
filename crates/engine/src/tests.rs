@@ -13504,6 +13504,38 @@ fn spline_fillet_follows_a_rounded_corner_chain() {
     assert!(rel(volume(&mut spline), volume(&mut constant)) < 1e-9);
 }
 
+/// #29649: replay all four refused rows, leaving tangent_chain at its default.
+#[test]
+fn variable_fillet_builds_the_cut_sphere_rim() {
+    let cut_sphere = || {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 25, "operation": "new", "body_name": "Part"}));
+        run(&mut s, "solid.box", json!({"length": 52, "width": 52, "height": 25, "corner": [-26, -26, 15], "operation": "cut", "targets": ["Part"]}));
+        s
+    };
+    let both = json!([{"body": "Part", "index": 0}, {"body": "Part", "index": 1}]);
+    let point = json!([[20, 0, 15]]);
+    for (edges, radius, middle) in [(both.clone(), 1.0, Some(2.0)), (both, 0.28, None), (point.clone(), 1.0, None), (point, 2.8, Some(5.6))] {
+        let mut s = cut_sphere();
+        let before = volume(&mut s);
+        let mut params = json!({"edges": edges, "radius": radius, "type": "variable", "radius2": radius, "start": [20, 0, 15]});
+        if let Some(mid) = middle {
+            params["mid"] = json!([[0.5, mid]]);
+        }
+        let result = s.execute("solid.fillet", &params);
+        assert!(result.is_ok(), "{params}: {result:?}");
+        let actual = volume(&mut s);
+        assert!(actual > 0.0 && actual < before, "{params}: {actual} vs {before}");
+        if middle.is_none() {
+            // Equal variable radii must give our constant command's result.
+            let mut constant = cut_sphere();
+            run(&mut constant, "solid.fillet", json!({"edges": edges, "radius": radius}));
+            let expected = volume(&mut constant);
+            assert!(rel(actual, expected) < 1e-8, "{params}: {actual} vs {expected}");
+        }
+    }
+}
+
 #[test]
 fn variable_fillet_runs_its_radius_along_a_rounded_corner_chain() {
     // #6473: the same line, R10 quarter arc and line, rounded from R2 at the far end of the first
