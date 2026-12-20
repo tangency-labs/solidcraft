@@ -2407,22 +2407,25 @@ impl RingFilletRemoval {
         // Not upstream (T-7756): rail 1's tangent across from rail 0's middle, not at its
         // own middle. A rail joined from two pieces starts where they met, away from the
         // other rail's start, and the rails' middles are then a quarter turn or more apart.
+        // A drop that fails keeps the tangent at rail 1's own middle, as before, so it
+        // never stops a removal on its own.
         let pv1 = {
             let c = edge_curve(b, delete_edge)?;
             let ivl = edge::interval(b, delete_edge)?;
-            let d = c.drop_point(
-                k,
-                &ivl,
-                *mid0,
-                None,
-                self.tol_3d,
-                None,
-                SolverOperation::Minimize,
-            )?;
-            if !d.success {
-                return Err(stopped(RemovalStop::RailDropStopped));
-            }
-            let pv = c.evaluate(k, d.parameter, 1, true, true)?;
+            let at = c
+                .drop_point(
+                    k,
+                    &ivl,
+                    *mid0,
+                    None,
+                    self.tol_3d,
+                    None,
+                    SolverOperation::Minimize,
+                )
+                .ok()
+                .filter(|d| d.success)
+                .map_or_else(|| ivl.evaluate(0.5), |d| d.parameter);
+            let pv = c.evaluate(k, at, 1, true, true)?;
             pv.get(1).copied().ok_or_else(|| null("short evaluation"))?
         };
         let orient = if pv0.dot(pv1) > 0.0 {
