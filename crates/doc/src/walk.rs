@@ -129,6 +129,7 @@ impl Walk for crate::document::Operation {}
 impl Walk for crate::hardware_catalog::HardwareKind {}
 impl Walk for solidcraft_kernel::Continuity {}
 impl Walk for solidcraft_kernel::DraftCorner {}
+impl Walk for solidcraft_kernel::OffsetCorners {}
 impl Walk for crate::MorphMapMode {}
 impl Walk for crate::document::Direction {}
 impl Walk for crate::document::HoleMeasure {}
@@ -165,6 +166,9 @@ impl Walk for crate::document::PickedPlacement {}
 impl Walk for crate::document::ExtendMode {}
 impl Walk for crate::document::NetCounts {}
 impl Walk for crate::document::NetContinuity {}
+// Its displacement vectors are [f64; 3], not walked: `FeatureKind::transform_geometry` turns them.
+impl Walk for crate::document::EditField {}
+impl Walk for crate::document::EditFaceBase {}
 impl Walk for crate::document::SplitSheet {}
 impl Walk for crate::document::RuledMode {}
 impl Walk for crate::document::RuledCorners {}
