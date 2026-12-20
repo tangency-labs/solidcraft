@@ -1544,6 +1544,9 @@ struct KeptInk {
     picture: Option<InkPicture>,
     /// Where the sheet's origin lay on the last frame, and when it last moved, by the window's clock.
     moved: (Pos2, f64),
+    /// Whether the GPU took no picture of it on the last frame, so its meshes were painted: a pan
+    /// then makes them again at each place within a pixel, as it never waits for a rest.
+    refused: bool,
 }
 
 /// How long a sheet drawn as the GPU's picture rests before its picture is drawn again at the
@@ -1874,12 +1877,13 @@ impl Marks {
             }
             now - ink.moved.1 >= PHASE_REST
         };
-        let moving = kept_as == KeptAs::Meshes && gpu.is_some() && kept.as_mut().is_some_and(|ink| !resting(ink) && ink.key.moved_from(&key));
+        let moving =
+            kept_as == KeptAs::Meshes && gpu.is_some() && kept.as_mut().is_some_and(|ink| !resting(ink) && !ink.refused && ink.key.moved_from(&key));
         if moving {
             painter.ctx().request_repaint_after(std::time::Duration::from_secs_f64(PHASE_REST));
         } else if kept.as_ref().is_none_or(|ink| ink.key != key) {
             let runs = self.ink_runs(at, ppp, only, skip_callouts);
-            *kept = Some(KeptInk { runs, key, made_at: *at, meshes: Vec::new(), picture: None, moved: (origin, now) });
+            *kept = Some(KeptInk { runs, key, made_at: *at, meshes: Vec::new(), picture: None, moved: (origin, now), refused: false });
         }
         let Some(ink) = kept.as_mut() else { return };
         compact(ink);
@@ -1887,7 +1891,8 @@ impl Marks {
         let by = ((at.screen(Vec2::ZERO) - ink.made_at.screen(Vec2::ZERO)) * ppp).round() / ppp;
         let clip = painter.clip_rect().translate(-by);
         if kept_as == KeptAs::Picture || (kept_as == KeptAs::Meshes && gpu.is_some()) {
-            if self.paint_picture(ink, painter, clip, by, colours, ppp, options, gpu) {
+            ink.refused = !self.paint_picture(ink, painter, clip, by, colours, ppp, options, gpu);
+            if !ink.refused {
                 return;
             }
             ink.picture = None;

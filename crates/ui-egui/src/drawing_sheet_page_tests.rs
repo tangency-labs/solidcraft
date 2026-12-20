@@ -5412,6 +5412,27 @@ mod still_sheet_on_the_gpu {
         assert_eq!(phase, Some(phase_of(at.screen(Vec2::ZERO), 1.0)), "at the sheet's place within a pixel");
     }
 
+    /// Where the GPU takes no picture, a pan by parts of a pixel makes the sheet's meshes again at each
+    /// place within a pixel, as before #32725: a place is kept until a rest only while a picture shows it.
+    #[test]
+    fn a_pan_by_parts_of_a_pixel_without_a_picture_makes_the_meshes_at_each_phase() {
+        let Some(window) = Window::new() else { return };
+        let maker = window.pictures().unwrap();
+        maker.refuse_pictures();
+        let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
+        let mut at = at();
+        for step in 0..10 {
+            let (shapes, _) =
+                frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, &at, visible(), [Color32::BLACK; 5], 1.0, &pictures, Some(&maker)));
+            let textures = mesh_textures(&shapes);
+            assert!(!textures.is_empty() && textures.iter().all(|id| *id == egui::TextureId::default()), "step {step}: the meshes: {textures:?}");
+            let phase = marks.ink.lock().unwrap().as_ref().map(|ink| ink.key.phase);
+            assert_eq!(phase, Some(phase_of(at.screen(Vec2::ZERO), 1.0)), "step {step}: made at the sheet's place within a pixel");
+            at = panned(&at, 0.37);
+        }
+        assert_eq!(maker.asks(), 0);
+    }
+
     /// A zoom, another colour, a larger canvas or another pixel density draws the picture again, once each.
     #[test]
     fn a_zoom_a_colour_a_scale_or_a_resize_draws_the_picture_again() {

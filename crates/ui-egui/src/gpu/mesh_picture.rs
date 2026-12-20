@@ -22,8 +22,9 @@ pub(crate) struct MeshPictures {
     device: wgpu::Device,
     window: Arc<RwLock<egui_wgpu::Renderer>>,
     options: egui_wgpu::RendererOptions,
-    /// The device's largest buffer: egui-wgpu takes all of a picture's vertices, and all its indices,
-    /// in one each.
+    /// Half the device's largest buffer: egui-wgpu takes all of a picture's vertices, and all its
+    /// indices, in one each, and grows a buffer it keeps to twice its size or to what is asked,
+    /// whichever is more. Asked for no more than half, it never asks the device for more than all.
     max_buffer: u64,
     /// The most pixels a picture may have: halved each time the device refuses one.
     max_pixels: AtomicU64,
@@ -68,7 +69,8 @@ impl Drop for MeshPicture {
 
 impl MeshPictures {
     /// The maker for the window `rs` draws, with the window's renderer options. None where the window's
-    /// target is sRGB, where egui blends in another space than this picture's.
+    /// target is sRGB, where egui blends in another space than this picture's, and in a browser, which
+    /// says only later whether it made a texture or a draw, so a picture can't fall back in time.
     pub(crate) fn new(rs: &egui_wgpu::RenderState, options: egui_wgpu::RendererOptions) -> Option<Self> {
         Self::from_parts(&rs.device, &rs.renderer, rs.target_format, options)
     }
@@ -79,7 +81,7 @@ impl MeshPictures {
         target: wgpu::TextureFormat,
         options: egui_wgpu::RendererOptions,
     ) -> Option<Self> {
-        if target.is_srgb() {
+        if target.is_srgb() || cfg!(target_arch = "wasm32") {
             return None;
         }
         // One sample, no depth: the picture is a plain texture, and egui's pass needs neither.
@@ -88,7 +90,7 @@ impl MeshPictures {
             device: device.clone(),
             window: Arc::clone(window),
             options,
-            max_buffer: device.limits().max_buffer_size,
+            max_buffer: device.limits().max_buffer_size / 2,
             max_pixels: AtomicU64::new(MAX_PIXELS),
             #[cfg(test)]
             textures_made: AtomicU64::new(0),
@@ -203,6 +205,12 @@ impl MeshPictures {
     pub(crate) fn asks(&self) -> u64 {
         self.asks.load(Ordering::Relaxed)
     }
+
+    /// Makes the maker refuse every picture after this, as a device short of memory does.
+    #[cfg(test)]
+    pub(crate) fn refuse_pictures(&self) {
+        self.max_pixels.store(0, Ordering::Relaxed);
+    }
 }
 
 /// The offscreen renderer, kept in the window renderer's callback resources: made on the first
@@ -238,6 +246,9 @@ impl egui_wgpu::CallbackTrait for Draw {
             resources.insert(Offscreen(renderer));
         }
         let Some(Offscreen(renderer)) = resources.get_mut::<Offscreen>() else { return Vec::new() };
+        // The device's answer to the draw: popped in the opposite order.
+        #[cfg(not(target_arch = "wasm32"))]
+        let (memory, validation) = (device.push_error_scope(wgpu::ErrorFilter::OutOfMemory), device.push_error_scope(wgpu::ErrorFilter::Validation));
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: self.size, pixels_per_point: self.ppp };
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("mesh picture") });
         let extra = renderer.update_buffers(device, queue, &mut encoder, &self.jobs, &screen);
@@ -260,6 +271,14 @@ impl egui_wgpu::CallbackTrait for Draw {
             renderer.render(&mut pass, &self.jobs, &screen);
         }
         queue.submit(extra.into_iter().chain([encoder.finish()]));
+        // A draw the device refused never lands: the sheet keeps painting its meshes.
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let invalid = pollster::block_on(validation.pop()).is_some();
+            if pollster::block_on(memory.pop()).is_some() || invalid {
+                return Vec::new();
+            }
+        }
         self.drawn.fetch_max(self.generation, Ordering::Release);
         Vec::new()
     }
@@ -495,6 +514,41 @@ mod tests {
         assert!(small.draw(&mut slot, [&eleven], [0, 0], [8, 8], 1.0).is_none(), "meshes past the buffer size");
         assert!(slot.is_none());
         assert_eq!(pictures.textures_made() + small.textures_made(), 0);
+        // egui-wgpu doubles a buffer it keeps: meshes up to half the device's limit never grow it past.
+        assert_eq!(pictures.max_buffer, window.device.limits().max_buffer_size / 2);
+    }
+
+    /// A draw the device refuses never lands, so the sheet keeps painting its meshes: here a target
+    /// the device can't draw into.
+    #[test]
+    fn a_refused_draw_never_lands() {
+        let Some(window) = Window::new() else { return };
+        let pictures = window.pictures().unwrap();
+        let mut slot = None;
+        let _ = pictures.draw(&mut slot, &ink(1.0), [0, 0], [64, 64], 1.0).unwrap();
+        let picture = slot.as_ref().unwrap();
+        let unusable = window.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("not a render target"),
+            size: wgpu::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        });
+        let draw = Draw {
+            jobs: ink(1.0).into_iter().map(mesh_job).collect(),
+            view: unusable.create_view(&wgpu::TextureViewDescriptor::default()),
+            size: [64, 64],
+            ppp: 1.0,
+            generation: picture.asked,
+            drawn: Arc::clone(&picture.drawn),
+            options: OPTIONS,
+        };
+        let shape = egui::Shape::Callback(egui_wgpu::Callback::new_paint_callback(egui::Rect::ZERO, draw));
+        window.paint(&[callback_job(shape)], [64, 64], 1.0, true);
+        assert!(!picture.landed());
     }
 
     /// A window whose target is sRGB gets no pictures: egui blends there in another space.
