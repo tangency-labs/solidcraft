@@ -35,7 +35,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::crv_fit::p1::ParamMethod;
 use crate::query::api_queries::surface_closest_point;
 use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
-use crate::surface::surface::Surface;
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::edge;
 use crate::topology::edgeuse::{p1 as eu, p3 as eu3};
@@ -181,6 +181,14 @@ fn mate_seam(
     let Some(((f0, f1), (s0, s1))) = seam_faces(b, e)? else {
         return Ok(None);
     };
+    // (#34749 review) no extension keeps a procedural blend's definition (its net would stand
+    // in for it on the whole face), so a seam whose face would have to extend one, itself or as
+    // an offset's base, is left as it is
+    for (f, s) in [(f0, &s0), (f1, &s1)] {
+        if !extended.get(&f).is_some_and(|&reach| reach >= margin) && is_blend(s) {
+            return Ok(None);
+        }
+    }
     let extend = |f: FaceId, s: Surface| -> Result<Surface> {
         if extended.get(&f).is_some_and(|&reach| reach >= margin) {
             Ok(s)
@@ -469,12 +477,46 @@ fn recentre_vertex(
     // an edge end must lie within half the vertex's tolerance (the kernel's coverage rule, as
     // `geom::tol` sizes a vertex from its gaps), so the gap is doubled with the same margin
     // (#34749 review)
-    let tolerance = (VERTEX_COVER * gap).max(edge_tol);
+    // each edge end at `v` is taken by an enclosure of the curve's true end, its evaluation
+    // error counted, so the coverage holds for the true ends; an end with no such bound leaves
+    // the vertex where it was (#34749 review)
+    let mut reach = 0.0_f64;
+    for x in vertex::edges(b, v, None)? {
+        let (curve, interval) = {
+            let data = b.edge(x)?;
+            (data.curve.clone(), data.interval)
+        };
+        let Some(curve) = curve else {
+            continue;
+        };
+        let (s0, s1) = edge::start_end_vertices(b, x)?;
+        for (end, t) in [(s0, interval.min()), (s1, interval.max())] {
+            if end != Some(v) {
+                continue;
+            }
+            let Some(true_end) = super::p1::curve_point_enclosure(k, &curve, t)? else {
+                return Ok(false);
+            };
+            reach = reach.max(super::p1::point_gap_upper(centre, true_end));
+        }
+    }
+    let tolerance = (VERTEX_COVER * gap.max(reach)).max(edge_tol);
     if !(gap.is_finite() && tolerance < limit) {
         return Ok(false);
     }
     vertex::set_tolerance(b, v, tolerance, false, false)?;
     Ok(true)
+}
+
+/// Whether `s` is a procedural blend, or an offset of one.
+fn is_blend(s: &Surface) -> bool {
+    match s.kind() {
+        SurfaceKind::ProceduralBlend(_) => true,
+        SurfaceKind::OffsetSurface(o) => {
+            matches!(o.base_surface().kind(), SurfaceKind::ProceduralBlend(_))
+        }
+        _ => false,
+    }
 }
 
 fn componentwise(a: Vec3, c: Vec3, pick: fn(f64, f64) -> f64) -> Vec3 {

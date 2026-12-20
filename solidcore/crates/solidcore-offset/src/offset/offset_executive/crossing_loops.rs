@@ -1104,7 +1104,9 @@ pub(super) fn curves_cross(
 /// their convex hull, and a ball is convex. Each pole's distance counts its rounding: the curve
 /// is moved into the joint's frame (one rounding per coordinate, at the moved value's size) and
 /// the piece cut out there, so the allowance (`γ` of the cut's and the distance's operations,
-/// `8 p + 20` plus four per pole) follows the piece's size, not its distance from the origin;
+/// `8 p + 20` plus four per pole) follows the size of the poles the cut combines, not their
+/// distance from the origin: the moved curve's poles as well as the piece's, since a cut rounds at
+/// the size of what it combines, which can be far larger than the piece it gives (#34749 review);
 /// a pole that is inside the ball only by rounding is not taken as inside. `false` (not proved)
 /// for any other curve, or a piece that cannot be cut out.
 pub(super) fn piece_within(curve: &Curve, s: f64, t: f64, joint: Point3, near: f64) -> bool {
@@ -1128,9 +1130,13 @@ pub(super) fn piece_within(curve: &Curve, s: f64, t: f64, joint: Point3, near: f
         return false;
     };
     let poles = piece.cpts();
-    let size = poles.iter().fold(0.0_f64, |m, p| {
-        m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
-    });
+    let size = local
+        .cpts()
+        .iter()
+        .chain(poles.iter())
+        .fold(0.0_f64, |m, p| {
+            m.max(p.x.abs()).max(p.y.abs()).max(p.z.abs())
+        });
     let ops = 8 * piece.degree() + 20 + 4 * poles.len();
     let allowance = crate::nurbs::math::gamma(ops) * size;
     poles
