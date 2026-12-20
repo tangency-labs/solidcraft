@@ -3416,6 +3416,23 @@ fn editing_stages(
         label_classification(state, intersector, faces, attributes)?;
         return Ok(true);
     }
+    // A difference has no union-leak refusal to give priority to. Once a
+    // classified face has a proved witness across the open cut, copying the
+    // other faces cannot repair it: it can only try to insert inconsistent
+    // radial uses before the deferred refusal below is reached.
+    if operation == BooleanOperation::Difference {
+        if let Some(conflict) = open_loop {
+            return Err(SolidError::boolean(
+                OP,
+                BooleanFailure::LoopLeftOpenAcrossCut {
+                    face: conflict.face,
+                    edge: conflict.edge,
+                    in_other: conflict.in_other,
+                    result_empty: faces.keep.is_empty() && faces.other_keep.is_empty(),
+                },
+            ));
+        }
+    }
     let mut keep_wires = Vec::new();
     if !options.cookie_cutter && operation != BooleanOperation::PartialMerge {
         intersector.process_wires(
