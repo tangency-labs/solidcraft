@@ -9139,7 +9139,7 @@ fn preview_refuses_step_split_to_files_in_read_only_folder() {
         ] {
             let refused = host.run_command("file.insert_step", &options);
             assert!(
-                matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains(&format!("needs write access to {shown}"))),
+                matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains(&format!("needs write access to {shown}"))),
                 "{options}: {refused:?}"
             );
             let left: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
