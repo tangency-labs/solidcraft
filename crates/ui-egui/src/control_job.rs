@@ -400,6 +400,17 @@ fn answered_on_a_copy(session: &solidcraft_engine::Session, req: &ControlRequest
     copy_read_for(session, req).is_some() || (exports && exporting(req).is_some())
 }
 
+/// Whether `req` is a `ui.render` that [`offload_background_chat_control`] draws beside the
+/// window once an answering place is free and feature checks have settled (everything except a
+/// Thickness analysis, bad parameters, or a bad path scope).
+fn ui_render_offloadable(session: &solidcraft_engine::Session, req: &ControlRequest) -> bool {
+    cfg!(not(target_arch = "wasm32"))
+        && req.method == "ui.render"
+        && !matches!(session.analysis, Some(solidcraft_engine::SurfaceAnalysis::Thickness { .. }))
+        && crate::control_params::parse::<crate::control_params::Render>(&req.params).is_ok()
+        && crate::control::request_scope_for_control(session, req).is_ok()
+}
+
 fn copy_session_for_read(session: &solidcraft_engine::Session, id: &'static str) -> solidcraft_engine::Session {
     let mut copy = if id == "drawing.scene" { session.scratch_as_shown() } else { session.scratch() };
     // Where the parts show now: these read the bodies in place.
@@ -2675,7 +2686,9 @@ impl SolveApp {
                     check_idle_release |= answer_cancelled_fronts(&mut slot.jobs.chat_jobs.held);
                     if apply_off_thread.is_some()
                         && slot.jobs.chat_jobs.answering.len() >= MAX_ANSWERING
-                        && slot.jobs.chat_jobs.held.front().is_some_and(|r| answered_on_a_copy(&slot.session, r, bg.preferences.agent_off_thread))
+                        && slot.jobs.chat_jobs.held.front().is_some_and(|r| {
+                            answered_on_a_copy(&slot.session, r, bg.preferences.agent_off_thread) || ui_render_offloadable(&slot.session, r)
+                        })
                     {
                         break;
                     }
@@ -3206,24 +3219,27 @@ fn offload_background_chat_control(
         return None;
     }
     // A model render: drawn beside the window from a copy, as on the active design.
-    if cfg!(not(target_arch = "wasm32"))
-        && slot.jobs.chat_jobs.answering.len() < MAX_ANSWERING
-        && let Some(render) = crate::control::ui_render_beside_tab(slot, bg, &req)
-    {
-        let writes_file = render.writes_file();
-        let Some(done) = draw_beside(
-            render,
-            &req.ticket,
-            #[cfg(test)]
-            apply_gate.clone(),
-        ) else {
-            return Some(req);
-        };
-        let label = label_for(&bg.preferences.language, "ui.render");
-        let job = ControlJob { label, req, work: Work::Answer { inspection: None, writes_file }, done, started: crate::now_ms(), steps: None };
-        job.req.ticket.computing(writes_file);
-        slot.jobs.chat_jobs.answering.push(job);
-        return None;
+    if ui_render_offloadable(&slot.session, &req) {
+        if slot.jobs.chat_jobs.answering.len() >= MAX_ANSWERING {
+            requeue_held(&mut slot.jobs.chat_jobs.held, req);
+            return None;
+        }
+        if let Some(render) = crate::control::ui_render_beside_tab(slot, bg, &req) {
+            let writes_file = render.writes_file();
+            let Some(done) = draw_beside(
+                render,
+                &req.ticket,
+                #[cfg(test)]
+                apply_gate.clone(),
+            ) else {
+                return Some(req);
+            };
+            let label = label_for(&bg.preferences.language, "ui.render");
+            let job = ControlJob { label, req, work: Work::Answer { inspection: None, writes_file }, done, started: crate::now_ms(), steps: None };
+            job.req.ticket.computing(writes_file);
+            slot.jobs.chat_jobs.answering.push(job);
+            return None;
+        }
     }
     if !bg.preferences.agent_off_thread {
         return Some(req);
@@ -4761,6 +4777,9 @@ mod tests {
 
         // With budget exhausted after each request (e.g. remaining == 0 after foreground work),
         // consecutive passes alternate between Tab A and Tab B instead of starving Tab B.
+        // Note: on this normal execution path `need_repaint` is also set; `hit_budget` repaint
+        // scheduling is isolated separately in
+        // `drain_background_chat_jobs_requests_repaint_on_budget_hit_without_need_repaint`.
         for round in 0..3 {
             h.app.drain_background_chat_jobs_with_budget(&h.ctx, std::time::Duration::ZERO);
             assert_eq!(replies_a[round].try_recv().unwrap_or_else(|_| panic!("tab A round {round}"))["ok"], true);
@@ -4848,5 +4867,134 @@ mod tests {
         assert!(waiting);
         end();
         s.settle_feature_checks(true);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn background_ui_render_waits_held_when_answering_slots_are_full() {
+        crate::gpu::install_cpu_picture_renderer();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new_body"})).unwrap();
+        h.app.session.settle_feature_checks(true);
+        let tab_a = h.app.docs.active_tab();
+        crate::documents::new_tab(&mut h.app);
+        assert_ne!(h.app.docs.current_tab(), tab_a);
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+
+        // Queue `MAX_ANSWERING` fast copy-reads ahead of a `ui.render` on the background tab.
+        // Background copy-reads hand straight to `poll_background_chat_jobs`, filling all
+        // `answering` slots before `ui.render` is reached in the same drain pass.
+        let mut read_replies = Vec::with_capacity(MAX_ANSWERING);
+        for _ in 0..MAX_ANSWERING {
+            let (req, rx) = ControlRequest::new("engine.execute", json!({"command": "model.faces", "params": {"body": "Body1"}}));
+            h.app.docs.slot_for_tab_mut(tab_a).unwrap().jobs.chat_jobs.held.push_back(req);
+            read_replies.push(rx);
+        }
+        let (render_req, render_reply) = ControlRequest::new("ui.render", json!({"width": 32, "height": 32}));
+        h.app.docs.slot_for_tab_mut(tab_a).unwrap().jobs.chat_jobs.held.push_back(render_req);
+
+        // Drain without polling first: copy-reads fill `answering`, and `ui.render` stays at the
+        // front of `held` instead of falling back to synchronous `ui_render_background`.
+        h.app.drain_background_chat_jobs_with_budget(&h.ctx, std::time::Duration::from_secs(1));
+        {
+            let slot = h.app.docs.slot_for_tab(tab_a).unwrap();
+            assert_eq!(slot.jobs.chat_jobs.answering.len(), MAX_ANSWERING);
+            assert_eq!(slot.jobs.chat_jobs.held.len(), 1, "ui.render must stay held when answering slots are full");
+            assert_eq!(slot.jobs.chat_jobs.held.front().unwrap().method, "ui.render");
+        }
+        assert!(matches!(render_reply.try_recv(), Err(TryRecvError::Empty)));
+
+        // Gate the `ui.render` worker so we prove it offloads onto `answering` (not inline) once
+        // polling frees at least one copy-read slot.
+        let (go_on, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(std::sync::Mutex::new(gate)));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !h.app.docs.slot_for_tab(tab_a).unwrap().jobs.chat_jobs.held.is_empty() {
+            assert!(std::time::Instant::now() < deadline, "ui.render was not offloaded after polling freed slots");
+            h.app.poll_background_chat_jobs(&h.ctx);
+            h.app.drain_background_chat_jobs_with_budget(&h.ctx, std::time::Duration::from_secs(1));
+            std::thread::yield_now();
+        }
+        assert!(matches!(render_reply.try_recv(), Err(TryRecvError::Empty)), "ui.render must run off-thread instead of answering synchronously");
+        assert!(
+            h.app.docs.slot_for_tab(tab_a).unwrap().jobs.chat_jobs.answering.iter().any(|j| j.req.method == "ui.render"),
+            "ui.render must be tracked in answering while computing off-thread"
+        );
+
+        go_on.send(()).unwrap();
+        h.app.apply_gate = None;
+        let got = frames_until(&mut h, &render_reply);
+        assert_eq!(got["ok"], true, "{got}");
+        for (i, rx) in read_replies.iter().enumerate() {
+            let reply = frames_until(&mut h, rx);
+            assert_eq!(reply["ok"], true, "copy-read {i}: {reply}");
+        }
+        assert!(h.app.docs.slot_for_tab(tab_a).unwrap().jobs.chat_jobs.answering.is_empty());
+    }
+
+    #[test]
+    fn drain_background_chat_jobs_requests_repaint_on_budget_hit_without_need_repaint() {
+        let dir = solidcraft_engine::io::vfs::temp_dir().join("sc_35349_budget_repaint");
+        let asm_path = dir.join("asm.scasm").to_string_lossy().into_owned();
+        let part_path = dir.join("part_b.scprt").to_string_lossy().into_owned();
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = None;
+        h.app.session.doc_mut().name = "Assembly".into();
+        h.app.session.path = Some(asm_path);
+        h.app.session.doc_mut().links.insert(1, solidcraft_engine::doc::DesignLink { path: "part_b.scprt".into(), ..Default::default() });
+        let tab_a = h.app.docs.active_tab();
+
+        // Active Tab B has an active sketch, so linked background Tab A is reserved for mutations.
+        crate::documents::new_tab(&mut h.app);
+        h.app.session.doc_mut().name = "PartB".into();
+        h.app.session.path = Some(part_path);
+        h.app.session.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        assert!(h.app.session.active_sketch.is_some());
+        assert_ne!(h.app.docs.current_tab(), tab_a);
+        assert!(crate::documents::linked_hierarchy_reserved(&h.app, tab_a, None).is_some());
+
+        let idle_ctx = || {
+            let ctx = egui::Context::default();
+            for _ in 0..8 {
+                ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
+                if !ctx.has_requested_repaint() {
+                    break;
+                }
+            }
+            assert!(!ctx.has_requested_repaint(), "fresh context must start idle");
+            ctx
+        };
+
+        // Sanity check: a single refused request increments `processed` without setting
+        // `need_repaint` or `hit_budget`, so it must not request a repaint.
+        let ctx_single = idle_ctx();
+        let (refused_only, rx_single) =
+            ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
+        h.app.docs.slot_for_tab_mut(tab_a).unwrap().jobs.chat_jobs.held.push_back(refused_only);
+        h.app.drain_background_chat_jobs_with_budget(&ctx_single, std::time::Duration::ZERO);
+        let single_reply = rx_single.try_recv().expect("single reserved request refused");
+        assert_eq!(single_reply["ok"], false, "{single_reply}");
+        assert!(!ctx_single.has_requested_repaint(), "refused request alone must not set need_repaint");
+
+        // With a second request queued behind the refused front request and zero budget,
+        // `need_repaint` remains false and repaint scheduling comes purely from `hit_budget`.
+        let ctx_budget = idle_ctx();
+        let (refused_front, rx_front) =
+            ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
+        let (trailing, rx_trailing) = ControlRequest::new("document.revision", json!({}));
+        {
+            let held = &mut h.app.docs.slot_for_tab_mut(tab_a).unwrap().jobs.chat_jobs.held;
+            held.push_back(refused_front);
+            held.push_back(trailing);
+        }
+        h.app.drain_background_chat_jobs_with_budget(&ctx_budget, std::time::Duration::ZERO);
+        let front_reply = rx_front.try_recv().expect("front reserved request refused");
+        assert_eq!(front_reply["ok"], false, "{front_reply}");
+        assert!(rx_trailing.try_recv().is_err(), "trailing request must wait after zero-budget break");
+        assert_eq!(h.app.docs.slot_for_tab(tab_a).unwrap().jobs.chat_jobs.held.len(), 1);
+        assert!(ctx_budget.has_requested_repaint(), "early budget break must schedule a repaint via hit_budget");
     }
 }
