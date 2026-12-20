@@ -473,11 +473,16 @@ pub(crate) fn tree_row_with_badges(
         solidcraft_ui_registry::publish_handle(&format!("status:{}:{handle}", status.icon()), sr.center());
         right -= t.space_4;
     }
-    for text in [row.count, row.secondary, if row.compact { row.subtitle } else { "" }] {
+    // The secondary text may take what the whole name leaves free, so a short name beside a
+    // longer detail ("Mount   Base:1 – Arm:1") shows both; it never takes less than its share.
+    let name_width = if row.secondary.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(label_display.clone(), font.clone(), col).size().x };
+    for (i, text) in [row.count, row.secondary, if row.compact { row.subtitle } else { "" }].into_iter().enumerate() {
         if text.is_empty() {
             continue;
         }
-        let max_width = (right - x).max(0.0) * if row.compact { 0.65 } else { 0.45 };
+        let share = (right - x).max(0.0) * if row.compact { 0.65 } else { 0.45 };
+        let free = right - x - name_width - badges_width - name_action_width - t.space_8;
+        let max_width = if i == 1 { share.max(free) } else { share };
         let mut job = egui::text::LayoutJob::simple(text.to_string(), FontId::proportional(t.font_small), t.text_dim, max_width);
         job.wrap.max_rows = 1;
         job.wrap.overflow_character = Some('\u{2026}');

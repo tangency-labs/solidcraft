@@ -147,11 +147,20 @@ pub(crate) fn reveal_sketch(app: &mut SolveApp, id: u64) {
 }
 
 /// Show the Browser and open the Joints folder that lists joint `id`: the design's own, or the
-/// one of the subassembly that holds both its parts, with the placements above it.
+/// one of the subassembly that holds both its parts, with the placements above it. While a
+/// subassembly is edited in place the top Joints row lists its joints, not the design's: a joint
+/// of the design is then shown in the "Joints in <design>" folder of a placement it attaches.
 pub(crate) fn reveal_joint(app: &mut SolveApp, id: u64) {
-    let path = app.session.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.owner_path(&app.session.doc)).unwrap_or_default();
+    let doc = app.session.doc.clone();
+    let (path, at_a, at_b) = doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.attaches(&doc)).unwrap_or_default();
     reveal_joints(app);
     if path.is_empty() {
+        if crate::dialogs_assembly::edited_assembly(&app.session).is_some()
+            && let Some(at) = at_a.or(at_b)
+        {
+            set_open(app, &occurrence_key(&[at]), true, true);
+            set_open(app, &format!("{}/joints", occurrence_key(&[at])), true, true);
+        }
         return;
     }
     for depth in 1..=path.len() {
@@ -928,6 +937,7 @@ pub fn group_items(app: &SolveApp, id: ObjectId, scope: &str) -> Vec<Item> {
     let fold_params = if path.is_empty() { json!({ "group": id }) } else { json!({ "path": path, "group": id }) };
     v.push(Item::sep());
     v.push(Item::action("browser.expand_all", tr!("ui.browser_expand_below"), "folder").with(fold_params.clone()));
+    v.push(Item::action("browser.expand_visible", tr!("ui.browser_expand_visible_below"), "folder").with(fold_params.clone()));
     v.push(Item::action("browser.collapse_all", tr!("ui.browser_collapse_below"), "folder").with(fold_params));
     v
 }
@@ -993,6 +1003,7 @@ pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -
             if path.is_empty() { json!({ "component": component, "folder": folder }) } else { json!({ "path": path, "folder": folder }) };
         v.push(Item::sep());
         v.push(Item::action("browser.expand_all", tr!("ui.browser_expand_below"), "folder").with(fold_params.clone()));
+        v.push(Item::action("browser.expand_visible", tr!("ui.browser_expand_visible_below"), "folder").with(fold_params.clone()));
         v.push(Item::action("browser.collapse_all", tr!("ui.browser_collapse_below"), "folder").with(fold_params));
     }
     v
@@ -1650,14 +1661,21 @@ pub(crate) fn toggle_fold(app: &mut SolveApp, key: &str, default: bool) {
     set_open(app, key, default, !open);
 }
 
-/// Apply Expand All / Collapse All to the rows the command listed, whichever way each starts.
-/// They count as folded by hand: the next Find in Browser leaves them as they are.
-pub fn apply_fold(app: &mut SolveApp, open: bool, open_by_default: &[String], closed_by_default: &[String]) {
-    app.tree.found_rows.retain(|(row, _)| !open_by_default.contains(row) && !closed_by_default.contains(row));
+/// Apply Expand All / Expand All Visible / Collapse All to the rows the command listed, whichever
+/// way each starts. They count as folded by hand: the next Find in Browser leaves them as they
+/// are.
+pub fn apply_fold(app: &mut SolveApp, open: bool, open_by_default: &[String], closed_by_default: &[String], close: &[String]) {
+    app.tree.found_rows.retain(|(row, _)| !open_by_default.contains(row) && !closed_by_default.contains(row) && !close.contains(row));
     let searching = app.tree.search.on();
     for key in open_by_default.iter().chain(closed_by_default) {
         set_open(app, key, false, open);
         if !open && searching {
+            app.tree.search.close(key);
+        }
+    }
+    for key in close {
+        set_open(app, key, false, false);
+        if searching {
             app.tree.search.close(key);
         }
     }
@@ -2037,8 +2055,11 @@ pub(crate) fn menu_toggles(app: &SolveApp) -> Vec<(&'static str, &'static str, b
 }
 
 /// The ⋯ menu's rows that fold the whole tree (#26235): (action id, label id, command).
-pub(crate) const MENU_FOLDS: [(&str, &str, &str); 2] =
-    [("expand-all", "cmd.browser_expand_all", "browser.expand_all"), ("collapse-all", "cmd.browser_collapse_all", "browser.collapse_all")];
+pub(crate) const MENU_FOLDS: [(&str, &str, &str); 3] = [
+    ("expand-all", "cmd.browser_expand_all", "browser.expand_all"),
+    ("expand-visible", "cmd.browser_expand_visible", "browser.expand_visible"),
+    ("collapse-all", "cmd.browser_collapse_all", "browser.collapse_all"),
+];
 
 /// A row of the Browser panel's header or ⋯ menu: the search's magnifier, one of [`MENU_FOLDS`],
 /// or one of [`menu_toggles`], which turns its setting over.

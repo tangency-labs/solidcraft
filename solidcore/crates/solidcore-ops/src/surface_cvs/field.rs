@@ -11,7 +11,7 @@
 //! the points that move are named by the net.
 
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
-use solidcore::nurbs::offset_field::{moved_sides, OffsetField};
+use solidcore::nurbs::offset_field::{moved_sides, Locks, OffsetField};
 use solidcore_record::brep::Brep;
 
 use super::{
@@ -23,13 +23,76 @@ use crate::session::run;
 use crate::surface::{record, sheet_starting};
 use crate::{Error, Result};
 
+/// An offset field from its plain parts, as a client keeps it: the u and v degrees, the u and v
+/// knots on `[0, 1]`, and `count[0] * count[1]` displacements row by row (the u index first).
+/// The knots are checked against the net when the field is applied.
+///
+/// # Errors
+/// [`Error::Argument`] when the displacements are not `count[0] * count[1]`, or a count is 0.
+pub fn offset_field(
+    degrees: [usize; 2],
+    knots: [Vec<f64>; 2],
+    count: [usize; 2],
+    vectors: &[[f64; 3]],
+) -> Result<OffsetField> {
+    let [nu, nv] = count;
+    if nu == 0 || nv == 0 || nu.checked_mul(nv) != Some(vectors.len()) {
+        return Err(Error::Argument);
+    }
+    let rows = vectors
+        .chunks(nv)
+        .map(|r| {
+            r.iter()
+                .map(|&[x, y, z]| solidcore::math::Vec3::new(x, y, z))
+                .collect()
+        })
+        .collect();
+    let [u_knots, v_knots] = knots;
+    Ok(OffsetField {
+        degrees: (degrees[0], degrees[1]),
+        u_knots,
+        v_knots,
+        vectors: rows,
+    })
+}
+
+/// The offset field of spline face `face` of `body` with the control points `moves` names (net
+/// index `(i, j)` and displacement) moved and every other point still
+/// ([`OffsetField::from_moves`] on the face's own surface): the field an Edit Face keeps.
+///
+/// # Errors
+/// As [`field_face`] for the face; the kernel's refusal of a move (outside the net, not finite,
+/// held by a lock) as its status.
+pub fn field_of_moves(
+    body: &Brep,
+    face: usize,
+    moves: &[((usize, usize), [f64; 3])],
+    locks: Locks,
+) -> Result<OffsetField> {
+    let record_face = body.faces.get(face).ok_or(Error::Argument)?;
+    untrimmed_face(record_face)?;
+    let sheet = face_sheet(body, face)?;
+    let ((u, v), points) = untrimmed(&sheet)?;
+    if points.is_rational() {
+        return Err(Error::Unsupported(
+            "a rational surface takes no offset field",
+        ));
+    }
+    let base = kernel_surface(u, v, points)?;
+    let moves: Vec<((usize, usize), solidcore::math::Vec3)> = moves
+        .iter()
+        .map(|&(at, [x, y, z])| (at, solidcore::math::Vec3::new(x, y, z)))
+        .collect();
+    OffsetField::from_moves(&base, &moves, locks).map_err(status)
+}
+
 /// The body record `body` with spline face `face` displaced by `field`, every other face as it
 /// was, unless a side the field moves carries an edge into it (that face then follows, as a
 /// control-point move's neighbours do).
 ///
 /// # Errors
 /// [`Error::Argument`] for a face past the record's list or not on a B-spline surface of its own
-/// (an analytic face, which is never converted to be edited); [`Error::Unsupported`] for a trimmed
+/// (an analytic face: editing one is not supported yet); [`Error::Unsupported`] for a trimmed
 /// face, a rational surface, or a field that moves a side of a face whose net changed since the
 /// field was made; the kernel's refusal of the field (its net not matching its knots) as its
 /// status; as [`super::move_face_cvs`] for the faces that follow a moved side.
