@@ -1,0 +1,1 @@
+blend: a trimmed neighbour's volume, where its faces' volumes cancel a hundredfold (a thin body turned off z), is measured on the body turned thin along z, and no longer comes out wrong or negative (#33013)
