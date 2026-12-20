@@ -591,15 +591,21 @@ fn thickness_shares(bodies: &[&solidcraft_doc::ModelBody], method: crate::Thickn
                 return 0;
             }
             let faces = b.body.face_count();
+            let added = MAX_BALL_SUBDIV_VERTS.max(faces);
             match method {
                 crate::ThicknessMethod::Ray => {
-                    let pts = if edge_margin > 0.0 { b.mesh().positions.len().max(MAX_BALL_SUBDIV_VERTS) } else { b.mesh().positions.len() };
+                    let pts = if edge_margin > 0.0 {
+                        b.mesh().positions.len().saturating_add(added).min(MAX_THICKNESS_POINTS)
+                    } else {
+                        b.mesh().positions.len()
+                    };
                     pts.saturating_mul(faces + THICKNESS_RAY_COST)
                 }
                 crate::ThicknessMethod::Ball => {
-                    // Rolling-ball mode subdivides coarse planar faces up to `MAX_BALL_SUBDIV_VERTS`
-                    // and runs several closed-form shrinking-ball steps per point.
-                    let pts = b.mesh().positions.len().max(MAX_BALL_SUBDIV_VERTS);
+                    // Rolling-ball mode subdivides coarse planar faces by up to
+                    // `MAX_BALL_SUBDIV_VERTS` (at least one vertex per face) and runs several
+                    // closed-form shrinking-ball steps per point.
+                    let pts = b.mesh().positions.len().saturating_add(added).min(MAX_THICKNESS_POINTS);
                     pts.saturating_mul((faces + THICKNESS_RAY_COST) + 6 * (faces + 64))
                 }
             }
@@ -982,11 +988,19 @@ fn point_faces(mesh: &solidcraft_geom::Mesh) -> Vec<u32> {
 /// order that halves the gaps between those taken ([`spread_order`]). Points no triangle uses are
 /// left out.
 fn measuring_order(face: &[u32]) -> Vec<usize> {
+    measuring_order_range(face, 0..face.len())
+}
+
+fn measuring_order_range(face: &[u32], range: std::ops::Range<usize>) -> Vec<usize> {
     let mut by_face: std::collections::BTreeMap<u32, Vec<usize>> = std::collections::BTreeMap::new();
-    for (i, f) in face.iter().enumerate().filter(|(_, f)| **f != u32::MAX) {
-        by_face.entry(*f).or_default().push(i);
+    for i in range {
+        if let Some(&f) = face.get(i)
+            && f != u32::MAX
+        {
+            by_face.entry(f).or_default().push(i);
+        }
     }
-    let mut ranked: Vec<(usize, usize, usize)> = Vec::with_capacity(face.len());
+    let mut ranked: Vec<(usize, usize, usize)> = Vec::new();
     for (k, at) in by_face.into_values().enumerate() {
         ranked.extend(spread_order(at).into_iter().enumerate().map(|(round, i)| (round, k, i)));
     }
@@ -1066,9 +1080,10 @@ fn display_values(mesh: &solidcraft_geom::Mesh, thickness: &[f64], face: &[u32],
     values
 }
 
-/// Maximum vertices produced when subdividing coarse planar/ruling triangles for rolling-ball
-/// thickness sampling so interior wall regions (away from sharp outer edges and under ribs/bosses)
-/// are sampled and coloured accurately without exceeding the measurement budget.
+/// Maximum additional vertices produced when subdividing coarse planar/ruling triangles for
+/// rolling-ball and `edge_margin` thickness sampling so interior wall regions (away from sharp
+/// outer edges and under ribs/bosses) are sampled and coloured accurately without exceeding the
+/// measurement budget.
 const MAX_BALL_SUBDIV_VERTS: usize = 1_200;
 
 /// Shrunk inscribed-ball radius `|q - p|^2 / (2 n.(q - p))` for a sphere tangent at `p` with
@@ -1105,7 +1120,9 @@ fn measure_thickness(
     let mesh = if (is_ball || edge_margin > 0.0) && !b.body.is_mesh() && b.is_closed() {
         let q_sub = solidcraft_kernel::query::Query::of(&b.body);
         let max_edge = (b.body.size() / 14.0).clamp(0.5, 3.0);
-        q_sub.subdivide_flat_edges(&source_mesh, max_edge, MAX_BALL_SUBDIV_VERTS).map_or_else(|| source_mesh.clone(), std::sync::Arc::new)
+        let added_budget = MAX_BALL_SUBDIV_VERTS.max(b.body.face_count());
+        let max_verts = orig_n.saturating_add(added_budget).min(MAX_THICKNESS_POINTS);
+        q_sub.subdivide_flat_edges(&source_mesh, max_edge, max_verts).map_or_else(|| source_mesh.clone(), std::sync::Arc::new)
     } else {
         source_mesh.clone()
     };
@@ -1133,12 +1150,16 @@ fn measure_thickness(
         let faces = b.body.face_count().max(1);
         let accept = (b.body.ray_tolerance().max(b.body.size() * 1e-9) * 10.0).max(1e-9);
         let near = accept.max(b.body.size() * 1e-6);
-        let mut order = measuring_order(&face);
-        if n > orig_n {
-            // Put newly subdivided interior vertices ahead of original boundary vertices so
-            // face interiors are sampled first under budget limits.
-            order.sort_by_key(|&i| i < orig_n);
-        }
+        let mut order = if n > orig_n {
+            // Put newly subdivided interior vertices ahead of original boundary vertices,
+            // interleaved round-robin across every subdivided face so every face gets an
+            // interior sample before any face takes a second sample or boundary vertex.
+            let mut combined = measuring_order_range(&face, orig_n..n);
+            combined.extend(measuring_order_range(&face, 0..orig_n));
+            combined
+        } else {
+            measuring_order(&face)
+        };
         if edge_margin > 0.0 {
             let sharp = q.sharp_convex_edges(SHARP_CONVEX_ANGLE_RAD, near);
             if !sharp.is_empty() {
@@ -3229,11 +3250,7 @@ mod tests {
             s.execute("solid.cylinder", &json!({"diameter": 20, "height": 80, "base": [-12, -35, 0], "axis": "Y", "body_name": "Z1"})).unwrap();
             s.execute("solid.combine", &json!({"target": "P", "tools": ["Q1", "Z1"]})).unwrap();
             let orig_verts = s.model.state().bodies[0].mesh().positions.len();
-            assert!(
-                orig_verts > super::MAX_BALL_SUBDIV_VERTS,
-                "precondition: body mesh has >{} verts ({orig_verts})",
-                super::MAX_BALL_SUBDIV_VERTS
-            );
+            assert!(orig_verts > super::MAX_BALL_SUBDIV_VERTS, "precondition: body mesh has >{} verts ({orig_verts})", super::MAX_BALL_SUBDIV_VERTS);
 
             for method in ["ray", "ball"] {
                 let out = s.execute("inspect.thickness", &json!({"min": "0.3", "method": method, "edge_margin": 0.05})).unwrap();
