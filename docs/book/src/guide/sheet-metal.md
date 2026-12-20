@@ -328,9 +328,11 @@ faces) run parallel, the rule's **gap** apart, either side of the plane halfway 
 flanges. Flanges at 72° get slanted
 ends in the flat; corners that aren't square close the same way, and at 90° it is the corner
 the rule always gave. When one flange meets the corner square to its own bend and the other is more than about
-40° off square, the corner is a butt instead. The slanted flange keeps the square end it
-was drawn with, and the other stops the rule's gap past that flange's inner face, so the
-square end has no slot. A milder difference, such as 90° beside 60°, 75° or 120°, still
+40° off square, the corner is a butt instead. The flange that is off square keeps the end it
+was drawn with. The other stops the rule's gap past that flange's inner face, so the kept
+end has no slot. A 45° flange beside a 90° wall is this case: the line in the 90° wall is
+45° off square, so that wall keeps its end, and the 45° flange stops back by the sheet's
+thickness plus the gap. A milder difference, such as 90° beside 60°, 75° or 120°, still
 meets as a mitre. A corner that can't be closed (a gap under 0.01 mm, flanges bending
 opposite ways, ends that would overlap in the flat pattern) stays open, and the flange feature
 reports a warning saying where. A flange added by a later feature closes the corner with the

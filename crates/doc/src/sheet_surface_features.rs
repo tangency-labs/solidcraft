@@ -4361,14 +4361,20 @@ pub(crate) fn close_corners_on(
         // The rip runs with the new flange's material on its left. `into_f` and `into_w` are the
         // way a lap cuts each panel back from that edge, square to it.
         let up = mf.perp().dot(if e1 == 0.0 { on_f.dir } else { -on_f.dir }) > 0.0;
+        let way = if up { line } else { -line };
         let (edge_f, edge_w) = (if up { mf } else { -mf }, if up { mw } else { -mw });
         let (into_f, into_w) = (edge_f.perp(), -edge_w.perp());
+        // How far the sheet turns across the edge, from the new flange to the other (as
+        // Convert reads a rip's turn). One value serves the butt and the mitre.
+        let across = (-pw.z).cross(way);
+        let turn = across.dot(pf.z).det_atan2(across.dot(way.cross(pf.z)));
         // One flange meets the corner square to its own bend and the other is far off square.
-        // A mitre would cut both back from the same line, and the square end would open a slot
-        // on the face the slanted flange already covers. The slanted flange keeps the square end
-        // it was drawn with. The square one stops the rule's gap past that flange's inner face.
+        // A mitre would set both ends back from the same line and leave a slot. The flange
+        // whose line is off square keeps the end it was drawn with. The flange whose line is
+        // square stops the rule's gap past that kept end's inner face. A 45° flange beside a
+        // 90° wall is this case: the 90° wall keeps its end, and the 45° flange is set back.
         // A milder difference still mitres: see [`BUTT_SLANT_SIN`].
-        let (lean_f, lean_w) = (meeting_lean(mf, on_f.dir), meeting_lean(mw, on_w.dir));
+        let (lean_f, lean_w) = (cad_geom::sheet_corner::meeting_lean(mf, on_f.dir), cad_geom::sheet_corner::meeting_lean(mw, on_w.dir));
         let square = |lean: Option<f64>| lean.is_some_and(|s| s >= BUTT_SQUARE_SIN);
         let slant = |lean: Option<f64>| lean.is_some_and(|s| s < BUTT_SLANT_SIN);
         let (square_f, square_w) = (square(lean_f) && slant(lean_w), square(lean_w) && slant(lean_f));
@@ -4379,9 +4385,10 @@ pub(crate) fn close_corners_on(
             } else {
                 (&rw, ow.clone(), &on_w, side_w, e2, s2, mw, cw, pw, pf, into_w, ob.length)
             };
-            if let (Some(moved), Some(cut)) =
-                (to_line(region, origins_sq, an, side, end, at, m, band)?, gap_behind(place_sq, place_sl, corner, into, span, t, gap))
-                && moved.rise > 1e-9
+            if let (Some(moved), Some(cut)) = (
+                to_line(region, origins_sq, an, side, end, at, m, band)?,
+                cad_geom::sheet_corner::gap_behind(place_sq, place_sl, corner, into, span, t, gap),
+            ) && moved.rise > 1e-9
             {
                 let h = moved.rise;
                 let panel = if square_is_f { f } else { w };
@@ -4418,8 +4425,6 @@ pub(crate) fn close_corners_on(
                 let [f0, f1] = ef;
                 let [w0, w1] = ew;
                 let (df, dw) = ((f1 - f0) * (1.0 / h), (w1 - w0) * (1.0 / h));
-                let (y, into_turn) = (pf.z, (-pw.z).cross(if up { line } else { -line }));
-                let turn = into_turn.dot(y).det_atan2(into_turn.dot((if up { line } else { -line }).cross(y)));
                 sheet.joints.push(Joint {
                     a: Anchor { panel: f, origin: f0, dir: df },
                     b: Anchor { panel: w, origin: w0, dir: dw },
@@ -4442,13 +4447,8 @@ pub(crate) fn close_corners_on(
         if !(h > 1e-9) {
             continue;
         }
-        let way = if up { line } else { -line };
         let ends = |x: Vec2, m: Vec2| if up { [x, x + m * h] } else { [x + m * h, x] };
         let (ef, ew) = (ends(cf, mf), ends(cw, mw));
-        // How far the sheet turns across the edge, from the new flange to the other (as
-        // Convert reads a rip's turn).
-        let (y, into_w) = (pf.z, (-pw.z).cross(way));
-        let turn = into_w.dot(y).det_atan2(into_w.dot(way.cross(y)));
         // The flange that reaches past the other keeps the mitre's gap on up its side: set back
         // past the rip's end as far as the rip's lap cuts it below, its side stays one line.
         let lap = Lap::Miter { gap };
@@ -4561,40 +4561,6 @@ const BUTT_SQUARE_SIN: f64 = 0.965_925_826_289_068_3;
 /// a 90° wall is past it: the line in the wall is 45° off square. A 60° or 120° flange beside a
 /// 90° wall is not (30° off), so that corner, and the 75°/90°/105°/120° tray, still mitre.
 const BUTT_SLANT_SIN: f64 = 0.754_709_580_222_772;
-
-/// Sine of the angle between the meeting line `m` and the bend `dir`, in this panel's chart.
-fn meeting_lean(m: Vec2, dir: Vec2) -> Option<f64> {
-    m.normalized().map(|u| u.cross(dir).abs())
-}
-
-/// How far to cut the point `corner` back along `into` so the end lies the rule's `gap` past the
-/// inner face of the covering wall `cover`. The probe a step `reach` along `into` says which face
-/// of `cover` the flange stands on. None when that step still lies in the wall, or the end would
-/// not move into the flange.
-fn gap_behind(flange: &Rigid3, cover: &Rigid3, corner: Vec2, into: Vec2, reach: f64, t: f64, gap: f64) -> Option<f64> {
-    let into = into.normalized()?;
-    if !(gap.is_finite() && gap >= 0.0 && t > 0.0 && reach > t) {
-        return None;
-    }
-    let step = (reach * 0.5).max(t * 4.0);
-    let probe = flange.point((corner + into * step).extend(t * 0.5));
-    let depth = (probe - cover.shift).dot(cover.z);
-    let tol = 1e-6;
-    let (origin, normal) = if depth > t - tol {
-        (cover.shift + cover.z * (t + gap), cover.z)
-    } else if depth < tol {
-        (cover.shift - cover.z * gap, -cover.z)
-    } else {
-        return None;
-    };
-    let at = flange.point(corner.extend(0.0));
-    let rate = normal.dot(flange.vector(into.extend(0.0)));
-    if !(rate.abs() > 1e-8) {
-        return None;
-    }
-    let u = normal.dot(origin - at) / rate;
-    (u.is_finite() && u > 1e-6 && u < reach - 1e-4).then_some(u)
-}
 
 /// The warning of a hem whose edge runs into a bend at an end: it stops where the bend starts
 /// (#29606).
