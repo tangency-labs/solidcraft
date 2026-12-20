@@ -1712,18 +1712,17 @@ fn relocate_grazing_seams_against(k: &mut Kernel, a: &mut Brep, b: &Brep) -> Res
         return Ok(());
     }
 
-    // Collect planar faces of `b` and `b`'s overall bounding box.
+    // Collect planar faces of `b` using their loose (non-memoizing) bounding boxes so
+    // the pre-scan never populates `face_box_memo` or solves edge curves on untouched faces.
     let mut planes = Vec::new();
-    let mut b_box = crate::geom::extent3d::Extent3d::new();
     for &gf in b.face_list() {
-        let fbox = crate::query::api_queries::face_bounding_box(k, b, gf, true)?;
-        b_box = b_box.union(&fbox);
         let Some(surface) = b.face(gf)?.surface.as_ref() else {
             continue;
         };
         let SurfaceKind::Plane(plane) = surface.kind() else {
             continue;
         };
+        let fbox = crate::query::api_queries::face_bounding_box(k, b, gf, false)?;
         let (origin, x, y) = plane.position().canonical();
         let normal = x.cross(y);
         planes.push(PeerPlane {
@@ -1736,6 +1735,7 @@ fn relocate_grazing_seams_against(k: &mut Kernel, a: &mut Brep, b: &Brep) -> Res
         return Ok(());
     }
 
+    let mut b_box: Option<crate::geom::extent3d::Extent3d> = None;
     for cand in seam_candidates {
         if a.face(cand.face).is_err() || a.edge(cand.seam_edge).is_err() {
             continue;
@@ -1752,6 +1752,17 @@ fn relocate_grazing_seams_against(k: &mut Kernel, a: &mut Brep, b: &Brep) -> Res
         }) {
             continue;
         }
+        let b_box = if let Some(existing) = b_box {
+            existing
+        } else {
+            let mut acc = crate::geom::extent3d::Extent3d::new();
+            for &gf in b.face_list() {
+                let fbox = crate::query::api_queries::face_bounding_box(k, b, gf, false)?;
+                acc = acc.union(&fbox);
+            }
+            b_box = Some(acc);
+            acc
+        };
         // Score candidate rotation angles: reject any that also graze a peer plane (whether
         // transversely or tangentially), and prefer angles whose generator midpoint lies
         // outside the peer's bounding box (then farthest from all peer planes).
