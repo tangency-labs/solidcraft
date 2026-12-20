@@ -468,11 +468,11 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(_) => return Err(bad(cmd, "`holes` must be \"all\" or a list of points [x, y, z] on the inner loops")),
     };
-    let outer = bool_(p, "outer").unwrap_or(false);
+    let outer = optional_flag(p, "outer", false, cmd)?;
     if !outer && holes.as_ref().is_some_and(Vec::is_empty) {
         return Err(bad(cmd, "nothing to untrim: pick holes to remove or restore the outer boundary"));
     }
-    let in_place = bool_(p, "in_place").unwrap_or(false);
+    let in_place = optional_flag(p, "in_place", false, cmd)?;
     // Only a surface's face is untrimmed where it is; a copy is made where the sheet is shown.
     let (mut point, mut holes) = (point, holes);
     if in_place
@@ -745,7 +745,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         faces: faces.into_iter().map(FacePick).collect(),
         body: str_(p, "body").map(BodyName::from),
         distance,
-        chain: bool_(p, "chain").unwrap_or(false),
+        chain: optional_flag(p, "chain", false, cmd)?,
         tolerance,
         stays_surface: stays_surface(p, cmd)?,
         corners: Some(offset_corners(p, cmd)?),
@@ -1279,7 +1279,7 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
         mode,
         angle,
         direction: direction.map(Dir),
-        flip: bool_(p, "flip").unwrap_or(false),
+        flip: optional_flag(p, "flip", false, cmd)?,
         corners,
         face: face.map(FacePick),
         far,
@@ -1341,9 +1341,9 @@ fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
         }
         raw_bodies
     };
-    let tolerance = expr(p, "tolerance").unwrap_or_else(|| "0".into());
+    let tolerance = optional_expr(p, "tolerance", cmd)?.unwrap_or_else(|| "0".into());
     check_expr(s, &tolerance, Kind::Length, cmd, "tolerance")?;
-    let allow_open = bool_(p, "allow_open").unwrap_or(false);
+    let allow_open = optional_flag(p, "allow_open", false, cmd)?;
     add_feature(
         s,
         p,
@@ -1381,7 +1381,7 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     let thickness = required_expr(p, "thickness", cmd, "`thickness` is required")?;
     check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
     let target_features = super::features::feature_body_refs(s, p, "target_features", cmd)?;
-    let symmetric = bool_(p, "symmetric").unwrap_or(false);
+    let symmetric = optional_flag(p, "symmetric", false, cmd)?;
     let state = s.model.state();
     let forms: Vec<_> = bodies
         .iter()
@@ -1565,7 +1565,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         if keep_with.is_empty() {
             return Err(bad(cmd, "`keep_with` must be [x, y, z] on the side of the other surface to keep"));
         }
-        let (stitch, extend) = (bool_(p, "stitch").unwrap_or(false), bool_(p, "extend").unwrap_or(false));
+        let (stitch, extend) = (optional_flag(p, "stitch", false, cmd)?, optional_flag(p, "extend", false, cmd)?);
         let kind = FeatureKind::SurfaceTrim {
             body: BodyName(body),
             plane: xy(),
@@ -10202,6 +10202,76 @@ mod tests {
                     Err(e) if !e.to_string().contains(&want) => wrong.push(format!("{cmd} {key}={given}: {e}")),
                     Err(_) => {}
                 }
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+        assert_eq!(s.doc.features.len(), before);
+    }
+
+    /// A true/false option or a stitch tolerance of the wrong kind is refused, naming it. Before,
+    /// `"allow_open": "yes"` or `"symmetric": 1` was read as the default (false), and a stitch
+    /// `tolerance` of `true`, `[1]` or 1e10 was read as 0, so the command answered as if the option
+    /// had been left out. Every case is run, and all the wrong answers are listed together.
+    #[test]
+    fn an_option_of_the_wrong_kind_is_refused_not_read_as_its_default() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [-10.0, -10.0], [10.0, 10.0]);
+        sheet(&mut s, "XZ", "B", [-10.0, -10.0], [10.0, 10.0]);
+        let flag = |cmd: &'static str, base: Value, key: &'static str| (cmd, base, key, "must be true or false");
+        let stitch = json!({"bodies": ["A", "B"]});
+        let mutual = json!({"body": "A", "with": "B", "keep": [5, 5, 0], "keep_with": [0, 0, 5]});
+        let cases = [
+            flag("surface.stitch", stitch.clone(), "allow_open"),
+            flag("surface.trim", mutual.clone(), "stitch"),
+            flag("surface.trim", mutual, "extend"),
+            flag("surface.thicken", json!({"bodies": ["A"], "thickness": 1}), "symmetric"),
+            flag("surface.offset", json!({"faces": [[0, 5, 0]], "distance": 1}), "chain"),
+            flag("surface.ruled", json!({"body": "A", "edges": [[10, 0, 0]], "distance": 1}), "flip"),
+            flag("surface.untrim", json!({"face": {"body": "A", "point": [0, 0, 0]}}), "outer"),
+            flag("surface.untrim", json!({"face": {"body": "A", "point": [0, 0, 0]}}), "in_place"),
+        ];
+        let before = s.doc.features.len();
+        let mut wrong = Vec::new();
+        for (cmd, base, key, want) in &cases {
+            for given in [json!("yes"), json!(1), json!([true])] {
+                let mut p = base.clone();
+                p[key] = given.clone();
+                match s.execute(cmd, &p) {
+                    Ok(_) => wrong.push(format!("{cmd} {key}={given}: accepted")),
+                    Err(e) if !e.to_string().contains(&format!("`{key}` {want}")) => wrong.push(format!("{cmd} {key}={given}: {e}")),
+                    Err(_) => {}
+                }
+                while s.doc.features.len() > before {
+                    run(&mut s, "edit.undo", json!({}));
+                }
+            }
+            // The two truth values are still read (whatever the geometry then says).
+            for given in [json!(true), json!(false)] {
+                let mut p = base.clone();
+                p[key] = given.clone();
+                if let Err(e) = s.execute(cmd, &p) {
+                    assert!(!e.to_string().contains(want), "{cmd} {key}={given}: {e}");
+                }
+                while s.doc.features.len() > before {
+                    run(&mut s, "edit.undo", json!({}));
+                }
+            }
+        }
+        for (given, want) in [
+            (json!(true), "`tolerance` must be a number or an expression"),
+            (json!([1]), "`tolerance` must be a number or an expression"),
+            (json!({"a": 1}), "`tolerance` must be a number or an expression"),
+            (json!(1e10), "`tolerance` must be a number between -1e9 and 1e9"),
+        ] {
+            let mut p = stitch.clone();
+            p["tolerance"] = given.clone();
+            match s.execute("surface.stitch", &p) {
+                Ok(_) => wrong.push(format!("surface.stitch tolerance={given}: accepted")),
+                Err(e) if !e.to_string().contains(want) => wrong.push(format!("surface.stitch tolerance={given}: {e}")),
+                Err(_) => {}
+            }
+            while s.doc.features.len() > before {
+                run(&mut s, "edit.undo", json!({}));
             }
         }
         assert!(wrong.is_empty(), "{}", wrong.join("\n"));
