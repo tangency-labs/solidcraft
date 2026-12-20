@@ -578,7 +578,8 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
             if t.len() == 3
                 && t.chars().all(|c| c.is_ascii_digit())
                 && let Some(&(Tok::Num(before), ps, pe)) = out.last()
-                && let Some(prev) = s.get(ps..pe).filter(|p| (1..=3).contains(&p.chars().count()) && p.chars().all(|c| ascii_form(c).is_ascii_digit()))
+                && let Some(prev) =
+                    s.get(ps..pe).filter(|p| (1..=3).contains(&p.chars().count()) && p.chars().all(|c| ascii_form(c).is_ascii_digit()))
                 && s.get(pe..at(st)).is_some_and(|gap| !gap.is_empty() && gap.chars().all(char::is_whitespace))
             {
                 return Err(DocError::Expr(format!(
