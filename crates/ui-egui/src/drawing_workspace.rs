@@ -4,6 +4,7 @@
 
 use cad_values::Vec2;
 use egui::{Rect, Sense, Stroke, pos2, vec2};
+use serde_json::Value;
 
 use crate::drawing_sheet_page::{active_sheet, select_sheet};
 
@@ -532,13 +533,10 @@ fn check_finding_context(app: &SolveApp, finding: &Value) -> String {
     let sheet = drawing.as_ref().and_then(|d| d.sheets.iter().find(|s| Some(s.id) == decode(sheet_id)));
     let name = drawing.as_ref().and_then(|d| {
         let id = decode(object_id)?;
-        d.view(id)
-            .map(|v| v.name.as_str())
-            .or_else(|| d.sketches.iter().find(|s| s.id == id).map(|s| s.name.as_str()))
-            .or_else(|| {
-                let placed = d.placed_symbols.iter().find(|s| s.id == id)?;
-                d.symbols.iter().find(|s| s.id == placed.symbol).map(|s| s.name.as_str())
-            })
+        d.view(id).map(|v| v.name.as_str()).or_else(|| d.sketches.iter().find(|s| s.id == id).map(|s| s.name.as_str())).or_else(|| {
+            let placed = d.placed_symbols.iter().find(|s| s.id == id)?;
+            d.symbols.iter().find(|s| s.id == placed.symbol).map(|s| s.name.as_str())
+        })
     });
     let sheet_name = sheet.map_or(sheet_id, |s| s.name.as_str());
     let object_name = name.filter(|name| !name.is_empty()).unwrap_or(object_id);
