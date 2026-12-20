@@ -1578,11 +1578,10 @@ fn chamfers_overlapping_near_free_ends_build_as_two_features_do() {
     );
 }
 
-/// Four square spherical caps joined at their sides. The valleys meet at one vertex.
-/// Each arm is split at a meridian, so all eight edge pieces are picked.
-#[test]
-fn a_round_builds_at_the_crossing_of_spherical_valleys() {
-    all_fixes();
+/// Four square spherical caps of R30 spheres centred 20 below their 20 x 20 squares, at
+/// (0, 0), (20, 0), (0, 20) and (20, 20), joined at their sides. The valleys run along
+/// x = 10 and y = 10 and meet at one vertex.
+fn four_spherical_caps() -> Body {
     let cap = |x, y| {
         let sphere = make_sphere([x, y, -20.0], 30.0).unwrap();
         let box_ = make_box([x - 10.0, y - 10.0, 0.0], [20.0; 3]).unwrap();
@@ -1599,23 +1598,35 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
         .unwrap()
         .unwrap();
     assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    body
+}
 
+/// The valley edges of [`four_spherical_caps`] picked at these stations: the x = 10 arm
+/// at y = -5, 5, 15 and 25, then the y = 10 arm at x = -5, 5, 15 and 25. Each arm is
+/// split at a meridian, so the eight stations are eight distinct edge pieces.
+fn valley_edges(body: &Body, x_arm: &[f64], y_arm: &[f64]) -> Vec<usize> {
     // At these stations, the perpendicular distance to either sphere centre is sqrt(125)
     // in the XY plane. The shared edge lies on the upper hemisphere of both spheres.
     let z = det::sqrt(30.0 * 30.0 - 125.0) - 20.0;
-    let mut edges = [
-        [10.0, -5.0, z],
-        [10.0, 5.0, z],
-        [10.0, 15.0, z],
-        [10.0, 25.0, z],
-        [-5.0, 10.0, z],
-        [5.0, 10.0, z],
-        [15.0, 10.0, z],
-        [25.0, 10.0, z],
-    ]
-    .map(|point| edge_at(&body, point));
+    let mut edges: Vec<usize> = x_arm
+        .iter()
+        .map(|&y| edge_at(body, [10.0, y, z]))
+        .chain(y_arm.iter().map(|&x| edge_at(body, [x, 10.0, z])))
+        .collect();
     edges.sort_unstable();
     assert!(edges.windows(2).all(|pair| pair[0] != pair[1]));
+    edges
+}
+
+const ARM: [f64; 4] = [-5.0, 5.0, 15.0, 25.0];
+
+/// Four square spherical caps joined at their sides. The valleys meet at one vertex.
+/// Each arm is split at a meridian, so all eight edge pieces are picked.
+#[test]
+fn a_round_builds_at_the_crossing_of_spherical_valleys() {
+    all_fixes();
+    let body = four_spherical_caps();
+    let edges = valley_edges(&body, &ARM, &ARM);
 
     let made = blend(&body, Blend::Round, &edges, &[1.0], &[], Corners::Filled)
         .unwrap_or_else(|error| panic!("{error:?}: {:?}", session::take_failure_detail()));
@@ -1650,4 +1661,71 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
         corner_faces += 1;
     }
     assert_eq!(corner_faces, 2);
+}
+
+/// The radii and picks of #33159 that #33593 left out, on the caps of
+/// [`a_round_builds_at_the_crossing_of_spherical_valleys`]: all eight pieces at r 0.5 and
+/// r 4 meet in one ball on the shared offset centre, five of the issue's six seam picks
+/// (the x = 10 arm and the y = 10 arm's half at x < 10) build, and each arm alone
+/// builds, the two arms adding the same volume by symmetry.
+#[test]
+fn rounds_at_the_crossing_of_spherical_valleys_build_at_other_radii_and_picks() {
+    all_fixes();
+    let base = volume(&four_spherical_caps());
+    // The round fills the valley, so it adds volume. The arguments are stations on the arms.
+    let added = |x_arm: &[f64], y_arm: &[f64], r: f64| {
+        let body = four_spherical_caps();
+        let edges = valley_edges(&body, x_arm, y_arm);
+        let made = blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap_or_else(
+            |error| panic!("r {r}: {error:?}: {:?}", session::take_failure_detail()),
+        );
+        assert_eq!(made.dropped, vec![false; edges.len()], "r {r}");
+        assert_eq!(body.solid_count().unwrap(), 1, "r {r}");
+        assert!(body.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let grown = volume(&body) - base;
+        (body, grown)
+    };
+
+    let mut grown_by_radius = Vec::new();
+    for r in [0.5, 4.0] {
+        let (body, grown) = added(&ARM, &ARM, r);
+        assert!(grown > 0.0, "r {r}: {grown}");
+        // The four caps' R(30 + r) offsets meet above the crossing.
+        let centre = Vec3::new(
+            10.0,
+            10.0,
+            det::sqrt((30.0 + r) * (30.0 + r) - 200.0) - 20.0,
+        );
+        let brep = body.kernel();
+        let mut balls = 0;
+        for &face in brep.face_list() {
+            let surface = brep.face(face).unwrap().surface.as_ref().unwrap();
+            let Some(BlendRef::Corner { corner, .. }) = surface.procedural_blend() else {
+                continue;
+            };
+            let Some(patch) = corner.as_ball() else {
+                continue;
+            };
+            assert_eq!(patch.radius(), r);
+            let actual = patch.centre();
+            assert!((actual.x - centre.x).abs() < 1e-8, "r {r}: {actual:?}");
+            assert!((actual.y - centre.y).abs() < 1e-8, "r {r}: {actual:?}");
+            assert!((actual.z - centre.z).abs() < 1e-8, "r {r}: {actual:?}");
+            balls += 1;
+        }
+        assert_eq!(balls, 2, "r {r}");
+        grown_by_radius.push(grown);
+    }
+
+    let (_, five) = added(&ARM, &ARM[..2], 1.0);
+    let (_, x_arm) = added(&ARM, &[], 1.0);
+    let (_, y_arm) = added(&[], &ARM, 1.0);
+    let (_, all) = added(&ARM, &ARM, 1.0);
+    assert!(rel(x_arm, y_arm) < 1e-9, "{x_arm} against {y_arm}");
+    assert!(x_arm < five && five < all, "{x_arm} < {five} < {all}");
+    // A larger ball fills more of the valley.
+    assert!(
+        grown_by_radius[0] < all && all < grown_by_radius[1],
+        "{grown_by_radius:?} around {all}"
+    );
 }
