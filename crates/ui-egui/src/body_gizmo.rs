@@ -667,6 +667,24 @@ mod tests {
         for letter in ["x", "y", "z"] {
             assert!(crate::scenario::handle_at(&format!("body_gizmo:axis:{letter}")).is_some(), "{letter} stands beside the body");
         }
+        // Each line points along its world axis as the view shows it. From the front (Z up), X runs
+        // right and Z up, and Y points into the screen, so its tip stays on the triad's origin: at
+        // the Z tip's screen x and the X tip's screen y. From the top, X runs right and Y up, and Z
+        // points out of the screen. Screen y grows downwards.
+        let tips = |h: &mut crate::scenario::Harness, view: &str| {
+            h.call("ui.view", json!({"view": view}));
+            h.settle();
+            let tip = |letter: &str| crate::scenario::handle_at(&format!("body_gizmo:axis:{letter}")).expect(letter);
+            (tip("x"), tip("y"), tip("z"))
+        };
+        let (x, y, z) = tips(&mut h, "front");
+        assert!(x.x > z.x + 1.0, "front: X runs right of Z: {x:?} {z:?}");
+        assert!(z.y < x.y - 1.0, "front: Z stands above X: {z:?} {x:?}");
+        assert!((y.x - z.x).abs() <= 1.0 && (y.y - x.y).abs() <= 1.0, "front: Y points into the screen: {y:?} at the origin ({}, {})", z.x, x.y);
+        let (x, y, z) = tips(&mut h, "top");
+        assert!(x.x > y.x + 1.0, "top: X runs right of Y: {x:?} {y:?}");
+        assert!(y.y < x.y - 1.0, "top: Y stands above X: {y:?} {x:?}");
+        assert!((z.x - y.x).abs() <= 1.0 && (z.y - x.y).abs() <= 1.0, "top: Z points out of the screen: {z:?} at the origin ({}, {})", y.x, x.y);
     }
 
     /// #26176: Home leaves `cam.target` offset from the model center so the model sits in the free
