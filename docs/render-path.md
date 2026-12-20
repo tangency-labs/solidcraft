@@ -56,6 +56,21 @@ as the completed image. Partially computed passes are not displayed. The host re
 at most two prepaid snapshots; pinned external snapshots may skip a publication without
 stalling final rendering, and this is counted in `preview_retention_skips`. Screen repaints may coalesce fast complete-pass updates.
 Provisional PNGs never become exportable results or retained linear EXR masters.
+The live canvas of the Render workspace publishes differently: its private session marks its jobs
+as interactive (a runtime-only `JobOptions::live_preview`, never part of a request or a saved setup). Such a job
+shows pass 1, 2, 4, 8, ... and any pass 50 ms after the previous picture, and a GPU display resolve
+packs exposure, tone map, RGB gain, contrast, saturation, vignette and the background or backdrop
+into sRGB RGBA8 (within 1/255 of the CPU encoder), so 4 bytes per pixel are read back and no PNG or digest is
+made for a provisional picture. Looks, bloom, the photographic stack, X2 supersampling, adaptive
+sampling and paged films keep the PNG route. The completed image, exports and every other job keep their PNG and SHA-256.
+A client that only waits for the end and exports (the headless `solidcraft-cli render`) marks its session the opposite
+way (a runtime-only `JobOptions::no_previews`, likewise never part of a request or a saved setup): the GPU
+executor then publishes no provisional pass, so no film readback, tone map, PNG or digest is made per sample, no
+preview slot is prepaid, and whole samples chain in one submission. Samples, seed and random streams are
+unchanged, so the final PNG, its `png_sha256` and the raw master are bit-for-bit those of a job with previews.
+A headless host (`gpu::path::host()`) also leaves the common non-opaque scene program to the first job that
+needs it; an opaque scene never does, and on a cold driver cache that program is the larger compile. The
+interactive window still builds it before advertising readiness.
 Adaptive jobs also publish each complete pilot pass and production iteration. Pilot
 images show the pilot mean; those samples remain excluded from the final master.
 Production images normalize unfinished sums by their completed iteration count and

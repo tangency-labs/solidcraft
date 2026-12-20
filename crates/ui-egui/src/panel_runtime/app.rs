@@ -1841,6 +1841,9 @@ impl crate::SolveApp {
     /// The caller keeps the app bar, ribbon, existing
     /// viewport/navigation and late feature/system overlays in their normal flow.
     pub(crate) fn universal_workspace_ui(&mut self, ui: &mut egui::Ui) {
+        // The UI pass up to here (the prompts and questions shown over the design) is a step of
+        // its own, apart from the workspace's steps below.
+        crate::frame_watch::step(self, "before the workspace");
         // Capture before either ribbon or bottom chrome consumes root layout.
         // Rendering and picking always share this full domain below the app bar.
         let render_domain = ui.available_rect_before_wrap();
@@ -1865,6 +1868,9 @@ impl crate::SolveApp {
             ui.available_rect_before_wrap(),
         );
         crate::timeline::follow_view_pick(self);
+        // The timeline follows what the view picked, and may name the feature of a picked face:
+        // a slow frame says whether it was there, in the panels' layout or in the view.
+        crate::frame_watch::step(self, "view pick");
         crate::dialogs::sync_feature_edit(self);
         if cfg!(not(target_arch = "wasm32")) && self.preferences.agent_chat_popped {
             // Keep the previous embedded-window rect for hover shortcuts.
@@ -1889,6 +1895,7 @@ impl crate::SolveApp {
         self.publish_tab_accent(ui.ctx());
         crate::browser::publish_row_prefs(self, ui.ctx());
         let prepared = self.prepare_workspace_panels(ui, render_domain, true);
+        crate::frame_watch::step(self, "panel layout");
         self.shell.content = Some(render_domain);
         if render_domain.is_positive() && render_domain.is_finite() {
             crate::preview::update(self, ui.ctx());
@@ -1925,6 +1932,7 @@ impl crate::SolveApp {
                     self.panel_runtime = Some(integration);
                 }
             });
+        crate::frame_watch::step(self, "panels");
         // Legacy drawing chrome needs the measured ribbon and Browser bounds.
         if crate::drawing_workspace::active(self)
             && self.preferences.drawing_sheets_visibility == "legacy"
