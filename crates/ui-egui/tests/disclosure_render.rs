@@ -318,12 +318,16 @@ fn stand_up_memory_controls_apply_and_forget_with_visible_evidence() {
 #[test]
 fn forms_tool_actions_stay_visible_while_settings_scroll() {
     fn open_tool(h: &mut Harness, handle: &str) {
-        // In the expanded editor, the primitive and refinement controls precede Topology.
+        // Topology is under the card's More, after the primitive and refinement controls.
         h.call("ui.resize", json!({"width":1280,"height":2200}));
         for _ in 0..3 {
             h.frames(10);
             if scenario::handle_at(handle).is_some() {
                 break;
+            }
+            if scenario::handle_at("forms.prototype.topology_section").is_none() {
+                h.step(&json!({"click":{"handle":"forms_card:more"}})).unwrap();
+                h.frames(10);
             }
             h.step(&json!({"click":{"handle":"forms.prototype.topology_section"}})).unwrap();
         }
@@ -351,10 +355,10 @@ fn forms_tool_actions_stay_visible_while_settings_scroll() {
         h.frames(3);
     }
 
-    for compact in [true, false] {
+    // Form mode has one layout, the shared environment card.
+    {
         let mut h = Harness::new();
         h.app.home.open = false;
-        h.app.preferences.forms_compact_editor = compact;
         h.app.run("solid.box", json!({"length":10,"width":10,"height":4,"body_name":"Support"})).unwrap();
         h.app.run("form.prototype.create", json!({"primitive":"plane","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
         let original = h.app.session.forms_prototype.as_ref().unwrap().definition();
@@ -362,7 +366,7 @@ fn forms_tool_actions_stay_visible_while_settings_scroll() {
         for (width, height) in [(640, 480), (800, 600), (1280, 720)] {
             h.call("ui.resize", json!({"width":width,"height":height}));
             h.frames(5);
-            capture(&mut h, &format!("forms-match-{width}x{height}-compact-{compact}.png"));
+            capture(&mut h, &format!("forms-match-{width}x{height}.png"));
             let screen = Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width as f32, height as f32));
             let apply = scenario::handle_at("forms_tool_apply").unwrap();
             let cancel = scenario::handle_at("forms_tool_cancel").unwrap();
@@ -397,7 +401,7 @@ fn forms_tool_actions_stay_visible_while_settings_scroll() {
         let form = h.app.session.forms_prototype.as_ref().unwrap();
         assert_ne!(form.definition(), original);
         assert_eq!(form.inspect()["undo"].as_u64().unwrap(), undo + 1);
-        capture(&mut h, &format!("forms-thicken-applied-compact-{compact}.png"));
+        capture(&mut h, "forms-thicken-applied.png");
         h.app.run("form.prototype.undo", json!({})).unwrap();
         assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().definition(), original);
     }
