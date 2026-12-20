@@ -2544,16 +2544,14 @@ pub(super) fn sheet_eval(
                 append_warning(warning, "the perforation's outline does not overlap the sheet, so it holds no holes".into());
             }
             let sh = st.surface_sheets.get_mut(i).ok_or_else(|| DocError::Invalid("sheet".into()))?;
-            sh.perforations.push(crate::sheet::SheetPerforation {
-                feature: f.id,
-                diameter: d,
-                pitch,
-                margin,
-                square,
-                from_right: false,
-                outline,
-                model,
-            });
+            let field = crate::sheet::SheetPerforation { feature: f.id, diameter: d, pitch, margin, square, from_right: false, outline, model };
+            if crate::sheet::perforation_hole_bound(&sh.regions, &field) > crate::sheet::MAX_PERFORATION_HOLES {
+                return Err(DocError::Invalid(format!(
+                    "a perforation with this pitch lays out too many holes for one sheet, which takes {:.0}: give it a wider pitch, or an outline that covers less of the flat",
+                    crate::sheet::MAX_PERFORATION_HOLES
+                )));
+            }
+            sh.perforations.push(field);
             // It keeps clear of the bends the sheet has now; a bend made later runs through it.
             let joints = sh.sheet.joints.len();
             sh.perforation_joints.push((f.id, joints));

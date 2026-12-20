@@ -10790,6 +10790,47 @@ fn perforate_supports_a_square_pattern_and_refuses_impossible_values() {
     }
 }
 
+/// A pitch tiny beside the flat would make a field of hundreds of millions of holes, and every use of the flat (the
+/// flat pattern, the DXF, a measure) holds every hole: it is refused when the field is made, whatever the diameter
+/// and the pattern, and the design stays as it was. An outline holds the field to its own part of the flat, so the
+/// same pitch is taken on a small outline.
+#[test]
+fn a_perforation_of_more_holes_than_a_sheet_takes_is_refused() {
+    let mut s = Session::default();
+    sheet_with_a_field_outline(&mut s);
+    let mut wrong = Vec::new();
+    let mut outlined = json!({"diameter": "0.02", "pitch": "0.045", "margin": "0"});
+    // The outline is 50 x 30 of the flat's 100 x 60: its field is a quarter of the flat's.
+    let whole_flat = outlined.clone();
+    outlined["sketch"] = json!("Field");
+    outlined["profiles"] = json!([{"point": [15, 15]}]);
+    let too_many = [
+        json!({"diameter": "0.02", "pitch": "0.04", "margin": "0"}),
+        json!({"diameter": "0.02", "pitch": "0.04", "margin": "0", "pattern": "square"}),
+        json!({"diameter": "0.0001", "pitch": "0.0002", "margin": "0", "cut": "annotate"}),
+        json!({"diameter": "1e-300", "pitch": "2e-300"}),
+        whole_flat,
+    ];
+    for p in &too_many {
+        let before = s.doc.to_json();
+        match s.execute("sheet.perforate", p) {
+            Ok(_) => wrong.push(format!("{p}: was accepted")),
+            Err(e) => {
+                if !e.to_string().contains("too many holes for one sheet") {
+                    wrong.push(format!("{p}: {e}"));
+                }
+                if s.doc.to_json() != before {
+                    wrong.push(format!("{p}: the design changed"));
+                }
+            }
+        }
+    }
+    if let Err(e) = s.execute("sheet.perforate", &outlined) {
+        wrong.push(format!("the same pitch on the outline: {e}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
 /// The hole centres `staggered_count` counts, over the box (x0, y0)..(x1, y1).
 fn staggered_centres(x0: f64, y0: f64, x1: f64, y1: f64, d: f64, pitch: f64, margin: f64) -> Vec<(f64, f64)> {
     let (clear, dy) = (d / 2.0 + margin, pitch * 3f64.sqrt() / 2.0);

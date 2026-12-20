@@ -1038,6 +1038,30 @@ impl PolyRegion {
     }
 }
 
+/// The most holes one perforation field lays out in the flat. Its grid is walked hole by hole, and
+/// every use of the flat (the flat pattern, the DXF, a measure) holds every hole, so a pitch tiny
+/// beside the flat would otherwise run for hours and ask for gigabytes.
+pub const MAX_PERFORATION_HOLES: f64 = 1_000_000.0;
+
+/// An upper bound on how many holes the field `p` lays out on the flat `regions`: the rows and
+/// columns of its grid over the flat's bounding box, or the outline's part of it. It counts what
+/// the grid walks, so a hole kept clear of the edges or the cut-outs is counted too.
+pub fn perforation_hole_bound(regions: &[Region2], p: &SheetPerforation) -> f64 {
+    let bounds = |regions: &[Region2]| regions.iter().map(|r| PolyRegion::from_region(r).outer.0).fold(Aabb2::EMPTY, |all, one| all.union(&one));
+    let mut field = bounds(regions);
+    if let Some(outline) = &p.outline {
+        field = field.intersection(&bounds(outline));
+    }
+    if field.is_empty() || !(p.pitch > 0.0) {
+        return 0.0;
+    }
+    // A staggered field's rows are 0.866 pitches apart (a hair less, so the bound errs high).
+    let row = if p.square { p.pitch } else { p.pitch * 0.866 };
+    let size = field.size();
+    let (wide, high) = (size.x, size.y);
+    (wide / p.pitch + 1.0) * (high / row + 1.0)
+}
+
 /// Hole centers of a perforation field (#732) on a flat `regions`: a staggered (60°, odd rows
 /// shifted half a pitch) or square grid from the flat's lower-left corner plus margin + radius; a
 /// hole is kept where it is at least margin clear of the material's edges and cut-outs, and of
