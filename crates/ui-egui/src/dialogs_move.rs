@@ -1030,26 +1030,31 @@ pub(crate) fn nothing_to_run(app: &SolveApp, d: &Dialog) -> bool {
     matches!(d.kind, Kind::Move { .. }) && commands(app, d).is_ok_and(|c| c.is_empty())
 }
 
-/// Move/Copy opened on one component (from its Browser menu, the ribbon with it selected, or a
-/// pasted design: `pasted`, which offers no Create Copy), which then moves by its placement.
+/// Move/Copy opened on a single placement, including a newly pasted design.
 pub(crate) fn open_on_occurrence(app: &mut SolveApp, path: Vec<u64>, pasted: bool) {
-    if path.is_empty() {
+    open_on_occurrences(app, vec![path], pasted);
+}
+
+/// Open Move/Copy on the specified placements. The dialog owns their selection while it is open.
+pub(crate) fn open_on_occurrences(app: &mut SolveApp, paths: Vec<Vec<u64>>, pasted: bool) {
+    if paths.is_empty() || paths.iter().any(Vec::is_empty) {
         return;
     }
     crate::dialogs::cancel(app);
     app.tool = None;
     let Some(mut d) = crate::dialogs::Dialog::for_command(app, "solid.move") else { return };
     if let Some(input) = d.inputs.first_mut() {
-        input.items = vec![Sel::Occurrence { path }];
+        input.items = paths.into_iter().map(|path| Sel::Occurrence { path }).collect();
     }
-    // Selection has the focus, as when the dialog opens from the ribbon.
     d.active = 0;
     if pasted {
         d.extra.insert("pasted".into(), json!(true));
         d.extra.remove("copy");
+        let _ = app.session.execute("select.clear", &json!({}));
+    } else {
+        d.take_preselection(&mut app.session);
     }
     set_object(&mut d, OBJECT_COMPONENTS);
-    let _ = app.session.execute("select.clear", &json!({}));
     app.dialog = Some(d);
 }
 

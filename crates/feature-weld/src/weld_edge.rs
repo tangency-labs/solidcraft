@@ -268,8 +268,8 @@ pub struct EdgeWeld {
 /// Something about an edge weld the user should know, though it builds.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum EdgeNotice {
-    /// The path turns a corner (the seam's notice).
-    Path(SeamNotice),
+    /// The path turns a corner (the seam's notice), and how the cap was built round it.
+    Path(SeamNotice, EdgeCorner),
     /// The plates' ends lie `by` apart; the cap stands on the lowest and fills the step. `outside`
     /// names the standard whose limit the step passes.
     Step { by: f64, outside: Option<&'static str> },
@@ -462,7 +462,12 @@ pub fn edge_weld_cornered(weld: &EdgeWeld, ends: [EdgeEnd; 2], asked: impl Into<
             }
         }
     };
-    Ok(Edge { body, notices: turns.into_iter().map(EdgeNotice::Path).chain(told).collect() })
+    // each corner's notice says how its own cap was built there (corners are asked one by one)
+    let path = turns.into_iter().map(|t| {
+        let SeamNotice::Corner { joint, .. } = t;
+        EdgeNotice::Path(t, asked.of(laid[joint - 1].ends().1))
+    });
+    Ok(Edge { body, notices: path.chain(told).collect() })
 }
 
 /// `bodies` joined one at a time, in order; none where a union leaves nothing.

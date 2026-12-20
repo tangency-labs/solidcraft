@@ -219,6 +219,13 @@ pub enum ExtendNote {
         /// Why the offset across the surface was not built, in the kernel's words.
         why: String,
     },
+    /// The extension of a one-face sheet could not be checked for running back through the face
+    /// it extends (#34464): the reads that look for that crossing failed, so the extension is
+    /// built as it was before the check, unchecked rather than shown to pass.
+    SelfCrossingUnchecked {
+        /// Why the check could not be made, in the kernel's words.
+        why: String,
+    },
     /// A tangent extension of an edge trimmed within a curved surface could not run off flat
     /// (flat strips off the picked edges would not meet), so the trim grew along the surface
     /// instead and the extension bends with it.
