@@ -27,6 +27,9 @@ use solidcore::geom::a_object::BooleanOperation;
 use solidcore::geom::tol::{brep_zone_tol_3d, zone_tol3d, SmallTopoType};
 use solidcore::kernel::Kernel;
 use solidcore::primitive::primitive_creation::p1::Boolean2d;
+use solidcore::query::self_intersection::{
+    face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions, DEFAULT_MAX_PAIR_TESTS,
+};
 use solidcore::topology::api_files::rebuild_native;
 use solidcore::topology::brep::p3::{brep_copy, collapse_proved_coincident_two_edge_faces};
 use solidcore::topology::brep::p4::shrink_folded_faces;
@@ -35,7 +38,7 @@ use solidcore::topology::brep::validity_failure;
 use solidcore::Result as KernelResult;
 use solidcore::{Brep, SolidError};
 
-use crate::body::{finish_under, Body, Contract, Expect, Outward, Proof};
+use crate::body::{finish_under, finish_under_or_keep, Body, Contract, Expect, Outward, Proof};
 use crate::measure::{locate_points_with_tolerances, Located};
 use crate::session::{read_locked, run_on, run_taking};
 use crate::{Error, Order, Result};
@@ -197,13 +200,19 @@ pub fn boolean_with(a: Body, b: Body, op: BooleanOp, contract: Contract) -> Resu
         let [(mut ca, _), (mut cb, _)] = operands;
         sized_tolerances(k, &mut ca, &mut cb)?;
         matched_tolerances(k, &mut ca, &mut cb)?;
+        let primary_orig_slots = ca
+            .face_list()
+            .iter()
+            .map(|f| f.index().saturating_add(1))
+            .max()
+            .unwrap_or(0);
         let witnesses = Witnesses::of(k, &ca, &cb, op, expect)?;
         let res = if op == BooleanOp::Union {
             sm::boolean_union_constrained(k, ca, cb)
         } else {
             sm::boolean(k, ca, cb, operation(op)).map(|out| out.result)
         };
-        finish_or_refute_empty(k, res, witnesses, expect, contract)
+        finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots)
     })?;
     result(d, Ok(None))
 }
@@ -401,19 +410,29 @@ fn intersect_pair(
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
+    let primary_orig_slots = a
+        .face_list()
+        .iter()
+        .map(|f| f.index().saturating_add(1))
+        .max()
+        .unwrap_or(0);
     let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Intersect, expect)?;
     let res = sm::boolean_intersection(k, a, b);
-    finish_or_refute_empty(k, res, witnesses, expect, contract)
+    finish_or_refute_empty(k, res, witnesses, expect, contract, primary_orig_slots)
 }
 
 /// Finishes a Boolean result, letting operand-vertex refutation (`EmptyRefuted`) keep priority
 /// both on an empty B-rep and when the kernel refused an empty result via `LoopLeftOpenAcrossCut`.
+/// When the result fails the solid contract (`NotSolid` / `NotSolidBecause`), runs the bounded
+/// non-adjacent self-intersection probe on the surviving original operand faces so a
+/// self-intersecting operand is reported as [`Error::OperandSelfIntersects`].
 fn finish_or_refute_empty(
     k: &mut Kernel,
     res: KernelResult<Brep>,
-    witnesses: Witnesses,
+    mut witnesses: Witnesses,
     expect: Expect,
     contract: Contract,
+    primary_orig_slots: u32,
 ) -> KernelResult<Done> {
     let mut r = match res {
         Ok(r) => r,
@@ -434,10 +453,68 @@ fn finish_or_refute_empty(
         Err(e) => return Err(e),
     };
     after_boolean(k, &mut r)?;
-    Ok(match finished(k, r, expect, contract)? {
-        Done::Empty => witnesses.refute(k),
-        d => d,
-    })
+    match finish_under_or_keep(k, r, expect.touching(), contract)? {
+        Ok((b, outward)) => Ok(Done::Body(Box::new(b), outward)),
+        Err((Error::Empty, _)) => Ok(witnesses.refute(k)),
+        Err((err @ (Error::NotSolid | Error::NotSolidBecause(..)), mut refused)) => {
+            if let Some(failure) =
+                probe_not_solid_operands(k, &mut refused, primary_orig_slots, &mut witnesses)?
+            {
+                return Err(SolidError::boolean("boolean::api_brep::boolean", failure));
+            }
+            Ok(Done::Refused(err))
+        }
+        Err((err, _)) => Ok(Done::Refused(err)),
+    }
+}
+
+/// Runs the bounded self-intersection probe on the surviving original faces of the primary
+/// operand (and on any saved copy of the second operand held in `witnesses`) after a Boolean
+/// result failed the solid contract.
+fn probe_not_solid_operands(
+    k: &Kernel,
+    result: &mut Brep,
+    primary_orig_slots: u32,
+    witnesses: &mut Witnesses,
+) -> KernelResult<Option<BooleanFailure>> {
+    const MAX_FOCUS_BOXES: usize = 64;
+    let focus_primary = witnesses
+        .0
+        .first()
+        .and_then(|w| face_boxes(k, &w.against, None, MAX_FOCUS_BOXES).ok())
+        .unwrap_or_default();
+    let opts = SelfIntersectionProbeOptions {
+        max_pair_tests: DEFAULT_MAX_PAIR_TESTS,
+        max_face_slot: Some(primary_orig_slots),
+        focus_boxes: focus_primary,
+    };
+    if let Some(hit) = find_non_adjacent_crossing(k, result, &opts)? {
+        return Ok(Some(BooleanFailure::OperandSelfIntersects {
+            face_a: hit.face_a,
+            face_b: hit.face_b,
+            in_other: false,
+            at: hit.at,
+        }));
+    }
+    // Check any saved copy of the second operand (`Subtract` holds `b` at index 0; `Intersect`
+    // holds `b` at index 0 and `a` at index 1).
+    for (idx, check) in witnesses.0.iter_mut().enumerate() {
+        let in_other = idx == 0;
+        let opts = SelfIntersectionProbeOptions {
+            max_pair_tests: DEFAULT_MAX_PAIR_TESTS,
+            max_face_slot: None,
+            focus_boxes: Vec::new(),
+        };
+        if let Some(hit) = find_non_adjacent_crossing(k, &mut check.against, &opts)? {
+            return Ok(Some(BooleanFailure::OperandSelfIntersects {
+                face_a: hit.face_a,
+                face_b: hit.face_b,
+                in_other,
+                at: hit.at,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// One operand's vertices (point and 3D zone tolerance) paired with a copy of the other

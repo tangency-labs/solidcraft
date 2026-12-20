@@ -1170,6 +1170,8 @@ fn merge_boolean_with_driver_in(
     // (not upstream: WR-754) the operands' self-touch edge copies glued first
     glue_self_touching_edges(k, &mut brep1)?;
     glue_self_touching_edges(k, &mut brep2)?;
+    let primary_orig_slots = u32::try_from(brep1.faces().slot_count()).unwrap_or(u32::MAX);
+    let other_orig_slots = u32::try_from(brep2.faces().slot_count()).unwrap_or(u32::MAX);
     let mut primary = Some(brep1);
     let mut other = Some(brep2);
     driver.construct(k, &mut primary, &mut other, 0.0, 0.0, options.as_ref())?;
@@ -1181,7 +1183,7 @@ fn merge_boolean_with_driver_in(
     // m_bManifoldBoolean and m_vTI's lamina-edge control of the constructed merge
     let mut manifold = true;
     let mut lamina_edges = 0;
-    let result = if manifold_solids {
+    let outcome = if manifold_solids {
         driver.manifold_boolean(
             k,
             &mut primary,
@@ -1190,7 +1192,7 @@ fn merge_boolean_with_driver_in(
             &mut lamina_edges,
             operation,
             None,
-        )?
+        )
     } else {
         crate::boolean::merge::p3::non_manifold_boolean(
             k,
@@ -1200,7 +1202,20 @@ fn merge_boolean_with_driver_in(
             &mut manifold,
             &mut lamina_edges,
             operation,
-        )?
+        )
+    };
+    let result = match outcome {
+        Ok(res) => res,
+        Err(err) => {
+            return Err(maybe_operand_self_intersects(
+                k,
+                err,
+                primary.as_mut(),
+                other.as_mut(),
+                primary_orig_slots,
+                other_orig_slots,
+            ));
+        }
     };
     let mut result = result.ok_or_else(|| {
         SolidError::boolean_null_defect(
@@ -1221,10 +1236,104 @@ fn merge_boolean_with_driver_in(
         .unwrap_or_default();
     move_seams_off_new_edges(k, &mut result, &edges)?;
     if manifold_solids {
-        solid_result_holds(k, &mut result, operation)?;
-        faces_loops_apart(k, &mut result, &edges)?;
+        if let Err(err) = solid_result_holds(k, &mut result, operation) {
+            return Err(maybe_operand_self_intersects(
+                k,
+                err,
+                Some(&mut result),
+                other.as_mut(),
+                primary_orig_slots,
+                other_orig_slots,
+            ));
+        }
+        if let Err(err) = faces_loops_apart(k, &mut result, &edges) {
+            return Err(maybe_operand_self_intersects(
+                k,
+                err,
+                Some(&mut result),
+                other.as_mut(),
+                primary_orig_slots,
+                other_orig_slots,
+            ));
+        }
     }
     Ok((BooleanOutcome { result, other }, edges))
+}
+
+/// On a Boolean refusal path, runs a bounded probe for non-adjacent crossing faces on the
+/// surviving operands (restricted to original face slots so mixed or split faces are never
+/// misread). Returns `OperandSelfIntersects` when a crossing is proved, otherwise `err`
+/// unchanged.
+fn maybe_operand_self_intersects(
+    k: &Kernel,
+    err: SolidError,
+    primary: Option<&mut Brep>,
+    other: Option<&mut Brep>,
+    primary_orig_slots: u32,
+    other_orig_slots: u32,
+) -> SolidError {
+    use crate::query::self_intersection::{
+        face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions,
+        DEFAULT_MAX_PAIR_TESTS,
+    };
+
+    if err.is_cancelled()
+        || err.is_port_failure()
+        || matches!(
+            err,
+            SolidError::InvalidInput { .. } | SolidError::Unported { .. }
+        )
+        || matches!(
+            err.boolean_failure(),
+            Some(BooleanFailure::OperandSelfIntersects { .. })
+        )
+    {
+        return err;
+    }
+
+    const MAX_FOCUS_BOXES: usize = 64;
+    let focus_primary = other
+        .as_deref()
+        .and_then(|b| face_boxes(k, b, Some(other_orig_slots), MAX_FOCUS_BOXES).ok())
+        .unwrap_or_default();
+    let focus_other = primary
+        .as_deref()
+        .and_then(|b| face_boxes(k, b, Some(primary_orig_slots), MAX_FOCUS_BOXES).ok())
+        .unwrap_or_default();
+
+    for (brep, max_slot, focus, in_other) in [
+        (primary, primary_orig_slots, focus_primary, false),
+        (other, other_orig_slots, focus_other, true),
+    ] {
+        let Some(brep) = brep else {
+            continue;
+        };
+        let edit = brep.editing_enabled();
+        brep.set_editing_enabled(false);
+        let opts = SelfIntersectionProbeOptions {
+            max_pair_tests: DEFAULT_MAX_PAIR_TESTS,
+            max_face_slot: Some(max_slot),
+            focus_boxes: focus,
+        };
+        let probed = find_non_adjacent_crossing(k, brep, &opts);
+        brep.set_editing_enabled(edit);
+        match probed {
+            Ok(Some(hit)) => {
+                return SolidError::boolean(
+                    OP_BOOLEAN,
+                    BooleanFailure::OperandSelfIntersects {
+                        face_a: hit.face_a,
+                        face_b: hit.face_b,
+                        in_other,
+                        at: hit.at,
+                    },
+                );
+            }
+            Err(cancel) if cancel.is_cancelled() => return cancel,
+            Ok(None) | Err(_) => {}
+        }
+    }
+    err
 }
 
 /// Not upstream (tangency-labs/solidcraft#4280): the seam of each periodic face along the
