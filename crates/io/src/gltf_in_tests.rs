@@ -378,7 +378,7 @@ fn a_strips_stitched_joins_are_not_triangles_left_out() {
     let n = f.node(json!({"mesh": m}));
     f.roots = vec![n];
     let g = read(&f.glb()).unwrap();
-    assert_eq!(meshes(&g)[0].triangles.len(), 4, "the four real triangles of the strip");
+    assert_eq!(meshes(&g)[0].triangles.len(), 12, "the strip's four real triangles, three indices each");
     assert!(g.feature.warnings.is_empty(), "{:?}", g.feature.warnings);
 }
 
