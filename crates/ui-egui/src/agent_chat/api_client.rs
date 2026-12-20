@@ -18,7 +18,9 @@ use serde_json::{Map, Value, json};
 use super::MODEL_LIST_CAP;
 use super::acp::ModelInfo;
 use super::agents::{Protocol, ServiceTier};
-use super::backend::{ChatBackend, Event, HistoryTurn, HttpFn, HttpRequest, HttpStreamFn, PromptPart, ResumeOutcome, StartContext, ToolStatus, Usage};
+use super::backend::{
+    ChatBackend, Event, HistoryTurn, HttpFn, HttpRequest, HttpStreamFn, PromptPart, ResumeOutcome, StartContext, ToolStatus, Usage,
+};
 use super::process::{AgentProcess, FromAgent, ProcessHandle};
 
 /// Longest tool result handed back to the model.

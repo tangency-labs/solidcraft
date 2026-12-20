@@ -546,14 +546,7 @@ pub fn supports_load_session(init: &Value) -> bool {
 
 /// Parameters for ACP `session/load`: reattaches an existing session id with SolidCraft's current
 /// MCP bridge and safety metadata.
-pub fn session_load_params(
-    session_id: &str,
-    cwd: &std::path::Path,
-    bridge: Option<&McpBridge>,
-    init: &Value,
-    note: &str,
-    claude: bool,
-) -> Value {
+pub fn session_load_params(session_id: &str, cwd: &std::path::Path, bridge: Option<&McpBridge>, init: &Value, note: &str, claude: bool) -> Value {
     let mut params = session_new_params(cwd, bridge, init, note, claude);
     if let Some(obj) = params.as_object_mut() {
         obj.insert("sessionId".into(), json!(session_id));
