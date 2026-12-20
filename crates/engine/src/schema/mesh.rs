@@ -159,6 +159,10 @@ pub struct MeshReduceParams {
     /// Percentage of triangles to retain, strictly between 0 and 100.
     #[serde(default)]
     pub percentage: Option<f64>,
+    /// Keep the source mesh body beside the reduced copy. Default: false, the reduced mesh takes
+    /// the source body's place and the source is left in the timeline only.
+    #[serde(default)]
+    pub keep_original: Option<bool>,
     /// Timeline feature name.
     #[serde(default)]
     pub name: Option<String>,

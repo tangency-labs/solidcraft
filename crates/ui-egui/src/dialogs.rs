@@ -447,11 +447,13 @@ crate::dialog_descriptor::dialog_descriptors! {
                 /// Repair the mesh before converting it (holes, doubled, flipped and stray facets).
                 repair: bool,
             },
-            /// A separate reduced copy of a mesh.
+            /// A reduced mesh, in the source body's place unless `keep_original`.
             MeshReduce {
                 mode: usize,
                 count: String,
                 percentage: String,
+                /// Keep the source body beside the reduced copy.
+                keep_original: bool,
             },
             /// A row of parallel planes through a mesh body, a fitted sketch on each, and the
             /// slabs between them when `extrude` (#2698). An empty `from` or `to` is left to the
@@ -1738,7 +1740,7 @@ impl Dialog {
                 vec![SelInput::new("Mesh body", BODIES, false)],
             ),
             "mesh.reduce" => Dialog::new(
-                Kind::MeshReduce { mode: 0, count: String::new(), percentage: "50".into() },
+                Kind::MeshReduce { mode: 0, count: String::new(), percentage: "50".into(), keep_original: false },
                 vec![SelInput::new("Mesh body", BODIES, false)],
             ),
             "mesh.section_stack" => Dialog::new(
@@ -11607,7 +11609,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("mesh.convert", params)
         }
-        Kind::MeshReduce { mode, count, percentage } => {
+        Kind::MeshReduce { mode, count, percentage, keep_original } => {
             need(0, "the mesh body")?;
             let body = match sels(d, 0).first() {
                 Some(Sel::Body { name }) => name.clone(),
@@ -11618,13 +11620,13 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 if !value.is_finite() || value <= 0.0 || value >= 100.0 {
                     return Err("enter a retained percentage between 0 and 100".into());
                 }
-                ("mesh.reduce", json!({"body": body, "percentage": value}))
+                ("mesh.reduce", json!({"body": body, "percentage": value, "keep_original": keep_original}))
             } else {
                 let value = count.trim().parse::<usize>().map_err(|_| "enter a positive triangle count")?;
                 if value == 0 {
                     return Err("enter a positive triangle count".into());
                 }
-                ("mesh.reduce", json!({"body": body, "triangle_count": value}))
+                ("mesh.reduce", json!({"body": body, "triangle_count": value, "keep_original": keep_original}))
             }
         }
         Kind::MeshSectionStack { from, to, spacing, extrude } => {

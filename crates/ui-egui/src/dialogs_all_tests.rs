@@ -1394,8 +1394,8 @@ fn mesh_reduce_builds_exactly_one_valid_target() {
     let h = Harness::new();
     let mut d = Dialog::for_command(&h.app, "mesh.reduce").unwrap();
     d.inputs[0].items = vec![Sel::Body { name: "Mesh".into() }];
-    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","percentage":50.0}));
-    if let Kind::MeshReduce { mode, count, percentage } = &mut d.kind {
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","percentage":50.0,"keep_original":false}));
+    if let Kind::MeshReduce { mode, count, percentage, .. } = &mut d.kind {
         *percentage = "100".into();
         *count = "42".into();
         assert_eq!(*mode, 0);
@@ -1404,7 +1404,12 @@ fn mesh_reduce_builds_exactly_one_valid_target() {
     if let Kind::MeshReduce { mode, .. } = &mut d.kind {
         *mode = 1;
     }
-    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","triangle_count":42}));
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","triangle_count":42,"keep_original":false}));
+    // Keep original mesh leaves the source body beside the reduced one.
+    if let Kind::MeshReduce { keep_original, .. } = &mut d.kind {
+        *keep_original = true;
+    }
+    assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1, json!({"body":"Mesh","triangle_count":42,"keep_original":true}));
     if let Kind::MeshReduce { count, .. } = &mut d.kind {
         *count = "0".into();
     }

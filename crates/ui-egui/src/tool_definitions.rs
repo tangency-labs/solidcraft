@@ -80,13 +80,17 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             Field::expr("tolerance", "Tolerance", tolerance, ""),
             Field::section("mesh_convert_options", "Options", true, vec![Field::toggle("repair", "Repair mesh first", repair)]),
         ],
-        Kind::MeshReduce { mode, count, percentage } => {
+        Kind::MeshReduce { mode, count, percentage, keep_original } => {
             let target = if *mode == 0 {
                 Field::expr("percentage", "Retained percentage", percentage, "")
             } else {
                 Field::expr("count", "Triangle count", count, "")
             };
-            vec![Field::segments("target", "Target", mode, &["Retained percentage", "Triangle count"], &[]), target]
+            vec![
+                Field::segments("target", "Target", mode, &["Retained percentage", "Triangle count"], &[]),
+                target,
+                Field::section("mesh_reduce_options", "Options", true, vec![Field::toggle("keep_original", "Keep original mesh", keep_original)]),
+            ]
         }
         Kind::MeshSectionStack { from, to, spacing, extrude } => vec![
             Field::expr("spacing", "Spacing", spacing, ""),

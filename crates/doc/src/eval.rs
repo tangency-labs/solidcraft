@@ -36409,8 +36409,9 @@ fn eval_feature_kind(
             *target = result;
             Ok(())
         }
-        FeatureKind::MeshReduce { body, triangle_count, percentage } => {
-            let source = st.body(body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+        FeatureKind::MeshReduce { body, triangle_count, percentage, keep_original } => {
+            let index = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+            let source = st.bodies.get(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             if doc.model_body_component(source) != f.component {
                 return Err(DocError::Invalid("activate the mesh body's component before reducing it".into()));
             }
@@ -36448,7 +36449,14 @@ fn eval_feature_kind(
                 Some(offset) => kernel::transform_matrix(&result, offset)?,
                 None => result,
             };
-            st.bodies.push(ModelBody::new(name, result, f.id));
+            let reduced = ModelBody::new(name, result, f.id);
+            if *keep_original {
+                st.bodies.push(reduced);
+            } else {
+                // The reduced mesh takes the source's place: the source stays in the timeline only.
+                let target = st.bodies.get_mut(index).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+                *target = reduced;
+            }
             Ok(())
         }
         FeatureKind::Repair { body, gap, patch_holes } => {

@@ -4522,13 +4522,18 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         repair: bool,
     },
-    /// Derive a reduced mesh without changing its upstream source.
+    /// A reduced mesh. The source's own feature is never changed; the reduced body takes the
+    /// source body's place unless `keep_original`.
     MeshReduce {
         body: BodyName,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         triangle_count: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         percentage: Option<f64>,
+        /// Keep the source body beside the reduced copy. Designs from before
+        /// `format/pending/mesh-reduce-replaces-source.rs` have no field and keep it, as they did.
+        #[serde(default = "yes")]
+        keep_original: bool,
     },
     /// Mesh bodies imported from a 3MF or STL file, embedded in the design.
     MeshImport {
