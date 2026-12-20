@@ -7804,6 +7804,9 @@ pub struct Visibility {
     /// Named joint origins whose triads are hidden. Their names are independent of joint and construction names.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub hidden_joint_origins: Vec<String>,
+    /// Saved cable routes by id: their centrelines are not drawn (their Cable bodies still are).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub hidden_routes: Vec<u64>,
     /// The browser's Origin folder is hidden (`None`: the app's preference decides).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub origin_hidden: Option<bool>,
@@ -7880,6 +7883,7 @@ impl Visibility {
             && self.hidden_joints.is_empty()
             && self.hidden_weld_symbols.is_empty()
             && self.hidden_joint_origins.is_empty()
+            && self.hidden_routes.is_empty()
             && self.origin_hidden.is_none()
             && self.shown_component_origins.is_empty()
             && self.hidden_profiles.is_empty()

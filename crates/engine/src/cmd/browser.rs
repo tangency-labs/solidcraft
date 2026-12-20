@@ -642,6 +642,8 @@ enum Shown {
     Joint(u64),
     /// The triad of a named joint origin.
     JointOrigin(String),
+    /// A saved cable route's centreline, by route id.
+    Route(u64),
 }
 
 /// One key of `items`: a number is a feature id, as the Browser sends a sketch's eye; text is a
@@ -824,7 +826,7 @@ pub(crate) fn tree_folder_key(k: &str) -> bool {
     let scope_ok =
         scope == "c0" || scope.strip_prefix("o:").is_some_and(|ids| ids.split('/').count() <= 64 && ids.split('/').all(|i| i.parse::<u64>().is_ok()));
     let last_ok = FOLDERS.contains(&last)
-        || ["joints", "canvases", "point_clouds"].contains(&last)
+        || ["joints", "routes", "canvases", "point_clouds"].contains(&last)
         || last.strip_prefix('g').is_some_and(|g| g.parse::<u64>().is_ok());
     k.len() <= 2048 && scope_ok && last_ok
 }
@@ -838,7 +840,7 @@ fn isolate_bodies(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     if !visible {
         return Err(bad(cmd, "isolate requires visible:true"));
     }
-    if ["folder", "features", "joints"].iter().any(|k| p.get(*k).is_some()) {
+    if ["folder", "features", "joints", "routes"].iter().any(|k| p.get(*k).is_some()) {
         return Err(bad(cmd, "isolate takes `paths` or `items` (bodies)"));
     }
     let keys = item_keys(p, cmd)?;
@@ -1023,7 +1025,10 @@ fn unisolate(s: &mut Session, p: &Value, visible: bool) -> Result<Value> {
     if !visible {
         return Err(bad(cmd, "unisolate requires visible:true"));
     }
-    if ["items", "folder", "features", "joints", "paths", "tree_folders", "isolate", "path"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+    if ["items", "folder", "features", "joints", "routes", "paths", "tree_folders", "isolate", "path"]
+        .iter()
+        .any(|k| p.get(*k).is_some_and(|v| !v.is_null()))
+    {
         return Err(bad(cmd, "unisolate takes no targets"));
     }
     // Isolate hides bodies and placements only, so with none on record that is what comes back:
@@ -1105,8 +1110,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "`path` goes with `features`; use `paths` to show or hide occurrences"));
     }
     if let Some(value) = p.get("tree_folders") {
-        if ["items", "folder", "features", "joints", "paths"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
-            return Err(bad(cmd, "give `tree_folders`, `items`, `folder`, `features`, `joints` or `paths`, not several"));
+        if ["items", "folder", "features", "joints", "routes", "paths"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+            return Err(bad(cmd, "give `tree_folders`, `items`, `folder`, `features`, `joints`, `routes` or `paths`, not several"));
         }
         let keys = value
             .as_array()
@@ -1159,8 +1164,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder, visibility, param_warnings: Vec::new() });
     }
     if let Some(value) = p.get("paths") {
-        if ["items", "folder", "features", "joints"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
-            return Err(bad(cmd, "give `paths`, `items`, `folder`, `features` or `joints`, not several"));
+        if ["items", "folder", "features", "joints", "routes"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
+            return Err(bad(cmd, "give `paths`, `items`, `folder`, `features`, `joints` or `routes`, not several"));
         }
         let paths = placement_paths(s, value, cmd)?;
         if bool_(p, "isolate").unwrap_or(false) {
@@ -1242,14 +1247,14 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let items: Vec<Shown> = match (str_(p, "folder"), p.get("items")) {
         _ if p.get("features").is_some() => {
-            if ["items", "folder", "joints"].iter().any(|k| p.get(*k).is_some()) {
-                return Err(bad(cmd, "give `features`, `items`, `folder` or `joints`, not several"));
+            if ["items", "folder", "joints", "routes"].iter().any(|k| p.get(*k).is_some()) {
+                return Err(bad(cmd, "give `features`, `items`, `folder`, `joints` or `routes`, not several"));
             }
             feature_items(s, p, cmd)?
         }
         _ if p.get("joints").is_some() => {
-            if p.get("items").is_some() || p.get("folder").is_some() {
-                return Err(bad(cmd, "give `joints`, `items` or `folder`, not several"));
+            if ["items", "folder", "routes"].iter().any(|k| p.get(*k).is_some()) {
+                return Err(bad(cmd, "give `joints`, `routes`, `items` or `folder`, not several"));
             }
             let list = p
                 .get("joints")
@@ -1258,23 +1263,36 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
                 .ok_or_else(|| bad(cmd, "`joints` must list 1..10000 joints or joint origins"))?;
             list.iter().map(|j| shown_joint(s, j, cmd)).collect::<Result<_>>()?
         }
+        _ if p.get("routes").is_some() => {
+            if p.get("items").is_some() || p.get("folder").is_some() {
+                return Err(bad(cmd, "give `routes`, `items` or `folder`, not several"));
+            }
+            let list = p
+                .get("routes")
+                .and_then(Value::as_array)
+                .filter(|a| !a.is_empty() && a.len() <= 10_000)
+                .ok_or_else(|| bad(cmd, "`routes` must list 1..10000 cable route ids or names"))?;
+            list.iter().map(|r| super::motion::route_id(s, r, cmd).map(Shown::Route)).collect::<Result<_>>()?
+        }
         (Some(_), Some(_)) => return Err(bad(cmd, "give `items` or `folder`, not both")),
         (Some("bodies"), None) => s.world_state()?.bodies.iter().map(|b| Shown::Body(b.name.clone())).collect(),
         (Some("sketches"), None) => s.model.state().sketches.iter().map(|x| Shown::Sketch(x.feature)).collect(),
         (Some("construction"), None) => s.doc.features.iter().filter(|f| f.kind.is_construction()).map(|f| Shown::Origin(f.name.clone())).collect(),
         (Some("origin"), None) => crate::origins::ITEMS.iter().map(|o| Shown::Origin(o.to_string())).collect(),
         (Some("joints"), None) => joint_items(s).collect(),
+        (Some("routes"), None) => s.doc.cable_routes.iter().map(|r| Shown::Route(r.id)).collect(),
         // Everything at once, for a single "show all" step: every body, sketch, construction
-        // item, origin item, joint and joint origin.
+        // item, origin item, joint, joint origin and cable route.
         (Some("all"), None) => {
             let mut all: Vec<Shown> = s.world_state()?.bodies.iter().map(|b| Shown::Body(b.name.clone())).collect();
             all.extend(s.model.state().sketches.iter().map(|x| Shown::Sketch(x.feature)));
             all.extend(s.doc.features.iter().filter(|f| f.kind.is_construction()).map(|f| Shown::Origin(f.name.clone())));
             all.extend(crate::origins::ITEMS.iter().map(|o| Shown::Origin(o.to_string())));
             all.extend(joint_items(s));
+            all.extend(s.doc.cable_routes.iter().map(|r| Shown::Route(r.id)));
             all
         }
-        (Some(f), None) => return Err(bad(cmd, format!("unknown folder `{f}` (bodies, sketches, construction, origin, joints, all)"))),
+        (Some(f), None) => return Err(bad(cmd, format!("unknown folder `{f}` (bodies, sketches, construction, origin, joints, routes, all)"))),
         (None, Some(_)) => {
             let keys = item_keys(p, cmd)?;
             if keys.is_empty() {
@@ -1331,6 +1349,7 @@ struct OwnStates {
     shown_sketches: Vec<u64>,
     joints: Vec<u64>,
     joint_origins: Vec<String>,
+    routes: Vec<u64>,
     folders: Vec<String>,
     component_origins: Vec<Vec<u64>>,
     weld_symbols: Vec<u64>,
@@ -1347,6 +1366,7 @@ impl OwnStates {
             shown_sketches: v.shown_sketches.clone(),
             joints: v.hidden_joints.clone(),
             joint_origins: v.hidden_joint_origins.clone(),
+            routes: v.hidden_routes.clone(),
             folders: v.hidden_folders.clone(),
             component_origins: v.shown_component_origins.clone(),
             weld_symbols: v.hidden_weld_symbols.clone(),
@@ -1354,7 +1374,7 @@ impl OwnStates {
         }
     }
 
-    /// How many bodies, placements, construction and origin items, joints, sketches, browser
+    /// How many bodies, placements, construction and origin items, joints, cable routes, sketches, browser
     /// folders and groups and weld symbols are hidden or shown in `v` and were not before, each
     /// counted once.
     fn changed(&self, v: &crate::Visibility) -> usize {
@@ -1373,6 +1393,7 @@ impl OwnStates {
             + sketches
             + moved(&self.joints, &v.hidden_joints).len()
             + moved(&self.joint_origins, &v.hidden_joint_origins).len()
+            + moved(&self.routes, &v.hidden_routes).len()
             + moved(&self.folders, &v.hidden_folders).len()
             + moved(&self.component_origins, &v.shown_component_origins).len()
             + moved(&self.weld_symbols, &v.hidden_weld_symbols).len()
@@ -1438,6 +1459,13 @@ fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
                     v.hidden_joints.retain(|x| x != id);
                 } else if !v.hidden_joints.contains(id) {
                     v.hidden_joints.push(*id);
+                }
+            }
+            Shown::Route(id) => {
+                if visible {
+                    v.hidden_routes.retain(|x| x != id);
+                } else if !v.hidden_routes.contains(id) {
+                    v.hidden_routes.push(*id);
                 }
             }
         }

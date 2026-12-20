@@ -351,6 +351,34 @@ fn eyes_hide_and_show_joints_and_the_folder_keeps_their_state() {
     assert!(!h.app.session.folder_hidden("c0/joints"));
 }
 
+/// The Cable routes folder: a row per saved route with an eye that hides its centreline, and
+/// the folder's own eye that hides them all and keeps each route's.
+#[test]
+fn eyes_hide_and_show_cable_routes_and_the_folder_keeps_their_state() {
+    let mut h = harness();
+    for (name, x) in [("Lead", 10), ("Spare", 20)] {
+        h.app
+            .run(
+                "route.create",
+                json!({"name": name, "anchors": [{"occurrence": "A:1", "point": [x, 10, 10]}, {"occurrence": "B:1", "point": [x + 30, 10, 10]}]}),
+            )
+            .unwrap();
+    }
+    h.frames(3);
+    let shown = |h: &Harness| h.app.session.shown_routes().into_iter().map(|(n, _)| n).collect::<Vec<_>>();
+    assert_eq!(shown(&h), ["Lead", "Spare"], "every route draws by default");
+    click(&mut h, "eye:Lead");
+    assert_eq!(shown(&h), ["Spare"], "a hidden route isn't drawn");
+    assert!(crate::scenario::handle_at("row:Lead").is_some(), "a hidden route stays listed");
+    click(&mut h, "eye:Cable routes");
+    assert!(shown(&h).is_empty());
+    assert!(h.app.session.folder_hidden("c0/routes"));
+    click(&mut h, "eye:Cable routes");
+    assert_eq!(shown(&h), ["Spare"], "the folder shown again, Lead stays hidden");
+    click(&mut h, "eye:Lead");
+    assert_eq!(shown(&h), ["Lead", "Spare"]);
+}
+
 /// #31863: dimming alone cannot distinguish a suppressed joint when every row is dim.
 #[test]
 fn hidden_joints_folder_explains_placement_eyes_and_keeps_suppression_visible() {
