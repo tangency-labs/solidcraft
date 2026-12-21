@@ -341,10 +341,11 @@ pub fn has_built_law_corners(kept: &[LawCornerPieces]) -> bool {
 ///
 /// # Errors
 ///
-/// `InvalidInput` where a point is not finite; `SM_ERR` where `one` and `two` coincide, an
-/// arc point is at either pole (it inverts onto `Q`, or it is `one` and has no image), the
-/// wedge is a half turn or more, or a weight is not positive; those of `CreateCanonical`
-/// and [`BallPatch::create`] (a centre not finite or a radius not positive).
+/// `SM_ERR` where a point is not finite (an invalid-input cause), `one` and `two` coincide,
+/// an arc point is at either pole (it inverts onto `Q`, or it is `one` and has no image),
+/// the wedge is a half turn or more, or a weight is not positive; those of
+/// `CreateCanonical` and [`BallPatch::create`] (a centre not finite or a radius not
+/// positive).
 pub fn sphere_zone(
     centre: Point3,
     radius: f64,
@@ -357,7 +358,10 @@ pub fn sphere_zone(
     // A NaN passes every `<=` refusal below and builds a NaN net, so a point that is not
     // finite is refused here. `k2` finite means `one` and `two` are.
     if !(k2.is_finite() && on_first.is_finite() && on_second.is_finite()) {
-        return Err(SolidError::invalid_input(OP_ZONE, "a point is not finite"));
+        return Err(SolidError::blend_trace(
+            OP_ZONE,
+            TraceFailure::ZonePointNotFinite,
+        ));
     }
     if k2 <= EFF_ZERO {
         return Err(SolidError::blend_trace(
@@ -487,7 +491,8 @@ mod tests {
     /// #35660: a foot at either pole of the zone is refused with `ZoneFootAtPole`. A foot
     /// at `one`, the pole of the inversion, has no image: its inversion divided by zero and
     /// the NaN passed every `<=` refusal, failing later as a bad net. A point that is not
-    /// finite is refused as invalid input, before any refusal it would slip past.
+    /// finite is refused with `ZonePointNotFinite`, of the invalid-input class, before any
+    /// refusal it would slip past.
     #[test]
     fn a_zone_refuses_a_foot_at_either_pole_and_points_not_finite() {
         // the dip corner of `solidcore/tests/wr685_law_corners.rs`, whose zone builds: the
@@ -517,7 +522,8 @@ mod tests {
         }
 
         let nan = Point3::new(f64::NAN, 0.0, 0.0);
-        let not_finite = SolidError::invalid_input(OP_ZONE, "a point is not finite");
+        let not_finite = SolidError::blend_trace(OP_ZONE, TraceFailure::ZonePointNotFinite);
+        assert_eq!(not_finite.kind(), crate::error::ErrorKind::InvalidInput);
         for points in [
             [nan, two, first, second],
             [one, nan, first, second],

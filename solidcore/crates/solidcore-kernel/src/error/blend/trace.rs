@@ -177,6 +177,11 @@ pub enum TraceFailure {
     /// no image. Either way the circle's ray in the inverted plane has no direction
     /// ([`ErrorKind::Degenerate`]).
     ZoneFootAtPole,
+    /// A point the caller gave the sphere zone (an end or a point on one of its circles) is
+    /// not finite, or the ends are so far apart that the square of their distance is not.
+    /// Checked first: a NaN would pass every later `<=` refusal. The caller's input
+    /// ([`ErrorKind::InvalidInput`]); status `SM_ERR`.
+    ZonePointNotFinite,
     /// A law dip's two circles open a wedge whose cosine `cos` is within the square root of
     /// the effective zero of a half turn, past what the zone's one rational quadratic patch
     /// represents to its accuracy ([`ErrorKind::Unsupported`]).
@@ -226,6 +231,7 @@ impl TraceFailure {
             Self::TraceHasNoPoints => ErrorKind::NotFound,
             Self::ZoneEndsCoincide { .. } => ErrorKind::Degenerate,
             Self::ZoneFootAtPole => ErrorKind::Degenerate,
+            Self::ZonePointNotFinite => ErrorKind::InvalidInput,
             Self::ZoneWedgeNearHalfTurn { .. } => ErrorKind::Unsupported,
             Self::ZoneWeightNotPositive { .. } => ErrorKind::Unsupported,
         }
@@ -263,6 +269,7 @@ impl TraceFailure {
             Self::TraceHasNoPoints => SM_ERR_NULL_POINTER,
             Self::ZoneEndsCoincide { .. } => SM_ERR,
             Self::ZoneFootAtPole => SM_ERR,
+            Self::ZonePointNotFinite => SM_ERR,
             Self::ZoneWedgeNearHalfTurn { .. } => SM_ERR,
             Self::ZoneWeightNotPositive { .. } => SM_ERR,
         }
@@ -354,6 +361,7 @@ impl core::fmt::Display for TraceFailure {
             Self::ZoneFootAtPole => {
                 f.write_str("a point of the sphere zone's circles is at one of its ends")
             }
+            Self::ZonePointNotFinite => f.write_str("a point of the sphere zone is not finite"),
             Self::ZoneWedgeNearHalfTurn { cos } => write!(
                 f,
                 "the sphere zone's wedge (cosine {cos}) is too near a half turn for one patch"
