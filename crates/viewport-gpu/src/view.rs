@@ -4111,8 +4111,9 @@ fn access_texture(device: &wgpu::Device, queue: Option<&wgpu::Queue>, bgl: &wgpu
 
 pub const SHADER: &str = include_str!("../shaders/viewport.wgsl");
 
-/// The head of `textured` in [`SHADER`], the long faces' textures (weld beads' process looks).
-const TEXTURED_HEAD: &str = "fn textured(i: TOut, front: bool) -> TOut {\n";
+/// The start of `textured` in [`SHADER`], the long faces' textures (weld beads' process looks);
+/// the OpenGL rewrite renames its types, so only the name is matched.
+const TEXTURED_HEAD: &str = "\nfn textured(";
 
 /// [`SHADER`] (or its OpenGL rewrite) with long faces drawn plain: `textured` only sets a plain
 /// face's gloss, so none of the texture code is compiled. D3D12's FXC inlines and unrolls that code
@@ -4120,7 +4121,8 @@ const TEXTURED_HEAD: &str = "fn textured(i: TOut, front: bool) -> TOut {\n";
 /// desktop, and minutes or more on a laptop, before it first appeared (0.69.0). `None` when
 /// `source` has no `textured` to replace.
 fn without_strip_textures(source: &str) -> Option<String> {
-    let start = source.find(TEXTURED_HEAD)? + TEXTURED_HEAD.len();
+    let head = source.find(TEXTURED_HEAD)? + TEXTURED_HEAD.len();
+    let start = head + source[head..].find("{\n")? + 2;
     let end = start + source[start..].find("\n}\n")?;
     // 0.35: a plain face's gloss (`lit_color`).
     Some(format!("{}    var o = i;\n    o.strip.z = 0.35;\n    return o;{}", &source[..start], &source[end..]))
