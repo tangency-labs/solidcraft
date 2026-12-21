@@ -563,6 +563,17 @@ fn surface_sweep(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.sweep";
     let sketch = feature_sketch(s, p, cmd)?;
     let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
+    // The sweep moves a profile drawn on a plane: a curve of a 3D sketch is refused with what to
+    // do, not later as a curve the sketch does not have (#35740).
+    let sk = super::sketch_store::read(&s.doc, sketch)?;
+    if let Some(wire) = curves.iter().find(|id| sk.wire_index(id).is_some()) {
+        return Err(bad(
+            cmd,
+            format!(
+                "the profile curve `{wire}` is drawn in a 3D sketch, and a surface sweep takes its profile from a sketch on a plane: draw the profile in a sketch on the plane it lies in, then sweep that"
+            ),
+        ));
+    }
     let (path_sketch, path, path_body, path_edges) = super::features::sweep_path(s, p, cmd)?;
     // A surface sweep's path is the curves of one sketch (its own format keeps plain ids);
     // a curve of another sketch is refused.
@@ -4418,6 +4429,28 @@ mod tests {
         // Refused: no path, and a path curve that is not there.
         assert!(s.execute("surface.sweep", &json!({"sketch": "S", "curves": ["l"], "path_sketch": "P"})).is_err());
         assert!(s.execute("surface.sweep", &json!({"sketch": "S", "curves": ["l"], "path_sketch": "P", "path": ["nope"]})).is_err());
+    }
+
+    /// A profile drawn in a 3D sketch is refused when the sweep is asked for, naming the curve
+    /// and what to draw instead, not as a curve the sketch does not have (#35740).
+    #[test]
+    fn surface_sweep_refuses_a_3d_sketch_profile_with_what_to_do() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create3d", json!({"name": "Prof"}));
+        let wire = run(&mut s, "sketch.spline3d", json!({"points": [[0, 0, 0], [0, 4, 3], [0, -2, 8], [0, 1, 12]]}))["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [15, 5], [30, 0], [45, -5]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let err = s
+            .execute("surface.sweep", &json!({"sketch": "Prof", "curves": [wire.clone()], "path_sketch": "Path", "path": ["s1"]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&format!("`{wire}` is drawn in a 3D sketch")) && err.contains("sketch on the plane"), "{err}");
+        assert!(s.doc.features.iter().all(|f| !matches!(f.kind, FeatureKind::SurfaceSweep { .. })));
     }
 
     /// Surface Loft between sketches 5 apart: two lines give a 10 × 5 strip, two rectangles
