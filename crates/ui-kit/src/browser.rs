@@ -116,6 +116,10 @@ pub struct Style {
     pub compact: bool,
     /// The eye beside the fold arrow instead of at the row's end.
     pub eye_left: bool,
+    /// Draw faint vertical indentation guide lines under each ancestor's fold arrow (#27671).
+    pub indent_guides: bool,
+    /// Draw a colour-coded vertical tab beside each non-compact Browser row (#27671).
+    pub color_tabs: bool,
 }
 
 /// The card's title band: title, count text, a chevron folding the card, and a search action.
@@ -903,7 +907,18 @@ impl Rows<'_> {
             self.done.keys.push(KeyRow { id, depth, select, fold, rename, name: name.to_owned() });
         }
         let widget = self.base.with(id);
-        let mut out = tree_row(self.ui, widget, &Row { compact: self.style.compact, eye_left: self.style.eye_left, fold: open, ..row });
+        let mut out = tree_row(
+            self.ui,
+            widget,
+            &Row {
+                compact: self.style.compact,
+                eye_left: self.style.eye_left,
+                indent_guides: self.style.indent_guides || row.indent_guides,
+                color_tabs: self.style.color_tabs || row.color_tabs,
+                fold: open,
+                ..row
+            },
+        );
         let visible = out.resp.is_some();
         // A row the keys put the keyboard on that is not drawn selected (a folder, or an item its
         // host shows no selection for) gets an outline to show where the keys act.
