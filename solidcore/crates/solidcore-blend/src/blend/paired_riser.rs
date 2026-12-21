@@ -888,7 +888,7 @@ mod tests {
     }
 
     #[test]
-    fn paired_riser_large_non_prism_prints_its_time() {
+    fn paired_riser_large_non_prism_traces_riser_once() {
         use crate::blend::fillet_executive::session::FilletSession;
         use crate::prism::profile::{Loop2, Region2};
         let mut k = Kernel::default();
@@ -998,10 +998,9 @@ mod tests {
         // The ordinary path must have been entered, even when it too refuses.
         assert!(session.test_ordinary_corners_entered());
         if let Err(error) = result {
-            assert!(matches!(
-                error.blend_failure(),
-                Some(crate::error::blend::BlendFailure::Defect { .. })
-            ));
+            let ordinary_error = ordinary.unwrap_err();
+            assert_eq!(error.kind(), ordinary_error.kind());
+            assert_eq!(error.blend_failure(), ordinary_error.blend_failure());
         }
     }
 

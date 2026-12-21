@@ -1325,17 +1325,12 @@ impl FilletSession<'_> {
             let faces = match result {
                 Ok(faces) => faces,
                 Err(error) if error.is_cancelled() => return Err(error),
-                Err(defect) => {
+                Err(_) => {
                     // install rolls back its body edits. With the cached event consumed,
                     // corners now follow the ordinary executive, including turns.
-                    let ordinary = self
+                    return self
                         .create_corners(k, None)
                         .and_then(|()| self.do_filleting_steps(k, error_out.as_deref_mut()));
-                    return match ordinary {
-                        Ok(()) => Ok(()),
-                        Err(error) if error.is_cancelled() => Err(error),
-                        Err(_) => Err(defect),
-                    };
                 }
             };
             for face in faces {
