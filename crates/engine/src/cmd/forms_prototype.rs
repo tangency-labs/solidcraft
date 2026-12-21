@@ -249,6 +249,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<params::Reply>)
         .params("No parameters. Closes the Form editor and drops what it holds; the design is not changed → active: false"),
 ];
+/// Edit Face in Form mode keeps the face's net: its points move (drag, Smooth, Freeze and the
+/// point tools), its topology and kind stay.
+fn keeps_net(s: &Session) -> Result<()> {
+    if s.forms_prototype.as_ref().is_some_and(|f| f.edit_face.is_some()) {
+        return Err(EngineError::Other("Edit Face keeps the face's control net: move its points (drag, Smooth, Freeze), or Cancel".into()));
+    }
+    Ok(())
+}
 fn parse<T: serde::de::DeserializeOwned>(p: &Value) -> Result<T> {
     serde_json::from_value(p.clone()).map_err(|e| EngineError::Other(e.to_string()))
 }
@@ -365,6 +373,7 @@ fn tool_cancel(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(f.inspect())
 }
 fn create(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     if s.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some()) {
         return Err(EngineError::Other("reattach the retained Form support and Apply, or Cancel".into()));
     }
@@ -406,6 +415,7 @@ fn match_state(s: &Session) -> Result<crate::doc::ModelState> {
     Ok(crate::doc::world_state(&document, &before)?)
 }
 fn surface(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     surface_with_mode(s, p, false)
 }
 fn surface_repair(s: &mut Session, p: &Value) -> Result<Value> {
@@ -484,6 +494,7 @@ fn surface_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Value
     Ok(s.forms_prototype.as_ref().map_or_else(|| json!({"active":false}), |f| f.inspect()))
 }
 fn matching(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     matching_with_mode(s, p, false)
 }
 fn matching_repair(s: &mut Session, p: &Value) -> Result<Value> {
@@ -577,6 +588,7 @@ fn tolerance_or(s: &Session, requested: Option<f64>, fallback: f64) -> Result<f6
     )
 }
 fn parameters(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let args: params::Parameters = parse(p)?;
     let tolerance = active_tolerance(s, args.tolerance)?;
     let current = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
@@ -612,6 +624,7 @@ fn parameters(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(current.inspect())
 }
 fn refine(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let args: params::Refine = parse(p)?;
     refine_form(s, |f| f.refine(&args.faces, args.counts))
 }
@@ -626,6 +639,7 @@ fn refine_form(s: &mut Session, edit: impl FnOnce(&mut crate::forms_prototype::F
     Ok(form(s)?.inspect())
 }
 fn insert_edge(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let args: params::InsertEdge = parse(p)?;
     if args.axis > 1 {
         return Err(EngineError::Other("insert axis must be U or V".into()));
@@ -633,6 +647,7 @@ fn insert_edge(s: &mut Session, p: &Value) -> Result<Value> {
     refine_form(s, |f| f.refine(&[args.face], if args.axis == 0 { [2, 1] } else { [1, 2] }))
 }
 fn insert_points(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let args: params::InsertPoints = parse(p)?;
     let points: Vec<_> = args.points.into_iter().map(|p| (p.edge, p.fraction)).collect();
     let tolerance = active_tolerance(s, args.tolerance)?;
@@ -642,6 +657,7 @@ fn insert_points(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(current.inspect())
 }
 fn insert_loop(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let args: params::InsertLoop = parse(p)?;
     if s.forms_prototype.as_ref().is_some_and(|f| f.hierarchy.is_some()) {
         let requested = match &args {
@@ -668,6 +684,7 @@ fn insert_loop(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(reply)
 }
 fn extrude_drag(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let args: params::ExtrudeDrag = parse(p)?;
     if args.surface {
         let state = if form(s)?.matching.is_some() { Some(match_state(s)?) } else { None };
@@ -855,6 +872,9 @@ fn reattached_face_names(s: &Session, feature: &crate::doc::Feature, kind: &crat
     Ok(crate::doc::face_point_names(&s.doc, &state, kind, feature.component)?)
 }
 fn commit(s: &mut Session, p: &Value) -> Result<Value> {
+    if s.forms_prototype.as_ref().is_some_and(|f| f.edit_face.is_some()) {
+        return super::edit_face::finish_in_form(s, p.get("name"));
+    }
     let f = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
     let component = f.authoring_component;
     let path = f.authoring_path.clone();
@@ -1066,6 +1086,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
     Ok(result)
 }
 fn topology(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let mut args: params::Topology = parse(p)?;
     let new_cap = matches!(&args.fill_mode, params::FillMode::NewCap);
     if new_cap && args.tool != "fill_hole" {
@@ -1271,6 +1292,7 @@ fn topology(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(form.inspect())
 }
 fn symmetry(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let args: params::Symmetry = parse(p)?;
     let form = form(s)?;
     if args.axis.is_some() && form.hierarchy.as_ref().is_some_and(|h| h.has_boundary_collapse()) {
@@ -1286,6 +1308,7 @@ fn freeze(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(form.inspect())
 }
 fn make_symmetric(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     use crate::geom::PlaneGeom;
     use solidcraft_feature_forms::make_symmetric::MirrorKeep;
     const CMD: &str = "form.prototype.make_symmetric";
@@ -1337,6 +1360,7 @@ fn symmetry_report(report: solidcraft_feature_forms::make_symmetric::Report) -> 
     })
 }
 fn make_circular(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     use solidcraft_feature_forms::make_symmetric::CircularKeep;
     let args: params::MakeCircular = parse(p)?;
     let (origin, direction) = match (args.axis, &args.line) {
@@ -1510,6 +1534,7 @@ fn standalone(s: &Session) -> Result<()> {
     Ok(())
 }
 fn unweld(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     standalone(s)?;
     let args: params::Unweld = parse(p)?;
     let current = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
@@ -1522,6 +1547,7 @@ fn unweld(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(f.inspect())
 }
 fn weld(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     standalone(s)?;
     let args: params::Weld = parse(p)?;
     let current = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
@@ -1560,6 +1586,7 @@ fn weld(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(f.inspect())
 }
 fn detach_surface(s: &mut Session, p: &Value) -> Result<Value> {
+    keeps_net(s)?;
     let _: params::Empty = parse(p)?;
     let f = form(s)?;
     f.detach_surface()?;
