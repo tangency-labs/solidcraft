@@ -2536,6 +2536,17 @@ impl ErrorForms {
         Self::of(&au, &av, &dn, ww, d.signum(), d, b)
     }
 
+    /// [`Self::new`] on the patches where they are, not moved: the numbers the forms were built
+    /// from before #28777, for [`Self::bound_unrounded`].
+    fn new_unmoved(s: &Patch, g: &Patch, d: f64, b: &Binomials) -> Result<Self> {
+        let (sp, sw) = bounded_patch(s);
+        let (gp, gw) = bounded_patch(g);
+        let (au, av) = homogeneous_tangents_bounded(&sp, sw.as_ref(), b)?;
+        let dn = homogeneous_gap(&gp, gw.as_ref(), &sp, sw.as_ref(), b)?;
+        let ww = joint_weight(sw.as_ref(), gw.as_ref(), b)?;
+        Self::of(&au, &av, &dn, ww, d.signum(), d, b)
+    }
+
     /// The forms from the homogeneous tangents `au`, `av`, the homogeneous gap `dn` and its
     /// weight `ww`, the side's sign `sign`.
     fn of(
@@ -2675,6 +2686,21 @@ impl ErrorForms {
         } else {
             f64::INFINITY
         }
+    }
+
+    /// The bound as records made before #28777 state it: [`Self::bound`]'s formula on the
+    /// computed coefficients alone, their rounding and the formula's own left out. Only for
+    /// reading such a record ([`offset_net_bound_unrounded`]): nothing is certified by it.
+    fn bound_unrounded(&self, d: f64) -> f64 {
+        let wmin = self.w.as_ref().map_or(1.0, |w| w.f.min_coefficient());
+        let x2 = self.x2.f.min_coefficient();
+        if !positive(wmin) || !positive(x2) || !positive(self.side.f.min_coefficient()) {
+            return f64::INFINITY;
+        }
+        let e = self.e.f.max_abs_coefficient() / (wmin * wmin);
+        let tau2 = self.t.f.max_coefficient().max(0.0) / (x2 * wmin * wmin);
+        let tau = tau2.sqrt();
+        tau + (e + tau2) / d.abs()
     }
 
     /// The forms on the halves `[0, 1/2]` and `[1/2, 1]` of the first parameter (`along_u`)
@@ -2848,6 +2874,22 @@ fn error_forms_for_patch(
     d: f64,
     b: &Binomials,
 ) -> Result<ErrorForms> {
+    error_forms_by(ErrorForms::new, spatch, sub, gpatch, d, b)
+}
+
+/// How a patch away from a pole makes its forms: [`ErrorForms::new`] or
+/// [`ErrorForms::new_unmoved`].
+type MakeForms = fn(&Patch, &Patch, f64, &Binomials) -> Result<ErrorForms>;
+
+/// [`error_forms_for_patch`] with the forms away from a pole made by `make`.
+fn error_forms_by(
+    make: MakeForms,
+    spatch: &Patch,
+    sub: [f64; 4],
+    gpatch: &Patch,
+    d: f64,
+    b: &Binomials,
+) -> Result<ErrorForms> {
     let [a, bb, c, e] = sub;
     let (s0, t0) = local(spatch.range, a, c);
     let (s1, t1) = local(spatch.range, bb, e);
@@ -2864,7 +2906,7 @@ fn error_forms_for_patch(
         }
     }
     let restricted = restrict_patch(spatch, sub);
-    ErrorForms::new(&restricted, gpatch, d, b)
+    make(&restricted, gpatch, d, b)
 }
 
 /// The certified bound of one offset patch `gpatch` (local coordinates over `sub`) against
@@ -3209,6 +3251,60 @@ fn prove_offset_net_bound(
     map: [AxisMap; 2],
     d: f64,
 ) -> Result<f64> {
+    net_bound_by(k, s, g, map, d, |spatch, sub, gpatch, b, worst| {
+        let forms = error_forms_for_patch(spatch, sub, gpatch, d, b)?;
+        Ok(include_patch_bound(worst, forms.bound(d), || {
+            forms.quarter_bound(d).0
+        }))
+    })
+}
+
+/// The bound a record made before #28777 states for these numbers, bit for bit: then
+/// [`offset_net_bound`] left the rounding of its forms out ([`ErrorForms::bound_unrounded`]),
+/// so what it stored can lie below what is proved now. A reader compares a stored bound the
+/// proof passes with this, to tell such a record from a net its definition does not describe.
+/// Never a certificate.
+///
+/// # Errors
+///
+/// Those of [`offset_net_bound`]; `InvalidInput` for a net with a weight other than one or not
+/// bicubic, which no such record holds.
+pub(crate) fn offset_net_bound_unrounded(
+    k: &Kernel,
+    s: &Nurb,
+    g: &Nurb,
+    map: [AxisMap; 2],
+    d: f64,
+) -> Result<f64> {
+    let net = polynomial_form(g)?;
+    if net.is_rational() || net.degrees() != (DEGREE, DEGREE) {
+        return Err(invalid("a net is a polynomial bicubic spline"));
+    }
+    net_bound_by(k, s, g, map, d, |spatch, sub, gpatch, b, worst| {
+        let forms = error_forms_by(ErrorForms::new_unmoved, spatch, sub, gpatch, d, b)?;
+        Ok(include_patch_bound(worst, forms.bound_unrounded(d), || {
+            // the quarters in the order `quarter_bound` takes them
+            let [low_u, high_u] = forms.halves(true);
+            let [q00, q01] = low_u.halves(false);
+            let [q10, q11] = high_u.halves(false);
+            [q00, q10, q01, q11]
+                .iter()
+                .map(|q| q.bound_unrounded(d))
+                .fold(0.0, f64::max)
+        }))
+    })
+}
+
+/// The fold of `include` over the net's patches, each with the base patch under it and its range
+/// there: `include(base patch, range, net patch, binomials, worst so far)` is the row's new worst.
+fn net_bound_by(
+    k: &Kernel,
+    s: &Nurb,
+    g: &Nurb,
+    map: [AxisMap; 2],
+    d: f64,
+    include: impl Fn(&Patch, [f64; 4], &Patch, &Binomials, f64) -> Result<f64> + Sync,
+) -> Result<f64> {
     if !(d.is_finite() && d != 0.0) {
         return Err(invalid("an offset distance is finite and not zero"));
     }
@@ -3270,8 +3366,7 @@ fn prove_offset_net_bound(
             // patches. The minimum of two upper bounds is an upper bound, so the smaller is taken
             // rigorously, not as a tuning. No tolerance enters, so a writer and a reader prove the
             // same value.
-            let forms = error_forms_for_patch(spatch, [a, bb, c, e], gpatch, d, &b)?;
-            worst = include_patch_bound(worst, forms.bound(d), || forms.quarter_bound(d).0);
+            worst = include(spatch, [a, bb, c, e], gpatch, &b, worst)?;
         }
         Ok(worst)
     })?;

@@ -9535,6 +9535,33 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "solidcore")]
+    /// #28777: `spline-shell-0.69.0.sc`, written by the 0.69.0 release CLI with "Certify geometry"
+    /// on: a closed spline outline extruded 10 mm and shelled 1 mm, whose offset walls are stored
+    /// with their definition and the bound 0.69.0 proved, which left the certificate's rounding
+    /// out. The certificate counts it now and proves a larger bound for the same walls: the file
+    /// still opens with them read as they were saved, and the rebuild keeps the solid.
+    #[test]
+    fn a_certified_spline_shell_saved_by_0_69_0_opens_the_same() {
+        use solidcraft_kernel::api::record::brep::{Surface, blend::BlendDefinition};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spline-shell-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!(s.doc.certify_geometry);
+        let shell = |s: &Session| s.world_state().unwrap().body("Wall").unwrap().body.clone();
+        let saved = shell(&s);
+        let offset =
+            |surface: &Surface| matches!(surface, Surface::Blend { definition } if matches!(definition.as_ref(), BlendDefinition::Offset(_)));
+        assert!(saved.record().faces.iter().any(|face| offset(&face.surface)), "an offset wall is stored by its definition");
+        // the kernel's own form of the body: every wall's definition read, its bound proved
+        assert!(saved.is_manifold_solid().unwrap(), "{:?}", saved.is_manifold_solid());
+        let was = volume(&s, "Wall");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+        assert!((volume(&s, "Wall") - was).abs() < 1e-6 * was, "{} vs {was}", volume(&s, "Wall"));
+        assert!(shell(&s).is_manifold_solid().unwrap());
+    }
+
     /// `thicken-cut-moved-part-0.62.0.sc`: the cut of
     /// `thicken_cuts_and_joins_a_solid_in_a_placed_component_where_it_is_shown`, made before the
     /// block's part was moved 7 mm along x and saved by SolidCraft 0.62.0, which cut the block at

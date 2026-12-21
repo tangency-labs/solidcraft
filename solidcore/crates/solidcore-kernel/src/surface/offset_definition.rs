@@ -57,7 +57,7 @@ use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::math::MAX_DERIVATIVE;
 use crate::nurbs::srf_basic::Surface as Nurb;
-use crate::offset::construction::sheets::{offset_net_bound, AxisMap};
+use crate::offset::construction::sheets::{offset_net_bound, offset_net_bound_unrounded, AxisMap};
 use crate::surface::procedural_blend::convert::{surface_of, surface_record};
 use crate::surface::procedural_blend::record::{OffsetDefinitionRecord, ParameterMapRecord};
 use crate::surface::procedural_blend::{Proof, UNCERTIFIED_CEILING};
@@ -292,7 +292,9 @@ impl OffsetDefinition {
             self.uncertified = false;
             return Ok(Proof::Proved(proved));
         }
-        if proved <= UNCERTIFIED_CEILING * self.bound {
+        if proved <= UNCERTIFIED_CEILING * self.bound
+            || self.take_proof_of_old_bound(k, net, proved)?
+        {
             self.bound = proved;
             self.uncertified = false;
             return Ok(Proof::Rebounded(proved));
@@ -535,6 +537,43 @@ impl OffsetDefinition {
         proved_net_bound(k, &self.base, net, &self.map, self.distance)
     }
 
+    /// Whether the stated bound, which the net's proof `proved` ([`OffsetDefinition::recertify`])
+    /// passes, is one a record made before #28777 states for these very numbers
+    /// ([`offset_net_bound_unrounded`]: the same certificate, its rounding left out). The net is
+    /// then the one the definition was written with, and `proved`, the bound with its rounding
+    /// in, is taken for it. `false`, the bound kept, for any other net, and where nothing finite
+    /// is proved.
+    ///
+    /// # Errors
+    ///
+    /// A cancel and an empty fuel tank; every other failure is `false`.
+    pub(crate) fn take_proof_of_old_bound(
+        &mut self,
+        k: &Kernel,
+        net: &BSplineSurface,
+        proved: f64,
+    ) -> Result<bool> {
+        if !proved.is_finite() {
+            return Ok(false);
+        }
+        let stated = net_bound_with(
+            k,
+            &self.base,
+            net,
+            &self.map,
+            self.distance,
+            offset_net_bound_unrounded,
+        );
+        match stated {
+            Ok(stated) if stated <= self.bound => {
+                self.bound = proved;
+                Ok(true)
+            }
+            Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
+            _ => Ok(false),
+        }
+    }
+
     /// A solver support for a closed chamfer on an offset of an extrusion. Interpolation
     /// controls the offset net's position, but the two normals at its seam can differ:
     /// rolling another offset along them then gives two positions for one rail vertex.
@@ -746,12 +785,27 @@ fn proved_net_bound(
     map: &OffsetMap,
     d: f64,
 ) -> Result<f64> {
+    net_bound_with(k, base, net, map, d, offset_net_bound)
+}
+
+/// A certificate's bound of a net from the offset of a base, under a map.
+type NetBound = fn(&Kernel, &Nurb, &Nurb, [AxisMap; 2], f64) -> Result<f64>;
+
+/// [`proved_net_bound`] by the certificate `bound`.
+fn net_bound_with(
+    k: &Kernel,
+    base: &Surface,
+    net: &BSplineSurface,
+    map: &OffsetMap,
+    d: f64,
+    bound: NetBound,
+) -> Result<f64> {
     let no_form = || SolidError::invalid_input(OP, "a net without a NURBS form");
     let base = as_b_spline(k, base)?
         .ok_or_else(|| SolidError::invalid_input(OP, "an offset's base has a NURBS form"))?;
     let s = base.gw_nurb().ok_or_else(no_form)?;
     let (g, oriented) = map.oriented(net.gw_nurb().ok_or_else(no_form)?)?;
-    offset_net_bound(k, s, &g, oriented, d)
+    bound(k, s, &g, oriented, d)
 }
 
 /// The bound a fresh certified sheet is stored with: the distance its net `net` proves from the
@@ -1159,6 +1213,58 @@ mod tests {
         .unwrap();
         assert!(s.offset_definition().is_none());
         assert_eq!(s.certified_bound(), 0.0);
+    }
+
+    /// #28777: before the certificate counted its rounding, a record stated the bound without it,
+    /// below what is proved now. Such a record reads back with its definition, on the bound proved
+    /// now, also with "Certify geometry" off and proved after; one ulp less is no bound that was
+    /// ever stated for these numbers, and is refused as a net past its bound.
+    #[test]
+    fn a_bound_stated_before_its_rounding_counted_reads_back() {
+        let k = Kernel::new(&KernelOptions::default());
+        let (s, bound) = sheet(&k);
+        let (mut rec, net) = written(&k, &s);
+        let SurfaceKind::BSpline(g) = net.kind() else {
+            panic!("a B-spline net");
+        };
+        let FaceDefinition::Offset(o) = &mut rec else {
+            panic!("an offset");
+        };
+        let def = OffsetDefinition::from_record(&k, o).unwrap();
+        let old = net_bound_with(
+            &k,
+            &def.base,
+            g,
+            &def.map,
+            def.distance,
+            offset_net_bound_unrounded,
+        )
+        .unwrap();
+        assert!(0.0 < old && old < bound, "{old} vs {bound}");
+        o.bound = old;
+        let read = definition_surface(&k, &rec, &net)
+            .unwrap()
+            .unwrap_or_else(|proved| panic!("proved {proved} past {old}"));
+        assert_eq!(read.certified_bound(), bound);
+        assert_eq!(read.offset_definition().unwrap().distance, 2.0);
+        let mut fast = Kernel::new(&KernelOptions::default());
+        fast.certify_geometry = false;
+        let read = definition_surface(&fast, &rec, &net).unwrap().unwrap();
+        let mut unproved = read.offset_definition().unwrap().clone();
+        assert!(unproved.is_uncertified() && unproved.bound() == old);
+        assert!(!matches!(
+            unproved.prove_in_place(&k, g).unwrap(),
+            Proof::NotProved
+        ));
+        assert!(!unproved.is_uncertified() && unproved.bound() == bound);
+        let FaceDefinition::Offset(o) = &mut rec else {
+            panic!("an offset");
+        };
+        o.bound = old.next_down();
+        assert_eq!(
+            definition_surface(&k, &rec, &net).unwrap().unwrap_err(),
+            bound
+        );
     }
 
     #[test]
