@@ -811,6 +811,48 @@ mod tests {
         assert!((value - 18.0).abs() < 1e-6, "got {value}, expected 18.0: {added}");
     }
 
+    /// A post of radius 10 with a cross hole of radius 3 through it at z = 15, seen from the front:
+    /// the hole's rim on the post is no circle in the model, but the view draws it as one (#35510).
+    /// Picking that rim and the post's foot, seen edge-on as a line, makes the vertical dimension
+    /// between their centres, 15.00, as `drawing.dimension.add` reads it for the same picks.
+    #[test]
+    fn a_rim_round_only_in_the_view_and_the_foot_line_make_the_15_mm_dimension() {
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.cylinder", &json!({"radius": 10, "height": 30, "base": [0, 0, 0], "body_name": "Box"})).unwrap();
+        let hole = json!({"radius": 3, "height": 30, "base": [0, -15, 15], "axis": "Y", "operation": "cut", "targets": ["Box"]});
+        s.execute("solid.cylinder", &hole).unwrap();
+        s.execute("drawing.create", &json!({})).unwrap();
+        let view = s.execute("drawing.view.base", &json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": [200, 150]})).unwrap()
+            ["view"]
+            .clone();
+        let app = SolveApp::new(s, crate::Services::default());
+        let edge_on = |on: &dyn Fn(Vec3) -> bool| -> usize {
+            let state = app.session.model.state();
+            let mesh = state.body("Box").unwrap().mesh();
+            mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(|p| on(*p))).unwrap()
+        };
+        // The rim on the front of the post, and the foot circle, which the front view draws edge-on.
+        let rim = edge_on(&|p| p.y < 0.0 && (p.x.det_hypot(p.z - 15.0) - 3.0).abs() < 1e-4);
+        let foot = edge_on(&|p| p.z.abs() < 1e-6 && (p.x.det_hypot(p.y) - 10.0).abs() < 1e-4);
+        let picked = |index: usize, shape| Picked {
+            body: "Box".into(),
+            of: Of::Edge(index),
+            path: Vec::new(),
+            shape,
+            stroke: Vec::new(),
+            turn: Turn::default(),
+            outline: None,
+            round: None,
+            ends: None,
+        };
+        let picks = [picked(foot, Shape::Straight([Vec2::new(-10.0, 0.0), Vec2::new(10.0, 0.0)])), picked(rim, Shape::Round(Vec2::new(0.0, 15.0)))];
+        let kind = kind_for(&app, &picks, Vec2::new(20.0, 8.0)).unwrap_or_else(|| panic!("no dimension for the rim and the foot: {picks:?}"));
+        let mut app = app;
+        let added = add(&mut app, &view, kind.clone()).unwrap_or_else(|e| panic!("{kind}: {e}"));
+        let value = added["value"].as_f64().unwrap_or_else(|| panic!("no value in {added}"));
+        assert!((value - 15.0).abs() < 1e-6, "got {value}, expected 15.0: {added}");
+    }
+
     /// On a view turned on its sheet, the same picks with the pointer at the same place over the part
     /// make the dimension they make on the unturned view (#27445): horizontal and vertical are the
     /// view's, and turn with it. An 80 × 40 plate seen face on, its top right corner cut off by 15,
