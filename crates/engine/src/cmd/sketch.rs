@@ -12,7 +12,7 @@ use solidcraft_sketch::{
 
 use super::drawing_dimension::tolerance_in;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, req_expr, req_vec2, str_, string_list, vec2, vec3};
+use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, number_problem, req_expr, req_vec2, str_, string_list, vec2, vec3};
 use crate::schema::drawing_dimension::ToleranceParam;
 use crate::schema::frame::SketchSolve;
 use crate::schema::sketch::{
@@ -1748,16 +1748,25 @@ fn new_sketch(s: &mut Session, p: &Value) -> Result<CreateResult> {
         Some(_) => return Err(bad(cmd, "`activate_part` must be true or false")),
     };
     let frame = plane_frame(p, cmd)?;
-    let plane = plane_ref(s, p, cmd)?;
     // On a face of another component's body, `activate_part` activates that component at the
     // picked placement first, as `component.activate` would, and the sketch is made there. It
     // stays active, as after an explicit activate, so what is built from the sketch lands in the
     // same part. On an error the active component goes back to what it was.
     let owner = match p.get("plane") {
-        Some(value) if activate && face::is_face(p) => face::pick_owner(s, value, &plane, cmd)?,
+        Some(value) if activate && face::is_face(p) => {
+            // Only the face's owner is read here: the component active now is not the one the
+            // sketch is made in, so it is not checked as the author (an exploded view may move
+            // it, #31065). The root stands in for it while the face is found.
+            let active = (s.active_component, s.active_occurrence_path.take());
+            s.active_component = 0;
+            let found = plane_ref(s, p, cmd).and_then(|plane| face::pick_owner(s, value, &plane, cmd));
+            (s.active_component, s.active_occurrence_path) = active;
+            found?
+        }
         _ => None,
     };
     let Some((component, path)) = owner.filter(|(component, _)| *component != s.active_component) else {
+        let plane = plane_ref(s, p, cmd)?;
         return create_sketch_on(s, p, plane, frame, cmd);
     };
     let before = (s.active_component, s.active_occurrence_path.clone());
@@ -2180,6 +2189,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             last_capture_state: entry.last_capture_state.clone(),
             visibility: entry.visibility.clone(),
             part: None,
+            numbers: Vec::new(),
             section,
             evaluated: None,
         });
@@ -2681,7 +2691,8 @@ fn rect_rounded(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let half = 0.5 * (a.x - b.x).abs().min((a.y - b.y).abs());
     if half > 1e-9 && r >= half - 1e-9 {
-        return Err(bad(cmd, format!("the radius must be less than half the shorter side ({half:.3} mm)")));
+        let shown = super::sketch_modify::length_shown(&s.doc, half, || format!("{half:.3} mm"));
+        return Err(bad(cmd, format!("the radius must be less than half the shorter side ({shown})")));
     }
     let mut rect = p.clone();
     if let Some(o) = rect.as_object_mut() {
@@ -2961,12 +2972,15 @@ pub(super) fn radius_arg(p: &Value, cmd: &str) -> Result<f64> {
     let r = match (num(p, "radius"), num(p, "diameter")) {
         (Some(r), _) => r,
         // `radius` wins over `diameter` whatever its form, so a bad one is not passed over.
-        (None, _) if p.get("radius").is_some_and(|v| !v.is_null()) => return Err(bad(cmd, "`radius` must be a number")),
+        (None, _) if p.get("radius").is_some_and(|v| !v.is_null()) => return Err(bad(cmd, format!("`radius` {}", number_problem(p.get("radius"))))),
         (None, Some(d)) => d / 2.0,
         // A value that is there but is no number is not a missing one.
         _ => {
             let given = ["radius", "diameter"].into_iter().find(|k| p.get(k).is_some_and(|v| !v.is_null()));
-            return Err(bad(cmd, given.map_or_else(|| "needs `radius` or `diameter`".to_string(), |k| format!("`{k}` must be a number"))));
+            return Err(bad(
+                cmd,
+                given.map_or_else(|| "needs `radius` or `diameter`".to_string(), |k| format!("`{k}` {}", number_problem(p.get(k)))),
+            ));
         }
     };
     if r > 1e-9 { Ok(r) } else { Err(bad(cmd, "radius must be positive")) }
@@ -2985,7 +2999,10 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
     }
     let (v, e) = length_expr(s, p, key, cmd)?;
     let r = if key == "diameter" { v / 2.0 } else { v };
-    if !(r > 1e-9 && r < 1e8) {
+    if r >= 1e8 {
+        return Err(bad(cmd, "radius must be less than 1e8"));
+    }
+    if r.is_nan() || r <= 1e-9 {
         return Err(bad(cmd, "radius must be positive"));
     }
     Ok((r, e.map(|e| (e, key == "diameter"))))
@@ -3052,10 +3069,13 @@ pub(super) fn slot_width(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Opti
             (w, driven.then_some(e))
         }
         // A value that is there but is no number is not a missing one.
-        Some(v) if !v.is_null() && num(p, "width").is_none() => return Err(bad(cmd, "`width` must be a number")),
+        Some(v) if !v.is_null() && num(p, "width").is_none() => return Err(bad(cmd, format!("`width` {}", number_problem(Some(v))))),
         _ => (num(p, "width").unwrap_or(0.0), None),
     };
-    if w > 1e-9 && w < 1e9 { Ok((w, driven)) } else { Err(bad(cmd, "`width` must be positive")) }
+    if w >= 1e9 {
+        return Err(bad(cmd, "`width` must be less than 1e9"));
+    }
+    if w > 1e-9 { Ok((w, driven)) } else { Err(bad(cmd, "`width` must be positive")) }
 }
 
 /// The diameter dimension on round end `cap` that a slot whose width was typed as `driven` (an
@@ -4864,6 +4884,9 @@ fn c_collinear(s: &mut Session, p: &Value) -> Result<Value> {
 }
 fn c_midpoint(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.constraint.midpoint";
+    if let Some(reply) = super::sketch_3d::midpoint_3d(s, p, cmd)? {
+        return Ok(reply);
+    }
     let p = &super::sketch_project::project_operands(s, p, cmd, &["a", "b", "point", "line"])?;
     let p = &line_stays(s, p, cmd);
     let pick = |sk: &mut Sketch| -> Result<ConstraintKind> {
