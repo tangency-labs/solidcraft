@@ -1648,11 +1648,13 @@ fn bernstein_halves(c: &[f64]) -> (Vec<f64>, Vec<f64>) {
 }
 
 /// The roots in `[lo, hi]` of the polynomial with Bernstein coefficients `c` there, as places
-/// in `[0, 1]`: none where the coefficients keep one sign, exactly one where they change sign
-/// once (found by bisection to rounding), otherwise those of each half. Out of depth or work,
-/// the piece's two ends stand for the roots it holds, and the result is `false`: the roots were
-/// not all isolated (a root of even multiplicity, or roots closer than the depth resolves).
-/// Crate-visible for `sweep::stations`' rail crossings.
+/// in `[0, 1]`, each once and in rising order: none where the coefficients keep one sign,
+/// exactly one where they change sign once (found by bisection to rounding), otherwise those of
+/// each half. A root on an end of the range, or on a point a piece is split at, is that point
+/// itself, given once (it used to come back from each piece that ends there, #33570). Out of
+/// depth or work, the piece's two ends stand for the roots it holds, and the result is `false`:
+/// the roots were not all isolated (a root of even multiplicity, or roots closer than the depth
+/// resolves). Crate-visible for `sweep::stations`' rail crossings.
 pub fn bernstein_roots(
     c: &[f64],
     lo: f64,
@@ -1667,9 +1669,27 @@ pub fn bernstein_roots(
     if first == 0.0 {
         out.push(lo);
     }
+    let isolated = bernstein_roots_between(c, lo, hi, depth, work, out);
     if last == 0.0 {
         out.push(hi);
     }
+    isolated
+}
+
+/// [`bernstein_roots`] without the two ends of the range: the roots strictly between `lo` and
+/// `hi`. A root on the point the piece is split at is the end of both halves, so it is given
+/// here, between theirs.
+fn bernstein_roots_between(
+    c: &[f64],
+    lo: f64,
+    hi: f64,
+    depth: u32,
+    work: &mut usize,
+    out: &mut Vec<f64>,
+) -> bool {
+    let (Some(&first), Some(&last)) = (c.first(), c.last()) else {
+        return true;
+    };
     let signs: Vec<bool> = c.iter().filter(|x| **x != 0.0).map(|x| *x > 0.0).collect();
     let changes = signs
         .windows(2)
@@ -1704,8 +1724,11 @@ pub fn bernstein_roots(
     *work -= 1;
     let mid = 0.5 * (lo + hi);
     let (l, r) = bernstein_halves(c);
-    let left = bernstein_roots(&l, lo, mid, depth - 1, work, out);
-    let right = bernstein_roots(&r, mid, hi, depth - 1, work, out);
+    let left = bernstein_roots_between(&l, lo, mid, depth - 1, work, out);
+    if l.last().is_some_and(|x| *x == 0.0) {
+        out.push(mid);
+    }
+    let right = bernstein_roots_between(&r, mid, hi, depth - 1, work, out);
     left && right
 }
 
@@ -2169,6 +2192,49 @@ pub fn tangent_all_along(
     decide(k, b, e, max_angle, &mut Counts::default())
 }
 
+/// Points [`sampled_tangency`] reads on each piece between the pcurves' knots, its ends
+/// included.
+const SAMPLED_POINTS: usize = 9;
+
+/// "Certify geometry" off: [`decide`] from samples. At [`SAMPLED_POINTS`] even points of each
+/// piece between the pcurves' knots, the face use normals' angle: a point whose enclosed angle
+/// is past `max_angle` is a witness ([`Tangency::NotTangent`], as the proof finds one). Where
+/// both faces are `analytic` (a plane, cylinder, cone, sphere or torus: a normal that turns
+/// smoothly along the edge) and the angle seen at every point (the enclosures' middles) is within
+/// half of `max_angle`, the faces are taken as [`Tangency::Tangent`] (seen, not proved). A spline
+/// face's normal can turn at its own knot lines between the samples, so there a Tangent is
+/// always proved. `None` otherwise (an angle seen past half, a normal not seen, or a face not
+/// analytic): the caller proves it.
+///
+/// # Errors
+///
+/// Those of the evaluations; the kernel's cancelled status.
+fn sampled_tangency(
+    k: &Kernel,
+    pair: &mut Pair,
+    max_angle: f64,
+    analytic: bool,
+) -> Result<Option<Tangency>> {
+    let mut within = analytic;
+    for (r0, r1) in pieces(&pair.breaks) {
+        k.check_cancelled(OP)?;
+        for i in 0..SAMPLED_POINTS {
+            let f = i as f64 / (SAMPLED_POINTS - 1) as f64;
+            let pt = pair.node(r0 + (r1 - r0) * f)?;
+            let Some(lo) = pt.angle_lo else {
+                return Ok(None);
+            };
+            if lo > max_angle {
+                return Ok(Some(Tangency::NotTangent));
+            }
+            let p = Vec3::new(pt.p[0].mid(), pt.p[1].mid(), pt.p[2].mid());
+            let seen = det::atan2(p.length(), pt.q.mid());
+            within &= seen.is_finite() && seen <= 0.5 * max_angle;
+        }
+    }
+    Ok(within.then_some(Tangency::Tangent))
+}
+
 /// What [`decide`] counts as it goes (for tests that pin where an edge stays undecided).
 #[derive(Debug, Default)]
 pub struct Counts {
@@ -2234,6 +2300,31 @@ pub fn decide(
     let def_c_surf = pair.c.definition.take();
     let mut def_a = build_def(k, def_a_surf.as_ref())?;
     let mut def_c = build_def(k, def_c_surf.as_ref())?;
+    // "Certify geometry" off (`Kernel::uncertified`), faces with no blend definition: sampled
+    // first ([`sampled_tangency`]); where the samples do not decide it, proved as with it on.
+    if k.uncertified() && matches!((&def_a, &def_c), (CachedDef::None, CachedDef::None)) {
+        // (a sampled Tangent only between analytic faces: a spline face's normal can turn
+        // sharply between the pcurves' knots, at its own knot lines, which the samples step past)
+        let analytic = [pair.a.eu, pair.c.eu].into_iter().all(|eu| {
+            eu1::face(b, eu)
+                .ok()
+                .flatten()
+                .and_then(|f| b.face(f).ok())
+                .and_then(|f| f.surface.as_ref())
+                .is_some_and(|s| {
+                    matches!(
+                        s.kind(),
+                        SurfaceKind::Plane(_)
+                            | SurfaceKind::Cone(_)
+                            | SurfaceKind::Sphere(_)
+                            | SurfaceKind::Torus(_)
+                    )
+                })
+        });
+        if let Some(t) = sampled_tangency(k, &mut pair, max_angle, analytic)? {
+            return Ok(Some(t));
+        }
+    }
     let mut undecided: Option<Tangency> = None;
     // points since the cancel token was last polled; full, so the first point polls
     let mut since_poll = POLL_POINTS;
@@ -4242,6 +4333,32 @@ pub fn crease_turns(
     e: EdgeId,
     smooth: f64,
 ) -> Result<Vec<(f64, crate::math::Point3)>> {
+    crease_turns_with(k, b, e, smooth, true)
+}
+
+/// [`crease_turns`] by the interval sampler alone, the f64 pre-scan
+/// ([`crease_keeps_its_side`]) skipped: what the pre-scan must agree with (tests).
+///
+/// # Errors
+///
+/// As [`crease_turns`].
+#[doc(hidden)]
+pub fn crease_turns_sampled(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    smooth: f64,
+) -> Result<Vec<(f64, crate::math::Point3)>> {
+    crease_turns_with(k, b, e, smooth, false)
+}
+
+fn crease_turns_with(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    smooth: f64,
+    prescan: bool,
+) -> Result<Vec<(f64, crate::math::Point3)>> {
     if !(smooth > 0.0 && smooth < std::f64::consts::FRAC_PI_2) {
         return Err(invalid("a smooth angle in (0, pi / 2)"));
     }
@@ -4274,7 +4391,7 @@ pub fn crease_turns(
         ));
     }
     let open = det::sin(smooth);
-    if crease_keeps_its_side(k, b, e, &pair, &breaks, open)? {
+    if prescan && crease_keeps_its_side(k, b, e, &pair, &breaks, open)? {
         return Ok(Vec::new());
     }
     let mut since_poll = POLL_POINTS;
@@ -4379,6 +4496,83 @@ fn surface_normal_at(k: &Kernel, b: &Brep, eu: EdgeuseId, t: f64) -> Result<Opti
     )
 }
 
+/// The normal `S_u x S_v` of use `u`'s net (the surface the interval sampler reads) at the
+/// point of its pcurve at `t`, in f64, times the net's weight to the fourth (a positive
+/// factor): `(A_u w - A w_u) x (A_v w - A w_v)`. The pcurve's point is clamped to the net's
+/// domain where the face's evaluator clamps (`Use::uv_box`). `None` where the use has no
+/// pcurve or the net's knots do not reach the point.
+///
+/// # Errors
+///
+/// The pcurve's evaluator's.
+fn net_normal_at(k: &Kernel, b: &Brep, u: &Use, t: f64) -> Result<Option<Vec3>> {
+    let Some(pcurve) = eu1::uv_trim_curve(b, u.eu)?.0 else {
+        return Ok(None);
+    };
+    let Some(at) = pcurve.evaluate(k, t, 0, true, false)?.first().copied() else {
+        return Ok(None);
+    };
+    let n = &u.net;
+    let (mut x, mut y) = (at.x, at.y);
+    if u.clamps && !u.plane {
+        let (Some((u0, u1)), Some((v0, v1))) = (domain(&n.u, n.p), domain(&n.v, n.q)) else {
+            return Ok(None);
+        };
+        // (a domain that is not an ordered pair of numbers is no net to read: the sampler
+        // decides; `max`/`min`, not `clamp`, which panics on one)
+        if !(u0 <= u1 && v0 <= v1) {
+            return Ok(None);
+        }
+        x = x.max(u0).min(u1);
+        y = y.max(v0).min(v1);
+    }
+    let (su, sv) = (
+        crate::eval::plan::span_of(&n.u, n.p, n.nu, x),
+        crate::eval::plan::span_of(&n.v, n.q, n.nv, y),
+    );
+    let (Some([bu, dbu]), Some([bv, dbv])) = (
+        crate::eval::plan::basis_ders(&n.u, su, n.p, x),
+        crate::eval::plan::basis_ders(&n.v, sv, n.q, y),
+    ) else {
+        return Ok(None);
+    };
+    // the homogeneous point and its two partials
+    let (mut a, mut au, mut av) = ([0.0_f64; 4], [0.0_f64; 4], [0.0_f64; 4]);
+    for i in 0..=n.p {
+        let Some(ri) = (su + i).checked_sub(n.p) else {
+            return Ok(None);
+        };
+        let (Some(&nb), Some(&nd)) = (bu.get(i), dbu.get(i)) else {
+            return Ok(None);
+        };
+        for j in 0..=n.q {
+            let Some(cj) = (sv + j).checked_sub(n.q) else {
+                return Ok(None);
+            };
+            let (Some(&mb), Some(&md)) = (bv.get(j), dbv.get(j)) else {
+                return Ok(None);
+            };
+            let Some(c) = n.pw.get(4 * (ri * n.nv + cj)..4 * (ri * n.nv + cj) + 4) else {
+                return Ok(None);
+            };
+            for (l, &cl) in c.iter().enumerate() {
+                if let (Some(a), Some(au), Some(av)) = (a.get_mut(l), au.get_mut(l), av.get_mut(l))
+                {
+                    *a += nb * mb * cl;
+                    *au += nd * mb * cl;
+                    *av += nb * md * cl;
+                }
+            }
+        }
+    }
+    let [ax, ay, az, w] = a;
+    let [ux, uy, uz, wu] = au;
+    let [vx, vy, vz, wv] = av;
+    let su_w = Vec3::new(ux * w - ax * wu, uy * w - ay * wu, uz * w - az * wu);
+    let sv_w = Vec3::new(vx * w - ax * wv, vy * w - ay * wv, vz * w - az * wv);
+    Ok(Some(su_w.cross(sv_w)))
+}
+
 /// How far past its rounding an f64 reading of a sample must lie before
 /// [`crease_keeps_its_side`] trusts it, relative to the vectors' lengths. The interval
 /// sampler's values are the middles of enclosures a few units in the last place wide, and the
@@ -4418,28 +4612,32 @@ fn crease_keeps_its_side(
     breaks: &[f64],
     open: f64,
 ) -> Result<bool> {
-    // A blend's or a ball patch's net approximates its surface, which the evaluator reads
-    // instead; every other kind with a net is the B-spline surface the net is made of
-    // ([`as_b_spline`]), so the evaluator reads the same surface as the sampler.
-    if pair.a.definition.is_some() || pair.c.definition.is_some() {
-        return Ok(false);
+    // A blend's or a ball patch's net approximates its surface, which the face's evaluator
+    // reads instead: there the net itself is read in f64 ([`net_normal_at`]), the surface the
+    // sampler reads. Every other kind with a net is the B-spline surface the net is made of
+    // ([`as_b_spline`]), so its evaluator reads the same surface as the sampler.
+    let mut on_net = [false; 2];
+    for (net, u) in on_net.iter_mut().zip([&pair.a, &pair.c]) {
+        *net = u.definition.is_some()
+            || eu1::face(b, u.eu)
+                .ok()
+                .flatten()
+                .and_then(|f| b.face(f).ok())
+                .and_then(|f| f.surface.as_ref())
+                .is_none_or(|s| {
+                    matches!(
+                        s.kind(),
+                        SurfaceKind::ProceduralBlend(_) | SurfaceKind::BallPatch(_)
+                    )
+                });
     }
-    for eu in [pair.a.eu, pair.c.eu] {
-        let approximate = eu1::face(b, eu)
-            .ok()
-            .flatten()
-            .and_then(|f| b.face(f).ok())
-            .and_then(|f| f.surface.as_ref())
-            .is_none_or(|s| {
-                matches!(
-                    s.kind(),
-                    SurfaceKind::ProceduralBlend(_) | SurfaceKind::BallPatch(_)
-                )
-            });
-        if approximate {
-            return Ok(false);
+    let normal_at = |b: &Brep, u: &Use, net: bool, t: f64| -> Result<Option<Vec3>> {
+        if net {
+            net_normal_at(k, b, u, t)
+        } else {
+            surface_normal_at(k, b, u.eu, t)
         }
-    }
+    };
     let options = BinormalOptions::default();
     let mut since_poll = POLL_POINTS;
     let mut seen: Option<bool> = None;
@@ -4451,13 +4649,13 @@ fn crease_keeps_its_side(
     };
     let mid = 0.5 * (ivl.min() + ivl.max());
     let mut ways = [0.0_f64; 2];
-    for (way, eu) in ways.iter_mut().zip([pair.a.eu, pair.c.eu]) {
-        let given = match evaluate_binormal(k, b, eu, mid, false, &options) {
+    for ((way, u), net) in ways.iter_mut().zip([&pair.a, &pair.c]).zip(on_net) {
+        let given = match evaluate_binormal(k, b, u.eu, mid, false, &options) {
             Ok(at) => at.face_normal,
             Err(err) if err.is_cancelled() => return Err(err),
             Err(_) => return Ok(false),
         };
-        let own = match surface_normal_at(k, b, eu, mid) {
+        let own = match normal_at(b, u, net, mid) {
             Ok(Some(n)) => n,
             Err(err) if err.is_cancelled() => return Err(err),
             Ok(None) | Err(_) => return Ok(false),
@@ -4489,8 +4687,8 @@ fn crease_keeps_its_side(
             )]
             let t = s0 + (s1 - s0) * (j as f64 / TURN_SAMPLES as f64);
             let (Some(fa), Some(fc)) = (
-                read!(surface_normal_at(k, b, pair.a.eu, t)),
-                read!(surface_normal_at(k, b, pair.c.eu, t)),
+                read!(normal_at(b, &pair.a, on_net[0], t)),
+                read!(normal_at(b, &pair.c, on_net[1], t)),
             ) else {
                 return Ok(false);
             };
@@ -5019,6 +5217,32 @@ mod tests {
             &mut touch,
         );
         assert!(touch.iter().all(|&x| x == 0.5), "{touch:?}");
+    }
+
+    /// #33570: a root on a point a piece is split at came back from each piece that ends there:
+    /// (s - 1/2)(s - 3/4) gave 0.5 three times and 0.75 twice. Each root is given once, in rising
+    /// order; so are roots on the ends of the range.
+    #[test]
+    fn a_bernstein_root_on_a_split_point_is_given_once() {
+        let find = |c: &[f64]| {
+            let (mut roots, mut work) = (Vec::new(), MAX_SUBDIVISIONS);
+            let isolated = bernstein_roots(c, 0.0, 1.0, MAX_DEPTH, &mut work, &mut roots);
+            (isolated, roots)
+        };
+        // s^2 - (5/4) s + 3/8: 3/8, 3/8 - 5/8, 3/8 - 5/4 + 1
+        assert_eq!(find(&[0.375, -0.25, 0.125]), (true, vec![0.5, 0.75]));
+        // s (s - 1/2)(s - 1), roots on both ends and on the first split: 0, 1/6, -1/6, 0
+        assert_eq!(
+            find(&[0.0, 1.0 / 6.0, -1.0 / 6.0, 0.0]),
+            (true, vec![0.0, 0.5, 1.0])
+        );
+        // (s - 1/4)(s - 3/4), as before: neither root on the first split
+        assert_eq!(
+            find(&[0.1875, 0.1875 - 0.5, 0.1875]),
+            (true, vec![0.25, 0.75])
+        );
+        // the double root at 1/2: once
+        assert_eq!(find(&[0.25, -0.25, 0.25]).1, vec![0.5]);
     }
 
     /// `P(t) = -1 + (8/3) t^2` along one direction, `Q = 1`: at the 3 Chebyshev points of
@@ -5832,6 +6056,48 @@ mod g2_tests {
             .expect("the tangent line's edge")
             .0;
         (k, b, e)
+    }
+
+    /// "Certify geometry" off ([`sampled_tangency`]): at the smooth-edge test's angle (0.5
+    /// degrees) every edge of a cylinder, a frustum and a wall running tangentially into a
+    /// cylinder gets the verdict it gets proved: the seams and the wall's tangent line
+    /// [`Tangency::Tangent`], the rims [`Tangency::NotTangent`].
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::field_reassign_with_default)]
+    fn sampled_tangency_agrees_with_the_proof_on_smooth_and_sharp_edges() {
+        use crate::math::Point3;
+        use crate::primitive::api_primitives::{create_cone, create_cylinder};
+        use crate::query::api_queries::get_edges;
+        let half = 0.5_f64.to_radians();
+        let mut k = Kernel::default();
+        let o = Point3::new(0.0, 0.0, 0.0);
+        let cylinder = create_cylinder(&mut k, o, 3.0, 7.0).unwrap();
+        let frustum = create_cone(&mut k, o, 5.0, 2.0, 4.0).unwrap();
+        let (_, wall, _) = wall_into_cylinder();
+        let (mut tangent, mut sharp) = (0, 0);
+        for mut b in [cylinder, frustum, wall] {
+            for e in get_edges(&b).unwrap() {
+                let mut fast = Kernel::default();
+                fast.certify_geometry = false;
+                // (an edge use with no pcurve is refused either way)
+                let (Ok(proved), sampled) = (
+                    tangent_all_along(&k, &mut b, e, half),
+                    tangent_all_along(&fast, &mut b, e, half),
+                ) else {
+                    continue;
+                };
+                assert_eq!(sampled.unwrap(), proved, "{e:?}");
+                match proved {
+                    Some(Tangency::Tangent) => tangent += 1,
+                    Some(Tangency::NotTangent) => sharp += 1,
+                    _ => {}
+                }
+            }
+        }
+        assert!(
+            tangent >= 3 && sharp >= 3,
+            "{tangent} tangent, {sharp} sharp"
+        );
     }
 
     /// A 20 x 10 x 4 box from (0, -5, 0) united with a cylinder of radius 5, 4 high, about the
