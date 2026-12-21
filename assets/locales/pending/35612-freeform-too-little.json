@@ -5,7 +5,7 @@
   },
   "de": {
     "refused_faces.freeform_less": "Freiformflächen mit zu wenig Formschräge",
-    "refused_faces.freeform_less_advice": "Formschräge an Trennebene kann eine Freiformfläche nicht neigen. Formen Sie sie mit Formschräge in ihrem eigenen Feature, oder lassen Sie sie ohne Formschräge."
+    "refused_faces.freeform_less_advice": "„Formschräge an Trennebene“ kann eine Freiformfläche nicht neigen. Formen Sie sie mit Formschräge in ihrem eigenen Feature, oder lassen Sie sie ohne Formschräge."
   },
   "ja": {
     "refused_faces.freeform_less": "抜き勾配が足りない自由曲面",
@@ -25,10 +25,10 @@
   },
   "ar": {
     "refused_faces.freeform_less": "أوجه حرة الشكل بسحب غير كافٍ",
-    "refused_faces.freeform_less_advice": "لا يمكن لسحب من مستوى الفصل إمالة وجه حر الشكل. شكّله بسحب في الميزة التي تصنعه، أو أبقِه دون سحب."
+    "refused_faces.freeform_less_advice": "لا يمكن لـ«سحب من مستوى الفصل» إمالة وجه حر الشكل. شكّله بسحب في الميزة التي تصنعه، أو أبقِه دون سحب."
   },
   "he": {
     "refused_faces.freeform_less": "פאות חופשיות עם שיפוע שליפה קטן מדי",
-    "refused_faces.freeform_less_advice": "שיפוע ממישור חלוקה לא יכול להטות פאה חופשית. עצבו אותה עם שיפוע בתכונה שיוצרת אותה, או השאירו אותה ללא שיפוע."
+    "refused_faces.freeform_less_advice": "„שיפוע ממישור חלוקה” לא יכול להטות פאה חופשית. עצבו אותה עם שיפוע בתכונה שיוצרת אותה, או השאירו אותה ללא שיפוע."
   }
 }

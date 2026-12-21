@@ -3,7 +3,7 @@
 //!
 //! Faces are sorted from the kernel's facts about each face against the pull
 //! ([`kernel::pull_side_facts`]: how its surface lies, its normals' proved angles, what keeps it
-//! from pulling free, what it is tangent to), by the rules here ([`sort_side`]):
+//! from pulling free, what it is tangent to), by the rules here ([`sort_side_with`]):
 //! - walls, drafted: planes along the normal, and cylinders and cones whose axis runs along it;
 //! - left alone: planes across the normal (tops, bottoms), and cylinders, cones, rings and
 //!   spheres cut through their axis or center by the parting plane (natural draft: at φ round
@@ -17,6 +17,11 @@
 //!   parting plane by more than 0.01° (undercuts; less is taken as a drawing artefact), holes and inside rounds across the pull or at a slant to it, planes and wall cones
 //!   that lean away by less than the angle (drafted before at a smaller angle), and faces with
 //!   less than the angle that can't follow a drafted wall yet, such as a round along a top edge.
+//! - a freeform face (a loft's, a sweep's or a Form's side) whose proved range of normals can't
+//!   settle it is asked of the kernel point by point ([`kernel::normals_past`], #35612): an
+//!   undercut only where a point of it is proved to lean back past 0.01°; left as it is where
+//!   no point has less than the angle; else refused as a freeform face with too little draft
+//!   (Parting Draft can't tilt one), or as one that can't be checked where neither is proved.
 //!
 //! The body is cut at the plane, each side's walls are drafted away from it, and the sides are
 //! joined again (or kept apart with `split`). Drafting the sides separately is what works:
@@ -194,8 +199,10 @@ fn freeform_proofs(body: &kernel::Body, facts: &[FaceFacts], pull: &Pull, angle:
     let back: Vec<usize> = asked.iter().copied().filter(|&i| hi(i).is_some_and(|hi| hi > FRAC_PI_2 + UNDERCUT_SLACK)).collect();
     let mut leaning = BTreeSet::new();
     if !back.is_empty() {
-        for (&i, found) in back.iter().zip(kernel::normals_past(body, &back, pull, FRAC_PI_2 + UNDERCUT_SLACK)?) {
-            if matches!(found, NormalsPast::Somewhere { .. }) {
+        let found = kernel::normals_past(body, &back, pull, FRAC_PI_2 + UNDERCUT_SLACK)?;
+        for (j, &i) in back.iter().enumerate() {
+            // (an answer missing is one not proved)
+            if matches!(found.get(j), Some(NormalsPast::Somewhere { .. })) {
                 leaning.insert(i);
                 if let Some(slot) = proved.get_mut(i) {
                     *slot = Some(Proved { leans_back: true, short: NormalsPast::Unknown });
@@ -208,7 +215,9 @@ fn freeform_proofs(body: &kernel::Body, facts: &[FaceFacts], pull: &Pull, angle:
         // past the quarter turn less the angle is less than the angle; the slack as `has_angle`
         // has it, and never a quarter turn itself (an upright face never has the angle)
         let short_of = (FRAC_PI_2 - angle + DRAFT_SLACK).min(FRAC_PI_2 - 2.0 * DRAFT_SLACK);
-        for (&i, short) in rest.iter().zip(kernel::normals_past(body, &rest, pull, short_of)?) {
+        let found = kernel::normals_past(body, &rest, pull, short_of)?;
+        for (j, &i) in rest.iter().enumerate() {
+            let short = found.get(j).copied().unwrap_or(NormalsPast::Unknown);
             if let Some(slot) = proved.get_mut(i) {
                 *slot = Some(Proved { leans_back: false, short });
             }
@@ -243,7 +252,8 @@ struct Proved {
     short: NormalsPast,
 }
 
-/// [`sort_side`] with what the kernel proves about some freeform faces (`proved`, by face, `None`
+/// How the draft treats each face of one side (as `sort_side` did before #35612), with what the
+/// kernel proves about some freeform faces (`proved`, by face, `None`
 /// for a face not asked about): an undercut only where a point of the face leans back past
 /// 0.01° (#35612: the range of a freeform face's normals is a bound, which reaches past the
 /// quarter turn by up to about a degree where the face is square to the pull, a 0° wall, so it
@@ -524,6 +534,17 @@ const WHYS: [Why; 8] =
 /// words do ([`advice`]); no other group names a feature.
 fn refusal_error(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle: f64, mb_facts: &[FaceFacts]) -> DocError {
     let names = crate::naming::face_names(mb);
+    // A round (a Fillet's, say, on a freeform face) with too little draft is a round that can't
+    // follow, with the rounds' advice (move the draft before it), not a freeform face to shape
+    // with draft where it's made.
+    let refused: Vec<(usize, Why)> = refused
+        .iter()
+        .map(|&(k, why)| match why {
+            Why::Freeform if names.get(k).is_some_and(|n| crate::naming::blend_sides(n).is_some()) => (k, Why::TooLittle),
+            _ => (k, why),
+        })
+        .collect();
+    let refused = refused.as_slice();
     let mut groups = Vec::new();
     for why in WHYS {
         let mut rows: Vec<(usize, usize, crate::RefusedFace)> = Vec::new();
