@@ -30,6 +30,9 @@ const TAN_30: f64 = 0.577_350_269_189_625_8;
 const TAN_2: f64 = 0.034_920_769_491_747_73;
 const COS_20: f64 = 0.939_692_620_785_908_4;
 const SIN_20: f64 = 0.342_020_143_325_668_7;
+/// sin 25° and cos 25°, the leaning drum's lean.
+const SIN_25: f64 = 0.422_618_261_740_699_44;
+const COS_25: f64 = 0.906_307_787_036_649_9;
 
 fn degrees(d: f64) -> f64 {
     d * PI / 180.0
@@ -296,6 +299,55 @@ fn a_square_bar_on_its_edge_swung() {
         &turned(&bar, 0.0, 90.0),
         137.097_335_529_232_57,
         181.888_016_947_725_6,
+    );
+}
+
+/// swept/drum-leaning-across-a-turn: a drum of radius 1 and length 3, its axis leaning 25° from
+/// upright in the plane y = 1.2 and its middle at (5, 1.2, 0), turned 100° about the z axis inside
+/// the ring 3 ≤ ρ ≤ 8, |z| ≤ 2.5. No closed form: the bench's figures, on which two kernels agree.
+#[test]
+fn a_drum_leaning_across_a_turn() {
+    let ring = upright_revolution(0.0, &[[3.0, -2.5], [8.0, -2.5], [8.0, 2.5], [3.0, 2.5]]);
+    let drum = make_cylinder([0.0, 0.0, -1.5], 1.0, 3.0).unwrap();
+    drum.transform(&affine::rotation([0.0; 3], [0.0, 1.0, 0.0], degrees(25.0)).unwrap())
+        .unwrap();
+    drum.transform(&affine::translation([5.0, 1.2, 0.0]).unwrap())
+        .unwrap();
+    let swept = turned(&drum, 0.0, 100.0);
+    let channel = cut(ring, swept);
+    matches(
+        "drum leaning across a turn",
+        &channel,
+        798.142_042_26,
+        806.412_078_241,
+    );
+}
+
+/// The leaning drum as SolidCraft builds a cylinder: its circle extruded along its axis, the
+/// circle's frame the plane through its base square to the axis (x the world's x laid on it,
+/// the axis being within 26° of upright), its seam at 0.6131 rad.
+#[test]
+fn a_drum_leaning_across_a_turn_extruded() {
+    let ring = upright_revolution(0.0, &[[3.0, -2.5], [8.0, -2.5], [8.0, 2.5], [3.0, 2.5]]);
+    let (s, c) = (SIN_25, COS_25);
+    let d = [s, 0.0, c];
+    let base = [5.0 - 1.5 * s, 1.2, -1.5 * c];
+    let circle = Curve::Arc {
+        center: base,
+        axis: d,
+        reference: [c, 0.0, -s],
+        radius: 1.0,
+        start: 0.6131,
+        end: 0.6131 + TAU,
+    };
+    let drum = extrude(&[circle], d, 3.0, 0.0, DraftCorner::default(), true).unwrap();
+    let swept = turned(&drum, 0.0, 100.0);
+    let channel = cut(ring, swept);
+    matches(
+        "drum leaning across a turn, extruded",
+        &channel,
+        798.142_042_26,
+        806.412_078_241,
     );
 }
 
