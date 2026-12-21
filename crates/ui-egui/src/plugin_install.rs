@@ -68,7 +68,8 @@ fn show_url(app: &mut SolveApp, ctx: &egui::Context) {
         .actions(tr!("plugin_install.url_fetch"), tr!("plugin_install.cancel"), None)
         .show(ctx, valid, |ui| {
             ui_kit::text(ui, tr!("plugin_install.url_label"), ui_kit::Text::Report("plugin_url_label", false));
-            let response = ui.scope(|ui| ui_kit::text_field(ui, &mut url, tr!("plugin_install.url_hint")));
+            // A one-field prompt holds the keyboard, or typing goes to the Preferences search (#35802).
+            let response = ui.scope(|ui| ui_kit::focused_text_field(ui, &mut url, tr!("plugin_install.url_hint")));
             crate::scenario::publish_target("prefs:plugins:url", response.response.rect);
             ui_kit::text(ui, tr!("plugin_install.url_hint"), ui_kit::Text::Hint("plugin_url_hint"));
         });

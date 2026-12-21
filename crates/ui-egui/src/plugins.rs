@@ -2078,6 +2078,24 @@ mod tests {
         assert!(h.app.plugin_install.url.is_some(), "the URL form opens");
     }
 
+    /// Install from URL… hands the keyboard to its repository field, as other one-field prompts
+    /// do, so typing fills it and not the Preferences search behind the dialog (#35802).
+    #[cfg(not(feature = "mas"))]
+    #[test]
+    fn install_from_url_field_takes_the_keyboard_from_preferences_search() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.prefs", serde_json::json!({"open": "Plugins"}));
+        h.frames(3);
+        h.step(&serde_json::json!({"click": {"handle": "prefs:plugins:install_url"}})).expect("press Install from URL…");
+        h.frames(3);
+        assert!(crate::scenario::rect_of("prefs:plugins:url").is_some(), "the URL form is open");
+        h.step(&serde_json::json!({"text": "abc"})).expect("type an address");
+        h.frames(2);
+        assert_eq!(h.app.prefs_window.shell.filter, "", "typed text went to Preferences search");
+        assert_eq!(h.app.plugin_install.url.as_deref(), Some("abc"), "the repository field holds the typed text");
+    }
+
     /// The Mac App Store build (`mas`, issue #26091) installs plugins from a file only: Install
     /// plugin… stays, Install from URL… is left out for a short note, and a URL form opened any
     /// other way closes without fetching anything (App Review guideline 2.5.2).
