@@ -8445,9 +8445,7 @@ impl Document {
             }
         }
         for state in self.display_states.iter_mut().chain(self.config_display_states.values_mut().flatten()) {
-            for &(old, new) in pairs {
-                state.rename_body(old, new);
-            }
+            state.rename_bodies(pairs);
         }
         remap_body_map(&mut self.plastic.assigned, pairs);
         remap_body_map(&mut self.appearances.bodies, pairs);

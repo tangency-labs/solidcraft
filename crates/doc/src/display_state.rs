@@ -138,24 +138,43 @@ pub struct NamedDisplayState {
 impl NamedDisplayState {
     /// A body was renamed: the state follows it, in what it hides and in the looks it keeps.
     pub fn rename_body(&mut self, old: &str, new: &str) {
-        // A stale entry of a deleted body that had the new name goes, as it does from the live
+        self.rename_bodies(&[(old, new)]);
+    }
+
+    /// Bodies were renamed together (`(old, new)` pairs, a chain or a cycle such as A <-> B): the
+    /// state follows them all in one pass, as the design's own maps do, so a swap does not move an
+    /// entry twice.
+    pub fn rename_bodies(&mut self, pairs: &[(&str, &str)]) {
+        if pairs.is_empty() {
+            return;
+        }
+        let names: std::collections::BTreeMap<String, String> = pairs.iter().map(|&(old, new)| (old.to_string(), new.to_string())).collect();
+        let destinations: std::collections::BTreeSet<String> = names.values().cloned().collect();
+        // A stale entry of a deleted body that had a new name goes, as it does from the live
         // hides: it must not hide the renamed body, or leave the name twice.
-        self.snapshot.visibility.hidden_bodies.retain(|name| name != new);
-        self.snapshot.visibility.rename_body(old, new);
-        // The opacity it keeps follows the body too, as the live opacity does.
-        let names = std::collections::BTreeMap::from([(old.to_string(), new.to_string())]);
-        let destinations = std::collections::BTreeSet::from([new.to_string()]);
+        let hidden = &mut self.snapshot.visibility.hidden_bodies;
+        *hidden = std::mem::take(hidden)
+            .into_iter()
+            .filter_map(|name| match names.get(&name) {
+                Some(new) => Some(new.clone()),
+                None => (!destinations.contains(&name)).then_some(name),
+            })
+            .collect();
+        // The opacity it keeps follows the bodies too, as the live opacity does.
         let mut opacity = (*self.snapshot.visibility.opacity).clone();
         opacity.rename_bodies(&names, &destinations);
         if opacity != *self.snapshot.visibility.opacity {
             self.snapshot.visibility.opacity = opacity.into();
         }
         if let Some(looks) = &mut self.appearances {
-            if let Some(look) = looks.bodies.remove(old) {
-                looks.bodies.insert(new.to_string(), look);
-            }
-            for face in looks.faces.iter_mut().filter(|f| f.body == old) {
-                face.body = new.to_string();
+            // Take every renamed body's look out first, then put them back under the new names:
+            // a look must not land on a name whose own look has not moved yet.
+            let moved: Vec<(String, _)> = names.iter().filter_map(|(old, new)| looks.bodies.remove(old).map(|look| (new.clone(), look))).collect();
+            looks.bodies.extend(moved);
+            for face in &mut looks.faces {
+                if let Some(new) = names.get(&face.body) {
+                    face.body = new.clone();
+                }
             }
         }
     }
