@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.drawing_settings.border_margins_mm": "Border margins (mm)",
+    "ui.drawing_settings.edit_margins": "Edit border margins",
+    "ui.drawing_settings.filing_margin": "Use 20 mm on the left for filing (ISO)",
+    "ui.drawing_settings.invalid_margin": "Enter a value between 0 and 5000 mm."
+  },
+  "ar": {
+    "ui.drawing_settings.border_margins_mm": "هوامش الإطار (مم)",
+    "ui.drawing_settings.edit_margins": "تعديل هوامش الإطار",
+    "ui.drawing_settings.filing_margin": "استخدام 20 مم على اليسار للتجليد (ISO)",
+    "ui.drawing_settings.invalid_margin": "أدخل قيمة بين 0 و5000 مم."
+  },
+  "de": {
+    "ui.drawing_settings.border_margins_mm": "Rahmenränder (mm)",
+    "ui.drawing_settings.edit_margins": "Rahmenränder bearbeiten",
+    "ui.drawing_settings.filing_margin": "Links 20 mm Heftrand verwenden (ISO)",
+    "ui.drawing_settings.invalid_margin": "Einen Wert zwischen 0 und 5000 mm eingeben."
+  },
+  "he": {
+    "ui.drawing_settings.border_margins_mm": "שולי המסגרת (מ״מ)",
+    "ui.drawing_settings.edit_margins": "עריכת שולי המסגרת",
+    "ui.drawing_settings.filing_margin": "שימוש בשוליים של 20 מ״מ משמאל לתיוק (ISO)",
+    "ui.drawing_settings.invalid_margin": "יש להזין ערך בין 0 ל־5000 מ״מ."
+  },
+  "ja": {
+    "ui.drawing_settings.border_margins_mm": "図枠の余白 (mm)",
+    "ui.drawing_settings.edit_margins": "図枠の余白を編集",
+    "ui.drawing_settings.filing_margin": "左に 20 mm のとじ代を設ける (ISO)",
+    "ui.drawing_settings.invalid_margin": "0～5000 mm の値を入力してください。"
+  },
+  "ko": {
+    "ui.drawing_settings.border_margins_mm": "테두리 여백(mm)",
+    "ui.drawing_settings.edit_margins": "테두리 여백 편집",
+    "ui.drawing_settings.filing_margin": "왼쪽에 제본 여백 20 mm 사용 (ISO)",
+    "ui.drawing_settings.invalid_margin": "0~5000 mm 범위의 값을 입력하세요."
+  },
+  "vi": {
+    "ui.drawing_settings.border_margins_mm": "Lề khung (mm)",
+    "ui.drawing_settings.edit_margins": "Chỉnh sửa lề khung",
+    "ui.drawing_settings.filing_margin": "Dùng lề trái 20 mm để đóng tập (ISO)",
+    "ui.drawing_settings.invalid_margin": "Nhập giá trị từ 0 đến 5000 mm."
+  },
+  "zh": {
+    "ui.drawing_settings.border_margins_mm": "图框边距（mm）",
+    "ui.drawing_settings.edit_margins": "编辑图框边距",
+    "ui.drawing_settings.filing_margin": "左侧使用 20 mm 装订边距 (ISO)",
+    "ui.drawing_settings.invalid_margin": "请输入 0 到 5000 mm 之间的值。"
+  }
+}

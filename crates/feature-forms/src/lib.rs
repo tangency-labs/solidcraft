@@ -19,6 +19,7 @@ pub mod stable_extrusion;
 pub mod symmetry;
 pub mod topology_tools;
 
+pub use cad_geom::symmetry::MAX_SECTORS;
 pub use solidcraft_kernel::form_services::form_cage::{MAX_FACES, MAX_POINTS};
 pub const MAX_LEVELS: usize = 4;
 // CAD fitting evaluates a denser grid without exposing it as an editable cage or GPU preview.
