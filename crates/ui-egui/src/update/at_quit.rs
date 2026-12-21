@@ -180,24 +180,44 @@ pub fn decide(app: &mut SolveApp, found: Option<others::AtQuit>) {
         return;
     };
     if found.ask.is_empty() || app.updater.at_quit.unattended {
-        end(app, found.end, false);
+        end(app, ending(found, Answer::Leave));
     } else {
         log::info!("quit: still at work from this installation: {}", others::describe(&found.ask));
         app.updater.at_quit.step = Step::Asking(found);
     }
 }
 
-/// End `programs` as the window closes (`all`: the ones at work too).
-fn end(app: &mut SolveApp, programs: Vec<others::Other>, all: bool) {
+/// What a quit ends, by how: `guarded` are asked to stop and stop only if they still hold
+/// nothing (the Quick Look extensions, and the servers that read as idle: one that has started a
+/// call since is never signalled); `consented` are the programs the question named, which the
+/// user agreed to end.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct Ending {
+    pub guarded: Vec<others::Other>,
+    pub consented: Vec<others::Other>,
+}
+
+/// What `answer` ends of what the look `found`. Only what the question named is ever ended
+/// with consent: a server that read as idle stays guarded even after End them and quit.
+pub fn ending(found: others::AtQuit, answer: Answer) -> Ending {
+    match answer {
+        Answer::End => Ending { guarded: found.end, consented: found.ask },
+        Answer::Leave => Ending { guarded: found.end, consented: Vec::new() },
+    }
+}
+
+/// End what `ending` holds as the window closes.
+fn end(app: &mut SolveApp, ending: Ending) {
     app.updater.at_quit.step = Step::Done;
-    if programs.is_empty() {
+    if ending.guarded.is_empty() && ending.consented.is_empty() {
         return;
     }
-    log::info!("quit: ending {}", others::describe(&programs));
+    log::info!("quit: ending {}", others::describe(&[ending.guarded.as_slice(), ending.consented.as_slice()].concat()));
     #[cfg(not(target_arch = "wasm32"))]
     {
         app.updater.at_quit.ending = crate::worker::spawn_or_run("quit-end-others", move || {
-            let still = others::close(&programs, all, &others::system());
+            let mut still = others::close(&ending.guarded, false, &others::system());
+            still.extend(others::close(&ending.consented, true, &others::system()));
             if !still.is_empty() {
                 log::info!("quit: still running from this installation: {}", others::describe(&still));
             }
@@ -205,7 +225,7 @@ fn end(app: &mut SolveApp, programs: Vec<others::Other>, all: bool) {
     }
     // The browser app has no other programs to end ([`looks`] never starts there).
     #[cfg(target_arch = "wasm32")]
-    let _ = (programs, all);
+    let _ = ending;
 }
 
 /// What the user answered about the programs at work.
@@ -220,14 +240,7 @@ pub enum Answer {
 /// Quit with `answer` about the programs at work.
 pub fn answer(app: &mut SolveApp, answer: Answer) {
     let Step::Asking(found) = std::mem::take(&mut app.updater.at_quit.step) else { return };
-    match answer {
-        Answer::End => {
-            let mut all = found.end;
-            all.extend(found.ask);
-            end(app, all, true);
-        }
-        Answer::Leave => end(app, found.end, false),
-    }
+    end(app, ending(found, answer));
 }
 
 /// The question about the programs at work, while it waits.

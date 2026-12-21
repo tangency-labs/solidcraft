@@ -2530,3 +2530,30 @@ fn a_quit_without_prompts_leaves_programs_at_work_only_when_it_goes_ahead() {
     assert!(!at_quit::asking(&h.app) && h.app.ready_to_quit(), "nobody answers: the programs are left running");
     assert!(at_quit::take_ending(&mut h.app).is_none());
 }
+
+/// End them and quit ends what the question named, and nothing else with consent: a server
+/// that read as idle is only asked to stop, and one that has started a call since (while the
+/// question was open, or whose report could not be brought up to date) refuses and is never
+/// signalled.
+#[test]
+fn end_them_and_quit_signals_only_what_the_question_named() {
+    let found = others::find(&mac_machine(), 5, Path::new("/Applications/SolidCraft.app"), &mac_reports());
+    let plan = others::at_quit(&found, true).unwrap();
+    let pids = |list: &[others::Other]| list.iter().map(|o| o.pid).collect::<Vec<_>>();
+    let ending = at_quit::ending(plan.clone(), at_quit::Answer::End);
+    assert_eq!((pids(&ending.guarded), pids(&ending.consented)), (vec![10, 13, 14], vec![8, 12]));
+    let leaving = at_quit::ending(plan, at_quit::Answer::Leave);
+    assert_eq!((pids(&leaving.guarded), pids(&leaving.consented)), (vec![10, 13, 14], vec![]));
+    // Server 10 read as idle but is answering a call now: it refuses to stop.
+    let all: Vec<u32> = found.iter().map(|o| o.pid).collect();
+    let fake = FakeSystem { running: std::cell::RefCell::new(all.clone()), log: Default::default(), answers: all, unaskable: vec![], stops: vec![] };
+    let left = fake.close(&ending.guarded, false);
+    assert_eq!(pids(&left), vec![10], "{left:?}");
+    assert!(left[0].busy, "it is at work now");
+    let consented = fake.close(&ending.consented, true);
+    assert!(consented.is_empty());
+    let log = fake.log.borrow().clone();
+    assert!(log.contains(&"stop 10".into()), "{log:?}");
+    assert!(!log.iter().any(|l| l == "ask 10" || l == "end 10"), "never signalled: {log:?}");
+    assert!(log.contains(&"ask 8".into()) && log.contains(&"ask 12".into()), "the named ones are ended: {log:?}");
+}

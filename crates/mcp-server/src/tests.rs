@@ -723,3 +723,16 @@ fn a_server_holding_work_keeps_the_process_from_stopping() {
     drop(server);
     assert_eq!(crate::servers_holding_work(), before, "a server that goes holds nothing");
 }
+
+/// Once the process has agreed to stop, no message starts, so none is cut off halfway: a busy or
+/// holding process doesn't agree, and an idle one that has agreed refuses what comes after.
+#[test]
+fn after_agreeing_to_stop_no_message_starts() {
+    let mut gate = crate::server::Gate::new();
+    assert!(gate.begin(), "a message starts");
+    assert!(!gate.stop_when_idle(), "not while one is answered");
+    gate.end();
+    assert!(gate.stop_when_idle(), "idle: it agrees");
+    assert!(!gate.begin(), "a message arriving after the agreement does not start");
+    assert!(gate.stop_when_idle(), "the agreement stands");
+}

@@ -269,13 +269,41 @@ pub struct Info {
 /// answering, how many hold work a stop would lose (a design not saved, a render running), and
 /// whether the process has agreed to stop ([`stop_when_idle`]). One lock for all three, so a
 /// call can't start between the check and the stop.
-struct Gate {
+pub(crate) struct Gate {
     answering: usize,
     holding: usize,
     stopping: bool,
 }
 
-static GATE: std::sync::Mutex<Gate> = std::sync::Mutex::new(Gate { answering: 0, holding: 0, stopping: false });
+impl Gate {
+    pub(crate) const fn new() -> Self {
+        Gate { answering: 0, holding: 0, stopping: false }
+    }
+
+    /// Agree to stop when nothing is answered or held ([`stop_when_idle`]).
+    pub(crate) fn stop_when_idle(&mut self) -> bool {
+        if self.answering == 0 && self.holding == 0 {
+            self.stopping = true;
+        }
+        self.stopping
+    }
+
+    /// Count a message in, unless the process has agreed to stop: then it is refused (false),
+    /// and nothing of it runs.
+    pub(crate) fn begin(&mut self) -> bool {
+        if self.stopping {
+            return false;
+        }
+        self.answering += 1;
+        true
+    }
+
+    pub(crate) fn end(&mut self) {
+        self.answering = self.answering.saturating_sub(1);
+    }
+}
+
+static GATE: std::sync::Mutex<Gate> = std::sync::Mutex::new(Gate::new());
 
 fn gate() -> std::sync::MutexGuard<'static, Gate> {
     GATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -296,14 +324,11 @@ pub fn servers_holding_work() -> usize {
 
 /// Agree to stop if no server is answering a message or holds work: true, and from then on the
 /// process is to end (the caller ends it). False, and nothing changes, when one is at work. The
-/// check and the agreement are one step, so a message that arrives just after it isn't half
-/// answered: it is not answered at all, as when the client's own server ends.
+/// check and the agreement are one step, and after it no message starts ([`Gate::begin`]): one
+/// that arrives before the process has ended isn't half answered, it is not answered at all, as
+/// when the client's own server ends.
 pub fn stop_when_idle() -> bool {
-    let mut gate = gate();
-    if gate.answering == 0 && gate.holding == 0 {
-        gate.stopping = true;
-    }
-    gate.stopping
+    gate().stop_when_idle()
 }
 
 /// Counts one message in [`Gate::answering`] while it lives.
@@ -311,15 +336,20 @@ struct Answering;
 
 impl Answering {
     fn start() -> Self {
-        gate().answering += 1;
+        if !gate().begin() {
+            // The process has agreed to stop and ends in a moment: this message waits for that
+            // rather than start work it would not finish.
+            loop {
+                std::thread::park();
+            }
+        }
         Answering
     }
 }
 
 impl Drop for Answering {
     fn drop(&mut self) {
-        let mut gate = gate();
-        gate.answering = gate.answering.saturating_sub(1);
+        gate().end();
     }
 }
 
