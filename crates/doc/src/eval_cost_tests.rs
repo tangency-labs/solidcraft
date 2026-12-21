@@ -6742,6 +6742,7 @@ fn form_face_names_use_the_author_frame_and_only_the_named_support_body() {
                 symmetry: None,
                 hierarchy: None,
                 frozen: Default::default(),
+                result: None,
             }),
             tolerance: "0.01 mm".into(),
             operation: Operation::NewBody,
@@ -14109,6 +14110,122 @@ fn an_untouched_loft_saves_as_before_and_shape_control_reads_back() {
     }
 }
 
+/// #33250: a Body Transfer reads only the bodies it moves and the two components it moves them
+/// between. After an edit of another body before it, it is taken from the cache, not built again
+/// (on a design of 743 transfers, Remove History built every one of them three times); after an
+/// edit of the body it moves, it is built again. Both end as a fresh evaluation does.
+#[test]
+fn a_body_transfer_is_built_again_only_when_a_body_it_moves_changes() {
+    let mut doc = Document::new("transfers after an edit");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    let make_box = |doc: &mut Document, x: f64, name: &str| {
+        let id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(x, 0.0, 0.0)),
+                    length: "10".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some(name),
+            )
+            .unwrap();
+        doc.feature_mut(id).unwrap().body_names = vec![name.into()];
+        id
+    };
+    let edited = make_box(&mut doc, 0.0, "Edited");
+    let _kept = make_box(&mut doc, 30.0, "Kept");
+    let transfer = |doc: &mut Document, name: &str| {
+        let id = doc
+            .add_feature(
+                FeatureKind::BodyTransfer { bodies: vec![crate::BodyName(name.into())], from: 0, to: part, transform: crate::IDENTITY },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(id).unwrap().component = part;
+    };
+    transfer(&mut doc, "Kept");
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert_as_fresh(&model, &doc, "first evaluation");
+    let longer = |to: &'static str| {
+        move |doc: &mut Document| {
+            let FeatureKind::Box { length, .. } = &mut doc.feature_mut(edited).unwrap().kind else { panic!("box") };
+            *length = to.into();
+        }
+    };
+    // The box edited is built again; the transfer of the other body is replayed.
+    edit_and_undo(&mut model, &doc, "a transfer of another body", 1, longer("14"));
+
+    // A transfer of the edited body reads the edit, so it is built again with it.
+    transfer(&mut doc, "Edited");
+    model.evaluate(&doc);
+    // A length not evaluated before, so the box is built again, not taken from the cache.
+    edit_and_undo(&mut model, &doc, "a transfer of the edited body", 2, longer("18"));
+}
+
+/// #33250 review: a Body Transfer's metadata step moves the moved bodies' own threads and sheets,
+/// and counts every thread and sheet of the design against a budget. So a transfer whose body has
+/// a thread, or one past that budget, says it reads everything (`None`) and is built again as
+/// before; a thread on another body leaves it replayable.
+#[test]
+fn a_body_transfer_of_a_threaded_body_is_built_again() {
+    let mut doc = Document::new("transfer of a threaded body");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    for (x, name) in [(0.0, "Moved"), (30.0, "Other")] {
+        let id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(x, 0.0, 0.0)),
+                    length: "10".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some(name),
+            )
+            .unwrap();
+        doc.feature_mut(id).unwrap().body_names = vec![name.into()];
+    }
+    let transfer = doc
+        .add_feature(FeatureKind::BodyTransfer { bodies: vec![crate::BodyName("Moved".into())], from: 0, to: part, transform: crate::IDENTITY }, None)
+        .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let before = model.state_before(transfer);
+    let f = doc.feature(transfer).unwrap();
+    let vals = BTreeMap::new();
+    let thread = |body: &str| ThreadInfo {
+        feature: 99,
+        body: body.into(),
+        designation: "M8".into(),
+        major_diameter: 8.0,
+        radius: 4.0,
+        pitch: 1.25,
+        internal: true,
+        axis_point: Vec3::ZERO,
+        axis: solidcraft_geom::UnitVec3::Z,
+        start: 0.0,
+        end: 10.0,
+        series: crate::thread_forms::default_series(),
+        class: None,
+        hand: crate::thread_forms::ThreadHand::Right,
+        starts: 1,
+    };
+    assert!(f.reads(&doc, &vals, &before).is_some(), "a plain transfer reads its body and components");
+    let mut other = (*before).clone();
+    other.threads.push(thread("Other"));
+    assert!(f.reads(&doc, &vals, &other).is_some(), "a thread on another body is not moved");
+    let mut threaded = (*before).clone();
+    threaded.threads.push(thread("Moved"));
+    assert!(f.reads(&doc, &vals, &threaded).is_none(), "a thread on the moved body is moved with it");
+}
+
 /// #25459: bodies built in the root and moved into components with `BodyTransfer`
 /// (`component.move_bodies` / `component.from_bodies`), including chained transfers and
 /// component-local edits after the transfer, keep `Model::evaluate_shared` on its placement-only
@@ -21118,4 +21235,99 @@ fn many_cosmetic_threads_edited_many_times_hold_no_body_once_the_model_is_droppe
     drop(doc);
     let held = seen.iter().filter(|w| w.is_alive()).count();
     assert_eq!(held, 0, "{held} of {} bodies are still held after the model and the design are dropped", seen.len());
+}
+
+/// Saved mesh-picked holes must not be adopted under the new exact face lookup key.
+#[test]
+fn exact_face_lookup_salt_rejects_saved_hole_results_once() {
+    let mut doc = tapped_plate();
+    let id = doc.add_feature(m8_hole(tapped_spots()[0], false), None).unwrap();
+    let model = built(&doc);
+    let old = mirror_fingerprint_before_salt(&doc, id, &model);
+    let now = model.result(id).unwrap().fingerprint;
+    assert_eq!(now, old ^ super::exact_face_lookup_salt());
+    assert_ne!(now, old);
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(Model::adopt(&doc, &saved).is_ok());
+    saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+    assert!(Model::adopt(&doc, &saved).is_err());
+    let rebuilt = built(&doc);
+    assert_eq!(rebuilt.result(id).unwrap().fingerprint, now);
+    assert!(Model::adopt(&doc, &rebuilt.saved(&doc).unwrap()).is_ok());
+}
+
+/// Both sides of an extrude, its From Object start and an object-limited revolve carry the salt. Distance-only,
+/// suppressed and rolled-back features retain their old fingerprint.
+#[test]
+fn exact_face_lookup_salt_covers_object_limits_only_when_active() {
+    let mut doc = Document::new("object limit fingerprints");
+    let (_, _, id) = extrude_from_the_plate(&mut doc);
+    let model = built(&doc);
+    let vals = super::evaluation_values(&doc).0;
+    let before = &model.results[model.results.len() - 2];
+    let steps = ImportDigests::default();
+    let constructions = super::construction_indices(&doc);
+    let components = super::FeatureComponents::new(&doc);
+    let mut feature = doc.feature(id).unwrap().clone();
+    let extrude = feature.kind.clone();
+    for side in 0..5 {
+        feature.kind = extrude.clone();
+        if let FeatureKind::Extrude { extent, .. } = &mut feature.kind {
+            // The fixture starts From the plate; side 0 is the Distance-only extrude.
+            extent.from = None;
+            if side == 1 {
+                extent.to = Some(FacePick(Vec3::new(5.0, 5.0, 4.0)));
+            } else if side == 2 {
+                extent.to2 = Some(FacePick(Vec3::new(5.0, 5.0, 4.0)));
+            } else if side == 4 {
+                // A From Object start face comes from the same exact lookup.
+                extent.from = Some(FacePick(Vec3::new(5.0, 5.0, 4.0)));
+            }
+        }
+        if side == 3 {
+            feature.kind = FeatureKind::Revolve {
+                sketch: SketchId(0),
+                profiles: ProfileSel::All,
+                axis: AxisRef::SketchAxis { axis: "y".into() },
+                angle: "90 deg".into(),
+                operation: Operation::NewBody,
+                targets: vec![],
+                target_features: Vec::new(),
+                angle2: None,
+                symmetric: false,
+                convention: Default::default(),
+                join_profile_arcs: false,
+                join_profile_curves: false,
+                to: Some(FacePick(Vec3::new(5.0, 5.0, 4.0))),
+                to_ref: None,
+            };
+        }
+        for (suppressed, rolled_back) in [(false, false), (true, false), (false, true)] {
+            feature.suppressed = suppressed;
+            let old = super::chain_fingerprint_unsalted(
+                &doc,
+                &vals,
+                &feature,
+                before.fingerprint,
+                rolled_back,
+                &steps,
+                Some(&before.state),
+                &constructions,
+                &components,
+            );
+            let now = super::chain_fingerprint(
+                &doc,
+                &vals,
+                &feature,
+                before.fingerprint,
+                rolled_back,
+                &steps,
+                Some(&before.state),
+                &constructions,
+                &components,
+            );
+            let salt = if side != 0 && !suppressed && !rolled_back { super::exact_face_lookup_salt() } else { 0 };
+            assert_eq!(now, old ^ salt, "side {side}, suppressed {suppressed}, rolled back {rolled_back}");
+        }
+    }
 }

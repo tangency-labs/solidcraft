@@ -278,6 +278,7 @@ pub use gltf_in::read_gltf;
 mod kicad_in;
 pub use kicad_in::DEFAULT_BOARD_COLOR;
 pub use kicad_in::KicadBoard;
+pub use kicad_in::KicadComponentBodies;
 pub use kicad_in::KicadCopper;
 pub use kicad_in::KicadDrill;
 pub use kicad_in::KicadFootprint;
