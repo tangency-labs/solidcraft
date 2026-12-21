@@ -77,6 +77,34 @@ fn flatten_paper_arc_depth(seg: Seg2, chord: f64, depth: u32, path: &mut Vec<Seg
     flatten_paper_arc_depth(second, chord, depth + 1, path) && one
 }
 
+/// One exposed portion of an edge before display turns uncertain lines into visible strokes.
+/// The placement indexes this hidden-line scene. The caller must resolve it to the full occurrence
+/// path and check the view's drawing filters. The interval is in source parameters, not arc length.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeSpan {
+    pub placement: usize,
+    pub edge: usize,
+    pub interval: [f64; 2],
+}
+
+/// Retain the separate visible stretches, including those that do not contain the edge midpoint.
+/// A projected silhouette has no edge name to save. Covered runs belong to another stroke.
+pub fn visible_edge_spans(drawing: &hlr::Drawing) -> impl Iterator<Item = EdgeSpan> + '_ {
+    drawing.lines.iter().flat_map(|line| {
+        line.pieces.iter().filter_map(move |piece| {
+            let Source::Edge { edge, .. } = line.source else { return None };
+            let [a, b] = piece.t;
+            if piece.covered || piece.visibility != Visibility::Visible || !a.is_finite() || !b.is_finite() || a == b {
+                return None;
+            }
+            if !piece.geometry.iter().any(|seg| seg.length() > 0.0) {
+                return None;
+            }
+            Some(EdgeSpan { placement: line.placement, edge, interval: piece.t })
+        })
+    })
+}
+
 /// One source's lines in a view: a placed body's edge or silhouette.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewLine {
@@ -791,6 +819,29 @@ mod tests {
         assert_eq!(refused(Refused::EyePlane), Refused::EyePlane.to_string());
         let invalid = Refused::Invalid("the model contains invalid coordinates");
         assert_eq!(refused(invalid), invalid.to_string());
+    }
+
+    #[test]
+    fn balloon_spans_keep_exposed_ends_and_a_fourth_edge() {
+        let run = |t, visibility, covered| hlr::Piece {
+            t,
+            visibility,
+            covered,
+            geometry: vec![Seg2::Line { a: Vec2::ZERO, b: Vec2::X }],
+            accuracy: CurveAccuracy::Analytic,
+        };
+        let line = |edge, pieces| hlr::Line { placement: 7, source: Source::Edge { edge, tangent: false }, pieces };
+        let visible = |t| run(t, Visibility::Visible, false);
+        let lines = vec![
+            line(0, vec![visible([0.0, 0.2]), run([0.2, 0.8], Visibility::Hidden, false), visible([0.8, 1.0])]),
+            line(1, vec![run([0.0, 1.0], Visibility::Uncertain, false)]),
+            line(2, vec![run([0.0, 1.0], Visibility::Visible, true)]),
+            line(3, vec![visible([4.0, 2.0]), visible([2.0, 2.0]), visible([f64::NAN, 2.0])]),
+            hlr::Line { placement: 7, source: Source::Silhouette { face: 3 }, pieces: vec![visible([0.0, 1.0])] },
+        ];
+        let drawing = hlr::Drawing { lines, ..Default::default() };
+        let span = |edge, interval| EdgeSpan { placement: 7, edge, interval };
+        assert_eq!(visible_edge_spans(&drawing).collect::<Vec<_>>(), [span(0, [0.0, 0.2]), span(0, [0.8, 1.0]), span(3, [4.0, 2.0])]);
     }
 
     fn lines_of(pieces: Vec<Piece>) -> Lines {
