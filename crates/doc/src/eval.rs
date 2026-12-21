@@ -304,17 +304,17 @@ mod plane_surely_new_tests {
         let pocket = kernel::box_solid(Vec3::new(10.0, 10.0, 12.0), Vec3::new(25.0, 20.0, 30.0)).unwrap();
         let touching = kernel::box_solid(Vec3::new(10.0, 10.0, 20.0), Vec3::new(25.0, 20.0, 30.0)).unwrap();
         let cut = kernel::boolean(&block, &pocket, BoolOp::Cut).unwrap().unwrap();
-        assert!(a_plane_surely_new(&block, &cut), "the pocket's walls are new planes");
+        assert!(a_plane_surely_new(&block, &cut, &[]), "the pocket's walls are new planes");
         assert!(!cut.has_cached_exact_bounds(), "the proof measured the cut body's exact box");
-        assert!(new_surface_faces(&block, &cut).into_iter().any(|f| f));
+        assert!(new_surface_faces(&block, &cut, &[]).into_iter().any(|f| f));
         let split = kernel::boolean(&block, &touching, BoolOp::Cut).unwrap().unwrap_or_else(|| block.clone());
-        assert!(!a_plane_surely_new(&block, &split));
-        assert!(!new_surface_faces(&block, &split).into_iter().any(|f| f));
-        assert!(!a_plane_surely_new(&block, &block));
-        assert!(!has_a_new_surface(&block, &block));
+        assert!(!a_plane_surely_new(&block, &split, &[]));
+        assert!(!new_surface_faces(&block, &split, &[]).into_iter().any(|f| f));
+        assert!(!a_plane_surely_new(&block, &block, &[]));
+        assert!(!has_a_new_surface(&block, &block, &[]));
     }
 
-    /// Hints only order the comparisons ([`has_a_new_surface_hinted`]): with no hints, with each
+    /// Hints only order the comparisons ([`has_a_new_surface`]): with no hints, with each
     /// face's own face, with every face pointed at face 0, or at faces past the end, the answers
     /// are the same, for cuts that leave new planes, a new cylinder, or nothing new.
     #[test]
@@ -343,18 +343,18 @@ mod plane_surely_new_tests {
                 })
                 .collect();
             assert!(own.iter().any(Option::is_some));
-            let want = (a_plane_surely_new(old, new), new_surface_faces(old, new), has_a_new_surface(old, new));
+            let want = (a_plane_surely_new(old, new, &[]), new_surface_faces(old, new, &[]), has_a_new_surface(old, new, &[]));
             for hints in [own, vec![Some(0); n], vec![Some(old.face_count() + 5); n], vec![None; n]] {
                 let got = (
-                    a_plane_surely_new_hinted(old, new, &hints),
-                    new_surface_faces_hinted(old, new, &hints),
-                    has_a_new_surface_hinted(old, new, &hints),
+                    a_plane_surely_new(old, new, &hints),
+                    new_surface_faces(old, new, &hints),
+                    has_a_new_surface(old, new, &hints),
                 );
                 assert_eq!(got, want, "{hints:?}");
             }
         }
-        assert!(has_a_new_surface(&block, &pairs[0].1) && has_a_new_surface(&one_hole, &pairs[3].1));
-        assert!(!has_a_new_surface(&block, &pairs[1].1) && !has_a_new_surface(&one_hole, &one_hole));
+        assert!(has_a_new_surface(&block, &pairs[0].1, &[]) && has_a_new_surface(&one_hole, &pairs[3].1, &[]));
+        assert!(!has_a_new_surface(&block, &pairs[1].1, &[]) && !has_a_new_surface(&one_hole, &one_hole, &[]));
     }
 }
 
@@ -27499,18 +27499,15 @@ fn no_face_from_tools(mb: &ModelBody) -> bool {
 /// its tool touches them (#18825) leaves none. It is a quick test, not a proof: a cut whose new
 /// faces all lie on surfaces the body had already (a thin wall cut away between two pockets)
 /// leaves none either, so the caller compares volumes when it finds none.
-fn has_a_new_surface(old: &Body, new: &Body) -> bool {
-    has_a_new_surface_hinted(old, new, &[])
-}
-
-/// [`has_a_new_surface`], with `hints` naming for each face of `new` (in face order) a face of
-/// `old` to compare it with first ([`own_face_hints`]). A hint only orders the comparisons: a
-/// face on its hinted face's surface lies on a surface of `old`, which the full scan would also
-/// find, and a face that is not is compared with every face of `old` as before. So the answer is
+///
+/// `hints` names, for each face of `new` in face order, a face of `old` to compare it with first
+/// ([`own_face_hints`]). A hint only orders the comparisons: a face on its hinted face's surface
+/// lies on a surface of `old`, which the full scan would also find, and a face that is not is
+/// compared with every face of `old` as before. So the answer is
 /// the same for any hints; with good ones, a cut that splits many faces of a large body compares
 /// each split face once instead of with every face of the body (#35894).
-fn has_a_new_surface_hinted(old: &Body, new: &Body, hints: &[Option<usize>]) -> bool {
-    a_plane_surely_new_hinted(old, new, hints) || new_surface_faces_hinted(old, new, hints).into_iter().any(|f| f)
+fn has_a_new_surface(old: &Body, new: &Body, hints: &[Option<usize>]) -> bool {
+    a_plane_surely_new(old, new, hints) || new_surface_faces(old, new, hints).into_iter().any(|f| f)
 }
 
 /// For each face of `mb` (in face order), a face of the body `mb` was before its feature that
@@ -27543,13 +27540,9 @@ fn own_face_hints(mb: &ModelBody) -> Vec<Option<usize>> {
 /// box differ inside any box holding it (the test reads the box's corners), and a plane is no
 /// other kind of surface; so a face new here is new there too. `false` proves nothing: the
 /// caller asks [`new_surface_faces`]. Only bodies this kernel holds, not meshes.
-fn a_plane_surely_new(old: &Body, new: &Body) -> bool {
-    a_plane_surely_new_hinted(old, new, &[])
-}
-
-/// [`a_plane_surely_new`], comparing each face of `new` first with the face of `old` that
-/// `hints` names for it ([`has_a_new_surface_hinted`]).
-fn a_plane_surely_new_hinted(old: &Body, new: &Body, hints: &[Option<usize>]) -> bool {
+/// Each face of `new` is compared first with the face of `old` that `hints` names for it
+/// ([`has_a_new_surface`]).
+fn a_plane_surely_new(old: &Body, new: &Body, hints: &[Option<usize>]) -> bool {
     use kernel::FaceSurface as S;
     if old.is_mesh() || new.is_mesh() || old.held_body().is_some() || new.held_body().is_some() {
         return false;
@@ -27588,13 +27581,9 @@ fn a_plane_surely_new_hinted(old: &Body, new: &Body, hints: &[Option<usize>]) ->
 
 /// For each face of `new`, whether it lies on a surface no face of `old` lies on, compared as
 /// [`has_a_new_surface`] compares them, inside the two bodies' box ([`kernel::same_surface`]).
-fn new_surface_faces(old: &Body, new: &Body) -> Vec<bool> {
-    new_surface_faces_hinted(old, new, &[])
-}
-
-/// [`new_surface_faces`], comparing each face of `new` first with the face of `old` that `hints`
-/// names for it ([`has_a_new_surface_hinted`]).
-fn new_surface_faces_hinted(old: &Body, new: &Body, hints: &[Option<usize>]) -> Vec<bool> {
+/// Each face of `new` is compared first with the face of `old` that `hints` names for it
+/// ([`has_a_new_surface`]).
+fn new_surface_faces(old: &Body, new: &Body, hints: &[Option<usize>]) -> Vec<bool> {
     use kernel::FaceSurface as S;
     let tol = (old.size().max(new.size()) * 1e-7).max(1e-7);
     let bounds = |b: &Body| b.exact_bounds().unwrap_or_else(|_| b.outline_bounds());
@@ -27653,7 +27642,7 @@ fn cut_left_bodies_unchanged(before: &[Body], st: &ModelState) -> bool {
         old.same(&b.body)
             || (!b.body.is_mesh()
                 && !old.is_mesh()
-                && !has_a_new_surface_hinted(old, &b.body, &own_face_hints(b))
+                && !has_a_new_surface(old, &b.body, &own_face_hints(b))
                 && ((old.shell_count() == 1 && b.body.shell_count() == 1 && b.body.face_count() >= old.face_count() && no_face_from_tools(b))
                     || same_volume(old, &b.body)))
     })
@@ -27850,7 +27839,7 @@ fn copies_cut_by_history(
         if copy_of.iter().all(Option::is_none) {
             continue;
         }
-        let fresh = new_surface_faces(&old.body, &now.body);
+        let fresh = new_surface_faces(&old.body, &now.body, &[]);
         for (face, fresh) in lineage.history.faces.iter().zip(fresh) {
             for origin in &face.origins {
                 if let FaceOrigin::Face { operand, .. } | FaceOrigin::Edge { operand, .. } | FaceOrigin::Offset { operand, .. } = *origin

@@ -115,7 +115,7 @@ pub(crate) struct Counts {
     /// [`super::edge_through`]).
     pub edge_searches: usize,
     /// Pairs of face surfaces compared to tell whether a cut left a body unchanged
-    /// ([`super::has_a_new_surface_hinted`]).
+    /// ([`super::has_a_new_surface`]).
     pub surface_compares: usize,
 }
 
