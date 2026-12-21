@@ -23728,7 +23728,10 @@ fn feature_tools_with_constructor(
             let regions = solidcraft_sketch::merge_regions(&select_profiles(ss, profiles)?);
             let start = regions.first().map(|r| ss.plane.to_world(r.centroid())).unwrap_or_default();
             let tool = |r: &Region2, body: Body| crate::lineage::ProfileRoles::swept(Some(ss), Some(r)).tool(body, None);
-            let points = path_points(&curves, start)?;
+            // A sweep that keeps the profile's turn to a direction follows an equation curve
+            // that traces a helix as that helix (#29376).
+            let helices = matches!(orientation, crate::SweepOrientation::Direction(_)) && twist.is_none() && scale.is_none() && rails.is_empty();
+            let points = path_points_with(&curves, start, helices)?;
             let segs = match points {
                 Some(_) => Vec::new(),
                 None => path_segments_at(&curves, start, Some(&ss.plane))?,
@@ -24182,6 +24185,25 @@ pub(crate) fn wire_piece(wire: &solidcraft_sketch::Wire) -> Result<kernel::Point
     })
 }
 
+/// A 3D equation curve whose formulas trace a helix, as that helix's path segments: the kernel's
+/// helix ([`kernel::helix_curve`], within a millionth of its size), where the drawn curve is a
+/// spline through the formulas' points that strays from them up to its tolerance (0.01 mm by
+/// default). The formulas' points lie on the helix to their rounding, a billionth of their size
+/// here ([`cad_geom::helix::helix_through`]); a sweep along it can then follow its screw motion
+/// (#29376). `None` for any other curve, and where the kernel makes no such helix: the curve is
+/// then the spline it is drawn as.
+fn equation_helix(sketch: &solidcraft_sketch::Sketch, wire: &solidcraft_sketch::Wire) -> Option<kernel::PointPiece> {
+    if wire.link.is_some() || !sketch.equations.iter().any(|e| e.curve == wire.id) {
+        return None;
+    }
+    let points: Vec<[f64; 3]> = wire.fit.iter().map(|p| [p.x, p.y, p.z]).collect();
+    let placement = cad_geom::helix::helix_through_sized(&points, 1e-9, 1e-12)?;
+    let (curve, interval) = kernel::helix_curve(&placement).ok()?;
+    // No more spans than a sweep's path takes.
+    let spans = kernel::curve_path(&curve, interval).ok().filter(|s| s.len() <= 1000)?;
+    Some(kernel::PointPiece::Spans(spans))
+}
+
 /// A path that uses 3D sketch curves (wires), as one chain of pieces put in order from the end
 /// nearest `start` (no start: the first curve runs toward the second): each drawn 3D spline as
 /// its fit points (the kernel has its exact curve), each curve held exactly (a planar sketch
@@ -24190,6 +24212,13 @@ pub(crate) fn wire_piece(wire: &solidcraft_sketch::Wire) -> Result<kernel::Point
 /// linked curve known only as points as those points ([`wire_piece`]). `None` when the path is all
 /// planar curves.
 fn path_points(curves: &[PathCurve], start: Vec3) -> Result<Option<kernel::PointPath>> {
+    path_points_with(curves, start, false)
+}
+
+/// [`path_points`], with each 3D equation curve that traces a helix taken as that helix when
+/// `helices` ([`equation_helix`]): for a sweep whose profile keeps its turn to a direction, which
+/// along a helix about it follows the helix's screw motion.
+fn path_points_with(curves: &[PathCurve], start: Vec3, helices: bool) -> Result<Option<kernel::PointPath>> {
     if !curves.iter().any(|c| c.ss.sketch.wire_index(&c.id).is_some()) {
         return Ok(None);
     }
@@ -24199,7 +24228,10 @@ fn path_points(curves: &[PathCurve], start: Vec3) -> Result<Option<kernel::Point
     let mut pieces: Vec<kernel::PointPiece> = Vec::with_capacity(curves.len());
     for c in curves {
         if let Some(wire) = c.ss.sketch.wire_index(&c.id).and_then(|wi| c.ss.sketch.wires.get(wi)) {
-            pieces.push(wire_piece(wire)?);
+            match equation_helix(&c.ss.sketch, wire).filter(|_| helices) {
+                Some(helix) => pieces.push(helix),
+                None => pieces.push(wire_piece(wire)?),
+            }
         } else {
             let ci = c.ss.sketch.curve_index(&c.id).ok_or_else(|| DocError::Unknown(format!("path curve `{}`", c.id)))?;
             let segs = c.ss.sketch.exact_segs(ci).unwrap_or_else(|| c.ss.sketch.segs(ci));

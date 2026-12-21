@@ -969,3 +969,118 @@ fn an_edge_picked_on_a_swept_spline_wall_survives_a_change_of_the_spline() {
     assert!(ok(&s), "the fillet still finds its edge");
     assert_eq!(s.world_state().unwrap().body("Swept").unwrap().body.face_count(), before, "the same faces, one of them the round");
 }
+
+/// A circle on the XZ plane (radius 2, its centre 30 from the Z axis) swept along an equation
+/// curve that is a helix about Z from that centre (pitch 8, 1.5 turns), its turn fixed by Z: the
+/// circle carried by the helix's screw motion, which keeps it in a plane through the axis, so a
+/// coil of volume 2π · turns · area · 30 (Pappus). Its faces are named as the same sweep's that
+/// turns with the path.
+#[test]
+fn a_sweep_along_a_helix_keeping_its_turn_to_the_axis_is_the_screw_sweep() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create3d", json!({"name": "H"}));
+    run(
+        &mut s,
+        "sketch.equation_curve",
+        json!({"sketch": "H", "x": "30 * cos(t * 360)", "y": "30 * sin(t * 360)", "z": "8 * t", "start": 0, "end": 1.5}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "C"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [30, 0], "radius": 2, "id": "c"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let coil = |s: &mut Session, body: &str, orientation: Value| {
+        run(
+            s,
+            "solid.sweep",
+            json!({"sketch": "C", "path_sketch": "H", "path": [{"curve": "w1", "sketch": "H"}], "operation": "new", "body_name": body, "orientation": orientation}),
+        )
+    };
+    coil(&mut s, "Coil", json!([0, 0, 1]));
+    let body = &s.world_state().unwrap().body("Coil").unwrap().body.clone();
+    let v = solidcraft_kernel::validity(body);
+    assert!(v.ok(), "{v:?}");
+    let want = 2.0 * PI * 1.5 * PI * 4.0 * 30.0;
+    let got = measure(&s, "Coil").volume;
+    assert!((got - want).abs() < 1e-4 * want, "{got} vs {want}");
+    coil(&mut s, "Turning", json!("perpendicular"));
+    assert_eq!(face_names(&mut s, "Coil"), face_names(&mut s, "Turning"));
+}
+
+/// #29376: a bead swept along a helix of an equation curve, its turn fixed by the axis, joined to
+/// the cylinder the helix winds on. The equation curve is a spline through the formulas' points
+/// that strays from them by up to 0.01 mm, so the bead's walls skinned along it wove about the
+/// cylinder by up to 8e-3 mm, and the join failed ("the vertex related to the other edge use's
+/// vertex is not an end of the primary edge", or an intersection loop left open). Along the
+/// helix the formulas trace, the bead is its screw sweep and joins to one valid solid, more than
+/// the cylinder by less than the bead (half the bead's depth is sunk in the cylinder).
+#[test]
+fn a_bead_swept_along_a_helix_equation_curve_joins_the_cylinder_it_winds_on() {
+    for (radius, height) in [(30.0, 8.0), (28.0, 8.0)] {
+        let build = |operation: &str| {
+            let mut s = crate::session();
+            let parameter = |s: &mut Session, name: &str, expression: String| {
+                run(s, "parameters.add", json!({"name": name, "expression": expression}));
+            };
+            parameter(&mut s, "height", format!("{height} mm"));
+            parameter(&mut s, "core_r", format!("{radius} mm"));
+            for (name, expression) in [
+                ("pitch", "4 mm"),
+                ("width", "2.7 mm"),
+                ("r2", "0.6 mm"),
+                ("depth", "1.35 mm"),
+                ("r1", "0.366 * width"),
+                ("span", "sqrt((r1 + r2)^2 - (depth - r1 - r2)^2)"),
+                ("embed", "0.5 mm"),
+            ] {
+                parameter(&mut s, name, expression.to_string());
+            }
+            run(&mut s, "solid.cylinder", json!({"radius": "core_r", "height": "height", "operation": "new", "name": "core"}));
+            run(&mut s, "sketch.create3d", json!({"name": "helix"}));
+            run(
+                &mut s,
+                "sketch.equation_curve",
+                json!({"sketch": "helix", "x": "core_r * cos(t * 360)", "y": "core_r * sin(t * 360)", "z": "span + pitch * t", "start": 0, "end": "(height - 2 * span) / pitch", "tolerance": 0.01}),
+            );
+            run(&mut s, "construct.plane.along_path", json!({"name": "p0", "path": {"curve": "w1", "sketch": "helix"}, "t": 0}));
+            run(&mut s, "sketch.create", json!({"plane": "p0", "name": "profile"}));
+            let at = |u: &str, v: &str| json!([format!("-depth * {u}"), format!("span * {v}")]);
+            run(
+                &mut s,
+                "sketch.arc.three_point",
+                json!({"start": at("0", "-1"), "through": at("0.10743053", "-0.75089313"), "end": at("0.37778617", "-0.62221383"), "connect": true}),
+            );
+            run(
+                &mut s,
+                "sketch.arc.three_point",
+                json!({"start": at("0.37778617", "-0.62221383"), "through": at("1", "0"), "end": at("0.37778617", "0.62221383"), "connect": true}),
+            );
+            run(
+                &mut s,
+                "sketch.arc.three_point",
+                json!({"start": at("0.37778617", "0.62221383"), "through": at("0.10743053", "0.75089313"), "end": at("0", "1"), "connect": true}),
+            );
+            run(
+                &mut s,
+                "sketch.line",
+                json!({"points": [at("0", "1"), ["embed", "span"], ["embed", "-span"], at("0", "-1")], "closed": false, "connect": true}),
+            );
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "solid.sweep",
+                json!({"sketch": "profile", "path_sketch": "helix", "path": [{"curve": "w1", "sketch": "helix"}], "operation": operation, "orientation": [0, 0, 1], "name": "bead"}),
+            );
+            s
+        };
+        let joined = build("join");
+        let state = joined.model.state();
+        assert_eq!(state.bodies.len(), 1, "r{radius} h{height}");
+        let body = &state.bodies[0].body;
+        let v = solidcraft_kernel::validity(body);
+        assert!(v.ok(), "r{radius} h{height}: {v:?}");
+        let joined_volume = solidcraft_kernel::measure(body).unwrap().volume;
+        let apart = build("new");
+        let bead = apart.model.state().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).fold(f64::NAN, f64::min);
+        let core = PI * radius * radius * height;
+        assert!(joined_volume > core + 0.5 * bead && joined_volume < core + bead, "r{radius} h{height}: {joined_volume} (core {core}, bead {bead})");
+    }
+}

@@ -81,6 +81,64 @@ pub fn sweep_helix(plane: &Plane, region: &Region2, axis_origin: Vec3, axis: Vec
     crate::smlib_sweeps::screw(plane, &crate::smlib_sweeps::pieces([&profile]), axis_origin, k, pitch, turns)
 }
 
+/// Points of each span of a path [`helical_path`] checks: its ends and the points between at even
+/// steps of the span's parameter.
+const HELIX_PATH_SAMPLES: usize = 16;
+
+/// The screw motion that carries a point along `path` when the path is a helix: a point on its
+/// axis, the axis (the path turning right-handed about it), the rise along the axis per turn
+/// (negative where the path falls as it turns) and the turns. Only a path of free-form spans
+/// qualifies (a drawn 3D spline, the kernel's helix, an equation curve that is a helix), and only
+/// when its points ([`HELIX_PATH_SAMPLES`] steps of each span) lie within two millionths of their
+/// size, at least 2e-6, of one helix ([`cad_geom::helix::helix_through`]): [`crate::helix_curve`]'s
+/// spline lies within a millionth. A path of lines and arcs is what it is drawn as.
+pub(crate) fn helical_path(path: &[crate::PathSeg]) -> Option<(Vec3, Vec3, f64, f64)> {
+    let mut points: Vec<[f64; 3]> = Vec::new();
+    for seg in path {
+        let crate::PathSeg::Bezier(b) = seg else { return None };
+        // Each span after the first starts where the one before ends.
+        let from = usize::from(!points.is_empty());
+        for i in from..=HELIX_PATH_SAMPLES {
+            let q = b.point(i as f64 / HELIX_PATH_SAMPLES as f64)?;
+            points.push([q.x, q.y, q.z]);
+        }
+    }
+    let h = cad_geom::helix::helix_through_sized(&points, 2e-6, 2e-6)?;
+    let (origin, axis, pitch, turns) = cad_geom::helix::screw_motion(&h);
+    Some((Vec3::new(origin[0], origin[1], origin[2]), Vec3::new(axis[0], axis[1], axis[2]), pitch, turns))
+}
+
+/// A sweep along `path` with the profile's turn fixed by `direction` ([`crate::SweepOrientation::Direction`]),
+/// where the path is a helix about that direction ([`helical_path`]), either way along it: the
+/// profile keeps its attitude to the path's tangent and to the axis, so it is carried by the
+/// helix's screw motion, and the sweep is [`sweep_helix`] of the profile as drawn. Its walls lie
+/// on their screw surfaces, where a sweep at stations skins them through sections, and a
+/// fitted path's walls wander about the surfaces they should lie on (#29376). Only for a profile
+/// without holes on a plane the path starts on (a profile drawn away from the path's start is
+/// carried there by the sweep at stations). `None` where it does not apply, or the screw sweep
+/// refuses the profile: the caller sweeps at stations.
+pub(crate) fn screw_along_path(plane: &Plane, region: &Region2, path: &[crate::PathSeg], direction: Vec3) -> Option<Body> {
+    if !region.holes.is_empty() {
+        return None;
+    }
+    let start = path.first()?.start();
+    let length: f64 = path.iter().map(|s| s.length()).sum::<Option<f64>>()?;
+    if !(length.is_finite() && plane.height(start).abs() <= (length * 1e-9).max(1e-9)) {
+        return None;
+    }
+    let (origin, axis, pitch, turns) = helical_path(path)?;
+    if !cad_geom::helix::along_axis([direction.x, direction.y, direction.z], [axis.x, axis.y, axis.z], 1e-6) {
+        return None;
+    }
+    match sweep_helix(plane, region, origin, axis, pitch, turns) {
+        Ok(body) => Some(body),
+        Err(e) => {
+            log::debug!(target: "smlib", "a sweep along a helix as its screw sweep: {e}; swept at stations instead");
+            None
+        }
+    }
+}
+
 /// [`sweep_helix`] with the profile moved off the axis as it turns: at turn t it first moves
 /// `offset(t)` mm away from the axis (negative: towards it) in its half-plane, `offset` piecewise
 /// linear through `law`'s (turn, offset) pairs, turns ascending within [0, `turns`]. A thread's
