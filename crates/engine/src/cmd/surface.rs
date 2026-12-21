@@ -6625,7 +6625,11 @@ mod tests {
         let h = 5.0 * std::f64::consts::SQRT_2;
         run(&mut s, "sketch.arc.three_point", json!({"start": [10, 20], "through": [10.0 + h, 30.0 - h], "end": [20, 30]}));
         run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "surface.loft", json!({"sections": [{"sketch": "A", "curves": ["l1"]}, {"sketch": "B", "curves": ["a1"]}], "name": "Loft", "body_name": "Sheet"}));
+        run(
+            &mut s,
+            "surface.loft",
+            json!({"sections": [{"sketch": "A", "curves": ["l1"]}, {"sketch": "B", "curves": ["a1"]}], "name": "Loft", "body_name": "Sheet"}),
+        );
         let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[10.0 + h, 30.0 - h, 5.0]], "distance": 20}));
         assert_eq!(
             reply["warning"].as_str(),
