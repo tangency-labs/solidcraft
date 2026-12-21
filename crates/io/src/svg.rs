@@ -675,6 +675,40 @@ fn hidden(a: &[(String, String)]) -> bool {
             .is_some_and(|s| s.split(';').filter_map(|d| d.split_once(':')).any(|(k, v)| k.trim().eq_ignore_ascii_case("display") && none(v)))
 }
 
+/// Whether a child of a `switch` is one it chooses between: an element that draws, not a `title`,
+/// a `desc` or the like.
+fn switch_candidate(name: &str) -> bool {
+    matches!(
+        name,
+        "a" | "circle"
+            | "ellipse"
+            | "foreignObject"
+            | "g"
+            | "image"
+            | "line"
+            | "path"
+            | "polygon"
+            | "polyline"
+            | "rect"
+            | "svg"
+            | "switch"
+            | "text"
+            | "use"
+    )
+}
+
+/// Whether the conditions an element states hold (SVG 1.1, 5.8.2), for a `switch` to choose it.
+/// No extension is supported, so `requiredExtensions` (even an empty one) fails. `systemLanguage` holds
+/// when it lists English, the one language the reader has; an empty list fails. `requiredFeatures`
+/// always holds, as it does in SVG 2.
+fn conditions_hold(a: &[(String, String)]) -> bool {
+    if attr(a, "requiredExtensions").is_some() {
+        return false;
+    }
+    let Some(languages) = attr(a, "systemLanguage") else { return true };
+    languages.split(',').map(str::trim).any(|tag| tag.eq_ignore_ascii_case("en") || tag.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("en-")))
+}
+
 /// Whether an element's contents are only drawn through a reference (#11039): the contents of
 /// `defs`, `clipPath`, `mask`, `symbol`, `marker` and `pattern` are not drawn where they stand.
 fn defined_only(name: &str) -> bool {
@@ -948,6 +982,9 @@ impl SvgReader<'_> {
         let mut nested: Vec<(usize, Viewport)> = Vec::new();
         // Whether the element being read is the one a reference points at.
         let mut first = true;
+        // The `switch` elements that are open: how deep their children stand, and whether one has
+        // been drawn. A `switch` draws the first child whose conditions hold and no other.
+        let mut switches: Vec<(usize, bool)> = Vec::new();
         loop {
             let ev = rd.read_event_into(&mut buf).map_err(|e| IoError::Invalid(format!("SVG: {e}")))?;
             let (e, empty) = match &ev {
@@ -955,6 +992,9 @@ impl SvgReader<'_> {
                 Event::Empty(e) => (Some(e.clone()), true),
                 Event::End(_) => {
                     stack.pop();
+                    while switches.last().is_some_and(|(d, _)| stack.len() < *d) {
+                        switches.pop();
+                    }
                     if after_text.is_some_and(|d| stack.len() <= d) {
                         after_text = None;
                     }
@@ -1060,7 +1100,16 @@ impl SvgReader<'_> {
                     Ref::Nothing => nothing = true,
                 }
             }
-            if skip_from.is_some() || nothing || not_drawn(&name, &a, referenced) {
+            // A child of a `switch` is drawn only when no earlier child was and its conditions hold.
+            let unchosen = match switches.last_mut() {
+                Some((d, chosen)) if *d == stack.len() && skip_from.is_none() && switch_candidate(&name) => {
+                    let draws = !*chosen && conditions_hold(&a);
+                    *chosen |= draws;
+                    !draws
+                }
+                _ => false,
+            };
+            if skip_from.is_some() || nothing || unchosen || not_drawn(&name, &a, referenced) {
                 // Keep the stack in step with the end tags; draw nothing until this element closes.
                 if !empty {
                     skip_from = skip_from.or(Some(stack.len()));
@@ -1206,6 +1255,9 @@ impl SvgReader<'_> {
                 stack.push(tf);
                 if stack.len() > MAX_DEPTH {
                     return Err(IoError::Invalid("SVG nested too deeply".into()));
+                }
+                if name == "switch" {
+                    switches.push((stack.len(), false));
                 }
             }
             buf.clear();
@@ -1473,6 +1525,60 @@ mod tests {
         // The sheet is the `viewBox` where the drawing puts it.
         let sheet = svg_sheet(r#"<svg width="20mm" height="10mm" viewBox="0 0 10 10"/>"#).unwrap();
         assert!(near(sheet.0, 5.0, -10.0) && near(sheet.1, 15.0, 0.0), "{sheet:?}");
+    }
+
+    /// A `switch` draws the first child whose conditions hold and none of the others (SVG 1.1,
+    /// 5.8). Every child was drawn, so a file with a fallback (the way Illustrator and Inkscape write
+    /// one) came in twice.
+    #[test]
+    fn a_switch_draws_its_first_child_whose_conditions_hold() {
+        let ends = |body: &str| -> Vec<f64> {
+            let g = read_svg(&format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96">{body}</svg>"#)).unwrap();
+            g.iter()
+                .map(|g| match g {
+                    Geom2::Line(_, b) => (b.x / PX_MM).round(),
+                    other => panic!("not a line: {other:?}"),
+                })
+                .collect()
+        };
+        let line = |x: u32, extra: &str| format!(r#"<line x2="{x}" {extra}/>"#);
+        // No conditions: the first child, and only it.
+        assert_eq!(ends(&format!("<switch>{}{}</switch>", line(10, ""), line(20, ""))), [10.0]);
+        // A `title` is no choice; a child that states an extension nobody supports (even empty) is passed over.
+        assert_eq!(
+            ends(&format!("<switch><title>t</title>{}{}</switch>", line(10, r#"requiredExtensions="http://ns.example/x""#), line(20, ""))),
+            [20.0]
+        );
+        assert_eq!(ends(&format!("<switch>{}{}</switch>", line(10, r#"requiredExtensions="""#), line(20, ""))), [20.0]);
+        // Languages: English (with or without a region) holds, another does not, an empty list does not.
+        let langs = format!(
+            "<switch>{}{}{}{}</switch>",
+            line(10, r#"systemLanguage="de, fr""#),
+            line(20, r#"systemLanguage="""#),
+            line(30, r#"systemLanguage="de,EN-us""#),
+            line(40, "")
+        );
+        assert_eq!(ends(&langs), [30.0]);
+        // The first child that holds, whatever it holds; a `requiredFeatures` always holds.
+        assert_eq!(
+            ends(&format!("<switch>{}{}</switch>", line(10, r#"requiredFeatures="http://www.w3.org/TR/SVG11/feature#Shape""#), line(20, ""))),
+            [10.0]
+        );
+        // A chosen group draws everything in it; a switch inside a group chooses for itself, and a self-closing one chooses nothing.
+        let nested = format!(
+            "<switch><g>{}{}</g>{}</switch><g><switch>{}{}</switch>{}</g><switch/>",
+            line(1, ""),
+            line(2, ""),
+            line(3, ""),
+            line(4, ""),
+            line(5, ""),
+            line(6, "")
+        );
+        assert_eq!(ends(&nested), [1.0, 2.0, 4.0, 6.0]);
+        // A hidden child that holds is still the choice: the others stay out.
+        assert_eq!(ends(&format!("<switch>{}{}</switch>", line(10, r#"display="none""#), line(20, ""))), Vec::<f64>::new());
+        // Outside a switch every child is drawn.
+        assert_eq!(ends(&format!("{}{}", line(10, ""), line(20, ""))), [10.0, 20.0]);
     }
 
     /// The parser recurses over groups and reads numbers out of a document the user did not write,
