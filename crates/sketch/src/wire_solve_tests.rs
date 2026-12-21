@@ -1671,3 +1671,62 @@ fn fillet_allows_corner_when_line_has_unpinned_infinite_tangent() {
     sk.add_wire_constraint(k).unwrap();
     sk.fillet_drawn_lines(&a, &b, 1.0).unwrap();
 }
+
+#[test]
+fn move_towards_allows_an_unrelated_unresolved_face_constraint() {
+    let mut sk = Sketch::new();
+    let a = line(&mut sk, v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0));
+    let b = line(&mut sk, v(0.0, 5.0, 0.0), v(10.0, 5.0, 0.0));
+    let plane = ModelPlane {
+        source: crate::LinkSource::Face { body: "Body1".into(), at: Vec3::ZERO },
+        face_name: Some("gone".into()),
+        resolved: None,
+        resolved_face: None,
+    };
+    let missing = sk
+        .add_wire_constraint(WireConstraintKind::OnPlane { p: sk.wire_point(&format!("{a}.start")).unwrap(), plane: PlaneOf::Model(Box::new(plane)) })
+        .unwrap();
+    let original_a = sk.wires[sk.wire_index(&a).unwrap()].clone();
+    // Translating B by (0, 2, 0) puts its ends at y = 7 and leaves A untouched.
+    sk.move_drawn_points_towards(&[(b.clone(), 0, v(0.0, 7.0, 0.0)), (b.clone(), 1, v(10.0, 7.0, 0.0))]).unwrap();
+    assert_eq!(at(&sk, &format!("{b}.start")), v(0.0, 7.0, 0.0));
+    assert_eq!(at(&sk, &format!("{b}.end")), v(10.0, 7.0, 0.0));
+    assert_eq!(sk.wires[sk.wire_index(&a).unwrap()], original_a);
+    assert!(!sk.wire_constraints_holding().contains(&missing));
+}
+
+#[test]
+fn move_towards_accepts_a_small_translation_and_rejects_fixed_motion() {
+    let mut sk = Sketch::new();
+    let a = line(&mut sk, v(0.0, 5.0, 0.0), v(10.0, 5.0, 0.0));
+    let b = line(&mut sk, Vec3::ZERO, v(10.0, 0.0, 0.0));
+    for (index, position) in [(0, v(0.0, 5.0, 0.0)), (1, v(10.0, 5.0, 0.0))] {
+        sk.add_wire_constraint(WireConstraintKind::Fix { p: WirePoint { wire: a.clone(), index }, at: position, exprs: None }).unwrap();
+    }
+    // A translation by 1e-5 in X adds that amount to each endpoint's X coordinate. It is small,
+    // but ten times the 1e-6 mm a move must reach towards its target to count (below that is
+    // the solver's own rounding), so it is carried out.
+    let targets = [(b.clone(), 0, v(1e-5, 0.0, 0.0)), (b.clone(), 1, v(10.0 + 1e-5, 0.0, 0.0))];
+    sk.move_drawn_points_towards(&targets).unwrap();
+    assert_eq!(at(&sk, &format!("{b}.start")), targets[0].2);
+    assert_eq!(at(&sk, &format!("{b}.end")), targets[1].2);
+    assert!(sk.wire_constraints_hold());
+    let before = sk.clone();
+    // Both ends of A are fixed: neither can progress towards a unit Y translation.
+    assert!(sk.move_drawn_points_towards(&[(a.clone(), 0, v(0.0, 6.0, 0.0)), (a, 1, v(10.0, 6.0, 0.0))]).is_err());
+    assert_eq!(sk, before, "a rejected candidate must leave the whole sketch intact");
+}
+
+/// A line with a fixed start turns a quarter about it: the targets are the line turned 90 degrees
+/// about Z through the start, so the end goes from (10, 0, 0) to (0, 10, 0) and the 10 mm stays.
+#[test]
+fn move_towards_turns_a_line_about_its_fixed_start_and_keeps_its_length() {
+    let mut sk = Sketch::new();
+    let a = line(&mut sk, Vec3::ZERO, v(10.0, 0.0, 0.0));
+    sk.add_wire_constraint(WireConstraintKind::Fix { p: WirePoint { wire: a.clone(), index: 0 }, at: Vec3::ZERO, exprs: None }).unwrap();
+    sk.move_drawn_points_towards(&[(a.clone(), 0, Vec3::ZERO), (a.clone(), 1, v(0.0, 10.0, 0.0))]).unwrap();
+    let (start, end) = (at(&sk, &format!("{a}.start")), at(&sk, &format!("{a}.end")));
+    assert!(start.len() < 1e-6, "{start:?}");
+    assert!((end.dist(start) - 10.0).abs() < 1e-6, "{end:?}");
+    assert!(end.dist(v(0.0, 10.0, 0.0)) < 1e-4, "{end:?}");
+}

@@ -2177,6 +2177,39 @@ fn move_drawn_line_along_itself_by_its_length() {
 }
 
 #[test]
+fn move_copy_3d_without_holding_constraints_matches_direct_move() {
+    use solidcraft_sketch::{WireConstraintKind, WirePoint};
+
+    for unsatisfied_dimension in [false, true] {
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let line = sk.add_drawn_wire(&[Vec3::new(1.0, 2.0, 3.0), Vec3::new(11.0, 2.0, 3.0)]).unwrap();
+        if unsatisfied_dimension {
+            // A pre-existing 20 mm dimension does not hold this 10 mm line. Solving it
+            // would conflict with the rigid selection; main simply moves the line.
+            sk.add_wire_dimension(
+                WireConstraintKind::Distance {
+                    a: WirePoint { wire: line.clone(), index: 0 },
+                    b: WirePoint { wire: line.clone(), index: 1 },
+                    value: 20.0,
+                },
+                None,
+                false,
+            )
+            .unwrap();
+        }
+        assert!(sk.wire_constraints_holding().is_empty());
+        // Translation by (4, -6, 8): add each component to each endpoint by hand.
+        let moves = [(line.clone(), 0, Vec3::new(5.0, -4.0, 11.0)), (line.clone(), 1, Vec3::new(15.0, -4.0, 11.0))];
+        let mut direct = sk.clone();
+        assert_eq!(direct.move_drawn_points(&moves).unwrap(), 2);
+        assert_eq!(super::move_drawn_points_checked(&mut sk, "sketch.move", &moves).unwrap(), 2);
+        assert_eq!(sk, direct, "no holding constraint must take main's direct move path");
+        let wire = &sk.wires[sk.wire_index(&line).unwrap()];
+        assert_eq!(wire.fit, vec![Vec3::new(5.0, -4.0, 11.0), Vec3::new(15.0, -4.0, 11.0)]);
+    }
+}
+
+#[test]
 fn move_drawn_curve_with_a_fixed_point_is_refused() {
     let (mut s, _, _, _) = second_frame();
     let line = run(&mut s, "sketch.line3d", json!({"points":[[10,30,40],[10,30,50]]}))["curves"][0].as_str().unwrap().to_string();
@@ -2192,10 +2225,28 @@ fn move_drawn_curve_that_breaks_a_3d_constraint_is_refused() {
     let (mut s, _) = plane_3d_sketch();
     let line = run(&mut s, "sketch.line3d", json!({"points":[[0,0,5],[10,0,5]]}))["curves"][0].as_str().unwrap().to_string();
     run(&mut s, "sketch.constraint.along_axis", json!({"line": line, "axis": "x"}));
+    // Both ends are fixed, so no pose of the line is free to move towards a quarter turn.
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{line}.start")}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{line}.end")}));
     let before = s.doc.to_json();
     let e = s.execute("sketch.move", &json!({"entities":[line],"angle":90})).unwrap_err().to_string();
     assert!(e.contains("cannot hold"), "{e}");
     assert_eq!(s.doc.to_json(), before);
+}
+
+/// A line held along X asked for a quarter turn about the origin: its ends are asked to (0, 0, 5)
+/// and (0, 10, 5). The nearest pose along X with its 10 mm has the same midpoint as the targets,
+/// (0, 5, 5), so the line lies from (-5, 5, 5) to (5, 5, 5): moved as far as the constraint
+/// allows, as one piece, and not reshaped.
+#[test]
+fn move_drawn_curve_turned_against_an_axis_constraint_takes_the_nearest_pose() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[0,0,5],[10,0,5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.along_axis", json!({"line": line, "axis": "x"}));
+    run(&mut s, "sketch.move", json!({"entities":[line.clone()],"angle":90}));
+    let after = stored_wire(&s, sketch, &line);
+    assert!((after.fit[0] - Vec3::new(-5.0, 5.0, 5.0)).len() < 1e-4, "{:?}", after.fit[0]);
+    assert!((after.fit[1] - Vec3::new(5.0, 5.0, 5.0)).len() < 1e-4, "{:?}", after.fit[1]);
 }
 
 /// `z` lifts drawn picks along the sketch normal, drawn-only: a drawn point and a whole drawn
@@ -3030,6 +3081,69 @@ fn blend_curve3d_needs_a_3d_sketch_and_two_curve_ends_and_changes_nothing_when_r
     }
     // The free ends of the two lines can be joined: it closes the path.
     run(&mut s, BLEND, json!({"a": format!("{b}.end"), "b": format!("{a}.start")}));
+}
+
+/// The issue's planar/3D perpendicular pair retains free translation and rotation.
+#[test]
+fn move_copy_3d_perpendicular_uses_free_directions() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let plane = run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0]]}))["curves"][0].as_str().unwrap().to_string();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[20,0,5],[20,10,5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.perpendicular", json!({"a":plane,"b":line}));
+    let before = stored_wire(&s, sketch, &line);
+    // A turn asks for an X component the perpendicular relation forbids. The
+    // translation in Y and Z remains available; the targets must not become pins.
+    run(&mut s, "sketch.move", json!({"entities":[line],"translate":[3,4],"angle":30,"z":2}));
+    let after = stored_wire(&s, sketch, &line);
+    let direction = after.fit[1] - after.fit[0];
+    assert!(direction.len() > 1.0);
+    assert!(direction.dot(Vec3::new(1.0, 0.0, 0.0)).abs() / direction.len() < 1e-6);
+    assert!(after.fit.iter().zip(&before.fit).any(|(a, b)| (a.y - b.y).abs() > 1e-6));
+    assert!(after.fit.iter().zip(&before.fit).all(|(a, b)| (a.z - b.z - 2.0).abs() < 1e-6));
+    // The line moves as one piece: it keeps its 10 mm.
+    assert!((direction.len() - 10.0).abs() < 1e-6, "length {}", direction.len());
+}
+
+#[test]
+fn move_copy_3d_fully_fixed_line_stays_fixed() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[20,0,5],[20,10,5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entity":format!("{line}.start")}));
+    run(&mut s, "sketch.constraint.fix", json!({"entity":format!("{line}.end")}));
+    let before = s.doc.to_json();
+    let error = s.execute("sketch.move", &json!({"entities":[line],"translate":[3,4],"z":2})).unwrap_err();
+    assert!(error.to_string().contains("fixed"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(stored_wire(&s, sketch, &line).fit.len(), 2);
+}
+
+/// A translation cannot leave a fixed start where it is, so it is refused by name rather than
+/// stretching the line to its free end's target.
+#[test]
+fn move_copy_3d_translating_a_line_with_a_fixed_start_is_refused() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[20,0,5],[20,10,5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entity":format!("{line}.start")}));
+    let before = s.doc.to_json();
+    let error = s.execute("sketch.move", &json!({"entities":[line],"translate":[3,4],"z":2})).unwrap_err();
+    assert!(error.to_string().contains("fixed"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(stored_wire(&s, sketch, &line).fit.len(), 2);
+}
+
+/// A turn is the motion a fixed end allows: the line turns about its fixed start and keeps its
+/// length, its free end moving.
+#[test]
+fn move_copy_3d_turning_a_line_with_a_fixed_start_turns_it_about_that_start() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[20,0,5],[20,10,5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entity":format!("{line}.start")}));
+    let before = stored_wire(&s, sketch, &line);
+    run(&mut s, "sketch.move", json!({"entities":[line],"angle":30}));
+    let after = stored_wire(&s, sketch, &line);
+    assert!((after.fit[0] - before.fit[0]).len() < 1e-6, "the fixed start stays: {:?}", after.fit[0]);
+    assert!(((after.fit[1] - after.fit[0]).len() - 10.0).abs() < 1e-6, "the line keeps its length");
+    assert!((after.fit[1] - before.fit[1]).len() > 1e-3, "the free end turns: {:?}", after.fit[1]);
 }
 
 /// #31004: a point of a drawn 3D curve is named with `@` as with `.`, and one out of range gets

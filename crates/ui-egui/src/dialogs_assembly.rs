@@ -347,9 +347,10 @@ pub struct JointForm {
     /// Primary-origin resolution is reused until the authored picks or source revision change.
     alignment_primary_key: Option<u64>,
     alignment_primary_cache: [Option<JointOrigin>; 2],
-    /// Edit Joint, per side, kept with `alignment_primary_cache`: why the joint's own origin
-    /// can't be found, and why the side as the dialog has it now can't (#32614).
+    /// Edit Joint, per side: why the joint's own origin can't be found, and what to pick again
+    /// for it (#32614). Worked out again when the picks, the alignments or the design change.
     lost_sides: [LostSide; 2],
+    lost_sides_key: Option<u64>,
     /// Backend A/B -> primary UI row, captured when this creation dialog opens.
     pub primary_order: [usize; 2],
     /// As-built: each component picked whole (its Browser row, or the component selected when
@@ -362,7 +363,16 @@ pub struct JointForm {
 #[derive(Clone, Debug, Default)]
 struct LostSide {
     saved: Option<String>,
-    now: Option<String>,
+    now: Option<(LostPick, String)>,
+}
+
+/// What of a lost side is to be picked again.
+#[derive(Clone, Copy, Debug)]
+enum LostPick {
+    /// The side's own reference, the Component row.
+    Component,
+    /// The side's alignment, in this of the two Alignment rows.
+    Alignment(usize),
 }
 
 #[derive(Clone, Debug, Default)]
@@ -411,6 +421,7 @@ impl JointForm {
             alignment_primary_key: None,
             alignment_primary_cache: [None, None],
             lost_sides: Default::default(),
+            lost_sides_key: None,
             primary_order: [0, 1],
             whole_components: Vec::new(),
         }
@@ -2168,8 +2179,10 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     let _ = app.run("occurrence.ground", json!({ "occurrence":held.occurrence,"grounded":false }));
                 }
             }
+            refresh_lost_sides(&app.session, f, inputs);
             for (i, line) in joint_error_lines(app, f).iter().enumerate() {
-                host.show([Field::error_status(&format!("joint_error_{i}"), line)]);
+                let target = format!("dialog:joint_error_{i}");
+                host.show([Field::error_status(&format!("joint_error_{i}"), line).target(&target)]);
             }
             let mut selected = f.kind;
             host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS)]);
@@ -3264,22 +3277,69 @@ fn resolve_primary_alignment_origin(s: &Session, f: &JointForm, inputs: &[SelInp
     s.joint_origin_for_alignment(&snap.param).ok()
 }
 
-/// Which sides of the joint being edited can't be found, with `f.alignment_primary_cache` just
-/// resolved. A side that was lost stays so until a pick in its place is found.
-fn lost_sides(s: &Session, f: &JointForm) -> [LostSide; 2] {
+/// A joint origin's alignment, for the origins that can have one.
+fn origin_alignment(o: &mut JointOrigin) -> Option<&mut Option<XRef>> {
+    match &mut o.snap {
+        Snap::FaceCenter { x, .. } | Snap::CircleCenter { x, .. } | Snap::Plane { x, .. } | Snap::Axis { x, .. } | Snap::SketchPoint { x, .. } => {
+            Some(x)
+        }
+        _ => None,
+    }
+}
+
+/// Which sides of the joint being edited can't be found, as the joint has them and as OK would
+/// leave them. A side that was lost stays so until what is picked in its place is found: the
+/// side's own reference first, then the alignment it keeps.
+fn lost_sides(s: &Session, f: &JointForm, inputs: &[SelInput]) -> [LostSide; 2] {
     let Some(j) = f.editing.and_then(|id| s.doc.assembly.joints.iter().find(|j| j.id == id)) else { return Default::default() };
     let st = s.model.state();
     let why = |o: &JointOrigin| solidcraft_engine::doc::joints::resolve_origin(&s.doc, &st, o).err().map(|e| e.to_string());
-    let side = |saved: &JointOrigin, now: &Option<JointOrigin>| {
-        let Some(lost) = why(saved) else { return LostSide::default() };
-        let now = match now {
-            Some(o) if o != saved => why(o),
-            _ => Some(lost.clone()),
+    std::array::from_fn(|side| {
+        let mut saved = if side == 0 { j.a.clone() } else { j.b.clone() };
+        let Some(lost) = why(&saved) else { return LostSide::default() };
+        let Some(mut origin) = alignment_primary_origin(s, f, inputs, side) else {
+            return LostSide { saved: Some(lost.clone()), now: Some((LostPick::Component, lost)) };
         };
+        // The alignment the joint follows, and whether OK keeps it: it was neither cleared nor
+        // picked again.
+        let alignment = origin_alignment(&mut saved).and_then(Option::take).filter(|x| matches!(x, XRef::Planar { .. } | XRef::Reference { .. }));
+        let row = f.alignment_order.iter().position(|at| *at == side).unwrap_or(side);
+        let kept = f.alignment[side].is_some() && sel_items(inputs, f.alignment_base() + row).is_empty();
+        if alignment.is_some()
+            && let Some(x) = origin_alignment(&mut origin)
+        {
+            *x = None;
+        }
+        let mut now = why(&origin).map(|reason| (LostPick::Component, reason));
+        if now.is_none()
+            && kept
+            && alignment.is_some()
+            && let Some(x) = origin_alignment(&mut origin)
+        {
+            *x = alignment;
+            now = why(&origin).map(|reason| (LostPick::Alignment(row), reason));
+        }
         LostSide { saved: Some(lost), now }
-    };
-    let [a, b] = &f.alignment_primary_cache;
-    [side(&j.a, a), side(&j.b, b)]
+    })
+}
+
+/// Bring `f.lost_sides` up to date for a joint in error. Apart from the preview, which waits while
+/// an offset is half typed.
+fn refresh_lost_sides(s: &Session, f: &mut JointForm, inputs: &[SelInput]) {
+    use std::hash::{Hash, Hasher};
+    if !f.editing.is_some_and(|id| s.joint_issues().errors.contains_key(&id)) {
+        return;
+    }
+    let mut key = std::collections::hash_map::DefaultHasher::new();
+    (alignment_primary_key(s, f, inputs), f.alignment_order, f.alignment.each_ref().map(Option::is_some)).hash(&mut key);
+    for input in inputs.iter().skip(f.alignment_base()) {
+        input.items.is_empty().hash(&mut key);
+    }
+    let key = Some(key.finish());
+    if f.lost_sides_key != key {
+        f.lost_sides = lost_sides(s, f, inputs);
+        f.lost_sides_key = key;
+    }
 }
 
 /// What Edit Joint says of a joint the last solve left out (#32614): each side still to be picked
@@ -3296,10 +3356,22 @@ fn joint_error_lines(app: &SolveApp, f: &JointForm) -> Vec<String> {
         .into_iter()
         .zip(&f.lost_sides)
         .filter_map(|(side, lost)| {
-            let reason = crate::i18n::tr_diagnostic(lost.now.as_ref()?);
-            Some(tr!("joint.pick_side_again", joint = &crate::i18n::tr_name(&j.name), side = solidcraft_ui_text::tr_label(side), reason = &reason))
+            let (pick, reason) = lost.now.as_ref()?;
+            let pick = match pick {
+                LostPick::Component => solidcraft_ui_text::tr_label(side),
+                LostPick::Alignment(0) => solidcraft_ui_text::tr_by_id("dialog.alignment_1_optional"),
+                LostPick::Alignment(_) => solidcraft_ui_text::tr_by_id("dialog.alignment_2_optional"),
+            };
+            let reason = crate::i18n::tr_diagnostic(reason);
+            Some(tr!("joint.pick_side_again", joint = &crate::i18n::tr_name(&j.name), side = pick, reason = &reason))
         })
         .collect()
+}
+
+/// Whether Edit Joint already says, beside its picks, what to pick again for the refusal `error`.
+pub(crate) fn names_lost_pick(d: &Dialog, error: &str) -> bool {
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
+    f.editing.is_some() && f.lost_sides.iter().filter_map(|side| side.now.as_ref()).any(|(_, reason)| error.contains(reason.as_str()))
 }
 
 fn alignment_occurrences(s: &Session, f: &JointForm, inputs: &[SelInput]) -> Option<[u64; 2]> {
@@ -3317,7 +3389,6 @@ pub(crate) fn resolve_alignment_order(s: &Session, d: &mut Dialog, interaction: 
     let key = alignment_primary_key(s, f, &d.inputs);
     if f.alignment_primary_key != Some(key) {
         f.alignment_primary_cache = std::array::from_fn(|side| resolve_primary_alignment_origin(s, f, &d.inputs, side));
-        f.lost_sides = lost_sides(s, f);
         f.alignment_primary_key = Some(key);
     }
     let supported = (0..2).all(|side| {
@@ -3416,10 +3487,13 @@ pub(crate) fn update_alignment_order(app: &mut SolveApp) {
 }
 
 pub(crate) fn alignment_input_available(d: &Dialog, index: usize) -> bool {
-    if alignment_side(&d.kind, index).is_none() {
+    let Some(side) = alignment_side(&d.kind, index) else { return true };
+    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
+    // One the joint already has can be picked again whatever the other row holds: when it is
+    // lost, Edit Joint asks for that (#32614).
+    if f.alignment[side].is_some() && f.alignment_origin_problem.is_none() {
         return true;
     }
-    let Kind::Assembly(Asm::Joint(f)) = &d.kind else { return false };
     if !f.alignment_order_ready {
         return false;
     }
