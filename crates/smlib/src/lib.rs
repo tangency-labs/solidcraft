@@ -431,6 +431,14 @@ impl Brep {
         r
     }
 
+    /// Runs `f` with this body, as it is now, told checked: SMLib's whole check of it passed
+    /// (the caller's own check of the same body). The first blend `f` makes of it, unchanged,
+    /// takes it as checked rather than checking it again; any other blend checks its input.
+    /// Tell only a pass.
+    pub fn with_input_checked<R>(&self, f: impl FnOnce() -> R) -> R {
+        core::blend::input_checked_within(self.core(), f)
+    }
+
     /// This body moved by the affine `matrix` (column-major: columns 0–2 the images of x, y and
     /// z, column 3 the translation), as SMLib's `SmBrep::Transform` takes a matrix: reflections
     /// mirror it, a non-uniform scale or a shear turns its geometry into NURBS, tolerances scale
