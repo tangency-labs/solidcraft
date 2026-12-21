@@ -33002,7 +33002,7 @@ pub(crate) fn legacy_flange_plane(st: &ModelState, plane: &PlaneRef) -> Result<(
 fn face_plane(st: &ModelState, picked: &Plane, at: Vec3, name: Option<&str>) -> Result<(Plane, Option<String>)> {
     let n = picked.normal();
     if let Some(name) = name {
-        let Some(hit) = crate::naming::locate_face(st, name, at) else {
+        let Some(hit) = crate::naming::locate_face(st, name, at).or_else(|| crate::name_lookup::locate_mesh_facet(st, name, at)) else {
             // A name worked out from geometry when the design was saved (an Align that kept no
             // history guessed the names of the faces it moved, #20308) finds nothing once the same
             // face has its exact name (#22919). When the saved point still lies on a flat face
@@ -33032,8 +33032,8 @@ fn face_plane(st: &ModelState, picked: &Plane, at: Vec3, name: Option<&str>) -> 
         let tol = (b.body.size() * 1e-3).max(1e-3);
         let face = if b.body.is_mesh() {
             let facet = b.body.faces(tol)?.into_iter().find(|f| f.index == hit.face).ok_or_else(|| DocError::reselect(name))?;
-            Plane::from_normal(facet.centroid, facet.plane_normal.ok_or_else(|| DocError::reselect(name))?)
-                .ok_or_else(|| DocError::reselect(name))?
+            let origin = b.body.mesh_facet_point(hit.face, tol)?.ok_or_else(|| DocError::reselect(name))?;
+            Plane::from_normal(origin, facet.plane_normal.ok_or_else(|| DocError::reselect(name))?).ok_or_else(|| DocError::reselect(name))?
         } else {
             b.body.planar_face(hit.face).ok_or_else(|| DocError::reselect(name))?
         };
@@ -33058,8 +33058,10 @@ fn face_plane(st: &ModelState, picked: &Plane, at: Vec3, name: Option<&str>) -> 
                     continue;
                 }
                 let d = b.body.mesh_facet_distance(f.index, at, tol)?;
-                if best.is_none_or(|x| d < x.0) {
-                    best = Some((d, f.centroid.dot(n), bi, f.index));
+                if best.is_none_or(|x| d < x.0)
+                    && let Some(origin) = b.body.mesh_facet_point(f.index, tol)?
+                {
+                    best = Some((d, origin.dot(n), bi, f.index));
                 }
             }
             continue;
@@ -39432,12 +39434,7 @@ mod named_face_lookup_tests {
     #[test]
     fn sketch_attach_mesh_body_planar_face_named_and_unnamed() {
         let mesh = kernel::mesh_body(
-            &[
-                Vec3::new(0.0, 0.0, 10.0),
-                Vec3::new(10.0, 0.0, 10.0),
-                Vec3::new(10.0, 10.0, 10.0),
-                Vec3::new(0.0, 10.0, 10.0),
-            ],
+            &[Vec3::new(0.0, 0.0, 10.0), Vec3::new(10.0, 0.0, 10.0), Vec3::new(10.0, 10.0, 10.0), Vec3::new(0.0, 10.0, 10.0)],
             &[[0, 1, 2], [0, 2, 3]],
         )
         .unwrap();
@@ -39449,8 +39446,7 @@ mod named_face_lookup_tests {
         let picked = Plane::from_normal(at, Vec3::Z).unwrap();
         for mesh_first in [false, true] {
             let brep = ModelBody::new("Other".into(), other.clone(), 2);
-            let mut st = ModelState::default();
-            st.bodies = if mesh_first { vec![facet.clone(), brep] } else { vec![brep, facet.clone()] };
+            let st = ModelState { bodies: if mesh_first { vec![facet.clone(), brep] } else { vec![brep, facet.clone()] }, ..ModelState::default() };
             for name in [Some(name.as_str()), None] {
                 let (reopened, note) = face_plane(&st, &picked, at, name).unwrap();
                 assert_eq!(reopened, picked, "mesh first: {mesh_first}, name: {name:?}");

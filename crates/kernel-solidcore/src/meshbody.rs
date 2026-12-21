@@ -460,6 +460,21 @@ mod point_inside_tests {
 }
 
 impl Body {
+    /// An authored vertex on a mesh facet group, avoiding a rounded area centroid
+    /// when choosing the group's attachment plane origin.
+    pub fn mesh_facet_point(&self, face: usize, tol: f64) -> Result<Option<Vec3>> {
+        if !self.is_mesh() {
+            return Err(KernelError::Invalid("facet point requires a mesh body".into()));
+        }
+        let mesh = self.mesh(&crate::MeshTolerance::chord(tol))?;
+        Ok(mesh
+            .triangles
+            .iter()
+            .zip(&mesh.tri_face)
+            .filter(|(_, group)| **group as usize == face)
+            .find_map(|(triangle, _)| mesh.tri(triangle).map(|[a, _, _]| a)))
+    }
+
     /// Distance to a flat facet group of a mesh body, whose triangles are its model geometry.
     /// B-rep callers must use the exact face queries instead.
     pub fn mesh_facet_distance(&self, face: usize, at: Vec3, tol: f64) -> Result<f64> {
