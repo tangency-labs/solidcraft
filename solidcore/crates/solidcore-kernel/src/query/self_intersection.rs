@@ -27,12 +27,13 @@ use crate::math::Point3;
 use crate::nurbs::knots::Side;
 use crate::query::api_queries::{face_bounding_box, face_classify_uv};
 use crate::query::edge as query_edge;
-use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::face;
-use crate::topology::face::p3::{face_intersect, FaceIntersectOptions};
+use crate::topology::face::p3::{
+    face_intersect_breps_cached, FaceBreps, FaceIntersectCaches, FaceIntersectOptions,
+};
 use crate::topology::{Brep, EdgeId, FaceId};
 use crate::Result;
 
@@ -188,7 +189,11 @@ pub fn find_non_adjacent_crossing(
         };
         edges.sort_unstable();
         edges.dedup();
-        entries.push(FaceEntry { face: f, bbox, edges });
+        entries.push(FaceEntry {
+            face: f,
+            bbox,
+            edges,
+        });
     }
     if entries.len() < 2 {
         return Ok(None);
@@ -196,13 +201,14 @@ pub fn find_non_adjacent_crossing(
 
     let candidates = collect_candidate_pairs(k, &entries, options)?;
     let body_tol = brep_zone_tol_3d(k, brep, SmallTopoType::NormalSize);
+    let mut fi_caches = FaceIntersectCaches::new();
 
     for (idx_a, idx_b) in candidates {
         k.check_cancelled(OP)?;
         let (Some(ea), Some(eb)) = (entries.get(idx_a), entries.get(idx_b)) else {
             continue;
         };
-        match pair_transverse_crossing(k, brep, ea, eb, body_tol) {
+        match pair_transverse_crossing(k, brep, &mut fi_caches, ea, eb, body_tol) {
             Ok(Some(at)) => {
                 return Ok(Some(FaceSelfIntersection {
                     face_a: ea.face,
@@ -282,8 +288,14 @@ fn collect_candidate_pairs(
     }
 
     let by_faces = |&(a1, b1): &(usize, usize), &(a2, b2): &(usize, usize)| {
-        let k1 = entries.get(a1).zip(entries.get(b1)).map(|(x, y)| (x.face, y.face));
-        let k2 = entries.get(a2).zip(entries.get(b2)).map(|(x, y)| (x.face, y.face));
+        let k1 = entries
+            .get(a1)
+            .zip(entries.get(b1))
+            .map(|(x, y)| (x.face, y.face));
+        let k2 = entries
+            .get(a2)
+            .zip(entries.get(b2))
+            .map(|(x, y)| (x.face, y.face));
         k1.cmp(&k2)
     };
     focused.sort_by(by_faces);
@@ -299,10 +311,10 @@ fn collect_candidate_pairs(
         return Ok(focused);
     }
 
-    // Reserve at least a quarter of the budget for non-focused pairs when both buckets are
-    // populated, so a body whose cut plane hits an adjacent fold still reports an interior
-    // non-adjacent crossing elsewhere on the operand.
-    let reserve_other = (budget / 4).min(other.len());
+    // Reserve half of the budget for non-focused pairs when both buckets are populated, so a
+    // body whose cut plane hits an edge-adjacent fold still reports an interior non-adjacent
+    // crossing elsewhere on the operand.
+    let reserve_other = (budget / 2).min(other.len());
     let take_focused = budget.saturating_sub(reserve_other).min(focused.len());
     let take_other = budget.saturating_sub(take_focused).min(other.len());
     let mut out = Vec::new();
@@ -315,11 +327,13 @@ fn collect_candidate_pairs(
 fn pair_transverse_crossing(
     k: &Kernel,
     brep: &mut Brep,
+    fi_caches: &mut FaceIntersectCaches,
     ea: &FaceEntry,
     eb: &FaceEntry,
     body_tol: f64,
 ) -> Result<Option<Point3>> {
-    let (Some(s1_ref), Some(s2_ref)) = (face::surface(brep, ea.face)?, face::surface(brep, eb.face)?)
+    let (Some(s1_ref), Some(s2_ref)) =
+        (face::surface(brep, ea.face)?, face::surface(brep, eb.face)?)
     else {
         return Ok(None);
     };
@@ -335,78 +349,21 @@ fn pair_transverse_crossing(
     let tol2 = face::tolerance(brep, eb.face)?.max(body_tol);
     let approx_tol = tol1.max(tol2).max(1e-7);
 
-    let ssi = match s1.global_surface_intersect(
-        k,
-        &dom1,
-        &s2,
-        &dom2,
-        [true, true],
-        Some(approx_tol),
-        None,
-    ) {
-        Ok(r) => r,
-        Err(e) if e.is_cancelled() => return Err(e),
-        Err(_) => return Ok(None),
-    };
-
-    let mut had_transverse_curve = false;
-    for (idx, curve) in ssi.curves_3d.iter().enumerate() {
-        let kind = ssi
-            .curve_types
-            .get(idx)
-            .copied()
-            .unwrap_or(TsectCurveType::Unknown);
-        if matches!(
-            kind,
-            TsectCurveType::Coincident
-                | TsectCurveType::Tangent
-                | TsectCurveType::Touching
-                | TsectCurveType::RegionBoundary
-        ) {
-            continue;
-        }
-        had_transverse_curve = true;
-        let uv1_curve = ssi.surface1_uv_curves.get(idx).and_then(Option::as_ref);
-        let uv2_curve = ssi.surface2_uv_curves.get(idx).and_then(Option::as_ref);
-        if let Some(at) = verify_curve_crossing(
-            k,
-            brep,
-            ea,
-            eb,
-            &s1,
-            &dom1,
-            &s2,
-            &dom2,
-            curve,
-            uv1_curve,
-            uv2_curve,
-            approx_tol,
-            &SAMPLE_FRACTIONS,
-        )? {
-            return Ok(Some(at));
-        }
-    }
-
-    if !had_transverse_curve {
-        return Ok(None);
-    }
-
-    // Fallback only for pairs whose untrimmed surfaces yielded a non-coincident curve whose
-    // coarse samples missed a narrow interior overlap: trim the intersection to both faces.
     let opts = FaceIntersectOptions {
         want_this_uv_curves: true,
         want_other_uv_curves: true,
-        coincidence: Some(false),
+        coincidence: None,
         ..FaceIntersectOptions::default()
     };
-    let fi = match face_intersect(
+    let fi = match face_intersect_breps_cached(
         k,
-        brep,
+        FaceBreps::One(brep),
         ea.face,
         eb.face,
         approx_tol,
         DEFAULT_CRV_ANG_TOL_DEG,
         &opts,
+        [Some(fi_caches), None],
     ) {
         Ok(r) => r,
         Err(e) if e.is_cancelled() => return Err(e),
@@ -436,7 +393,7 @@ fn pair_transverse_crossing(
             uv1_curve,
             uv2_curve,
             approx_tol,
-            &[0.5, 0.25, 0.75],
+            &SAMPLE_FRACTIONS,
         )? {
             return Ok(Some(at));
         }
@@ -490,16 +447,22 @@ fn verify_curve_crossing(
         let (Ok(p1), Ok(p2)) = (s1.evaluate_point(k, uv1), s2.evaluate_point(k, uv2)) else {
             continue;
         };
-        if !is_finite_point(p1) || !is_finite_point(p2) || p1.distance(p2) > approx_tol {
+        if !is_finite_point(p1) || !is_finite_point(p2) || p1.distance(p2) > 2.0 * approx_tol {
             continue;
         }
         if !normals_cross_transversely(k, s1, uv1, s2, uv2)? {
             continue;
         }
-        if !matches!(face_classify_uv(k, brep, ea.face, uv1), Ok(PointClassType::Face)) {
+        if !matches!(
+            face_classify_uv(k, brep, ea.face, uv1),
+            Ok(PointClassType::Face)
+        ) {
             continue;
         }
-        if !matches!(face_classify_uv(k, brep, eb.face, uv2), Ok(PointClassType::Face)) {
+        if !matches!(
+            face_classify_uv(k, brep, eb.face, uv2),
+            Ok(PointClassType::Face)
+        ) {
             continue;
         }
         let mid = Point3::new(
@@ -537,7 +500,7 @@ fn surface_uv_at(
                     let uv = Point2::new(q.x, q.y);
                     if domain.contains_point(uv, 0.0) {
                         if let Ok(sp) = surface.evaluate_point(k, uv) {
-                            if is_finite_point(sp) && sp.distance(p) <= 2.0 * approx_tol {
+                            if is_finite_point(sp) && sp.distance(p) <= 0.5 * approx_tol {
                                 return Ok(Some(uv));
                             }
                         }
@@ -689,16 +652,8 @@ fn axis_max(bb: &Extent3d, axis: usize) -> f64 {
 fn overlap_box(a: &Extent3d, b: &Extent3d) -> Option<Extent3d> {
     let (amin, amax) = (a.min(), a.max());
     let (bmin, bmax) = (b.min(), b.max());
-    let lo = Point3::new(
-        amin.x.max(bmin.x),
-        amin.y.max(bmin.y),
-        amin.z.max(bmin.z),
-    );
-    let hi = Point3::new(
-        amax.x.min(bmax.x),
-        amax.y.min(bmax.y),
-        amax.z.min(bmax.z),
-    );
+    let lo = Point3::new(amin.x.max(bmin.x), amin.y.max(bmin.y), amin.z.max(bmin.z));
+    let hi = Point3::new(amax.x.min(bmax.x), amax.y.min(bmax.y), amax.z.min(bmax.z));
     if lo.x <= hi.x && lo.y <= hi.y && lo.z <= hi.z {
         Some(Extent3d::from_points(lo, hi))
     } else {
@@ -767,21 +722,36 @@ mod tests {
                 marks: &mut marks,
                 this_face: &keys,
             };
-            let f1 =
-                create_face_from_surface(&mut k, &mut brep, Some(Surface::from(p1)), &domain, &mut fenv)
-                    .unwrap();
-            let f2 =
-                create_face_from_surface(&mut k, &mut brep, Some(Surface::from(p2)), &domain, &mut fenv)
-                    .unwrap();
+            let f1 = create_face_from_surface(
+                &mut k,
+                &mut brep,
+                Some(Surface::from(p1)),
+                &domain,
+                &mut fenv,
+            )
+            .unwrap();
+            let f2 = create_face_from_surface(
+                &mut k,
+                &mut brep,
+                Some(Surface::from(p2)),
+                &domain,
+                &mut fenv,
+            )
+            .unwrap();
             (f1, f2)
         };
         brep.refresh_cached_topology();
 
-        let hit = find_non_adjacent_crossing(&k, &mut brep, &SelfIntersectionProbeOptions::default())
-            .unwrap()
-            .expect("crossing faces must be detected");
+        let hit =
+            find_non_adjacent_crossing(&k, &mut brep, &SelfIntersectionProbeOptions::default())
+                .unwrap()
+                .expect("crossing faces must be detected");
         assert_eq!((hit.face_a, hit.face_b), (f1.min(f2), f1.max(f2)));
-        assert!(hit.at.y.abs() <= 1e-5 && hit.at.z.abs() <= 1e-5, "{:?}", hit.at);
+        assert!(
+            hit.at.y.abs() <= 1e-5 && hit.at.z.abs() <= 1e-5,
+            "{:?}",
+            hit.at
+        );
         assert!(hit.at.x.abs() < 5.0, "{:?}", hit.at);
 
         // Zero budget skips all pair tests.
@@ -789,13 +759,19 @@ mod tests {
             max_pair_tests: 0,
             ..SelfIntersectionProbeOptions::default()
         };
-        assert_eq!(find_non_adjacent_crossing(&k, &mut brep, &zero).unwrap(), None);
+        assert_eq!(
+            find_non_adjacent_crossing(&k, &mut brep, &zero).unwrap(),
+            None
+        );
 
         // Slot cap excluding f2 skips the pair.
         let capped = SelfIntersectionProbeOptions {
             max_face_slot: Some(f1.max(f2).index()),
             ..SelfIntersectionProbeOptions::default()
         };
-        assert_eq!(find_non_adjacent_crossing(&k, &mut brep, &capped).unwrap(), None);
+        assert_eq!(
+            find_non_adjacent_crossing(&k, &mut brep, &capped).unwrap(),
+            None
+        );
     }
 }

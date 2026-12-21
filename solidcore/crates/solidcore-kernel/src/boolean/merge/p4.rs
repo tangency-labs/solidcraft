@@ -3762,12 +3762,7 @@ fn vertex_on_side(
             body_tol
         };
         let located = ignored(p1::classify_point_editing_disabled(
-            against_k,
-            &query,
-            against,
-            vd.point,
-            tol,
-            true,
+            against_k, &query, against, vd.point, tol, true,
         ))?;
         if let Some(c) = located {
             if c.point_class() == PointClassType::Region {
@@ -3806,8 +3801,12 @@ fn probe_operands_self_intersection(
     other.set_editing_enabled(false);
 
     let outcome = (|| -> Result<Option<BooleanFailure>> {
-        let focus_primary =
-            face_boxes(kernels.other(), other, Some(other_orig_slots), MAX_FOCUS_BOXES)?;
+        let focus_primary = face_boxes(
+            kernels.other(),
+            other,
+            Some(other_orig_slots),
+            MAX_FOCUS_BOXES,
+        )?;
         let opts_primary = SelfIntersectionProbeOptions {
             max_pair_tests: DEFAULT_MAX_PAIR_TESTS,
             max_face_slot: Some(primary_orig_slots),

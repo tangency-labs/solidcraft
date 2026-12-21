@@ -16043,7 +16043,7 @@ fn issue_32736_bspline_solid() -> Body {
         .read_to_string(&mut text)
         .unwrap();
     let record: solidcore_record::brep::Brep = serde_json::from_str(&text).unwrap();
-    Body::from_record(&record, false).unwrap().0
+    Body::from_record(&record, true).unwrap().0
 }
 
 /// Cutting #32736's self-intersecting B-spline solid with a 100 x 100 x 40 mm box at z = 2
