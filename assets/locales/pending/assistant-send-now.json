@@ -1,5 +1,23 @@
 {
   "en": {
     "ui.agent_tool.assistant_send_now": "Send an Assistant's queued messages now"
+  },
+  "fr": {
+    "ui.agent_tool.assistant_send_now": "Envoyer maintenant les messages en attente d’un Assistant"
+  },
+  "ar": {
+    "ui.agent_tool.assistant_send_now": "إرسال رسائل المساعد المنتظرة الآن"
+  },
+  "he": {
+    "ui.agent_tool.assistant_send_now": "שליחת ההודעות הממתינות של העוזר כעת"
+  },
+  "ja": {
+    "ui.agent_tool.assistant_send_now": "アシスタントのキュー内のメッセージを今すぐ送信"
+  },
+  "vi": {
+    "ui.agent_tool.assistant_send_now": "Gửi ngay các tin nhắn đang chờ của Trợ lý"
+  },
+  "zh": {
+    "ui.agent_tool.assistant_send_now": "立即发送助手的排队消息"
   }
 }

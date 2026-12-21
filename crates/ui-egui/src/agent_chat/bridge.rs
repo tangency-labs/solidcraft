@@ -638,8 +638,8 @@ pub(crate) fn send(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend) ->
 /// Assistant, as its Send now button does. When a turn is running (`Busy`), interrupts/steers it so
 /// the queue goes once it ends (`status: "steering"`). When idle (`Ready`), sends held queued
 /// messages immediately (`status: "started"`). Refuses when the queue is empty, while the person
-/// is editing a queued message, while sign-in is required, when not ready, or for a non-owner tab
-/// when the conversation is shared.
+/// is editing a queued message, while sign-in is required, when not ready, while another message
+/// already waits for the Assistant to start, or for a non-owner tab when the conversation is shared.
 pub(crate) fn send_now(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSendNow) -> Result<Value, String> {
     require_shown(app)?;
     let shared = app.preferences.agent_shared_session;
@@ -660,6 +660,9 @@ pub(crate) fn send_now(app: &mut SolveApp, ctx: &egui::Context, q: AssistantSend
         }
         if !matches!(state, State::Busy | State::Ready) {
             return Err("assistant.send_now: the Assistant is not ready to send queued messages right now".into());
+        }
+        if state == State::Ready && chat.queued.is_some() {
+            return Err("assistant.send_now: another message already waits for the Assistant to start".into());
         }
         Ok(state)
     })
@@ -2283,6 +2286,12 @@ mod tests {
         app.agent_chat.state = Some(State::NeedsAuth);
         let err = send_now(&mut app, &ctx, AssistantSendNow { document: None }).expect_err("auth refused");
         assert!(err.contains("sign in"), "{err}");
+
+        app.agent_chat.state = Some(State::Ready);
+        app.agent_chat.queued = Some(("waiting".into(), false, None, Vec::new()));
+        let err = send_now(&mut app, &ctx, AssistantSendNow { document: None }).expect_err("queued prompt refused");
+        assert!(err.contains("already waits"), "{err}");
+        app.agent_chat.queued = None;
 
         for state in [State::Off, State::Starting, State::Exited, State::Failed] {
             app.agent_chat.state = Some(state);
