@@ -119,7 +119,7 @@ use by_id::ById;
 use centre_circle::CentreCircle;
 use centre_line::CentreLine;
 use centre_mark::{CentreMark, CentreStyle};
-use dimension::Dimension;
+use dimension::{Dimension, DimensionSpacing};
 use image::{ImageFile, SheetImage};
 use length_format::LengthFormat;
 use note::{Anchor, Note};
@@ -233,6 +233,11 @@ pub struct Drawing {
     /// made from it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auto_centres: Option<auto_marks::AutoCentres>,
+    /// How far a new dimension sits from what it measures ([`Drawing::dimension_spacing`]). None: the
+    /// default, the 10 mm every new dimension has always taken. Saved only when set, so a drawing with
+    /// none saves as before, and a template can carry a spacing into every drawing made from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dimension_spacing: Option<DimensionSpacing>,
     /// How its views' letters are given ([`Drawing::give_letter`]). Saved only when it isn't the default.
     #[serde(default, skip_serializing_if = "ViewLetters::is_default")]
     pub view_letters: ViewLetters,
@@ -323,6 +328,7 @@ const RECORD_FIELDS: &[&str] = &[
     "centre_style",
     "pitch_text",
     "auto_centres",
+    "dimension_spacing",
     "view_letters",
     "sheets",
     "views",
@@ -627,6 +633,7 @@ impl Drawing {
             centre_style: None,
             pitch_text: None,
             auto_centres: None,
+            dimension_spacing: None,
             view_letters: ViewLetters::default(),
             sheets: vec![Arc::new(first)],
             views: Vec::new(),
@@ -1156,6 +1163,7 @@ impl Drawing {
             "a revision tag is on one of the drawing's sheets".into()
         })?;
         self.check_views()?;
+        self.check_dimension_spacing()?;
         self.check_dimensions()?;
         self.check_tables()?;
         self.check_balloons()?;
@@ -1460,6 +1468,8 @@ struct DrawingWire<'a> {
     pitch_text: Option<String>,
     auto_centres: Option<auto_marks::AutoCentres>,
     #[serde(default)]
+    dimension_spacing: Option<DimensionSpacing>,
+    #[serde(default)]
     view_letters: ViewLetters,
     sheets: Vec<Arc<Sheet>>,
     #[serde(default)]
@@ -1530,6 +1540,7 @@ impl DrawingWire<'_> {
             centre_style: self.centre_style,
             pitch_text: self.pitch_text,
             auto_centres: self.auto_centres,
+            dimension_spacing: self.dimension_spacing,
             view_letters: self.view_letters,
             sheets: self.sheets,
             views: self.views,

@@ -34,7 +34,8 @@ pub struct ModelFace {
     pub path: Vec<u64>,
 }
 
-/// One end of an edge, as it runs along its curve.
+/// Which point of an edge a corner is, as the edge runs along its curve: one of its ends, or the
+/// middle of it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EdgeEnd {
@@ -45,6 +46,9 @@ pub enum EdgeEnd {
     /// The one end of it that no other edge of its body reaches: a corner of one named edge, as
     /// where a revolved face closes on its axis, a dome's tip (#30320).
     Alone,
+    /// The middle of one named straight edge, halfway between its ends (#32542): a dimension's
+    /// end dropped on an edge's midpoint.
+    Midpoint,
 }
 
 /// A corner's `end_of_first` as saved: `start` or `end`, or `true` or `false` as the first
@@ -153,8 +157,9 @@ impl From<ModelLine> for AngleArm {
     }
 }
 
-/// A point of one body: a corner, the end its named edges share, or with `centre` the centre of
-/// the circle or arc its one named edge is.
+/// A point of one body: a corner, the end its named edges share, with `centre` the centre of the
+/// circle or arc its one named edge is, or with `end_of_first` midpoint the middle of its one named
+/// straight edge.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BodyPoint {
@@ -169,7 +174,7 @@ pub struct BodyPoint {
     /// Of a corner whose named edges share more than one end (the two halves of a hole's rim,
     /// whose vertices have no other edge): which end of the first named edge it is. Without it
     /// such a corner reads ambiguous, as it did before it was saved. Of a corner of one named edge,
-    /// [`EdgeEnd::Alone`]: the end of it no other edge reaches.
+    /// [`EdgeEnd::Alone`]: the end of it no other edge reaches, or [`EdgeEnd::Midpoint`]: its middle.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "end_of_first")]
     pub end_of_first: Option<EdgeEnd>,
     /// As [`ModelEdge::path`].

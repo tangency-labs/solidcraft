@@ -6010,6 +6010,32 @@ fn a_cable_body_follows_its_route_as_the_hinge_turns_and_keeps_its_length() {
     assert!(reopened.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::CableBody { route, .. } if route == id)));
 }
 
+/// A joint drive rebuilds only the cables whose anchors it moves: a cable across the hinge made
+/// first does not rebuild a cable after it that lies on the base alone. A robot's legs carry
+/// dozens of cables; every one rebuilt for each drive took seconds.
+#[test]
+fn a_joint_drive_rebuilds_only_the_cables_it_moves() {
+    let mut s = lid();
+    let across = run(&mut s, "route.create", json!({"name": "Across", "anchors": lid_cable(false), "cut_length": 62.2, "od": 4}));
+    run(&mut s, "route.body", json!({"route": across["route"], "body_name": "Cable"}));
+    let still = json!([{"occurrence": "Base", "point": [-20, -50, -6]}, {"occurrence": "Base", "point": [10, -50, -6]}]);
+    let still = run(&mut s, "route.create", json!({"name": "Still", "anchors": still, "od": 3}));
+    run(&mut s, "route.body", json!({"route": still["route"], "body_name": "Still cable"}));
+    let still_at = |s: &Session| crate::kernel::measure(&s.model.state().body("Still cable").unwrap().body).unwrap().centroid;
+    let (_, shut) = cable_measure(&s);
+    let lying = still_at(&s);
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 90}));
+    assert_eq!(s.model.last_recomputed, 1, "only the cable across the hinge is laid again");
+    let (_, open) = cable_measure(&s);
+    assert!((open - shut).len() > 5.0, "the cable across the hinge moved with the lid: {shut:?} → {open:?}");
+    assert!((still_at(&s) - lying).len() < 1e-9, "the base's own cable stayed where it was");
+    // Back at the pose it was built at, the cable is where it was.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 0}));
+    let (_, again) = cable_measure(&s);
+    assert!((again - shut).len() < 1e-6, "{shut:?} → {again:?}");
+    assert!((still_at(&s) - lying).len() < 1e-9);
+}
+
 #[test]
 fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
     let mut s = lid();
@@ -6399,6 +6425,29 @@ fn a_cable_body_builds_at_a_pose_between_poses_that_build() {
         let made = crate::kernel::measure(&s.model.state().body("Cable").unwrap().body).unwrap().volume;
         assert!((made - volume).abs() < 1e-3 * volume, "{angle}°: volume {made} against {volume}");
     }
+}
+
+/// A design is put back in place only when it is the one the last position of a drive was placed
+/// in and nothing else holds it. A design made right after that one was let go, which an
+/// allocator would put where the one let go was, is not taken for it.
+#[test]
+fn a_design_at_the_address_of_one_let_go_is_not_put_back_in_place() {
+    use solidcraft_doc::Document;
+    use std::sync::Arc;
+    let placed_in = super::PlacedIn::default();
+    let mut last = Arc::new(Document::new("last"));
+    placed_in.placed(&last);
+    assert!(placed_in.again(&mut last), "the design the last position was placed in");
+    assert!(!placed_in.again(&mut last), "asked once for each position placed");
+    placed_in.placed(&last);
+    let mut shared = last.clone();
+    assert!(!placed_in.again(&mut shared), "another holds it too");
+    drop(shared);
+    placed_in.placed(&last);
+    let next = Document::new("next");
+    drop(last);
+    let mut next = Arc::new(next);
+    assert!(!placed_in.again(&mut next), "a design made after the one let go");
 }
 
 /// #30145 review: `model_threads` exports a scratch copy of the design, and a scratch copy drops

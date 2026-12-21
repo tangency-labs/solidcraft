@@ -10,7 +10,8 @@
 //!
 //! A profile is kept, exported and imported as one `solidcraft-profile/1` document. Every
 //! document is checked by [`sanitize`] first: unknown keys are dropped, sizes are capped, and a
-//! preference this version can't read is left out. Applying one sets each preference through
+//! preference this version can't read is left out. A document without shortcuts, favourites or a
+//! toolbar leaves the user's own as they are. Applying one sets each preference through
 //! [`prefs::set`], so it is checked again and has the same effects as a change in Preferences;
 //! one that is refused there (an interface font this computer lacks) keeps its current value.
 //! Saved theme option maps are restored intact, retaining stale entries for fallback notices.
@@ -94,6 +95,7 @@ const PROFILE_KEYS: &[&str] = &[
     "nav_bridge_port",
     "navigation_bar",
     "navigator_fit",
+    "navigator_position",
     "navigator_style",
     "navigator_turn_around",
     "orbit_around",
@@ -343,19 +345,29 @@ pub fn sanitize(v: &Value) -> Result<Value, String> {
         }
     }
     let text = |v: &Value| v.as_str().filter(|s| !s.is_empty() && s.chars().count() <= MAX_ID).map(str::to_string);
-    let shortcuts: Map<String, Value> = o
-        .get("shortcuts")
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .filter(|(id, _)| id.chars().count() <= MAX_ID)
-        .filter_map(|(id, keys)| Some((id.clone(), shortcut_keys(id, keys)?)))
-        .take(MAX_SHORTCUTS)
-        .collect();
-    let favourites: Vec<String> = o.get("favourites").and_then(Value::as_array).into_iter().flatten().filter_map(text).take(MAX_FAVOURITES).collect();
-    let mut toolbar = crate::toolbar_custom::ToolbarCustom::default();
+    // The shortcuts, the S box favourites and the toolbar go in only when the file has them, so
+    // applying a profile that carries a few settings (a shared view navigator, say) leaves the
+    // user's own as they are, as a profile without a navigator body leaves the body.
+    let mut sections = Map::new();
+    if let Some(s) = o.get("shortcuts") {
+        let shortcuts: Map<String, Value> = s
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(id, _)| id.chars().count() <= MAX_ID)
+            .filter_map(|(id, keys)| Some((id.clone(), shortcut_keys(id, keys)?)))
+            .take(MAX_SHORTCUTS)
+            .collect();
+        sections.insert("shortcuts".into(), Value::Object(shortcuts));
+    }
+    if let Some(f) = o.get("favourites") {
+        let favourites: Vec<String> = f.as_array().into_iter().flatten().filter_map(text).take(MAX_FAVOURITES).collect();
+        sections.insert("favourites".into(), json!(favourites));
+    }
     if let Some(t) = o.get("toolbar") {
+        let mut toolbar = crate::toolbar_custom::ToolbarCustom::default();
         toolbar.load(t);
+        sections.insert("toolbar".into(), toolbar.prefs());
     }
     let mut themes = Vec::new();
     for t in o.get("themes").and_then(Value::as_array).into_iter().flatten().take(MAX_THEMES) {
@@ -373,11 +385,11 @@ pub fn sanitize(v: &Value) -> Result<Value, String> {
         "format": FORMAT,
         "name": name,
         "preferences": preferences,
-        "shortcuts": shortcuts,
-        "favourites": favourites,
-        "toolbar": toolbar.prefs(),
         "themes": themes,
     });
+    if let Some(d) = doc.as_object_mut() {
+        d.extend(sections);
+    }
     if let Some(settings) = o.get("view_navigator").map(crate::view_gizmo::checked_profile_settings)
         && let Some(d) = doc.as_object_mut()
     {

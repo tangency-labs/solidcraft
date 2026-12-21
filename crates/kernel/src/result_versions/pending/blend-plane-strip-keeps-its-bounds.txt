@@ -1,1 +1,0 @@
-blend: a plane shrunk to a face thinner than the intersection tolerance keeps its own bounds across it, so SmSurface test #6 no longer refuses the strip (#32125)
