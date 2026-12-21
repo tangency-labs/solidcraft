@@ -1748,7 +1748,7 @@ impl<I: Copy + PartialEq, L: FlagLink> PairProbArray<I, L> {
         // copied to `kept`, which then replaces it, where upstream shifted the rest of the
         // list down at each removal.
         let list = &mut self.base.prob_array;
-        let mut kept = Vec::with_capacity(list.len());
+        let mut kept = Vec::new();
         let mut rtn = false;
         let mut read = 0usize;
 
