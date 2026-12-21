@@ -4781,20 +4781,20 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         let existing = match &source {
             Source::File(file) => {
                 let target = link_target(file);
-                s.doc
-                    .links
-                    .iter()
-                    .find(|(_, link)| {
-                        selected_configuration(link) == configuration
-                            && same_link_target(&link_target(&resolve(s.path.as_deref(), &link.path)), &target)
-                            && link.importer.as_ref().map(|i| (&i.format, linked_options(&i.options)))
-                                == importer.as_ref().map(|i| (&i.id, linked_options(&options)))
-                    })
-                    .map(|(id, _)| *id)
+                s.doc.links.iter().find_map(|(&id, link)| {
+                    if selected_configuration(link) != configuration {
+                        return None;
+                    }
+                    let stored = link_target(&resolve(s.path.as_deref(), &link.path));
+                    (same_link_target(&stored, &target)
+                        && link.importer.as_ref().map(|i| (&i.format, linked_options(&i.options)))
+                            == importer.as_ref().map(|i| (&i.id, linked_options(&options))))
+                    .then_some((id, stored))
+                })
             }
             Source::Session { .. } => None,
         };
-        if let Some(component) = existing {
+        if let Some((component, stored)) = existing {
             let parent = if p.get("parent").is_some() { component_key(s, p, "parent", cmd)? } else { s.active_component };
             // Reuse the definition, not another placement's captured or pending move.
             // Insert Design places from the parent origin whether the link is new or reused.
@@ -4839,14 +4839,20 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
                 joints = (kept.joints > 0 && flexible_occurrences(s, component).contains(&occurrence)).then_some(kept.joints);
                 super::joints::resolve(s);
             }
-            return reply(
+            let result = reply(
                 cmd,
                 InsertDesignResult {
                     inserted: DesignInserted::Reused { occurrence, component, joints, warnings },
                     angle_note: radians_note(p),
                     param_warnings: Vec::new(),
                 },
-            );
+            )?;
+            if importer.is_some() {
+                // Update Links checks the stored spelling, which may differ from
+                // the one the caller selected on a case-insensitive file system.
+                s.plugin_state.linked_files.insert(stored);
+            }
+            return Ok(result);
         }
     }
     if let Some(given) = cad_file {
