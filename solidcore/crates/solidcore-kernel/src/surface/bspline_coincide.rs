@@ -41,6 +41,7 @@ use exact_verify::{
     clamped_corner_intervals, dihedral_corner_mismatch, exact_bezier_identical_exact,
     exact_certify_with_map, exact_structural_full_coincidence, raw_dihedral_fp_mismatch,
     raw_map_has_point_mismatch, ExactAffineMap, ExactCertData, ExactNet, RawBSplineNet, RawPoles,
+    MAX_RAW_WITNESS_KNOTS, MAX_RAW_WITNESS_KNOTS_BOOLEAN,
 };
 
 /// Fallible preallocation for exact and enclosure builders. An invalid or unallocatable
@@ -73,6 +74,44 @@ const MAX_PATCH_DEGREE: usize = 31;
 /// Maximum number of common grid cells evaluated in one candidate check (guards against crafted
 /// high-knot surfaces).
 const MAX_GRID_CELLS: usize = 262_144;
+
+/// Maximum exact work in one check of the boolean's question ([`BooleanQuestion`]), over all its
+/// candidate maps: one unit per Bézier piece decomposed exactly and per grid cell restricted
+/// exactly. A backstop: that question stops at the first cell that is not identical, so only a
+/// pair that keeps matching cell after cell gets near it. One restriction of a high-degree span at
+/// a non-dyadic split can take tens of milliseconds, so the grid cap alone (`MAX_GRID_CELLS`) let
+/// such a pair run for hours. Past this budget the question answers `None` (not certified), and
+/// the boolean falls back to its tolerance checks, as for any other unresolved pair. The other
+/// callers (Midsurface's sheets, surface intersection's partial coincidence) ask no such question
+/// and keep the unlimited proof.
+const MAX_EXACT_WORK: usize = 16_384;
+
+/// The yes/no question `Surface::base_coincidence_check` asks for booleans and split: is every
+/// cell identical? Asked this way the proof stops at the first cell that is not, runs the exact
+/// point witness on nets of up to [`MAX_RAW_WITNESS_KNOTS_BOOLEAN`] knots, spends at most `budget`
+/// units of exact work ([`MAX_EXACT_WORK`]), and stops once `cancelled` returns `true`.
+pub(super) struct BooleanQuestion<'a> {
+    pub(super) cancelled: &'a dyn Fn() -> bool,
+    pub(super) budget: usize,
+}
+
+/// The exact work one coincidence check may still do, and its caller's cancellation: unlimited
+/// and never cancelled unless the caller asks the [`BooleanQuestion`].
+pub(super) struct ExactWork<'a> {
+    left: core::cell::Cell<usize>,
+    cancelled: &'a dyn Fn() -> bool,
+}
+
+impl ExactWork<'_> {
+    /// Takes `units` of exact work; `None` once the budget is spent or the caller has cancelled.
+    pub(super) fn charge(&self, units: usize) -> Option<()> {
+        if (self.cancelled)() {
+            return None;
+        }
+        self.left.set(self.left.get().checked_sub(units)?);
+        Some(())
+    }
+}
 
 /// Maximum Gauss-Newton iterations when proposing a sub-patch affine candidate.
 const MAX_NEWTON_ITERS: usize = 40;
@@ -919,7 +958,7 @@ impl SurfaceNet {
 /// certify identity). Returns `None` if no exact coincidence is proved.
 #[must_use]
 pub fn certify_bspline_coincidence(a: &SurfaceNet, b: &SurfaceNet) -> Option<CertifiedCoincidence> {
-    certify_bspline_coincidence_inner(a, b, true, None)
+    certify_bspline_coincidence_inner(a, b, true, None, None)
 }
 
 /// Variant of [`certify_bspline_coincidence`] that always populates exact `ExactRat` boundary
@@ -930,7 +969,7 @@ pub fn certify_bspline_coincidence_exact(
     a: &SurfaceNet,
     b: &SurfaceNet,
 ) -> Option<CertifiedCoincidence> {
-    certify_bspline_coincidence_inner(a, b, false, None)
+    certify_bspline_coincidence_inner(a, b, false, None, None)
 }
 
 /// A deferred map cannot qualify as full, but it can be an earlier partial
@@ -954,6 +993,7 @@ fn certify_bspline_coincidence_inner(
     b: &SurfaceNet,
     allow_structural_shortcut: bool,
     p8_whole_surface: Option<bool>,
+    question: Option<&BooleanQuestion<'_>>,
 ) -> Option<CertifiedCoincidence> {
     // Stage 0: Instant exact structural match directly on raw B-spline control nets (zero Boehm
     // decomposition; handles clones, dihedral orientations, affine knot remaps, and arbitrary
@@ -1010,14 +1050,33 @@ fn certify_bspline_coincidence_inner(
     // Lazily constructed exact `ExactNet`s (only built if at least one candidate survives the fast
     // floating-point disprove filter).
     let mut exact_pair: Option<(ExactNet, ExactNet)> = None;
+    let never = || false;
+    let work = ExactWork {
+        left: core::cell::Cell::new(question.map_or(usize::MAX, |q| q.budget)),
+        cancelled: question.map_or(&never, |q| q.cancelled),
+    };
+    // The boolean's question is whether every cell is identical, so the first cell that is not
+    // answers it. The other callers keep the whole proof: surface intersection wants the
+    // partial-coincidence map of every cell, and Midsurface the first candidate map as before.
+    let stop_at_mismatch = question.is_some();
+    let witness_knots = if question.is_some() {
+        MAX_RAW_WITNESS_KNOTS_BOOLEAN
+    } else {
+        MAX_RAW_WITNESS_KNOTS
+    };
     let mut exact = |cand: &ExactAffineMap| -> Option<CertifiedCoincidence> {
         if exact_pair.is_none() {
+            // Decomposing the nets exactly is exact work too: one charge per piece, before it.
+            work.charge(a.pieces.len().checked_add(b.pieces.len())?)?;
             let ex_a = ExactNet::from_surface_net(a)?;
             let ex_b = ExactNet::from_surface_net(b)?;
             exact_pair = Some((ex_a, ex_b));
         }
         let (ex_a, ex_b) = exact_pair.as_ref()?;
-        exact_certify_with_map(a, ex_a, ex_b, cand)
+        // The per-cell floating disprove is sound only where the floating boxes were finite
+        // (the same condition `fp_grid_disproves` needs).
+        let fp = fp_boxes.is_some().then_some((b, pad));
+        exact_certify_with_map(a, ex_a, ex_b, cand, fp, &work, stop_at_mismatch)
     };
     let fp_grid_disproves = |cand: &ExactAffineMap| {
         fp_boxes.is_some()
@@ -1037,7 +1096,7 @@ fn certify_bspline_coincidence_inner(
             if corner_intervals
                 .as_ref()
                 .is_some_and(|(a, b)| dihedral_corner_mismatch(a, b, swap, fu, fv))
-                || raw_dihedral_fp_mismatch(ra, rb, swap, fu, fv)
+                || raw_dihedral_fp_mismatch(ra, rb, swap, fu, fv, witness_knots)
             {
                 // This point excludes full identity, but not partial identity.
                 // Defer before the old per-map floating grid/preprocessing.
@@ -1049,8 +1108,14 @@ fn certify_bspline_coincidence_inner(
             return None;
         }
         if raw_p8_pair.is_some_and(|(ra, rb)| {
-            raw_map_has_point_mismatch(ra, rb, cand, &dom_a_ex, &dom_b_ex) == Some(true)
-        }) {
+            raw_map_has_point_mismatch(ra, rb, cand, &dom_a_ex, &dom_b_ex, witness_knots)
+                == Some(true)
+        }) || (p8_whole_surface.is_some()
+            && fp_boxes.is_some()
+            && cand
+                .to_f64_map()
+                .is_some_and(|m| fp_map_has_point_mismatch(a, b, m, pad)))
+        {
             deferred.push((cand.clone(), false));
             return None;
         }
@@ -1175,31 +1240,85 @@ fn fp_map_definitely_not_identical(
                 return false;
             };
             let vm = 0.5 * (cv0 + cv1);
-            let (Some(pa), Some(pb)) = (
-                find_piece_at(&a.pieces, um, vm),
-                find_piece_at(&b_remapped, um, vm),
-            ) else {
-                return false;
-            };
-            let (Some((ba, ma)), Some((bb, mb))) = (cell_bounds(pa), cell_bounds(pb)) else {
-                return false;
-            };
-            if boxes_disjoint(&ba, &bb, pad) {
-                continue;
-            }
-            // Probe cell midpoint; if distance clearly exceeds a conservative floating tolerance,
-            // this cell cannot be exact `Identical`.
-            let (Some(qa), Some(qb)) = (eval_cell_at_uv(pa, um, vm), eval_cell_at_uv(pb, um, vm))
-            else {
-                return false;
-            };
-            let tol = 1e-6 * ma.max(mb).max(1.0) + pad;
-            if norm3(sub3(qa, qb)) <= tol {
+            if !fp_cell_clearly_apart(&a.pieces, &b_remapped, um, vm, pad) {
                 return false;
             }
         }
     }
     true
+}
+
+/// Whether `map` provably fails exact identity at one point of the overlap: a few probes of
+/// `a` and of `b` through `map`, evaluated on the Bezier pieces in floating point, at least one
+/// farther apart than [`fp_map_definitely_not_identical`]'s conservative tolerance. Exact
+/// identity on the overlap puts every probe pair within rounding of each other, so a pair past
+/// that tolerance excludes whole identity (not partial identity: the caller defers the map as it
+/// does for [`raw_map_has_point_mismatch`]). Unlike that witness it has no knot or degree limit,
+/// so a densely knotted fitted surface (a loft through scanned sections) is excluded here
+/// instead of costing the exact grid. `false` when nothing could be compared.
+fn fp_map_has_point_mismatch(a: &SurfaceNet, b: &SurfaceNet, map: AffineMap, pad: f64) -> bool {
+    let Some(rect_b) = map.pullback_rect(b.domain) else {
+        return false;
+    };
+    let u0 = a.domain[0].max(rect_b[0]);
+    let u1 = a.domain[1].min(rect_b[1]);
+    let v0 = a.domain[2].max(rect_b[2]);
+    let v1 = a.domain[3].min(rect_b[3]);
+    if !(u0 < u1 && v0 < v1) {
+        return false;
+    }
+    let b_remapped: Option<Vec<BezCell>> = b.pieces.iter().map(|p| map.remap_piece_b(p)).collect();
+    let Some(b_remapped) = b_remapped else {
+        return false;
+    };
+    let probes = [(0.5, 0.5), (0.25, 0.75), (0.75, 0.25), (0.375, 0.125)];
+    probes.into_iter().any(|(fu, fv)| {
+        let u = u0 + fu * (u1 - u0);
+        let v = v0 + fv * (v1 - v0);
+        let (Some(pa), Some(pb)) = (
+            find_piece_at(&a.pieces, u, v),
+            find_piece_at(&b_remapped, u, v),
+        ) else {
+            return false;
+        };
+        let (Some((_, ma)), Some((_, mb))) = (cell_bounds(pa), cell_bounds(pb)) else {
+            return false;
+        };
+        let (Some(qa), Some(qb)) = (eval_cell_at_uv(pa, u, v), eval_cell_at_uv(pb, u, v)) else {
+            return false;
+        };
+        let tol = 1e-6 * ma.max(mb).max(1.0) + pad;
+        norm3(sub3(qa, qb)) > tol
+    })
+}
+
+/// Whether the common-grid cell around `(um, vm)` (a point inside it, in `A`'s chart) is
+/// certainly NOT exactly identical: the pieces' boxes are apart, or their midpoints are farther
+/// apart than a conservative floating tolerance. `false` means "cannot tell", never "identical".
+/// `b_remapped` are `B`'s pieces already pulled back into `A`'s chart.
+fn fp_cell_clearly_apart(
+    a: &[BezCell],
+    b_remapped: &[BezCell],
+    um: f64,
+    vm: f64,
+    pad: f64,
+) -> bool {
+    let (Some(pa), Some(pb)) = (find_piece_at(a, um, vm), find_piece_at(b_remapped, um, vm)) else {
+        return false;
+    };
+    let (Some((ba, ma)), Some((bb, mb))) = (cell_bounds(pa), cell_bounds(pb)) else {
+        return false;
+    };
+    if boxes_disjoint(&ba, &bb, pad) {
+        return true;
+    }
+    // Probe the midpoint; if the distance clearly exceeds a conservative floating tolerance,
+    // this cell cannot be exact `Identical`.
+    let (Some(qa), Some(qb)) = (eval_cell_at_uv(pa, um, vm), eval_cell_at_uv(pb, um, vm)) else {
+        return false;
+    };
+    let tol = 1e-6 * ma.max(mb).max(1.0) + pad;
+    norm3(sub3(qa, qb)) > tol
 }
 
 /// Convenience wrapper for `solidcore-kernel`'s `Surface::base_coincidence_check`.
@@ -1213,7 +1332,24 @@ pub fn certify_nurbs_full_coincidence(
     b: &NurbSurface,
     whole_surface: bool,
 ) -> Option<bool> {
-    certify_nurbs_full_coincidence_map(a, b, whole_surface).map(|_| true)
+    full_coincidence_map(a, b, whole_surface, None).map(|_| true)
+}
+
+/// [`certify_nurbs_full_coincidence`] asked as the boolean's question ([`BooleanQuestion`]): it
+/// stops at the first cell that is not identical, within [`MAX_EXACT_WORK`], and answers `None`
+/// (not certified) once `cancelled` returns `true`, which it polls before each unit of exact work.
+#[must_use]
+pub fn certify_nurbs_full_coincidence_cancellable(
+    a: &NurbSurface,
+    b: &NurbSurface,
+    whole_surface: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> Option<bool> {
+    let question = BooleanQuestion {
+        cancelled,
+        budget: MAX_EXACT_WORK,
+    };
+    full_coincidence_map(a, b, whole_surface, Some(&question)).map(|_| true)
 }
 
 /// [`certify_nurbs_full_coincidence`] with its proof's parameter map `phi: A -> B`
@@ -1224,9 +1360,19 @@ pub fn certify_nurbs_full_coincidence_map(
     b: &NurbSurface,
     whole_surface: bool,
 ) -> Option<AffineMap> {
+    full_coincidence_map(a, b, whole_surface, None)
+}
+
+fn full_coincidence_map(
+    a: &NurbSurface,
+    b: &NurbSurface,
+    whole_surface: bool,
+    question: Option<&BooleanQuestion<'_>>,
+) -> Option<AffineMap> {
     let net_a = SurfaceNet::from_nurb(a)?;
     let net_b = SurfaceNet::from_nurb(b)?;
-    let cert = certify_bspline_coincidence_inner(&net_a, &net_b, true, Some(whole_surface))?;
+    let cert =
+        certify_bspline_coincidence_inner(&net_a, &net_b, true, Some(whole_surface), question)?;
     cert.qualifies_as_full_coincidence(whole_surface)
         .then_some(cert.map)
 }
@@ -3729,6 +3875,59 @@ mod tests {
     use crate::math::det;
     use crate::nurbs::math::CPoint;
 
+    /// Two bilinear sheets over the unit square with 300 u-spans (past the raw witness's 256
+    /// knots): A flat at z = 0, B a zigzag whose interior rows stand at z = +-1, so their boxes
+    /// overlap. At the probe (0.5, 0.5) A is at z = 0 and B is at z = +-1 (u = 0.5 is the knot
+    /// of row 150, at +1), 1.0 apart against a tolerance of about 1e-6: the float probe excludes
+    /// whole identity, and full coincidence is refused. A against itself has every probe pair at
+    /// distance 0, so the probe excludes nothing and the exact path still certifies it.
+    #[test]
+    fn densely_knotted_sheets_apart_at_a_probe_are_not_whole_identity() {
+        let n = 300;
+        let mut uk = vec![0.0];
+        uk.extend((0..=n).map(|i| i as f64 / n as f64));
+        uk.push(1.0);
+        let vk = vec![0.0, 0.0, 1.0, 1.0];
+        let sheet = |z: &dyn Fn(usize) -> f64| {
+            let rows = (0..=n)
+                .map(|i| {
+                    let x = i as f64 / n as f64;
+                    vec![[x, 0.0, z(i)], [x, 1.0, z(i)]]
+                })
+                .collect();
+            make_nurb(1, 1, uk.clone(), vk.clone(), rows)
+        };
+        let flat = sheet(&|_| 0.0);
+        let zigzag = sheet(&|i| {
+            if i == 0 || i == n {
+                0.0
+            } else if i % 2 == 0 {
+                1.0
+            } else {
+                -1.0
+            }
+        });
+        let (a, b) = (
+            SurfaceNet::from_nurb(&flat).unwrap(),
+            SurfaceNet::from_nurb(&zigzag).unwrap(),
+        );
+        let identity = AffineMap {
+            swap_uv: false,
+            au: 1.0,
+            bu: 0.0,
+            av: 1.0,
+            bv: 0.0,
+        };
+        let pad = 1024.0 * f64::EPSILON;
+        assert!(fp_map_has_point_mismatch(&a, &b, identity, pad));
+        assert!(!fp_map_has_point_mismatch(&a, &a, identity, pad));
+        assert_eq!(certify_nurbs_full_coincidence(&flat, &zigzag, true), None);
+        assert_eq!(
+            certify_nurbs_full_coincidence(&flat, &flat, true),
+            Some(true)
+        );
+    }
+
     #[test]
     fn cached_proposal_boxes_preserve_affine_candidate_order() {
         let s = wavy_cubic_nurb();
@@ -3854,6 +4053,136 @@ mod tests {
             })
             .collect();
         NurbSurface::new(net, p, q, u_knots, v_knots).unwrap()
+    }
+
+    /// Two bicubic sheets with 40 x 4 spans that differ by about 1e-9 at every pole (two lofts
+    /// through the same sections, built apart), and their exact check under the identity map.
+    /// 1e-9 is inside the floating probe's tolerance, so no cell is ruled out before its exact
+    /// restriction, and none is identical. Asked only whether every cell is identical
+    /// (`base_coincidence_check`), the check stops at the first cell: one unit of exact work,
+    /// where the partial-coincidence map restricts all 160. Against itself every cell is
+    /// restricted and identical, and a cancelled caller gets `None` before any. A denser pair is
+    /// rejected earlier still, by the exact point witness the boolean's question runs past the
+    /// original knot bound.
+    #[test]
+    fn near_identical_many_span_sheets_stop_at_the_first_unequal_cell() {
+        let clamped = |spans: usize| {
+            let mut k = vec![0.0; 4];
+            k.extend((1..spans).map(|i| i as f64 / spans as f64));
+            k.extend([1.0; 4]);
+            k
+        };
+        let sheet_of = |spans: usize, eps: f64| {
+            let rows = (0..spans + 3)
+                .map(|i| {
+                    (0..7_u8)
+                        .map(|j| {
+                            let (x, y) = (i as f64, f64::from(j));
+                            let z = 0.3 * x - 0.004 * x * x + 0.1 * y * y;
+                            [x, y, z + eps * (1.0 + x + y) / 3.0]
+                        })
+                        .collect()
+                })
+                .collect();
+            make_nurb(3, 3, clamped(spans), clamped(4), rows)
+        };
+        let (a, b) = (sheet_of(40, 0.0), sheet_of(40, 1e-9));
+        let (na, nb) = (
+            SurfaceNet::from_nurb(&a).unwrap(),
+            SurfaceNet::from_nurb(&b).unwrap(),
+        );
+        let (ea, eb) = (
+            ExactNet::from_surface_net(&na).unwrap(),
+            ExactNet::from_surface_net(&nb).unwrap(),
+        );
+        let identity = ExactAffineMap::identity(false);
+        let pad = 1024.0 * f64::EPSILON * 50.0;
+        let spent = |b_fp: &SurfaceNet, b_ex: &ExactNet, stop: bool, cancel: bool| {
+            let work = ExactWork {
+                left: core::cell::Cell::new(MAX_EXACT_WORK),
+                cancelled: &|| cancel,
+            };
+            let cert =
+                exact_certify_with_map(&na, &ea, b_ex, &identity, Some((b_fp, pad)), &work, stop);
+            (
+                cert.map(|c| c.all_overlap_identical),
+                MAX_EXACT_WORK - work.left.get(),
+            )
+        };
+        assert_eq!(spent(&nb, &eb, true, false), (None, 1));
+        assert_eq!(spent(&nb, &eb, false, false), (None, 160));
+        assert_eq!(spent(&na, &ea, true, false), (Some(true), 160));
+        assert_eq!(spent(&na, &ea, true, true), (None, 0));
+        assert_eq!(certify_nurbs_full_coincidence(&a, &b, true), None);
+        assert_eq!(certify_nurbs_full_coincidence(&a, &a, true), Some(true));
+
+        // With 400 spans (411 knots, past the old 256-knot bound) the exact point witness still
+        // runs, and it rejects the map before either net is decomposed exactly.
+        let (a, b) = (sheet_of(400, 0.0), sheet_of(400, 1e-9));
+        let (na, nb) = (
+            SurfaceNet::from_nurb(&a).unwrap(),
+            SurfaceNet::from_nurb(&b).unwrap(),
+        );
+        let (ra, rb) = (na.raw_net.as_ref().unwrap(), nb.raw_net.as_ref().unwrap());
+        let dom = |d: [f64; 4]| d.map(|x| ExactRat::from_f64(x).unwrap());
+        let witness = |max_knots| {
+            raw_map_has_point_mismatch(
+                ra,
+                rb,
+                &identity,
+                &dom(na.domain),
+                &dom(nb.domain),
+                max_knots,
+            )
+        };
+        assert_eq!(witness(MAX_RAW_WITNESS_KNOTS_BOOLEAN), Some(true));
+        assert_eq!(witness(MAX_RAW_WITNESS_KNOTS), None);
+        assert_eq!(
+            certify_nurbs_full_coincidence_cancellable(&a, &b, true, &|| false),
+            None
+        );
+    }
+
+    /// Only the boolean's question (`BooleanQuestion`) is limited. A 40 x 4 span sheet against
+    /// itself, with the structural shortcut off so the exact proof runs, needs 320 units of exact
+    /// work (160 pieces decomposed per net) before its 160 cells. Asked as the boolean's question
+    /// with a budget of 100 units it is not certified; asked by any other caller (surface
+    /// intersection, Midsurface) it is certified as before, every cell identical.
+    #[test]
+    fn only_the_boolean_question_has_a_work_limit() {
+        let mut knots = vec![0.0; 4];
+        knots.extend((1..40).map(|i| f64::from(i) / 40.0));
+        knots.extend([1.0; 4]);
+        let rows = (0..43_u8)
+            .map(|i| {
+                (0..7_u8)
+                    .map(|j| {
+                        let (x, y) = (f64::from(i), f64::from(j));
+                        [x, y, 0.3 * x - 0.004 * x * x + 0.1 * y * y]
+                    })
+                    .collect()
+            })
+            .collect();
+        let v_knots = vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0, 1.0, 1.0];
+        let net = SurfaceNet::from_nurb(&make_nurb(3, 3, knots, v_knots, rows)).unwrap();
+        let limited = BooleanQuestion {
+            cancelled: &|| false,
+            budget: 100,
+        };
+        let ample = BooleanQuestion {
+            cancelled: &|| false,
+            budget: MAX_EXACT_WORK,
+        };
+        let ask = |question| {
+            certify_bspline_coincidence_inner(&net, &net, false, Some(true), question)
+                .map(|c| c.all_overlap_identical)
+        };
+        assert_eq!(ask(Some(&limited)), None);
+        assert_eq!(ask(Some(&ample)), Some(true));
+        assert_eq!(ask(None), Some(true));
+        let unlimited =
+            certify_bspline_coincidence_exact(&net, &net).map(|c| c.all_overlap_identical);
+        assert_eq!(unlimited, Some(true));
     }
 
     fn wavy_cubic_nurb() -> NurbSurface {
