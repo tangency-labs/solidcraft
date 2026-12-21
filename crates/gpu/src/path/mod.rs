@@ -136,10 +136,12 @@ pub fn host_on_adapter(adapter: &wgpu::Adapter) -> Result<ImageHost> {
     let info = adapter.get_info();
     let allowed = viewport_path_backends(info.backend, info.device_type, cfg!(target_os = "windows"));
     let path_backends = solidcraft_viewport_gpu::select::path_backends();
-    let dx12_dxc_allowed = cfg!(target_os = "windows")
-        && info.backend == wgpu::Backend::Dx12
-        && info.device_type != wgpu::DeviceType::Cpu
-        && !matches!(solidcraft_viewport_gpu::dx12_compiler(), wgpu::Dx12Compiler::Fxc);
+    let dx12_dxc_allowed = dx12_dxc_path_allowed(
+        info.backend,
+        info.device_type,
+        cfg!(target_os = "windows"),
+        !matches!(solidcraft_viewport_gpu::dx12_compiler(), wgpu::Dx12Compiler::Fxc),
+    );
     if !allowed.intersects(path_backends) && !dx12_dxc_allowed {
         if cfg!(target_os = "windows") {
             return Err(gpu(format!(
@@ -152,39 +154,34 @@ pub fn host_on_adapter(adapter: &wgpu::Adapter) -> Result<ImageHost> {
     if !policy.admits(solidcraft_viewport_gpu::select::tier_of(info.device_type)) {
         return Err(gpu(format!("viewport adapter does not satisfy SOLIDCRAFT_GPU={}", policy.name())));
     }
+    if dx12_dxc_allowed {
+        let (device, queue) = open_device(adapter)?;
+        log::info!("gpu-path viewport GPU: {} (native DX12/DXC compute)", info.name);
+        return ImageHost::with_executor(Arc::new(Executor::new(device, queue)?));
+    }
     if !matches!(info.backend, wgpu::Backend::Vulkan | wgpu::Backend::Metal) {
-        if let Some((picked, _)) = solidcraft_viewport_gpu::select::pick_path(policy, |i| i.vendor == info.vendor && i.device == info.device) {
-            let (device, queue) = open_device(&picked)?;
-            log::info!("gpu-path viewport GPU: {} ({:?} window -> Vulkan compute)", info.name, info.device_type);
-            return ImageHost::with_executor(Arc::new(Executor::new(device, queue)?));
-        }
-        if dx12_dxc_allowed {
-            let (device, queue) = open_device(adapter)?;
-            log::info!("gpu-path viewport GPU: {} (native DX12/DXC compute)", info.name);
-            return ImageHost::with_executor(Arc::new(Executor::new(device, queue)?));
-        }
-        return Err(gpu(format!("{VULKAN_ONLY}; the viewport uses {:?}", info.backend)));
+        let (picked, _) = solidcraft_viewport_gpu::select::pick_path(policy, |i| i.vendor == info.vendor && i.device == info.device)
+            .ok_or_else(|| gpu(format!("{VULKAN_ONLY}; the viewport uses {:?}", info.backend)))?;
+        let (device, queue) = open_device(&picked)?;
+        log::info!("gpu-path viewport GPU: {} through Vulkan or Metal", info.name);
+        return ImageHost::with_executor(Arc::new(Executor::new(device, queue)?));
     }
     let (device, queue) = open_device(adapter)?;
     log::info!("gpu-path viewport adapter: {} ({:?})", info.name, info.device_type);
     ImageHost::with_executor(Arc::new(Executor::new(device, queue)?))
 }
 
-// D3D12 hardware adapters can bridge to Vulkan compute or run DXC compute on Windows; software
-// fallback and GL remain restricted to the viewport's own backend so software drivers are not probed.
+// On Windows, hardware D3D12 adapters can run native DXC compute without probing Vulkan;
+// software fallback, FXC-only D3D12, and GL keep the viewport's backend so no other driver loads.
 const VULKAN_ONLY: &str = "the GPU path tracer requires a Vulkan driver (Metal on macOS); select a CPU image method when none is available";
 
+fn dx12_dxc_path_allowed(backend: wgpu::Backend, device_type: wgpu::DeviceType, windows: bool, has_dxc: bool) -> bool {
+    windows && backend == wgpu::Backend::Dx12 && device_type != wgpu::DeviceType::Cpu && has_dxc
+}
+
 /// Backends a viewport's path device may open, before any driver is loaded.
-fn viewport_path_backends(backend: wgpu::Backend, device_type: wgpu::DeviceType, windows: bool) -> wgpu::Backends {
-    if windows {
-        if backend == wgpu::Backend::Dx12 && device_type != wgpu::DeviceType::Cpu {
-            solidcraft_viewport_gpu::select::path_backends() | wgpu::Backends::DX12
-        } else {
-            wgpu::Backends::from(backend)
-        }
-    } else {
-        solidcraft_viewport_gpu::select::path_backends()
-    }
+fn viewport_path_backends(backend: wgpu::Backend, _device_type: wgpu::DeviceType, windows: bool) -> wgpu::Backends {
+    if windows { wgpu::Backends::from(backend) } else { solidcraft_viewport_gpu::select::path_backends() }
 }
 
 // Path resources need six storage buffers (geometry, BVH, accumulation, HDRI,

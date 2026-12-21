@@ -2515,17 +2515,29 @@ fn path_pipelines_compile_one_at_a_time() {
 }
 
 #[test]
-fn viewport_path_backends_let_a_hardware_dx12_window_open_a_vulkan_or_dx12_path_device() {
+fn viewport_path_backends_keep_windows_on_its_selected_backend() {
     for backend in [wgpu::Backend::Gl, wgpu::Backend::Vulkan] {
         let allowed = viewport_path_backends(backend, wgpu::DeviceType::DiscreteGpu, true);
         assert_eq!(allowed, wgpu::Backends::from(backend));
         assert_eq!(allowed.contains(wgpu::Backends::VULKAN), backend == wgpu::Backend::Vulkan);
     }
-    let hw_dx12 = viewport_path_backends(wgpu::Backend::Dx12, wgpu::DeviceType::DiscreteGpu, true);
-    assert!(hw_dx12.contains(wgpu::Backends::DX12));
-    assert_eq!(hw_dx12.contains(wgpu::Backends::VULKAN), solidcraft_viewport_gpu::select::path_backends().contains(wgpu::Backends::VULKAN));
-    let sw_dx12 = viewport_path_backends(wgpu::Backend::Dx12, wgpu::DeviceType::Cpu, true);
-    assert_eq!(sw_dx12, wgpu::Backends::DX12);
+    for device_type in [wgpu::DeviceType::DiscreteGpu, wgpu::DeviceType::IntegratedGpu, wgpu::DeviceType::Cpu] {
+        let dx12 = viewport_path_backends(wgpu::Backend::Dx12, device_type, true);
+        assert_eq!(dx12, wgpu::Backends::DX12);
+        assert!(dx12.contains(wgpu::Backends::DX12));
+        assert!(!dx12.contains(wgpu::Backends::VULKAN));
+    }
+}
+
+#[test]
+fn dx12_dxc_path_allowed_requires_windows_hardware_dx12_and_dxc() {
+    assert!(dx12_dxc_path_allowed(wgpu::Backend::Dx12, wgpu::DeviceType::DiscreteGpu, true, true));
+    assert!(dx12_dxc_path_allowed(wgpu::Backend::Dx12, wgpu::DeviceType::IntegratedGpu, true, true));
+    assert!(!dx12_dxc_path_allowed(wgpu::Backend::Dx12, wgpu::DeviceType::DiscreteGpu, true, false));
+    assert!(!dx12_dxc_path_allowed(wgpu::Backend::Dx12, wgpu::DeviceType::Cpu, true, true));
+    assert!(!dx12_dxc_path_allowed(wgpu::Backend::Dx12, wgpu::DeviceType::DiscreteGpu, false, true));
+    assert!(!dx12_dxc_path_allowed(wgpu::Backend::Vulkan, wgpu::DeviceType::DiscreteGpu, true, true));
+    assert!(!dx12_dxc_path_allowed(wgpu::Backend::Gl, wgpu::DeviceType::DiscreteGpu, true, true));
 }
 
 #[test]
