@@ -465,22 +465,13 @@ impl Painter {
         // is common across rendering backends, the solution for wgpu/metal is known.
         //
         // See https://github.com/emilk/egui/issues/903
+        // SolidCraft: the Metal layer calls live in `set_live_resize_presentation`.
         #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
         {
-            // SAFETY: `as_hal::<Metal>()` returns `None` unless this surface is backed by wgpu's
-            // Metal backend.
-            unsafe {
-                if let (Some(render_state), Some(hal_surface)) = (
-                    self.render_state.as_ref(),
-                    state.surface.as_hal::<wgpu::hal::api::Metal>(),
-                ) {
-                    hal_surface
-                        .render_layer()
-                        .lock()
-                        .setPresentsWithTransaction(resizing);
-
-                    Self::configure_surface(state, render_state, &self.config.surface);
-                }
+            if let Some(render_state) = self.render_state.as_ref()
+                && set_live_resize_presentation(&state.surface, resizing)
+            {
+                Self::configure_surface(state, render_state, &self.config.surface);
             }
         }
     }
@@ -869,5 +860,39 @@ impl Painter {
     #[expect(clippy::needless_pass_by_ref_mut, clippy::unused_self)]
     pub fn destroy(&mut self) {
         // TODO(emilk): something here?
+    }
+}
+
+/// SolidCraft: sets up a window's Metal layer for an AppKit live resize starting (`true`) or
+/// ending (`false`): it presents with the Core Animation transaction, and a frame of the old size
+/// is anchored to the window's top left instead of stretched to the new bounds (the default), which
+/// wobbled while the edge was dragged. Needs the window drawn in AppKit's display pass (vendored
+/// winit). Returns whether `surface` is Metal-backed; reconfigure it then, so the latency bump in
+/// `configure_surface` applies. A runner of its own that copies [`Painter`] calls this, since its
+/// crates allow no `unsafe`. Always `false` off macOS or without `macos-window-resize-jitter-fix`.
+pub fn set_live_resize_presentation(surface: &wgpu::Surface<'_>, resizing: bool) -> bool {
+    #[cfg(all(target_os = "macos", feature = "macos-window-resize-jitter-fix"))]
+    {
+        // SAFETY: `as_hal::<Metal>()` returns `None` unless this surface is backed by wgpu's
+        // Metal backend; the gravity constants are immutable `NSString` statics of QuartzCore.
+        unsafe {
+            let Some(hal_surface) = surface.as_hal::<wgpu::hal::api::Metal>() else {
+                return false;
+            };
+            let layer = hal_surface.render_layer().lock();
+            layer.setPresentsWithTransaction(resizing);
+            // "Top" is in the layer's own space, flipped in an AppKit view.
+            layer.setContentsGravity(if layer.contentsAreFlipped() {
+                objc2_quartz_core::kCAGravityBottomLeft
+            } else {
+                objc2_quartz_core::kCAGravityTopLeft
+            });
+            true
+        }
+    }
+    #[cfg(not(all(target_os = "macos", feature = "macos-window-resize-jitter-fix")))]
+    {
+        let _ = (surface, resizing);
+        false
     }
 }
