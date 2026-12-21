@@ -3,6 +3,7 @@
 //! names).
 
 use solidcraft_derive::json;
+use solidcraft_kernel::PointClass;
 
 use super::run;
 use crate::*;
@@ -176,6 +177,42 @@ fn mirror_a_hole_and_its_mirror_again_after_a_move_keeps_the_depth() {
     let expected = 72000.0 - 48.0 * std::f64::consts::PI;
     let got = bodies[0]["volume_mm3"].as_f64().unwrap();
     assert!((got - expected).abs() < 1e-6, "expected {expected}, got {got}: {report}");
+    // The volume alone can't tell bores that start on the moved top from copies that drill
+    // nothing past the existing bores: both bores span z 24 to 30 (the Ø4 hole, 6 deep from the
+    // moved top at z 30), so there is no material at z 24.5 and 29.5 and there is at z 23.5.
+    assert_holes_span_the_moved_top(&s, "Block");
+}
+
+/// The Ø4 bores at x = +-10, y = 10 of `body`, whose top is at z 30, are empty at z 24.5 and
+/// 29.5 and filled at z 23.5.
+fn assert_holes_span_the_moved_top(s: &Session, body: &str) {
+    let b = s.model.state().body(body).map(|b| b.body.clone()).unwrap();
+    for x in [10.0, -10.0] {
+        let inside = |z: f64| matches!(b.classify_point(Vec3::new(x, 10.0, z)), Ok(PointClass::Inside));
+        assert!(!inside(24.5) && !inside(29.5), "x {x}: the bore runs from the moved top, z 24 to 30");
+        assert!(inside(23.5), "x {x}: material below the bore");
+    }
+}
+
+/// The same with a second body in the hole's scope that no Move touches: a Move of only the
+/// drilled block is no one motion for the hole's bodies, but the hole's own body did move, so
+/// its copies keep the depth they were given and start on the moved top.
+#[test]
+fn mirror_a_hole_and_its_mirror_again_after_a_move_of_one_of_two_bodies_keeps_the_depth() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"corner": [100, -30, 0], "length": 60, "width": 60, "height": 20, "operation": "new", "body_name": "Other"}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 20], "diameter": 4, "depth": 6, "participants": ["Block", "Other"]}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Block"], "translate": [0, 0, 10]}));
+    run(&mut s, "solid.mirror", json!({"features": ["Hole1", "Mirror1"], "plane": "YZ"}));
+    let report = run(&mut s, "inspect.measure", json!({}));
+    let block = report["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Block").unwrap_or_else(|| panic!("{report}"));
+    assert_eq!(block["closed"], json!(true), "{report}");
+    let got = block["volume_mm3"].as_f64().unwrap();
+    let expected = 72000.0 - 48.0 * std::f64::consts::PI;
+    assert!((got - expected).abs() < 1e-6, "expected {expected}, got {got}: {report}");
+    assert_holes_span_the_moved_top(&s, "Block");
 }
 
 /// Refs #4937: mirror the boss across XZ, then mirror both features across YZ.

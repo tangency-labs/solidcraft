@@ -5881,9 +5881,9 @@ fn chain_fingerprint(
 }
 
 /// The salt a Pattern or Mirror that replays a Hole adds to its fingerprint (a saved model's old
-/// fingerprint is the new one XOR this; a test of a saved design reads it).
-#[doc(hidden)]
-pub fn copy_hole_salt() -> u64 {
+/// fingerprint is the new one XOR this). A suppressed Hole among the replayed sources still
+/// salts, as the torus rule does: over-salting costs one rebuild.
+fn copy_hole_salt() -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     "copy-hole-own-bore-6307".hash(&mut h);
     h.finish()
@@ -29438,6 +29438,18 @@ fn moves_since(doc: &Document, st: &ModelState, src: &Feature, own: u64, within:
     motion_after(doc, st, src, own, doc.feature_index(src.id)?, within)
 }
 
+/// Whether a Move between hole `src` and timeline index `within` moved one of the bodies it
+/// drills (its participants; every body where it names none, or `"*"`).
+fn hole_body_moved_between(doc: &Document, st: &ModelState, src: &Feature, within: Option<usize>) -> bool {
+    let (Some(from), to) = (doc.feature_index(src.id), within.unwrap_or(doc.features.len())) else {
+        return false;
+    };
+    let scope = hole_drill_scope(src);
+    st.moved.iter().any(|(id, r)| {
+        doc.feature_index(*id).is_some_and(|i| i > from && i < to) && (scope.is_empty() || r.bodies.iter().any(|b| scope.contains(b)))
+    })
+}
+
 /// A moved copy, a frame member, a body Pattern or Mirror: a source whose copies are made of its
 /// bodies as they are when the copier runs, not of tools rebuilt where it was drawn.
 fn copies_bodies_as_they_are(src: &Feature) -> bool {
@@ -29743,6 +29755,10 @@ fn replay_planned(
             // what it finds is carried forward again. No inverse: no re-probe.
             let moved_since = match moves_since(doc, st, src, own, doc.feature_index(f.id)) {
                 Some(c) => crate::mat_inverse(&c).map(|back| Some((c, back))),
+                // No one motion: either nothing of the hole's moved (the model before the hole is
+                // in the copies' frame), or a Move moved only some of its bodies, or left them in
+                // different frames, and the hole's own may have moved: no re-probe there.
+                None if hole_body_moved_between(doc, st, src, doc.feature_index(f.id)) => None,
                 None => Some(None),
             };
             let prefixes: Vec<_> = spots.iter().map(|spot| spot.point.map(hole_point_role)).collect();
@@ -29808,7 +29824,9 @@ fn replay_planned(
             let keys = if placements.iter().any(|p| !p.skipped.is_empty()) { pattern_members::hole_keys(st, src) } else { Vec::new() };
             let mut slot_stride: Option<usize> = None;
             // Copies over the hole's own bore are probed again in the model before the hole, which
-            // is in the copies' frame only when nothing moved or carried the hole since.
+            // is in the copies' frame only when no body transfer carried the hole; a Move since is
+            // undone by `moved_since` below, and a motion that can't be undone (no inverse, or a
+            // Move of only some of the hole's bodies) turns the re-probe off.
             let reprobe_own_bore = carried_to.is_none() && carried_frames.is_none() && moved_since.is_some();
             let moved_since = moved_since.flatten();
             let own_bore_eps = hole_surface_eps(st);
