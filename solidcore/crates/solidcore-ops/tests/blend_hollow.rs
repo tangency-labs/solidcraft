@@ -803,3 +803,136 @@ fn a_round_into_an_internal_void_sphere_opens_into_it() {
     .unwrap();
     assert!(ok_corner.check(CheckLevel::All).unwrap().is_valid());
 }
+
+/// The #34666 part with a ball void tucked behind its (5, 5) corner arc, as in
+/// [`a_round_into_an_internal_void_sphere_opens_into_it`]: the box 40 x 30 x 20, its four
+/// upright edges rounded 5, less the ball of radius 1.9 at (cx, cx, 18.09), 0.01 inside the
+/// corner's cylinder and 0.01 below z = 20, so a round of 2 on the corner's top arc reaches
+/// into it. With the arc's middle.
+fn box_with_a_void_behind_its_corner() -> (Body, [f64; 3]) {
+    let b = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]).unwrap();
+    let verticals = [
+        edge_at(&b, [0.0, 0.0, 10.0]),
+        edge_at(&b, [40.0, 0.0, 10.0]),
+        edge_at(&b, [40.0, 30.0, 10.0]),
+        edge_at(&b, [0.0, 30.0, 10.0]),
+    ];
+    blend(&b, Blend::Round, &verticals, &[5.0], &[], Corners::Filled).unwrap();
+    let cx = 5.0 - (5.0 - 1.91) * std::f64::consts::FRAC_1_SQRT_2;
+    let b = boolean::boolean(
+        b,
+        make_sphere([cx, cx, 18.09], 1.9).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let c = 5.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    (b, [c, c, 20.0])
+}
+
+/// tangency-labs/solidcraft#34856 review: a void that holds material (a hollow of radius 4 at
+/// (20, 15, 10) with a ball of radius 2 floating in it, so the hollow's region has two shells,
+/// its own and the ball's) beside the void the corner's round reaches into. Filling the hollow
+/// by its outer shell alone and cutting it again would take the floating ball away with it, so
+/// the retry past the voids is not made: the round is refused as breaking through, as it was
+/// before the retry, and the part keeps every bit of its material (its volume unchanged to the
+/// bit, the ball's 32 pi / 3 still in it). The same part without the floating ball builds.
+#[test]
+fn a_round_into_a_void_beside_a_hollow_holding_a_ball_keeps_the_ball() {
+    all_fixes();
+    let (b, corner_mid) = box_with_a_void_behind_its_corner();
+    let hollow = make_sphere([20.0, 15.0, 10.0], 4.0).unwrap();
+    let b = boolean::boolean(b, hollow, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    // without the floating ball the retry builds the round
+    let open = b.copy().unwrap();
+    let open_edge = edge_at(&open, corner_mid);
+    blend(
+        &open,
+        Blend::Round,
+        &[open_edge],
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(open.check(CheckLevel::All).unwrap().is_valid());
+
+    let ball = make_sphere([20.0, 15.0, 10.0], 2.0).unwrap();
+    let without_ball = b.volume(1e-12).unwrap();
+    let b = boolean::boolean(b, ball, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let before = b.volume(1e-12).unwrap();
+    let ball_volume = 32.0 * std::f64::consts::PI / 3.0;
+    assert!(
+        ((before - without_ball) - ball_volume).abs() < 1e-6,
+        "{before} {without_ball}"
+    );
+    // the premise: a void region of two shells (the hollow's and the floating ball's)
+    let (record, _) = b.to_record().unwrap();
+    assert!(
+        record.regions.iter().any(|r| r.void && r.shells.len() == 2),
+        "{:?}",
+        record.regions
+    );
+    let edge = edge_at(&b, corner_mid);
+    let bits = before.to_bits();
+    let counts = b.counts().unwrap();
+    match blend(&b, Blend::Round, &[edge], &[2.0], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            why: Some(RoomReason::BreaksThrough),
+            ..
+        }) => {}
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(b.volume(1e-12).unwrap().to_bits(), bits);
+    assert_eq!(b.counts().unwrap(), counts);
+}
+
+/// tangency-labs/solidcraft#34856 review: a round into a void that is stopped is a stop
+/// wherever the retry past the voids is when it stops (the copies, the void's solid read back,
+/// the booleans, the blend on the filled part, the checks), never the refusal the retry gives
+/// back: cancelled at eight polls spread over the whole call, it answers `Cancelled` or, where
+/// the cancel lands in a last poll nothing stops at, the round; on a call's fuel of 1000 units,
+/// `OutOfFuel` or the round. The part is unchanged by every stop. (The void's solid read back
+/// alone, stopped: `blend::past_voids`' own test.)
+#[test]
+fn a_stopped_round_into_a_void_is_a_stop() {
+    use solidcore_ops::cancel::{self, CancelToken};
+    use solidcore_ops::fuel::{self, Fuel};
+    all_fixes();
+    let (b, corner_mid) = box_with_a_void_behind_its_corner();
+    let edge = edge_at(&b, corner_mid);
+    let before = b.volume(1e-12).unwrap().to_bits();
+    // the copy and the volume taken under the stop too: either may be what stops
+    let round = || {
+        let c = b.copy()?;
+        blend(&c, Blend::Round, &[edge], &[2.0], &[], Corners::Filled)?;
+        c.volume(1e-12)
+    };
+    // unstopped, counted: it builds, and spends this many polls
+    let counted = CancelToken::after_polls(u64::MAX);
+    let want = cancel::within(&counted, round).unwrap_or_else(|e| panic!("{e} {e:?}"));
+    let polls = counted.polls().unwrap();
+    assert!(polls >= 64, "{polls}");
+    let mut cancelled = 0;
+    for k in 1..=8 {
+        let n = (polls * k / 8).clamp(1, polls);
+        let token = CancelToken::after_polls(n);
+        match cancel::within(&token, round) {
+            Err(Error::Cancelled) => cancelled += 1,
+            Ok(v) => assert_eq!(v.to_bits(), want.to_bits(), "poll {n}"),
+            other => panic!("cancelled at poll {n} of {polls}: {other:?}"),
+        }
+        assert_eq!(b.volume(1e-12).unwrap().to_bits(), before, "poll {n}");
+    }
+    assert!(cancelled >= 7, "{cancelled} of 8 cancelled");
+    match fuel::within(Fuel::Limit(1000), round) {
+        Ok(v) => assert_eq!(v.to_bits(), want.to_bits()),
+        Err(Error::OutOfFuel { .. }) => {}
+        Err(other) => panic!("{other} {other:?}"),
+    }
+    assert_eq!(b.volume(1e-12).unwrap().to_bits(), before);
+}

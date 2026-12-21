@@ -31,11 +31,19 @@ impl AttributeHandlers for VoidMade {}
 /// Each void of `b` (a bounded region that is empty space, its outer shell a closed shell of
 /// faces) as a solid of its own: that shell's faces, edges and vertices, each face used the
 /// other way round (a void's shell faces out of the material around it, into the void).
+///
+/// None at all where a void holds material (a region of more than one shell: a ball floating
+/// in a hollow, its shell an inner shell of the void's region): the solid of the void's outer
+/// shell would take that material into the filled part and the cut would take it away again,
+/// so the retry is not made and the refusal stands.
 fn void_solids(b: &rec::Brep) -> Vec<rec::Brep> {
     let mut out = Vec::new();
     for region in b.regions.iter().skip(1) {
         if !region.void {
             continue;
+        }
+        if region.shells.len() > 1 {
+            return Vec::new();
         }
         let Some(&s) = region.shells.first() else {
             continue;
@@ -161,6 +169,19 @@ fn shell_solid(b: &rec::Brep, faces: &[rec::OrientedFace]) -> Option<rec::Brep> 
     })
 }
 
+/// The void's solid `v` ([`void_solids`]) read back as a body; `None` where it is refused.
+///
+/// # Errors
+/// A cancellation, the session running out of fuel, or [`Error::ChangedMeanwhile`], passed up
+/// as they are, never taken for a refusal.
+fn void_tool(v: &rec::Brep) -> Result<Option<Body>> {
+    match Body::from_record(v, false) {
+        Ok((solid, _)) => Ok(Some(solid)),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 /// The blend of `kind` and sizes `each` on the edges at `edges` of `body` (through `order`),
 /// refused as breaking through into a void, built as the module says. `body` takes the result;
 /// the faces the blend made, by index in its face list. `None`, `body` untouched, where `body`
@@ -168,8 +189,9 @@ fn shell_solid(b: &rec::Brep, faces: &[rec::OrientedFace]) -> Option<rec::Brep> 
 /// the blend there is refused.
 ///
 /// # Errors
-/// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
-/// where `body` changed while this was built.
+/// A cancellation, the session running out of fuel, or [`Error::ChangedMeanwhile`], from any
+/// step (the copies, the void solids' import, the booleans, the blend, the checks), passed up
+/// as they are; [`Error::ChangedMeanwhile`] also where `body` changed while this was built.
 pub(super) fn blend_past_voids(
     body: &Body,
     order: Option<&crate::Order>,
@@ -217,7 +239,7 @@ pub(super) fn blend_past_voids(
     let mut filled = snapshot.copy()?;
     let mut tools = Vec::with_capacity(voids.len());
     for v in &voids {
-        let Ok((solid, _)) = Body::from_record(v, false) else {
+        let Some(solid) = void_tool(v)? else {
             return Ok(None);
         };
         let Some(joined) = crate::boolean::boolean(filled, solid.copy()?, BooleanOp::Union)? else {
@@ -270,7 +292,9 @@ pub(super) fn blend_past_voids(
         SplitEnds::No,
     ) {
         Ok(made) => made.made,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
         Err(_) => return Ok(None),
     };
     with_body("blend_past_voids", &filled, |_, b| {
@@ -324,4 +348,67 @@ pub(super) fn blend_past_voids(
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{void_solids, void_tool};
+    use crate::cancel::{self, CancelToken};
+    use crate::fuel::{self, Fuel};
+    use crate::{make_box, make_sphere, Body, BooleanOp, Error};
+
+    /// A box 10 x 10 x 10 less a ball of radius 2 at its middle: one void.
+    fn voided() -> Body {
+        let b = make_box([0.0; 3], [10.0; 3]).unwrap();
+        let ball = make_sphere([5.0; 3], 2.0).unwrap();
+        crate::boolean::boolean(b, ball, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// tangency-labs/solidcraft#34856 review: the void's solid read back is the ball (its
+    /// volume 32 pi / 3); a cancel or the session's fuel running out while it is read back is
+    /// passed up as it is, never taken for a refusal that would give the blend's refusal back;
+    /// a record that is refused is `None`.
+    #[test]
+    fn a_void_tool_stopped_while_read_back_is_a_stop() {
+        let (record, _) = voided().to_record().unwrap();
+        let voids = void_solids(&record);
+        let [v] = voids.as_slice() else {
+            panic!("{} voids", voids.len());
+        };
+        let tool = void_tool(v).unwrap().unwrap();
+        let want = 32.0 * std::f64::consts::PI / 3.0;
+        assert!((tool.volume(1e-10).unwrap() - want).abs() < 1e-6);
+        let token = CancelToken::new();
+        token.cancel();
+        assert!(matches!(
+            cancel::within(&token, || void_tool(v)),
+            Err(Error::Cancelled)
+        ));
+        assert!(matches!(
+            fuel::within(Fuel::Limit(1), || void_tool(v)),
+            Err(Error::OutOfFuel { .. })
+        ));
+        let mut broken = v.clone();
+        broken.vertices.clear();
+        assert!(matches!(void_tool(&broken), Ok(None)));
+    }
+
+    /// tangency-labs/solidcraft#34856 review: a void that holds material (a ball floating in the
+    /// hollow, a second shell of the void's region) gives no void solids at all, so the retry
+    /// is not made; the void alone gives its one.
+    #[test]
+    fn a_void_holding_material_gives_no_void_solids() {
+        let b = voided();
+        let (record, _) = b.to_record().unwrap();
+        assert_eq!(void_solids(&record).len(), 1);
+        let island = make_sphere([5.0; 3], 1.0).unwrap();
+        let b = crate::boolean::boolean(b, island, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let (record, _) = b.to_record().unwrap();
+        assert!(record.regions.iter().any(|r| r.void && r.shells.len() == 2));
+        assert!(void_solids(&record).is_empty());
+    }
 }
