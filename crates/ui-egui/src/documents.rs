@@ -5013,7 +5013,6 @@ pub fn take_file_drops(app: &mut SolveApp, ctx: &egui::Context) {
 
 /// Open each of `paths` as a design in a new tab, the first at place `at`, the others after it in
 /// their order. A file already open shows its tab instead; one that can't be read says why.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn open_files_at(app: &mut SolveApp, paths: impl Iterator<Item = String>, at: usize) {
     let mut at = at;
     for path in paths.filter(|p| !p.is_empty()) {

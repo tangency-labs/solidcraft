@@ -5498,12 +5498,13 @@ impl SolveApp {
                     app.open_chosen_file(path);
                 }
             }
-            // Several: the first opens as a single pick does (taking the empty start tab), and the
-            // rest each in a tab of its own after the tabs there are, as dropped files open, with
-            // the Verify preference too.
+            // Several: the first opens as a single pick does (taking the empty start tab, else in a
+            // tab after the one shown), and the rest each in a tab of its own after it, in the order
+            // picked, as dropped files open, with the Verify preference too.
             [first, rest @ ..] => {
+                let first_at = app.docs.active + usize::from(!documents::can_replace_blank_on_adopt(app));
+                let at = first_at + 1;
                 app.open_chosen_file(first);
-                let at = app.docs.count();
                 documents::open_files_at(app, rest.iter().cloned(), at);
             }
         });

@@ -740,11 +740,9 @@ fn a_control_open_with_new_tab_lands_in_a_tab_of_its_own() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// File > Open with two designs picked in one dialog opens both: the first takes the empty start
-/// tab, as a single pick does, and the second opens in a tab of its own (as dropped files do).
-#[test]
-fn file_open_with_two_designs_picked_opens_each_in_its_own_tab() {
-    let dir = scratch("open-two-picked");
+/// Picks two designs in one File > Open dialog, from the start tab `w` has, and waits until
+/// `open` designs with a file are open: the picked paths, and the open ones in tab order.
+fn pick_two_designs(w: &mut Win, dir: &std::path::Path, open: usize) -> (Vec<String>, Vec<String>) {
     let paths: Vec<String> = [("a", 5), ("b", 6)]
         .into_iter()
         .map(|(name, side)| {
@@ -755,22 +753,45 @@ fn file_open_with_two_designs_picked_opens_each_in_its_own_tab() {
             path
         })
         .collect();
-    let mut w = Win::new();
     let picked = paths.clone();
     w.app.services.pick_open_many = Some(Box::new(move |_| Box::pin(std::future::ready(picked.clone()))));
     w.app.pick_open_file();
     let open_paths = |w: &Win| crate::documents::open_sessions(&w.app).iter().filter_map(|s| s.path.clone()).collect::<Vec<_>>();
     for _ in 0..100_000 {
         w.frame(vec![]);
-        if open_paths(&w).len() == 2 {
+        if open_paths(w).len() == open {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    let mut opened = open_paths(&w);
-    opened.sort();
-    assert_eq!(opened, paths, "both picked designs are open");
+    let opened = open_paths(w);
+    (paths, opened)
+}
+
+/// File > Open with two designs picked in one dialog opens both: the first takes the empty start
+/// tab, as a single pick does, and the second opens in a tab of its own (as dropped files do).
+#[test]
+fn file_open_with_two_designs_picked_opens_each_in_its_own_tab() {
+    let dir = scratch("open-two-picked");
+    let mut w = Win::new();
+    let (paths, opened) = pick_two_designs(&mut w, &dir, 2);
+    assert_eq!(opened, paths, "both picked designs are open, in the order picked");
     assert_eq!(w.app.docs.count(), 2, "the first took the empty start tab, the second a tab of its own");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The same from a design with work in it: it keeps its tab, and the picked designs follow it in
+/// the order picked.
+#[test]
+fn file_open_with_two_designs_picked_keeps_their_order_after_the_shown_design() {
+    let dir = scratch("open-two-picked-after");
+    let mut w = Win::new();
+    w.app.session.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4})).unwrap();
+    let shown = dir.join("shown.solidcraft").to_string_lossy().into_owned();
+    w.app.session.execute("file.save", &json!({"path": shown})).unwrap();
+    let (paths, opened) = pick_two_designs(&mut w, &dir, 3);
+    assert_eq!(opened, [vec![shown], paths].concat(), "the shown design, then those picked, in order");
+    assert_eq!(w.app.docs.count(), 3);
     let _ = std::fs::remove_dir_all(dir);
 }
 
