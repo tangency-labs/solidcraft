@@ -16575,7 +16575,10 @@ fn shell_with_both_upright_and_top_rounds_thinner_than_the_wall() {
         let cavity = (60.0 - 2.0 * wall) * (40.0 - 2.0 * wall) * (25.0 - wall);
         let want = outer - cavity;
         let got = volume(&shelled);
-        assert!((got - want).abs() < 1e-7 * want, "wall {wall}: volume {got} vs {want}");
+        assert!(
+            (got - want).abs() < 1e-7 * want,
+            "wall {wall}: volume {got} vs {want}"
+        );
     }
 }
 

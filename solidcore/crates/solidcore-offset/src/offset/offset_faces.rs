@@ -138,6 +138,8 @@ use crate::error::offset::OffsetFailure;
 use crate::error::{
     EntityRef, Failure, Result, SolidError, SM_ERR, SM_ERR_INVALID_INPUT, SM_ERR_NULL_POINTER,
 };
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::geom::attribute::{
     ids, ApplicationValue, Attribute, AttributeHandle, AttributeHandlers, AttributeValue,
     AttributeView, Behavior, ObjectKey, Placement,
@@ -2658,9 +2660,8 @@ fn collapsed_round_rim(
     faces: &[FaceId],
     open: &[FaceId],
     wall: f64,
-) -> Result<Vec<FaceId>> {
+) -> Result<BTreeSet<FaceId>> {
     use crate::surface::procedural_blend::{exact::ExactClass, BlendRef};
-    use std::collections::BTreeMap;
 
     // A straight section only has plane supports. Inspect possible nested
     // collapses only when a circular-spine round can reach its collapse.
@@ -2677,7 +2678,7 @@ fn collapsed_round_rim(
         }
     }
     if !has_circular_section {
-        return Ok(Vec::new());
+        return Ok(BTreeSet::new());
     }
 
     let mut rounds = BTreeMap::new();
@@ -2689,14 +2690,18 @@ fn collapsed_round_rim(
             }
         }
     }
-    if !rounds
-        .values()
-        .flatten()
-        .any(|support| rounds.contains_key(support))
-    {
-        return Ok(Vec::new());
+    let mut has_nested_round = false;
+    for support in rounds.values().flatten() {
+        k.check_cancelled(OP)?;
+        if rounds.contains_key(support) {
+            has_nested_round = true;
+            break;
+        }
     }
-    let mut rims = Vec::new();
+    let mut rims = BTreeSet::new();
+    if !has_nested_round {
+        return Ok(rims);
+    }
     for &cap in faces {
         k.check_cancelled(OP)?;
         if open.contains(&cap)
@@ -2707,9 +2712,10 @@ fn collapsed_round_rim(
             continue;
         }
         let edges = face_edges(b, cap)?;
-        let mut members = Vec::new();
+        let mut members = BTreeSet::new();
         let mut has_collapsed_support = false;
         for &edge in &edges {
+            k.check_cancelled(OP)?;
             let Some(neighbour) = face_across(b, edge, cap)? else {
                 break;
             };
@@ -2723,11 +2729,10 @@ fn collapsed_round_rim(
             } else {
                 break;
             };
-            if members.contains(&neighbour) {
+            if !members.insert(neighbour) {
                 break;
             }
             has_collapsed_support |= rounds.contains_key(&other);
-            members.push(neighbour);
         }
         if has_collapsed_support && members.len() == edges.len() {
             rims.extend(members);
