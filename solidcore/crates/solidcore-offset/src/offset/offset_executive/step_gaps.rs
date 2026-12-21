@@ -437,6 +437,17 @@ fn meeting_sine(
     Ok((lengths > 0.0 && sine.is_finite()).then_some(sine))
 }
 
+/// Not upstream (#34749 review): whether `s` is an offset whose base's net is fitted to its
+/// definition rather than exact. A bound taken through that net (`NetSurface::of_exact` when
+/// the offset is exact) does not hold the net's gap to the definition, so a trim or a seam is
+/// not sized through it.
+pub(super) fn fitted_base(s: &Surface) -> bool {
+    match s.kind() {
+        SurfaceKind::OffsetSurface(off) => off.base_surface().net_is_fitted(),
+        _ => false,
+    }
+}
+
 /// The most certified boxes [`curve_clears`] takes for one edge before it gives up.
 const CLEAR_BOXES: usize = 256;
 
@@ -1618,17 +1629,21 @@ impl OffsetExecutive {
                     // proved bound on its distance from the face over its whole length is within
                     // the tolerance it is given; else the edge stays as it was, for the gap's
                     // bridge below (#34749 review)
-                    let on_face = crate::query::curve_surface_gap::curve_surface_gap_bound_within(
-                        kernel,
-                        &ext,
-                        &ext_domain,
-                        &curve,
-                        [joined.min(), joined.max()],
-                        CHORD_BOUND_FLOOR * tol,
-                        [max2(tol, value), max2(tol, value)],
-                        self.create_offset_solid(),
-                    )?
-                    .is_some_and(|g| g <= max2(tol, value));
+                    // (a fitted base's net is not its definition, and its gap to it is not in the
+                    // bound: the edge then stays as it was, #34749 review)
+                    let exact = self.create_offset_solid();
+                    let on_face = !(exact && fitted_base(&ext))
+                        && crate::query::curve_surface_gap::curve_surface_gap_bound_within(
+                            kernel,
+                            &ext,
+                            &ext_domain,
+                            &curve,
+                            [joined.min(), joined.max()],
+                            CHORD_BOUND_FLOOR * tol,
+                            [max2(tol, value), max2(tol, value)],
+                            self.create_offset_solid(),
+                        )?
+                        .is_some_and(|g| g <= max2(tol, value));
                     // (#34749 review) and on every other face of the edge alike: the edit moves
                     // the curve every one of its faces holds, and the tolerance it raises is the
                     // edge's on each of them
@@ -1650,8 +1665,8 @@ impl OffsetExecutive {
                                 .get_create_extended_surface(kernel, key_g, &surface_g, margin_g)?
                                 .clone();
                             let domain_g = ext_g.natural_uv_domain_with_nurb(kernel)?;
-                            let held =
-                                crate::query::curve_surface_gap::curve_surface_gap_bound_within(
+                            let held = !(exact && fitted_base(&ext_g))
+                                && crate::query::curve_surface_gap::curve_surface_gap_bound_within(
                                     kernel,
                                     &ext_g,
                                     &domain_g,

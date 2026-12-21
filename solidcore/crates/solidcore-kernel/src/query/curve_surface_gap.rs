@@ -872,13 +872,20 @@ impl<'d> NetSurface<'d> {
             return Ok(ends);
         }
         let reach = SNAP_ROUNDINGS * crate::math::EFF_ZERO * net_extent(&self.net.pw);
+        // both ends about one pole of the net, so the rounding of their difference is of the
+        // net's size, not of its place: far from the origin a snap is taken as near it (#34749
+        // review)
+        let about = match self.net.pw.chunks_exact(4).next() {
+            Some(&[x, y, z, w]) if w.is_finite() && w > 0.0 => [x / w, y / w, z / w],
+            _ => return Ok(ends),
+        };
         let point = |w: Point2| -> Result<V3<Ivl>> {
             let at = V3 {
                 x: Ivl::from(w.x),
                 y: Ivl::from(w.y),
                 z: Ivl::from(0.0),
             };
-            Ok(self.partials(&[at], 0, 0)?.0.at(0, 0))
+            Ok(self.partials_about(&[at], 0, 0, about)?.0.at(0, 0))
         };
         for (to, from) in snapped.into_iter().zip(ends) {
             if to == from {
