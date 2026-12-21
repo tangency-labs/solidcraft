@@ -6335,12 +6335,14 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
     use super::*;
+    // named here, not through `super`: main imports it there and this branch does not
     use crate::blend::fillet_executive::api::fillet_edges;
     use crate::boolean::api_brep::boolean_union;
     use crate::geom::attribute::AttributeStore;
     use crate::math::{Point3, Vec3};
     use crate::primitive::api_primitives::{create_box, create_cylinder};
     use crate::topology::vertex;
+    use crate::topology::EdgeuseId;
 
     /// The codes of `e`'s mark (empty without one).
     fn codes(b: &Brep, e: EntityRef) -> Vec<i64> {
@@ -7837,7 +7839,7 @@ mod tests {
     }
 
     /// The edge uses of `b` that have no trim curve, with their faces.
-    fn untrimmed_uses(b: &Brep) -> Vec<(FaceId, crate::topology::EdgeuseId)> {
+    fn untrimmed_uses(b: &Brep) -> Vec<(FaceId, EdgeuseId)> {
         let mut out = Vec::new();
         for &f in b.face_list() {
             for lu in crate::topology::face::p4::upward_loopuses(b, f, false, None).unwrap() {
