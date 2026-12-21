@@ -2177,6 +2177,39 @@ fn move_drawn_line_along_itself_by_its_length() {
 }
 
 #[test]
+fn move_copy_3d_without_holding_constraints_matches_direct_move() {
+    use solidcraft_sketch::{WireConstraintKind, WirePoint};
+
+    for unsatisfied_dimension in [false, true] {
+        let mut sk = solidcraft_sketch::Sketch::new();
+        let line = sk.add_drawn_wire(&[Vec3::new(1.0, 2.0, 3.0), Vec3::new(11.0, 2.0, 3.0)]).unwrap();
+        if unsatisfied_dimension {
+            // A pre-existing 20 mm dimension does not hold this 10 mm line. Solving it
+            // would conflict with the rigid selection; main simply moves the line.
+            sk.add_wire_dimension(
+                WireConstraintKind::Distance {
+                    a: WirePoint { wire: line.clone(), index: 0 },
+                    b: WirePoint { wire: line.clone(), index: 1 },
+                    value: 20.0,
+                },
+                None,
+                false,
+            )
+            .unwrap();
+        }
+        assert!(sk.wire_constraints_holding().is_empty());
+        // Translation by (4, -6, 8): add each component to each endpoint by hand.
+        let moves = [(line.clone(), 0, Vec3::new(5.0, -4.0, 11.0)), (line.clone(), 1, Vec3::new(15.0, -4.0, 11.0))];
+        let mut direct = sk.clone();
+        assert_eq!(direct.move_drawn_points(&moves).unwrap(), 2);
+        assert_eq!(super::move_drawn_points_checked(&mut sk, "sketch.move", &moves).unwrap(), 2);
+        assert_eq!(sk, direct, "no holding constraint must take main's direct move path");
+        let wire = &sk.wires[sk.wire_index(&line).unwrap()];
+        assert_eq!(wire.fit, vec![Vec3::new(5.0, -4.0, 11.0), Vec3::new(15.0, -4.0, 11.0)]);
+    }
+}
+
+#[test]
 fn move_drawn_curve_with_a_fixed_point_is_refused() {
     let (mut s, _, _, _) = second_frame();
     let line = run(&mut s, "sketch.line3d", json!({"points":[[10,30,40],[10,30,50]]}))["curves"][0].as_str().unwrap().to_string();

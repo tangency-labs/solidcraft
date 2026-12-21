@@ -1770,13 +1770,14 @@ impl Sketch {
     /// other constraints allow. Commit only a pose that holds every constraint that held before
     /// and moves the selection towards its targets; failures leave the sketch intact.
     pub fn move_drawn_points_towards(&mut self, moves: &[(String, usize, Vec3)]) -> Result<usize> {
+        let held_before = self.wire_constraints_holding();
+        // Main moves directly when no driving constraint held before the edit. In that case
+        // a solve adds no protection and could refuse an otherwise valid move on its budget.
+        if held_before.is_empty() {
+            return self.move_drawn_points(moves);
+        }
         let mut candidate = self.clone();
         let moved = candidate.move_drawn_points(moves)?;
-        if self.wire_constraints.iter().all(|c| c.driven) {
-            *self = candidate;
-            return Ok(moved);
-        }
-        let held_before = self.wire_constraints_holding();
         let rigid = rigid_selection(moves, self.drawn_move_is_translation(moves));
         let rigid_ids: Vec<String> = rigid.iter().map(|c| c.id.clone()).collect();
         candidate.wire_constraints.extend(rigid);
