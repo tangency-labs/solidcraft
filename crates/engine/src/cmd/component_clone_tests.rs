@@ -706,6 +706,17 @@ fn transferred_frozen_face_paint_ignores_consumed_legacy_offset() {
 }
 
 #[test]
+fn copy_boundary_distance_reads_the_round_wall() {
+    use cad_values::Vec3;
+    let cylinder = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10., 10.).unwrap();
+    let mesh = cylinder.mesh(&solidcraft_kernel::MeshTolerance::chord(0.02)).unwrap();
+    // At mid-height, 6² + 8² = 10² puts the point on the wall. A chord cuts inside it.
+    let point = Vec3::new(6., 8., 5.);
+    let distance = super::mesh_distance(&mesh, point);
+    assert!(distance <= 1e-8, "the point is on the wall, measured {distance} mm away");
+}
+
+#[test]
 fn boundary_material_proof_requires_resolvable_stock_and_void() {
     use cad_values::Vec3;
     let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap().mesh(&solidcraft_kernel::MeshTolerance::chord(1e-3)).unwrap();
