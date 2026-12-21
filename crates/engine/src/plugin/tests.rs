@@ -1415,6 +1415,117 @@ fn file_commands_name_files_in_granted_folders_by_the_grants_name() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+/// #33495: drawing template, image, logo, export and print commands accept `grant:<name>/<path>`
+/// inside granted folders under the `file` group, with read-only grants serving readers and
+/// read-write grants required for writes, while `drawing.create` with no file template still
+/// works without the `file` group.
+#[test]
+fn drawing_file_commands_use_granted_folders_with_read_and_write_scopes() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-drawing-grants-{}", std::process::id()));
+    let (outbox, shop) = (root.join("outbox"), root.join("shop"));
+    std::fs::create_dir_all(&outbox).unwrap();
+    std::fs::create_dir_all(&shop).unwrap();
+    let svg = concat!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="210mm" height="297mm" viewBox="0 0 210 297">"#,
+        r#"<rect x="10" y="10" width="190" height="277" fill="none" stroke="black"/></svg>"#,
+    );
+    std::fs::write(shop.join("titleblock.svg"), svg).unwrap();
+    std::fs::write(shop.join("logo.png"), crate::drawing_pictures::tests::red_blue()).unwrap();
+
+    // Without the `file` group, `drawing.create` with no file template still succeeds, while
+    // passing a template file is refused.
+    let mut no_file = SolidCraftHost {
+        session: Session::default(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::new(),
+        file_folders: Vec::new(),
+        file_read_folders: Vec::new(),
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        input_folders: Vec::new(),
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    no_file.begin_transaction().unwrap();
+    s_box(&mut no_file);
+    let no_file_created = no_file.run_command("drawing.create", &json!({})).unwrap();
+    let no_file_sheet = no_file_created["sheets"][0]["id"].as_str().unwrap().to_owned();
+    let inline_svg = no_file.run_command("drawing.export", &json!({"sheet": no_file_sheet, "format": "svg"})).unwrap();
+    assert!(inline_svg.get("svg").and_then(Value::as_str).is_some(), "inline SVG export works without `file`: {inline_svg}");
+    let denied_export = no_file.run_command("drawing.export", &json!({"sheet": no_file_sheet, "format": "svg", "path": "grant:outbox/no.svg"}));
+    assert!(matches!(&denied_export, Err(HostError::PermissionDenied { permission }) if permission.contains("`file`")), "{denied_export:?}");
+    no_file.run_command("drawing.template.apply", &json!({"template": "iso-a3-part"})).unwrap();
+    let clear_logo = no_file.run_command("drawing.title_block.logo", &json!({"cell": "title", "file": null}));
+    assert!(!matches!(&clear_logo, Err(HostError::PermissionDenied { .. })), "clearing a logo needs no `file`: {clear_logo:?}");
+    let denied_logo = no_file.run_command("drawing.title_block.logo", &json!({"cell": "title", "file": "grant:shop/logo.png"}));
+    assert!(matches!(&denied_logo, Err(HostError::PermissionDenied { permission }) if permission.contains("`file`")), "{denied_logo:?}");
+    let denied = no_file.run_command("drawing.create", &json!({"template": "grant:shop/custom.scdwgt"}));
+    assert!(matches!(&denied, Err(HostError::PermissionDenied { permission }) if permission.contains("`file`")), "{denied:?}");
+    no_file.rollback_transaction().unwrap();
+
+    let mut host = SolidCraftHost {
+        session: Session::default(),
+        transaction: None,
+        sketch_exits: Vec::new(),
+        view: None,
+        groups: BTreeSet::from(["file".into()]),
+        file_folders: vec![outbox.clone()],
+        file_read_folders: vec![outbox.clone(), shop.clone()],
+        evaluation: None,
+        forms: Vec::new(),
+        form_source: None,
+        input_folders: Vec::new(),
+        messages: Vec::new(),
+        usage: None,
+        user_data: None,
+    };
+    host.session.plugin_state.file_grants = vec![
+        FileGrant { name: "outbox".into(), folder: outbox.clone(), read: true, write: true },
+        FileGrant { name: "shop".into(), folder: shop.clone(), read: true, write: false },
+    ];
+    host.begin_transaction().unwrap();
+    s_box(&mut host);
+
+    // Import SVG from read-only `shop` into writable `outbox` (and refuse writing back to `shop`).
+    let ro_write = host.run_command("drawing.template.import", &json!({"file": "grant:shop/titleblock.svg", "path": "grant:shop/bad.scdwg"}));
+    assert!(ro_write.is_err() && !shop.join("bad.scdwg").exists(), "read-only folder must not accept writes: {ro_write:?}");
+    let imported =
+        host.run_command("drawing.template.import", &json!({"file": "grant:shop/titleblock.svg", "path": "grant:outbox/imported.scdwg"})).unwrap();
+    let imported_path = std::path::PathBuf::from(imported["path"].as_str().unwrap());
+    assert!(imported_path.is_file());
+    let imported_name = imported_path.file_name().unwrap().to_string_lossy().into_owned();
+    std::fs::copy(&imported_path, shop.join(&imported_name)).unwrap();
+
+    // Start a drawing from the imported template in read-only `shop`, then save a template to `outbox`.
+    let created = host.run_command("drawing.create", &json!({"template": format!("grant:shop/{imported_name}")})).unwrap();
+    let sheet = created["sheets"][0]["id"].as_str().unwrap().to_owned();
+    let saved = host.run_command("drawing.template.save", &json!({"path": "grant:outbox/saved.scdwgt"})).unwrap();
+    assert!(outbox.join("saved.scdwgt").is_file(), "{saved}");
+    assert!(host.run_command("drawing.template.save", &json!({"path": "grant:shop/denied.scdwgt"})).is_err());
+
+    // Apply a template, place an image and a title-block logo from read-only `shop`.
+    host.run_command("drawing.template.apply", &json!({"template": "iso-a3-part"})).unwrap();
+    host.run_command("drawing.image.add", &json!({"sheet": sheet, "file": "grant:shop/logo.png", "rect_mm": [10, 10, 40, 30]})).unwrap();
+    host.run_command("drawing.title_block.logo", &json!({"cell": "title", "file": "grant:shop/logo.png"})).unwrap();
+    std::fs::copy(outbox.join("saved.scdwgt"), shop.join("saved.scdwgt")).unwrap();
+    host.run_command("drawing.template.apply", &json!({"template": "grant:shop/saved.scdwgt"})).unwrap();
+
+    // Export and print into writable `outbox`, refusing writes into read-only `shop`.
+    host.run_command("drawing.export", &json!({"sheet": sheet, "format": "svg", "path": "grant:outbox/sheet.svg"})).unwrap();
+    assert!(outbox.join("sheet.svg").is_file());
+    host.run_command("drawing.print", &json!({"path": "grant:outbox/sheet.pdf"})).unwrap();
+    assert!(outbox.join("sheet.pdf").is_file());
+    assert!(host.run_command("drawing.export", &json!({"sheet": sheet, "format": "svg", "path": "grant:shop/no.svg"})).is_err());
+    assert!(host.run_command("drawing.print", &json!({"path": "grant:shop/no.pdf"})).is_err());
+
+    host.rollback_transaction().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 /// A plugin keeps the designs it links current, as it inserts them: List Links, Update Links,
 /// Relink Source and Replace with Link read designs in its folders, named by `grant:`, under a
 /// read-only grant. A design outside them is refused, and so is a plugin without `file`.
@@ -5425,6 +5536,7 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         "document.inspect",
         "timeline.inspect",
         "inspect.classify_points",
+        "inspect.distance_to_body",
         "inspect.measure",
         "sketch.inspect",
         "sketch.solve",
@@ -5456,6 +5568,8 @@ fn command_effects_are_explicit_and_independent_of_undo() {
     assert_eq!(queried["results"][0]["class"], "inside");
     assert_eq!(queried["results"][1]["class"], "on");
     assert_eq!(queried["results"][1]["normal"], json!([-1., 0., 0.]));
+    let distances = host.run_command("inspect.distance_to_body", &json!({"body":"Block", "points":[[0.5,1,1]]})).unwrap();
+    assert_eq!(distances["results"][0]["distance_mm"], -0.5);
     host.commit_transaction().unwrap();
     assert_eq!(host.session.doc, before);
     // A test-only command: its id goes through a variable so the icon audit, which reads command ids
