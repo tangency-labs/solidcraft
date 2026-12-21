@@ -3258,6 +3258,101 @@ fn arc_end_tangent(s: &Session, id: &str, at_end: bool) -> Vec3 {
     arc.normal.cross(pt - arc.center).normalized().unwrap()
 }
 
+/// Regression for #29799: in a 3D sketch on another plane, constraints must work with both
+/// wires previously included from another sketch via `sketch.include_3d` and direct
+/// `{sketch, curve}` references (auto-including at 3D height and reusing existing includes),
+/// and continue following source edits after reopen.
+#[test]
+fn cross_sketch_3d_constraints_use_included_and_external_curves() {
+    let mut s = Session::default();
+    let s1 = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
+    let l1 = run(&mut s, "sketch.line", json!({"points": [[0, 10], [20, 10]]}))["curves"][0].as_str().unwrap().to_string();
+    let l_del = run(&mut s, "sketch.line", json!({"points": [[0, 20], [10, 20]]}))["curves"][0].as_str().unwrap().to_string();
+    let c1 = run(&mut s, "sketch.circle.center", json!({"center": [30, 10], "radius": 6}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+    let w_s1 = run(&mut s, "sketch.line3d", json!({"points": [[0, 10, 5], [0, 30, 5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+
+    let s2 = run(&mut s, "sketch.create", json!({"plane": "XZ"}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+
+    // 1. Explicitly included line from Sketch 1 (off the XZ plane at y = 10, z = 0).
+    let inc_link = run(&mut s, "sketch.include_3d", json!({"refs": [{"sketch": s1, "curve": l1}]}))["links"][0]["link"].as_str().unwrap().to_string();
+    let inc_l1 = s.doc.sketch(s2).unwrap().wires.iter().find(|w| w.link.as_deref() == Some(inc_link.as_str())).unwrap().id.clone();
+
+    let w_perp = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 2], [10, 8, 6]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.perpendicular", json!({"a": w_perp, "b": inc_l1}));
+    let d_perp = fit(&s, &w_perp, 1) - fit(&s, &w_perp, 0);
+    assert!(d_perp.x.abs() < 1e-6, "perpendicular to included Sketch 1 line: {d_perp:?}");
+
+    // 2. Direct `{sketch, curve}` reference to `l1` reuses the existing `Include` link/wire.
+    let wires_before = s.doc.sketch(s2).unwrap().wires.len();
+    let links_before = s.doc.sketch(s2).unwrap().links.len();
+    let w_par = run(&mut s, "sketch.line3d", json!({"points": [[0, 5, 10], [5, 15, 18]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.parallel", json!({"a": w_par, "b": {"sketch": s1, "curve": l1}}));
+    let sk2 = s.doc.sketch(s2).unwrap();
+    assert_eq!(sk2.links.len(), links_before, "existing Include link should be reused");
+    assert_eq!(sk2.wires.len(), wires_before + 1, "only w_par was added, no duplicate included wire");
+    let d_par = fit(&s, &w_par, 1) - fit(&s, &w_par, 0);
+    assert!(d_par.y.abs() < 1e-6 && d_par.z.abs() < 1e-6, "parallel to Sketch 1 line: {d_par:?}");
+
+    // 3. Perpendicular & Collinear directly against Sketch 1's 3D line `w_s1` (along +Y at x = 0, z = 5).
+    let w_ext3d = run(&mut s, "sketch.line3d", json!({"points": [[2, 0, 2], [6, 12, 8]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.perpendicular", json!({"a": w_ext3d, "b": {"sketch": s1, "curve": w_s1}}));
+    let d_ext3d = fit(&s, &w_ext3d, 1) - fit(&s, &w_ext3d, 0);
+    assert!(d_ext3d.y.abs() < 1e-6, "perpendicular to Sketch 1 3D line: {d_ext3d:?}");
+
+    let w_col = run(&mut s, "sketch.line3d", json!({"points": [[4, 15, 9], [9, 25, 12]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.collinear", json!({"a": w_col, "b": {"sketch": s1, "curve": w_s1}}));
+    for idx in [0, 1] {
+        let p = fit(&s, &w_col, idx);
+        assert!(p.x.abs() < 1e-6 && (p.z - 5.0).abs() < 1e-6, "collinear with Sketch 1 3D line: {p:?}");
+    }
+
+    // 4. Coincident point on `l1` stays at `l1`'s true 3D height (y = 10, z = 0), not projected to XZ.
+    let w_coinc = run(&mut s, "sketch.line3d", json!({"points": [[5, 3, 4], [15, 4, 8]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.coincident", json!({"a": format!("{w_coinc}.start"), "b": {"sketch": s1, "curve": l1}}));
+    let p_coinc = fit(&s, &w_coinc, 0);
+    assert!((p_coinc.y - 10.0).abs() < 1e-6 && p_coinc.z.abs() < 1e-6, "coincident on true 3D l1: {p_coinc:?}");
+
+    // 5. Tangent to Sketch 1's 2D circle `c1` (center [30, 10, 0], radius 6).
+    let w_tan = run(&mut s, "sketch.line3d", json!({"points": [[24, 18, 3], [38, 17, 5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.tangent", json!({"a": w_tan, "b": {"sketch": s1, "curve": c1}}));
+    let (ts, te) = (fit(&s, &w_tan, 0), fit(&s, &w_tan, 1));
+    assert!(ts.z.abs() < 1e-6 && te.z.abs() < 1e-6, "tangent line lies in circle's Z=0 plane: {ts:?} {te:?}");
+    let dist = cad_geom::vec_geom::line_point_distance(ts, te - ts, Vec3::new(30.0, 10.0, 0.0));
+    assert!((dist - 6.0).abs() < 1e-5, "{ts:?} {te:?} dist={dist}");
+
+    // Include `l_del` while healthy; deleting `l_del` in Sketch 1 marks it lost and blocks reuse.
+    run(&mut s, "sketch.include_3d", json!({"refs": [{"sketch": s1, "curve": l_del}]}));
+
+    // 6. Edit Sketch 1 so `l1` rotates to `(20, 20, 0)` and `l_del` is deleted, then reopen.
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.edit", json!({"sketch": s1}));
+    run(&mut s, "sketch.move_point", json!({"point": format!("{l1}.end"), "to": [20, 30]}));
+    run(&mut s, "sketch.delete", json!({"entities": [l_del]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    let mut reopened = Session::new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    let d_perp_after = solved_fit(&reopened, s2, &w_perp, 1) - solved_fit(&reopened, s2, &w_perp, 0);
+    assert!(
+        (d_perp_after.x + d_perp_after.y).abs() < 1e-6 && d_perp_after.x.abs() + d_perp_after.y.abs() + d_perp_after.z.abs() > 1.0,
+        "perpendicular updated: {d_perp_after:?}"
+    );
+    let d_par_after = solved_fit(&reopened, s2, &w_par, 1) - solved_fit(&reopened, s2, &w_par, 0);
+    assert!(
+        (d_par_after.x - d_par_after.y).abs() < 1e-6 && d_par_after.z.abs() < 1e-6 && d_par_after.x.abs() > 1.0,
+        "parallel updated: {d_par_after:?}"
+    );
+
+    run(&mut reopened, "sketch.edit", json!({"sketch": s2}));
+    let w_lost = run(&mut reopened, "sketch.line3d", json!({"points": [[0, 25, 2], [10, 25, 4]]}))["curves"][0].as_str().unwrap().to_string();
+    assert!(
+        reopened.execute("sketch.constraint.parallel", &json!({"a": w_lost, "b": {"sketch": s1, "curve": l_del}})).is_err(),
+        "lost Include link should not be reused"
+    );
+}
+
 /// Measure gives a 3D spline's length along the curve, not along the polyline drawn for it,
 /// which runs inside it: the parabola's own length, 10 (2√5 + asinh 2).
 #[test]

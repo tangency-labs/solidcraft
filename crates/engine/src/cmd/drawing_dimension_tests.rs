@@ -209,6 +209,7 @@ fn placing_leaves_the_callers_dimensions_as_they_were() {
         first_end: None,
         second_end: None,
         tolerance: None,
+        role: None,
         choose_diameter: false,
         fit_sheet: false,
     };
@@ -6102,6 +6103,39 @@ fn a_domes_tip_on_its_axis_is_a_corner() {
     let read = run(&mut opened, INSPECT, json!({"dimension": added["dimension"]}));
     reads(&read, 8.0, "8.00");
     assert_eq!(read["record"]["kind"], added["record"]["kind"]);
+}
+
+/// A dimension added as a reference reads in parentheses and one made basic reads plain (its box
+/// is drawn on the paper); an edit changes the role and names it, undo puts it back, a reopened
+/// design keeps it, and a tolerance on a reference or basic dimension is refused.
+#[test]
+fn a_dimension_role_adds_edits_undoes_reopens_and_refuses_a_tolerance() {
+    let (mut s, view) = front_view();
+    let drawing = s.drawing("test").unwrap().id;
+    let view_id = ids::encode(view);
+    let edge = json!({"length": {"edge": [40, 0, 30]}});
+    let reference = run(&mut s, ADD, json!({"view": view_id, "kind": edge, "decimals": 0, "role": "auxiliary"}));
+    reads(&reference, 80.0, "(80)");
+    assert_eq!(reference["record"]["role"], json!("auxiliary"));
+    let id = reference["dimension"].clone();
+
+    assert_eq!(edit(&mut s, &id, json!({"role": "exact"}))["changed"], json!(["role"]));
+    reads(&run(&mut s, INSPECT, json!({"dimension": id})), 80.0, "80");
+    assert_eq!(edit(&mut s, &id, json!({"role": "exact"}))["changed"], json!([]), "the same role changes nothing");
+    run(&mut s, "edit.undo", json!({}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": id})), 80.0, "(80)");
+    run(&mut s, "edit.redo", json!({}));
+
+    let tolerance = s.execute(EDIT, &json!({"dimension": id, "set": {"tolerance": {"plus": 0.1, "minus": 0.1}}}));
+    assert!(tolerance.is_err_and(|e| e.to_string().contains("takes no tolerance")), "a basic dimension takes no tolerance");
+    let both = json!({"view": view_id, "kind": edge, "role": "auxiliary", "tolerance": {"plus": 0.1, "minus": 0.1}});
+    assert!(refused(&mut s, both).contains("takes no tolerance"));
+
+    let mut opened = reopened(&mut s, drawing, "dimension-role.solidcraft");
+    let read = run(&mut opened, INSPECT, json!({"dimension": id}));
+    assert_eq!(read["record"]["role"], json!("exact"), "{read}");
+    assert_eq!(edit(&mut opened, &id, json!({"role": "normal"}))["changed"], json!(["role"]));
+    assert_eq!(run(&mut opened, INSPECT, json!({"dimension": id}))["record"].get("role"), None, "normal is not saved");
 }
 
 /// The flat pattern view's plate ([`crate::drawing_scene::tests::plate`]) with a Ø10 cut-out

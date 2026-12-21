@@ -1658,6 +1658,21 @@ fn kept_axis_line(app: &SolveApp, d: &Dialog) -> Option<(Vec3, Vec3)> {
 }
 
 /// Under Rotate's Angle row, while an edited turn keeps its own axis: says so (#17560).
+/// The parts welded to the bodies moved, which move with them as one (#24180, `solid.move`
+/// takes them along), as a note naming them; none for a copy or where nothing is welded to them.
+pub fn welded_note(host: &mut impl ToolBody, app: &SolveApp, d: &Dialog) {
+    if app.session.doc.welds.is_empty() || copies(d) {
+        return;
+    }
+    let world = crate::open_meshing::session_world(&app.session);
+    let welded: Vec<String> =
+        app.session.doc.welded_to(&bodies_of(app, d)).into_iter().filter(|(b, _)| world.body(b).is_some()).map(|(b, _)| b).collect();
+    if !welded.is_empty() {
+        let text = solidcraft_ui_text::format("dialog.move_welded", &[("parts", &welded.join(", "))]);
+        render(host, [crate::tool_form::Field::hint("move_welded", &text)]);
+    }
+}
+
 pub fn kept_axis_note(host: &mut impl ToolBody, inputs: &[SelInput], extra: &serde_json::Map<String, Value>) {
     if kept_axis(inputs, extra).is_some() {
         let key = if extra.contains_key("about") { "dialog.move_kept_edge" } else { "dialog.move_kept_axis" };
