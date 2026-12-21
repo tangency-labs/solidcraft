@@ -254,6 +254,23 @@ millimetres, so changing the view scale does not change that extension.
 - **Elsewhere:** center mark, centermark.
 - **For translators:** a mark printed on the drawing, not the mouse pointer.
 
+### circular symmetry
+
+A Form's repetition of equal sectors around an axis, so that an edit to one sector is copied
+turned to all the others.
+
+Each control's partner is the control one sector further around; a control on the axis is its own
+partner and moves only along the axis.
+
+- **In SolidCraft:** `form.prototype.make_circular` (`axis` or `line`, `sectors`, `keep`,
+  `sector_point`, `tolerance`) sets it up; `form.prototype.inspect` reports `symmetry_axis`; a
+  Form's saved `symmetry` carries `circular`.
+- **Don't use:** rotational pattern, circular pattern (Circular Pattern copies features),
+  radial mirror.
+- **Elsewhere:** radial symmetry, rotational symmetry.
+- **For translators:** not Circular Pattern, which makes copies; this keeps one Form's sectors
+  alike.
+
 ### component
 
 A named container of bodies, sketches, construction geometry and other components that can be
@@ -511,6 +528,21 @@ makes is a *group*.
 - **Elsewhere:** folder, node.
 - **For translators:** not a group and not a folder on disk.
 
+### Form Extrude
+
+A command that starts a Form from one closed, flat profile by moving the profile along the normal
+of its plane.
+
+The Form's cage follows the profile until it is sculpted, as a Form Pipe follows its path. Compare
+Extrude, which makes an exact solid from a profile; a Form Extrude makes a cage to sculpt.
+
+- **In SolidCraft:** `form.extrude` with `distance`, `symmetric`, `segments`, `layers`,
+  `corner_angle` and `caps`; a Form's saved `pipe` record carries `generator: {extrude: …}` beside
+  its source.
+- **Don't use:** Form sweep, cage extrude (for this command).
+- **Elsewhere:** extrude in a freeform or subdivision workspace.
+- **For translators:** not Extrude, and not the drag that extrudes faces or edges of a Form's cage.
+
 ### frozen point
 
 A Form control point that edits of the Form's shape leave where it is.
@@ -646,6 +678,21 @@ its provenance, not its place.
 - **Elsewhere:** library location, library path.
 - **For translators:** a place on a disk or a drive; not a place in a design.
 
+### library receipt
+
+What a design's copy of a *library entry* keeps about where it came from: the library, the entry,
+the entry's revision then, and a hash of the values copied.
+
+The design owns the copy; the receipt only lets SolidCraft say whether the library has a newer
+revision or the copy was changed in the design, and update the copy. A copy from a library file
+(`library.apply`) has no receipt.
+
+- **In SolidCraft:** `solidcraft_doc::library_origin::LibraryOrigin`, the `origin` key of a design
+  material and of a look; `library.entry.status`, `library.entry.update`.
+- **Don't use:** link (a design's link to another file is something else), reference, source.
+- **Elsewhere:** library link, catalog origin.
+- **For translators:** a note of where a copy came from; not a shop receipt or a payment.
+
 ### line group
 
 The set of line widths a drawing's lines are drawn in, named by the width of its wide line.
@@ -687,6 +734,20 @@ Each occurrence of a linked subassembly is a *rigid occurrence* or a *flexible o
 - **Don't use:** nested assembly, child assembly, linked assembly.
 - **Elsewhere:** sub-assembly, nested assembly.
 - **For translators:** see *subassembly*; this entry is the linked kind.
+
+### Make circular
+
+A Form edit that pairs the control points through the cage layout, from one sector to the next
+around an axis, and makes every sector a turned copy of the kept one, then keeps the Form's
+*circular symmetry* about that axis.
+
+- **In SolidCraft:** `form.prototype.make_circular` with `axis` or `line`, `sectors`, `keep`,
+  `sector_point` and `tolerance`; `form.prototype.inspect` reports the axis as `symmetry_axis`;
+  a Form's saved `symmetry` carries `circular`.
+- **Don't use:** Circular Pattern (it copies bodies or features), revolve, radial mirror.
+- **Elsewhere:** radial symmetry, circular symmetry.
+- **For translators:** not Circular Pattern, which makes copies; this changes one Form so that
+  its sectors match.
 
 ### manipulator
 
@@ -739,6 +800,20 @@ A material sets mass, centre of gravity and strength values. How the body looks 
 - **Don't use:** material for a render or visual material.
 - **Elsewhere:** material, physical material.
 - **For translators:** not an appearance.
+
+### material card
+
+A record of a *material*'s engineering values, each with its source and the conditions it was
+measured under.
+
+A card is checked when it is read and never changes the density used for mass. Schema 2 adds a
+*value basis*, a direction and a test method to each value, and more kinds of value.
+
+- **In SolidCraft:** `solidcraft_doc::physical_material::MaterialCard`; the `physical_card` key of
+  `material.create`, `material.edit` and `user_materials`; `material.properties.validate`.
+- **Don't use:** datasheet (that is a supplier's document), material data sheet.
+- **Elsewhere:** material card, material record, engineering data.
+- **For translators:** a record of values; not a playing card or a card in the user interface.
 
 ### material library
 
@@ -1133,6 +1208,17 @@ sketch. The sketches and slabs are ordinary features in one timeline folder.
   a section plane of Section Analysis, which only changes the view; "slabs" are the solid layers
   extruded between the planes.
 
+### sector
+
+One of the equal turns of a Form with circular symmetry: the part between one partner and the
+next around the axis.
+
+- **In SolidCraft:** `form.prototype.make_circular` `sectors` (2 to 64), keep `sector` with
+  `sector_point`; the symmetry row's **Circular** choice shows the sector count.
+- **Don't use:** segment (a Form's spans), slice, wedge.
+- **Elsewhere:** circular sector, repeat.
+- **For translators:** a geometric sector of a turn, not a business sector.
+
 ### settings profile
 
 A named set of input and interface preferences that can be switched, exported and imported as
@@ -1384,6 +1470,20 @@ The default. It mixes freely with a *Linked design*: a `.sc` may link part and a
 - **Don't use:** hybrid design, single-file mode.
 - **Elsewhere:** multi-body part file.
 - **For translators:** one file holds all of the design.
+
+### value basis
+
+What kind of number a value on a *material card* is: a least, greatest, typical, stated or
+statistical value.
+
+A value with no basis is reported as unspecified; nothing is assumed. The A and B bases are the
+statistical lower bounds that 99% and 90% of a population meet with 95% confidence.
+
+- **In SolidCraft:** the `basis` key of a card property (`minimum`, `typical`, `nominal`,
+  `characteristic`, `a_basis`, `b_basis`, `maximum`); the report's `unspecified_basis` list.
+- **Don't use:** value type, quality (both mean other things).
+- **Elsewhere:** basis, design allowable basis, value type.
+- **For translators:** the basis of a number; not a base plane or a base feature.
 
 ### view angles
 
