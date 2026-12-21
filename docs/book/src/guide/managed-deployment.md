@@ -22,6 +22,7 @@ can run it. People without administrator rights can install it just for themselv
 | Policy | Registry value | Type | Values |
 |---|---|---|---|
 | Check for updates | `CheckForUpdates` | `REG_DWORD` | `1`: checks at start and once a day, and people cannot turn them off. `0`: no checks at all, as with `SOLIDCRAFT_UPDATE_CHECK=0` ([Updates and privacy](updates.md)). |
+| Newest approved update | `UpdateMaxVersion` | `REG_SZ` | A semantic version such as `0.51.2`. Releases above it are never offered or installed; invalid text counts as not set. |
 | Hours between update checks | `UpdateCheckInterval` | `REG_DWORD` | `1` to `168`: how many hours an open SolidCraft waits between automatic update checks (an hour to a week). The check at start stays. Not set, or a number outside that range: every 24 hours. After a failed check it still retries after an hour, and after a GitHub rate limit it still waits as long as GitHub says. GitHub allows 60 anonymous requests an hour per IP address, shared by every computer behind it. SolidCraft 0.54 or later. |
 | Anonymous usage statistics | `UsageStatistics` | `REG_DWORD` | `0`: SolidCraft sends no usage statistics, keeps none to send later and shows no notice about them, and people cannot turn them on. `1`: each person chooses. SolidCraft 0.46 or later; what is sent is in [Privacy](https://github.com/tangency-labs/solidcraft/blob/main/docs/privacy.md). |
 | Organization name | `OrganizationName` | `REG_SZ` | The name shown as **Managed by** and the name, up to 64 characters on one line. It changes no setting. |
@@ -270,3 +271,19 @@ read it, for example `C:\ProgramData\ACME\solidcraft-profile.json`,
 [Managed by a launcher](updates.md#managed-by-a-launcher) is about a program that installs and
 updates SolidCraft for one person. A policy is an organization's setting. The two do not affect
 each other.
+
+## Hold updates at an approved version
+
+Set `UpdateMaxVersion` to a semantic version such as `0.51.2`. macOS uses a string
+in domain `io.tangencylabs.solidcraft`; Linux and FreeBSD use a string in
+`/etc/solidcraft/policy.json`. Windows uses `Software\Policies\SolidCraft`.
+Invalid values count as not set. A computer already newer is never offered a downgrade.
+
+Without a custom feed, we ask GitHub's latest endpoint as before. If that release exceeds
+the cap, we make one extra request to `releases/tags/v<version>` for the approved version.
+That request also counts against GitHub's rate limit. Publish the approved release under
+that tag; if it is unavailable, no release above the cap is offered. The pill and
+**Check now** show the organization's approval limit. With `UpdateFeedUrl`, we cap its
+answer without contacting GitHub; the feed must name an approved release.
+**Update now** checks the cap again after refreshing the release.
+Without this policy, update behavior stays the same.

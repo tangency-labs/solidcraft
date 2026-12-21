@@ -94,6 +94,7 @@ fn schemas_and_the_key_check_agree() {
         &[
             "body_index",
             "color",
+            "component_bodies",
             "components",
             "copper",
             "folder",
@@ -114,6 +115,7 @@ fn schemas_and_the_key_check_agree() {
             "representation",
             "reuse_import",
             "silkscreen",
+            "solder_mask",
             "split_folder",
             "split_to_files",
             "structure",

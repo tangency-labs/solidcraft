@@ -12,6 +12,7 @@ pub mod make_symmetric;
 pub mod matching;
 pub mod pipe_network;
 pub mod primitives;
+pub mod profile_extrusion;
 pub mod projection;
 pub mod pull;
 pub mod smooth;
