@@ -246,15 +246,93 @@ fn a_g0_rebuild_reports_the_angle_after_at_each_edge() {
     assert!(edges.iter().filter(|e| e["kind"] == "free").all(|e| e["angle_after_deg"].is_null()), "{r}");
 }
 
-/// T6: a fit spline turned a quarter turn about Y is a rational surface, whose refit has no
-/// certified bound: refused (rational).
+/// T6 (#34063): a fit spline turned a quarter turn about Y is a rational surface (each section
+/// one quarter circle, weights 1, √2/2, 1), rebuilt to a non-rational 7 × 7 cubic net. The refit
+/// is a least-squares fit at the surface's own parameters (four samples a control point and one
+/// more, its ends held), and the bound compares the two at the same parameters. That fit of one
+/// rational quarter circle of radius 14 by four cubic spans misses it by at most 0.0023 mm
+/// (computed on its own: the same least squares in plain arithmetic, sampled finely), and the
+/// profile is one smooth cubic spline: 0.1 mm holds the bound with room.
 #[test]
-fn a_rational_face_is_refused() {
+fn a_rational_face_is_rebuilt_to_a_polynomial_net() {
     let mut s = Session::default();
     let curve = spline(&mut s, json!("XY"), "Profile", json!([[10, 0], [14, 5], [12, 10]]), false);
     run(&mut s, "surface.revolve", json!({"sketch": "Profile", "curves": [curve], "axis": "y", "angle": "90 deg", "body_name": "Turned"}));
-    let why = refused(&mut s, json!({"faces": [[14, 5, 0]], "degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4}, "tolerance": 0.1}));
-    assert!(why.contains("rational"), "{why}");
+    let r = run(&mut s, "surface.rebuild", json!({"faces": [[14, 5, 0]], "degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4}, "tolerance": 0.1}));
+    let face = &r["faces"][0];
+    assert_eq!(face["after"]["count"], json!({"u": 7, "v": 7}), "{r}");
+    let bound = face["bound_mm"].as_f64().unwrap();
+    assert!(bound > 0.0 && bound <= 0.1, "{r}");
+    let net = run(&mut s, "model.control_net", json!({"body": "Turned", "face": [14, 5, 0]}));
+    assert!(net["weights"].is_null(), "a non-rational net: {net}");
+}
+
+/// The issue's revolve (#34063): a fit spline through (10, 0), (15, −10), (12, −20) on the XZ
+/// plane (world (10, 0, 0), (15, 0, 10), (12, 0, 20): the plane's second axis is −Z) turned a
+/// whole turn about Z: one rational face, its seam where the turn closes, its two boundary
+/// circles of radius 10 (z = 0) and 12 (z = 20).
+fn whole_turn(s: &mut Session) {
+    let curve = spline(s, json!("XZ"), "S", json!([[10, 0], [15, -10], [12, -20]]), false);
+    run(s, "surface.revolve", json!({"sketch": "S", "curves": [curve], "axis": "Z", "body_name": "R"}));
+}
+
+/// The certified bound a `past_tolerance` refusal names (`... its certified bound is 1.234e-1`).
+fn refused_bound(why: &str) -> f64 {
+    let at = why.find("certified bound is ").unwrap_or_else(|| panic!("no bound in {why}"));
+    let rest = &why[at + "certified bound is ".len()..];
+    let end = rest.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | 'e' | '-' | '+'))).unwrap_or(rest.len());
+    rest[..end].parse().unwrap_or_else(|_| panic!("a bound in {why}"))
+}
+
+/// #34063: the issue's example. The whole turn is accepted now (not refused as rational), and the
+/// refit is held to the same bound at the same parameters as any face's. A whole circle written
+/// as four rational quarter arcs is not twice differentiable at their joins (its second
+/// derivative in the parameter jumps there), which a cubic spline of uniform spans is, so the fit
+/// at the same parameters closes on it only as the square of the span: eight cubic spans round
+/// the boundary circle of radius 10 miss it by 0.11599 mm, 32 spans by 0.00520 mm (each computed on
+/// its own, the same least squares as the refit in plain arithmetic; a boundary row of the refit
+/// is the fit of that boundary's samples alone). So at 8 × 8 spans and 0.001 mm it is refused
+/// past its tolerance, with a bound of at least 0.1159 mm; at 32 spans round and 8 along within
+/// 0.05 mm it is rebuilt to a non-rational 35 × 11 net, its bound at least 0.0051 mm and within
+/// the tolerance, its seam kept one edge.
+#[test]
+fn the_issue_s_whole_turn_is_rebuilt_or_refused_with_its_bound() {
+    let mut s = Session::default();
+    whole_turn(&mut s);
+    let why =
+        refused(&mut s, json!({"faces": [[15, 0, 10]], "body": "R", "degree": {"u": 3, "v": 3}, "spans": {"u": 8, "v": 8}, "tolerance": 0.001}));
+    assert!(why.contains("past_tolerance"), "{why}");
+    let bound = refused_bound(&why);
+    eprintln!("#34063: the whole turn at 8 x 8 spans: bound {bound:e} mm");
+    // the message rounds it to four figures
+    assert!(bound >= 0.1159, "{why}");
+    let r = run(
+        &mut s,
+        "surface.rebuild",
+        json!({"faces": [[15, 0, 10]], "body": "R", "degree": {"u": 3, "v": 3}, "spans": {"u": 32, "v": 8}, "tolerance": 0.05}),
+    );
+    let face = &r["faces"][0];
+    assert_eq!(face["after"]["count"], json!({"u": 35, "v": 11}), "{r}");
+    assert_eq!(face["after"]["degree"], json!({"u": 3, "v": 3}), "{r}");
+    let bound = face["bound_mm"].as_f64().unwrap();
+    eprintln!("#34063: the whole turn at 32 x 8 spans: bound {bound:e} mm in {} ms", r["ms"]);
+    assert!((0.0051..=0.05).contains(&bound), "{r}");
+    assert!(r["edges"].as_array().unwrap().iter().any(|e| e["kind"] == "seam"), "{r}");
+    let net = run(&mut s, "model.control_net", json!({"body": "R", "face": [15, 0, 10]}));
+    assert!(net["weights"].is_null(), "a non-rational net: {net}");
+}
+
+/// #34063: the whole turn rebuilt with one straight span along the profile is refused past its
+/// tolerance, with its bound. Every point of a straight span between the two end circles (radii
+/// 10 and 12) is within radius 12 of the axis (a segment's distance from a line is at most its
+/// ends'), while the profile reaches radius 15 at its middle fit point: the refit misses the face
+/// by at least 3 mm there, past 1 mm.
+#[test]
+fn the_whole_turn_with_a_straight_profile_is_past_its_tolerance() {
+    let mut s = Session::default();
+    whole_turn(&mut s);
+    let why = refused(&mut s, json!({"faces": [[15, 0, 10]], "body": "R", "degree": {"u": 3, "v": 1}, "spans": {"u": 8, "v": 1}, "tolerance": 1.0}));
+    assert!(why.contains("past_tolerance"), "{why}");
 }
 
 /// T7: the lens with a Ø6 hole cut across it: its wall is trimmed, and refused (trimmed).
