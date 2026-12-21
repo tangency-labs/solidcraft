@@ -402,28 +402,13 @@ pub fn body_distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClos
     distance_from_mesh(a, b, m, Search::WithCores)
 }
 
-/// Whether two pieces of a join's result touch, to `tol`, as far as the projection rounds alone
-/// show. Two pieces that touch along a line where they are curved apart (a spoke against a round
-/// hub) are told to touch or not by how near the line their meshes start the rounds: the rounds
-/// run out before they reach it. Designs are built on those answers (which pieces become bodies
-/// of their own, and so which one later features join), so this keeps them. To measure, use
-/// [`body_distance`].
-///
-/// # Errors
-///
-/// As [`body_distance`].
-pub fn pieces_touch(a: &DistanceShape, b: &DistanceShape, tol: f64) -> Result<bool> {
-    let Some(m) = a.mesh_closest(b, tol + 2.0 * (a.chord + b.chord)) else { return Ok(false) };
-    let d = distance_from_mesh(a, b, m, Search::RoundsOnly)?;
-    Ok(d.exact && d.distance <= tol)
-}
-
 /// How a pair of features whose projection rounds ran out is measured.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Search {
     /// From the features' cores as well ([`settle_from_cores`]).
     WithCores,
-    /// Where the rounds left it.
+    /// Where the rounds left it: the answer before cores were searched, which tests compare with.
+    #[cfg_attr(not(test), allow(dead_code))]
     RoundsOnly,
 }
 
@@ -462,10 +447,8 @@ fn distance_from_mesh(a: &DistanceShape, b: &DistanceShape, m: MeshClosest, sear
                     };
                     let more = if rested || search == Search::RoundsOnly { Vec::new() } else { settle_from_cores(a, xa, b, xb, settled) };
                     for Pair { distance, on_a, on_b } in std::iter::once(settled).chain(more) {
-                        // Whether a point is on its face is the dear part: asked only of a nearer pair,
-                        // save where a design's answer, its refusals too, must stay as it was.
-                        let nearer = best.is_none_or(|bd| distance < bd.distance);
-                        if (nearer || search == Search::RoundsOnly) && holds(a, xa, on_a)? && holds(b, xb, on_b)? && nearer {
+                        // Whether a point is on its face is the dear part: asked only of a nearer pair.
+                        if best.is_none_or(|bd| distance < bd.distance) && holds(a, xa, on_a)? && holds(b, xb, on_b)? {
                             best = Some(BodyDistance { distance, from: on_a, to: on_b, exact: true });
                             if distance <= contact_tol {
                                 break 'search;
@@ -725,6 +708,47 @@ pub fn faces_closest(a: &Body, faces: &[usize], b: &Body, to: &[usize]) -> Resul
     let ((ops_a, order_a), (ops_b, order_b)) = (&*form_a, &*form_b);
     let c = ops_a.closest_faces(order_a, faces, ops_b, order_b, to).map_err(|e| failed(&e))?;
     Ok(Some(BodyDistance { distance: c.distance, from: Vec3::from(c.from), to: Vec3::from(c.to), exact: true }))
+}
+
+impl Body {
+    /// Whether any pair of exact trimmed faces lies within `tol`.
+    /// Face boxes reject faces with no partner within `tol`; the faces left are solved in one
+    /// exact closest-face query. `None` means bounds are unavailable and the caller must use
+    /// the full exact closest-face query.
+    ///
+    /// # Errors
+    /// Returns an error when the exact closest-face solve fails.
+    pub fn touches_within(&self, other: &Body, tol: f64) -> Result<Option<bool>> {
+        if !tol.is_finite() || tol < 0.0 {
+            return Ok(None);
+        }
+        let (Some(boxes_a), Some(boxes_b)) = (self.face_boxes(), other.face_boxes()) else { return Ok(None) };
+        // Only faces with a partner whose box comes within tol can touch: the Euclidean box gap
+        // is a lower bound on the exact face gap. Those faces go to one exact solve, which
+        // copies both bodies once and searches the selections together.
+        let (mut near_a, mut near_b) = (vec![false; boxes_a.len()], vec![false; boxes_b.len()]);
+        for (a, ba) in boxes_a.iter().enumerate() {
+            for (b, bb) in boxes_b.iter().enumerate() {
+                if ba.distance_to_box(bb) <= tol {
+                    if let Some(x) = near_a.get_mut(a) {
+                        *x = true;
+                    }
+                    if let Some(x) = near_b.get_mut(b) {
+                        *x = true;
+                    }
+                }
+            }
+        }
+        let faces_a: Vec<usize> = near_a.iter().enumerate().filter_map(|(i, &n)| n.then_some(i)).collect();
+        let faces_b: Vec<usize> = near_b.iter().enumerate().filter_map(|(i, &n)| n.then_some(i)).collect();
+        if faces_a.is_empty() || faces_b.is_empty() {
+            return Ok(Some(false));
+        }
+        let (Some(form_a), Some(form_b)) = (exact_body(self)?, exact_body(other)?) else { return Ok(None) };
+        let ((ops_a, order_a), (ops_b, order_b)) = (&*form_a, &*form_b);
+        let closest = ops_a.closest_faces(order_a, &faces_a, ops_b, order_b, &faces_b).map_err(|e| failed(&e))?;
+        Ok(Some(closest.distance <= tol))
+    }
 }
 
 /// The closest points of `p` and the faces or edges `to` of `b`, as [`edges_closest`] measures

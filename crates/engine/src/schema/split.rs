@@ -32,8 +32,10 @@ pub struct SplitBodyParams {
     /// Omit this point to use the usual piece order. Use it when keeping all pieces.
     #[serde(default)]
     pub keep_name_at: Option<Point3>,
-    /// A face of a body to split along, its surface extended. Read when none of `sketch`, `line`
-    /// and `curves` is given.
+    /// A face of a body to split along, its surface extended (a plane, a cylinder or a cone runs
+    /// on by itself; a bounded surface, such as a spline's, is continued straight past the edges
+    /// where its cut would end inside the body). Read when none of `sketch`, `line` and `curves`
+    /// is given.
     #[serde(default)]
     pub tool: Option<ToolFace>,
     /// With `tool`: use only the face's infinite plane, which follows the face. The face must
@@ -112,7 +114,9 @@ pub struct SplitFaceParams {
     #[serde(default)]
     #[schemars(length(min = 1, max = 1000))]
     pub face_bodies: Option<Vec<String>>,
-    /// A face of a body to split along, its surface extended.
+    /// A face of a body to split along, its surface extended (a plane, a cylinder or a cone runs
+    /// on by itself; a bounded surface, such as a spline's, is continued straight past the edges
+    /// where its cut would end inside the faces).
     #[serde(default)]
     pub tool: Option<ToolFace>,
     /// A sketch, by id or name, whose curves split the faces along its normal. Read when no

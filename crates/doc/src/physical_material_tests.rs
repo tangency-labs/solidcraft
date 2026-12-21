@@ -14,6 +14,28 @@ fn orthotropic(e: [f64; 3], nu: [f64; 3]) -> Value {
         "young_moduli_pa":e,"shear_moduli_pa":[4e9,4e9,4e9],"poisson_ratios":nu}})
 }
 
+/// A schema 1 card saves the bytes it saved before card schema 2. Library revisions and linked
+/// bodies' material fingerprints hash these bytes, so they must not move.
+#[test]
+fn a_version_1_card_keeps_its_exact_bytes() {
+    let mut value = card(json!({"kind":"density","kg_m3":600.}));
+    value["properties"].as_array_mut().unwrap().push(json!({"data":isotropic(12e9,0.25),"source_id":"test",
+        "conditions":{"temperature_k":293.15,"state":"synthetic"}}));
+    let saved = ValidatedCard::from_value(&value).unwrap();
+    // Both values were taken at 319a984159, before card schema 2.
+    let bytes = concat!(
+        r#"{"schema_version":1,"designation":"Original synthetic fixture","family":"wood","sources":[{"id":"test","#,
+        r#""title":"Analytic synthetic data, not a material specification","kind":"illustrative","license":"MIT OR Apache-2.0","#,
+        r#""reference":null}],"properties":[{"data":{"kind":"density","kg_m3":600.0},"source_id":"test","conditions":"#,
+        r#"{"temperature_k":null,"moisture_dry_basis_kg_kg":null,"strain_rate_per_s":null,"state":null}},{"data":{"kind":"elasticity","#,
+        r#""model":{"symmetry":"isotropic","young_modulus_pa":12000000000.0,"poisson_ratio":0.25}},"source_id":"test","conditions":"#,
+        r#"{"temperature_k":293.15,"moisture_dry_basis_kg_kg":null,"strain_rate_per_s":null,"state":"synthetic"}}]}"#
+    );
+    assert_eq!(serde_json::to_string(&saved).unwrap(), bytes);
+    let material = crate::UserMaterial { name: "Fixture".into(), density: 0.6, appearance: None, physical_card: Some(saved), origin: None };
+    assert_eq!(crate::LinkedBodyProperties::fingerprint(&material).unwrap(), "0801faaf6098a2222a35c9f99f30f634eaf059eacc5cdd95d9b4b9fc14f9f6c7");
+}
+
 #[test]
 fn directional_isotropy_and_principal_axes_match_analytic_values() {
     let iso = admit_card(&card(isotropic(12e9, 0.25))).unwrap();
@@ -72,6 +94,7 @@ fn directional_queries_refuse_unknown_unstable_and_nonfinite_inputs() {
         data: PropertyData::Elasticity { model: Elasticity::Isotropic { young_modulus_pa: 12e9, poisson_ratio: 0.6 } },
         source_id: "test".into(),
         conditions: Conditions::default(),
+        basis: None,
     });
     assert!(material.directional_modulus([1., 0., 0.]).is_err());
 }
@@ -211,7 +234,7 @@ fn hostile_units_sources_fields_and_budgets_are_rejected() {
     bad["sources"] = json!([valid["sources"][0], valid["sources"][0]]);
     assert!(validate_card(&bad).is_err());
     let mut bad = valid.clone();
-    bad["schema_version"] = json!(2);
+    bad["schema_version"] = json!(3);
     assert!(validate_card(&bad).is_err());
     let mut bad = valid.clone();
     bad["designation"] = json!("x".repeat(257));
@@ -226,4 +249,179 @@ fn hostile_units_sources_fields_and_budgets_are_rejected() {
         deep = json!([deep]);
     }
     assert!(validate_card(&deep).is_err());
+}
+
+/// A property citing the fixture's source, with an optional direction and basis.
+fn property(data: Value, direction: Option<&str>, basis: Option<&str>) -> Value {
+    let mut p = json!({"data":data,"source_id":"test"});
+    if let Some(direction) = direction {
+        p["conditions"] = json!({"direction":direction});
+    }
+    if let Some(basis) = basis {
+        p["basis"] = json!(basis);
+    }
+    p
+}
+fn card_of(version: u32, properties: Vec<Value>) -> Value {
+    let mut value = card(json!({"kind":"density","kg_m3":600.}));
+    value["schema_version"] = json!(version);
+    value["properties"] = json!(properties);
+    value
+}
+fn refusal(value: &Value) -> String {
+    validate_card(value).unwrap_err().to_string()
+}
+fn tensile() -> Value {
+    json!({"kind":"tensile_strength","pa":5e7})
+}
+
+#[test]
+fn the_version_is_the_lowest_that_holds_the_card() {
+    let plain = card_of(1, vec![property(tensile(), None, None)]);
+    let mut method = property(tensile(), None, None);
+    method["conditions"] = json!({"method":"ISO 527-2, 1A"});
+    let uses: Vec<(Value, &str)> = vec![
+        (card_of(1, vec![property(tensile(), None, Some("typical"))]), "a basis"),
+        (card_of(1, vec![property(tensile(), Some("z"), None)]), "a direction"),
+        (card_of(1, vec![method]), "a test method"),
+        (card_of(1, vec![property(json!({"kind":"elongation_break","ratio":0.58}), None, None)]), "elongation_break"),
+        (card_of(1, vec![property(json!({"kind":"tensile_modulus","pa":3e9}), None, None)]), "tensile_modulus"),
+        (with(&plain, "description", json!("A plain\nparagraph.")), "a description"),
+        (with(&plain, "designations", json!(["1.4401", "AISI 316"])), "other designations"),
+        (with(&plain, "similar_to", json!(["SUS316"])), "similar designations"),
+    ];
+    for (v1, what) in uses {
+        // Each schema 2 field alone needs schema 2, and schema 2 holds it.
+        let message = refusal(&v1);
+        assert!(message.contains(what) && message.contains("schema_version 2"), "{message}");
+        let v2 = with(&v1, "schema_version", json!(2));
+        assert_eq!(validate_card(&v2).unwrap().schema_version, 2, "{what}");
+        let parsed = admit_card(&v2).unwrap();
+        assert_eq!(parsed.needed_version(), 2);
+        assert_eq!(admit_card(&serde_json::to_value(&parsed).unwrap()).unwrap(), parsed, "{what} round-trips");
+    }
+    assert_eq!(validate_card(&plain).unwrap().schema_version, 1);
+    assert_eq!(admit_card(&plain).unwrap().needed_version(), 1);
+    assert!(refusal(&with(&plain, "schema_version", json!(2))).contains("fits schema_version 1"));
+    assert!(refusal(&with(&plain, "schema_version", json!(0))).contains("expected 1 or 2"));
+}
+
+fn with(value: &Value, field: &str, x: Value) -> Value {
+    let mut value = value.clone();
+    value[field] = x;
+    value
+}
+
+#[test]
+fn a_kind_repeats_only_when_the_repeats_differ() {
+    let labels =
+        |properties: Vec<Value>| -> Vec<String> { admit_card(&card_of(2, properties)).unwrap().properties.iter().map(Property::label).collect() };
+    let ok = |properties: Vec<Value>| validate_card(&card_of(2, properties)).map(|_| ()).map_err(|e| e.to_string());
+    let by_layer = vec![property(tensile(), Some("xy"), Some("typical")), property(tensile(), Some("z"), Some("typical"))];
+    assert_eq!(ok(by_layer.clone()), Ok(()));
+    assert_eq!(labels(by_layer), ["tensile_strength:xy:typical", "tensile_strength:z:typical"]);
+    let twice = ok(vec![property(tensile(), Some("z"), None), property(tensile(), Some("z"), None)]).unwrap_err();
+    assert!(twice.contains("two tensile_strength:z values"), "{twice}");
+    let yield_ = json!({"kind":"yield_strength","pa":2.75e8});
+    assert_eq!(ok(vec![property(yield_.clone(), None, Some("minimum")), property(yield_, None, Some("typical"))]), Ok(()));
+    let mut warm = property(tensile(), Some("z"), None);
+    warm["conditions"]["temperature_k"] = json!(373.15);
+    let tables = ok(vec![property(tensile(), Some("z"), None), warm]).unwrap_err();
+    assert!(tables.contains("temperature tables come later"), "{tables}");
+    let density = json!({"kind":"density","kg_m3":1240.});
+    assert!(ok(vec![property(density.clone(), Some("z"), None)]).unwrap_err().contains("takes no direction"));
+    assert!(ok(vec![property(density.clone(), None, Some("minimum")), property(density, None, Some("typical"))]).unwrap_err().contains("holds one"));
+    let hdt = |load: Option<f64>| property(json!({"kind":"heat_deflection","k":328.15,"load_pa":load}), None, Some("typical"));
+    assert_eq!(ok(vec![hdt(Some(0.45e6)), hdt(Some(1.8e6))]), Ok(()));
+    assert_eq!(labels(vec![hdt(Some(1.8e6))]), ["heat_deflection:1800000_pa:typical"]);
+    assert!(ok(vec![hdt(None), hdt(None)]).unwrap_err().contains("two heat_deflection:typical values"));
+    assert!(ok(vec![property(json!({"kind":"heat_deflection","k":328.15}), Some("z"), None)]).unwrap_err().contains("takes no direction"));
+    let shore = |scale: &str| property(json!({"kind":"hardness","scale":scale,"value":60.}), None, None);
+    assert_eq!(ok(vec![shore("shore_a"), shore("shore_d")]), Ok(()));
+    assert_eq!(labels(vec![shore("shore_a")]), ["hardness:shore_a"]);
+}
+
+#[test]
+fn new_kinds_keep_their_bounds() {
+    let one = |data: Value| validate_card(&card_of(2, vec![property(data, None, None)])).is_ok();
+    for (ratio, valid) in [(0., false), (0.58, true), (100., true), (101., false)] {
+        assert_eq!(one(json!({"kind":"elongation_break","ratio":ratio})), valid, "elongation {ratio}");
+    }
+    for (scale, value, valid) in [
+        ("shore_a", 0., true),
+        ("shore_a", 101., false),
+        ("shore_d", 100., true),
+        ("rockwell_c", 101., false),
+        ("rockwell_b", 130., true),
+        ("rockwell_b", 131., false),
+        ("brinell", 0., false),
+        ("vickers", 1e5, true),
+        ("vickers", 1.1e5, false),
+    ] {
+        assert_eq!(one(json!({"kind":"hardness","scale":scale,"value":value})), valid, "{scale} {value}");
+    }
+    let janka = refusal(&card_of(2, vec![property(json!({"kind":"hardness","scale":"janka","value":4000.}), None, None)]));
+    assert!(janka.contains("unknown variant"), "a later build's scale reads as newer: {janka}");
+    assert!(!one(json!({"kind":"heat_deflection","k":0.})));
+    assert!(!one(json!({"kind":"heat_deflection","k":328.15,"load_pa":0.})));
+    assert!(one(json!({"kind":"heat_deflection","k":328.15,"load_pa":8e6})));
+    for kind in ["proof_stress", "flexural_strength", "flexural_modulus", "tensile_modulus"] {
+        assert!(one(json!({"kind":kind,"pa":5.8e8})), "{kind}");
+        assert!(!one(json!({"kind":kind,"pa":-1.})), "{kind}");
+        assert!(!one(json!({"kind":kind,"pa":1e16})), "{kind}");
+    }
+    // JSON has no NaN; a card made in code is still checked.
+    let mut typed = admit_card(&card_of(2, vec![property(json!({"kind":"proof_stress","pa":5.8e8}), None, None)])).unwrap();
+    typed.properties[0].data = PropertyData::ProofStress { pa: f64::NAN };
+    assert!(typed.validate().is_err());
+
+    let base = card_of(2, vec![property(tensile(), None, Some("typical"))]);
+    assert!(validate_card(&with(&base, "description", json!("Line one.\r\n\tLine two."))).is_ok());
+    for description in [json!("A\u{0}B"), json!("\u{1b}[31m"), json!(" \n "), json!("x".repeat(4097))] {
+        assert!(validate_card(&with(&base, "description", description.clone())).is_err(), "{description}");
+    }
+    assert!(validate_card(&with(&base, "designations", json!(["x".repeat(128)]))).is_ok());
+    assert!(validate_card(&with(&base, "designations", json!(["x".repeat(129)]))).is_err());
+    assert!(validate_card(&with(&base, "similar_to", json!(vec!["SUS316"; 33]))).is_err());
+    assert!(validate_card(&with(&base, "similar_to", json!(["new\nline"]))).is_err());
+    let mut method = base.clone();
+    method["properties"][0]["conditions"] = json!({"method":"m".repeat(257)});
+    assert!(validate_card(&method).is_err());
+    method["properties"][0]["conditions"] = json!({"method":"m".repeat(256)});
+    assert!(validate_card(&method).is_ok());
+}
+
+#[test]
+fn report_labels_name_each_repeat() {
+    let value = card_of(
+        2,
+        vec![
+            property(tensile(), Some("xy"), Some("typical")),
+            property(tensile(), Some("z"), None),
+            property(json!({"kind":"heat_deflection","k":328.15}), None, Some("typical")),
+        ],
+    );
+    let report = validate_card(&value).unwrap();
+    let wood = vec!["temperature_k".to_string(), "state".into(), "moisture_dry_basis_kg_kg".into()];
+    let mut hdt = wood.clone();
+    hdt.push("load_pa".into());
+    assert_eq!(
+        report.missing_condition_fields,
+        BTreeMap::from([
+            ("heat_deflection:typical".into(), hdt),
+            ("tensile_strength:xy:typical".into(), wood.clone()),
+            ("tensile_strength:z".into(), wood)
+        ])
+    );
+    assert_eq!(report.unspecified_conditions, ["tensile_strength:xy:typical", "tensile_strength:z", "heat_deflection:typical"]);
+    assert_eq!(report.unspecified_basis, ["tensile_strength:z"]);
+    assert_eq!(report.property_kinds, ["heat_deflection", "tensile_strength"]);
+    // A schema 1 card's labels are its kinds, so its report keeps today's keys.
+    let old = validate_card(&card(json!({"kind":"density","kg_m3":600.}))).unwrap();
+    assert_eq!(old.missing_condition_fields.keys().collect::<Vec<_>>(), ["density"]);
+    assert_eq!(old.unspecified_basis, ["density"]);
+    // An older report without the basis list still reads.
+    let mut saved = serde_json::to_value(&old).unwrap();
+    saved.as_object_mut().unwrap().remove("unspecified_basis");
+    assert!(serde_json::from_value::<Validation>(saved).unwrap().unspecified_basis.is_empty());
 }
