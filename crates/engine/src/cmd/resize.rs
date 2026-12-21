@@ -29,7 +29,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.resize", "Resize
         "face: [x,y,z], a point on a fillet's or chamfer's face, a hole's bore, or a face a pattern copies; ",
         "value: expr, the size to set (not a change): a length, or a whole number for a count; ",
         "what?: radius|distance|diameter|count|count1|count2 (default: the size of the face's own feature); ",
-        "body?: the body the face is on → feature, edited, field, old, new. One undo step",
+        "body?: the body the face is on → feature, edited, field, old, new, recomputed, restored, failing (the features the change ",
+        "leaves failing). One undo step; none when the value is the one the feature has",
     ))];
 
 /// The feature that made a face, and the pattern that copied it there.
@@ -331,6 +332,7 @@ fn unchanged(feature: &Feature, field: &str, old: &str, new: &str) -> Value {
         "new": new,
         "recomputed": 0,
         "restored": 0,
+        "failing": [],
     })
 }
 

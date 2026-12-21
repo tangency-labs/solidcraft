@@ -5142,7 +5142,7 @@ fn resize_to_the_size_it_has_records_no_edit() {
     let mut s = rounded_box();
     let with_round = s.doc.to_json();
     let out = run(&mut s, "solid.resize", json!({"face": on_front_round(1.0), "value": "1 mm"}));
-    assert_eq!(out["recomputed"], json!(0), "{out}");
+    assert_eq!((&out["recomputed"], &out["failing"]), (&json!(0), &json!([])), "{out}");
     assert_eq!(s.doc.to_json(), with_round);
     s.execute("edit.undo", &json!({})).unwrap();
     assert_ne!(s.doc.to_json(), with_round, "the undo took back an empty edit, not the round");
