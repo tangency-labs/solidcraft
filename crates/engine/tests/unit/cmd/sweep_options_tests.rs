@@ -1057,3 +1057,27 @@ fn sweep_profile_past_round_centre_makes_union() {
     let got = solidcraft_kernel::measure(&world.bodies[1].body).unwrap().volume;
     assert!((got - want).abs() < 1e-5, "volume {got}, expected {want}");
 }
+
+/// `sweep-groove-1.9-round-0.69.0.sc` was saved by SolidCraft 0.69.0: #32362's boundary case, the
+/// 1.9 x 1.9 square that stops 0.1 short of the r 2 fillet's axis, cut along the same three top
+/// edges as `sweep_profile_touching_round_centre_cuts`. 0.69.0 built it. With the touch test
+/// switching routes it still rebuilds as saved: nothing is said to have come out differently, and
+/// the body is the closed form, the filleted base `200000 - 20 (4 - π)` less two straight 98 mm
+/// prisms of 1.9², and the square swept round the quarter turn, its centroid `2 - 0.95` from the
+/// axis (Pappus): `1.9² (π/2) (2 - 0.95)`.
+#[test]
+fn a_groove_short_of_the_round_centre_saved_by_0_69_0_opens_unchanged() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sweep-groove-1.9-round-0.69.0.sc");
+    let mut s = Session::default();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let said = s.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()), "{:?}", s.model.results);
+    let w = 1.9;
+    let want = 200_000.0 - 20.0 * (4.0 - PI) - 2.0 * 98.0 * w * w - w * w * (PI / 2.0) * (2.0 - w / 2.0);
+    assert!((want - 199_269.317_75).abs() < 1e-4, "{want}");
+    let got = only_volume(&s);
+    assert!((got - want).abs() < 1e-6, "volume {got}, expected {want}");
+    assert_eq!(s.world_state().unwrap().bodies[0].body.face_count(), 13);
+}
