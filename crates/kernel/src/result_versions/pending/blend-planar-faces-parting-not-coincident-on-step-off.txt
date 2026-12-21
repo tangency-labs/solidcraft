@@ -1,0 +1,1 @@
+blend: a fillet or chamfer whose session searches an edge's radial sectors (directly or through its boolean) puts a planar face proved to part from a planar sector face on its own side, not coincident with it, where the steps leave the faces before they part (#35698)
