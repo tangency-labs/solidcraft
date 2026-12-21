@@ -3227,10 +3227,15 @@ fn a_loft_to_a_point_not_past_its_last_section_is_refused() {
 /// #34991 review: `loft-point-three-sections-0.69.0.sc`, saved by the 0.69.0 release, holds the
 /// issue's loft (#15860): a circle of radius 15 at z = 0, one of 10 at z = 20 and a point at
 /// z = 30, which 0.69.0 refused ("not supported yet: a point section in a loft of more than
-/// two"), so the file has no result for it. Opened, it builds one valid solid closing at the
-/// point. Its volume lies between the frustum and cone through the same circles and point,
-/// π · 20 / 3 · (15² + 10² + 15 · 10) + π · 10² · 10 / 3 (the walls bow out from the straight
-/// lines between the sections, never in), and the cylinder of radius 15 and height 30.
+/// two"), so the file has no result for it. Opened, it builds one closed valid solid of two
+/// faces, its base the disc of radius 15 and one wall through the circle of radius 10 at z = 20
+/// on to the point, from z = 0 to z = 30, and each circle is the solid's section at its height
+/// (a point just inside it is in, one just outside out). The three sections are not on one cone
+/// (the one through the two circles has its apex at z = 60), so the volume has no closed form;
+/// it lies between the frustum through the two circles plus the cone from the upper circle to
+/// the point, π · 20 / 3 · (15² + 10² + 15 · 10) + π · 10² · 10 / 3 (the wall bows out past
+/// those straight pieces), and the cylinder of radius 15 and height 30. The probes and the
+/// checks of faces, extent and sections follow @bherbruck's version of this test.
 #[test]
 fn a_loft_to_a_point_saved_by_0_69_0_builds_on_open() {
     use std::f64::consts::PI;
@@ -3241,6 +3246,23 @@ fn a_loft_to_a_point_saved_by_0_69_0_builds_on_open() {
     let st = s.model.state();
     let tip = &st.body("Tip").expect("the loft built on open").body;
     assert!(tip.validity().is_empty(), "{:?}", tip.validity());
+    let measured = run(&mut s, "inspect.measure", json!({"bodies": ["Tip"]}));
+    let b = &measured["bodies"][0];
+    assert_eq!(
+        (b["closed"].as_bool(), b["kernel"]["faces"].as_u64(), b["face_types"]["plane"].as_u64()),
+        (Some(true), Some(2), Some(1)),
+        "{measured}"
+    );
+    assert!(
+        b["bbox"]["min"][2].as_f64().is_some_and(|z| z.abs() < 1e-9) && b["bbox"]["max"][2].as_f64().is_some_and(|z| (z - 30.0).abs() < 1e-9),
+        "from the base to the point: {measured}"
+    );
+    let probes = json!([[14.99, 0, 1e-3], [15.01, 0, 1e-3], [0, 9.99, 20], [0, 10.01, 20], [0, 0, 29.99], [0, 0, 30.01]]);
+    let got = run(&mut s, "inspect.classify_points", json!({"body": "Tip", "points": probes}));
+    let classes: Vec<&str> = got["results"].as_array().into_iter().flatten().filter_map(|r| r["class"].as_str()).collect();
+    assert_eq!(classes, ["inside", "outside", "inside", "outside", "inside", "outside"], "{got}");
+    let st = s.model.state();
+    let tip = &st.body("Tip").expect("the loft built on open").body;
     let m = solidcraft_kernel::measure(tip).unwrap();
     let low = PI * 20.0 / 3.0 * (225.0 + 100.0 + 150.0) + PI * 100.0 * 10.0 / 3.0;
     let high = PI * 225.0 * 30.0;
