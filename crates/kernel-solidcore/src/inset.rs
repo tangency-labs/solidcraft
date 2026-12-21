@@ -11,10 +11,15 @@
 //! face. So that every cut line ends on the face's boundary, each offset is joined back to the
 //! corners at its ends by a spoke: the straight run from the corner to the offset's end, within
 //! the distance of the corner, so it lies in the band that is trimmed away and never crosses the
-//! region kept. At a re-entrant corner the gap between the two offsets' ends is closed by the
+//! region kept. Offsets of edges that meet tangent (a smooth corner, as a line runs into its
+//! fillet) meet end to end: they go to the cut as one chain, in the loop's order, closed where
+//! every corner of the loop is smooth (a rounded rectangle, a slot). At a re-entrant corner the gap between the two offsets' ends is closed by the
 //! arc about the corner: on a plane the circle's arc of that radius; on a curved face the
 //! geodesic circle (each point the end of the geodesic of that length leaving the corner),
 //! solidcore's `curve::geodesic_offset::geodesic_arc`.
+//!
+//! A seam (an edge the face's loop runs along both ways, as a full tube's) is no boundary: it
+//! is neither offset nor kept clear of.
 //!
 //! Where the kept region would reach an edge (the distance is past half the face's width there,
 //! or the point picked lies in the band), the inset is refused, never a band kept instead.
@@ -52,6 +57,9 @@ struct Offset {
     tangents: [Vec3; 2],
     /// The loop runs along the edge's curve (and its offset) the way they run.
     forward: bool,
+    /// The vertices the use starts and ends at, in the loop's direction: two uses meet at a
+    /// corner only where one ends at the vertex the next starts at (not across a seam left out).
+    vertices: [u32; 2],
 }
 
 /// Face `face` of the one-face sheet `body` trimmed back from its edges by `distance` (mm, > 0)
@@ -100,59 +108,115 @@ pub fn inset_face(body: &Body, face: usize, distance: f64, keep: &[Vec3], tolera
             return Err(KernelError::Invalid(format!("{NAME}: not supported yet: a face of more than {MAX_EDGES} edges")));
         }
         let offsets = uses.iter().map(|u| offset_of(body, face, *u, distance, tolerance)).collect::<Result<Vec<_>>>()?;
-        let n = offsets.len();
-        // Whether the corner at the end of each use (where the next one starts) is smooth: there
-        // the two offsets meet end to end and need no spokes.
-        let smooth: Vec<bool> = (0..n)
-            .map(|i| {
-                offsets
-                    .get((i + 1) % n)
-                    .is_some_and(|next| solidcore_ops::curve::runs_straight_on(arr(offsets[i].tangents[1]), arr(next.tangents[0]), SMOOTH))
-            })
-            .collect();
-        for (i, o) in offsets.iter().enumerate() {
-            let smooth_before = smooth.get((i + n - 1) % n).copied().unwrap_or(false);
-            let smooth_after = smooth.get(i).copied().unwrap_or(false);
-            // The offset runs the way its edge's curve does, against the loop on an edge the loop
-            // runs backwards along: its spokes go at the ends it runs from and to.
-            let into = o.start.filter(|_| !smooth_before).map(|(corner, end)| Curve::Line { start: arr(corner), end: arr(end) });
-            let out_of = o.end.filter(|_| !smooth_after).map(|(corner, end)| Curve::Line { start: arr(end), end: arr(corner) });
-            let reversed = |c: Option<Curve>| {
-                c.map(|c| match c {
-                    Curve::Line { start, end } => Curve::Line { start: end, end: start },
-                    c => c,
-                })
-            };
-            let (head, tail) = if o.forward { (into, out_of) } else { (reversed(out_of), reversed(into)) };
-            let mut chain: Vec<Curve> = head.into_iter().collect();
-            for (c, range) in &o.pieces {
-                chain.push(crate::smlib_sweeps::edge_curve(c, *range)?);
-            }
-            chain.extend(tail);
-            // The pieces meet end to end only when the offset was not cut: else each its own run.
-            if o.pieces.len() == 1 {
-                if !chain.is_empty() {
-                    chains.push(chain);
-                }
-            } else {
-                chains.extend(chain.into_iter().map(|c| vec![c]));
-            }
-            // The corner at this use's end, shared with the next use in the loop.
-            let Some(next) = offsets.get((i + 1) % n).filter(|_| !smooth_after) else { continue };
-            if let (Some((corner, p)), Some(_)) = (o.end, next.start)
-                && let Some(arc) = corner_arc(body, face, planar, corner, p, o.tangents[1], next.tangents[0], distance, tolerance)?
-            {
-                chains.push(vec![arc]);
-            }
-        }
+        chains.extend(loop_chains(body, face, planar, &offsets, distance, tolerance)?);
     }
     if chains.is_empty() {
         return Err(KernelError::Invalid(format!("{NAME}: the face has no edges to inset from")));
     }
-    keeps_inside(body, keep, distance, planar)?;
+    let seams = seams(f);
+    keeps_inside(body, keep, distance, planar, &seams)?;
     let cut = crate::surface_trim::trim_dropped_curves(NAME, body, &chains, keep, refusal)?;
-    reaches_no_edge(body, &cut, distance)?;
+    reaches_no_edge(body, &cut, distance, &seams)?;
     Ok(cut)
+}
+
+/// The face's seams: the edges one of its loops runs along both ways.
+fn seams(f: &brep::Face) -> Vec<usize> {
+    let mut out = Vec::new();
+    for wire in &f.loops {
+        let brep::Loop::Edges { edges: uses } = wire else { continue };
+        for u in uses {
+            if uses.iter().filter(|o| o.edge == u.edge).count() > 1 && !out.contains(&(u.edge as usize)) {
+                out.push(u.edge as usize);
+            }
+        }
+    }
+    out
+}
+
+/// The cut lines of one loop of the face, whose edge uses' offsets are `offsets` (in the loop's
+/// order). Each use's offset runs in the loop's direction, with a spoke from the corner at each
+/// end that is sharp; the offsets of uses that meet at a smooth corner are one chain (closed
+/// where every corner is smooth); the arc about each re-entrant corner is a chain of its own,
+/// as is each piece of an offset the face's boundary cut short.
+fn loop_chains(body: &Body, face: usize, planar: bool, offsets: &[Offset], distance: f64, tolerance: f64) -> Result<Vec<Vec<Curve>>> {
+    let n = offsets.len();
+    if n == 0 {
+        return Ok(Vec::new());
+    }
+    let next = |i: usize| (i + 1) % n;
+    let before = |i: usize| (i + n - 1) % n;
+    // Whether the use ends where the next one starts (a corner), and whether that corner is
+    // smooth: there the two offsets meet end to end and need no spokes.
+    let corner: Vec<bool> = (0..n).map(|i| offsets[i].vertices[1] == offsets[next(i)].vertices[0]).collect();
+    let smooth: Vec<bool> = (0..n)
+        .map(|i| corner[i] && solidcore_ops::curve::runs_straight_on(arr(offsets[i].tangents[1]), arr(offsets[next(i)].tangents[0]), SMOOTH))
+        .collect();
+    let sharp = |i: usize| corner[i] && !smooth[i];
+    let mut chains: Vec<Vec<Curve>> = Vec::new();
+    // Each use's run in the loop's direction, while its offset is whole (not cut short).
+    let mut runs: Vec<Option<Vec<Curve>>> = Vec::with_capacity(n);
+    for (i, o) in offsets.iter().enumerate() {
+        let into = o.start.filter(|_| sharp(before(i))).map(|(corner, end)| Curve::Line { start: arr(corner), end: arr(end) });
+        let out_of = o.end.filter(|_| sharp(i)).map(|(corner, end)| Curve::Line { start: arr(end), end: arr(corner) });
+        let mut pieces = Vec::with_capacity(o.pieces.len());
+        for (c, range) in &o.pieces {
+            let c = crate::smlib_sweeps::edge_curve(c, *range)?;
+            pieces.push(if o.forward { c } else { reversed(c) });
+        }
+        if !o.forward {
+            pieces.reverse();
+        }
+        if pieces.len() == 1 {
+            runs.push(Some(into.into_iter().chain(pieces).chain(out_of).collect()));
+        } else {
+            // The pieces meet end to end only when the offset was not cut: else each its own run.
+            chains.extend(into.into_iter().chain(pieces).chain(out_of).map(|c| vec![c]));
+            runs.push(None);
+        }
+        // The corner at this use's end, shared with the next use in the loop.
+        if sharp(i)
+            && let (Some((corner, p)), Some(_)) = (o.end, offsets[next(i)].start)
+            && let Some(arc) = corner_arc(body, face, planar, corner, p, o.tangents[1], offsets[next(i)].tangents[0], distance, tolerance)?
+        {
+            chains.push(vec![arc]);
+        }
+    }
+    // A run goes on into the next use's across a smooth corner, both offsets whole.
+    let joins: Vec<bool> = (0..n).map(|i| smooth[i] && runs[i].is_some() && runs[next(i)].is_some()).collect();
+    match (0..n).find(|&i| !joins[i]) {
+        None => chains.push(runs.into_iter().flatten().flatten().collect()),
+        Some(last) => {
+            let mut chain = Vec::new();
+            for k in 1..=n {
+                let i = (last + k) % n;
+                if let Some(run) = runs[i].take() {
+                    chain.extend(run);
+                }
+                if !joins[i] && !chain.is_empty() {
+                    chains.push(std::mem::take(&mut chain));
+                }
+            }
+        }
+    }
+    Ok(chains)
+}
+
+/// `c` run the other way.
+fn reversed(c: Curve) -> Curve {
+    match c {
+        Curve::Line { start, end } => Curve::Line { start: end, end: start },
+        // Angle t about the axis is angle -t about the axis turned over.
+        Curve::Arc { center, axis, reference, radius, start, end } => {
+            Curve::Arc { center, axis: [-axis[0], -axis[1], -axis[2]], reference, radius, start: -end, end: -start }
+        }
+        Curve::Nurbs { degree, mut points, knots } => {
+            points.reverse();
+            let (a, b) = (knots.first().copied().unwrap_or(0.0), knots.last().copied().unwrap_or(1.0));
+            let knots = knots.iter().rev().map(|k| a + b - k).collect();
+            Curve::Nurbs { degree, points, knots }
+        }
+    }
 }
 
 /// The offset of edge use `u` into the face, with the corners at its ends and their spokes'
@@ -171,6 +235,8 @@ fn offset_of(body: &Body, face: usize, u: Use, distance: f64, tolerance: f64) ->
     };
     // In the loop's direction of travel.
     let (first, last) = if u.forward { (vertex(0)?, vertex(1)?) } else { (vertex(1)?, vertex(0)?) };
+    let ids = |k: usize| e.vertices.get(k).copied().unwrap_or(u32::MAX);
+    let vertices = if u.forward { [ids(0), ids(1)] } else { [ids(1), ids(0)] };
     let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).map_err(|e| KernelError::Failed(format!("inset surface: {e}")))?;
     let [a, b] = e.interval;
     let tangent = |t: f64| -> Result<Vec3> {
@@ -200,7 +266,7 @@ fn offset_of(body: &Body, face: usize, u: Use, distance: f64, tolerance: f64) ->
         let d = near.dist(corner);
         (d <= distance * (1.0 + 1e-6) + tolerance && d >= 0.5 * distance).then_some((corner, near))
     };
-    Ok(Offset { start: spoke(first), end: spoke(last), pieces: made.curves, tangents, forward: u.forward })
+    Ok(Offset { start: spoke(first), end: spoke(last), pieces: made.curves, tangents, forward: u.forward, vertices })
 }
 
 /// The arc that closes the gap between two offsets at a corner where the face turns in, from
@@ -243,10 +309,11 @@ fn corner_arc(
 }
 
 /// Refused when `cut` (what the inset kept of `body`) still reaches one of `body`'s edges: an
-/// edge of it whose middle lies within half the distance of the original boundary. The kept
+/// edge of it whose middle lies within half the distance of the original boundary (`seams`, no
+/// boundary, left out). The kept
 /// region's own boundary lies the distance from every edge along the face, and nearer than half
 /// of it in space only on a face folded tighter than any inset reaches.
-fn reaches_no_edge(body: &Body, cut: &Body, distance: f64) -> Result<()> {
+fn reaches_no_edge(body: &Body, cut: &Body, distance: f64, seams: &[usize]) -> Result<()> {
     let r = body.record();
     let c = cut.record();
     let size = body.size().max(1e-9);
@@ -254,7 +321,7 @@ fn reaches_no_edge(body: &Body, cut: &Body, distance: f64) -> Result<()> {
         let Ok(curve) = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()) else { continue };
         let [a, b] = e.interval;
         let Some(mid) = curve.point(0.5 * (a + b)) else { continue };
-        for o in &r.edges {
+        for (_, o) in r.edges.iter().enumerate().filter(|(i, _)| !seams.contains(i)) {
             let Ok(Some(near)) = solidcore_ops::curve::closest_point_over(o.parameters(), o.interval, mid.into(), size * 1e-9) else { continue };
             if near.distance < 0.5 * distance {
                 return Err(too_far(distance));
@@ -264,18 +331,19 @@ fn reaches_no_edge(body: &Body, cut: &Body, distance: f64) -> Result<()> {
     Ok(())
 }
 
-/// Refused when a point to keep lies within `distance` of one of the face's edges: it is in the
+/// Refused when a point to keep lies within `distance` of one of the face's edges (`seams` left
+/// out): it is in the
 /// band the inset trims away, and where the face is narrower than twice the distance the
 /// offsets of facing edges cross and bound a piece of that band too, which the cut would keep.
 /// Measured in space, where on a plane the distance is the one along the face; on a curved face
 /// a chord is a little shorter than the geodesic it spans (a thousandth shorter where the
 /// surface turns about 0.15 rad along it), which the check allows.
-fn keeps_inside(body: &Body, keep: &[Vec3], distance: f64, planar: bool) -> Result<()> {
+fn keeps_inside(body: &Body, keep: &[Vec3], distance: f64, planar: bool, seams: &[usize]) -> Result<()> {
     let r = body.record();
     let size = body.size().max(1e-9);
     let slack = if planar { 1e-9 } else { 1e-3 };
     for k in keep {
-        for e in &r.edges {
+        for (_, e) in r.edges.iter().enumerate().filter(|(i, _)| !seams.contains(i)) {
             let Ok(Some(near)) = solidcore_ops::curve::closest_point_over(e.parameters(), e.interval, (*k).into(), size * 1e-9) else { continue };
             if near.distance < distance * (1.0 - slack) {
                 return Err(too_far(distance));

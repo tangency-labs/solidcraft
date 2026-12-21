@@ -76,6 +76,101 @@ fn a_quarter_cylinder_insets_along_its_surface() {
     assert!((b.max.x - 10.0 * 0.2f64.det_cos()).abs() < 1e-4 && (b.max.y - 10.0 * 0.2f64.det_cos()).abs() < 1e-4, "{b:?}");
 }
 
+/// A 40 × 20 rectangle with corners rounded r 4 (every corner smooth: each line runs tangent into
+/// its arc), inset 2: the 36 × 16 rectangle with corners rounded r 2 (each arc's offset is the
+/// arc of radius 4 − 2 about the same centre), 576 less the four corner squares 2 × 2 outside
+/// their quarter discs of radius 2: 576 − 4 (4 − π).
+#[test]
+fn a_rounded_rectangle_insets_to_the_smaller_rounded_rectangle() {
+    let (w, h, r) = (40.0, 20.0, 4.0);
+    let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+    let arc = |c: (f64, f64), start: f64| Seg2::Arc { center: Vec2::new(c.0, c.1), radius: r, start, sweep: PI / 2.0 };
+    let outer = Loop2 {
+        segs: vec![
+            line((r, 0.0), (w - r, 0.0)),
+            arc((w - r, r), -PI / 2.0),
+            line((w, r), (w, h - r)),
+            arc((w - r, h - r), 0.0),
+            line((w - r, h), (r, h)),
+            arc((r, h - r), PI / 2.0),
+            line((0.0, h - r), (0.0, r)),
+            arc((r, r), PI),
+        ],
+    };
+    let body = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+    assert!((area(&body) - (w * h - 4.0 * (r * r - PI * r * r / 4.0))).abs() < 1e-6, "{}", area(&body));
+    let cut = inset_face(&body, 0, 2.0, &[Vec3::new(20.0, 10.0, 0.0)], TOL).unwrap();
+    let want = 576.0 - 4.0 * (4.0 - PI);
+    // The arcs' offsets are fitted within TOL (1e-5) of the exact arcs: over the outline's ~100
+    // length that is up to 1e-3 of area, as the plate's hole allows.
+    assert!((area(&cut) - want).abs() < 1e-3, "{} vs {want}", area(&cut));
+    let b = cut.exact_bounds().unwrap();
+    assert!(b.min.dist(Vec3::new(2.0, 2.0, 0.0)) < 1e-5 && b.max.dist(Vec3::new(38.0, 18.0, 0.0)) < 1e-5, "{b:?}");
+    // A point on a kept corner's arc: 2 from its centre (6, 6) along the diagonal (radius 4 − 2).
+    let on_arc = Vec3::new(6.0 - 2.0 / 2f64.sqrt(), 6.0 - 2.0 / 2f64.sqrt(), 0.0);
+    assert!(cut.nearest_face(on_arc).is_some_and(|(d, _)| d < 1e-5), "{:?}", cut.nearest_face(on_arc));
+}
+
+/// A slot (20 long, its ends semicircles of radius 5: four edges, every corner smooth) inset 1:
+/// the slot of the same length with ends of radius 4, the 20 × 8 rectangle and a disc of radius
+/// 4, 160 + 16π.
+#[test]
+fn a_slot_insets_to_the_smaller_slot() {
+    let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+    let arc = |c: (f64, f64), start: f64| Seg2::Arc { center: Vec2::new(c.0, c.1), radius: 5.0, start, sweep: PI };
+    let outer =
+        Loop2 { segs: vec![line((0.0, 0.0), (20.0, 0.0)), arc((20.0, 5.0), -PI / 2.0), line((20.0, 10.0), (0.0, 10.0)), arc((0.0, 5.0), PI / 2.0)] };
+    let body = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+    let cut = inset_face(&body, 0, 1.0, &[Vec3::new(10.0, 5.0, 0.0)], TOL).unwrap();
+    let want = 20.0 * 8.0 + 16.0 * PI;
+    assert!((area(&cut) - want).abs() < 1e-4, "{} vs {want}", area(&cut));
+}
+
+/// A rectangle with one corner rounded (r 5) and three sharp: smooth and sharp corners mix in one
+/// loop. 30 × 20 with the corner at (30, 20) rounded, inset 2: the 26 × 16 rectangle with that
+/// corner rounded r 3 (about the same centre (25, 15)): 416 − (9 − 9π/4).
+#[test]
+fn a_rectangle_with_one_rounded_corner_insets_with_its_round_kept() {
+    let line = |a: (f64, f64), b: (f64, f64)| Seg2::Line { a: Vec2::new(a.0, a.1), b: Vec2::new(b.0, b.1) };
+    let outer = Loop2 {
+        segs: vec![
+            line((0.0, 0.0), (30.0, 0.0)),
+            line((30.0, 0.0), (30.0, 15.0)),
+            Seg2::Arc { center: Vec2::new(25.0, 15.0), radius: 5.0, start: 0.0, sweep: PI / 2.0 },
+            line((25.0, 20.0), (0.0, 20.0)),
+            line((0.0, 20.0), (0.0, 0.0)),
+        ],
+    };
+    let body = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+    let cut = inset_face(&body, 0, 2.0, &[Vec3::new(15.0, 10.0, 0.0)], TOL).unwrap();
+    let want = 26.0 * 16.0 - (9.0 - 9.0 * PI / 4.0);
+    assert!((area(&cut) - want).abs() < 1e-4, "{} vs {want}", area(&cut));
+}
+
+/// A full tube (the cylinder of radius 10, 20 high: one face whose loop runs along its seam both
+/// ways) inset 2 along it: the band from z 2 to z 18 all round, 2π · 10 · 16 = 320π. The seam is
+/// no edge to keep clear of: a keep point on it is taken.
+#[test]
+fn a_full_tube_insets_to_the_shorter_tube_and_a_point_on_its_seam_is_kept() {
+    let body = extrude_sheet(&Plane::XY, &[Loop2::circle(Vec2::ZERO, 10.0).segs], 0.0, 20.0).unwrap();
+    assert_eq!(body.face_count(), 1);
+    assert!((area(&body) - 400.0 * PI).abs() < 1e-6, "{}", area(&body));
+    let r = body.record();
+    let seam = r.edges.iter().find(|e| {
+        let [a, b] = [e.vertices[0], e.vertices[1]].map(|v| Vec3::from(r.vertices[v as usize].point));
+        (a.z - b.z).abs() > 10.0
+    });
+    let seam_x = seam.map(|e| Vec3::from(r.vertices[e.vertices[0] as usize].point)).expect("the tube has a seam");
+    let on_seam = Vec3::new(seam_x.x, seam_x.y, 10.0);
+    for keep in [on_seam, Vec3::new(-10.0, 0.0, 10.0)] {
+        let cut = inset_face(&body, 0, 2.0, &[keep], TOL).unwrap_or_else(|e| panic!("{keep:?}: {e}"));
+        let want = 320.0 * PI;
+        assert!((area(&cut) - want).abs() < 1e-3, "{keep:?}: {} vs {want}", area(&cut));
+        let b = cut.exact_bounds().unwrap();
+        assert!((b.min.z - 2.0).abs() < 1e-5 && (b.max.z - 18.0).abs() < 1e-5, "{b:?}");
+    }
+}
+
 fn cut_refused(e: solidcraft_smlib::Error) -> KernelError {
     KernelError::Invalid(e.to_string())
 }
