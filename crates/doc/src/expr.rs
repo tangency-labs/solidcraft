@@ -445,7 +445,9 @@ pub fn round_reported(v: f64) -> f64 {
     }
     // `:.11e` keeps 12 significant digits; parsing back gives the f64 nearest that decimal,
     // which serializes as the shortest form that reads back to it.
-    format!("{v:.11e}").parse().unwrap_or(v)
+    // `+ 0.0` turns a negative zero (`-0`, `0 * -3`, the negative of a zero parameter) into a plain zero, which a
+    // reply would otherwise print as `-0.0`.
+    format!("{v:.11e}").parse().unwrap_or(v) + 0.0
 }
 
 fn unit(name: &str) -> Option<Value> {
