@@ -1,0 +1,1 @@
+blend: a chamfer of a closed rim whose wedge varies within an edge holds its setbacks at every station (#36151)
