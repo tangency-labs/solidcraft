@@ -681,7 +681,9 @@ fn grouped_face(p: &Value) -> Option<Vec3> {
 /// [`auto_operation`] probing the model `st`, which is in the frame of the component `frame`
 /// (the root's for the placed model): a construction plane To / From Object is read there.
 fn auto_operation_in(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, frame: u64) -> Option<&'static str> {
-    let symmetric = p.get("to").is_none() && str_(p, "direction").is_some_and(|d| d.eq_ignore_ascii_case("symmetric"));
+    // To Object goes both ways too, but not with a second distance, as the evaluator builds it (#11431).
+    let symmetric =
+        (p.get("to").is_none() || expr(p, "distance2").is_none()) && str_(p, "direction").is_some_and(|d| d.eq_ignore_ascii_case("symmetric"));
     // Imported face groups can belong to a child of an empty active component.
     // Probe in the same coordinate frame as the face picks.
     let grouped = grouped_face(p);

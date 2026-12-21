@@ -1576,7 +1576,9 @@ fn sheet_to_object(
         return Err(DocError::Invalid("not supported yet: a To offset on a surface extrude to a curved or slanted face".into()));
     }
     if extent.distance2.is_some() || extent.symmetric_to_object() {
-        return Err(DocError::Invalid("not supported yet: a second side on a surface extrude to a curved or slanted face".into()));
+        return Err(DocError::Invalid(
+            "not supported yet: a surface extrude to both sides (symmetric or a second side) with To Object on a curved or slanted face".into(),
+        ));
     }
     // The picked point lies on the face, so its level says which way the face is.
     let toward = if level_along(plane, to) >= start { 1.0 } else { -1.0 };

@@ -158,6 +158,26 @@ fn symmetric_extrude_to_object_reaches_as_far_on_both_sides() {
     check(&Session::new(Document::from_json(&s.doc.to_json()).unwrap()), -28.0, 28.0);
 }
 
+/// `auto` looks both ways for a symmetric extrude To Object, as it does by distance: one half runs
+/// down into the plate the sketch is on, whichever side the object is (#11431).
+#[test]
+fn symmetric_extrude_to_object_is_a_cut_when_either_side_enters_a_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":40,"height":20,"corner":[-15,-15,-20],"body_name":"Plate"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Square"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let auto = |extra: Value| {
+        let mut p = json!({"sketch":"Square","direction":"symmetric"});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        crate::auto_operation(&s, &p).unwrap()
+    };
+    assert_eq!(auto(json!({"distance":"20 mm"})), Some("cut"));
+    assert_eq!(auto(json!({"to":[0,0,10]})), Some("cut"), "object above the plate");
+    assert_eq!(auto(json!({"to":[0,0,-10]})), Some("cut"), "object inside the plate");
+    assert_eq!(auto(json!({"to":[0,0,10],"direction":"positive"})), Some("join"), "One Side only goes up");
+}
+
 /// With Symmetric Offset, each side starts the offset away from the sketch: the first ends at the
 /// object and the other mirrors it. An object back across the sketch from the start is refused.
 #[test]
@@ -205,7 +225,7 @@ fn symmetric_extrude_to_a_curved_or_slanted_face_is_refused() {
     run(&mut s, "solid.extrude", request("positive"));
     let sheet = |direction: &str| json!({"sketch":"Square","to":[5,5,20],"direction":direction});
     let error = s.execute("surface.extrude", &sheet("symmetric")).unwrap_err().to_string();
-    assert!(error.contains("a second side on a surface extrude to a curved or slanted face"), "{error}");
+    assert!(error.contains("both sides (symmetric or a second side) with To Object on a curved or slanted face"), "{error}");
     run(&mut s, "surface.extrude", sheet("positive"));
 }
 
