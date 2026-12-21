@@ -882,9 +882,11 @@ releases, not just a guided panel.
 
 A lesson has to remember where each learner got to, across days, whichever design is open. This
 mostly works already: `user-storage@0.1` keeps a small JSON map per plugin and per user, outside any
-design, and writing it is no design edit and adds no undo step. No new interface is needed. Two
-gaps:
-- Uninstalling a plugin must remove its user storage, so nothing of it stays behind.
+design, and writing it is no design edit and adds no undo step. No new interface is needed.
+Two notes:
+- Uninstalling already offers "Remove this plugin's saved user settings too", which deletes the
+  plugin's user storage. It is off by default, so a reinstall keeps progress. Whether it should
+  default on is a default change for the maintainers to decide; this amendment doesn't change it.
 - The current caps are 128 keys and 64 KiB for the whole map. They are raised only if a real plugin
   shows it needs more, with its measured sizes in that PR.
 
