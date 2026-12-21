@@ -470,10 +470,13 @@ pub struct Curve {
     /// The control spline owning this polygon side.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub spline_control_polygon_of: Option<String>,
-    /// The fit spline's minimum continuity, or the lowest continuity at a control spline knot.
+    /// Requested source continuity for a fit-point spline, or the lowest continuity at a
+    /// control-spline knot. This is not an error certificate for computed `Seg2` pieces.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub differentiability: Option<u8>,
-    /// Fit-point parameter values for explicit Hermite spans; absent selects the default parameterization.
+    /// Source parameter values for explicit Hermite spans. Adjacent values set the span's global
+    /// interval; each returned Bezier piece uses a local unit parameter. Absent selects the
+    /// default parameterization.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fit_parameters: Option<Vec<f64>>,
     /// The linked curve this sketch-owned piece was cut from (#8979). The piece is tied to it
@@ -495,7 +498,10 @@ impl Curve {
             && self.differentiability.is_some()
     }
 
-    /// Differentiability used by spline evaluation. The chord-scaled cubic representation is C1.
+    /// Differentiability of the source spline. Fit-point splines use their requested order, and
+    /// control splines use the continuity implied by their knots. The chord-scaled cubic source is
+    /// C1. This order does not certify the continuity of rounded Bezier pieces returned by
+    /// [`Sketch::exact_segs`].
     pub fn spline_differentiability(&self) -> u8 {
         self.differentiability.unwrap_or_else(|| match &self.kind {
             CurveKind::Spline { control: true, degree, nurbs, .. } => control_spline_differentiability(*degree, nurbs.as_ref()),
@@ -3193,11 +3199,20 @@ impl Sketch {
         }
     }
 
-    /// Exact boundary segments of a free-form curve: ellipses as four conics, conics, fit
-    /// splines and control splines up to `MAX_BEZIER_DEGREE` as Béziers (one a knot span for a
-    /// spline with its own knots, conics for a rational one whose spans are conics, raised in
-    /// degree or not). None for other curves (and for higher-degree or other rational splines,
-    /// which stay polylines).
+    /// Computed `Seg2` boundary pieces for a free-form curve: ellipses as four conics, conics,
+    /// fit-point splines and supported control splines as Beziers (one per fit-point interval or
+    /// knot span). Rational spans that are conics stay conics. None for other curves and for
+    /// unsupported higher-degree or rational splines, which stay polylines.
+    ///
+    /// For a fit-point spline, fit points, parameter intervals, derivative handles, and requested
+    /// differentiability define the source curve. For a control spline, control points and knots
+    /// define it. This method returns the computed pieces used by sketch profile and editing
+    /// operations, document feature construction, and viewport drawing. Each Bezier piece has a
+    /// local unit parameter; the source interval is not carried with it. No general positional or
+    /// derivative error bound is returned, and the source continuity order does not certify the
+    /// rounded pieces' endpoint continuity. Sketch constraints read fit-point endpoint derivatives
+    /// from handles where stored; cubic C2 acceleration comes from exact span derivatives. The
+    /// viewport osculating-circle control uses these source derivatives too.
     pub fn exact_segs(&self, ci: usize) -> Option<Vec<Seg2>> {
         let cu = self.curves.get(ci)?;
         let pt = |i: &usize| self.point(*i);
