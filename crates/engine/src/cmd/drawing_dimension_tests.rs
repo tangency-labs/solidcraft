@@ -819,10 +819,10 @@ fn a_slanted_cuts_edge_seen_along_the_post_is_measured_from_the_posts_axis() {
     run(&mut s, "solid.combine", json!({"operation": "cut", "target": "Box", "tools": ["Cut"]}));
     run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 40, "base": [25, 7, 0], "body_name": "Pin", "operation": "new"}));
     let (mut s, top) = drawn_from(s, NamedView::Top);
-    // Where the cut edge crosses y = 0: z = 20 / cos 30°.
-    let slant = json!([10.0, 0.0, 20.0 / 30f64.to_radians().cos()]);
+    // Where the cut edge crosses y = 0 (off the +X seam): z = 20 / cos 30°.
+    let slant = json!([-10.0, 0.0, 20.0 / 30f64.to_radians().cos()]);
     reads(&add(&mut s, top, json!({"radial": {"edge": slant, "diameter": true}})), 20.0, "Ø20.00");
-    let pin = json!({"centre": [27.0, 7.0, 40.0]});
+    let pin = json!({"centre": [23.0, 7.0, 40.0]});
     let across = add(&mut s, top, json!({"linear": {"a": {"centre": slant}, "b": pin, "direction": "horizontal"}}));
     reads_about(&across, 25.0);
     assert_eq!(across["text"].as_str(), Some("25.00"), "{across}");
