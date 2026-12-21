@@ -124,13 +124,24 @@ fn reduce_for_analysis(a: &mut Mat, tol: f64) -> Vec<usize> {
 }
 
 fn reduce(a: &mut Mat, tol: f64, ops: &mut f64, budget: f64, strongest: bool) -> Option<Vec<usize>> {
+    reduce_columns(a, tol, ops, budget, strongest, a.cols)
+}
+
+/// Use the same strongest-pivot rule as sketch diagnostics so a weak early
+/// column cannot spuriously lock a linkage. Carry the right-hand sides
+/// through the row operations without pivoting on them.
+pub(crate) fn rref_with_rhs(a: &mut Mat, columns: usize, tol: f64) -> Option<Vec<usize>> {
+    reduce_columns(a, tol, &mut 0.0, f64::INFINITY, true, columns)
+}
+
+fn reduce_columns(a: &mut Mat, tol: f64, ops: &mut f64, budget: f64, strongest: bool, columns: usize) -> Option<Vec<usize>> {
     let mut pivots = Vec::new();
     let mut row = 0;
     let mut support = Support::of(a);
     // The columns not pivoted on yet, where the strongest pivot is looked for.
     let mut open = vec![0; support.words];
-    (0..a.cols).for_each(|c| set_bit(&mut open, c));
-    for next in 0..a.cols {
+    (0..columns).for_each(|c| set_bit(&mut open, c));
+    for next in 0..columns {
         if row >= a.rows {
             break;
         }
@@ -452,6 +463,19 @@ fn determined_from(a: &Mat, pivots: Vec<usize>, tol: f64) -> (Vec<bool>, usize) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn linkage_reduction_preserves_freedom_and_carries_the_rhs() {
+        // The first two rows differ by finite-difference noise. Pivoting on
+        // their first column amplifies that noise from 1e-9 to about 1e-5.
+        let mut a = Mat { rows: 3, cols: 4, data: vec![1e-4, 0., 1., 2., 1e-4 + 1e-9, 0., 1., 2., 0., 1., 0.5, 4.] };
+        // The largest entries belong to the right-hand side. Only the
+        // coefficients can pivot, and the free variable can stay at zero.
+        let pivots = rref_with_rhs(&mut a, 3, 1e-7).unwrap();
+        assert_eq!(pivots, [2, 1]);
+        assert_eq!(a.get(0, 3), 2.);
+        assert_eq!(a.get(1, 3), 3.);
+    }
 
     #[test]
     fn solves_and_detects_singular() {
