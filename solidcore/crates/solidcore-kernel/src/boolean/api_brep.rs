@@ -1286,7 +1286,7 @@ fn maybe_operand_self_intersects(
         )
         || matches!(
             err.boolean_failure(),
-            Some(BooleanFailure::OperandSelfIntersects { .. })
+            Some(BooleanFailure::NoRadialEdgeUse | BooleanFailure::OperandSelfIntersects { .. })
         )
     {
         return err;
