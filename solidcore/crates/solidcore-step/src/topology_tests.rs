@@ -10201,6 +10201,61 @@ fn issue_33611_offset_of_spline_past_curvature_is_refused() {
         let mapped = map_offset(&ellipsoid_patch, (0.05, 0.95), (0.05, 0.95), d_tight).unwrap();
         assert!(matches!(mapped, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "ellipsoid patch offset: {mapped:?}");
     }
+
+    // 4. A B_SPLINE_SURFACE with a gentle arch on u in [0, 1] (R > 10) and a sharp bend on
+    // u in [3, 4] (R ≈ 0.53), offset by d = -1.5 (between the two radii):
+    // - A face covering only the gentle part (via Extent alone, or via RECTANGULAR_TRIMMED_SURFACE
+    //   inside or outside OFFSET_SURFACE) is regular where the face uses it and must still import.
+    // - A face over the sharp bend at the same d = -1.5 must be refused.
+    {
+        let two_bend = "#20=CARTESIAN_POINT('',(0.,0.,0.));#21=CARTESIAN_POINT('',(0.,4.,0.));\
+#22=CARTESIAN_POINT('',(2.,0.,0.1));#23=CARTESIAN_POINT('',(2.,4.,0.1));\
+#24=CARTESIAN_POINT('',(4.,0.,0.));#25=CARTESIAN_POINT('',(4.,4.,0.));\
+#26=CARTESIAN_POINT('',(6.,0.,0.));#27=CARTESIAN_POINT('',(6.,4.,0.));\
+#28=CARTESIAN_POINT('',(7.,0.,1.5));#29=CARTESIAN_POINT('',(7.,4.,1.5));\
+#30=CARTESIAN_POINT('',(8.,0.,0.));#31=CARTESIAN_POINT('',(8.,4.,0.));\
+#11=B_SPLINE_SURFACE_WITH_KNOTS('',2,1,((#20,#21),(#22,#23),(#24,#25),(#26,#27),(#28,#29),(#30,#31)),.UNSPECIFIED.,.F.,.F.,.F.,(3,1,1,1,3),(2,2),(0.,1.,2.,3.,4.),(0.,1.),.UNSPECIFIED.);";
+        let d_mid = -1.5;
+
+        // Bare B_SPLINE_SURFACE with face Extent over only the gentle span [0.05, 0.95]: imports.
+        let gentle = map_offset(two_bend, (0.05, 0.95), (0.05, 0.95), d_mid).unwrap();
+        assert!(matches!(gentle, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "gentle face: {gentle:?}");
+
+        // Same B_SPLINE_SURFACE and same d = -1.5 with face Extent over the sharp bend [3.05, 3.95]: refused.
+        let err_sharp = map_offset(two_bend, (3.05, 3.95), (0.05, 0.95), d_mid).unwrap_err();
+        assert!(err_sharp.contains("fold") || err_sharp.contains("curvature"), "sharp bend d={d_mid}: {err_sharp}");
+
+        // RECTANGULAR_TRIMMED_SURFACE inside OFFSET_SURFACE restricting to the gentle span: imports
+        // even with an empty Extent.
+        let trimmed_basis = format!(
+            "{header}{two_bend}#12=RECTANGULAR_TRIMMED_SURFACE('',#11,0.05,0.95,0.05,0.95,.T.,.T.);#10=OFFSET_SURFACE('',#12,{},.F.);\n",
+            real(d_mid)
+        );
+        let exch = parse(&trimmed_basis);
+        let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+        let mapped = swept::map_surface(&s, &swept::Extent::default(), TOL, false).unwrap().0;
+        assert!(matches!(mapped, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "trimmed basis: {mapped:?}");
+
+        // RECTANGULAR_TRIMMED_SURFACE wrapping OFFSET_SURFACE restricting to the gentle span: imports.
+        let trimmed_offset = format!(
+            "{header}{two_bend}#12=OFFSET_SURFACE('',#11,{},.F.);#10=RECTANGULAR_TRIMMED_SURFACE('',#12,0.05,0.95,0.05,0.95,.T.,.T.);\n",
+            real(d_mid)
+        );
+        let exch = parse(&trimmed_offset);
+        let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+        let mapped = swept::map_surface(&s, &swept::Extent::default(), TOL, false).unwrap().0;
+        assert!(matches!(mapped, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "trimmed offset: {mapped:?}");
+
+        // RECTANGULAR_TRIMMED_SURFACE over the sharp bend [3.05, 3.95]: refused.
+        let trimmed_sharp = format!(
+            "{header}{two_bend}#12=RECTANGULAR_TRIMMED_SURFACE('',#11,3.05,3.95,0.05,0.95,.T.,.T.);#10=OFFSET_SURFACE('',#12,{},.F.);\n",
+            real(d_mid)
+        );
+        let exch = parse(&trimmed_sharp);
+        let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+        let err_trimmed_sharp = swept::map_surface(&s, &swept::Extent::default(), TOL, false).unwrap_err();
+        assert!(err_trimmed_sharp.contains("fold") || err_trimmed_sharp.contains("curvature"), "trimmed sharp bend: {err_trimmed_sharp}");
+    }
 }
 
 /// #32903: a shelled 270-degree revolve with a sphere cut exported to STEP and imported back

@@ -629,7 +629,7 @@ fn extruded(curve: BCurve, d: Vec3, ext: &Extent) -> R<BSurface> {
 /// An analytic surface moved `d` along its natural normal (every analytic kind's natural
 /// normal points out of its axis, or along z × … for a plane): checked at each level. A spline
 /// becomes its certified offset within `tol` ([`spline_offset`]).
-fn offset(s: BSurface, d: f64, tol: f64) -> R<BSurface> {
+fn offset(s: BSurface, d: f64, tol: f64, ext: &Extent, trim_uv: Option<[f64; 4]>, composed: bool) -> R<BSurface> {
     let bad = |what: &str| Err(format!("an offset {what}"));
     Ok(match s {
         BSurface::Plane { origin, u_axis, v_axis } => {
@@ -665,18 +665,148 @@ fn offset(s: BSurface, d: f64, tol: f64) -> R<BSurface> {
             BSurface::Torus { frame, major_radius, minor_radius: r, tube_start }
         }
         BSurface::PlacedRevolution { .. } if d == 0.0 => s,
-        BSurface::Spline { .. } | BSurface::RationalSpline { .. } => spline_offset(&s, d, tol)?,
+        BSurface::Spline { .. } | BSurface::RationalSpline { .. } => spline_offset(&s, d, tol, ext, trim_uv, composed)?,
         _ => return Err(unsupported("an OFFSET_SURFACE of a spline or swept surface")),
     })
 }
 
+/// Intersect two `[u0, u1, v0, v1]` parameter boxes (sorting each axis first); `None` if either
+/// box has non-finite bounds or the intersection is empty.
+fn intersect_uv_box(a: Option<[f64; 4]>, [bu0, bu1, bv0, bv1]: [f64; 4]) -> Option<[f64; 4]> {
+    if !(bu0.is_finite() && bu1.is_finite() && bv0.is_finite() && bv1.is_finite()) {
+        return a;
+    }
+    let (bu0, bu1, bv0, bv1) = (bu0.min(bu1), bu0.max(bu1), bv0.min(bv1), bv0.max(bv1));
+    if !(bu0 < bu1 && bv0 < bv1) {
+        return a;
+    }
+    match a {
+        None => Some([bu0, bu1, bv0, bv1]),
+        Some([au0, au1, av0, av1]) => {
+            let u0 = au0.max(bu0);
+            let u1 = au1.min(bu1);
+            let v0 = av0.max(bv0);
+            let v1 = av1.min(bv1);
+            (u0 < u1 && v0 < v1).then_some([u0, u1, v0, v1])
+        }
+    }
+}
+
+/// Parameter trim box inherited from `RECTANGULAR_TRIMMED_SURFACE` wrappers when the underlying
+/// surface is a `Surface::BSpline` (whose STEP `(u, v)` matches the mapped record spline's knot
+/// domain; swept surfaces may reparameterize and rely on `ext` inversion instead).
+fn bspline_trim_uv(mut s: &Surface, mut trim_uv: Option<[f64; 4]>) -> Option<[f64; 4]> {
+    for _ in 0..=MAX_NESTING {
+        match s {
+            Surface::BSpline(_) => return trim_uv,
+            Surface::RectangularTrimmed { basis, u1, u2, v1, v2, .. } => {
+                trim_uv = intersect_uv_box(trim_uv, [*u1, *u2, *v1, *v2]);
+                s = basis;
+            }
+            Surface::Offset { basis, .. } => {
+                s = basis;
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
+/// The `[u_min, u_max, v_min, v_max]` region of `base` that the face uses, narrowed by any
+/// `RECTANGULAR_TRIMMED_SURFACE` bounds (`trim_uv`) and by inverting `ext.points` onto `base`
+/// (preferring the pre-image whose offset point `S(u, v) + d n(u, v)` matches `p`). `None` falls
+/// back to the spline's whole domain.
+fn offset_face_uv_box(
+    kernel: &solidcore::kernel::Kernel,
+    s: &BSurface,
+    base: &solidcore::nurbs::srf_basic::Surface,
+    p: usize,
+    q: usize,
+    d: f64,
+    ext: &Extent,
+    trim_uv: Option<[f64; 4]>,
+    composed: bool,
+) -> Option<[f64; 4]> {
+    use solidcore::geom::extent2d::Extent2d;
+    use solidcore::math::Point3;
+    use solidcore::nurbs::b_spline_surface::BSplineSurface;
+    use solidcore::surface::surface::Surface as KernelSurface;
+    use solidcore::surface::surface::p4::NoObject;
+    use solidcore::surface::surface::p5::DropPointOptions;
+
+    let u_knots = base.u_knots();
+    let v_knots = base.v_knots();
+    let (&u_dom0, &u_dom1) = (u_knots.get(p)?, u_knots.get(base.cpts().len())?);
+    let cols = base.cpts().first().map_or(0, Vec::len);
+    let (&v_dom0, &v_dom1) = (v_knots.get(q)?, v_knots.get(cols)?);
+    if !(u_dom0.is_finite() && u_dom1.is_finite() && v_dom0.is_finite() && v_dom1.is_finite() && u_dom0 < u_dom1 && v_dom0 < v_dom1) {
+        return None;
+    }
+    let clamped_trim = trim_uv.and_then(|b| intersect_uv_box(Some([u_dom0, u_dom1, v_dom0, v_dom1]), b));
+    if ext.points.is_empty() {
+        return clamped_trim;
+    }
+    let [su0, su1, sv0, sv1] = clamped_trim.unwrap_or([u_dom0, u_dom1, v_dom0, v_dom1]);
+    let ksurf = KernelSurface::from(BSplineSurface::from_nurb(base.clone(), false));
+    let eval = solidcore_convert::surface(s).ok().and_then(|es| solidcore::eval::SurfaceEval::new(&es).ok());
+    let search = Extent2d::from_bounds(su0, sv0, su1, sv1);
+    let opts = DropPointOptions { want_solutions: true, ..DropPointOptions::default() };
+
+    let (mut u_lo, mut u_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut v_lo, mut v_hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for &p in &ext.points {
+        let Ok(drop) = ksurf.drop_point::<NoObject>(kernel, Point3::new(p.x, p.y, p.z), &search, &opts) else {
+            return clamped_trim;
+        };
+        if !drop.success || drop.solutions.is_empty() {
+            return clamped_trim;
+        }
+        let target = solidcore::math::Vec3::new(p.x, p.y, p.z);
+        let mut best: Option<(f64, f64, [f64; 2])> = None;
+        for sol in drop.solutions.as_slice() {
+            let (Ok(u), Ok(v)) = (sol.start.param(0), sol.start.param(1)) else {
+                continue;
+            };
+            if !(u.is_finite() && v.is_finite()) {
+                continue;
+            }
+            let residual = if !composed
+                && let Some(ref ev) = eval
+                && let Some((pt, su, sv)) = ev.derivs(u, v)
+                && let Ok(n) = su.cross(sv).unitize()
+            {
+                (pt + n * d - target).length()
+            } else {
+                sol.start.solution_value
+            };
+            let metric = if residual.is_finite() { residual } else { sol.start.solution_value };
+            let better = match best {
+                None => true,
+                Some((bm, bs, _)) => metric < bm - 1e-12 || ((metric - bm).abs() <= 1e-12 && sol.start.solution_value < bs),
+            };
+            if better {
+                best = Some((metric, sol.start.solution_value, [u, v]));
+            }
+        }
+        let Some((_, _, [u, v])) = best else {
+            return clamped_trim;
+        };
+        u_lo = u_lo.min(u);
+        u_hi = u_hi.max(u);
+        v_lo = v_lo.min(v);
+        v_hi = v_hi.max(v);
+    }
+    intersect_uv_box(Some([su0, su1, sv0, sv1]), [u_lo, u_hi, v_lo, v_hi]).or(clamped_trim)
+}
+
 /// A spline (a B-spline, or a sweep read as one) moved `d` along its natural normal
-/// `S_u × S_v`, STEP's surface normal: certified regular first so an offset past the base's
-/// curvature is refused rather than returned folded (#33611), then the kernel's certified
-/// bicubic offset of it over the spline's own (u, v), so the file's pcurves stay on it. Taken
-/// only where its certified bound from the exact offset is within `tol`, the file's distance
-/// uncertainty (#15527).
-fn spline_offset(s: &BSurface, d: f64, tol: f64) -> R<BSurface> {
+/// `S_u × S_v`, STEP's surface normal: certified regular first over the region the face uses
+/// so an offset past the base's curvature there is refused rather than returned folded (#33611),
+/// while a tight bend outside the face does not refuse a regular face, then the kernel's
+/// certified bicubic offset of it over the spline's own (u, v), so the file's pcurves stay on it.
+/// Taken only where its certified bound from the exact offset is within `tol`, the file's
+/// distance uncertainty (#15527).
+fn spline_offset(s: &BSurface, d: f64, tol: f64, ext: &Extent, trim_uv: Option<[f64; 4]>, composed: bool) -> R<BSurface> {
     use solidcore::nurbs::math::{CPoint, NOW};
     use solidcore::nurbs::srf_basic::Surface as Nurb;
     use solidcore::offset::construction::sheets::{Regularity, certify_regular, least_wall};
@@ -702,13 +832,14 @@ fn spline_offset(s: &BSurface, d: f64, tol: f64) -> R<BSurface> {
     let (p, q) = (degree(u_knots, rows)?, degree(v_knots, cols)?);
     let base = Nurb::new(net, p, q, u_knots.clone(), v_knots.clone()).map_err(|e| format!("an offset spline: {e}"))?;
     let kernel = solidcore::kernel::Kernel::default();
-    match certify_regular(&kernel, &base, d, None).map_err(|e| format!("an offset spline: {e}"))? {
+    let uv_box = offset_face_uv_box(&kernel, s, &base, p, q, d, ext, trim_uv, composed);
+    match certify_regular(&kernel, &base, d, uv_box).map_err(|e| format!("an offset spline: {e}"))? {
         Regularity::Regular => {}
         Regularity::Folds { .. } => {
             return Err("an offset spline that folds past its curvature".into());
         }
         Regularity::NotCertified => {
-            if let Some(largest) = least_wall(&kernel, &base, d, None).map_err(|e| format!("an offset spline: {e}"))?
+            if let Some(largest) = least_wall(&kernel, &base, d, uv_box).map_err(|e| format!("an offset spline: {e}"))?
                 && largest <= d.abs() + tol
             {
                 return Err("an offset spline that collapses or folds past its curvature".into());
@@ -742,7 +873,7 @@ fn spline_offset(s: &BSurface, d: f64, tol: f64) -> R<BSurface> {
 pub(super) fn map_surface(s: &Surface, ext: &Extent, tol: f64, cone_simplification: bool) -> R<(BSurface, bool)> {
     let mut reversed = false;
     // The face's own surface: nothing composes on top of it, so a cone may simplify here.
-    let s = map_surface_in(s, ext, tol, 0, &mut reversed, true, false, cone_simplification)?;
+    let s = map_surface_in(s, ext, tol, 0, &mut reversed, true, false, cone_simplification, None)?;
     Ok((s, reversed))
 }
 
@@ -990,6 +1121,7 @@ fn map_surface_in(
     recognise_bspline: bool,
     composed: bool,
     cone_simplification: bool,
+    trim_uv: Option<[f64; 4]>,
 ) -> R<BSurface> {
     if depth > MAX_NESTING {
         return Err("surfaces nested too deeply".into());
@@ -1037,8 +1169,9 @@ fn map_surface_in(
                 mapped
             }
         }
-        Surface::RectangularTrimmed { basis, u_sense, v_sense, .. } => {
-            let b = map_surface_in(basis, ext, tol, depth + 1, reversed, recognise_bspline, composed, cone_simplification)?;
+        Surface::RectangularTrimmed { basis, u1, u2, v1, v2, u_sense, v_sense } => {
+            let next_trim = intersect_uv_box(trim_uv, [*u1, *u2, *v1, *v2]);
+            let b = map_surface_in(basis, ext, tol, depth + 1, reversed, recognise_bspline, composed, cone_simplification, next_trim)?;
             *reversed ^= *u_sense != *v_sense;
             b
         }
@@ -1049,15 +1182,16 @@ fn map_surface_in(
             // recognised as `PlacedRevolution` is offset by a non-zero distance, fall back to
             // offsetting the original B-spline so previously-supported offsets are never refused.
             // The basis is mapped composed: whatever it simplifies to, this offset composes on it.
+            let offset_trim = bspline_trim_uv(basis, trim_uv);
             let mut rev = *reversed;
-            let b = map_surface_in(basis, ext, tol, depth + 1, &mut rev, recognise_bspline, true, cone_simplification)?;
+            let b = map_surface_in(basis, ext, tol, depth + 1, &mut rev, recognise_bspline, true, cone_simplification, trim_uv)?;
             let d = if rev { -*distance } else { *distance };
             if recognise_bspline && d != 0.0 && matches!(b, BSurface::PlacedRevolution { .. }) {
-                let raw = map_surface_in(basis, ext, tol, depth + 1, reversed, false, true, cone_simplification)?;
-                offset(raw, if *reversed { -*distance } else { *distance }, tol)?
+                let raw = map_surface_in(basis, ext, tol, depth + 1, reversed, false, true, cone_simplification, trim_uv)?;
+                offset(raw, if *reversed { -*distance } else { *distance }, tol, ext, offset_trim, composed)?
             } else {
                 *reversed = rev;
-                let moved = offset(b, d, tol)?;
+                let moved = offset(b, d, tol, ext, offset_trim, composed)?;
                 // The composed surface is what must stay within tol of its cylinder, not the
                 // basis: the offset shifted a cone's reference radius by d / cos a, which the
                 // basis cone's taper over the face cannot see. An offset that is itself an
