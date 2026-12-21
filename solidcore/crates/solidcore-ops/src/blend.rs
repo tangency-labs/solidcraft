@@ -4200,7 +4200,7 @@ fn blend_impl_in(
                 let note = crate::session::note();
                 let code = crate::session::code_now();
                 match crate::attempts::run_opt("ops.blend.consuming_faces", || {
-                    consume::blend_consuming_faces(body, order, kind, edges, &each, options)
+                    consume::blend_consuming_faces(body, order, kind, edges, &each, options, split)
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
