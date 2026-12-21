@@ -746,7 +746,84 @@ pub fn osculating_circle_acceleration(
     finite(acceleration).then_some(acceleration)
 }
 
+#[derive(Clone, Debug)]
+struct FramedBezier {
+    origin: Vec2,
+    scale: f64,
+    controls: Vec<Vec2>,
+}
+
+fn max_component(point: Vec2) -> f64 {
+    point.x.abs().max(point.y.abs())
+}
+
+/// Bernstein controls from the endpoint derivatives through `m`, computed around this span's
+/// midpoint and in units of its largest endpoint or parameter-scaled derivative displacement.
+fn hermite_controls_in_span_frame(
+    start: Vec2,
+    end: Vec2,
+    start_derivatives: &[Vec2],
+    end_derivatives: &[Vec2],
+    degree: usize,
+    interval: f64,
+) -> Result<FramedBezier> {
+    let m = (degree - 1) / 2;
+    if start_derivatives.len() != m || end_derivatives.len() != m {
+        return bad("Hermite derivative rows do not match the degree");
+    }
+
+    let origin = start * 0.5 + end * 0.5;
+    let mut scale = max_component(start - origin).max(max_component(end - origin));
+    for order in 1..=m {
+        let interval_power = crate::math::det::powi(interval, order as i32);
+        for derivative in [
+            start_derivatives.get(order - 1),
+            end_derivatives.get(order - 1),
+        ] {
+            let Some(derivative) = derivative.copied() else {
+                return bad("Hermite derivative is missing while scaling its span frame");
+            };
+            let extent = derivative * interval_power;
+            if !finite(extent) {
+                return bad("Hermite span frame is outside the numeric range");
+            }
+            scale = scale.max(max_component(extent));
+        }
+    }
+    if !scale.is_finite() {
+        return bad("Hermite span frame is outside the numeric range");
+    }
+    if scale == 0.0 {
+        scale = 1.0;
+    }
+
+    let local_start = divided(start - origin, scale);
+    let local_end = divided(end - origin, scale);
+    let local_start_derivatives: Vec<Vec2> = start_derivatives
+        .iter()
+        .map(|derivative| divided(*derivative, scale))
+        .collect();
+    let local_end_derivatives: Vec<Vec2> = end_derivatives
+        .iter()
+        .map(|derivative| divided(*derivative, scale))
+        .collect();
+    let controls = hermite_controls(
+        local_start,
+        local_end,
+        &local_start_derivatives,
+        &local_end_derivatives,
+        degree,
+        interval,
+    )?;
+    Ok(FramedBezier {
+        origin,
+        scale,
+        controls,
+    })
+}
+
 /// Bernstein controls from the endpoint derivatives through `m` on a parameter interval.
+/// Coordinates are expected in a span-local frame so translations do not enter the Hermite sums.
 fn hermite_controls(
     start: Vec2,
     end: Vec2,
@@ -829,6 +906,69 @@ fn hermite_controls(
     Ok(controls)
 }
 
+/// Endpoint derivatives of the framed Bezier, in the input frame and stored parameter interval.
+fn framed_global_endpoint_derivative(
+    span: &FramedBezier,
+    degree: usize,
+    order: usize,
+    at_end: bool,
+    interval: f64,
+) -> Result<Vec2> {
+    let derivative =
+        endpoint_derivative_in_parameter(&span.controls, degree, order, at_end, interval)?
+            * span.scale;
+    if !bounded(derivative) {
+        return bad("global Bernstein derivative is outside the supported range");
+    }
+    Ok(derivative)
+}
+
+/// Shared origin for the fit-point chain, chosen at the centre of its coordinate bounds.
+fn fit_point_frame_origin(points: &[Vec2]) -> Result<Vec2> {
+    let Some(first) = points.first().copied() else {
+        return bad("fit-point spline has no points for its local frame");
+    };
+    let (mut min_x, mut max_x, mut min_y, mut max_y) = (first.x, first.x, first.y, first.y);
+    for point in points.iter().copied().skip(1) {
+        min_x = min_x.min(point.x);
+        max_x = max_x.max(point.x);
+        min_y = min_y.min(point.y);
+        max_y = max_y.max(point.y);
+    }
+    Ok(Vec2::new(
+        min_x * 0.5 + max_x * 0.5,
+        min_y * 0.5 + max_y * 0.5,
+    ))
+}
+
+/// Convert span-local Bezier controls back to absolute coordinates, keeping each fit point exact.
+/// Rounding at this representation boundary can change derivatives reconstructed from adjacent
+/// spans; sharing derivatives before this conversion does not certify continuity afterward.
+fn absolute_span_controls(
+    span: &FramedBezier,
+    chain_origin: Vec2,
+    start: Vec2,
+    end: Vec2,
+) -> Result<Vec<Vec2>> {
+    let mut controls: Vec<Vec2> = span
+        .controls
+        .iter()
+        .map(|control| chain_origin + (span.origin + *control * span.scale))
+        .collect();
+    let Some(first) = controls.first_mut() else {
+        return bad("Hermite span has no first control");
+    };
+    *first = start;
+    let Some(last) = controls.last_mut() else {
+        return bad("Hermite span has no final control");
+    };
+    *last = end;
+    if controls.iter().any(|control| !bounded(*control)) {
+        return bad("Hermite controls are outside the supported range");
+    }
+    Ok(controls)
+}
+
 /// Derivative of a Bernstein span at its start or end.
 fn endpoint_derivative(
     controls: &[Vec2],
@@ -865,7 +1005,7 @@ fn endpoint_derivative(
     Ok(derivative)
 }
 
-fn global_endpoint_derivative(
+fn endpoint_derivative_in_parameter(
     controls: &[Vec2],
     degree: usize,
     order: usize,
@@ -880,6 +1020,21 @@ fn global_endpoint_derivative(
         endpoint_derivative(controls, degree, order, at_end)?,
         divisor,
     );
+    if !finite(value) {
+        return bad("global Bernstein derivative is outside the supported range");
+    }
+    Ok(value)
+}
+
+#[cfg(test)]
+fn global_endpoint_derivative(
+    controls: &[Vec2],
+    degree: usize,
+    order: usize,
+    at_end: bool,
+    interval: f64,
+) -> Result<Vec2> {
+    let value = endpoint_derivative_in_parameter(controls, degree, order, at_end, interval)?;
     if !bounded(value) {
         return bad("global Bernstein derivative is outside the supported range");
     }
@@ -987,6 +1142,11 @@ pub fn fit_point_spline_beziers_with_parameters(
         return bad("derivative handle rows do not match the fit points and degree");
     }
 
+    // Remove the chain's absolute translation before the continuity equations combine endpoint
+    // coordinates. Handle offsets are translation invariant, so derive those directly from the
+    // stored point/tip pairs before moving the fit points into this shared frame.
+    let chain_origin = fit_point_frame_origin(points)?;
+    let local_points: Vec<Vec2> = points.iter().map(|point| *point - chain_origin).collect();
     let hidden_count = continuity - m;
     let hidden_orders: Vec<usize> = (0..hidden_count).map(|index| m - index).collect();
     let mut derivatives = Vec::with_capacity(points.len());
@@ -1011,8 +1171,13 @@ pub fn fit_point_spline_beziers_with_parameters(
     if hidden_count > 0 && points.len() > 2 {
         let (lower, diagonal, upper) =
             continuity_blocks(degree, continuity, &hidden_orders, &intervals)?;
-        let right_hand_side =
-            continuity_right_hand_side(points, &derivatives, degree, continuity, &intervals)?;
+        let right_hand_side = continuity_right_hand_side(
+            &local_points,
+            &derivatives,
+            degree,
+            continuity,
+            &intervals,
+        )?;
         let solved =
             solve_block_tridiagonal(&lower, &diagonal, &upper, &right_hand_side, hidden_count)?;
         for (block_index, values) in solved.iter().enumerate() {
@@ -1033,7 +1198,7 @@ pub fn fit_point_spline_beziers_with_parameters(
     }
 
     let mut resolved_tips = handle_tips.to_vec();
-    for (point_index, (point, row)) in points.iter().copied().zip(&derivatives).enumerate() {
+    for (point_index, row) in derivatives.iter().enumerate() {
         let at_final = point_index + 1 == points.len();
         for order in 1..=m {
             let Some(derivative) = row.get(order - 1).copied() else {
@@ -1044,7 +1209,14 @@ pub fn fit_point_spline_beziers_with_parameters(
             if !endpoint_higher_derivative && !solver_owned {
                 continue;
             }
-            let tip = derivative_handle_tip(point, derivative, order, at_final)?;
+            let local_point = local_points.get(point_index).copied().ok_or_else(|| {
+                SolidError::invalid_input(
+                    OP,
+                    "fit point is missing while resolving a derivative handle",
+                )
+            })?;
+            let local_tip = derivative_handle_tip(local_point, derivative, order, at_final)?;
+            let tip = chain_origin + local_tip;
             if !bounded(tip) {
                 return bad("resolved derivative handle is outside the supported range");
             }
@@ -1060,10 +1232,10 @@ pub fn fit_point_spline_beziers_with_parameters(
 
     let mut spans = Vec::with_capacity(points.len() - 1);
     for index in 0..points.len() - 1 {
-        let Some(start) = points.get(index).copied() else {
+        let Some(start) = local_points.get(index).copied() else {
             return bad("fit-point span start is missing");
         };
-        let Some(end) = points.get(index + 1).copied() else {
+        let Some(end) = local_points.get(index + 1).copied() else {
             return bad("fit-point span end is missing");
         };
         let Some(start_derivatives) = derivatives.get(index) else {
@@ -1075,13 +1247,27 @@ pub fn fit_point_spline_beziers_with_parameters(
         let Some(interval) = intervals.get(index).copied() else {
             return bad("fit-point span interval is missing");
         };
-        spans.push(hermite_controls(
+        let framed = hermite_controls_in_span_frame(
             start,
             end,
             start_derivatives,
             end_derivatives,
             degree,
             interval,
+        )?;
+        let world_start = points
+            .get(index)
+            .copied()
+            .ok_or_else(|| SolidError::invalid_input(OP, "fit-point span start is missing"))?;
+        let world_end = points
+            .get(index + 1)
+            .copied()
+            .ok_or_else(|| SolidError::invalid_input(OP, "fit-point span end is missing"))?;
+        spans.push(absolute_span_controls(
+            &framed,
+            chain_origin,
+            world_start,
+            world_end,
         )?);
     }
     Ok((spans, resolved_tips))
@@ -1119,7 +1305,7 @@ fn continuity_blocks(
                 };
                 *value = Vec2::new(1.0, 0.0);
 
-                let previous_span = hermite_controls(
+                let previous_span = hermite_controls_in_span_frame(
                     Vec2::ZERO,
                     Vec2::ZERO,
                     &basis,
@@ -1127,11 +1313,16 @@ fn continuity_blocks(
                     degree,
                     left_interval,
                 )?;
-                let previous_response =
-                    global_endpoint_derivative(&previous_span, degree, order, true, left_interval)?
-                        .x;
+                let previous_response = framed_global_endpoint_derivative(
+                    &previous_span,
+                    degree,
+                    order,
+                    true,
+                    left_interval,
+                )?
+                .x;
 
-                let left_span = hermite_controls(
+                let left_span = hermite_controls_in_span_frame(
                     Vec2::ZERO,
                     Vec2::ZERO,
                     &zeros,
@@ -1139,9 +1330,15 @@ fn continuity_blocks(
                     degree,
                     left_interval,
                 )?;
-                let left_response =
-                    global_endpoint_derivative(&left_span, degree, order, true, left_interval)?.x;
-                let right_span = hermite_controls(
+                let left_response = framed_global_endpoint_derivative(
+                    &left_span,
+                    degree,
+                    order,
+                    true,
+                    left_interval,
+                )?
+                .x;
+                let right_span = hermite_controls_in_span_frame(
                     Vec2::ZERO,
                     Vec2::ZERO,
                     &basis,
@@ -1149,11 +1346,16 @@ fn continuity_blocks(
                     degree,
                     right_interval,
                 )?;
-                let right_response =
-                    global_endpoint_derivative(&right_span, degree, order, false, right_interval)?
-                        .x;
+                let right_response = framed_global_endpoint_derivative(
+                    &right_span,
+                    degree,
+                    order,
+                    false,
+                    right_interval,
+                )?
+                .x;
 
-                let next_span = hermite_controls(
+                let next_span = hermite_controls_in_span_frame(
                     Vec2::ZERO,
                     Vec2::ZERO,
                     &zeros,
@@ -1161,8 +1363,14 @@ fn continuity_blocks(
                     degree,
                     right_interval,
                 )?;
-                let next_response =
-                    global_endpoint_derivative(&next_span, degree, order, false, right_interval)?.x;
+                let next_response = framed_global_endpoint_derivative(
+                    &next_span,
+                    degree,
+                    order,
+                    false,
+                    right_interval,
+                )?
+                .x;
 
                 let Some(target) = lower
                     .get_mut(joint)
@@ -1229,7 +1437,7 @@ fn continuity_right_hand_side(
         let Some(right_interval) = intervals.get(point_index).copied() else {
             return bad("continuity system right interval is missing");
         };
-        let left = hermite_controls(
+        let left = hermite_controls_in_span_frame(
             left_start,
             joint,
             left_start_derivatives,
@@ -1237,7 +1445,7 @@ fn continuity_right_hand_side(
             degree,
             left_interval,
         )?;
-        let right = hermite_controls(
+        let right = hermite_controls_in_span_frame(
             joint,
             right_end,
             joint_derivatives,
@@ -1250,9 +1458,10 @@ fn continuity_right_hand_side(
         };
         for order in m + 1..=continuity {
             let equation = order - m - 1;
-            let left_value = global_endpoint_derivative(&left, degree, order, true, left_interval)?;
+            let left_value =
+                framed_global_endpoint_derivative(&left, degree, order, true, left_interval)?;
             let right_value =
-                global_endpoint_derivative(&right, degree, order, false, right_interval)?;
+                framed_global_endpoint_derivative(&right, degree, order, false, right_interval)?;
             let Some(value) = row.get_mut(equation).filter(|_| equation < size) else {
                 return bad("continuity system row has an invalid order");
             };
@@ -1589,8 +1798,31 @@ fn solve_block_tridiagonal(
 mod tests {
     use super::{
         endpoint_derivative, fit_point_spline_beziers_with_parameters, global_endpoint_derivative,
+        handle_derivative, max_component,
     };
     use crate::math::Vec2;
+
+    fn reconstructed_endpoint_derivatives(
+        controls: &[Vec2],
+        at_end: bool,
+        interval: f64,
+    ) -> (Vec2, Vec2) {
+        let (first_difference, second_difference) = if at_end {
+            (
+                controls[3] - controls[2],
+                controls[3] - controls[2] * 2.0 + controls[1],
+            )
+        } else {
+            (
+                controls[1] - controls[0],
+                controls[2] - controls[1] * 2.0 + controls[0],
+            )
+        };
+        (
+            first_difference * (3.0 / interval),
+            second_difference * (6.0 / (interval * interval)),
+        )
+    }
 
     #[test]
     fn a_small_first_interval_cannot_hide_an_out_of_range_global_acceleration() {
@@ -1619,6 +1851,96 @@ mod tests {
         assert!(
             fit_point_spline_beziers_with_parameters(&points, &tips, 3, 2, &parameters).is_err(),
             "the fitter must not accept an inconsistent C2 solution when its true global derivative is unrepresentable"
+        );
+    }
+
+    #[test]
+    fn translated_uneven_intervals_reconstruct_c2_derivatives_within_storage_roundoff() {
+        let points = [Vec2::ZERO, Vec2::new(1.0, 0.0), Vec2::new(2.0, 0.0)];
+        let tips: Vec<Vec<Vec2>> = points.iter().map(|point| vec![*point]).collect();
+        let parameters = [0.0, 1e-4, 1.0001];
+        let (local_spans, local_tips) =
+            fit_point_spline_beziers_with_parameters(&points, &tips, 3, 2, &parameters).unwrap();
+
+        let translation = Vec2::new(1e8, 1e8);
+        let moved_points: Vec<Vec2> = points.iter().map(|point| *point + translation).collect();
+        let moved_tips: Vec<Vec<Vec2>> = moved_points.iter().map(|point| vec![*point]).collect();
+        let (moved_spans, moved_resolved_tips) =
+            fit_point_spline_beziers_with_parameters(&moved_points, &moved_tips, 3, 2, &parameters)
+                .unwrap();
+
+        // For two unit chords with zero endpoint tangents, matching
+        // -6/h0^2 + 4D/h0 to 6/h1^2 - 4D/h1 gives the shared interior tangent `D`.
+        let h0 = parameters[1] - parameters[0];
+        let h1 = parameters[2] - parameters[1];
+        let expected_tangent = (6.0 / (h0 * h0) + 6.0 / (h1 * h1)) / (4.0 / h0 + 4.0 / h1);
+        let expected_acceleration = -6.0 / (h0 * h0) + 4.0 * expected_tangent / h0;
+        let local_tangent = handle_derivative(points[1], local_tips[1][0], 1, false).unwrap();
+        let moved_tangent =
+            handle_derivative(moved_points[1], moved_resolved_tips[1][0], 1, false).unwrap();
+        let solve_roundoff = 256.0 * f64::EPSILON * expected_tangent.abs();
+        assert!((local_tangent.x - expected_tangent).abs() <= solve_roundoff);
+        assert!(
+            (moved_tangent.x - expected_tangent).abs()
+                <= 12.0 * f64::EPSILON * max_component(moved_resolved_tips[1][0])
+        );
+
+        let local_left = reconstructed_endpoint_derivatives(&local_spans[0], true, h0);
+        let local_right = reconstructed_endpoint_derivatives(&local_spans[1], false, h1);
+        let local_scale = local_spans
+            .iter()
+            .flatten()
+            .map(|point| max_component(*point))
+            .fold(1.0, f64::max);
+        let local_ulp = f64::EPSILON * local_scale;
+        let expected_acceleration_roundoff = 512.0
+            * f64::EPSILON
+            * (6.0 / (h0 * h0)
+                + 4.0 * expected_tangent.abs() / h0
+                + 6.0 / (h1 * h1)
+                + 4.0 * expected_tangent.abs() / h1);
+        let local_left_roundoff = 24.0 * local_ulp / (h0 * h0) + expected_acceleration_roundoff;
+        let local_right_roundoff = 24.0 * local_ulp / (h1 * h1) + expected_acceleration_roundoff;
+        assert!((local_left.0.x - expected_tangent).abs() <= 6.0 * local_ulp / h0 + solve_roundoff);
+        assert!(
+            (local_right.0.x - expected_tangent).abs() <= 6.0 * local_ulp / h1 + solve_roundoff
+        );
+        assert!((local_left.1.x - expected_acceleration).abs() <= local_left_roundoff);
+        assert!((local_right.1.x - expected_acceleration).abs() <= local_right_roundoff);
+
+        let moved_left = reconstructed_endpoint_derivatives(&moved_spans[0], true, h0);
+        let moved_right = reconstructed_endpoint_derivatives(&moved_spans[1], false, h1);
+        let world_scale = moved_spans
+            .iter()
+            .flatten()
+            .map(|point| max_component(*point))
+            .fold(1.0, f64::max);
+        let world_ulp = f64::EPSILON * world_scale;
+        let left_tangent_roundoff = 6.0 * world_ulp / h0;
+        let right_tangent_roundoff = 6.0 * world_ulp / h1;
+        let left_acceleration_roundoff = 24.0 * world_ulp / (h0 * h0);
+        let right_acceleration_roundoff = 24.0 * world_ulp / (h1 * h1);
+
+        assert!(
+            max_component(moved_left.0 - local_left.0) <= left_tangent_roundoff + solve_roundoff
+        );
+        assert!(
+            max_component(moved_right.0 - local_right.0) <= right_tangent_roundoff + solve_roundoff
+        );
+        assert!(
+            max_component(moved_left.1 - local_left.1)
+                <= left_acceleration_roundoff + local_left_roundoff
+        );
+        assert!(
+            max_component(moved_right.1 - local_right.1)
+                <= right_acceleration_roundoff + local_right_roundoff
+        );
+        assert!(
+            max_component(moved_left.1 - moved_right.1)
+                <= left_acceleration_roundoff + right_acceleration_roundoff + expected_acceleration_roundoff,
+            "translated cubic joint second derivatives differ beyond control-storage rounding: left {:?}, right {:?}",
+            moved_left.1,
+            moved_right.1,
         );
     }
 }
