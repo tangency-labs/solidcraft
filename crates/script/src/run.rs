@@ -17,7 +17,7 @@ use serde_json::Value as Json;
 
 use crate::error::{CancelReason, HostError, ProfileError, ScriptError};
 use crate::limits::{Limit, Limits};
-use crate::value::{ValueError, from_dynamic, nests_deeper_than, to_dynamic};
+use crate::value::{ValueError, from_dynamic, over_limit, to_dynamic};
 use crate::{Call, HostFn, Profile, maths};
 
 /// How often (in operations) the progress hook asks the run's Stop and clock.
@@ -31,9 +31,9 @@ pub type ClockFn = Arc<dyn Fn() -> u64 + Send + Sync>;
 /// What one run gets beside the code: a context value, a Stop and a clock.
 #[derive(Clone, Default)]
 pub struct Run {
-    context: Arc<Json>,
-    stop: Option<StopFn>,
-    clock: Option<ClockFn>,
+    pub(crate) context: Arc<Json>,
+    pub(crate) stop: Option<StopFn>,
+    pub(crate) clock: Option<ClockFn>,
 }
 
 impl Run {
@@ -118,7 +118,7 @@ struct State {
 }
 
 /// A lock that a panic in another run can't poison for good: the state is reset per run.
-fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|p| p.into_inner())
 }
 
@@ -168,13 +168,13 @@ impl State {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn default_clock() -> Option<ClockFn> {
+pub(crate) fn default_clock() -> Option<ClockFn> {
     let start = std::time::Instant::now();
     Some(Arc::new(move || u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX)))
 }
 
 #[cfg(target_arch = "wasm32")]
-fn default_clock() -> Option<ClockFn> {
+pub(crate) fn default_clock() -> Option<ClockFn> {
     None
 }
 
@@ -290,7 +290,8 @@ impl Runtime {
         // thousands of levels deep recurses that deep. Every value a script builds on comes from
         // reading a variable, so a variable read deeper than the limit ends the run: no value in
         // a run nests deeper than the limit plus the expression depth.
-        // The same read catches a map grown by `m[key] = value`, which Rhai only measures later.
+        // The same read catches a map grown by `m[key] = value`, which Rhai only measures later,
+        // and measures what closures captured, which Rhai never does.
         let s = state.clone();
         let l = limits.clone();
         // Rhai marks on_var volatile (it may change in a later Rhai); the tests below fail if it does.
@@ -303,8 +304,8 @@ impl Runtime {
             if v.as_array_ref().is_ok_and(|a| a.len() > l.array_items) {
                 return Err(s.stop(Stopped::Limit(Limit::ArraySize, l.array_items as u64, None)));
             }
-            if nests_deeper_than(v, l.value_depth) {
-                return Err(s.stop(Stopped::Limit(Limit::ValueDepth, l.value_depth as u64, None)));
+            if let Some((limit, value)) = over_limit(v, &l) {
+                return Err(s.stop(Stopped::Limit(limit, value, None)));
             }
             Ok(None)
         });
@@ -509,7 +510,7 @@ impl Runtime {
 
 /// Run `f`, turning a panic that escaped into [`ScriptError::Internal`] (wasm aborts instead,
 /// so there the limits are the defence).
-fn guarded<T>(f: impl FnOnce() -> Result<T, ScriptError>) -> Result<T, ScriptError> {
+pub(crate) fn guarded<T>(f: impl FnOnce() -> Result<T, ScriptError>) -> Result<T, ScriptError> {
     match std::panic::catch_unwind(AssertUnwindSafe(f)) {
         Ok(r) => r,
         Err(p) => {
@@ -605,7 +606,7 @@ fn register_host(engine: &mut Engine, state: &Arc<State>, limits: &Limits, name:
         }
         let context = lock(&state.control).context.clone();
         let stopped = || state.controls().is_some();
-        let result = f(&Call { name: &fname, context: &context, stopped: &stopped }, &json);
+        let result = f(&Call { name: &fname, context: &context, position: None, stopped: &stopped }, &json);
         // Time spent inside the call counts toward the deadline, and Stop during it ends the run.
         if let Some(why) = state.controls() {
             return Err(state.stop(why));

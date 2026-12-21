@@ -21,9 +21,9 @@
 //! that folds over itself, a fit past the tolerance) are refused.
 
 use solidcore_ops::curve::OffsetSide;
+use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::Vec3;
 use solidcore_record::brep;
-use solidcraft_kernel_services::brep::eval::CurveEval;
 
 use crate::body::Body;
 use crate::iso::FaceTrims;
@@ -36,29 +36,9 @@ const SIDE_VOTES: usize = 32;
 /// Bisection steps that find where the offset crosses the face's boundary.
 const EDGE_STEPS: usize = 48;
 
-/// What the offset is taken from.
-#[derive(Clone, Copy, Debug)]
-pub enum OffsetFrom<'a> {
-    /// The face's edge nearest the point.
-    Edge(Vec3),
-    /// Curves lying on the face, each its exact record curve on its interval.
-    Curves(&'a [(brep::Curve, [f64; 2])]),
-}
+pub use solidcraft_kernel_api::op_values::OffsetFrom;
 
-/// An offset of a curve along a face ([`offset_on_face`]).
-#[derive(Clone, Debug, PartialEq)]
-pub struct FaceOffset {
-    /// The offset curve's pieces, each its record curve on its interval, in the source's order.
-    pub curves: Vec<(brep::Curve, [f64; 2])>,
-    /// The largest distance (mm) found between the curves and the ends of geodesics shot between
-    /// the ones they were made through: measured, not proved.
-    pub deviation: f64,
-    /// The offset was cut where it left the face's boundary.
-    pub clipped: bool,
-    /// From an edge: the edge's point nearest the point asked, where the link finds the edge
-    /// again next time (so it follows the edge as the model changes).
-    pub edge_at: Option<Vec3>,
-}
+pub use solidcraft_kernel_api::op_values::FaceOffset;
 
 /// One source curve on its range, and the side to offset to.
 struct Source {
@@ -72,6 +52,26 @@ struct Source {
 /// the face it goes to the side `toward` (a point on the face) lies on. See the module notes for
 /// what is cut and what is refused.
 pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: f64, toward: Vec3, tolerance: f64) -> Result<FaceOffset> {
+    offset_on_face_to(body, face, from, distance, toward, tolerance, false)
+}
+
+/// [`offset_on_face`], to the other side of curves lying on the face than `toward` when `flip`
+/// (the side point stays where it was picked; the offset goes the other way). From a face's edge
+/// the offset always goes into the face, so `flip` is refused there.
+pub fn offset_on_face_to(
+    body: &Body,
+    face: usize,
+    from: OffsetFrom<'_>,
+    distance: f64,
+    toward: Vec3,
+    tolerance: f64,
+    flip: bool,
+) -> Result<FaceOffset> {
+    if flip && matches!(from, OffsetFrom::Edge(_)) {
+        return Err(KernelError::Invalid(
+            "offset curve: from an edge of the face the curve always goes into the face; Flip is for a curve lying on the face".into(),
+        ));
+    }
     if !(distance.is_finite() && distance > 0.0) {
         return Err(KernelError::Invalid("offset curve: the distance must be a positive number".into()));
     }
@@ -98,6 +98,11 @@ pub fn offset_on_face(body: &Body, face: usize, from: OffsetFrom<'_>, distance: 
             for (curve, range) in curves {
                 on.check_on_face(curve, *range)?;
                 let side = curve_side(curve, *range, sheet.record(), toward, distance, size, on.accept)?;
+                let side = match (flip, side) {
+                    (false, side) => side,
+                    (true, OffsetSide::Left) => OffsetSide::Right,
+                    (true, OffsetSide::Right) => OffsetSide::Left,
+                };
                 out.push(Source { curve: curve.clone(), range: *range, side });
             }
             out
@@ -285,7 +290,7 @@ impl OnFace<'_> {
         let votes = |side: OffsetSide, range: [f64; 2]| -> usize {
             let Ok(o) = solidcore_ops::curve::offset_on_surface_over(&s.curve, range, sheet, step, side, step * 1e-2) else { return 0 };
             let Some([lo, hi]) = curve_range(&o.curve) else { return 0 };
-            let Ok(e) = CurveEval::new(&o.curve) else { return 0 };
+            let Ok(e) = ExactCurve::read(&o.curve) else { return 0 };
             (1..SIDE_VOTES).filter(|&k| e.point(lo + (hi - lo) * k as f64 / SIDE_VOTES as f64).is_some_and(|p| self.inside(p))).count()
         };
         // The whole edge; where its offset leaves the surface on both sides, its middle half.
@@ -305,7 +310,7 @@ impl OnFace<'_> {
 
     /// Refused unless the curve lies on the face at every sample.
     fn check_on_face(&self, curve: &brep::Curve, [a, b]: [f64; 2]) -> Result<()> {
-        let c = CurveEval::new(curve).map_err(|e| KernelError::Invalid(format!("offset curve: {e}")))?;
+        let c = ExactCurve::read(curve).map_err(|e| KernelError::Invalid(format!("offset curve: {e}")))?;
         if !(a.is_finite() && b.is_finite() && b > a) {
             return Err(KernelError::Invalid("offset curve: the curve's interval is empty".into()));
         }
@@ -323,7 +328,7 @@ impl OnFace<'_> {
     /// The parts of `curve` over `[a, b]` inside the face, each cut where it crosses the face's
     /// boundary (found by bisection between samples), and whether anything was cut off.
     fn cut(&self, curve: &brep::Curve, [a, b]: [f64; 2]) -> Result<(Vec<[f64; 2]>, bool)> {
-        let c = CurveEval::new(curve).map_err(|e| KernelError::Failed(format!("offset curve: {e}")))?;
+        let c = ExactCurve::read(curve).map_err(|e| KernelError::Failed(format!("offset curve: {e}")))?;
         let at = |k: usize| a + (b - a) * k as f64 / SAMPLES as f64;
         let inside = |t: f64| c.point(t).is_some_and(|p| self.inside(p));
         let valid: Vec<bool> = (0..=SAMPLES).map(|k| inside(at(k))).collect();

@@ -66,16 +66,13 @@ fn fillet2(k: &mut Kernel) -> Option<Brep> {
     Some(b)
 }
 
-/// `DoSolidOffset` of the part at `distance`, face 0 the shell face, and the part's faces;
-/// `None` (the test is skipped) without the pinned upstream checkout.
-fn offset(
-    distance: f64,
-    skip_stitch_merge: bool,
-) -> Option<(Result<Brep, SolidError>, Vec<FaceId>)> {
+/// `DoSolidOffset` of the part at `distance`, face 0 the shell face, and the part's
+/// face 6; `None` (the test is skipped) without the pinned upstream checkout.
+fn offset(distance: f64, skip_stitch_merge: bool) -> Option<(Result<Brep, SolidError>, FaceId)> {
     let mut k = Kernel::default();
     let mut part = fillet2(&mut k)?;
-    let faces = part.face_list().to_vec();
-    let face = faces[0];
+    let faces = part.face_list();
+    let (face, face6) = (faces[0], faces[6]);
     let mut exec = OffsetExecutive::new(OffsetOperation::SolidOffset, distance, 1e-5);
     exec.set_inset(false);
     exec.set_extend_convex_edges(false);
@@ -88,13 +85,13 @@ fn offset(
         SolidOffsetOptions { skip_stitch_merge },
         &mut notifications.context(),
     );
-    Some((result, faces))
+    Some((result, face6))
 }
 
 #[test]
 fn rounded_outsets_past_face_6s_radius_are_refused_naming_it() {
     for (distance, skip_stitch_merge) in [(5.6, true), (11.2, true), (11.2, false)] {
-        let Some((result, faces)) = offset(distance, skip_stitch_merge) else {
+        let Some((result, face6)) = offset(distance, skip_stitch_merge) else {
             return;
         };
         let e = result.unwrap_err();
@@ -108,12 +105,12 @@ fn rounded_outsets_past_face_6s_radius_are_refused_naming_it() {
         else {
             panic!("{e}");
         };
+        assert_eq!(face, face6);
         assert_eq!(d, distance);
         // face 2, the first face found folding, has its least radius of curvature on the outset
         // side at 3.9579840524301826 (measured); face 6 curves tighter on that side, at
         // 1.796519181984652 (measured, the same search), so the outset folds there first as it
         // grows and the refusal names face 6 with that radius: the least over every face (T-5017)
-        assert_eq!(face, faces[6]);
         assert!(
             (largest - 1.796_519_181_984_652).abs() < 1e-9,
             "largest {largest}"

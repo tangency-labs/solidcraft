@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2, FRAC_PI_4, PI, SQRT_2};
 
 use super::*;
@@ -18,7 +19,7 @@ fn close3(a: Vec3, b: Vec3) -> bool {
 
 /// The unit wall directions of a corner of angle `theta`: `a` along +x, `b` turned `theta` from it.
 fn walls(theta: f64) -> (Vec3, Vec3) {
-    (Vec3::X, Vec3::new(theta.cos(), theta.sin(), 0.0))
+    (Vec3::X, Vec3::new(theta.det_cos(), theta.det_sin(), 0.0))
 }
 
 /// How far `c` lies from the line of the wall along unit `d` through the corner (the origin): a
@@ -51,11 +52,11 @@ fn removed_area(angle: f64, options: &Options) -> Option<f64> {
         return None;
     }
     let segment = |d: f64| {
-        if d >= r { 0.0 } else { r * r * (d / r).acos() - d * (r * r - d * d).sqrt() }
+        if d >= r { 0.0 } else { r * r * (d / r).det_acos() - d * (r * r - d * d).sqrt() }
     };
     match options.style {
-        Style::Normal => Some(r * r * (PI - angle - angle.sin())),
-        Style::Minimal { gap } => Some(2.0 * segment((r + gap) * (angle / 2.0).sin())),
+        Style::Normal => Some(r * r * (PI - angle - angle.det_sin())),
+        Style::Minimal { gap } => Some(2.0 * segment((r + gap) * (angle / 2.0).det_sin())),
         Style::TBone { .. } if angle >= FRAC_PI_2 - ANGLE_SLACK => Some(PI * r * r / 2.0),
         Style::TBone { .. } => None,
     }
@@ -72,10 +73,10 @@ fn grid_area(c: Vec3, r: f64, theta: f64) -> f64 {
         for j in 0..n {
             let x = c.x - r + (f64::from(i) + 0.5) * h;
             let y = c.y - r + (f64::from(j) + 0.5) * h;
-            if (x - c.x).powi(2) + (y - c.y).powi(2) > r * r {
+            if (x - c.x).det_powi(2) + (y - c.y).det_powi(2) > r * r {
                 continue;
             }
-            let ang = y.atan2(x);
+            let ang = y.det_atan2(x);
             let in_wedge = ang >= 0.0 && ang <= theta;
             if !in_wedge {
                 inside_disc_outside_wedge += 1;
@@ -100,7 +101,7 @@ fn normal_reliefs_at_60_and_120_degrees_follow_the_bisector() {
     for theta in [PI / 3.0, 2.0 * PI / 3.0] {
         let w = wedge(theta, Style::Normal);
         let half = theta / 2.0;
-        assert!(close3(w.centre, Vec3::new(R * half.cos(), R * half.sin(), 0.0)), "{theta}: {:?}", w.centre);
+        assert!(close3(w.centre, Vec3::new(R * half.det_cos(), R * half.det_sin(), 0.0)), "{theta}: {:?}", w.centre);
         // Through the corner.
         assert!(close(w.centre.length(), R, 1e-12));
     }
@@ -142,7 +143,7 @@ fn the_normal_relief_removes_the_least_of_any_circle_through_the_corner() {
         let least = grid_area(normal, R, theta);
         for share in [0.1, 0.3, 0.7, 0.9] {
             let phi = share * theta;
-            let c = Vec3::new(R * phi.cos(), R * phi.sin(), 0.0);
+            let c = Vec3::new(R * phi.det_cos(), R * phi.det_sin(), 0.0);
             assert!(grid_area(c, R, theta) > least, "{theta} {phi}");
         }
     }
@@ -175,7 +176,7 @@ fn a_minimal_circle_that_only_touches_its_walls_is_unreached() {
         let relief = |gap: f64| wedge_relief(a, b, Vec3::Z, 1.0, 1.0, &opts(Style::Minimal { gap })).unwrap();
         // The largest gap that reaches: the circle about (r + g*) on the bisector is tangent to
         // both walls, (r + g*) sin(θ/2) = r. A gap ε g* short of it goes ε g* sin(θ/2) deep.
-        let largest = R * (1.0 / (theta / 2.0).sin() - 1.0);
+        let largest = R * (1.0 / (theta / 2.0).det_sin() - 1.0);
         // At g* and 1e-13 g* short (under 1e-13 mm deep): a touch, no cut.
         for eps in [0.0, 1e-13] {
             assert_eq!(relief(largest * (1.0 - eps)), Err(Skip::Unreached), "{theta} {eps}");
@@ -213,7 +214,7 @@ fn a_t_bone_bites_the_wall_it_is_told_to() {
     let (_, b) = walls(PI / 3.0);
     let sharp = wedge(PI / 3.0, Style::TBone { side: Side::Longer });
     assert!(off_wall(sharp.centre, b) < R);
-    assert!(close(2.0 * sharp.centre.dot(b), 2.0 * R * (PI / 3.0).cos(), 1e-12));
+    assert!(close(2.0 * sharp.centre.dot(b), 2.0 * R * (PI / 3.0).det_cos(), 1e-12));
     assert_eq!(removed_area(FRAC_PI_2, &opts(Style::TBone { side: Side::Longer })), Some(PI * R * R / 2.0));
 }
 
@@ -225,7 +226,7 @@ fn a_t_bone_bites_every_corner_of_a_square_pocket_the_same_way_round() {
     // so a quarter turn takes each relief's centre (from its corner) to the next corner's.
     let square = [(-10.0, -10.0), (10.0, -10.0), (10.0, 10.0), (-10.0, 10.0)];
     for turn in [0.0, 0.3, FRAC_PI_4, 1.0, 2.5, -2.0] {
-        let (c, s) = (turn.cos(), turn.sin());
+        let (c, s) = (turn.det_cos(), turn.det_sin());
         let at = |k: usize| {
             let (x, y) = square[k % 4];
             Vec3::new(x * c - y * s + 123.4, x * s + y * c - 56.7, 8.9)
@@ -376,7 +377,7 @@ fn a_pocket_wall_edge_is_concave_and_a_box_edge_convex() {
     match edge_corner(&up, &[wy, wx]).unwrap() {
         EdgeCorner::Concave { walls } => {
             assert!(close3(walls[0], Vec3::X) && close3(walls[1], Vec3::Y));
-            assert!(close(walls[0].cross(walls[1]).length().atan2(walls[0].dot(walls[1])), FRAC_PI_2, 1e-15));
+            assert!(close(walls[0].cross(walls[1]).length().det_atan2(walls[0].dot(walls[1])), FRAC_PI_2, 1e-15));
         }
         c => panic!("{c:?}"),
     }
@@ -425,7 +426,7 @@ fn a_relief_clears_a_sloped_open_end() {
     let cap = c.base + c.axis * c.height;
     for k in 0..64 {
         let phi = f64::from(k) * PI / 32.0;
-        let p = cap + Vec3::new(phi.cos(), phi.sin(), 0.0) * R;
+        let p = cap + Vec3::new(phi.det_cos(), phi.det_sin(), 0.0) * R;
         assert!((p - top).dot(n) >= 0.0, "{phi}");
     }
     // No face at the end: blind. A square top: the radius.
@@ -533,21 +534,21 @@ fn a_relief_stops_short_of_a_tilted_blind_floor() {
     // the relief stops 2R·tan β (reach · tan β) short of the floor, its end disc on or above it.
     for beta in [0.1_f64, 0.4, 0.9] {
         let lean = Vec3::new(-FRAC_1_SQRT_2, -FRAC_1_SQRT_2, 0.0);
-        let n = Vec3::Z * beta.cos() + lean * beta.sin();
+        let n = Vec3::Z * beta.det_cos() + lean * beta.det_sin();
         let floor: &[Option<Vec3>] = &[Some(n)];
         let EdgeRelief::Relief(c) = edge_relief(&up, &walls, [floor, top], &o).unwrap() else {
             panic!("tilted floor β = {beta}: no relief");
         };
-        let back = 2.0 * R * beta.tan();
+        let back = 2.0 * R * beta.det_tan();
         assert!((c.base.z - (4.0 + back)).abs() < 1e-9, "β = {beta}: {c:?}");
         assert!((c.height - (6.0 + R - back)).abs() < 1e-9, "β = {beta}: {c:?}");
         for k in 0..64 {
             let a = f64::from(k) * PI / 32.0;
-            let p = c.base + Vec3::new(a.cos(), a.sin(), 0.0) * R;
+            let p = c.base + Vec3::new(a.det_cos(), a.det_sin(), 0.0) * R;
             assert!(n.dot(p - here) >= -1e-9, "β = {beta}: {p:?} under the floor");
         }
         // Tilted the other way the floor falls away under the relief: nothing to stop short of.
-        let n = Vec3::Z * beta.cos() - lean * beta.sin();
+        let n = Vec3::Z * beta.det_cos() - lean * beta.det_sin();
         let floor: &[Option<Vec3>] = &[Some(n)];
         let EdgeRelief::Relief(c) = edge_relief(&up, &walls, [floor, top], &o).unwrap() else {
             panic!("falling floor β = {beta}: no relief");

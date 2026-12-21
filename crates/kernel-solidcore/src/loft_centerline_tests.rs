@@ -38,7 +38,7 @@ fn off(b: &crate::Body, p: Vec3) -> f64 {
         .faces
         .iter()
         .filter_map(|f| {
-            let s = solidcraft_kernel_services::brep::eval::SurfaceEval::new(&f.surface).ok()?;
+            let s = solidcore_ops::eval_surface::ExactSurface::new(&f.surface).ok()?;
             let uv = s.project(p, None, f64::INFINITY)?;
             Some(s.point(uv)?.dist(p))
         })

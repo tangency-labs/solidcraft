@@ -62,14 +62,19 @@ pub fn unquote(s: &str) -> String {
     t.to_string()
 }
 
-/// A text parameter's text as a parameters export writes it (#26038): a text as typed that reads
-/// like one built from parameters (`"A" + k`) as one quoted text with its quotes doubled, so an
-/// import gives back the same text instead of building it; anything else as it is.
+/// A text parameter's text as a parameters export writes it (#26038): a text as typed that an
+/// import would read as something else, as one quoted text with its quotes doubled, so the import
+/// gives back the same text. That is a text that reads like one built from parameters
+/// (`"A" + k`), which the import would build, and a text with a space at an end or in quotes
+/// itself (`"A"`), which the import would take off ([`unquote`]). Anything else as it is. The
+/// quote is the one the text holds fewer of, so the export is never longer than the text as it
+/// was typed, and an import, which takes at most 4096 bytes, takes it back.
 pub fn exported(text: &str, built: bool) -> String {
-    if built || !is_built(text) {
+    if built || (!is_built(text) && unquote(text) == text) {
         return text.to_string();
     }
-    format!("'{}'", text.replace('\'', "''"))
+    let q = if text.matches('"').count() < text.matches('\'').count() { '"' } else { '\'' };
+    format!("{q}{}{q}", text.replace(q, &format!("{q}{q}")))
 }
 
 /// Whether a text parameter's input is a words expression built from parameters rather than a
@@ -93,6 +98,28 @@ const MAX_BUILT_READS: usize = 256;
 struct Reads {
     path: std::cell::Cell<Vec<String>>,
     count: std::cell::Cell<usize>,
+}
+
+/// The text parameters indexed by name, for reading many texts at once: the words of every built
+/// text look up the names they read in the text list, and a scan of the list per name per text
+/// made a design with many text parameters take quadratic time to list (#29895). Built once per
+/// listing; of a repeated name the first wins, as [`Document::text_param`]'s scan finds it.
+pub(crate) struct TextLookup<'a> {
+    by_name: BTreeMap<&'a str, &'a TextParam>,
+}
+
+impl<'a> TextLookup<'a> {
+    pub(crate) fn new(params: &'a [TextParam]) -> Self {
+        let mut by_name = BTreeMap::new();
+        for p in params {
+            by_name.entry(p.name.as_str()).or_insert(p);
+        }
+        Self { by_name }
+    }
+
+    fn get(&self, name: &str) -> Option<&'a TextParam> {
+        self.by_name.get(name).copied()
+    }
 }
 
 enum Term {
@@ -175,6 +202,9 @@ fn terms(s: &str) -> Result<Vec<(Term, usize, usize)>> {
             let start = i;
             i = word_end(&cs, i);
             let word = s.get(at(start)..at(i)).unwrap_or_default().to_string();
+            if !crate::expr::parameter_path(&word) {
+                return Err(DocError::Expr(format!("invalid text parameter path `{word}`")));
+            }
             let open = skip_blanks(&cs, i);
             if word == NUMBER && cs.get(open).is_some_and(|x| x.1 == '(') {
                 let (term, end) = number_call(s, &cs, open + 1)?;
@@ -196,7 +226,7 @@ fn terms(s: &str) -> Result<Vec<(Term, usize, usize)>> {
 }
 
 fn word_end(cs: &[(usize, char)], mut i: usize) -> usize {
-    while cs.get(i).is_some_and(|x| x.1.is_alphanumeric() || x.1 == '_') {
+    while cs.get(i).is_some_and(|x| x.1.is_alphanumeric() || matches!(x.1, '_' | '.')) {
         i += 1;
     }
     i
@@ -259,9 +289,7 @@ fn number_call(s: &str, cs: &[(usize, char)], i: usize) -> Result<(Term, usize)>
     if !cs.get(i).is_some_and(|x| x.1 == ')') {
         return Err(usage());
     }
-    let bare = !crate::expr::CONSTANTS.contains(&arg.as_str())
-        && arg.chars().all(|c| c.is_alphanumeric() || c == '_')
-        && arg.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_');
+    let bare = !crate::expr::CONSTANTS.contains(&arg.as_str()) && crate::expr::parameter_path(&arg);
     let at = (at(first), at(last));
     let term = if bare { Term::Number { name: arg, at, decimals } } else { Term::NumberExpr { expr: arg, at, decimals } };
     Ok((term, i + 1))
@@ -287,7 +315,14 @@ pub fn show_number(v: Value, units: &str, show: Show) -> Result<String> {
         return Err(DocError::Expr("the number is out of range for a text".into()));
     }
     let digits = match show {
-        Show::Number(Some(d)) => format!("{value:.*}", usize::from(d)),
+        Show::Number(Some(d)) => {
+            let t = format!("{value:.*}", usize::from(d));
+            // A small negative rounds to zero: no minus sign, as the other readings show it.
+            match t.strip_prefix('-') {
+                Some(rest) if rest.chars().all(|c| c == '0' || c == '.') => rest.to_string(),
+                _ => t,
+            }
+        }
         Show::Named | Show::Number(None) => {
             let t = format!("{value:.3}");
             let t = t.trim_end_matches('0').trim_end_matches('.');
@@ -323,18 +358,21 @@ pub fn references(s: &str) -> Vec<String> {
 
 /// The words expression with every reference to `old` renamed to `new` (quoted texts kept).
 pub fn rename_reference(s: &str, old: &str, new: &str) -> String {
+    rename_references(s, &|name| (name == old).then_some(new))
+}
+
+pub(crate) fn rename_references<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>) -> String {
     let Ok(terms) = terms(s) else { return s.to_string() };
     let mut out = String::with_capacity(s.len());
     let mut last = 0;
     for (t, a, b) in terms {
         let (at, renamed) = match &t {
-            Term::Name(n) if n == old => ((a, b), new.to_string()),
-            Term::Number { name, at, .. } if name == old => (*at, new.to_string()),
-            Term::NumberExpr { expr, at, .. } if crate::expr::references(expr).iter().any(|r| r == old) => {
-                (*at, crate::expr::rename_reference(expr, old, new))
-            }
-            _ => continue,
+            Term::Name(n) => ((a, b), lookup(n).map(str::to_owned)),
+            Term::Number { name, at, .. } => (*at, lookup(name).map(str::to_owned)),
+            Term::NumberExpr { expr, at, .. } => (*at, Some(crate::expr::rename_references(expr, lookup))),
+            Term::Text(_) => continue,
         };
+        let Some(renamed) = renamed else { continue };
         out.push_str(s.get(last..at.0).unwrap_or_default());
         out.push_str(&renamed);
         last = at.1;
@@ -366,7 +404,15 @@ pub fn eval_with_numbers(s: &str, lookup: &dyn Fn(&str, Show) -> Result<String>,
 }
 
 impl Document {
+    /// Only opt into dotted words in a namespace that exists in this design.
+    /// Stored parameters retain their explicit built flag across edits and reloads.
+    pub fn builds_text(&self, input: &str) -> bool {
+        is_built(input) && (!input.contains('.') || references(input).iter().all(|n| !n.contains('.') || self.user_parameter_namespace(n).is_ok()))
+    }
+
     pub fn text_param(&self, name: &str) -> Option<&TextParam> {
+        #[cfg(test)]
+        crate::params::param_rows_tests::count_text_search();
         self.text_params.iter().find(|p| p.name == name)
     }
 
@@ -382,17 +428,25 @@ impl Document {
 
     /// The words a words expression comes to in this design, number parameters from `vals`.
     pub fn eval_words(&self, e: &str, vals: &BTreeMap<String, Value>) -> Result<String> {
-        self.eval_words_in(e, vals, &Reads::default())
+        let lookup = TextLookup::new(&self.text_params);
+        self.eval_words_with(e, vals, &Reads::default(), &lookup)
     }
 
     /// What text parameter `name` reads now: its text, or what the words expression of a text
     /// built from parameters comes to, number parameters from `vals`.
     pub fn text_value(&self, name: &str, vals: &BTreeMap<String, Value>) -> Result<String> {
-        self.text_value_in(name, vals, &Reads::default())
+        let lookup = TextLookup::new(&self.text_params);
+        self.text_value_with(&lookup, name, vals, &Reads::default())
     }
 
-    fn text_value_in(&self, name: &str, vals: &BTreeMap<String, Value>, reads: &Reads) -> Result<String> {
-        let Some(p) = self.text_param(name) else { return Err(DocError::Expr(format!("unknown text parameter `{name}`"))) };
+    /// [`Document::text_value`] against an index the caller already built: a caller that reads
+    /// every text parameter in turn builds the index once for the whole listing (#29895).
+    pub(crate) fn text_value_indexed(&self, lookup: &TextLookup<'_>, name: &str, vals: &BTreeMap<String, Value>) -> Result<String> {
+        self.text_value_with(lookup, name, vals, &Reads::default())
+    }
+
+    fn text_value_with(&self, lookup: &TextLookup<'_>, name: &str, vals: &BTreeMap<String, Value>, reads: &Reads) -> Result<String> {
+        let Some(p) = lookup.get(name) else { return Err(DocError::Expr(format!("unknown text parameter `{name}`"))) };
         if !p.built {
             return Ok(p.text.clone());
         }
@@ -412,17 +466,17 @@ impl Document {
         reads.count.set(reads.count.get() + 1);
         path.push(name.to_string());
         reads.path.set(path);
-        let words = self.eval_words_in(&p.text, vals, reads);
+        let words = self.eval_words_with(&p.text, vals, reads, lookup);
         let mut path = reads.path.take();
         path.pop();
         reads.path.set(path);
         words
     }
 
-    fn eval_words_in(&self, e: &str, vals: &BTreeMap<String, Value>, reads: &Reads) -> Result<String> {
+    fn eval_words_with(&self, e: &str, vals: &BTreeMap<String, Value>, reads: &Reads, lookup: &TextLookup<'_>) -> Result<String> {
         let number = |expr: &str, show: Show| {
             let value = crate::expr::eval_with(expr, &|n| {
-                if self.text_param(n).is_some() {
+                if lookup.get(n).is_some() {
                     return Err(DocError::Expr(format!("`{n}` is a text parameter: number() takes a number")));
                 }
                 vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")))
@@ -432,11 +486,11 @@ impl Document {
         };
         eval_with_numbers(
             e,
-            &|n, show| match (self.text_param(n), vals.get(n)) {
+            &|n, show| match (lookup.get(n), vals.get(n)) {
                 (Some(_), _) if show != Show::Named => Err(DocError::Expr(format!("`{n}` is a text parameter: number() takes a number parameter"))),
-                (Some(_), _) => self.text_value_in(n, vals, reads),
+                (Some(_), _) => self.text_value_with(lookup, n, vals, reads),
                 (None, Some(v)) => show_number(*v, &self.units, show).map_err(|error| DocError::Expr(format!("`{n}`: {error}"))),
-                (None, None) if self.name_taken(n) => Err(DocError::Expr(format!("`{n}` has no value"))),
+                (None, None) if self.has_parameter(n) => Err(DocError::Expr(format!("`{n}` has no value"))),
                 (None, None) => Err(DocError::Expr(format!("unknown parameter `{n}`"))),
             },
             &number,
@@ -445,16 +499,14 @@ impl Document {
 
     /// Set text parameter `name` to `text` (as typed: [`unquote`]), adding it when new.
     pub fn set_text_param(&mut self, name: &str, text: &str, comment: Option<&str>) -> Result<()> {
-        if let Some(p) = Self::param_name_problem(name) {
-            return Err(DocError::Invalid(p));
-        }
+        let namespace = self.user_parameter_namespace(name)?;
         if text.len() > MAX_LEN {
             return Err(DocError::Expr("text too long".into()));
         }
         if comment.is_some_and(|c| c.len() > 4096) {
             return Err(DocError::Invalid("comment too long".into()));
         }
-        let built = is_built(text);
+        let built = self.builds_text(text);
         let text = if built { text.trim().to_string() } else { unquote(text) };
         if let Some(p) = self.text_params.iter_mut().find(|p| p.name == name) {
             p.text = text;
@@ -470,6 +522,7 @@ impl Document {
         if self.params.len() + self.text_params.len() >= MAX_PARAMS {
             return Err(DocError::Invalid("too many parameters".into()));
         }
+        self.user_parameter_groups.bind(name, namespace);
         self.text_params.push(TextParam { name: name.to_string(), text, comment: comment.unwrap_or_default().to_string(), built });
         Ok(())
     }
@@ -482,6 +535,7 @@ impl Document {
             return Err(DocError::Invalid(format!("`{name}` is used by {}", list.join(", "))));
         }
         self.text_params.retain(|p| p.name != name);
+        self.user_parameter_groups.remove_member(name);
         self.favorites.remove(name);
         Ok(())
     }
@@ -560,6 +614,20 @@ mod tests {
         assert!(show_number(Value::num(f64::NAN), "mm", Show::Named).is_err());
     }
 
+    /// A value that rounds to nothing shows as `0`, never `-0`, whether the words give the decimals or not.
+    #[test]
+    fn a_number_that_rounds_to_zero_shows_no_minus_sign() {
+        let small = Value::length(-0.0004);
+        assert_eq!(show_number(small, "mm", Show::Named).unwrap(), "0 mm");
+        assert_eq!(show_number(small, "mm", Show::Number(None)).unwrap(), "0");
+        assert_eq!(show_number(small, "mm", Show::Number(Some(0))).unwrap(), "0");
+        assert_eq!(show_number(small, "mm", Show::Number(Some(2))).unwrap(), "0.00");
+        assert_eq!(show_number(Value::angle(-0.001f64.to_radians()), "mm", Show::Number(Some(1))).unwrap(), "0.0");
+        // A negative that does not round to zero keeps its sign.
+        assert_eq!(show_number(Value::length(-0.006), "mm", Show::Number(Some(2))).unwrap(), "-0.01");
+        assert_eq!(show_number(Value::length(-0.4), "mm", Show::Number(Some(1))).unwrap(), "-0.4");
+    }
+
     /// #26038: `parameters.change` with several names reads each changed built text with that batch's
     /// numbers: a text naming nothing, or two built from each other, is refused and changes nothing,
     /// and a count changed together with a text built from it is seen.
@@ -583,6 +651,28 @@ mod tests {
         change(&mut doc, &[("k", "12"), ("code", "'S-' + number(k, 0)")]).unwrap();
         let (vals, _) = doc.param_values();
         assert_eq!(doc.text_value("code", &vals).unwrap(), "S-12");
+    }
+
+    #[test]
+    fn dotted_words_need_a_namespace_before_becoming_references() {
+        let mut doc = Document::new("words");
+        let words = "'Drawing ' + part.rev";
+        doc.set_text_param("title", words, None).unwrap();
+        doc.import_params(&format!("name,expression,unit\nimported,{words},text\n")).unwrap();
+        assert!(!doc.text_param("imported").unwrap().built);
+        doc.configs.columns.push(crate::config::Column::Param("title".into()));
+        doc.add_configuration_row("label".to_owned(), vec![words.to_owned()]).unwrap();
+        let mut flat = Document::from_json(&doc.to_json()).unwrap();
+        flat.apply_configuration("label").unwrap();
+        assert!(flat.configuration_matches());
+        assert_eq!(flat.text_value("title", &flat.param_values().0).unwrap(), words);
+        doc.create_parameter_group("part", None, true).unwrap();
+        doc.set_text_param("part.rev", "A", None).unwrap();
+        doc.set_text_param("built", words, None).unwrap();
+        let opened = Document::from_json(&doc.to_json()).unwrap();
+        let vals = opened.param_values().0;
+        assert_eq!(opened.text_value("title", &vals).unwrap(), words);
+        assert_eq!(opened.text_value("built", &vals).unwrap(), "Drawing A");
     }
 
     /// #26038: a text parameter typed as a words expression that reads a parameter is built from

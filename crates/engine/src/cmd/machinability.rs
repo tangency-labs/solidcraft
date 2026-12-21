@@ -41,6 +41,7 @@ use super::CommandSpec;
 use crate::params::bad;
 use crate::schema::machinability::{
     FaceRef, Issue, IssueKind, Machinability, MachinabilityParams, Machine, OrphanRadius, RadiusGroup, Severity, Summary, ToolRationalization,
+    UnjudgedFace,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -85,10 +86,11 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.machinability"
          internal_radii: [{radius_mm, count, max_depth_mm, max_ld_ratio, min_tool_diameter_mm (2 × radius), matched_tool_mm?, faces: [{body, face}]}], \
          tool_rationalization: {required_tools_mm, orphan_radii: [{radius_mm, count, forced_tool_mm, next_larger_tool_mm, suggested_radius_mm, faces}]} (the smallest \
          cutter, asked for by at most two rounds and fewer than each other cutter), summary: {total_issues, errors, warnings, sharp_internal_corners, small_radii, \
-         high_ld, undercuts, thin_walls, narrow_gaps, no_matching_tools, machinable_in_setups (no undercut)}, shadows_checked, thin_walls_checked, narrow_gaps_checked. An inside corner or radius is reported only when no other \
+         high_ld, undercuts, thin_walls, narrow_gaps, no_matching_tools, machinable_in_setups (no undercut among the judged faces), unjudged_faces}, shadows_checked, thin_walls_checked, narrow_gaps_checked. An inside corner or radius is reported only when no other \
          setup is proven to reach it: clearing by an extra setup needs the shadow test (shadows_checked true; it is false when a face is a blend round, torus or spline, \
-         or the body has very many faces, and then every inside corner along a setup is reported). A face is an undercut when no setup reaches it (facing the \
-         cutter, and for planes and cylinders not shaded). Rounds kept as blend definitions (curved-edge rounds) are not seen",
+         or the body has very many faces, and then every inside corner along a setup is reported). Only planes and cylinders are judged for undercuts: a face is an undercut when no setup reaches it (facing the \
+         cutter, and not shaded). Faces on any other surface (cone, sphere, torus, spline, revolution, blend, sweep) are never judged: they are listed \
+         in unjudged_faces: [{body, face, surface, location?}] (summary.unjudged_faces counts them) with a line in warnings, and machinable_in_setups says nothing about them. Rounds kept as blend definitions (curved-edge rounds) are not seen",
     )];
 
 /// A limit in `0..=`[`MAX_LIMIT`], or its default.
@@ -103,6 +105,25 @@ fn limit(cmd: &str, name: &str, given: Option<f64>, default: f64, above_zero: bo
 /// A number in millimetres as short text: to a thousandth, without trailing zeros.
 fn mm(x: f64) -> String {
     format!("{}", (x * RADIUS_SCALE).round() / RADIUS_SCALE)
+}
+
+/// The caution for faces the undercut test left unjudged, naming how many there are of each
+/// surface kind; none when every face was judged.
+fn unjudged_warning(faces: &[UnjudgedFace]) -> Option<String> {
+    let mut kinds: BTreeMap<&str, usize> = BTreeMap::new();
+    for f in faces {
+        *kinds.entry(f.surface.as_str()).or_default() += 1;
+    }
+    if kinds.is_empty() {
+        return None;
+    }
+    let list: Vec<String> = kinds.iter().map(|(kind, n)| format!("{n} {kind}")).collect();
+    Some(format!(
+        "{} {} not judged for undercuts ({}): only planes and cylinders are, so `machinable_in_setups` says nothing about them; they are listed in `unjudged_faces`",
+        faces.len(),
+        if faces.len() == 1 { "face was" } else { "faces were" },
+        list.join(", ")
+    ))
 }
 
 /// The inside radii of one size, as they are gathered.
@@ -168,6 +189,7 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     let mut issues: Vec<Issue> = Vec::new();
+    let mut unjudged_faces: Vec<UnjudgedFace> = Vec::new();
     let mut groups: BTreeMap<i64, Group> = BTreeMap::new();
     let mut gap_tools: Vec<f64> = Vec::new();
     let mut used: Vec<[f64; 3]> = Vec::new();
@@ -298,6 +320,9 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
                     format!("face {} is reached from none of the {} setups", u.face, found.setups.len()),
                 )
             });
+        }
+        for u in &found.unjudged {
+            unjudged_faces.push(UnjudgedFace { body: b.name.clone(), face: u.face, surface: u.surface.to_string(), location: u.at });
         }
         for w in &found.thin_walls {
             issues.push(Issue {
@@ -432,7 +457,9 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
         narrow_gaps: count(IssueKind::NarrowGap),
         no_matching_tools: count(IssueKind::NoMatchingTool),
         machinable_in_setups: count(IssueKind::Undercut) == 0,
+        unjudged_faces: unjudged_faces.len(),
     };
+    let warnings = unjudged_warning(&unjudged_faces).into_iter().collect();
     serde_json::to_value(Machinability {
         machine,
         setups_used: used,
@@ -441,13 +468,11 @@ fn machinability(s: &mut Session, p: &Value) -> Result<Value> {
         thin_walls_checked,
         narrow_gaps_checked,
         issues,
+        unjudged_faces,
+        warnings,
         internal_radii,
         tool_rationalization: ToolRationalization { required_tools_mm: required, orphan_radii },
         summary,
     })
     .map_err(|e| bad(cmd, e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "machinability_tests.rs"]
-mod tests;

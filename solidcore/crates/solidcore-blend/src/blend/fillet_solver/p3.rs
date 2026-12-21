@@ -23,7 +23,12 @@
 //!   `StepSolve` branches on [`FilletSolverOps::solver_type`] and reads a
 //!   constant-distance solver's distance through [`FilletSolverOps::constant_distance`]
 //!   (both added to the trait for this unit). The variable-radius branch casts to
-//!   `SmVariableRadiusFS` (unit `blend.fillet_standard_solver_p1`) and is a stub.
+//!   `SmVariableRadiusFS` (unit `blend.fillet_standard_solver_p1`).
+//! - **A clipped step's radius past the edge** (not upstream, tangency-labs/solidcore#3486).
+//!   The variable-radius branch drops the boundary point on the original edge curve, as
+//!   upstream, and reads the law at [`law_station`]: a foot on or past the curve's end runs on
+//!   along the tangent there, as upstream's `SmVariableRadiusFS::LoadInitialValues` takes the
+//!   trace's first point. Upstream keeps the foot where the solve stops, a B-spline's end.
 //! - **Offset surface copies.** As in `blend.fillet_solver_p1`, the iso curve and its
 //!   `LocalCurveIntersect` run on copies of the solver's offset surfaces;
 //!   `LoadInitialValues` receives a copy of the first one (upstream passes
@@ -74,6 +79,7 @@ use crate::error::blend::{BlendFailure, SolverFailure};
 use crate::error::{ignored, EntityRef, Failure, Result, Site, SolidError};
 use crate::geom::extent1d::{Extent1d, ExtentNd};
 use crate::geom::extent2d::Extent2d;
+use crate::geom::geom_utility::p1::line_closest_point;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::local_solve1d::{EvalFunction, FunctionValue, LocalSolve1d};
 use crate::geom::local_solve_nd::{BoundaryHandler, EvalNFunctions, LocalSolveNd};
@@ -457,7 +463,7 @@ impl FilletSolver {
             if solver_type == FilletSolverType::ConstDist {
                 // Implicit radius at the boundary: the chord or setback of the
                 // crossing's two rails.
-                let stationwise = ops.solver().station_setback().is_some();
+                let stationwise = ops.solver().station_setbacks().is_some();
                 let target_distance = ops.constant_distance()?;
                 let mut efo = FindClippedRadiusEfo::new(
                     ops.solver_mut(),
@@ -497,6 +503,7 @@ impl FilletSolver {
                     *next.uv_pos_mut(SrfIndex::First) = uv[0];
                     *next.uv_pos_mut(SrfIndex::Second) = uv[1];
                     next.user_doubles[0] = radius_found;
+                    ops.solver_mut().stamp_station_ratio(k, next)?;
                 }
             } else {
                 // explicit radius functions
@@ -538,8 +545,10 @@ impl FilletSolver {
                             },
                         ));
                     };
+                    // Not upstream (tangency-labs/solidcore#3486): see `law_station`.
+                    let station = law_station(k, curve, foot.start.param(0)?, srf_pt)?;
                     // Parameter gets stored in here:
-                    next.user_doubles[0] = foot.start.param(0)?;
+                    next.user_doubles[0] = station;
                     // Status ignored upstream; reported as for the call above (UB-252).
                     ops.setup_offset_values(next, Some(&mut radius))?;
                 }
@@ -596,37 +605,42 @@ impl FilletSolver {
                         // evaluations; also leaves sPlaneOrig not offset).
                         ops.solver_mut().set_surfaces_to_zero_offset()?;
 
-                        // the iso curve points at the (now zero-offset) surface
-                        let iso_curve = iso_curve_of(k, ops.solver(), si, surf_param, iso_param)?;
-                        let plane_orig = iso_curve.evaluate_point(k, t_found);
-                        ops.solver_mut()
-                            .keep_extension_of_iso_copy(si, &iso_curve)?;
-                        let plane_orig = plane_orig?;
+                        let refinement = (|| {
+                            // the iso curve points at the (now zero-offset) surface
+                            let iso_curve =
+                                iso_curve_of(k, ops.solver(), si, surf_param, iso_param)?;
+                            let plane_orig = iso_curve.evaluate_point(k, t_found);
+                            ops.solver_mut()
+                                .keep_extension_of_iso_copy(si, &iso_curve)?;
+                            let plane_orig = plane_orig?;
 
-                        // get railcurve point surface normals
-                        let normal1 = offset_normal(k, ops.solver_mut(), 0, uv[0])?;
-                        let normal2 = offset_normal(k, ops.solver_mut(), 1, uv[1])?;
-                        let plane_normal = normal1.cross(normal2).unitize()?;
+                            // get railcurve point surface normals
+                            let normal1 = offset_normal(k, ops.solver_mut(), 0, uv[0])?;
+                            let normal2 = offset_normal(k, ops.solver_mut(), 1, uv[1])?;
+                            let plane_normal = normal1.cross(normal2).unitize()?;
 
-                        // find two railcurve points on plane at radius distance from
-                        // plane's origin
-                        // (virtual: the solver's override, the base's in unit
-                        // blend.fillet_solver_p2)
-                        let found_solution = ops.point_on_plane_solve(
-                            k,
-                            brep.as_deref_mut(),
-                            plane_orig,
-                            plane_normal,
-                            &uv_domains[0],
-                            &uv_domains[1],
-                            uv[0],
-                            uv[1],
-                            next,
-                        )?;
+                            // find two railcurve points on plane at radius distance from
+                            // plane's origin
+                            // (virtual: the solver's override, the base's in unit
+                            // blend.fillet_solver_p2)
+                            let found_solution = ops.point_on_plane_solve(
+                                k,
+                                brep.as_deref_mut(),
+                                plane_orig,
+                                plane_normal,
+                                &uv_domains[0],
+                                &uv_domains[1],
+                                uv[0],
+                                uv[1],
+                                next,
+                            )?;
+                            Ok((plane_orig, found_solution))
+                        })();
 
-                        // restore the surface offsets
+                        // Not upstream: restore offsets before propagating a failed refinement.
                         ops.solver_mut().reload_surface_offsets()?;
 
+                        let (plane_orig, found_solution) = refinement?;
                         if !found_solution {
                             return Err(SolidError::blend_solver(
                                 OP_S,
@@ -770,6 +784,7 @@ impl FilletSolver {
                     *slot = v;
                 }
             }
+            ops.solver_mut().stamp_station_ratio(k, next)?;
         }
 
         Ok(())
@@ -1850,6 +1865,33 @@ impl FilletSolver {
     }
 }
 
+/// The station along an edge `curve` at which a variable round's law is read for the point
+/// `pnt`, given the foot `t` that a point solve on the curve found for it.
+///
+/// Not upstream (tangency-labs/solidcore#3486). `FilletSolver::step_solve` reads the radius of a
+/// step clipped at a face's boundary from the foot of the point on the edge's curve. Past the
+/// curve's end, a B-spline's point solve stops at the end (a line's runs on), so the point got
+/// the radius at the end, not the continued law's radius where the round has run on to; on a
+/// drafted boss's edge, a B-spline, the trace then crept up to the boundary in ever smaller
+/// steps. Upstream's `SmVariableRadiusFS::LoadInitialValues` takes the station of such a point
+/// on the tangent at its foot, and so does this: a foot inside the curve's interval stands, one
+/// on or past an end moves along the tangent at the foot (the end's, where the solve stopped
+/// there) to the point's foot on it. A curve that cannot be evaluated there (a composite) is
+/// the evaluation's error, as in `LoadInitialValues`. `VariableRadiusFs::load_initial_values`
+/// (unit `blend.fillet_standard_solver_p2`) calls this for that step, so the two read the law
+/// the same way.
+pub(crate) fn law_station(k: &Kernel, curve: &Curve, t: f64, pnt: Point3) -> Result<f64> {
+    // Negative tolerance: a foot on an end is past it too.
+    if curve.natural_interval().contains_value(t, -EFF_ZERO) {
+        return Ok(t);
+    }
+    let pv = curve.evaluate(k, t, 1, true, true)?;
+    let (Some(&at), Some(&along)) = (pv.first(), pv.get(1)) else {
+        return Err(invalid("an edge curve evaluation without its tangent"));
+    };
+    Ok(t + line_closest_point(at, along, pnt))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1929,6 +1971,9 @@ mod tests {
         ty: FilletSolverType,
         /// `SetupOffsetValues` fails (a law that cannot be evaluated), before it sets anything.
         setup_fails: bool,
+        /// `PointOnPlaneSolve` fails after the assisted path clears the surface offsets.
+        plane_solve_fails: bool,
+        plane_solve_called: bool,
     }
 
     impl TestSolver {
@@ -1952,6 +1997,8 @@ mod tests {
                 base,
                 ty,
                 setup_fails: false,
+                plane_solve_fails: false,
+                plane_solve_called: false,
             }
         }
     }
@@ -2041,6 +2088,37 @@ mod tests {
             *ne += 3;
             *np += 2;
             Ok(d.length() < 1e-12)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn point_on_plane_solve(
+            &mut self,
+            k: &Kernel,
+            brep: Option<&mut Brep>,
+            plane_origin: Point3,
+            plane_normal: Vec3,
+            uv_domain1: &Extent2d,
+            uv_domain2: &Extent2d,
+            uv1: Point2,
+            uv2: Point2,
+            point: &mut TsectPnt,
+        ) -> Result<bool> {
+            self.plane_solve_called = true;
+            if self.plane_solve_fails {
+                return Err(SolidError::sm_err("test: plane solve failed"));
+            }
+            FilletSolver::point_on_plane_solve(
+                self,
+                k,
+                brep,
+                plane_origin,
+                plane_normal,
+                uv_domain1,
+                uv_domain2,
+                uv1,
+                uv2,
+                point,
+            )
         }
     }
 
@@ -2160,6 +2238,34 @@ mod tests {
             out.found_good_point && out.clipped && !out.boundary_hit,
             "{out:?}"
         );
+    }
+
+    #[test]
+    fn step_solve_restores_assisted_offsets_when_plane_solve_fails() {
+        let mut fs = TestSolver::new(FilletSolverType::ConstRadiusAssisted);
+        fs.plane_solve_fails = true;
+        let k = Kernel::default();
+        let mut next = TsectPnt::new();
+        let mut out = StepSolveOutcome::default();
+        let mut step = 0.5;
+
+        let result = FilletSolver::step_solve(
+            &mut fs,
+            &k,
+            None,
+            &centre_point(1.8),
+            &mut step,
+            &unit_domain(),
+            &unit_domain(),
+            &mut next,
+            &mut out,
+        );
+
+        assert!(result.is_err());
+        assert!(fs.plane_solve_called);
+        for surface in fs.base.surfaces.iter().flatten() {
+            assert_eq!(surface.surface.surface.offset_distance(), R);
+        }
     }
 
     /// UB-252: a radius that `SetupOffsetValues` could not set is not stepped on. Upstream ignores
@@ -2484,5 +2590,36 @@ mod tests {
         let mut target = Brep::new();
         let r = fs.process_full_roll_over(&k, &mut target, &mut fb, g, 0, &mut NoOwnership);
         assert!(matches!(r, Err(SolidError::InvalidInput { .. })), "{r:?}");
+    }
+
+    /// tangency-labs/solidcore#3486: the law's station of a point past an edge's end runs on
+    /// along the end's tangent, as upstream's `LoadInitialValues` takes it, instead of stopping
+    /// at the end with the foot a B-spline's point solve finds there. A foot inside the edge
+    /// stands. The edge is the segment from the origin to (0, 0, 10) as a B-spline, so the
+    /// station of a point at height z is where z lies along the segment's parameter interval.
+    #[test]
+    fn law_station_runs_on_along_the_end_tangent_past_a_b_spline_edge() {
+        let k = Kernel::default();
+        let edge = Curve::from(
+            BSplineCurve::create_line_segment(
+                3,
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(0.0, 0.0, 10.0),
+            )
+            .unwrap(),
+        );
+        let ivl = edge.natural_interval();
+        let (lo, hi) = (ivl.min(), ivl.max());
+        let at_height = |z: f64| lo + z / 10.0 * (hi - lo);
+        // a point past each end, given the foot at that end, and a point beside the edge,
+        // given its own foot
+        for (z, foot) in [(15.0, hi), (-5.0, lo), (5.0, at_height(5.0))] {
+            let station = law_station(&k, &edge, foot, Point3::new(1.0, 0.0, z)).unwrap();
+            assert!(
+                (station - at_height(z)).abs() < 1e-9,
+                "z {z}: station {station}, not {}",
+                at_height(z)
+            );
+        }
     }
 }

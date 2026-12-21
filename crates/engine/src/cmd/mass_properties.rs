@@ -63,21 +63,6 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Mass Properties",
          moves count; each body at its material's density (the default material's when none is assigned)",
     )];
 
-/// Unit-density mass properties of a closed body for its inertia, the source chosen by the body's
-/// kind: a body the kernel integrates gets the tensor integrated on its exact surfaces with the
-/// volume ([`solidcraft_kernel::measure_inertia`]), so a round body's moments are as accurate as
-/// its mass (#27197); a mesh body, or another
-/// kernel's body, its welded display mesh's ([`solidcraft_io::mass_properties`]), `None` when that
-/// mesh does not close. A failed exact integration is an error, never a fall back to the mesh.
-pub(crate) fn inertia_properties(body: &solidcraft_kernel::Body) -> std::result::Result<Option<solidcraft_geom::MassProperties>, String> {
-    if let Some(inertia) = solidcraft_kernel::measure_inertia(body).map_err(|e| e.to_string())? {
-        // Kept from the same integration, so this measures nothing again.
-        let m = solidcraft_kernel::measure_mass(body).map_err(|e| e.to_string())?;
-        return Ok(Some(solidcraft_geom::MassProperties { volume: m.volume, centroid: m.centroid, inertia }));
-    }
-    solidcraft_io::mass_properties(body).map_err(|e| e.to_string())
-}
-
 /// One rigid body's mass properties: mass (kg), centre of mass (mm, world) and the inertia
 /// tensor about it (kg·mm², world axes; `None` when a closed body's inertia is unknown: a mesh
 /// body whose mesh did not close, or a failed exact integration).
@@ -438,9 +423,11 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
     let owners = doc.model_body_components(state);
     let world_names = WorldNames::new(doc, state);
     let placed: HashSet<u64> = ids.iter().map(|id| if *id == 0 { 0 } else { occ_by_id.get(id).map_or(u64::MAX, |o| o.component) }).collect();
-    let measured: Vec<usize> = (0..state.bodies.len()).filter(|i| owners.get(*i).is_some_and(|c| placed.contains(c))).collect();
+    // A body left out of the mass (`body.mass`) is not measured and not listed: it adds nothing.
+    let adds_mass = |i: usize| state.bodies.get(i).is_some_and(|b| doc.adds_mass(&b.name));
+    let measured: Vec<usize> = (0..state.bodies.len()).filter(|i| adds_mass(*i) && owners.get(*i).is_some_and(|c| placed.contains(c))).collect();
     let mut bodies_by_comp: HashMap<u64, Vec<usize>> = HashMap::new();
-    for (k, &owner) in owners.iter().enumerate() {
+    for (k, &owner) in owners.iter().enumerate().filter(|(k, _)| adds_mass(*k)) {
         bodies_by_comp.entry(owner).or_default().push(k);
     }
     let shapes = solidcraft_kernel::map_on_threads(&measured, 16, |&i| -> Shape {
@@ -477,7 +464,7 @@ pub fn assembly(doc: &Document, state: &ModelState, every_placement: bool) -> Re
                 };
             }
         };
-        let (gyration, inertia_error) = match inertia_properties(&body.body) {
+        let (gyration, inertia_error) = match solidcraft_io::inertia_properties(&body.body) {
             Ok(Some(mut moments)) => {
                 if let Some(sheet) = sheet {
                     match sheet.correct_perforation_mass_properties(&mut moments, &IDENTITY) {

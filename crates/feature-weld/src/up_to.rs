@@ -3,6 +3,8 @@
 //! weld rises against; the leg lies on the joint's other face. Plain numbers here; the faces' planes
 //! and the edge's line come from the kernel.
 
+use cad_geom::det::DetMath;
+
 /// A plane: a point on it and two axes spanning it, `x × y` pointing out of the material.
 pub type Plane = [[f64; 3]; 3];
 
@@ -64,9 +66,9 @@ pub fn plane_off_plane(plane: &Plane, other: &Plane) -> Option<f64> {
 /// faces are parallel (no corner between them).
 fn corner(rising: &Plane, lying: &Plane) -> Option<(f64, f64)> {
     let (n, m) = (normal(rising)?, normal(lying)?);
-    let angle = length(cross(n, m)).atan2(dot(n, m));
-    let sine = angle.sin();
-    (sine > ALONG).then(|| (sine, (angle / 2.0).sin()))
+    let angle = length(cross(n, m)).det_atan2(dot(n, m));
+    let sine = angle.det_sin();
+    (sine > ALONG).then(|| (sine, (angle / 2.0).det_sin()))
 }
 
 /// The leg along the `lying` face whose toe lies `offset` in front of the `rising` face: the offset
@@ -95,9 +97,34 @@ pub fn across_to(from: &Plane, to: &Plane) -> Option<[f64; 3]> {
     (l > ALONG && l.is_finite()).then(|| d.map(|v| v / l))
 }
 
+/// Whether `p` lies on `plane` within `tol` and, with `along`, the line through it running that way
+/// stays in the plane (within [`ALONG`]): a pick on any part where one of the joint's faces lies.
+pub fn on_plane(plane: &Plane, p: [f64; 3], along: Option<[f64; 3]>, tol: f64) -> bool {
+    let Some(n) = normal(plane) else { return false };
+    let d = dot(sub(p, plane[0]), n);
+    let flat = along.is_none_or(|a| {
+        let l = length(a);
+        l > 0.0 && l.is_finite() && (dot(n, a) / l).abs() <= ALONG
+    });
+    d.is_finite() && d.abs() <= tol && flat
+}
+
+/// Where the line through `from` running `along` meets `plane`; `None` for a line along it.
+pub fn line_meets_plane(from: [f64; 3], along: [f64; 3], plane: &Plane) -> Option<[f64; 3]> {
+    let n = normal(plane)?;
+    let k = dot(n, along);
+    if !k.is_finite() || k.abs() <= ALONG * length(along) {
+        return None;
+    }
+    let t = dot(sub(plane[0], from), n) / k;
+    let q = [from[0] + along[0] * t, from[1] + along[1] * t, from[2] + along[2] * t];
+    q.iter().all(|v| v.is_finite()).then_some(q)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     /// A web's right face, x = 4 facing +x, and a plate's top, z = 8 facing +z.
     const WEB: Plane = [[4.0, 0.0, 20.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
@@ -135,10 +162,10 @@ mod tests {
         assert!(near(leg_along(8.0, &WEB, &TOP), 8.0));
         assert!(near(throat_of_legs(8.0, &WEB, &TOP), 8.0 / 2f64.sqrt()));
         // a web leaning at 60° to the plate: its face's normal 120° from the plate's
-        let (c, s) = (60f64.to_radians().cos(), 60f64.to_radians().sin());
+        let (c, s) = (60f64.to_radians().det_cos(), 60f64.to_radians().det_sin());
         let leaning = [[0.0, 0.0, 8.0], [0.0, 1.0, 0.0], [c, 0.0, s]];
         assert!(near(leg_along(8.0, &leaning, &TOP), 8.0 / s));
-        assert!(near(throat_of_legs(8.0, &leaning, &TOP), 8.0 * 60f64.to_radians().sin()));
+        assert!(near(throat_of_legs(8.0, &leaning, &TOP), 8.0 * 60f64.to_radians().det_sin()));
         // parallel faces meet nowhere
         assert_eq!(leg_along(8.0, &TOP, &TOP), None);
     }
@@ -149,5 +176,16 @@ mod tests {
         assert_eq!(across_to(&WEB, &TOP), Some([0.0, 0.0, -1.0]));
         assert_eq!(across_to(&TOP, &WEB), Some([-1.0, 0.0, 0.0]));
         assert_eq!(across_to(&TOP, &TOP), None);
+    }
+
+    #[test]
+    fn a_pick_on_a_joint_face_s_plane_counts_wherever_it_lies() {
+        // a step's foot edge on the plate's top, far past the web's own faces; a point above it
+        assert!(on_plane(&TOP, [300.0, -50.0, 8.0], Some([1.0, 0.0, 0.0]), 1e-9));
+        assert!(!on_plane(&TOP, [300.0, -50.0, 8.0], Some([0.0, 0.1, 1.0]), 1e-9));
+        assert!(!on_plane(&TOP, [300.0, -50.0, 9.0], None, 1e-9));
+        // straight down the step's face onto the plate
+        assert_eq!(line_meets_plane([10.0, 3.0, 13.0], [0.0, 0.0, -1.0], &TOP), Some([10.0, 3.0, 8.0]));
+        assert_eq!(line_meets_plane([10.0, 3.0, 13.0], [1.0, 0.0, 0.0], &TOP), None);
     }
 }

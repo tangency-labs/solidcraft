@@ -5,6 +5,7 @@
 //! node limit, interior splits align the curves geometrically instead of requiring
 //! identical parameter speeds; stored nodes and interpolation remain unchanged.
 use crate::{CurveKind, Sketch, SketchError, fit_beziers_mode};
+use cad_geom::det::DetMath;
 use cad_values::{Seg2, Vec2};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
@@ -30,6 +31,19 @@ struct Certificate {
 type Result<T> = std::result::Result<T, SketchError>;
 fn bad(message: &str) -> SketchError {
     SketchError::Invalid(message.into())
+}
+
+/// The refusal of an offset of `curves` curves with `pieces` exact pieces in all, more than
+/// [`MAX_PIECES`]: how many there are, the limit, and how to get under it.
+fn too_many_pieces(pieces: usize, curves: usize) -> SketchError {
+    const REFIT: &str = "Fit Spline Within Tolerance, `sketch.spline.fit_tolerance`";
+    if curves > 1 {
+        bad(&format!(
+            "offset: the chain has {pieces} pieces in all, and at most {MAX_PIECES} can be offset together. If Chain is on, turn it off to offset only the selected curves. If it is already off, pick fewer curves. You can also refit the splines with fewer points ({REFIT})"
+        ))
+    } else {
+        bad(&format!("offset: the curve has {pieces} pieces, at most {MAX_PIECES} can be offset; refit it with fewer points first ({REFIT})"))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -124,10 +138,10 @@ impl V {
         Ok(Self { x: self.x.div(b)?, y: self.y.div(b)? })
     }
     fn upper(self) -> f64 {
-        self.x.abs_max().hypot(self.y.abs_max())
+        self.x.abs_max().det_hypot(self.y.abs_max())
     }
     fn lower(self) -> f64 {
-        self.x.abs_min().hypot(self.y.abs_min())
+        self.x.abs_min().det_hypot(self.y.abs_min())
     }
     fn cross(self, b: Self) -> I {
         self.x.mul(b.y).sub(self.y.mul(b.x))
@@ -215,11 +229,11 @@ impl H {
         if speed <= 1e-12 {
             return Err(bad("offset source has an unresolved stationary tangent"));
         }
-        let curvature = v.cross(a).div(I { lo: speed.powi(3), hi: v.upper().powi(3) })?;
+        let curvature = v.cross(a).div(I { lo: speed.det_powi(3), hi: v.upper().det_powi(3) })?;
         if curvature.scale(distance).hi >= 1.0 - 1e-8 {
             return Err(bad("offset crosses a curvature cusp"));
         }
-        let bound = a.upper() + distance.abs() * (2.0 * j.upper() / speed + 5.0 * (a.upper() / speed).powi(2));
+        let bound = a.upper() + distance.abs() * (2.0 * j.upper() / speed + 5.0 * (a.upper() / speed).det_powi(2));
         if !bound.is_finite() {
             return Err(bad("offset derivative bound overflow"));
         }
@@ -303,8 +317,8 @@ fn certify_hermite(h: &H, cubic: &[Vec2; 4], distance: f64, tolerance: f64, budg
                 return Err(bad("offset source has an unresolved stationary tangent"));
             }
             let (slo, shi) = (speed2.lo.sqrt(), speed2.hi.sqrt());
-            let cube = I { lo: slo.powi(3), hi: shi.powi(3) };
-            let fifth = I { lo: slo.powi(5), hi: shi.powi(5) };
+            let cube = I { lo: slo.det_powi(3), hi: shi.det_powi(3) };
+            let fifth = I { lo: slo.det_powi(5), hi: shi.det_powi(5) };
             let curvature = v.cross(a).div(cube)?;
             if curvature.mul(d).hi >= 1.0 - 1e-8 {
                 return Err(bad("offset crosses a curvature cusp"));
@@ -449,9 +463,26 @@ fn geometry(sk: &Sketch, source: usize, forward: bool, d: f64, divisions: usize,
     // and only node refinement shrank it, so a smooth offset took 64 nodes per source
     // piece. The aligned proof measures the real distance at every split, so the nodes
     // stay as few as the tolerance allows (the trimmed offset's fit already does this).
-    let result = restricted.iter().zip(&cubics).try_for_each(|(h, c)| {
+    let result = restricted.iter().zip(&cubics).enumerate().try_for_each(|(i, (h, c))| {
         certify(h, c, d, Certificate { tolerance, align_midpoints: false }, 0, &mut budget)
             .or_else(|_| certify(h, c, d, Certificate { tolerance, align_midpoints: true }, 0, &mut budget))
+            .map_err(|error| {
+                // Each source piece contributed exactly `divisions` spans. Number the pieces
+                // from the start of the source curve, even when the offset walks it backwards.
+                let piece = i / divisions;
+                let span = if forward { piece + 1 } else { pieces.len() - piece };
+                let Some(curve) = sk.curves.get(source) else { return error };
+                let SketchError::Invalid(reason) = error else { return error };
+                let ends = if let CurveKind::Spline { pts, control: false, .. } = &curve.kind
+                    && let Some(a) = pts.get(span - 1).and_then(|i| sk.points.get(*i))
+                    && let Some(b) = pts.get(span).and_then(|i| sk.points.get(*i))
+                {
+                    format!(" (from `{}` to `{}`)", a.id, b.id)
+                } else {
+                    String::new()
+                };
+                SketchError::Invalid(format!("{reason} on span {span} of `{}`{ends}", curve.id))
+            })
     });
     *work -= allowance - budget;
     result?;
@@ -624,9 +655,7 @@ impl Sketch {
         let source_id = self.curves.get(source).ok_or_else(|| bad("missing offset source"))?.id.clone();
         let source_pieces = self.exact_segs(source).ok_or_else(|| bad("offset source changed shape"))?.len();
         if source_pieces > MAX_PIECES {
-            return Err(bad(&format!(
-                "offset: the curve has {source_pieces} pieces, at most {MAX_PIECES} can be offset; refit it with fewer points first (Fit Spline Within Tolerance, `sketch.spline.fit_tolerance`)"
-            )));
+            return Err(too_many_pieces(source_pieces, 1));
         }
         let mut result = None;
         let mut failure = None;
@@ -810,6 +839,7 @@ impl Sketch {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
 
     #[test]
     fn certified_offset_irregular_closed_spline_at_node_limit() {
@@ -856,6 +886,50 @@ mod tests {
         }
     }
 
+    /// #31983: turning the fifth handle of a closed spline makes one offset span fail.
+    #[test]
+    fn a_refused_offset_names_the_spline_and_the_source_span() {
+        let mut sk = Sketch::new();
+        let mut pts: Vec<_> =
+            [(60., 0.), (49., 24.), (19., 38.), (-19., 38.), (-49., 24.), (-60., 0.), (-49., -24.), (-19., -38.), (19., -38.), (49., -24.)]
+                .into_iter()
+                .map(|(x, y)| sk.add_point(Vec2::new(x, y), None).unwrap())
+                .collect();
+        pts.push(pts[0]);
+        let source =
+            sk.add_curve(CurveKind::Spline { pts, control: false, degree: 3, periodic: true, nurbs: None, handles: Vec::new() }, None).unwrap();
+        sk.add_spline_handles(source).unwrap();
+        // The rounded handle positions in the report, before turning the fifth one.
+        let positions = [
+            (60., 8.),
+            (42.17, 30.33),
+            (7.67, 40.33),
+            (-30.33, 35.67),
+            (-55.83, 17.67),
+            (-60., -8.),
+            (-42.17, -30.33),
+            (-7.67, -40.33),
+            (30.33, -35.67),
+            (55.83, -17.67),
+        ];
+        let CurveKind::Spline { handles, .. } = &sk.curves[source].kind else { panic!("fit spline") };
+        for (&handle, (x, y)) in handles.iter().zip(positions) {
+            sk.points[handle].pos = Vec2::new(x, y);
+        }
+        let fifth = handles[4];
+        sk.clone().offset_freeform(source, true, -2.0).unwrap();
+        sk.points[fifth].pos = Vec2::new(-59.0, 24.0);
+        let before = sk.clone();
+        // Both directions name the original span at the moved handle, not a subdivision
+        // number or a span counted from the opposite end of the spline.
+        for (forward, distance) in [(true, -2.0), (false, 2.0)] {
+            let error = sk.offset_freeform(source, forward, distance).unwrap_err().to_string();
+            assert_eq!(sk, before);
+            assert!(error.contains("endpoint error certificate"), "{error}");
+            assert!(error.contains("span 4 of `s1` (from `p4` to `p5`)") || error.contains("span 5 of `s1` (from `p5` to `p6`)"), "{error}");
+        }
+    }
+
     #[test]
     fn certified_offset_of_a_spline_with_too_many_pieces_names_the_limit() {
         // A hand-traced outline: one fit point per few millimetres gives more pieces than an offset certifies (#5330).
@@ -863,7 +937,7 @@ mod tests {
         let mut pts: Vec<usize> = (0..300)
             .map(|i| {
                 let a = i as f64 / 300.0 * std::f64::consts::TAU;
-                sk.add_point(Vec2::new(50.0 * a.cos(), 30.0 * a.sin()), None).unwrap()
+                sk.add_point(Vec2::new(50.0 * a.det_cos(), 30.0 * a.det_sin()), None).unwrap()
             })
             .collect();
         pts.push(pts[0]);
@@ -988,7 +1062,7 @@ mod tests {
         // Simpson integration evaluates the analytic ellipse speed, not offset samples.
         let n = 4096usize;
         let h = std::f64::consts::TAU / n as f64;
-        let speed = |t: f64| (100.0 * t.sin().powi(2) + 25.0 * t.cos().powi(2)).sqrt();
+        let speed = |t: f64| (100.0 * t.det_sin().det_powi(2) + 25.0 * t.det_cos().det_powi(2)).sqrt();
         let perimeter = (0..=n)
             .map(|i| {
                 speed(i as f64 * h)
@@ -1169,7 +1243,7 @@ mod tests {
         let perimeter = (0..=n)
             .map(|i| {
                 let t = i as f64 * h;
-                (100.0 * t.sin().powi(2) + 25.0 * t.cos().powi(2)).sqrt()
+                (100.0 * t.det_sin().det_powi(2) + 25.0 * t.det_cos().det_powi(2)).sqrt()
                     * if i == 0 || i == n {
                         1.0
                     } else if i % 2 == 0 {

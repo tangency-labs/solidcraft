@@ -42,12 +42,14 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
     let mut objects: Vec<(String, Vec<Face>, Vec<[u32; 2]>)> = vec![(default_name.to_string(), Vec::new(), Vec::new())];
     let mut warnings: Vec<String> = Vec::new();
     let mut bad_lines = 0usize;
+    // Elements that are not faces: polylines, points, and free-form curves and surfaces.
+    let (mut polylines, mut points, mut free_form) = (0usize, 0usize, 0usize);
     let mut triangles = 0usize;
     let mut named_by_o = false;
     let mut normals = Vec::<Vec3>::new();
     let mut smoothing = 0u32;
-    for line in text.lines() {
-        let line = line.split('#').next().unwrap_or("").trim();
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
         let mut it = line.split_whitespace();
         match it.next() {
             Some("v") => {
@@ -87,7 +89,18 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
             }
             Some("o") | Some("g") => {
                 let is_o = line.starts_with('o');
-                let name = it.collect::<Vec<_>>().join(" ");
+                // The name is the rest of the line as written, with its own spacing: `A  B` and
+                // `A B` are two names. A `#` in it is part of the name (`o Part #2`, as this
+                // crate's writer names a body called that), not a comment. A `#` right after the
+                // keyword (`o# note`) leaves no name at all. A tab or other control character
+                // becomes a space, as this crate's writer writes one: a body's name holds none.
+                let name = match raw.trim_start().split_once(char::is_whitespace) {
+                    Some(("o" | "g", rest)) => {
+                        let spaced: String = rest.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+                        spaced.trim().to_string()
+                    }
+                    _ => String::new(),
+                };
                 if name.is_empty() || (!is_o && named_by_o) {
                     continue;
                 }
@@ -121,10 +134,22 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                             }
                             // The fan's diagonals: the sides it adds inside the polygon, from
                             // its first corner to each corner the first triangle does not use.
-                            // A triangle face adds none.
+                            // A triangle face adds none. A pair that is a side of the polygon's
+                            // own perimeter is the outline, not a split's side (a face listing
+                            // its first corner again, as `f 1 2 3 1` does), so it is left out:
+                            // marking it would hide a boundary (#26924).
+                            let mut side = std::collections::HashSet::new();
+                            if p.len() > 3 {
+                                for i in 0..p.len() {
+                                    let (a, b) = (p[i].vertex, p[(i + 1) % p.len()].vertex);
+                                    if a != b {
+                                        side.insert((a.min(b), a.max(b)));
+                                    }
+                                }
+                            }
                             for k in 2..p.len() - 1 {
                                 let (a, b) = (p[0].vertex, p[k].vertex);
-                                if a != b {
+                                if a != b && !side.contains(&(a.min(b), a.max(b))) {
                                     diags.push([a.min(b), a.max(b)]);
                                 }
                             }
@@ -136,11 +161,20 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
                     return Err(IoError::Invalid(format!("OBJ with more than {MAX_TRIANGLES} triangles")));
                 }
             }
+            Some("l") => polylines += 1,
+            Some("p") => points += 1,
+            Some("curv" | "curv2" | "surf") => free_form += 1,
             _ => {}
         }
     }
     if bad_lines > 0 {
         warnings.push(format!("{bad_lines} vertex or face line(s) could not be read and were left out"));
+    }
+    // Only faces make a solid: say what else the file held that was left out.
+    for (count, what) in [(polylines, "line (l)"), (points, "point (p)"), (free_form, "free-form curve or surface (curv, curv2, surf)")] {
+        if count > 0 {
+            warnings.push(format!("{count} {what} element(s) are not faces and were left out"));
+        }
     }
     let mut out = Vec::new();
     for (name, tris, diags) in objects {
@@ -190,6 +224,22 @@ pub fn read_obj(bytes: &[u8], default_name: &str) -> Result<(Vec<MeshObject>, Ve
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
+
+    #[test]
+    fn lines_points_and_free_form_elements_are_counted_as_left_out() {
+        let src = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\nl 1 2\nl 2 3\np 1\ncurv 0 1 1 2 3\nsurf 0 1 0 1 1 2 3\n";
+        let (objs, warnings) = read_obj(src.as_bytes(), "x").unwrap();
+        assert_eq!(objs.len(), 1);
+        assert_eq!(
+            warnings,
+            [
+                "2 line (l) element(s) are not faces and were left out",
+                "1 point (p) element(s) are not faces and were left out",
+                "2 free-form curve or surface (curv, curv2, surf) element(s) are not faces and were left out"
+            ]
+        );
+    }
 
     #[test]
     fn authored_corner_normals_and_smoothing_groups_survive_import() {
@@ -222,7 +272,7 @@ mod tests {
         assert_eq!(object.triangles.len(), 3);
         assert_eq!(object.corner_normals.len(), 3);
         let theta = 15f64.to_radians();
-        let shared = Vec3::new(0., theta.sin(), theta.cos());
+        let shared = Vec3::new(0., theta.det_sin(), theta.det_cos());
         assert!((object.corner_normals[0][0] - shared).len() < 1e-12);
         assert_eq!(object.corner_normals[0][0], object.corner_normals[2][1]);
         assert!(object.corner_normals[1].iter().all(|n| n.is_finite() && (n.len() - 1.).abs() < 1e-12));
@@ -246,6 +296,51 @@ mod tests {
         assert_eq!(objs[1].triangles.len(), 1);
     }
 
+    /// A body's name may hold a `#` ("Plate #2"), and the writer writes it as it is. Read back,
+    /// each body keeps its name and its own triangles: a `#` in a name line is not a comment.
+    #[test]
+    fn a_name_with_a_hash_in_it_reads_back_as_written() {
+        let tetrahedron = solidcraft_geom::Mesh {
+            positions: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)],
+            triangles: vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]],
+            ..Default::default()
+        };
+        let names = ["Plate #1", "#2", "Plate", "a#b # c"];
+        let written = crate::obj(&names.map(|name| (name.to_string(), tetrahedron.clone())));
+        let (objs, warnings) = read_obj(written.as_bytes(), "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs.iter().map(|o| (o.name.as_str(), o.triangles.len(), o.positions.len())).collect::<Vec<_>>(), names.map(|name| (name, 4, 4)));
+        // A comment is still a comment: on its own line, and after the numbers of another line.
+        let src = "# o Not a name\no Tri\nv 0 0 0 # origin\nv 1 0 0\nv 0 1 0\nf 1 2 3 # the face\n";
+        let (objs, warnings) = read_obj(src.as_bytes(), "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs.iter().map(|o| (o.name.as_str(), o.triangles.len())).collect::<Vec<_>>(), [("Tri", 1)]);
+        // A comment right after the keyword names nothing, so the groups after it are still read.
+        let src = "o# a note\nv 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\ng First\nf 1 2 3\ng Second\nf 1 2 4\n";
+        let (objs, _) = read_obj(src.as_bytes(), "x").unwrap();
+        assert_eq!(objs.iter().map(|o| (o.name.as_str(), o.triangles.len())).collect::<Vec<_>>(), [("First", 1), ("Second", 1)]);
+    }
+
+    /// Names that differ only in their spacing are different names, and each reads back as
+    /// written. Spacing round the name is not part of it.
+    #[test]
+    fn a_name_keeps_the_spacing_inside_it() {
+        let tetrahedron = solidcraft_geom::Mesh {
+            positions: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)],
+            triangles: vec![[0, 2, 1], [0, 1, 3], [1, 2, 3], [0, 3, 2]],
+            ..Default::default()
+        };
+        let names = ["Base  plate", "Base plate", "Left   side"];
+        let written = crate::obj(&names.map(|name| (name.to_string(), tetrahedron.clone())));
+        let (objs, warnings) = read_obj(written.as_bytes(), "x").unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(objs.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), names);
+        // A tab or other control character in a name is one space, one at its edge none.
+        let src = " \to \t Spaced \t out\u{1}of\tdoors \u{1}\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+        let (objs, _) = read_obj(src.as_bytes(), "x").unwrap();
+        assert_eq!(objs.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Spaced   out of doors"]);
+    }
+
     #[test]
     fn polygons_record_the_diagonals_their_fan_split_added() {
         // Two quads: each fan adds one diagonal, from the face's first corner to the corner
@@ -261,10 +356,13 @@ mod tests {
         let tri = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
         let (objs, _) = read_obj(tri.as_bytes(), "tri").unwrap();
         assert!(objs[0].fan_diagonals.is_empty());
-        // A face repeating one corner marks no side for the pair that collapsed onto it.
-        let rep = "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3 1\nf 1 1 1 1\n";
+        // A face repeating a corner marks no side for the pair that collapsed onto it, and
+        // none that is a side of the polygon's own perimeter: `f 1 2 3 1`'s split side is
+        // the closing boundary edge 2-0, and `f 1 2 1 3 4`'s fan side 0-2 is its perimeter
+        // 0-2, not a diagonal inside the face. Marking either would hide an outline.
+        let rep = "v 0 0 0\nv 1 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3 1\nf 1 1 1 1\nf 1 2 1 3 4\n";
         let (objs, _) = read_obj(rep.as_bytes(), "rep").unwrap();
-        assert_eq!(objs[0].fan_diagonals, [[0, 2]]);
+        assert!(objs[0].fan_diagonals.is_empty());
         // The diagonals name the same vertices as the triangles they came from.
         let (objs, _) = read_obj(src.as_bytes(), "quads").unwrap();
         let object = &objs[0];

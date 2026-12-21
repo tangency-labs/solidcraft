@@ -1,49 +1,11 @@
-use serde::Serialize;
 use solidcore_record::Vec3;
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 
 use crate::Result;
 use crate::body::Body;
-use crate::topo::{TopoCounts, merged_topology};
-
-/// Measured properties of a body.
-#[derive(Clone, Debug, Serialize)]
-pub struct BodyMeasure {
-    pub volume: f64,
-    pub area: f64,
-    pub centroid: Vec3,
-    pub bbox: Aabb3,
-    /// Raw kernel topology counts (closed curves and surfaces may be split in pieces).
-    pub faces: usize,
-    pub edges: usize,
-    pub vertices: usize,
-    pub shells: usize,
-    /// Counts after merging split pieces of the same analytic surface/curve (comparable with
-    /// systems that use periodic faces and edges).
-    pub merged: TopoCounts,
-    /// What volume, area and centre come from: `smlib` (exact, integrated on the surfaces),
-    /// `mesh` (a mesh body's own triangles), or the name of the kernel holding the body.
-    pub measured_by: &'static str,
-    /// Anything the measurement says about itself.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub notes: Vec<String>,
-}
-
-/// Volume, area, centre and box of a body, as [`measure`] works them out, without the topology
-/// counts.
-#[derive(Clone, Debug, Serialize)]
-pub struct MassMeasure {
-    pub volume: f64,
-    pub area: f64,
-    pub centroid: Vec3,
-    pub bbox: Aabb3,
-    /// As [`BodyMeasure::measured_by`].
-    pub measured_by: &'static str,
-    /// As [`BodyMeasure::notes`].
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub notes: Vec<String>,
-}
+use crate::topo::merged_topology;
+pub use solidcraft_kernel_api::measure::{BodyMeasure, MassMeasure, TopoCounts};
 
 /// The relative accuracy SMLib integrates at: the finest the C API takes
 /// ([`solidcraft_smlib::MEASURE_ACCURACY`], 1e-8). `smlib_brep_mass_properties` calls the
@@ -89,7 +51,7 @@ pub fn measure(b: &Body) -> Result<BodyMeasure> {
         shells: b.shell_count(),
         merged: merged_topology(b)?,
         measured_by: m.measured_by,
-        notes: m.notes,
+        notes: b.import_note.iter().map(|n| n.to_string()).chain(m.notes).collect(),
     })
 }
 
@@ -148,9 +110,8 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
 /// `b.mass`'s lock while this runs and stores the result there, so another thread asking for
 /// either waits for this one instead of integrating again.
 fn integrate(b: &Body) -> Result<crate::body::MassKept> {
-    let m = crate::guard("SMLib mass properties", || {
-        b.smlib()?.mass_properties(ACCURACY).map_err(|e| crate::KernelError::smlib("SMLib mass properties", e))
-    })?;
+    let m =
+        crate::guard("SMLib mass properties", || b.smlib()?.mass_properties(ACCURACY).map_err(|e| crate::smlib_error("SMLib mass properties", e)))?;
     let tensor = m.inertia_tensor();
     let inertia = (m.volume > 0.0 && tensor.iter().flatten().all(|x| x.is_finite())).then_some(tensor);
     let [x, y, z] = m.centroid;
@@ -348,10 +309,31 @@ pub fn reach_past(b: &Body, end: solidcore_record::Vec3, toward: solidcore_recor
         .map_err(|e| crate::KernelError::Invalid(format!("how far the body runs past its end can't be measured: {e}")))
 }
 
+/// The turn (radians, in (-PI/2, PI/2]) about `axis` that makes a direction square to `axis`
+/// (with normal `face_normal`) parallel to `line`: solidcore's, its refusal as kernel-api's
+/// [`solidcraft_kernel_api::measure::ParallelTurnError`], case for case.
+///
+/// # Errors
+/// [`solidcraft_kernel_api::measure::ParallelTurnError`], see its variants.
+pub fn turn_to_parallel(
+    axis: [f64; 3],
+    face_normal: [f64; 3],
+    line: [f64; 3],
+) -> std::result::Result<f64, solidcraft_kernel_api::measure::ParallelTurnError> {
+    use solidcore_ops::measure::ParallelTurnError as Ops;
+    use solidcraft_kernel_api::measure::ParallelTurnError as Api;
+    solidcore_ops::measure::turn_to_parallel(axis, face_normal, line).map_err(|e| match e {
+        Ops::NotASide => Api::NotASide,
+        Ops::NotALine => Api::NotALine,
+        Ops::AlongAxis => Api::AlongAxis,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{BoolOp, boolean, cylinder, torus};
+    use cad_geom::det::DetMath;
 
     /// A line meets a box when it passes through it or along a side, never when it passes by, and
     /// never an empty box or a zero direction.
@@ -402,7 +384,7 @@ mod tests {
         assert!(!af.is_empty() && !bf.is_empty());
         let c = crate::faces_closest(&a, &af, &b, &bf).unwrap().unwrap();
         assert!(c.exact && (c.distance - 15.0).abs() < 1e-9, "{c:?}");
-        assert!((c.from.x.hypot(c.from.y) - 20.0).abs() < 1e-9 && (c.to.x.hypot(c.to.y) - 35.0).abs() < 1e-9, "{c:?}");
+        assert!((c.from.x.det_hypot(c.from.y) - 20.0).abs() < 1e-9 && (c.to.x.det_hypot(c.to.y) - 35.0).abs() < 1e-9, "{c:?}");
     }
 
     /// The mass properties alone are [`measure`]'s, to the bit; and on a curved intersection
@@ -419,7 +401,7 @@ mod tests {
             assert_eq!(full.centroid, mass.centroid);
             assert_eq!((full.bbox.min, full.bbox.max), (mass.bbox.min, mass.bbox.max));
         }
-        let want = 2.0 * std::f64::consts::PI.powi(2) * 10.0 * 4.0;
+        let want = 2.0 * std::f64::consts::PI.det_powi(2) * 10.0 * 4.0;
         let got = measure_mass(&ring).unwrap().volume;
         assert!((got - want).abs() < 1e-3 * want, "{got} against {want}");
         assert!(measure(&ring).unwrap().merged.faces > 0);
@@ -440,6 +422,28 @@ mod tests {
         assert!((tilted.normal() - Vec3::new(s, s, 0.0)).len() < 1e-12, "{:?}", tilted.normal());
         let [lo, hi] = levels_along(&block, &tilted).unwrap();
         assert!(lo.abs() < 1e-9 && (hi - 20.0 * s).abs() < 1e-9, "{lo} {hi}");
+    }
+
+    /// The pull-side facts through the adapter: a 10 mm cube with a Ø4 hole along y through
+    /// its middle, pulled up from its bottom (z = 0). The four sides lie along the pull, the top
+    /// and bottom across it, and the hole across the pull off the plane, a hole; one plane face
+    /// lies in the plane. A pull with no direction is refused.
+    #[test]
+    fn pull_side_facts_read_each_face_against_the_pull() {
+        use solidcraft_kernel_api::pull_side::{Catch, Lie, Pull, Shape};
+        let block = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let hole = cylinder(Vec3::new(5.0, -1.0, 5.0), Vec3::Y, 2.0, 12.0).unwrap();
+        let holed = boolean(&block, &hole, BoolOp::Cut).unwrap().unwrap();
+        let pull = Pull { origin: Vec3::ZERO, direction: Vec3::Z, on_plane: 1e-9 };
+        let facts = crate::pull_side::pull_side_facts(&holed, &pull).unwrap();
+        let lies = |lie: Lie| facts.iter().filter(|f| f.lie == lie && f.shape == Shape::Plane).count();
+        assert_eq!((lies(Lie::Along), lies(Lie::Across)), (4, 2), "{facts:?}");
+        let holes: Vec<_> = facts.iter().filter(|f| f.shape == Shape::Cylinder).collect();
+        assert!(!holes.is_empty() && holes.iter().all(|f| f.lie == Lie::RoundAcross && f.catch == Catch::Hole), "{holes:?}");
+        assert_eq!(crate::pull_side::faces_on_pull_plane(&holed, &pull).unwrap().count, 1);
+        let none = Pull { direction: Vec3::ZERO, ..pull };
+        assert!(crate::pull_side::pull_side_facts(&holed, &none).is_err());
+        assert!(crate::pull_side::faces_on_pull_plane(&holed, &none).is_err());
     }
 
     /// A body's exact box is measured once and its clones share it; a moved copy is a new body
@@ -598,15 +602,14 @@ mod tests {
         assert_eq!(copy.clone().solid_id(), id, "a clone shares the id");
     }
 
-    /// Contact tests reject clearly apart bodies from their exact boxes without meshing either,
-    /// while pairs within the contact-mesh chord margin (`gap + 2 * tol`) still run the mesh test.
+    /// Contact tests mesh neither body: clearly apart bodies are told from their exact boxes, and
+    /// a pair just past the contact gap from its exact faces.
     #[test]
     fn meets_rejects_apart_bodies_without_meshing() {
         let a = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap().keeping_meshes();
         let far = crate::box_solid(Vec3::new(50.0, 0.0, 0.0), Vec3::new(60.0, 10.0, 10.0)).unwrap().keeping_meshes();
-        // Size is ~17.32, so `tol = size * 1e-4 ≈ 0.00173`, `gap = 2 * tol ≈ 0.00346`, and
-        // `gap + 2 * tol ≈ 0.00693`. A 0.005 gap sits past `gap` yet inside the chord margin, so
-        // the exact-box prefilter must not skip meshing it.
+        // Size is ~17.32, so `tol = size * 1e-4 ≈ 0.00173` and `gap = 2 * tol ≈ 0.00346`: boxes
+        // 0.005 apart do not touch.
         let near_chord = crate::box_solid(Vec3::new(10.005, 0.0, 0.0), Vec3::new(20.005, 10.0, 10.0)).unwrap().keeping_meshes();
         let touching = crate::box_solid(Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 10.0)).unwrap().keeping_meshes();
         assert!(!a.meets(&far).unwrap());
@@ -614,8 +617,13 @@ mod tests {
         assert_eq!(a.cached_mesh_count(), 0);
         assert_eq!(far.cached_mesh_count(), 0);
         assert!(!a.meets(&near_chord).unwrap());
-        assert!(a.cached_mesh_count() > 0, "pair inside chord margin must not be skipped by exact-box prefilter");
+        assert_eq!(a.cached_mesh_count(), 0, "a contact is decided on the exact faces");
         assert!(a.meets(&touching).unwrap());
+        assert_eq!(a.cached_mesh_count(), 0);
+        assert_eq!(near_chord.cached_mesh_count(), 0);
+        assert_eq!(touching.cached_mesh_count(), 0);
+        assert_eq!(a.meets_each(&[near_chord]).unwrap(), vec![false]);
+        assert_eq!(a.cached_mesh_count(), 0, "the batch uses the same exact query as the pair");
         assert_eq!(a.meets_each(&[far, touching]).unwrap(), vec![false, true]);
     }
 
@@ -1004,5 +1012,76 @@ mod tests {
         let mirrored =
             crate::transform_matrix(&post, [[0.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [1.0, 0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]]).unwrap();
         near(measure_inertia(&mirrored).unwrap().unwrap(), [axial, side, side]);
+    }
+
+    /// #28853: rows of `copies` copies of `templates` cylinders, each template before its copies
+    /// (translated, turned a quarter about X, or turned by a seeded angle about its axis), and a
+    /// clone of the first template last. Built afresh on each call, so no box is measured yet.
+    fn rows_of_copies(templates: usize, copies: usize) -> Vec<Body> {
+        let mut seed = 28853u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut bodies = Vec::new();
+        for t in 0..templates {
+            let base = Vec3::new(0.0, 60.0 * t as f64, 0.0);
+            bodies.push(cylinder(base, Vec3::Z, 2.0 + 0.5 * t as f64, 10.0).unwrap());
+            for c in 1..=copies {
+                let along = Vec3::new(30.0 * c as f64, 0.0, 0.0);
+                let (axis, angle) = match c % 3 {
+                    0 => (Vec3::Z, 0.0),
+                    1 => (Vec3::X, std::f64::consts::FRAC_PI_2),
+                    _ => (Vec3::Z, 0.1 + next()),
+                };
+                bodies.push(transform(&bodies[bodies.len() - c], along, base, axis, angle).unwrap());
+            }
+        }
+        bodies.push(bodies[0].clone());
+        bodies
+    }
+
+    /// The threads pull one body per template first, so the templates are measured side by side:
+    /// in body order the first 16 pulls reach one bounds cell, now every template's.
+    #[test]
+    fn copies_of_several_templates_measure_each_template_first() {
+        let bodies = rows_of_copies(4, 20);
+        let (order, cells) = crate::ops::cold_cells_first(&bodies);
+        assert_eq!(cells, 4);
+        assert_eq!(order[..4], [0, 21, 42, 63]);
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..bodies.len()).collect::<Vec<_>>(), "a permutation");
+        assert!(order[4..].windows(2).all(|w| w[0] < w[1]), "the rest in body order");
+        let reached =
+            |order: &[usize]| order.iter().take(16).filter_map(|&i| bodies[i].cold_bounds_key()).collect::<std::collections::BTreeSet<_>>().len();
+        let (before, after) = (reached(&(0..bodies.len()).collect::<Vec<_>>()), reached(&order));
+        println!("bounds cells reached by the first 16 pulls: body order {before}, cells first {after}");
+        assert_eq!((before, after), (1, 4));
+        // A template measured is no longer a cell to measure, nor are its copies.
+        bodies[0].exact_bounds().unwrap();
+        assert_eq!(crate::ops::cold_cells_first(&bodies).1, 3);
+    }
+
+    /// The boxes `union_apart` compares are, bit for bit and in body order, those measured one
+    /// body after another as before #28853, on threads or not.
+    #[test]
+    fn grown_bounds_match_measuring_in_body_order() {
+        let bits = |b: Aabb3| [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z].map(f64::to_bits);
+        let before = |bodies: &[Body]| -> Vec<([u64; 6], bool)> {
+            bodies.iter().map(|b| b.conservative_bounds().map(|(bb, exact)| (bits(bb.inflated(2.0 * b.tolerance())), exact)).unwrap()).collect()
+        };
+        for (templates, copies) in [(4, 20), (1, 6), (3, 2)] {
+            let want = before(&rows_of_copies(templates, copies));
+            let bodies = rows_of_copies(templates, copies);
+            // One template measured beforehand: it and its copies are read, not measured.
+            bodies[0].exact_bounds().unwrap();
+            let got: Vec<([u64; 6], bool)> = crate::ops::grown_bounds(&bodies).unwrap().into_iter().map(|(b, exact)| (bits(b), exact)).collect();
+            assert_eq!(got, want, "{templates} templates of {copies} copies");
+            assert!(got.iter().any(|(_, exact)| !exact) && got.iter().any(|(_, exact)| *exact));
+        }
+        let rows = rows_of_copies(3, 4);
+        let joined = crate::union_apart(&rows[..15]).unwrap().expect("rows apart");
+        assert_eq!(joined.lumps().map_or(0, |l| l.len()), 15);
     }
 }

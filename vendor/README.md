@@ -139,6 +139,18 @@ SolidCraft changes to egui and eframe:
   `TextEdit`'s hint, prefix and suffix atoms share its lifted baseline and centred labels in
   other atom containers read centred too. Only `Align::Center` rows are touched; top- and
   bottom-aligned edits are unchanged. Tests: `crates/egui/tests/text_edit_centering.rs`.
+- `crates/egui/src/containers/scene.rs`: `Scene::new`'s zoom range starts at `<f32>::EPSILON`, the
+  primitive's constant. The file's `use core::f32` made the bare `f32::EPSILON` the deprecated
+  module constant, a `deprecated` warning wherever egui is built from this folder.
+- `crates/epaint/src/text/text_layout.rs`: backport of emilk/egui#8804 (merged upstream after
+  0.37). Fallback faces share the family's baseline (`glyph.font_ascent`) instead of centering
+  each face's own `font_face_height` inside `font_height`. A fallback face whose `hhea` table
+  carries a large `line_gap` (such as Windows' Yu Gothic at 0.5 em or Meiryo) or differing
+  ascent/descent otherwise shifted glyphs vertically relative to both the primary Latin face and
+  another CJK fallback on the same line, and broke `Glyph::logical_rect`'s shared vertical bounds
+  for selection highlights and underlines. Tests:
+  `fallback_glyphs_share_the_family_baseline` (`epaint`) and
+  `fallback_faces_with_different_vertical_metrics_share_a_baseline` (`crates/ui-egui`).
 
 The SolidCraft 3D view uses `repaint_on_pointer_move` to skip frames for pointer motion that
 changes nothing it draws (`viewport::follow_pointer_without_frame` in `crates/ui-egui`). The
@@ -292,6 +304,31 @@ SolidCraft changes:
   jumped back when the drag ended, and one opened on another screen did not come forward with
   its parent (#22313). A window with an explicit parent
   (`WindowAttributes::with_parent_window`) is a child window as in winit.
+- `src/platform_impl/macos/view.rs`: a mouse-moved event that this process posted itself reports
+  where the pointer is (`moved_point`, `posted_by`), not the place the event carries. AppKit posts
+  such an event when menu tracking ends, and a press in the top strip of a full-screen window ends
+  the hidden menu bar's. It gives the event the press's place in the window as a place on the
+  screen, which is off by the window's origin: nothing on the main screen in full screen, but on
+  any other screen the pointer jumped far away between the press and its release, so egui saw no
+  click and the application bar's tabs, their close buttons and its other buttons did nothing
+  there. Test: `a_mouse_moved_event_this_process_posted_reports_where_the_pointer_is`.
+- `src/platform_impl/macos/view.rs`, `mod.rs`, `src/platform/macos.rs`
+  (`EditActions`, `set_edit_actions`, `EditAction`, `take_chosen_edit_actions`,
+  `validate_edit_menus`): the window's view answers the Edit menu's standard actions (`undo:`,
+  `redo:`, `cut:`, `copy:`, `paste:`, `selectAll:`). The key event that chose the item goes on as
+  `keyDown:`, so the application gets the key as `KeyboardInput`, as with no such item; an item
+  chosen with the mouse is kept as an `EditAction` for the application to take, and the window
+  redraws. No key press is made up. So an application can
+  have the standard Edit menu items, which a native panel's text field needs for those keys
+  (without them a save panel's name field beeps at Cmd+C, Cmd+V and Cmd+A). Chromium's views
+  (`BridgedContentView`) answer them in their own window too. Its `validateMenuItem:` greys
+  each item as the application last said (`set_edit_actions`; Paste can follow whether the
+  pasteboard holds text), but a key press that chose an item always gets through. muda turns
+  AppKit's validation off in every menu, so `validate_edit_menus` turns it back on in the menus
+  that hold the standard Copy or Paste.
+- `src/platform_impl/macos/window_delegate.rs` (`set_visible`): a window created hidden with
+  `with_active(false)` takes no focus when it is first shown, as on Windows. winit focused it, and
+  the main window's focus loss cancelled the drag that takes a panel out of it.
 
 ## occt-capi (MIT OR Apache-2.0; Open CASCADE itself LGPL-2.1-only WITH OCCT-exception-1.0)
 

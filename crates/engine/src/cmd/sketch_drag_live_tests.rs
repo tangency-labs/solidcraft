@@ -1,6 +1,7 @@
 //! Live drags (`sketch.drag` with `live: true`): each frame solves the sketch once, without a
 //! rank analysis, and evaluates nothing after it; the gesture's end evaluates the model once.
 
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -185,6 +186,27 @@ fn an_abandoned_live_drag_is_evaluated_before_the_next_command() {
     frames(&mut s, 1, true);
     run(&mut s, "sketch.finish", json!({}));
     assert!(!s.model.is_stale());
+}
+
+#[test]
+fn saving_a_view_break_uses_the_extrude_from_an_abandoned_live_drag() {
+    let (mut s, extrude) = extruded();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "drawing.create", json!({}));
+    let view = run(&mut s, "drawing.view.base", json!({"sheet":"Sheet 1","view":"front","scale":"1:1"}))["view"].clone();
+    run(&mut s, "sketch.edit", json!({"sketch":"Sketch1","restore_marker":false}));
+
+    frames(&mut s, 2, true);
+    assert!(s.model.result(extrude).is_some_and(|result| result.stale));
+    // The drag moves the rectangle's left edge from x = 5 to x = 3. Both cuts cross only the new body.
+    let saved = run(
+        &mut s,
+        "drawing.view.break",
+        json!({"view":view,"angle_rad":-std::f64::consts::FRAC_PI_2,"breaks":[{"start":3.5,"end":4.5,"gap_mm":0.25}]}),
+    );
+    assert_eq!(saved["count"], json!(1));
+    assert!(s.model.result(extrude).is_some_and(|result| !result.stale && result.error.is_none()));
+    assert!(body_contains(&s, Vec3::new(3.5, 6.0, 2.5)));
 }
 
 #[test]
@@ -552,6 +574,30 @@ fn dragging_one_member_of_a_group_moves_the_whole_group_rigidly() {
             assert!((a - b).abs() < 1e-9, "{entity}, live {live}: {a} != {b}");
         }
         let start = pt(&s, "l1.start");
-        assert!((start.x - 10.0).hypot(start.y - 5.0) > 1.0, "{entity}: the group moved");
+        assert!((start.x - 10.0).det_hypot(start.y - 5.0) > 1.0, "{entity}: the group moved");
     }
+}
+
+/// #33881: a circle and a small circle on it, both in a 9x circular pattern (a few hundred
+/// unknowns), its small circle's centre dragged 3 degrees round and 0.1 mm off the big circle
+/// in one live frame. The frame's dense arithmetic was charged one work unit an operation, so
+/// the cursor correction ran out of the frame's work inside its first step and the point did
+/// not move (`reached` 0, no retry). It reaches the circle as the same step does not live.
+#[test]
+fn a_live_frame_of_a_patterned_circle_on_a_circle_moves_its_point() {
+    let mut s = Session::default();
+    for (c, p) in [
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 9})),
+        ("sketch.circle.center", json!({"center": [0, 9], "radius": 2.6})),
+        ("sketch.constraint.coincident", json!({"a": "c2.center", "b": "c1"})),
+        ("sketch.dimension", json!({"entities": ["c1"], "value": 18})),
+        ("sketch.dimension", json!({"entities": ["c2"], "value": 5.2})),
+        ("sketch.pattern.circular", json!({"entities": ["c1", "c2", "origin"], "center": "origin", "count": 9, "angle": 360})),
+    ] {
+        run(&mut s, c, p);
+    }
+    let r = run(&mut s, "sketch.drag", json!({"entity": "c2.center", "to": [-0.48, 9.09], "live": true}));
+    let reached = r["reached"].as_f64().unwrap_or(0.0);
+    assert!(reached > 0.9, "the live frame reached {reached}: {r}");
 }

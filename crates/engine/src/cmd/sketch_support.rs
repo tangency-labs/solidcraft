@@ -1,5 +1,6 @@
 //! Bounded roots on exact curve pieces against an infinite line or complete circle.
 //! Rational pieces are intersected in homogeneous coordinates, without sampled chords.
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::{Seg2, Vec2};
 use solidcraft_sketch::{Shape, intersections};
@@ -148,7 +149,7 @@ pub(in crate::cmd) fn hits_for(cmd: &str, support: &Shape, seg: &Seg2, budget: &
         }
         Shape::Round { r, .. } => {
             let (xx, yy, dd) = (product(&x, &x), product(&y, &y), product(&weights, &weights));
-            xx.iter().zip(&yy).zip(&dd).map(|((x, y), d)| x + y - (r / scale).powi(2) * d).collect()
+            xx.iter().zip(&yy).zip(&dd).map(|((x, y), d)| x + y - (r / scale).det_powi(2) * d).collect()
         }
     };
     if c.iter().all(|v| v.abs() < 1e-28) {

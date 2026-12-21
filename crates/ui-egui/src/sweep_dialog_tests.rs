@@ -31,7 +31,7 @@ fn a_new_sweep_takes_its_options_from_the_dialog() {
     let d = h.app.dialog.as_mut().unwrap();
     d.inputs[0].items = vec![Sel::Profile { sketch, index: 0 }];
     d.inputs[1].items = vec![Sel::SketchCurve { id: "up".into(), sketch: None }];
-    d.inputs[2].items = vec![Sel::Axis { name: "X".into() }];
+    d.inputs[2].items = vec![Sel::Axis { name: "X".into(), feature: None }];
     let Kind::Sweep { opts, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
     opts.orientation = 2;
     opts.twist = "90 deg".into();
@@ -601,8 +601,9 @@ fn a_sweep_from_the_dialog_can_make_a_new_component_and_reopens_on_it() {
 #[test]
 fn a_box_from_the_dialog_can_make_a_new_component_and_coil_offers_it() {
     use crate::dialogs_new_component::{NEW_COMPONENT, primitive_offers};
-    assert!(["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone", "solid.coil"].into_iter().all(primitive_offers));
-    assert!(!primitive_offers("solid.wedge"), "Wedge has no window");
+    assert!(
+        ["solid.box", "solid.cylinder", "solid.sphere", "solid.torus", "solid.cone", "solid.wedge", "solid.coil"].into_iter().all(primitive_offers)
+    );
     let mut h = Harness::new();
     h.step(&json!({"call":"ui.start","params":{"command":"solid.box"}})).unwrap();
     h.frames(3);
@@ -706,4 +707,63 @@ fn a_thicken_edited_from_new_component_back_to_new_body_leaves_its_component() {
     let f = h.app.session.doc.find_feature("Slab").unwrap();
     assert_eq!(f.component, 0, "back in the parent component");
     assert_eq!(h.app.session.doc.component_started_by(f.id), None);
+}
+
+#[test]
+fn a_coil_from_the_dialog_can_make_a_new_component_and_reopens_on_it() {
+    use crate::dialogs_new_component::NEW_COMPONENT;
+    let mut h = Harness::new();
+    h.step(&json!({"call":"ui.start","params":{"command":"solid.coil"}})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Primitive { cmd: "solid.coil", operation, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    *operation = NEW_COMPONENT;
+    d.op_auto.manual = true;
+    d.extra.insert("component_name".into(), json!(" Spring "));
+    h.frames(2);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    let component = h.app.session.doc.find_component("Spring").unwrap();
+    let feature = h.app.session.doc.features.last().unwrap();
+    assert!(matches!(feature.kind, FeatureKind::Coil { .. }), "{:?}", feature.kind);
+    assert_eq!(feature.component, component);
+    let name = feature.name.clone();
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(matches!(d.kind, Kind::Primitive { cmd: "solid.coil", operation: NEW_COMPONENT, .. }), "{:?}", d.kind);
+    assert_eq!(d.extra.get("component_name").and_then(serde_json::Value::as_str), Some("Spring"));
+}
+
+/// A sweep made without picking profiles, from a square with a round hole, keeps that default
+/// as a rule (`drawn_material`) that follows the sketch (#33362): an unchanged edit keeps it, and
+/// boxing the region it already has saves that pick instead.
+#[test]
+fn a_sweep_edit_keeps_the_default_profile_rule_until_a_profile_is_picked() {
+    use solidcraft_engine::doc::ProfileSel;
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY","name":"Q"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-5,-5],[5,-5],[5,5],[-5,5]],"closed":true})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[0,0],"radius":2})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let q = h.app.session.doc.find_feature("Q").unwrap().id;
+    h.app.run("sketch.create", json!({"plane":"XZ","name":"P"})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[0,-40]],"ids":["up"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.sweep", json!({"sketch":"Q","path_sketch":"P","path":["up"],"operation":"new","name":"Swept"})).unwrap();
+    let profiles = |h: &Harness| match &h.app.session.doc.find_feature("Swept").unwrap().kind {
+        FeatureKind::Sweep { profiles, .. } => profiles.clone(),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(profiles(&h), ProfileSel::DrawnMaterial);
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":"Swept"}})).unwrap();
+    h.frames(8);
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["params"]["profiles"], json!({"type": "drawn_material"}), "{:?}", commands[0]);
+    let plate = h.app.session.model.state().sketch(q).unwrap().profiles.iter().position(|p| !p.region.holes.is_empty()).unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.active = 0;
+    d.take_box(&h.app.session, vec![Sel::Profile { sketch: q, index: plate }], true);
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(commands[0].1["params"]["profiles"].is_array(), "{:?}", commands[0]);
 }

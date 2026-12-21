@@ -87,7 +87,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use super::ball::{knot_box, reach, source_iso};
+use super::ball::{knot_box, reach, source_iso, Built, Probe};
 use super::sides::{round_the_axis, ExtendedSides, SideExtension};
 use super::{below_resolution, keeps, Continuity, ExtendRefusal, Local};
 use crate::error::surface::SurfaceFailure;
@@ -151,13 +151,16 @@ struct Frame {
     tube_left: f64,
 }
 
-/// `s`, an analytic kind (cone, sphere, torus; a plane with `planes`) or an offset surface of one, extended past
-/// the sides `asked` of its natural box by `distance` (module docs); `None` for any other
-/// kind.
+/// `s`, an analytic kind (cone, sphere, or a `Natural` torus; a plane with `planes`) or an
+/// offset surface of one, extended past the sides `asked` of its natural box by `distance`
+/// (module docs); `None` for any other kind (including a torus asked for a non-`Natural`
+/// continuity, whose round-the-axis sides are handled by [`revolution_turned_on`] and whose
+/// tube sides are then extended as asked).
 pub(super) fn analytic_extended_sides(
     k: &Kernel,
     s: &Surface,
     asked: &[BoxSide],
+    how: Continuity,
     distance: f64,
     planes: bool,
 ) -> Result<Option<ExtendedSides>> {
@@ -168,10 +171,13 @@ pub(super) fn analytic_extended_sides(
         carrier = o.base_surface();
     }
     let plane = matches!(carrier.kind(), SurfaceKind::Plane(_));
+    let torus_natural =
+        how == Continuity::Natural && matches!(carrier.kind(), SurfaceKind::Torus(_));
     if !(plane && planes
+        || torus_natural
         || matches!(
             carrier.kind(),
-            SurfaceKind::Cone(_) | SurfaceKind::Sphere(_) | SurfaceKind::Torus(_)
+            SurfaceKind::Cone(_) | SurfaceKind::Sphere(_)
         ))
     {
         return Ok(None);
@@ -276,15 +282,15 @@ pub(super) fn analytic_extended_sides(
     .map(Some)
 }
 
-/// `s`, a surface of revolution whose generator is an arc of one circle, or an offset surface
-/// of one, with its sides round the axis among `asked` extended `distance` as a torus's are
-/// (module docs: up to a quarter of the turn it leaves open); its other sides are left
-/// [`SideExtension::NotAsked`], for the caller to extend as any revolution's. Such a
-/// revolution is a torus but for its label (the offset of a round about a circle is one),
-/// which the offset extends as itself (`extends_as_itself`). The torus is the one its
-/// generator's circle reads off its NURB form (`generator_is_circle`, a reading, whatever curve
-/// the generator was made from), proved on that form by [`lies_on`] before it is taken. `None`
-/// for any other surface, and for a form off the torus read.
+/// `s`, a torus or a surface of revolution whose generator is an arc of one circle, or an
+/// offset surface of one, with its sides round the axis among `asked` extended `distance` as
+/// a torus's are (module docs: up to a quarter of the turn it leaves open); its other sides
+/// are left [`SideExtension::NotAsked`], for the caller to extend as asked. For a torus this
+/// is used on non-`Natural` continuities (`Ruled`, `Tangent`, `Curvature`), so its tube sides
+/// extend with the requested continuity just as a revolved circle arc's do. For a revolution,
+/// the torus is read off its generator's circle (`generator_is_circle`, whatever curve the
+/// generator was made from) and proved on its NURB form by [`lies_on`] first. `None` for any
+/// other surface, and for a revolution whose form is off the torus read.
 ///
 /// # Errors
 ///
@@ -301,6 +307,59 @@ pub(super) fn revolution_turned_on(
     while let SurfaceKind::OffsetSurface(o) = carrier.kind() {
         offsets.push(o.offset_distance());
         carrier = o.base_surface();
+    }
+    if matches!(carrier.kind(), SurfaceKind::Torus(_)) {
+        if !(distance.is_finite() && distance > 0.0) {
+            return Err(SolidError::invalid_input(
+                OP,
+                "the distance is not finite and positive",
+            ));
+        }
+        let support = AnalyticSupport::check(k, carrier)?;
+        let implicit = support.implicit();
+        let Implicit::Torus {
+            centre,
+            axis,
+            major,
+            minor,
+        } = implicit
+        else {
+            return Err(SolidError::surface(
+                OP,
+                SurfaceFailure::Defect {
+                    why: "the support is not the torus its carrier kind says",
+                },
+            ));
+        };
+        let form = crate::blend::fillet_section::station::as_b_spline(k, carrier)?
+            .ok_or_else(|| {
+                SolidError::surface(
+                    OP,
+                    SurfaceFailure::Defect {
+                        why: "the carrier has no B-spline form, though `AnalyticSupport::check` just made the same form of it and proved it on its kind",
+                    },
+                )
+            })?
+            .into_owned();
+        let open = TURN - carrier.step_uv_domain().u_interval().length().to_radians();
+        let frame = Frame {
+            origin: centre,
+            axis,
+            apex: None,
+            size: major + minor,
+            quarter: 0.25 * open,
+            tube_left: 0.0,
+        };
+        return extended_on(
+            k,
+            s,
+            (carrier, &offsets),
+            form,
+            (implicit, frame, None),
+            open,
+            (asked, distance),
+        )
+        .map(Some);
     }
     if !matches!(carrier.kind(), SurfaceKind::SurfOfRevolution(_)) {
         return Ok(None);
@@ -696,12 +755,12 @@ fn extend_side(
     let dom = knot_box(cur)?;
     let straight = (if side.is_u() { net.p() } else { net.q() }) == 1;
     let middle = side.point(&dom, 0.5);
-    let made = |e: f64| -> Result<Option<(BSplineSurface, f64)>> {
+    let made = |e: f64| -> Result<Built> {
         let Some(g) = source.extended(Continuity::Natural, e)? else {
-            return Ok(None);
+            return Ok(Built::WeightVanishes);
         };
         if !g.is_finite() {
-            return Ok(None);
+            return Ok(Built::NotExact);
         }
         let bound = g.bound();
         let out = g.surface(side)?;
@@ -712,14 +771,19 @@ fn extend_side(
             ));
         }
         let Some(out) = on_definition(&out, side, f, iso, implicit)? else {
-            return Ok(None);
+            return Ok(Built::WeightVanishes);
         };
         let out = if straight {
             joint_removed(&out, side, side.at(&dom))?
         } else {
             out
         };
-        Ok(Some((BSplineSurface::from_gw_nurb(&out), bound)))
+        if !super::knot_fixup_preserves(out.u_knots())
+            || !super::knot_fixup_preserves(out.v_knots())
+        {
+            return Ok(Built::NotExact);
+        }
+        Ok(Built::Surface(BSplineSurface::from_gw_nurb(&out), bound))
     };
     // the iso across the side at its middle, from the side (0) to the extension's end (1)
     let from = side.at(&dom);
@@ -738,7 +802,13 @@ fn extend_side(
         let x1 = s.evaluate_point(at(s, 1.0))?;
         length(f, iso, sense, x0, x1)
     };
-    let value = |e: f64| -> Result<Option<f64>> { made(e)?.map(|(s, _)| measure(&s)).transpose() };
+    let value = |e: f64| -> Result<Probe> {
+        Ok(match made(e)? {
+            Built::Surface(s, _) => Probe::Value(measure(&s)?),
+            Built::WeightVanishes => Probe::WeightVanishes,
+            Built::NotExact => Probe::NotExact,
+        })
+    };
     // the length across an extension whose construction bound is `bound`, with the closed
     // form's rounding (the evaluations at the points' size, the products, the atan2) and the
     // points' construction bound through the angle
@@ -788,20 +858,20 @@ fn extend_side(
     let target = distance.min(cap);
     let capped = target < distance;
     let least = source.least_step()?;
-    if let Some((g, bound)) = made(least)? {
+    if let Built::Surface(g, bound) = made(least)? {
         if below_resolution(Some(&across_of(&g, bound)?), bound, target) {
             return Ok(None);
         }
     }
     let e = reach(&value, target, source.range()?, least)?;
-    let (grown, bound) = made(e)?.ok_or_else(|| {
-        SolidError::surface(
+    let Built::Surface(grown, bound) = made(e)? else {
+        return Err(SolidError::surface(
             OP,
             SurfaceFailure::Defect {
                 why: "the extension at the distance the solve reached could not be made, though the solve returns only an ask it made and measured, and making an ask is deterministic",
             },
-        )
-    })?;
+        ));
+    };
     let across = across_of(&grown, bound)?;
     certify_iso(&grown, side, middle, f, iso)?;
     Ok(Some((grown, across, capped, bound)))
