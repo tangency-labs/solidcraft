@@ -75,6 +75,10 @@ pub struct Draft {
     /// Whether the pick is a rim or the wall of a whole round hole or boss, whose axis a frame of
     /// position or concentricity controls ([`Draft::feature_for`]): the record's when editing.
     pub(crate) round: bool,
+    /// The characteristic of a frame saved on a rim or wall as the surface it shows, which keeps that
+    /// reading: the edit reads the pick again only for a new characteristic (an older position frame
+    /// on a rim is picked again to be the axis). None once picked again.
+    surface_for: Option<Characteristic>,
     /// Whether the saved axis it reopened with is of a hole or boss no longer whole.
     axis_lost: bool,
     /// Its place, in millimetres of paper from its view's centre.
@@ -104,6 +108,7 @@ impl Draft {
             picked: None,
             size: false,
             round: false,
+            surface_for: None,
             axis_lost: false,
             at: None,
             repick: false,
@@ -131,9 +136,11 @@ impl Draft {
     }
 
     /// What a frame of `characteristic` controls with the pick: a size dimension's feature of size;
-    /// a whole round hole's or boss's axis for position or concentricity; else the surface it shows.
+    /// a whole round hole's or boss's axis for position or concentricity, unless saved as the surface
+    /// with that characteristic; else the surface it shows.
     fn feature_for(&self, characteristic: Characteristic) -> Feature {
-        if self.size || (self.round && axis_takes(characteristic)) { Feature::DerivedFeatureOfSize } else { Feature::Surface }
+        let axis = self.round && axis_takes(characteristic) && self.surface_for != Some(characteristic);
+        if self.size || axis { Feature::DerivedFeatureOfSize } else { Feature::Surface }
     }
 
     /// The fields of a placed frame: its type, zone and datums.
@@ -364,14 +371,14 @@ pub(super) fn start(app: &mut SolveApp, kind: Kind, editing: Option<u64>) {
         // A saved axis keeps it, whole or not (the frame's attention says when it isn't). A rim or
         // wall saved as a surface is one for a new characteristic that takes it (the edit reads the
         // pick again then), but not for the one it has: an older position frame on it is picked again.
-        let saved = draft.characteristic;
         // Only a hole or boss that is there but no longer whole: a lost, suppressed or ambiguous
         // reference says so in the frame's attention, as any frame's does.
         draft.axis_lost = matches!(&controls, Some(c @ Controls::Axis(_))
             if c.reference().is_some_and(|r| matches!(app.session.doc.whole_round(&app.session.model, r), Err(Status::Unmeasurable(_)))));
         draft.round = match &controls {
             Some(Controls::Axis(_)) => true,
-            Some(c) if kind == Kind::Frame && !axis_takes(saved) => {
+            Some(c @ (Controls::Edge { .. } | Controls::Face { .. })) if kind == Kind::Frame => {
+                draft.surface_for = Some(draft.characteristic);
                 c.reference().is_some_and(|r| app.session.doc.whole_round(&app.session.model, r).is_ok())
             }
             _ => false,
@@ -451,6 +458,7 @@ pub(crate) fn on_sheet(
                         let fresh = draft.editing.is_none() && draft.picked.is_none();
                         draft.size = picked.size;
                         draft.round = picked.round;
+                        draft.surface_for = None;
                         draft.axis_lost = false;
                         draft.view = Some(picked.view);
                         if fresh && draft.kind == Kind::Frame {
@@ -571,7 +579,7 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
             tr!("ui.drawing_gdt.place")
         } else if draft.size {
             tr!("ui.drawing_gdt.controls_size")
-        } else if draft.kind == Kind::Frame && draft.round && axis_takes(draft.characteristic) {
+        } else if draft.kind == Kind::Frame && draft.round && draft.feature_for(draft.characteristic) == Feature::DerivedFeatureOfSize {
             if draft.axis_lost { tr!("ui.drawing_gdt.controls_axis_lost") } else { tr!("ui.drawing_gdt.controls_axis") }
         } else {
             tr!("ui.drawing_gdt.controls_surface")
@@ -1096,7 +1104,7 @@ mod tests {
 
     /// #35507: the editor reopens a frame on a hole's axis as one, a frame on its rim's surface as a
     /// rim a new characteristic can take as the axis, and an older position frame on the rim as a
-    /// surface, to be picked again.
+    /// surface for position, to be picked again, but the axis for a change to concentricity.
     #[test]
     fn the_editor_reopens_a_holes_axis_and_its_rim_as_saved() {
         use std::sync::Arc;
@@ -1133,7 +1141,9 @@ mod tests {
         let index = d.feature_frames.index_of(flat).unwrap();
         *d.feature_frames.get_mut(index).unwrap() = Arc::new(f);
         app.session.doc_mut().put_drawing(Arc::new(d));
-        assert_eq!(reopened(&mut app, flat), (false, Feature::Surface), "picked again to be the axis");
+        assert_eq!(reopened(&mut app, flat), (true, Feature::Surface), "picked again to be the axis");
+        let draft = app.drawing_workspace.gdt.as_ref().unwrap();
+        assert_eq!(draft.feature_for(Characteristic::Concentricity), Feature::DerivedFeatureOfSize, "the edit reads it again");
         // Cut the hole's wall open between its rims (a slot through its middle, its top rim kept
         // whole): the saved axis reopens as one, said to be of a hole no longer whole.
         let drawing = ids::encode(app.session.drawing("test").unwrap().id);

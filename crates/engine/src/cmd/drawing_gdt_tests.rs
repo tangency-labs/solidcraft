@@ -1574,27 +1574,42 @@ fn a_turned_views_frames_and_datums_turn_with_it() {
     let frame = id(run(&mut s, FRAME_ADD, on_edge), "frame");
     let on_face = json!({"view": view, "controls": {"face": {"face": [46, 20, 15], "end": [6, 0]}}, "at": [20, -40], "characteristic": "cylindricity", "tolerance_mm": 0.05});
     let face = id(run(&mut s, FRAME_ADD, on_face), "frame");
-    // The hole's axis, picked by its wall (#35507): its leader end turns as a face's does.
+    let places = |s: &Session| {
+        let d = s.drawing("test").unwrap();
+        let end = match &d.feature_frame(face).unwrap().controls {
+            solidcraft_doc::drawing::gdt::Controls::Face { end, .. } => *end,
+            other => panic!("not a face: {other:?}"),
+        };
+        [d.datum_feature(datum).unwrap().at, d.feature_frame(frame).unwrap().at, d.feature_frame(face).unwrap().at, end]
+    };
+    for (rotation, want) in [
+        (90, [[-30.0, 0.0], [-40.0, 10.0], [40.0, 20.0], [0.0, 6.0]]),
+        (450, [[-30.0, 0.0], [-40.0, 10.0], [40.0, 20.0], [0.0, 6.0]]),
+        (0, [[0.0, 30.0], [10.0, 40.0], [20.0, -40.0], [6.0, 0.0]]),
+    ] {
+        run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"rotation": rotation}}));
+        assert_eq!(places(&s), want, "{rotation}");
+    }
+}
+
+/// #35507: a frame on a hole's axis picked by its wall keeps that outline's leader end, and it
+/// turns with the view as a face's does: (6, 0) by 90° to (0, 6), and back again.
+#[test]
+fn a_turned_views_frame_on_a_holes_axis_turns_its_leader_end_with_it() {
+    let (mut s, view, _, _) = fixture();
+    let id = |reply: Value, key: &str| ids::decode(reply[key].as_str().unwrap()).unwrap();
     let on_axis = json!({"view": view, "controls": {"face": {"face": [46, 20, 15], "end": [6, 0]}}, "at": [20, -40], "characteristic": "position", "tolerance_mm": 0.05});
     let axis = id(run(&mut s, FRAME_ADD, on_axis), "frame");
     let places = |s: &Session| {
         use solidcraft_doc::drawing::gdt::{AxisPick, Controls};
         let d = s.drawing("test").unwrap();
-        let end = match &d.feature_frame(face).unwrap().controls {
-            Controls::Face { end, .. } => *end,
-            other => panic!("not a face: {other:?}"),
-        };
-        let axis_end = match &d.feature_frame(axis).unwrap().controls {
+        let end = match &d.feature_frame(axis).unwrap().controls {
             Controls::Axis(AxisPick::Face { end, .. }) => *end,
             other => panic!("not an axis picked by its wall: {other:?}"),
         };
-        [d.datum_feature(datum).unwrap().at, d.feature_frame(frame).unwrap().at, d.feature_frame(face).unwrap().at, end, axis_end]
+        [d.feature_frame(axis).unwrap().at, end]
     };
-    for (rotation, want) in [
-        (90, [[-30.0, 0.0], [-40.0, 10.0], [40.0, 20.0], [0.0, 6.0], [0.0, 6.0]]),
-        (450, [[-30.0, 0.0], [-40.0, 10.0], [40.0, 20.0], [0.0, 6.0], [0.0, 6.0]]),
-        (0, [[0.0, 30.0], [10.0, 40.0], [20.0, -40.0], [6.0, 0.0], [6.0, 0.0]]),
-    ] {
+    for (rotation, want) in [(90, [[40.0, 20.0], [0.0, 6.0]]), (450, [[40.0, 20.0], [0.0, 6.0]]), (0, [[20.0, -40.0], [6.0, 0.0]])] {
         run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"rotation": rotation}}));
         assert_eq!(places(&s), want, "{rotation}");
     }
