@@ -9681,3 +9681,48 @@ fn rib_and_web_thickness_side_places_wall_on_one_side_of_curve_or_plane() {
     let err = s.execute("solid.rib", &bad_params).unwrap_err().to_string();
     assert!(err.contains("unknown thickness side `sideways`"), "{err}");
 }
+
+/// A centred rib whose curves are read whole, with its first curve drawn from its join with the
+/// second (the second runs on from the same point): the wall is the same band, with the same
+/// face names and volume, as main built before the thickness side, which only reorients that
+/// first curve when the wall is not centred (#31936). The names and volume are main's (040be9a512).
+#[test]
+fn a_centred_whole_rib_drawn_from_its_join_keeps_its_wall_names() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 20, "name": "L"}));
+    let a = run(&mut s, "sketch.line", json!({"points": [[50, 35], [10, 35]]}))["curves"][0].clone();
+    let b = run(&mut s, "sketch.line", json!({"points": [[50, 35], [50, 80]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.rib",
+        json!({"sketch": "L", "curves": [a, b], "thickness": 4, "direction": "normal", "depth": 10, "whole_curves": true, "name": "Rib1"}),
+    );
+    let plate = s.model.state().body("Plate").unwrap().clone();
+    let volume = solidcraft_kernel::measure(&plate.body).unwrap().volume;
+    let mut names: Vec<String> = solidcraft_doc::naming::face_names(&plate).iter().cloned().collect();
+    names.sort();
+    assert!((volume - 103_400.0).abs() < 1e-6, "{volume}");
+    let walls = [Vec3::new(30.0, 33.0, 15.0), Vec3::new(30.0, 37.0, 15.0), Vec3::new(48.0, 60.0, 15.0), Vec3::new(52.0, 60.0, 15.0)];
+    let at = solidcraft_doc::naming::face_names_at(&s.model.state(), &walls);
+    assert_eq!(at, ["F3:wall:l1:left", "F3:wall:l1:right", "F3:wall:l2:left", "F3:wall:l2:right"], "each wall keeps main's name");
+    assert_eq!(
+        names,
+        [
+            "F1:+x",
+            "F1:+y",
+            "F1:+z",
+            "F1:-x",
+            "F1:-y",
+            "F1:-z",
+            "F3:end",
+            "F3:wall:l1:end",
+            "F3:wall:l1:left",
+            "F3:wall:l1:right",
+            "F3:wall:l2:end",
+            "F3:wall:l2:left",
+            "F3:wall:l2:right"
+        ]
+    );
+}
