@@ -82,7 +82,7 @@ fn balloon_surface_pick_keeps_its_face_and_refuses_a_shared_edge() {
     assert_eq!(face.path, [bracket]);
     assert_eq!(face.body, "Box");
     assert!(pick(&s, 40.0, 0.0).is_err());
-    in_the_model(&mut s, "occurrence.move", json!({"occurrence": bracket, "space": "world", "translate": [100, 0, 0]}));
+    in_the_model(&mut s, "occurrence.move", json!({"occurrence": bracket, "space": "world", "move_grounded": true, "translate": [100, 0, 0]}));
     assert!(pick(&s, 40.0, 15.0).is_err());
     assert_eq!(pick(&s, 140.0, 15.0).unwrap(), face);
 }
