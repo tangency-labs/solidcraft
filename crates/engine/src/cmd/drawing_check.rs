@@ -21,6 +21,7 @@ use solidcraft_doc::drawing::fields::Values;
 use solidcraft_doc::{ModelState, ids};
 use solidcraft_geom::paper::text::Font;
 use solidcraft_geom::paper::{Group, Item, MAX_RECORDS, ObjectKind, Scene};
+use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, EPS};
 
 use super::CommandSpec;
