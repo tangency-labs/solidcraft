@@ -57,7 +57,12 @@ fn parse_featured(text: &str) -> Result<Vec<Featured>, String> {
     if text.len() > 16 * 1024 {
         return Err("featured list is too large".into());
     }
-    let entries: Vec<Featured> = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    let values: Vec<serde_json::Value> = serde_json::from_str(text).map_err(|error| error.to_string())?;
+    // Only the documented `{"name", "url"}` object form: serde would also take a positional array.
+    if values.iter().any(|value| !value.is_object()) {
+        return Err("each featured plugin must be an object".into());
+    }
+    let entries: Vec<Featured> = values.into_iter().map(serde_json::from_value).collect::<Result<_, _>>().map_err(|error| error.to_string())?;
     if entries.len() > 16 {
         return Err("too many featured plugins".into());
     }
@@ -88,6 +93,9 @@ fn featured_list(app: &mut SolveApp, ui: &mut egui::Ui, text: &str) {
     }
     ui_kit::settings_list_section(ui, "plugins_featured", tr!("prefs.plugins_featured"), None, |ui| {
         for (index, entry) in entries.iter().enumerate() {
+            if crate::ui_kit::settings_search::querying(ui) && crate::ui_kit::settings_search::texts_hit(ui, &[&entry.name]) {
+                crate::ui_kit::settings_search::reveal(ui);
+            }
             let response = ui_kit::icon_label_button(ui, &entry.name, "import", !crate::plugins::busy(app), false);
             crate::scenario::publish_target(&format!("prefs:plugins:featured:{index}"), response.rect);
             if response.clicked() {
@@ -593,6 +601,7 @@ mod tests {
             json!([{"name":"Bad\nname", "url":"maker/gears"}]),
             json!([{"name":"Gears", "url":"https://evil.test/maker/gears"}]),
             json!([{"name":"Gears", "url":"../gears"}]),
+            json!([["Gears", "maker/gears"]]),
             json!([{"name":"Gears", "url":"maker/gears", "approve":true}]),
             json!([{"name":"Gears", "url":"maker/gears"}, {"name":"Duplicate", "url":"MAKER/gears"}]),
             json!(vec![json!({"name":"Gears", "url":"maker/gears"}); 17]),
@@ -608,11 +617,13 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         let ctx = crate::fonts::test_context();
         let list = r#"[{"name":"Gears","url":"maker/gears"}]"#;
-        // No real network: a fetch failure still exercises the normal package worker.
-        h.app.session.plugin_state.http = Some(solidcraft_engine::plugin::github::Client {
-            get: std::sync::Arc::new(|_| Err(solidcraft_engine::plugin::github::FetchError::Failed("offline test".into()))),
-            download: std::sync::Arc::new(|_, _, _| panic!("failed review must not download")),
-        });
+        // No real network: the package worker takes its HTTP client from the app's services, and a
+        // fetch failure still exercises the normal review path.
+        h.app.services.http_get =
+            Some(std::sync::Arc::new(|_: &str| Err(solidcraft_engine::plugin::github::FetchError::Failed("offline test".into()))));
+        h.app.services.http_download = Some(std::sync::Arc::new(|_: &str, _: &std::path::Path, _: &dyn Fn(u64, Option<u64>) -> bool| {
+            Err(solidcraft_engine::plugin::github::FetchError::Failed("failed review must not download".into()))
+        }));
         let mut draw = |events| {
             let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
                 crate::ui_kit::scope(ui, |ui| featured_list(&mut h.app, ui, list));
