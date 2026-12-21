@@ -4129,7 +4129,7 @@ fn without_strip_textures(source: &str) -> Option<String> {
 }
 
 /// Whether a renderer on `backend` draws long faces' textures from its start. Not on D3D12 with the
-/// FXC compiler (no `dxcompiler.dll` beside the program, as SolidCraft ships on Windows): there
+/// FXC compiler (no `dxcompiler.dll` beside the program, as the Windows app ships): there
 /// the renderer starts without them, so the view appears at once, and a host builds a renderer
 /// with them beside the window afterwards ([`Renderer::with_strip_textures`]).
 pub fn strip_textures_at_start(backend: wgpu::Backend) -> bool {
