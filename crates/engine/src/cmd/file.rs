@@ -12843,7 +12843,10 @@ Shape { geometry Box { size 2 2 2 } }",
     fn a_legacy_piece_order_design_saved_by_0_62_0_rebuilds_once() {
         let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-pieces-legacy-order-0.62.0.sc");
         let mut opened = Session::default();
-        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let reply = opened.execute("doc.open", &json!({"path": path})).unwrap();
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!reply.to_string().contains("came out differently") && !said.contains("came out differently"), "{reply} {said:?}");
+        assert!(opened.undo.is_empty(), "the planar pieces rebuild without changing");
         assert!(opened.doc.features.iter().all(|f| f.shell_piece_order), "the 0.62.0 file keeps the shell order");
         assert!(opened.model.recomputed > 0, "the saved model, ranked by the old mesh, is evaluated again");
         let names = |s: &Session| {
@@ -12854,6 +12857,54 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(names(&opened), ["Body1", "Body1 (1)"]);
         let fresh = Session::new((*opened.doc).clone());
         assert_eq!(names(&opened), names(&fresh), "the pieces carry the names a fresh evaluation gives them");
+    }
+
+    /// #33079: a radius-10, height-25 cylinder cut across z=10..15, loaded as format 13
+    /// and saved with its model by the unmodified 0.69.0 CLI (`run script.json --save out.sc`).
+    /// Both picks have radius 10.019: exact face distance 0.019, within the pieces' 0.030 reach,
+    /// but the release's reference triangles put the first pick beyond reach, leaving shell order.
+    /// Its `inspect.measure` confirmed First at z=15..25 (volume 3128.4100080788826) and Second
+    /// at z=0..10 (3138.259344017636). Exact ranking swaps them: First's r=1 round belongs at
+    /// z=10, Second's r=0.5 round at z=15. The expected volumes below are derived analytically.
+    #[test]
+    fn a_legacy_piece_order_design_saved_by_0_69_0_says_the_pieces_swapped() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/split-pieces-swapped-0.69.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        opened.execute("doc.open", &json!({"path": path})).unwrap();
+        assert!(opened.doc.features.iter().all(|f| f.shell_piece_order));
+        let fresh = Session::new((*opened.doc).clone());
+        let mut scripted = Session::default();
+        scripted.execute("doc.open", &json!({"path": path})).unwrap();
+        let identity = |s: &Session, name: &str| {
+            let state = s.model.state();
+            let body = state.bodies.iter().find(|b| b.name == name).unwrap();
+            let bounds = body.body.exact_bounds().unwrap();
+            (bounds.min.z, bounds.max.z, solidcraft_kernel::measure(&body.body).unwrap().volume)
+        };
+        // Rotating the removed square-minus-quarter-disc about the cylinder axis removes
+        // 2*pi * (R*r²*(1-pi/4) - r³*(5/6-pi/4)), with R=10. Each piece is 10 mm high.
+        let pi = std::f64::consts::PI;
+        let rounded_volume = |r: f64| 1000.0 * pi - 2.0 * pi * (10.0 * r * r * (1.0 - pi / 4.0) - r * r * r * (5.0 / 6.0 - pi / 4.0));
+        let check = |s: &Session, name: &str, low: f64, high: f64, radius: f64| {
+            let (min, max, volume) = identity(s, name);
+            assert!((min - low).abs() < 1e-6 && (max - high).abs() < 1e-6, "{name}: z={min}..{max}");
+            assert!((volume - rounded_volume(radius)).abs() < 1e-5, "{name}: volume {volume}, radius {radius}");
+        };
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
+        // Open preserves the release's model; Undo exposes the rebuilt pieces, as the note says.
+        check(&opened, "First", 15.0, 25.0, 1.0);
+        check(&opened, "Second", 0.0, 10.0, 0.5);
+        opened.execute("edit.undo", &json!({})).unwrap();
+        for (name, low, high, radius) in [("First", 0.0, 10.0, 1.0), ("Second", 15.0, 25.0, 0.5)] {
+            check(&opened, name, low, high, radius);
+            check(&fresh, name, low, high, radius);
+            check(&scripted, name, low, high, radius);
+            let rebuilt = identity(&opened, name);
+            let evaluated = identity(&fresh, name);
+            assert!((rebuilt.0 - evaluated.0).abs() < 1e-6 && (rebuilt.1 - evaluated.1).abs() < 1e-6);
+            assert!((rebuilt.2 - evaluated.2).abs() < 1e-6, "{name}: the round follows its picked piece");
+        }
     }
 
     /// #31414: `pattern-named-body-fillet-0.62.0.sc`, saved by the 0.62.0 release with its model:
