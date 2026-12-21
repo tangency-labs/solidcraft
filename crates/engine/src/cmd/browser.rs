@@ -1245,15 +1245,17 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     if bool_(p, "isolate").unwrap_or(false) {
         return isolate_bodies(s, p, visible);
     }
+    // A target given as null is not given, as the typed parameters take it.
+    let given = |k: &str| p.get(k).is_some_and(|v| !v.is_null());
     let items: Vec<Shown> = match (str_(p, "folder"), p.get("items")) {
         _ if p.get("features").is_some() => {
-            if ["items", "folder", "joints", "routes"].iter().any(|k| p.get(*k).is_some()) {
+            if ["items", "folder", "joints", "routes"].iter().any(|k| given(k)) {
                 return Err(bad(cmd, "give `features`, `items`, `folder`, `joints` or `routes`, not several"));
             }
             feature_items(s, p, cmd)?
         }
         _ if p.get("joints").is_some() => {
-            if ["items", "folder", "routes"].iter().any(|k| p.get(*k).is_some()) {
+            if ["items", "folder", "routes"].iter().any(|k| given(k)) {
                 return Err(bad(cmd, "give `joints`, `routes`, `items` or `folder`, not several"));
             }
             let list = p
@@ -1263,8 +1265,8 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
                 .ok_or_else(|| bad(cmd, "`joints` must list 1..10000 joints or joint origins"))?;
             list.iter().map(|j| shown_joint(s, j, cmd)).collect::<Result<_>>()?
         }
-        _ if p.get("routes").is_some() => {
-            if p.get("items").is_some() || p.get("folder").is_some() {
+        _ if given("routes") => {
+            if given("items") || given("folder") {
                 return Err(bad(cmd, "give `routes`, `items` or `folder`, not several"));
             }
             let list = p

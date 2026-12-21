@@ -5032,6 +5032,28 @@ fn a_hidden_route_draws_no_centreline_and_keeps_its_cable_body() {
     assert!(s.visibility.hidden_routes.is_empty(), "{:?}", s.visibility.hidden_routes);
     let e = s.execute("browser.visibility", &json!({"routes": ["Nope"], "visible": false})).unwrap_err().to_string();
     assert!(e.contains("no route `Nope`"), "{e}");
+    // A folder or items given as null is no other target.
+    run(&mut s, "browser.visibility", json!({"routes": ["First"], "folder": null, "items": null, "visible": false}));
+    assert!(names(&s).is_empty());
+    let e = s.execute("browser.visibility", &json!({"routes": ["First"], "folder": "routes", "visible": true})).unwrap_err().to_string();
+    assert!(e.contains("not several"), "{e}");
+    // A route hidden meanwhile stays hidden when a computation's steps are undone, and undoing
+    // its second step keeps what its first hid.
+    run(&mut s, "browser.visibility", json!({"routes": ["First"], "visible": true}));
+    for (name, x) in [("Third", 10), ("Fourth", 15)] {
+        let anchors = json!([{"occurrence": "A", "point": [x, 0, 0]}, {"occurrence": "B", "point": [x, 20, 0]}]);
+        run(&mut s, "route.create", json!({"name": name, "anchors": anchors}));
+    }
+    let mut computed = s.scratch();
+    run(&mut computed, "browser.visibility", json!({"routes": ["First"], "visible": false}));
+    run(&mut computed, "browser.visibility", json!({"routes": ["Third"], "visible": false}));
+    run(&mut s, "browser.visibility", json!({"routes": ["Fourth"], "visible": false}));
+    s.accept_computed(computed).unwrap();
+    assert!(names(&s).is_empty());
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(names(&s), ["Third"], "undoing the second step keeps the first and the hide meanwhile");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(names(&s), ["First", "Third"], "undoing the first step keeps the hide meanwhile");
 }
 
 /// A grounded base and a lid on a hinge along x through the origin, opening 0…120°: a cable
