@@ -2519,7 +2519,7 @@ mod tests {
             ("two_edges", PointDef::TwoEdges { a: point(), b: point() }),
             ("three_planes", PointDef::ThreePlanes { a: point(), b: point(), c: point() }),
             ("center", PointDef::Center { of: point() }),
-            ("edge_plane", PointDef::EdgeAndPlane { edge: point(), plane: point() }),
+            ("edge_plane", PointDef::EdgeAndPlane { edge: point(), plane: point(), other_side: false }),
             ("along_path", PointDef::AlongPath { path: point(), t: "0.5".into(), chain: false }),
             ("average", PointDef::Average { points: vec![point(), point()] }),
         ] {
