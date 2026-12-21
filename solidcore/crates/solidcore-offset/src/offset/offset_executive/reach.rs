@@ -5660,8 +5660,16 @@ fn corner(
                         .collect();
                     let run_on = match net_faces.as_slice() {
                         &[Some(f), Some(g)] => {
-                            m.offset_distance().is_some()
-                                && m.offset_distance() == n.offset_distance()
+                            // one distance: two offsets by the same one, or two nets both
+                            // kept where they are (no offset distance, neither moved), which
+                            // run on as their bases do (#35649: the issue's bottom face open
+                            // on both sides was refused without the second)
+                            let one_distance = match (m.offset_distance(), n.offset_distance()) {
+                                (Some(_), Some(_)) => m.offset_distance() == n.offset_distance(),
+                                (None, None) => !is_moved(Some(f)) && !is_moved(Some(g)),
+                                _ => false,
+                            };
+                            one_distance
                                 && is_moved(Some(f)) == is_moved(Some(g))
                                 && share_edge_at(b, at.vertex, f, g)?
                         }

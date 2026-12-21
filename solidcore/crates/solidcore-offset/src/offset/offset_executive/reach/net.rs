@@ -2068,7 +2068,8 @@ pub(super) fn nets_tangent_at(a: &Net, b: &Net, p: Vec3, sine: f64) -> Result<bo
 /// offset's normal is its base's, so offsets of the two by one distance are tangent there too.
 /// The whole row is enclosed, not sampled (#35649 review): walls whose normals agree at the
 /// row's ends may part between them. A piece whose enclosure is too wide to decide is halved,
-/// as both nets read the same parameter there; [`TANGENT_ROW_PIECES`] bounds the pieces of one
+/// as both nets read the same parameter there, and so is one over which no jet is enclosed;
+/// [`TANGENT_ROW_PIECES`] bounds the pieces of one
 /// call, so a row that is not tangent costs a bounded amount of work.
 ///
 /// # Errors
@@ -2120,7 +2121,15 @@ pub(super) fn nets_tangent_along_shared_row(a: &Net, b: &Net, sine: f64) -> Resu
                 a.jet_on_side(sa, fixed_a, along_a)?,
                 b.jet_on_side(sb, fixed_b, along_b)?,
             ) else {
-                continue 'pairs;
+                // no jet over the whole piece (a row of a loft's waist, #35649): halve it, as a
+                // piece too wide to decide is; the budget bounds the work
+                let mid = k0 + (k1 - k0) * 0.5;
+                if !(mid > k0 && mid < k1) {
+                    continue 'pairs;
+                }
+                pieces.push((k0, mid));
+                pieces.push((mid, k1));
+                continue;
             };
             let (na, nb) = (cross(ja.su, ja.sv), cross(jb.su, jb.sv));
             let least = |n: I3| n.iter().map(|x| x.mig() * x.mig()).sum::<f64>();
