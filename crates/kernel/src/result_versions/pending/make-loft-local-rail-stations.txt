@@ -1,1 +1,1 @@
-make: railed loft stations follow a shape-preserving cubic through the sections, tangent-continuous at each middle section and never overshooting equal neighbours (#26060)
+make: railed loft stations use a frame-independent vector cubic with one affine blend shared by every curve in a section, preserving closure and linear control-polygon constraints; equal-section spans stay straight before a taper (#26060)

@@ -674,7 +674,7 @@ fn size_of(sections: &[Vec<(Plain, NurbCurve)>]) -> Result<f64> {
 }
 
 // The centreline loft retains its global interpolation in the transported frame.
-// Guide-rail lofts use the shape-preserving interpolate_rail_stations below.
+// Guide-rail lofts use the shared vector blend in interpolate_rail_stations below.
 /// The plain loft across more than two sections at the parameters `along`: per (curve, control
 /// point), the curve through its counterparts in every section (the kernel's interpolation of
 /// degree `min(3, sections - 1)`). None for two sections: [`blend`] goes straight between them.
@@ -768,10 +768,12 @@ pub fn interpolate_rail_station(
 ///
 /// Each control point follows a cubic Hermite with blend coefficients shared by the whole
 /// section, including all its curves. The concatenated control polygons supply the secant
-/// lengths and dot product: opposing or zero secants give zero; otherwise the span-weighted
-/// unit directions are scaled by the harmonic mean length. End tangents are the end secants.
-/// Shared affine coefficients preserve wire closure and linear tangent constraints, preserve
-/// planes and commute with rigid frame changes. Weights use a monotone scalar blend.
+/// lengths and dot product. Zero secants give zero slope. A span translating an unchanged
+/// section supplies the middle tangent unchanged, so a neighbouring taper cannot distort it.
+/// Otherwise opposing secants give zero, and the span-weighted unit directions are scaled by
+/// the harmonic mean length. End tangents are the end secants. Shared affine coefficients
+/// preserve wire closure, linear tangent constraints and planes, and commute with rigid frames.
+/// Weights use a monotone scalar blend.
 ///
 /// # Errors
 /// Invalid input for fewer than two sections, `along` not strictly increasing and finite or not
@@ -897,6 +899,17 @@ fn rail_vector_hermite(
         let mut lr = 0.0;
         let mut dot = 0.0;
         let mut same = true;
+        // An equal shape displaced in space has a zero *shape* secant. Its
+        // translation must remain the tangent of every point, rather than be
+        // mixed with the next shape change. Test the whole section, so shared
+        // endpoints and linear constraints still receive one affine blend.
+        let mut translates_left = true;
+        let mut translates_right = true;
+        let reference = polygons.get(s)?.first()?.points.first()?;
+        let left_reference = polygons.get(s - 1)?.first()?.points.first()?;
+        let right_reference = polygons.get(s + 1)?.first()?.points.first()?;
+        let left_shift = *reference - *left_reference;
+        let right_shift = *right_reference - *reference;
         for ((left, at), right) in left.iter().zip(at).zip(right) {
             for ((p, q), r) in left.points.iter().zip(&at.points).zip(&right.points) {
                 let a = (*q - *p) / hl;
@@ -905,13 +918,28 @@ fn rail_vector_hermite(
                 lr += b.dot(b);
                 dot += a.dot(b);
                 same &= a == b;
+                // Relative roundoff allowance for a translated polygon, including
+                // one turned away from the coordinate axes. No world-axis test.
+                let l = *q - *p;
+                let r = *r - *q;
+                let eps2 = (64.0 * f64::EPSILON) * (64.0 * f64::EPSILON);
+                translates_left &= (l - left_shift).dot(l - left_shift)
+                    <= eps2 * (l.dot(l) + left_shift.dot(left_shift));
+                translates_right &= (r - right_shift).dot(r - right_shift)
+                    <= eps2 * (r.dot(r) + right_shift.dot(right_shift));
             }
         }
-        if same {
+        if ll == 0.0 || lr == 0.0 {
+            return Some([0.0; 3]);
+        }
+        if same || (translates_left && !translates_right) {
             return Some(dl);
         }
+        if translates_right && !translates_left {
+            return Some(dr);
+        }
         let (ll, lr) = (det::sqrt(ll), det::sqrt(lr));
-        if ll == 0.0 || lr == 0.0 || dot < 0.0 {
+        if dot < 0.0 {
             return Some([0.0; 3]);
         }
         let (w1, w2) = (2.0 * hr + hl, hr + 2.0 * hl);
@@ -1806,8 +1834,8 @@ impl<'a> Loft<'a> {
         Ok(out)
     }
 
-    /// The plain loft's control points at `v`: each coordinate of each control point on a
-    /// shape-preserving cubic through its values in the sections
+    /// The plain loft's control points at `v`: one affine vector cubic blend shared by
+    /// every curve of the section
     /// ([`interpolate_rail_stations`]).
     fn plain(&self, v: f64) -> Result<Vec<(Plain, NurbCurve)>> {
         interpolate_rail_stations(&self.rows, &self.along, v)?
@@ -2758,6 +2786,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn rail_stations_zero_secant_on_either_side_stops_the_whole_section() {
+        let root = square_lines();
+        let mut tip = root.clone();
+        for c in &mut tip {
+            for p in &mut c.points {
+                p[0] *= 0.8;
+                p[1] *= 0.8;
+                p[2] = 20.0;
+            }
+        }
+        for reverse in [false, true] {
+            let mut sections = vec![root.clone(), root.clone(), tip.clone()];
+            if reverse {
+                sections.reverse();
+            }
+            for step in 0..=10 {
+                let v = f64::from(step) / 20.0;
+                let v = if reverse { 1.0 - v } else { v };
+                let station = interpolate_rail_stations(&sections, &[0.0, 0.5, 1.0], v).unwrap();
+                for (a, b) in station.iter().zip(&root) {
+                    for (p, q) in a.points.iter().zip(&b.points) {
+                        for c in 0..4 {
+                            assert!((p[c] - q[c]).abs() < 1e-12);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Vector tangents agree from both sides of a middle section; the expected z slope
     /// below is derived from the two vector lengths, rather than coordinate secants.
     #[test]
@@ -2855,7 +2914,8 @@ mod tests {
                 .collect();
         let along = [0.0, 0.3, 1.0];
         for step in 0..=100 {
-            let station = interpolate_rail_stations(&sections, &along, f64::from(step) / 100.0).unwrap();
+            let station =
+                interpolate_rail_stations(&sections, &along, f64::from(step) / 100.0).unwrap();
             for (a, b) in station.iter().zip(station.iter().cycle().skip(1)) {
                 assert_eq!(a.points.last(), b.points.first());
             }
@@ -2914,6 +2974,17 @@ mod tests {
             let v = f64::from(step) / 100.0;
             let original = interpolate_rail_stations(&sections, &[0.0, 0.5, 1.0], v).unwrap();
             let turned = interpolate_rail_stations(&rotated, &[0.0, 0.5, 1.0], v).unwrap();
+            if v <= 0.5 {
+                let straight =
+                    interpolate_rail_station(&sections[0], &sections[1], 2.0 * v).unwrap();
+                for (a, b) in original.iter().zip(&straight) {
+                    for (p, q) in a.points.iter().zip(&b.points) {
+                        for c in 0..3 {
+                            assert!((p[c] - q[c]).abs() < 1e-12, "equal span at {v}");
+                        }
+                    }
+                }
+            }
             for (a, b) in original.iter().zip(&turned) {
                 for (p, q) in a.points.iter().zip(&b.points) {
                     let expected = turn(*p);

@@ -191,3 +191,25 @@ fn a_small_end_section_moved_off_centre_never_builds_a_body_past_its_sections() 
         assert!(rel(got, want) < 1e-2, "centre {first_centre}: {got} vs {want}");
     }
 }
+
+/// The fixture was written by the 0.69.0 release CLI: the two cubic-Bezier sides
+/// in `a_single_rail_airfoil_loft_keeps_the_equal_sections_span`, 100 mm apart,
+/// followed by a section scaled by 0.8 and shifted 20 mm over the last 20 mm.
+/// Green's theorem gives the airfoil area as 162 mm². The equal span alone
+/// therefore contributes 16200 mm³. The full volume is at most the root area
+/// times the rail's chord-length bound used in the command regression.
+#[test]
+fn a_railed_loft_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-rails-airfoil-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    let minimum = 100.0 * 162.0;
+    let maximum = 162.0 * (100.0 + 800.0_f64.sqrt());
+    assert!(rebuilt >= minimum && rebuilt <= maximum, "rebuilt volume {rebuilt} outside [{minimum}, {maximum}]");
+}
