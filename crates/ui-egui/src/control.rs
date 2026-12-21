@@ -341,6 +341,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "view.history_layout"
             | "timeline.play"
             | "browser.expand_all"
+            | "browser.expand_visible"
             | "browser.collapse_all"
             | "select.mode"
             | "select.dimensions_on_click"
@@ -1059,10 +1060,13 @@ fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&
     // An agent's request reads and answers with every feature checked, as a script's does: the
     // checks the window left running end first, and its own evaluations wait for theirs. A
     // request from the control channel waits for them held, not here (`SolveApp::control_checks_wait`,
-    // #29136): it gets here once a frame has settled them.
+    // #29136): it gets here once a frame has settled them. `document.list` reads no design: in
+    // the desktop it answers beside the checks, as the control channel takes it meanwhile.
     let background = app.session.background_checks();
-    app.session.set_background_checks(false);
-    app.session.settle_feature_checks(true);
+    if !(app.control_checks_wait() && crate::control_job::lists_designs(req)) {
+        app.session.set_background_checks(false);
+        app.session.settle_feature_checks(true);
+    }
     let app_only = std::mem::replace(&mut app.docs.app_only_caller, req.app_only);
     // Links such a model brings into the design are read again later within its folders.
     let brought_in =
@@ -1679,20 +1683,7 @@ fn ui_workspace(app: &mut SolveApp, q: params::WorkspaceParams) -> Outcome {
     {
         return err(e);
     }
-    ok(json!({"workspace":current_workspace(app)}))
-}
-
-/// The workspace shown, including namespaced plugin workspaces.
-fn current_workspace(app: &SolveApp) -> &str {
-    if let Some(id) = crate::plugin_workspaces::active_id(app) {
-        id
-    } else if crate::drawing_workspace::active(app) {
-        "drawing"
-    } else if crate::render_workspace::active(app) {
-        "render"
-    } else {
-        "design"
-    }
+    ok(json!({"workspace":crate::workspace::current_workspace(app)}))
 }
 
 /// `ui.agent_cursor {show?, speed?, follow_camera?}`: the agent cursor's settings.
@@ -1817,6 +1808,7 @@ fn same_visibility(a: &solidcraft_engine::Visibility, b: &solidcraft_engine::Vis
             && same_items(&a.hidden_sketches, &b.hidden_sketches)
             && same_items(&a.shown_sketches, &b.shown_sketches)
             && same_items(&a.hidden_joints, &b.hidden_joints)
+            && same_items(&a.hidden_joint_origins, &b.hidden_joint_origins)
             && same_items(&a.shown_component_origins, &b.shown_component_origins)
             && same_items(&a.hidden_profiles, &b.hidden_profiles)
             && same_items(&a.shown_dimensions, &b.shown_dimensions)
@@ -1828,12 +1820,13 @@ fn same_visibility(a: &solidcraft_engine::Visibility, b: &solidcraft_engine::Vis
 /// `ui.set {...UiState fields}`: UI state and what is hidden.
 fn ui_set(app: &mut SolveApp, p: &Value) -> Outcome {
     // What is hidden lives in the session (`browser.visibility`); `ui.set` still sets it.
-    const VIS: [(&str, &str); 9] = [
+    const VIS: [(&str, &str); 10] = [
         ("hiddenBodies", "hidden_bodies"),
         ("hiddenOrigin", "hidden_origin"),
         ("hiddenSketches", "hidden_sketches"),
         ("shownSketches", "shown_sketches"),
         ("hiddenJoints", "hidden_joints"),
+        ("hiddenJointOrigins", "hidden_joint_origins"),
         ("hiddenProfiles", "hidden_profiles"),
         ("shownDims", "shown_dimensions"),
         ("lockedBodies", "locked_bodies"),
@@ -1902,7 +1895,7 @@ fn ui_set(app: &mut SolveApp, p: &Value) -> Outcome {
             } else {
                 "design"
             };
-            if destination != current_workspace(app)
+            if destination != crate::workspace::current_workspace(app)
                 && let Err(error) = crate::workspace::enter(app, destination)
             {
                 return err(error);
@@ -2281,6 +2274,13 @@ impl ModelRender {
         if let Some(Err(e)) = self.q.path.as_deref().map(vfs::check) {
             return err(e);
         }
+        // Bodies this picture hides, isolates or fades: drawn from a copy, the design and its
+        // undo history stay as they are.
+        let shown = match solidcraft_engine::view::picture_shown(session, &self.q.shown()) {
+            Ok(shown) => shown,
+            Err(e) => return err(e.to_string()),
+        };
+        let session = shown.as_ref().unwrap_or(session);
         let scene = match self.look.scene(session, &self.cam) {
             Ok(scene) => scene,
             Err(e) => return err(e),
@@ -2374,19 +2374,9 @@ fn render_beside(session: &mut solidcraft_engine::Session, req: &ControlRequest)
     (!session.model.checking_features() && !thickness).then_some((q, scope))
 }
 
-/// A copy of `session` to draw a picture of the view from: [`solidcraft_engine::Session::scratch`],
-/// with what the view shows that a copy leaves out (the poses and the joint drag a preview shows,
-/// the surface analysis and its curves, Surface Types, the components' colours).
+/// A copy of `session` to draw a picture of the view from ([`solidcraft_engine::Session::drawn_copy`]).
 fn drawn_copy(session: &solidcraft_engine::Session) -> solidcraft_engine::Session {
-    let mut copy = session.scratch();
-    copy.pending_poses.clone_from(&session.pending_poses);
-    copy.drag_preview.clone_from(&session.drag_preview);
-    copy.play_preview.clone_from(&session.play_preview);
-    copy.analysis = session.analysis;
-    copy.isocurves.clone_from(&session.isocurves);
-    copy.surface_types = session.surface_types;
-    copy.colored_components = session.colored_components;
-    copy
+    session.drawn_copy()
 }
 
 fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: solidcraft_viewport::Scene, q: params::Render) -> Outcome {
@@ -3797,6 +3787,20 @@ pub(crate) mod tests {
         assert_eq!(joint_angle(&mut h, arm), 0.0);
         h.app.run("edit.redo", json!({})).unwrap();
         assert_eq!(joint_angle(&mut h, arm), 15.0);
+    }
+
+    #[test]
+    fn ui_set_tracks_hidden_joint_origins_by_name() {
+        let mut h = crate::scenario::Harness::new();
+        let before = h.app.session.visibility.clone();
+        let reply = h.call("ui.set", json!({"hiddenJointOrigins":["Pin", "Socket"]}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let hidden = h.app.session.visibility.clone();
+        assert_eq!(hidden.hidden_joint_origins, ["Pin", "Socket"]);
+        assert!(!super::same_visibility(&before, &hidden));
+        let reply = h.call("ui.set", json!({"hiddenJointOrigins":["Socket", "Pin", "Socket"]}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(super::same_visibility(&hidden, &h.app.session.visibility));
     }
 
     #[test]
