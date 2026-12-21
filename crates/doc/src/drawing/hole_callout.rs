@@ -79,11 +79,11 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::PointClass;
 use solidcraft_kernel::affine;
 
-use super::dimension::DIAMETER_SIGN;
 use crate::display_units::NumberFormat;
 use crate::expr::{Kind, Value};
 use crate::thread_forms::ThreadHand;
 use crate::{DocError, Document, Feature, FeatureKind, HoleKind, Mat, Model, ModelState, Operation, Result, display_units};
+use solidcraft_sketch::drawing_symbols::{COUNTERBORE, COUNTERSINK, DEGREES, DEPTH, DIAMETER, TIMES};
 
 /// The decimals a callout's numbers get unless asked for others: the one default dimensions take
 /// too, so a callout and a dimension on one sheet read alike.
@@ -2203,7 +2203,7 @@ pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
     let diameter = len(c.diameter)?;
     let (count, after) = match (c.count > 1, style.count) {
         (false, _) => (String::new(), String::new()),
-        (true, CountPlace::Before) => (format!("{}× ", c.count), String::new()),
+        (true, CountPlace::Before) => (format!("{}{TIMES} ", c.count), String::new()),
         (true, CountPlace::After) => (String::new(), format!(" (x{})", c.count)),
     };
     // A thread at least as deep as a blind hole runs its length: one line, as with no depth of
@@ -2214,18 +2214,20 @@ pub fn text(c: &HoleCallout, style: &TextStyle) -> Result<Vec<String>> {
     };
     let extent = match c.extent {
         Extent::Through => format!(" {}", words(&style.language).through),
-        Extent::Blind { depth } => format!(" ↧ {}", len(depth)?),
+        Extent::Blind { depth } => format!(" {DEPTH} {}", len(depth)?),
     };
     let thread = c.thread.as_ref().map(|t| designation(t, c.thread_class.as_deref(), c.hand));
     let mut lines = match (thread, thread_depth) {
-        (Some(t), Some(depth)) => vec![format!("{count}{t} ↧ {}", len(depth)?), format!("{DIAMETER_SIGN}{diameter}{extent}")],
+        (Some(t), Some(depth)) => vec![format!("{count}{t} {DEPTH} {}", len(depth)?), format!("{DIAMETER}{diameter}{extent}")],
         (Some(t), None) => vec![format!("{count}{t}{extent}")],
-        (None, _) => vec![format!("{count}{DIAMETER_SIGN}{diameter}{extent}")],
+        (None, _) => vec![format!("{count}{DIAMETER}{diameter}{extent}")],
     };
     match c.form {
         Form::Simple | Form::Drilled { .. } => {}
-        Form::Counterbore { diameter, depth } => lines.push(format!("⌴ {DIAMETER_SIGN}{} ↧ {}", len(diameter)?, len(depth)?)),
-        Form::Countersink { diameter, angle } => lines.push(format!("⌵ {DIAMETER_SIGN}{} × {}°", len(diameter)?, degrees(angle)?)),
+        Form::Counterbore { diameter, depth } => lines.push(format!("{COUNTERBORE} {DIAMETER}{} {DEPTH} {}", len(diameter)?, len(depth)?)),
+        Form::Countersink { diameter, angle } => {
+            lines.push(format!("{COUNTERSINK} {DIAMETER}{} {TIMES} {}{DEGREES}", len(diameter)?, degrees(angle)?))
+        }
     }
     if let Some(first) = lines.first_mut() {
         first.push_str(&after);
@@ -2304,6 +2306,10 @@ fn words(language: &str) -> Words {
         _ => Words { through: "THRU" },
     }
 }
+
+#[cfg(test)]
+#[path = "hole_callout_symbol_tests.rs"]
+mod symbol_tests;
 
 #[cfg(test)]
 mod tests {

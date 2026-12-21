@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
+use solidcraft_doc::drawing::sheet_object::SheetKind;
 use solidcraft_doc::{FeatureKind, ids};
 
 use super::{CommandSpec, sketch_store};
@@ -155,60 +156,30 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
     }
     let with_projected = super::drawing_sheet::contents_delete(cmd, p, "a view goes with the views projected or cut from it")?;
     let open = s.drawing(cmd)?.clone();
-    let (mut views, mut dimensions, mut balloons, mut notes, mut centre_marks, mut centre_lines, mut centre_circles, mut tags, mut placed) =
-        (BTreeSet::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut images, mut frames, mut datums) = (Vec::new(), Vec::new(), Vec::new());
-    let mut tables = Vec::new();
+    // The views asked for, and every other object asked for with its kind.
+    let (mut views, mut asked) = (BTreeSet::new(), Vec::new());
     for item in items {
         let Sel::Drawing { drawing, object } = item else { return Err(model()) };
         if *drawing != open.id {
             return Err(bad(cmd, format!("{} isn't the drawing open", ids::encode(*drawing))));
         }
-        if open.view(*object).is_some() {
-            views.insert(*object);
-        } else if open.dimension(*object).is_some() {
-            dimensions.push(*object);
-        } else if open.balloons.by_id(*object).is_some() {
-            balloons.push(*object);
-        } else if let Some(note) = open.notes.by_id(*object) {
-            super::drawing_note::refuse_format(note, cmd)?;
-            notes.push(*object);
-        } else if open.centre_mark(*object).is_some() {
-            centre_marks.push(*object);
-        } else if open.centre_line(*object).is_some() {
-            centre_lines.push(*object);
-        } else if open.centre_circle(*object).is_some() {
-            centre_circles.push(*object);
-        } else if open.revision_tag(*object).is_some() {
-            tags.push(*object);
-        } else if open.placed_symbols.by_id(*object).is_some() {
-            placed.push(*object);
-        } else if open.sheet_images.by_id(*object).is_some() {
-            images.push(*object);
-        } else if open.feature_frame(*object).is_some() {
-            frames.push(*object);
-        } else if open.datum_feature(*object).is_some() {
-            datums.push(*object);
-        } else if open.tables.by_id(*object).is_some() {
-            tables.push(*object);
-        } else {
+        let Some(kind) = open.kind_of(*object) else {
             return Err(bad(cmd, format!("the drawing open has no selectable object {}", ids::encode(*object))));
+        };
+        match kind {
+            SheetKind::View => {
+                views.insert(*object);
+            }
+            SheetKind::Note => {
+                if let Some(note) = open.notes.by_id(*object) {
+                    super::drawing_note::refuse_format(note, cmd)?;
+                }
+                asked.push((kind, *object));
+            }
+            _ => asked.push((kind, *object)),
         }
     }
-    if views.is_empty()
-        && dimensions.is_empty()
-        && balloons.is_empty()
-        && notes.is_empty()
-        && centre_marks.is_empty()
-        && centre_lines.is_empty()
-        && centre_circles.is_empty()
-        && tags.is_empty()
-        && placed.is_empty()
-        && images.is_empty()
-        && frames.is_empty()
-        && datums.is_empty()
-        && tables.is_empty()
-    {
+    if views.is_empty() && asked.is_empty() {
         return Err(bad(cmd, "nothing to delete"));
     }
     let all = open.with_projected(&views);
@@ -232,47 +203,16 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         ));
     }
     let mut gone = open.with_contents(all.into_iter().collect());
-    gone.dimensions.extend(dimensions);
-    gone.dimensions.sort_unstable();
-    gone.dimensions.dedup();
-    gone.balloons.extend(balloons);
-    gone.balloons.sort_unstable();
-    gone.balloons.dedup();
-    gone.notes.extend(notes);
-    gone.notes.sort_unstable();
-    gone.notes.dedup();
-    gone.centre_marks.extend(centre_marks);
-    gone.centre_marks.sort_unstable();
-    gone.centre_marks.dedup();
-    gone.centre_lines.extend(centre_lines);
-    gone.centre_lines.sort_unstable();
-    gone.centre_lines.dedup();
-    gone.centre_circles.extend(centre_circles);
-    gone.centre_circles.sort_unstable();
-    gone.centre_circles.dedup();
-    // A tag sits on its sheet, never in a view, so none goes with a view: only those asked for.
-    gone.tags.extend(tags);
-    gone.tags.sort_unstable();
-    gone.tags.dedup();
-    gone.placed_symbols.extend(placed);
-    gone.placed_symbols.sort_unstable();
-    gone.placed_symbols.dedup();
-    gone.images.extend(images);
-    gone.images.sort_unstable();
-    gone.images.dedup();
+    for kind in SheetKind::ALL.iter().copied().filter(|kind| *kind != SheetKind::View) {
+        // A tag sits on its sheet, never in a view, so none goes with a view: only those asked for.
+        gone.add(kind, asked.iter().filter(|(one, _)| *one == kind).map(|(_, id)| *id));
+    }
     // A frame or datum on a deleted dimension goes with it.
     let on_gone = |c: &solidcraft_doc::drawing::gdt::Controls| c.dimension().is_some_and(|d| gone.dimensions.binary_search(&d).is_ok());
-    frames.extend(open.feature_frames.iter().filter(|f| on_gone(&f.controls)).map(|f| f.id));
-    datums.extend(open.datum_features.iter().filter(|x| on_gone(&x.controls)).map(|x| x.id));
-    gone.feature_frames.extend(frames);
-    gone.feature_frames.sort_unstable();
-    gone.feature_frames.dedup();
-    gone.datum_features.extend(datums);
-    gone.datum_features.sort_unstable();
-    gone.datum_features.dedup();
-    gone.tables.extend(tables);
-    gone.tables.sort_unstable();
-    gone.tables.dedup();
+    let frames: Vec<u64> = open.feature_frames.iter().filter(|f| on_gone(&f.controls)).map(|f| f.id).collect();
+    let datums: Vec<u64> = open.datum_features.iter().filter(|x| on_gone(&x.controls)).map(|x| x.id).collect();
+    gone.add(SheetKind::FeatureFrame, frames);
+    gone.add(SheetKind::DatumFeature, datums);
     if s.active_sheet_sketch.as_ref().is_some_and(|entry| entry.goes_with(open.id, &gone)) {
         return Err(bad(cmd, "finish or cancel the sketch being edited before deleting its view"));
     }
@@ -1082,6 +1022,89 @@ mod tests {
         assert!(after.view(front).is_some() && after.dimension(dimension).is_some(), "the rest of the sheet stays");
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.drawing("test").unwrap(), &before);
+    }
+
+    /// One object of each kind on the sheet: each id is its own kind and no other, every kind is
+    /// there once, and the sheet's own id is no object on it (#34584).
+    #[test]
+    fn each_sheet_object_is_its_own_kind_and_no_other() {
+        use solidcraft_doc::drawing::sheet_object::SheetKind;
+        use solidcraft_geom::Vec3Geom;
+        let (mut s, [front, ..], dimension, balloon, _) = sheet_objects();
+        // Three holes through the block, for a centre mark and a pitch circle.
+        let holes = [[20.0, 6.0], [30.0, 14.0], [40.0, 6.0]];
+        for (i, [x, z]) in holes.iter().enumerate() {
+            let hole = json!({"radius": 3, "height": 52, "base": [x, -1, z], "axis": "Y", "operation": "cut", "targets": ["Block"], "name": format!("Hole {}", i + 1)});
+            run(&mut s, "solid.cylinder", hole);
+        }
+        let state = s.model.state();
+        let mesh = state.body("Block").unwrap().mesh();
+        let rims: Vec<Value> = holes
+            .iter()
+            .map(|[x, z]| {
+                let centre = cad_values::Vec3::new(*x, 0.0, *z);
+                let index = mesh.edges.iter().position(|line| line.iter().all(|p| (p.dist(centre) - 3.0).abs() < 1e-6)).unwrap();
+                json!({"body": "Block", "index": index})
+            })
+            .collect();
+        let top = mesh.edges.iter().position(|line| line.len() >= 2 && line.iter().all(|p| p.y.abs() < 1e-9 && (p.z - 20.0).abs() < 1e-9)).unwrap();
+        let (view, edge) = (ids::encode(front), json!({"edge": {"body": "Block", "index": top}}));
+        let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+        let folder = crate::tests::Folder::new("sheet-kinds");
+        let file = folder.path("red-blue.png");
+        std::fs::write(&file, crate::drawing_pictures::tests::red_blue()).unwrap();
+        let mark = json!({"name": "Mark", "pieces": [{"stroke": {"path": [{"type": "line", "a": [0, 0], "b": [8, 0]}], "line": "visible"}}]});
+        let mark = run(&mut s, "drawing.symbol.define", mark)["symbol"].clone();
+        let row = run(&mut s, "drawing.revision.add", json!({}))["row"].clone();
+        let mut add = |command: &str, p: Value, key: &str| ids::decode(run(&mut s, command, p)[key].as_str().unwrap()).unwrap();
+        let placed = [
+            (front, SheetKind::View),
+            (dimension, SheetKind::Dimension),
+            (balloon, SheetKind::Balloon),
+            (add("drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [20, 40], "content": "General"}), "note"), SheetKind::Note),
+            (add("drawing.center_mark.add", json!({"view": view, "edge": rims[0], "overshoot_mm": 2.0}), "mark"), SheetKind::CentreMark),
+            (
+                add("drawing.center_line.add", json!({"view": view, "a": [0, 0, 0], "b": [100, 0, 0], "overshoot_mm": 2.0}), "line"),
+                SheetKind::CentreLine,
+            ),
+            (add("drawing.center_circle.add", json!({"view": view, "holes": rims, "overshoot_mm": 2.0}), "circle"), SheetKind::CentreCircle),
+            (add("drawing.revision.tag.add", json!({"row": row, "sheet": sheet, "at": [200.0, 40.0]}), "tag"), SheetKind::RevisionTag),
+            (add("drawing.symbol.place", json!({"symbol": mark, "anchor": {"sheet": sheet}, "at": [20, 20]}), "placement"), SheetKind::PlacedSymbol),
+            (add("drawing.image.add", json!({"sheet": sheet, "file": file, "rect_mm": [10, 20, 35, 33]}), "image"), SheetKind::SheetImage),
+            (
+                add(
+                    "drawing.gdt.frame.add",
+                    json!({"view": view, "controls": edge, "at": [10, 40], "characteristic": "flatness", "tolerance_mm": 0.05}),
+                    "frame",
+                ),
+                SheetKind::FeatureFrame,
+            ),
+            (add("drawing.gdt.datum.add", json!({"view": view, "controls": edge, "at": [0, 30]}), "datum"), SheetKind::DatumFeature),
+            (add("drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}), "table"), SheetKind::Table),
+        ];
+        let d = s.drawing("test").unwrap().clone();
+        for (id, kind) in placed {
+            let holding: Vec<SheetKind> = SheetKind::ALL.iter().copied().filter(|one| d.holds(*one, id)).collect();
+            assert_eq!(holding, [kind], "{}", ids::encode(id));
+            assert_eq!(d.kind_of(id), Some(kind));
+            assert!(d.has_object(id));
+        }
+        assert_eq!(placed.map(|(_, kind)| kind), SheetKind::ALL, "one of each kind");
+        // Each sits on the front view, or on the sheet itself.
+        let on_front = [
+            SheetKind::Dimension,
+            SheetKind::Balloon,
+            SheetKind::CentreMark,
+            SheetKind::CentreLine,
+            SheetKind::CentreCircle,
+            SheetKind::FeatureFrame,
+            SheetKind::DatumFeature,
+        ];
+        for (id, kind) in placed {
+            assert_eq!(d.view_of(kind, id), on_front.contains(&kind).then_some(front), "{kind:?}");
+        }
+        let sheet = d.sheets[0].id;
+        assert_eq!((d.kind_of(sheet), d.has_object(sheet)), (None, false), "a sheet is no object on itself");
     }
     /// Tables are drawing objects even on a sheet with no views. Select All stays on the requested
     /// sheet, and selecting either table kind changes neither the document nor its history.

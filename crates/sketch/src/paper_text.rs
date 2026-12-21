@@ -73,7 +73,6 @@ const MAX_ADMITTED: usize = 16;
 type Admitted = HashMap<(Option<PathBuf>, u32), std::result::Result<Font, String>>;
 static ADMITTED: OnceLock<Mutex<Admitted>> = OnceLock::new();
 static DRAWING_SYMBOLS_ON_PAPER: OnceLock<std::result::Result<Font, String>> = OnceLock::new();
-const DRAWING_SYMBOLS: [char; 3] = ['↧', '⌴', '⌵'];
 
 /// `text` on paper in the font `family` (None or empty: the built-in font), in the drawing's
 /// `language`, its first line's baseline starting at `at` (sheet mm) and turned `angle` radians about
@@ -772,14 +771,15 @@ fn fallback_faces(
     }
     // Keep a font the drawing already uses for a symbol. The embedded face covers the symbols
     // only when neither the chosen font nor a system or web fallback can set them.
-    if DRAWING_SYMBOLS.iter().any(|ch| lacking.contains(ch) && !found.contains_key(ch)) {
+    let symbols = || crate::drawing_symbols::FROM_THE_BUNDLED_FACE.iter().flat_map(|symbol| symbol.chars());
+    if symbols().any(|ch| lacking.contains(&ch) && !found.contains_key(&ch)) {
         let data = drawing_symbols();
         let font = DRAWING_SYMBOLS_ON_PAPER
             .get_or_init(|| admit(&data))
             .as_ref()
             .map_err(|e| SketchError::Invalid(format!("the drawing symbol font can't be set on paper: {e}")))?;
         others.push((data, font.clone()));
-        for ch in DRAWING_SYMBOLS {
+        for ch in symbols() {
             if lacking.contains(&ch) {
                 found.entry(ch).or_insert(others.len());
             }
