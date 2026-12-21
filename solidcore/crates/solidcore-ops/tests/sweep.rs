@@ -5246,6 +5246,37 @@ fn near_full_turn_revolve_builds_valid_solid_with_expected_volume() {
     assert!((closed_vol - full_want).abs() <= 1e-7 * full_want);
 }
 
+/// #23886: the horizontal disc has area pi and normal travel pitch * turns.
+/// Rotation stays in its plane, so the Jacobian is pitch/TAU; the lift, not
+/// the centroid helix length, supplies the volume (pi * 0.5 * 280/360).
+#[test]
+fn issue_23886_square_disc_screw_is_a_valid_solid() {
+    let profile = [Curve::Arc {
+        center: [10.0, 0.0, 0.0],
+        axis: Z,
+        reference: [1.0, 0.0, 0.0],
+        radius: 1.0,
+        start: 0.0,
+        end: TAU,
+    }];
+    for walls in [ScrewWalls::Pieces, ScrewWalls::Joined] {
+        let options = ScrewSweepOptions {
+            law: None,
+            tolerance: 1e-4,
+            walls,
+        };
+        let body = screw_sweep_with(&profile, [0.0; 3], Z, 0.5, 280.0 / 360.0, &options).unwrap();
+        assert!(body.check(CheckLevel::Basic).unwrap().is_valid());
+        assert_eq!(body.check_solid(), Ok(()));
+        let expected = PI * 0.5 * (280.0 / 360.0);
+        let got = body.volume(1e-10).unwrap();
+        assert!(
+            (got - expected).abs() <= expected * 1e-9,
+            "volume {got}, expected {expected}"
+        );
+    }
+}
+
 /// Regression for #30032: revolving a half-disc of radius 15000 mm whose straight side runs along
 /// Z from Z = 0 to Z = 30000 (lowest point at the origin) must build a valid closed solid matching
 /// `4/3 pi r^3`, just as `solid.sphere` does.
