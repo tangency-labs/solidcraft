@@ -26,6 +26,9 @@ pub trait PlaneGeom {
     fn dir_to_world(&self, d: Vec2) -> Vec3;
     /// The sketch point under `p`, projected along the normal.
     fn to_local(&self, p: Vec3) -> Vec2;
+    /// The sketch direction of space direction `d`, projected along the normal: its parts along
+    /// the plane's two axes ([`dir_to_world`](Self::dir_to_world) the other way).
+    fn dir_to_local(&self, d: Vec3) -> Vec2;
     /// Signed distance of `p` above the plane (along the normal).
     fn height(&self, p: Vec3) -> f64;
     /// Whether a planar face point and unit normal agree with this oriented plane.
@@ -84,7 +87,9 @@ impl PlaneGeom for Plane {
         crate::sketch::plane_dir_to_world(self, d)
     }
     fn to_local(&self, p: Vec3) -> Vec2 {
-        let d = p - self.origin;
+        self.dir_to_local(p - self.origin)
+    }
+    fn dir_to_local(&self, d: Vec3) -> Vec2 {
         Vec2::new(d.dot(self.x), d.dot(self.y))
     }
     fn height(&self, p: Vec3) -> f64 {
@@ -867,6 +872,37 @@ mod gap_to_plane_tests {
         assert!(lowest_point_in_box(Vec3::ZERO, Vec3::Z, around(20.0), 1.0, ball(20.0)).is_none());
         let x = point_on_both_in_box(Vec3::ZERO, Vec3::Z, around(3.0), ball(3.0));
         assert!(x.is_some_and(|x| x.z.abs() <= 1e-7), "{x:?}");
+    }
+}
+
+#[cfg(test)]
+mod dir_to_local_tests {
+    use super::*;
+
+    /// A direction's sketch parts don't depend on where the plane is: on a level plane far from the
+    /// origin they are its x and y; on a tilted plane they undo `dir_to_world`, match the
+    /// difference of two points' `to_local`, and drop the part along the normal.
+    #[test]
+    fn a_directions_sketch_parts_are_its_parts_along_the_axes() {
+        let level = Plane::from_normal(Vec3::new(5.0, 6.0, 7.0), Vec3::Z).expect("plane");
+        assert_eq!(
+            level.dir_to_local(Vec3::new(3.0, 4.0, 9.0)),
+            Vec2::new(3.0, 4.0)
+        );
+        let tilted = Plane::new(Vec3::new(-2.0, 1.0, 4.0), Vec3::X, Vec3::new(0.0, 1.0, 1.0))
+            .expect("plane");
+        let near = |a: Vec2, b: Vec2| (a.x - b.x).abs() <= 1e-12 && (a.y - b.y).abs() <= 1e-12;
+        let v = Vec2::new(7.5, -3.25);
+        assert!(near(tilted.dir_to_local(tilted.dir_to_world(v)), v));
+        let (a, b) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(-4.0, 8.0, 0.5));
+        assert!(near(
+            tilted.dir_to_local(b - a),
+            tilted.to_local(b) - tilted.to_local(a)
+        ));
+        assert!(near(
+            tilted.dir_to_local(tilted.normal() * 9.0),
+            Vec2::new(0.0, 0.0)
+        ));
     }
 }
 
