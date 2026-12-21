@@ -1355,7 +1355,13 @@ fn round_crosses_seam(
                 let Some(curve) = edge::curve(b, seam)? else {
                     continue;
                 };
-                if curve.is_line(k, 3, tolerance)?.is_some()
+                if crate::blend::fillet_executive::session::straight_seam(
+                    k,
+                    curve,
+                    &edge::interval(b, seam)?,
+                    tolerance,
+                )?
+                .is_some()
                     && plane_normal(k, b, bend, tolerance)?.is_none()
                     && crate::blend::fillet_solver::p1::test_manifold_tangent_rollover(
                         k,
