@@ -8,7 +8,7 @@
 //! inline job with runtime keys beside it, and the keys and values of the other form. The contract
 //! calls the handler's own functions for these ([`crate::cmd::render_saved_job_refusal`],
 //! [`crate::cmd::render_form_refusal`]), then parses the request with the handler's serde types
-//! ([`crate::cmd::read_render_request`]), passing serde's message on whole. So strict refuses what
+//! ([`crate::cmd::read_render_request`]), passing its words on whole. So strict refuses what
 //! the handler refuses before it looks at the design, with today's message, and only an unknown
 //! key is worded by the check. What the handler checks later (ranges, the saved setup, the host)
 //! stays the handler's.
@@ -92,7 +92,7 @@ fn read(params: &Value) -> Result<(), String> {
     if let Some(message) = crate::cmd::render_form_refusal(params, progressive) {
         return Err(message.into());
     }
-    crate::cmd::read_render_request(params.clone(), progressive).map_err(|e| e.to_string())?;
+    crate::cmd::read_render_request(params.clone(), progressive)?;
     // Parsed: `studio_weights` is three numbers or null, `integrator` is raster or raytrace, and
     // `samples`, `max_depth` and `seed` are whole numbers or null.
     let set = |key: &str| params.get(key).is_some_and(|v| !v.is_null());

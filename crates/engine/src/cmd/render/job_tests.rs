@@ -55,6 +55,52 @@ fn finish(host: &CpuHost) {
     panic!("cooperative job did not finish");
 }
 
+/// A value of the wrong kind for a key of Render Start or Render Preflight was refused in the
+/// parser's words, which name the command but not the key ("invalid type: integer `42`, expected an
+/// array of at most 8 entries"). The refusal now names the key, and nothing is started or saved.
+#[test]
+fn a_wrong_value_for_a_start_key_is_refused_naming_the_key() {
+    let (mut s, host) = session();
+    let doc = s.doc.clone();
+    let before = (s.revision, s.undo.len(), s.redo.len(), s.evaluations);
+    let mut wrong = Vec::new();
+    for command in ["render.preflight", "render.start"] {
+        for (key, value, progressive) in [
+            ("aging", json!(42), false),
+            ("studio_weights", json!("x"), false),
+            ("samples", json!("x"), false),
+            ("max_depth", json!([]), false),
+            ("seed", json!("x"), false),
+            ("seed", json!(-1), false),
+            ("led_samples", json!(true), false),
+            ("setup", json!(42), false),
+            ("replace", json!(42), false),
+            ("transparent_background", json!("x"), false),
+            ("integrator", json!(42), false),
+            ("progressive", json!("x"), false),
+            ("aging", json!(42), true),
+            ("supersampling", json!("x"), true),
+            ("transmission_samples", json!([]), true),
+            ("nested_media", json!(42), true),
+        ] {
+            let mut request = json!({});
+            request[key] = value;
+            if progressive {
+                request["progressive"] = json!(true);
+            }
+            let message = s.execute(command, &request).unwrap_err().to_string();
+            let named = message.starts_with(&format!("invalid parameters for `{command}`: `{key}`"));
+            if !named || message.contains("invalid type") {
+                wrong.push(format!("{command} {request}: {message}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "refusals that do not name the key, or keep the parser's words:\n{}", wrong.join("\n"));
+    assert_eq!(host.admitted_bytes(), 0);
+    assert!(Arc::ptr_eq(&doc, &s.doc));
+    assert_eq!(before, (s.revision, s.undo.len(), s.redo.len(), s.evaluations));
+}
+
 #[test]
 fn saved_raster_jobs_and_legacy_requests_share_output_without_runtime_overrides() {
     let (mut s, host) = session();
