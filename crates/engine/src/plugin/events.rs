@@ -278,7 +278,8 @@ pub fn panel_shown(session: &mut Session, plugin: &str, panel: &str) {
         let mut scratch = session.scratch();
         scratch.plugin_state.listener_design = Some(Some(session.design_token()));
         scratch.plugin_state.on_show_panel = Some(panel.to_owned());
-        let named = messages::named_fixed_budget(&package.manifest.name, package.requested_limits.clone());
+        let name = package.manifest.name.clone();
+        let named = messages::named_fixed_budget(&name, package.requested_limits.clone());
         let reply = run_package(&mut scratch, package, &entry, &json!({"panel":panel}), None, false).map_err(named)?;
         publish_listener(session, &scratch, plugin, &entry, reply.result)?;
         Ok(())
