@@ -1,0 +1,1 @@
+split: a ball patch's extension whose measured length is within one rounding of its points' coordinates of the length it was solved to is met, so an up-to trim extension of a ball patch far from the origin that was cut short at the workable reach now extends the full distance (#32235)
