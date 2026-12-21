@@ -415,7 +415,7 @@ mod tests {
             assert!(v.fields.iter().all(|f| f.param != "split_to_files"), "{path}: split is STEP only");
             assert!(v.fields.iter().all(|f| f.param != "structure"), "{path}: structure is STEP split only");
         }
-        let board = Values::for_path("b.kicad_pcb", &["components", "copper", "silkscreen", "holes", "color"], &none).unwrap();
+        let board = Values::for_path("b.kicad_pcb", &["components", "copper", "silkscreen", "stackup", "holes", "color"], &none).unwrap();
         assert_eq!(board.fields.iter().map(|f| f.param).collect::<Vec<_>>(), ["thickness", "representation"], "`skip` leaves options out");
     }
 

@@ -1434,7 +1434,7 @@ fn linked_bodies_schema(_: &mut SchemaGenerator) -> Schema {
 
 /// The names of the KiCad board options `doc.open` takes (for a `.kicad_pcb` or `.kicad_pro`
 /// file), in the order [`kicad_open_properties`] lists them.
-pub const KICAD_OPEN_OPTIONS: &[&str] = &["thickness", "components", "copper", "silkscreen", "holes", "color", "representation"];
+pub const KICAD_OPEN_OPTIONS: &[&str] = &["thickness", "components", "copper", "silkscreen", "stackup", "holes", "color", "representation"];
 
 /// The KiCad board options of `doc.open` as JSON Schema properties. `OpenParams` publishes these
 /// and the MCP `open` tool lists the same ones, so the two cannot name or describe them apart.
@@ -1447,6 +1447,7 @@ pub fn kicad_open_properties() -> Map<String, Value> {
             "description": "KiCad board only: overlay (default: flat copper just above the board), none (leave the traces out) or mesh (modelled with thickness; true also means mesh, false none). Pads are included whenever copper is enabled",
         },
         "silkscreen": {"type": "boolean", "description": "KiCad board only: the silkscreen shapes and text (default true)"},
+        "stackup": {"type": "string", "enum": ["off", "exact"], "description": "KiCad board only: exact uses complete setup stackup dimensions; off preserves general thickness (default). Invalid stackups warn and fall back. Explicit thickness overrides the body span."},
         "holes": {
             "type": "string",
             "enum": ["none", "mounting", "pads", "all"],
@@ -1481,6 +1482,9 @@ fn kicad_copper_schema(_: &mut SchemaGenerator) -> Schema {
 }
 fn kicad_silkscreen_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("silkscreen")
+}
+fn kicad_stackup_schema(_: &mut SchemaGenerator) -> Schema {
+    kicad_option_schema("stackup")
 }
 fn kicad_holes_schema(_: &mut SchemaGenerator) -> Schema {
     kicad_option_schema("holes")
@@ -1631,6 +1635,10 @@ pub struct OpenParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_holes_schema")]
     pub holes: Option<String>,
+    /// For a KiCad board: off (default) or exact stackup dimensions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "kicad_stackup_schema")]
+    pub stackup: Option<String>,
     /// For a KiCad board only (ignored for other files): the substrate colour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "kicad_color_schema")]

@@ -179,6 +179,8 @@ impl KicadHoles {
 pub struct KicadOptions {
     /// Board thickness override in millimetres (`None`: the board's own).
     pub thickness: Option<f64>,
+    /// Use complete stackup dielectric dimensions instead of general thickness.
+    pub stackup_exact: bool,
     /// Load the referenced 3D models (STEP and VRML).
     pub components: bool,
     /// The front and back copper: left out, an overlay, or modelled with thickness.
@@ -197,6 +199,7 @@ impl Default for KicadOptions {
     fn default() -> Self {
         KicadOptions {
             thickness: None,
+            stackup_exact: false,
             components: true,
             copper: KicadCopper::Overlay,
             silkscreen: true,
@@ -251,6 +254,8 @@ pub struct KicadBoard {
     /// The copper layers whose foil thickness (mm) the board's stackup gives, by layer name
     /// (`F.Cu`, `In1.Cu`, …, `B.Cu`). A copper layer it does not give is 0.035 mm (1 oz).
     pub copper_thicknesses: Vec<(String, f64)>,
+    /// Absolute inner foil bottom and top faces for an exact stackup.
+    pub inner_bottoms: Vec<(u32, (f64, f64))>,
     /// The board's surface finish, as its stackup names it (`copper_finish`, such as `ENIG`).
     pub copper_finish: Option<String>,
     pub color: [f32; 3],
@@ -540,7 +545,7 @@ pub fn parse_kicad_board(bytes: &[u8], file: &str) -> Result<KicadBoard> {
     parse_kicad_board_with(bytes, file, KicadOptions::default())
 }
 
-/// Parse a KiCad PCB board with the importer's options (only the colour affects parsing).
+/// Parse a KiCad PCB board with the importer's options (colour and opt-in stackup dimensions affect parsing).
 pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -> Result<KicadBoard> {
     if bytes.len() > MAX_KICAD_BYTES {
         return Err(IoError::Invalid(format!("KiCad PCB file too large (limit {} MB)", MAX_KICAD_BYTES >> 20)));
@@ -582,6 +587,7 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
         embedded_files: Vec::new(),
         inner_layers: Vec::new(),
         copper_thicknesses: Vec::new(),
+        inner_bottoms: Vec::new(),
         copper_finish: None,
         color,
         warnings: Vec::new(),
@@ -760,6 +766,15 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
     collect_embedded_files(&root, &mut board.embedded_files, &mut board.warnings);
     board.inner_layers = inner_layer_depths(&root, &board);
     (board.copper_thicknesses, board.copper_finish) = stackup_copper(&root);
+    if options.stackup_exact {
+        match exact_stackup(&root, &board) {
+            Ok((span, bottoms)) => {
+                board.thickness = options.thickness.unwrap_or(span);
+                board.inner_bottoms = bottoms;
+            }
+            Err(reason) => board.warnings.push(format!("KiCad exact stackup ignored: {reason}")),
+        }
+    }
     expand_text_variables(&mut board, &root);
     Ok(board)
 }
@@ -830,6 +845,50 @@ fn stackup_depths(root: &Expr<'_>, inner: &std::collections::BTreeSet<u32>) -> O
         depths.push((*n, (centre / span).clamp(0.0, 1.0)));
     }
     Some(depths)
+}
+
+type StackupBands = Vec<(u32, (f64, f64))>;
+
+/// Read bounded stackup dimensions; no partial result changes the legacy placement.
+fn exact_stackup(root: &Expr<'_>, board: &KicadBoard) -> std::result::Result<(f64, StackupBands), &'static str> {
+    let stackup = field(root, "setup").and_then(|e| field(e, "stackup")).ok_or("no setup stackup")?;
+    let rows: Vec<_> = children(stackup).iter().filter(|e| head(e) == Some("layer")).collect();
+    if rows.iter().any(|row| field(row, "addsublayer").is_some() || children(row).iter().any(|e| atom(e) == Some("addsublayer"))) {
+        return Err("sublayers are unsupported");
+    }
+    let name = |row: &Expr<'_>| children(row).get(1).and_then(atom).map(str::to_string);
+    let front = rows.iter().position(|r| name(r).as_deref() == Some("F.Cu")).ok_or("missing F.Cu")?;
+    let back = rows.iter().position(|r| name(r).as_deref() == Some("B.Cu")).ok_or("missing B.Cu")?;
+    let between = rows.get(front + 1..back).ok_or("invalid copper order")?;
+    let mut dimensions = Vec::new();
+    let mut ids = Vec::new();
+    for row in between.iter().rev() {
+        let name = name(row).ok_or("unnamed layer")?;
+        let t = field(row, "thickness").ok_or("layer missing thickness")?;
+        let values = numbers_but(t, 1, "locked").map_err(|_| "unreadable layer thickness")?;
+        let [t] = values.as_slice() else { return Err("unreadable layer thickness"); };
+        let t = *t;
+        let copper = copper_layer(&name);
+        if !t.is_finite() || t < 0.0 || t > BOARD_THICKNESS_MAX_MM || (copper.is_some() && !COPPER_THICKNESS_RANGE.contains(&t)) {
+            return Err("layer thickness out of range");
+        }
+        if let Some(CopperLayer::Inner(n)) = copper {
+            if ids.contains(&Some(n)) { return Err("duplicate inner copper"); }
+            ids.push(Some(n));
+        } else if copper.is_some() || !name.starts_with("dielectric") {
+            return Err("unsupported layer between outer copper");
+        } else {
+            ids.push(None);
+        }
+        dimensions.push(t);
+    }
+    let bands = cad_geom::vec_geom::stacked_bands(&dimensions, BOARD_THICKNESS_MAX_MM).ok_or("stackup sum out of range")?;
+    let span = bands.last().map_or(0.0, |band| band.1);
+    let bottoms: Vec<_> = ids.into_iter().zip(bands).filter_map(|(id, band)| id.map(|id| (id, band))).collect();
+    if span <= 0.0 { return Err("stackup sum is zero"); }
+    if span < BOARD_THICKNESS_MIN_MM { return Err("stackup sum out of range"); }
+    if board.inner_layers.iter().any(|(n, _)| !bottoms.iter().any(|(id, _)| id == n)) { return Err("missing inner copper"); }
+    Ok((span, bottoms))
 }
 
 /// The thinnest and thickest copper foil the import believes (mm): KiCad's stackup offers foils of
@@ -4156,6 +4215,9 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
     let inner_depth: HashMap<u32, f64> = board.inner_layers.iter().copied().collect();
     // Where an inner layer's foil sits: centred at its depth, kept inside the board.
     let inner_heights = |n: u32| -> (f64, f64) {
+        if let Some((_, bottom)) = board.inner_bottoms.iter().find(|(id, _)| *id == n) {
+            return *bottom;
+        }
         let half = foil_thickness(board, CopperLayer::Inner(n)) / 2.0;
         let centre = thickness * (1.0 - inner_depth.get(&n).copied().unwrap_or(0.5));
         let centre = centre.min(thickness - half).max(half);
