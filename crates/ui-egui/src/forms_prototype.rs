@@ -2893,6 +2893,9 @@ mod tests {
         assert!(h.app.forms_prototype.repair_offer.is_none());
         let retained = h.app.session.forms_prototype.as_ref().unwrap().definition();
         assert!(h.app.session.forms_prototype.as_ref().unwrap().repair.is_some());
+        // The retained Form's workers (its preview and context) start as it opens: wait for them
+        // before clicking the card, as a fixed frame count misses on a loaded machine.
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_finish");
         assert!(h.app.session.forms_prototype.as_ref().unwrap().repair.is_some());
         assert_eq!(serde_json::to_value(h.app.session.doc.as_ref()).unwrap(), document);

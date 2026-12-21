@@ -805,7 +805,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             let segments = LINE_TYPES.map(|(key, icon, name)| {
                 let name = app.tr_label(name);
                 let tip = if has_curves { tr!("sketch.make_selection", linetype = name) } else { tr!("sketch.draw_curves", linetype = name) };
-                crate::ui_kit::IconSegment { key, icon, tip }
+                crate::ui_kit::IconSegment { key, icon, tip, enabled: true }
             });
             let mut selected = row_types.iter().position(|on| *on).unwrap_or(usize::MAX);
             if crate::ui_kit::segmented_icons(ui, &mut selected, &segments, &row_types) {
