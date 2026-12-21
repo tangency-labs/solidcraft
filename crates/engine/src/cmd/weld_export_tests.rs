@@ -12,7 +12,16 @@ fn refused(s: &mut Session, p: Value) -> String {
 
 fn weld(s: &mut Session, id: u64, number: u32, settings: WeldSettings) {
     settings.validate().unwrap();
-    s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol: None, symbol_place: None });
+    s.doc_mut().welds.push(WeldRecord {
+        id,
+        number,
+        label: None,
+        settings,
+        symbol: None,
+        symbol_place: None,
+        suppressed: false,
+        symbol_deleted: false,
+    });
 }
 
 /// A fillet on both sides of its joint, five 40 mm elements a side, with every manufacturing field
@@ -274,6 +283,26 @@ fn a_continuous_fillet_has_no_deposited_length() {
     for column in ["spans_count", "spans_length_mm", "spans_pitch_mm", "joint_length_mm", "deposited_length_mm"] {
         assert_eq!(row[column], "", "{column}");
     }
+}
+
+/// pg2 group 5b: a weld with no layout saved lists the passes its beads were laid in by
+/// themselves: a fillet of leg 12 in GMAW, past the single-pass fillet of 10 in PB (AWS
+/// D1.1:2025 Table 5.3), laid 1, 2.
+#[test]
+fn a_weld_laid_in_passes_by_itself_lists_its_passes() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length":60,"width":40,"height":8,"corner":[-30,-20,0],"operation":"new","body_name":"Base"})).unwrap();
+    s.execute("solid.box", &json!({"length":8,"width":40,"height":32,"corner":[-4,-20,8],"operation":"new","body_name":"Web"})).unwrap();
+    let state = s.model.state();
+    let (web, base) = (&state.body("Web").unwrap().body, &state.body("Base").unwrap().body);
+    let side = web.face_hits_by_ray([20.0, 0.0, 20.0], [-1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] - 4.0).abs() < 1e-6).unwrap();
+    let top = base.face_hits_by_ray([20.0, 0.0, 50.0], [0.0, 0.0, -1.0]).unwrap().into_iter().find(|h| (h.point[2] - 8.0).abs() < 1e-6).unwrap();
+    let line = serde_json::json!([{"face":side.point,"body":"Web","index":side.face}, {"face":top.point,"body":"Base","index":top.face}]);
+    let weld = serde_json::json!({"weld_type":"fillet","size":{"z":12},"size_by_leg":true,"face":"flat","process":"135","picks":{"line":line}});
+    s.execute("weld.create", &weld).unwrap();
+    let list: Value = serde_json::from_str(run(&mut s, json!({}))["text"].as_str().unwrap()).unwrap();
+    let weld = &list["welds"][0];
+    assert_eq!((&weld["passes"], &weld["layer_count"], &weld["pass_total"]), (&json!([1, 2]), &json!(2), &json!(3)), "{list}");
 }
 
 /// A weld on the other side only is one side and one row, named `other`, with its own deposit.

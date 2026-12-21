@@ -672,6 +672,7 @@ pub(super) fn tangent_end_rib_at_seam(
             approx_tol,
             Some(standoff),
             &core::cell::Cell::new(false),
+            true,
         )?;
         // A rib on a cone or cylinder claims no bound (`TangentEndRib::bound`).
         // Prove the finished trim on each surface as it is, in its own chart.
@@ -704,6 +705,30 @@ pub(super) fn tangent_end_rib_at_seam(
         }
         return Ok(rib);
     }
+    // "Certify geometry" off: the rib sampled, as upstream builds it (its spans' midpoints
+    // against the exact points there, no enclosure, no bound), as the fast blends decide their
+    // spans by their sampled error. A rib that does not build that way is built as the proofs
+    // build it, below, its standoff included
+    if k.uncertified() {
+        match rib_of(
+            k,
+            fillet,
+            end,
+            order,
+            tangent_end,
+            other_end,
+            stop,
+            reverse,
+            approx_tol,
+            None,
+            &core::cell::Cell::new(false),
+            false,
+        ) {
+            Ok(rib) => return Ok(rib),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => {}
+        }
+    }
     // whether the rib of the surfaces as they are found no certified rib on enclosed faces:
     // not certified, or its stations stopped where a certified rib was sought
     let not_certified = core::cell::Cell::new(false);
@@ -719,6 +744,7 @@ pub(super) fn tangent_end_rib_at_seam(
         approx_tol,
         None,
         &not_certified,
+        true,
     );
     if !(plain.is_err() && not_certified.get()) {
         return plain;
@@ -738,11 +764,13 @@ pub(super) fn tangent_end_rib_at_seam(
         approx_tol,
         Some(standoff),
         &core::cell::Cell::new(false),
+        true,
     )
 }
 
 /// [`tangent_end_rib`]'s rib: of the surfaces as they are, or with `standoff` of the end
-/// surface moved by it ([`Standoff`]). `not_certified` is set where the rib fails on
+/// surface moved by it ([`Standoff`]); certified where `enclose` and both faces are enclosed,
+/// else built as upstream builds it. `not_certified` is set where the rib fails on
 /// enclosed faces without a certified rib ([`tangent_end_rib_with`]).
 #[allow(clippy::too_many_arguments)] // one upstream routine
 fn rib_of(
@@ -757,6 +785,7 @@ fn rib_of(
     approx_tol: f64,
     standoff: Option<Standoff>,
     not_certified: &core::cell::Cell<bool>,
+    enclose: bool,
 ) -> Result<TangentEndRib> {
     tangent_end_rib_with(
         k,
@@ -769,6 +798,7 @@ fn rib_of(
         approx_tol,
         standoff,
         not_certified,
+        enclose,
         &|solve, t, alpha, uv| solve(t, alpha, uv),
     )
 }
@@ -783,7 +813,8 @@ type RibSolveWith<'a> =
     dyn Fn(&RibSolve<'_>, f64, f64, Point2) -> Result<Option<(f64, Point2, Point3)>> + 'a;
 
 /// [`rib_of`], each of its exact rib points (the stations', the midpoints' and the
-/// certificate's) taken through `solve_with`, given the routine's own solve and the point's
+/// certificate's) taken through `solve_with`, its faces enclosed for the certificate only with
+/// `enclose` (otherwise as upstream builds the rib, on its spans' midpoints), given the routine's own solve and the point's
 /// `(t, alpha, end uv)`, and `not_certified` set where, on enclosed faces, no station count
 /// certified a rib: [`BlendFailure::NotCertified`], or a station's or a regular rib's
 /// midpoint's solve that stopped at the last span count ([`BlendFailure::RibStationNotSolved`]),
@@ -802,6 +833,7 @@ fn tangent_end_rib_with(
     approx_tol: f64,
     standoff: Option<Standoff>,
     not_certified: &core::cell::Cell<bool>,
+    enclose: bool,
     solve_with: &RibSolveWith<'_>,
 ) -> Result<TangentEndRib> {
     // both ends on the fillet surface and on the end surface
@@ -927,8 +959,14 @@ fn tangent_end_rib_with(
     // evaluates; where one is not enclosed, the rib is built as upstream builds it, its
     // spans' midpoints against the exact points there, with no bound
     let faces = match (
-        certificate::Face::of(k, fillet)?,
-        certificate::Face::of(k, end)?,
+        enclose
+            .then(|| certificate::Face::of(k, fillet))
+            .transpose()?
+            .flatten(),
+        enclose
+            .then(|| certificate::Face::of(k, end))
+            .transpose()?
+            .flatten(),
     ) {
         (Some(f), Some(e)) => Some((f, e)),
         _ => None,
@@ -1275,19 +1313,46 @@ fn tangent_end_rib_with(
             // a face not enclosed, or the tangent end's span open: upstream's check, the
             // span's midpoint against the exact rib point there
             if upstream_check {
-                let on_3d = c3d.evaluate_point(t)?;
-                let on_fil_uv = c_fil.evaluate_point(t)?;
-                let on_end_uv = c_end.evaluate_point(t)?;
-                let on_fil = fillet.evaluate_point(k, Point2::new(on_fil_uv.x, on_fil_uv.y))?;
-                let on_end = end.evaluate_point(k, Point2::new(on_end_uv.x, on_end_uv.y))?;
-                // the rib's foot on the end surface: the rib's point, or with a standoff
-                // that point moved by it
-                let foot = standoff.map_or(exact, |s| exact + s.shift(t));
-                let off_mid = on_3d.distance(exact) > approx_tol
-                    || on_fil.distance(exact) > approx_tol
-                    || on_end.distance(foot) > approx_tol;
-                if !off_mid {
-                    continue;
+                let off_at = |t: f64, exact: Point3| -> Result<bool> {
+                    let on_3d = c3d.evaluate_point(t)?;
+                    let on_fil_uv = c_fil.evaluate_point(t)?;
+                    let on_end_uv = c_end.evaluate_point(t)?;
+                    let on_fil = fillet.evaluate_point(k, Point2::new(on_fil_uv.x, on_fil_uv.y))?;
+                    let on_end = end.evaluate_point(k, Point2::new(on_end_uv.x, on_end_uv.y))?;
+                    // the rib's foot on the end surface: the rib's point, or with a standoff
+                    // that point moved by it
+                    let foot = standoff.map_or(exact, |s| exact + s.shift(t));
+                    Ok(on_3d.distance(exact) > approx_tol
+                        || on_fil.distance(exact) > approx_tol
+                        || on_end.distance(foot) > approx_tol)
+                };
+                if !off_at(t, exact)? {
+                    // Not upstream: a rib sampled instead of certified ("Certify geometry"
+                    // off, `enclose` false) is compared at its span's quarter points too,
+                    // a quarter point whose solve stops counting as off, so a rib that leaves
+                    // a surface between a station and the midpoint (#17744) is refined
+                    let mut sampled_off = false;
+                    if !enclose {
+                        let mid = |a: Point2, b: Point2| {
+                            Point2::new(0.5 * (a.x + b.x), 0.5 * (a.y + b.y))
+                        };
+                        for (q, a_guess, uv_guess) in [
+                            (0.25, 0.5 * (a0 + alpha), mid(e0, uv)),
+                            (0.75, 0.5 * (alpha + a1), mid(uv, e1)),
+                        ] {
+                            let tq = t0 + q * (t1 - t0);
+                            match solve(tq, a_guess, uv_guess)? {
+                                Some((_, _, at)) if !off_at(tq, at)? => {}
+                                _ => {
+                                    sampled_off = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !sampled_off {
+                        continue;
+                    }
                 }
             }
             off.push((jj, alpha, uv, exact));
@@ -1610,6 +1675,57 @@ mod tests {
         assert!(same <= bound + 1e-12, "{same:e} > {bound:e}");
     }
 
+    /// "Certify geometry" off: the same rib is sampled, not certified (no bound), and its
+    /// quarter-point samples refine it past the bump that its midpoints miss: its curves are
+    /// within the tolerance of both surfaces at 1001 parameters. Sampled at the midpoints
+    /// alone (upstream's check, the certified kernel's on faces it cannot enclose), it is
+    /// returned 4.7e-4 off the end surface.
+    #[test]
+    fn a_fast_rib_off_the_end_surface_between_its_stations_is_refined_by_its_samples() {
+        let k = Kernel {
+            certify_geometry: false,
+            ..Kernel::default()
+        };
+        let tol = 1e-5;
+        let (fillet, end) = bumped_rib_surfaces(1e-3);
+        let rib = tangent_end_rib(
+            &k,
+            &fillet,
+            &end,
+            2,
+            Point3::new(-0.5, 0.0, 0.0),
+            Point3::new(0.5, 1.0, 0.0),
+            None,
+            false,
+            tol,
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(rib.bound, None);
+        let worst = farthest_off(&k, &rib, &fillet, &end);
+        assert!(
+            worst <= tol,
+            "the rib is {worst:e} off a surface (tolerance {tol:e})"
+        );
+        let same = same_parameter_off(&k, &rib, &fillet, &end, &|t| on_bumped_rib(&k, &end, t));
+        assert!(same <= tol, "{same:e} > {tol:e}");
+        // the certified kernel's rib of the same surfaces is the certified one, bounded
+        let certified = tangent_end_rib(
+            &Kernel::default(),
+            &fillet,
+            &end,
+            2,
+            Point3::new(-0.5, 0.0, 0.0),
+            Point3::new(0.5, 1.0, 0.0),
+            None,
+            false,
+            tol,
+            0.0,
+        )
+        .unwrap();
+        assert!(certified.bound.is_some_and(|b| b <= tol));
+    }
+
     /// The bumped surfaces' rib point at `t`: the section is `y = t` (the fillet surface's
     /// u), on the end surface at `(t, 1/2)` (its `y` is `u`, its `z` is `2v − 1`).
     fn on_bumped_rib(k: &Kernel, end: &Surface, t: f64) -> Point3 {
@@ -1785,6 +1901,7 @@ mod tests {
             1e-6,
             None,
             &core::cell::Cell::new(false),
+            true,
             &stopping,
         )
         .unwrap_err();
