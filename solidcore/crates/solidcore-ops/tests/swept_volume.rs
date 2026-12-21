@@ -2077,6 +2077,62 @@ fn a_square_bar_turned_a_whole_turn_sweeps_an_annulus() {
     );
 }
 
+/// swept/plus-cut-wheel: a wheel (radius 40 about the vertical line through (−50, 0), z from −8
+/// to −2) cut by a plus (four arms 30 long and 8 wide, z from −10 to 0) turning about the z axis
+/// while the wheel turns two thirds as fast the other way: seen from the wheel, the plus turns
+/// by `t` about z and is carried by `2t/3` about the wheel's axis, `t` from 0 to 540°. Its
+/// section's region has a hole, the wheel's middle the plus never reaches, whose tips are cusps
+/// where two envelopes meet tangentially. The bench's value is two kernels' agreement.
+#[test]
+fn a_plus_cut_wheel() {
+    let wheel = make_cylinder([-50.0, 0.0, -8.0], 40.0, 6.0).unwrap();
+    let corners: [[f64; 2]; 12] = [
+        [30.0, -4.0],
+        [30.0, 4.0],
+        [4.0, 4.0],
+        [4.0, 30.0],
+        [-4.0, 30.0],
+        [-4.0, 4.0],
+        [-30.0, 4.0],
+        [-30.0, -4.0],
+        [-4.0, -4.0],
+        [-4.0, -30.0],
+        [4.0, -30.0],
+        [4.0, -4.0],
+    ];
+    let section: Vec<[f64; 3]> = corners.iter().map(|q| [q[0], q[1], -10.0]).collect();
+    let plus = extrude(
+        &polygon(&section),
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let moves = Moves {
+        steps: vec![
+            Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                angle: 3.0 * PI,
+            },
+            Motion::Turn {
+                point: [-50.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                angle: TAU,
+            },
+        ],
+    };
+    let swept = swept_volume_moved(&plus, &moves).unwrap();
+    matches(
+        "plus-cut wheel",
+        &cut(wheel, swept),
+        17_485.524_449_9,
+        8_193.421_604_18,
+    );
+}
+
 /// swept/rack-cut-tooth-space: a rack tooth (the trapezoid with corners (18, ±0.842856) and
 /// (24, ±3.026666) in (x, z), from y = −2 to 8) rolled round a blank (radius 22 about the y
 /// axis, y from 0 to 6) on its pitch circle of radius 20, from 60° on one side to 60° on the

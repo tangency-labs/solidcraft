@@ -410,6 +410,8 @@ pub(super) fn loops(
     let samples = LEAST_SAMPLES.max(intervals.saturating_mul(SAMPLES_PER_INTERVAL));
     // the pieces kept, inside on their left
     let mut kept: Vec<[P2; 4]> = Vec::new();
+    // the pieces not kept, for bridging a loop's gap below
+    let mut passed: Vec<[P2; 4]> = Vec::new();
     for (i, c) in segs.iter().enumerate() {
         let mut cs = cuts.get(i)?.clone();
         cs.sort_by(|x, y| x.0.total_cmp(&y.0));
@@ -451,7 +453,7 @@ pub(super) fn loops(
             match verdict {
                 (true, false) => kept.push(piece),
                 (false, true) => kept.push([piece[3], piece[2], piece[1], piece[0]]),
-                _ => {}
+                _ => passed.push(piece),
             }
         }
     }
@@ -484,6 +486,41 @@ pub(super) fn loops(
         .zip(drop)
         .filter_map(|(k, d)| (!d).then_some(k))
         .collect();
+    // a gap in a loop: where a curve meets another tangentially at a cusp of the region (the tip
+    // of a hole between two envelopes), the region's outside is thinner there than the offset
+    // the sides are told apart by, so a piece of its boundary is judged inside on both sides and
+    // not kept. Such a piece is found as one not kept that runs from where a kept piece ends,
+    // with none going on, to where one starts, with none coming in, and is kept that way.
+    let mut kept = kept;
+    let open_end = |kept: &[[P2; 4]], p: P2| !kept.iter().any(|q| near(q[0], p));
+    let open_start = |kept: &[[P2; 4]], p: P2| !kept.iter().any(|q| near(q[3], p));
+    let mut bridged = true;
+    while bridged {
+        bridged = false;
+        let ends: Vec<P2> = kept
+            .iter()
+            .map(|c| c[3])
+            .filter(|&p| open_end(&kept, p))
+            .collect();
+        for e in ends {
+            let found = passed.iter().find_map(|c| {
+                let forward = near(c[0], e) && open_start(&kept, c[3]) && !near(c[3], e);
+                let backward = near(c[3], e) && open_start(&kept, c[0]) && !near(c[0], e);
+                if forward {
+                    Some(*c)
+                } else if backward {
+                    Some([c[3], c[2], c[1], c[0]])
+                } else {
+                    None
+                }
+            });
+            if let Some(c) = found {
+                kept.push(c);
+                bridged = true;
+                break;
+            }
+        }
+    }
     // chained: each piece goes on with one that starts where it ends, the one turning furthest
     // right first (where two loops touch at a point, each keeps to its own); a choice that
     // leads nowhere is taken back and the next tried (where a curve leaves another tangentially
