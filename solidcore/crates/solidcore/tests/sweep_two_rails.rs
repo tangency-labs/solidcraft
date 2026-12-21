@@ -17,8 +17,10 @@ use solidcore::math::Point3;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::primitive::api_curves::create_line_segment;
 use solidcore::query::api_queries::curve_closest_point;
+use solidcore::query::api_queries::surface_closest_point;
 use solidcore::sweep::loft_rails::{sweep_two_rails, RailLoftOptions};
 use solidcore::sweep::stations::RailFit;
+use solidcore::topology::FaceId;
 use solidcore::topology::{Brep, EdgeId};
 use solidcore::{Kernel, SolidError};
 
@@ -255,6 +257,86 @@ fn a_rail_drawn_towards_the_profile_sweeps_as_the_same_rail_drawn_away_from_it()
         // the far section is the forward sweep's: as far from each probe
         for (probe, want) in probes.iter().zip(&from_forwards) {
             let d = off(&k, b, far, *probe);
+            assert!(
+                (d - want).abs() <= 1e-9,
+                "{name}: {d} from {probe:?}, forwards {want}"
+            );
+        }
+    }
+}
+
+/// The rail straight from `a` to `b` and straight on to `c`, drawn from `a`: two cubic spans,
+/// the corner `b` at the middle of its range.
+fn cornered([a, b, c]: [Point3; 3]) -> Curve {
+    let third = |s: Point3, e: Point3, n: f64| s + (e - s) * (n / 3.0);
+    Curve::from(
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 3,
+            control_points: &[
+                a,
+                third(a, b, 1.0),
+                third(a, b, 2.0),
+                b,
+                third(b, c, 1.0),
+                third(b, c, 2.0),
+                c,
+            ],
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[4, 3, 4],
+            knots: &[0.0, 0.5, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .expect("cornered"),
+    )
+}
+
+/// The distance from `q` to the nearest side face's surface of `b`.
+fn off_faces(k: &Kernel, b: &Brep, faces: &[FaceId], q: Point3) -> f64 {
+    faces
+        .iter()
+        .filter_map(|&f| {
+            let s = b.face(f).expect("face").surface.as_ref()?;
+            surface_closest_point(k, s, q)
+                .ok()
+                .map(|c| c.closest.distance)
+        })
+        .fold(f64::INFINITY, f64::min)
+}
+
+#[test]
+fn a_rail_with_a_corner_on_a_station_sweeps_the_same_drawn_either_way() {
+    // #35708: at a corner a rail has two tangents. Each rail runs 10 along y, then rises 0.2
+    // over the next 10; drawn towards the profile it is the same rail, so the same sweep.
+    let mut k = Kernel::default();
+    let profile = bump();
+    let c1 = [p(0.0, 0.0, 0.0), p(0.0, 10.0, 0.0), p(0.0, 20.0, 0.2)];
+    let c2 = [p(10.0, 0.0, 0.0), p(10.0, 10.0, 0.0), p(10.0, 20.0, 0.2)];
+    let towards = |[a, b, c]: [Point3; 3]| cornered([c, b, a]);
+    let tol = 1e-3;
+    let o = opts(tol, RailFit::Scale);
+    let forwards = sweep_two_rails(&mut k, &[&profile], [&cornered(c1), &cornered(c2)], &o)
+        .expect("swept forwards");
+    // points by the section on the corner
+    let probes = [p(5.0, 10.0, 1.5), p(3.0, 9.5, 1.0), p(7.0, 10.5, 1.6)];
+    let from_forwards =
+        probes.map(|q| off_faces(&k, &forwards.skin.brep, &forwards.skin.side_faces, q));
+    for (name, rails) in [
+        ("the first", [towards(c1), cornered(c2)]),
+        ("the second", [cornered(c1), towards(c2)]),
+        ("both", [towards(c1), towards(c2)]),
+    ] {
+        let [ra, rb] = &rails;
+        let made = sweep_two_rails(&mut k, &[&profile], [ra, rb], &o)
+            .unwrap_or_else(|e| panic!("{name} drawn towards the profile: {e:?}"));
+        for b in &made.bounds {
+            assert!(*b <= tol, "{name}: {b}");
+        }
+        assert_eq!(made.wires, forwards.wires, "{name}");
+        for (probe, want) in probes.iter().zip(&from_forwards) {
+            let d = off_faces(&k, &made.skin.brep, &made.skin.side_faces, *probe);
             assert!(
                 (d - want).abs() <= 1e-9,
                 "{name}: {d} from {probe:?}, forwards {want}"

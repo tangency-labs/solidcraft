@@ -2131,7 +2131,9 @@ fn rail_at(k: &Kernel, rail: Rail, f: f64) -> Result<(f64, Point3, Vec3)> {
     // the curve's own fraction, and its far end evaluated from inside its range
     let g = if rail.backwards { 1.0 - f } else { f };
     let t = iv.min() + (iv.max() - iv.min()) * g;
-    let d = c.evaluate(k, t, 1, g >= 1.0, true)?;
+    // at a corner inside the range, the tangent of the side the sweep travels into
+    let from_left = if rail.backwards { g > 0.0 } else { g >= 1.0 };
+    let d = c.evaluate(k, t, 1, from_left, true)?;
     let (Some(&q), Some(&dq)) = (d.first(), d.get(1)) else {
         return Err(invalid("a rail's derivative"));
     };

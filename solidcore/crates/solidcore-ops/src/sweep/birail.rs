@@ -13,11 +13,11 @@ use crate::body::{finish_closed, Body, Expect};
 use crate::session::run;
 use crate::{Error, Result};
 
-/// The sheet `profile` (curves end to end, open) sweeps along `rails`, its start on the start
-/// of one rail and its end on the start of the other: at each station of the rails' common
-/// parameter its ends lie on the rails, the chord between them sizing it (`fit`: evenly, or
-/// only across), each rail certified within `tolerance` (mm, finite and positive) of the
-/// sheet's guided edge. Returns the sheet and the largest bound proved over both rails.
+/// The sheet `profile` (curves end to end, open) sweeps along `rails`, its ends on the rails'
+/// ends: at each station of the rails' common parameter its ends lie on the rails, the chord
+/// between them sizing it (`fit`: evenly, or only across), each rail certified within
+/// `tolerance` (mm, finite and positive) of the sheet's guided edge. Returns the sheet and the
+/// largest bound proved over both rails.
 ///
 /// # Errors
 /// [`Error::Argument`] for a curve list refused; [`Error::RailPastTolerance`] where the
