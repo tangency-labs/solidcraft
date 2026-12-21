@@ -2248,6 +2248,16 @@ fn row_jet_over_piece(n: &Net, p: Vec3, reach: f64) -> Result<Option<Jet>> {
     let Some(at_foot) = n.jet_on_side(side, fixed, Ivl::from(s))? else {
         return Ok(None);
     };
+    // The row must stand where the foot does: a foot near a side in parameter only (a span
+    // compressed to a sliver of the range) can lie far from that side in space, whose normals
+    // are then not the edge's (#35649 review). Pinned by
+    // `a_foot_near_a_side_in_parameter_only_is_on_no_boundary_row`.
+    let Some((on_net, _, _)) = n.at(u, v)? else {
+        return Ok(None);
+    };
+    if !(length_bound(sub(at_foot.p, point(p))) <= (on_net - p).length() + n.tolerance) {
+        return Ok(None);
+    }
     let m0 = speed(&at_foot);
     if !(m0.is_finite() && m0 > 0.0) {
         return Ok(None);
@@ -3660,6 +3670,43 @@ mod tests {
         }
         assert!(!nets_tangent_along_shared_row(&Kernel::default(), &a, &bent, sine).unwrap());
         assert!(nets_tangent_along_shared_row(&Kernel::default(), &a, &flat, sine).unwrap());
+    }
+
+    /// (#35649 review) A foot near a side in parameter only is on no boundary row. The net's first
+    /// u span is compressed to `1e-10` of its range and carries half its width: rows at x = 0
+    /// (flat), x = 0.5 and x = 1 rise to z = 0.5 and 1 at y = 0. A point at x = 0.25 has its foot
+    /// at u = 5e-11, within `1e-9` of the range of the side u = 0, but a quarter of a unit from
+    /// that row in space, where the normal differs: it gets no row. A point on the row x = 0
+    /// still gets it. On the old test, by parameter alone, the first point took the row x = 0.
+    #[test]
+    fn a_foot_near_a_side_in_parameter_only_is_on_no_boundary_row() {
+        let k = Kernel::default();
+        let wall = |x: f64, rise: f64| {
+            vec![
+                CPoint::new(x, -5.0, 0.0, NOW),
+                CPoint::new(x, 0.0, rise, NOW),
+                CPoint::new(x, 5.0, 0.0, NOW),
+            ]
+        };
+        let patch = Patch::new(
+            vec![wall(0.0, 0.0), wall(0.5, 1.0), wall(1.0, 2.0)],
+            1,
+            2,
+            vec![0.0, 0.0, 1e-10, 1.0, 1.0],
+            vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let n = net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&patch)));
+        let inside = Vec3::new(0.25, 0.0, 0.25);
+        let [u, _] = n.foot(inside, None).unwrap().expect("the point has a foot");
+        assert!(
+            u > 0.0 && u <= 1e-9,
+            "the foot is near u = 0 in parameter: {u:e}"
+        );
+        assert!(row_jet_over_piece(&n, inside, 0.1).unwrap().is_none());
+        assert!(row_jet_over_piece(&n, Vec3::new(0.0, 0.0, 0.0), 0.1)
+            .unwrap()
+            .is_some());
     }
 
     /// The plane x = `x` as a bilinear net over y in [−5, 5], z in [−5, 5].

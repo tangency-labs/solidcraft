@@ -10329,13 +10329,16 @@ impl OffsetGeometryCreation {
         // as "no curve" would go on to extend and trim the half-replaced edges: a failure of
         // either replacement is a defect, which every caller passes on ([`mating_result`]); a
         // stop is passed on as it is. No cause is chained: the deepest classed error decides an
-        // error's class, so a refusal cause would make the defect read as a refusal. An
-        // unported call is passed on as it is too: it names the missing port, not the mate.
+        // error's class, so a refusal cause would make the defect read as a refusal. The
+        // replacement's own error, with its status, is kept beside the defect for a reader
+        // ([`SolidError::with_retry`]: shown after its message, read by no decision, #35649
+        // review). An unported call is passed on as it is too: it names the missing port, not
+        // the mate.
         let whole = |why: &'static str| {
             move |e: SolidError| match e {
                 SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. } => e,
                 e if e.is_defect() || e.is_unported_or_cancelled() => e,
-                _ => defect(OP_MATE, why, SM_ERR),
+                e => defect(OP_MATE, why, SM_ERR).with_retry("the replacement failed with", e),
             }
         };
         Self::replace_edge_curves_in(

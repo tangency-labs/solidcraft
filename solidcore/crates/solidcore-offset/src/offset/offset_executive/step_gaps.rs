@@ -1525,9 +1525,20 @@ impl OffsetExecutive {
         // review): where another vertex or edge lies inside it, the gap is bridged as before.
         // It is twice the gap, so the gap lies within half the vertex's tolerance, as every
         // body's vertex/edge gaps must (docs/validity-and-tolerances.md, #34749 review).
+        // The gap must also lie within the construction's own error at the vertex: the
+        // tolerances of the two edges that end there, each its curve's certified distance from
+        // the intersection it fits. A wider gap is not the rounding of the two intersections,
+        // and a clear ball does not prove it is, so it is bridged as before (#35649 review).
         let gap_length = vertex_point.distance(gap_end);
         let grown = max2(2.0 * gap_length, b.tolerance());
-        if gap_length <= tolerance_gap(b) && ball_is_clear(kernel, b, v, grown)? {
+        let certified = match eu::edge(b, other)? {
+            Some(oe) => b.edge(e)?.tolerance + b.edge(oe)?.tolerance,
+            None => 0.0,
+        };
+        if gap_length <= tolerance_gap(b)
+            && gap_length <= certified
+            && ball_is_clear(kernel, b, v, grown)?
+        {
             crate::topology::vertex::set_tolerance(b, v, grown, true, false)?;
             return Ok(None);
         }
