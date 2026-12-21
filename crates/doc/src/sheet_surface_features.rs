@@ -216,10 +216,12 @@ impl crate::walk::Walk for SheetEdgeName {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CornerJoinKind {
-    /// The panel edges meet with a gap between them.
-    #[default]
+    /// One panel ends square against the other, with a gap between them.
     Butt,
-    /// Both panels are cut at half the corner angle and meet along the diagonal.
+    /// Both panels are cut at half the corner angle and meet along the diagonal. A corner
+    /// with no kind given is cut this way, as every corner join was before Butt and Miter
+    /// were separate kinds.
+    #[default]
     Miter,
     /// One panel covers part of the other panel's thickness.
     PartialOverlap,
@@ -235,7 +237,7 @@ pub struct CornerJoinParams {
     pub covering: SheetEdgeName,
     /// The source edge of the other bend.
     pub covered: SheetEdgeName,
-    /// How the corner meets; omitted or null values keep Butt.
+    /// How the corner meets; omitted or null values are Miter.
     #[serde(default, deserialize_with = "corner_kind_or_default")]
     pub kind: CornerJoinKind,
     /// The partial overlap length. Full overlap follows the sheet's thickness.
@@ -5758,10 +5760,10 @@ mod tests {
     }
 
     #[test]
-    fn corner_join_null_type_keeps_butt_and_invalid_types_are_refused() {
+    fn corner_join_null_type_is_miter_and_invalid_types_are_refused() {
         let mut saved = serde_json::to_value(source_params()).unwrap();
         for (value, expected) in [
-            (serde_json::Value::Null, CornerJoinKind::Butt),
+            (serde_json::Value::Null, CornerJoinKind::Miter),
             (serde_json::json!("butt"), CornerJoinKind::Butt),
             (serde_json::json!("miter"), CornerJoinKind::Miter),
             (serde_json::json!("partial_overlap"), CornerJoinKind::PartialOverlap),
@@ -5779,7 +5781,7 @@ mod tests {
     #[test]
     fn corner_join_saved_parameters_keep_source_edges_not_joint_indices() {
         let params = source_params();
-        assert_eq!(params.kind, CornerJoinKind::Butt);
+        assert_eq!(params.kind, CornerJoinKind::Miter);
         let saved = serde_json::to_value(&params).unwrap();
         assert_eq!(saved["covering"], params.covering.to_string());
         assert_eq!(saved["covered"], params.covered.to_string());
