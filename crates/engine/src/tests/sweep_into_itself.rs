@@ -65,7 +65,7 @@ fn a_sweep_into_itself_saved_by_0_67_1_is_kept_and_its_refusal_said_when_opened(
 }
 
 /// A hand-written 0.69.0 document with the reported picked-edge cut. That release refused
-/// the touching sweep (status 1001), leaving the filleted base. Reconstruct that saved failure
+/// the touching sweep ("a profile curve runs along the path"), leaving the filleted base. Reconstruct that saved failure
 /// from the pre-sweep state, rather than borrowing a reporter's file or inventing an old solid.
 /// The cache is synthetic; its body is exactly the unchanged base that the failed feature left.
 #[test]
@@ -83,7 +83,7 @@ fn a_sweep_touching_a_round_saved_by_0_69_0_says_it_came_out_differently() {
     let sweep = &mut saved.records["features"][3];
     sweep["state"] = before;
     sweep["errored"] = json!(true);
-    sweep["error"] = json!("SMLib failed (status 1001)");
+    sweep["error"] = json!("SMLib sweep: SMLib rejected the input: a profile curve runs along the path: the wall it sweeps has no width");
     sweep.as_object_mut().unwrap().remove("results");
     let bytes = solidcraft_io::write_design_container_with_cache(&fresh.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
