@@ -186,7 +186,7 @@ fn solve_pair<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
             return free == 0;
         }
         let mut dof = BTreeMap::from([(a, 0), (b, first.kind.dofs().len())]);
-        loop_dof(&tree, &closing, &asm, vals, &mut dof);
+        loop_dof(&tree, &closing, &asm, vals, &mut dof, None);
         dof.get(&b) == Some(&0)
     };
     // Joints with no values (rigid ones) have nothing to move or count: the first places B and
@@ -199,7 +199,7 @@ fn solve_pair<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     if let Some(relative) = met(&vals) {
         return locked(&vals).then_some(Pair { relative, moved: Values::new() });
     }
-    let (moved, stuck, _) = close_loops(&tree, &closing, &asm, &Held::new(), &mut vals);
+    let (moved, stuck, _) = close_loops(&tree, &closing, &asm, &Held::new(), &mut vals, None);
     if !stuck.is_empty() {
         return None;
     }

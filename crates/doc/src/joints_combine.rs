@@ -68,7 +68,7 @@ pub fn place_tool(target: &Mat, tool: &Mat, size: f64, rules: &[PlacementJoint])
     let closing: Vec<u64> = rules.iter().skip(1).map(|r| r.joint.id).collect();
     let asm = Assembly { joints: rules.iter().map(|r| r.joint.clone()).collect(), ..Assembly::default() };
     if !closing.is_empty() {
-        close_loops(&tree, &closing, &asm, &Held::new(), &mut vals);
+        close_loops(&tree, &closing, &asm, &Held::new(), &mut vals, None);
     }
     let placed = tree.place(&vals);
     let world = *placed.get(&TOOL).ok_or_else(|| DocError::Invalid(format!("{} can't place the tool", first.joint.name)))?;
@@ -88,7 +88,7 @@ pub fn place_tool(target: &Mat, tool: &Mat, size: f64, rules: &[PlacementJoint])
     }
     let mut dof = BTreeMap::from([(TARGET, 0), (TOOL, first.joint.kind.dofs().len())]);
     if !closing.is_empty() {
-        loop_dof(&tree, &closing, &asm, &vals, &mut dof);
+        loop_dof(&tree, &closing, &asm, &vals, &mut dof, None);
     }
     Ok(ToolPlacement { world, dof: dof.get(&TOOL).copied().unwrap_or(0) })
 }

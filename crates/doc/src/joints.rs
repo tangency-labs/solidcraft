@@ -3215,13 +3215,21 @@ fn held_moves(asm: &Assembly, held: &Held, touches: &BTreeSet<(u64, usize)>, val
 /// moves; a group that can't close without moving is left to the conflict check).
 /// The third value is whether a group got stuck because the solve ran out of work
 /// (`LoopWork`), not because its loops came apart.
-fn close_loops(tree: &Tree, closing: &[u64], asm: &Assembly, held: &Held, vals: &mut Values) -> (Values, BTreeSet<u64>, bool) {
+/// `kept`: the loops' groups where the layout worked them out already ([`groups_of`]).
+fn close_loops(
+    tree: &Tree,
+    closing: &[u64],
+    asm: &Assembly,
+    held: &Held,
+    vals: &mut Values,
+    kept: Option<&[Group]>,
+) -> (Values, BTreeSet<u64>, bool) {
     let (mut changed, mut stuck) = (BTreeMap::new(), BTreeSet::new());
     if closing.len() > MAX_CLOSING {
         return (Values::new(), stuck, false);
     }
     let linked = set_values(asm);
-    let groups = loop_groups(tree, closing, asm, &linked);
+    let groups = groups_of(kept, tree, closing, asm, &linked);
     let work = LoopWork::new();
     let mut ran_out = false;
     for (group, around, touches) in groups.iter().filter(|(c, _, _)| c.len() <= MAX_LOOPS) {
@@ -3261,6 +3269,21 @@ type Group = (Vec<u64>, BTreeSet<u64>, BTreeSet<(u64, usize)>);
 /// together.
 fn loop_groups(tree: &Tree, closing: &[u64], asm: &Assembly, linked: &BTreeSet<(u64, usize)>) -> Vec<Group> {
     group_loops(closing.iter().filter_map(|id| one_loop(tree, *id, asm, linked).map(|(around, touches)| (*id, around, touches))).collect())
+}
+
+/// The loops' groups ([`loop_groups`]): `kept`, where the layout the tree and its closing joints
+/// come from worked them out on the same assembly ([`Built::groups`]), else worked out here.
+fn groups_of<'g>(
+    kept: Option<&'g [Group]>,
+    tree: &Tree,
+    closing: &[u64],
+    asm: &Assembly,
+    linked: &BTreeSet<(u64, usize)>,
+) -> std::borrow::Cow<'g, [Group]> {
+    match kept {
+        Some(groups) => std::borrow::Cow::Borrowed(groups),
+        None => std::borrow::Cow::Owned(loop_groups(tree, closing, asm, linked)),
+    }
 }
 
 /// Group loops (closing joint, joints around, values touched) taken in order: each one joins every
@@ -3554,13 +3577,14 @@ fn nearby_pose(tree: &Tree, groups: &[Group], asm: &Assembly, linked: &BTreeSet<
 /// actuator in line with the path of its tip pin) a part's motion vanishes to first order, so the
 /// pose alone counts 0. The tree's count stands where a loop group is over the solver's caps or
 /// the work runs out.
-fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &mut BTreeMap<u64, usize>) -> BTreeSet<u64> {
+/// `kept`: the loops' groups where the layout worked them out already ([`groups_of`]).
+fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &mut BTreeMap<u64, usize>, kept: Option<&[Group]>) -> BTreeSet<u64> {
     let mut recomputed = BTreeSet::new();
     if closing.len() > MAX_CLOSING {
         return recomputed;
     }
     let linked = set_values(asm);
-    let all_groups = loop_groups(tree, closing, asm, &linked);
+    let all_groups = groups_of(kept, tree, closing, asm, &linked);
     // The joints loops depend on: those around them, those whose values they read, and those a
     // motion link carries any of these values into. Built from all groups (including oversized
     // ones) so occurrences in large merged groups still enter the local fallback below.
@@ -3572,7 +3596,7 @@ fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &m
         }
         relevant.extend(more);
     }
-    let groups: Vec<Group> = all_groups.into_iter().filter(|(c, _, _)| c.len() <= MAX_LOOPS).collect();
+    let groups: Vec<Group> = all_groups.iter().filter(|(c, _, _)| c.len() <= MAX_LOOPS).cloned().collect();
     // The occurrences a loop may hold or move: placed by such a joint, or below one that is
     // (worked out down the tree, parents first). The others keep the tree's count.
     let mut candidates: BTreeSet<u64> = BTreeSet::new();
@@ -3968,14 +3992,21 @@ fn free_motion(
 /// How many ways each pair of occurrences can still move against each other, with every loop kept
 /// closed: 0 when the joints have locked them together, however they move as one against the
 /// fixed parts. A pair with an unplaced side or over the solver's caps is left out.
-fn pair_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, pairs: &BTreeSet<(u64, u64)>) -> BTreeMap<(u64, u64), usize> {
+/// `kept`: the loops' groups where the layout worked them out already ([`groups_of`]).
+fn pair_dof(
+    tree: &Tree,
+    closing: &[u64],
+    asm: &Assembly,
+    vals: &Values,
+    pairs: &BTreeSet<(u64, u64)>,
+    kept: Option<&[Group]>,
+) -> BTreeMap<(u64, u64), usize> {
     let mut out = BTreeMap::new();
     if closing.len() > MAX_CLOSING {
         return out;
     }
     let linked = set_values(asm);
-    let mut groups = loop_groups(tree, closing, asm, &linked);
-    groups.retain(|(c, _, _)| c.len() <= MAX_LOOPS);
+    let groups: Vec<Group> = groups_of(kept, tree, closing, asm, &linked).iter().filter(|(c, _, _)| c.len() <= MAX_LOOPS).cloned().collect();
     let near = (!groups.is_empty()).then(|| nearby_pose(tree, &groups, asm, &linked, vals)).filter(|n| n != vals);
     let mut spent = 0usize;
     for (a, b) in pairs.iter().copied().take(MAX_DOF_OCCURRENCES) {
@@ -4649,9 +4680,15 @@ fn solve_as_given_on(
         Some(layout) if collapsed.is_none() => layout.built(doc, st, &held_contents, &vals, &mut sol),
         _ => build(doc, asm, st, &held_contents, &vals, &mut sol, start),
     };
-    let Built { mut tree, placed, closing, dof, afloat, driven_placed, jointed_copies, .. } = built;
-    let laid =
-        Laid { held_contents: &held_contents, closing: &closing, afloat: &afloat, driven_placed: &driven_placed, jointed_copies: &jointed_copies };
+    let Built { mut tree, placed, closing, dof, afloat, driven_placed, jointed_copies, groups, .. } = built;
+    let laid = Laid {
+        held_contents: &held_contents,
+        closing: &closing,
+        afloat: &afloat,
+        driven_placed: &driven_placed,
+        jointed_copies: &jointed_copies,
+        groups: groups.as_deref().map(Vec::as_slice),
+    };
     let mut sol = solve_built(doc, asm, &laid, held, analysis, &mut tree, placed, dof, &mut vals, sol);
     if let Some(collapsed) = &collapsed {
         collapsed.fold(&mut sol, analysis);
@@ -4669,6 +4706,8 @@ struct Laid<'l> {
     driven_placed: &'l [(u64, u64)],
     /// The component-pattern copies an explicit joint places.
     jointed_copies: &'l BTreeSet<u64>,
+    /// The loops' groups, where the layout worked them out ([`Built::groups`]).
+    groups: Option<&'l [Group]>,
 }
 
 /// The solve once the joint graph is laid out ([`build`]): the loops closed from `vals`, the
@@ -4687,11 +4726,11 @@ fn solve_built(
     vals: &mut Values,
     mut sol: Solution,
 ) -> Solution {
-    let Laid { held_contents, closing, afloat, driven_placed, jointed_copies } = *laid;
+    let Laid { held_contents, closing, afloat, driven_placed, jointed_copies, groups } = *laid;
     let mut jointed_copies = jointed_copies.clone();
     let mut stuck = BTreeSet::new();
     if !closing.is_empty() {
-        (sol.values, stuck, sol.loop_work_ran_out) = close_loops(tree, closing, asm, held, vals);
+        (sol.values, stuck, sol.loop_work_ran_out) = close_loops(tree, closing, asm, held, vals, groups);
         if !sol.values.is_empty() {
             placed = tree.place(vals);
             if !driven_placed.is_empty() {
@@ -4763,11 +4802,11 @@ fn solve_built(
     if analysis == Analysis::PairFreedom {
         let moving = asm.joints.iter().filter(|j| j.kind != JointKind::Rigid && !j.suppressed);
         let pairs = moving.map(|j| (j.a.occurrence.min(j.b.occurrence), j.a.occurrence.max(j.b.occurrence))).filter(|(a, b)| a != b).collect();
-        sol.pair_dof = pair_dof(tree, closing, asm, vals, &pairs);
+        sol.pair_dof = pair_dof(tree, closing, asm, vals, &pairs, groups);
     }
     if analysis != Analysis::Placement {
         if !closing.is_empty() {
-            let recomputed = loop_dof(tree, closing, asm, vals, &mut dof);
+            let recomputed = loop_dof(tree, closing, asm, vals, &mut dof, groups);
             if !driven_placed.is_empty() {
                 // Reconcile pattern copies and associative mirror images and propagate deltas to
                 // unrecomputed descendants to a fixed point so chained copies/mirrors inherit their
@@ -4858,6 +4897,8 @@ pub struct Prepared<'a> {
     found: Solution,
     /// How many occurrences the layout placed.
     places: usize,
+    /// The loops' groups, where the layout worked them out ([`Built::groups`]).
+    groups: Option<Arc<Vec<Group>>>,
 }
 
 impl<'a> Prepared<'a> {
@@ -4893,8 +4934,18 @@ impl<'a> Prepared<'a> {
             Some(layout) => layout.built(doc, st, held_contents, &vals, &mut found),
             None => build(doc, asm, st, held_contents, &vals, &mut found, Start::default()),
         };
-        let Built { tree, placed, closing, afloat, driven_placed, jointed_copies, .. } = built;
-        driven_placed.is_empty().then_some(Prepared { doc, held_contents, places: placed.len(), tree, closing, afloat, jointed_copies, found })
+        let Built { tree, placed, closing, afloat, driven_placed, jointed_copies, groups, .. } = built;
+        driven_placed.is_empty().then_some(Prepared {
+            doc,
+            held_contents,
+            places: placed.len(),
+            tree,
+            closing,
+            afloat,
+            jointed_copies,
+            found,
+            groups,
+        })
     }
 
     /// The placement solve of the design with `stored` as the values those joints store (any
@@ -4914,12 +4965,14 @@ impl<'a> Prepared<'a> {
             return None;
         }
         let sol = Solution { errors: self.found.errors.clone(), fixed: self.found.fixed.clone(), ..Solution::default() };
+        let groups = self.groups.as_deref().map(Vec::as_slice);
         let laid = Laid {
             held_contents: self.held_contents,
             closing: &self.closing,
             afloat: &self.afloat,
             driven_placed: &[],
             jointed_copies: &self.jointed_copies,
+            groups,
         };
         Some(solve_built(doc, asm, &laid, held, Analysis::Placement, &mut self.tree, placed, BTreeMap::new(), &mut vals, sol))
     }
@@ -5044,6 +5097,7 @@ impl<'s> SharedLayout<'s> {
                 sol.fixed.clone_from(&kept.fixed_ids);
                 self.served += 1;
                 let (closing, dof, afloat) = (kept.closing.clone(), kept.dof.clone(), kept.afloat.clone());
+                let groups = kept.groups.clone();
                 return Built {
                     tree,
                     placed,
@@ -5054,13 +5108,20 @@ impl<'s> SharedLayout<'s> {
                     jointed_copies: BTreeSet::new(),
                     stepped: true,
                     patterns: false,
+                    groups,
                 };
             }
         }
         let before = sol.errors.len();
-        let built = build(doc, asm, st, held_contents, vals, sol, Start::default());
+        let mut built = build(doc, asm, st, held_contents, vals, sol, Start::default());
         self.laid += 1;
         if shared && built.stepped && !built.patterns {
+            // The loops' groups, worked out once for the layout: they read only the tree, the
+            // joints that close loops and, of the assembly, its joints and motion links but for
+            // the joints' values (as `serves` compares them), as every solve on it would.
+            if !built.closing.is_empty() && built.closing.len() <= MAX_CLOSING {
+                built.groups = Some(Arc::new(loop_groups(&built.tree, &built.closing, asm, &set_values(asm))));
+            }
             let errors = sol.errors.get(before..).unwrap_or_default();
             self.kept = Some(Box::new(KeptLayout::of(doc, held_contents, &built, errors, &sol.fixed)));
         }
@@ -5097,6 +5158,7 @@ struct KeptLayout {
     errors: Vec<(u64, String, String)>,
     fixed_ids: Vec<u64>,
     places: usize,
+    groups: Option<Arc<Vec<Group>>>,
 }
 
 impl KeptLayout {
@@ -5123,6 +5185,7 @@ impl KeptLayout {
             errors: errors.to_vec(),
             fixed_ids: fixed_ids.to_vec(),
             places: built.placed.len(),
+            groups: built.groups.clone(),
         }
     }
 
@@ -5233,6 +5296,10 @@ struct Built<'a> {
     jointed_copies: BTreeSet<u64>,
     stepped: bool,
     patterns: bool,
+    /// The loops' groups ([`loop_groups`]) of this tree and these closing joints on the design's
+    /// own assembly, worked out once for a layout kept to serve again ([`SharedLayout`]); `None`
+    /// where each solve works them out.
+    groups: Option<Arc<Vec<Group>>>,
 }
 
 /// Reusable index of `Document::occurrences` by occurrence id and first occurrence per component,
@@ -5716,7 +5783,7 @@ fn build<'a>(
         }
     }
     let jointed_copies: BTreeSet<u64> = doc.pattern_occurrence_seeds().keys().copied().filter(|copy| tree.parent.contains_key(copy)).collect();
-    Built { tree, placed, closing, dof, afloat, driven_placed, jointed_copies, stepped, patterns: !driven_seeds.is_empty() }
+    Built { tree, placed, closing, dof, afloat, driven_placed, jointed_copies, stepped, patterns: !driven_seeds.is_empty(), groups: None }
 }
 
 /// Where a solution is written: the design itself, or a copy of a design that is shared, made
@@ -6771,7 +6838,7 @@ mod tests {
         closure_gaps(&mut PlacementWorkspace::new(&tree), &[6], &vals, 37.0, &mut gaps).unwrap();
         assert!(largest(&gaps) > 1.0, "the loop starts open: {gaps:?}");
         SLOPED_JACOBIANS.with(|n| n.set(0));
-        let (moved, stuck, _) = close_loops(&tree, &[6], &asm, &Held::new(), &mut vals);
+        let (moved, stuck, _) = close_loops(&tree, &[6], &asm, &Held::new(), &mut vals, None);
         assert!(stuck.is_empty() && !moved.is_empty(), "the loop moves: {moved:?}");
         assert!(SLOPED_JACOBIANS.with(|n| n.get()) > 0, "its Jacobian came from the joints' motion");
         gaps.clear();
@@ -7944,5 +8011,36 @@ mod tests {
         assert_eq!(layout.counts(), (1, 0), "another model state");
         // A layout made without the state shared is not carried.
         assert!(SharedLayout::new(&st).carry().is_none(), "nothing kept, nothing carried");
+    }
+
+    /// The loops' groups a kept layout carries are those each solve on it would work out again, at
+    /// the step that lays a linkage out and at each step served from it, with a motion link on
+    /// the loop; a layout laid out for one solve only works them out at each solve.
+    #[test]
+    fn the_loop_groups_kept_with_a_layout_are_those_a_solve_works_out() {
+        let st = std::sync::Arc::new(ModelState::default());
+        let mut doc = linkage(4);
+        let (a, b) = (doc.assembly.joints[0].id, doc.assembly.joints[1].id);
+        doc.assembly.links.extend(chain(4, 0.5).links.into_iter().next().map(|l| MotionLink { a, b, ..l }));
+        let mut carried = None;
+        for (k, crank) in [0.6, 0.8, 1.1].into_iter().enumerate() {
+            doc.assembly.joints[0].values = vec![crank];
+            let mut layout = SharedLayout::carried(&st, carried.take());
+            {
+                let (held_contents, vals) = (doc.rigid_group_joints(), joint_values(&doc.assembly));
+                let built = layout.built(&doc, &st, &held_contents, &vals, &mut Solution::default());
+                let asm = &doc.assembly;
+                let again = loop_groups(&built.tree, &built.closing, asm, &set_values(asm));
+                assert!(!again.is_empty(), "the linkage closes a loop");
+                assert_eq!(built.groups.as_deref(), Some(&again), "crank {crank}");
+                assert_eq!(layout.counts(), (usize::from(k == 0), usize::from(k > 0)), "crank {crank}");
+                let fresh = build(&doc, asm, &st, &held_contents, &vals, &mut Solution::default(), Start::default());
+                assert!(fresh.groups.is_none(), "crank {crank}: worked out at each solve");
+            }
+            let moved = solve_holding_on(&doc, &st, &Held::new(), Analysis::Placement, &mut layout);
+            same_solve(&moved, &solve_holding_with_analysis(&doc, &st, &Held::new(), Analysis::Placement), &format!("crank {crank}"));
+            doc.apply_joint_solution(&moved);
+            carried = layout.carry();
+        }
     }
 }
