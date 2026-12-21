@@ -94,6 +94,170 @@ fn a_point_pick_is_stored_by_curves() {
     assert!((volumes(&s)[0] - 4000.0).abs() < 1.0, "{:?}", volumes(&s));
 }
 
+fn plate_with_crossing_splines(rotated: bool, square: bool, control_x: f64) -> Session {
+    let dy = if rotated { 1000. } else { 0. };
+    let point = |x: f64, y: f64| if rotated { [(x - 0.75 * y) / 1.25, (y + 0.75 * x) / 1.25 + dy] } else { [x, y] };
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [-50, dy - 50., -10]}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    if square {
+        let (lo, hi) = (dy - 40., dy + 40.);
+        run(&mut s, "sketch.line", json!({"points": [[-40, lo], [40, lo], [40, hi], [-40, hi]], "closed": true}));
+    }
+    for x in [control_x, 7.] {
+        let points = [point(0., 0.), point(x, 5.), point(14., 0.), point(20., 0.)];
+        run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+    }
+    run(&mut s, "sketch.line", json!({"points": [point(20., 0.), point(10., 30.), point(0., 0.)], "ids": ["right", "left"]}));
+    s
+}
+
+fn cut_at(point: [f64; 2]) -> Value {
+    json!({"sketch": "S", "profiles": [{"point": point}], "distance": 2, "direction": "negative", "operation": "cut"})
+}
+
+/// Only material below the selected region above the splines is cut (#31524).
+#[test]
+fn a_cut_above_crossing_splines_leaves_the_surrounding_square_alone() {
+    for (rotated, square, pick) in [
+        (false, true, [10., 15.]),
+        (false, false, [10., 15.]),
+        (false, true, [19.85, 0.0015]),
+        (true, true, [-1., 1018.]),
+        (true, false, [-1., 1018.]),
+    ] {
+        let mut s = plate_with_crossing_splines(rotated, square, 8.);
+        run(&mut s, "sketch.finish", json!({}));
+        let profiles = &s.model.state().sketches[0].profiles;
+        assert_eq!(profiles.len(), if square { 4 } else { 3 });
+        let mut hits = profiles.iter().filter(|p| p.contains(cad_values::Vec2::new(pick[0], pick[1])));
+        // Subtract the integral under one cubic and the lens above it from the triangle.
+        let area = 300. - 25.5 - 0.493_570_545_558_63;
+        assert!((hits.next().unwrap().area - area).abs() < 1e-7);
+        assert!(hits.next().is_none());
+        run(&mut s, "solid.extrude", cut_at(pick));
+        assert_eq!(last_error(&s), None);
+        let mut reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+        for session in [&mut s, &mut reopened] {
+            let measured = run(session, "inspect.measure", json!({}));
+            let removed = 100_000.0 - measured["total"]["volume_mm3"].as_f64().unwrap();
+            assert!((removed - 2. * area).abs() < 1e-4, "removed {removed} mm³");
+            if !rotated {
+                use solidcraft_kernel::PointClass::{Inside, Outside};
+                let body = &session.model.state().bodies[0].body;
+                for (x, z, want) in [(10., -1., Outside), (10., -3., Inside), (-20., -1., Inside)] {
+                    assert_eq!(body.classify_point(cad_values::Vec3::new(x, 15., z)).unwrap(), want);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_saved_cut_does_not_fill_a_missing_spline_hole() {
+    for split in [false, true] {
+        let mut s = plate_with_crossing_splines(false, true, 8.);
+        run(&mut s, "sketch.finish", json!({}));
+        let id = s.model.state().sketches[0].feature;
+        run(&mut s, "solid.extrude", cut_at([-20., 15.]));
+        assert_eq!(last_error(&s), None);
+        let sk = s.doc_mut().sketch_mut(id).unwrap();
+        sk.points.iter_mut().find(|p| p.pos == cad_values::Vec2::new(8., 5.)).unwrap().pos.x = 7.0000001;
+        if split {
+            sk.add_line(cad_values::Vec2::new(-30., -40.), cad_values::Vec2::new(-30., 40.), None, None, None).unwrap();
+        }
+        s.refresh();
+        let mut reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+        for session in [&mut s, &mut reopened] {
+            let err = last_error(session).expect("a missing hole must not enlarge the cut");
+            assert!(err.contains("no profile of S is bounded by exactly"), "{err}");
+            let measured = run(session, "inspect.measure", json!({}));
+            assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - 100_000.).abs() < 1e-6);
+        }
+    }
+}
+
+#[test]
+fn a_saved_cut_does_not_move_across_a_divider_when_the_splines_cannot_be_resolved() {
+    let mut s = plate_with_crossing_splines(false, true, 8.);
+    run(&mut s, "sketch.line", json!({"points": [[6, 18], [14, 18]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let id = s.model.state().sketches[0].feature;
+    run(&mut s, "solid.extrude", cut_at([10., 15.]));
+    assert_eq!(last_error(&s), None);
+    assert_eq!(saved_loop(&s).len(), 5);
+    let sk = s.doc_mut().sketch_mut(id).unwrap();
+    sk.points.iter_mut().find(|p| p.pos == cad_values::Vec2::new(8., 5.)).unwrap().pos.x = 7.0000001;
+    s.refresh();
+    let reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    for session in [&s, &reopened] {
+        let err = last_error(session).expect("the saved boundary is missing");
+        assert!(err.contains("no profile of S is bounded by exactly"), "{err}");
+        let st = session.model.state();
+        assert!(st.sketches[0].profiles.iter().any(|p| p.contains(cad_values::Vec2::new(10., 22.))));
+        let body = &st.bodies[0].body;
+        assert_eq!(body.classify_point(cad_values::Vec3::new(10., 22., -1.)).unwrap(), solidcraft_kernel::PointClass::Inside);
+    }
+}
+
+#[test]
+fn redrawing_a_side_keeps_the_cut_only_while_the_splines_resolve() {
+    for collapse in [false, true] {
+        let mut s = plate_with_crossing_splines(false, true, 8.);
+        run(&mut s, "sketch.delete", json!({"entities": ["right"]}));
+        run(&mut s, "sketch.line", json!({"points": [[20, 0], [16, 12], [10, 30]], "ids": ["lower", "upper"]}));
+        run(&mut s, "sketch.line", json!({"points": [[6, 18], [14, 18]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let id = s.model.state().sketches[0].feature;
+        run(&mut s, "solid.extrude", cut_at([10., 15.]));
+        assert_eq!(last_error(&s), None);
+        // The triangle above the divider shares exactly three of the six IDs.
+        assert_eq!(saved_loop(&s).len(), 6);
+        let sk = s.doc_mut().sketch_mut(id).unwrap();
+        let lower = sk.curves.iter().position(|c| c.id == "lower").unwrap();
+        sk.remove_curves(&[lower]);
+        sk.add_line(cad_values::Vec2::new(20., 0.), cad_values::Vec2::new(16., 12.), None, None, None).unwrap();
+        if collapse {
+            sk.points.iter_mut().find(|p| p.pos == cad_values::Vec2::new(8., 5.)).unwrap().pos.x = 7.0000001;
+        }
+        s.refresh();
+        let mut reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+        for session in [&mut s, &mut reopened] {
+            assert_eq!(last_error(session).is_some(), collapse);
+            let measured = run(session, "inspect.measure", json!({}));
+            let area = if collapse { 0. } else { 300. - 25.5 - 0.493_570_545_558_63 - 8. * 12. / 2. };
+            assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - (100_000. - 2. * area)).abs() < 1e-4);
+            let body = &session.model.state().bodies[0].body;
+            assert_eq!(body.classify_point(cad_values::Vec3::new(10., 22., -1.)).unwrap(), solidcraft_kernel::PointClass::Inside);
+        }
+    }
+}
+
+#[test]
+fn an_unresolved_spline_boundary_does_not_cut_the_square() {
+    // At t = 7/8 the first pick lies on the upper cubic. In the other
+    // sketches neither the region nor its enclosing square is safe to cut.
+    for (control, square, pick) in
+        [(8., true, [17.74609375, 0.205078125]), (7.0000001, true, [10., 15.]), (7.0000001, true, [-20., 15.]), (7.0000001, false, [10., 15.])]
+    {
+        let mut s = plate_with_crossing_splines(false, square, control);
+        run(&mut s, "sketch.finish", json!({}));
+        let sketch = &s.model.state().sketches[0];
+        let reason = if square {
+            assert!(sketch.profiles.iter().any(|p| p.area > 6000.));
+            "unknown profile"
+        } else {
+            assert!(sketch.profiles.is_empty());
+            "S has 0 profiles"
+        };
+        assert!(solidcraft_sketch::profile_at_point(&sketch.profiles, cad_values::Vec2::new(pick[0], pick[1])).is_none());
+        let err = s.execute("solid.extrude", &cut_at(pick)).unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - 100_000.).abs() < 1e-6);
+    }
+}
+
 /// The parabola y = x² as a conic (rho 0.5 between (-6, 36) and (6, 36) with its tangents
 /// meeting at (0, -36)), fixed, and a chord across it `h` above its vertex: the region between
 /// them has the area 4/3 h^(3/2), and the chord uses a part of the conic only.

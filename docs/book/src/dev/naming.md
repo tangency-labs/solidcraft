@@ -144,6 +144,10 @@ best match and warns, instead of failing and taking its body and everything afte
    fewest curves the loop did not have, and a tie left after that is an error, as is a loop
    that matches nothing.
 
+If the search cannot resolve the splines of the saved loop, `fallback_loop` stops before step 2.
+SolidCraft rejects a profile if the search cannot resolve its outer loop or a hole.
+This also applies to each piece of a split profile.
+
 A line, arc or circle listed twice (the pieces a circle was cut into when the pick was saved) is
 one curve to a pick, so a line that ends on a circle and gives it more arcs changes nothing; the
 outputs of an analytic offset take step 1 only, never step 2 (#9368). Loops of free-form offset

@@ -434,6 +434,8 @@ fn quoted(ids: &[String]) -> String {
 ///    them; a tie goes to the one with the fewest curves the loop did not have, and a tie left
 ///    after that is not guessed.
 ///
+/// If the search cannot resolve the splines of the saved loop, do not use step 2.
+///
 /// Analytic loops (lines, arcs and circles only) may list a curve more than once, as the pieces a
 /// circle was cut into when the loop was saved; the repeats are one curve here, since a sketch
 /// edit changes how many pieces a curve has but not the region it bounds. The outputs of an
@@ -468,10 +470,21 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
         return None;
     }
     let drawn = |id: &str| sketch.curves.iter().any(|curve| curve.id == id && !curve.construction && !curve.centerline);
+    let all_drawn = stored.iter().all(|id| drawn(id));
+    let saved_splines = sketch.curves.iter().filter(|c| {
+        !c.construction && !c.centerline && matches!(c.kind, solidcraft_sketch::CurveKind::Spline { .. }) && stored.contains(c.id.as_str())
+    });
     // 1. The loop alone still closes: take the pieces of the region it bounds.
-    if stored.iter().all(|id| drawn(id)) {
-        let loops = solidcraft_sketch::find_profiles(&alone_sketch(sketch, |id| stored.contains(id)));
-        if let Ok(index) = solidcraft_sketch::profile_by_curves(&loops, curves)
+    if all_drawn || saved_splines.take(2).count() == 2 {
+        let search = solidcraft_sketch::find_profiles_checked(&alone_sketch(sketch, |id| stored.contains(id)));
+        // Check the remaining splines even after a side was redrawn.
+        // Only the opposite side of a divider might still match half the IDs.
+        if search.unresolved_splines {
+            return None;
+        }
+        let loops = search.profiles;
+        if all_drawn
+            && let Ok(index) = solidcraft_sketch::profile_by_curves(&loops, curves)
             && let Some(region) = loops.get(index).map(|profile| &profile.region)
         {
             let pieces = joined_pieces(ss, |profile| region.outer.contains(profile.region.interior_point()), |id| stored.contains(id));
@@ -751,6 +764,11 @@ fn selection_indices_in(
                         }
                     }
                 }
+            }
+            // The outer curves can still match after a hole disappears.
+            // Check every piece, including the ones found after a split.
+            if let Some(profile) = indices.iter().filter_map(|&i| ss.profiles.get(i)).find(|p| p.unresolved_boundary) {
+                return Err(crate::curve_pick_error(solidcraft_sketch::CurvePick::Missing, &profile.outer_curves, &ss.name));
             }
             indices
         }
