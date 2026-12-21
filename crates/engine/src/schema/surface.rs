@@ -275,8 +275,25 @@ pub struct OffsetParams {
     /// true. False makes a solid of it, as features saved before it keep.
     #[serde(default)]
     pub stays_surface: Option<bool>,
+    /// How picked faces that turn sharply across an edge they share move. "extended" (the
+    /// default): as one sheet, each extended until the offsets meet or trimmed where they cross,
+    /// joined exactly (the tolerance plays no part there); faces it cannot join move apart, with
+    /// a warning naming them. "apart": each face on its own, so they
+    /// come apart there, as features saved before it build.
+    #[serde(default)]
+    pub corners: Option<OffsetCornersParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Surface Offset's `corners`.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum OffsetCornersParam {
+    /// Faces across a sharp edge move as one sheet, extended or trimmed to meet.
+    Extended,
+    /// Each face moves on its own; across a sharp edge they come apart.
+    Apart,
 }
 
 /// Untrim's `face`: `{body, point}`, a point on a face of a body, read as the handler reads it,
@@ -350,6 +367,38 @@ impl JsonSchema for UntrimHoles {
     }
 }
 
+/// Untrim's `outer`: `true`, `false` or `"full"` (#34053), read as the handler reads them.
+#[derive(Clone, Debug, PartialEq)]
+pub struct UntrimOuter(pub Value);
+
+impl<'de> Deserialize<'de> for UntrimOuter {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Value::deserialize(d)? {
+            v @ Value::Bool(_) => Ok(UntrimOuter(v)),
+            v @ Value::String(_) if v == "full" => Ok(UntrimOuter(v)),
+            _ => Err(D::Error::custom(whole("`outer` must be true, false or \"full\""))),
+        }
+    }
+}
+
+impl JsonSchema for UntrimOuter {
+    fn schema_name() -> Cow<'static, str> {
+        "UntrimOuter".into()
+    }
+    fn inline_schema() -> bool {
+        true
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "True: restore the outer boundary to the surface's natural bounds (a free-form surface's own, an analytic surface's span of the face). \"full\": as true, and a cylinder, cone, sphere or torus goes on past the face's span to its full turn, a sphere to its poles; a cylinder or cone keeps its height. Default: false.",
+            "anyOf": [
+                {"type": "boolean"},
+                {"type": "string", "enum": ["full"]}
+            ]
+        })
+    }
+}
+
 fn face_required(schema: &mut Schema) {
     require(schema, "face");
 }
@@ -367,10 +416,8 @@ pub struct UntrimParams {
     pub face: Option<UntrimFace>,
     #[serde(default)]
     pub holes: Option<UntrimHoles>,
-    /// True: restore the outer boundary to the surface's natural bounds (a free-form surface's
-    /// own, an analytic surface's span of the face). Default: false.
     #[serde(default)]
-    pub outer: Option<bool>,
+    pub outer: Option<UntrimOuter>,
     /// True: untrim a surface body's face where it is, not as a copy. A solid's face is always
     /// copied out. Default: false.
     #[serde(default)]

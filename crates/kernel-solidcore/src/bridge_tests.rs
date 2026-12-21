@@ -708,18 +708,135 @@ fn a_blend_opposite_a_rounded_jog_meets_both_rims_straight_across_clear_of_it() 
         Vec3::new(40.88, 13.12, 14.0),
         Vec3::new(70.0, 14.0, 14.0),
     ];
-    let (made, _) = blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, false).unwrap();
-    let (surf, [[u0, u1], [v0, v1]]) = the_face(&made).unwrap();
+    let (made, gap) =
+        blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, false).unwrap();
+    let (worst, (clear, at)) = leans_along_x(&made, 40.0);
+    assert!(clear < 0.05, "clear of the jog a cross-section leans {clear} along x at x = {at}");
+    assert!(worst <= 6.5, "the cross-sections lean up to {worst} along x");
+    assert!(gap <= BLEND_FIT, "the boundary lies {gap} off its edges");
+}
+
+/// How far the blend's cross-sections (its face's lines across, from boundary to boundary) lean
+/// along x: the worst, and the worst of those 25 or more clear of `x` at both ends, with where it
+/// starts.
+fn leans_along_x(made: &Body, x: f64) -> (f64, (f64, f64)) {
+    let (surf, [[u0, u1], [v0, v1]]) = the_face(made).unwrap();
     let (mut worst, mut clear) = (0.0f64, (0.0f64, 0.0));
     for k in 0..=400 {
         let u = u0 + (u1 - u0) * f64::from(k) / 400.0;
         let (pa, pb) = (surf.point([u, v0]).unwrap(), surf.point([u, v1]).unwrap());
         let drift = (pb.x - pa.x).abs();
         worst = worst.max(drift);
-        if (pa.x - 40.0).abs() >= 25.0 && (pb.x - 40.0).abs() >= 25.0 && drift > clear.0 {
+        if (pa.x - x).abs() >= 25.0 && (pb.x - x).abs() >= 25.0 && drift > clear.0 {
             clear = (drift, pa.x);
         }
     }
-    assert!(clear.0 < 0.05, "clear of the jog a cross-section leans {} along x at x = {}", clear.0, clear.1);
+    (worst, clear)
+}
+
+#[test]
+fn a_blend_opposite_a_rounded_climb_meets_both_rims_straight_across_clear_of_it() {
+    // A box's top front rim, straight from (0, 0, 10) to (100, 0, 10), blended to the front rim of
+    // a block 6 out whose top climbs from z 14 to 24 at x = 40, both corners of the climb rounded
+    // (radius 4), leaving 2 of wall between them. 25 clear of the climb each cross-section meets
+    // both rims straight across, and the boundary lies on them.
+    let low = box_solid(Vec3::new(0.0, -20.0, 0.0), Vec3::new(100.0, 0.0, 10.0)).unwrap();
+    let block = box_solid(Vec3::new(0.0, 6.0, 0.0), Vec3::new(100.0, 26.0, 24.0)).unwrap();
+    let notch = box_solid(Vec3::new(-1.0, 5.0, 14.0), Vec3::new(40.0, 27.0, 25.0)).unwrap();
+    let block = crate::boolean(&block, &notch, crate::BoolOp::Cut).unwrap().unwrap();
+    let step = crate::fillet(&block, &[Vec3::new(40.0, 16.0, 14.0), Vec3::new(40.0, 16.0, 24.0)], 4.0).unwrap();
+    let picks = [
+        Vec3::new(20.0, 6.0, 14.0),
+        Vec3::new(37.17, 6.0, 15.17),
+        Vec3::new(40.0, 6.0, 19.0),
+        Vec3::new(42.83, 6.0, 22.83),
+        Vec3::new(70.0, 6.0, 24.0),
+    ];
+    let (made, gap) =
+        blend_between(&low, &[Vec3::new(50.0, 0.0, 10.0)], &step, &picks, [Continuity::G1; 2], [0.0; 2], None, None, 41, false).unwrap();
+    let (worst, (clear, at)) = leans_along_x(&made, 40.0);
+    assert!(clear < 0.05, "clear of the climb a cross-section leans {clear} along x at x = {at}");
     assert!(worst <= 6.5, "the cross-sections lean up to {worst} along x");
+    assert!(gap <= BLEND_FIT, "the boundary lies {gap} off its edges");
+}
+
+#[test]
+fn a_square_pairing_that_fails_to_build_falls_back_to_even_stations() {
+    let failed = || -> Result<u8> { Err(KernelError::Failed("bridge: sample".into())) };
+    assert_eq!(square_or_even(Ok(1), || Ok(2)).unwrap(), (1, true));
+    assert_eq!(square_or_even(failed(), || Ok(2)).unwrap(), (2, false));
+    assert!(square_or_even(failed(), failed).is_err(), "neither builds");
+    let stop = solidcore_ops::cancel::CancelToken::new();
+    stop.cancel();
+    let cancelled = solidcore_ops::cancel::within(&stop, || square_or_even(failed(), || Ok(2)));
+    assert!(cancelled.is_err(), "a cancelled build is not built again");
+}
+
+#[test]
+fn closed_chain_line_keeps_last_edge_parameter_at_seam() {
+    // 1. ChainLine::of stores the last edge's own end parameter on the closing sample.
+    let cyl = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+    let top = face_at(&cyl, Vec3::new(0.0, 0.0, 20.0));
+    let loop_chain = loop_of(&cyl, top);
+    let built = ChainLine::of(&cyl, &loop_chain).unwrap();
+    assert!(built.closed);
+    let prev = built.samples[built.samples.len() - 2];
+    let closing = built.samples[built.samples.len() - 1];
+    assert_eq!(closing.edge, prev.edge);
+    assert_eq!(closing.t, prev.t);
+
+    // 2. Two half-circle edges with distinct intervals [0, pi] and [pi, 2*pi] and a small
+    // closing gap (> 1e-12): evaluating at the seam must never interpolate t backwards from
+    // 2*pi toward 0 on the last edge.
+    let circle = solidcore_record::brep::Curve::Circle {
+        frame: solidcore_record::brep::Frame { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] },
+        radius: 1.0,
+    };
+    let pi = std::f64::consts::PI;
+    let tau = std::f64::consts::TAU;
+    let c0 = ExactCurve::read(&circle).unwrap();
+    let c1 = ExactCurve::read(&circle).unwrap();
+    let gap = 1e-5;
+    let p_start = Vec3::new(1.0, 0.0, 0.0);
+    let p_mid = Vec3::new(-1.0, 0.0, 0.0);
+    let p_end = Vec3::new(1.0, -gap, 0.0);
+    let line = ChainLine {
+        curves: vec![(c0, [0.0, pi]), (c1, [pi, tau])],
+        samples: vec![
+            Sample { p: p_start, s: 0.0, edge: 0, t: 0.0 },
+            Sample { p: p_mid, s: pi, edge: 0, t: pi },
+            Sample { p: p_mid, s: pi, edge: 1, t: pi },
+            Sample { p: p_end, s: tau - gap, edge: 1, t: tau - gap },
+            Sample { p: p_start, s: tau, edge: 1, t: tau - gap },
+        ],
+        closed: true,
+    };
+    let st = line.at(tau - 0.5 * gap).unwrap();
+    assert_eq!(st.edge, 1);
+    assert!(st.p.dist(p_start) < 1e-4, "seam teleported to {:?}", st.p);
+    let (_, dist) = line.nearest_with_distance(Vec3::new(1.0, -0.5 * gap, 0.0));
+    assert!(dist.unwrap() < 1e-4, "unexpected seam distance: {dist:?}");
+
+    // 3. Single closed circular edge with interval [0, 2*pi - gap] and a closing sample at
+    // p_start: nearest-point refinement on the closing window must measure against both the
+    // end parameter and the start seam endpoint.
+    let single_curve = ExactCurve::read(&circle).unwrap();
+    let single_end = single_curve.point(tau - gap).unwrap();
+    let single = ChainLine {
+        curves: vec![(single_curve, [0.0, tau - gap])],
+        samples: vec![
+            Sample { p: p_start, s: 0.0, edge: 0, t: 0.0 },
+            Sample { p: p_mid, s: pi, edge: 0, t: pi },
+            Sample { p: single_end, s: tau - gap, edge: 0, t: tau - gap },
+            Sample { p: p_start, s: tau, edge: 0, t: tau - gap },
+        ],
+        closed: true,
+    };
+    let seam_gap = p_start.dist(single_end);
+    let q_start = p_start + (single_end - p_start) * 0.25;
+    let (_, d_start) = single.nearest_with_distance(q_start);
+    assert!(d_start.is_some_and(|d| (d - 0.25 * seam_gap).abs() < 1e-9), "expected ~0.25 * {seam_gap}, got {d_start:?}");
+    let q_end = p_start + (single_end - p_start) * 0.75;
+    let (_, d_end) = single.nearest_with_distance(q_end);
+    assert!(d_end.is_some_and(|d| (d - 0.25 * seam_gap).abs() < 1e-9), "expected ~0.25 * {seam_gap}, got {d_end:?}");
 }

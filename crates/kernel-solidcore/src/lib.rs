@@ -32,6 +32,7 @@ mod boundary;
 mod boundary_network;
 mod bridge;
 pub mod build;
+pub mod carried_section;
 pub mod checks;
 /// solidcore's fillets and chamfers, made by solidcore: the router's (`crates/kernel`) ask a
 /// registered kernel first.
@@ -52,6 +53,7 @@ pub use build::{
     loft, loft_end_frames, loft_regions, loft_regions_joined, loft_regions_shaped, loft_with_rails, loft_with_rails_joined, loft_with_rails_shaped,
     sweep, sweep_whole_sides, sweep_with,
 };
+pub use carried_section::{PathEnd, sweep_smooth};
 pub use helix::{loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, sweep_helix, sweep_helix_radial};
 /// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
 /// (`crates/kernel`) ask a registered kernel first.
@@ -65,7 +67,8 @@ pub use prism::extrude_planar_regions;
 /// solidcore's splits and trims, made by solidcore: the router's (`crates/kernel`) ask a
 /// registered kernel first.
 pub use splitface::{
-    split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map,
+    split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_body_not_continued, split_faces, split_faces_where_crossed,
+    split_faces_with_map,
 };
 pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
@@ -480,6 +483,7 @@ pub use fair::fair_surface;
 pub use fill::PATCH_ANGLE_TOL_DEG;
 pub use fill::PatchReport;
 pub use fill::PatchSpec;
+pub use fill::crown_loop_sheet;
 pub use fill::patch_edges_across;
 pub use fill::patch_edges_crowned;
 pub use fill::patch_edges_report;
@@ -543,6 +547,7 @@ pub use native::encode_native_body;
 pub use native::native_preview_mesh;
 pub use native::shared_brep_record;
 pub use native::smlib_body;
+pub use native::{EncodedIdentity, encoded_identity};
 pub use native::{RestoreHeld, decode_native_body, decode_native_body_with};
 pub use offset::with_same_surface;
 pub use offset_curve::FaceOffset;
@@ -575,6 +580,7 @@ pub use point_path::curve_path;
 pub use point_path::edge_line;
 pub use point_path::edge_path;
 pub use point_path::face_section_along;
+pub use point_path::path_segs;
 pub use point_path::piece_points;
 pub use point_path::piece_spans;
 pub use point_path::point_path_points;
@@ -587,8 +593,11 @@ pub use polyhedron::offset_solid;
 pub use polyhedron::offset_tool;
 pub use prism::PLANAR_FIT_TOL;
 pub use prism::bridge_walls;
+pub use prism::buffer_planar_path;
 pub use prism::fill_channel;
 pub use prism::fill_margin;
+pub use prism::offset_planar_regions;
+pub use prism::subtract_planar_openings;
 pub use prism::{
     BoundaryLoop, InputBoundary, RegionWithHistory, parallel_faces, planar_faces_on, planar_regions_boolean, planar_regions_boolean_with_history,
     plane_section_regions, region_place, region_reach_lower, regions_overlap,
@@ -659,6 +668,8 @@ pub use solidcraft_smlib::write_kernel_profiles;
 
 pub use kernel_case::traced_case;
 pub use rigor::with_rigor;
+pub use solidcraft_kernel_api::OffsetCorners;
+pub use solidcraft_kernel_api::OffsetKeptApart;
 /// [`solidcraft_smlib::profiled`]: each solidcore-ops call's kernel profile, scoped per call
 /// (feature `solidcore-profile`).
 #[cfg(feature = "solidcore-profile")]
@@ -761,6 +772,7 @@ pub use surface_extend::ExtendLimit;
 pub use surface_extend::ExtendMode;
 pub use surface_extend::ExtendOptions;
 pub use surface_extend::LAW_ANGLE_LIMIT;
+pub use surface_extend::TANGENT_FOLLOWS_THE_SURFACE;
 pub use surface_extend::extend_surface;
 pub use surface_extend::extend_surface_growing_target;
 pub use surface_extend::extend_surface_noted;
@@ -799,7 +811,7 @@ pub use surface_kind::sweep_face_count;
 pub use surface_kind::turns_about;
 pub use surface_kind::walls_draft_to;
 pub use surface_kind::weld_section_ends;
-pub use surface_offset::offset_surface;
+pub use surface_offset::{offset_surface, offset_surface_with};
 pub use surface_replace::replace_matched_face;
 pub use surface_ruled::Ruled;
 pub use surface_ruled::RuledCorners;
@@ -819,6 +831,7 @@ pub use surface_trim::trim_sheet_keep;
 pub use surface_untrim::UntrimHoles;
 pub use surface_untrim::untrim;
 pub use surfaces::SpaceLoftSection;
+pub use surfaces::as_surface;
 pub use surfaces::copy_faces;
 pub use surfaces::extend;
 pub use surfaces::extrude_sheet;

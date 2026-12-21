@@ -178,8 +178,8 @@ impl ChainLine {
             curves.push((c, [a, z]));
         }
         let closed = closes(r, chain);
-        if closed && let Some(first) = samples.first().copied() {
-            push(&mut samples, first.p, chain.len().saturating_sub(1), first.t);
+        if closed && let (Some(first), Some(last)) = (samples.first().copied(), samples.last().copied()) {
+            push(&mut samples, first.p, last.edge, last.t);
         }
         let line = ChainLine { curves, samples, closed };
         let total = line.length();
@@ -201,14 +201,12 @@ impl ChainLine {
     fn at(&self, s: f64) -> Result<Station> {
         let total = self.length();
         let s = if self.closed { s.rem_euclid(total) } else { s.clamp(0.0, total) };
-        let hi_at = self.samples.partition_point(|x| x.s < s).clamp(1, self.samples.len().saturating_sub(1));
+        let hi = self.samples.partition_point(|x| x.s < s).clamp(1, self.samples.len().saturating_sub(1));
         let fail = || KernelError::Failed("bridge: sample".into());
-        let (lo, hi) = (self.samples.get(hi_at - 1).ok_or_else(fail)?, self.samples.get(hi_at).ok_or_else(fail)?);
+        let (lo, hi) = (self.samples.get(hi - 1).ok_or_else(fail)?, self.samples.get(hi).ok_or_else(fail)?);
         let span = hi.s - lo.s;
-        // On the join between two edges, however far apart their ends lie: the end of the edge it
-        // leaves. A parameter between the two edges' own belongs to neither curve.
-        let join = lo.edge != hi.edge || (self.closed && hi_at + 1 == self.samples.len());
-        let t = if span > 1e-12 && !join { lo.t + (hi.t - lo.t) * ((s - lo.s) / span).clamp(0.0, 1.0) } else { lo.t };
+        // The zero-length join between two edges: the end of the edge it belongs to.
+        let t = if span > 1e-12 && lo.edge == hi.edge { lo.t + (hi.t - lo.t) * ((s - lo.s) / span).clamp(0.0, 1.0) } else { lo.t };
         Ok(Station { p: self.point(lo.edge, t)?, edge: lo.edge, t })
     }
 
@@ -270,17 +268,18 @@ impl ChainLine {
     /// nearest point of the fine polyline, then refined on that edge's own curve between the
     /// samples either side (golden-section search).
     fn nearest_with_distance(&self, p: Vec3) -> (f64, Option<f64>) {
-        let mut best = (f64::INFINITY, 0.0, 0usize, 0.0, 0.0);
-        for w in self.samples.windows(2) {
+        let closing_idx = self.closed.then(|| self.samples.len().saturating_sub(2));
+        let mut best = (f64::INFINITY, 0.0, 0usize, 0.0, 0.0, false);
+        for (idx, w) in self.samples.windows(2).enumerate() {
             let (Some(a), Some(b)) = (w.first(), w.get(1)) else { continue };
             let len = a.p.dist(b.p);
             let f = if len > 1e-12 { ((p - a.p).dot(b.p - a.p) / (len * len)).clamp(0.0, 1.0) } else { 0.0 };
             let d = p.dist(a.p + (b.p - a.p) * f);
             if d < best.0 && a.edge == b.edge {
-                best = (d, a.s + len * f, a.edge, a.t, b.t);
+                best = (d, a.s + len * f, a.edge, a.t, b.t, closing_idx == Some(idx));
             }
         }
-        let (chord, s, edge, ta, tb) = best;
+        let (chord, s, edge, ta, tb, at_closing) = best;
         if !chord.is_finite() {
             return (s, None);
         }
@@ -302,6 +301,15 @@ impl ChainLine {
             }
             Some(ends.min(d(0.5 * (lo + hi)))).filter(|x| x.is_finite())
         });
+        let on_curve = if at_closing {
+            let seam_start = self.samples.first().and_then(|first| self.point(first.edge, first.t).ok()).map(|q| q.dist(p)).filter(|x| x.is_finite());
+            match (on_curve, seam_start) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            }
+        } else {
+            on_curve
+        };
         // The chord locates a candidate interval. Only a point on the trimmed curve measures the gap.
         (s, on_curve)
     }
@@ -1261,7 +1269,8 @@ const PAIRING_SAMPLES: usize = 2049;
 /// their stations square across a spine that leans to the chain turning faster (`rim_pairing::square_pairing`), end to end,
 /// unless `align` leans them; each side of such a station leaves its face within the plane square
 /// to that spine (`rim_pairing::section_leave`), so a cross-section paired square lies in one plane, and
-/// through a bend the cross-sections turn as a fan. Two closed chains blend station to
+/// through a bend the cross-sections turn as a fan. A square pairing that fails to build falls
+/// back to even stations (`square_or_even`). Two closed chains blend station to
 /// station from their seams — `seam` (a point on each chain) when given, otherwise the pairing
 /// that keeps the blend from twisting; a closed chain does not blend to an open one.
 /// `align` sets the direction each side leaves in instead (points in world space, projected into
@@ -1330,8 +1339,8 @@ pub fn blend_between(
         Ok(Some((a, b, spine)))
     };
     // Stations not paired square are even.
-    let build = |params: &[f64], breaks: &[usize]| -> Result<(Body, f64)> {
-        let (stations_a, stations_b, spine, params, breaks) = match paired(params)? {
+    let build = |params: &[f64], breaks: &[usize], square: bool| -> Result<(Body, f64)> {
+        let (stations_a, stations_b, spine, params, breaks) = match if square { paired(params)? } else { None } {
             Some((a, b, spine)) => (a, b, spine, params.to_vec(), breaks),
             None => {
                 let stations_a = line_a.stations(params.len(), start_a, backwards_a)?;
@@ -1351,12 +1360,13 @@ pub fn blend_between(
     // Detail finer than the stations' spacing (a short step in a long chain) is cut across
     // between them: rebuilt on more stations while that brings the boundary nearer.
     let mut count = samples;
-    let (mut made, mut gap) = build(&even(count), &[])?;
+    let first = build(&even(count), &[], true);
+    let ((mut made, mut gap), square) = if pairing.is_some() { square_or_even(first, || build(&even(count), &[], false))? } else { (first?, false) };
     if gap > BLEND_FIT {
         // Between chains paired square: how far both chains and their faces turn in equal steps
         // of the pairing, read at partner stations, and where a chain passes from one edge to the
         // next, where its bend may change at once.
-        let placing = match (&pairing, paired(&even(TURN_INTERVALS + 1))?) {
+        let placing = match (&pairing, if square { paired(&even(TURN_INTERVALS + 1)).ok().flatten() } else { None }) {
             (Some((pairing, backwards_b)), Some((at_a, at_b, _))) => {
                 let turn_a = turning(record_a, &faces_a, &line_a, &at_a, leave(leave_a));
                 let turn_b = turning(record_b, &faces_b, &line_b, &at_b, leave(leave_b));
@@ -1375,7 +1385,7 @@ pub fn blend_between(
         };
         if placing.is_some() {
             let (params, breaks) = spacing(count);
-            if let Ok((placed, placed_gap)) = build(&params, &breaks)
+            if let Ok((placed, placed_gap)) = build(&params, &breaks, square)
                 && placed_gap < gap
             {
                 (made, gap) = (placed, placed_gap);
@@ -1384,7 +1394,7 @@ pub fn blend_between(
         while gap > BLEND_FIT && count < MAX_REFINED_STATIONS {
             count = (2 * count - 1).min(MAX_REFINED_STATIONS);
             let (params, breaks) = spacing(count);
-            let Ok((finer, finer_gap)) = build(&params, &breaks) else { break };
+            let Ok((finer, finer_gap)) = build(&params, &breaks, square) else { break };
             if finer_gap >= gap {
                 break;
             }
@@ -1399,6 +1409,16 @@ pub fn blend_between(
     // Use the measured distances at the boundary stations to choose a sewing tolerance.
     let out = crate::surfaces::stitch(&[a, b, &blend], gap * 1.05 + 1e-9)?;
     Ok((out, gap))
+}
+
+/// The square-paired build, or, when it fails and nothing cancelled it, the even build blends
+/// had before the square pairing; with whether the square one is kept.
+fn square_or_even<T>(square: Result<T>, even: impl FnOnce() -> Result<T>) -> Result<(T, bool)> {
+    match square {
+        Ok(made) => Ok((made, true)),
+        Err(e) if solidcore_ops::cancel::is_cancelled() => Err(e),
+        Err(_) => Ok((even()?, false)),
+    }
 }
 
 #[cfg(test)]

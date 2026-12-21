@@ -94,7 +94,35 @@ fn items_of(s: &Session, p: &Value, cmd: &str) -> Result<Vec<Value>> {
         held_by_a_file(it).map_err(|why| bad(cmd, format!("item {}: {why}", k + 1)))?;
     }
     let items = items.into_iter().map(|it| completed(s, it, cmd)).collect::<Result<Vec<_>>>()?;
+    for (k, it) in items.iter().enumerate() {
+        selectable(s, it).map_err(|why| bad(cmd, format!("item {}: {why}", k + 1)))?;
+    }
     Ok(with_references(s, items))
+}
+
+/// An item is kept only when `select.set` would take it now, so applying the selection later does
+/// not skip it for what was wrong when it was saved: a type that is no item, a body that is not
+/// there, a placement that is not there, a drawing object that is not in the drawing open. An
+/// item an earlier apply marked `gone` is kept as it is.
+fn selectable(s: &Session, item: &Value) -> std::result::Result<(), String> {
+    if item.get("gone").and_then(Value::as_bool) == Some(true) {
+        return Ok(());
+    }
+    let mut probe = item.clone();
+    if let Some(o) = probe.as_object_mut() {
+        o.remove("made_by");
+        o.remove("gone");
+    }
+    match super::edit::selection_item(s, probe).map_err(|e| e.to_string())? {
+        Sel::Occurrence { path } => s.occurrence_bodies(&path, true).map(|_| ()).map_err(|e| e.to_string()),
+        // Only an object of the drawing open is one `select.set` takes.
+        Sel::Drawing { drawing, object } if s.selectable_in_drawing(drawing, object) => Ok(()),
+        Sel::Drawing { .. } => Err("an object of a drawing that is not open, or one that drawing does not have".to_string()),
+        other => match other.body_name() {
+            Some(name) if s.world_state().map_err(|e| e.to_string())?.body(name).is_none() => Err(format!("no body `{name}`")),
+            _ => Ok(()),
+        },
+    }
 }
 
 /// How deep an item's values may nest: a selection item nests 3 deep, and a design file holds
