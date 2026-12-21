@@ -591,6 +591,101 @@ fn issue_32347_shell_chamfered_cylinder_far_from_origin() {
     );
 }
 
+/// A wall just below the chamfer's collapse leaves a narrow conical band: its radial
+/// width is (6000 - 5999.99) / 2 = 0.005 mm. Moving the part far from the origin must keep
+/// that face (seven faces, as at the origin), a valid body, and the volume of the outer
+/// cylinder and frustum less its inset cavity.
+#[test]
+fn issue_34135_shell_thin_chamfer_far_from_origin() {
+    use solidcore_ops::{chamfer_sides_facing, pick, shell, ChamferSecond, CheckLevel};
+    all_fixes();
+
+    let pi = PI;
+    let exact_vol = |s: f64, t: f64| -> f64 {
+        let (r, h, d1, d2) = (20.0 * s, 30.0 * s, 3.0 * s, 4.0 * s);
+        let r_top_out = r - d1;
+        let v_out = pi * r * r * (h - d2)
+            + (pi * d2 / 3.0) * (r * r + r * r_top_out + r_top_out * r_top_out);
+        let (r_in, z_in) = (r - t, h - t);
+        let v_in = if t >= 6.0 * s {
+            pi * r_in * r_in * z_in
+        } else {
+            let hyp = d1.hypot(d2);
+            let r_top_in = r - d1 + (d1 - hyp) * t / d2;
+            let z_side_in = h - d2 + (d2 - hyp) * t / d1;
+            let d2_in = z_in - z_side_in;
+            pi * r_in * r_in * z_side_in
+                + (pi * d2_in / 3.0) * (r_in * r_in + r_in * r_top_in + r_top_in * r_top_in)
+        };
+        v_out - v_in
+    };
+
+    // Sanity-check the closed-form formula against the issue's exact values.
+    assert!((exact_vol(1.0, 6.0) - 7068.0 * pi).abs() < 1e-10);
+    assert!((exact_vol(1.0, 6.5) - 7489.125 * pi).abs() < 1e-10);
+
+    let rt = |b: &Body| -> Body {
+        let (rec, _) = b.to_record().unwrap();
+        Body::from_record(&rec, true).unwrap().0
+    };
+
+    let far = [100_000.0, -200_000.0, 50_000.0];
+    let cases: &[(&str, [f64; 3], f64, &[f64])] = &[
+        ("s=1000 origin", [0.0; 3], 1000.0, &[5999.99]),
+        ("s=1000 far", far, 1000.0, &[5999.99]),
+    ];
+
+    let mut failures = Vec::new();
+    for &(label, base, s, walls) in cases {
+        let (r, h, d1, d2) = (20.0 * s, 30.0 * s, 3.0 * s, 4.0 * s);
+        for &t in walls {
+            let want = exact_vol(s, t);
+            let body = make_cylinder(base, r, h).unwrap();
+            let top_rim = [base[0], base[1] + r, base[2] + h];
+            let rim_edges = pick::edges(&body, &[top_rim], 1e-3 * r).unwrap().unwrap();
+            chamfer_sides_facing(
+                &body,
+                &rim_edges,
+                d1,
+                ChamferSecond::Distance(d2),
+                [0.0, 0.0, 1.0],
+            )
+            .unwrap_or_else(|e| panic!("{label} t={t}: chamfer failed: {e:?}"));
+            let body = rt(&body);
+            let bottom = pick::faces(&body, &[base], 1e-3 * r).unwrap().unwrap();
+            let order = body.own_order();
+            match shell(&body, &order, &bottom, -t) {
+                Ok(()) => {
+                    let body = rt(&body);
+                    let report = body.check(CheckLevel::All).unwrap();
+                    if report.is_valid() {
+                        let [got_faces, _, _] = body.counts().unwrap();
+                        // The 0.005 mm conical band is #34135's case: it must stay, so the
+                        // shell keeps all seven faces at the origin and far from it.
+                        if got_faces != 7 {
+                            failures.push(format!("{label} t={t}: unexpected faces={got_faces}"));
+                        }
+                        let got = body.volume(1e-7).unwrap();
+                        if !got.is_finite() || (got - want).abs() > 1e-6 * want {
+                            failures.push(format!("{label} t={t}: vol={got:.9} vs want={want:.9}"));
+                        }
+                    } else {
+                        failures.push(format!("{label} t={t}: invalid: {}", report.text));
+                    }
+                }
+                Err(e) => failures.push(format!("{label} t={t}: shell failed: {e:?}")),
+            }
+        }
+    }
+
+    assert!(
+        failures.is_empty(),
+        "thin chamfer shell failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
+
 /// SolidCraft #32528: moving the flat face of a cut sphere (by +1 or -1) must succeed with
 /// the exact closed-form cut-sphere volume regardless of which axis direction the flat face
 /// points along (`±X`, `±Y`, `±Z`) and whether less or more than a hemisphere remains.

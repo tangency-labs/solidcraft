@@ -529,6 +529,7 @@ impl UnitDiff for Runner {
             })
         } else {
             let opts = PlanarSectionOptions {
+                shared_for_each_face: false,
                 approx_tol_3d: i.tol,
                 ang_tol_rad: i.ang_tol,
                 outputs: SectionOutputs {
@@ -537,6 +538,7 @@ impl UnitDiff for Runner {
                     faces: i.want_faces,
                 },
                 force_uv_classify: i.force_uv_classify,
+                subset_faces: None,
             };
             create_planar_section_curves(&k, &mut b, point, normal, &opts)
                 .and_then(|s| section_record(&k, &b, &s))
@@ -748,11 +750,13 @@ mod section_certificate {
             return Ok(intersect_brep_with_plane(k, b, point, normal)?.into_iter().map(|c| (c, None)).collect());
         }
         let opts = PlanarSectionOptions {
+            shared_for_each_face: false,
             approx_tol_3d: i.tol,
             ang_tol_rad: i.ang_tol,
             // the 3D curves are traced whether or not the row records them
             outputs: SectionOutputs { curves_3d: true, uv_curves: i.want_uv, faces: i.want_faces },
             force_uv_classify: i.force_uv_classify,
+            subset_faces: None,
         };
         let s = create_planar_section_curves(k, b, point, normal, &opts)?;
         Ok(s.curves_3d.unwrap_or_default().into_iter().map(|c| (c, None)).collect())
