@@ -1633,3 +1633,47 @@ fn a_round_past_a_mitred_slot_end_strip_rolls_onto_the_plane_beyond() {
         assert!((got - expected).abs() < 5e-3, "R{radius}: {got} mm^3, expected {expected}");
     }
 }
+
+fn open_release_tray(fixture: &str) -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    opened
+}
+
+fn assert_tray_body(s: &mut Session, [faces, edges, vertices]: [u64; 3], expected_volume: f64) {
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let tray = &state.body("Tray").expect("the tray").body;
+    assert!(tray.validity().is_empty(), "{:?}", tray.validity());
+    let measured = run(s, "inspect.measure", json!({"bodies": ["Tray"]}));
+    let body = &measured["bodies"][0];
+    assert_eq!(body["closed"], true, "{body}");
+    assert_eq!(body["faces"], faces, "{body}");
+    assert_eq!(body["edges"], edges, "{body}");
+    assert_eq!(body["vertices"], vertices, "{body}");
+    let volume = body["volume_mm3"].as_f64().expect("volume of the closed tray");
+    assert!((volume - expected_volume).abs() < 1e-6, "{volume} vs {expected_volume}");
+}
+
+/// #14073: the 0.69.0 CLI built the 100 x 70 x 10 tray with R10 upright rounds, a 3 mm
+/// bottom chamfer and an R1 round on the chamfer's upper chain. Changing the extrusion's
+/// draft from 0 to 5 degrees left the last round refused (side face intersection, status
+/// 1001). The release saved that timeline with `run --allow-errors --save`. Opening shows
+/// the saved chamfered tray, then offers Undo to see the rebuilt round. The volumes are
+/// the measured saved and rebuilt bodies from that replay.
+#[test]
+fn a_drafted_chamfer_round_refused_by_0_69_0_rebuilds_on_open() {
+    let mut opened = open_release_tray("drafted-chamfer-round-refused-0.69.0.sc");
+    let saved_volume = 69_236.637_420_83;
+    assert_tray_body(&mut opened, [18, 40, 24], saved_volume);
+
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Tray came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert_tray_body(&mut opened, [18, 40, 24], saved_volume);
+
+    run(&mut opened, "edit.undo", json!({}));
+    let round = run(&mut opened, "timeline.inspect", json!({"feature": "Chamfer round"}));
+    assert!(round["error"].is_null(), "{round}");
+    assert_tray_body(&mut opened, [26, 64, 40], 69_230.848_899_17);
+}
