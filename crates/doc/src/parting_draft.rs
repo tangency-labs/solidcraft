@@ -293,6 +293,13 @@ fn sort_side_with(facts: &[FaceFacts], angle: f64, kept: &BTreeSet<usize>, prove
             // while that plane tilts, and can't follow it: a boss's top round parted through its
             // axis.
             Lie::CutThroughAxis => {
+                // A hole or inside round (the material outside it) cut through its axis has no
+                // natural draft: each half of it leans back at the plane, and it needs a core
+                // (#35612 QA). It's refused as one not square to the plane is.
+                if f.catch == Catch::Hole {
+                    refused.push((i, Why::HoleAcross));
+                    continue;
+                }
                 // only a wall it meets along an edge: one tangent to its surface elsewhere on the
                 // body tilts without breaking anything of it
                 let beside_a_wall = f.shape == Shape::Torus

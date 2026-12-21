@@ -1916,3 +1916,21 @@ fn a_bent_tube_parted_through_its_middle_has_natural_draft() {
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
     assert!(e.contains("no walls to draft") && !e.contains("drafted before"), "{e}");
 }
+
+/// #35612 (QA, 12-21): a hole has no natural draft, even cut through its axis: each half of its
+/// wall leans back at the plane, and it needs a core. A 60 × 40 × 10 plate with a Ø10 bore
+/// through it, parted on XZ through the bore's axis, is refused as the same plane off its axis
+/// is, with the advice to keep it undrafted, where it built with the bore as natural draft.
+#[test]
+fn a_hole_parted_through_its_axis_is_refused_as_off_it() {
+    for y in [20, 22] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "B", "name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "base": [30, 20, 0], "operation": "cut", "targets": ["B"], "name": "Bore"}));
+        let e = s
+            .execute("solid.parting_draft", &json!({"plane": {"origin": [0, y, 0], "normal": [0, 1, 0]}, "angle": 1}))
+            .expect_err("refused")
+            .to_string();
+        assert!(e.contains("is a hole or inside round") && e.contains("Bore") && e.contains("keep them undrafted"), "y = {y}: {e}");
+    }
+}
