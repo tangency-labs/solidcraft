@@ -8671,7 +8671,7 @@ fn a_panel_file_control_grants_its_one_chosen_file_with_bound_ui_consent_or_a_re
             json!({"id":"sample","name":"Sample","version":"1","capabilities":["commands@0.2","folders@0.1","ui@0.1"],
             "runtime":{"module":"plugin.wasm","commands":[],"entries":[{"name":"make","input_schema":{"type":"object"}},{"name":"other","input_schema":{"type":"object"}}],
                 "permissions":{"files":[{"name":"work","read":true,"write":false}]},
-                "ui":{"ui_version":2,"panels":[{"id":"tools","title":"Tools","zones":["right"],
+                "ui":{"ui_version":3,"panels":[{"id":"tools","title":"Tools","zones":["right"],
                     "layout":{"root":0,"nodes":[{"widget":{"controls":{"root":tree}}}]}}],"workspaces":[]}}})
             .to_string()
             .as_bytes(),
