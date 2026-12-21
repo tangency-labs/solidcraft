@@ -22,7 +22,10 @@
 //! returned.
 
 use super::graph::faces_common_point;
-use super::{el, fill_hole_probe, smax, smin, Edge, Face, FillStats, Probe, Refusal, Round};
+use super::{
+    el, fill_hole_probe, smax, smin, with_attempt_stop, Edge, Face, FillStats, Probe, Refusal,
+    Round,
+};
 use crate::error::Result;
 use crate::geom::vector3d::sqrt;
 use crate::kernel::Kernel;
@@ -33,7 +36,8 @@ use crate::nurbs::b_spline_surface::{
 };
 use crate::surface::surface::Surface;
 use core::cmp::Ordering;
-use std::sync::{Mutex, PoisonError};
+use core::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// What [`certified_scale`] finds.
 #[derive(Debug, Clone, PartialEq)]
@@ -482,12 +486,53 @@ impl Model<'_> {
             .iter()
             .map(|_| Mutex::new(Some(self.kernel.metadata_view(&self.kernel.context))))
             .collect();
+        // Each node's verdict as it comes in, and its stop flag: a node whose ancestors'
+        // verdicts turn the path away from it is told to stop (`with_attempt_stop`). Its
+        // answer, if any, is never read: the path reads only the nodes the verdicts lead to,
+        // and those are never stopped.
+        let verdicts: Vec<Mutex<Option<bool>>> = tree.iter().map(|_| Mutex::new(None)).collect();
+        let stops: Vec<Arc<AtomicBool>> = tree
+            .iter()
+            .map(|_| Arc::new(AtomicBool::new(false)))
+            .collect();
+        let off_path = |node: usize| -> bool {
+            let mut c = node;
+            while c > 0 {
+                let p = (c - 1) / 2;
+                let certifies_child = c == 2 * p + 2;
+                let verdict = verdicts
+                    .get(p)
+                    .and_then(|v| *v.lock().unwrap_or_else(PoisonError::into_inner));
+                if verdict.is_some_and(|v| v != certifies_child) {
+                    return true;
+                }
+                c = p;
+            }
+            false
+        };
+        let settle = |node: usize, answer: &core::result::Result<Attempt, Refusal>| {
+            let Ok(attempt) = answer else { return };
+            if let Some(v) = verdicts.get(node) {
+                *v.lock().unwrap_or_else(PoisonError::into_inner) = Some(attempt.certified);
+            }
+            for (j, stop) in stops.iter().enumerate().skip(1) {
+                if off_path(j) {
+                    stop.store(true, AtomicOrdering::Relaxed);
+                }
+            }
+        };
         // (each attempt but the first a copy of solidcore_par: a thread of its own where there
         // are threads, the browser's worker pool included)
         let one = |copy: usize| {
             let Some(i) = rest.get(copy).copied().and_then(Search::index) else {
                 return;
             };
+            let Some(stop) = stops.get(copy + 1) else {
+                return;
+            };
+            if stop.load(AtomicOrdering::Relaxed) {
+                return;
+            }
             let Some(kernel) = kernels
                 .get(copy)
                 .and_then(|k| k.lock().unwrap_or_else(PoisonError::into_inner).take())
@@ -502,16 +547,19 @@ impl Model<'_> {
                 most,
                 size,
             };
-            let answer = model.attempt(i);
+            let answer = with_attempt_stop(Arc::clone(stop), || model.attempt(i));
+            settle(copy + 1, &answer);
             if let Some(slot) = slots.get(copy) {
                 *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
             }
         };
         // the first on this thread meanwhile
         let (first, _) = solidcore_par::run_beside("solidcore-setback", rest.len(), &one, || {
-            tree.first()
-                .and_then(|s| s.index())
-                .map(|i| self.attempt(i))
+            tree.first().and_then(|s| s.index()).map(|i| {
+                let answer = self.attempt(i);
+                settle(0, &answer);
+                answer
+            })
         });
         if let (Some(first), Some(slot)) = (first, done.first_mut()) {
             *slot = Some(first);
@@ -604,12 +652,72 @@ mod tests {
         }
     }
 
+    /// An attempt told to stop (`with_attempt_stop`, as the look-ahead tells a node its
+    /// ancestors' verdicts turned the path away from) gives up with `Cancelled`, at a scale
+    /// that certifies and at one that fails; with its flag clear it is the attempt made
+    /// without one: the same verdict and the same work.
+    #[test]
+    fn an_attempt_told_to_stop_gives_up_and_one_left_alone_is_unchanged() {
+        let kernel = Kernel::default();
+        let (faces, edges) = corner([2.0, 3.0, 4.0], 0, false);
+        let setbacks = [4.5, 4.75, 6.0];
+        let model = Model {
+            kernel: &kernel,
+            faces: &faces,
+            edges: &edges,
+            setbacks: &setbacks,
+            most: None,
+            size: 6.0,
+        };
+        for i in [1000, 1056] {
+            let plain = model.attempt(i).unwrap();
+            let left =
+                with_attempt_stop(Arc::new(AtomicBool::new(false)), || model.attempt(i)).unwrap();
+            assert_eq!(plain.certified, left.certified, "{i}");
+            assert_eq!(plain.work, left.work, "{i}");
+            let stopped = with_attempt_stop(Arc::new(AtomicBool::new(true)), || model.attempt(i));
+            assert!(
+                matches!(&stopped, Err(r) if matches!(r.error, crate::error::SolidError::Cancelled { .. })),
+                "{i}: {:?}",
+                stopped.map(|a| a.certified)
+            );
+            // the flag is this thread's only while the attempt runs
+            assert_eq!(model.attempt(i).unwrap().certified, plain.certified);
+        }
+    }
+
+    /// A stopped attempt that panics leaves no flag behind: the thread's next fill runs whole.
+    #[test]
+    fn a_panic_out_of_a_stopped_attempt_leaves_no_flag() {
+        let stopped = std::panic::catch_unwind(|| {
+            with_attempt_stop(Arc::new(AtomicBool::new(true)), || {
+                assert!(super::super::attempt_stopped());
+                panic!("an attempt that panics");
+            });
+        });
+        assert!(stopped.is_err());
+        assert!(!super::super::attempt_stopped());
+        // nested: the outer flag is back after the inner one panics
+        with_attempt_stop(Arc::new(AtomicBool::new(true)), || {
+            let inner = std::panic::catch_unwind(|| {
+                with_attempt_stop(Arc::new(AtomicBool::new(false)), || panic!("inner"));
+            });
+            assert!(inner.is_err());
+            assert!(super::super::attempt_stopped());
+        });
+        assert!(!super::super::attempt_stopped());
+    }
+
     /// A fill whose degrees below 9 run beside 9 (`Probe::lower_beside`) is the fill with its
-    /// degrees one at a time: the same fill or refusal and the same work, built or certify
-    /// only, on corners whose fills certify at 9, below 9 only, or nowhere.
+    /// degrees one at a time: the same fill or refusal, built or certify only, on corners
+    /// whose fills certify at 9, below 9 only, or nowhere. One at a time, the cheap degrees go
+    /// first (`CHEAP_DEGREE`): where one of them certifies, 9 is not solved, so a built fill
+    /// is the same with no more programmes solved.
     #[test]
     fn lower_degrees_beside_nine_are_the_degrees_one_at_a_time() {
         let kernel = Kernel::default();
+        // fills a cheap degree certified, 9 not solved
+        let mut cheaper = 0;
         for (radii, setbacks) in [
             ([2.0, 3.0, 4.0], [4.5, 4.75, 6.0]),
             ([2.0, 3.0, 4.0], [4.25; 3]),
@@ -634,14 +742,26 @@ mod tests {
                             fill_hole_probe(&kernel, &faces, &rounds, 1e-9, &mut probe, &mut stats);
                         (format!("{made:?}"), stats)
                     };
-                    assert_eq!(
-                        run(false),
-                        run(true),
-                        "{radii:?} {setbacks:?} at {k}, certify only {certify_only}"
-                    );
+                    let ((one, one_work), (beside, beside_work)) = (run(false), run(true));
+                    let at = format!("{radii:?} {setbacks:?} at {k}, certify only {certify_only}");
+                    assert_eq!(one, beside, "{at}");
+                    assert_eq!(one_work.uncertified, beside_work.uncertified, "{at}");
+                    // certify only, one at a time stops at the first cheap degree that certifies
+                    // or goes on to 9 after the cheap ones: its work is not the 9-first order's
+                    // either way, only its verdict is
+                    if !certify_only {
+                        assert!(one_work.solves <= beside_work.solves, "{at}");
+                        if one_work.solves < beside_work.solves {
+                            cheaper += 1;
+                        }
+                    }
                 }
             }
         }
+        assert!(
+            cheaper > 0 || solidcore_par::threads() < 3,
+            "no fill took a cheap degree"
+        );
     }
 
     #[test]
@@ -740,8 +860,9 @@ mod tests {
         }
     }
 
-    /// A search attempt fills its model as the corner's own fill does (`fill_hole_counted`):
-    /// degree 9 first, then up from the least degree, and gives the same verdict; one that
+    /// A search attempt fills its model as the corner's own fill does (`fill_hole_counted`,
+    /// which tries its cheap degrees before 9): degree 9 first, then up from the least
+    /// degree, and gives the same verdict; one that
     /// certifies stops at its first certified degree. An attempt whose degree 9 proves the
     /// sector conditions unmet stops there with that one programme, its verdict that of every
     /// degree by degree raising (from the least degree up, each failing attempt of the first
@@ -782,8 +903,13 @@ mod tests {
                 assert!(search.solves <= own.solves, "scale {k}");
                 assert!(search.qp_steps <= own.qp_steps, "scale {k}");
             } else {
-                assert_eq!(search.solves, own.solves, "scale {k}");
-                assert_eq!(search.qp_steps, own.qp_steps, "scale {k}");
+                // the corner's own fill tries its cheap degrees (up to CHEAP_DEGREE) before
+                // 9, whose proof then ends it as it ends the attempt: the attempt's
+                // programme, and at most one more per cheap degree
+                let cheap = super::super::graph::CHEAP_DEGREE - 2;
+                assert!(own.solves >= search.solves, "scale {k}");
+                assert!(own.solves <= search.solves + cheap, "scale {k}");
+                assert!(own.qp_steps >= search.qp_steps, "scale {k}");
             }
             if !certifies {
                 assert_eq!(search.solves, 1, "degree 9's proof ends the attempt");

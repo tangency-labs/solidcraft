@@ -177,6 +177,7 @@ use super::definition_box::{definition_partials_over_box, GnDefFace, GnDefs};
 use super::form::{binom, gn_form_normalized, GnSectionFormT};
 use super::interval::{cmax, cmin, round_down, round_up, Ivl};
 use super::series::{GnScalar, Ser, Trunc, VSer, MAX_E, MAX_S, TAYLOR, VZ};
+use super::shared_profile::{SharedProfile, StationRule};
 use super::station::{
     gn_evaluate_point_ref, gn_evaluate_vn, gn_jacobian_ref, gn_solve_station_with, gn_top_jets,
     knot, smax, solve4, span, GnIncremental, GnStation, GnSystem, Nurbs, Partials, StationOptions,
@@ -360,6 +361,21 @@ pub fn leader_series_over(
     Ok((l, t))
 }
 
+/// Not upstream (#20432): `s` cut to the leader's knots where it overlaps them. A probe box
+/// around a point on the net's end straddles the leader's end (by 2e-12 on `wr698`'s chamfer,
+/// 7.1e-15 on the 1 mm shell of #20432's coil), and [`knot_cuts`] refused it as a box past the
+/// knots, which left the offset's gap without a bound at the ends. The definition has no point
+/// past its leader's ends, so the cut box holds every point of the definition the whole box
+/// does. A box wholly past the knots, or with an end that is not finite, is left as it is, for
+/// `knot_cuts` to refuse.
+pub(crate) fn onto_leader_ends(l: &NurbsCurve, s: Ivl) -> Ivl {
+    let (first, last) = (knot(&l.u, l.p as isize), knot(&l.u, l.n as isize));
+    if !(s.lo.is_finite() && s.hi.is_finite()) || s.hi < first || s.lo > last {
+        return s;
+    }
+    Ivl::new(s.lo.max(first), s.hi.min(last))
+}
+
 /// [`leader_series_over`] over an `s` that may cross the leader's knots (not upstream): `s`
 /// cut at the knots strictly inside it, each part's series on its own piece, their hull
 /// coefficient by coefficient. Each coefficient encloses its derivative at every point of
@@ -404,6 +420,7 @@ pub fn leader_series_piecewise(
 /// `sm_GnLaw` (0d43b4c): a ball whose radius varies, its law r(s) over the leader's
 /// parameter (the x of a B-spline curve), with the curve's NURBS data.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum GnLaw<'a> {
     /// A radius prescribed along the leader's parameter.
     Curve {
@@ -412,8 +429,12 @@ pub enum GnLaw<'a> {
         /// The curve's NURBS data.
         n: NurbsCurve,
     },
-    /// Equal setbacks measured at the wedge of the two current feet.
-    EqualSetback(f64),
+    /// The setbacks along faces 0 and 1 (equal, or two that differ: T-7073) measured at the
+    /// wedge of the two current feet.
+    EqualSetback([f64; 2]),
+    /// A constant ball on supports of one height profile: the stations close on the
+    /// profiles' parameters ([`super::shared_profile`]).
+    SharedProfile(SharedProfile),
 }
 
 impl<'a> GnLaw<'a> {
@@ -429,12 +450,13 @@ impl<'a> GnLaw<'a> {
         })
     }
 
-    /// The size of a chamfer measured at the current wedge.
+    /// How the stations close, where not by the offsets' lengths (a law's are lengths too).
     #[must_use]
-    pub const fn equal_setback(&self) -> Option<f64> {
+    pub const fn rule(&self) -> Option<StationRule> {
         match *self {
             Self::Curve { .. } => None,
-            Self::EqualSetback(distance) => Some(distance),
+            Self::EqualSetback(setbacks) => Some(StationRule::EqualSetback(setbacks)),
+            Self::SharedProfile(shared) => Some(StationRule::SharedProfile(shared)),
         }
     }
 }
@@ -512,7 +534,7 @@ pub fn law_series_over(law: &GnLaw<'_>, s: Ivl, order: usize) -> Result<Ser<Ivl>
     let GnLaw::Curve { n: law, .. } = law else {
         return Err(SolidError::invalid_input(
             OP,
-            "equal setbacks use the local support normals",
+            "only a radius prescribed along the leader is a series in it",
         ));
     };
     let mut r = Ser::constant(IZ);
@@ -585,7 +607,7 @@ fn system<'a>(
     r: [f64; 2],
     side: [f64; 2],
     law: Option<&'a Ser<Ivl>>,
-    equal_setback: Option<f64>,
+    rule: Option<StationRule>,
 ) -> GnSystem<'a, Ivl> {
     let [p0, p1] = p;
     GnSystem {
@@ -596,7 +618,7 @@ fn system<'a>(
         side,
         hold: false,
         law,
-        equal_setback,
+        rule,
     }
 }
 
@@ -1136,6 +1158,7 @@ pub(crate) fn gn_enclose_on_held_pieces(
     side: [f64; 2],
     n: usize,
     order_s: usize,
+    law: Option<&GnLaw<'_>>,
     ends: [EndContinuation; 2],
     held: [[f64; 2]; 2],
 ) -> Result<Option<(Enclosure, [bool; 2])>> {
@@ -1156,7 +1179,7 @@ pub(crate) fn gn_enclose_on_held_pieces(
     let [l0, l1] = low;
     let cells = [cell(n0, l0, u0, v0), cell(n1, l1, u1, v1)];
     match enclose_over_cells(
-        k, faces_n, leader_n, at, r, side, n, order_s, None, None, ends, cells, None, false,
+        k, faces_n, leader_n, at, r, side, n, order_s, law, None, ends, cells, None, false,
     )? {
         Inner::Proved(e) => {
             let (enc, b) = *e;
@@ -1656,7 +1679,7 @@ fn enclose_over_cells(
     let s = at.s;
     let tr = Trunc::new(order_s, n)?;
     // a ball whose radius varies: its law over the span (0d43b4c)
-    let equal_setback = law.and_then(GnLaw::equal_setback);
+    let rule = law.and_then(GnLaw::rule);
     let law_r = match law {
         Some(law @ GnLaw::Curve { .. }) => {
             Some(gn_try!(law_series_over(law, s, order_s), Inner::Unproved))
@@ -1779,7 +1802,16 @@ fn enclose_over_cells(
         let pc = gn_try!(partials_over(xm, xm, 2), Inner::Unproved);
         let [pc0, pc1] = &pc;
         gn_try!(
-            gn_evaluate_point_ref([pc0, pc1], &leader, &tangent, r, side, law_r, equal_setback),
+            gn_evaluate_point_ref(
+                [pc0, pc1],
+                &xm.map(Ivl::from),
+                &leader,
+                &tangent,
+                r,
+                side,
+                law_r,
+                rule
+            ),
             Inner::Unproved
         )
     };
@@ -1793,7 +1825,7 @@ fn enclose_over_cells(
         );
         let [pb0, pb1] = &pb;
         let jac = gn_try!(
-            gn_jacobian_ref([pb0, pb1], &leader, &tangent, r, side, law_r, equal_setback),
+            gn_jacobian_ref([pb0, pb1], &bx_, &leader, &tangent, r, side, law_r, rule),
             Inner::Unproved
         );
         let jm = jac.map(|row| row.map(Ivl::mid));
@@ -1881,16 +1913,23 @@ fn enclose_over_cells(
             break;
         };
         let [pc0, pc1] = &pc;
-        let Ok(sgc) =
-            gn_evaluate_point_ref([pc0, pc1], &leader, &tangent, r, side, law_r, equal_setback)
-        else {
+        let Ok(sgc) = gn_evaluate_point_ref(
+            [pc0, pc1],
+            &xc.map(Ivl::from),
+            &leader,
+            &tangent,
+            r,
+            side,
+            law_r,
+            rule,
+        ) else {
             break;
         };
         let Ok(pb) = partials_over(bx_.map(|x| x.lo), bx_.map(|x| x.hi), 2) else {
             break;
         };
         let [pb0, pb1] = &pb;
-        let Ok(jac) = gn_jacobian_ref([pb0, pb1], &leader, &tangent, r, side, law_r, equal_setback)
+        let Ok(jac) = gn_jacobian_ref([pb0, pb1], &bx_, &leader, &tangent, r, side, law_r, rule)
         else {
             break;
         };
@@ -1937,7 +1976,7 @@ fn enclose_over_cells(
         partials_over(bx_.map(|x| x.lo), bx_.map(|x| x.hi), lk),
         Inner::Unproved
     );
-    let sysk = system(&pk, &leader, &tangent, r, side, law_r, equal_setback);
+    let sysk = system(&pk, &leader, &tangent, r, side, law_r, rule);
     let mut sx = bx_.map(Ser::constant);
     // the highest power of eps solved for (the section's jets of order n are the face
     // curve's)
@@ -2276,7 +2315,7 @@ fn piece_middle(
             tol,
             StationOptions {
                 law: mid_r.as_ref(),
-                equal_setback: law.and_then(GnLaw::equal_setback),
+                rule: law.and_then(GnLaw::rule),
                 ..StationOptions::default()
             }
         )
@@ -2353,17 +2392,20 @@ fn piece_ahead(
 /// The fewest pieces a level has for [`PiecesAhead`] to work them out beside each other.
 const PIECES_AHEAD_FROM: usize = 2;
 
-/// The most pieces [`PiecesAhead`] works out together: about one round of the side-by-side
-/// workers, so a level that stops early (a piece not proved, or its least values over the
-/// target) throws away at most one round of pieces it never reaches.
-const PIECES_AHEAD_BATCH: usize = 8;
+/// The most pieces [`PiecesAhead`] works out together: one round of the side-by-side
+/// workers ([`crate::beside::one_round`]), so a level that stops early (a piece not proved,
+/// or its least values over the target) throws away at most one round of pieces it never
+/// reaches.
+fn pieces_ahead_batch() -> usize {
+    crate::beside::one_round()
+}
 
 /// A piece's enclosures worked out ahead, with the work it counted.
 type AheadMade = (Result<AheadPiece>, crate::kernel::Counted);
 
 /// Not upstream: the enclosures of a level's pieces ([`gn_certify_span_reusing`]) worked out
 /// ahead on worker threads beside each other ([`crate::beside::work_beside`]), a batch of up
-/// to [`PIECES_AHEAD_BATCH`] from the piece the level needs next. A piece's enclosures read
+/// to [`pieces_ahead_batch`] from the piece the level needs next. A piece's enclosures read
 /// the faces, the leader, the law and its two end stations alone, so a worker works out
 /// the ones the level would, bit for bit: the level takes them in its own order, adds the
 /// work each counted as it takes it, and decides every piece as before. The pieces of a
@@ -2384,14 +2426,15 @@ struct PiecesAhead<'a> {
 impl<'a> PiecesAhead<'a> {
     /// The ahead of a level of `pieces` pieces; working nothing out ahead where `allowed` is
     /// not, for fewer than [`PIECES_AHEAD_FROM`] pieces, or where the helper declines
-    /// ([`crate::beside::declines`]).
+    /// ([`crate::beside::declines_within`]: a span worked out ahead beside others shares its
+    /// pieces over the same workers, [`crate::beside::work_beside_within`]).
     fn new(
         k: &'a Kernel,
         pieces: usize,
         allowed: bool,
         work: &'a (dyn Fn(&Kernel, usize) -> Result<AheadPiece> + Sync + 'a),
     ) -> Self {
-        let on = allowed && pieces >= PIECES_AHEAD_FROM && !crate::beside::declines(k);
+        let on = allowed && pieces >= PIECES_AHEAD_FROM && !crate::beside::declines_within(k);
         Self {
             k,
             work,
@@ -2409,9 +2452,10 @@ impl<'a> PiecesAhead<'a> {
             return None;
         }
         if i < self.from || i >= self.from + self.held.len() {
-            let count = self.pieces.saturating_sub(i).min(PIECES_AHEAD_BATCH);
+            let count = self.pieces.saturating_sub(i).min(pieces_ahead_batch());
             let work = self.work;
-            let Some(made) = crate::beside::work_beside(self.k, count, |wk, j| work(wk, i + j))
+            let Some(made) =
+                crate::beside::work_beside_within(self.k, count, |wk, j| work(wk, i + j))
             else {
                 self.on = false;
                 return None;
@@ -2586,26 +2630,52 @@ fn vat(v: &VSer<Ivl>, q: usize, i: usize, k: usize) -> Ivl {
     v.a.get(q).map_or(IZ, |c| c.at(i, k))
 }
 
-/// `sm_GnRowTermsOver`: the row terms over one piece, folded into `rt` (largest X, Y, R;
-/// least W); `false` where w's enclosure or a term is not proved. `f`, `centre`: the
-/// feet's and V's series over the piece (to order `K = 4 + SM_GN_TAYLOR` in s); `fm`,
-/// `cm`: at its middle (to K - 1); `d`: s less the middle over the piece.
-#[allow(clippy::too_many_arguments)]
-pub fn gn_row_terms_over(
-    k: &Kernel,
-    vary: &mut GnVarying,
+/// The equal area thumbweight over a piece: an interval that holds, for every s of the
+/// piece, the root w of `I(w) = Tg(s)` (`tg0`, the target's enclosure over the piece), by
+/// interval Newton about the float root `guess` on intervals of w widened from it; `None`
+/// where no step proves it (from `sm_GnRowTermsOver`, shared with the volume enclosure,
+/// #13644).
+pub(crate) fn gn_w_root(k: &Kernel, cells: &mut GnAreaCells, guess: f64, tg0: Ivl) -> Option<Ivl> {
+    let phi = cells.at(k, guess) - tg0;
+    let mut rho = 1.0e-12 * (1.0 + guess.abs());
+    for _ in 0..40 {
+        let w = Ivl::new(guess - rho, guess + rho);
+        if w.hi >= 1.0 {
+            return None;
+        }
+        // `held`: the interval (holding w, so the guess) over which `d1` holds I'; off the
+        // cells' grid the wider one the sum is kept by (#13383), where the root's
+        // interval Newton test is taken: `nn` inside it holds the root for every s
+        let (series, held) = cells.over_held(k, w);
+        let d1 = series.at(1);
+        if d1.hi < 0.0 {
+            let nn = Ivl::from(guess) - phi / d1;
+            if nn.lo > held.lo && nn.hi < held.hi {
+                return Some(nn);
+            }
+        }
+        rho *= 4.0;
+    }
+    None
+}
+
+/// `x = (F1 - V).(F2 - V) / (r1 r2)`, the cosine of the angle between the ball's radii to
+/// its contacts (offsets `r`), as a series in s over a piece, in its Taylor form at the
+/// piece's middle ([`centred`]) over `d`, s less the middle: its coefficients to order
+/// `K - 1` at the middle from the feet's and V's series there (`fm`, `cm`), its coefficient
+/// of order `K = 4 + SM_GN_TAYLOR` from theirs over the piece (`f`, `centre`). Taken about
+/// the middle, the feet and V keep the travel they share along the piece (from
+/// `sm_GnRowTermsOver`, shared with the volume enclosure, #13644).
+#[must_use]
+pub(crate) fn gn_wedge_cos_over(
     f: &[VSer<Ivl>; 2],
     centre: &VSer<Ivl>,
     fm: &[VSer<Ivl>; 2],
     cm: &VSer<Ivl>,
+    r: [f64; 2],
     d: Ivl,
-    guess: f64,
-    bar: &GnSectionFormT<Ivl>,
-    o: [f64; 3],
-    rt: &mut GnRowTerms,
-) -> bool {
+) -> Tay<Ivl> {
     const K: usize = 4 + TAYLOR;
-    let n = vary.n;
     let [f0, f1] = f;
     let [fm0, fm1] = fm;
     // x = (F1 - V).(F2 - V) / (r1 r2): at the middle to order K - 1, over the piece at
@@ -2629,43 +2699,40 @@ pub fn gn_row_terms_over(
             }
         }
     }
-    let [r1, r2] = vary.r;
+    let [r1, r2] = r;
     let inv_rr = Ivl::from(1.0) / (Ivl::from(r1) * Ivl::from(r2));
     for xi in &mut x_mid {
         *xi = *xi * inv_rr;
     }
     x_top = x_top * inv_rr;
-    let u = gn_half_angle(&centred(&x_mid, x_top, K, d));
+    centred(&x_mid, x_top, K, d)
+}
+
+/// `sm_GnRowTermsOver`: the row terms over one piece, folded into `rt` (largest X, Y, R;
+/// least W); `false` where w's enclosure or a term is not proved. `f`, `centre`: the
+/// feet's and V's series over the piece (to order `K = 4 + SM_GN_TAYLOR` in s); `fm`,
+/// `cm`: at its middle (to K - 1); `d`: s less the middle over the piece.
+#[allow(clippy::too_many_arguments)]
+pub fn gn_row_terms_over(
+    k: &Kernel,
+    vary: &mut GnVarying,
+    f: &[VSer<Ivl>; 2],
+    centre: &VSer<Ivl>,
+    fm: &[VSer<Ivl>; 2],
+    cm: &VSer<Ivl>,
+    d: Ivl,
+    guess: f64,
+    bar: &GnSectionFormT<Ivl>,
+    o: [f64; 3],
+    rt: &mut GnRowTerms,
+) -> bool {
+    const K: usize = 4 + TAYLOR;
+    let n = vary.n;
+    let u = gn_half_angle(&gn_wedge_cos_over(f, centre, fm, cm, vary.r, d));
     let tg = gn_target(&u);
-    let phi = vary.cells.at(k, guess) - tg.at(0);
-    let mut w0 = IZ;
-    let mut root = false;
-    let mut rho = 1.0e-12 * (1.0 + guess.abs());
-    let mut it = 0;
-    while it < 40 && !root {
-        let w = Ivl::new(guess - rho, guess + rho);
-        let below_one = w.hi < 1.0;
-        if !below_one {
-            break;
-        }
-        // `held`: the interval (holding w, so the guess) over which `d1` holds I'; off the
-        // cells' grid the wider one the sum is kept by (#13383), where the root's
-        // interval Newton test is taken: `nn` inside it holds the root for every s
-        let (series, held) = vary.cells.over_held(k, w);
-        let d1 = series.at(1);
-        if d1.hi < 0.0 {
-            let nn = Ivl::from(guess) - phi / d1;
-            if nn.lo > held.lo && nn.hi < held.hi {
-                w0 = nn;
-                root = true;
-            }
-        }
-        it += 1;
-        rho *= 4.0;
-    }
-    if !root {
+    let Some(w0) = gn_w_root(k, &mut vary.cells, guess, tg.at(0)) else {
         return false;
-    }
+    };
     let [w_lo, w_hi] = rt.w;
     rt.w = [cmin(w_lo, w0.lo), cmax(w_hi, w0.hi)];
     let over_w0 = vary.cells.over(k, w0);
@@ -2736,6 +2803,25 @@ pub fn gn_row_terms_over(
 
 /// The arc's homogeneous rows `H[j][q]` and weights `W[j]` ([`arc_rows`]).
 pub type ArcRows<S, const N: usize = { TAY + 1 }> = ([[TayN<S, N>; 3]; 3], [TayN<S, N>; 3]);
+
+/// The displacement from the ball centre to the touch circle centre, along the ball's
+/// velocity. It is the projection of the first rail's radius onto the tangent.
+pub(super) fn touch_offset<S: TayScalar + GnScalar, const N: usize>(
+    radius: &[TayN<S, N>; 3],
+    tangent: &[TayN<S, N>; 3],
+) -> Option<[TayN<S, N>; 3]> {
+    let mut dd = TayN::<S, N>::zero();
+    let mut bd = TayN::<S, N>::zero();
+    for (&dq, &bq) in tangent.iter().zip(radius) {
+        dd = dd + dq * dq;
+        bd = bd + bq * dq;
+    }
+    if !dd.at(0).is_positive() {
+        return None;
+    }
+    let along = bd / dd;
+    Some(tangent.map(|dq| along * dq))
+}
 
 /// `sm_ArcRows` (cc08236): the ball's circle as rows: the rational quadratic arc from the
 /// rail `rho1` to `rho2` about the ball's centre `m`, its control points `rho1, P1, rho2`
@@ -2906,18 +2992,13 @@ fn arc_terms_of<S: OverPiece>(
 ) -> ArcTerms {
     let [rho0, rho1] = rho;
     if let Some(dm) = dm {
-        let mut dd = Tay::<S>::zero();
-        let mut bd = Tay::<S>::zero();
-        for ((&dq, &mq), &r0q) in dm.iter().zip(&mc).zip(rho0) {
-            dd = dd + dq * dq;
-            bd = bd + (r0q - mq) * dq;
-        }
-        if !dd.at(0).is_positive() {
+        let [a, b, c] = *rho0;
+        let [x, y, z] = mc;
+        let Some(offset) = touch_offset(&[a - x, b - y, c - z], dm) else {
             return ArcTerms::UNPROVED;
-        }
-        let kk = bd / dd;
-        for (mq, &dq) in mc.iter_mut().zip(dm) {
-            *mq = *mq + kk * dq;
+        };
+        for (mq, dq) in mc.iter_mut().zip(offset) {
+            *mq = *mq + dq;
         }
     }
     let Some((h, w)) = arc_rows(rho0, rho1, &mc, o) else {
@@ -3444,12 +3525,13 @@ type FeetMade = (Result<Option<Enclosure>>, crate::kernel::Counted);
 
 /// Not upstream: the feet's Taylor models of a level's pieces ([`take_tight`], each from the
 /// piece's inputs alone) worked out ahead on worker threads beside each other
-/// ([`crate::beside::work_beside`]), a batch of up to [`PIECES_AHEAD_BATCH`] of the pieces
+/// ([`crate::beside::work_beside`]), a batch of up to [`pieces_ahead_batch`] of the pieces
 /// `which` lists from the one the level needs next. A worker's are the ones the level would
 /// take, bit for bit: the level takes them in its own order, adds the work each counted as
 /// it takes it, and decides every piece as before; those past a piece where it stops are
 /// dropped, their work not counted. Nothing is worked out ahead for fewer than
-/// [`PIECES_AHEAD_FROM`] pieces or where the helper declines ([`crate::beside::declines`]).
+/// [`PIECES_AHEAD_FROM`] pieces or where the helper declines
+/// ([`crate::beside::declines_within`], as for [`PiecesAhead`]).
 struct FeetAhead<'a, 'l> {
     k: &'a Kernel,
     ft: FeetTm<'a, 'l>,
@@ -3463,8 +3545,9 @@ impl<'a, 'l> FeetAhead<'a, 'l> {
     fn new<'c: 'a>(k: &'a Kernel, fc: &FeetCtx<'c, 'l>, which: Vec<usize>) -> Self {
         // a blend by its definition caches the stations it solves in its own copy, one
         // for the span: its models are taken in the level's order, not ahead
-        let on =
-            which.len() >= PIECES_AHEAD_FROM && fc.defs.is_none() && !crate::beside::declines(k);
+        let on = which.len() >= PIECES_AHEAD_FROM
+            && fc.defs.is_none()
+            && !crate::beside::declines_within(k);
         Self {
             k,
             ft: FeetTm::of(fc),
@@ -3486,11 +3569,11 @@ impl<'a, 'l> FeetAhead<'a, 'l> {
             .which
             .iter()
             .skip(from)
-            .take(PIECES_AHEAD_BATCH)
+            .take(pieces_ahead_batch())
             .copied()
             .collect();
         let ft = self.ft;
-        let made = crate::beside::work_beside(self.k, batch.len(), |wk, b| {
+        let made = crate::beside::work_beside_within(self.k, batch.len(), |wk, b| {
             let inp = pieces.get(*batch.get(b)?)?.inputs.as_deref()?;
             Some(feet_tm(wk, &ft, inp, [None, None]))
         });
@@ -4782,7 +4865,7 @@ pub fn gn_certify_span_reusing(
                 tol,
                 StationOptions {
                     law: end_r.as_ref(),
-                    equal_setback: law.and_then(GnLaw::equal_setback),
+                    rule: law.and_then(GnLaw::rule),
                     ..StationOptions::default()
                 },
             )
@@ -7720,6 +7803,7 @@ mod tests {
                 side,
                 0,
                 2,
+                None,
                 ends,
                 [[x(0.5), r], [u, 0.0]],
             )
@@ -7757,6 +7841,7 @@ mod tests {
             side,
             0,
             2,
+            None,
             ends,
             [[x(0.1), r], [x(0.1), 0.0]],
         );
@@ -7845,6 +7930,7 @@ mod tests {
             [-1.0, 1.0],
             0,
             2,
+            None,
             [EndContinuation::default(); 2],
             [[x(0.5), r], [x(0.5), 0.0]],
         )

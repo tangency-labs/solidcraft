@@ -1401,14 +1401,15 @@ fn a_timed_batch_of_readings_is_answered_beside_the_window() {
 /// window too, as there.
 #[test]
 fn a_timed_batch_of_readings_sent_to_a_tab_behind_is_answered_beside_the_window() {
+    let (mut h, tx, document) = mechanism_behind(true);
+    let base = h.app.docs.slot(0).unwrap().session.doc.clone();
+    let arm = base.assembly.joints[0].id;
     let request = |document: &str| {
-        let slide = json!({"occurrence": "Arm:1", "direction": [0, 1, 0], "from": 0, "to": 20, "step": 10});
-        let mut request = timed_readings(slide, "timings");
+        let sweep = json!({"occurrence": "Arm:1", "joint": arm, "from": 0, "to": 90, "step": 30});
+        let mut request = timed_readings(sweep, "timings");
         request["document"] = json!(document);
         request
     };
-    let (mut h, tx, document) = mechanism_behind(true);
-    let base = h.app.docs.slot(0).unwrap().session.doc.clone();
     let (req, reply) = crate::control::ControlRequest::new("engine.batch", request(&document));
     tx.send(req).unwrap();
     h.app.drain_control(&h.ctx);
@@ -1490,4 +1491,205 @@ fn a_batch_of_readings_the_agent_cursor_acts_out_is_answered_beside_the_window()
     assert_eq!(untimed(&acted["result"]), untimed(&at_once["result"]));
     assert!(*h.app.session.doc == *twin.app.session.doc, "the same design");
     assert_eq!(h.app.session.undo.len(), twin.app.session.undo.len(), "the same history");
+}
+
+/// A model render (`ui.render`) of the active design, with its bodies labelled or not, and of a
+/// design in a background tab: the desktop app draws it beside the window. The frames that take
+/// it answer nothing, the render waiting beside the window; its answer, once in, is the one the
+/// window gave drawing it itself, and so is its picture.
+#[test]
+fn a_model_render_is_drawn_beside_the_window_as_the_window_drew_it() {
+    use std::sync::{Arc, Mutex};
+
+    use serde_json::Value;
+
+    use crate::control::ControlRequest;
+
+    crate::gpu::install_cpu_picture_renderer();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    h.frames(1);
+    let design = h.app.session.document_id.clone();
+    let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-render-beside-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    // The reply without the file it names.
+    let unnamed = |mut v: Value| {
+        if let Some(r) = v.get_mut("result").and_then(Value::as_object_mut) {
+            r.remove("path");
+        }
+        if let Some(o) = v.as_object_mut() {
+            o.remove("path");
+        }
+        v
+    };
+    // Other tests install their renderers for the whole process: a case drawn by two is drawn again.
+    let renderer = || solidcraft_engine::capture::installed().map(|r| Arc::as_ptr(&r).cast::<()>().addr());
+    for (case, extra) in [("active", json!({})), ("labelled", json!({"labels": "bodies"})), ("background", json!({"document": design}))] {
+        if case == "background" {
+            crate::documents::new_tab(&mut h.app);
+            h.frames(1);
+            assert_ne!(h.app.session.document_id, design);
+        }
+        let ask = |name: &str| {
+            let mut p = json!({"path": dir.join(format!("{case}-{name}.png")).to_string_lossy(), "width": 32, "height": 32});
+            for (k, v) in extra.as_object().into_iter().flatten() {
+                p[k.as_str()] = v.clone();
+            }
+            p
+        };
+        for attempt in 0.. {
+            let drawn_by = renderer();
+            // Drawn on the window's thread, in the frame that takes it, as before.
+            h.app.apply_off_thread = None;
+            h.app.apply_gate = None;
+            let (req, reply) = ControlRequest::new("ui.render", ask("here"));
+            tx.send(req).unwrap();
+            h.frames(1);
+            let here = reply.try_recv().unwrap_or_else(|_| panic!("{case}: not answered in the frame"));
+            // The desktop app, the render held beside the window until the test lets it go on.
+            h.app.apply_off_thread = Some(Duration::ZERO);
+            let (go_on, gate) = std::sync::mpsc::channel();
+            h.app.apply_gate = Some(Arc::new(Mutex::new(gate)));
+            let (req, reply) = ControlRequest::new("ui.render", ask("beside"));
+            tx.send(req).unwrap();
+            h.frames(2);
+            assert!(reply.try_recv().is_err(), "{case}: the window drew the render itself");
+            let waiting = h.app.control_answering.len() + h.app.docs.background_slots().map(|s| s.jobs.chat_jobs.answering.len()).sum::<usize>();
+            assert_eq!(waiting, 1, "{case}: the render waits beside the window");
+            go_on.send(()).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(60);
+            let beside = loop {
+                h.frames(1);
+                if let Ok(v) = reply.try_recv() {
+                    break v;
+                }
+                assert!(std::time::Instant::now() < deadline, "{case}: no answer from beside the window");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            h.app.apply_gate = None;
+            if renderer() != drawn_by && attempt < 5 {
+                continue;
+            }
+            assert_eq!(here["ok"], true, "{case}: {here}");
+            assert_eq!(beside["ok"], true, "{case}: {beside}");
+            assert_eq!(unnamed(beside.clone()), unnamed(here.clone()), "{case}: another answer beside the window");
+            let picture = |name: &str| std::fs::read(dir.join(format!("{case}-{name}.png"))).unwrap();
+            assert!(picture("beside") == picture("here"), "{case}: another picture beside the window");
+            break;
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Cancelling a `ui.render` waiting beside the window (active design or background tab): when the
+/// request names a `path`, the stopped reply warns that its file may still be written; without a
+/// `path`, it reports that nothing was applied.
+#[test]
+fn a_cancelled_gated_model_render_with_path_says_file_may_be_written() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::control::ControlRequest;
+    use crate::control_job::Cancel;
+
+    crate::gpu::install_cpu_picture_renderer();
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 30, "height": 20})).unwrap();
+    h.app.session.settle_feature_checks(true);
+    h.frames(1);
+    let design = h.app.session.document_id.clone();
+    let dir = h.dir.join("render-beside-cancel");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    h.app.control_rx = Some(rx);
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    for (case, writes_file, params) in [
+        ("active-path", true, json!({"path": dir.join("active.png").to_string_lossy(), "width": 32, "height": 32})),
+        ("active-inline", false, json!({"width": 32, "height": 32})),
+        ("background-path", true, json!({"document": design, "path": dir.join("background.png").to_string_lossy(), "width": 32, "height": 32})),
+        ("background-inline", false, json!({"document": design, "width": 32, "height": 32})),
+    ] {
+        if case == "background-path" {
+            crate::documents::new_tab(&mut h.app);
+            h.frames(1);
+            assert_ne!(h.app.session.document_id, design);
+        }
+        let (go_on, gate) = std::sync::mpsc::channel();
+        h.app.apply_gate = Some(Arc::new(Mutex::new(gate)));
+        let (req, reply) = ControlRequest::new("ui.render", params);
+        let ticket = req.ticket.clone();
+        tx.send(req).unwrap();
+        h.frames(2);
+        assert!(reply.try_recv().is_err(), "{case}: the window drew the render itself");
+        let waiting = h.app.control_answering.len() + h.app.docs.background_slots().map(|s| s.jobs.chat_jobs.answering.len()).sum::<usize>();
+        assert_eq!(waiting, 1, "{case}: the render waits beside the window");
+        assert_eq!(ticket.cancel(), Cancel::Stopped { writes_file }, "{case}: ticket cancel");
+        h.frames(1);
+        let stopped = reply.try_recv().unwrap_or_else(|_| panic!("{case}: cancelled render was not answered"));
+        assert_eq!(stopped["ok"], false, "{case}: {stopped}");
+        assert_eq!(stopped["stopped"], true, "{case}: {stopped}");
+        let err = stopped["error"].as_str().unwrap_or("");
+        if writes_file {
+            assert!(err.contains("file may still be written"), "{case}: {stopped}");
+            assert!(!err.contains("nothing was applied"), "{case}: {stopped}");
+        } else {
+            assert!(err.contains("nothing was applied"), "{case}: {stopped}");
+            assert!(!err.contains("file may still be written"), "{case}: {stopped}");
+        }
+        let _ = go_on.send(());
+        h.app.apply_gate = None;
+    }
+}
+
+/// Frames until nothing computes off the window thread (a few seconds at most).
+fn until_computed(h: &mut Harness) {
+    for _ in 0..1000 {
+        if h.app.computing_since().is_none() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    h.frames(1);
+}
+
+/// Ticket 7072: a kernel switch (Preferences' Kernel) builds the shown design again off the
+/// window thread, as Compute All does, so a kernel that never answers leaves the window working:
+/// the switch returns with the rebuild computing and the window's model as it was, and the
+/// design is built anew once it is in. The design in another tab is not built on the window
+/// thread either: it is built anew, off the window thread, when it is next shown.
+#[test]
+fn a_kernel_switch_builds_the_designs_again_off_the_window_thread() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.apply_off_thread = Some(Duration::ZERO);
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+    h.frames(1);
+    let tab_a = h.app.docs.current_tab();
+    crate::documents::new_tab(&mut h.app);
+    h.app.run("solid.box", json!({"length": 20, "width": 10, "height": 10})).unwrap();
+    h.frames(1);
+    let shown = h.app.session.model.state();
+    let hidden = slot(&mut h, tab_a).session.model.state();
+    let hidden_evaluations = slot(&mut h, tab_a).session.evaluation_count();
+
+    crate::prefs::rebuild_open_designs(&mut h.app);
+    assert!(std::sync::Arc::ptr_eq(&shown, &h.app.session.model.state()), "the window thread built the shown design");
+    assert!(h.app.computing_since().is_some(), "the rebuild computes off the window thread");
+    assert_eq!(slot(&mut h, tab_a).session.evaluation_count(), hidden_evaluations, "the hidden design was built on the window thread");
+    assert!(slot(&mut h, tab_a).kernel_rebuild_owed);
+    until_computed(&mut h);
+    assert!(!std::sync::Arc::ptr_eq(&shown, &h.app.session.model.state()), "the shown design was not built anew");
+    h.step(&json!({"expect":{"bodies":1,"volume":2000}})).unwrap();
+
+    assert!(crate::documents::select_tab(&mut h.app, tab_a));
+    assert!(std::sync::Arc::ptr_eq(&hidden, &h.app.session.model.state()), "showing the design built it on the window thread");
+    assert!(h.app.computing_since().is_some(), "the design shown again is built anew off the window thread");
+    until_computed(&mut h);
+    assert!(!std::sync::Arc::ptr_eq(&hidden, &h.app.session.model.state()), "the design shown again was not built anew");
+    h.step(&json!({"expect":{"bodies":1,"volume":1000}})).unwrap();
 }
