@@ -224,6 +224,9 @@ fn a_held_sheets_sketch_and_fill_are_out_of_date_by_their_kinds() {
     run(&mut s, "drawing.set", json!({"updates": "deferred"}));
     run(&mut s, "drawing.update", json!({}));
     assert!(of_kind(&checked(&mut s, json!({})), "out_of_date").is_empty());
+    // The check beside the window runs on a copy: it too finds an unchanged sketch and fill up to date.
+    let beside = checked(&mut s.scratch_as_shown(), json!({}));
+    assert!(of_kind(&beside, "out_of_date").is_empty(), "{beside}");
     with_the_model(&mut s, |s| {
         run(s, "solid.box", json!({"length": 20, "width": 20, "height": 40, "corner": [40, 60, 0], "body_name": "Tower", "operation": "new"}));
     });
