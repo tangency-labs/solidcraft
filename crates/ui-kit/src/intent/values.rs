@@ -21,7 +21,7 @@ fn reversed_bounds(ty: &ValueType) -> bool {
     }
 }
 
-fn display(value: &ValueData) -> String {
+pub(super) fn display(value: &ValueData) -> String {
     match value {
         ValueData::Number(x) | ValueData::Length(x) => x.to_string(),
         ValueData::Angle(x) => x.to_degrees().to_string(),

@@ -7392,6 +7392,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcraft-manipulation"
+version = "0.67.1"
+dependencies = [
+ "cad-geom",
+ "solidcraft-kernel",
+ "solidcraft-ui-intent",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "solidcraft-math"
 version = "0.69.0"
 dependencies = [
@@ -7593,6 +7603,7 @@ dependencies = [
  "solidcraft-io",
  "solidcraft-kernel",
  "solidcraft-look",
+ "solidcraft-manipulation",
  "solidcraft-space-mouse",
  "solidcraft-theme",
  "solidcraft-ui-intent",
@@ -7618,6 +7629,7 @@ dependencies = [
 name = "solidcraft-ui-intent"
 version = "0.69.0"
 dependencies = [
+ "cad-geom",
  "schemars",
  "serde",
  "serde_json",
@@ -7629,6 +7641,7 @@ name = "solidcraft-ui-kit"
 version = "0.69.0"
 dependencies = [
  "arboard",
+ "cad-geom",
  "egui",
  "egui-wgpu",
  "image",
