@@ -257,6 +257,47 @@ fn units_materials_and_rules_come_back() {
     assert_eq!(a, b, "mass comes from the replayed material");
 }
 
+/// A design material's look keeps its surface response (`pbr`), a look with a label no library of
+/// the app has (one `library.apply` leaves) replays as its colour and response, and the engineering
+/// card comes back. The script used to carry the colour and opacity alone, and its replay stopped
+/// at a look with an unknown label.
+#[test]
+fn a_materials_surface_response_look_name_and_card_come_back() {
+    use solidcraft_doc::pbr_appearance::PbrParameters;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Cube"}));
+    run(
+        &mut s,
+        "material.create",
+        json!({"name": "Glossy", "density_g_cm3": 2.0, "color": "#805030", "pbr": {"metallic": 0.5, "roughness": 0.4, "dielectric_ior": 1.5}}),
+    );
+    run(&mut s, "material.create", json!({"name": "Timber", "density_g_cm3": 0.8, "color": "#b47846"}));
+    // As `library.apply` leaves a material: its look keeps the label the library entry gave it.
+    if let Some(look) = s.doc_mut().user_materials.get_mut(1).and_then(|m| m.appearance.as_mut()) {
+        look.name = "Timber tint".into();
+        look.pbr = PbrParameters::new(0.0, 0.65, 1.4).ok();
+    }
+    let card = json!({"schema_version": 1, "designation": "Original synthetic candidate", "family": "other",
+        "sources": [{"id": "fixture", "title": "Original invented density", "kind": "illustrative", "license": "MIT"}],
+        "properties": [{"source_id": "fixture", "conditions": {"temperature_k": 293.15, "state": "synthetic"}, "data": {"kind": "density", "kg_m3": 700.0}}]});
+    run(&mut s, "material.create", json!({"name": "Carded", "density_g_cm3": 0.7, "physical_card": card}));
+    run(&mut s, "material.assign", json!({"bodies": ["Cube"], "material": "Timber"}));
+    let exported = run(&mut s, "timeline.export_script", json!({}));
+    let t = replay(&serde_json::from_str(&exported["script"].to_string()).unwrap());
+    assert_eq!(t.doc.user_materials.len(), 3);
+    for (a, b) in s.doc.user_materials.iter().zip(&t.doc.user_materials) {
+        assert_eq!(a.name, b.name);
+        assert_eq!(a.density, b.density, "{}", a.name);
+        assert_eq!(a.physical_card, b.physical_card, "{}", a.name);
+        let values = |m: &solidcraft_doc::UserMaterial| m.appearance.as_ref().map(|l| (l.color, l.opacity, l.pbr));
+        assert_eq!(values(a), values(b), "{}", a.name);
+    }
+    assert_eq!(t.doc.materials, s.doc.materials);
+    // The one thing a replay cannot give back is a look's label, and the reply says so.
+    let omitted: Vec<&str> = exported["omitted"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    assert_eq!(omitted, ["look name `Timber tint` of material `Timber`"]);
+}
+
 #[test]
 fn design_properties_come_back_and_odd_keys_are_listed() {
     let mut s = Session::default();
