@@ -62,10 +62,9 @@ pub fn polyline_fraction_at(line: &[Vec3], at: Vec3) -> Option<f64> {
     best.map(|(_, f)| f.clamp(0.0, 1.0))
 }
 
-/// Half-length point, its segment direction, and the reference direction at that point.
-pub fn polyline_middle_frame(line: &[Vec3]) -> Option<(Vec3, Vec3, Vec3)> {
-    let (mid, tangent) = point_and_tangent_at(line, 0.5)?;
-    Some((mid, tangent, tangent))
+/// Half-length point and the direction of its segment.
+pub fn polyline_middle_frame(line: &[Vec3]) -> Option<(Vec3, Vec3)> {
+    point_and_tangent_at(line, 0.5)
 }
 
 /// Direction away from the end at `p`, ignoring repeated samples at that end.

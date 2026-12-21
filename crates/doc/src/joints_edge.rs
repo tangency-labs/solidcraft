@@ -4,7 +4,8 @@
 //! hardware set 40 mm in from a panel's corner stays 40 mm in from that corner at any size.
 //!
 //! The frame never depends on which way an edge's curve runs: z is the face's outward normal;
-//! at the middle y points into the face, square to the edge, and x = y × z runs along it; at a
+//! at the middle y points to the side of the edge the face's centroid is on (the side joints have
+//! always been saved with), square to the edge, and x = y × z runs along it; at a
 //! corner x and y run along the two edges, away from the corner into the face, in the order that
 //! makes the frame right-handed.
 
@@ -46,11 +47,19 @@ fn points(b: &ModelBody, i: usize) -> Option<Vec<Vec3>> {
         .or_else(|| crate::name_lookup::BodyEdges::new(b).mesh.edges.get(i).cloned())
 }
 
-fn half_length(b: &ModelBody, i: usize) -> Result<Option<(Vec3, Vec3, Vec3)>> {
+fn half_length(b: &ModelBody, i: usize) -> Result<Option<(Vec3, Vec3)>> {
     if let Some(value) = available(kernel::edge_half_length(&b.body, i))?.flatten() {
         return Ok(Some(value));
     }
     Ok(points(b, i).and_then(|ps| cad_geom::polyline::polyline_middle_frame(&ps)))
+}
+
+/// The centroid of planar face `f`: from its exact surface and trim, else as measured for display.
+fn centroid(b: &ModelBody, f: usize) -> Result<Option<Vec3>> {
+    if let Some((_, centroid)) = available(b.body.face_centroid(f))?.flatten() {
+        return Ok(Some(centroid));
+    }
+    Ok(b.joint_faces()?.iter().find(|info| info.index == f).map(|info| info.centroid))
 }
 
 fn ends(b: &ModelBody) -> Result<Vec<[Vec3; 2]>> {
@@ -165,16 +174,11 @@ pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap
     let (face_index, z) = face_of(b, i, face.as_deref(), pick)?;
     let local = match corner {
         None => {
-            let (mid, along, reference) = half_length(b, i)?.ok_or_else(bad)?;
-            let inward = match available(b.body.edge_inward(i, face_index))? {
-                Some(v) => Vec3::new(v[0], v[1], v[2]),
-                None => {
-                    let faces = b.joint_faces()?;
-                    let centroid = faces.iter().find(|f| f.index == face_index).ok_or_else(bad)?.centroid;
-                    cad_geom::frame::toward(mid, centroid)
-                }
-            };
-            let x = cad_geom::frame::planar_edge_x(along, z, reference, inward).ok_or_else(bad)?;
+            let (mid, along) = half_length(b, i)?.ok_or_else(bad)?;
+            // The centroid's side, not the material's: they differ on a cutout's edge, where the
+            // material's side would turn the parts of saved joints round (#33070).
+            let side = centroid(b, face_index)?.ok_or_else(bad)?;
+            let x = cad_geom::frame::planar_edge_x(along, z, mid, side).ok_or_else(bad)?;
             frame(mid, z, Some(x)).ok_or_else(bad)
         }
         Some(other) => {
@@ -205,7 +209,7 @@ pub(super) fn edge_frame(doc: &Document, st: &ModelState, comp: u64, snap: &Snap
                 // The edge's run, the way `want` points.
                 EdgeAxis::Along(_) => {
                     let run = match corner {
-                        None => half_length(b, i)?.map(|(_, tangent, _)| tangent),
+                        None => half_length(b, i)?.map(|(_, tangent)| tangent),
                         Some(_) => leaving(b, i, at, tol(b)),
                     }
                     .ok_or_else(bad)?;

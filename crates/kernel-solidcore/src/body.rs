@@ -6957,7 +6957,7 @@ mod joint_frame_tests {
             Some([(t - 10.0) * 0.4, 0.0, 0.0])
         }
         fn tangent(&self, t: f64) -> Option<[f64; 3]> {
-            assert_eq!(t, 15.0); // Reference stays in the held parameter.
+            assert_eq!(t, 15.0); // Asked for in the held parameter.
             Some([1.0, 0.0, 0.0])
         }
         fn kind(&self) -> solidcraft_kernel_api::HeldCurveKind {
@@ -6973,13 +6973,12 @@ mod joint_frame_tests {
     }
 
     #[test]
-    fn edge_half_length_uses_the_exact_interval_and_held_reference() {
+    fn edge_half_length_uses_the_exact_interval() {
         let curve = EdgeCurve(EdgeCurveForm::Held(Box::new(Reparameterised)));
-        let (point, tangent, reference) = crate::curvature_comb::half_length_on(&curve).unwrap().unwrap();
+        let (point, tangent) = crate::curvature_comb::half_length_on(&curve).unwrap().unwrap();
         // A straight four-unit polyline has its half-length point at x=2.
         assert!(point.dist(Vec3::new(2.0, 0.0, 0.0)) < 1e-9);
         assert_eq!(tangent, Vec3::X);
-        assert_eq!(reference, Vec3::X);
     }
 
     #[test]

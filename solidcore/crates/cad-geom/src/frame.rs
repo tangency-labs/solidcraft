@@ -127,22 +127,19 @@ pub fn transport(u: [f64; 3], a: [f64; 3], b: [f64; 3]) -> Result<[f64; 3], Tran
     unit(sub(rotated, scaled(b, dot(rotated, b)))).ok_or(TransportRefused::LostPerpendicular)
 }
 
-/// Along-edge x axis for a planar edge frame. Compare the topology's inward
-/// direction with the tangent at its reference parameter, then keep that side
-/// at the half-length tangent. This works across concavities and openings.
+/// The x axis of a frame on a planar face at `mid` of one of its edges: along the edge, with the
+/// frame's y square to it on the side `centroid` (the face's) lies. That side is where the
+/// material is on a convex face, but not on every edge of a face with a cutout or a concave
+/// corner. A centroid on the edge's own line gives the side `normal` x `along`.
 pub fn planar_edge_x(
     along: cad_values::Vec3,
     normal: cad_values::Vec3,
-    reference: cad_values::Vec3,
-    inward: cad_values::Vec3,
+    mid: cad_values::Vec3,
+    centroid: cad_values::Vec3,
 ) -> Option<cad_values::Vec3> {
     use crate::vec_geom::Vec3Geom;
     let y = normal.cross(along);
-    let y = if normal.cross(reference).dot(inward) < 0.0 {
-        -y
-    } else {
-        y
-    };
+    let y = if y.dot(centroid - mid) < 0.0 { -y } else { y };
     y.cross(normal).normalized()
 }
 
@@ -232,15 +229,24 @@ pub fn z_frame(z: [f64; 3], x: Option<[f64; 3]>) -> Result<[[f64; 3]; 3], ZFrame
     ])
 }
 
-/// Vector from an origin towards a face reference point.
-pub fn toward(origin: cad_values::Vec3, reference: cad_values::Vec3) -> cad_values::Vec3 {
-    reference - origin
-}
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// The edge x = 360 of a cutout, run either way, on a face whose centroid is at x = 193:
+    /// y points to -X, the centroid's side, so x = y x z is +Y.
+    #[test]
+    fn an_edge_frame_takes_the_side_of_the_centroid_whichever_way_the_edge_runs() {
+        use cad_values::Vec3;
+        let (mid, centroid) = (Vec3::new(360.0, 150.0, 2.0), Vec3::new(193.0, 150.0, 2.0));
+        for along in [Vec3::Y, -Vec3::Y] {
+            assert_eq!(
+                super::planar_edge_x(along, Vec3::Z, mid, centroid).unwrap(),
+                Vec3::Y
+            );
+        }
+    }
 
     #[test]
     fn a_z_frame_is_proper_takes_the_shortest_turn_and_keeps_a_given_x() {

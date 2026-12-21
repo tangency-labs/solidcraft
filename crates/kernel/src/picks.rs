@@ -211,11 +211,11 @@ pub fn split_piece_sides(split: &Body, faces: &[usize], tool: &SplitTool) -> Res
     }
 }
 
-/// Half-length point and tangent, and parameter-midpoint reference tangent.
+/// The point half way along an edge by length, and the tangent there.
 ///
 /// # Errors
 /// A body the kernel cannot measure exactly, or a failed curve evaluation.
-pub fn edge_half_length(b: &Body, edge: usize) -> Result<Option<(Vec3, Vec3, Vec3)>> {
+pub fn edge_half_length(b: &Body, edge: usize) -> Result<Option<(Vec3, Vec3)>> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
         Which::Solidcore => crate::guard("edge half length", || solidcraft_kernel_solidcore::edge_half_length(b, edge)),

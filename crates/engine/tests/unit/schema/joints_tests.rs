@@ -2101,3 +2101,42 @@ fn edge_frame_of_a_loopback_held_body_stays_on_its_edge() {
     let origin = Vec3::new(m[3][0], m[3][1], m[3][2]);
     assert!(points.windows(2).any(|w| origin.dist_to_segment(w[0], w[1]) < 1e-9));
 }
+
+/// `fixture`, saved by the 0.69.0 release CLI: a grounded panel and a peg fixed at the middle of
+/// one of its edges, `at`. The peg's frame has z = -Z (it faces the panel's top), and `x` and `y`
+/// are where its own x and y point. It must stay there on opening and through a solve.
+fn a_part_on_an_edge_stays_where_0_69_0_saved_it(fixture: &str, x: [f64; 3], y: [f64; 3], at: [f64; 3]) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    let want = [x, y, [0.0, 0.0, -1.0], at];
+    let check = |s: &Session, when: &str| {
+        let peg = s.doc.occurrences.iter().find(|o| o.name == "Peg:1").expect("the peg");
+        for (got, want) in peg.transform.iter().zip(&want) {
+            for (got, want) in got.iter().zip(want) {
+                assert!((got - want).abs() < 1e-9, "{fixture} {when}: {:?}", peg.transform);
+            }
+        }
+    };
+    check(&s, "opened");
+    let solved = s.execute("joint.solve", &json!({})).unwrap();
+    assert_eq!(solved["errors"], json!([]), "{fixture}: {solved}");
+    check(&s, "solved");
+}
+
+/// The right edge (x = 360, y 100 to 200) of a 60 x 100 cutout in a 400 x 300 x 2 panel. The top's
+/// centroid is at x = (200 * 120000 - 330 * 6000) / 114000 = 193.2, across the cutout from the
+/// material beside that edge. The edge frame's y is the centroid's side, -X, so its x is +Y; the
+/// peg faces it, so its own x is -X and its y is +Y.
+#[test]
+fn a_joint_on_a_cutout_edge_saved_by_0_69_0_keeps_its_part_in_place() {
+    a_part_on_an_edge_stays_where_0_69_0_saved_it("joint-cutout-edge-0.69.0.sc", [-1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [360.0, 150.0, 2.0]);
+}
+
+/// The inner edge (y = 50, x 50 to 400) of an L: 400 x 50 along X and 50 x 250 above it. The top's
+/// centroid is at y = (25 * 20000 + 175 * 12500) / 32500 = 82.7, off the material beside that
+/// edge. The edge frame's y is +Y, so its x is +X; the peg's own x is +Y and its y is +X.
+#[test]
+fn a_joint_on_an_inner_corner_edge_saved_by_0_69_0_keeps_its_part_in_place() {
+    a_part_on_an_edge_stays_where_0_69_0_saved_it("joint-inner-corner-edge-0.69.0.sc", [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [225.0, 50.0, 2.0]);
+}
