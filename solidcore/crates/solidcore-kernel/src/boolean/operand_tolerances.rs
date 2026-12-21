@@ -22,19 +22,21 @@ use crate::geom::certified::{distance, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{
     coincidence_reach_3d, coincidence_tol_3d, size_estimate_to_zone_tol_3d, zone_reach_3d,
-    USE_DEFAULT, ZONE_TOL_3D,
+    zone_tol3d, USE_DEFAULT, ZONE_TOL_3D,
 };
+use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::combine_coincident_vertices;
 use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::brep::validation::{check_brep, update_tolerances_after_boolean, CheckLevel};
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
-use crate::topology::{edge, vertex, Brep, EdgeId, VertexId};
+use crate::topology::{edge, vertex, Brep, EdgeId, FaceId, VertexId};
 
 /// Two different drops of a corner on the two straight edges of a planar corner are
 /// two places. If both lie in the intersection search bands but past the edges' own
@@ -252,10 +254,45 @@ const OP_DISTINCT_VERTEX_PLANES: &str = "boolean::operand_tolerances::distinct_v
 /// A planar face of one operand used to detect vertices of the other operand sitting strictly
 /// past coincidence reach yet inside the intersection search band (`v.tol + f.tol`).
 struct PlanarFaceBox {
+    face: FaceId,
     origin: Point3,
     normal: Point3,
     tol: f64,
+    origin_scale: f64,
     bbox: Extent3d,
+}
+
+/// True when the orthogonal foot of `p` on the plane of `pf` lies on the trimmed planar face
+/// `pf.face` of `body` (interior, boundary edge, or vertex) within `v_tol` combined with the
+/// matched entity's own tolerance. Keeps a vertex sitting inside the face's bounding box but
+/// over an inner hole or outer notch from triggering operand tightening.
+fn point_on_planar_face(
+    k: &Kernel,
+    body: &mut Brep,
+    pf: &PlanarFaceBox,
+    p: Point3,
+    signed_dist: f64,
+    v_tol: f64,
+) -> Result<bool> {
+    let foot = p - signed_dist * pf.normal;
+    let mut pc = PointClassification::new(zone_tol3d(k, v_tol));
+    let Some(_uv) = point_3d_classify_at(
+        k,
+        body,
+        pf.face,
+        foot,
+        v_tol,
+        true,
+        &mut pc,
+        Point3dClassifyOptions::default(),
+    )?
+    else {
+        return Ok(false);
+    };
+    Ok(matches!(
+        pc.point_class(),
+        PointClassType::Face | PointClassType::Edge | PointClassType::Vertex
+    ))
 }
 
 /// True when `vid` of `other` bounds a non-parallel planar face that actually crosses `pf`'s
@@ -309,16 +346,21 @@ fn has_shallow_crossing_face(
     Ok(false)
 }
 
-/// Vertices of `other` sitting near a planar face of `body` with a plane separation strictly past
-/// coincidence reach (`coincidence_reach_3d`) and within the intersection search band
-/// (`zone_reach_3d(v.tol + f.tol)`), where an incident planar face crosses the plane at a shallow
-/// enough angle that the face-face intersection line passes strictly outside `reach`
-/// (`separation / sin(theta) > reach`). In that band, the intersector can capture the vertex onto
-/// the face while its crossing line sits well outside the vertex ball, leaving an open loop or a
-/// missing radial sector in `make_faceuse` (#35092). Resolve the smallest such separation before
-/// any face pair is classified; coincidences (`<= coincidence_reach_3d`), non-crossing contacts
-/// (such as a pad corner grazing a perpendicular wall), and steep crossings are left untouched.
-fn distinct_vertex_planes(k: &Kernel, body: &Brep, other: &Brep) -> Result<f64> {
+/// Vertices of `other` sitting over a trimmed planar face of `body` with a plane separation
+/// strictly past coincidence reach (`coincidence_reach_3d`) and within the intersection search
+/// band (`zone_reach_3d(v.tol + f.tol)`), where an incident planar face crosses the plane at a
+/// shallow enough angle that the face-face intersection line passes strictly outside `reach`
+/// (`separation / sin(theta) > reach`). In that band (`docs/booleans.md` §5/§10, "The
+/// coincidence rule in migration"), `split_edges_at_vertices`, `coincident_line_edges`,
+/// `crossing_inside_coincident_pair`, `ProtoTopologyManager::find_or_create_proto_vertex_crossing`,
+/// and `intersect/curve_class`'s summed-tolerance sites can pair the edges across the gap and
+/// drop the transverse chamfer/wall intersection endpoints, leaving an open loop or a missing
+/// radial sector in `make_faceuse` (#35092). Resolve the smallest such separation before any
+/// face pair is classified, following `distinct_corner_feet` and `distinct_circular_rims`;
+/// coincidences (`<= coincidence_reach_3d`), vertices over holes/notches, non-crossing contacts
+/// (such as a pad corner grazing a perpendicular wall), and steep crossings (such as
+/// perpendicular pockets) are left untouched.
+fn distinct_vertex_planes(k: &Kernel, body: &mut Brep, other: &Brep) -> Result<f64> {
     let mut smallest = f64::INFINITY;
     let mut faces: Vec<PlanarFaceBox> = Vec::new();
     let mut max_face_tol = 0.0_f64;
@@ -337,15 +379,6 @@ fn distinct_vertex_planes(k: &Kernel, body: &Brep, other: &Brep) -> Result<f64> 
         }
         let normal = raw_n * (1.0 / len);
         let origin = pos.origin();
-        if !(origin.x.is_finite()
-            && origin.y.is_finite()
-            && origin.z.is_finite()
-            && normal.x.is_finite()
-            && normal.y.is_finite()
-            && normal.z.is_finite())
-        {
-            continue;
-        }
         let bbox = crate::query::api_queries::face_bounding_box(k, body, f, false)?;
         if !bbox.is_defined() {
             continue;
@@ -354,15 +387,17 @@ fn distinct_vertex_planes(k: &Kernel, body: &Brep, other: &Brep) -> Result<f64> 
         if !(tol.is_finite() && tol > 0.0) {
             continue;
         }
+        let origin_scale = origin.x.abs().max(origin.y.abs()).max(origin.z.abs());
         max_face_tol = max_face_tol.max(tol);
-        max_origin_scale = max_origin_scale
-            .max(origin.x.abs())
-            .max(origin.y.abs())
-            .max(origin.z.abs());
+        if origin_scale.is_finite() {
+            max_origin_scale = max_origin_scale.max(origin_scale);
+        }
         faces.push(PlanarFaceBox {
+            face: f,
             origin,
             normal,
             tol,
+            origin_scale,
             bbox,
         });
     }
@@ -389,13 +424,7 @@ fn distinct_vertex_planes(k: &Kernel, body: &Brep, other: &Brep) -> Result<f64> 
             let Some(pf) = faces.get(candidate) else {
                 continue;
             };
-            let origin_scale = pf
-                .origin
-                .x
-                .abs()
-                .max(pf.origin.y.abs())
-                .max(pf.origin.z.abs());
-            let size = p_scale.max(origin_scale);
+            let size = p_scale.max(pf.origin_scale);
             let reach = zone_reach_3d(v_tol + pf.tol, size);
             if pf.bbox.min_distance_squared(&p_box) > reach * reach {
                 continue;
@@ -409,6 +438,7 @@ fn distinct_vertex_planes(k: &Kernel, body: &Brep, other: &Brep) -> Result<f64> 
             if separation > contact
                 && separation <= reach
                 && has_shallow_crossing_face(k, other, vid, pf, signed_dist, separation, reach)?
+                && point_on_planar_face(k, body, pf, p, signed_dist, v_tol)?
             {
                 smallest = smallest.min(separation);
             }
@@ -491,8 +521,9 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     tightened_to_finer(k, a, b)?;
     resolve_distinct_corner_feet(k, a, b)?;
-    let vp_clearance = distinct_vertex_planes(k, a, b)?.min(distinct_vertex_planes(k, b, a)?);
-    tighten_for_clearance(k, a, b, vp_clearance)?;
+    let vp_a = distinct_vertex_planes(k, a, b)?;
+    let vp_b = distinct_vertex_planes(k, b, a)?;
+    tighten_for_clearance(k, a, b, vp_a.min(vp_b))?;
     let rim_clearance = distinct_circular_rims(k, a, b)?;
     tighten_for_clearance(k, a, b, rim_clearance)?;
     squeezed_into_balls(k, b, a)?;
@@ -1075,13 +1106,13 @@ mod tests {
         use crate::topology::brep::p5::transform;
 
         let mut k = Kernel::default();
-        let base = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 1.0).unwrap();
+        let mut base = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 1.0).unwrap();
 
-        let make_tilted = |k: &mut Kernel, gap: f64| {
+        let make_tilted = |k: &mut Kernel, x: f64, y: f64, gap: f64| {
             let mut b = create_box(k, Point3::ZERO, 4.0, 4.0, 1.0).unwrap();
             let theta = 3.0_f64.to_radians();
             let frame = Axis2Placement::new(
-                Point3::new(2.0, 2.0, 1.0 + gap),
+                Point3::new(x, y, 1.0 + gap),
                 Vec3::new(det::cos(theta), 0.0, -det::sin(theta)),
                 Vec3::new(0.0, 1.0, 0.0),
             );
@@ -1092,8 +1123,8 @@ mod tests {
         // A vertex of a shallowly crossing planar face sitting strictly past coincidence reach
         // (1e-5) and inside the sum-tolerance band (<= 2e-5) reports that separation and tightens
         // both operands.
-        let in_band = make_tilted(&mut k, 1.1e-5);
-        let sep = distinct_vertex_planes(&k, &base, &in_band).unwrap();
+        let in_band = make_tilted(&mut k, 2.0, 2.0, 1.1e-5);
+        let sep = distinct_vertex_planes(&k, &mut base, &in_band).unwrap();
         assert!((sep - 1.1e-5).abs() < 1e-10, "sep={sep}");
 
         let mut a = brep_copy(&mut k, &base).unwrap();
@@ -1105,8 +1136,8 @@ mod tests {
         assert!(b.tolerance() <= expected + 1e-12 && b.tolerance() < before);
 
         // Coincidence (<= 1e-5) is left untouched.
-        let at_contact = make_tilted(&mut k, 1.0e-5);
-        assert!(distinct_vertex_planes(&k, &base, &at_contact)
+        let at_contact = make_tilted(&mut k, 2.0, 2.0, 1.0e-5);
+        assert!(distinct_vertex_planes(&k, &mut base, &at_contact)
             .unwrap()
             .is_infinite());
         let mut a_c = brep_copy(&mut k, &base).unwrap();
@@ -1116,17 +1147,81 @@ mod tests {
         assert_eq!(b_c.tolerance(), before);
 
         // Beyond the sum-tolerance band (> 2e-5) is left untouched.
-        let past_band = make_tilted(&mut k, 3.0e-5);
-        assert!(distinct_vertex_planes(&k, &base, &past_band)
+        let past_band = make_tilted(&mut k, 2.0, 2.0, 3.0e-5);
+        assert!(distinct_vertex_planes(&k, &mut base, &past_band)
             .unwrap()
             .is_infinite());
 
         // Non-crossing faces (wholly on one side of the plane) are left untouched.
         let non_crossing =
             create_box(&mut k, Point3::new(2.0, 2.0, 1.0 + 1.5e-5), 4.0, 4.0, 1.0).unwrap();
-        assert!(distinct_vertex_planes(&k, &base, &non_crossing)
+        assert!(distinct_vertex_planes(&k, &mut base, &non_crossing)
             .unwrap()
             .is_infinite());
+
+        // Perpendicular pockets sunk into a face (1.5e-5 and 5e-6) cross at 90 degrees, not
+        // shallowly, so neither triggers tightening or couples neighbouring features.
+        let mut block = create_box(&mut k, Point3::ZERO, 50.0, 50.0, 50.0).unwrap();
+        let pocket_a = create_box(
+            &mut k,
+            Point3::new(5.0, 5.0, 50.0 - 1.5e-5),
+            10.0,
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        let pocket_b = create_box(
+            &mut k,
+            Point3::new(25.0, 5.0, 50.0 - 5.0e-6),
+            10.0,
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        let mut pockets =
+            crate::boolean::api_brep::boolean_union(&mut k, pocket_a, pocket_b).unwrap();
+        assert!(distinct_vertex_planes(&k, &mut block, &pockets)
+            .unwrap()
+            .is_infinite());
+        assert!(distinct_vertex_planes(&k, &mut pockets, &block)
+            .unwrap()
+            .is_infinite());
+        let mut blk_copy = brep_copy(&mut k, &block).unwrap();
+        let mut pkt_copy = brep_copy(&mut k, &pockets).unwrap();
+        matched_tolerances(&mut k, &mut blk_copy, &mut pkt_copy).unwrap();
+        assert_eq!(blk_copy.tolerance(), before);
+        assert_eq!(pkt_copy.tolerance(), before);
+
+        // Mix: an in-band shallowly crossing vertex together with a closer (<= contact) vertex
+        // tightens for the in-band separation while ignoring the at-contact vertex.
+        let mut closer = create_box(&mut k, Point3::ZERO, 2.0, 2.0, 1.0).unwrap();
+        let theta = 3.0_f64.to_radians();
+        let closer_frame = Axis2Placement::new(
+            Point3::new(7.0, 7.0, 1.0 + 5.0e-6),
+            Vec3::new(det::cos(theta), 0.0, -det::sin(theta)),
+            Vec3::new(0.0, 1.0, 0.0),
+        );
+        transform(&mut k, &mut closer, &closer_frame, None, false).unwrap();
+        let in_band_copy = brep_copy(&mut k, &in_band).unwrap();
+        let mixed = crate::boolean::api_brep::boolean_union(&mut k, in_band_copy, closer).unwrap();
+        let mixed_sep = distinct_vertex_planes(&k, &mut base, &mixed).unwrap();
+        assert!((mixed_sep - 1.1e-5).abs() < 1e-10, "mixed_sep={mixed_sep}");
+
+        // An in-band shallowly crossing vertex sitting inside the face's bounding box but over
+        // an inner hole in the face does not trigger tightening.
+        let hole = create_box(&mut k, Point3::new(1.0, 1.0, -0.5), 8.0, 8.0, 2.0).unwrap();
+        let base_copy = brep_copy(&mut k, &base).unwrap();
+        let mut holed =
+            crate::boolean::api_brep::boolean_difference(&mut k, base_copy, hole).unwrap();
+        let over_hole = make_tilted(&mut k, 3.0, 3.0, 1.1e-5);
+        assert!(distinct_vertex_planes(&k, &mut holed, &over_hole)
+            .unwrap()
+            .is_infinite());
+        let mut h_copy = brep_copy(&mut k, &holed).unwrap();
+        let mut o_copy = brep_copy(&mut k, &over_hole).unwrap();
+        matched_tolerances(&mut k, &mut h_copy, &mut o_copy).unwrap();
+        assert_eq!(h_copy.tolerance(), before);
+        assert_eq!(o_copy.tolerance(), before);
     }
 
     #[test]
@@ -1136,11 +1231,11 @@ mod tests {
         use crate::primitive::api_primitives::create_box;
 
         let mut k = Kernel::default();
-        let a = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 1.0).unwrap();
+        let mut a = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 1.0).unwrap();
         let b = create_box(&mut k, Point3::new(2.0, 2.0, 1.0 + 1.1e-5), 4.0, 4.0, 1.0).unwrap();
         k.set_cancel_token(CancelToken::with_fuel(2));
         assert!(matches!(
-            distinct_vertex_planes(&k, &a, &b),
+            distinct_vertex_planes(&k, &mut a, &b),
             Err(SolidError::OutOfFuel {
                 operation: OP_DISTINCT_VERTEX_PLANES,
                 ..

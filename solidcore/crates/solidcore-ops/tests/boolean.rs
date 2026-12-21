@@ -16115,8 +16115,14 @@ fn issue_35092_thin_trimmed_extrusions_join_and_intersect() {
         let (a, b) = build_pair(use_prism);
         let va = a.volume(1e-8).unwrap();
         let vb = b.volume(1e-8).unwrap();
-        assert!((va - 24.413_442).abs() < 1e-3, "{tag}: body A volume {va}");
-        assert!((vb - 24.413_442).abs() < 1e-3, "{tag}: body B volume {vb}");
+        assert!(
+            (va - 24.413_442).abs() < 1e-5,
+            "{tag}: body A volume {va:.6}"
+        );
+        assert!(
+            (vb - 24.413_442).abs() < 1e-5,
+            "{tag}: body B volume {vb:.6}"
+        );
 
         let joined = boolean(a, b, BooleanOp::Union)
             .expect("union of overlapping thin extrusions must succeed")
@@ -16125,8 +16131,30 @@ fn issue_35092_thin_trimmed_extrusions_join_and_intersect() {
         assert_eq!(chk.failures, 0, "{tag}: union check failed:\n{}", chk.text);
         let vj = joined.volume(1e-8).unwrap();
         assert!(
-            (vj - 43.641_314).abs() < 1e-3,
+            (vj - 43.641_314).abs() < 1e-5,
             "{tag}: union volume {vj:.6} != 43.641314"
+        );
+
+        // Round-trip both bodies through their untrusted record form (same check/healing path as
+        // imported files) and verify the union still builds with the exact volume.
+        let (a_rec, b_rec) = build_pair(use_prism);
+        let (ra, _) = a_rec.to_record().unwrap();
+        let (rb, _) = b_rec.to_record().unwrap();
+        let (a_rt, _) = Body::from_record(&ra, false).unwrap();
+        let (b_rt, _) = Body::from_record(&rb, false).unwrap();
+        let joined_rt = boolean(a_rt, b_rt, BooleanOp::Union)
+            .expect("round-tripped union must succeed")
+            .expect("round-tripped union non-empty");
+        let chk_rt = joined_rt.check(CheckLevel::All).unwrap();
+        assert_eq!(
+            chk_rt.failures, 0,
+            "{tag}: round-tripped union check failed:\n{}",
+            chk_rt.text
+        );
+        let vj_rt = joined_rt.volume(1e-8).unwrap();
+        assert!(
+            (vj_rt - vj).abs() < 1e-5,
+            "{tag}: round-tripped union volume {vj_rt:.6} != {vj:.6}"
         );
 
         let (a_rev, b_rev) = build_pair(use_prism);
@@ -16157,11 +16185,11 @@ fn issue_35092_thin_trimmed_extrusions_join_and_intersect() {
         );
         let vi = inter.volume(1e-8).unwrap();
         assert!(
-            (vi - 5.185_570).abs() < 1e-3,
+            (vi - 5.185_570).abs() < 1e-5,
             "{tag}: intersect volume {vi:.6} != 5.185570"
         );
         assert!(
-            ((va + vb - vi) - vj).abs() < 1e-4,
+            ((va + vb - vi) - vj).abs() < 1e-5,
             "{tag}: inclusion-exclusion mismatch: va={va} vb={vb} vi={vi} vj={vj}"
         );
 
@@ -16177,7 +16205,7 @@ fn issue_35092_thin_trimmed_extrusions_join_and_intersect() {
         );
         let vd = diff.volume(1e-8).unwrap();
         assert!(
-            ((va - vi) - vd).abs() < 1e-4,
+            ((va - vi) - vd).abs() < 1e-5,
             "{tag}: subtract mismatch: va={va} vi={vi} vd={vd}"
         );
     }
