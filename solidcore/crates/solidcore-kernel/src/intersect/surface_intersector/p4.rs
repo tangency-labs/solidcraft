@@ -1665,9 +1665,14 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
             }
             approach_certified(v, k, tsp, next, uv_tol)?;
             v.intersector_mut().add_point_to_curve(next)?;
-            after_corner = false;
             if done {
                 break;
+            }
+            if turn_corner_at_crossing(v, k, next)? {
+                step_size = 0.0;
+                after_corner = true;
+            } else {
+                after_corner = false;
             }
             continue;
         }
@@ -1833,7 +1838,10 @@ pub fn trace_curve_with<'s, V: IntersectorVirtuals<'s> + ?Sized>(
                 approach_certified(v, k, tsp, next, uv_tol)?;
             }
             v.intersector_mut().add_point_to_curve(next)?;
-            if !done && v.intersector_mut().append_knot_departure(next)?.is_some() {
+            if !done
+                && (v.intersector_mut().append_knot_departure(next)?.is_some()
+                    || turn_corner_at_crossing(v, k, next)?)
+            {
                 step_size = 0.0;
                 after_corner = true;
             }
@@ -1911,6 +1919,23 @@ fn turn_corner_at_stall<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     tsp: TsectId,
 ) -> Result<bool> {
     let Some(corner) = v.intersector_mut().corner_at_stall(k, tsp)? else {
+        return Ok(false);
+    };
+    let id = v.intersector_mut().alloc_point(corner);
+    v.intersector_mut().add_point_to_curve(id)?;
+    Ok(true)
+}
+
+/// When the latest trace span ended on a `C0` knot line of either surface across which a
+/// first derivative jumps ([`SurfaceIntersector::corner_at_crossing`]), pushes the departing
+/// side's corner point at the same curve parameter so the next span starts with that side's
+/// tangents.
+fn turn_corner_at_crossing<'s, V: IntersectorVirtuals<'s> + ?Sized>(
+    v: &mut V,
+    k: &Kernel,
+    at: TsectId,
+) -> Result<bool> {
+    let Some(corner) = v.intersector_mut().corner_at_crossing(k, at)? else {
         return Ok(false);
     };
     let id = v.intersector_mut().alloc_point(corner);
