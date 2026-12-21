@@ -17,7 +17,8 @@ Changes from the published crates:
 - No strum or strum_macros: gerber-types writes out the names the derives gave
   (`variant_names!`, `src/names.rs`), and its `VariantArray` and `VariantNames` traits stand in for
   strum's in the parser's `build_enum_map!` (`src/macros.rs`).
-- Line endings are LF throughout (some upstream files had CRLF).
+- Line endings are LF throughout (some upstream files had CRLF), and a `rustfmt.toml` in each
+  crate keeps upstream's formatting (rustfmt's defaults) rather than the workspace's.
 - Left out: the examples, the playground binary, and the tests that read upstream's reference
   files, which the published crate does not include. `tests/component_tests.rs` runs with
   `cargo test --manifest-path vendor/gerber_parser/Cargo.toml`.

@@ -38,7 +38,8 @@ macro_rules! lazy_regex {
 // FUTURE using named captures in all regular expressions would be nice, this would enable the use of string
 //        constants for the capture names, this would improve the error messages too.
 static RE_UNITS: LazyLock<Regex> = lazy_regex!(r"%MO(.*)\*%");
-static RE_COMMENT: LazyLock<Regex> = lazy_regex!(r"G04( )?((#@! (?P<standard>.*))|(?P<string>.*))\*");
+static RE_COMMENT: LazyLock<Regex> =
+    lazy_regex!(r"G04( )?((#@! (?P<standard>.*))|(?P<string>.*))\*");
 static RE_AXIS_SELECT: LazyLock<Regex> = lazy_regex!(r"%AS(?P<axisselect>AXBY|AYBX)\*%");
 static RE_IMAGE_POLARITY: LazyLock<Regex> = lazy_regex!(r"%IP(?P<polarity>POS|NEG)\*%");
 static RE_IMAGE_ROTATION: LazyLock<Regex> = lazy_regex!(r"%IR(?P<rotation>0|90|180|270)\*%");
@@ -51,7 +52,8 @@ static RE_LOAD_MIRRORING: LazyLock<Regex> = lazy_regex!(r"%LM(?P<mirroring>N|X|Y
 
 // Note: scaling cannot be negative, or 0.
 static RE_LOAD_SCALING: LazyLock<Regex> = lazy_regex!(r"%LS(?P<value>[0-9]+(?:\.[0-9]*)?)\*%");
-static RE_LOAD_ROTATION: LazyLock<Regex> = lazy_regex!(r"%LR(?P<value>[+-]?[0-9]+(?:\.[0-9]*)?)\*%");
+static RE_LOAD_ROTATION: LazyLock<Regex> =
+    lazy_regex!(r"%LR(?P<value>[+-]?[0-9]+(?:\.[0-9]*)?)\*%");
 static RE_FORMAT_SPEC: LazyLock<Regex> = lazy_regex!(r"%FS[LT][AI]X(.*)Y(.*)\*%");
 
 /// https://regex101.com/r/YNnrmK/1

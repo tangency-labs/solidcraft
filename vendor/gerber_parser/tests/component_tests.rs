@@ -1,4 +1,6 @@
 use gerber_parser::{parse, ContentError, GerberParserErrorWithContext};
+// SolidCraft: was strum::VariantArray.
+use gerber_types::VariantArray;
 use gerber_types::{
     Aperture, ApertureAttribute, ApertureBlock, ApertureDefinition, ApertureFunction,
     ApertureMacro, AxisSelect, Circle, CirclePrimitive, Command, CommentContent,
@@ -14,7 +16,6 @@ use gerber_types::{
     VariableDefinition, VectorLinePrimitive, ZeroOmission,
 };
 use std::collections::HashMap;
-use gerber_types::VariantArray; // SolidCraft: was strum::VariantArray
 mod util;
 use gerber_parser::util::{
     coordinates_from_gerber, gerber_doc_as_str, gerber_to_reader, partial_coordinates_from_gerber,
