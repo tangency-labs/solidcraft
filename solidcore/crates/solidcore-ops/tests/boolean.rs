@@ -14734,6 +14734,80 @@ fn issue_31831_viviani_cylinder_breakout_near_sphere_pole() {
     );
 }
 
+/// #2963, the comment's ring and symmetric twenty-degree revolve cut.
+/// Integrate pi*(outer^2-inner^2) dy; a linear radius from a to b over h
+/// contributes h*(a*a+a*b+b*b)/3. The tool occupies 1/18 of a revolution.
+#[allow(clippy::disallowed_methods)] // the test's operands and checks, not ops computing geometry
+#[test]
+fn cone_slot_cut_has_no_void_sided_sheet() {
+    fn turned(points: &[[f64; 2]], angle: f64) -> Body {
+        let half = if angle == TAU { 0.0 } else { angle / 2.0 };
+        let point = |p: [f64; 2]| [p[0] * det::cos(half), p[1], p[0] * det::sin(half)];
+        let profile: Vec<_> = points
+            .iter()
+            .zip(points.iter().cycle().skip(1))
+            .map(|(&a, &b)| Curve::Line {
+                start: point(a),
+                end: point(b),
+            })
+            .collect();
+        revolve(&profile, [0.0; 3], [0.0, 1.0, 0.0], angle, true).unwrap()
+    }
+    all_fixes();
+    let square_integral = |a: f64, b: f64, h: f64| h * (a * a + a * b + b * b) / 3.0;
+    let stock = PI
+        * (4.0 * (35.0 * 35.0 - 30.0 * 30.0) + square_integral(35.0, 32.5, 2.5)
+            - 2.5 * 30.0 * 30.0
+            + 3.5 * (32.5 * 32.5 - 30.0 * 30.0));
+    for end in [32.5, 32.49885] {
+        let ring = turned(
+            &[
+                [30.0, 0.0],
+                [35.0, 0.0],
+                [35.0, 4.0],
+                [32.5, 6.5],
+                [32.5, 10.0],
+                [30.0, 10.0],
+            ],
+            TAU,
+        );
+        let tool = turned(
+            &[[32.5, 0.0], [35.0, 0.0], [35.0, 4.0], [end, 6.5]],
+            TAU / 18.0,
+        );
+        let result = boolean(ring, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let removed = PI / 18.0
+            * (4.0 * 35.0 * 35.0 + square_integral(35.0, end, 2.5)
+                - square_integral(32.5, end, 6.5));
+        assert!(result.is_manifold_solid().unwrap());
+        assert_eq!(result.solid_count().unwrap(), 1);
+        assert!(
+            near(volume(&result), stock - removed),
+            "volume {}, expected {}",
+            volume(&result),
+            stock - removed
+        );
+        for point in [[33.75, 5.3, 0.0], [33.75, 5.2, 0.0]] {
+            assert_eq!(
+                result.classify_point(point).unwrap(),
+                PointClass::Outside,
+                "{point:?}"
+            );
+        }
+        // At y=5.25 the stock radius is 33.75. The tool's outer radius is
+        // (35+end)/2: equal for the coincident tool, but 33.749425 for the
+        // perturbed tool. That leaves real stock up to its conical boundary.
+        assert_eq!(
+            result.classify_point([33.75, 5.25, 0.0]).unwrap(),
+            if end == 32.5 {
+                PointClass::Outside
+            } else {
+                PointClass::OnBoundary
+            }
+        );
+    }
+}
+
 /// A circular loft with its tangent tip just off centre cuts a blind pocket into a box.
 /// The loft's wall meets its whole tip row at one vertex. Its radius at height y in [0, 1]
 /// is sqrt(1 - y²), independent of the tip's lateral shift, so it removes 2π/3 mm³.
@@ -15421,6 +15495,82 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
     );
 }
 
+/// #34101: a cone frustum (`make_cone([0,0,0], 4, 1, 6)`, radius 4 at z = 0 to 1 at z = 6)
+/// and a rod of radius 1 and length 3 lying on it along one ruling (axis parallel to the
+/// ruling through (0, 4, 0), one radius off it), united into two solids touching along the
+/// ruling, then cut by z >= 3 or z >= 2. The ruling split the rod's wall into two faces with
+/// an edge on the cone's face; the split point where the cut's circle crossed that edge was
+/// classified on the rod's edge instead of the cone's face, so neither half of the circle
+/// was imprinted, and the cut removed the whole cone, leaving one solid of 1.354π. The union is
+/// the two volumes added, 42π + 3π = 45π. Below z = 3: the frustum from radius 4 to 2.5,
+/// π·3·(16 + 10 + 6.25)/3 = 32.25π, and the rod below the plane, 1.354101966π (its
+/// circular slices across the axis, each less the segment above the plane, integrated along
+/// its length); below z = 2: π·2·(16 + 12 + 9)/3 = 24.666666667π and 0.258940202π. The
+/// part kept by an intersection is the union less the part below. Each result is two solids
+/// that only touch. The rod turned by -1e-5 about the ruling (crossing the cone's face there
+/// at that angle instead of lying on it) lost the cone too at z >= 2, and has the same
+/// result.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test operands, not ops computing geometry
+fn cone_united_with_tangent_rod_cut_keeps_both_solids() {
+    all_fixes();
+    let inv_sqrt5 = 1.0 / 5.0_f64.sqrt();
+    // the ruling's direction (up the cone), the cone's outward normal there, and their
+    // cross product's partner along x: a right-handed frame x, n, d
+    let d = [0.0, -inv_sqrt5, 2.0 * inv_sqrt5];
+    let n = [0.0, 2.0 * inv_sqrt5, inv_sqrt5];
+    let p0 = [0.0, 4.0 + 1.5 * d[1], 1.5 * d[2]];
+    let union = |turn: f64| {
+        // turned about the ruling by `turn`: x -> x cos + n sin, n -> n cos - x sin
+        let (s, c) = det::sin_cos(turn);
+        let x = [c, s * n[1], s * n[2]];
+        let n = [-s, c * n[1], c * n[2]];
+        let o = [p0[0] + n[0], p0[1] + n[1], p0[2] + n[2]];
+        let cone = make_cone([0.0, 0.0, 0.0], 4.0, 1.0, 6.0).unwrap();
+        let rod = solidcore_ops::make_cylinder([0.0, 0.0, 0.0], 1.0, 3.0).unwrap();
+        rod.transform(&[
+            [x[0], x[1], x[2], 0.0],
+            [n[0], n[1], n[2], 0.0],
+            [d[0], d[1], d[2], 0.0],
+            [o[0], o[1], o[2], 1.0],
+        ])
+        .unwrap();
+        let u = boolean(cone, rod, BooleanOp::Union).unwrap().unwrap();
+        assert!(u.check(CheckLevel::All).unwrap().is_valid(), "turn {turn}");
+        assert!(
+            near(volume(&u), 45.0 * PI),
+            "turn {turn}: union vol={}",
+            volume(&u)
+        );
+        u
+    };
+
+    for turn in [0.0, -1e-5] {
+        for (z_cut, below) in [(3.0, 33.604_101_966 * PI), (2.0, 24.925_606_869 * PI)] {
+            for (op, want) in [
+                (BooleanOp::Subtract, below),
+                (BooleanOp::Intersect, 45.0 * PI - below),
+            ] {
+                let cutter = make_box([-10.0, -10.0, z_cut], [20.0, 20.0, 10.0]).unwrap();
+                let at = format!("turn {turn} z >= {z_cut} {op:?}");
+                let cut = boolean(union(turn), cutter, op)
+                    .unwrap_or_else(|e| panic!("{at}: {e:?}"))
+                    .unwrap();
+                let report = cut.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "{at}: {}", report.text);
+                let v = volume(&cut);
+                assert!(
+                    (v - want).abs() <= 1e-6 * want,
+                    "{at}: vol={} pi, want {} pi",
+                    v / PI,
+                    want / PI
+                );
+                assert_eq!(cut.solid_count().unwrap(), 2, "{at}");
+            }
+        }
+    }
+}
+
 /// #32800: inward Viviani cylinder cut from a sphere at scale 1000 (`R = 10_000`, `r = 5_000`,
 /// cylinder centred at `(r + g, 0, 0)` with `g = -0.00002`). Both sphere poles lie `|g|` inside
 /// the cylinder, and the intersection curve passes `|g|` from each pole on the `-x` side.
@@ -15789,6 +15939,51 @@ fn a_union_whose_face_loops_would_touch_is_refused_not_returned_invalid() {
     }
 }
 
+/// Two equal balls of radius 5, the second moved 3e-5 along y (#33616): their union is
+/// 2V − lens, their common part the lens π(4r + d)(2r − d)²/12, and each less the other the
+/// crescent V − lens, about 2.4e-3. The circle they meet in runs within the tolerance of both
+/// balls' poles, which lie 3e-5 apart, farther than the 2e-5 that would make them one vertex,
+/// so no piece of the circle was imprinted and every operation gave one ball back unchanged
+/// (the crescent came back as the whole ball). Each answer is now the closed form or a refusal,
+/// never an operand given back as the result.
+#[test]
+fn balls_a_hair_apart_never_give_an_operand_back() {
+    all_fixes();
+    let (r, d) = (5.0, 3e-5);
+    let ball = 4.0 / 3.0 * PI * r * r * r;
+    let lens = PI * (4.0 * r + d) * (2.0 * r - d) * (2.0 * r - d) / 12.0;
+    for first_a in [true, false] {
+        for (op, want) in [
+            (BooleanOp::Union, 2.0 * ball - lens),
+            (BooleanOp::Intersect, lens),
+            (BooleanOp::Subtract, ball - lens),
+        ] {
+            let a = make_sphere([0.0, 0.0, 5.0], r).unwrap();
+            let b = make_sphere([0.0, d, 5.0], r).unwrap();
+            let (x, y) = if first_a { (a, b) } else { (b, a) };
+            match boolean(x, y, op) {
+                // the one refusal this case may give: the intersection, found but not imprinted
+                Err(e) => assert!(
+                    matches!(
+                        e,
+                        Error::Refused { reason, .. }
+                            if reason == solidcore::error::boolean::BooleanFailure::INTERSECTION_NOT_IMPRINTED
+                    ),
+                    "{op:?} (A first {first_a}): {e:?}"
+                ),
+                Ok(None) => panic!("{op:?} (A first {first_a}): empty, the answer is {want}"),
+                Ok(Some(body)) => {
+                    let v = body.volume(1e-10).unwrap();
+                    assert!(
+                        (v - want).abs() <= 1e-9 * ball,
+                        "{op:?} (A first {first_a}): {v} against {want}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The cube (-5,-5,-10)-(5,5,0) less the half-space below the plane z = s·y (a block turned
 /// atan(s) about the x axis): the wedge under the half of the top where y < 0, of volume
 /// 10 · 5 · 5s / 2 = 125 s, 5s thick at its end. The top lies within the tolerance of the
@@ -15831,5 +16026,120 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
                 );
             }
         }
+    }
+}
+
+/// Forms QA's join: a thickened Form surfaced on a box's top face (box 60 x 40 x 20 about
+/// z = 10, the Form's cage raised 10-18 mm inside, thickened 3 mm) united with the box, both as
+/// SolidCraft hands them over (records). The Form's rim is the limit curve of its cage's edge:
+/// on z = 20 along the long sides, rounded in at the corners, where each corner patch is a
+/// triangle collapsed to a point at `u = 0` whose side `v = 1` is the rim, and lifting off the
+/// plane past the box's ends. So the two bodies only touch, along curves in z = 20, and the
+/// union is both of them: V = 60 x 40 x 20 + V(Form), the Form's own volume as the kernel
+/// measures it.
+///
+/// The merge projects the rim edge onto a corner patch, and the drop started at the patch's
+/// pole with the pole's own `v` (0.553), the next control point on the pole a hair away, then
+/// turned to the rim's `v = 1`: a trim whose first two control points coincide with a cusp
+/// (`SmBSplineCurve` tests 3 and 13), refused by the check of the body read back from its
+/// record, and a union that took 8.6 s. The trim's ends on the pole now run straight into it
+/// (`topology::edgeuse::p3::straighten_pole_ends`).
+#[test]
+fn a_form_resting_on_a_box_joins_with_trims_that_run_straight_into_its_corner_poles() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let gz: &[u8] = include_bytes!("data/forms_join_rim_on_face.bodies.json.gz");
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_string(&mut text)
+        .unwrap();
+    let mut records: Value = serde_json::from_str(&text).unwrap();
+    let mut body = |name: &str| {
+        let record: solidcore_record::brep::Brep =
+            serde_json::from_value(records[name].take()).unwrap();
+        Body::from_record(&record, true).unwrap().0
+    };
+    let (block, form) = (body("b2"), body("b86"));
+    let (v_box, v_form) = (block.volume(1e-10).unwrap(), form.volume(1e-10).unwrap());
+    assert!((v_box - 48_000.0).abs() <= 1e-9 * 48_000.0, "{v_box}");
+    let joined = boolean(block, form, BooleanOp::Union).unwrap().unwrap();
+    let v = joined.volume(1e-10).unwrap();
+    assert!(
+        (v - (v_box + v_form)).abs() <= 1e-9 * v,
+        "{v} against {v_box} + {v_form}"
+    );
+    // the body as SolidCraft keeps it: its record, read back and checked whole
+    let (record, _) = joined.to_record().unwrap();
+    let (back, _) = Body::from_record(&record, true).unwrap();
+    let report = back.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}
+
+/// A cylinder of `radius` along X from x = -20 to 20 with its axis at height `z`.
+fn x_rod(z: f64, radius: f64) -> Body {
+    let c = solidcore_ops::make_cylinder([0.0, 0.0, 0.0], radius, 40.0).unwrap();
+    c.transform(&[
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [-20.0, 0.0, z, 1.0],
+    ])
+    .unwrap();
+    c
+}
+
+/// The volume a cylinder along X of radius `rho`, its axis at height `z` and longer than the
+/// sphere, takes from a sphere of radius 10 at the origin: over the cylinder's cross-section
+/// (polar about its axis, `y = r sin t`, `Z = z + r cos t`), the sphere's chord along X,
+/// `2 sqrt(100 - y^2 - Z^2)`. For each `t` the integral over `r` is closed:
+/// `100 - y^2 - Z^2 = C - (r + B / 2)^2` with `B = 2 z cos t`, `C = 100 - z^2 + B^2 / 4`, and
+/// `int 2 r sqrt(C - u^2) dr` (`u = r + B / 2`) is
+/// `-2/3 (C - u^2)^(3/2) - B (u/2 sqrt(C - u^2) + C/2 asin(u / sqrt C))`. The integral over `t` is
+/// the midpoint rule on 20,000 points, which agrees with 200,000 to 1e-12 (the integrand is
+/// periodic).
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn sphere_less_x_cylinder(z: f64, rho: f64) -> f64 {
+    let inner = |t: f64| {
+        let b = 2.0 * z * t.cos();
+        let c = 100.0 - z * z + b * b / 4.0;
+        let f = |r: f64| {
+            let u = r + b / 2.0;
+            let q = (c - u * u).max(0.0);
+            let x = (u / c.sqrt()).clamp(-1.0, 1.0);
+            -2.0 / 3.0 * q.powf(1.5) - b * (u / 2.0 * q.sqrt() + c / 2.0 * x.asin())
+        };
+        f(rho) - f(0.0)
+    };
+    let n = 20_000;
+    let h = TAU / f64::from(n);
+    let removed: f64 = (0..n).map(|i| inner((f64::from(i) + 0.5) * h)).sum::<f64>() * h;
+    4.0 / 3.0 * PI * 1000.0 - removed
+}
+
+/// solidcore#3774: a sphere of radius 10 cut by a cylinder along X whose top line touches the
+/// sphere's pole (axis height z = 6, radius 4; z = 8, radius 2). The two surfaces touch at the
+/// pole, where the intersection's two loops cross along x = +-k y (k = sqrt(10 / rho - 1)). The
+/// trace ran into that point in steps of 5e-7 mm, and the sphere's UV curve ended there at a `u`
+/// other than its branch's: the result check refused the cut (coincident control points, cusps).
+/// Each of the four curves now ends at the pole on one span from its last station clear of it.
+/// The cut builds, passes the full check, keeps its topology (3 faces: the sphere in two pieces
+/// either side of the groove, the groove; 6 edges; 4 vertices) and takes off the volume
+/// [`sphere_less_x_cylinder`] gives. The cuts clear of the pole (z = 6, radius 2) are unchanged.
+#[test]
+fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
+    all_fixes();
+    for (z, rho, faces) in [(6.0, 4.0, 3), (8.0, 2.0, 3), (6.0, 2.0, 2)] {
+        let ball = make_sphere([0.0, 0.0, 0.0], 10.0).unwrap();
+        let cut = boolean(ball, x_rod(z, rho), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap_or_else(|| panic!("z {z} rho {rho}: nothing left"));
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "z {z} rho {rho}: {report}");
+        assert_eq!(cut.counts().unwrap()[0], faces, "z {z} rho {rho}");
+        let want = sphere_less_x_cylinder(z, rho);
+        let got = cut.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-9 * want,
+            "z {z} rho {rho}: volume {got} vs {want}"
+        );
     }
 }
