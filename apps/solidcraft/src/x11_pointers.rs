@@ -19,6 +19,50 @@ use std::collections::HashMap;
 
 use solidcraft_ui_egui::input_sources::{Phase, PointerEvent, Source};
 
+use crate::winit_pointers::{WinitPointers, push};
+
+/// XInput2 belongs to the desktop window. The same winit adapter also runs in mobile
+/// hosts and their tests, where there is no X11 connection, even on a Linux build host.
+#[derive(Default)]
+pub struct WindowInput {
+    reader: Option<Reader>,
+    tried: bool,
+}
+
+impl WindowInput {
+    /// Try opening the window's XInput2 reader once and return whether it is active.
+    pub fn attach(&mut self, window: &dyn raw_window_handle::HasWindowHandle) -> bool {
+        if !self.tried {
+            self.tried = true;
+            match Reader::open(window) {
+                Ok(reader) => self.reader = reader,
+                Err(e) => log::warn!("pen input: devices not read through XInput2 ({e}); the pen stays the mouse"),
+            }
+        }
+        self.reader.is_some()
+    }
+
+    /// Drain the native samples and return whether the reader is still active.
+    pub fn poll(&mut self, input: &mut WinitPointers, pixels_per_point: f32) -> bool {
+        if let Some(reader) = &mut self.reader {
+            let mut events = Vec::new();
+            let read = reader.poll(pixels_per_point, input.start.elapsed().as_secs_f64(), &mut events);
+            for event in events {
+                push(&mut input.frame, event);
+            }
+            if let Err(e) = read {
+                log::warn!("pen input: XInput2 stopped ({e}); the pen is the mouse again");
+                self.reader = None;
+                input.buttons = 0;
+                input.frame.lost = true;
+            }
+        }
+        let active = self.reader.is_some();
+        input.external_mouse = active;
+        active
+    }
+}
+
 /// The mouse's id in the stream, the same as winit's mouse (`winit_pointers`).
 const MOUSE: i64 = -1;
 /// Pens are ids from here up, by X device id, apart from touch ids.

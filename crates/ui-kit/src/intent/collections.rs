@@ -144,6 +144,7 @@ impl Presenter<'_> {
         if let Some(rect) = out.rect {
             self.state.measured.insert(row.id.clone(), rect);
         }
+        let mut keyboard_expansion = None;
         if let Some(r) = &out.resp {
             self.control(&row.id, r);
             semantics(r, if tree { Role::TreeItem } else { Role::ListItem }, &title);
@@ -156,11 +157,23 @@ impl Presenter<'_> {
             if let Some(why) = reason(&row.availability) {
                 r.clone().backing_on_disabled_hover_text(why);
             }
+            if tree && r.enabled() && r.has_focus() {
+                ui.memory_mut(|m| m.set_focus_lock_filter(r.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+                let requested = ui.input_mut(|input| {
+                    if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                        Some(true)
+                    } else if input.consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                });
+                keyboard_expansion = requested.filter(|wanted| row.expanded.is_some_and(|open| open != *wanted));
+            }
         }
-        if out.fold
-            && let Some(open) = row.expanded
-        {
-            self.post(&row.id, Act::Expand(!open), Phase::Commit);
+        let expansion = if out.fold { row.expanded.map(|open| !open) } else { keyboard_expansion };
+        if let Some(open) = expansion {
+            self.post(&row.id, Act::Expand(open), Phase::Commit);
         } else if out.clicked {
             self.select(ui, &row.id);
         }

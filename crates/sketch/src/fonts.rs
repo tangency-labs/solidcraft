@@ -771,7 +771,8 @@ pub fn font_dirs() -> Vec<PathBuf> {
 /// The places of [`font_dirs`] without the single files the system registers: what an agent's
 /// font reads may use, cheap to ask for on every read.
 pub fn font_folders() -> Vec<PathBuf> {
-    if cfg!(target_arch = "wasm32") {
+    // iPad uses the bundled sketch font, not a Unix desktop font installation.
+    if cfg!(any(target_arch = "wasm32", target_os = "ios")) {
         return Vec::new();
     }
     let mut dirs = font_override_dirs();

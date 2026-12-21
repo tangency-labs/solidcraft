@@ -1504,6 +1504,12 @@ fn events(
                     } => Some(CursorMutation::ImeCompositionCursorRange(
                         text.delete_surrounding_chars(cursor_range, *before_chars, *after_chars),
                     )),
+                    ImeEvent::DeleteSurroundingUtf16 {
+                        before_units,
+                        after_units,
+                    } => Some(CursorMutation::ImeCompositionCursorRange(
+                        text.delete_surrounding_utf16(cursor_range, *before_units, *after_units),
+                    )),
                 }
             }
 

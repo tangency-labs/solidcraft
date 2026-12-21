@@ -1,0 +1,74 @@
+{
+  "en": {
+    "gallery.touch.description": "Shared 48-point action targets, wrapping labels, selected and disabled states, circular icon buttons and compact card sections.",
+    "gallery.touch.do": "Keep stable IDs and full accessible labels. Let the host handle commands, placement and scrolling.",
+    "gallery.touch.dont": "Do not shrink targets to fit more actions or make important information available only on hover.",
+    "gallery.touch.long_label": "Move the selected construction elements together",
+    "gallery.touch.no_selection": "Select a profile first.",
+    "gallery.touch.section": "Tool actions",
+    "gallery.touch.title": "Touch controls"
+  },
+  "ar": {
+    "gallery.touch.description": "أهداف لمس مشتركة بحجم 48 نقطة، وتسميات تلتف على عدة أسطر، وحالات محددة ومعطلة، وأزرار أيقونات دائرية، وأقسام بطاقات مدمجة.",
+    "gallery.touch.do": "احتفظ بمعرّفات ثابتة وتسميات كاملة لإمكانية الوصول. دع المضيف يتولى الأوامر والمواضع والتمرير.",
+    "gallery.touch.dont": "لا تصغّر أهداف اللمس لإظهار إجراءات أكثر، ولا تجعل المعلومات المهمة متاحة عند التحويم فقط.",
+    "gallery.touch.long_label": "نقل عناصر الإنشاء المحددة معًا",
+    "gallery.touch.no_selection": "حدّد مقطعًا أولًا.",
+    "gallery.touch.section": "إجراءات الأدوات",
+    "gallery.touch.title": "عناصر تحكم باللمس"
+  },
+  "de": {
+    "gallery.touch.description": "Gemeinsame 48-Punkt-Touchziele, mehrzeilige Beschriftungen, ausgewählte und deaktivierte Zustände, runde Symbolschaltflächen und kompakte Kartenabschnitte.",
+    "gallery.touch.do": "Stabile IDs und vollständige barrierefreie Beschriftungen verwenden. Befehle, Anordnung und Scrollen dem Host überlassen.",
+    "gallery.touch.dont": "Touchziele nicht für mehr Aktionen verkleinern. Wichtige Informationen nicht ausschließlich beim Darüberfahren zeigen.",
+    "gallery.touch.long_label": "Ausgewählte Konstruktionselemente gemeinsam verschieben",
+    "gallery.touch.no_selection": "Zuerst ein Profil auswählen.",
+    "gallery.touch.section": "Werkzeugaktionen",
+    "gallery.touch.title": "Touch-Bedienelemente"
+  },
+  "he": {
+    "gallery.touch.description": "יעדי מגע משותפים בגודל 48 נקודות, תוויות גולשות, מצבים נבחרים ומושבתים, כפתורי סמל עגולים ומקטעי כרטיסים קומפקטיים.",
+    "gallery.touch.do": "שמרו על מזהים יציבים ותוויות נגישות מלאות. השאירו למארח את הטיפול בפקודות, במיקום ובגלילה.",
+    "gallery.touch.dont": "אל תקטינו יעדי מגע כדי להציג יותר פעולות ואל תציגו מידע חשוב רק בריחוף.",
+    "gallery.touch.long_label": "הזזת רכיבי העזר שנבחרו יחד",
+    "gallery.touch.no_selection": "בחרו תחילה פרופיל.",
+    "gallery.touch.section": "פעולות כלים",
+    "gallery.touch.title": "פקדי מגע"
+  },
+  "ja": {
+    "gallery.touch.description": "共通の48ポイント操作領域、折り返すラベル、選択状態と無効状態、円形アイコンボタン、コンパクトなカードセクションです。",
+    "gallery.touch.do": "固定のIDと完全なアクセシビリティラベルを使用し、コマンド、配置、スクロールはホストに任せてください。",
+    "gallery.touch.dont": "操作を増やすためにタッチ領域を縮小したり、重要な情報をホバー時だけ表示したりしないでください。",
+    "gallery.touch.long_label": "選択した補助要素をまとめて移動",
+    "gallery.touch.no_selection": "先にプロファイルを選択してください。",
+    "gallery.touch.section": "ツールの操作",
+    "gallery.touch.title": "タッチコントロール"
+  },
+  "ko": {
+    "gallery.touch.description": "공통 48포인트 터치 영역, 줄바꿈 레이블, 선택 및 비활성 상태, 원형 아이콘 버튼, 간결한 카드 섹션입니다.",
+    "gallery.touch.do": "고정 ID와 완전한 접근성 레이블을 유지하세요. 명령, 배치, 스크롤은 호스트가 처리하게 하세요.",
+    "gallery.touch.dont": "더 많은 동작을 표시하려고 터치 영역을 줄이거나 중요한 정보를 마우스를 올릴 때만 표시하지 마세요.",
+    "gallery.touch.long_label": "선택한 보조 요소를 함께 이동",
+    "gallery.touch.no_selection": "먼저 프로파일을 선택하세요.",
+    "gallery.touch.section": "도구 동작",
+    "gallery.touch.title": "터치 컨트롤"
+  },
+  "vi": {
+    "gallery.touch.description": "Các vùng chạm chung 48 điểm, nhãn tự xuống dòng, trạng thái được chọn và vô hiệu hóa, nút biểu tượng tròn và các phần thẻ gọn.",
+    "gallery.touch.do": "Giữ ID ổn định và nhãn trợ năng đầy đủ. Để máy chủ xử lý lệnh, vị trí và cuộn.",
+    "gallery.touch.dont": "Không thu nhỏ vùng chạm để chứa thêm thao tác hoặc chỉ hiển thị thông tin quan trọng khi di chuột qua.",
+    "gallery.touch.long_label": "Di chuyển các phần tử dựng đã chọn cùng nhau",
+    "gallery.touch.no_selection": "Trước tiên hãy chọn một biên dạng.",
+    "gallery.touch.section": "Thao tác công cụ",
+    "gallery.touch.title": "Điều khiển cảm ứng"
+  },
+  "zh": {
+    "gallery.touch.description": "共用的48点触控区域、可换行标签、选中和禁用状态、圆形图标按钮及紧凑的卡片分区。",
+    "gallery.touch.do": "保持稳定的ID和完整的无障碍标签。由宿主处理命令、布局和滚动。",
+    "gallery.touch.dont": "不要为容纳更多操作而缩小触控区域，也不要仅在悬停时提供重要信息。",
+    "gallery.touch.long_label": "一起移动选中的辅助元素",
+    "gallery.touch.no_selection": "请先选择轮廓。",
+    "gallery.touch.section": "工具操作",
+    "gallery.touch.title": "触控控件"
+  }
+}

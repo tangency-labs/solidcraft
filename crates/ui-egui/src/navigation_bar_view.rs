@@ -28,7 +28,11 @@ pub(crate) fn measured(app: &SolveApp, ctx: &egui::Context, content: Rect) -> Ba
     let (caps, own_pick) = (canvas_caps(app), own_pick(app));
     let has_sheet = crate::drawing_workspace::active(app) && crate::drawing_sheet_page::active_sheet(app).is_some();
     let shown = |slot: &Slot| shows(slot, caps, own_pick) && (slot.id != SHEET_ZOOM || has_sheet) && (slot.id != LINE_WIDTH || has_sheet);
-    let mut bar = measure(content, &prefs, shown, label_width);
+    let tablet = crate::tablet::chrome(app);
+    let measure_bar = |content| {
+        if tablet { crate::tablet::navigation_layout(content, shown) } else { measure(content, &prefs, shown, label_width) }
+    };
+    let mut bar = measure_bar(content);
     let Some(_) = app.universal_panel_frame() else {
         return bar;
     };
@@ -61,7 +65,7 @@ pub(crate) fn measured(app: &SolveApp, ctx: &egui::Context, content: Rect) -> Ba
             .map(|bounds| (bounds.size.width - 2.0 * t.space_4).max(0.0))
             .max_by(f32::total_cmp)
             .unwrap_or(0.0);
-        bar = measure(Rect::from_min_size(content.min, vec2(width, content.height())), &prefs, shown, label_width);
+        bar = measure_bar(Rect::from_min_size(content.min, vec2(width, content.height())));
         if bar.rect.is_positive() {
             location = place(&bar);
         }
@@ -70,8 +74,12 @@ pub(crate) fn measured(app: &SolveApp, ctx: &egui::Context, content: Rect) -> Ba
         // A minimal More row may span adjacent sweep slabs even when no single
         // free piece is tall enough. Validate that measured footprint directly.
         let metrics = ui_kit::NavigationMetrics::for_size(app.preferences.navigation_bar.size);
-        let width = metrics.button + 2.0 * (ui_kit::NAV_BORDER + ui_kit::NAV_PADDING + ui_kit::NAV_EDGE);
-        bar = measure(Rect::from_min_size(content.min, vec2(width, content.height())), &prefs, shown, label_width);
+        let width = if tablet {
+            t.space_24 * 2.0 + t.space_8 * 4.0
+        } else {
+            metrics.button + 2.0 * (ui_kit::NAV_BORDER + ui_kit::NAV_PADDING + ui_kit::NAV_EDGE)
+        };
+        bar = measure_bar(Rect::from_min_size(content.min, vec2(width, content.height())));
         if bar.rect.is_positive() {
             location = place(&bar);
         }
@@ -189,12 +197,13 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect) {
     let root = &module.root;
     let requested = app.take_navigation_menu();
     let prefs = &app.preferences.navigation_bar;
+    let tablet = crate::tablet::chrome(app);
     let (slots, overflow) = live_views(app, root, &measured);
     let bar = Bar {
         rect: measured.rect,
         size: prefs.size,
-        edge: prefs.edge,
-        idle: prefs.idle,
+        edge: if tablet { NavigationEdge::Bottom } else { prefs.edge },
+        idle: if tablet { ui_kit::NavigationIdle::Always } else { prefs.idle },
         active,
         slots,
         overflow,
@@ -716,24 +725,27 @@ mod tests {
     fn the_line_width_switch_sits_beside_home_on_a_drawing_sheet() {
         crate::navigation_slots::install();
         crate::i18n::install();
-        let mut h = crate::scenario::Harness::new();
-        h.app.home.open = false;
-        h.call("ui.resize", json!({"width": 1400, "height": 900}));
-        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
-        h.app.run("drawing.create", json!({})).unwrap();
-        crate::drawing_workspace::enter(&mut h.app, true).unwrap();
-        h.frames(4);
-        assert!(!crate::drawing_sheet_page::line_width_is_ideal(&h.app));
-        assert!((crate::drawing_sheet_page::line_width_scale_now(&h.app) - 1.0).abs() < 1e-9);
-        let home = solidcraft_ui_registry::handle_at("nav:slot:home").expect("Home is on the bar");
-        let width = solidcraft_ui_registry::handle_at("nav:slot:line_width").expect("the line-width switch is on the bar");
-        assert!(width.x > home.x, "the switch sits to the right of Home: {width:?} {home:?}");
-        crate::test_support::click(&mut h, "nav:slot:line_width");
-        h.frames(2);
-        assert!(crate::drawing_sheet_page::line_width_is_ideal(&h.app));
-        crate::drawing_workspace::enter(&mut h.app, false).unwrap();
-        h.frames(3);
-        assert!(!crate::drawing_workspace::active(&h.app), "Design is showing");
-        assert!(live_preferences(&h.app).slots.iter().all(|id| id != LINE_WIDTH), "the model bar does not gain the line-width switch");
+        for tablet in [false, true] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.app.preferences.tablet_layout = tablet;
+            h.call("ui.resize", json!({"width": 1400, "height": 900}));
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+            h.app.run("drawing.create", json!({})).unwrap();
+            crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+            h.frames(4);
+            assert!(!crate::drawing_sheet_page::line_width_is_ideal(&h.app));
+            assert!((crate::drawing_sheet_page::line_width_scale_now(&h.app) - 1.0).abs() < 1e-9);
+            let home = solidcraft_ui_registry::handle_at("nav:slot:home").expect("Home is on the bar");
+            let width = solidcraft_ui_registry::handle_at("nav:slot:line_width").expect("the line-width switch is on the bar");
+            assert!(width.x > home.x, "the switch sits to the right of Home: {width:?} {home:?}");
+            crate::test_support::click(&mut h, "nav:slot:line_width");
+            h.frames(2);
+            assert!(crate::drawing_sheet_page::line_width_is_ideal(&h.app));
+            crate::drawing_workspace::enter(&mut h.app, false).unwrap();
+            h.frames(3);
+            assert!(!crate::drawing_workspace::active(&h.app), "Design is showing");
+            assert!(live_preferences(&h.app).slots.iter().all(|id| id != LINE_WIDTH), "the model bar does not gain the line-width switch");
+        }
     }
 }

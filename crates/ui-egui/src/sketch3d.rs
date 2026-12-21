@@ -107,7 +107,7 @@ fn control_tool(cmd: &str) -> bool {
     lifts(cmd) || cmd == "sketch.spline3d.control_point"
 }
 
-/// Whether the curve `cmd`'s tool is drawing has left the plane: its points are in the chain.
+/// Whether `cmd` has points in the 3D chain, including a planar tool that has left the plane.
 fn lifted(cmd: &str) -> bool {
     CHAIN.with(|c| {
         let c = c.borrow();
@@ -430,13 +430,9 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
     true
 }
 
-/// Take back the last point of a spline being placed in a 3D sketch (true: one was taken back).
-/// The 3D Spline tools and a planar spline tool that has left the plane keep their points here,
-/// not in the tool's own `pts`. A line or arc is not taken back here: each segment is drawn as it
-/// is clicked, so Undo removes the segment.
-pub fn undo_spline_point(app: &SolveApp) -> bool {
-    // The chain is the app's, not a design's: only a 3D sketch that is open now owns a pending point.
-    let Some(tool) = app.tool.as_ref().filter(|_| active(app)) else { return false };
+/// A pending 3D spline point belongs to the spline tool in the open 3D sketch.
+pub(crate) fn has_pending_spline_point(app: &SolveApp) -> bool {
+    let Some(tool) = app.tool.as_ref() else { return false };
     if !matches!(
         tool.cmd,
         "sketch.spline3d"
@@ -447,12 +443,12 @@ pub fn undo_spline_point(app: &SolveApp) -> bool {
     ) {
         return false;
     }
-    let (cmd, mut pts) = CHAIN.with(|c| c.borrow().clone());
-    if cmd != Some(tool.cmd) || pts.pop().is_none() {
-        return false;
-    }
-    set_chain(cmd, pts);
-    true
+    lifted(tool.cmd) && active(app)
+}
+
+/// Take back the last pending point of a 3D spline. Lines and arcs commit each segment as drawn.
+pub fn undo_spline_point(app: &SolveApp) -> bool {
+    has_pending_spline_point(app) && CHAIN.with(|chain| chain.borrow_mut().1.pop().is_some())
 }
 
 /// Is `p` the point the chain already ends at? The same click gives the very same point.
