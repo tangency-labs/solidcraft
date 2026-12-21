@@ -988,19 +988,56 @@ fn loop_crosses_itself(
 /// A curve over an interval and its edge's tolerance, as [`curves_cross`] reads it.
 pub(super) type CurveSpan<'a> = (&'a Curve, &'a Extent1d, f64);
 
+/// [`curves_crossing`] as a yes or no: a bridge whose search failed counts as crossing.
+///
+/// # Errors
+///
+/// Those of [`curves_crossing`].
+pub(super) fn curves_cross(
+    kernel: &Kernel,
+    a: CurveSpan<'_>,
+    b: CurveSpan<'_>,
+    exempt: &[Point3],
+    tol: f64,
+    sine: f64,
+    failed: bool,
+) -> Result<bool> {
+    Ok(curves_crossing(kernel, a, b, exempt, tol, sine, failed)?.crosses())
+}
+
+/// What [`curves_crossing`] found.
+#[derive(Debug)]
+pub(super) enum BridgeCrossing {
+    /// No contact counts.
+    Clear,
+    /// A contact counts.
+    Crosses,
+    /// (#34749 review) A bridge's search failed: it counts as crossing, and the error is the
+    /// cause of the refusal that follows, so its reason and class are kept.
+    Unsearched(SolidError),
+}
+
+impl BridgeCrossing {
+    /// Whether this counts as crossing: a failed bridge search does.
+    pub(super) fn crosses(&self) -> bool {
+        !matches!(self, Self::Clear)
+    }
+}
+
 /// (not upstream, #25013; #34749) Whether two curves, each over its interval, cross: they
 /// meet at a single point (within `tol`) more than ten times the larger of `tol` and both
 /// tolerances from every point of `exempt` (the contacts the caller expects: a loop scan
 /// passes both curves' ends, a bridge only its own two joints), where their tangents make
 /// more than the angle whose sine is `sine`; a `sine` of zero (a bridge) counts every such
 /// contact, a touch with parallel tangents too (#34749 review). A search that fails (other than by
-/// cancellation) answers `failed`: a loop scan moves on to the next pair, while a bridge
-/// that could not be checked counts as crossing, so it is not installed (#34749 review).
+/// cancellation) answers `failed`: a loop scan moves on to the next pair ([`BridgeCrossing::Clear`]), while a
+/// bridge that could not be checked is [`BridgeCrossing::Unsearched`], with the search's error, so it
+/// is not installed and its refusal keeps that cause (#34749 review).
 ///
 /// # Errors
 ///
 /// A cancellation; those of the curves' evaluations.
-pub(super) fn curves_cross(
+pub(super) fn curves_crossing(
     kernel: &Kernel,
     (curve_a, ivl_a, tol_a): CurveSpan<'_>,
     (curve_b, ivl_b, tol_b): CurveSpan<'_>,
@@ -1008,7 +1045,7 @@ pub(super) fn curves_cross(
     tol: f64,
     sine: f64,
     failed: bool,
-) -> Result<bool> {
+) -> Result<BridgeCrossing> {
     let solutions = match curve_a.global_curve_intersect(
         kernel,
         ivl_a,
@@ -1019,7 +1056,8 @@ pub(super) fn curves_cross(
     ) {
         Ok(solutions) => solutions,
         Err(e) if e.is_cancelled() => return Err(e),
-        Err(_) => return Ok(failed),
+        Err(_) if !failed => return Ok(BridgeCrossing::Clear),
+        Err(e) => return Ok(BridgeCrossing::Unsearched(e)),
     };
     let near = 10.0 * tol.max(tol_a).max(tol_b);
     let at_joint = |p: Point3| exempt.iter().any(|end| p.distance(*end) <= near);
@@ -1071,7 +1109,7 @@ pub(super) fn curves_cross(
                     None => false,
                 };
                 if !within_one {
-                    return Ok(true);
+                    return Ok(BridgeCrossing::Crosses);
                 }
             }
             continue;
@@ -1091,17 +1129,17 @@ pub(super) fn curves_cross(
         };
         // (a bridge is not clear of a contact however shallow, #34749 review)
         if sine <= 0.0 {
-            return Ok(true);
+            return Ok(BridgeCrossing::Crosses);
         }
         let (Some(d_a), Some(d_b)) = (tangent(curve_a, t_a)?, tangent(curve_b, t_b)?) else {
             continue;
         };
         let lengths = d_a.length() * d_b.length();
         if lengths > 0.0 && d_a.cross(d_b).length() > sine * lengths {
-            return Ok(true);
+            return Ok(BridgeCrossing::Crosses);
         }
     }
-    Ok(false)
+    Ok(BridgeCrossing::Clear)
 }
 
 /// (not upstream, #34749 review) Whether `curve`'s piece between parameters `s` and `t` lies

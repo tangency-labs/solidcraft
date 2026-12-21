@@ -25,6 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use super::crossing_loops::BridgeCrossing;
 use super::p1::{forget_seconds, OffsetExecutive, OffsetOperation};
 use super::p2::OffsetNotifications;
 use crate::curve::crv_on_surf::CrvOnSurf;
@@ -1879,8 +1880,19 @@ impl OffsetExecutive {
         };
         // (#34749 review) A bridge chosen by samples joins the right ends on the face, but it
         // could still cross another edge of the face between them; one that does is refused.
-        if bridge.is_some() && Self::bridge_crosses_face(kernel, b, f, e, v, &segment, tol, true)? {
-            return Err(self.loop_gap_uncertified(original, f));
+        if bridge.is_some() {
+            match Self::bridge_crossing(kernel, b, f, e, v, &segment, tol, true)? {
+                BridgeCrossing::Clear => {}
+                BridgeCrossing::Crosses => return Err(self.loop_gap_uncertified(original, f)),
+                // the failed search's error is the refusal's cause: its reason and class are
+                // kept (#34749 review)
+                BridgeCrossing::Unsearched(cause) => {
+                    let face = self.original_face(original, f);
+                    return Err(Failure::new(OP, OffsetFailure::LoopGapUncertified { face })
+                        .caused_by(cause)
+                        .into_error());
+                }
+            }
         }
         curve.join_with(kernel, !at_curve_start, &mut segment, true, Some(tol))?;
 
@@ -2041,6 +2053,26 @@ impl OffsetExecutive {
         tol: f64,
         check_own: bool,
     ) -> Result<bool> {
+        Ok(Self::bridge_crossing(kernel, b, f, e, v, segment, tol, check_own)?.crosses())
+    }
+
+    /// [`Self::bridge_crosses_face`], with the error of a crossing search that failed
+    /// ([`BridgeCrossing::Unsearched`]), for the refusal that follows to keep as its cause.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::bridge_crosses_face`].
+    #[allow(clippy::too_many_arguments)]
+    fn bridge_crossing(
+        kernel: &Kernel,
+        b: &Brep,
+        f: FaceId,
+        e: EdgeId,
+        v: VertexId,
+        segment: &BSplineCurve,
+        tol: f64,
+        check_own: bool,
+    ) -> Result<BridgeCrossing> {
         // any contact away from the joints is a crossing, however shallow: a transversal
         // crossing under the angle tolerance passes the edge as well, and a touch there is no
         // clearance either (#34749 review)
@@ -2122,7 +2154,7 @@ impl OffsetExecutive {
                         joints.push(nearest_end(*w_point));
                     }
                 }
-                if super::crossing_loops::curves_cross(
+                let crossing = super::crossing_loops::curves_crossing(
                     kernel,
                     (&bridge, &bridge_ivl, tol),
                     (curve, &ivl, b.edge(o)?.tolerance),
@@ -2130,12 +2162,13 @@ impl OffsetExecutive {
                     tol,
                     sine,
                     true,
-                )? {
-                    return Ok(true);
+                )?;
+                if crossing.crosses() {
+                    return Ok(crossing);
                 }
             }
         }
-        Ok(false)
+        Ok(BridgeCrossing::Clear)
     }
 
     /// (#29124) The original edge uses related to the uses of offset edge `from`, related

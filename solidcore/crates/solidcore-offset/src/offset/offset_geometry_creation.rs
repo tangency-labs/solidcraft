@@ -680,12 +680,23 @@ fn mating_result<T>(r: Result<T>) -> Result<Option<T>> {
                         | OffsetFailure::PeriodicBranchAmbiguous
                 ))
             ) || is_tangent_end_off_curve(&e)
+                || half_replaced(&e)
                 || e.is_defect() =>
         {
             Err(e)
         }
         r => ignore_soft(r),
     }
+}
+
+/// (#34749 review) Whether `e` is a mate whose replacement failed ([`FIRST_UNMATED`],
+/// [`HALF_MATED`]): the pair may be half replaced, so no caller goes on with it, whatever the
+/// class its chained cause gives it.
+fn half_replaced(e: &SolidError) -> bool {
+    matches!(
+        e.failure().map(|f| &f.reason),
+        Some(Reason::Offset(OffsetFailure::Defect { why })) if *why == FIRST_UNMATED || *why == HALF_MATED
+    )
 }
 
 /// Whether `e` is the refusal of an end beside a crossing tangent edge
@@ -10045,15 +10056,19 @@ impl OffsetGeometryCreation {
         // (not upstream, #34749 review) a replacement can fail after it has set the edge's
         // curve (its interval, tolerance and trim follow), and a caller that takes a failed mate
         // as "no curve" would go on to extend and trim the half-replaced edges: a failure of
-        // either replacement is a defect, which every caller passes on ([`mating_result`]); a
-        // stop is passed on as it is. No cause is chained: the deepest classed error decides an
-        // error's class, so a refusal cause would make the defect read as a refusal. An
-        // unported call is passed on as it is too: it names the missing port, not the mate.
+        // either replacement is refused with its own reason ([`half_replaced`]), which every
+        // caller passes on whatever its class ([`mating_result`]); a stop is passed on as it
+        // is. The replacement's error is chained as its cause, with its status, so its reason
+        // and class are kept (#34749 review). An unported call is passed on as it is too: it
+        // names the missing port, not the mate.
         let whole = |why: &'static str| {
             move |e: SolidError| match e {
                 SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. } => e,
                 e if e.is_defect() || e.is_unported_or_cancelled() => e,
-                _ => defect(OP_MATE, why, SM_ERR),
+                e => Failure::new(OP_MATE, OffsetFailure::Defect { why })
+                    .with_status(e.sm_status().unwrap_or(SM_ERR))
+                    .caused_by(e)
+                    .into_error(),
             }
         };
         Self::replace_edge_curves_in(
@@ -12482,6 +12497,38 @@ mod tests {
         assert!(defect.is_defect());
         assert_eq!(defect.upstream_status(), Some(SM_ERR));
         assert_eq!(mating_result(Ok(())).unwrap(), Some(()));
+    }
+
+    /// #34749 review: a mate whose replacement failed with a refusal keeps that refusal as its
+    /// cause (its reason and class), and `mating_result` still passes it on, never reading it as
+    /// an edge that does not mate: the pair may be half replaced. Without `half_replaced`, the
+    /// refusal's class makes `mating_result` answer `None`.
+    #[test]
+    fn a_half_replaced_mate_keeps_its_cause_and_is_passed_on() {
+        // a refusal (not a defect: `ExtendedEdgeUntrimmed` is one), so its class decides
+        let refusal = || OffsetFailure::NotCertified {
+            face: FaceId::from_index(3),
+            distance: 2.0,
+        };
+        let cause = failed(OP_MATE, refusal());
+        assert!(cause.is_refusal());
+        let e = Failure::new(OP_MATE, OffsetFailure::Defect { why: HALF_MATED })
+            .caused_by(cause)
+            .into_error();
+        assert!(!e.is_defect(), "the chained refusal decides the class");
+        let passed = mating_result::<()>(Err(e)).unwrap_err();
+        assert!(
+            passed
+                .cause()
+                .and_then(SolidError::failure)
+                .is_some_and(|f| f.reason == Reason::Offset(refusal())),
+            "the replacement's refusal is the cause: {passed:?}"
+        );
+        // the same refusal on its own is still an edge that does not mate
+        assert_eq!(
+            mating_result::<()>(Err(failed(OP_MATE, refusal()))).unwrap(),
+            None
+        );
     }
 
     /// The cubic of the joint-knot tests (simple knot `1`, ends `0` and `2.5`), moved by
