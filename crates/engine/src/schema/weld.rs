@@ -583,7 +583,7 @@ mod tests {
         assert_eq!(built, ["built", "built", "built"], "{reply}");
         // beads are for display only (#29046): read from the drawn beads, not the model
         let beads = s.weld_beads();
-        for bead in ["W1 bead", "W2 bead", "W3 bead"] {
+        for bead in ["W1 fillet 1", "W2 fillet 1", "W3 fillet 1"] {
             let volume = beads.iter().find(|b| b.name == bead).unwrap_or_else(|| panic!("{bead}")).body.volume_at(1e-9).unwrap();
             assert!((volume - 320.0).abs() < 1e-6, "{bead}: {volume}");
         }
