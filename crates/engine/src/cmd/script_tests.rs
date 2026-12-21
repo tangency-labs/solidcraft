@@ -421,7 +421,9 @@ fn what_no_step_makes_is_listed_as_left_out() {
     run(&mut s, "drawing.create", json!({}));
     run(&mut s, "drawing.close", json!({}));
     run(&mut s, "note.add", json!({"text": "deburr", "anchor": [0, 0, 10]}));
-    run(&mut s, "weld.create", json!({"weld_type": "fillet"}));
+    // a weld must be placed: on a T joint of its own, clear of the box
+    let weld = crate::tests::tee_weld(&mut s, 1, json!({}));
+    run(&mut s, "weld.create", weld);
     run(&mut s, "annotation.plane.add", json!({"on": {"view": "front"}}));
     run(&mut s, "body.collision", json!({"body": "Body1", "shape": "box"}));
     run(&mut s, "body.edge_lines", json!({"body": "Body1", "show": false}));
