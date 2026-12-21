@@ -229,6 +229,8 @@ pub(crate) fn probe([a, b]: [f64; 2], k: usize) -> f64 {
 fn refused(e: solidcore_ops::Error) -> KernelError {
     match e {
         solidcore_ops::Error::Argument => KernelError::Invalid("offset curve: the kernel does not take this curve or distance".into()),
+        // Stopped work is no refusal of the curve: passed on as a stop.
+        e if crate::body::ops_stopped(&e) => crate::body::ops_failure("offset curve", e),
         other => KernelError::Invalid(format!("offset curve: {other}")),
     }
 }

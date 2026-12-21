@@ -71,8 +71,20 @@ struct Offset {
 /// inset from, a distance or tolerance that is not a positive number, no point to keep, an
 /// offset the kernel refuses (it folds over itself, it leaves the surface), and a kept region
 /// that would reach the face's edges (the distance too large for the face, or a point picked
-/// within the distance of an edge).
+/// within the distance of an edge). [`KernelError::Failed`] where that can't be measured, and
+/// [`KernelError::Stopped`] for work that was cancelled: neither is a face kept unchecked.
 pub fn inset_face(body: &Body, face: usize, distance: f64, keep: &[Vec3], tolerance: f64) -> Result<Body> {
+    let made = inset_unless_stopped(body, face, distance, keep, tolerance);
+    // Work stopped part way is a cancel whatever the step under way made of it: some take another
+    // branch (which side of an edge the face is on, say), some fail with an error of their own.
+    if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) {
+        return Err(KernelError::Stopped("inset surface: cancelled".into()));
+    }
+    made
+}
+
+/// [`inset_face`], where a stop part way may come back as another error or as a face.
+fn inset_unless_stopped(body: &Body, face: usize, distance: f64, keep: &[Vec3], tolerance: f64) -> Result<Body> {
     const NAME: &str = "inset surface";
     body.require_brep(NAME)?;
     if !(distance.is_finite() && distance > 0.0) {
@@ -107,16 +119,19 @@ pub fn inset_face(body: &Body, face: usize, distance: f64, keep: &[Vec3], tolera
         if edges > MAX_EDGES {
             return Err(KernelError::Invalid(format!("{NAME}: not supported yet: a face of more than {MAX_EDGES} edges")));
         }
-        let offsets = uses.iter().map(|u| offset_of(body, face, *u, distance, tolerance)).collect::<Result<Vec<_>>>()?;
-        chains.extend(loop_chains(body, face, planar, &offsets, distance, tolerance)?);
+        chains.extend(crate::watch::under_stop(|| {
+            let offsets = uses.iter().map(|u| offset_of(body, face, *u, distance, tolerance)).collect::<Result<Vec<_>>>()?;
+            loop_chains(body, face, planar, &offsets, distance, tolerance)
+        })?);
     }
     if chains.is_empty() {
         return Err(KernelError::Invalid(format!("{NAME}: the face has no edges to inset from")));
     }
     let seams = seams(f);
-    keeps_inside(body, keep, distance, planar, &seams)?;
+    let size = body.size().max(1e-9);
+    keeps_inside(r, size, keep, distance, planar, &seams)?;
     let cut = crate::surface_trim::trim_dropped_curves(NAME, body, &chains, keep, refusal)?;
-    reaches_no_edge(body, &cut, distance, &seams)?;
+    reaches_no_edge(r, size, cut.record(), distance, &seams)?;
     Ok(cut)
 }
 
@@ -296,7 +311,10 @@ fn corner_arc(
     }
     let sheet = crate::surfaces::face_sheet(body, face)?;
     let arc = solidcore_ops::curve::geodesic_arc_on(sheet.record(), arr(corner), from, to, distance, tolerance)
-        .map_err(|e| KernelError::Invalid(format!("inset surface: the arc round a re-entrant corner: {e}")))?
+        .map_err(|e| match e {
+            e if crate::body::ops_stopped(&e) => crate::body::ops_failure("inset surface", e),
+            e => KernelError::Invalid(format!("inset surface: the arc round a re-entrant corner: {e}")),
+        })?
         .curve;
     let range = match &arc {
         brep::Curve::Spline { knots, .. } | brep::Curve::RationalSpline { knots, .. } => [
@@ -308,22 +326,19 @@ fn corner_arc(
     Ok(Some(crate::smlib_sweeps::edge_curve(&arc, range)?))
 }
 
-/// Refused when `cut` (what the inset kept of `body`) still reaches one of `body`'s edges: an
-/// edge of it whose middle lies within half the distance of the original boundary (`seams`, no
-/// boundary, left out). The kept
-/// region's own boundary lies the distance from every edge along the face, and nearer than half
-/// of it in space only on a face folded tighter than any inset reaches.
-fn reaches_no_edge(body: &Body, cut: &Body, distance: f64, seams: &[usize]) -> Result<()> {
-    let r = body.record();
-    let c = cut.record();
-    let size = body.size().max(1e-9);
-    for e in &c.edges {
-        let Ok(curve) = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()) else { continue };
+/// Refused when `cut` (what the inset kept of the sheet `r`, `size` across) still reaches one of
+/// `r`'s edges: an edge of it whose middle lies within half the distance of the original boundary
+/// (`seams`, no boundary, left out). The kept region's own boundary lies the distance from every
+/// edge along the face, and nearer than half of it in space only on a face folded tighter than
+/// any inset reaches. An edge that can't be measured fails the check ([`edge_distance`]).
+pub(crate) fn reaches_no_edge(r: &brep::Brep, size: f64, cut: &brep::Brep, distance: f64, seams: &[usize]) -> Result<()> {
+    for e in &cut.edges {
+        let curve = solidcore_ops::eval_curve::ExactCurve::read(e.parameters()).map_err(|e| KernelError::Failed(format!("{UNMEASURED}: {e}")))?;
         let [a, b] = e.interval;
-        let Some(mid) = curve.point(0.5 * (a + b)) else { continue };
+        let mid =
+            curve.point(0.5 * (a + b)).ok_or_else(|| KernelError::Failed(format!("{UNMEASURED}: an edge of the cut has no point at its middle")))?;
         for (_, o) in r.edges.iter().enumerate().filter(|(i, _)| !seams.contains(i)) {
-            let Ok(Some(near)) = solidcore_ops::curve::closest_point_over(o.parameters(), o.interval, mid.into(), size * 1e-9) else { continue };
-            if near.distance < 0.5 * distance {
+            if edge_distance(o, mid, size)? < 0.5 * distance {
                 return Err(too_far(distance));
             }
         }
@@ -331,26 +346,35 @@ fn reaches_no_edge(body: &Body, cut: &Body, distance: f64, seams: &[usize]) -> R
     Ok(())
 }
 
-/// Refused when a point to keep lies within `distance` of one of the face's edges (`seams` left
-/// out): it is in the
-/// band the inset trims away, and where the face is narrower than twice the distance the
-/// offsets of facing edges cross and bound a piece of that band too, which the cut would keep.
-/// Measured in space, where on a plane the distance is the one along the face; on a curved face
-/// a chord is a little shorter than the geodesic it spans (a thousandth shorter where the
-/// surface turns about 0.15 rad along it), which the check allows.
-fn keeps_inside(body: &Body, keep: &[Vec3], distance: f64, planar: bool, seams: &[usize]) -> Result<()> {
-    let r = body.record();
-    let size = body.size().max(1e-9);
+/// Refused when a point to keep lies within `distance` of one of the edges of the sheet `r`,
+/// `size` across (`seams` left out): it is in the band the inset trims away, and where the face
+/// is narrower than twice the distance the offsets of facing edges cross and bound a piece of
+/// that band too, which the cut would keep. Measured in space, where on a plane the distance is
+/// the one along the face; on a curved face a chord is a little shorter than the geodesic it
+/// spans (a thousandth shorter where the surface turns about 0.15 rad along it), which the check
+/// allows. An edge that can't be measured fails the check ([`edge_distance`]).
+pub(crate) fn keeps_inside(r: &brep::Brep, size: f64, keep: &[Vec3], distance: f64, planar: bool, seams: &[usize]) -> Result<()> {
     let slack = if planar { 1e-9 } else { 1e-3 };
     for k in keep {
         for (_, e) in r.edges.iter().enumerate().filter(|(i, _)| !seams.contains(i)) {
-            let Ok(Some(near)) = solidcore_ops::curve::closest_point_over(e.parameters(), e.interval, (*k).into(), size * 1e-9) else { continue };
-            if near.distance < distance * (1.0 - slack) {
+            if edge_distance(e, *k, size)? < distance * (1.0 - slack) {
                 return Err(too_far(distance));
             }
         }
     }
     Ok(())
+}
+
+/// What the checks say of an edge they could not measure.
+const UNMEASURED: &str = "inset surface: could not measure the distance to an edge of the face";
+
+/// How far `p` lies from the edge `e` of a sheet `size` across. An edge the kernel does not
+/// measure is an error, never one far enough away, and a cancel is passed on as one.
+fn edge_distance(e: &brep::Edge, p: Vec3, size: f64) -> Result<f64> {
+    crate::watch::under_stop(|| solidcore_ops::curve::closest_point_over(e.parameters(), e.interval, p.into(), size * 1e-9))
+        .map_err(|e| crate::body::ops_failure(UNMEASURED, e))?
+        .map(|near| near.distance)
+        .ok_or_else(|| KernelError::Failed(format!("{UNMEASURED}: no point of it is nearest")))
 }
 
 fn too_far(distance: f64) -> KernelError {
