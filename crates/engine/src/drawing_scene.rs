@@ -439,6 +439,8 @@ pub struct SheetScene {
     pub annotation_failures: Vec<AnnotationFailure>,
     /// Each manual centre mark and centre line drawn, with its ends.
     pub centres: Vec<CentreState>,
+    /// The middle of each centre mark drawn, manual and automatic, on the sheet in millimetres.
+    pub mark_middles: Vec<Vec2>,
     /// Each balloon of a view on the sheet, by view and id.
     pub balloons: Vec<BalloonState>,
     /// Each table on the sheet, by id.
@@ -511,6 +513,8 @@ pub struct SheetView {
     pub annotation_failures: Vec<AnnotationFailure>,
     /// Each manual centre mark and centre line drawn, with its ends, as last shown.
     pub centres: Vec<CentreState>,
+    /// The middle of each centre mark drawn, manual and automatic, as last shown.
+    pub mark_middles: Vec<Vec2>,
     /// The pixels of each picture in `scene` drawn so far ([`SheetPicture`]): each view's by view and
     /// bottom first, then each image's, its placements by id and then its logos. Made again for each
     /// answer, so a picture done shows without the scene changing.
@@ -1310,6 +1314,7 @@ fn built_sheet(
     let annotation_failures = std::mem::take(&mut assembly.annotation_failures);
     let cuts = std::mem::take(&mut assembly.cuts);
     let centres = std::mem::take(&mut assembly.centres);
+    let mark_middles = std::mem::take(&mut assembly.mark_middles);
     let (scene, views, objects, dimensions, notes, balloons) = assembly.finish()?;
     // Drawn at once, so nothing is as it last was.
     let out_of_date = Vec::new();
@@ -1344,6 +1349,7 @@ fn built_sheet(
         tags,
         annotation_failures,
         centres,
+        mark_middles,
         out_of_date,
         cuts,
         drawn: owned,
@@ -1467,6 +1473,7 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
         tags: shown.tags,
         annotation_failures: shown.annotation_failures,
         centres: shown.centres,
+        mark_middles: shown.mark_middles,
         out_of_date,
         cuts: shown.cuts.to_vec(),
         drawn,
@@ -3053,6 +3060,8 @@ struct Assembly {
     annotation_failures: Vec<AnnotationFailure>,
     /// Each manual centre mark and centre line that joined, with its ends.
     centres: Vec<CentreState>,
+    /// The middle of each centre mark that joined.
+    mark_middles: Vec<Vec2>,
     gap_obstacles: solidcraft_feature_drawing::drawing_centre_mark::GapObstacles,
     balloons: Vec<BalloonState>,
     tags: Vec<TagState>,
@@ -3186,7 +3195,7 @@ impl Assembly {
 
     /// Adds an annotation independently, retaining its failure without rejecting other content.
     fn add_centre_annotation(&mut self, mark: Mark, gaps: &mut solidcraft_feature_drawing::drawing_centre_mark::GapCutter<'_>) {
-        let ends = marks::ends(&mark);
+        let (ends, middle) = (marks::ends(&mark), marks::middle(&mark));
         let mut why = mark.why;
         if let Some(group) = mark.group {
             // A frame or a datum box is never cut: its lines cross nothing it must clear.
@@ -3204,6 +3213,7 @@ impl Assembly {
                         self.objects.extend(SheetObject::on_paper(mark.object, mark.kind, bounds_mm, None).map(banded(DrawnFor::View)));
                     }
                     self.centres.extend(ends);
+                    self.mark_middles.extend(middle);
                 }
                 Err(LeftOut::TooManyRecords) => why = Some(format!("with its lines the sheet exceeds the {MAX_RECORDS} record budget")),
                 Err(LeftOut::Invalid(reason)) => why = Some(reason),
@@ -3541,6 +3551,7 @@ fn assemble<D: Borrow<Drawn>>(
         fills,
         annotation_failures: Vec::new(),
         centres: Vec::new(),
+        mark_middles: Vec::new(),
         gap_obstacles: Default::default(),
         cuts: Vec::new(),
     };
@@ -4808,6 +4819,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
         annotation_failures,
         cuts,
         centres,
+        mark_middles,
         generation,
     ) = match cache.last.take() {
         // Text set while a font was looked for can differ with the same cells and faces.
@@ -4843,6 +4855,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 answer.annotation_failures,
                 answer.cuts,
                 answer.centres,
+                answer.mark_middles,
                 answer.generation,
             )
         }
@@ -4879,6 +4892,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
             let annotation_failures = std::mem::take(&mut assembly.annotation_failures);
             let cuts = std::mem::take(&mut assembly.cuts);
             let centres = std::mem::take(&mut assembly.centres);
+            let mark_middles = std::mem::take(&mut assembly.mark_middles);
             let (scene, views, objects, dimensions, notes, balloons) = assembly.finish()?;
             let generation = GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             (
@@ -4895,6 +4909,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 annotation_failures,
                 cuts.into(),
                 centres,
+                mark_middles,
                 generation,
             )
         }
@@ -4917,6 +4932,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
         waiting_for_fonts,
         annotation_failures,
         centres,
+        mark_middles,
         sketches,
         stale_sketches,
         fills,

@@ -223,6 +223,12 @@ fn set_lock(app: &mut SolveApp, lock: Lock) {
     }
 }
 
+/// Ends Pick edge, as putting the tool away does: the next time the tool starts, a click picks. The
+/// way it measures stays.
+pub(super) fn stop_picking_edge(app: &mut SolveApp) {
+    app.drawing_workspace.dimension_lock.picking_edge = false;
+}
+
 /// Locks the tool to `orientation`, as its card's choice does.
 pub(crate) fn set_orientation(app: &mut SolveApp, orientation: DimensionOrientation) {
     let lock = Lock { orientation, rotated: false, picking_edge: false, ..lock(app).clone() };
@@ -1095,6 +1101,10 @@ mod tests {
         assert!(place(&mut app, &draft, pointer), "the dimension is placed");
         clear_picks(&mut app);
         assert!(lock(&app).rotated && lock(&app).along.is_some(), "the lock stays for the next dimension and after Esc");
+        app.drawing_workspace.dimension_lock.picking_edge = true;
+        super::super::close_panel(&mut app);
+        assert!(!lock(&app).picking_edge, "Pick edge ends with the tool: the next click picks");
+        assert!(lock(&app).rotated && lock(&app).along.is_some(), "and the way it measures stays");
         set_orientation(&mut app, DimensionOrientation::Auto);
         assert_eq!(measured(&app).0, "aligned", "Auto follows the pointer again");
     }

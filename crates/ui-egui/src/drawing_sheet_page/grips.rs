@@ -15,11 +15,11 @@ use serde_json::Value;
 use solidcraft_engine::{
     Sel,
     doc::drawing::Drawing,
-    drawing_scene::{CentreState, CutState, SheetObject},
+    drawing_scene::{self, CentreState, CutState, SheetObject},
 };
 use solidcraft_theme::Tokens;
 
-use super::{OnScreen, centre_ends, cut_line, detail_region, symbol_grips};
+use super::{OnScreen, centre_ends, cut_line, detail_region, symbol_grips, view_tools};
 use crate::{SolveApp, drawing_workspace::kinds};
 
 /// How near the pointer must be to a handle to take it (screen points).
@@ -172,9 +172,14 @@ fn taken(app: &SolveApp, response: &egui::Response, at: OnScreen, sheet: Sheet, 
     if let Some(live) = selected {
         return Some((None, live));
     }
-    let cut = cut_line::unselected_at(sheet, press, super::HOVER_BAND / at.scale)?;
+    let band = super::HOVER_BAND / at.scale;
+    let cut = cut_line::unselected_at(sheet, press, band)?;
     // One of several selected things: the drag moves them all together, as from anything selected.
-    if app.session.selection.iter().any(|s| matches!(s, Sel::Drawing { object, .. } if *object == cut.object())) {
+    if view_tools::is_selected(app, cut.object()) {
+        return None;
+    }
+    // Something selected and placed on the sheet that the line crosses (a note, a dimension) keeps its drag.
+    if drawing_scene::hit(sheet.objects, press, band).is_some_and(|hit| view_tools::placed(hit.kind) && view_tools::is_selected(app, hit.object)) {
         return None;
     }
     Some((Some(cut.object()), Live::Cut(drag(app, cut, cut_line::Grip::Whole, press))))

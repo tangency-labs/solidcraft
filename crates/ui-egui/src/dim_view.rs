@@ -1752,6 +1752,8 @@ struct TableSnap {
     lines: cad_geom::EdgeSnap,
     moving: cad_geom::Aabb2,
     reach: f64,
+    /// The suppress-snap keys are held ([`hold_snap`]).
+    off: bool,
 }
 
 /// The undo depth, and which step is on top (by the design it keeps).
@@ -1824,7 +1826,16 @@ fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool
 pub(crate) fn snap_drag(lines: cad_geom::EdgeSnap, moving: cad_geom::Aabb2, reach: f64) {
     DRAG.with(|g| {
         if let Some(drag) = g.borrow_mut().as_mut() {
-            drag.snap = Some(TableSnap { lines, moving, reach });
+            drag.snap = Some(TableSnap { lines, moving, reach, off: false });
+        }
+    });
+}
+
+/// Whether the table being dragged leaves its lines alone for now: the suppress-snap keys are held.
+pub(crate) fn hold_snap(off: bool) {
+    DRAG.with(|g| {
+        if let Some(snap) = g.borrow_mut().as_mut().and_then(|drag| drag.snap.as_mut()) {
+            snap.off = off;
         }
     });
 }
@@ -1844,7 +1855,9 @@ pub(crate) fn dragged() -> Option<Dragged> {
 pub fn drag_to(app: &mut SolveApp, to: Vec2) {
     let Some(drag) = DRAG.with(|g| g.borrow().clone()) else { return };
     let way = to - drag.press;
-    let by = drag.snap.as_ref().map_or(way, |s| s.lines.snap(s.moving, way, s.reach).by);
+    // Back where it was pressed, nothing has moved, however near a line the table lay.
+    let snap = drag.snap.as_ref().filter(|s| !s.off && way != Vec2::ZERO);
+    let by = snap.map_or(way, |s| s.lines.snap(s.moving, way, s.reach).by);
     if drag.preview {
         // While the pointer moves, only the way: the sheet shows it. Once it rests, the way so far
         // moves, in the drag's one undo step.

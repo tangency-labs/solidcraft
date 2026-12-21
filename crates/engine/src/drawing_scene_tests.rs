@@ -5840,6 +5840,8 @@ fn a_centre_mark_or_line_with_no_own_ends_draws_as_before_and_one_end_reaches_it
     assert!(arms.iter().zip([12.0, 5.0, 5.0, 5.0]).all(|(arm, want)| (arm - want).abs() < 1e-9), "{arms:?}");
     let moved = ends(&dragged, mark_id);
     assert!(near(at(&moved, "+x"), c + Vec2::new(12.0, 0.0)) && near(at(&moved, "-x"), c - Vec2::new(5.0, 0.0)), "{moved:?}");
+    // The mark's middle stays the hole's, whatever its arms: the line has none.
+    assert!(matches!(dragged.mark_middles.as_slice(), [middle] if near(*middle, c)), "{:?}", dragged.mark_middles);
     // The line from (125, 145) to (175, 145): 2 mm past a, 7 mm past b.
     let (lo, hi, _) = reach(group_of(&dragged.scene, line_id));
     assert!((lo.x - 123.0).abs() < 1e-9 && (hi.x - 182.0).abs() < 1e-9, "{lo:?} {hi:?}");
@@ -6373,7 +6375,12 @@ fn automatic_marks_share_manual_strokes_and_refresh_the_cached_scene() {
     let once = built(&s, sheet).scene;
     let initial = automatic(&once);
     assert_eq!(initial.len(), 4);
-    assert_eq!(automatic(&settled(&mut s, sheet).scene), initial);
+    let shown = settled(&mut s, sheet);
+    assert_eq!(automatic(&shown.scene), initial);
+    let middles: Vec<Vec2> = initial.iter().map(|group| reach(group)).map(|(lo, hi, _)| (lo + hi) * 0.5).collect();
+    assert_eq!(shown.mark_middles.len(), 4);
+    assert!(middles.iter().all(|middle| shown.mark_middles.iter().any(|one| one.dist(*middle) < 1e-9)), "{:?}", shown.mark_middles);
+    assert_eq!(built(&s, sheet).mark_middles, shown.mark_middles);
     let (lo, hi, _) = reach(&initial[0]);
     let point = (lo + hi) * 0.5;
     let hit = run(&mut s, "drawing.scene.hit", json!({"sheet":ids::encode(sheet),"point_mm":[point.x,point.y],"band_mm":0.0}));

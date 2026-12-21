@@ -451,27 +451,40 @@ fn group_ends(id: u64, centre: Vec2, radius: f64, overshoot: [f64; 4], line_grou
     Ok(Group { object: id, kind: ObjectKind::CentreMark, items })
 }
 
+/// The strokes `mark`'s group draws before gaps are cut, when each is one straight piece.
+fn straight(mark: &Mark) -> Option<Vec<(Vec2, Vec2)>> {
+    use solidcraft_kernel::api::record::Seg2;
+    let line = |item: &Item| match item {
+        Item::Stroke { path, .. } => match path.as_slice() {
+            [Seg2::Line { a, b }] => Some((*a, *b)),
+            _ => None,
+        },
+        _ => None,
+    };
+    mark.group.as_ref()?.items.iter().map(line).collect()
+}
+
+/// Where the arms of a centre mark, manual or automatic, cross: the middle of what it marks, however
+/// long each arm is. None for any other annotation, and for a mark not drawn whole.
+pub(super) fn middle(mark: &Mark) -> Option<Vec2> {
+    if mark.kind != ObjectKind::CentreMark {
+        return None;
+    }
+    // The cross's strokes run along the sheet, the level one first ([`drawing_centre_mark::strokes_ends`]).
+    match straight(mark)?.as_slice() {
+        &[(level, _), (upright, _)] => Some(Vec2::new(upright.x, level.y)),
+        _ => None,
+    }
+}
+
 /// The ends of a manual centre mark's arms, or of a centre line, where `mark`'s group draws them
 /// before gaps are cut, in its record's order: for the grips that drag them on the sheet. None for an
 /// automatic mark, a pitch circle or a GD&T frame, and for one not drawn whole (a detail window cut).
 pub(super) fn ends(mark: &Mark) -> Option<CentreState> {
-    use solidcraft_kernel::api::record::Seg2;
     if mark.object == mark.view {
         return None;
     }
-    let lines: Vec<(Vec2, Vec2)> = mark
-        .group
-        .as_ref()?
-        .items
-        .iter()
-        .map(|item| match item {
-            Item::Stroke { path, .. } => match path.as_slice() {
-                [Seg2::Line { a, b }] => Some((*a, *b)),
-                _ => None,
-            },
-            _ => None,
-        })
-        .collect::<Option<_>>()?;
+    let lines = straight(mark)?;
     let end = |key, end_mm, from_mm| CentreEnd { key, end_mm, from_mm };
     let ends = match (mark.kind, lines.as_slice()) {
         // The cross: from the -x end to the +x end, then from -y to +y ([`drawing_centre_mark::strokes_ends`]).

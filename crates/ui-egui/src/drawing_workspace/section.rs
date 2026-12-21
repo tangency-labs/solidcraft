@@ -90,8 +90,8 @@ pub(crate) fn end_at(start: Vec2, point: Vec2, axis: bool) -> Vec2 {
 
 /// The points the pointer at `point` may snap to on `view` ([`snapped`]): the ends and middle of
 /// the line under it, or the centre of a round one, from the hover the line tools share (one lookup
-/// for each place the pointer rests); the view's centre; and each centre mark's centre.
-fn snap_points(app: &mut SolveApp, at: OnScreen, objects: &[SheetObject], sheet: u64, view: Option<u64>, point: Vec2) -> Vec<Vec2> {
+/// for each place the pointer rests); the view's centre; and each centre mark's middle, of `marks`.
+fn snap_points(app: &mut SolveApp, at: OnScreen, marks: &[Vec2], sheet: u64, view: Option<u64>, point: Vec2) -> Vec<Vec2> {
     let mut points = match edge_pick::hovered(app, at, sheet, point, HOVER_BAND / edge_pick::at_scale(at), true).map(|(_, line)| line.shape) {
         Some(Shape::Straight([a, b])) => vec![a, b, a.lerp(b, 0.5)],
         Some(Shape::Round(centre)) => vec![centre],
@@ -99,15 +99,15 @@ fn snap_points(app: &mut SolveApp, at: OnScreen, objects: &[SheetObject], sheet:
     };
     let drawing = app.session.drawing("drawing.inspect").ok();
     points.extend(view.and_then(|view| drawing?.view_centre(view).ok()));
-    points.extend(objects.iter().filter(|o| o.kind == ObjectKind::CentreMark).map(|o| o.bounds_mm.center()));
+    points.extend(marks);
     points
 }
 
 /// The pointer at `point` as the tool takes it: onto the nearest of [`snap_points`] within
 /// [`POINT_PX`] on screen, else onto the horizontal or vertical path through each of `from` within
 /// [`ALIGN_PX`] ([`paper_snap`]).
-fn snapped(app: &mut SolveApp, at: OnScreen, objects: &[SheetObject], sheet: u64, view: Option<u64>, point: Vec2, from: &[Vec2]) -> PaperSnap {
-    let points = snap_points(app, at, objects, sheet, view, point);
+fn snapped(app: &mut SolveApp, at: OnScreen, marks: &[Vec2], sheet: u64, view: Option<u64>, point: Vec2, from: &[Vec2]) -> PaperSnap {
+    let points = snap_points(app, at, marks, sheet, view, point);
     let scale = edge_pick::at_scale(at);
     paper_snap(point, &points, from, POINT_PX / scale, ALIGN_PX / scale)
 }
@@ -218,14 +218,21 @@ pub(crate) fn follow_sheet(app: &mut SolveApp, sheet: u64) {
     }
 }
 
+/// What the tool reads of the sheet as drawn: its objects, and the middle of each centre mark.
+#[derive(Clone, Copy)]
+pub(crate) struct Drawn<'a> {
+    pub objects: &'a [SheetObject],
+    pub marks: &'a [Vec2],
+}
+
 /// The tool on the sheet, the pointer at `point`: its preview, and what a click does.
-pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, objects: &[SheetObject], sheet: u64, point: Vec2, clicked: bool) {
+pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, drawn: Drawn, sheet: u64, point: Vec2, clicked: bool) {
     follow_sheet(app, sheet);
     let mut draft = app.drawing_workspace.section.unwrap_or_default();
     let (shift, off) = painter.ctx().input(|i| (i.modifiers.shift, crate::prefs::suppress_sketch_snap_held(app, i.modifiers)));
     // The suppress-snap keys held: the pointer as it is.
     let snap = |app: &mut SolveApp, view: Option<u64>, from: &[Vec2]| {
-        if off { PaperSnap { at: point, point: None, held: [None, None] } } else { snapped(app, at, objects, sheet, view, point, from) }
+        if off { PaperSnap { at: point, point: None, held: [None, None] } } else { snapped(app, at, drawn.marks, sheet, view, point, from) }
     };
     // A snap point the pointer rests on is tracked for the next moves.
     let track = |draft: &mut Draft, snap: PaperSnap| {
@@ -237,7 +244,7 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
     let tracked: Vec<Vec2> = draft.tracked.iter().flatten().copied().collect();
     match (draft.start, draft.end) {
         (None, _) => {
-            let view = draft.parent.or_else(|| view_near(objects, point));
+            let view = draft.parent.or_else(|| view_near(drawn.objects, point));
             let snap = snap(app, view, &tracked);
             paint_snap(painter, at, snap, &tracked, &tracked);
             track(&mut draft, snap);
@@ -326,12 +333,17 @@ mod tests {
     use crate::scenario::Harness;
     use solidcraft_engine::doc::drawing::view::ViewKind;
 
+    /// The tool on a sheet with no centre mark drawn.
+    fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen, objects: &[SheetObject], sheet: u64, point: Vec2, clicked: bool) {
+        super::on_sheet(app, painter, at, Drawn { objects, marks: &[] }, sheet, point, clicked);
+    }
+
     /// A drawing of a 100 x 50 x 20 box with its front view at 1:2 centred on (150, 150): the
     /// harness, the sheet, the view and its objects.
     fn front_view() -> (Harness, u64, u64, Vec<SheetObject>) {
         let mut h = Harness::new();
         h.app.home.open = false;
-        h.app.run("solid.box", json!({"length":100,"width":50,"height":20})).unwrap();
+        h.app.run("solid.box", json!({"length":100,"width":50,"height":20,"body_name":"Block"})).unwrap();
         super::super::enter(&mut h.app, true).unwrap();
         h.frames(4);
         h.app.run("drawing.create", json!({})).unwrap();
@@ -506,7 +518,7 @@ mod tests {
         on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(151.0, 151.0), true);
         assert!(starts_at(&h, Vec2::new(150.0, 150.0)), "on the view's centre: {:?}", h.app.drawing_workspace.section);
 
-        assert_eq!(snap_points(&mut h.app, at, &objects, sheet, Some(front), Vec2::new(124.0, 146.0)).len(), 4);
+        assert_eq!(snap_points(&mut h.app, at, &[], sheet, Some(front), Vec2::new(124.0, 146.0)).len(), 4);
 
         // Alt held (one of the suppress-snap keys by default, on every platform): the click starts
         // where it is.
@@ -517,6 +529,40 @@ mod tests {
         let held = egui::Painter::new(ctx, egui::LayerId::background(), egui::Rect::EVERYTHING);
         on_sheet(&mut h.app, &held, at, &objects, sheet, Vec2::new(124.0, 146.0), true);
         assert!(starts_at(&h, Vec2::new(124.0, 146.0)), "snaps off: {:?}", h.app.drawing_workspace.section);
+    }
+
+    /// The line's points snap onto a centre mark's middle (#33230), also when one arm is longer than the
+    /// others, and onto an automatic mark's. At 2:1 the hole's middle is (90, 150) on paper, away
+    /// from the view's own centre and its lines: without the mark nothing there snaps.
+    #[test]
+    fn the_lines_points_snap_to_the_middle_of_a_centre_mark_with_uneven_arms_and_of_an_automatic_one() {
+        for automatic in [false, true] {
+            let (mut h, sheet, front, _) = front_view();
+            let hole = json!({"radius": 8, "height": 60, "base": [20, -5, 10], "axis": "Y", "operation": "cut", "targets": ["Block"]});
+            h.app.run("solid.cylinder", hole).unwrap();
+            let view = ids::encode(front);
+            h.app.run("drawing.view.edit", json!({"view": view, "set": {"scale": "2:1"}})).unwrap();
+            if automatic {
+                h.app.run("drawing.auto_center_mark.set", json!({"view": view, "enabled": true})).unwrap();
+            } else {
+                let mark = h.app.run("drawing.center_mark.add", json!({"view": view, "edge": [28, 0, 10], "overshoot_mm": 2.0})).unwrap();
+                h.app.run("drawing.center_mark.edit", json!({"mark": mark["mark"], "overshoot_mm": 12.0, "end": "+x"})).unwrap();
+            }
+            let d = h.app.session.drawing("drawing.inspect").unwrap().clone();
+            let scene = solidcraft_engine::drawing_scene::build(&h.app.session, &d, sheet).unwrap();
+            let middle = Vec2::new(90.0, 150.0);
+            assert!(scene.mark_middles.len() == 1 && scene.mark_middles[0].dist(middle) < 1e-6, "automatic {automatic}: {:?}", scene.mark_middles);
+
+            let painter = egui::Painter::new(egui::Context::default(), egui::LayerId::background(), egui::Rect::EVERYTHING);
+            assert!(crate::drawing_workspace::start_section(&mut h.app, front));
+            let (at, pointer) = (OnScreen::for_test(), Vec2::new(90.6, 150.6));
+            let without = snapped(&mut h.app, at, &[], sheet, Some(front), pointer, &[]);
+            assert!(without.point.is_none(), "automatic {automatic}: only the mark is there to snap to");
+            let drawn = Drawn { objects: &scene.objects, marks: &scene.mark_middles };
+            super::on_sheet(&mut h.app, &painter, at, drawn, sheet, pointer, true);
+            let start = h.app.drawing_workspace.section.and_then(|draft| draft.start).map(|(_, p)| p);
+            assert!(start.is_some_and(|p| p.dist(middle) < 1e-6), "automatic {automatic}: {start:?}");
+        }
     }
 
     /// Snap points the pointer rests on are tracked, as a sketch's are (#33230): the two most recent,

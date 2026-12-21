@@ -138,7 +138,7 @@ pub(super) fn owns_drag(
             || (response.dragged_by(PointerButton::Primary)
                 && ((!tool
                     && (origin(app, response, at, objects).is_some()
-                        || selected_origin(app, response, at, objects).is_some()
+                        || selected_origin(app, response, at, objects, cuts).is_some()
                         || balloon_tip_origin(app, response, at, drawing, balloons).is_some()))
                     || placed_origin(app, response, at, objects)
                         .is_some_and(|(hit, pointer)| !tool || in_tool(app, &hit, pointer, HOVER_BAND / at.scale)))))
@@ -254,16 +254,25 @@ pub(super) fn dragging_dimension() -> bool {
     crate::dim_view::dragged().is_some_and(|item| !matches!(item, crate::dim_view::Dragged::Sketch(_) | crate::dim_view::Dragged::Plane { .. }))
 }
 
-/// A selected object of the sheet a drag starts on, and where on paper.
-fn selected_origin(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[SheetObject]) -> Option<(u64, Vec2)> {
+/// A selected object of the sheet a drag starts on, by its line (a section's cutting line on its
+/// parent) or its box, and where on paper.
+fn selected_origin(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[SheetObject], cuts: &[CutState]) -> Option<(u64, Vec2)> {
     let screen = response.ctx.input(|input| input.pointer.press_origin())?;
     if crate::shell::covered(app, screen) {
         return None;
     }
     let pointer = at.paper(screen);
-    let hit = drawing_scene::hit(objects, pointer, HOVER_BAND / at.scale)?;
-    let chosen = app.session.selection.iter().any(|s| matches!(s, Sel::Drawing { object, .. } if *object == hit.object));
-    chosen.then_some((hit.object, pointer))
+    let band = HOVER_BAND / at.scale;
+    let chosen = |hit: &drawing_scene::Hit| is_selected(app, hit.object);
+    let hit = drawing_scene::hit_sheet(objects, cuts, pointer, band)
+        .filter(chosen)
+        .or_else(|| drawing_scene::hit(objects, pointer, band).filter(chosen))?;
+    Some((hit.object, pointer))
+}
+
+/// Whether the sheet's `object` is selected, alone or with others.
+pub(super) fn is_selected(app: &SolveApp, object: u64) -> bool {
+    app.session.selection.iter().any(|s| matches!(s, Sel::Drawing { object: one, .. } if *one == object))
 }
 
 /// What placed on the sheet a drag starts on ([`placed`]), and where on paper.
@@ -484,7 +493,7 @@ impl Canvas<'_> {
         } else if !navigating
             && !tool
             && self.response.drag_started_by(PointerButton::Primary)
-            && let Some((_, pointer)) = selected_origin(app, self.response, self.at, self.objects)
+            && let Some((_, pointer)) = selected_origin(app, self.response, self.at, self.objects, self.cuts)
             && let Some(items) = Some(self.group(app)).filter(|items| items.len() > 1)
         {
             // A drag from one of several selected things moves them all together by the pointer's
@@ -545,6 +554,7 @@ impl Canvas<'_> {
                 if let Some(pointer) = self.response.interact_pointer_pos()
                     && (self.response.dragged_by(PointerButton::Primary) || self.response.drag_stopped())
                 {
+                    crate::dim_view::hold_snap(crate::prefs::suppress_sketch_snap_held(app, mods));
                     crate::dim_view::drag_to(app, self.at.paper(pointer));
                 }
                 if self.response.drag_stopped() || !ui.input(|input| input.pointer.primary_down()) {

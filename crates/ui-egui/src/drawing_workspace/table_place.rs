@@ -4,9 +4,9 @@
 //! one `drawing.table.add` and so one undo step; Esc adds nothing. Flush in a corner of the drawing
 //! border's inside, it is anchored to that corner, so it stays there as it grows.
 //!
-//! **Cost:** the table's size and the lines are worked out once, when the tool starts on a sheet
-//! ([`Placing::new`]), never per pointer move; each move is then [`cad_geom::EdgeSnap::snap`]'s four
-//! comparisons per target box.
+//! **Cost:** the table's size and the lines are worked out once, when the tool starts on a sheet, and
+//! again only when the design changes ([`prepare`]), never per pointer move; each move is then
+//! [`cad_geom::EdgeSnap::snap`]'s four comparisons per target box.
 use cad_geom::EdgeSnap;
 use serde_json::json;
 use solidcraft_engine::{
@@ -26,9 +26,16 @@ use solidcraft_theme::Tokens;
 use super::close_panel;
 use crate::{SolveApp, drawing_sheet_page::OnScreen};
 
-/// What placing a table works from, made once for the sheet it starts on.
-pub(crate) struct Placing {
-    sheet: u64,
+/// What the tool worked out for a sheet as of a revision of the design ([`prepare`]).
+pub(crate) struct Prepared {
+    /// The sheet and the design's revision.
+    of: (u64, u64),
+    /// None when the drawing refuses the table there: a click then says why.
+    placing: Option<Placing>,
+}
+
+/// What placing a table on a sheet works from.
+struct Placing {
     /// The new table's size, from the engine's own layout of it.
     size: Vec2,
     /// The drawing border's inside, which anchors a table flush in one of its corners.
@@ -38,20 +45,19 @@ pub(crate) struct Placing {
 
 #[cfg(test)]
 thread_local! {
-    /// How many [`Placing`]s were made: a test counts the work a placing does.
+    /// How many times a [`Placing`] was worked out, whatever came of it: a test counts a placing's work.
     pub(crate) static MADE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl Placing {
-    /// None while the table's words wait for a font, or when the drawing refuses the table (a click
-    /// then says why, as `drawing.table.add` does).
-    fn new(app: &SolveApp, drawing: &Drawing, sheet: u64, objects: &[SheetObject]) -> Option<Placing> {
-        let size = solidcraft_engine::cmd::drawing_table_new_size(&app.session, sheet).ok().flatten()?;
+    /// None while the table's words wait for a font; an error when the drawing refuses the table.
+    fn new(app: &SolveApp, drawing: &Drawing, sheet: u64, objects: &[SheetObject]) -> Result<Option<Placing>, solidcraft_engine::EngineError> {
         #[cfg(test)]
         MADE.with(|made| made.set(made.get() + 1));
+        let Some(size) = solidcraft_engine::cmd::drawing_table_new_size(&app.session, sheet)? else { return Ok(None) };
         let space = drawing.sheets.iter().find(|record| record.id == sheet).and_then(|record| record.drawing_space().ok());
         let lines = crate::drawing_sheet_page::table_snap_lines(drawing, sheet, objects, None);
-        Some(Placing { sheet, size, space, lines })
+        Ok(Some(Placing { size, space, lines }))
     }
 
     /// The table's outline hung from `point`, moved onto the lines within `band`, and where it is
@@ -87,6 +93,20 @@ impl Placing {
     }
 }
 
+/// Works out what placing a table on `sheet` needs, unless it is there for the design as it is now. A
+/// refusal is kept too; only a font still being looked for is asked about again on the next frame.
+pub(crate) fn prepare(app: &mut SolveApp, drawing: &Drawing, objects: &[SheetObject], sheet: u64) {
+    let of = (sheet, app.session.revision);
+    if app.drawing_workspace.table_placing.as_ref().is_some_and(|prepared| prepared.of == of) {
+        return;
+    }
+    app.drawing_workspace.table_placing = match Placing::new(app, drawing, sheet, objects) {
+        Ok(None) => None,
+        Ok(placing) => Some(Prepared { of, placing }),
+        Err(_) => Some(Prepared { of, placing: None }),
+    };
+}
+
 /// The table placing tool at paper point `point` of `sheet`: the outline where the table would go,
 /// and on a click the table added there. A parts list opens its panel once placed.
 #[allow(clippy::too_many_arguments)]
@@ -101,11 +121,9 @@ pub(crate) fn on_sheet(
     band: f64,
     clicked: bool,
 ) {
-    let current = app.drawing_workspace.table_placing.as_ref().is_some_and(|p| p.sheet == sheet);
-    if !current {
-        app.drawing_workspace.table_placing = Placing::new(app, drawing, sheet, objects);
-    }
-    let shown = app.drawing_workspace.table_placing.as_ref().map(|placing| placing.snapped(point, band));
+    prepare(app, drawing, objects, sheet);
+    let placing = app.drawing_workspace.table_placing.as_ref().and_then(|prepared| prepared.placing.as_ref());
+    let shown = placing.map(|placing| placing.snapped(point, band));
     if let Some((outline, place, snapped)) = shown {
         let corner = match place {
             Place::Anchor { corner, .. } => Some(corner),

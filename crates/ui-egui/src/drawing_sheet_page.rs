@@ -877,7 +877,8 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if placing_section {
         crate::drawing_workspace::section::follow_sheet(app, sheet);
         if let Some(point) = on_paper {
-            crate::drawing_workspace::section::on_sheet(app, &placement_painter, at, &view.objects, sheet, point, response.clicked());
+            let drawn = crate::drawing_workspace::section::Drawn { objects: &view.objects, marks: &view.mark_middles };
+            crate::drawing_workspace::section::on_sheet(app, &placement_painter, at, drawn, sheet, point, response.clicked());
         }
     }
     let placing_break = owns_tools && crate::drawing_workspace::placing_break(app);
@@ -900,7 +901,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     // panel) isn't the sheet's own click too.
     let placing_table = owns_tools && crate::drawing_workspace::placing_parts_list(app);
     if placing_table && let Some(point) = on_paper {
-        let band = TABLE_SNAP_BAND / at.scale;
+        // The suppress-snap keys held: the table goes where the pointer has it, as when it is dragged.
+        let off = crate::prefs::suppress_sketch_snap_held(app, ui.input(|input| input.modifiers));
+        let band = if off { 0.0 } else { TABLE_SNAP_BAND / at.scale };
         crate::drawing_workspace::table_place::on_sheet(app, &placement_painter, at, &drawing, &view.objects, sheet, point, band, response.clicked());
     }
     // A GD&T tool picks what it controls, then places it; an open editor draws its changes.
