@@ -2441,6 +2441,155 @@ fn classify_remaining(
     Ok(())
 }
 
+/// Complete the partition independently of traversal marks: boundary-only edge
+/// samples can leave an entire flood component marked but undecided.
+fn decide_live_faces(
+    kernels: &BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    operation: BooleanOperation,
+    faces: &mut Faces,
+) -> Result<()> {
+    if matches!(
+        operation,
+        BooleanOperation::ExtractSeparate
+            | BooleanOperation::Imprint
+            | BooleanOperation::ImprintClassify
+            | BooleanOperation::Unknown
+    ) {
+        return Ok(());
+    }
+    for reverse in [false, true] {
+        let (source, opposite, source_k, opposite_k, keep, delete) = if reverse {
+            (
+                &mut *other,
+                &mut *primary,
+                kernels.other(),
+                &*kernels.primary,
+                &mut faces.other_keep,
+                &mut faces.other_delete,
+            )
+        } else {
+            (
+                &mut *primary,
+                &mut *other,
+                &*kernels.primary,
+                kernels.other(),
+                &mut faces.keep,
+                &mut faces.delete,
+            )
+        };
+        let query = BrepQuery::of_brep(opposite);
+        for f in bp::faces(source, None)? {
+            if keep.contains(&f) || delete.contains(&f) {
+                continue;
+            }
+            let refusal = || {
+                SolidError::boolean(
+                    OP,
+                    BooleanFailure::Defect {
+                        stage: BooleanStage::Classify,
+                        why: "a live face has no provable interior classification",
+                    },
+                )
+            };
+            let point = ignored(face::calculate_an_internal_point_snapshot(
+                source_k, source, f,
+            ))?
+            .ok_or_else(refusal)?;
+            let located = ignored(p1::classify_point_editing_disabled(
+                opposite_k,
+                &query,
+                opposite,
+                point,
+                crate::math::EFF_ZERO,
+                true,
+            ))?
+            .ok_or_else(refusal)?;
+            let decision = match located.object() {
+                Some(EntityRef::Region(r)) => {
+                    region_keep(operation, reverse, void(opposite, r)? != 0, None)
+                }
+                Some(EntityRef::Face(partner)) => {
+                    if !p1::faces_coincide(source_k, source, f, opposite, partner)? {
+                        return Err(refusal());
+                    }
+                    // Align the two pairs of region sides by their oriented normals,
+                    // then use the same coincident-face truth table as radial sectors.
+                    let (a, an) = interior_face_sides(source_k, source, f, point)?;
+                    let (mut b, bn) = interior_face_sides(opposite_k, opposite, partner, point)?;
+                    if an.dot(bn) < 0.0 {
+                        b = (b.1, b.0);
+                    }
+                    let first_equal = void(source, a.0)? == void(opposite, b.0)?;
+                    let second_equal = void(source, a.1)? == void(opposite, b.1)?;
+                    coincident_keep(
+                        operation,
+                        first_equal && second_equal,
+                        first_equal && !second_equal,
+                        None,
+                    )
+                }
+                _ => None,
+            }
+            .ok_or_else(refusal)?;
+            if decision {
+                keep.push(f);
+            } else {
+                delete.push(f);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn interior_face_sides(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+) -> Result<((RegionId, RegionId), Vec3)> {
+    use crate::intersect::point_class::PointClassification;
+    use crate::nurbs::knots::Side;
+    let refusal = || {
+        SolidError::boolean(
+            OP,
+            BooleanFailure::Defect {
+                stage: BooleanStage::Classify,
+                why: "a coincident face has no provable interior normal",
+            },
+        )
+    };
+    let mut pc = PointClassification::new(crate::math::EFF_ZERO);
+    let uv = b
+        .with_rollback_on_write(
+            |edit| {
+                qf1::point_3d_classify_edit(
+                    k,
+                    edit,
+                    f,
+                    point,
+                    crate::math::EFF_ZERO,
+                    true,
+                    &mut pc,
+                    qf1::Point3dClassifyOptions::default(),
+                )
+            },
+            |_| false,
+        )?
+        .ok_or_else(refusal)?;
+    if pc.point_class() != PointClassType::Face {
+        return Err(refusal());
+    }
+    let surface = face::surface(b, f)?.ok_or_else(refusal)?;
+    let mut normal = surface.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+    let fu = face::upward_faceuse(b, f)?.ok_or_else(refusal)?;
+    if eu::faceuse_orientation(b, fu)? == OrientType::Opposite {
+        normal = -normal;
+    }
+    Ok((region_pair(b, fu)?, normal))
+}
+
 fn unique<T: Copy + Ord>(values: &mut Vec<T>) {
     // SmTArray::RemoveDuplicates retains the LAST occurrence of each entry.
     // Reverse/retain/reverse preserves precisely that order without pointer sort.
@@ -3359,6 +3508,7 @@ fn editing_stages(
     };
     resolve_tangent_patches(kernels, state, faces, marks);
     classify_remaining(kernels, primary, other, state, operation, marks, faces)?;
+    decide_live_faces(kernels, primary, other, operation, faces)?;
     if operation != BooleanOperation::ExtractSeparate {
         repair_lists(primary, other, operation, faces)?;
     }
@@ -3879,6 +4029,42 @@ fn finish_boolean(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn boolean_live_faces_receive_decisions_on_both_operands() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut outer = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut inner = create_box(&mut k, Point3::new(2.0, 2.0, 2.0), 2.0, 2.0, 2.0).unwrap();
+        let kernels = BooleanKernels {
+            primary: &mut k,
+            other: None,
+        };
+        let mut faces = Faces::default();
+        decide_live_faces(
+            &kernels,
+            &mut outer,
+            &mut inner,
+            BooleanOperation::Difference,
+            &mut faces,
+        )
+        .unwrap();
+        assert_eq!(faces.keep.len(), outer.face_list().len());
+        assert_eq!(faces.other_keep.len(), inner.face_list().len());
+        assert!(faces.delete.is_empty());
+        assert!(faces.other_delete.is_empty());
+        // A second completion pass preserves every existing decision.
+        let before = (faces.keep.clone(), faces.other_keep.clone());
+        decide_live_faces(
+            &kernels,
+            &mut outer,
+            &mut inner,
+            BooleanOperation::Difference,
+            &mut faces,
+        )
+        .unwrap();
+        assert_eq!((faces.keep, faces.other_keep), before);
+    }
 
     #[test]
     fn paired_mark_contexts_survive_a_failing_action() {

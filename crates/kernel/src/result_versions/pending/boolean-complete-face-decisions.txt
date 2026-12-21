@@ -1,0 +1,1 @@
+boolean: classify every live face from an exact trimmed interior point when edge samples leave it undecided (#25632)
