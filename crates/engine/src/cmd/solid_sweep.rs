@@ -22,7 +22,9 @@ use crate::{Result, Session};
 
 const SOLID_SWEEP_CONTRACT: TypedContract<SolidSweepParams> = TypedContract::new();
 
-const HELP: &str = "tool: body (the body carried; it stays as it is); motion?: path|slide|turn|screw (default path); \
+const HELP: &str = concat!(
+    "The kernel builds the swept volume exactly or refuses what it cannot sweep yet by name. \
+tool: body (the body carried; it stays as it is); motion?: path|slide|turn|screw (default path); \
 path: path_sketch: sketch; path: [curve ids in order] (the tool's points follow the path from where the tool is, without turning: a ball, \
 or a solid of revolution upright along a path in a plane square to its axis; a path that bends tighter than the tool or comes back \
 within its size of itself is refused); slide: direction: [x,y,z]; distance: expr; turn: origin?: [x,y,z] (a point on the axis, \
@@ -31,8 +33,9 @@ angle any number of turns, and pitch: expr (the rise along the axis per whole tu
 operation?: new|new_component|join|cut|intersect (default new); keep_removed?: bool (a cut: the material taken is also a new body); \
 component_name?; targets?: [body] (the bodies a join, cut or intersect works on, never the tool; default the active component's \
 bodies but the tool); target_features?: [feature] (upstream features whose live bodies \
-take part in a join, cut or intersect); name?; body_name?. The kernel builds the swept volume exactly or \
-refuses what it cannot sweep yet by name";
+take part in a join, cut or intersect)",
+    feature_common_doc!()
+);
 
 pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.solid_sweep", "Solid Sweep", crate::checked!("solid.solid_sweep", solid_sweep))
     .begins_edit()
