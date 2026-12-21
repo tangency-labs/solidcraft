@@ -403,6 +403,7 @@ mod tests {
             name: None,
             copy,
             single_instance: false,
+            separate: false,
             wait: Wait::No,
             design: true,
             wait_ms: 0,
