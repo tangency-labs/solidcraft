@@ -11,6 +11,9 @@ license.workspace = true
 workspace = true
 
 [features]
+# The hand-run weld timing probe `weld_timing_probe`, which reads the app's span profiler and
+# solidcore's own.
+weld-timing = ["solidcraft-profile/enabled", "solidcraft-kernel/solidcore-profile"]
 default = ["mesh-convert", "solidcore"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
