@@ -264,6 +264,35 @@ fn a_form_combined_as_a_tool_into_another_body_is_ghosted() {
     crate::test_support::click(&mut h, "button:form.prototype.close");
 }
 
+/// Convert to Freeform, the owner's explicit step: with one face of a cylinder selected, the
+/// button (and the face's right-click item, the same command) opens Form mode on the face's net,
+/// the analytic face on its exact NURBS form. With nothing selected it asks for a face and opens
+/// nothing.
+#[test]
+fn convert_to_freeform_opens_the_selected_face_s_net_in_form_mode() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"})).unwrap();
+    h.frames(2);
+    h.app.start("form.edit_face");
+    h.frames(2);
+    assert!(h.app.session.forms_prototype.is_none(), "nothing selected opens nothing");
+    let index = h
+        .app
+        .session
+        .model
+        .state()
+        .body("Can")
+        .map(|b| solidcraft_engine::doc::appearance::one_face_at(b, solidcraft_kernel::api::Vec3::new(10.0, 0.0, 10.0)).unwrap())
+        .unwrap();
+    h.app.run("select.set", json!({"items": [{"type": "face", "body": "Can", "index": index, "point": [10, 0, 10]}]})).unwrap();
+    h.app.start("form.edit_face");
+    h.frames(3);
+    let form = h.app.session.forms_prototype.as_ref().expect("Convert to Freeform opens Form mode");
+    assert!(form.edit_face.as_ref().is_some_and(|f| f.freeform && f.body == "Can"));
+    assert_eq!(open(&h.app).map(|env| env.tab()), Some(FORM_TAB));
+}
+
 /// Form mode's panel is the compact, sketch-like one by default: Finish and Cancel, the
 /// selection filter and the active tool's options. Making the Form and checking its CAD are on
 /// the FORM tab, not in the panel.
