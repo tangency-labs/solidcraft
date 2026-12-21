@@ -22,6 +22,7 @@ use std::path::Path;
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
+use solidcraft_doc::config::Column;
 use solidcraft_doc::metadata::{DESCRIPTION, FINISH, MATERIAL, PART_NUMBER, PART_NUMBER_EXPRESSION, REVISION};
 use solidcraft_doc::{DesignLink, Document, FeatureKind, Metadata, ModelBody, ModelState, PlaneRef};
 
@@ -1728,6 +1729,9 @@ pub(super) fn break_link(s: &mut Session, comp: u64, link: &DesignLink) -> Resul
         out.notices.push(format!(
             "{name} kept the linked design's components: they stay as ordinary components with the bodies the link read, since the design's history would add its components a second time. Open the linked design to edit the parts it places"
         ));
+        if link.configuration.is_some() {
+            out.notices.push(format!("{name}: the linked design's configuration table was not brought in; it stays in that file"));
+        }
         return Ok(out);
     }
     if !link.is_design() {
@@ -1952,8 +1956,10 @@ fn bring_history(
     }
     t.refresh();
     let path = t.doc.first_path(comp);
-    let origin = crate::cmd::component_clone::Source::other_design(&part);
-    let (mut next, copy, copied) = crate::cmd::component_clone::build_into(&t, &origin, 0, comp, path).map_err(text)?;
+    let mut origin = crate::cmd::component_clone::Source::other_design(&part);
+    // The linked design's configurations come too, unless this design has its own.
+    origin.with_configs = s.doc.configs.is_empty() && !part.doc.configs.is_empty();
+    let (mut next, copy, mut copied) = crate::cmd::component_clone::build_into(&t, &origin, 0, comp, path).map_err(text)?;
     let new_ids: Vec<u64> = copy["features"].as_array().into_iter().flatten().filter_map(Value::as_u64).collect();
     super::move_features_to(next.doc_mut(), &new_ids, at);
     next.refresh();
@@ -1979,8 +1985,13 @@ fn bring_history(
         }
     }
     drop(state);
-    for (from, to) in renames {
+    for (from, to) in &renames {
         next.execute("body.rename", &json!({"body": from, "name": to})).map_err(text)?;
+    }
+    for body in copied.config_maps.bodies.values_mut() {
+        if let Some((_, to)) = renames.iter().find(|(from, _)| from == body) {
+            body.clone_from(to);
+        }
     }
     // This design's looks and materials of the linked bodies stay, over the design's own.
     {
@@ -2026,6 +2037,42 @@ fn bring_history(
     rename_picks_of_linked_bodies(&mut next, &old_state, &old_bodies, &ids);
     next.refresh();
     number_the_only_part(&mut next, s, comp, &new_ids);
+    if !part.doc.configs.is_empty() {
+        let file = resolve(s.path.as_deref(), &link.path).display().to_string();
+        if origin.with_configs {
+            match bring_configurations(&mut next, &part, &copied) {
+                Ok(left_out) => {
+                    if !left_out.is_empty() {
+                        out.notices.push(format!(
+                            "{name}: the configuration table came in without {}, which could not be carried over: {file} keeps the whole table",
+                            left_out.join(", ")
+                        ));
+                    }
+                    // The link's own values are what was built, whatever the active row says.
+                    let own: Vec<&str> = link
+                        .parameters
+                        .keys()
+                        .filter_map(|key| copied.config_maps.parameters.get(key))
+                        .filter(|here| next.doc.configs.columns.iter().any(|c| matches!(c, Column::Param(n) if n == *here)))
+                        .map(String::as_str)
+                        .collect();
+                    if !own.is_empty() {
+                        out.notices
+                            .push(format!("{name} keeps the link's own value of {}: activating a configuration row replaces it", own.join(", ")));
+                    }
+                }
+                Err(why) => out.notices.push(format!("{name}: the configuration table of {file} could not be brought in: {why}")),
+            }
+            next.refresh();
+        } else {
+            let mut rows: Vec<&str> = part.doc.configs.rows.iter().take(MAX_NAMED_ROWS).map(|r| r.name.as_str()).collect();
+            if part.doc.configs.rows.len() > MAX_NAMED_ROWS {
+                rows.push("and more");
+            }
+            let stay = if rows.is_empty() { String::new() } else { format!(". Its rows stay in that file: {}", rows.join(", ")) };
+            out.notices.push(format!("{name}: the configuration table of {file} was not brought in, since there is a table here already{stay}"));
+        }
+    }
     out.warnings.extend(before.check(&next, cmd, &name, HistoryChange::BroughtIn).map_err(text)?);
     out.features = next.doc.features.iter().filter(|f| ids.contains(&f.id)).map(|f| f.name.clone()).collect();
     out.components = copy["components"].as_u64().unwrap_or(1).saturating_sub(1) as usize;
@@ -2034,6 +2081,44 @@ fn bring_history(
         copied.parameters.iter().filter(|(from, to)| from != to).map(|(from, to)| RenamedParameter { from: from.clone(), to: to.clone() }).collect();
     out.notices.extend(copy["notices"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string));
     Ok(next)
+}
+
+/// The most rows a notice names.
+const MAX_NAMED_ROWS: usize = 20;
+
+/// Give `next`, which has no configuration table, the table of the linked design `part` whose
+/// history was copied into it as `copied` says. A material only a row names comes along, and a
+/// number typed without a unit keeps the unit it had there. Returns what was left out.
+fn bring_configurations(next: &mut Session, part: &Session, copied: &crate::cmd::component_clone::Copied) -> Result<Vec<String>> {
+    // A stand-in body to bring a row's material by, taken off again.
+    const ROW_MATERIAL: &str = "\u{0}configuration";
+    let mut source = (*part.doc).clone();
+    if source.units != next.doc.units {
+        let values = source.param_values().0;
+        let lengths: Vec<String> = source
+            .params
+            .iter()
+            .filter(|p| !p.model && p.unit.is_empty() && values.get(&p.name).is_some_and(|v| v.len == 1 && v.ang == 0 && v.mass == 0))
+            .map(|p| p.name.clone())
+            .collect();
+        let units = source.units.clone();
+        source.preserve_configuration_units(&units, &lengths);
+    }
+    for (index, column) in part.doc.configs.columns.iter().enumerate() {
+        if !matches!(column, Column::Material(body) if copied.config_maps.bodies.contains_key(body)) {
+            continue;
+        }
+        for row in &mut source.configs.rows {
+            let Some(used) = row.cells.get(index).filter(|used| part.doc.user_material(used).is_some()).cloned() else { continue };
+            crate::cmd::component_clone::bring_materials(next, &part.doc, &[(ROW_MATERIAL.to_string(), used)])?;
+            if let Some(here) = next.doc_mut().materials.remove(ROW_MATERIAL)
+                && let Some(cell) = std::sync::Arc::make_mut(row).cells.get_mut(index)
+            {
+                *cell = here;
+            }
+        }
+    }
+    Ok(next.doc_mut().import_configuration_table(&source, &copied.config_maps, &copied.joints)?)
 }
 
 /// A linked design that is one component holding all its bodies showed here as one part, with the

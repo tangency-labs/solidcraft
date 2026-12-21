@@ -296,17 +296,20 @@ pub(super) struct Source<'a> {
     /// Another design than the target: the copy can't point at anything outside it (it is
     /// refused, saying what), and the user parameters it uses come along.
     pub other_design: bool,
+    /// The design's configuration table is to come too (Break Link, into a design that has
+    /// none): the parameters it names are copied with those the features use.
+    pub with_configs: bool,
 }
 
 impl<'a> Source<'a> {
     /// The session's own design.
     pub fn of(s: &'a Session) -> Source<'a> {
-        Source { doc: &s.doc, model: SourceModel::Live(&s.model), pending_moves: s.uncaptured_moves(), other_design: false }
+        Source { doc: &s.doc, model: SourceModel::Live(&s.model), pending_moves: s.uncaptured_moves(), other_design: false, with_configs: false }
     }
 
     /// Another live session's design (e.g., Break Link).
     pub fn other_design(s: &'a Session) -> Source<'a> {
-        Source { doc: &s.doc, model: SourceModel::Live(&s.model), pending_moves: s.uncaptured_moves(), other_design: true }
+        Source { doc: &s.doc, model: SourceModel::Live(&s.model), pending_moves: s.uncaptured_moves(), other_design: true, with_configs: false }
     }
 
     /// What was copied in another design.
@@ -316,6 +319,7 @@ impl<'a> Source<'a> {
             model: SourceModel::Copied(&copy.model),
             pending_moves: std::borrow::Cow::Borrowed(&copy.pending_moves),
             other_design: true,
+            with_configs: false,
         }
     }
 }
@@ -329,9 +333,11 @@ enum Destination {
 }
 
 /// What a copy made besides its reply: the names the user parameters it brought got, by their
-/// names in the source.
+/// names in the source, and what each thing of the source became (for its configuration table).
 pub(super) struct Copied {
     pub parameters: BTreeMap<String, String>,
+    pub config_maps: solidcraft_doc::config::ConfigCloneMaps,
+    pub joints: BTreeMap<u64, u64>,
 }
 
 /// The rule a sheet metal feature names; `None` inside: the design's own default.
@@ -1270,11 +1276,13 @@ fn build_to(
                 c.metadata.text(solidcraft_doc::metadata::PART_NUMBER_EXPRESSION).map(solidcraft_doc::text_params::references).unwrap_or_default();
             quantity.into_iter().chain(number)
         });
+        // So does the configuration table, where it comes too.
+        let table_parameters = if origin.with_configs { source.configs.parameter_names() } else { Vec::new() };
         copy_user_parameters(
             &mut scratch,
             source,
             &feats,
-            rule_expressions.chain(image_expressions).chain(part_expressions).collect(),
+            rule_expressions.chain(image_expressions).chain(part_expressions).chain(table_parameters).collect(),
             &mut parameters,
         )?;
         for new in components.values() {
@@ -1672,7 +1680,8 @@ fn build_to(
         }
     }
     // Typed configuration and assembly helpers preserve original targets (another design's
-    // configurations stay with it: this design's table has its own targets).
+    // configurations stay with it: this design's table has its own targets; Break Link gives a
+    // design without a table the linked one's afterwards, `with_configs`).
     let config_columns_before = scratch.doc.configs.columns.len();
     let cloned_config_sources: Vec<(usize, solidcraft_doc::config::ConfigFaceTarget)> = if !origin.other_design {
         let mut expected_targets: BTreeMap<(String, u64, String), solidcraft_doc::config::ConfigFaceTarget> = BTreeMap::new();
@@ -2171,8 +2180,9 @@ fn build_to(
         notices,
         param_warnings: Vec::new(),
     })?;
+    let config_maps = solidcraft_doc::config::ConfigCloneMaps { features, components, bodies, parameters: parameters.clone() };
     let parameters = parameters.into_iter().filter(|(old, _)| source_parameters.get(old.as_str()).is_some_and(|p| !p.model)).collect();
-    Ok((scratch, out, Copied { parameters }))
+    Ok((scratch, out, Copied { parameters, config_maps, joints: joint_map }))
 }
 
 /// Give each cloned occurrence moved by a cloned `CapturePosition` feature a `base_transform`

@@ -33,7 +33,45 @@ pub(super) fn remap_expression(source: &str, parameters: &BTreeMap<String, Strin
     result
 }
 
+/// `column` for the copies `maps` names; `None` when its target has none there (`maps` has no
+/// joints, placements or folders).
+fn mapped_column(column: &Column, maps: &ConfigCloneMaps) -> Option<Column> {
+    match column {
+        Column::Param(name) => maps.parameters.get(name).cloned().map(Column::Param),
+        Column::Suppress(id) => maps.features.get(id).copied().map(Column::Suppress),
+        Column::SuppressJoint(_) | Column::SuppressOccurrence(_) => None,
+        Column::Material(name) => maps.bodies.get(name).cloned().map(Column::Material),
+        Column::Appearance(name) => maps.bodies.get(name).cloned().map(Column::Appearance),
+        Column::ComponentAppearance(id) => maps.components.get(id).copied().map(Column::ComponentAppearance),
+        Column::SuppressFolder(_) => None,
+        Column::FaceAppearance(target) => maps.bodies.get(&target.body).zip(maps.features.get(&target.origin_feature)).map(|(body, origin)| {
+            let mut target = target.clone();
+            target.body = body.clone();
+            target.name = crate::persistent_name::map_features(&target.name, &maps.features).unwrap_or_else(|| target.name.clone());
+            target.origin_feature = *origin;
+            if let Some(certificate) = &mut target.certificate {
+                certificate.remap_features(&maps.features);
+            }
+            Column::FaceAppearance(target)
+        }),
+    }
+}
+
 impl ConfigTable {
+    /// The parameters the table names: those of its columns, those their cells read, and those
+    /// its rules read and set.
+    pub fn parameter_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        for (index, column) in self.columns.iter().enumerate() {
+            if let Column::Param(name) = column {
+                names.push(name.clone());
+                names.extend(self.rows.iter().filter_map(|row| row.cells.get(index)).flat_map(|cell| crate::expr::references(cell)));
+            }
+        }
+        names.extend(self.rules.iter().flat_map(|rule| rule.parameter_references()));
+        names
+    }
+
     /// Append mapped columns/cells/rules atomically; source targets and active row remain intact.
     pub fn clone_targets(&mut self, maps: &ConfigCloneMaps) -> Result<()> {
         if maps.features.values().chain(maps.components.values()).any(|id| *id == 0)
@@ -60,27 +98,7 @@ impl ConfigTable {
                     target.name
                 )));
             }
-            let mapped = match column {
-                Column::Param(name) => maps.parameters.get(name).cloned().map(Column::Param),
-                Column::Suppress(id) => maps.features.get(id).copied().map(Column::Suppress),
-                Column::SuppressJoint(_) | Column::SuppressOccurrence(_) => None,
-                Column::Material(name) => maps.bodies.get(name).cloned().map(Column::Material),
-                Column::Appearance(name) => maps.bodies.get(name).cloned().map(Column::Appearance),
-                Column::ComponentAppearance(id) => maps.components.get(id).copied().map(Column::ComponentAppearance),
-                Column::SuppressFolder(_) => None,
-                Column::FaceAppearance(target) => {
-                    maps.bodies.get(&target.body).zip(maps.features.get(&target.origin_feature)).map(|(body, origin)| {
-                        let mut target = target.clone();
-                        target.body = body.clone();
-                        target.name = crate::persistent_name::map_features(&target.name, &maps.features).unwrap_or_else(|| target.name.clone());
-                        target.origin_feature = *origin;
-                        if let Some(certificate) = &mut target.certificate {
-                            certificate.remap_features(&maps.features);
-                        }
-                        Column::FaceAppearance(target)
-                    })
-                }
-            };
+            let mapped = mapped_column(column, maps);
             if let Some(mapped) = mapped {
                 if mapped == *column {
                     continue;
@@ -130,6 +148,79 @@ impl ConfigTable {
 }
 
 impl Document {
+    /// Give this design, which has no configuration table, the table of `source`, another design
+    /// whose history was copied into this one: its columns for the copies `maps` and `joints`
+    /// name, its rows (with ids of this design), its active row and its rules. Returns what has
+    /// no copy here and was left out, each column and rule named.
+    pub fn import_configuration_table(&mut self, source: &Document, maps: &ConfigCloneMaps, joints: &BTreeMap<u64, u64>) -> Result<Vec<String>> {
+        let table = &source.configs;
+        if !self.configs.is_empty() {
+            return Err(DocError::Invalid("this design has a configuration table already".into()));
+        }
+        if table.columns.len() > super::MAX_COLUMNS
+            || table.rows.len() > super::MAX_ROWS
+            || table.rules.len() > super::MAX_RULES
+            || table.rows.iter().any(|row| row.cells.len() != table.columns.len())
+        {
+            return Err(DocError::Invalid("cannot copy an incomplete configuration table".into()));
+        }
+        // A name an expression reads that has no copy would read this design's own, or nothing.
+        let uncopied = |expression: &str| crate::expr::references(expression).iter().any(|name| !maps.parameters.contains_key(name));
+        let mut left_out = Vec::new();
+        let mut kept = Vec::new();
+        let mut columns = Vec::new();
+        for (index, column) in table.columns.iter().enumerate() {
+            let mapped = match column {
+                Column::SuppressJoint(id) => joints.get(id).copied().map(Column::SuppressJoint),
+                Column::Param(_) if table.rows.iter().any(|row| row.cells.get(index).is_some_and(|cell| uncopied(cell))) => None,
+                _ => mapped_column(column, maps),
+            };
+            match mapped {
+                Some(mapped) => {
+                    kept.push(index);
+                    columns.push(mapped);
+                }
+                None => {
+                    let key = match column {
+                        Column::SuppressOccurrence(id) => source
+                            .occurrences
+                            .iter()
+                            .find(|o| o.id == *id)
+                            .map_or_else(|| source.config_key(column), |o| format!("suppress_occurrence:{}", o.name)),
+                        _ => source.config_key(column),
+                    };
+                    left_out.push(format!("column `{key}`"));
+                }
+            }
+        }
+        let mut next = self.clone();
+        for row in &table.rows {
+            let mut cells = Vec::with_capacity(columns.len());
+            for (&index, column) in kept.iter().zip(&columns) {
+                let value = row.cells.get(index).cloned().unwrap_or_default();
+                let value = if matches!(column, Column::Param(_)) { remap_expression(&value, &maps.parameters) } else { value };
+                if value.len() > 4096 {
+                    return Err(DocError::Invalid("configuration copied value exceeds length limit".into()));
+                }
+                cells.push(value);
+            }
+            next.add_configuration_row(row.name.clone(), cells)?;
+        }
+        next.configs.columns = columns;
+        next.configs.active = table.active.clone();
+        for rule in &table.rules {
+            let whole = rule.feature_references().iter().all(|id| maps.features.contains_key(id))
+                && rule.parameter_references().iter().all(|name| maps.parameters.contains_key(name));
+            match rule.clone_for_targets(maps).filter(|_| whole) {
+                Some(copied) => next.configs.rules.push(copied),
+                None => left_out.push(format!("rule `{}`", rule.name)),
+            }
+        }
+        super::validate_rules_json(&serde_json::json!({"configs":{"rules":next.configs.rules}}))?;
+        *self = next;
+        Ok(left_out)
+    }
+
     /// Give each copied joint a suppression column that drives it in every row as the rows drive the
     /// joint it was copied from (`joints` maps old joint ids to the copies'): the cell of the last
     /// column, in table order, that sets the original, whether its own or a folder column holding it,
