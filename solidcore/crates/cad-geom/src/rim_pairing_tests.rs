@@ -259,6 +259,31 @@ fn a_section_leaves_both_faces_within_its_plane() {
     );
 }
 
+#[test]
+fn a_section_plane_is_judged_against_the_chains_direction_at_any_length() {
+    // The chain's direction comes as an edge curve's derivative: an r15 arc's is 15 long, a short
+    // line's 0.01. A plane 17 degrees off the chain leaves square to it however long that is, and
+    // a plane square to the chain sets the leave however short.
+    let (n, other, along) = (
+        Vec3::new(0.0, 0.0, 1.0),
+        Vec3::new(1.0, 0.0, 0.0),
+        Vec3::new(0.0, 1.0, 0.0),
+    );
+    let shallow = Vec3::new(0.0, 0.3, 1.0).normalized().unwrap();
+    for length in [0.01, 1.0, 15.0] {
+        assert!(
+            section_leave(n, shallow, along * length, other).is_none(),
+            "{length}: 17 degrees off the chain"
+        );
+        let w = section_leave(n, along, along * length, other).unwrap();
+        assert!(w.dist(other) < 1e-12, "{length}: {w:?}");
+    }
+    assert!(
+        section_leave(n, along, Vec3::new(0.0, 0.0, 0.0), other).is_none(),
+        "no direction"
+    );
+}
+
 /// A line, and 3 beside it one that climbs 2 between x = 40 and 41: tighter than the gap.
 fn line_and_fold() -> (Vec<Vec3>, Vec<Vec3>) {
     let a = path(2049, |f| Vec3::new(100.0 * f, 0.0, 0.0));

@@ -441,13 +441,13 @@ fn box_smoothed(x: &[f64], half: usize, passes: usize) -> Option<Vec<f64>> {
     Some(out)
 }
 
-/// How a side leaves its face (unit normal `n`) within the section plane `normal`: along the
-/// line the face's tangent plane shares with it, on the side `other` points to. `None` when the
-/// section plane lies within 30 degrees of the chain's direction `tangent` ([`SECTION_ACROSS`]),
-/// where that line would run nearly along the chain.
+/// How a side leaves its face (unit normal `n`) within the section plane (unit `normal`): along
+/// the line the face's tangent plane shares with it, on the side `other` points to. `None` when
+/// the section plane lies within 30 degrees of the chain's direction `tangent`, of any length
+/// ([`SECTION_ACROSS`]), where that line would run nearly along the chain, or `tangent` is zero.
 #[must_use]
 pub fn section_leave(n: Vec3, normal: Vec3, tangent: Vec3, other: Vec3) -> Option<Vec3> {
-    if tangent.dot(normal).abs() < SECTION_ACROSS {
+    if tangent.normalized()?.dot(normal).abs() < SECTION_ACROSS {
         return None;
     }
     let w = n.cross(normal).normalized()?;
