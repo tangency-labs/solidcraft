@@ -275,24 +275,17 @@ fn tangent_rail_crossings(
     Ok(crossings)
 }
 
-/// `first`, the pair built with its ends' crossings on their faces; where that is refused
-/// for any reason but a cancel, an unported call or a spent work budget, `mains_route`:
-/// the pair as main builds it, so no pair main builds is refused (#14073 review).
+/// `first`, the #14073 construction (a rail-limited pair with its ends' crossings on their
+/// faces, or the split Turn's side cut by its rib from the tangent seam); where that is
+/// refused for any reason but a cancel ([`SolidError::is_cancelled`], which takes a spent
+/// fuel budget too) or an unported call, `mains_route`: the pair or side cut as main
+/// builds it, so nothing main builds is refused (#14073 review). A refused certificate
+/// ([`BlendFailure::NotCertified`]) falls back too: the rib's trim proof returns one for
+/// a measured gap past tolerance, a geometric miss and no spent budget.
 fn or_mains_route<T>(first: Result<T>, mains_route: impl FnOnce() -> Result<T>) -> Result<T> {
     match first {
-        Err(err) if !err.is_unported_or_cancelled() => mains_route(),
+        Err(err) if !err.is_cancelled() && !err.is_unported() => mains_route(),
         first => first,
-    }
-}
-
-/// Where a split Turn's rib is refused, intersect the side face as on the ordinary Turn.
-fn split_turn_rib_or_intersect(
-    rib: Result<SrfSrfCurves>,
-    intersect: impl FnOnce() -> Result<SrfSrfCurves>,
-) -> Result<SrfSrfCurves> {
-    match rib {
-        Err(err) if !err.is_unported_or_cancelled() => intersect(),
-        rib => rib,
     }
 }
 
@@ -2335,46 +2328,6 @@ impl FilletBrep {
                     // an end rib between two tangent ends
                     return Err(defect(OP_SIDE, TWO_TANGENT_ENDS));
                 }
-                let order = match fs1.fillet_surface_generator() {
-                    // the fork's G^n section (WR-685): the order found at the rail's station
-                    Some(FilletSurfaceGenerator::GnSection(g)) => {
-                        let geom = self.geom(g1)?;
-                        let center = geom
-                            .center_line_curve()
-                            .ok_or_else(|| broken_link(OP_SIDE, NO_CENTRE_LINE))?;
-                        let face = |r: usize| -> Result<&Surface> {
-                            Ok(fs1
-                                .surface(r)?
-                                .ok_or_else(|| broken_link(OP_SIDE, SOLVER_NO_SURFACE))?
-                                .surface
-                                .base_surface())
-                        };
-                        let rail = |r: usize| -> Result<(&Curve, &Curve)> {
-                            let e = geom
-                                .rail(r)
-                                .ok_or_else(|| broken_link(OP_SIDE, GEOM_NO_RAIL))?;
-                            let c = edge::curve(self.brep(), e)?
-                                .ok_or_else(|| broken_link(OP_SIDE, RAIL_NO_CURVE))?;
-                            let uv = self
-                                .original_uv_curve(e)?
-                                .ok_or_else(|| broken_link(OP_SIDE, RAIL_NO_UV))?;
-                            Ok((c, uv))
-                        };
-                        let (c0, uv0) = rail(0)?;
-                        let (c1, uv1) = rail(1)?;
-                        super::tangent_end_rib::gn_section_contact_order(
-                            k,
-                            g,
-                            [face(0)?, face(1)?],
-                            center,
-                            [c0, c1],
-                            [uv0, uv1],
-                            fs1.approx_tol_3d,
-                            if start_tangent { start_pnt } else { end_pnt },
-                        )?
-                    }
-                    _ => super::tangent_end_rib::section_contact_order(fs1)?,
-                };
                 // Not upstream (#10876): the rib's piece on the end face of an End across the
                 // cliff's tangent seam runs from the tangent end to S, between the rails; the
                 // other rail's end (the corner's rail end on the wall's rim) orients it
@@ -2390,110 +2343,163 @@ impl FilletBrep {
                         Some(EntityRef::Face(_))
                     );
                 split_turn_rib = bevel_split;
-                let (other_end, stop) = match the_corner.seam_cap {
-                    Some(cap) if cap.split_vertex == other_fv => (
-                        self.vertex_point(cap.rail_vertex)?,
-                        Some(self.vertex_point(other_fv)?),
-                    ),
-                    _ if bevel_split => (
-                        super::tangent_end_rib::section_other_rail_end(
+                let tangent_point = if start_tangent { start_pnt } else { end_pnt };
+                // The rib's inputs: the section's contact order, the other end and the stop,
+                // the standoff. Where main's tangent end cannot work them out, the corner
+                // stops as it did; the split Turn's go to main's side cut below with every
+                // error of its rib (#14073 review)
+                let rib_inputs = (|| -> Result<_> {
+                    let order = match fs1.fillet_surface_generator() {
+                        // the fork's G^n section (WR-685): the order found at the rail's station
+                        Some(FilletSurfaceGenerator::GnSection(g)) => {
+                            let geom = self.geom(g1)?;
+                            let center = geom
+                                .center_line_curve()
+                                .ok_or_else(|| broken_link(OP_SIDE, NO_CENTRE_LINE))?;
+                            let face = |r: usize| -> Result<&Surface> {
+                                Ok(fs1
+                                    .surface(r)?
+                                    .ok_or_else(|| broken_link(OP_SIDE, SOLVER_NO_SURFACE))?
+                                    .surface
+                                    .base_surface())
+                            };
+                            let rail = |r: usize| -> Result<(&Curve, &Curve)> {
+                                let e = geom
+                                    .rail(r)
+                                    .ok_or_else(|| broken_link(OP_SIDE, GEOM_NO_RAIL))?;
+                                let c = edge::curve(self.brep(), e)?
+                                    .ok_or_else(|| broken_link(OP_SIDE, RAIL_NO_CURVE))?;
+                                let uv = self
+                                    .original_uv_curve(e)?
+                                    .ok_or_else(|| broken_link(OP_SIDE, RAIL_NO_UV))?;
+                                Ok((c, uv))
+                            };
+                            let (c0, uv0) = rail(0)?;
+                            let (c1, uv1) = rail(1)?;
+                            super::tangent_end_rib::gn_section_contact_order(
+                                k,
+                                g,
+                                [face(0)?, face(1)?],
+                                center,
+                                [c0, c1],
+                                [uv0, uv1],
+                                fs1.approx_tol_3d,
+                                if start_tangent { start_pnt } else { end_pnt },
+                            )?
+                        }
+                        _ => super::tangent_end_rib::section_contact_order(fs1)?,
+                    };
+                    let (other_end, stop) = match the_corner.seam_cap {
+                        Some(cap) if cap.split_vertex == other_fv => (
+                            self.vertex_point(cap.rail_vertex)?,
+                            Some(self.vertex_point(other_fv)?),
+                        ),
+                        _ if bevel_split => (
+                            super::tangent_end_rib::section_other_rail_end(
+                                k,
+                                &fillet_surface1,
+                                if start_tangent { start_pnt } else { end_pnt },
+                                approx_tol,
+                            )?,
+                            Some(self.vertex_point(other_fv)?),
+                        ),
+                        _ => (if start_tangent { end_pnt } else { start_pnt }, None),
+                    };
+                    // Not upstream: what the model allows between the tangent end's seam T (the
+                    // side edge its rail crosses) and the end face, the gap the edge's check takes
+                    // (`SmEdge::AssertValid` test 13, `edge_form`): the standoff the end rib may
+                    // be built with where the seam is a touch (`tangent_end_rib::Standoff`).
+                    // None where the end surface is not a face's.
+                    let (standoff_tol, continued_seam) = match surface2_id {
+                        Some(ExecutiveErrorObject::TargetFaceSurface { face, .. }) => {
+                            let tangent_fv = if start_tangent { start_fv } else { end_fv };
+                            let seam = match self
+                                .fillet_vertex(tangent_fv)?
+                                .point_classification()
+                                .object()
+                            {
+                                Some(EntityRef::Edgeuse(eu)) => eu1::edge(target, eu)?,
+                                _ => None,
+                            };
+                            match seam {
+                                Some(seam) => {
+                                    use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol3d};
+                                    let tol = xsect_tol_3d_from_zones(
+                                        k,
+                                        zone_tol3d(k, edge::tolerance(target, seam)?),
+                                        zone_tol3d(
+                                            k,
+                                            crate::topology::face::p2::tolerance(target, face)?,
+                                        ),
+                                    );
+                                    let continued = continued_curved_seam(
+                                        k,
+                                        target,
+                                        the_corner,
+                                        seam,
+                                        [tangent_point; 2],
+                                    )?
+                                    .is_some();
+                                    (tol, continued)
+                                }
+                                None => (0.0, false),
+                            }
+                        }
+                        _ => (0.0, false),
+                    };
+                    Ok((order, other_end, stop, standoff_tol, continued_seam))
+                })();
+                let rib_inputs = match rib_inputs {
+                    Err(err) if !bevel_split => return Err(err),
+                    inputs => inputs,
+                };
+                rib_inputs.and_then(|(order, other_end, stop, standoff_tol, continued_seam)| {
+                    match &surface {
+                        Some(surface) => super::tangent_end_rib::tangent_end_rib_at_seam(
                             k,
                             &fillet_surface1,
-                            if start_tangent { start_pnt } else { end_pnt },
+                            surface,
+                            order,
+                            tangent_point,
+                            other_end,
+                            stop,
+                            !start_tangent,
                             approx_tol,
-                        )?,
-                        Some(self.vertex_point(other_fv)?),
-                    ),
-                    _ => (if start_tangent { end_pnt } else { start_pnt }, None),
-                };
-                // Not upstream: what the model allows between the tangent end's seam T (the
-                // side edge its rail crosses) and the end face, the gap the edge's check takes
-                // (`SmEdge::AssertValid` test 13, `edge_form`): the standoff the end rib may
-                // be built with where the seam is a touch (`tangent_end_rib::Standoff`).
-                // None where the end surface is not a face's.
-                let tangent_point = if start_tangent { start_pnt } else { end_pnt };
-                let (standoff_tol, continued_seam) = match surface2_id {
-                    Some(ExecutiveErrorObject::TargetFaceSurface { face, .. }) => {
-                        let tangent_fv = if start_tangent { start_fv } else { end_fv };
-                        let seam = match self
-                            .fillet_vertex(tangent_fv)?
-                            .point_classification()
-                            .object()
-                        {
-                            Some(EntityRef::Edgeuse(eu)) => eu1::edge(target, eu)?,
-                            _ => None,
-                        };
-                        match seam {
-                            Some(seam) => {
-                                use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol3d};
-                                let tol = xsect_tol_3d_from_zones(
+                            standoff_tol,
+                            continued_seam,
+                        )
+                        .and_then(|rib| {
+                            if bevel_split {
+                                super::tangent_end_rib::prove_rib_trims(
                                     k,
-                                    zone_tol3d(k, edge::tolerance(target, seam)?),
-                                    zone_tol3d(
-                                        k,
-                                        crate::topology::face::p2::tolerance(target, face)?,
-                                    ),
-                                );
-                                let continued = continued_curved_seam(
-                                    k,
-                                    target,
-                                    the_corner,
-                                    seam,
-                                    [tangent_point; 2],
-                                )?
-                                .is_some();
-                                (tol, continued)
+                                    &rib,
+                                    [&fillet_surface1, surface],
+                                    [approx_tol; 2],
+                                )?;
                             }
-                            None => (0.0, false),
-                        }
+                            // Not upstream: a rib that leaves the tangent end through a knee
+                            // (`TangentEndRib::knee`) is noted with the point where the knee
+                            // ends, for its edge to be cut there once it is in the target
+                            // (a knee whose point cannot be evaluated is not noted: the rib
+                            // is kept uncut, as it was built before the cut)
+                            rib_knee = match rib.knee.map(|t| rib.curve_3d.evaluate_point(t)) {
+                                Some(Ok(at)) => Some(EndRibKnee {
+                                    tangent_end: tangent_point,
+                                    at,
+                                }),
+                                Some(Err(e)) if e.is_cancelled() => return Err(e),
+                                Some(Err(_)) | None => None,
+                            };
+                            Ok(SrfSrfCurves {
+                                curve_3d: Some(Curve::from(rib.curve_3d)),
+                                uv_curve1: Some(Curve::from(rib.fillet_uv)),
+                                uv_curve2: Some(Curve::from(rib.end_uv)),
+                            })
+                        }),
+                        // NER(pEnd)
+                        None => Err(broken_link(OP_SIDE, END_FACE_NO_SURFACE)),
                     }
-                    _ => (0.0, false),
-                };
-                match &surface {
-                    Some(surface) => super::tangent_end_rib::tangent_end_rib_at_seam(
-                        k,
-                        &fillet_surface1,
-                        surface,
-                        order,
-                        tangent_point,
-                        other_end,
-                        stop,
-                        !start_tangent,
-                        approx_tol,
-                        standoff_tol,
-                        continued_seam,
-                    )
-                    .and_then(|rib| {
-                        if bevel_split {
-                            super::tangent_end_rib::prove_rib_trims(
-                                k,
-                                &rib,
-                                [&fillet_surface1, surface],
-                                [approx_tol; 2],
-                            )?;
-                        }
-                        // Not upstream: a rib that leaves the tangent end through a knee
-                        // (`TangentEndRib::knee`) is noted with the point where the knee
-                        // ends, for its edge to be cut there once it is in the target
-                        // (a knee whose point cannot be evaluated is not noted: the rib
-                        // is kept uncut, as it was built before the cut)
-                        rib_knee = match rib.knee.map(|t| rib.curve_3d.evaluate_point(t)) {
-                            Some(Ok(at)) => Some(EndRibKnee {
-                                tangent_end: tangent_point,
-                                at,
-                            }),
-                            Some(Err(e)) if e.is_cancelled() => return Err(e),
-                            Some(Err(_)) | None => None,
-                        };
-                        Ok(SrfSrfCurves {
-                            curve_3d: Some(Curve::from(rib.curve_3d)),
-                            uv_curve1: Some(Curve::from(rib.fillet_uv)),
-                            uv_curve2: Some(Curve::from(rib.end_uv)),
-                        })
-                    }),
-                    // NER(pEnd)
-                    None => Err(broken_link(OP_SIDE, END_FACE_NO_SURFACE)),
-                }
+                })
             } else if let Some(section) = match &surface {
                 // Not the fork's (#2406): an End's plane that holds a section of a round
                 // by its definition through both rail ends cuts the round in that section
@@ -2520,10 +2526,11 @@ impl FilletBrep {
                 )
             };
             // Not upstream (#14073): where the split Turn's rib from a tangent seam is
-            // refused, the side cut is the fillet's intersection with the side face, as
-            // before the Turn's kept end was made a tangent end
+            // refused, or its inputs, for any reason but a cancel or an unported call, the
+            // side cut is the fillet's intersection with the side face, as before the Turn's
+            // kept end was made a tangent end
             let intersection = if split_turn_rib {
-                split_turn_rib_or_intersect(intersection, || {
+                or_mains_route(intersection, || {
                     for fv in [start_fv, end_fv] {
                         self.fillet_vertex_mut(fv)?.set_tangent_end(false);
                     }
@@ -4862,6 +4869,65 @@ mod tests {
         assert_eq!(ran, 2);
     }
 
+    /// #14073 review (krev-n15): the split Turn's side cut is main's intersection with the
+    /// side face whatever refused its rib or the rib's inputs: the trim proof's refused
+    /// certificate for a measured gap past tolerance (`prove_rib_trims`), a rib point not
+    /// dropped and the defects of the section's other rail end (`section_other_rail_end`),
+    /// a broken link, an invalid input. Only a cancel, a spent fuel budget or an unported
+    /// call stops without it.
+    #[test]
+    fn a_refused_split_turn_rib_takes_mains_side_cut() {
+        use crate::error::blend::RibPoint;
+        let refusals = [
+            SolidError::blend(
+                OP_SIDE,
+                BlendFailure::NotCertified {
+                    halvings: 0,
+                    stations: 7,
+                },
+            ),
+            SolidError::blend(
+                OP_SIDE,
+                BlendFailure::RibPointNotDropped {
+                    point: RibPoint::TangentEnd,
+                    onto_end: false,
+                    tolerance: 1e-6,
+                },
+            ),
+            defect(OP_SIDE, "an end of the rib lies off the fillet"),
+            broken_link(OP_SIDE, SOLVER_NO_SURFACE),
+            SolidError::invalid_input(OP_SIDE, "rib"),
+        ];
+        for refused in refusals {
+            let mut ran = false;
+            let cut = or_mains_route(Err::<i32, _>(refused.clone()), || {
+                ran = true;
+                Ok(7)
+            });
+            assert_eq!(cut.ok(), Some(7), "{refused:?}");
+            assert!(ran, "{refused:?}");
+        }
+        let stops = [
+            SolidError::cancelled(OP_SIDE),
+            SolidError::OutOfFuel {
+                operation: OP_SIDE,
+                spent: 10,
+                limit: 10,
+            },
+            SolidError::unported("sm_SrfSrfIntersection", "fillet_geom"),
+        ];
+        for stop in stops {
+            let mut ran = false;
+            let e = or_mains_route(Err::<i32, _>(stop), || {
+                ran = true;
+                Ok(7)
+            })
+            .unwrap_err();
+            assert!(e.is_cancelled() || e.is_unported(), "{e:?}");
+            assert!(!ran, "{e:?}");
+        }
+    }
+
     fn fb_with_points(k: &Kernel, pts: &[Point3]) -> (FilletBrep, Vec<VertexId>) {
         let mut fb = FilletBrep::new();
         let mut ids = Vec::new();
@@ -4897,7 +4963,7 @@ mod tests {
                 stations: 2,
             },
         );
-        let curves = split_turn_rib_or_intersect(Err(failed_trim), || {
+        let curves = or_mains_route(Err(failed_trim), || {
             fb.side_face_intersection(
                 &k,
                 [ends[0], ends[1]],
