@@ -14,8 +14,8 @@ use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use solidcore::primitive::api_primitives::{create_box, create_cylinder, create_plane};
 use solidcore::query::api_queries::{edge_closest_point, surface_closest_point};
 use solidcore::sweep::section_blend::{
-    chain_frames_outward, open_section_turns, point_frames, section_frames, section_frames_outward,
-    section_positions, ChainStation, FrameOptions,
+    open_section_turns, point_frames, section_frames, section_frames_outward, section_positions,
+    FrameOptions,
 };
 use solidcore::topology::{Brep, EdgeId};
 use solidcore::{Kernel, SolidError};
@@ -452,6 +452,7 @@ fn malformed_outward_frame_queries_are_refused() {
 /// when the paired station lies directly along the sheet's normal (or coincides with the station).
 #[test]
 fn chain_frames_outward_leaves_sheet_outward_for_normal_or_zero_chord() {
+    use solidcore::sweep::section_blend::{chain_frames_outward, ChainStation};
     let mut k = Kernel::default();
     let mut b = create_plane(&mut k, Point3::ZERO, 20.0, 20.0).unwrap();
     let right = pick(&k, &b, [20.0, 10.0, 0.0]);
@@ -479,6 +480,7 @@ fn chain_frames_outward_leaves_sheet_outward_for_normal_or_zero_chord() {
 /// alignment, breaking ties in favour of the face shared across the whole chain.
 #[test]
 fn chain_frames_outward_picks_shared_top_face_across_multi_edge_u_chain() {
+    use solidcore::sweep::section_blend::{chain_frames_outward, ChainStation};
     let mut k = Kernel::default();
     let mut b = create_box(&mut k, Point3::ZERO, 20.0, 20.0, 5.0).unwrap();
     let e_bot = pick(&k, &b, [10.0, 0.0, 5.0]);
