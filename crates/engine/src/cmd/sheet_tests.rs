@@ -2628,6 +2628,9 @@ fn an_older_designs_fold_gets_its_side_once_as_it_opens_and_keeps_it() {
     }
 }
 
+/// The last design format before folds kept their side (`fold-side-as-before`, format 97).
+const BEFORE_FOLD_SIDE: u32 = 96;
+
 /// A fold saved before folds kept their side, with no fixed point, folds the side it folded then
 /// as the design opens (#10606): the larger side of the base itself (x < 60 here), though a tall
 /// flange on the other side holds more of the sheet, which a fold made now keeps.
@@ -2645,11 +2648,11 @@ fn an_older_designs_fold_keeps_the_side_the_build_that_saved_it_kept() {
     assert_eq!(fold_stays(&s), Some(Right));
     let made = bbox(&mut s);
     let volume_made = volume(&mut s);
-    // The file such a build saved: no side on the fold, and a format before this change's.
+    // The file such a build saved: no side on the fold, and a format before this change's (the
+    // last without `fold-side-as-before`, which 0.69.0 folded into format 97).
     let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
     strip_stays(&mut file);
-    // Format 97 introduced the migration. Removing a pending name no longer selects it.
-    file["format"] = json!(solidcraft_doc::format::format_string(96));
+    file["format"] = json!(solidcraft_doc::format::format_string(BEFORE_FOLD_SIDE));
     file.as_object_mut().unwrap().remove("format_pending");
     let older = solidcraft_doc::Document::from_json(&file.to_string()).unwrap();
     assert!(as_before(&older));

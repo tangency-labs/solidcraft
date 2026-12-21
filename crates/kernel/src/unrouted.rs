@@ -163,6 +163,13 @@ pub fn sweep_helix_mesh(plane: &Plane, polygon: &[Vec2], axis_origin: Vec3, axis
     solidcraft_kernel_solidcore::sweep_helix_mesh(plane, polygon, axis_origin, axis, pitch, turns, stations)
 }
 
+/// [`solidcraft_kernel_solidcore::split_body_not_continued`]: why Split Body by a face leaves the
+/// body whole where the face's surface ends inside it and can't be continued past that edge.
+pub fn split_body_not_continued(body: &Body, sheet: &Body, face: usize) -> Result<Option<String>> {
+    let _ = which(OpKind::Split);
+    solidcraft_kernel_solidcore::split_body_not_continued(body, sheet, face)
+}
+
 /// [`solidcraft_kernel_solidcore::split_sheet_where_it_cuts`], marking the Split operation's family used.
 /// Asked first of the kernel holding both surfaces (or importing the sheet), each part adopted over
 /// `[body]`; else solidcore's.

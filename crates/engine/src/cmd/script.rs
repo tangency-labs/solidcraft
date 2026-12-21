@@ -543,13 +543,25 @@ fn timeline_steps(
     for m in &doc.user_materials {
         let mut p = json!({"name": m.name, "density_g_cm3": m.density});
         if let (Some(look), Some(o)) = (&m.appearance, p.as_object_mut()) {
-            // A colour of its own carries the material's name; otherwise it is a library look.
-            if look.name == m.name {
-                o.insert("color".into(), json!(look.color));
-            } else {
-                o.insert("appearance".into(), json!(look.name));
+            // A colour of its own carries the material's name; a look of the library goes by its
+            // name, with the response it holds when that is not the library's. A look with a name
+            // no library has (one a library file gave the material) goes as its colour and
+            // response, under the material's name.
+            let preset = (look.name != m.name).then(|| solidcraft_doc::appearance::library(&look.name)).flatten().filter(|l| l.color == look.color);
+            match &preset {
+                Some(_) => o.insert("appearance".into(), json!(look.name)),
+                None => o.insert("color".into(), json!(look.color)),
+            };
+            if look.name != m.name && preset.is_none() {
+                omitted.push(format!("look name `{}` of material `{}`", look.name, m.name));
             }
             o.insert("opacity".into(), json!(look.opacity));
+            if preset.as_ref().map_or(look.pbr.is_some(), |l| l.pbr != look.pbr) {
+                o.insert("pbr".into(), json!(look.pbr));
+            }
+        }
+        if let (Some(card), Some(o)) = (&m.physical_card, p.as_object_mut()) {
+            o.insert("physical_card".into(), serde_json::to_value(card).map_err(|e| EngineError::Other(e.to_string()))?);
         }
         out.push(step("material.create", p));
     }

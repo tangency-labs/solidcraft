@@ -170,14 +170,42 @@ The example face name must be replaced with one from the inspected body.
 The reply is `{body, results}`, with one result per point in input order:
 `{"class":"inside"}`, `{"class":"outside"}`, or
 `{"class":"on","face":"…","normal":[nx,ny,nz]}`. Classification uses exact trimmed
-geometry at the body's modelling tolerance. Holes and cavities are outside material;
-a hole wall's unit normal points into the hole and a boss wall's points away from
+geometry. The query assigns the body's modelling tolerance to each point. In the
+interior of a face, the gap can be as large as that tolerance plus the face's own
+tolerance. For example, when both are 0.00001 mm, a point 0.00002 mm from a flat
+face on either side still counts as `on`.
+
+At a vertex the test adds the body and vertex tolerances and checks each axis
+separately. A point 0.000012 mm beyond a box corner on each axis can therefore
+count as `on` even though its distance from the corner is about 0.0000208 mm.
+The reported face supplies the normal for that vertex hit.
+
+Holes and cavities are outside material.
+A hole wall's unit normal points into the hole and a boss wall's points away from
 its axis. Face names use the persistent naming system shared with `model.faces`.
 At an edge or vertex, `face` selects which incident face supplies the normal;
 otherwise the first containing face in `model.faces` order is used. Every `on`
 point must lie on the selected face when one is supplied. Mesh bodies, invalid
 references and points where a normal is undefined return an error. This command
 leaves the design and undo history unchanged.
+
+## Measuring distance to a body
+
+The read-only command `inspect.distance_to_body` accepts the same `body` and
+`points` parameters as `inspect.classify_points`. For example, for a 10 mm cube
+named Block with its minimum corner at the origin, call it with
+
+```json
+{"body":"Block","points":[[2,5,5],[13,5,5]]}
+```
+
+The reply contains `body` and a `results` array in input order. Each result gives
+`distance_mm`, the `closest` world-space point on the trimmed surface and the
+persistent `face` name from `model.faces`. Here the first distance is −2 mm at
+`[0,5,5]` and the second is 3 mm at `[10,5,5]`. Distances are negative in
+material, positive outside it (including holes) and zero on the boundary at the
+body's modelling tolerance. At a shared edge or vertex the result identifies
+one incident face. Mesh bodies and open surfaces return an error.
 
 ## Installing
 
@@ -1836,7 +1864,7 @@ outside the granted folders was refused ends the run, even when the plugin handl
 and exporters (below) and the author tools (`plugin check` and `plugin test`, below); browser
 execution follows.
 
-A `file` or `doc` command names a file in a granted folder by the grant's name, the `name` the manifest gives that folder in `runtime.permissions.files`: `grant:<name>/<path>` (for example `{"path": "grant:exports/part.step"}`), so a plugin never needs the folder's absolute path. After the name come plain names only (no `..`, `.`, root or drive). A name the command may not use is refused before it runs; any command but an input reader such as `file.insert_step` needs a folder granted for reading and writing. An input reader never writes in a folder granted for reading only: `file.insert_step` with `split_to_files` writes its `.sc` files only to a folder granted for writing, and is refused, naming the folder that needs write access, when its `split_folder` (by default the STEP file's folder) is read-only. Replies name the file by its full path.
+A `file` or `doc` command names a file in a granted folder by the grant's name, the `name` the manifest gives that folder in `runtime.permissions.files`: `grant:<name>/<path>` (for example `{"path": "grant:exports/part.step"}`), so a plugin never needs the folder's absolute path. After the name come plain names only (no `..`, `.`, root or drive). A name the command may not use is refused before it runs; any command but an input reader such as `file.insert_step`, `drawing.image.add`, `drawing.title_block.logo`, `drawing.template.import`, `drawing.open_file`, or `drawing.create` / `drawing.template.apply` with a template file needs a folder granted for reading and writing. An input reader never writes in a folder granted for reading only: `file.insert_step` with `split_to_files` writes its `.sc` files only to a folder granted for writing, and `drawing.template.import` reads its SVG from a read-only grant while writing its template only to a writable grant; writing to a read-only folder is refused, naming the folder that needs write access. `drawing.create` and `drawing.template.apply` need the `file` group only when given an external template or source file (not for blank or built-in templates). Replies name the file by its full path. Note that a failed host command rolls back the active transaction and ends the run.
 
 With `doc` granted, `doc.info` tells a plugin which design it runs on: `path` (null until first
 saved), `read_only`, `unsaved`, `disk` (`{len, modified_ns}`, `modified_ns` a decimal string) and
