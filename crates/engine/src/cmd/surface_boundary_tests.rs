@@ -728,7 +728,8 @@ fn far_end_tolerances(s: &Session) -> Vec<f64> {
 /// made again. The rebuild is the same shape within the bodies' tolerances (only an edge's
 /// tolerance changed), so the open says nothing, leaves nothing unsaved and shows the rebuild:
 /// its z = 20 end now carries at least the in-order gap, which is above the base, so the change
-/// is seen in the result.
+/// is seen in the result. No feature fails: the z = 20 end's gap is enclosed here as it is for
+/// the curves given in order.
 #[test]
 fn an_out_of_order_boundary_surface_saved_by_0_69_0_proves_its_far_end_when_rebuilt() {
     let base = 800f64.sqrt() * 1e-6;
@@ -750,6 +751,9 @@ fn an_out_of_order_boundary_surface_saved_by_0_69_0_proves_its_far_end_when_rebu
     }
     let said = opened.settle_recheck(true);
     assert!(said.is_empty() && !opened.is_dirty(), "the same shape within tolerance: {said:?}");
+    let failed: Vec<&str> =
+        opened.doc.features.iter().filter(|f| opened.model.result(f.id).is_none_or(|r| r.error.is_some())).map(|f| f.name.as_str()).collect();
+    assert!(failed.is_empty(), "it opens with no failed feature: {failed:?}");
     for t in far_end_tolerances(&opened) {
         assert!(t >= proved, "rebuilt, the z = 20 end carries its curve's proved gap: {t} vs {proved} in order");
     }
