@@ -312,7 +312,7 @@ pub fn union_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
             done @ (Ok(Done::Body(..))
             | Err(SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => done,
             Err(e) if e.root_cause().is_not_certified() => Err(e),
-            _ => Err(original),
+            _ => Err(diagnose_exhausted_retry(k, a, b, original)),
         }
     })?;
     result(d, Ok(None))
@@ -332,6 +332,37 @@ fn radial_sector_failure(error: &SolidError) -> bool {
                 )
             })
     })
+}
+
+/// A radial failure is a refusal only after the existing retries are exhausted. Read the
+/// original bodies so a hit uses their operand order and face IDs, even after a reverse retry.
+fn diagnose_exhausted_retry(k: &Kernel, a: &Body, b: &Body, original: SolidError) -> SolidError {
+    const MAX_FOCUS_BOXES: usize = 64;
+    for (body, peer, in_other) in [(a, b, false), (b, a, true)] {
+        let hit = (|| {
+            let mut operand =
+                read_locked(body, |b| b.clone_standing_for_self_keeping_definitions())?;
+            let focus = read_locked(peer, |b| face_boxes(k, b, None, MAX_FOCUS_BOXES))?;
+            let options = SelfIntersectionProbeOptions::default().with_focus_boxes(focus);
+            find_non_adjacent_crossing(k, &mut operand, &options)
+        })();
+        match hit {
+            Ok(Some(hit)) => {
+                return SolidError::boolean(
+                    "boolean::api_brep::boolean",
+                    BooleanFailure::OperandSelfIntersects {
+                        face_a: hit.face_a,
+                        face_b: hit.face_b,
+                        in_other,
+                        at: hit.at,
+                    },
+                );
+            }
+            Err(error @ SolidError::Cancelled { .. }) => return error,
+            Ok(None) | Err(_) => {}
+        }
+    }
+    original
 }
 
 fn union_pair(
@@ -408,7 +439,7 @@ pub fn intersect_copies(a: &Body, b: &Body) -> Result<Option<Body>> {
         if is_settled_intersect(&rebuilt_ba) {
             return rebuilt_ba;
         }
-        Err(original)
+        Err(diagnose_exhausted_retry(k, a, b, original))
     })?;
     result(d, Ok(None))
 }
