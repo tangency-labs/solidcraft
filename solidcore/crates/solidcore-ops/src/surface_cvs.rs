@@ -2009,7 +2009,7 @@ impl RecordNet<'_> {
 ///
 /// # Errors
 /// [`Error::Argument`] for knots that do not fit the net.
-fn kernel_surface(u: &[f64], v: &[f64], net: RecordNet<'_>) -> Result<NurbSurface> {
+pub(crate) fn kernel_surface(u: &[f64], v: &[f64], net: RecordNet<'_>) -> Result<NurbSurface> {
     let p = u.len().checked_sub(net.rows() + 1).ok_or(Error::Argument)?;
     let q = v.len().checked_sub(net.cols() + 1).ok_or(Error::Argument)?;
     let pw = match net {
@@ -2061,7 +2061,7 @@ pub(crate) fn untrimmed(sheet: &Brep) -> Result<((&[f64], &[f64]), RecordNet<'_>
 /// # Errors
 /// As [`untrimmed`].
 #[allow(clippy::type_complexity)]
-fn untrimmed_face(face: &Face) -> Result<((&[f64], &[f64]), RecordNet<'_>)> {
+pub(crate) fn untrimmed_face(face: &Face) -> Result<((&[f64], &[f64]), RecordNet<'_>)> {
     let (u_knots, v_knots, net) = match (&face.surface, &face.nurbs) {
         (
             Surface::Spline {

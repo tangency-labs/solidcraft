@@ -4068,6 +4068,12 @@ pub enum FeatureKind {
         /// lofted exactly whatever it says (#32025).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_sections: bool,
+        /// The loft runs through every section but keeps only its part between these two
+        /// sections (indices into `sections`, the first before the second): each wall cut back,
+        /// exactly, to where those sections lie on it. `None`, as every surface loft saved before
+        /// it, keeps the whole loft.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        keep_between: Option<[usize; 2]>,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;

@@ -103,3 +103,49 @@ fn a_loft_between_sections_sharing_an_edge_on_their_planes_common_line_is_a_wedg
         Err(e) => assert!(!e.to_string().contains("status 1001"), "{e}"),
     }
 }
+
+/// The line from x = −10 to 10 sketched `y` across on the plane `z` up.
+fn line_section(s: &mut Session, name: &str, y: f64, z: f64) {
+    run(s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+    run(s, "sketch.line", json!({"points": [[-10, y], [10, y]], "ids": ["l"]}));
+    run(s, "sketch.finish", json!({}));
+}
+
+fn measure(s: &Session, body: &str) -> solidcraft_kernel::BodyMeasure {
+    solidcraft_kernel::measure(&s.world_state().unwrap().body(body).unwrap().body).unwrap()
+}
+
+/// A Surface Loft kept between two of its sections still runs through all of them: lines 20
+/// long at z = 0, 10 and 20, the middle one 5 out along y. The loft through three sections
+/// spaced evenly (chord parameters 0, ½, 1 both ways round, by symmetry) is the quadratic
+/// through them, z = 20t and y = 20t(1 − t), so its side is the parabola y = z − z²/20 swept
+/// 20 along x. Kept between the first two sections it is that sheet for z from 0 to 10: area
+/// 20 ∫₀¹⁰ √(1 + (1 − z/10)²) dz = 200 ∫₀¹ √(1 + w²) dw = 100 (√2 + asinh 1) = 229.559, half
+/// the whole loft's, and not the plane a loft through those two alone makes, 20 √(10² + 5²) =
+/// 223.607. Its far edge is the middle line, so it reaches z = 10 and y = 5 and stops there.
+#[test]
+fn a_surface_loft_kept_between_two_sections_is_the_whole_lofts_part_between_them() {
+    let mut s = crate::session();
+    line_section(&mut s, "A", 0.0, 0.0);
+    line_section(&mut s, "B", 5.0, 10.0);
+    line_section(&mut s, "C", 0.0, 20.0);
+    let sections = json!([{"sketch": "A", "curves": ["l"]}, {"sketch": "B", "curves": ["l"]}, {"sketch": "C", "curves": ["l"]}]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "body_name": "Whole"}));
+    run(&mut s, "surface.loft", json!({"sections": sections, "keep_between": [0, 1], "body_name": "Kept", "name": "KeptLoft"}));
+    run(&mut s, "surface.loft", json!({"sections": [{"sketch": "A", "curves": ["l"]}, {"sketch": "B", "curves": ["l"]}], "body_name": "Two"}));
+    let (whole, kept, two) = (measure(&s, "Whole"), measure(&s, "Kept"), measure(&s, "Two"));
+    let exact = 100.0 * (2f64.sqrt() + 1f64.det_asinh());
+    assert!((kept.area - exact).abs() < 1e-6 * exact, "kept area {} vs {exact}", kept.area);
+    assert!((kept.area - whole.area / 2.0).abs() < 1e-9 * whole.area, "kept {} is half of whole {}", kept.area, whole.area);
+    assert!((two.area - 20.0 * 125f64.sqrt()).abs() < 1e-6, "two-section loft {}", two.area);
+    let top = kept.bbox.max;
+    assert!((top.z - 10.0).abs() < 1e-6 && (top.y - 5.0).abs() < 1e-6, "kept reaches the middle line and stops: {:?}", kept.bbox);
+    // Saved with the feature, and the first and last sections are the whole loft.
+    assert!(s.doc.to_json().contains("\"keep_between\""), "the two sections are saved");
+    run(&mut s, "surface.loft", json!({"sections": sections, "keep_between": [0, 2], "body_name": "All"}));
+    assert!((measure(&s, "All").area - whole.area).abs() < 1e-9 * whole.area);
+    for bad in [json!([1, 1]), json!([2, 1]), json!([0, 3]), json!([-1, 1]), json!([0]), json!("0, 1")] {
+        let err = s.execute("surface.loft", &json!({"sections": sections, "keep_between": bad, "body_name": "Bad"}));
+        assert!(err.is_err(), "keep_between {bad} is refused");
+    }
+}

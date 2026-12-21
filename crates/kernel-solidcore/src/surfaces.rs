@@ -2402,6 +2402,32 @@ pub fn loft_sheet_square_ends(
     named_sheet(r, sources, &matched, all_closed, faced)
 }
 
+/// The lofted sheet `body` kept between two of the sections it runs through: `from` and `to`
+/// are points along each of the two sections (in the sheet's space), and each wall's surface is
+/// cut back, exactly, to the lines of it those sections lie along (solidcore's
+/// `loft_relimit::relimit_between_sections`). Each wall stays the face it was (its history over
+/// `[body]` modified, carried back to what `body` was made from), so it keeps its name; the
+/// walls are sewn again where they met.
+///
+/// # Errors
+/// A wall that is not one untrimmed spline face (a blended or a trimmed loft), a section that
+/// does not run across a wall along one line of its surface, or both on one line: all refused
+/// as invalid input, naming the reason.
+pub fn loft_sheet_relimited(body: &Body, from: &[Vec3], to: &[Vec3]) -> Result<Body> {
+    let pts = |s: &[Vec3]| -> Vec<[f64; 3]> { s.iter().map(|p| [p.x, p.y, p.z]).collect() };
+    let (a, b) = (pts(from), pts(to));
+    let walls = solidcore_ops::loft_relimit::relimit_between_sections(body.record(), [&a, &b]).map_err(|e| match e {
+        solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(format!("the loft cannot stop at those sections: {why}")),
+        e @ solidcore_ops::Error::Argument => KernelError::Invalid(format!("the loft cannot stop at those sections: {e}")),
+        e => KernelError::Failed(format!("stopping the loft at its sections: {e}")),
+    })?;
+    let pieces = walls.into_iter().enumerate().map(|(i, wall)| (wall, vec![record::from_face(0, i, Change::Modified)])).collect();
+    let step = sheet_of(pieces, true, &[body])?;
+    // A loft through sketch sections is made from no operand bodies: its history names profile
+    // segments, which the composed history keeps.
+    Ok(record::after(step, body, &[]))
+}
+
 pub use solidcraft_kernel_api::op_values::SpaceLoftSection;
 
 /// [`loft_sheet_with_rails`] for sections that include 3D sketch curves (or mixed planar and 3D

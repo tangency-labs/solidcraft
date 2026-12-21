@@ -1107,8 +1107,20 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             leave,
             sampled_ends,
             sampled_sections,
+            keep_between,
         } => {
             use kernel::Continuity::{G0, G1};
+            let keep_between = loft_keep_between(*keep_between, sections.len())?;
+            // Kept between two sections: only where the walls are skinned through the sections
+            // exactly, each section a line of its walls' surfaces.
+            let blended = |why: &str| -> Result<()> {
+                match keep_between {
+                    Some(_) => Err(DocError::Invalid(format!(
+                        "this surface loft cannot stop at an inner section: {why}, so the sections are not lines of its walls"
+                    ))),
+                    None => Ok(()),
+                }
+            };
             let in_space = sections.iter().any(|s| section_in_space(st, s));
             let sketch_only = sections.iter().all(|s| s.body.is_none());
             let planar = !in_space && sketch_only;
@@ -1154,6 +1166,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 if secs.iter().all(|(_, chain)| kernel::loft_section_spans_plane(chain)) {
                     let body = kernel::loft_sheet_square_ends(&secs, &joins, *faced, *continuity, *crown)?;
+                    let body = planar_loft_kept_between(body, keep_between, &secs)?;
                     let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();
                     let traced =
                         crate::lineage::SectionRoles { sections: sketches.iter().zip(&loops).map(|(s, lp)| (s, vec![lp])).collect() }.tool(body);
@@ -1212,6 +1225,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     // answer, the blend still builds them, saying why. A stop is passed on.
                     Err(e) => {
                         let note = space_loft_blend_note(e)?;
+                        blended(&note)?;
                         loft_blend(st, f, sections, *continuity, *crown, doc)?;
                         append_warning(
                             warning,
@@ -1223,12 +1237,20 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         return Ok(());
                     }
                 };
+                let body = match keep_between {
+                    Some([a, b]) => {
+                        let points = |i: usize| secs.get(i).map(space_section_points).unwrap_or_default();
+                        kernel::loft_sheet_relimited(&body, &points(a), &points(b))?
+                    }
+                    None => body,
+                };
                 let name = new_name(st, f, 0);
                 st.bodies.push(ModelBody::new(name, body, f.id));
                 stays_a_surface(st, *stays_surface);
                 return Ok(());
             }
             if !plain && tangent_end.is_none() {
+                blended("its sections are blended through points sampled along them")?;
                 loft_blend(st, f, sections, *continuity, *crown, doc)?;
                 stays_a_surface(st, *stays_surface);
                 return Ok(());
@@ -1248,6 +1270,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 if !pair.iter().all(|(_, chain)| kernel::loft_section_closed(chain)) {
                     // Open sections still use the frame construction. A closed pair,
                     // on the other hand, must never be rebuilt from sampled points.
+                    blended("its sections are blended through points sampled along them")?;
                     loft_blend(st, f, sections, *continuity, *crown, doc)?;
                     stays_a_surface(st, *stays_surface);
                     return Ok(());
@@ -1269,6 +1292,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 // off, each wall along its skinned surface's normal, as designs saved before it.
                 kernel::loft_sheet_shaped(&secs, &joins, &rails, fit, *faced, &shape)?
             };
+            let body = planar_loft_kept_between(body, keep_between, &secs)?;
             // Each wall named by the section curves it runs between, as a loft's sides are.
             let loops: Vec<cad_values::Loop2> = secs.iter().map(|(_, c)| cad_values::Loop2 { segs: c.clone() }).collect();
             let traced = crate::lineage::SectionRoles { sections: sketches.iter().zip(&loops).map(|(s, lp)| (s, vec![lp])).collect() }.tool(body);
@@ -1476,6 +1500,53 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             Ok(())
         }
         _ => Err(DocError::Invalid("not a surface feature".into())),
+    }
+}
+
+/// A Surface Loft's `keep_between` checked against its `count` sections: `None` for none, or
+/// for the first and the last section (the whole loft, nothing to cut).
+fn loft_keep_between(keep: Option<[usize; 2]>, count: usize) -> Result<Option<[usize; 2]>> {
+    match keep {
+        None => Ok(None),
+        Some([a, b]) if a < b && b < count => Ok(((a, b) != (0, count - 1)).then_some([a, b])),
+        Some([a, b]) => Err(DocError::Invalid(format!(
+            "a surface loft keeps the part between two of its {count} sections, the first before the second, counted from 0: not sections {a} and {b}"
+        ))),
+    }
+}
+
+/// How many points along each piece of a section [`planar_loft_kept_between`] reads it by.
+const KEEP_BETWEEN_POINTS: usize = 8;
+
+/// `body`, a loft through the planar sections `secs`, kept between the two `keep` names.
+fn planar_loft_kept_between(body: kernel::Body, keep: Option<[usize; 2]>, secs: &[(Plane, Vec<Seg2>)]) -> Result<kernel::Body> {
+    let Some([a, b]) = keep else { return Ok(body) };
+    let points = |i: usize| -> Vec<Vec3> {
+        secs.get(i)
+            .map(|(plane, chain)| {
+                chain
+                    .iter()
+                    .flat_map(|seg| {
+                        (0..=KEEP_BETWEEN_POINTS)
+                            .map(move |k| plane.to_world(kernel::affine::segment_point(seg, k as f64 / KEEP_BETWEEN_POINTS as f64)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    Ok(kernel::loft_sheet_relimited(&body, &points(a), &points(b))?)
+}
+
+/// Points along a section of a loft through 3D sketch curves, for [`kernel::loft_sheet_relimited`].
+fn space_section_points(sec: &kernel::SpaceLoftSection) -> Vec<Vec3> {
+    match sec {
+        kernel::SpaceLoftSection::Planar { plane, segs } => segs
+            .iter()
+            .flat_map(|seg| {
+                (0..=KEEP_BETWEEN_POINTS).map(move |k| plane.to_world(kernel::affine::segment_point(seg, k as f64 / KEEP_BETWEEN_POINTS as f64)))
+            })
+            .collect(),
+        kernel::SpaceLoftSection::Space(path) => kernel::point_path_points(path),
     }
 }
 
