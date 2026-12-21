@@ -878,6 +878,7 @@ pub fn run_workspace_hook(
     let requested_limits = package.requested_limits.clone();
     let result = (|| {
         let mut scratch = session.scratch();
+        #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
         initialise_grant_view(&mut scratch, session, &package.manifest);
         scratch.plugin_state.refresh_stored();
         if scratch.disabled_plugins.contains(&package.manifest.id) {
