@@ -9,7 +9,7 @@ use crate::schema::component::PasteNewResult;
 use crate::{Result, Sel, Session};
 use serde_json::Value;
 use solidcraft_doc::{Document, Feature, FeatureKind, Mat, Occurrence};
-use solidcraft_kernel::{Body, PointClass};
+use solidcraft_kernel::{Body, BodyDistance, Members, PointClass};
 
 #[path = "component_clone_external.rs"]
 mod external;
@@ -29,16 +29,17 @@ fn proof_work(members_a: usize, members_b: usize) -> Result<()> {
     Ok(())
 }
 
-fn boundary_distance(body: &Body, point: Vec3, reach: f64) -> Result<Option<f64>> {
-    Ok(body.faces_within(point, reach)?.into_iter().map(|(_, distance)| distance).reduce(f64::min))
+fn closest_boundary(body: &Body, point: Vec3) -> Result<Option<BodyDistance>> {
+    let faces: Vec<_> = (0..body.face_count()).collect();
+    Ok(solidcraft_kernel::point_closest(point, body, Members::Faces(&faces))?)
 }
 
-fn near_boundary(body: &Body, point: Vec3, class: PointClass, reach: f64) -> Result<bool> {
+fn boundary_distance(body: &Body, point: Vec3, class: PointClass) -> Result<Option<f64>> {
     // An imported mesh has no trimmed faces. Its classifier reads its native facets.
     if body.is_mesh() {
-        return Ok(class == PointClass::OnBoundary);
+        return Ok(Some(if class == PointClass::OnBoundary { 0. } else { f64::INFINITY }));
     }
-    Ok(boundary_distance(body, point, reach)?.is_some())
+    Ok(closest_boundary(body, point)?.map(|closest| closest.distance))
 }
 
 fn material_probes_match(a: &Body, b: &Body, points: &[Vec3], reach: f64) -> Result<bool> {
@@ -51,7 +52,9 @@ fn material_probes_match(a: &Body, b: &Body, points: &[Vec3], reach: f64) -> Res
         if class_a == class_b {
             continue;
         }
-        if !near_boundary(a, point, class_a, reach)? || !near_boundary(b, point, class_b, reach)? {
+        if !boundary_distance(a, point, class_a)?.is_some_and(|distance| distance <= reach)
+            || !boundary_distance(b, point, class_b)?.is_some_and(|distance| distance <= reach)
+        {
             return Ok(false);
         }
         // A point in both tolerance bands can change sides after a STEP round trip. Compare
@@ -62,8 +65,8 @@ fn material_probes_match(a: &Body, b: &Body, points: &[Vec3], reach: f64) -> Res
         for ((neighbor, class_a), class_b) in neighbors.into_iter().zip(a.classify_points(&neighbors)?).zip(b.classify_points(&neighbors)?) {
             if class_a == PointClass::OnBoundary
                 || class_b == PointClass::OnBoundary
-                || near_boundary(a, neighbor, class_a, reach)?
-                || near_boundary(b, neighbor, class_b, reach)?
+                || !boundary_distance(a, neighbor, class_a)?.is_some_and(|distance| distance > reach)
+                || !boundary_distance(b, neighbor, class_b)?.is_some_and(|distance| distance > reach)
             {
                 continue;
             }

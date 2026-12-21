@@ -713,9 +713,9 @@ fn copy_boundary_distance_reads_the_round_wall() {
     assert_eq!((m.faces, m.edges, m.vertices, m.shells), (3, 3, 2, 1));
     // At mid-height, 6² + 8² = 10² puts the point on the wall. A chord cuts inside it.
     let point = Vec3::new(6., 8., 5.);
-    let distance = super::boundary_distance(&cylinder, point, 0.02).unwrap().unwrap();
+    let distance = super::closest_boundary(&cylinder, point).unwrap().unwrap().distance;
     assert!(distance <= 1e-8, "the point is on the wall, measured {distance} mm away");
-    let distance = super::boundary_distance(&cylinder, Vec3::new(6.6, 8.8, 5.), 2.).unwrap().unwrap();
+    let distance = super::closest_boundary(&cylinder, Vec3::new(6.6, 8.8, 5.)).unwrap().unwrap().distance;
     assert!((distance - 1.).abs() <= 1e-8, "radius 11 is 1 mm outside the wall, measured {distance} mm away");
     let wider = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.02, 10.).unwrap();
     // At radius 10.01, the point is void in the first cylinder and stock in the wider one.
@@ -729,8 +729,8 @@ fn boundary_material_proof_requires_resolvable_stock_and_void() {
     let b = solidcraft_kernel::box_solid(Vec3::new(1e-5, 0., 0.), Vec3::new(10.00001, 10., 10.)).unwrap();
     let p = Vec3::new(5e-6, 5., 5.);
     assert_ne!(a.classify_point(p).unwrap(), b.classify_point(p).unwrap());
-    assert!((super::boundary_distance(&a, p, 1e-3).unwrap().unwrap() - 5e-6).abs() < 1e-12);
-    assert!((super::boundary_distance(&b, p, 1e-3).unwrap().unwrap() - 5e-6).abs() < 1e-12);
+    assert!((super::closest_boundary(&a, p).unwrap().unwrap().distance - 5e-6).abs() < 1e-12);
+    assert!((super::closest_boundary(&b, p).unwrap().unwrap().distance - 5e-6).abs() < 1e-12);
     assert!(super::material_probes_match(&a, &b, &[p], 1e-3).unwrap());
     let shifted = solidcraft_kernel::box_solid(Vec3::new(1., 0., 0.), Vec3::new(11., 10., 10.)).unwrap();
     assert!(!super::material_probes_match(&a, &shifted, &[p], 1e-3).unwrap());
@@ -753,7 +753,7 @@ fn frozen_bore_boundary_copy_preserves_stock_void_and_reopen() {
     let mut s = bore(10.);
     let source = s.model.state().body("Drilled").unwrap().body.clone();
     // At x = 10 - 4 the point lies on the exact R4 wall, regardless of the display chord.
-    assert!(super::boundary_distance(&source, Vec3::new(6., 10., 5.), 1e-3).unwrap().unwrap() <= 1e-8);
+    assert!(super::closest_boundary(&source, Vec3::new(6., 10., 5.)).unwrap().unwrap().distance <= 1e-8);
     let shifted = bore(11.).model.state().body("Drilled").unwrap().body.clone();
     let lost = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(30., 20., 10.)).unwrap();
     assert!(!super::material_probes_match(&source, &shifted, &[Vec3::new(6.5, 10., 5.)], 1e-3).unwrap());
