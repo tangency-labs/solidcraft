@@ -3236,8 +3236,9 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
         let big = bytes.starts_with(&[0xFE, 0xFF]);
         let units = bytes[2..].as_chunks::<2>().0.iter().map(|c| if big { u16::from_be_bytes(*c) } else { u16::from_le_bytes(*c) });
         let text: String = char::decode_utf16(units).map(|c| c.unwrap_or('\u{FFFD}')).collect();
-        // Only text that says it is an STL: a binary header may start with the same two bytes.
-        if text.trim_start().get(..5).is_some_and(|word| word.eq_ignore_ascii_case("solid")) {
+        // Only text that says it is an STL: a binary header may start with the same two bytes, and
+        // spell `solid` after them.
+        if text.trim_start().get(..5).is_some_and(|word| word.eq_ignore_ascii_case("solid")) && has_facet_line(text.as_bytes()) {
             return read_stl(text.as_bytes());
         }
     }
@@ -3246,9 +3247,8 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
     let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     let head = String::from_utf8_lossy(text.get(..text.len().min(512)).unwrap_or_default()).to_string();
     // Keywords are lower case in the format and some writers use capitals (`SOLID`, `FACET NORMAL`).
-    let ascii = !binary_size
-        && head.trim_start().get(..5).is_some_and(|word| word.eq_ignore_ascii_case("solid"))
-        && text.windows(5).any(|word| word.eq_ignore_ascii_case(b"facet"));
+    // A line that starts with `facet` is what makes it text: a binary header may say `solid facet`.
+    let ascii = !binary_size && head.trim_start().get(..5).is_some_and(|word| word.eq_ignore_ascii_case("solid")) && has_facet_line(text);
     let mut tris = Vec::new();
     let ok = |v: &[f32; 3]| v.iter().all(|x| x.is_finite() && x.abs() < 1e9);
     if ascii {
@@ -3307,6 +3307,14 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
         }
     }
     Ok(tris)
+}
+
+/// Whether some line of `text` starts with the word `facet`, in any case.
+fn has_facet_line(text: &[u8]) -> bool {
+    text.split(|b| matches!(b, b'\n' | b'\r')).any(|line| {
+        let line = line.trim_ascii_start();
+        line.get(..5).is_some_and(|word| word.eq_ignore_ascii_case(b"facet")) && line.get(5).is_none_or(u8::is_ascii_whitespace)
+    })
 }
 
 /// An ASCII STL's keyword in the lower case the format writes it, whatever case the file uses.
@@ -3656,8 +3664,27 @@ mod tests {
                 assert!((mesh_volume(&cube_stl(&[], header, count, [0.0; 3])) - 1000.0).abs() < 1e-6);
             }
         }
+        // So is one whose header says `solid facet` or starts with a byte order mark and spells `solid`, with a count
+        // of 0: only a line that starts with `facet` makes a file text.
+        let triangle = |header: &[u8]| {
+            let mut file = header.to_vec();
+            file.resize(80, 0);
+            file.extend([0; 4 + 12]);
+            for v in [[0.0f32, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]] {
+                file.extend(v.iter().flat_map(|x| x.to_le_bytes()));
+            }
+            file.extend([0; 2]);
+            file
+        };
+        let utf16_solid: Vec<u8> = [0xFEFF_u16].into_iter().chain("solid".encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        for header in [&utf16_solid[..], b"SOLID facet normals", b"solid facet normals"] {
+            assert_eq!(read_stl(&triangle(header)).unwrap().len(), 1, "{header:?}");
+            assert!((mesh_volume(&cube_stl(&[], header, Some(0), [0.0; 3])) - 1000.0).abs() < 1e-6, "{header:?}");
+        }
         // The text of a file too short to be an STL says its length.
-        for (bytes, length) in [(&b""[..], "0 byte(s)"), (&b"solid"[..], "5 byte(s)"), (&b"solid x\nendsolid x\n"[..], "19 byte(s)")] {
+        for (bytes, length) in
+            [(&b""[..], "0 byte(s)"), (&b"solid"[..], "5 byte(s)"), (&b"solid x\nendsolid x\n"[..], "19 byte(s)"), (&utf16_solid[..], "12 byte(s)")]
+        {
             let error = read_stl(bytes).unwrap_err().to_string();
             assert!(error.contains(length) && error.contains("too short for an STL"), "{error}");
         }
