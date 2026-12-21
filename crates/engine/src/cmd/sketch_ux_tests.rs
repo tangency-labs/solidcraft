@@ -200,18 +200,15 @@ fn deleting_a_shape_keeps_the_fixed_points_it_was_drawn_on() {
     assert_eq!(point_ids(&s), want);
 }
 
+/// A shape drawn at expressions has them on its own ends, which go with it.
 #[test]
-fn deleting_a_shape_keeps_a_point_placed_by_expressions() {
+fn deleting_a_shape_drawn_at_expressions_takes_its_points() {
     let mut s = new_sketch();
     run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
-    let a = made_point(&mut s, json!(["w", "w"]));
-    let line = made_curve(&mut s, "sketch.line", json!({"points": [a, [40, 30]]}));
+    let line = made_curve(&mut s, "sketch.line", json!({"points": [["w", "w"], [40, 30]]}));
+    assert!(sketch(&s).points.iter().any(|p| p.exprs.is_some()), "an end is placed by the parameter");
     run(&mut s, "sketch.delete", json!({"entities": [line]}));
-    assert_eq!(point_ids(&s), ["origin", a.as_str()], "the line's own end goes");
-    let circle = made_curve(&mut s, "sketch.circle.center", json!({"center": a, "radius": 5}));
-    run(&mut s, "sketch.delete", json!({"entities": [circle]}));
-    assert_eq!(point_ids(&s), ["origin", a.as_str()]);
-    assert!(sketch(&s).points[1].exprs.is_some(), "still placed by the parameter");
+    assert_eq!(point_ids(&s), ["origin"]);
 }
 
 #[test]
