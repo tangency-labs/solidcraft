@@ -74,6 +74,8 @@ pub struct SaveMesh {
     copy_folder: String,
     /// With `copy`: one file replaced each time, not a new version each time.
     copy_overwrite: bool,
+    /// Send to Slicer, a 3MF: each body an object of its own (`objects: "body"`, #35939).
+    separate: bool,
     /// Send to App: what the dialog holds beyond Send to Slicer.
     app: AppMode,
 }
@@ -293,6 +295,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         copy,
         copy_folder,
         copy_overwrite: p.slicer_copy_overwrite,
+        separate: p.slicer_separate_objects,
         app: AppMode { on: apps_on, ..AppMode::default() },
     });
     let mut inputs = vec![SelInput::new("Bodies", BODIES, true)];
@@ -697,6 +700,11 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh, inpu
     slicer_combo(app, host, k, locked);
     if k.slicer != EASYPRINT {
         send_format_row(app, host, k);
+        // A placed component's bodies go as one object, where they are to each other (#27495);
+        // this sends each as its own, for a slicer to arrange apart (#35939). Only a 3MF has objects.
+        if k.send_format.is_empty() || k.send_format.starts_with("3mf") {
+            host.show([Field::toggle("separate", tr!("ui.send_separate_objects"), &mut k.separate).with_help(tr!("ui.send_separate_objects_help"))]);
+        }
     }
     // A browser has no folder dialog, and EasyPrint keeps no file.
     if k.slicer != EASYPRINT && app.services.pick_folder.is_some() {
@@ -872,6 +880,9 @@ pub fn commands(k: &SaveMesh, inputs: &[SelInput]) -> Result<Vec<(String, Value)
         }
         p["format"] = json!(if k.send_format.is_empty() { "3mf" } else { k.send_format.as_str() });
         p["slicer"] = json!(k.slicer);
+        if k.separate && (k.send_format.is_empty() || k.send_format.starts_with("3mf")) {
+            p["objects"] = json!("body");
+        }
         if k.copy {
             if k.copy_folder.trim().is_empty() {
                 return Err(tr!("ui.send_copy_no_folder").into());
@@ -947,6 +958,9 @@ pub fn run(app: &mut SolveApp, k: &SaveMesh, inputs: &[SelInput]) -> Result<(), 
             }
             if k.copy {
                 app.preferences.slicer_copy_overwrite = k.copy_overwrite;
+            }
+            if !k.app.on {
+                app.preferences.slicer_separate_objects = k.separate;
             }
             if k.app.on {
                 send_to_app(app, params);
@@ -1843,6 +1857,33 @@ mod tests {
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// #35939: "Each body as its own object" sends `objects: "body"` with a 3MF, and nothing with
+    /// a format that has no objects; off, the command is as before.
+    #[test]
+    fn each_body_as_its_own_object_sends_objects_body_with_a_3mf() {
+        let k = SaveMesh {
+            format: 1,
+            quality: 0,
+            open: true,
+            slicer: "bambu".into(),
+            send_format: "3mf".into(),
+            stale: false,
+            shown: None,
+            copy: false,
+            copy_folder: String::new(),
+            copy_overwrite: false,
+            separate: true,
+            app: AppMode::default(),
+        };
+        let mut input = SelInput::new("Bodies", BODIES, true);
+        input.items = vec![Sel::Body { name: "Housing".into() }, Sel::Body { name: "Lid".into() }];
+        let send = |k: &SaveMesh| commands(k, std::slice::from_ref(&input)).unwrap().remove(0).1;
+        assert_eq!(send(&k)["objects"], "body");
+        assert_eq!(send(&SaveMesh { send_format: String::new(), ..k.clone() })["objects"], "body");
+        assert!(send(&SaveMesh { send_format: "stl".into(), ..k.clone() }).get("objects").is_none());
+        assert!(send(&SaveMesh { separate: false, ..k.clone() }).get("objects").is_none());
+    }
+
     #[test]
     fn send_to_slicer_asks_for_bodies_and_a_slicer_and_uses_chosen_format() {
         let k = SaveMesh {
@@ -1856,6 +1897,7 @@ mod tests {
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
+            separate: false,
             app: AppMode::default(),
         };
         let mut input = SelInput::new("Bodies", BODIES, true);
@@ -1905,6 +1947,7 @@ mod tests {
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
+            separate: false,
             app: AppMode::default(),
         }
     }
@@ -2001,6 +2044,7 @@ mod tests {
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
+            separate: false,
             app: AppMode::default(),
         };
         let (_, sent) = commands(&k, std::slice::from_ref(&input)).unwrap().remove(0);
@@ -2036,6 +2080,7 @@ mod tests {
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
+            separate: false,
             app: AppMode::default(),
         };
         let offer = |h: &mut crate::scenario::Harness| {
@@ -2220,6 +2265,7 @@ mod tests {
                 copy: false,
                 copy_folder: String::new(),
                 copy_overwrite: false,
+                separate: false,
                 app: AppMode::default(),
             },
             &h.app.dialog.as_ref().unwrap().inputs,
@@ -2291,6 +2337,7 @@ mod tests {
             copy: false,
             copy_folder: String::new(),
             copy_overwrite: false,
+            separate: false,
             app: AppMode { on: true, format: format.into(), adding: None },
         }
     }

@@ -195,6 +195,9 @@ macro_rules! unpaged_preferences {
             slicer_copy_folders: std::collections::BTreeMap<String, String> = Default::default();
             /// Send to Slicer: a file kept in a folder is replaced each time, not numbered (#18311).
             slicer_copy_overwrite: bool = false;
+            /// Send to Slicer: each body of a 3MF sent as an object of its own, not a placed component's
+            /// bodies as one (#35939); the Send window's choice, kept for the next send.
+            slicer_separate_objects: bool = false;
             /// The line about sending again replacing the slicer's file has been shown.
             slicer_resend_hint_seen: bool = false;
             /// The 3D mice read through smed (`smed V:P`) that are done taking over what was saved for them
