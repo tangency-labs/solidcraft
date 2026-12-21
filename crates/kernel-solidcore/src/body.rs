@@ -5756,6 +5756,30 @@ impl Body {
         Ok(points.into_iter().map(Vec3::from).collect())
     }
 
+    /// Points on every face, about `spacing` apart, each with the area of its face it stands for,
+    /// the spacing coarsened to keep to about `max` points at most
+    /// ([`solidcore_ops::Body::area_samples`]): points of the faces' own surfaces inside their
+    /// trims, exact, no mesh. A face the kernel cannot open, cut or evaluate gives none and is
+    /// listed as unsampled.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for a spacing that is not a length above zero or a `max` of
+    /// zero; [`KernelError::Failed`] for a mesh body, a record the kernel refuses and the
+    /// kernel's failure.
+    pub fn area_samples(&self, spacing: f64, max: usize) -> Result<solidcraft_kernel_api::AreaSamples> {
+        if !(spacing.is_finite() && spacing > 0.0) || max == 0 {
+            return Err(KernelError::Invalid(format!("area samples: a spacing of {spacing} mm and at most {max} points")));
+        }
+        let form = self.exact_form("area samples")?;
+        let (body, order) = &*form;
+        let made = guard("area samples", || body.area_samples(order, spacing, max).map_err(|e| ops_failure("area samples", e)))?;
+        Ok(solidcraft_kernel_api::AreaSamples {
+            spacing: made.spacing,
+            points: made.points.into_iter().map(|p| solidcraft_kernel_api::AreaSample { face: p.face, point: p.point, area: p.area }).collect(),
+            unsampled: made.unsampled,
+        })
+    }
+
     /// Whether [`Body::ray_box`] answers without working anything out: the exact box or the
     /// loose one is already kept, so a pick needs no warm-up for this body.
     pub(crate) fn has_ray_box(&self) -> bool {

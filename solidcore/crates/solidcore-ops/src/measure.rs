@@ -3528,6 +3528,68 @@ impl Body {
             Ok(Ok(points.into_iter().map(array).collect()))
         })?
     }
+
+    /// Points on every face, about `spacing` apart, each with the area of its face it stands
+    /// for, the spacing coarsened so that there are about `max` at most (the kernel's
+    /// [`solidcore::query::api_queries::area_samples`]): points of the faces' own surfaces
+    /// inside their trims, no mesh. Faces are record indices through `order`.
+    ///
+    /// # Errors
+    /// The kernel's error (a spacing that is not a length above zero, a `max` of zero, a body
+    /// without faces, cancellation, an unported step); the body is rolled back on error,
+    /// refusal, cancel or panic.
+    pub fn area_samples(&self, order: &Order, spacing: f64, max: usize) -> Result<AreaSamples> {
+        let index = |f: FaceId| order.faces.iter().position(|x| *x == f);
+        let made = with_body("area_samples", self, |k, b| {
+            Ok(Ok(q::area_samples(k, b, spacing, max)?))
+        })??;
+        let mut unsampled: Vec<usize> = made.unsampled.into_iter().filter_map(index).collect();
+        unsampled.sort_unstable();
+        let mut points = Vec::new();
+        let mut last: Option<(FaceId, Option<usize>)> = None;
+        for (f, p, area) in made.points {
+            // the points come face by face: each face is looked up once
+            let i = match last {
+                Some((g, i)) if g == f => i,
+                _ => index(f),
+            };
+            last = Some((f, i));
+            if let Some(face) = i {
+                points.push(AreaSample {
+                    face,
+                    point: array(p),
+                    area,
+                });
+            }
+        }
+        Ok(AreaSamples {
+            spacing: made.spacing,
+            points,
+            unsampled,
+        })
+    }
+}
+
+/// A point of a face with the area of the face it stands for ([`Body::area_samples`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AreaSample {
+    /// The record face.
+    pub face: usize,
+    /// The point, on the face's surface inside its trims.
+    pub point: [f64; 3],
+    /// The area of the face it stands for (mm²).
+    pub area: f64,
+}
+
+/// [`Body::area_samples`]' answer.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AreaSamples {
+    /// The spacing the points were placed at: the one asked for, or coarser.
+    pub spacing: f64,
+    /// The points, face by face in record order.
+    pub points: Vec<AreaSample>,
+    /// The record faces that gave no point (the kernel could not open, cut or evaluate them).
+    pub unsampled: Vec<usize>,
 }
 
 /// A body's topology in an [`Order`]'s indices ([`Body::adjacency`]).
@@ -5923,6 +5985,141 @@ pub(crate) mod tests {
         })
         .unwrap()
         .unwrap();
+    }
+
+    /// Each face's points of a 2 × 3 × 4 box, 0.45 apart: a face a × b is cut into
+    /// ⌈a / 0.45⌉ × ⌈b / 0.45⌉ pieces (the sides 2, 3 and 4 into 5, 7 and 9), so the box has
+    /// 2 (5·7 + 5·9 + 7·9) = 286 points; each lies on its face, and a face's points stand for
+    /// its whole area, as the midpoint rule gives a plane's (its area element is constant).
+    #[test]
+    fn area_samples_cover_each_face_of_a_box_with_its_area() {
+        all_fixes();
+        let b = make_box([0.0; 3], [2.0, 3.0, 4.0]).unwrap();
+        let o = kernel_order(&b);
+        let s = b.area_samples(&o, 0.45, 1_000_000).unwrap();
+        assert_eq!(s.spacing, 0.45);
+        assert!(s.unsampled.is_empty(), "{:?}", s.unsampled);
+        assert_eq!(s.points.len(), 286);
+        for f in 0..o.faces.len() {
+            let on: Vec<_> = s.points.iter().filter(|p| p.face == f).collect();
+            let area: f64 = on.iter().map(|p| p.area).sum();
+            let want = b.face_area(&o, f, 1e-12).unwrap();
+            assert!(
+                (area - want).abs() <= 1e-12 * want,
+                "face {f}: {area} against {want}"
+            );
+            // On a side of the box: one coordinate at 0 or at the box's size on its axis.
+            let sides = |p: [f64; 3]| {
+                (0..3)
+                    .filter(|&i| p[i].abs() < 1e-12 || (p[i] - [2.0, 3.0, 4.0][i]).abs() < 1e-12)
+                    .count()
+            };
+            assert!(on.iter().all(|p| sides(p.point) == 1), "face {f}: {on:?}");
+        }
+    }
+
+    /// A cylinder of radius 6 and height 4: its wall's points lie on it and stand for its
+    /// area 2π·6·4 = 48π up to the midpoint rule's error, which is of second order in the
+    /// spacing (its wall's area element varies along the arcs of its rational parametrisation): at
+    /// half the spacing the error is at most half the error at the spacing (a quarter, by the
+    /// rule's order). Each end's points lie in its disc and stand for its area 36π up to what the
+    /// midpoint rule across the strips misses, at most a strip's width (the spacing) times the
+    /// total change of the chord's length across the disc (twice the diameter, 24).
+    #[test]
+    fn area_samples_of_a_cylinder_lie_on_its_wall_and_ends() {
+        all_fixes();
+        let body = crate::make_cylinder([0.0; 3], 6.0, 4.0).unwrap();
+        let o = kernel_order(&body);
+        let pi = std::f64::consts::PI;
+        let wall_at = |h: f64| -> f64 {
+            let s = body.area_samples(&o, h, 1_000_000).unwrap();
+            s.points
+                .iter()
+                .filter(|p| body.face_plane_normal(&o, p.face).unwrap().is_none())
+                .map(|p| p.area)
+                .sum()
+        };
+        let (coarse, fine) = (
+            (wall_at(0.9) - 48.0 * pi).abs(),
+            (wall_at(0.45) - 48.0 * pi).abs(),
+        );
+        assert!(fine <= 0.5 * coarse, "{coarse} at 0.9, {fine} at 0.45");
+        let h = 0.45;
+        let s = body.area_samples(&o, h, 1_000_000).unwrap();
+        assert!(s.unsampled.is_empty(), "{:?}", s.unsampled);
+        let (mut wall, mut ends) = (0.0, [0.0; 2]);
+        for p in &s.points {
+            let [x, y, z] = p.point;
+            let r2 = x * x + y * y;
+            if body.face_plane_normal(&o, p.face).unwrap().is_none() {
+                assert!((r2 - 36.0).abs() < 1e-9 && z > 0.0 && z < 4.0, "{p:?}");
+                wall += p.area;
+            } else {
+                assert!(
+                    r2 < 36.0 && (z.abs() < 1e-12 || (z - 4.0).abs() < 1e-12),
+                    "{p:?}"
+                );
+                ends[usize::from(z > 2.0)] += p.area;
+            }
+        }
+        assert!(wall > 0.0, "{wall}");
+        for end in ends {
+            assert!((end - 36.0 * pi).abs() <= h * 24.0, "{end}");
+        }
+    }
+
+    /// A 10 × 10 plate 1 thick with a hole of radius 2 through it: no point of its top lies in the
+    /// hole, and the top's points stand for 100 − 4π up to the midpoint rule's miss across the
+    /// strips (the spacing times the hole's chord's total change, 8). Asked for at most 60 points,
+    /// the spacing grows until the faces' pieces number 60 at most; a line gives at most one
+    /// piece more than its share for each span it has, two where it crosses the hole, so there
+    /// are at most twice 60 points. They still stand for each flat side's area.
+    #[test]
+    fn area_samples_skip_a_hole_and_coarsen_to_the_most_asked_for() {
+        all_fixes();
+        let plate = make_box([-5.0, -5.0, 0.0], [10.0, 10.0, 1.0]).unwrap();
+        let hole = crate::make_cylinder([0.0, 0.0, -1.0], 2.0, 3.0).unwrap();
+        let body = crate::boolean::boolean(plate, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = kernel_order(&body);
+        let h = 0.3;
+        let s = body.area_samples(&o, h, 1_000_000).unwrap();
+        assert!(s.unsampled.is_empty(), "{:?}", s.unsampled);
+        let top: Vec<_> = s
+            .points
+            .iter()
+            .filter(|p| (p.point[2] - 1.0).abs() < 1e-12)
+            .collect();
+        assert!(
+            top.iter()
+                .all(|p| p.point[0] * p.point[0] + p.point[1] * p.point[1] > 4.0),
+            "{top:?}"
+        );
+        let area: f64 = top.iter().map(|p| p.area).sum();
+        let want = 100.0 - 4.0 * std::f64::consts::PI;
+        assert!((area - want).abs() <= h * 8.0, "{area} against {want}");
+
+        let few = body.area_samples(&o, h, 60).unwrap();
+        assert!(few.spacing > h, "{}", few.spacing);
+        assert!(few.points.len() <= 120, "{}", few.points.len());
+        let sides: Vec<usize> = (0..o.faces.len())
+            .filter(|&f| {
+                body.face_plane_normal(&o, f)
+                    .unwrap()
+                    .is_some_and(|n| n.value[2].abs() < 1e-12)
+            })
+            .collect();
+        assert_eq!(sides.len(), 4);
+        for f in sides {
+            let area: f64 = few
+                .points
+                .iter()
+                .filter(|p| p.face == f)
+                .map(|p| p.area)
+                .sum();
+            assert!((area - 10.0).abs() < 1e-12, "face {f}: {area}");
+        }
     }
 
     /// The partition of two merged boxes: its plane normal refused (no side faces out), as
