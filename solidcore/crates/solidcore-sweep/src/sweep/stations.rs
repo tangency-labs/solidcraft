@@ -1207,10 +1207,12 @@ fn spline_integral(
             // mistaken for a zero-length integration domain.
             let width = hi - lo;
             if rate.is_none() {
-                sum +=
-                    solidcore_kernel::mass::integrator::integrate(0.0, 1.0, SPLINE_ACCURACY, |s| {
-                        Ok(f(&span, lo + width * s)? * width)
-                    })?;
+                sum += solidcore_kernel::mass::integrator::integrate(
+                    0.0,
+                    1.0,
+                    SPLINE_ACCURACY,
+                    |s| Ok(f(&span, lo + width * s)? * width),
+                )?;
                 continue;
             }
             let mut value = [0.0];
