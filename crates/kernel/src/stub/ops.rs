@@ -1126,6 +1126,21 @@ pub fn planar_regions_boolean_with_history(_a: &[Region2], _b: &[Region2], _op: 
     refused("planar regions boolean with history")
 }
 
+/// Round offset of planar regions. Always refused in the stub build.
+pub fn offset_planar_regions(_regions: &[Region2], _distance: f64) -> Result<Vec<Region2>> {
+    refused("planar round offset")
+}
+
+/// Grouped planar openings. Always refused in the stub build.
+pub fn subtract_planar_openings(_base: &[Region2], _openings: &[Region2]) -> Result<(Vec<Region2>, usize)> {
+    refused("grouped planar openings")
+}
+
+/// Circular buffer of a planar path. Always refused in the stub build.
+pub fn buffer_planar_path(_segments: &[Seg2], _radius: f64) -> Result<Vec<Region2>> {
+    refused("planar path buffer")
+}
+
 /// A split tool of 3D curves (`wires`, each its segments end to end) for the faces `faces` of
 /// `body`: each swept along `along`, or with none along the mean normal of the faces at the curve
 /// (at each of its sample points the normal at the nearest point of the nearest face,
@@ -1568,11 +1583,17 @@ pub fn extend_surface_growing_target(_body: &Body, _at: &[Vec3], _opts: &ExtendO
     refused("extend surface growing its target")
 }
 
-/// Face `face` with its holes `holes` (and its outer trim, when `outer`) removed.
+/// Face `face` with its holes `holes` (and its outer trim, as `outer` says) removed.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn untrim(_body: &Body, _face: usize, _holes: solidcraft_kernel_api::op_values::UntrimHoles, _outer: bool, _in_place: bool) -> Result<Body> {
+pub fn untrim(
+    _body: &Body,
+    _face: usize,
+    _holes: solidcraft_kernel_api::op_values::UntrimHoles,
+    _outer: impl Into<solidcraft_kernel_api::op_values::UntrimOuter>,
+    _in_place: bool,
+) -> Result<Body> {
     refused("untrim")
 }
 
@@ -1757,6 +1778,15 @@ pub fn fillet_variable_spline_chain(_body: &Body, _edges: &[Vec3], _start: Vec3,
 /// Always, in the stub build.
 pub fn boundary_patch(_boundaries: &[Boundary], _crown: f64, _samples: usize) -> Result<Body> {
     refused("boundary patch")
+}
+
+/// The one-face sheet of a planar loop with its middle raised by `crown` times the loop's size
+/// along the loop plane's normal, the sheet's edges kept.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn crown_loop_sheet(_sheet: &Body, _crown: f64) -> Result<Body> {
+    refused("crown loop sheet")
 }
 
 /// A blend surface through `sections`, in order, that leaves the first and the last of them with
