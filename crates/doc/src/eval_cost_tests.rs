@@ -114,6 +114,9 @@ pub(crate) struct Counts {
     /// Bodies whose edges a blend's pick was measured against ([`super::edge_within_reach`],
     /// [`super::edge_through`]).
     pub edge_searches: usize,
+    /// Pairs of face surfaces compared to tell whether a cut left a body unchanged
+    /// ([`super::has_a_new_surface_hinted`]).
+    pub surface_compares: usize,
 }
 
 thread_local! {
@@ -171,6 +174,7 @@ thread_local! {
             literal_reads: 0,
             refingerprint_values: 0,
             edge_searches: 0,
+            surface_compares: 0,
         })
     };
 }
@@ -395,6 +399,7 @@ pub(crate) fn add(delta: Counts) {
         literal_reads,
         refingerprint_values,
         edge_searches,
+        surface_compares,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -449,6 +454,7 @@ pub(crate) fn add(delta: Counts) {
         c.literal_reads += literal_reads;
         c.refingerprint_values += refingerprint_values;
         c.edge_searches += edge_searches;
+        c.surface_compares += surface_compares;
     });
 }
 
@@ -3817,6 +3823,48 @@ fn a_cut_that_takes_nothing_is_known_without_measuring() {
     let result = model.result(cut).unwrap();
     assert!(result.error.is_none() && result.warning.is_none(), "{:?} {:?}", result.error, result.warning);
     assert!((volume(&model, "A") - (2000.0 - 16.0)).abs() < 1e-6, "{}", volume(&model, "A"));
+}
+
+/// A hole cut through a plate with many holes is told to take material by comparing each face it
+/// split or kept with the plate's face it came from, not with every face of the plate (#35894):
+/// the work of the check grows with the plate's faces, not with their square. The hole still
+/// says nothing, and takes its material.
+#[test]
+fn a_cut_compares_a_face_it_kept_with_its_own_face_first() {
+    let hole = |doc: &mut Document, k: usize| {
+        let base = Vec3::new(10.0 * k as f64 + 10.0, 5.0, 0.0);
+        let kind = FeatureKind::Cylinder {
+            base: point_expr(base),
+            axis: crate::dir_expr(Vec3::Z),
+            radius: "2".into(),
+            height: "2".into(),
+            operation: Operation::Cut,
+            references: Vec::new(),
+        };
+        doc.add_feature(kind, Some("Hole")).unwrap()
+    };
+    let n = 30;
+    let mut doc = Document::new("holes");
+    block(&mut doc, "A", Vec3::ZERO, [10.0 * n as f64 + 20.0, 10.0, 2.0]);
+    for k in 0..n {
+        hole(&mut doc, k);
+    }
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let before = model.state().body("A").unwrap().body.face_count();
+    let last = hole(&mut doc, n);
+    let work = counted(|| model.evaluate(&doc));
+    let result = model.result(last).unwrap();
+    assert!(result.error.is_none() && result.warning.is_none(), "{:?} {:?}", result.error, result.warning);
+    let after = model.state().body("A").unwrap().body.face_count();
+    assert_eq!((before, after), (6 + n, 7 + n));
+    // Each face kept or split is compared once with its own face; the new wall, which no face of
+    // the plate lies on, with every face of the plate.
+    assert!(work.surface_compares > 0, "{work:?}");
+    assert!(work.surface_compares <= before + 2 * after, "{} compares for {after} faces", work.surface_compares);
+    let plate = (10.0 * n as f64 + 20.0) * 10.0 * 2.0;
+    let holes = (n + 1) as f64 * std::f64::consts::PI * 4.0 * 2.0;
+    assert!((volume(&model, "A") - (plate - holes)).abs() < 1e-3 * plate, "{}", volume(&model, "A"));
 }
 
 /// `comps` parts, each with `bodies` boxes, `sketches` sketches and `taps` taps, placed `copies`
