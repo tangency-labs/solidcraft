@@ -70,7 +70,7 @@ pub fn section_point_nearest(
 
 /// The piece and its own parameter of `fraction` of a curve drawn as `n` pieces of equal share:
 /// piece `floor(fraction n)`, the rest of `fraction n` its parameter (the last piece takes 1).
-fn share(n: usize, fraction: f64) -> (usize, f64) {
+pub(in crate::sweep::loft_sections) fn share(n: usize, fraction: f64) -> (usize, f64) {
     let nf = n as f64;
     // (max and min, not clamp: they never panic, and a fraction that is not a number lands
     // at 0, which its callers refused before)
