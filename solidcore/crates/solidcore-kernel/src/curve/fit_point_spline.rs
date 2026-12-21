@@ -2,6 +2,33 @@
 //!
 //! A handle tip stores the derivative of order `k` divided by `3^k`. The final point reverses
 //! the handle direction for odd derivative orders so those handles point outward from the curve.
+//!
+//! # Representation error certificate design
+//!
+//! The input points, handle tips, parameters, degree, and requested continuity define the source
+//! curve in exact arithmetic. Treat each stored `f64` as an exact real input, enclose the exact
+//! interval differences and handle derivatives, and assemble an interval enclosure of the exact
+//! block-tridiagonal continuity system. A floating-point solve can supply a candidate solution,
+//! but a verified sparse linear solve must establish that the system is regular and enclose its
+//! unique solution. If that proof does not close with finite bounds, the result is uncertified;
+//! it does not invalidate or reject the source spline.
+//!
+//! From the enclosed source derivatives, evaluate the Hermite-to-Bernstein formulas with outward
+//! arithmetic, including the exact local-to-absolute frame maps. Treat each returned `f64` Bezier
+//! control as an exact point and subtract the enclosed source control. Bernstein basis functions
+//! are non-negative and sum to one on a span, so the convex hull of these coefficient differences
+//! bounds the positional deviation over the entire span. Apply the same construction to finite
+//! differences of the coefficient differences, divided by the actual parameter interval to the
+//! requested derivative order, to bound endpoint derivative errors. A separate outward-rounded
+//! comparison of adjacent stored spans bounds their joint mismatch.
+//!
+//! This route follows verified-solution methods for floating-point linear systems (Rump,
+//! *Verification methods: rigorous results using floating-point arithmetic*, *Acta Numerica* 19,
+//! 287–449, 2010, <https://doi.org/10.1017/S0962492910000061>) and the Bernstein convex-hull
+//! property used by the kernel's existing certificates (`docs/definitions-and-certificates.md`,
+//! §4.2). The kernel already has outward-rounded intervals, but it does not yet have a verified
+//! block-tridiagonal solve for this continuity system. That solver and its successful enclosure
+//! conditions need design review before the bound API is implemented.
 
 use crate::error::{geom::GeomFailure, topology::TopologyFailure};
 use crate::math::Vec2;
