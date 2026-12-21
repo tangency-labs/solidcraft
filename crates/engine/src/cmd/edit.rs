@@ -2387,12 +2387,12 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         && let Some(first) = set.get("face_distances").and_then(Value::as_array).and_then(|list| list.first()).cloned()
         && let Some(m) = set.as_object_mut()
     {
-        match m.get("distance") {
+        match m.get("distance").map(|given| *given == first) {
             None => {
                 m.insert("distance".into(), first);
             }
-            Some(given) if *given == first => {}
-            Some(_) => return Err(bad(cmd, "`distance` is the first of `face_distances`: give the same expression, or only the list")),
+            Some(true) => {}
+            Some(false) => return Err(bad(cmd, "`distance` is the first of `face_distances`: give the same expression, or only the list")),
         }
     }
     // An Align's `from`, `to` and faces are picks; they, its planes and frames and `flip` decide the stored ways again.

@@ -2220,7 +2220,7 @@ impl core::fmt::Display for OffsetFailure {
                 "the offset by {distance} leaves nothing: every face's offset is trimmed away \
                  by its neighbours'; use a smaller distance"
             ),
-            Self::SheetDistancesUnfit { faces, given } if *given == 1 || given == faces => write!(
+            Self::SheetDistancesUnfit { faces, given } if given == 1 || given == faces => write!(
                 f,
                 "invalid input: a joined sheet offset moves every face to one side, but its \
                  distances are not all non-zero and of one sign"
