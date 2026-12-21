@@ -59,10 +59,10 @@ pub fn place_tool(target: &Mat, tool: &Mat, size: f64, rules: &[PlacementJoint])
     }
     let tree = Tree {
         joints: rules.iter().map(|r| (r.joint.id, &r.joint)).collect(),
-        frames: rules.iter().map(|r| (r.joint.id, JointFrames::new(r.joint.offset_frame_a(r.a), r.b))).collect(),
-        fixed: BTreeMap::from([(TARGET, *target)]),
-        parent: BTreeMap::from([(TOOL, (TARGET, first.joint.id, first.joint.a.occurrence == TARGET))]),
-        order: vec![TOOL],
+        frames: std::sync::Arc::new(rules.iter().map(|r| (r.joint.id, JointFrames::new(r.joint.offset_frame_a(r.a), r.b))).collect()),
+        fixed: std::sync::Arc::new(BTreeMap::from([(TARGET, *target)])),
+        parent: std::sync::Arc::new(BTreeMap::from([(TOOL, (TARGET, first.joint.id, first.joint.a.occurrence == TARGET))])),
+        order: std::sync::Arc::new(vec![TOOL]),
         stored: BTreeMap::new(),
     };
     let closing: Vec<u64> = rules.iter().skip(1).map(|r| r.joint.id).collect();

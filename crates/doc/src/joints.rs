@@ -19,6 +19,7 @@ use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::cell::LazyCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::sync::Arc;
 
 use cad_values::{Plane, Vec3};
 use serde::{Deserialize, Serialize};
@@ -2807,13 +2808,15 @@ fn through(j: &Joint, (fa, fb): &(Mat, Mat), q: &[f64], from_a: bool, t: &Mat) -
 /// The spanning tree the solver places occurrences along, out from the fixed ones.
 struct Tree<'a> {
     joints: BTreeMap<u64, &'a Joint>,
-    /// Joint frames in component coordinates (A's, B's).
-    frames: BTreeMap<u64, JointFrames>,
-    fixed: BTreeMap<u64, Mat>,
+    /// Joint frames in component coordinates (A's, B's). Shared, as are the three after it, with a
+    /// layout kept to serve again ([`SharedLayout`]): a tree served is not copied, and one that
+    /// changes after it is laid out (a component-pattern copy placed again) changes its own copy.
+    frames: Arc<BTreeMap<u64, JointFrames>>,
+    fixed: Arc<BTreeMap<u64, Mat>>,
     /// Placed occurrence → (the occurrence it is placed from, the joint, from the joint's A side).
-    parent: BTreeMap<u64, (u64, u64, bool)>,
+    parent: Arc<BTreeMap<u64, (u64, u64, bool)>>,
     /// Placed occurrences in placement order.
-    order: Vec<u64>,
+    order: Arc<Vec<u64>>,
     /// Values in place of the ones these joints store: a tree laid out once and solved for other
     /// stored values of the joints a drive moves ([`Prepared`]). Empty for a tree laid out on the
     /// design it solves.
@@ -2835,8 +2838,8 @@ impl Tree<'_> {
 
     /// Where every placed occurrence is for these values.
     fn place(&self, vals: &Values) -> BTreeMap<u64, Mat> {
-        let mut placed = self.fixed.clone();
-        for occ in &self.order {
+        let mut placed = BTreeMap::clone(&self.fixed);
+        for occ in self.order.iter() {
             let Some(&(from, joint, from_a)) = self.parent.get(occ) else { continue };
             if let Some(m) = placed.get(&from).and_then(|t| self.step(joint, from_a, t, vals)) {
                 placed.insert(*occ, m);
@@ -3573,7 +3576,7 @@ fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &m
     // The occurrences a loop may hold or move: placed by such a joint, or below one that is
     // (worked out down the tree, parents first). The others keep the tree's count.
     let mut candidates: BTreeSet<u64> = BTreeSet::new();
-    for occ in &tree.order {
+    for occ in tree.order.iter() {
         if let Some(&(from, joint, _)) = tree.parent.get(occ)
             && (relevant.contains(&joint) || candidates.contains(&from))
         {
@@ -3673,7 +3676,7 @@ fn loop_dof(tree: &Tree, closing: &[u64], asm: &Assembly, vals: &Values, dof: &m
         }
     }
     // An occurrence can never have more DOF than its tree parent plus its parent joint's own DOFs.
-    for occ in &tree.order {
+    for occ in tree.order.iter() {
         if let Some(&(from, joint, _)) = tree.parent.get(occ)
             && let (Some(&parent_dof), Some(j)) = (dof.get(&from), tree.joints.get(&joint))
         {
@@ -4713,7 +4716,7 @@ fn solve_built(
                             changed = true;
                         }
                         placed.insert(copy, world);
-                        tree.fixed.insert(copy, world);
+                        Arc::make_mut(&mut tree.fixed).insert(copy, world);
                     }
                     placed = tree.place(vals);
                     if !changed {
@@ -4783,7 +4786,7 @@ fn solve_built(
                     if delta.is_empty() {
                         break;
                     }
-                    for &occ in &tree.order {
+                    for &occ in tree.order.iter() {
                         if recomputed.contains(&occ) {
                             continue;
                         }
@@ -5028,10 +5031,10 @@ impl<'s> SharedLayout<'s> {
         if shared && let Some(kept) = self.kept.as_deref().filter(|kept| kept.serves(doc, held_contents)) {
             let tree = Tree {
                 joints: asm.joints.iter().chain(held_contents).map(|j| (j.id, j)).collect(),
-                frames: kept.frames.clone(),
-                fixed: kept.fixed.clone(),
-                parent: kept.parent.clone(),
-                order: kept.order.clone(),
+                frames: Arc::clone(&kept.frames),
+                fixed: Arc::clone(&kept.fixed),
+                parent: Arc::clone(&kept.parent),
+                order: Arc::clone(&kept.order),
                 stored: Values::new(),
             };
             // Placed as laying out placed them: from the fixed ones, along the tree in its order.
@@ -5083,10 +5086,11 @@ struct KeptLayout {
     occurrences: Vec<(u64, u64, u64, bool)>,
     /// Every occurrence's placement, where laying out read more than the fixed ones'.
     placements: Option<Vec<Mat>>,
-    frames: BTreeMap<u64, JointFrames>,
-    fixed: BTreeMap<u64, Mat>,
-    parent: BTreeMap<u64, (u64, u64, bool)>,
-    order: Vec<u64>,
+    /// The tree's, shared with every tree served from it.
+    frames: Arc<BTreeMap<u64, JointFrames>>,
+    fixed: Arc<BTreeMap<u64, Mat>>,
+    parent: Arc<BTreeMap<u64, (u64, u64, bool)>>,
+    order: Arc<Vec<u64>>,
     closing: Vec<u64>,
     dof: BTreeMap<u64, usize>,
     afloat: BTreeSet<u64>,
@@ -5109,10 +5113,10 @@ impl KeptLayout {
             params: doc.params.clone(),
             occurrences: doc.occurrences.iter().map(|o| (o.id, o.component, o.parent, o.grounded)).collect(),
             placements: reads.then(|| doc.occurrences.iter().map(|o| o.transform).collect()),
-            frames: built.tree.frames.clone(),
-            fixed: built.tree.fixed.clone(),
-            parent: built.tree.parent.clone(),
-            order: built.tree.order.clone(),
+            frames: Arc::clone(&built.tree.frames),
+            fixed: Arc::clone(&built.tree.fixed),
+            parent: Arc::clone(&built.tree.parent),
+            order: Arc::clone(&built.tree.order),
             closing: built.closing.clone(),
             dof: built.dof.clone(),
             afloat: built.afloat.clone(),
@@ -5464,10 +5468,10 @@ fn build<'a>(
         // Every joint's values are known, suppressed ones too (their motion links still set values).
         Tree {
             joints: asm.joints.iter().chain(held_contents).map(|j| (j.id, j)).collect(),
-            frames,
-            fixed: placed.clone(),
-            parent: BTreeMap::new(),
-            order: Vec::new(),
+            frames: Arc::new(frames),
+            fixed: Arc::new(placed.clone()),
+            parent: Arc::default(),
+            order: Arc::default(),
             stored: Values::new(),
         };
     let mut used: BTreeSet<u64> = BTreeSet::new();
@@ -5550,8 +5554,8 @@ fn build<'a>(
             used.insert(j_id);
             placed.insert(other, m);
             depths.insert(other, depth);
-            tree.parent.insert(other, (occ, j_id, from_a));
-            tree.order.push(other);
+            Arc::make_mut(&mut tree.parent).insert(other, (occ, j_id, from_a));
+            Arc::make_mut(&mut tree.order).push(other);
             // Afloat flows along the joint that places a part: what a hold afloat places is
             // afloat with it, and so is everything the joints place from that (#26373).
             if afloat.contains(&occ) {
@@ -5609,7 +5613,7 @@ fn build<'a>(
                 let Some(seed_depth) = depths.get(&seed).copied() else { continue };
                 let world = occ_index.solved_world(&placed, copy);
                 placed.insert(copy, world);
-                tree.fixed.insert(copy, world);
+                Arc::make_mut(&mut tree.fixed).insert(copy, world);
                 depths.insert(copy, seed_depth);
                 if let Some(&seed_dof) = dof.get(&seed) {
                     dof.insert(copy, seed_dof);
@@ -5651,8 +5655,8 @@ fn build<'a>(
                 used.insert(j_id);
                 placed.insert(other, m);
                 depths.insert(other, depth);
-                tree.parent.insert(other, (occ, j_id, from_a));
-                tree.order.push(other);
+                Arc::make_mut(&mut tree.parent).insert(other, (occ, j_id, from_a));
+                Arc::make_mut(&mut tree.order).push(other);
                 if afloat.contains(&occ) {
                     afloat.insert(other);
                 }
@@ -6464,10 +6468,10 @@ mod tests {
     pub(super) fn placement_tree(asm: &Assembly) -> Tree<'_> {
         Tree {
             joints: asm.joints.iter().map(|j| (j.id, j)).collect(),
-            frames: asm.joints.iter().map(|j| (j.id, JointFrames::new(mat_mul(&shift(3.0, 4.0, 5.0), &rot_y(0.3)), rot_x(-0.2)))).collect(),
-            fixed: BTreeMap::from([(0, IDENTITY)]),
-            parent: BTreeMap::from([(1, (0, 1, true)), (2, (1, 2, false)), (3, (2, 3, true)), (4, (1, 4, true)), (99, (0, 5, true))]),
-            order: vec![1, 2, 3, 4, 99],
+            frames: Arc::new(asm.joints.iter().map(|j| (j.id, JointFrames::new(mat_mul(&shift(3.0, 4.0, 5.0), &rot_y(0.3)), rot_x(-0.2)))).collect()),
+            fixed: Arc::new(BTreeMap::from([(0, IDENTITY)])),
+            parent: Arc::new(BTreeMap::from([(1, (0, 1, true)), (2, (1, 2, false)), (3, (2, 3, true)), (4, (1, 4, true)), (99, (0, 5, true))])),
+            order: Arc::new(vec![1, 2, 3, 4, 99]),
             stored: Values::new(),
         }
     }
@@ -7474,10 +7478,10 @@ mod tests {
         let (asm, parent, order, _) = built;
         Tree {
             joints: asm.joints.iter().map(|j| (j.id, j)).collect(),
-            frames: BTreeMap::new(),
-            fixed: BTreeMap::from([(0, IDENTITY)]),
-            parent: parent.clone(),
-            order: order.clone(),
+            frames: Arc::default(),
+            fixed: Arc::new(BTreeMap::from([(0, IDENTITY)])),
+            parent: Arc::new(parent.clone()),
+            order: Arc::new(order.clone()),
             stored: Values::new(),
         }
     }

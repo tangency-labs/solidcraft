@@ -157,10 +157,10 @@ fn solve_pair<'a, B: IntoIterator<Item = &'a crate::ModelBody>>(
     let (first, rest) = joints.split_first()?;
     let tree = Tree {
         joints: joints.iter().map(|j| (j.id, *j)).collect(),
-        frames,
-        fixed: BTreeMap::from([(a, IDENTITY)]),
-        parent: BTreeMap::from([(b, (a, first.id, first.a.occurrence == a))]),
-        order: vec![b],
+        frames: std::sync::Arc::new(frames),
+        fixed: std::sync::Arc::new(BTreeMap::from([(a, IDENTITY)])),
+        parent: std::sync::Arc::new(BTreeMap::from([(b, (a, first.id, first.a.occurrence == a))])),
+        order: std::sync::Arc::new(vec![b]),
         stored: Values::new(),
     };
     let closing: Vec<u64> = rest.iter().map(|j| j.id).collect();
