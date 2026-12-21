@@ -2366,7 +2366,8 @@ fn a_bolt_goes_through_the_timber() {
 /// A 60 × 100 oak bar lies either way up (Task 2 review, Important 1): turned or not, it's plated
 /// on its 60 face (100 deep) or its 100 face (60 deep). An M12 bolt at 13 through both plates
 /// passes the whole depth under each, so the members lose n × π × 6.5² × the depth; under the
-/// Timber set a 6 mm screw's side distance on one line is half the face's width.
+/// Timber set (Warn only) a 6 mm screw's side distance on one line is half the face's width: 3 d
+/// on a brace, 7 d across the chord's grain, which only the 100 face meets.
 #[test]
 fn timber_bars_either_way_up() {
     let mut depths = Vec::new();
@@ -2387,11 +2388,26 @@ fn timber_bars_either_way_up() {
         let want = n * PI * 6.5 * 6.5 * depth;
         let lost = member_loss(&base, &model);
         assert!((lost - want).abs() <= 1e-6 * want, "{angle}: {lost} vs {want}");
-        let (doc, model, id) = joint(timber_set("6 mm", "steel", [25.0, 21.0, 60.0, 72.0], serde_json::json!({})));
+        let mut warn = timber_set("6 mm", "steel", [25.0, 21.0, 60.0, 72.0], serde_json::json!({}));
+        warn["rules"]["mode"] = "warn".into();
+        let (doc, model, id) = joint(warn);
         assert_eq!(error_of(&model, id), "", "{angle}");
-        let text = format!("member chord (nail rules, d ≤ 6): side distance {} mm ≥ 3 d = 18 mm", crate::frame::short(face / 2.0));
+        let half = crate::frame::short(face / 2.0);
         let checks = plate_checks(&doc, &model, id);
-        assert!(checks.iter().any(|c| c.level == crate::joint_plate::Level::Ok && c.text == text), "{angle}: {checks:?}");
+        let brace = format!("member b1 (nail rules, d ≤ 6): side distance {half} mm ≥ 3 d = 18 mm");
+        assert!(checks.iter().any(|c| c.level == crate::joint_plate::Level::Ok && c.text == brace), "{angle}: {checks:?}");
+        let (level, chord) = if face / 2.0 >= 42.0 {
+            (crate::joint_plate::Level::Ok, format!("member chord (nail rules, d ≤ 6): side distance across the grain {half} mm ≥ 7 d = 42 mm"))
+        } else {
+            let fix = "no holes fit on it: use a wider member or a smaller fastener";
+            (
+                crate::joint_plate::Level::Warn,
+                format!(
+                    "member chord (nail rules, d ≤ 6): side distance across the grain {half} mm is under 7 d = 42 mm (EN 1995-1-1 Table 8.2); {fix}"
+                ),
+            )
+        };
+        assert!(checks.iter().any(|c| c.level == level && c.text == chord), "{angle}: {checks:?}");
     }
     depths.sort_by(f64::total_cmp);
     assert_eq!(depths, [60.0, 100.0]);
@@ -2598,6 +2614,29 @@ fn loaded_end_tick_per_member() {
     }
 }
 
+/// The chord runs through the joint, so its fasteners carry the braces' force across its grain:
+/// its a₂ and a₄ take α = 90° (Paul, 2026-12-21), the braces' stay along the grain. Nail rules
+/// under a steel plate: gauge 0.7 × 4 d, side 7 d from d 5 and 5 d under it; bolt rules: side 4 d.
+#[test]
+fn a_member_running_through_takes_the_across_grain_spacings() {
+    use crate::joint_plate::Level::{Error, Ok};
+    let six = timber_checks(timber_set("6 mm", "steel", [25.0, 21.0, 16.8, 72.0], serde_json::json!({"lines": "two"})), &[]);
+    assert!(has(&six, Ok, "member chord (nail rules, d ≤ 6): gauge across the grain 16.8 mm ≥ 0.7 × 4 d = 16.8 mm"), "{six:?}");
+    assert!(has(&six, Ok, "member b1 (nail rules, d ≤ 6): gauge 16.8 mm ≥ 0.7 × 3 d = 12.6 mm"), "{six:?}");
+    let under = timber_checks(timber_set("6 mm", "steel", [25.0, 21.0, 16.7, 72.0], serde_json::json!({"lines": "two"})), &[]);
+    let text = "member chord (nail rules, d ≤ 6): gauge across the grain 16.7 mm is under 0.7 × 4 d = 16.8 mm (EN 1995-1-1 Table 8.2); make it at least 16.8 mm";
+    assert!(has(&under, Error, text), "{under:?}");
+    let one = timber_checks(timber_set("6 mm", "steel", [25.0, 21.0, 60.0, 72.0], serde_json::json!({})), &[]);
+    assert!(has(&one, Ok, "member chord (nail rules, d ≤ 6): side distance across the grain 50 mm ≥ 7 d = 42 mm"), "{one:?}");
+    assert!(has(&one, Ok, "member b1 (nail rules, d ≤ 6): side distance 50 mm ≥ 3 d = 18 mm"), "{one:?}");
+    let four = timber_checks(timber_set("4 mm", "steel", [25.0, 21.0, 60.0, 72.0], serde_json::json!({})), &[]);
+    assert!(has(&four, Ok, "member chord (nail rules, d ≤ 6): side distance across the grain 50 mm ≥ 5 d = 20 mm"), "{four:?}");
+    let m16 = timber_checks(timber_set("M16", "steel", [48.0, 80.0, 64.0, 112.0], serde_json::json!({"reach": "400"})), &[]);
+    let text = "member chord (bolt rules): side distance across the grain 50 mm is under 4 d = 64 mm (EN 1995-1-1 Table 8.4); no holes fit on it: use a wider member or a smaller fastener";
+    assert!(has(&m16, Error, text), "{m16:?}");
+    assert!(has(&m16, Ok, "member b1 (bolt rules): side distance 50 mm ≥ 3 d = 48 mm"), "{m16:?}");
+}
+
 /// A bolt's hole through timber, d + 1 (10.4.3, ?), is an Info whatever it is: never passed or
 /// failed. Reach 400 leaves the braces room for a hole past the 112 mm end clearance.
 #[test]
@@ -2671,7 +2710,7 @@ fn timber_presets_pass_their_own_checks() {
     assert!(staggered.iter().any(|c| c.level == Level::Info && c.text.starts_with("staggered lines: EN 1995-1-1")), "{staggered:?}");
     assert!(!staggered.iter().any(|c| c.text.contains("gauge 30 mm")), "no a₂ check for staggered lines: {staggered:?}");
     let wide = timber_checks(timber_set("M16", "steel", [48.0, 80.0, 64.0, 112.0], serde_json::json!({"lines": "two"})), &[]);
-    let text = "member chord (bolt rules): side distance 18 mm is under 3 d = 48 mm (EN 1995-1-1 Table 8.4); no holes fit on it: make the gauge at most 4 mm, or use one line";
+    let text = "member chord (bolt rules): side distance across the grain 18 mm is under 4 d = 64 mm (EN 1995-1-1 Table 8.4); no holes fit on it: make the gauge at most 0 mm, or use one line";
     assert!(has(&wide, Level::Error, text), "{wide:?}");
 }
 

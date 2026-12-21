@@ -1604,12 +1604,16 @@ fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, w
                     let (of, of_end) = (format!("member {name} ({family})"), format!("member {name} ({family}, {end})"));
                     let min = least(m.pitch);
                     check(&format!("{of}: pitch"), h.pitch, true, min, spaced(&m.rules.a1, min), &m.rules.a1, pf, None);
+                    // A member running through the joint carries the others' force across its grain:
+                    // a₂ and a₄ there take α = 90° (Paul, 2026-12-21).
+                    let through = joint.through.get(i).copied().unwrap_or(false);
+                    let across = if through { " across the grain" } else { "" };
                     if let recipe::Lines::Two { gauge, staggered: false } = h.lines {
-                        let min = least(m.gauge);
-                        check(&format!("{of}: gauge"), gauge, true, min, spaced(&m.rules.a2, min), &m.rules.a2, pf, None);
+                        let (l, min) = if through { (&m.rules.a2_through, least(m.gauge_through)) } else { (&m.rules.a2, least(m.gauge)) };
+                        check(&format!("{of}: gauge{across}"), gauge, true, min, spaced(l, min), l, pf, None);
                     }
                     // a₃ holds at a member's end: one running through the joint has none here.
-                    if !joint.through.get(i).copied().unwrap_or(false) {
+                    if !through {
                         let (l, min) = (if loaded { &m.rules.end_loaded } else { &m.rules.end_unloaded }, least(m.end(loaded)));
                         let bound = if loaded && m.family == Family::Bolt {
                             format!("max({} d, {} mm){} = {} mm", fx(l.value), mm(t.bolt_end_floor.value), times(ef), mm(min))
@@ -1621,23 +1625,14 @@ fn rule_checks(kind: &FeatureKind, laid: &[Laid], settings: &recipe::Settings, w
                     // The band keeps the holes a₄ in from the sides: lines nearer the sides get no
                     // holes on this member.
                     if let Some(&width) = joint.widths.get(i) {
-                        let min = least(m.side);
+                        let (l, min) = if through { (m.side_through_rule, least(m.side_through)) } else { (&m.rules.side, least(m.side)) };
                         let fix = match h.lines {
                             recipe::Lines::One => "no holes fit on it: use a wider member or a smaller fastener".to_string(),
                             recipe::Lines::Two { .. } => {
                                 format!("no holes fit on it: make the gauge at most {} mm, or use one line", mm((width - 2.0 * min).max(0.0)))
                             }
                         };
-                        check(
-                            &format!("{of}: side distance"),
-                            width / 2.0 - offset,
-                            true,
-                            min,
-                            edged(&m.rules.side, min),
-                            &m.rules.side,
-                            ef,
-                            Some(&fix),
-                        );
+                        check(&format!("{of}: side distance{across}"), width / 2.0 - offset, true, min, edged(l, min), l, ef, Some(&fix));
                     }
                     if let Some([at_loaded, at_unloaded]) = m.plywood_edge {
                         let (l, min) =

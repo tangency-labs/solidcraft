@@ -769,6 +769,7 @@ edition before a set ships as anything other than "draft".
 | Small and large screws | d_ef ≤ 6: nail rules (8.3.1); larger: bolt rules (8.5.1); spacings use outer thread d · 8.7.1 + A2 ✓ |
 | Nail rules, pre-drilled, along the grain | a₁ 5 d, a₂ 3 d, loaded end 12 d, unloaded end 7 d, edge 3 d · T8.2 ✓ |
 | Bolt rules | a₁ 5 d, a₂ 4 d, loaded end max(7 d, 80), unloaded end 4 d (force along the grain, 150° ≤ α < 210°), edge 3 d · T8.4 ✓ (unloaded end: Swedish Wood, *Design of timber structures* vol. 2, Table 10.4) |
+| A member running through the joint | its fasteners carry the other members' force across its grain, so a₂ and a₄,t take α = 90°: nail rules a₂ (3 + sin α) d = 4 d, a₄,t (3 + 2 sin α) d = 5 d under d 5, (3 + 4 sin α) d = 7 d from 5; bolt rules a₄,t max((2 + 2 sin α) d, 3 d) = 4 d · T8.2, T8.4 ✓ (Paul, 2026-12-21) |
 | Steel plate on timber | nail spacings × 0.7, end and edge unchanged · 8.3.1.4 ✓ |
 | Plywood plate on timber | spacings × 0.85; plywood edges 3 d unloaded, (3 + 4 sin α) d loaded, taken as 7 d (sin α = 1) since α isn't known · 8.3.1.3 ✓ |
 | Pilot hole | above 6 mm and all hardwoods; threaded part about 70 % of shank · 10.4.5 ✓ |

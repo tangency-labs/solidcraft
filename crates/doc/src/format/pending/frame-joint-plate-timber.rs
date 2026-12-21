@@ -5,7 +5,8 @@
 //! step.
 //!
 //! The Timber rule set (`rules.set: "timber"`) saves its snapshot's own `timber` block (the screws,
-//! nail and bolt rules, plate factors, plywood edges and pilot, each with its clause, edition and
-//! mark) and none of the steel limits, and the plate's material (`rules.plate: "plywood"`, left out
+//! nail and bolt rules, each with `a2_through` and `side_through` for a member running through the
+//! joint, plate factors, plywood edges and pilot, each with its clause, edition and mark) and none
+//! of the steel limits, and the plate's material (`rules.plate: "plywood"`, left out
 //! for steel). A steel set's snapshot saves as before.
 //! The last release warns about the newer format number, opens what it can read and keeps the rest.

@@ -389,6 +389,12 @@ pub struct TimberSpacing {
     pub end_unloaded: Limit,
     /// a₄: to the timber's side.
     pub side: Limit,
+    /// a₂ across the grain (α = 90°), which a member running through the joint takes: its
+    /// fasteners carry the other members' force across its grain.
+    pub a2_through: Limit,
+    /// a₄,t across the grain for d under 5 mm, then from 5 mm (Table 8.2: (3 + 2 sin α) d and
+    /// (3 + 4 sin α) d; Table 8.4: max((2 + 2 sin α) d, 3 d)), on a member running through.
+    pub side_through: [Limit; 2],
 }
 
 /// The Timber set's limits (Appendix A, Timber), as a plate stores them.
@@ -462,6 +468,11 @@ pub struct TimberMins<'a> {
     pub end_unloaded: f64,
     /// a₄, × the company set's edge factor: the band the holes keep to.
     pub side: f64,
+    /// a₂ and a₄ on a member running through the joint (across its grain), factored as a₂ and a₄,
+    /// and the a₄ limit for this fastener's d.
+    pub gauge_through: f64,
+    pub side_through: f64,
+    pub side_through_rule: &'a Limit,
     /// A plywood plate's least edge distance at a loaded and at an unloaded member, × the company
     /// set's edge factor, under the nail rules (8.3.1.3 is a nailed panel's clause); none for a
     /// steel plate (ruling 6) or under the bolt rules.
@@ -793,12 +804,14 @@ pub fn snapshot(set: Set) -> Option<Snapshot> {
                 edge: None,
             });
             let t = |v: f64, clause: &str| checked(v, clause, EN_1995);
-            let family = |clause: &str, [a1, a2, end_loaded, end_unloaded, side]: [f64; 5]| TimberSpacing {
+            let family = |clause: &str, [a1, a2, end_loaded, end_unloaded, side, a2_through, small, large]: [f64; 8]| TimberSpacing {
                 a1: t(a1, clause),
                 a2: t(a2, clause),
                 end_loaded: t(end_loaded, clause),
                 end_unloaded: t(end_unloaded, clause),
                 side: t(side, clause),
+                a2_through: t(a2_through, clause),
+                side_through: [t(small, clause), t(large, clause)],
             };
             Some(Snapshot {
                 set,
@@ -827,8 +840,9 @@ pub fn snapshot(set: Set) -> Option<Snapshot> {
                 timber: Some(Timber {
                     screws,
                     nail_max_d: t(6.0, "EN 1995-1-1 8.7.1 + A2"),
-                    nail: family("EN 1995-1-1 Table 8.2", [5.0, 3.0, 12.0, 7.0, 3.0]),
-                    bolt: family("EN 1995-1-1 Table 8.4", [5.0, 4.0, 7.0, 4.0, 3.0]),
+                    // A member running through the joint at α = 90° (Paul, 2026-12-21).
+                    nail: family("EN 1995-1-1 Table 8.2", [5.0, 3.0, 12.0, 7.0, 3.0, 4.0, 5.0, 7.0]),
+                    bolt: family("EN 1995-1-1 Table 8.4", [5.0, 4.0, 7.0, 4.0, 3.0, 4.0, 4.0, 4.0]),
                     bolt_end_floor: t(80.0, "EN 1995-1-1 Table 8.4"),
                     steel_plate: t(0.7, "EN 1995-1-1 8.3.1.4"),
                     plywood_plate: t(0.85, "EN 1995-1-1 8.3.1.3"),
@@ -1056,6 +1070,8 @@ impl Snapshot {
         let (d, ef) = (bolt.d, self.edge_factor());
         let pf = self.pitch_factor() * plate_factor.map_or(1.0, |l| l.value);
         let floor = if family == Family::Bolt { t.bolt_end_floor.value } else { 0.0 };
+        let [small, large] = &rules.side_through;
+        let side_through = if d < 5.0 { small } else { large };
         Some(TimberMins {
             family,
             rules,
@@ -1065,6 +1081,9 @@ impl Snapshot {
             end_loaded: (rules.end_loaded.value * d).max(floor) * ef,
             end_unloaded: rules.end_unloaded.value * d * ef,
             side: rules.side.value * d * ef,
+            gauge_through: rules.a2_through.value * d * pf,
+            side_through: side_through.value * d * ef,
+            side_through_rule: side_through,
             plywood_edge: (plate == PlateMaterial::Plywood && family == Family::Nail)
                 .then_some([t.plywood_edge_loaded.value * d * ef, t.plywood_edge_unloaded.value * d * ef]),
         })
@@ -1282,7 +1301,8 @@ pub fn preset(s: &Snapshot, bolt: &BoltRow, preset: Preset, staggered: bool, cut
 pub fn timber_preset(s: &Snapshot, bolt: &BoltRow, preset: Preset, plate: PlateMaterial) -> Option<Spacing> {
     let m = s.timber_mins(bolt, plate)?;
     let edge = |f: fn(f64) -> f64| m.plywood_edge.map_or_else(|| round_up(m.side, 0.1), |[loaded, _]| f(loaded));
-    let at = |f: fn(f64) -> f64| Spacing { edge: edge(f), pitch: f(m.pitch), gauge: f(m.gauge), end: f(m.end_loaded) };
+    // The gauge holds on a member running through the joint too, across its grain.
+    let at = |f: fn(f64) -> f64| Spacing { edge: edge(f), pitch: f(m.pitch), gauge: f(m.gauge.max(m.gauge_through)), end: f(m.end_loaded) };
     match preset {
         Preset::Minimum => Some(at(|v| round_up(v, 0.1))),
         Preset::Typical => Some(at(typical)),
@@ -1580,8 +1600,19 @@ mod tests {
             pilot,
         }) = timber
         {
-            for (family, TimberSpacing { a1, a2, end_loaded, end_unloaded, side }) in [("nail", nail), ("bolt", bolt)] {
-                for (n, l) in [("a1", a1), ("a2", a2), ("end_loaded", end_loaded), ("end_unloaded", end_unloaded), ("side", side)] {
+            for (family, TimberSpacing { a1, a2, end_loaded, end_unloaded, side, a2_through, side_through: [small, large] }) in
+                [("nail", nail), ("bolt", bolt)]
+            {
+                for (n, l) in [
+                    ("a1", a1),
+                    ("a2", a2),
+                    ("end_loaded", end_loaded),
+                    ("end_unloaded", end_unloaded),
+                    ("side", side),
+                    ("a2_through", a2_through),
+                    ("side_through_small", small),
+                    ("side_through", large),
+                ] {
                     out.push((format!("{family} {n}"), l));
                 }
             }
@@ -1887,13 +1918,14 @@ mod tests {
         let l = |l: Limit| (l.value, l.clause, l.edition, l.confidence);
         let want = |v: f64, clause: &str| (v, clause.to_string(), ed.to_string(), Confidence::Checked);
         let family = |f: TimberSpacing| {
-            let TimberSpacing { a1, a2, end_loaded, end_unloaded, side } = f;
-            [a1, a2, end_loaded, end_unloaded, side].map(l)
+            let TimberSpacing { a1, a2, end_loaded, end_unloaded, side, a2_through, side_through: [small, large] } = f;
+            [a1, a2, end_loaded, end_unloaded, side, a2_through, small, large].map(l)
         };
         let t82 = "EN 1995-1-1 Table 8.2";
         let t84 = "EN 1995-1-1 Table 8.4";
-        assert_eq!(family(nail), [5.0, 3.0, 12.0, 7.0, 3.0].map(|v| want(v, t82)));
-        assert_eq!(family(bolt), [5.0, 4.0, 7.0, 4.0, 3.0].map(|v| want(v, t84)));
+        // Then a₂ and a₄,t (d < 5, d ≥ 5) across the grain, on a member running through.
+        assert_eq!(family(nail), [5.0, 3.0, 12.0, 7.0, 3.0, 4.0, 5.0, 7.0].map(|v| want(v, t82)));
+        assert_eq!(family(bolt), [5.0, 4.0, 7.0, 4.0, 3.0, 4.0, 4.0, 4.0].map(|v| want(v, t84)));
         assert_eq!(
             [nail_max_d, bolt_end_floor, steel_plate, plywood_plate, plywood_edge_loaded, plywood_edge_unloaded, pilot].map(l),
             [
