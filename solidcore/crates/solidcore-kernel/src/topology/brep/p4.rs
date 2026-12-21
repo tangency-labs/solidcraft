@@ -99,6 +99,7 @@
 //! - **Bounds.** No recursion; every loop is bounded by a record list. The edge-use
 //!   walks are those of the ported `CollectEdgeuses` (bounded there).
 
+use crate::curve::curve::CurveKind;
 use crate::error::topology::TopologyFailure;
 use crate::error::{
     ignore_status, ignored, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER,
@@ -109,7 +110,9 @@ use crate::geom::context::{Context, MarkLock, ALL_MARKS};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::object::{NotifyOperation, ObjectRef};
-use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol_3d, SmallTopoType};
+use crate::geom::tol::{
+    is_degenerate_curve, xsect_tol_3d_from_zones, zone_tol_3d, zone_tol_3d_of_curve, SmallTopoType,
+};
 use crate::heal::stitch::p1::{DefaultStitchCallback, Stitch, StitchCallback};
 use crate::heal::stitch::p2::{ClosedGap, MinGapRequest};
 use crate::kernel::Kernel;
@@ -119,6 +122,7 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::knots::Side;
 use crate::query::face::p2 as query_face2;
+use crate::surface::cone::Cone;
 use crate::surface::surface::assert_valid::{
     fails_internal_pole_test, fails_net_fold_test, opposite_boundaries_coincide, surface_approx_tol,
 };
@@ -2428,10 +2432,9 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
                 }
             }
         }
-        if keep_plane_strip_boundaries_apart(k, surface, &surf_domain, &mut min, &mut max)? {
-            // (not upstream, #32125) a plane given back its bounds both ways is not trimmed
-            // below, so nothing else tells the face its domain is no longer its trims'
-            // rectangle: the notice `remove_uv_trim_curves` sends first
+        if keep_shrink_bounds(k, surface, &surf_domain, &mut min, &mut max)? {
+            // The domain now extends past the trims, even if the surface trim below
+            // has nothing to do. Invalidate the cached rectangular-trim flag.
             loopuse::face_notify_edit(b, f, NotifyOperation::PreEdit)?;
         }
         let new_domain = Extent2d::from_points(min, max);
@@ -2469,6 +2472,32 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
     Ok(())
 }
 
+/// Keep support bounds when trimming them to the face would invalidate the support.
+/// Returns whether any bounds were kept, so the caller can invalidate rectangular trim.
+///
+/// # Errors
+/// A cancellation while inspecting the proposed trim.
+pub(crate) fn keep_shrink_bounds(
+    k: &Kernel,
+    surface: &Surface,
+    surf_domain: &Extent2d,
+    min: &mut Point2,
+    max: &mut Point2,
+) -> Result<bool> {
+    let asked = (*min, *max);
+    let result = match surface.kind() {
+        SurfaceKind::Plane(_) => plane_strip_bounds_kept(k, surface, surf_domain, min, max),
+        SurfaceKind::Cone(cone) => cone_strip_bounds_kept(k, cone, surf_domain, min, max),
+        _ => return Ok(false),
+    };
+    if let Err(e) = result {
+        if std::iter::successors(Some(&e), |e| e.cause()).any(SolidError::is_cancelled) {
+            return Err(e);
+        }
+    }
+    Ok((*min, *max) != asked)
+}
+
 /// (not upstream, solidcraft#32125) A plane that [`shrink_geometry`] would trim to a face
 /// narrower than the intersection tolerance in one direction keeps its own bounds in that
 /// direction. Trimmed to such a face, its opposite natural boundaries are two parallel
@@ -2481,36 +2510,11 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
 /// is tested as the check tests it, when it is narrow enough to fail it
 /// ([`is_narrow_plane_strip`]); a direction it fails in where the untrimmed plane passes is
 /// given back the plane's bounds from `surf_domain`. The face only gains surface; its trims
-/// stay as they are. Other kinds of surface are left as upstream trims them.
+/// stay as they are.
 ///
 /// The B-rep's shrink and the single face's ([`face1::shrink_geometry`]) both ask it. The rule
 /// only gives a plane more surface, so where it cannot decide (an error of the copy, the
 /// trim or the test) the plane is trimmed as upstream trims it.
-///
-/// Returns whether it gave a bound back. The face's domain is then no longer the rectangle
-/// of its trims, so the caller resets the face's rectangular-trim flag, which the shrink
-/// otherwise resets only when it trims the surface.
-///
-/// # Errors
-///
-/// A cancel ([`SolidError::is_cancelled`]) anywhere in the test's error.
-pub(crate) fn keep_plane_strip_boundaries_apart(
-    k: &Kernel,
-    surface: &Surface,
-    surf_domain: &Extent2d,
-    min: &mut Point2,
-    max: &mut Point2,
-) -> Result<bool> {
-    let asked = (*min, *max);
-    if let Err(e) = plane_strip_bounds_kept(k, surface, surf_domain, min, max) {
-        if std::iter::successors(Some(&e), |e| e.cause()).any(SolidError::is_cancelled) {
-            return Err(e);
-        }
-    }
-    Ok((*min, *max) != asked)
-}
-
-/// [`keep_plane_strip_boundaries_apart`] with every error passed on.
 ///
 /// # Errors
 ///
@@ -2522,9 +2526,6 @@ fn plane_strip_bounds_kept(
     min: &mut Point2,
     max: &mut Point2,
 ) -> Result<()> {
-    if !matches!(surface.kind(), SurfaceKind::Plane(_)) {
-        return Ok(());
-    }
     // A direction given back lengthens the other direction's iso lines, which the test may
     // have passed only as too short to compare: after one, the other is tested again.
     let (mut kept_u, mut kept_v) = (false, false);
@@ -2563,8 +2564,61 @@ fn plane_strip_bounds_kept(
     Ok(())
 }
 
+/// A cone's meridian is a line. Keep its original generator interval if the proposed
+/// axial shrink would make that line fail the revolution check (test #15). The angular
+/// trim can still shrink, and the face's rim curves still bound the same part of the cone.
+fn cone_strip_bounds_kept(
+    k: &Kernel,
+    cone: &Cone,
+    surf_domain: &Extent2d,
+    min: &mut Point2,
+    max: &mut Point2,
+) -> Result<()> {
+    let Some(gen) = cone.rev().gen_curve() else {
+        return Ok(());
+    };
+    let CurveKind::Line(line) = gen.kind() else {
+        return Ok(());
+    };
+    let domain = surf_domain.intersect(&Extent2d::from_points(*min, *max))?;
+    let (natural, axial) = if cone.rev().swap_uv() {
+        (surf_domain.u_interval(), domain.u_interval())
+    } else {
+        (surf_domain.v_interval(), domain.v_interval())
+    };
+    if axial.are_equal(&natural, EFF_ZERO) {
+        return Ok(());
+    }
+
+    // The affine map gives the physical length of the proposed meridian. Test the
+    // rebuilt generator only near the limit, including rounding at the mapped ends.
+    let lo = cone.convert_uv_from_nurbs_to_step(k, domain.min())?.y;
+    let hi = cone.convert_uv_from_nurbs_to_step(k, domain.max())?.y;
+    let zone = zone_tol_3d_of_curve(k, gen)?;
+    let limit = xsect_tol_3d_from_zones(k, zone, zone).max(EFF_ZERO);
+    let rounding = f64::EPSILON * (lo.abs() + hi.abs());
+    if line.line_scale() * ((hi - lo).abs() - rounding) > limit
+        || is_degenerate_curve(k, Some(gen), &gen.natural_interval(), None)?
+    {
+        return Ok(());
+    }
+    let mut trimmed = cone.clone();
+    trimmed.trim_with_domain(k, &domain)?;
+    let Some(trimmed_gen) = trimmed.rev().gen_curve() else {
+        return Ok(());
+    };
+    if is_degenerate_curve(k, Some(trimmed_gen), &trimmed_gen.natural_interval(), None)? {
+        if cone.rev().swap_uv() {
+            (min.x, max.x) = (natural.min(), natural.max());
+        } else {
+            (min.y, max.y) = (natural.min(), natural.max());
+        }
+    }
+    Ok(())
+}
+
 /// How many times test #6's tolerance for two iso lines a plane strip may be wide and still
-/// be checked by [`keep_plane_strip_boundaries_apart`]; wider strips cannot fail the test.
+/// be checked by [`plane_strip_bounds_kept`]; wider strips cannot fail the test.
 const PLANE_STRIP_CHECK_FACTOR: f64 = 10.0;
 
 /// Whether `plane` over `domain` has its opposite iso lines in either direction within
