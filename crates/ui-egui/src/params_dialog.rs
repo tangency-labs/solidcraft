@@ -628,7 +628,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     ui_kit::text(ui, notice, ui_kit::Text::Hint("parameters_notice"));
                 }
                 let filter = d.filter.to_ascii_lowercase();
-                let visible: Vec<_> = all.iter().filter(|r| r.matches(&filter)).collect();
+                let visible: Vec<_> = all.iter().filter(|r| d.lists(r, &filter)).collect();
                 // One Name-column floor for every table in this dialog so Favorites, User and
                 // Model sections stay lined up when only some lists hold a long name (#8551 review).
                 let name_floor = visible
@@ -2737,6 +2737,36 @@ mod tests {
         assert_eq!(counts["width"], ["Feature:Box1", "height"]);
         assert_eq!(counts["wall"], ["d1"]);
         assert!(!counts.contains_key("height"));
+    }
+
+    /// #34311: "Only unused parameters" lists the user parameters nothing reads, and the step
+    /// beside it deletes them as one undo step; one another parameter reads stays.
+    #[test]
+    fn only_unused_lists_the_parameters_nothing_reads_and_deletes_them_in_one_undo() {
+        let mut h = redesign_model();
+        for (name, expression) in [("spare", "5 mm"), ("base", "8 mm"), ("twice", "base * 2")] {
+            h.app.run("parameters.add", json!({"name":name,"expression":expression})).unwrap();
+        }
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"params:header:actions"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"click":{"handle":"params:only_unused"}})).unwrap();
+        h.frames(3);
+        let mut d = h.app.params.take().unwrap();
+        assert!(d.redesign.unused_only);
+        let all = redesign::listed(&mut h.app, &mut d);
+        let mut listed: Vec<_> = all.iter().filter(|r| d.lists(r, "")).map(|r| r.name.as_str()).collect();
+        listed.sort_unstable();
+        assert_eq!(listed, ["spare", "twice"], "base is read by twice");
+        h.app.params = Some(d);
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"click":{"handle":"params:delete_unused"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.session.doc.param("spare").is_none() && h.app.session.doc.param("twice").is_none());
+        assert!(h.app.session.doc.param("base").is_some());
+        assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for both");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.param("spare").is_some() && h.app.session.doc.param("twice").is_some());
     }
 
     #[test]

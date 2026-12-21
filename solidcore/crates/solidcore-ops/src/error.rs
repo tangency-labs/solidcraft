@@ -948,6 +948,7 @@ impl Error {
                 // resolution (a collapse) or only near one width (walls meeting across, which
                 // build again past it); a smaller draft angle
                 OffsetRefusal::Collapses { .. }
+                | OffsetRefusal::NarrowerThanWall { .. }
                 | OffsetRefusal::WallsMeetAcross { .. }
                 | OffsetRefusal::SheetFaceVanishes { .. }
                 | OffsetRefusal::SheetOffsetEmpty { .. }
@@ -1068,6 +1069,12 @@ pub enum OffsetRefusal {
         distance: f64,
         /// The radius of curvature the face attains on the displaced side.
         radius: f64,
+    },
+    /// (solidcore#3772) The face is a plane narrower than the wall: its offset by `distance`
+    /// closes up before it is built, and the faces beside it could not be mated across it.
+    NarrowerThanWall {
+        /// The offset distance asked for (signed).
+        distance: f64,
     },
     /// The wall reaches half the width between two opposite planar faces (a square boss inset
     /// by half its width): the material between them has no offset left. `largest` is half
@@ -1308,6 +1315,12 @@ impl std::fmt::Display for OffsetRefusal {
                 "its offset by {} collapses (a radius of curvature {})",
                 Length(*distance),
                 Length(*radius)
+            ),
+            OffsetRefusal::NarrowerThanWall { distance } => write!(
+                f,
+                "the face is narrower than the wall: its offset by {} closes up, and the \
+                 faces beside it could not be made to meet across it",
+                Length(*distance)
             ),
             OffsetRefusal::WallsMeetAcross { largest, .. } => write!(
                 f,
