@@ -255,7 +255,7 @@ fn a_thousand_edge_rim_preserves_chain_labels_and_order() {
             .vertex(edge::start_vertex(&b, e).unwrap().unwrap())
             .unwrap()
             .point;
-        let angle = at.y.atan2(at.x).rem_euclid(2.0 * PI);
+        let angle = det::atan2(at.y, at.x).rem_euclid(2.0 * PI);
         (angle * 1_000_000_000.0).round() as u64
     });
     let tangency = 0.5_f64.to_radians();
