@@ -51,7 +51,7 @@ struct SceneSourceKey {
     session_uid: u64,
     revision: u64,
     doc_ptr: usize,
-    doc_stamp: [u64; 6],
+    doc_stamp: [u64; 7],
     marker: Option<usize>,
     next_component_color_index: u64,
     appearances: solidcraft_doc::appearance::Appearances,
@@ -1353,6 +1353,8 @@ fn prepare_progressive(
     options.caustics = input.caustics;
     options.adaptive = input.adaptive;
     options.transmission_samples = input.transmission_samples.unwrap_or(1);
+    options.live_preview = s.render_jobs.live_preview;
+    options.no_previews = s.render_jobs.no_previews;
     options.validate().map_err(job_error)?;
     solidcraft_render::job::supersampled_dimensions(settings.width, settings.height, options.supersampling).map_err(job_error)?;
     if let Some(super::environment::Input::BuiltinHdr { id, .. }) = &input.environment
