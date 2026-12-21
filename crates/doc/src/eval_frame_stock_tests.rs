@@ -453,7 +453,7 @@ mod fit_members_side_by_side {
         let (ends, fits, cut) = {
             let placed = placer(&axes, &ats);
             let ((ends, copes), fits) = auto_ends(&segs, regions, &placed, plan, (Some(Vec3::X), &drawn), coped, gap).ok()?;
-            let cut = cut_members(&segs, regions, (&placed, &|_, _| None), &ends, copes, false).ok()?;
+            let cut = cut_members(&segs, regions, (&placed, &|_, _| None), &ends, copes, Faces::default()).ok()?;
             (ends, fits, cut)
         };
         Some(Laid { segs, axes, ats, ends, fits, crossed, cut })

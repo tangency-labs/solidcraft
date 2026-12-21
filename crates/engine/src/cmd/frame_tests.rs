@@ -13667,3 +13667,78 @@ fn frame_profile_file_hostile_params_never_panic() {
     assert_eq!(inspected["format"], "solidcraft");
     assert_eq!(inspected["sketches"].as_array().map(Vec::len), Some(1));
 }
+
+/// Each body's name, volume and face names (sorted), by name.
+fn faces_and_volumes(s: &Session) -> Vec<(String, f64, Vec<String>)> {
+    let st = s.model.state();
+    let mut out: Vec<(String, f64, Vec<String>)> = st
+        .bodies
+        .iter()
+        .map(|b| {
+            let mut names = solidcraft_doc::naming::face_names(b).to_vec();
+            names.sort();
+            (b.name.clone(), b.mesh().measure().volume, names)
+        })
+        .collect();
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out
+}
+
+/// Opens `fixture`, written by the 0.66.0 release CLI, and builds its design again from scratch in
+/// this build: every body has the volume and the face names 0.66.0 saved, and the rebuild beside
+/// the window says nothing came out differently. The saved and rebuilt bodies, as
+/// [`faces_and_volumes`] gives them.
+fn reopens_as_0_66_0_saved_it(fixture: &str) -> Vec<(String, f64, Vec<String>)> {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({ "path": path }));
+    let saved = faces_and_volumes(&opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{fixture}: {said}");
+    let rebuilt = faces_and_volumes(&Session::new(solidcraft_doc::Document::from_json(&opened.doc.to_json()).unwrap()));
+    assert_eq!(saved.len(), rebuilt.len(), "{fixture}: {saved:?} vs {rebuilt:?}");
+    for (s, r) in saved.iter().zip(&rebuilt) {
+        assert!(s.0 == r.0 && rel(s.1, r.1) < 1e-9 && s.2 == r.2, "{fixture}: saved {s:?}, rebuilt {r:?}");
+    }
+    saved
+}
+
+/// #33294: `frame-mitred-0.66.0.sc`, a Mitre frame of [`tube`] on [`rectangle_frame`]. Each member
+/// is cut at both ends, which 0.66.0 did one end at a time and this build does with one boolean of
+/// both corner planes: the members keep their volumes and their `corner_start` and `corner_end`
+/// faces' names.
+#[test]
+fn a_mitred_frame_saved_by_0_66_0_rebuilds_with_the_faces_it_saved() {
+    let saved = reopens_as_0_66_0_saved_it("frame-mitred-0.66.0.sc");
+    assert_eq!(saved.len(), 4, "{saved:?}");
+    for (name, _, faces) in &saved {
+        for role in ["corner_start", "corner_end"] {
+            assert!(faces.iter().any(|n| n.contains(role)), "{name}: {role} in {faces:?}");
+        }
+    }
+}
+
+/// #33294: `frame-spline-section-0.66.0.sc`, a member along a 400 mm line whose section is one
+/// periodic fit-point spline. 0.66.0 made a face of each of its segments. This build makes one wall
+/// of each smooth run of them, but only for a Frame Member made by it (`section_whole_sides`), so
+/// the saved member keeps a face per segment and the names its later features could pick; the same
+/// member made now has fewer faces.
+#[test]
+fn a_spline_section_frame_saved_by_0_66_0_keeps_a_face_per_segment() {
+    let saved = reopens_as_0_66_0_saved_it("frame-spline-section-0.66.0.sc");
+    let [(_, volume, faces)] = saved.as_slice() else { panic!("one member: {saved:?}") };
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Section"}));
+    let points = [[30, 0], [18, 14], [0, 20], [-18, 14], [-30, 0], [-18, -14], [0, -20], [18, -14]];
+    run(&mut s, "sketch.spline.fit_point", json!({"points": points, "periodic": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [400, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "frame.member", json!({"sketch": "Path", "profile_sketch": "Section"}));
+    let made = faces_and_volumes(&s);
+    let [(_, made_volume, made_faces)] = made.as_slice() else { panic!("one member: {made:?}") };
+    // Measured on the display mesh, which follows one smooth wall otherwise than a face per segment.
+    assert!(rel(*made_volume, *volume) < 1e-3, "{made_volume} vs {volume}");
+    assert!(made_faces.len() < faces.len(), "made now: {made_faces:?}; saved: {faces:?}");
+}
