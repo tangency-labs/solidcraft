@@ -707,7 +707,18 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   own faces, and no vertex or face has all its edges blended, the swallow is decided from those
   lines before anything is built, and each edge's prism, carried along its line, is cut from the
   part as it was (`blend::run_out::plan_past_swallowed_edges`). Tests: `blend_room.rs`
-  `a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands`.
+  `a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands`, `blend_crossing.rs`
+  `rounds_converging_onto_a_rounded_cap_build_past_the_cap_s_swallow`.
+  Two parallel edges of a flat strip blended so wide that their bands into the strip together
+  reach past its width swallow it, where the faces beyond the strip make a convex corner past it
+  (`swallowed_strips`; between parallel faces, a box end's sides, the full round and the refusal past
+  it stay the executives'). Two rounds of one radius and nothing
+  else roll off the strip onto the faces beyond it: one round of the corner those faces' planes
+  make, as if the strip were not there, where its contact lines lie on them past the strip and
+  its ball stays clear of the strip (`onto_faces_beyond`). Otherwise (chamfers, rounds in a
+  chain) the blends meet each other in a crease along it, what their prisms take off together,
+  neither band ending on the strip. Test: `blend_room.rs`
+  `both_edges_of_a_strip_blended_wider_than_it_swallow_it`.
   Where the rounded edges meet G1 at a vertex of three edges and the side edge leaves the
   vertex along one of them (a chamfer's top edge running tangent into a cone's rim, the cone
   cutting into the chamfer), the face between that edge and the side edge closes to a point
