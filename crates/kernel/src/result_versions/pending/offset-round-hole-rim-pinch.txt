@@ -1,1 +1,0 @@
-offset: a rounded outset by at least a round hole's radius fills the hole and dips over each rim (a torus to the apex on the axis) instead of refusing the rim's folding tube

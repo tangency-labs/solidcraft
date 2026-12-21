@@ -251,6 +251,20 @@ pub fn line_point_distance(line_point: Vec3, line_dir: Vec3, point: Vec3) -> f64
     foot.distance(point)
 }
 
+/// The key of the point of `points` nearest `to` (each given with its key): of points equally
+/// near, the first; points whose distance is not finite are passed over. None when none is left.
+#[must_use]
+pub fn nearest_point<K>(points: impl IntoIterator<Item = (K, Vec3)>, to: Vec3) -> Option<K> {
+    let mut best: Option<(f64, K)> = None;
+    for (key, p) in points {
+        let away = p.dist(to);
+        if away.is_finite() && best.as_ref().is_none_or(|(least, _)| away < *least) {
+            best = Some((away, key));
+        }
+    }
+    best.map(|(_, key)| key)
+}
+
 /// The point of the runs of points `lines` nearest `to`: each run is a line through its points
 /// in order, and the nearest point of its nearest piece is the answer. Pieces whose squared length
 /// is below `1e-24` have no direction and are passed over. None when no run has a piece with
@@ -356,6 +370,62 @@ pub fn span_along(min: Vec3, max: Vec3, origin: Vec3, direction: Vec3) -> [f64; 
         high += ends[0].max(ends[1]);
     }
     [low, high]
+}
+
+/// Where the line through `p` along `dir` (any length but zero) meets the straight lines `lines`
+/// furthest from `p` each way, `p` itself being the nearest either end can be: the stretch of that
+/// line the lines span through `p`, so that what starts past its end starts clear of them all. A
+/// line along `dir` meets it nowhere. None when `dir` has no length or a number is not finite.
+#[must_use]
+pub fn span_through(lines: &[[Vec2; 2]], p: Vec2, dir: Vec2) -> Option<[Vec2; 2]> {
+    let length = det::hypot(dir.x, dir.y);
+    if !(length > 0.0 && length.is_finite() && p.x.is_finite() && p.y.is_finite()) {
+        return None;
+    }
+    let (ux, uy) = (dir.x / length, dir.y / length);
+    let (mut low, mut high) = (0.0_f64, 0.0_f64);
+    for [a, b] in lines {
+        let (ex, ey) = (b.x - a.x, b.y - a.y);
+        let across = ux * ey - uy * ex;
+        if across.abs() <= 1e-12 * det::hypot(ex, ey) {
+            continue;
+        }
+        let (wx, wy) = (a.x - p.x, a.y - p.y);
+        // p + t u = a + s e, solved for t along the line and s along the piece.
+        let t = (wx * ey - wy * ex) / across;
+        let s = (wx * uy - wy * ux) / across;
+        if t.is_finite() && (-1e-9..=1.0 + 1e-9).contains(&s) {
+            low = low.min(t);
+            high = high.max(t);
+        }
+    }
+    Some([
+        Vec2::new(p.x + ux * low, p.y + uy * low),
+        Vec2::new(p.x + ux * high, p.y + uy * high),
+    ])
+}
+
+/// How far `points` reach along `dir` (any length but zero) from the middle of `a` and `b`, as
+/// `[low, high]`: never above 0 and never below it. None when `dir` has no length or a number is not
+/// finite.
+#[must_use]
+pub fn reach_from_middle(points: &[Vec2], a: Vec2, b: Vec2, dir: Vec2) -> Option<[f64; 2]> {
+    let length = det::hypot(dir.x, dir.y);
+    if !(length > 0.0 && length.is_finite()) {
+        return None;
+    }
+    let (ux, uy) = (dir.x / length, dir.y / length);
+    let (mx, my) = ((a.x + b.x) * 0.5, (a.y + b.y) * 0.5);
+    let (mut low, mut high) = (0.0_f64, 0.0_f64);
+    for p in points {
+        let d = (p.x - mx) * ux + (p.y - my) * uy;
+        if !d.is_finite() {
+            return None;
+        }
+        low = low.min(d);
+        high = high.max(d);
+    }
+    Some([low, high])
 }
 
 /// The unit direction text set along the line from `a` to `b` on paper runs in, so that it reads
@@ -563,6 +633,75 @@ mod tests {
         let no_length = [vec![point, point], vec![point], Vec::new()];
         assert_eq!(nearest_on_polylines(&no_length, Vec2::new(4.0, 7.0)), None);
         assert_eq!(nearest_on_polylines(&[], Vec2::new(4.0, 7.0)), None);
+    }
+
+    /// A 100 by 60 rectangle: a vertical line through (40, 20) leaves it at y 0 and y 60, the
+    /// stretch between them; a point outside reaches back to the far side; a horizontal line meets
+    /// the two upright sides only, not the sides it runs along.
+    #[test]
+    fn a_line_through_a_point_spans_the_lines_it_meets() {
+        let p = Vec2::new;
+        let rectangle = [
+            [p(0., 0.), p(100., 0.)],
+            [p(100., 0.), p(100., 60.)],
+            [p(100., 60.), p(0., 60.)],
+            [p(0., 60.), p(0., 0.)],
+        ];
+        assert_eq!(
+            span_through(&rectangle, p(40., 20.), p(0., 3.)),
+            Some([p(40., 0.), p(40., 60.)])
+        );
+        assert_eq!(
+            span_through(&rectangle, p(40., 80.), p(0., -1.)),
+            Some([p(40., 80.), p(40., 0.)])
+        );
+        assert_eq!(
+            span_through(&rectangle, p(40., 20.), p(1., 0.)),
+            Some([p(0., 20.), p(100., 20.)])
+        );
+        assert_eq!(
+            span_through(&rectangle, p(140., 20.), p(0., 1.)),
+            Some([p(140., 20.), p(140., 20.)]),
+            "it meets nothing"
+        );
+        assert_eq!(span_through(&rectangle, p(40., 20.), p(0., 0.)), None);
+        assert_eq!(span_through(&rectangle, p(f64::NAN, 20.), p(0., 1.)), None);
+    }
+
+    /// From the middle of (0, 10) and (0, 30), points reach 20 below and 40 above along y; along
+    /// x, 5 either way, scaled to a unit direction whatever the direction's length.
+    #[test]
+    fn points_reach_from_the_middle_each_way() {
+        let p = Vec2::new;
+        let points = [p(-5., 0.), p(5., 60.), p(0., 20.)];
+        assert_eq!(
+            reach_from_middle(&points, p(0., 10.), p(0., 30.), p(0., 2.)),
+            Some([-20., 40.])
+        );
+        assert_eq!(
+            reach_from_middle(&points, p(0., 10.), p(0., 30.), p(-1., 0.)),
+            Some([-5., 5.])
+        );
+        assert_eq!(
+            reach_from_middle(&[], p(0., 10.), p(0., 30.), p(0., 1.)),
+            Some([0., 0.])
+        );
+        assert_eq!(
+            reach_from_middle(&points, p(0., 10.), p(0., 30.), p(0., 0.)),
+            None
+        );
+    }
+
+    #[test]
+    fn nearest_point_takes_the_first_of_the_nearest_and_skips_what_is_not_finite() {
+        let pts = [
+            (0, Vec3::new(3.0, 0.0, 0.0)),
+            (1, Vec3::new(f64::NAN, 0.0, 0.0)),
+            (2, Vec3::new(0.0, 1.0, 0.0)),
+            (3, Vec3::new(0.0, -1.0, 0.0)),
+        ];
+        assert_eq!(nearest_point(pts, Vec3::ZERO), Some(2));
+        assert_eq!(nearest_point(Vec::<(usize, Vec3)>::new(), Vec3::ZERO), None);
     }
 }
 
