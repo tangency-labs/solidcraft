@@ -348,7 +348,8 @@ fn overhang_report(s: &mut Session, p: &Value) -> Result<Value> {
         angle_tolerance_deg: settings.angle_tolerance_deg,
         effective_angle_deg: settings.effective_angle_deg(),
         plate_level_mm,
-        total_area_mm2: faces.iter().map(|f| f.area_mm2).sum(),
+        // An empty f64 sum is -0.0, which the report would print as "-0.0"; an area total is never negative.
+        total_area_mm2: faces.iter().map(|f| f.area_mm2).sum::<f64>().abs(),
         face_count: faces.len(),
         steepest_angle_deg: steepest.map(|f| f.steepest_angle_deg),
         steepest_point_mm: steepest.map(|f| f.steepest_point_mm),

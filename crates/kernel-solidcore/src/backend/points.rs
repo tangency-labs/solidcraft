@@ -76,6 +76,12 @@ impl Points for Solidcore {
         solidcore_ops::flush_contact_points(&target, &tool).ok()
     }
 
+    fn bodies_touch_along_line(&self, a: &Brep, b: &Brep, tol: f64) -> Option<bool> {
+        let (a, _) = solidcore_ops::Body::from_record(a, true).ok()?;
+        let (b, _) = solidcore_ops::Body::from_record(b, true).ok()?;
+        solidcore_ops::bodies_touch_along_line(&a, &b, tol).ok()
+    }
+
     fn unit_direction(&self, direction: [f64; 3]) -> Option<[f64; 3]> {
         measure::unit_direction(direction)
     }

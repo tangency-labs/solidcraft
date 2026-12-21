@@ -14,6 +14,97 @@ use crate::Result;
 
 const WHAT: &str = "a weld bead";
 
+/// How two beads round an outside corner meet, as the adapter's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OutsideCorner {
+    /// Wrapped round it.
+    #[default]
+    Wrap,
+    /// Mitred to a sharp point.
+    Mitre,
+}
+
+/// How each outside corner of two beads meets, single corners picked, as the adapter's.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct OutsideCorners {
+    /// The corners not in `at`.
+    pub all: OutsideCorner,
+    /// Single corners: a point at the corner and how that corner meets.
+    pub at: Vec<([f64; 3], OutsideCorner)>,
+    /// Read every outside corner of two beads back.
+    pub read: bool,
+}
+
+impl From<OutsideCorner> for OutsideCorners {
+    fn from(all: OutsideCorner) -> Self {
+        Self { all, ..Self::default() }
+    }
+}
+
+/// An outside corner of two beads as built, as the adapter's.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CornerRead {
+    /// The corner's point.
+    pub at: [f64; 3],
+    /// Mitred; else wrapped.
+    pub mitred: bool,
+    /// A mitre builds here.
+    pub mitre_builds: bool,
+}
+
+/// Joints meeting end to end as one path, as the adapter's.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Chain {
+    /// Each joint's index in the path's order, and whether the path runs against it.
+    pub order: Vec<(usize, bool)>,
+    /// The path's length.
+    pub length: f64,
+    /// The path's start and end.
+    pub ends: [[f64; 3]; 2],
+}
+
+/// The path joints make end to end: `None` in the stub build, which reads no joint to chain.
+#[must_use]
+pub fn chain(_ends: &[[[f64; 3]; 2]], _lengths: &[f64], _reach: f64) -> Option<Chain> {
+    None
+}
+
+/// Each joint's share of `spans` along a [`Chain`]: none, as the stub build makes no chain.
+#[must_use]
+pub fn chain_stretches(_chain: &Chain, lengths: &[f64], _spans: &[[f64; 2]]) -> Vec<Option<Vec<[f64; 2]>>> {
+    vec![Some(Vec::new()); lengths.len()]
+}
+
+/// The point at a fraction of a [`Chain`]'s path: its end, as the stub build makes no chain.
+#[must_use]
+pub fn chain_point(chain: &Chain, _paths: &[Vec<[f64; 3]>], _lengths: &[f64], _at: f64) -> [f64; 3] {
+    chain.ends[1]
+}
+
+/// Where on a [`Chain`]'s path a point lies: its start, as the stub build makes no chain.
+#[must_use]
+pub fn chain_place(_chain: &Chain, _paths: &[Vec<[f64; 3]>], _lengths: &[f64], _p: [f64; 3]) -> f64 {
+    0.0
+}
+
+/// The least and the greatest angle between the faces of a bead's corner along edge `edge`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn angle_range(_body: &Body, _edge: usize, _faces: Option<[usize; 2]>) -> Result<AngleRange> {
+    refused(WHAT)
+}
+
+/// The stretches of `run`'s edge a bead builds along when it stops past `max_angle` or where a
+/// toe runs off its face.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn run_stretches(_body: &Body, _run: &Run, _face: BeadFace, _max_angle: f64) -> Result<Vec<BeadStretch>> {
+    refused(WHAT)
+}
+
 /// The edges of `body` through `points`.
 ///
 /// # Errors
@@ -46,28 +137,19 @@ pub fn angle(_body: &Body, _edge: usize, _faces: Option<[usize; 2]>) -> Result<f
     refused(WHAT)
 }
 
-/// The least and the greatest angle between the faces of a bead's corner along edge `edge`.
-///
-/// # Errors
-/// Always, in the stub build.
-pub fn angle_range(_body: &Body, _edge: usize, _faces: Option<[usize; 2]>) -> Result<AngleRange> {
-    refused(WHAT)
-}
-
-/// The stretches of `run`'s edge a bead builds along when it stops past `max_angle` or where a
-/// toe runs off its face.
-///
-/// # Errors
-/// Always, in the stub build.
-pub fn run_stretches(_body: &Body, _run: &Run, _face: BeadFace, _max_angle: f64) -> Result<Vec<BeadStretch>> {
-    refused(WHAT)
-}
-
 /// One weld's beads along `runs` of `body`, as one body.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn weld(_body: &Body, _runs: &[Run], _face: BeadFace, _spans: &[[f64; 2]], _within: &[Option<Vec<[f64; 2]>>], _ends: [End; 2]) -> Result<Body> {
+pub fn weld(
+    _body: &Body,
+    _runs: &[Run],
+    _face: BeadFace,
+    _spans: &[[f64; 2]],
+    _within: &[Option<Vec<[f64; 2]>>],
+    _ends: [End; 2],
+    _corner: &OutsideCorners,
+) -> Result<(Body, Vec<CornerRead>)> {
     refused(WHAT)
 }
 
@@ -83,7 +165,9 @@ pub fn weld_among(
     _spans: &[[f64; 2]],
     _ends: [End; 2],
     _stops: &[Option<f64>],
-) -> Result<(Body, Vec<PlacedStop>)> {
+    _along: &[Option<Vec<[f64; 2]>>],
+    _corner: &OutsideCorners,
+) -> Result<(Body, Vec<PlacedStop>, Vec<CornerRead>)> {
     refused(WHAT)
 }
 
