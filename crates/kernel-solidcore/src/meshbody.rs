@@ -467,12 +467,7 @@ impl Body {
             return Err(KernelError::Invalid("facet point requires a mesh body".into()));
         }
         let mesh = self.mesh(&crate::MeshTolerance::chord(tol))?;
-        Ok(mesh
-            .triangles
-            .iter()
-            .zip(&mesh.tri_face)
-            .filter(|(_, group)| **group as usize == face)
-            .find_map(|(triangle, _)| mesh.tri(triangle).map(|[a, _, _]| a)))
+        Ok(cad_geom::mesh_facet::point(&mesh, face))
     }
 
     /// Distance to a flat facet group of a mesh body, whose triangles are its model geometry.
@@ -482,13 +477,6 @@ impl Body {
             return Err(KernelError::Invalid("facet distance requires a mesh body".into()));
         }
         let mesh = self.mesh(&crate::MeshTolerance::chord(tol))?;
-        Ok(mesh
-            .triangles
-            .iter()
-            .zip(&mesh.tri_face)
-            .filter(|(_, group)| **group as usize == face)
-            .filter_map(|(triangle, _)| mesh.tri(triangle))
-            .map(|[a, b, c]| solidcraft_geom::compare::closest_on_triangle(at, a, b, c).dist(at))
-            .fold(f64::INFINITY, f64::min))
+        Ok(cad_geom::mesh_facet::distance(&mesh, face, at))
     }
 }

@@ -33489,7 +33489,7 @@ fn face_plane(st: &ModelState, picked: &Plane, at: Vec3, name: Option<&str>) -> 
         if b.body.is_mesh() {
             let tol = (b.body.size() * 1e-3).max(1e-3);
             for f in b.body.faces(tol)? {
-                if !f.plane_normal.is_some_and(|normal| normal.dot(n) >= 1.0 - 1e-6) {
+                if !f.plane_normal.is_some_and(|normal| cad_geom::plane_geom::normals_aligned(normal, n, 1e-6)) {
                     continue;
                 }
                 let d = b.body.mesh_facet_distance(f.index, at, tol)?;
