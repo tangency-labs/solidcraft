@@ -3,7 +3,7 @@
 //! [`drafted_thickness_gradient`], [`drafted_contact_offset`], [`inset`], [`facing_cylinders`],
 //! [`material_toward_axis`], [`round_directions`], [`wall_steps`], [`axial_range_in`]), the joints
 //! between the sheets made from them ([`planes_meeting`], [`planes_angle`], [`joint_lines`],
-//! [`move_edge_onto_line`], [`plane_meets_cylinder`], [`ellipse_in_frame`], [`along_axis_to_plane`],
+//! [`sides_along`], [`sides_on_line`], [`move_edge_onto_line`], [`plane_meets_cylinder`], [`ellipse_in_frame`], [`along_axis_to_plane`],
 //! [`onto_cylinder`], [`join_on_circles`]) and the
 //! sheets' own checks and frames ([`wall_holds`], [`eroded`], [`corners_area`], [`onto_plane`],
 //! [`in_frame`], [`from_frame`]).
@@ -288,6 +288,45 @@ pub struct PlanesAngle {
     pub angle: f64,
     /// Whether they are square to each other within the kernel's angular tolerance.
     pub square: bool,
+    /// Whether they are parallel to the kernel's precision (the angle effectively zero), not a
+    /// slight kink.
+    pub parallel: bool,
+}
+
+/// What [`move_edge_onto_line`] did with a side.
+#[derive(Clone, Debug, PartialEq)]
+pub enum EdgeMove {
+    /// The side moved onto the line: the polygon's corners after it, as many as before.
+    Moved(Vec<[f64; 3]>),
+    /// The side is not parallel to the line within the angular tolerance, or a side beside it
+    /// is parallel to the line (so it never crosses it, and the corner has nowhere to slide to).
+    NotParallel,
+    /// The move would turn side `side` (its first corner's index) round past its far corner,
+    /// folding the polygon: not made.
+    Folds {
+        /// The side that would turn round.
+        side: usize,
+    },
+    /// Side `side`, the one moved or one beside it, has no length: not moved.
+    Collapsed {
+        /// The side with no length.
+        side: usize,
+    },
+    /// Moved, the side or one beside it would cross side `side`, one not beside it (the line
+    /// runs through a notch): not made.
+    Crosses {
+        /// The side that would be crossed.
+        side: usize,
+    },
+}
+
+/// What [`sides_along`] looks for a polygon's sides along.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Along {
+    /// A segment between two points: a side lies on its line, within its ends.
+    Segment([[f64; 3]; 2]),
+    /// A whole line: a side lies on it, anywhere.
+    Line(Line),
 }
 
 /// The stub build's refusal of `call`.
@@ -513,7 +552,9 @@ pub fn planes_meeting(a: &OutwardPlane, b: &OutwardPlane) -> Result<Option<Line>
 pub fn planes_angle(a: &OutwardPlane, b: &OutwardPlane) -> Result<PlanesAngle> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => mj::planes_angle(&plane(a), &plane(b)).map(|g| PlanesAngle { angle: g.angle, square: g.square }).map_err(refused),
+        Which::Solidcore => {
+            mj::planes_angle(&plane(a), &plane(b)).map(|g| PlanesAngle { angle: g.angle, square: g.square, parallel: g.parallel }).map_err(refused)
+        }
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => no_kernel("planes_angle"),
     }
@@ -560,16 +601,59 @@ pub fn joint_lines(sheets: &[SheetOnPlane], meetings: &[Meeting]) -> Result<Vec<
     }
 }
 
-/// `polygon` with its `edge` moved onto `line`; `None` when the edge cannot be moved there.
+/// `polygon` with its `edge` moved onto `line`, or why it was not moved ([`EdgeMove`]).
 ///
 /// # Errors
 /// [`MidRefused`]: a polygon or line the kernel refuses; always in the stub build.
-pub fn move_edge_onto_line(polygon: &[[f64; 3]], edge: usize, line: &Line) -> Result<Option<Vec<[f64; 3]>>> {
+pub fn move_edge_onto_line(polygon: &[[f64; 3]], edge: usize, line: &Line) -> Result<EdgeMove> {
     match which(OpKind::Query) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => mj::move_edge_onto_line(polygon, edge, &mj::Line { point: line.point, direction: line.direction }).map_err(refused),
+        Which::Solidcore => mj::move_edge_onto_line(polygon, edge, &mj::Line { point: line.point, direction: line.direction })
+            .map(|m| match m {
+                mj::EdgeMove::Moved(corners) => EdgeMove::Moved(corners),
+                mj::EdgeMove::NotParallel => EdgeMove::NotParallel,
+                mj::EdgeMove::Folds { side } => EdgeMove::Folds { side },
+                mj::EdgeMove::Collapsed { side } => EdgeMove::Collapsed { side },
+                mj::EdgeMove::Crosses { side } => EdgeMove::Crosses { side },
+            })
+            .map_err(refused),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => no_kernel("move_edge_onto_line"),
+    }
+}
+
+/// The sides of `polygon` (each by its first corner's index, in order) that already lie on
+/// `line`, within the kernel's zone tolerance.
+///
+/// # Errors
+/// [`MidRefused`]: a polygon or line the kernel refuses; always in the stub build.
+pub fn sides_on_line(polygon: &[[f64; 3]], line: &Line) -> Result<Vec<usize>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => mj::sides_on_line(polygon, &mj::Line { point: line.point, direction: line.direction }).map_err(refused),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("sides_on_line"),
+    }
+}
+
+/// The sides of `polygon` (each by its first corner's index, in order) lying along `along` within
+/// `slack`, parallel to it within the kernel's angular tolerance; none along a segment no longer
+/// than `slack`.
+///
+/// # Errors
+/// [`MidRefused`]: a polygon, segment, line or slack the kernel refuses; always in the stub build.
+pub fn sides_along(polygon: &[[f64; 3]], along: &Along, slack: f64) -> Result<Vec<usize>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => {
+            let along = match along {
+                Along::Segment(ends) => mj::Along::Segment(*ends),
+                Along::Line(line) => mj::Along::Line(mj::Line { point: line.point, direction: line.direction }),
+            };
+            mj::sides_along(polygon, &along, slack).map_err(refused)
+        }
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => no_kernel("sides_along"),
     }
 }
 
@@ -803,6 +887,25 @@ mod tests {
         assert!(refused.as_ref().is_err_and(|e| !e.words.is_empty() && !e.stopped), "a zero normal is refused: {refused:?}");
     }
 
+    /// A sheet's side read along an edge and moved onto a line through the router: the kernel's
+    /// outcomes come back as they are.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn the_shipped_kernel_finds_and_moves_a_sheets_side() {
+        let sheet = [[0.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 2.0, 0.0], [0.0, 2.0, 0.0]];
+        let got = sides_along(&sheet, &Along::Segment([[-1.0, 0.0, 0.0], [5.0, 0.0, 0.0]]), 1e-9);
+        assert_eq!(got, Ok(vec![0]));
+        let at = |x: f64| Line { point: [x, 0.0, 0.0], direction: Y };
+        assert_eq!(sides_on_line(&sheet, &at(0.0)), Ok(vec![3]));
+        assert_eq!(sides_on_line(&sheet, &at(5.0)), Ok(vec![]));
+        assert_eq!(move_edge_onto_line(&sheet, 3, &at(5.0)), Ok(EdgeMove::Folds { side: 2 }));
+        // Trimmed to x = 1: the left side's corners slide along the top and bottom to it.
+        let Ok(EdgeMove::Moved(trimmed)) = move_edge_onto_line(&sheet, 3, &at(1.0)) else { panic!("not moved") };
+        let want = [[1.0, 0.0, 0.0], [4.0, 0.0, 0.0], [4.0, 2.0, 0.0], [1.0, 2.0, 0.0]];
+        assert!(trimmed.iter().zip(want).all(|(p, w)| p.iter().zip(w).all(|(a, b)| (a - b).abs() < 1e-12)), "{trimmed:?}");
+        assert!(sides_along(&sheet, &Along::Segment([X, Y]), -1.0).is_err_and(|e| !e.stopped));
+    }
+
     /// The stub build has no kernel to ask, so every call refuses.
     #[cfg(not(feature = "solidcore"))]
     #[test]
@@ -826,6 +929,8 @@ mod tests {
         assert!(said(joint_lines(&[], &[]).map(drop)));
         assert!(said(planes_meeting(&p, &p).map(drop)));
         assert!(said(move_edge_onto_line(&[X, Y, Z], 0, &Line { point: X, direction: Z }).map(drop)));
+        assert!(said(sides_along(&[X, Y, Z], &Along::Segment([X, Y]), 1e-6).map(drop)));
+        assert!(said(sides_on_line(&[X, Y, Z], &Line { point: X, direction: Z }).map(drop)));
         assert!(said(plane_meets_cylinder(&p, X, Z, 1.0).map(drop)));
         assert!(said(ellipse_in_frame(&f, &Ellipse { centre: X, major: X, minor: Y }).map(drop)));
         assert!(said(along_axis_to_plane(&p, X, Z).map(drop)));

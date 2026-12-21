@@ -6190,6 +6190,7 @@ impl SolveApp {
     pub fn logic(&mut self, ctx: &egui::Context) {
         // The frame starts first: a frame stuck anywhere in its logic is written down (#32464).
         frame_watch::begin(self);
+        prefs::level_key::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
         pattern_skip::update(self, ctx);
@@ -6365,6 +6366,8 @@ impl SolveApp {
 
     /// Input for another viewport of the same app. Shared jobs are serviced by the root window.
     pub(crate) fn view_window_logic(&mut self, ctx: &egui::Context) {
+        // The Keep level key is read in the window that has the keyboard (#29141).
+        prefs::level_key::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         self.now = ctx.input(|i| i.time);

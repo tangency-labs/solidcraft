@@ -1613,3 +1613,17 @@ fn rule_lengths_keep_their_size_through_a_script_export_after_a_units_switch() {
     assert_eq!(t.doc.plastic.rules[0].draft, s.doc.plastic.rules[0].draft, "an angle is left as stored");
     assert_eq!(sheet.k_factor, s.doc.sheet.rules[0].k_factor, "a unitless field is left as stored");
 }
+
+/// A script has no step that makes a saved cable route: the reply says the routes are left out, and
+/// a design whose Cable body follows one is refused instead of replaying into a failed feature.
+#[test]
+fn cable_routes_are_listed_as_left_out_and_a_cable_body_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "route.create", json!({"anchors": [{"occurrence": [], "point": [0, 0, 0]}, {"occurrence": [], "point": [100, 0, 0]}], "od": 5}));
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    assert_eq!(r["omitted"], json!(["cable routes (route.create)"]), "{r}");
+
+    run(&mut s, "route.body", json!({"route": "Route1"}));
+    let e = s.execute("timeline.export_script", &json!({})).unwrap_err().to_string();
+    assert!(e.contains("not supported yet") && e.contains("a Cable body"), "{e}");
+}
