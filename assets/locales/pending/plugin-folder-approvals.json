@@ -1,0 +1,7 @@
+{
+  "en": {
+    "cmd.plugin.approve": "Change Plugin Approvals",
+    "prefs.plugin_folder_apply": "Apply folder",
+    "prefs.plugin_folder_remove": "Remove folder"
+  }
+}

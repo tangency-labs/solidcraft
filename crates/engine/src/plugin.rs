@@ -997,6 +997,7 @@ fn run_package(
     let input_folders: Vec<_> = folders::for_entry(session, &package, entry, params, consent.as_ref())?
         .into_iter()
         .map(InputGrant::Folder)
+        .chain(folders::for_run_files(session, &package, entry, params, consent.as_ref())?.into_iter().map(InputGrant::RunFile))
         .chain(folders::for_panel_event(session, &package, entry, ui_event, consent.as_ref())?.into_iter().map(InputGrant::File))
         .collect();
     #[cfg(all(feature = "plugins", any(target_arch = "x86_64", target_arch = "aarch64")))]
@@ -1114,12 +1115,13 @@ pub use tools::{explain_importer, explain_named, missing_grant, structured_error
 enum InputGrant {
     Folder(FileGrant),
     File(FileGrant),
+    RunFile(FileGrant),
 }
 
 impl InputGrant {
     fn grant(&self) -> &FileGrant {
         match self {
-            Self::Folder(grant) | Self::File(grant) => grant,
+            Self::Folder(grant) | Self::File(grant) | Self::RunFile(grant) => grant,
         }
     }
 }
@@ -1519,6 +1521,9 @@ impl PluginHost for SolidCraftHost {
     fn granted_input_folders(&self) -> Vec<FileGrant> {
         self.input_folders.iter().filter_map(|grant| if let InputGrant::Folder(grant) = grant { Some(grant.clone()) } else { None }).collect()
     }
+    fn granted_run_files(&self) -> Vec<FileGrant> {
+        self.input_folders.iter().filter_map(|grant| if let InputGrant::RunFile(grant) = grant { Some(grant.clone()) } else { None }).collect()
+    }
     fn granted_input_files(&self) -> Vec<FileGrant> {
         self.input_folders.iter().filter_map(|grant| if let InputGrant::File(grant) = grant { Some(grant.clone()) } else { None }).collect()
     }
@@ -1538,6 +1543,13 @@ impl PluginHost for SolidCraftHost {
             // ancestor must be in scope, as with `check_new`. A read needs the whole path to exist.
             let allowed = if write { scope.check_new(&path.to_string_lossy()) } else { scope.check(&path.to_string_lossy()) };
             return allowed.map_err(|e| HostError::PermissionDenied { permission: e.to_string() });
+        }
+        if self
+            .input_folders
+            .iter()
+            .any(|grant| matches!(grant, InputGrant::RunFile(file) if file.folder == path && if write { file.write } else { file.read }))
+        {
+            return Ok(());
         }
         grant_covers(&self.session.plugin_state.file_grants, path, write)
     }

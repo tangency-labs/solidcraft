@@ -187,6 +187,7 @@ pub(crate) struct Field {
     pub(crate) edited: bool,
     prefilled: bool,
     pub(crate) grant_read: bool,
+    pub(crate) file_dialog: Option<bool>,
     /// Actual folder interaction, separate from stored values protected as edits.
     folder_chosen: bool,
     controls: Option<Map<String, Value>>,
@@ -318,6 +319,7 @@ pub(crate) enum Problem {
 pub(crate) fn form(schema: &Value) -> Option<Vec<(Field, Input)>> {
     validate_conditions(schema).ok()?;
     solidcraft_engine::plugin::directory_read_fields(schema).ok()?;
+    craft_plugin::file_dialog_fields(schema).ok()?;
     let conditions = InputConditions::parse(schema).ok()?;
     let schema = schema.as_object()?;
     if schema.get("type").is_some_and(|t| t != "object") || ["$ref", "oneOf", "anyOf", "allOf", "if", "not"].iter().any(|k| schema.contains_key(*k)) {
@@ -356,6 +358,17 @@ pub(crate) fn form(schema: &Value) -> Option<Vec<(Field, Input)>> {
 }
 
 fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> {
+    if let Some(mode) = property.get("x-solidcraft-file-dialog").and_then(Value::as_str) {
+        let mut simple = json!({"type":"string"});
+        for key in ["title", "description"] {
+            if let Some(value) = property.get(key) {
+                simple[key] = value.clone();
+            }
+        }
+        let (mut field, input) = field(key, &simple, required)?;
+        field.file_dialog = Some(mode == "save");
+        return Some((field, input));
+    }
     let p = property.as_object()?;
     // Only keywords the dialog draws or checks before Run turns on; any other constraint
     // (`pattern`, `const`, `items`, `oneOf`, ...) would let an invalid value through.
@@ -522,6 +535,7 @@ fn field(key: &str, property: &Value, required: bool) -> Option<(Field, Input)> 
             available: Vec::new(),
             edited: false,
             prefilled: false,
+            file_dialog: None,
             grant_read: p.get("x-solidcraft-grant").is_some(),
             folder_chosen: false,
             controls: None,
@@ -610,6 +624,7 @@ fn selection_field(key: &str, p: &Map<String, Value>, required: bool) -> Option<
             available: Vec::new(),
             edited: false,
             prefilled: false,
+            file_dialog: None,
             grant_read: p.get("x-solidcraft-grant").is_some(),
             folder_chosen: false,
             controls: None,
@@ -857,6 +872,11 @@ pub(crate) fn params(fields: &[(Field, Input)]) -> Result<Value, Problem> {
         }
         let missing = || Problem::Missing(field.label.clone());
         let invalid = || Problem::Invalid(field.label.clone());
+        if field.file_dialog.is_some() {
+            let Input::Text(path) = input else { return Err(invalid()) };
+            out.insert(field.key.clone(), if path.is_empty() { json!({"status":"cancelled"}) } else { json!({"status":"selected","path":path}) });
+            continue;
+        }
         let value = match (&field.kind, input) {
             (Kind::Number { .. }, Input::Number(n)) => Some(json!(n)),
             (Kind::Integer { .. }, Input::Integer(n)) => Some(json!(n)),
@@ -1507,6 +1527,21 @@ fn remembered<'a>(app: &'a SolveApp, plugin: &str, entry: &str) -> Option<&'a Va
 /// Bookkeeping changes only when a user starts an import, never on edits, previews or Cancel.
 /// With the dialog's checkbox on the entry keeps these values; with it off the entry forgets them.
 fn remember_options(app: &mut SolveApp, plugin: &str, entry: &str, options: &Value, remember: bool) {
+    let mut options = options.clone();
+    if let Some(declared) = app
+        .plugin_menu
+        .listed
+        .iter()
+        .find(|listed| listed.id == plugin)
+        .and_then(|listed| listed.entries.iter().find(|declared| declared.name == entry))
+        && let Ok(fields) = craft_plugin::file_dialog_fields(&declared.input_schema)
+        && let Some(object) = options.as_object_mut()
+    {
+        for name in fields.keys() {
+            object.remove(name);
+        }
+    }
+    let options = &options;
     let saved = &mut app.preferences.plugin_importer_options;
     if !remember {
         if let Some(entries) = saved.get_mut(plugin) {
@@ -2879,7 +2914,18 @@ impl EntryDialog {
 
     fn folder_consent(&self) -> Result<solidcraft_engine::plugin::folders::DialogFolders, String> {
         let mut folders = Vec::new();
+        let mut files = Vec::new();
         for (field, input) in self.fields.iter().flatten() {
+            if let Some(write) = field.file_dialog
+                && field.folder_chosen
+                && field.visible
+                && field.enabled
+                && let Input::Text(path) = input
+                && !path.is_empty()
+            {
+                let folder = solidcraft_engine::plugin::folders::run_file(Path::new(path), write).map_err(|error| error.to_string())?;
+                files.push(solidcraft_engine::plugin::FileGrant { name: field.key.clone(), folder, read: !write, write });
+            }
             if field.grant_read
                 && field.folder_chosen
                 && field.visible
@@ -2896,7 +2942,7 @@ impl EntryDialog {
             approval: self.plugin.approval.clone(),
             entry: self.entry.clone(),
             folders,
-            files: Vec::new(),
+            files,
         })
     }
 }
@@ -3686,11 +3732,17 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
     }
     if let Some(key) = browse {
         let id = dialog.id;
-        app.pick_folder("", move |app, path| {
-            if let Some(path) = path {
-                apply_browsed_folder(app, id, &key, path);
-            }
-        });
+        let file_dialog =
+            dialog.fields.as_ref().and_then(|fields| fields.iter().find(|(field, _)| field.key == key)).and_then(|(field, _)| field.file_dialog);
+        match file_dialog {
+            Some(true) => app.pick_save("", &[], move |app, path| apply_browsed_run_file(app, id, &key, path)),
+            Some(false) => app.pick_file("", &[], move |app, path| apply_browsed_run_file(app, id, &key, path)),
+            None => app.pick_folder("", move |app, path| {
+                if let Some(path) = path {
+                    apply_browsed_folder(app, id, &key, path);
+                }
+            }),
+        }
     }
     let run = action == ui_kit::Action::Ok || (dialog.files_output && action == ui_kit::Action::Apply);
     if run && dialog.files_output {
@@ -3730,6 +3782,18 @@ fn restore_defaults(dialog: &mut EntryDialog) {
 }
 
 /// Write a picked folder into that dialog's directory field. A missing picker answers nothing.
+fn apply_browsed_run_file(app: &mut SolveApp, id: u64, key: &str, path: Option<String>) {
+    let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|dialog| dialog.id == id) else { return };
+    let Some((field, Input::Text(text))) = dialog.fields.as_mut().and_then(|fields| fields.iter_mut().find(|(field, _)| field.key == key)) else {
+        return;
+    };
+    if field.file_dialog.is_some() {
+        *text = path.unwrap_or_default();
+        field.edited = true;
+        field.folder_chosen = true;
+    }
+}
+
 fn apply_browsed_folder(app: &mut SolveApp, id: u64, key: &str, path: String) {
     let Some(dialog) = app.plugin_menu.dialogs.iter_mut().find(|dialog| dialog.id == id) else { return };
     let Some(fields) = dialog.fields.as_mut() else { return };

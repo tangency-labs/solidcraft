@@ -90,6 +90,7 @@ pub struct Plugin {
     pub approval: String,
     pub disabled: bool,
     pub groups: std::collections::BTreeSet<String>,
+    pub folder_requests: Vec<craft_plugin::FilePermission>,
     pub entries: Vec<solidcraft_engine::plugin::Entry>,
     pub ribbon_groups: Vec<solidcraft_engine::plugin::RibbonGroup>,
     /// The entries a docked panel of its `runtime.ui` runs (buttons, form changes, list and table
@@ -186,6 +187,7 @@ fn check(m: Manifest, folder: &str) -> Result<Plugin, String> {
         approval: String::new(),
         disabled: false,
         groups: Default::default(),
+        folder_requests: Vec::new(),
         entries: Vec::new(),
         ribbon_groups: Vec::new(),
         panel_entries: Default::default(),
@@ -286,6 +288,7 @@ fn read_plugin(dir: &Path, folder: &str) -> Result<(Plugin, bool), String> {
         })
         .collect();
     let mut plugin = check(Manifest { id: parsed.id, name: parsed.name, version: parsed.version, description: parsed.description }, folder)?;
+    plugin.folder_requests = parsed.runtime.as_ref().map(|rt| rt.permissions.files.clone()).unwrap_or_default();
     plugin.declarations = parsed.runtime.as_ref().and_then(|runtime| runtime.ui.clone()).unwrap_or_default();
     plugin.path = dir.to_string_lossy().into_owned();
     plugin.approval = approval;
@@ -718,6 +721,7 @@ fn tick_at(app: &mut SolveApp, ctx: &egui::Context, wait: bool, now: web_time::I
     };
     let result = result.and_then(|(reply, state)| {
         if job.command == "plugin.remove"
+            || job.command == "plugin.approve"
             || (job.command == "plugin.install" && reply.get("installed").and_then(serde_json::Value::as_bool) == Some(true))
         {
             let id = reply["id"].as_str().ok_or_else(|| tr!(app, "prefs.plugin_reply_invalid").to_owned())?;
@@ -800,8 +804,9 @@ pub(crate) fn offload_control(
         return Some(request);
     }
     let Ok(execute) = crate::control_params::parse::<crate::control_params::Execute>(&request.params) else { return Some(request) };
-    let Some(command) =
-        solidcraft_engine::find_command(&execute.command).map(|spec| spec.id).filter(|id| matches!(*id, "plugin.install" | "plugin.remove"))
+    let Some(command) = solidcraft_engine::find_command(&execute.command)
+        .map(|spec| spec.id)
+        .filter(|id| matches!(*id, "plugin.approve" | "plugin.install" | "plugin.remove"))
     else {
         return Some(request);
     };
@@ -1113,6 +1118,7 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
                 |ui| {
                     #[cfg(not(target_arch = "wasm32"))]
                     plugin_settings(app, ui, plugin, was_on);
+                    folder_grants(app, ui, plugin);
                     ui.add_space(solidcraft_theme::Tokens::get().space_8);
                     ui_kit::icon_label_button(ui, &remove_label, "delete", can_remove, false)
                 },
@@ -1175,6 +1181,90 @@ fn plugin_card(app: &mut SolveApp, ui: &mut egui::Ui, dir: &Path, plugin: &Plugi
     }
     for text in texts {
         crate::ui_kit::settings_search::follow(ui, text, response.rect);
+    }
+}
+
+/// Edit only the named folders declared by this package. The command rechecks the package
+/// hash, requested access, caller scope, and directory before storing any approval.
+fn folder_grants(app: &mut SolveApp, ui: &mut egui::Ui, plugin: &Plugin) {
+    for request in &plugin.folder_requests {
+        let stored = app
+            .session
+            .plugin_state
+            .grants
+            .get(&plugin.id)
+            .filter(|g| g.package_hash.as_deref() == Some(plugin.approval.as_str()))
+            .and_then(|g| g.folders.iter().find(|g| g.name == request.name));
+        let current = stored.map(|g| g.folder.display().to_string()).unwrap_or_default();
+        let key = egui::Id::new(("plugin_folder_edit", &plugin.id, &plugin.approval, &request.name, &current));
+        let mut path = ui.ctx().data_mut(|data| data.get_temp::<String>(key)).unwrap_or_else(|| current.clone());
+        let access = solidcraft_ui_text::tr_by_id(match (request.read, request.write) {
+            (true, true) => "prefs.plugin_folder_read_write",
+            (false, true) => "prefs.plugin_folder_write",
+            _ => "prefs.plugin_folder_read",
+        });
+        let label = tr!("prefs.plugin_folder", name = &request.name, access = access);
+        let mut save = false;
+        let mut browse = false;
+        let mut clear = false;
+        crate::ui_kit::row(ui, &label, |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let remove =
+                    crate::ui_kit::button(ui, tr!("prefs.plugin_folder_remove"), crate::ui_kit::Button::Enabled(!current.is_empty() && !busy(app)));
+                crate::scenario::publish_target(&format!("prefs:plugin_folder:{}:{}:remove", plugin.id, request.name), remove.rect);
+                clear = remove.clicked();
+                let apply = crate::ui_kit::button(ui, tr!("prefs.plugin_folder_apply"), crate::ui_kit::Button::Enabled(!busy(app)));
+                crate::scenario::publish_target(&format!("prefs:plugin_folder:{}:{}:apply", plugin.id, request.name), apply.rect);
+                save = apply.clicked();
+                if app.services.pick_folder.is_some() {
+                    let pick = crate::ui_kit::button(ui, tr!("plugin_install.browse"), crate::ui_kit::Button::Enabled(!busy(app)));
+                    crate::scenario::publish_target(&format!("prefs:plugin_folder:{}:{}:browse", plugin.id, request.name), pick.rect);
+                    browse = pick.clicked();
+                }
+                crate::ui_kit::text_field(ui, &mut path, tr!("prefs.plugin_folder_path"));
+            });
+        });
+        ui.ctx().data_mut(|data| data.insert_temp(key, path.clone()));
+        if save || clear {
+            ui.ctx().data_mut(|data| data.remove::<String>(key));
+            change_folder_grant(app, plugin, request, if clear { None } else { Some(path) });
+        }
+        if browse {
+            let plugin = plugin.clone();
+            let request = request.clone();
+            app.pick_folder(&current, move |app, path| {
+                if let Some(path) = path {
+                    change_folder_grant(app, &plugin, &request, Some(path));
+                }
+            });
+        }
+    }
+}
+
+fn change_folder_grant(app: &mut SolveApp, plugin: &Plugin, request: &craft_plugin::FilePermission, path: Option<String>) {
+    let mut grants = app
+        .session
+        .plugin_state
+        .grants
+        .get(&plugin.id)
+        .filter(|g| g.package_hash.as_deref() == Some(plugin.approval.as_str()))
+        .cloned()
+        .unwrap_or_default();
+    grants.folders.retain(|g| g.name != request.name);
+    if let Some(path) = path {
+        grants.folders.push(solidcraft_engine::plugin::FileGrant {
+            name: request.name.clone(),
+            folder: path.into(),
+            read: request.read,
+            write: request.write,
+        });
+    }
+    let folders: Vec<_> = grants.folders.iter().map(|g| serde_json::json!({"name":g.name,"path":g.folder,"read":g.read,"write":g.write})).collect();
+    let params = serde_json::json!({"path":plugin.path,"approval":plugin.approval,"approve":{
+        "folders":folders,"command_groups":grants.command_groups,"fuel":grants.fuel,"memory_mib":grants.memory_mib,"input_folder":grants.input_folder
+    }});
+    if let Err(error) = start_package(app, "plugin.approve", params, PackageAction::Remove) {
+        app.set_status(error, true);
     }
 }
 
@@ -1361,6 +1451,34 @@ mod tests {
         .unwrap();
         std::fs::write(dir.join("plugin.wasm"), b"\0asm\x0d\0\x01\0").unwrap();
         dir
+    }
+
+    #[test]
+    fn plugins_folder_grants_can_be_added_changed_and_removed_after_install() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        let root = h.dir.join("installed");
+        h.app.session.plugin_state.plugins_dir = Some(root.clone());
+        let path = package(&h, "workshop-helper");
+        h.app.session.execute("plugin.install", &json!({"path":zip_package(&path),"approve":{"command_groups":["file"]}})).unwrap();
+        persist_grants(&mut h.app).unwrap();
+        let (plugin, _) = read_plugin(&root.join("workshop-helper"), "workshop-helper").unwrap();
+        assert_eq!(plugin.folder_requests.len(), 1);
+        let request = &plugin.folder_requests[0];
+        for folder in [h.dir.clone(), root.clone()] {
+            change_folder_grant(&mut h.app, &plugin, request, Some(folder.display().to_string()));
+            tick(&mut h.app, &h.ctx, true);
+            let grants = &h.app.session.plugin_state.grants["workshop-helper"];
+            assert_eq!(grants.folders[0].folder, folder);
+            assert!(grants.folders[0].read);
+            assert!(!grants.folders[0].write);
+            assert!(grants.command_groups.contains("file"));
+        }
+        capture_page(&mut h.app, &root, "plugin-folder-grants.png");
+        capture_page_sized(&mut h.app, &root, "plugin-folder-grants-small.png", egui::vec2(640.0, 480.0));
+        change_folder_grant(&mut h.app, &plugin, request, None);
+        tick(&mut h.app, &h.ctx, true);
+        assert!(h.app.session.plugin_state.grants["workshop-helper"].folders.is_empty());
     }
 
     fn zip_package(path: &Path) -> PathBuf {
@@ -2682,6 +2800,7 @@ mod tests {
             approval: String::new(),
             disabled: false,
             groups: Default::default(),
+            folder_requests: Vec::new(),
             entries: Vec::new(),
             ribbon_groups: Vec::new(),
             panel_entries: Default::default(),

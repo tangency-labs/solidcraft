@@ -224,6 +224,8 @@ pub const CAPABILITIES: &[(&str, (u32, u32))] = &[
     ("design", (0, 1)),
     ("dialog", (0, 1)),
     ("evaluate", (0, 2)),
+    ("file-dialogs", (0, 1)),
+    ("folder-errors", (0, 1)),
     ("folders", (0, 1)),
     ("formats", (0, 2)),
     ("forms", (0, 1)),
@@ -462,6 +464,10 @@ pub trait PluginHost {
         Ok(false)
     }
     fn granted_input_folders(&self) -> Vec<FileGrant> {
+        Vec::new()
+    }
+    /// Files chosen by an entry dialog for this invocation only. No grants by default.
+    fn granted_run_files(&self) -> Vec<FileGrant> {
         Vec::new()
     }
     /// One file each, chosen in a panel `file` control with `grant: read` for the entry its change
@@ -1172,6 +1178,13 @@ impl RuntimeManifest {
             layout::validate(&entry.input_schema, &field)?;
             validate_list_inputs(&entry.input_schema, &field)?;
             directory_read_fields(&entry.input_schema)?;
+            let run_files = file_dialog_fields(&entry.input_schema)?;
+            if !run_files.is_empty() && entry.kind != EntryKind::Command {
+                return Err(invalid(format!("{field}.input_schema"), "file dialog fields belong to command entries"));
+            }
+            if run_files.values().any(|write| *write) && entry.effect == Effect::Read {
+                return Err(invalid(format!("{field}.input_schema"), "a read entry cannot ask for a save file"));
+            }
             conditions::validate_conditions(&entry.input_schema)?;
             if entry.slots.len() > 16
                 || entry.slots.iter().any(|slot| match slot {
@@ -1417,6 +1430,81 @@ impl LossReport {
         }
         Ok(())
     }
+}
+
+/// Top-level fields whose host dialog chooses one file for this invocation.
+/// The value is `{ "status": "selected", "path": "…" }` or `{ "status": "cancelled" }`.
+pub fn file_dialog_fields(schema: &Value) -> Result<BTreeMap<String, bool>> {
+    let mut pending = vec![schema];
+    let mut annotated = false;
+    while let Some(node) = pending.pop() {
+        if node.get("x-solidcraft-file-dialog").is_some() {
+            annotated = true;
+            break;
+        }
+        match node {
+            Value::Object(object) => pending.extend(object.values()),
+            Value::Array(array) => pending.extend(array),
+            _ => {}
+        }
+    }
+    if !annotated {
+        return Ok(BTreeMap::new());
+    }
+    fn visit(node: &Value, allowed: bool, depth: usize, steps: &mut usize) -> Result<()> {
+        *steps += 1;
+        if depth > 32 || *steps > 16384 {
+            return Err(invalid("input_schema", "file dialog annotations are nested too deeply or too numerous"));
+        }
+        if let Some(mode) = node.get("x-solidcraft-file-dialog")
+            && (!allowed || !matches!(mode.as_str(), Some("open" | "save")) || node.get("type").and_then(Value::as_str) != Some("object"))
+        {
+            return Err(invalid("input_schema", "x-solidcraft-file-dialog must be open or save on a top-level object property"));
+        }
+        if let Some(object) = node.as_object() {
+            if node.get("x-solidcraft-file-dialog").is_some()
+                && object.keys().any(|key| {
+                    !matches!(
+                        key.as_str(),
+                        "type" | "title" | "description" | "x-solidcraft-file-dialog" | "x-solidcraft-visible-when" | "x-solidcraft-enabled-when"
+                    )
+                })
+            {
+                return Err(invalid(
+                    "input_schema",
+                    "file dialog fields use the host's selected or cancelled answer without additional constraints or defaults",
+                ));
+            }
+            for (key, value) in object {
+                if depth == 0 && key == "properties" {
+                    if let Some(properties) = value.as_object() {
+                        for value in properties.values() {
+                            visit(value, true, depth + 1, steps)?;
+                        }
+                    }
+                } else {
+                    visit(value, false, depth + 1, steps)?;
+                }
+            }
+        } else if let Some(values) = node.as_array() {
+            for value in values {
+                visit(value, false, depth + 1, steps)?;
+            }
+        }
+        Ok(())
+    }
+    visit(schema, false, 0, &mut 0)?;
+    let fields: BTreeMap<_, _> = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(name, property)| property.get("x-solidcraft-file-dialog").and_then(Value::as_str).map(|mode| (name.clone(), mode == "save")))
+        .collect();
+    if fields.len() > 32 || fields.keys().any(|key| !plain(key, 128)) {
+        return Err(invalid("input_schema", "at most 32 file dialogs with printable names of at most 128 characters"));
+    }
+    Ok(fields)
 }
 
 /// Top-level directory properties that request read access for the entry's current run.
@@ -1685,6 +1773,11 @@ pub fn parse_manifest_with_layouts(
         return Err(invalid("updates.github", "must be a GitHub repository, owner/repo"));
     }
     if let Some(runtime) = &manifest.runtime {
+        if runtime.entries.iter().any(|entry| file_dialog_fields(&entry.input_schema).is_ok_and(|fields| !fields.is_empty()))
+            && !manifest.capabilities.iter().any(|cap| cap.starts_with("file-dialogs@"))
+        {
+            return Err(invalid("capabilities", "file dialogs require file-dialogs@0.1"));
+        }
         if runtime.entries.iter().any(|entry| entry.dialog_hook) && !manifest.capabilities.iter().any(|c| c.starts_with("dialog@")) {
             return Err(invalid("capabilities", "a dialog hook needs the dialog capability: dialog@0.1"));
         }

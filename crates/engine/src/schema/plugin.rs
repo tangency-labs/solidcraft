@@ -528,6 +528,20 @@ pub struct RevokeResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Replace approvals for an installed package without reinstalling or executing it.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ApproveParams {
+    pub path: String,
+    pub approval: String,
+    pub approve: InstallApproval,
+}
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ApproveResult {
+    pub id: String,
+    pub approval: String,
+}
+
 /// A subset of the manifest's requested permissions; no unrequested access is accepted.
 #[derive(Debug, Default, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]

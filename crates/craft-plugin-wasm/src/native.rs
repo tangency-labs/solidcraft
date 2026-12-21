@@ -274,6 +274,7 @@ impl GuestDeadline {
 }
 
 struct Folder {
+    file: Option<PathBuf>,
     dir: Dir,
     path: PathBuf,
     read: bool,
@@ -293,6 +294,7 @@ struct State<H> {
     user_storage: bool,
     design_tokens: bool,
     folders: BTreeMap<String, Folder>,
+    requested_file_permissions: Vec<craft_plugin::FilePermission>,
     input_folders: BTreeMap<String, folder_access::InputFolder>,
     folder_files: BTreeSet<(String, PathBuf)>,
     staged: BTreeMap<(String, PathBuf), PendingWrite>,
@@ -365,10 +367,36 @@ impl<H: PluginHost> State<H> {
         self.calls = self.calls.saturating_add(1);
         Ok(())
     }
+    fn selected_file_path(&mut self, grant: &str, path: String) -> std::result::Result<String, PluginError> {
+        if let Some(file) = self.folders.get(grant).and_then(|folder| folder.file.as_ref()) {
+            if !path.is_empty() {
+                return Err(self.fail(HostError::PermissionDenied { permission: "a selected file uses only the empty path".into() }));
+            }
+            return Ok(file.to_string_lossy().into_owned());
+        }
+        Ok(path)
+    }
     fn file_path(&mut self, grant: &str, path: &str, write: bool) -> std::result::Result<(), PluginError> {
         self.check()?;
-        let valid = !path.is_empty() && Path::new(path).components().all(|c| matches!(c, PathComponent::Normal(_)));
+        let valid = !path.is_empty()
+            && Path::new(path).components().all(|c| matches!(c, PathComponent::Normal(_)))
+            && self.folders.get(grant).is_none_or(|folder| folder.file.as_ref().is_none_or(|file| file == Path::new(path)));
         let granted = self.folders.get(grant).is_some_and(|f| if write { f.write } else { f.read });
+        // Opt-in recovery uses the existing typed permission-denied answer, including for
+        // guests linked against 0.1. It grants no authority and leaves legacy poisoning intact.
+        let requested = self
+            .requested_file_permissions
+            .iter()
+            .any(|permission| permission.name == grant && if write { permission.write } else { permission.read });
+        let bounded = path.len() <= 4096 && Path::new(path).components().count() <= MAX_PATH_COMPONENTS && !path.chars().any(char::is_control);
+        if valid
+            && bounded
+            && requested
+            && !self.folders.contains_key(grant)
+            && self.granted_capabilities.iter().any(|cap| cap.starts_with("folder-errors@"))
+        {
+            return Err(PluginError::PermissionDenied(format!("files.{}:{grant}", if write { "write" } else { "read" })));
+        }
         if !valid || !granted {
             return Err(self.fail(HostError::PermissionDenied { permission: format!("files.{}:{grant}", if write { "write" } else { "read" }) }));
         }
@@ -651,6 +679,7 @@ impl<H: PluginHost> State<H> {
 }
 impl<H: PluginHost> files::Host for State<H> {
     fn read_file(&mut self, grant: String, path: String) -> std::result::Result<Vec<u8>, PluginError> {
+        let path = self.selected_file_path(&grant, path)?;
         self.file_path(&grant, &path, false)?;
         // `None`: the path is allowed and nothing is there (and no write of this call is staged for it).
         let read = (|| -> std::io::Result<Option<Vec<u8>>> {
@@ -691,6 +720,7 @@ impl<H: PluginHost> files::Host for State<H> {
             self.check()?;
             return Err(self.fail(craft_plugin::read_entry_refusal("write-file")));
         }
+        let path = self.selected_file_path(&grant, path)?;
         self.file_path(&grant, &path, true)?;
         let path: PathBuf = Path::new(&path).components().collect();
         if data.len() > MAX_JSON_BYTES {
@@ -1225,7 +1255,21 @@ fn run_mode<H: PluginHost + 'static>(
                     .map_err(|e| HostError::PermissionDenied { permission: format!("files:{}: {e}", granted.name) })?;
                 folders.insert(
                     granted.name,
-                    Folder { dir, path: granted.folder, read: request.read && granted.read, write: request.write && granted.write },
+                    Folder { file: None, dir, path: granted.folder, read: request.read && granted.read, write: request.write && granted.write },
+                );
+            }
+        }
+        if manifest.granted_capabilities().iter().any(|cap| cap.starts_with("file-dialogs@")) {
+            for granted in host.granted_run_files() {
+                if folders.contains_key(&granted.name) {
+                    return Err(HostError::PermissionDenied { permission: "file dialog name overlaps a folder grant".into() });
+                }
+                let parent = granted.folder.parent().ok_or_else(|| trap("file dialog target has no parent"))?;
+                let file = granted.folder.file_name().ok_or_else(|| trap("file dialog target has no name"))?;
+                let dir = Dir::open_ambient_dir(parent, cap_std::ambient_authority()).map_err(|e| trap(e.to_string()))?;
+                folders.insert(
+                    granted.name,
+                    Folder { dir, path: parent.to_path_buf(), file: Some(PathBuf::from(file)), read: granted.read, write: granted.write },
                 );
             }
         }
@@ -1320,6 +1364,7 @@ fn execute<H: PluginHost + 'static>(
         user_storage,
         design_tokens,
         folders,
+        requested_file_permissions: runtime.permissions.files.clone(),
         input_folders,
         folder_files: BTreeSet::new(),
         staged: BTreeMap::new(),
@@ -2291,6 +2336,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         user_storage,
         design_tokens: false,
         folders: BTreeMap::new(),
+        requested_file_permissions: runtime.permissions.files.clone(),
         input_folders,
         folder_files: BTreeSet::new(),
         staged: BTreeMap::new(),
@@ -2455,6 +2501,7 @@ pub(super) fn run_export<H: PluginHost + 'static>(
         user_storage: false,
         design_tokens: false,
         folders: BTreeMap::new(),
+        requested_file_permissions: runtime.permissions.files.clone(),
         input_folders: BTreeMap::new(),
         folder_files: BTreeSet::new(),
         staged: BTreeMap::new(),

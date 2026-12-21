@@ -202,6 +202,21 @@ pub(crate) fn check_value(schema: &Value, value: &Value) -> Result<()> {
 /// The schema as a tool lists it, with the same default-closed object rules as [`check_input`].
 pub fn strict_input_schema(schema: &Value) -> Value {
     fn strict(schema: &mut Value, depth: usize, closed: bool, selection: bool) {
+        if schema.get("x-solidcraft-file-dialog").is_some() {
+            let title = schema.get("title").cloned();
+            let description = schema.get("description").cloned();
+            *schema = serde_json::json!({"oneOf":[
+                {"type":"object","properties":{"status":{"const":"cancelled"}},"required":["status"],"additionalProperties":false},
+                {"type":"object","properties":{"status":{"const":"selected"},"path":{"type":"string","minLength":1,"maxLength":4096}},"required":["status","path"],"additionalProperties":false}
+            ]});
+            if let Some(title) = title {
+                schema["title"] = title;
+            }
+            if let Some(description) = description {
+                schema["description"] = description;
+            }
+            return;
+        }
         if depth > MAX_DEPTH {
             return;
         }
@@ -327,6 +342,20 @@ fn check(schema: &Value, value: &Value, field: &str, depth: usize, steps: &mut u
         _ => roots.as_slice(),
     };
     let context = CheckContext { conditions, selection };
+    if schema.get("x-solidcraft-file-dialog").is_some() {
+        let valid = value.as_object().is_some_and(|object| match object.get("status").and_then(Value::as_str) {
+            Some("cancelled") => object.len() == 1,
+            Some("selected") => {
+                object.len() == 2
+                    && object
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .is_some_and(|path| !path.is_empty() && path.len() <= 4096 && !path.chars().any(char::is_control))
+            }
+            _ => false,
+        });
+        return if valid { Ok(()) } else { Err(bad(field, "must be a selected file with a path, or cancelled")) };
+    }
     // `true`, `{}` or anything that is not a schema object: any value.
     let Some(schema) = schema.as_object() else {
         return if schema == &Value::Bool(false) { Err(bad(field, "is not allowed")) } else { Ok(()) };

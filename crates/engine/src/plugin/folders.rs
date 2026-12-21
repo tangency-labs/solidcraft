@@ -142,3 +142,64 @@ pub(super) fn for_panel_event(
     }
     Ok(vec![FileGrant { name, folder: file, read: true, write: false }])
 }
+
+/// A save target may not exist yet; its existing parent is resolved before consent is compared.
+pub fn run_file(path: &Path, write: bool) -> craft_plugin::Result<PathBuf> {
+    check_chosen_path(path, Chosen::File)?;
+    if !write || path.exists() {
+        return chosen(path, Chosen::File);
+    }
+    let parent = path.parent().ok_or_else(|| HostError::InvalidInput { field: "file".into(), reason: "no parent directory".into() })?;
+    let parent = directory(parent)?;
+    let name = path.file_name().ok_or_else(|| HostError::InvalidInput { field: "file".into(), reason: "no file name".into() })?;
+    let target = parent.join(name);
+    solidcraft_io::vfs::check_new(&target.to_string_lossy()).map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
+    Ok(target)
+}
+
+pub(super) fn for_run_files(
+    session: &Session,
+    package: &Package,
+    entry: &str,
+    params: &Value,
+    consent: Option<&DialogFolders>,
+) -> Result<Vec<FileGrant>> {
+    let runtime = package.manifest.runtime.as_ref().ok_or_else(|| error("no executable runtime"))?;
+    let declared = runtime.entries.iter().find(|declared| declared.name == entry).ok_or_else(|| error("unknown entry"))?;
+    let consent = consent_for(consent, package, entry);
+    let mut files = Vec::new();
+    for (name, write) in craft_plugin::file_dialog_fields(&declared.input_schema)? {
+        let Some(answer) = params.get(&name) else { continue };
+        if answer.get("status").and_then(Value::as_str) == Some("cancelled") {
+            continue;
+        }
+        let path = answer.get("path").and_then(Value::as_str).ok_or_else(|| error("a selected file needs a path"))?;
+        let file = run_file(Path::new(path), write)?;
+        let consented = consent.is_some_and(|consent| {
+            consent.files.iter().any(|grant| grant.name == name && grant.folder == file && grant.write == write && grant.read != write)
+        });
+        if !consented {
+            // Programmatic calls can use their existing caller scope, or an installation grant.
+            if let Some(scope) = solidcraft_io::vfs::current_scope() {
+                let allowed = if write { scope.check_new(&file.to_string_lossy()) } else { scope.check(&file.to_string_lossy()) };
+                allowed.map_err(|e| HostError::PermissionDenied { permission: e.to_string() })?;
+            } else {
+                let grants: Vec<_> = session
+                    .plugin_state
+                    .grants
+                    .get(&package.manifest.id)
+                    .filter(|grants| grants.package_hash.as_deref() == Some(package.approval.as_str()))
+                    .into_iter()
+                    .flat_map(|grants| &grants.folders)
+                    .filter(|grant| {
+                        runtime.permissions.files.iter().any(|request| request.name == grant.name && if write { request.write } else { request.read })
+                    })
+                    .cloned()
+                    .collect();
+                grant_covers(&grants, &file, write)?;
+            }
+        }
+        files.push(FileGrant { name, folder: file, read: !write, write });
+    }
+    Ok(files)
+}

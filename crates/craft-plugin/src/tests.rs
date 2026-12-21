@@ -2836,3 +2836,36 @@ fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
         ]
     );
 }
+
+#[test]
+fn folder_errors_capability_is_additive_and_versioned() {
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.1", "folder-errors@0.1"]);
+    assert!(parse(&value).is_ok());
+    value["capabilities"] = json!(["commands@0.1", "folder-errors@0.2"]);
+    assert!(matches!(parse(&value), Err(HostError::UnsupportedCapability { .. })));
+    assert!(parse(&manifest()).is_ok());
+}
+
+#[test]
+fn file_dialog_fields_validate_modes_placement_and_typed_answers() {
+    let schema = json!({"type":"object","properties":{"source":{"type":"object","x-solidcraft-file-dialog":"open"},"target":{"type":"object","x-solidcraft-file-dialog":"save"}}});
+    assert_eq!(file_dialog_fields(&schema).unwrap(), BTreeMap::from([("source".into(), false), ("target".into(), true)]));
+    for answer in [json!({"status":"cancelled"}), json!({"status":"selected","path":"/tmp/chosen.txt"})] {
+        check_input(&schema, &json!({"source":answer})).unwrap();
+    }
+    for answer in [
+        json!("/tmp/file"),
+        json!({"status":"selected"}),
+        json!({"status":"cancelled","path":"/tmp/file"}),
+        json!({"status":"selected","path":"/tmp/file","extra":true}),
+    ] {
+        assert!(check_input(&schema, &json!({"source":answer})).is_err());
+    }
+    for property in [json!({"type":"object","x-solidcraft-file-dialog":"delete"}), json!({"type":"string","x-solidcraft-file-dialog":"open"})] {
+        assert!(file_dialog_fields(&json!({"properties":{"source":property}})).is_err());
+    }
+    assert!(
+        file_dialog_fields(&json!({"properties":{"nested":{"properties":{"source":{"type":"object","x-solidcraft-file-dialog":"open"}}}}})).is_err()
+    );
+}

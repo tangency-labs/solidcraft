@@ -1345,6 +1345,7 @@ fn state<H: PluginHost>(app: H) -> State<H> {
         user_storage: false,
         design_tokens: false,
         folders: BTreeMap::new(),
+        requested_file_permissions: Vec::new(),
         staged: BTreeMap::new(),
         created_dirs: Vec::new(),
         clock: false,
@@ -1429,6 +1430,40 @@ fn files_are_denied_without_an_explicit_folder_grant() {
     assert!(matches!(state.write_file("output".into(), "file.txt".into(), vec![]), Err(PluginError::PermissionDenied(_))));
 }
 #[test]
+fn missing_folder_grants_are_catchable_only_with_the_capability() {
+    use files::Host;
+    let mut state = state(App::default());
+    state.granted_capabilities.push("folder-errors@0.1".into());
+    state.requested_file_permissions =
+        vec![FilePermission { name: "input".into(), read: true, write: false }, FilePermission { name: "output".into(), read: false, write: true }];
+    assert!(matches!(state.read_file("input".into(), "file.txt".into()), Err(PluginError::PermissionDenied(_))));
+    assert!(state.failed.is_none());
+    assert!(matches!(state.write_file("output".into(), "file.txt".into(), vec![]), Err(PluginError::PermissionDenied(_))));
+    assert!(state.failed.is_none());
+    assert!(matches!(state.read_file("input".into(), "../secret.txt".into()), Err(PluginError::PermissionDenied(_))));
+    assert!(state.failed.is_some(), "catching a missing grant cannot hide hostile paths");
+}
+
+#[test]
+fn missing_folder_recovery_refuses_undeclared_access_and_hostile_paths() {
+    use files::Host;
+    for (grant, path, write) in [
+        ("unknown", "file.txt".into(), false),
+        ("input", "file.txt".into(), true),
+        ("input", "bad\0name".into(), false),
+        ("input", "x".repeat(4097), false),
+        ("input", format!("{}x", "d/".repeat(MAX_PATH_COMPONENTS)), false),
+    ] {
+        let mut state = state(App::default());
+        state.granted_capabilities.push("folder-errors@0.1".into());
+        state.requested_file_permissions.push(FilePermission { name: "input".into(), read: true, write: false });
+        let result = if write { state.write_file(grant.into(), path, vec![]) } else { state.read_file(grant.into(), path).map(|_| ()) };
+        assert!(result.is_err());
+        assert!(state.failed.is_some(), "{grant} write={write}");
+    }
+}
+
+#[test]
 fn files_inside_grant_work_and_escape_is_refused() {
     use files::Host;
     let root = std::env::temp_dir().join(format!("craft-plugin-test-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
@@ -1436,7 +1471,7 @@ fn files_inside_grant_work_and_escape_is_refused() {
     let mut state = state(App::default());
     state.folders.insert(
         "data".into(),
-        Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
+        Folder { file: None, dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
     );
     state.write_file("data".into(), "hello.txt".into(), b"hello".to_vec()).unwrap();
     assert_eq!(state.read_file("data".into(), "hello.txt".into()).unwrap(), b"hello");
@@ -1476,7 +1511,13 @@ fn a_size_refusal_names_the_limit_and_the_size_at_hand() {
         let mut st = state(App::default());
         st.folders.insert(
             "data".into(),
-            Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
+            Folder {
+                file: None,
+                dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
+                path: root.clone(),
+                read: true,
+                write: true,
+            },
         );
         assert!(files::Host::read_file(&mut st, "data".into(), "big.bin".into()).is_err());
         assert_eq!(refused_limit(&mut st), "file read size (1048576 bytes): 1048577 bytes");
@@ -1485,7 +1526,13 @@ fn a_size_refusal_names_the_limit_and_the_size_at_hand() {
         let mut st = state(App::default());
         st.folders.insert(
             "data".into(),
-            Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
+            Folder {
+                file: None,
+                dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
+                path: root.clone(),
+                read: true,
+                write: true,
+            },
         );
         assert!(files::Host::write_file(&mut st, "data".into(), "copy.bin".into(), vec![0; over]).is_err());
         assert_eq!(refused_limit(&mut st), "file write size (1048576 bytes): 1048577 bytes");
@@ -1526,7 +1573,8 @@ fn reading_a_granted_fifo_without_a_writer_is_refused_without_blocking() {
     let root = std::env::temp_dir().join(format!("craft-plugin-fifo-{}-{}", std::process::id(), NEXT_FILE.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&root).unwrap();
     assert!(std::process::Command::new("mkfifo").arg(root.join("pipe")).status().unwrap().success());
-    let folder = Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: false };
+    let folder =
+        Folder { file: None, dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: false };
     let (tx, rx) = mpsc::channel();
     // Keep a regression from hanging the test process: no writer ever opens the pipe.
     let worker = std::thread::spawn(move || {
@@ -1554,7 +1602,13 @@ fn staged_writes_publish_in_guest_order_across_grant_aliases_and_normalize_separ
     for name in ["a", "z"] {
         state.folders.insert(
             name.into(),
-            Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
+            Folder {
+                file: None,
+                dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
+                path: root.clone(),
+                read: true,
+                write: true,
+            },
         );
     }
     state.write_file("z".into(), "nested//target.txt".into(), b"first".to_vec()).unwrap();
@@ -1691,6 +1745,21 @@ fn folder_or_files_source(writes: &[bool], swallow_error: bool, after: &str, fol
     );
     source
 }
+#[test]
+fn missing_folder_recovery_can_commit_with_current_and_frozen_interfaces() {
+    for version in ["0.1.0", "0.2.0"] {
+        let mut manifest = manifest();
+        manifest.capabilities.push("folder-errors@0.1".into());
+        manifest.runtime.as_mut().unwrap().permissions.files.push(FilePermission { name: "project".into(), read: true, write: false });
+        let mut app = App::default();
+        let source = files_component_source(&[false], true, "").replace("@0.2.0", &format!("@{version}"));
+        let source = if version == "0.1.0" { source.replace(r#" (case "unsupported" string)"#, "") } else { source };
+        let component = wat::parse_str(source).unwrap();
+        assert_eq!(run(&mut app, &manifest, &component, "make", &json!({})).unwrap(), json!({}));
+        assert_eq!((app.begins, app.commits, app.rollbacks), (1, 1, 0));
+    }
+}
+
 #[test]
 fn file_import_denial_rolls_back_even_when_guest_swallows_it_and_grants_enable_reads() {
     for swallow_error in [false, true] {
@@ -1834,7 +1903,7 @@ fn reading_a_missing_file_is_an_answer_and_the_entry_can_then_write_it() {
     let mut state = state(App::default());
     state.folders.insert(
         "data".into(),
-        Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
+        Folder { file: None, dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
     );
     for path in ["jobs.json", "none/jobs.json"] {
         let missing = state.read_file("data".into(), path.into()).unwrap_err();
@@ -1884,7 +1953,13 @@ fn a_write_into_a_missing_sub_folder_makes_it_and_a_discarded_run_removes_it_aga
     let granted = |host: &mut State<App>| {
         host.folders.insert(
             "projects".into(),
-            Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
+            Folder {
+                file: None,
+                dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
+                path: root.clone(),
+                read: true,
+                write: true,
+            },
         );
     };
 
@@ -1932,7 +2007,13 @@ fn a_link_in_the_middle_of_a_new_folder_path_is_refused_before_anything_is_made(
         let mut state = state(App::default());
         state.folders.insert(
             "data".into(),
-            Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
+            Folder {
+                file: None,
+                dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
+                path: root.clone(),
+                read: true,
+                write: true,
+            },
         );
         let refused = state.write_file("data".into(), path.into(), b"{}".to_vec()).unwrap_err();
         assert!(matches!(refused, PluginError::PermissionDenied(_)), "{path}: {refused:?}");
@@ -1951,7 +2032,7 @@ fn a_path_of_more_than_64_components_is_refused_before_any_folder_is_made() {
     let mut state = state(App::default());
     state.folders.insert(
         "data".into(),
-        Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
+        Folder { file: None, dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
     );
     let deep = |folders: usize| format!("{}x.json", "d/".repeat(folders));
     // 63 folders and the file are 64 components: allowed.
@@ -1980,7 +2061,13 @@ fn every_file_operation_refuses_hidden_names_inside_a_granted_folder() {
             let mut state = state(App::default());
             state.folders.insert(
                 "data".into(),
-                Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
+                Folder {
+                    file: None,
+                    dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
+                    path: root.clone(),
+                    read: true,
+                    write: true,
+                },
             );
             let result = if write {
                 state.write_file("data".into(), path.into(), b"changed".to_vec())
@@ -2004,7 +2091,13 @@ fn a_visible_link_to_a_hidden_folder_is_refused_for_reads_and_writes() {
     std::fs::write(root.join("plain.txt"), b"plain").unwrap();
     std::os::unix::fs::symlink(".hidden", root.join("public")).unwrap();
     std::os::unix::fs::symlink(".hidden/secret.txt", root.join("note.txt")).unwrap();
-    let folder = || Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true };
+    let folder = || Folder {
+        file: None,
+        dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
+        path: root.clone(),
+        read: true,
+        write: true,
+    };
     for path in ["public/secret.txt", "public/new.txt", "note.txt"] {
         for write in [false, true] {
             let mut state = state(App::default());
@@ -2083,7 +2176,13 @@ fn file_access_authorizes_the_complete_path_for_reads_and_writes() {
         let mut state = state(ScopedHost { allowed: root.join("allowed.txt"), checks: Default::default() });
         state.folders.insert(
             "data".into(),
-            Folder { dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(), path: root.clone(), read: true, write: true },
+            Folder {
+                file: None,
+                dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
+                path: root.clone(),
+                read: true,
+                write: true,
+            },
         );
         for path in ["allowed.txt", "denied.txt"] {
             let result = if write {
@@ -3746,4 +3845,37 @@ fn previous_control_interface_without_usage_still_loads_and_runs() {
     let mut app = App::default();
     run(&mut app, &manifest(), &bytes, "make", &json!({})).unwrap();
     assert_eq!((app.value, app.commits), (2, 1));
+}
+
+#[test]
+fn a_run_file_grant_reads_or_stages_only_its_selected_file_and_rolls_back() {
+    use files::Host as _;
+    let root = import_folder(&[("chosen.txt", b"before"), ("other.txt", b"secret")]);
+    let make = |read, write| {
+        let mut state = state(App::default());
+        state.folders.insert(
+            "target".into(),
+            Folder {
+                file: Some("chosen.txt".into()),
+                dir: Dir::open_ambient_dir(&root, cap_std::ambient_authority()).unwrap(),
+                path: root.clone(),
+                read,
+                write,
+            },
+        );
+        state
+    };
+    assert_eq!(make(true, false).read_file("target".into(), "".into()).unwrap(), b"before");
+    assert!(make(true, false).read_file("target".into(), "other.txt".into()).is_err());
+    assert!(make(true, false).write_file("target".into(), "".into(), b"after".to_vec()).is_err());
+    assert!(make(false, true).read_file("target".into(), "".into()).is_err());
+    let mut saved = make(false, true);
+    saved.write_file("target".into(), "".into(), b"after".to_vec()).unwrap();
+    assert_eq!(std::fs::read(root.join("chosen.txt")).unwrap(), b"before");
+    saved.discard_writes();
+    assert_eq!(std::fs::read(root.join("chosen.txt")).unwrap(), b"before");
+    saved.write_file("target".into(), "".into(), b"after".to_vec()).unwrap();
+    saved.publish_writes().unwrap();
+    assert_eq!(std::fs::read(root.join("chosen.txt")).unwrap(), b"after");
+    assert_eq!(std::fs::read(root.join("other.txt")).unwrap(), b"secret");
 }

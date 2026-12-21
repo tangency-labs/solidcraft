@@ -7876,6 +7876,33 @@ fn background(px: ScPixel) -> vec4<f32> { return sc.top; }
     }
 
     #[test]
+    fn installed_folder_approvals_can_be_replaced_and_removed_without_reinstalling() {
+        let (mut s, root) = session("edit-approvals");
+        let archive = requested_package(&root);
+        s.execute("plugin.install", &json!({"path":archive})).unwrap();
+        let path = root.join("plugins/sample");
+        let package = read_package(&path.to_string_lossy()).unwrap();
+        let params =
+            json!({"path":path,"approval":package.approval,"approve":{"folders":[{"name":"project","path":root,"read":true,"write":false}]}});
+        s.execute("plugin.approve", &params).unwrap();
+        let previous = s.plugin_state.grants["sample"].clone();
+        assert_eq!(previous.folders.len(), 1);
+        let mut stale = params.clone();
+        stale["approval"] = json!("stale");
+        assert!(s.execute("plugin.approve", &stale).is_err());
+        assert_eq!(s.plugin_state.grants["sample"], previous);
+        let mut invalid = params.clone();
+        invalid["approve"]["folders"][0]["name"] = json!("unrequested");
+        assert!(s.execute("plugin.approve", &invalid).is_err());
+        assert_eq!(s.plugin_state.grants["sample"], previous);
+        let mut cleared = params;
+        cleared["approve"] = json!({});
+        s.execute("plugin.approve", &cleared).unwrap();
+        assert!(s.plugin_state.grants["sample"].folders.is_empty());
+        assert_eq!(read_package(&path.to_string_lossy()).unwrap().approval, package.approval);
+    }
+
+    #[test]
     fn install_approvals_are_validated_before_writing_and_dry_run_never_stores_them() {
         let (mut s, root) = session("approval");
         let path = requested_package(&root);
@@ -9280,4 +9307,35 @@ fn a_plugin_screen_follows_its_body_through_a_rename() {
     let world = s.world_state().unwrap();
     let on = s.doc.plugin_screen(&world, "arcade").unwrap().unwrap();
     assert_eq!(on.body.name, "Case");
+}
+
+#[test]
+fn entry_file_answers_need_bound_consent_or_existing_caller_permission() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-run-files-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("source.txt"), b"source").unwrap();
+    let root = std::fs::canonicalize(root).unwrap();
+    let manifest = parse_manifest(json!({"id":"sample","name":"Sample","version":"1","capabilities":["commands@0.2","file-dialogs@0.1"],
+        "runtime":{"module":"plugin.wasm","commands":[],"entries":[{"name":"make","input_schema":{"type":"object","properties":{"source":{"type":"object","x-solidcraft-file-dialog":"open"},"target":{"type":"object","x-solidcraft-file-dialog":"save"}}}}]}}).to_string().as_bytes(), "sample").unwrap();
+    let package = Package { requested_limits: None, manifest, approval: "reviewed".into(), component: Vec::new() };
+    let session = Session::default();
+    let source = root.join("source.txt");
+    let target = root.join("new.txt");
+    let params = json!({"source":{"status":"selected","path":source},"target":{"status":"selected","path":target}});
+    assert!(folders::for_run_files(&session, &package, "make", &params, None).is_err());
+    let grants = vec![
+        FileGrant { name: "source".into(), folder: source.clone(), read: true, write: false },
+        FileGrant { name: "target".into(), folder: target.clone(), read: false, write: true },
+    ];
+    let consent =
+        folders::DialogFolders { plugin: "sample".into(), approval: "reviewed".into(), entry: "make".into(), folders: vec![], files: grants.clone() };
+    assert_eq!(folders::for_run_files(&session, &package, "make", &params, Some(&consent)).unwrap(), grants);
+    assert!(!target.exists(), "consent never creates a save target");
+    let wrong = folders::DialogFolders { approval: "stale".into(), ..consent.clone() };
+    assert!(folders::for_run_files(&session, &package, "make", &params, Some(&wrong)).is_err());
+    assert!(
+        folders::for_run_files(&session, &package, "make", &json!({"source":{"status":"cancelled"},"target":{"status":"cancelled"}}), None)
+            .unwrap()
+            .is_empty()
+    );
 }

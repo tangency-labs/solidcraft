@@ -20,6 +20,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("model.mesh", "Read Body Mesh", checked!("model.mesh", mesh)).icon("inspect").noundo().read_only()
         .contract(&TypedContract::<MeshParams>::new()).output(output_schema_for::<MeshResult>)
         .params("body, tolerance?: finite positive chord tolerance in mm (default 0.05); evaluated component-local mesh, corners at the same point shared, at most 8192 vertices and 16384 triangles; no files or model changes"),
+    CommandSpec::new("plugin.approve", "Change Plugin Approvals", checked!("plugin.approve", approve)).icon("settings").noundo().doc_only()
+        .contract(&TypedContract::<crate::schema::plugin::ApproveParams>::new()).output(output_schema_for::<crate::schema::plugin::ApproveResult>)
+        .params("path: installed package folder, approval: reviewed package hash, approve: replacement approvals using the install approval shape; requested names and access only; never opens a dialog or executes code"),
     CommandSpec::new("plugin.check", "Check Plugin", checked!("plugin.check", check)).icon("inspect").noundo().read_only().doc_only()
         .contract(&TypedContract::<CheckParams>::new()).output(output_schema_for::<crate::schema::plugin::CheckResult>)
         .params("path: plugin package folder or .zip; checks it as Install and a call would (manifest, size limits, permissions, the component's WIT world and version) and lists each problem with how to fix it; runs no plugin code and installs nothing"),
@@ -502,6 +505,45 @@ fn grants(s: &mut Session, _p: &Value) -> Result<Value> {
         })
         .collect();
     serde_json::to_value(GrantsResult { grants, param_warnings: vec![] }).map_err(|e| bad("plugin.grants", e.to_string()))
+}
+
+fn approve(s: &mut Session, p: &Value) -> Result<Value> {
+    use crate::schema::plugin::{ApproveParams, ApproveResult};
+    let cmd = "plugin.approve";
+    if !p.is_object()
+        || !p.get("approve").is_some_and(Value::is_object)
+        || p.pointer("/approve/folders").and_then(Value::as_array).is_some_and(|folders| folders.iter().any(|folder| !folder.is_object()))
+    {
+        return Err(bad(cmd, "parameters, approve, and folder approvals must be objects"));
+    }
+    let p: ApproveParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let package = plugin::with_installed(s, &p.path, || plugin::read_package(&p.path))?;
+    let installed = s.plugin_state.plugins_dir().map(|dir| dir.join(&package.manifest.id));
+    if !plugin::is_installed_folder(s, &p.path) || installed.as_ref().and_then(|path| path.canonicalize().ok()) != std::fs::canonicalize(&p.path).ok()
+    {
+        return Err(bad(cmd, "path must name the installed package"));
+    }
+    if p.approval != package.approval {
+        return Err(bad(cmd, "approval does not match this manifest and component; inspect and review again"));
+    }
+    let mut grants: plugin::Grants = p.approve.into();
+    plugin::validate_grants(&package.manifest, &grants)?;
+    grants.package_hash = Some(package.approval.clone());
+    grants.folders.sort_by(|a, b| a.name.cmp(&b.name));
+    s.plugin_state.refresh_stored();
+    if !s.plugin_state.grants.contains_key(&package.manifest.id) && s.plugin_state.grants.len() >= 256 {
+        return Err(bad(cmd, "at most 256 stored plugin grants"));
+    }
+    let previous = s.plugin_state.grants.insert(package.manifest.id.clone(), grants);
+    if let Err(error) = s.plugin_state.persist_stored() {
+        if let Some(previous) = previous {
+            s.plugin_state.grants.insert(package.manifest.id.clone(), previous);
+        } else {
+            s.plugin_state.grants.remove(&package.manifest.id);
+        }
+        return Err(error);
+    }
+    serde_json::to_value(ApproveResult { id: package.manifest.id, approval: package.approval }).map_err(|e| bad(cmd, e.to_string()))
 }
 
 fn revoke(s: &mut Session, p: &Value) -> Result<Value> {
