@@ -1332,3 +1332,126 @@ fn large_mesh_body_highlight_cost() {
         println!("{line}");
     }
 }
+
+/// #34268, the macOS reports: a mesh whose faces and edges are each picked on their own (face
+/// indices up to some 15,000, edge indices up to some 24,000) held the window 39–43 s in each
+/// `highlight scene` frame. That is a faceted solid: an STL inserted and converted (Convert Mesh,
+/// one planar face per facet, an edge between each two). Built here from a ball saved as STL at the
+/// chord 3.6 r / n for each n of `SOLIDCRAFT_FACETS` (a comma list, default 2000, 7500 and 15000:
+/// about 15,000, 41,500 and 71,400 faces; the counts made are printed), and timed for each way its
+/// faces and edges are hovered, picked, or lit by a tool or a Browser row: a case growing faster
+/// than the faces is the one to fix. Run with `--ignored --nocapture`.
+#[test]
+#[ignore = "manual highlight measurement"]
+fn faceted_mesh_highlight_cost() {
+    use crate::viewport::Hit;
+    use cad_values::Vec3;
+    use solidcraft_engine::Sel;
+    let sizes = std::env::var("SOLIDCRAFT_FACETS").unwrap_or_else(|_| "2000,7500,15000".into());
+    for facets in sizes.split(',').filter_map(|n| n.trim().parse::<f64>().ok()) {
+        const R: f64 = 100.0;
+        let mut h = Harness::new();
+        let path = h.dir.join("facets.stl");
+        h.app.run("solid.sphere", json!({"radius": R})).unwrap();
+        h.app.run("file.export", json!({"path": path.to_string_lossy(), "chord": 3.6 * R / facets})).unwrap();
+        h.app.run("file.new", json!({})).unwrap();
+        h.app.run("file.insert_mesh", json!({"path": path.to_string_lossy()})).unwrap();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let mesh_name = h.app.session.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).map(|b| b.name.clone()).unwrap();
+        let converted = ms(|| drop(h.app.run("mesh.convert", json!({"body": mesh_name})).unwrap()));
+        let _ = std::fs::remove_file(&path);
+        let convert_id = h.app.session.doc.features.last().map(|f| f.id).unwrap();
+        h.app.fit_view();
+        h.frames(3);
+        let st = h.app.session.world_state().unwrap();
+        st.warm_meshes(|| true);
+        for b in &st.bodies {
+            let _ = b.display_plan();
+        }
+        let b = st.bodies.iter().find(|b| !b.body.is_mesh()).unwrap();
+        let (ball, m) = (b.name.clone(), b.mesh());
+        let faces = b.body.face_count();
+        let pickable: Vec<usize> = (0..m.edges.len()).filter(|&e| m.edge_pickable(e)).collect();
+        let seams = m.seams.iter().filter(|s| **s).count();
+        let edge_sel = |e: usize| Sel::Edge { body: ball.clone(), index: e, point: solidcraft_engine::pick_pieces::polyline_mid(&m.edges[e]) };
+        let face_sel = |f: usize| Sel::Face { body: ball.clone(), index: f, point: Vec3::ZERO };
+        let e0 = pickable[0];
+        let mid = solidcraft_engine::pick_pieces::polyline_mid(&m.edges[e0]);
+        let hover_face = Some(Hit::Face { body: ball.clone(), index: faces / 2, point: Vec3::ZERO });
+        let hover_edge = Some(Hit::Edge { body: ball.clone(), index: e0, mid, point: mid });
+        let all_faces: Vec<Sel> = (0..faces).map(face_sel).collect();
+        let all_edges: Vec<Sel> = pickable.iter().map(|&e| edge_sel(e)).collect();
+        let some_edges: Vec<Sel> = pickable.iter().take(2_000).map(|&e| edge_sel(e)).collect();
+        println!(
+            "FACETHL facets_asked={facets} triangles={} faces={faces} edges={} pickable_edges={} seams={seams} convert_ms={converted:.0}",
+            m.triangles.len(),
+            m.edges.len(),
+            pickable.len()
+        );
+        drop(st);
+        // (case, hover, Browser rows lit, timeline row lit, selection, setup: 0 none, 1 Measure,
+        // 2 Fillet with lit edges, 3 the Features pick mode)
+        type Case = (&'static str, Option<Hit>, Vec<String>, Option<u64>, Vec<Sel>, u8);
+        let cases: Vec<Case> = vec![
+            ("hover_face", hover_face.clone(), vec![], None, vec![], 0),
+            ("hover_edge", hover_edge.clone(), vec![], None, vec![], 0),
+            ("select_face", None, vec![], None, vec![face_sel(1)], 0),
+            ("select_all_faces", None, vec![], None, all_faces.clone(), 0),
+            ("hover_face_all_faces_selected", hover_face.clone(), vec![], None, all_faces.clone(), 0),
+            ("select_body", None, vec![], None, vec![Sel::Body { name: ball.clone() }], 0),
+            ("hover_body_row", None, vec![ball.clone()], None, vec![], 0),
+            ("select_2000_edges", None, vec![], None, some_edges.clone(), 0),
+            ("select_all_edges", None, vec![], None, all_edges.clone(), 0),
+            ("hover_edge_all_edges_selected", hover_edge.clone(), vec![], None, all_edges.clone(), 0),
+            ("timeline_row_convert", None, vec![], Some(convert_id), vec![], 0),
+            ("measure_hover_edge", hover_edge.clone(), vec![], None, vec![], 1),
+            ("measure_hover_face", hover_face.clone(), vec![], None, vec![], 1),
+            ("fillet_lit_hover_face", hover_face.clone(), vec![], None, vec![], 2),
+            ("fillet_lit_hover_edge", hover_edge.clone(), vec![], None, vec![], 2),
+            ("features_mode_hover_face", hover_face.clone(), vec![], None, vec![], 3),
+        ];
+        let modes: [(&str, Option<bool>); 2] = [("headless", None), ("gpu_plans", Some(true))];
+        for (mode, tess) in modes {
+            h.app.viewport.gpu = tess.map(|tess| crate::gpu::GpuTarget {
+                format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+                depth: None,
+                samples: 1,
+                tess,
+                oit: false,
+                edges: false,
+            });
+            drop(crate::viewport::build_scene(&h.app));
+            for (name, hover, rows, row, selection, setup) in &cases {
+                match setup {
+                    1 => h.app.start("inspect.measure"),
+                    2 => {
+                        h.app.preferences.hover_edge_lit = true;
+                        h.app.start("solid.fillet");
+                    }
+                    3 => h.app.ui.pick_mode = solidcraft_engine::PickMode::Features,
+                    _ => {}
+                }
+                let set = |h: &mut Harness, on: bool| {
+                    h.app.viewport.hover = if on { hover.clone() } else { None };
+                    h.app.viewport.hover_bodies = if on { rows.clone() } else { vec![] };
+                    h.app.viewport.hover_feature = if on { *row } else { None };
+                    h.app.session.selection = if on { selection.clone() } else { vec![] };
+                };
+                set(&mut h, true);
+                let key = ms(|| {
+                    let _ = crate::viewport::highlight_key(&h.app);
+                });
+                let first = ms(|| drop(crate::viewport::build_highlight(&h.app)));
+                set(&mut h, false);
+                drop(crate::viewport::build_highlight(&h.app));
+                set(&mut h, true);
+                let again = ms(|| drop(crate::viewport::build_highlight(&h.app)));
+                println!("FACETHL faces={faces} mode={mode} case={name} key_ms={key:.1} first_ms={first:.1} again_ms={again:.1} selected={}", selection.len());
+                set(&mut h, false);
+                h.app.dialog = None;
+                h.app.preferences.hover_edge_lit = false;
+                h.app.ui.pick_mode = solidcraft_engine::PickMode::Faces;
+            }
+        }
+    }
+}
