@@ -754,6 +754,10 @@ pub struct LabelSet {
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "bool")]
     pub show_letter: Option<bool>,
+    /// A section view's only: its cutting line on its parent, arrows and letters with it.
+    #[serde(deserialize_with = "super::present")]
+    #[schemars(with = "bool")]
+    pub show_cutting_line: Option<bool>,
     /// Its scale, shown when it isn't its sheet's.
     #[serde(deserialize_with = "super::present")]
     #[schemars(with = "bool")]
@@ -775,6 +779,9 @@ pub struct LabelResult {
     pub scale_words: String,
     pub name: String,
     pub show_letter: bool,
+    /// Whether its cutting line is drawn on its parent; left out for a view that isn't a section.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub show_cutting_line: Option<bool>,
     pub show_scale: bool,
     pub shown: bool,
     /// From the view's centre; none: above the view.

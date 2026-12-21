@@ -205,6 +205,10 @@ pub struct ViewLabel {
     pub name: String,
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub show_letter: bool,
+    /// Whether a section view's cutting line is drawn on its parent, its arrows and letters with it.
+    /// Only a section view's label sets it; a label that isn't `shown` hides the line too.
+    #[serde(default = "yes", skip_serializing_if = "is_yes")]
+    pub show_cutting_line: bool,
     /// Its view's scale, shown when it isn't its sheet's ([`Drawing::sheet_scale`]).
     #[serde(default = "yes", skip_serializing_if = "is_yes")]
     pub show_scale: bool,
@@ -226,6 +230,7 @@ impl ViewLabel {
             scale_words: SCALE_WORDS.into(),
             name: String::new(),
             show_letter: true,
+            show_cutting_line: true,
             show_scale: true,
             shown: true,
             offset: None,

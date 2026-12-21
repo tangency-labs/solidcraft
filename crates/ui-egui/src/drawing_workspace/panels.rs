@@ -494,6 +494,14 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         _ => None,
     });
     let mut recut = None;
+    // Whether that line is drawn on the parent view: set at the click too. A hidden label hides the
+    // line with it, so the tick is offered only while the label shows.
+    let line_shown = app
+        .session
+        .drawing("drawing.inspect")
+        .ok()
+        .and_then(|drawing| drawing.view(view)?.label.as_ref().filter(|label| label.shown).map(|label| label.show_cutting_line));
+    let mut show_line = None;
     // Its automatic centre marks (and side-on axis lines): on or off at the click, as Flip direction
     // runs its command, one undo step of their own (#32740).
     let marks_on = app.session.drawing("drawing.inspect").ok().and_then(|drawing| drawing.view(view)).is_some_and(|view| view.centre_marks.is_some());
@@ -552,6 +560,11 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
         }
         if let Some(line) = &cut {
             ui_kit::section_heading(ui, tr!("ui.drawing_panel.cutting_line"));
+            if let Some(mut on) = line_shown
+                && ui_kit::checkbox(ui, tr!("ui.drawing_panel.show_cutting_line"), &mut on).changed()
+            {
+                show_line = Some(on);
+            }
             if ui_kit::button(ui, tr!("ui.drawing_panel.flip_direction"), Button::Normal).clicked() {
                 recut = Some(line.flipped());
             }
@@ -683,6 +696,14 @@ pub(super) fn view_editor(app: &mut SolveApp, ui: &mut egui::Ui, selected: Optio
     if let Some((feature, copy)) = callout {
         let params = json!({"view": ids::encode(view), "feature": feature, "copy": copy, "at": [0, 0]});
         if let Err(error) = app.run("drawing.hardware_callout.add", params) {
+            app.set_status(error, true);
+        }
+        app.drawing_workspace.view_edit = Some(edit);
+        return false;
+    }
+    if let Some(on) = show_line {
+        let set = json!({"label": {"show_cutting_line": on}});
+        if let Err(error) = app.run("drawing.view.edit", json!({"view": ids::encode(view), "set": set})) {
             app.set_status(error, true);
         }
         app.drawing_workspace.view_edit = Some(edit);

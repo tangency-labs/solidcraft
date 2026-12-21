@@ -2952,12 +2952,12 @@ fn detail_mark(d: &Drawing, view: u64, cap_mm: f64, fonts: &PaperFonts) -> Optio
 }
 
 /// Section view `view`'s cutting line on its parent, its letter set in `fonts` at `cap_mm` unless it is
-/// hidden, and whether that text waits for a font: none for any other view, or one whose label isn't
-/// shown.
+/// hidden, and whether that text waits for a font: none for any other view, or one whose label or
+/// cutting line isn't shown.
 fn section_cut(d: &Drawing, view: u64, cap_mm: f64, fonts: &PaperFonts) -> Option<(SectionCut, bool)> {
     let record = d.view(view)?;
     let ViewKind::Section { parent, line } = &record.kind else { return None };
-    let label = record.label.as_ref().filter(|label| label.shown)?;
+    let label = record.label.as_ref().filter(|label| label.shown && label.show_cutting_line)?;
     let resolved = d.resolve_view(view).ok()?;
     let mut cut =
         SectionCut { parent: *parent, line: line.clone(), line_group: resolved.line_group.value, letter: None, fonts: Vec::new(), half: Vec2::ZERO };

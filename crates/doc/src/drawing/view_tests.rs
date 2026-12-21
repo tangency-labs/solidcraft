@@ -1256,6 +1256,43 @@ fn a_sections_label_reads_its_letter_twice_about_a_dash() {
     d.validate().unwrap();
 }
 
+/// A section's label saves its cutting line only when it is hidden (#32740). A drawing saved before
+/// then marks its sections whose label shows and whose letter is hidden, which drew no line, and no
+/// other view; the marks are saved and read back. A build that doesn't know the key sets the marked
+/// section aside, opens the rest and keeps the section through a save.
+#[test]
+fn an_older_drawings_sections_with_a_hidden_letter_keep_their_cutting_line_hidden() {
+    let (mut d, mut id_source, [front, _, top]) = three();
+    let cuts: Vec<u64> = (0..3)
+        .map(|k| add(&mut d, &mut id_source, section(front), ViewPlace::At([100.0 + 50.0 * f64::from(k), 60.0]), ViewOverrides::default()))
+        .collect();
+    for id in cuts.iter().copied().chain([top]) {
+        d.give_letter(id).unwrap();
+        view_mut(&mut d, id).label.as_mut().unwrap().show_letter = id == cuts[0];
+    }
+    view_mut(&mut d, cuts[2]).label.as_mut().unwrap().shown = false;
+    let saved = d.to_json().unwrap();
+    assert!(!saved.contains("show_cutting_line"), "a line that shows saves nothing: {saved}");
+
+    let mut older: Value = serde_json::from_str(&saved).unwrap();
+    let before: Vec<String> = DRAWING.pending_names().into_iter().filter(|name| name != "section-cutting-line-shown").collect();
+    older["format_pending"] = json!(before);
+    let opened = Drawing::from_json(&older.to_string()).unwrap();
+    let line = |id: u64| opened.view(id).unwrap().label.as_ref().unwrap().show_cutting_line;
+    assert_eq!([line(cuts[0]), line(cuts[1]), line(cuts[2]), line(top)], [true, false, true, true]);
+    let saved = opened.to_json().unwrap();
+    assert_eq!(Drawing::from_json(&saved).unwrap(), opened, "saved and read back");
+
+    // As the last release reads the marked section: with a key it doesn't know, in a newer format.
+    let mut newer: Value = serde_json::from_str(&saved.replace("show_cutting_line", "a_later_key")).unwrap();
+    newer["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let rest = Drawing::from_json(&newer.to_string()).unwrap();
+    assert!(rest.view(cuts[1]).is_none(), "the marked section is set aside");
+    assert!([front, top, cuts[0], cuts[2]].iter().all(|&id| rest.view(id).is_some()), "the rest opens");
+    let kept: Value = serde_json::from_str(&rest.to_json().unwrap()).unwrap();
+    assert_eq!(kept["views"], newer["views"], "and the section is kept through a save");
+}
+
 /// A section view keeps its rules on reading: placed at a point, a line that keeps the cutting line's
 /// rules, a parent the drawing has, no unknown field.
 #[test]

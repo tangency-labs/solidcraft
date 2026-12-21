@@ -849,6 +849,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
             scale_words: label.scale_words.clone(),
             name: label.name.clone(),
             show_letter: label.show_letter,
+            show_cutting_line: matches!(view.kind, ViewKind::Section { .. }).then_some(label.show_cutting_line),
             show_scale: label.show_scale,
             shown: label.shown,
             offset: label.offset,
@@ -1135,6 +1136,9 @@ fn change(d: &mut Drawing, id: u64, set: &ViewSet, found: &Found) -> Result<Vec<
     // Placed apart, it needs a letter; then its label is typed over.
     d.give_letter(id).map_err(|e| bad(EDIT, e.to_string()))?;
     if let Some(parts) = &set.label {
+        if parts.show_cutting_line.is_some() && !d.view(id).is_some_and(|view| matches!(view.kind, ViewKind::Section { .. })) {
+            return Err(bad(EDIT, "`show_cutting_line` is a section view's: no other view has a cutting line"));
+        }
         let label = d.views.get_mut(at).map(Arc::make_mut).and_then(|view| view.label.as_mut());
         type_over(label.ok_or_else(|| bad(EDIT, "it has no label: a view placed apart from its projection place has one"))?, parts);
     }
@@ -1214,7 +1218,13 @@ fn type_over(label: &mut ViewLabel, parts: &LabelSet) {
             text.clone_from(given);
         }
     }
-    for (flag, given) in [(&mut label.show_letter, parts.show_letter), (&mut label.show_scale, parts.show_scale), (&mut label.shown, parts.shown)] {
+    let flags = [
+        (&mut label.show_letter, parts.show_letter),
+        (&mut label.show_cutting_line, parts.show_cutting_line),
+        (&mut label.show_scale, parts.show_scale),
+        (&mut label.shown, parts.shown),
+    ];
+    for (flag, given) in flags {
         if let Some(given) = given {
             *flag = given;
         }
