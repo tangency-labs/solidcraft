@@ -2082,15 +2082,8 @@ fn an_oblique_circle_screw_cut_keeps_the_circular_wall_exemption() {
         Vec3::new(0.0, 1.0, 1.0),
     );
     let circle = Curve::from(
-        BSplineCurve::create_circle_segment(
-            3,
-            &frame,
-            0.5,
-            0.0,
-            360.0,
-            NurbCircleParam::Quadratic,
-        )
-        .unwrap(),
+        BSplineCurve::create_circle_segment(3, &frame, 0.5, 0.0, 360.0, NurbCircleParam::Quadratic)
+            .unwrap(),
     );
     let mut volumes = Vec::new();
     for layout in [Walls::Pieces, Walls::Joined] {
@@ -2106,8 +2099,7 @@ fn an_oblique_circle_screw_cut_keeps_the_circular_wall_exemption() {
             layout,
         )
         .unwrap();
-        let cutter =
-            create_cylinder(&mut k, Point3::new(0.0, 0.0, -3.0), 10.0, 10.0).unwrap();
+        let cutter = create_cylinder(&mut k, Point3::new(0.0, 0.0, -3.0), 10.0, 10.0).unwrap();
         let mut cut = boolean_difference(&mut k, coil, cutter).unwrap();
         let checked = check_brep(&mut k, &mut cut, CheckLevel::Level0).unwrap();
         assert!(checked.is_valid(), "{:?}", checked.lines());
