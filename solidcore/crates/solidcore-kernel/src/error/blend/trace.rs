@@ -172,8 +172,9 @@ pub enum TraceFailure {
         /// The distance between the two points.
         distance: f64,
     },
-    /// A point on one of a law dip's two circles inverts onto the image of the zone's other
-    /// end, so the circle's ray in the inverted plane has no direction
+    /// A point on one of a law dip's two circles is at one of the zone's ends: it inverts
+    /// onto the image of the other end, or it is the end the zone is inverted about and has
+    /// no image. Either way the circle's ray in the inverted plane has no direction
     /// ([`ErrorKind::Degenerate`]).
     ZoneFootAtPole,
     /// A law dip's two circles open a wedge whose cosine `cos` is within the square root of
@@ -351,7 +352,7 @@ impl core::fmt::Display for TraceFailure {
                 "the sphere zone's two ends are {distance} apart, within the effective zero"
             ),
             Self::ZoneFootAtPole => {
-                f.write_str("a point of the sphere zone's circles inverts onto its other end")
+                f.write_str("a point of the sphere zone's circles is at one of its ends")
             }
             Self::ZoneWedgeNearHalfTurn { cos } => write!(
                 f,
