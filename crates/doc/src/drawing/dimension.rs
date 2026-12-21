@@ -920,6 +920,10 @@ impl Document {
         let curve = &exact.curve;
         let [start, end] = solidcraft_kernel::curves::curve_interval(curve, exact.form.as_ref(), exact.interval)?;
         let tolerance = pick_tolerance(body);
+        if matches!(curve, Curve::Line { .. }) {
+            let end = |f| solidcraft_kernel::datum::point_along_edge(&body.body, *index, f).ok().map(|pair| pair.0);
+            return cad_geom::polyline::polyline_fraction_at(&[end(0.0)?, end(1.0)?], local);
+        }
         let nearest = solidcraft_kernel::curves::closest_point(curve, local.into(), tolerance).ok()??;
         let mut t = nearest.parameter;
         if matches!(curve, Curve::Circle { .. } | Curve::Ellipse { .. }) && !(start..=end).contains(&t) {
@@ -937,6 +941,35 @@ impl Document {
         }
         let (point, _) = solidcraft_kernel::datum::point_along_edge(&body.body, *index, fraction).ok()?;
         (point.dist(local) <= tolerance).then_some(fraction)
+    }
+
+    /// Convert a visible source interval into directed fractions of trimmed edge length.
+    /// HLR uses a unit interval for a trimmed line and native parameters for conics.
+    pub fn edge_span_fractions(&self, model: &Model, pick: &EdgePick, path: &[u64], interval: [f64; 2]) -> Option<[f64; 2]> {
+        let mut picker = Picker::new(self, model, path);
+        let (i, index) = picker.edge(pick).ok()?;
+        let exact = picker.state.bodies.get(i)?.body.edge_exact(index)?;
+        if matches!(exact.curve, Curve::Line { .. }) {
+            return interval.iter().all(|x| (0.0..=1.0).contains(x)).then_some(interval);
+        }
+        let curve = &exact.curve;
+        let [start, end] = solidcraft_kernel::curves::curve_interval(curve, exact.form.as_ref(), exact.interval)?;
+        let total = solidcraft_kernel::curves::arc_length(curve, Some([start, end])).ok()?;
+        let fraction = |t: f64| {
+            if t == start {
+                return Some(0.0);
+            }
+            if t == end {
+                return Some(1.0);
+            }
+            if !(start..end).contains(&t) || total <= 0.0 {
+                return None;
+            }
+            let f = solidcraft_kernel::curves::arc_length(curve, Some([start, t])).ok()? / total;
+            (0.0..=1.0).contains(&f).then_some(f)
+        };
+        let [a, b] = interval;
+        Some([fraction(a)?, fraction(b)?])
     }
 
     /// The face `pick` names, by its persistent name, as [`Document::edge_reference`] names an edge:

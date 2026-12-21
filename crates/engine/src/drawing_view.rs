@@ -48,8 +48,7 @@ pub(crate) use exact::KeptKind;
 pub use exact::{Fallback, PreparedBodies};
 pub use hatch::{BodyHatch, CutFaces, FLATTEN_MM, Hatching, hatches};
 pub use lines::{
-    CHORD_MM, CHORD_RANGE, EdgeSpan, LineRequest, Lines, MIN_MODEL_CHORD_MM, Made, Piece, Stats, ViewLine, lines, paper_group, paper_lines,
-    phantom_items, visible_edge_spans,
+    CHORD_MM, CHORD_RANGE, LineRequest, Lines, MIN_MODEL_CHORD_MM, Made, Piece, Stats, ViewLine, lines, paper_group, paper_lines, phantom_items,
 };
 pub(crate) use lines::{centred as centred_dashes, chain_line, flatten_paper_arc, paper_arc_fits, paper_strokes};
 pub use threads::ThreadLine;
